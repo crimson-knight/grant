@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.30.0 (2026-11-29)
+
+Grant 0.30.0 removes the `-Duse_openssl` opt-out. The PostgreSQL driver
+connects over Beryl TLS 1.3 only, and a Grant app links no OpenSSL with or
+without the flag. Removing a build flag is a breaking change, so this is a
+minor release. The vendored Beryl moves to 0.2.5, which is faster on x86-64
+and AArch64.
+
 ### Beryl is the only TLS backend; `-Duse_openssl` is removed
 
 - The PostgreSQL driver connects over Beryl TLS 1.3 only. The `-Duse_openssl`
@@ -21,6 +29,21 @@
   `TCP_NODELAY` on sockets a Beryl TLS server accepts.
 - Development dependency crystal-mysql moves to 0.19.0, its matching
   opt-out removal (042276c9, crystal-mysql#7) on Beryl 0.2.5.
+
+### Upgrading
+
+- An app that built with `-Duse_openssl` to reach a TLS 1.2 PostgreSQL
+  server upgrades the server to TLS 1.3 (PostgreSQL 12 or later with
+  `ssl_min_protocol_version = 'TLSv1.3'`) or stays on Grant 0.29.0.
+- In a `-Duse_openssl` build, `Grant::PQ::TLSSocket` and
+  `Grant::PQ::ClientCertificate::TLSContext` named OpenSSL types, and the
+  driver added `scram_signature` to `OpenSSL::X509::Certificate`. Code that
+  used those OpenSSL types through Grant moves to the `Grant::Beryl` types
+  the two names now carry, and code that called `scram_signature` computes
+  the hash itself with the certificate's `digest`.
+- An app on the default Beryl path changes nothing.
+
+Minimum Crystal: 1.19.0
 
 ## 0.29.0 (2026-11-28)
 
