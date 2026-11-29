@@ -19,8 +19,8 @@
 - The vendored Beryl moves to 0.2.5 (cc0948fd): faster AES-GCM, ChaCha20,
   SHA-512, MD5, RSA and P-256 on x86-64, X25519 on x86-64 and AArch64, and
   `TCP_NODELAY` on sockets a Beryl TLS server accepts.
-- Development dependency crystal-mysql moves to 0.18.2 plus the matching
-  opt-out removal (67da8ba1, crystal-mysql#7) on Beryl 0.2.3.
+- Development dependency crystal-mysql moves to 0.19.0, its matching
+  opt-out removal (042276c9, crystal-mysql#7) on Beryl 0.2.5.
 
 ## 0.29.0 (2026-11-28)
 
