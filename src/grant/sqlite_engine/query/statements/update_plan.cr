@@ -36,23 +36,54 @@ module Grant::SQLiteEngine::Query
       @slot = compiler.captured_slot || raise Error.new("the target table of a write was not compiled")
       @scan_index_root = compiler.captured_index_root
       @list_of_column_names = @compiled.list_of_column_names
+      # collect_in copies each row's values out before it asks for the next.
+      @compiled.producer.lend_rows
     end
 
-    # Every target row once (the first match of an UPDATE ... FROM): its
-    # rowid (nil for WITHOUT ROWID), its values and the computed columns.
-    def collect(list_of_parameters : Array(Value)) : Array({Int64?, Array(Value), Array(Value)})
+    # Yields every target row once (the first match of an UPDATE ... FROM):
+    # its rowid (nil for WITHOUT ROWID), its values and the computed
+    # columns. The list is kept for the next run once the block returns,
+    # so the block must not keep it; a run inside the block (a trigger that
+    # comes back to this statement) collects into a list of its own.
+    def collect(list_of_parameters : Array(Value), & : Array({Int64?, Array(Value), Array(Value)}) ->) : Nil
+      rows = @spare_rows || [] of {Int64?, Array(Value), Array(Value)}
+      @spare_rows = nil
       Frame.reuse(@frame_keeper, @compiled.slot_count, @compiled.aggregate_count, list_of_parameters, @session) do |frame|
-        collect_in(frame)
+        collect_in(frame, rows)
       end
+      begin
+        yield rows
+      ensure
+        rows.each do |(_, _, values)|
+          break if @list_of_spare_values.size >= SPARE_VALUE_LIMIT
+          @list_of_spare_values << values
+        end
+        rows.clear
+        @spare_rows = rows
+      end
+    end
+
+    @spare_rows : Array({Int64?, Array(Value), Array(Value)})? = nil
+
+    # The value arrays of the last run's rows, refilled by the next run; at
+    # most SPARE_VALUE_LIMIT are kept, so a run over many rows does not keep
+    # them all.
+    @list_of_spare_values = [] of Array(Value)
+    SPARE_VALUE_LIMIT = 8
+
+    # A copy of the lent *values*, in an array kept from an earlier run when
+    # there is one.
+    private def copy_of(values : Array(Value)) : Array(Value)
+      copy = @list_of_spare_values.pop? || Array(Value).new(values.size)
+      copy.clear.concat(values)
     end
 
     # The frame collect runs in, kept for the next run.
     @frame_keeper = FrameKeeper.new
 
-    private def collect_in(frame : Frame) : Array({Int64?, Array(Value), Array(Value)})
+    private def collect_in(frame : Frame, rows : Array({Int64?, Array(Value), Array(Value)})) : Nil
       producer = @compiled.producer
       producer.open(frame)
-      rows = [] of {Int64?, Array(Value), Array(Value)}
       # The rowids taken so far, built once a second row arrives (most
       # writes change one row).
       seen = nil.as(Set(Int64)?)
@@ -65,9 +96,23 @@ module Grant::SQLiteEngine::Query
         frame.complete_row(@slot)
         # A rowid table finds the row again by its rowid; only a WITHOUT
         # ROWID table reads the snapshot (its primary key).
-        rows << {rowid, rowid ? NO_SNAPSHOT : frame.list_of_rows[@slot].dup, values}
+        rows << {rowid, rowid ? NO_SNAPSHOT : frame.list_of_rows[@slot].dup, copy_of(values)}
       end
-      rows
+    end
+  end
+
+  # The arrays an UPDATE or DELETE reads each target row into (and an
+  # UPDATE builds the new row in), kept by the plan from run to run. A run
+  # takes its plan's scratch and gives it back when it ends, so a run that
+  # starts inside it (a trigger that comes back to the same plan) reads
+  # into a scratch of its own.
+  class RowScratch
+    getter old_row = [] of Value
+    @new_row = [] of Value
+
+    # The new row, starting as a copy of *old*.
+    def new_row_from(old : Array(Value)) : Array(Value)
+      @new_row.clear.concat(old)
     end
   end
 
@@ -98,11 +143,18 @@ module Grant::SQLiteEngine::Query
     @targets : TargetRows
     @override : ConflictAction
     @returning : RowProgram?
-    @returning_pseudo : PseudoTable?
     @statement : SQL::Update
     @trigger_programs : TriggerProgramCache?
     # The SET list's column names as written (UPDATE OF triggers match them).
     @list_of_changed_names : Array(String)
+    # The row arrays each target is read and rebuilt in, kept for the next run.
+    @spare_scratch : RowScratch? = nil
+    # The SET list, evaluated against each target as the second pass reads
+    # it again, when a trigger can change rows between the scan and the
+    # write (nil: the scan computes the values).
+    @current_values : RowProgram? = nil
+    # Whether C codes a REPLACE delete for this UPDATE.
+    @codes_replace = false
 
     # *override* is the conflict policy of the statement whose trigger runs
     # this one: when it gave one, it replaces this statement's own.
@@ -114,12 +166,23 @@ module Grant::SQLiteEngine::Query
       @assignments = AssignmentList.compile(info, statement.assignments, generated)
       @override = override.default? ? ConflictAction.from(statement.conflict) : override
       @list_of_changed_names = statement.assignments.flat_map(&.columns).map(&.value)
+      columns = RowProgram.columns(@assignments.list_of_expressions)
+      # C computes the SET list in the second pass, from the row as it is
+      # then (an UPDATE ... FROM, from the first pass's ephemeral table).
+      # A trigger, or a foreign key action, run for an earlier row can
+      # change a later one before it is written; any other table keeps
+      # computing the values in the scan.
+      if statement.from.nil? && (!@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session))
+        current = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info, outermost_only: true)
+        @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause)
+        columns = [] of SQL::ResultColumn
+      end
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,
-        RowProgram.columns(@assignments.list_of_expressions), statement.from, statement.where, statement.with_clause)
+        columns, statement.from, statement.where, statement.with_clause)
       if returning = statement.returning
-        pseudo = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info)
-        @returning_pseudo = pseudo
-        program = RowProgram.new(@session, returning, [pseudo])
+        # RETURNING names the table, never its alias.
+        pseudo = PseudoTable.new(info.name, info, outermost_only: true)
+        program = RowProgram.new(@session, returning, [pseudo], returning: true)
         @returning = program
         @list_of_column_names = program.list_of_column_names
       end
@@ -128,6 +191,7 @@ module Grant::SQLiteEngine::Query
       @table.list_of_generated_in_order(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Update, @list_of_changed_names, @override)
+      @codes_replace = StatementJournal.update_codes_replace?(@session, @table, statement, @override, @assignments.list_of_positions)
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
@@ -136,13 +200,16 @@ module Grant::SQLiteEngine::Query
         journal, _, in_rowid_order = update_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
-        write_returning_rows(run, list_of_parameters, returned, in_rowid_order)
+        if program = @returning
+          run.returning = ReturningRows.new(program, list_of_parameters, returned)
+        end
+        write_returning_rows(run, list_of_parameters, in_rowid_order)
       end
       returned
     end
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
-      write_returning_rows(run, list_of_parameters, NO_ROWS, update_choices[2])
+      write_returning_rows(run, list_of_parameters, update_choices[2])
     end
 
     # The statement journal and whether rows go in rowid order.
@@ -159,10 +226,17 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value), returned : Array(Array(Value)),
-                                     in_rowid_order : Bool) : Nil
+    private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value), in_rowid_order : Bool) : Nil
+      @targets.collect(list_of_parameters) do |collected|
+        write_target_rows(run, list_of_parameters, in_rowid_order, collected)
+      end
+    end
+
+    # Writes the collected targets; the list is the one TargetRows#collect
+    # keeps for its next run, so only this call reads it.
+    private def write_target_rows(run : WriteRun, list_of_parameters : Array(Value), in_rowid_order : Bool,
+                                  targets : Array({Int64?, Array(Value), Array(Value)})) : Nil
       positions = @assignments.list_of_positions
-      targets = @targets.collect(list_of_parameters)
       if !@table.without_rowid? && in_rowid_order && targets.size > 1
         targets = targets.sort_by { |target| target[0] || 0_i64 }
       elsif @table.without_rowid? && !WithoutRowidScan.primary_key_changed?(@table, positions)
@@ -172,10 +246,31 @@ module Grant::SQLiteEngine::Query
           targets = WithoutRowidScan.sort(@table, targets, layout)
         end
       end
+      scratch = @spare_scratch || RowScratch.new
+      @spare_scratch = nil
+      begin
+        write_targets_with(scratch, run, list_of_parameters, targets)
+      ensure
+        @spare_scratch = scratch
+      end
+    end
+
+    # Writes each target, reading its row into *scratch*.
+    private def write_targets_with(scratch : RowScratch, run : WriteRun, list_of_parameters : Array(Value),
+                                   targets : Array({Int64?, Array(Value), Array(Value)})) : Nil
+      positions = @assignments.list_of_positions
+      program = @current_values
+      # One frame for the run: an uncorrelated subquery of the SET list is
+      # computed once, as C's OP_Once does.
+      frame = program.try(&.frame_for_run(list_of_parameters))
+      unchecked = @codes_replace ? run.unchecked_after_replace(@table) : nil
       targets.each do |rowid, snapshot, values|
-        old = rowid ? @table.database.row_at(@table.layout, rowid) : @table.database.row_with_key_of(@table.layout, snapshot)
+        old = rowid ? @table.database.row_at(@table.layout, rowid, scratch.old_row) : @table.database.row_with_key_of(@table.layout, snapshot)
         next unless old
-        new_row = old.dup
+        if program && frame
+          values = values_for_current_row(program, frame, run, rowid, old)
+        end
+        new_row = scratch.new_row_from(old)
         explicit_rowid = nil.as(Value)
         positions.each_with_index do |position, index|
           if position < 0
@@ -184,23 +279,21 @@ module Grant::SQLiteEngine::Query
             new_row[position] = values[index]
           end
         end
-        # A row an IGNORE conflict skipped returns nothing.
-        updated = begin
-          run.update_row(@table, rowid, old, new_row, explicit_rowid, @override, positions, @list_of_changed_names)
+        begin
+          run.update_row(@table, rowid, old, new_row, explicit_rowid, @override, positions, @list_of_changed_names, unchecked)
         rescue TriggerIgnore
-          next
-        end
-        next unless updated
-        new_rowid, stored = updated
-        if program = @returning
-          pseudo = @returning_pseudo || raise Error.new("RETURNING without its row")
-          pseudo.row = stored
-          pseudo.rowid = new_rowid
-          if returned_row = program.evaluate(list_of_parameters)
-            returned << returned_row
-          end
         end
       end
+    end
+
+    # The SET list's values for the row *old* at *rowid*, as it is now.
+    private def values_for_current_row(program : RowProgram, frame : Frame, run : WriteRun, rowid : Int64?,
+                                       old : Array(Value)) : Array(Value)
+      run.fill_virtual_columns(@table, old, rowid)
+      current = program.list_of_pseudo_tables[0]
+      current.row = old
+      current.rowid = rowid
+      program.evaluate_in(frame) || raise Error.new("the SET list of an UPDATE returned no row")
     end
   end
 
@@ -209,9 +302,10 @@ module Grant::SQLiteEngine::Query
     @table : WriteTable
     @targets : TargetRows
     @returning : RowProgram?
-    @returning_pseudo : PseudoTable?
     @statement : SQL::Delete
     @trigger_programs : TriggerProgramCache?
+    # The row array each target is read into, kept for the next run.
+    @spare_scratch : RowScratch? = nil
 
     def initialize(@session : Session, statement : SQL::Delete)
       @statement = statement
@@ -220,9 +314,9 @@ module Grant::SQLiteEngine::Query
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,
         [] of SQL::ResultColumn, nil, statement.where, statement.with_clause)
       if returning = statement.returning
-        pseudo = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info)
-        @returning_pseudo = pseudo
-        program = RowProgram.new(@session, returning, [pseudo])
+        # RETURNING names the table, never its alias.
+        pseudo = PseudoTable.new(info.name, info, outermost_only: true)
+        program = RowProgram.new(@session, returning, [pseudo], returning: true)
         @returning = program
         @list_of_column_names = program.list_of_column_names
       end
@@ -236,13 +330,16 @@ module Grant::SQLiteEngine::Query
         journal, _, in_rowid_order = delete_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
-        write_returning_rows(run, list_of_parameters, returned, in_rowid_order)
+        if program = @returning
+          run.returning = ReturningRows.new(program, list_of_parameters, returned)
+        end
+        write_returning_rows(run, list_of_parameters, in_rowid_order)
       end
       returned
     end
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
-      write_returning_rows(run, list_of_parameters, NO_ROWS, delete_choices[2])
+      write_returning_rows(run, list_of_parameters, delete_choices[2])
     end
 
     # The statement journal and whether rows go in rowid order.
@@ -257,9 +354,16 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value), returned : Array(Array(Value)),
-                                     in_rowid_order : Bool) : Nil
-      targets = @targets.collect(list_of_parameters)
+    private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value), in_rowid_order : Bool) : Nil
+      @targets.collect(list_of_parameters) do |collected|
+        write_target_rows(run, list_of_parameters, in_rowid_order, collected)
+      end
+    end
+
+    # Writes the collected targets; the list is the one TargetRows#collect
+    # keeps for its next run, so only this call reads it.
+    private def write_target_rows(run : WriteRun, list_of_parameters : Array(Value), in_rowid_order : Bool,
+                                  targets : Array({Int64?, Array(Value), Array(Value)})) : Nil
       if !@table.without_rowid? && in_rowid_order && targets.size > 1
         targets = targets.sort_by { |target| target[0] || 0_i64 }
       elsif @table.without_rowid? && !in_rowid_order
@@ -267,17 +371,21 @@ module Grant::SQLiteEngine::Query
           targets = WithoutRowidScan.sort(@table, targets, layout)
         end
       end
+      scratch = @spare_scratch || RowScratch.new
+      @spare_scratch = nil
+      begin
+        write_targets_with(scratch, run, list_of_parameters, targets)
+      ensure
+        @spare_scratch = scratch
+      end
+    end
+
+    # Writes each target, reading its row into *scratch*.
+    private def write_targets_with(scratch : RowScratch, run : WriteRun, list_of_parameters : Array(Value),
+                                   targets : Array({Int64?, Array(Value), Array(Value)})) : Nil
       targets.each do |rowid, snapshot, _values|
-        old = rowid ? @table.database.row_at(@table.layout, rowid) : @table.database.row_with_key_of(@table.layout, snapshot)
+        old = rowid ? @table.database.row_at(@table.layout, rowid, scratch.old_row) : @table.database.row_with_key_of(@table.layout, snapshot)
         next unless old
-        if program = @returning
-          pseudo = @returning_pseudo || raise Error.new("RETURNING without its row")
-          pseudo.row = old
-          pseudo.rowid = rowid
-          if returned_row = program.evaluate(list_of_parameters)
-            returned << returned_row
-          end
-        end
         begin
           run.delete_row(@table, rowid, old)
         rescue TriggerIgnore

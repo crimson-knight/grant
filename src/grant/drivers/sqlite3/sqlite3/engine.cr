@@ -26,10 +26,26 @@ module Grant::SQLite3
     ERROR_CODE =   1
     ROW_CODE   = 100
     DONE_CODE  = 101
+    # SQLITE_MISUSE: a call on a statement already finalized.
+    MISUSE_CODE = 21
 
     # Why `:libsqlite3` is refused in a program that left the C engine out.
     LIBSQLITE3_LEFT_OUT = "sqlite_engine :libsqlite3 needs the C SQLite engine: require \"grant/adapter/sqlite\" " \
                           "(or \"grant/adapter/sqlite/libsqlite3\"), in a program built without -Dgrant_without_libsqlite3"
+
+    # Why `:grant` is refused in a program that did not require Grant's engine.
+    GRANT_ENGINE_LEFT_OUT = "sqlite_engine :grant needs Grant's own SQLite engine: require \"grant/adapter/sqlite/grant_engine\""
+
+    # Whether this program has Grant's own engine: it required
+    # `grant/adapter/sqlite/grant_engine` (or the driver's `grant_engine`
+    # file). Without it the engine's code is not compiled in.
+    def self.grant_engine_compiled_in? : Bool
+      {% if Grant::SQLite3::Engine.has_constant?("GrantEngine") %}
+        true
+      {% else %}
+        false
+      {% end %}
+    end
 
     # Whether this program has the C SQLite engine: it required
     # `grant/adapter/sqlite` (or the driver's `libsqlite3` file) and was not
@@ -52,7 +68,12 @@ module Grant::SQLite3
         {% else %}
           raise ArgumentError.new(LIBSQLITE3_LEFT_OUT)
         {% end %}
-      when :grant then GrantEngine.new
+      when :grant
+        {% if Grant::SQLite3::Engine.has_constant?("GrantEngine") %}
+          GrantEngine.new
+        {% else %}
+          raise ArgumentError.new(GRANT_ENGINE_LEFT_OUT)
+        {% end %}
       else
         raise ArgumentError.new("sqlite_engine must be :libsqlite3 or :grant (got #{name.inspect})")
       end
@@ -67,8 +88,10 @@ module Grant::SQLite3
       {% else %}
         {% if Grant::SQLite3::Engine.has_constant?("LibSQLite3Engine") %}
           LibSQLite3Engine.new
-        {% else %}
+        {% elsif Grant::SQLite3::Engine.has_constant?("GrantEngine") %}
           GrantEngine.new
+        {% else %}
+          raise ArgumentError.new(GRANT_ENGINE_LEFT_OUT)
         {% end %}
       {% end %}
     end
@@ -95,6 +118,12 @@ module Grant::SQLite3
 
       # The result code of the most recent failed call.
       abstract def error_code : Int32
+
+      # The extended result code of the most recent failed call
+      # (sqlite3_extended_errcode): `error_code` in its low byte, and above
+      # it the detail C adds, such as SQLITE_BUSY_SNAPSHOT (517) for a write
+      # refused because another connection committed after this one read.
+      abstract def extended_error_code : Int32
 
       # The message of the most recent failed call.
       abstract def error_message : String

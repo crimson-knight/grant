@@ -9,9 +9,9 @@ module Grant::SQLiteEngine
   end
 
   # How hard a sync pushes a file to the disk (SQLITE_SYNC_NORMAL and
-  # SQLITE_SYNC_FULL of os_unix.c): `Normal` is fsync; `Full` is macOS's
-  # `fcntl(F_FULLFSYNC)`, which also empties the drive's write cache, and is
-  # fsync on the other systems.
+  # SQLITE_SYNC_FULL of os_unix.c): `Normal` is fdatasync on Linux and fsync
+  # elsewhere; `Full` is macOS's `fcntl(F_FULLFSYNC)`, which also empties the
+  # drive's write cache, and is the `Normal` sync on the other systems.
   enum SyncMode
     Normal
     Full
@@ -22,6 +22,16 @@ module Grant::SQLiteEngine
   abstract class DatabaseFile < ByteSource
     # Writes *bytes_to_write* at *offset*, growing the file when needed.
     abstract def write_at(offset : Int64, bytes_to_write : Bytes) : Nil
+
+    # Writes *list_of_buffers* one after another from *offset*: the same
+    # bytes as one `write_at` per buffer, which is what this default does.
+    # A file may send them in fewer calls (see `PosixFile`).
+    def write_run_at(offset : Int64, list_of_buffers : Indexable(Bytes)) : Nil
+      list_of_buffers.each do |buffer|
+        write_at(offset, buffer)
+        offset += buffer.size
+      end
+    end
 
     # Makes every earlier write durable (fsync).
     abstract def sync : Nil
@@ -63,6 +73,15 @@ module Grant::SQLiteEngine
     end
 
     abstract def open(path : String) : DatabaseFile
+
+    # Opens the rollback journal *path* for a commit to write, empty: created
+    # when it does not exist, cut to nothing when it does.
+    def create_journal(path : String) : DatabaseFile
+      journal = open(path)
+      journal.truncate(0)
+      journal
+    end
+
     abstract def exists?(path : String) : Bool
     abstract def delete(path : String) : Nil
 
@@ -83,6 +102,16 @@ module Grant::SQLiteEngine
         raise UnsupportedPlatform.new("PosixFileSystem", "Windows", "WindowsFileSystem")
       {% else %}
         PosixFile.new(path)
+      {% end %}
+    end
+
+    # C's unixOpen of a journal: one open(2) with C's flags, creating the
+    # file, and no lock. A stale journal left behind is cut to nothing.
+    def create_journal(path : String) : DatabaseFile
+      {% if flag?(:win32) %}
+        raise UnsupportedPlatform.new("PosixFileSystem", "Windows", "WindowsFileSystem")
+      {% else %}
+        PosixJournalFile.new(path)
       {% end %}
     end
 
@@ -145,6 +174,103 @@ module Grant::SQLiteEngine
     fun fcntl(fd : Int32, command : Int32, ...) : Int32
   end
 
+  # pwrite(2), which the standard library's LibC leaves out (it binds pread).
+  lib LibPositionedWrite
+    # struct iovec
+    struct WriteVector
+      base : Void*
+      length : LibC::SizeT
+    end
+
+    fun pwrite(fd : Int32, buffer : Void*, count : LibC::SizeT, offset : LibC::OffT) : LibC::SSizeT
+    fun pwritev(fd : Int32, vectors : WriteVector*, count : Int32, offset : LibC::OffT) : LibC::SSizeT
+  end
+
+  # Reads and writes at an offset of a descriptor with pread(2) and
+  # pwrite(2), as os_unix.c's seekAndRead and seekAndWrite do: one call per
+  # transfer, with no lseek(2) first.
+  module PositionedIO
+    # Reads into *buffer* from *offset* until it is full or the file ends;
+    # returns the bytes read.
+    def self.read_at(descriptor : Int32, offset : Int64, buffer : Bytes, path : String) : Int32
+      total = 0
+      while total < buffer.size
+        count = LibC.pread(descriptor, (buffer + total).to_unsafe.as(Void*), buffer.size - total, offset + total)
+        if count < 0
+          next if Errno.value == Errno::EINTR
+          raise IO::Error.from_errno("Error reading #{path}")
+        end
+        break if count == 0
+        total += count
+      end
+      total
+    end
+
+    # Writes all of *bytes_to_write* at *offset*.
+    def self.write_at(descriptor : Int32, offset : Int64, bytes_to_write : Bytes, path : String) : Nil
+      written = 0
+      while written < bytes_to_write.size
+        count = LibPositionedWrite.pwrite(descriptor, (bytes_to_write + written).to_unsafe.as(Void*),
+          bytes_to_write.size - written, offset + written)
+        if count < 0
+          next if Errno.value == Errno::EINTR
+          raise IO::Error.from_errno("Error writing #{path}")
+        end
+        written += count
+      end
+    end
+
+    # The most buffers one pwritev(2) takes (IOV_MAX on Linux and macOS).
+    MAX_WRITE_VECTORS = 1024
+
+    # Writes *list_of_buffers* back to back from *offset* with pwritev(2),
+    # up to `MAX_WRITE_VECTORS` buffers a call: the bytes of one pwrite(2)
+    # per buffer in one call per run. A short write finishes with
+    # `write_at` from the first byte not written.
+    def self.write_run_at(descriptor : Int32, offset : Int64, list_of_buffers : Indexable(Bytes), path : String) : Nil
+      vectors = uninitialized LibPositionedWrite::WriteVector[MAX_WRITE_VECTORS]
+      first = 0
+      while first < list_of_buffers.size
+        count = Math.min(MAX_WRITE_VECTORS, list_of_buffers.size - first)
+        expected = 0_i64
+        count.times do |index|
+          buffer = list_of_buffers.unsafe_fetch(first + index)
+          vectors[index] = LibPositionedWrite::WriteVector.new(base: buffer.to_unsafe.as(Void*), length: buffer.size)
+          expected += buffer.size
+        end
+        written = LibPositionedWrite.pwritev(descriptor, vectors.to_unsafe, count, offset)
+        if written < 0
+          next if Errno.value == Errno::EINTR
+          raise IO::Error.from_errno("Error writing #{path}")
+        end
+        if written < expected
+          finish_short_write(descriptor, offset, list_of_buffers, first, count, written.to_i64, path)
+        end
+        offset += expected
+        first += count
+      end
+    end
+
+    private def self.finish_short_write(descriptor : Int32, offset : Int64, list_of_buffers : Indexable(Bytes), first : Int32, count : Int32, written : Int64, path : String) : Nil
+      position = offset
+      count.times do |index|
+        buffer = list_of_buffers.unsafe_fetch(first + index)
+        done = (written - (position - offset)).clamp(0_i64, buffer.size.to_i64)
+        write_at(descriptor, position + done, buffer + done, path) if done < buffer.size
+        position += buffer.size
+      end
+    end
+
+    # unixSync on *descriptor*: `fcntl(F_FULLFSYNC)` for a `Full` sync on
+    # macOS, falling back when the file system refuses it; fdatasync on
+    # Linux; fsync elsewhere.
+    def self.sync(descriptor : Int32, mode : SyncMode, path : String) : Nil
+      return if mode.full? && PosixFile.full_fsync?(descriptor)
+      result = PosixFile.sync_flushes_metadata? ? LibC.fsync(descriptor) : LibC.fdatasync(descriptor)
+      raise IO::Error.from_errno("Error syncing #{path}") if result != 0
+    end
+  end
+
   # A file opened read-write (created 0644, masked by the umask, when it
   # does not exist), locked the way os_unix.c locks it: the PENDING byte at
   # 2^30, the RESERVED byte after it and the 510-byte SHARED range after that.
@@ -174,19 +300,15 @@ module Grant::SQLiteEngine
     end
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
-      @file.pos = offset
-      total = 0
-      while total < buffer.size
-        count = @file.read(buffer[total..])
-        break if count == 0
-        total += count
-      end
-      total
+      PositionedIO.read_at(@file.fd, offset, buffer, @file.path)
     end
 
     def write_at(offset : Int64, bytes_to_write : Bytes) : Nil
-      @file.pos = offset
-      @file.write(bytes_to_write)
+      PositionedIO.write_at(@file.fd, offset, bytes_to_write, @file.path)
+    end
+
+    def write_run_at(offset : Int64, list_of_buffers : Indexable(Bytes)) : Nil
+      PositionedIO.write_run_at(@file.fd, offset, list_of_buffers, @file.path)
     end
 
     def sync : Nil
@@ -195,10 +317,22 @@ module Grant::SQLiteEngine
 
     # unixSync and full_fsync: a `Full` sync on macOS asks the drive itself
     # to write its cache (F_FULLFSYNC), and falls back to fsync on a file
-    # system that refuses the request; every other sync is fsync.
+    # system that refuses the request. Every other sync is fdatasync on
+    # Linux, as C SQLite's build there does (HAVE_FDATASYNC): it flushes the
+    # data and the metadata needed to read it back (the file size), and
+    # leaves out the timestamps. Elsewhere it is fsync.
     def sync(mode : SyncMode) : Nil
-      return if mode.full? && PosixFile.full_fsync?(@file.fd)
-      @file.fsync
+      PositionedIO.sync(@file.fd, mode, @file.path)
+    end
+
+    # True where a sync is fsync (every metadata field); false on Linux,
+    # where it is fdatasync.
+    def self.sync_flushes_metadata? : Bool
+      {% if flag?(:linux) %}
+        false
+      {% else %}
+        true
+      {% end %}
     end
 
     # Runs `fcntl(F_FULLFSYNC)` on *descriptor* and tells whether it
@@ -284,8 +418,9 @@ module Grant::SQLiteEngine
     private def process_unlock(level : LockLevel) : Nil
       if level >= LockLevel::Shared
         set_lock(LibFileLock::F_RDLCK, SHARED_FIRST, SHARED_SIZE)
-        set_lock(LibFileLock::F_UNLCK, PENDING_BYTE, 1)
-        set_lock(LibFileLock::F_UNLCK, RESERVED_BYTE, 1) if level < LockLevel::Reserved
+        # The PENDING byte and, below RESERVED, the RESERVED byte after it
+        # in one call, as posixUnlock does.
+        set_lock(LibFileLock::F_UNLCK, PENDING_BYTE, level < LockLevel::Reserved ? 2_i64 : 1_i64)
       else
         set_lock(LibFileLock::F_UNLCK, 0_i64, 0_i64)
       end
@@ -310,6 +445,90 @@ module Grant::SQLiteEngine
       request.l_start = start
       request.l_len = length
       LibFileLock.fcntl(@file.fd, LibFileLock::F_SETLK, pointerof(request)) == 0
+    end
+  end
+
+  # A rollback journal a commit writes: opened with C's flags, cut to
+  # nothing when a stale one was left behind, positioned reads and writes,
+  # and no locks (C locks only the database file). Its first sync also syncs
+  # the folder that holds it, so the new journal's name is on the disk
+  # before the commit counts on it, as os_unix.c does for a journal it
+  # creates (UNIXFILE_DIRSYNC).
+  class PosixJournalFile < DatabaseFile
+    @directory_sync_due = true
+
+    # unixOpen's flags for a journal (O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC).
+    # C opens without `O_TRUNC`; a journal the last commit deleted is new,
+    # so only a stale one left behind has bytes to cut, and the fstat(2)
+    # that finds them is the one C makes after its open (robust_open).
+    def initialize(@path : String)
+      @descriptor = LibC.open(@path, LibC::O_RDWR | LibC::O_CREAT | LibC::O_NOFOLLOW | LibC::O_CLOEXEC, 0o644)
+      # The errno's own `File::Error` (File::AccessDeniedError for a folder
+      # that takes no new file), as `File.open` raises, which the driver
+      # turns into C's result code.
+      raise File::Error.from_errno("Error opening file", file: @path) if @descriptor < 0
+      begin
+        truncate(0) if size > 0
+      rescue error
+        close
+        raise error
+      end
+    end
+
+    def size : Int64
+      raise IO::Error.from_errno("Error reading the size of #{@path}") if LibC.fstat(@descriptor, out status) != 0
+      status.st_size.to_i64
+    end
+
+    def read_at(offset : Int64, buffer : Bytes) : Int32
+      PositionedIO.read_at(@descriptor, offset, buffer, @path)
+    end
+
+    def write_at(offset : Int64, bytes_to_write : Bytes) : Nil
+      PositionedIO.write_at(@descriptor, offset, bytes_to_write, @path)
+    end
+
+    def sync : Nil
+      sync(SyncMode::Normal)
+    end
+
+    # unixSync: the file, then, the first time, its folder, whose sync
+    # failing is ignored as C ignores it. A folder's sync is a plain one
+    # (full_fsync of the directory asks no F_FULLFSYNC).
+    def sync(mode : SyncMode) : Nil
+      PositionedIO.sync(@descriptor, mode, @path)
+      return unless @directory_sync_due
+      @directory_sync_due = false
+      directory = LibC.open(File.dirname(@path), LibC::O_RDONLY | LibC::O_CLOEXEC)
+      return if directory < 0
+      PosixFile.sync_flushes_metadata? ? LibC.fsync(directory) : LibC.fdatasync(directory)
+      LibC.close(directory)
+    end
+
+    def truncate(size : Int64) : Nil
+      raise IO::Error.from_errno("Error truncating #{@path}") if LibC.ftruncate(@descriptor, size) != 0
+    end
+
+    def close : Nil
+      return if @descriptor < 0
+      LibC.close(@descriptor)
+      @descriptor = -1
+    end
+
+    # The journal takes no lock; the database file's lock covers it.
+    def lock(level : LockLevel) : Bool
+      true
+    end
+
+    def unlock(level : LockLevel) : Nil
+    end
+
+    def lock_level : LockLevel
+      LockLevel::None
+    end
+
+    def reserved_elsewhere? : Bool
+      false
     end
   end
   {% end %}

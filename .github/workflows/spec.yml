@@ -37,7 +37,10 @@ jobs:
         # No runtime dependency may need a newer Crystal than shard.yml declares.
         run: scripts/crystal-floor.sh check-deps
       - name: Check formatting
-        run: crystal tool format --check
+        # The pinned vendor copies hold their upstream bytes (each MICA_VENDORED.json
+        # / BERYL_VENDORED.json records the sha256s), so they are formatted in their
+        # own repositories; the namespace rewrite can shift aligned `# =>` comments.
+        run: crystal tool format --check --exclude src/grant/vendor
       - name: Check linting
         run: ./bin/ameba
 
@@ -64,7 +67,7 @@ jobs:
           CRYSTAL: crystal
 
   # Windows: type-checks the code an app reaches (the SQLite adapter on the C
-  # library, which also compiles Grant's own engine, and PostgreSQL) for
+  # library, Grant's own engine, and PostgreSQL) for
   # x86_64-windows-msvc, so POSIX-only code that would stop a Windows build
   # fails here. Nothing is linked or run.
   windows-type-check:
@@ -172,6 +175,41 @@ jobs:
           fi
           echo "Grant does not compile on Crystal $BELOW, as expected for the declared floor."
 
+  # The same suite with every SQLite spec on Grant's own engine
+  # (GRANT_SQLITE_ENGINE=grant, read by spec/spec_helper.cr), so the engine
+  # that new Amber apps use passes everything the C library passes.
+  sqlite-engine-spec:
+    name: sqlite-engine-spec (${{ matrix.crystal }}, ${{ matrix.shard }}/6)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        crystal: [1.21.0]
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Download source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Refresh apt package index
+        run: sudo apt-get update
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: ${{ matrix.crystal }}
+      - name: Install shards
+        run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Run tests on Grant's engine
+        timeout-minutes: 25
+        run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 sqlite
+        env:
+          CRYSTAL: crystal
+          SPEC_GROUP_INCREMENTAL: "0"
+          SPEC_GROUP_MAX_RSS_GB: "13"
+          CURRENT_ADAPTER: sqlite
+          SQLITE_DATABASE_URL: sqlite3:./grant.db
+          SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
+          GRANT_SQLITE_ENGINE: grant
+
   # The database suites run in six slices each (spec-groups.sh --shard), side
   # by side, so no job comes near its timeout. Compiling each group is most of
   # the cost; the slices are balanced on an estimate of it. A slice that runs
@@ -200,8 +238,12 @@ jobs:
       - name: Install shards
         run: shards install --frozen --skip-postinstall --skip-executables
       - name: Check that the default path links no GMP
-        # Builds the probe apps in scripts/linkage; the BigDecimal control
-        # probe must link GMP, so the check is known to be able to fail.
+        # Builds the probe apps in scripts/linkage and prints the mode it
+        # detects from the compiler. Stock Crystal's `big` links GMP, so here
+        # the BigDecimal probe is the control that must link GMP; on a stdlib
+        # with the pure Crystal::BigNum engine the BigDecimal probe must link
+        # none and its -Duse_gmp build is the control. Either way the check is
+        # known to be able to fail.
         if: matrix.shard == 1
         run: ruby scripts/check_gmp_linkage.rb
         env:
@@ -217,7 +259,10 @@ jobs:
         # Builds the default app workload on grant/adapter/sqlite/grant_engine
         # (no flags) and with -Dgrant_without_libsqlite3, and runs both; the
         # control build on grant/adapter/sqlite must link libsqlite3, so the
-        # check is known to be able to fail.
+        # check is known to be able to fail. It also builds and runs the C-only
+        # app (grant/adapter/sqlite alone: index introspection, index and table
+        # renames, the schema dumper, seeds, an advisory lock, and the refusal
+        # of sqlite_engine = :grant), which must compile none of the engine.
         if: matrix.shard == 3
         run: ruby scripts/check_sqlite3_linkage.rb
         env:

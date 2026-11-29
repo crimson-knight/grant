@@ -125,6 +125,7 @@ module Grant::SQLiteEngine::Query
     # query is finished.
     def step : Bool
       return false if @done
+      @session.database.pager.start_busy_handler
       outer_clock = @session.statement_clock
       @session.statement_clock = @statement_clock
       begin
@@ -166,6 +167,26 @@ module Grant::SQLiteEngine::Query
       @frame = nil
       @done = false
       @row = NO_ROW
+    end
+
+    # Whether this is a SAVEPOINT or RELEASE read without the parser: its
+    # plan is shared, and only the name and the text tell two apart.
+    def savepoint_statement? : Bool
+      !@savepoint_name.nil?
+    end
+
+    # Makes a finished savepoint statement, which nothing uses any more,
+    # the statement *sql*: the savepoint *name* with the shared plan of its
+    # shape (*compiled*), as `new` would compile it.
+    def restart_as_savepoint(sql : String, name : String, compiled : CompiledSelect) : self
+      raise Error.new("only a savepoint statement restarts as another") unless savepoint_statement?
+      reset
+      @savepoint_name = name
+      @compiled = compiled
+      @list_of_column_names = @compiled.list_of_column_names
+      @sql = sql
+      @compiled_schema_cookie = @session.schema_stamp
+      self
     end
 
     # A statement run through its plan reads only the parameters from its
@@ -211,14 +232,20 @@ module Grant::SQLiteEngine::Query
   # assigned, and the numbers of named parameters.
   module ParameterScan
     def self.scan(statement : SQL::SelectStatement) : {Int32, Hash(String, Int32)}
-      names = {} of String => Int32
+      names : Hash(String, Int32)? = nil
       highest = 0
       visit_select(statement) do |parameter|
         highest = Math.max(highest, parameter.number)
         text = parameter.text
-        names[text] = parameter.number unless text == "?"
+        unless text == "?"
+          # The block captures *names*, so a local holds the narrowed table.
+          table = names
+          names = table = {} of String => Int32 if table.nil?
+          table[text] = parameter.number
+        end
       end
-      {highest, names}
+      found = names
+      {highest, found || PreparedQuery::NO_PARAMETER_NAMES}
     end
 
     private def self.visit_select(statement : SQL::SelectStatement, &block : SQL::Parameter ->) : Nil
@@ -271,7 +298,7 @@ module Grant::SQLiteEngine::Query
         visit_expression(expression.operand, &block)
         expression.arguments.try(&.each { |argument| visit_expression(argument, &block) })
       else
-        Walker.children(expression).each { |child| visit_expression(child, &block) }
+        Walker.each_child(expression) { |child| visit_expression(child, &block) }
       end
     end
 
@@ -281,6 +308,10 @@ module Grant::SQLiteEngine::Query
 
       def self.children(expression : SQL::Expression) : Array(SQL::Expression)
         children_of(expression)
+      end
+
+      def self.each_child(expression : SQL::Expression, & : SQL::Expression ->) : Nil
+        each_child_of(expression) { |child| yield child }
       end
     end
   end

@@ -34,15 +34,22 @@ module Grant::SQLiteEngine
     end
 
     # Runs one change of the tree; the page copies and cell lists it borrows
-    # go back to the scratch space when it ends.
+    # go back to the scratch space when it ends. The outermost change tells
+    # the pager it starts (`Pager#start_change`), which is when pages a cache
+    # spill synced are written: no page of an earlier change is being edited.
     private def borrowing_scratch(&)
+      @pager.start_change if @change_depth == 0
+      @change_depth += 1
       mark = @scratch.mark
       begin
         yield
       ensure
         @scratch.release(mark)
+        @change_depth -= 1
       end
     end
+
+    @change_depth = 0
 
     private def usable : Int32
       @pager.usable_size
@@ -52,6 +59,7 @@ module Grant::SQLiteEngine
 
     # A new empty b-tree: a table leaf or an index leaf page.
     def create_tree(table : Bool) : UInt32
+      @pager.start_change if @change_depth == 0
       root = @pager.allocate_page
       write_node(TreeNode.new(root, table ? PageType::LeafTable : PageType::LeafIndex, [] of Bytes, 0_u32))
       root
@@ -94,13 +102,27 @@ module Grant::SQLiteEngine
       table_insert(root, rowid, record, replace: false)
     end
 
-    private def table_insert(root : UInt32, rowid : Int64, record : Bytes, *, replace : Bool) : Bool
-      borrowing_scratch { table_insert_borrowing(root, rowid, record, replace) }
+    # Replaces the record stored under *rowid* in one descent of the tree;
+    # returns false (changing nothing) when there is no such row.
+    def table_replace(root : UInt32, rowid : Int64, record : Bytes) : Bool
+      borrowing_scratch { table_insert_borrowing(root, rowid, record, Placement::Existing) }
     end
 
-    private def table_insert_borrowing(root : UInt32, rowid : Int64, record : Bytes, replace : Bool) : Bool
+    # Which rows a table insert may land on: only an absent rowid, either,
+    # or only a present one.
+    private enum Placement
+      New
+      Any
+      Existing
+    end
+
+    private def table_insert(root : UInt32, rowid : Int64, record : Bytes, *, replace : Bool) : Bool
+      borrowing_scratch { table_insert_borrowing(root, rowid, record, replace ? Placement::Any : Placement::New) }
+    end
+
+    private def table_insert_borrowing(root : UInt32, rowid : Int64, record : Bytes, placement : Placement) : Bool
       path, leaf, index, found = seek_rowid(root, rowid)
-      return false if found && !replace
+      return false if found ? placement.new? : placement.existing?
       cell = build_cell(PageType::LeafTable, record, rowid, scratch: true)
       editor = PageEditor.new(@pager.page_for_write(leaf), leaf, usable)
       if found
@@ -145,7 +167,7 @@ module Grant::SQLiteEngine
 
     # The record stored under *rowid*, or nil.
     def table_record(root : UInt32, rowid : Int64) : Bytes?
-      _path, leaf, index, found = seek_rowid(root, rowid)
+      _path, leaf, index, found = borrowing_scratch { seek_rowid(root, rowid) }
       return unless found
       page = BTreePage.read(@pager, leaf)
       PayloadReader.read(@pager, page, page.payload(index)).dup
@@ -153,8 +175,9 @@ module Grant::SQLiteEngine
 
     # The values of the row stored under *rowid*, or nil: decoded where the
     # record lies, without copying it or keeping the path to it (*page*
-    # names the table in a corruption report).
-    def table_values(root : UInt32, rowid : Int64, page : UInt32) : Array(Value)?
+    # names the table in a corruption report). With *buffer* the values are
+    # decoded into it (see `Record.decode`).
+    def table_values(root : UInt32, rowid : Int64, page : UInt32, buffer : Array(Value)? = nil) : Array(Value)?
       page_number = root
       Limits::MAX_BTREE_DEPTH.times do
         node = BTreePage.read(@pager, page_number)
@@ -171,7 +194,7 @@ module Grant::SQLiteEngine
         end
         if node.page_type.leaf_table?
           return unless low < node.cell_count && node.rowid(low) == rowid
-          return Record.decode(PayloadReader.read(@pager, node, node.payload(low)), @encoding, page)
+          return Record.decode(PayloadReader.read(@pager, node, node.payload(low)), @encoding, page, buffer)
         end
         page_number = low < node.cell_count ? node.left_child(low) : node.right_child
       end
@@ -180,7 +203,7 @@ module Grant::SQLiteEngine
 
     # Whether the table holds a row with *rowid*.
     def table_contains?(root : UInt32, rowid : Int64) : Bool
-      seek_rowid(root, rowid)[3]
+      borrowing_scratch { seek_rowid(root, rowid)[3] }
     end
 
     # The largest rowid of the table, or nil when it is empty.
@@ -210,7 +233,7 @@ module Grant::SQLiteEngine
       if appended = seek_past_rightmost(root, rowid)
         return appended
       end
-      path = [] of PathEntry
+      path = @scratch.path
       page_number = root
       rightmost = true
       Limits::MAX_BTREE_DEPTH.times do
@@ -248,7 +271,7 @@ module Grant::SQLiteEngine
       hint_root, hint_path, leaf = hint
       return unless hint_root == root
       expected = root
-      path = Array(PathEntry).new(hint_path.size)
+      path = @scratch.path
       hint_path.each do |page_number, _child_index|
         return unless page_number == expected
         page = BTreePage.read(@pager, page_number)
@@ -353,7 +376,7 @@ module Grant::SQLiteEngine
     end
 
     private def seek_key(root : UInt32, key : Array(Value), comparator : KeyComparator) : {Array(PathEntry), UInt32, Int32, Bool, Bool}
-      path = [] of PathEntry
+      path = @scratch.path
       page_number = root
       Limits::MAX_BTREE_DEPTH.times do
         page = BTreePage.read(@pager, page_number)
@@ -363,7 +386,9 @@ module Grant::SQLiteEngine
         equal = false
         while low < high
           middle = (low + high) // 2
-          payload = PayloadReader.read(@pager, page, page.payload(middle))
+          # A key kept wholly on the page is read in place (the common
+          # case); any other goes through the overflow chain and its checks.
+          payload = page.local_index_payload(middle) || PayloadReader.read(@pager, page, page.payload(middle))
           result = comparator.compare_record(payload, key) || comparator.compare(Record.decode(payload, @encoding, page.number), key)
           if result < 0
             low = middle + 1
@@ -494,11 +519,14 @@ module Grant::SQLiteEngine
       used_space(node) <= PageEditor.capacity(node.page_number, node.page_type, usable)
     end
 
-    # btree.c balances a non-root page whose free space passes two thirds
-    # of the page.
-    private def underfull?(node : TreeNode) : Bool
-      free = PageEditor.capacity(node.page_number, node.page_type, usable) - used_space(node)
-      free * 3 > usable * 2
+    # Whether *node* fits its page and is not underfull: btree.c balances a
+    # non-root page whose free space passes two thirds of the page. The
+    # cells are summed once (a parent after balance_nonroot holds every
+    # divider).
+    private def fits_without_balancing?(node : TreeNode) : Bool
+      capacity = PageEditor.capacity(node.page_number, node.page_type, usable)
+      used = used_space(node)
+      used <= capacity && !((capacity - used) * 3 > usable * 2)
     end
 
     private def underfull?(path : Array(PathEntry), editor : PageEditor) : Bool
@@ -559,7 +587,7 @@ module Grant::SQLiteEngine
           end
           return
         end
-        if fits?(node) && !underfull?(node)
+        if fits_without_balancing?(node)
           write_node(node)
           return if list_of_pending.empty?
           pending = nil
@@ -700,25 +728,35 @@ module Grant::SQLiteEngine
     # divider.
     private def distribute(cells : Array(Bytes), consume : Bool, capacity : Int32) : {Array(Int32), Array(Int32), Array(Int32)}
       starts = [0]
-      counts = [0]
-      used = [0]
+      counts = [] of Int32
+      used = [] of Int32
       dividers = [] of Int32
+      # The page being filled is counted in locals and recorded when the
+      # next one starts: this loop runs once per cell of every balance.
+      page_cell_count = 0
+      page_used = 0
       cells.each_with_index do |cell, position|
         cost = PageEditor.cost(cell.size)
-        if used.last + cost <= capacity
-          counts[-1] += 1
-          used[-1] += cost
-        elsif consume
+        if page_used + cost <= capacity
+          page_cell_count += 1
+          page_used += cost
+          next
+        end
+        counts << page_cell_count
+        used << page_used
+        if consume
           dividers << position
           starts << position + 1
-          counts << 0
-          used << 0
+          page_cell_count = 0
+          page_used = 0
         else
           starts << position
-          counts << 1
-          used << cost
+          page_cell_count = 1
+          page_used = cost
         end
       end
+      counts << page_cell_count
+      used << page_used
       if consume && starts.size > 1 && counts.last == 0
         # The last page is empty: the last divider moves down into it and
         # the previous page's last cell becomes the divider.

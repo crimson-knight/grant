@@ -1,5 +1,8 @@
-require "../engine"
-require "../../../../sqlite_engine"
+# Grant's own SQLite engine for the driver. A program compiles the engine
+# only when it requires this file: `require "grant/adapter/sqlite/grant_engine"`
+# does, `require "grant/adapter/sqlite"` (the C library) does not.
+require "./sqlite3/engine"
+require "../../sqlite_engine"
 
 module Grant::SQLite3
   # Grant's pure-Crystal engine behind the engine interface. It opens the
@@ -29,6 +32,7 @@ module Grant::SQLite3
       getter engine_database : SQLiteEngine::Database
       getter session : SQLiteEngine::Query::Session
       getter error_code : Int32 = Engine::OK_CODE
+      getter extended_error_code : Int32 = Engine::OK_CODE
       getter error_message : String = "not an error"
 
       def initialize(@engine_database : SQLiteEngine::Database)
@@ -106,7 +110,7 @@ module Grant::SQLite3
         @open_statement_count += 1
         {Engine::OK_CODE, PreparedStatement.new(self, query).as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::SQLError
-        {fail(error.result_code, error.message || "SQL error"), FailedStatement.new.as(Engine::PreparedStatement)}
+        {fail(error.result_code, error.message || "SQL error", error.extended_result_code), FailedStatement.new.as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::Error
         {fail(Engine::ERROR_CODE, error.message || "SQL error"), FailedStatement.new.as(Engine::PreparedStatement)}
       end
@@ -174,9 +178,9 @@ module Grant::SQLite3
       # Records *error* as C reports it: the result code and its message.
       private def fail_with(error : ::Exception) : Int32
         if error.is_a?(SQLiteEngine::SQLError)
-          fail(error.result_code, error.message || "SQL error")
+          fail(error.result_code, error.message || "SQL error", error.extended_result_code)
         elsif error.is_a?(SQLiteEngine::Busy)
-          fail(BUSY_CODE, "database is locked")
+          fail(BUSY_CODE, "database is locked", error.extended_result_code)
         elsif error.is_a?(SQLiteEngine::ReadOnlyDatabase)
           fail(READ_ONLY_CODE, "attempt to write a readonly database")
         elsif error.is_a?(SQLiteEngine::CorruptDatabase)
@@ -210,13 +214,15 @@ module Grant::SQLite3
       # :nodoc:
       protected def succeed : Int32
         @error_code = Engine::OK_CODE
+        @extended_error_code = Engine::OK_CODE
         @error_message = "not an error"
         Engine::OK_CODE
       end
 
       # :nodoc:
-      protected def fail(code : Int32, message : String) : Int32
+      protected def fail(code : Int32, message : String, extended_code : Int32 = code) : Int32
         @error_code = code
+        @extended_error_code = extended_code
         @error_message = message
         code
       end
@@ -251,6 +257,7 @@ module Grant::SQLite3
       end
 
       def clear_bindings : Int32
+        return Engine::MISUSE_CODE if @finalized
         @query.clear_bindings
         Engine::OK_CODE
       end
@@ -260,6 +267,7 @@ module Grant::SQLite3
       @reading = false
 
       def step : Int32
+        return Engine::MISUSE_CODE if @finalized
         if !@reading && @query.reads_database?
           @database.session.begin_statement_read
           @reading = true
@@ -270,7 +278,7 @@ module Grant::SQLite3
         @last_code
       rescue error : SQLiteEngine::SQLError
         finish_reading
-        @last_code = @database.fail(error.result_code, error.message || "SQL error")
+        @last_code = @database.fail(error.result_code, error.message || "SQL error", error.extended_result_code)
       rescue error : SQLiteEngine::Error
         finish_reading
         @last_code = @database.fail(Engine::ERROR_CODE, error.message || "SQL error")
@@ -320,13 +328,14 @@ module Grant::SQLite3
       # RETURNING rows were not all read; its failure is the reset's result,
       # as sqlite3_reset reports it.
       def reset : Int32
+        return Engine::MISUSE_CODE if @finalized
         @query.reset
         finish_reading
         begin
           @database.session.finish_pending_commit
         rescue error : SQLiteEngine::SQLError
           @last_code = Engine::OK_CODE
-          return @database.fail(error.result_code, error.message || "SQL error")
+          return @database.fail(error.result_code, error.message || "SQL error", error.extended_result_code)
         end
         code = @last_code
         @last_code = Engine::OK_CODE
@@ -335,12 +344,15 @@ module Grant::SQLite3
 
       @finalized = false
 
+      # sqlite3_finalize: the first call ends the statement and hands its
+      # query back to the session, which may reuse it for a later prepare,
+      # so a repeated call leaves the query alone.
       def finalize_statement : Int32
+        return Engine::OK_CODE if @finalized
         code = reset
-        unless @finalized
-          @finalized = true
-          @database.statement_finalized
-        end
+        @finalized = true
+        @database.statement_finalized
+        @database.session.take_back_finalized(@query)
         code
       end
 
@@ -354,10 +366,11 @@ module Grant::SQLite3
       end
 
       private def bind(index : Int32, value : SQLiteEngine::Value) : Int32
+        return Engine::MISUSE_CODE if @finalized
         @query.bind(index, value)
         Engine::OK_CODE
       rescue error : SQLiteEngine::SQLError
-        @database.fail(error.result_code, error.message || "bind failed")
+        @database.fail(error.result_code, error.message || "bind failed", error.extended_result_code)
       end
     end
 
@@ -368,6 +381,10 @@ module Grant::SQLite3
       getter error_message : String
 
       def initialize(@error_message : String)
+      end
+
+      def extended_error_code : Int32
+        @error_code
       end
 
       def exec(sql : String) : Int32

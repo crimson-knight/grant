@@ -2,6 +2,9 @@ require "../base"
 require "../../grant/drivers/sqlite3/sqlite3"
 require "../../grant/sqlite_version_check"
 require "../../grant/schema/column_info"
+# The partial-index WHERE reader; it depends on nothing else of the engine,
+# so the C library path loads it without compiling Grant's engine.
+require "../../grant/sqlite_engine/text_scan"
 require "../registry"
 
 # Patch Grant::SQLite3::Statement so that perform_exec always calls sqlite3_reset in
@@ -69,6 +72,12 @@ class Grant::Adapter::Sqlite < Grant::Adapter::Base
 
   def normalize_bind_value(value : UUID) : String
     value.to_s
+  end
+
+  # A decimal column's value: the coefficient for an `INTEGER` column, the
+  # plain decimal text for a `TEXT` column (see `Grant::Converters::Decimal128Column`).
+  def normalize_bind_value(value : Grant::StoredDecimal) : Int64 | String
+    value.sqlite_bind_value
   end
 
   protected def bind_value_needs_normalization?(value) : Bool

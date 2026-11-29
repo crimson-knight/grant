@@ -65,11 +65,31 @@ module Grant::SQLiteEngine
     # before trusting it, so it is only ever a shortcut.
     property rightmost_path_hint : {UInt32, Array({UInt32, Int32}), UInt32}? = nil
 
-    @cache = {} of UInt32 => Bytes
+    @cache = PageTable.new
 
     # SQLITE_DEFAULT_WAL_AUTOCHECKPOINT: a commit that leaves at least this
     # many frames in the WAL runs a passive checkpoint.
     DEFAULT_WAL_AUTOCHECKPOINT = 1_000
+
+    # The page cache defaults of the C library each platform ships, so a
+    # transaction spills changed pages where that library does.
+    {% if flag?(:darwin) %}
+      # Apple's /usr/lib/libsqlite3.dylib (SQLite 3.51.0 on macOS 26): its
+      # PRAGMA compile_options lists DEFAULT_CACHE_SIZE=2000, and PRAGMA
+      # cache_size reads 2000 (pages) on a new connection.
+      DEFAULT_CACHE_SIZE = 2_000_i64
+      # Apple's build: PRAGMA cache_spill reads 20000 on a new connection at
+      # page sizes 1,024, 4,096 and 65,536 alike, so its szSpill starts at
+      # 20,000 pages (no compile option names it).
+      DEFAULT_CACHE_SPILL_PAGES = 20_000_i64
+    {% else %}
+      # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h (Ubuntu 24.04's
+      # libsqlite3 3.45.1 too): 2,000 KiB of pages.
+      DEFAULT_CACHE_SIZE = -2_000_i64
+      # sqlite3PcacheOpen in upstream pcache.c sets szSpill = 1, so the cache
+      # spills as soon as pcache1 refuses a page.
+      DEFAULT_CACHE_SPILL_PAGES = 1_i64
+    {% end %}
     # PRAGMA synchronous: FULL (sync at every commit) by default, as C's
     # default build.
     getter synchronous : Synchronous = Synchronous::Full
@@ -96,8 +116,8 @@ module Grant::SQLiteEngine
     @path = ""
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
     @new_text_encoding = TextEncoding::UTF8
-    @dirty = {} of UInt32 => Bytes
-    @journal_images = {} of UInt32 => Bytes
+    @dirty = PageTable.new
+    @journal_images = PageTable.new
     @original_page_count = 0_u32
     @in_write_transaction = false
     @read_depth = 0
@@ -106,6 +126,39 @@ module Grant::SQLiteEngine
     # did not exist, when the level opened) and the page count it started
     # with. The statement journal is the innermost level.
     @list_of_savepoint_levels = [] of SavepointLevel
+
+    # PRAGMA cache_size: pages when positive, KiB when negative. In a
+    # rollback-journal transaction it sets when changed pages spill to the
+    # database file (`#spill_threshold`).
+    getter cache_size : Int64 = DEFAULT_CACHE_SIZE
+    # PRAGMA cache_spill: pcache's szSpill, the pages the cache may hold
+    # before a fetch spills (`#cache_spill_size=`), and whether spills happen
+    # at all (SQLITE_CacheSpill, PAGER_CACHESPILL).
+    getter cache_spill_pages : Int64 = DEFAULT_CACHE_SPILL_PAGES
+    property? cache_spill_allowed = true
+    # The busy handler of the statement running now (C keeps one per
+    # connection, its count reset as each statement starts): a cache spill
+    # and the COMMIT of an autocommit statement wait on it, so the waits of
+    # one statement together last no longer than busy_timeout.
+    getter busy_handler = BusyWait::Handler.new(Time::Span.zero)
+    # Cache spill state of a rollback-journal transaction (pagerStress):
+    # the pages a spill took from the changed pages, which C's cache then
+    # counts clean, each holding the bytes COMMIT writes (their journal
+    # records are synced; see `#spill_pages`); the changed pages
+    # journaled since the journal was last synced, which wait for the next
+    # sync (PGHDR_NEED_SYNC); whether the journal has been synced in this
+    # transaction (PAGER_WRITER_DBMOD: before then every changed page waits
+    # for a sync); whether a spill's pages wait for their write; and the
+    # clean pages read since the current change began, which stand for the
+    # pages C's cursors hold.
+    @spilled = PageTable.new
+    @unsynced = PageTable.new
+    @journal_synced = false
+    @spill_due = false
+    @held_pages = 0
+    # Set once COMMIT starts writing database pages: a rollback after that
+    # (a failed write or sync) plays the journal back.
+    @database_file_changed = false
 
     # A database with no pages (a zero-length file and no WAL) is an empty
     # database, as in SQLite.
@@ -192,6 +245,65 @@ module Grant::SQLiteEngine
                                 @new_text_encoding : TextEncoding, cache_pages : Int32?) : Nil
       page_size = @page_size > 0 ? @page_size : @new_page_size
       @cache_pages = cache_pages || Math.max(16, Limits::DEFAULT_CACHE_KIBIBYTES * 1024 // page_size)
+      @cache_size = cache_pages.to_i64 if cache_pages
+    end
+
+    # PRAGMA cache_size N.
+    def cache_size=(@cache_size : Int64) : Int64
+      @cache_size
+    end
+
+    # PRAGMA cache_spill N (sqlite3PcacheSetSpillsize): N pages, or with a
+    # negative N that many KiB of pages at the current page size; 0 keeps
+    # the size there is.
+    def cache_spill_size=(size : Int64) : Int64
+      unless size == 0
+        @cache_spill_pages = size < 0 ? Pager.cache_page_count(size, current_page_size) : size
+      end
+      size
+    end
+
+    # PRAGMA cache_spill as C reads it (sqlite3BtreeSetSpillSize(pBt, 0)):
+    # the larger of the cache size and szSpill in pages, or 0 while spills
+    # are off.
+    def cache_spill_report : Int64
+      return 0_i64 unless @cache_spill_allowed
+      Math.max(cache_page_limit, @cache_spill_pages)
+    end
+
+    # ROUND8(sizeof(MemPage)) of a 64-bit C SQLite 3.51.0: the bytes C adds
+    # to each cached page when it turns a cache_size in KiB into pages
+    # (numberOfCachePages).
+    C_PAGE_EXTRA = 136
+
+    # numberOfCachePages: *size* pages when positive, else -*size* KiB of
+    # pages of *page_size* bytes plus C's per-page extra, at most 10^9.
+    def self.cache_page_count(size : Int64, page_size : Int32) : Int64
+      return size if size >= 0
+      Math.min(-1024_i64 * size // (page_size + C_PAGE_EXTRA), 1_000_000_000_i64)
+    end
+
+    # pcache1's nMax: the pages the cache keeps at the current cache_size.
+    private def cache_page_limit : Int64
+      Pager.cache_page_count(@cache_size, current_page_size)
+    end
+
+    private def current_page_size : Int32
+      @page_size > 0 ? @page_size : @new_page_size
+    end
+
+    # pcache1's n90pct: once this many pages are pinned (changed and not
+    # yet written, or held by a cursor), the next page C fetches into its
+    # cache asks for a spill (sqlite3PcacheFetch, pcache1FetchStage2).
+    def spill_threshold : Int64
+      cache_page_limit * 9 // 10
+    end
+
+    # Starts the busy handler of a new statement with the current
+    # busy_timeout (C sets db->busyHandler.nBusy to 0 as sqlite3VdbeExec
+    # starts).
+    def start_busy_handler : Nil
+      @busy_handler.restart(@busy_timeout)
     end
 
     def synchronous=(level : Synchronous) : Synchronous
@@ -276,6 +388,13 @@ module Grant::SQLiteEngine
       @in_write_transaction
     end
 
+    # The lock this connection holds on the database file (`LockLevel::None`
+    # for a read-only pager).
+    def lock_level : LockLevel
+      file = @file
+      file ? file.lock_level : LockLevel::None
+    end
+
     # The text encoding of the database, or of the database the first
     # transaction will create.
     def text_encoding : TextEncoding
@@ -289,9 +408,23 @@ module Grant::SQLiteEngine
         return dirty
       end
       if cached = @cache[page_number]?
+        @held_pages &+= 1 unless page_number == 1
         return cached
       end
       check_page_number(page_number)
+      spill_when_full
+      @held_pages &+= 1 unless page_number == 1
+      # A page a spill took holds the bytes COMMIT will write (the file
+      # keeps the original until then), so it comes back from memory, as
+      # from C's page cache; the fetch counts as a read all the same.
+      buffer = @spilled[page_number]? || read_from_file(page_number)
+      @cache.clear if @cache.size >= @cache_pages
+      @cache[page_number] = buffer
+      buffer
+    end
+
+    # The bytes of *page_number* as the WAL or the database file holds them.
+    private def read_from_file(page_number : UInt32) : Bytes
       buffer = Bytes.new(@page_size)
       wal = @wal
       log = @wal_log
@@ -300,8 +433,6 @@ module Grant::SQLiteEngine
         read = @main.read_at(offset, buffer)
         raise CorruptDatabase.new("page is past the end of the file", page_number) if read < @page_size
       end
-      @cache.clear if @cache.size >= @cache_pages
-      @cache[page_number] = buffer
       buffer
     end
 
@@ -644,8 +775,8 @@ module Grant::SQLiteEngine
         raise Busy.new
       end
       check_writable_header { file.unlock(LockLevel::None) if @read_depth == 0 }
-      # A journal left behind that was not hot (empty, or zeroed) is stale.
-      writer_file_system.delete(RollbackJournal.path_for(@path))
+      # A journal left behind that was not hot (empty, or zeroed) is stale:
+      # the commit's `FileSystem#create_journal` cuts it to nothing.
       @in_write_transaction = true
       @original_page_count = @page_count
       create_first_page if @page_count == 0
@@ -675,7 +806,8 @@ module Grant::SQLiteEngine
     def commit : Nil
       file = writer_file
       raise Error.new("no write transaction is open") unless @in_write_transaction
-      if @dirty.empty?
+      if @dirty.empty? && @spilled.empty?
+        end_journal
         finish_transaction(file)
         return
       end
@@ -692,33 +824,76 @@ module Grant::SQLiteEngine
       put_u32(page_one, PAGE_COUNT_OFFSET, @page_count)
       put_u32(page_one, VERSION_VALID_FOR_OFFSET, counter)
       put_u32(page_one, VERSION_NUMBER_OFFSET, WRITER_VERSION_NUMBER)
-      file_system = writer_file_system
-      journal_path = RollbackJournal.path_for(@path)
-      journal = file_system.open(journal_path)
-      begin
-        images = @journal_images.keys.sort!.map { |page_number| {page_number, @journal_images[page_number]} }
-        RollbackJournal.write(journal, @page_size, @original_page_count, images, Random.rand(UInt32), @synchronous, sync_mode)
-      ensure
-        journal.close
+      # The journal's last segment is synced (syncJournal), then every
+      # changed page goes out once, in page order: the changed pages and
+      # the pages spills took (a page changed again after its spill is
+      # among the changed pages, with its newest bytes), in a list kept
+      # from one commit to the next (as `commit_to_log` keeps its own). A
+      # spilled page past the end a savepoint rollback left is not written.
+      start_journal unless @journal_writer.journal
+      @journal_writer.sync_segment(new_segment: false)
+      list_of_pages = @commit_pages
+      list_of_pages.clear
+      @dirty.each { |page_number, buffer| list_of_pages << {page_number, buffer} }
+      @spilled.each do |page_number, buffer|
+        list_of_pages << {page_number, buffer} unless page_number > @page_count || @dirty.has_key?(page_number)
       end
-      @dirty.keys.sort!.each do |page_number|
-        file.write_at((page_number.to_i64 - 1) * @page_size, @dirty[page_number])
-      end
+      list_of_pages.sort! { |left, right| left[0] <=> right[0] }
+      @database_file_changed = true
+      write_page_runs(file, list_of_pages)
       file.sync(sync_mode) unless @synchronous.off?
-      file_system.delete(journal_path)
+      end_journal
+      list_of_pages.clear
+      # The changed pages stay in the clean cache; a page a spill took
+      # stays only where a read cached it, as when the spill wrote it, so
+      # the next transaction fetches (and spills) where C's does.
       @dirty.each { |page_number, buffer| @cache[page_number] = buffer }
       @header = DatabaseHeader.parse(page_one)
       finish_transaction(file)
     end
 
+    # Writes *list_of_pages* (in page order) to the database file: each run
+    # of consecutive page numbers in one `write_run_at`, the same bytes in
+    # the same order as one write per page, in fewer system calls.
+    private def write_page_runs(file : DatabaseFile, list_of_pages : Array({UInt32, Bytes})) : Nil
+      run = @commit_run
+      start = 0
+      while start < list_of_pages.size
+        first_page = list_of_pages.unsafe_fetch(start)[0]
+        finish = start + 1
+        while finish < list_of_pages.size && list_of_pages.unsafe_fetch(finish)[0] == first_page + (finish - start)
+          finish += 1
+        end
+        offset = (first_page.to_i64 - 1) * @page_size
+        if finish - start == 1
+          file.write_at(offset, list_of_pages.unsafe_fetch(start)[1])
+        else
+          run.clear
+          (start...finish).each { |index| run << list_of_pages.unsafe_fetch(index)[1] }
+          file.write_run_at(offset, run)
+        end
+        start = finish
+      end
+      run.clear
+    end
+
+    @commit_run = [] of Bytes
+
     # Ends the open write transaction without writing anything.
     def rollback : Nil
       file = writer_file
       return unless @in_write_transaction
-      written_first_page = @dirty[1_u32]?
+      # Page 1 as the transaction left it, changed or taken by a spill.
+      written_first_page = @dirty[1_u32]? || @spilled[1_u32]?
       written_cookie = written_first_page ? get_u32(written_first_page, SCHEMA_COOKIE_OFFSET) : nil
       @rightmost_path_hint = nil
+      # Spills write no database page, so the file holds every original
+      # unless a COMMIT failed partway through its writes.
+      play_back_journal(file) if @database_file_changed
+      end_journal
       @dirty.each_key { |page_number| @cache.delete(page_number) }
+      @spilled.each_key { |page_number| @cache.delete(page_number) }
+      @spilled.clear
       # Page 1 below comes from the snapshot, not from the rolled-back pages.
       @dirty.clear
       @page_count = @original_page_count
@@ -752,15 +927,12 @@ module Grant::SQLiteEngine
         put_u32(page_one, VERSION_VALID_FOR_OFFSET, counter)
         put_u32(page_one, VERSION_NUMBER_OFFSET, WRITER_VERSION_NUMBER)
       end
-      # Lists kept for the next commit: the log writes the frames before
+      # A list kept for the next commit: the log writes the frames before
       # it returns.
-      list_of_numbers = @commit_page_numbers
-      list_of_numbers.clear
-      @dirty.each_key { |page_number| list_of_numbers << page_number if page_number <= @page_count }
-      list_of_numbers.sort!
       list_of_pages = @commit_pages
       list_of_pages.clear
-      list_of_numbers.each { |page_number| list_of_pages << {page_number, @dirty[page_number]} }
+      @dirty.each { |page_number, buffer| list_of_pages << {page_number, buffer} if page_number <= @page_count }
+      list_of_pages.sort! { |left, right| left[0] <=> right[0] }
       log.commit(list_of_pages, @page_count, @page_size)
       list_of_pages.clear
       @dirty.each { |page_number, buffer| @cache[page_number] = buffer }
@@ -770,12 +942,21 @@ module Grant::SQLiteEngine
       finish_transaction(file)
     end
 
-    @commit_page_numbers = [] of UInt32
     @commit_pages = [] of {UInt32, Bytes}
+    @commit_images = [] of {UInt32, Bytes}
+    @journal_writer = RollbackJournal::Writer.new
 
     private def finish_transaction(file : DatabaseFile) : Nil
       @dirty.clear
+      # The journal's page images are written (or the transaction rolled
+      # back); the next transaction's images reuse them.
+      @journal_images.each_value { |image| recycle_image(image) }
       @journal_images.clear
+      @spilled.clear
+      @unsynced.clear
+      @journal_synced = false
+      @spill_due = false
+      @database_file_changed = false
       @list_of_savepoint_levels.clear
       @in_write_transaction = false
       if log = @wal_log
@@ -812,6 +993,7 @@ module Grant::SQLiteEngine
     # depth (1 for the outermost).
     def open_savepoint : Int32
       raise Error.new("no write transaction is open") unless @in_write_transaction
+      start_change
       level = @spare_levels.pop?.try(&.reopen(@page_count)) || SavepointLevel.new(@page_count)
       @list_of_savepoint_levels << level
       @list_of_savepoint_levels.size
@@ -892,12 +1074,22 @@ module Grant::SQLiteEngine
               buffer.copy_from(image.to_unsafe, image.size)
               recycle_image(image)
             else
+              # A page a spill took: the image comes back as a changed
+              # page, ahead of the bytes the spill took.
+              @cache.delete(page_number)
               @dirty[page_number] = image
             end
           else
             @dirty.delete(page_number)
+            @unsynced.delete(page_number)
             @cache.delete(page_number)
-            @journal_images.delete(page_number)
+            # The page was as the transaction found it. Its journal record
+            # stays (the journal holds it already); a spill took changed
+            # bytes, which give way to the original, back as a changed page
+            # (as C's cache counts it).
+            if @spilled.delete(page_number) && (original = @journal_images[page_number]?)
+              @dirty[page_number] = image_of(original)
+            end
           end
         end
         @page_count = level.page_count
@@ -920,14 +1112,19 @@ module Grant::SQLiteEngine
         end
         return buffer
       end
+      spill_when_full if page_number > @page_count
       buffer = page_number <= @page_count ? read_page(page_number) : Bytes.new(@page_size)
-      # A rollback journal needs each page's original; in WAL mode a rollback
-      # reads the originals back from the snapshot.
-      if @wal_log.nil? && page_number <= @original_page_count && !@journal_images.has_key?(page_number)
-        @journal_images[page_number] = buffer.dup
+      # A rollback journal needs each page's original, appended as the page
+      # is first changed; in WAL mode a rollback reads the originals back
+      # from the snapshot.
+      if @wal_log.nil?
+        start_journal unless @journal_writer.journal
+        journal_original(page_number, buffer) if page_number <= @original_page_count && !@journal_images.has_key?(page_number)
       end
       if level = imaging_level
-        level.images[page_number] = nil unless level.images.has_key?(page_number)
+        # nil: the page is as the database file holds it, unless a spill
+        # took it, when the level keeps the bytes themselves.
+        level.images[page_number] = @spilled.has_key?(page_number) ? image_of(buffer) : nil unless level.images.has_key?(page_number)
       end
       @dirty[page_number] = buffer
       buffer
@@ -964,6 +1161,8 @@ module Grant::SQLiteEngine
       if page_number > Limits::MAX_PAGE_NUMBER
         raise LimitExceeded.new("SQLITE_MAX_PAGE_COUNT", "the database would pass #{Limits::MAX_PAGE_NUMBER} pages")
       end
+      spill_when_full
+      start_journal if @wal_log.nil? && @journal_writer.journal.nil?
       @page_count = page_number
       @dirty[page_number] = Bytes.new(@page_size)
       if level = @list_of_savepoint_levels.last?
@@ -1003,6 +1202,116 @@ module Grant::SQLiteEngine
       put_u32(page_for_write(1_u32), offset, value)
     end
 
+    # Marks the start of one change of the database: a statement, or one
+    # b-tree operation. No page of an earlier change is still being edited
+    # here, so the pages a spill has synced leave the changed pages now (C
+    # writes only pages no cursor holds), and the pages the change holds
+    # are counted afresh.
+    def start_change : Nil
+      @held_pages = 0
+      spill_pages if @spill_due
+    end
+
+    # --- Cache spill (rollback journal) ----------------------------------
+
+    # pagerStress, at the moment C's page cache would call it: a page is
+    # about to come into the cache while pages are changed, the changed
+    # pages and the pages held reach `#spill_threshold`, the cache holds
+    # more than cache_spill's szSpill pages (sqlite3PcacheFetchStress; the
+    # pages pinned stand for pcache1's nPage, which the clean pages C
+    # keeps unpinned can raise when szSpill lies between n90pct and the
+    # cache size), and PRAGMA cache_spill is on (SPILLFLAG_OFF). Pages
+    # that wait for no sync (journaled in a synced segment, or added past
+    # the original end after the first sync) are written without one, as
+    # C spills them first. Otherwise the spill takes the EXCLUSIVE lock,
+    # calling the statement's busy handler while another connection reads
+    # (syncJournal's sqlite3PagerExclusiveLock, pager_wait_on_lock); still
+    # refused, the spill is skipped and the pages stay in memory, as C's
+    # sqlite3PcacheFetchStress ignores SQLITE_BUSY. With the lock it syncs
+    # the journal's segment and starts the next one (syncJournal). The
+    # pages leave the changed pages at the next `#start_change`
+    # (`#spill_pages`); while they wait no new spill starts.
+    private def spill_when_full : Nil
+      return if @dirty.empty? || @spill_due || !@wal_log.nil? || @path == ":memory:" || !@cache_spill_allowed
+      held = @held_pages + (@dirty.has_key?(1_u32) ? 0 : 1)
+      pinned = @dirty.size + held
+      return if pinned < spill_threshold || pinned <= @cache_spill_pages
+      unless @journal_synced && @dirty.size > @unsynced.size
+        return unless BusyWait.attempt(@busy_handler) { writer_file.lock(LockLevel::Exclusive) }
+        @journal_writer.sync_segment(new_segment: true)
+        @unsynced.clear
+        @journal_synced = true
+      end
+      @spill_due = true
+    end
+
+    # pager_write_pagelist for a spill, as far as anyone can see it: every
+    # changed page whose journal record is synced leaves the changed pages,
+    # as C's cache counts it clean, and keeps its bytes in memory
+    # (`#read_page` returns them) until `#commit` writes each changed page
+    # once. The database file is left as it is: from the spill's EXCLUSIVE
+    # lock to COMMIT no other connection reads it, and a crash leaves a hot
+    # journal whose playback over the untouched pages gives the same
+    # database. So results, locks, result codes and the journal's bytes are
+    # C's, and a page changed again after a spill is not written twice (S5
+    # piece E: database pages deferred to COMMIT, C1's I/O shape J).
+    private def spill_pages : Nil
+      list_of_pages = @commit_pages
+      list_of_pages.clear
+      @dirty.each { |page_number, buffer| list_of_pages << {page_number, buffer} unless @unsynced.has_key?(page_number) }
+      list_of_pages.each do |page_number, buffer|
+        @dirty.delete(page_number)
+        @spilled[page_number] = buffer
+      end
+      list_of_pages.clear
+      @spill_due = false
+    end
+
+    # Keeps *page_number*'s original bytes for the transaction and appends
+    # them to the journal. The page waits for the next sync before a spill
+    # writes it.
+    private def journal_original(page_number : UInt32, buffer : Bytes) : Nil
+      image = image_of(buffer)
+      @journal_images[page_number] = image
+      @journal_writer.append(page_number, image)
+      @unsynced[page_number] = buffer
+    end
+
+    # pager_open_journal, at the transaction's first changed page.
+    private def start_journal : Nil
+      journal = writer_file_system.create_journal(RollbackJournal.path_for(@path))
+      page_size = @page_size > 0 ? @page_size : @new_page_size
+      @journal_writer.start(journal, page_size, @original_page_count, @synchronous, sync_mode)
+    end
+
+    # pager_end_transaction: closes and deletes the journal, which commits
+    # or ends the transaction.
+    private def end_journal : Nil
+      journal = @journal_writer.journal
+      return unless journal
+      @journal_writer.finish
+      journal.close
+      writer_file_system.delete(RollbackJournal.path_for(@path))
+    end
+
+    # pager_playback of a transaction whose COMMIT failed after it began
+    # writing the database file: the file is cut to its size before the
+    # transaction (pager_truncate), the original of every journaled page
+    # goes back, and the file is synced unless synchronous is OFF.
+    private def play_back_journal(file : DatabaseFile) : Nil
+      size = @original_page_count.to_i64 * @page_size
+      file.truncate(size) if file.size > size
+      list_of_images = @commit_images
+      list_of_images.clear
+      @journal_images.each { |page_number, image| list_of_images << {page_number, image} }
+      list_of_images.sort! { |left, right| left[0] <=> right[0] }
+      list_of_images.each do |page_number, image|
+        file.write_at((page_number.to_i64 - 1) * @page_size, image)
+      end
+      list_of_images.clear
+      file.sync(sync_mode) unless @synchronous.off?
+    end
+
     # --- Internals ---------------------------------------------------------
 
     private def writer_file : DatabaseFile
@@ -1037,6 +1346,7 @@ module Grant::SQLiteEngine
       @page_size = @new_page_size
       @usable_size = @new_page_size
       @page_count = 1_u32
+      start_journal if @wal_log.nil? && @journal_writer.journal.nil?
       page = Bytes.new(@page_size)
       @dirty[1_u32] = page
       if level = @list_of_savepoint_levels.last?
