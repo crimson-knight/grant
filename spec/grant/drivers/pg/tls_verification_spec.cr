@@ -332,19 +332,13 @@ describe Grant::PQ::Connection, "TLS certificate verification (D1)" do
   {% end %}
 
   context "golden behavior" do
-    it "uses the trusted root for verify-full to localhost when the platform supports it" do
+    it "uses the trusted root for verify-full to localhost" do
       if settings = tls_server_settings
         if ca_file = settings[:ca_file]
           conn_info = pg_connection_info("localhost", settings[:tls_port], settings[:database], "verify-full", ca_file)
-          {% if flag?(:win32) %}
-            expect_raises(Grant::PQ::ConnectionError, /sslmode=verify-full.*exclusive sslrootcert trust is unavailable on Windows/) do
-              Grant::PQ::Connection.new(conn_info)
-            end
-          {% else %}
-            with_pg_connection(conn_info) do |connection|
-              connection.query_one("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", as: Bool).should be_true
-            end
-          {% end %}
+          with_pg_connection(conn_info) do |connection|
+            connection.query_one("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", as: Bool).should be_true
+          end
         else
           pending!("needs GRANT_PG_TLS_CA_FILE")
         end
@@ -366,19 +360,13 @@ describe Grant::PQ::Connection, "TLS certificate verification (D1)" do
   end
 
   context "at the boundary" do
-    it "uses chain-only verify-ca for an IP host when the platform supports it" do
+    it "uses chain-only verify-ca for an IP host" do
       if settings = tls_server_settings
         if ca_file = settings[:ca_file]
           conn_info = pg_connection_info("127.0.0.1", settings[:tls_port], settings[:database], "verify-ca", ca_file)
-          {% if flag?(:win32) %}
-            expect_raises(Grant::PQ::ConnectionError, /sslmode=verify-ca.*exclusive sslrootcert trust is unavailable on Windows/) do
-              Grant::PQ::Connection.new(conn_info)
-            end
-          {% else %}
-            with_pg_connection(conn_info) do |connection|
-              connection.query_one("SELECT 1", as: Int32).should eq 1
-            end
-          {% end %}
+          with_pg_connection(conn_info) do |connection|
+            connection.query_one("SELECT 1", as: Int32).should eq 1
+          end
         else
           pending!("needs GRANT_PG_TLS_CA_FILE")
         end
@@ -477,20 +465,10 @@ describe Grant::PQ::Connection, "TLS certificate verification (D1)" do
     end
   end
 
-  {% if flag?(:win32) %}
-    it "names the sslmode when exclusive sslrootcert trust is unavailable on Windows" do
-      with_local_tls_certificates do |certificates|
-        attempt = attempt_local_tls_startup("localhost", "verify-ca", certificates.ca_certificate_file, certificates)
-
-        if connection_error = attempt.client_error
-          connection_error.should be_a(Grant::PQ::ConnectionError)
-          connection_error.message.to_s.should contain("sslmode=verify-ca")
-          connection_error.message.to_s.should contain("exclusive sslrootcert trust is unavailable on Windows")
-        else
-          raise "Expected Windows sslrootcert verification to fail closed"
-        end
-        attempt.startup_declared_length.should be_nil
-      end
+  it "sends startup after verify-ca accepts the trusted chain for localhost" do
+    with_local_tls_certificates do |certificates|
+      attempt = attempt_local_tls_startup("localhost", "verify-ca", certificates.ca_certificate_file, certificates)
+      expect_local_startup_frame(attempt, "päss")
     end
-  {% end %}
+  end
 end
