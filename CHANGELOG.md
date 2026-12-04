@@ -17,6 +17,11 @@
   and behavior; they are now aliases of `Mica::Decimal128`, `Mica::Money`
   and `Mica::Currency`. Code that named `Grant::Mica::…` or `Grant::Beryl::…`
   directly names `Mica::…` or `Beryl::…` instead.
+- Grant gives `Mica::Money` its JSON and YAML form (an object of the plain
+  amount text and the currency code, `{"amount": "12.30", "currency":
+  "USD"}`). Mica defines none for `Money`, and `Mica::Money` is now shared
+  by the whole app, so requiring grant gives every `Mica::Money` in the app
+  this form.
 
 ## 0.30.0 (2026-11-29)
 

@@ -76,6 +76,11 @@ end
 # is the caller's choice. Grant writes a Money column as an object of the
 # plain amount text and the currency code, `{"amount": "12.30",
 # "currency": "USD"}`, and reads the same object back.
+#
+# TODO(N5 follow-up): this form moves into Mica as an opt-in file (such as
+# `mica/decimal/money/json` and `mica/decimal/money/yaml`) that Grant
+# requires, as Mica already does for `Decimal128`; reopening the shared
+# `Mica::Money` here then goes away.
 struct Mica::Money
   # Reads `{"amount": …, "currency": "USD"}`. The amount may be a JSON
   # string or number (see `Decimal128.new(JSON::PullParser)`).
