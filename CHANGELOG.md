@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Beryl 0.2.7
+
+- Grant depends on Beryl 0.2.7 (commit `3565fd8`, pinned by checksum in
+  `shard.lock`). Grant's PostgreSQL TLS connections now offer
+  X25519MLKEM768 (post-quantum hybrid) first, with X25519 and P-256 after
+  it, send each handshake flight in one write, and hold less memory once the
+  handshake ends.
+- The MySQL driver used in development (crimson-knight/crystal-mysql) moves
+  to `c3a033f`, its commit on Beryl 0.2.7, so the lock holds one Beryl.
+
 ### Mica and Beryl are shard dependencies, not vendored copies
 
 - Grant depends on the `mica` (0.4.0) and `beryl` (0.2.6) shards. The pinned
