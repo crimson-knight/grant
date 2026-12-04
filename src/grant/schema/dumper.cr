@@ -2,7 +2,7 @@ require "./introspection"
 require "./schema_statements"
 require "./constraint_catalog"
 require "./schema_migration"
-require "../vendor/beryl/certificates/trust_store"
+require "beryl/certificates/trust_store"
 require "./write_trust_anchors_for_command_line_tools"
 
 module Grant::Schema
@@ -918,7 +918,7 @@ module Grant::Schema
     # for any other host), TLS 1.3 at least, and for `verify-ca` and
     # `verify-full` the same trust anchors. With no `sslrootcert`, or
     # `sslrootcert=system`, those are the anchors the driver reads
-    # (`Grant::Beryl::Certificates::TrustStore.system`: the file
+    # (`::Beryl::Certificates::TrustStore.system`: the file
     # `SSL_CERT_FILE` names, else the operating system's bundle), passed as
     # a file so every libpq version reads it. On macOS that set is not one
     # file (Beryl joins its pinned Mozilla roots to `/etc/ssl/cert.pem`,
@@ -948,11 +948,11 @@ module Grant::Schema
       return root_certificate if root_certificate && root_certificate != "system"
 
       {% if flag?(:darwin) %}
-        WriteTrustAnchorsForCommandLineTools.new(Grant::Beryl::Certificates::TrustStore.system).perform
+        WriteTrustAnchorsForCommandLineTools.new(::Beryl::Certificates::TrustStore.system).perform
       {% else %}
-        Grant::Beryl::Certificates::TrustStore.system_bundle_path
+        ::Beryl::Certificates::TrustStore.system_bundle_path
       {% end %}
-    rescue error : Grant::Beryl::Certificates::Error
+    rescue error : ::Beryl::Certificates::Error
       raise StructureToolError.new("sslmode=#{@sslmode} needs trust anchors for pg_dump and psql: #{error.message}")
     end
 

@@ -83,8 +83,8 @@ checks that their binaries link no GMP.
 ## No libz with `-Dwithout_zlib`
 
 Grant compresses encrypted attributes (`compress: true`) and computes CRC-32
-with a pinned copy of [Mica](https://github.com/amberframework/mica), written
-in Crystal, so it calls no libz. An app built with
+with the deflate component of the [Mica](https://github.com/amberframework/mica)
+shard, written in Crystal, so it calls no libz. An app built with
 `crystal build -Dwithout_zlib` links no libz;
 `scripts/check_zlib_linkage.rb` builds probe apps that way and checks their
 binaries.

@@ -104,36 +104,36 @@ module Grant::Schema
   # existing generated SQL does not change.
   module TypeCatalog
     PG = {
-      "Int8"                    => "SMALLINT",
-      "Int16"                   => "SMALLINT",
-      "Bytes"                   => "BYTEA",
-      "Date"                    => "DATE",
-      "JSON::Any"               => "JSONB",
-      "BigDecimal"              => "NUMERIC",
-      "Grant::Mica::Decimal128" => "NUMERIC",
-      "Grant::Mica::Money"      => "NUMERIC",
+      "Int8"             => "SMALLINT",
+      "Int16"            => "SMALLINT",
+      "Bytes"            => "BYTEA",
+      "Date"             => "DATE",
+      "JSON::Any"        => "JSONB",
+      "BigDecimal"       => "NUMERIC",
+      "Mica::Decimal128" => "NUMERIC",
+      "Mica::Money"      => "NUMERIC",
     }
 
     SQLITE = {
-      "Int8"                    => "INTEGER",
-      "Int16"                   => "INTEGER",
-      "Bytes"                   => "BLOB",
-      "Date"                    => "DATE",
-      "JSON::Any"               => "TEXT",
-      "BigDecimal"              => "NUMERIC",
-      "Grant::Mica::Decimal128" => "INTEGER",
-      "Grant::Mica::Money"      => "INTEGER",
+      "Int8"             => "INTEGER",
+      "Int16"            => "INTEGER",
+      "Bytes"            => "BLOB",
+      "Date"             => "DATE",
+      "JSON::Any"        => "TEXT",
+      "BigDecimal"       => "NUMERIC",
+      "Mica::Decimal128" => "INTEGER",
+      "Mica::Money"      => "INTEGER",
     }
 
     MYSQL = {
-      "Int8"                    => "TINYINT",
-      "Int16"                   => "SMALLINT",
-      "Bytes"                   => "BLOB",
-      "Date"                    => "DATE",
-      "JSON::Any"               => "JSON",
-      "BigDecimal"              => "DECIMAL",
-      "Grant::Mica::Decimal128" => "DECIMAL",
-      "Grant::Mica::Money"      => "DECIMAL",
+      "Int8"             => "TINYINT",
+      "Int16"            => "SMALLINT",
+      "Bytes"            => "BLOB",
+      "Date"             => "DATE",
+      "JSON::Any"        => "JSON",
+      "BigDecimal"       => "DECIMAL",
+      "Mica::Decimal128" => "DECIMAL",
+      "Mica::Money"      => "DECIMAL",
     }
 
     # Returns the native type for the Crystal type named *key*, or nil.
@@ -176,7 +176,7 @@ module Grant::Schema
         else
           base
         end
-      when "Grant::Mica::Decimal128", "Grant::Mica::Money"
+      when "Mica::Decimal128", "Mica::Money"
         exact_decimal_type(dialect, precision || 18, scale || 4)
       when "Time"
         precision && !dialect.sqlite? ? "#{Grant::TextMatching.remove_parenthesized_number(base)}(#{precision})" : base

@@ -1,6 +1,6 @@
 require "http/server"
 require "crypto/subtle"
-require "../vendor/beryl/crypto"
+require "beryl/crypto"
 require "../../grant"
 
 module Grant
@@ -63,7 +63,7 @@ module Grant
         end
 
         private def sign(stamp : String) : String
-          Grant::Beryl::Crypto::V1::HMAC(Grant::Beryl::Crypto::V1::SHA256).authenticate(stamp, key: @secret).hexstring
+          ::Beryl::Crypto::V1::HMAC(::Beryl::Crypto::V1::SHA256).authenticate(stamp, key: @secret).hexstring
         end
       end
 

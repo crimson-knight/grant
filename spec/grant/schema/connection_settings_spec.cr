@@ -36,7 +36,7 @@ describe Grant::Schema::ConnectionSettings do
 
     it "points libpq at the anchors the driver trusts when sslrootcert is absent or system" do
       bundle = File.tempname("grant-system-bundle", ".pem")
-      File.write(bundle, Grant::Beryl::Certificates::TrustStore.mozilla.list_of_certificates.first(2).join(&.to_pem))
+      File.write(bundle, ::Beryl::Certificates::TrustStore.mozilla.list_of_certificates.first(2).join(&.to_pem))
       begin
         with_ssl_cert_file(bundle) do
           when_absent = pg_environment_for("postgres://grant@db.example.com/app?sslmode=verify-full")["PGSSLROOTCERT"]
@@ -45,8 +45,8 @@ describe Grant::Schema::ConnectionSettings do
           {% if flag?(:darwin) %}
             # libpq reads one file, so Grant writes TrustStore.system's set.
             when_absent.should start_with(Grant::Schema::WriteTrustAnchorsForCommandLineTools.cache_directory)
-            Grant::Beryl::Certificates::TrustStore.from_pem(File.read(when_absent)).list_of_certificates
-              .should eq(Grant::Beryl::Certificates::TrustStore.system.list_of_certificates)
+            ::Beryl::Certificates::TrustStore.from_pem(File.read(when_absent)).list_of_certificates
+              .should eq(::Beryl::Certificates::TrustStore.system.list_of_certificates)
           {% else %}
             when_absent.should eq(bundle)
           {% end %}
@@ -61,8 +61,8 @@ describe Grant::Schema::ConnectionSettings do
         with_ssl_cert_file(nil) do
           path = pg_environment_for("postgres://grant@db.example.com/app?sslmode=verify-full")["PGSSLROOTCERT"]
 
-          Grant::Beryl::Certificates::TrustStore.from_pem(File.read(path)).list_of_certificates
-            .should eq(Grant::Beryl::Certificates::TrustStore.system.list_of_certificates)
+          ::Beryl::Certificates::TrustStore.from_pem(File.read(path)).list_of_certificates
+            .should eq(::Beryl::Certificates::TrustStore.system.list_of_certificates)
           path.should_not eq("/etc/ssl/cert.pem")
         end
       end

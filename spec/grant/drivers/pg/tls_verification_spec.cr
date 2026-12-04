@@ -121,7 +121,7 @@ end
 
 private def attempt_local_tls_startup(host : String, sslmode : String, ca_file : String?, certificates : LocalTLSCertificates) : LocalTLSAttempt
   server = TCPServer.new("127.0.0.1", 0)
-  server_context = Grant::Beryl::TLS::Context::Server.new
+  server_context = ::Beryl::TLS::Context::Server.new
   server_context.certificate_chain = certificates.leaf_certificate_file
   server_context.private_key = certificates.leaf_private_key_file
   server_observation = Channel({Int32?, Bytes?, Exception?}).new
@@ -144,7 +144,7 @@ private def attempt_local_tls_startup(host : String, sslmode : String, ca_file :
 
         client << 'S'
         client.flush
-        tls_client = Grant::Beryl::TLS::Socket::Server.new(client, server_context, sync_close: true)
+        tls_client = ::Beryl::TLS::Socket::Server.new(client, server_context, sync_close: true)
         declared_startup_frame_length = tls_client.read_bytes(Int32, IO::ByteFormat::NetworkEndian)
         startup_declared_length = declared_startup_frame_length
         raise "The TLS client sent an invalid startup frame length" if declared_startup_frame_length < 8
@@ -184,7 +184,7 @@ private def attempt_local_tls_startup(host : String, sslmode : String, ca_file :
       pg_connection.soc.close
     rescue IO::Error
       # The local TLS server closes after observing the startup frame.
-    rescue Grant::Beryl::TLS::Error
+    rescue ::Beryl::TLS::Error
       # The peer may have completed its close before the client did.
     end
   end

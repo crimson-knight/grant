@@ -126,7 +126,7 @@ end
 
 `Grant::Decimal128` is an exact decimal of up to 38 digits, and
 `Grant::Money` is a `Grant::Decimal128` amount in one ISO 4217
-`Grant::Currency`. Both come from Mica (vendored under `Grant::Mica`), need no
+`Grant::Currency`. Both come from the Mica shard (`Mica::Decimal128`, `Mica::Money`, `Mica::Currency`), need no
 C library and no `big`, and are always available: an app that uses them links
 no GMP.
 
@@ -209,7 +209,7 @@ NUMERIC/DECIMAL exactly. On SQLite an `INTEGER` column sums coefficients
 exactly (a total past Int64 is a database error, never a rounded result); a
 `TEXT` column (precision 19 to 38) would sum as a float there, so Grant reads
 its values and adds them as `Grant::Decimal128`, raising
-`Grant::Mica::Decimal128::OverflowError` past 38 digits; a grouped sum of such
+`Mica::Decimal128::OverflowError` past 38 digits; a grouped sum of such
 a column on SQLite raises `ArgumentError`. A Money column sums its amounts;
 filter by currency first.
 

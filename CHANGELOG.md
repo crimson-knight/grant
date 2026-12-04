@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Mica and Beryl are shard dependencies, not vendored copies
+
+- Grant depends on the `mica` (0.4.0) and `beryl` (0.2.6) shards. The pinned
+  copies under `src/grant/vendor` (Mica's deflate and decimal components as
+  `Grant::Mica`, Beryl as `Grant::Beryl`), their manifests, licenses and
+  hash-checking specs are removed, so an app that also uses Amber or
+  asset_pipeline compiles one Mica and one Beryl.
+- Grant requires only the components it uses: `mica/deflate`,
+  `mica/decimal` (with its JSON and YAML forms), `beryl/crypto`,
+  `beryl/certificates/trust_store` and, for the PostgreSQL driver,
+  `beryl/tls`.
+- `Grant::Decimal128`, `Grant::Money` and `Grant::Currency` keep their names
+  and behavior; they are now aliases of `Mica::Decimal128`, `Mica::Money`
+  and `Mica::Currency`. Code that named `Grant::Mica::…` or `Grant::Beryl::…`
+  directly names `Mica::…` or `Beryl::…` instead.
+
 ## 0.30.0 (2026-11-29)
 
 Grant 0.30.0 removes the `-Duse_openssl` opt-out. The PostgreSQL driver

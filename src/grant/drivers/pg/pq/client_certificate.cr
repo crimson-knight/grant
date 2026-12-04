@@ -1,5 +1,5 @@
 require "./error"
-require "../../../vendor/beryl"
+require "beryl/tls"
 
 module Grant::PQ
   # The client certificate a connection presents when the server asks for
@@ -22,10 +22,10 @@ module Grant::PQ
     # :nodoc:
     #
     # What the TLS library raises for a PEM file it cannot use.
-    alias UnusablePemError = Grant::Beryl::Error
+    alias UnusablePemError = ::Beryl::Error
 
     # The client context connections use: Beryl's.
-    alias TLSContext = Grant::Beryl::TLS::Context::Client
+    alias TLSContext = ::Beryl::TLS::Context::Client
 
     # The line that opens each certificate in a PEM file.
     PEM_CERTIFICATE_HEADER = "-----BEGIN CERTIFICATE-----"
@@ -58,7 +58,7 @@ module Grant::PQ
     end
 
     # Loads the certificate chain and private key into *context*, a
-    # `Grant::Beryl::TLS::Context::Client`. The key's permissions are checked
+    # `::Beryl::TLS::Context::Client`. The key's permissions are checked
     # first, as libpq checks them (see `refuse_a_private_key_open_to_others`).
     # Raises `ConnectionError` naming the file that could not be used.
     def apply_to(context : TLSContext) : Nil

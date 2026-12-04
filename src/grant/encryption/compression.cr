@@ -1,4 +1,4 @@
-require "../vendor/mica/deflate"
+require "mica/deflate"
 
 module Grant::Encryption
   # Optional zlib compression applied to the plaintext before encryption, for
@@ -12,8 +12,7 @@ module Grant::Encryption
   # round trip exact.
   #
   # The zlib stream (RFC 1950) is written and read by Mica's DEFLATE in
-  # Crystal (a pinned copy under `Grant::Mica`, see
-  # `src/grant/vendor/MICA_VENDORED.json`), so Grant calls no libz. Rows
+  # Crystal (the `mica` shard's deflate component), so Grant calls no libz. Rows
   # written through libz by an earlier Grant read back unchanged, and an
   # earlier Grant reads the rows written here.
   module Compression
@@ -25,7 +24,7 @@ module Grant::Encryption
     # What a stored value may expand to. The stream has passed the payload's
     # authentication by the time it is expanded, so the application wrote it:
     # these are the limits for data a program built itself (1 GiB of output).
-    DECODE_LIMITS = Grant::Mica::Deflate::DecodeLimits::TRUSTED_ASSET
+    DECODE_LIMITS = ::Mica::Deflate::DecodeLimits::TRUSTED_ASSET
 
     # Returns *plain* ready to encrypt: compressed when *compress* is set, the
     # value is at least *threshold* bytes and compression actually shrinks it.
@@ -33,7 +32,7 @@ module Grant::Encryption
       escape = plain.starts_with?(MARKER)
       return plain unless escape || (compress && plain.bytesize >= threshold)
 
-      zlib_stream = Grant::Mica::Zlib.encode(plain.to_slice, level: LEVEL)
+      zlib_stream = ::Mica::Zlib.encode(plain.to_slice, level: LEVEL)
       wrapped = String.build(MARKER.bytesize + zlib_stream.size) do |text|
         text << MARKER
         text.write(zlib_stream)
@@ -49,8 +48,8 @@ module Grant::Encryption
 
       zlib_stream = stored.to_slice[MARKER.bytesize..]
       begin
-        String.new(Grant::Mica::Zlib.decode(zlib_stream, limits: DECODE_LIMITS, timeout: nil))
-      rescue error : Grant::Mica::Error
+        String.new(::Mica::Zlib.decode(zlib_stream, limits: DECODE_LIMITS, timeout: nil))
+      rescue error : ::Mica::Error
         raise Cipher::DecryptionError.new("The compressed value could not be expanded: #{error.message}")
       end
     end
