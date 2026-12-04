@@ -1,5 +1,5 @@
-require "../vendor/beryl/certificates/trust_store"
-require "../vendor/beryl/crypto"
+require "beryl/certificates/trust_store"
+require "beryl/crypto"
 
 module Grant::Schema
   # Writes the trust anchors of a Beryl `TrustStore` to a PEM file, for
@@ -15,7 +15,7 @@ module Grant::Schema
   # content still matches its name.
   #
   # ```
-  # store = Grant::Beryl::Certificates::TrustStore.system
+  # store = ::Beryl::Certificates::TrustStore.system
   # Grant::Schema::WriteTrustAnchorsForCommandLineTools.new(store).perform
   # # => "/Users/me/Library/Caches/grant/trust-anchors-<sha256>.pem"
   # ```
@@ -25,7 +25,7 @@ module Grant::Schema
 
     getter directory : ::String
 
-    def initialize(@trust_store : Grant::Beryl::Certificates::TrustStore, @directory : ::String = self.class.cache_directory)
+    def initialize(@trust_store : ::Beryl::Certificates::TrustStore, @directory : ::String = self.class.cache_directory)
     end
 
     # This user's cache directory for Grant: `~/Library/Caches/grant` on
@@ -44,7 +44,7 @@ module Grant::Schema
       pem = String.build do |io|
         @trust_store.list_of_certificates.each { |certificate| io << certificate.to_pem }
       end
-      checksum = Grant::Beryl::Crypto::V1::SHA256.hexdigest(pem)
+      checksum = ::Beryl::Crypto::V1::SHA256.hexdigest(pem)
       path = File.join(@directory, "#{FILE_NAME_PREFIX}#{checksum}.pem")
       return path if file_matches?(path, checksum)
 
@@ -62,7 +62,7 @@ module Grant::Schema
       existing_file = File.info?(path, follow_symlinks: false)
       return false unless existing_file && existing_file.type.file?
 
-      Grant::Beryl::Crypto::V1::SHA256.hexdigest(File.read(path)) == checksum
+      ::Beryl::Crypto::V1::SHA256.hexdigest(File.read(path)) == checksum
     end
   end
 end

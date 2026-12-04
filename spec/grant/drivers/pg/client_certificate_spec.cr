@@ -106,10 +106,10 @@ end
 private def attempt_client_certificate_handshake(files : ClientCertificateFiles, sslmode : String,
                                                  certificate_file : String?, private_key_file : String?) : ClientCertificateHandshake
   server = TCPServer.new("127.0.0.1", 0)
-  server_context = Grant::Beryl::TLS::Context::Server.new
+  server_context = ::Beryl::TLS::Context::Server.new
   server_context.certificate_chain = files.server_certificate_file
   server_context.private_key = files.server_private_key_file
-  server_context.client_verify_mode = Grant::Beryl::TLS::ClientVerifyMode::Required
+  server_context.client_verify_mode = ::Beryl::TLS::ClientVerifyMode::Required
   server_context.client_ca_certificates = files.ca_certificate_file
   server_outcome = Channel({String?, Exception?}).new
 
@@ -124,7 +124,7 @@ private def attempt_client_certificate_handshake(files : ClientCertificateFiles,
         client.read_bytes(Int32, IO::ByteFormat::NetworkEndian)
         client << 'S'
         client.flush
-        tls_client = Grant::Beryl::TLS::Socket::Server.new(client, server_context, sync_close: true)
+        tls_client = ::Beryl::TLS::Socket::Server.new(client, server_context, sync_close: true)
         tls_client.read_bytes(Int32, IO::ByteFormat::NetworkEndian)
         if peer_certificate = tls_client.peer_certificate
           client_common_name = peer_certificate.subject.to_s
@@ -156,7 +156,7 @@ private def attempt_client_certificate_handshake(files : ClientCertificateFiles,
   if pg_connection = connection
     begin
       pg_connection.soc.close
-    rescue IO::Error | Grant::Beryl::TLS::Error
+    rescue IO::Error | ::Beryl::TLS::Error
       # The test server has already closed its side.
     end
   end
@@ -164,8 +164,8 @@ private def attempt_client_certificate_handshake(files : ClientCertificateFiles,
 end
 
 # A Beryl client context, the one Grant connects with.
-private def new_client_tls_context : Grant::Beryl::TLS::Context::Client
-  Grant::Beryl::TLS::Context::Client.new
+private def new_client_tls_context : ::Beryl::TLS::Context::Client
+  ::Beryl::TLS::Context::Client.new
 end
 
 private def with_private_key_permissions(private_key_file : String, permissions : Int32, &)
@@ -303,7 +303,7 @@ describe Grant::PQ::ClientCertificate do
   describe "#apply_to" do
     it "gives a Beryl client context the chain and key to present" do
       with_client_certificate_files do |files|
-        tls_context = Grant::Beryl::TLS::Context::Client.new
+        tls_context = ::Beryl::TLS::Context::Client.new
         tls_context.certified_key?.should be_nil
 
         Grant::PQ::ClientCertificate.new(files.client_certificate_file, files.client_private_key_file).apply_to(tls_context)

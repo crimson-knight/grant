@@ -40,10 +40,10 @@ describe Grant::Encryption::Cipher do
 
     it "is XChaCha20-Poly1305 under an HKDF-SHA256 key, with the header byte authenticated" do
       sealed = Grant::Encryption::Cipher.encrypt("hello", ValuesWrittenOnOpenSSL::KEY)
-      key = Grant::Beryl::Crypto::V1::HKDF(Grant::Beryl::Crypto::V1::SHA256).derive_key(
+      key = ::Beryl::Crypto::V1::HKDF(::Beryl::Crypto::V1::SHA256).derive_key(
         ValuesWrittenOnOpenSSL::KEY, info: "grant cipher v2 encryption", bytesize: 32
       )
-      opened = Grant::Beryl::Crypto::V1::XChaCha20Poly1305.new(key).decrypt(
+      opened = ::Beryl::Crypto::V1::XChaCha20Poly1305.new(key).decrypt(
         sealed[25, sealed.size - 25], nonce: sealed[1, 24], associated_data: sealed[0, 1]
       )
       opened.should eq("hello".to_slice)
@@ -154,15 +154,15 @@ end
 
 describe "Beryl primitives Grant signs, hashes and authenticates with" do
   it "computes the HMAC-SHA256 OpenSSL computed" do
-    tag = Grant::Beryl::Crypto::V1::HMAC(Grant::Beryl::Crypto::V1::SHA256).authenticate("1763830000", key: "selector-secret")
+    tag = ::Beryl::Crypto::V1::HMAC(::Beryl::Crypto::V1::SHA256).authenticate("1763830000", key: "selector-secret")
     tag.hexstring.should eq(ValuesWrittenOnOpenSSL::HMAC_SHA256_OF_SELECTOR_STAMP)
   end
 
   it "computes the MD5 OpenSSL computed, through digest, hexdigest and the block form" do
     text = "grant advisory lock: orders/42"
-    Grant::Beryl::Crypto::Compatibility::MD5.hexdigest(text).should eq(ValuesWrittenOnOpenSSL::MD5_OF_LOCK_NAME)
-    Grant::Beryl::Crypto::Compatibility::MD5.digest(text).hexstring.should eq(ValuesWrittenOnOpenSSL::MD5_OF_LOCK_NAME)
-    in_two_parts = Grant::Beryl::Crypto::Compatibility::MD5.hexdigest do |context|
+    ::Beryl::Crypto::Compatibility::MD5.hexdigest(text).should eq(ValuesWrittenOnOpenSSL::MD5_OF_LOCK_NAME)
+    ::Beryl::Crypto::Compatibility::MD5.digest(text).hexstring.should eq(ValuesWrittenOnOpenSSL::MD5_OF_LOCK_NAME)
+    in_two_parts = ::Beryl::Crypto::Compatibility::MD5.hexdigest do |context|
       context.update("grant advisory lock: ")
       context.update("orders/42")
     end
@@ -170,7 +170,7 @@ describe "Beryl primitives Grant signs, hashes and authenticates with" do
   end
 
   it "computes the SCRAM-SHA-256 salted password OpenSSL computed (PBKDF2, 4,096 iterations)" do
-    salted_password = Grant::Beryl::Crypto::Compatibility::PBKDF2(Grant::Beryl::Crypto::V1::SHA256).derive_key(
+    salted_password = ::Beryl::Crypto::Compatibility::PBKDF2(::Beryl::Crypto::V1::SHA256).derive_key(
       "pencil", salt: Base64.decode("W22ZaJ0SNY7soEsUEjb6gQ=="), iteration_count: 4096, bytesize: 32
     )
     salted_password.hexstring.should eq(ValuesWrittenOnOpenSSL::SCRAM_SALTED_PASSWORD)

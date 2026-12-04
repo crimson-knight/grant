@@ -307,3 +307,14 @@ describe "Grant::Money JSON and YAML" do
     expect_raises(YAML::ParseException, /Unknown currency/) { Grant::Money.from_yaml("amount: '1.00'\ncurrency: ZZZ\n") }
   end
 end
+
+describe "Grant::Decimal128, Grant::Money and Grant::Currency" do
+  it "are the mica shard's types under Grant's names" do
+    Grant::Decimal128.should eq(Mica::Decimal128)
+    Grant::Money.should eq(Mica::Money)
+    Grant::Currency.should eq(Mica::Currency)
+    Grant::Decimal128.parse("12.30").to_s.should eq "12.30"
+    Grant::Money.new(Grant::Decimal128.parse("100.00"), "USD").split(3).map(&.amount.to_s).should eq ["33.34", "33.33", "33.33"]
+    Grant::Currency.find("JPY").minor_units.should eq 0
+  end
+end

@@ -15,3 +15,8 @@ bin
 .env
 .luna/
 *.db.grant-lock-*
+
+# AI docs that shards-alpha installs from dependencies on every install.
+# Grant's own skills in .claude/skills/ stay tracked.
+/.claude/skills/*--docs/
+/.claude/.ai-docs-info.yml

@@ -1,4 +1,4 @@
-require "../vendor/mica/deflate"
+require "mica/deflate"
 require "./table_definition"
 
 module Grant::Schema
@@ -53,7 +53,7 @@ module Grant::Schema
     # A short stable digest of *text*, for names that must not grow with it:
     # its CRC-32 in eight hexadecimal digits.
     def self.digest(text : ::String) : ::String
-      Grant::Mica::Deflate::CRC32.update(0_u32, text.to_slice).to_s(16).rjust(8, '0')
+      ::Mica::Deflate::CRC32.update(0_u32, text.to_slice).to_s(16).rjust(8, '0')
     end
 
     # A constraint name `<prefix>_<table>_<detail>`, shortened with a digest

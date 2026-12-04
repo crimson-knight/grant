@@ -1,7 +1,7 @@
 require "json"
 require "base64"
 require "crypto/subtle"
-require "./vendor/beryl/crypto"
+require "beryl/crypto"
 
 # Tamper-proof, optionally expiring signed IDs for a model record, in the style
 # of Rails' `signed_id`.
@@ -146,7 +146,7 @@ module Grant
     end
 
     private def self.mac(secret : String, json : String, context : String) : String
-      digest = Grant::Beryl::Crypto::V1::HMAC(Grant::Beryl::Crypto::V1::SHA256).authenticate("#{context}\n#{json}", key: secret)
+      digest = ::Beryl::Crypto::V1::HMAC(::Beryl::Crypto::V1::SHA256).authenticate("#{context}\n#{json}", key: secret)
       Base64.urlsafe_encode(digest, padding: false)
     end
 

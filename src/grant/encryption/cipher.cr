@@ -1,5 +1,5 @@
 require "random/secure"
-require "../vendor/beryl/crypto"
+require "beryl/crypto"
 
 module Grant::Encryption
   # Encrypts and decrypts the value of one encrypted attribute.
@@ -92,7 +92,7 @@ module Grant::Encryption
         associated_data: payload[0, 1],
       )
       payload
-    rescue ex : Grant::Beryl::Error
+    rescue ex : ::Beryl::Error
       raise EncryptionError.new("Encryption failed: #{ex.message}")
     end
 
@@ -106,7 +106,7 @@ module Grant::Encryption
       enc_key, mac_key = derive_version_1_keys(key)
       plaintext_bytes = plaintext.to_slice
       iv = deterministic ? hmac_sha256(enc_key, plaintext_bytes)[0, IV_SIZE] : Random::Secure.random_bytes(IV_SIZE)
-      ciphertext = Grant::Beryl::Crypto::Compatibility::AESCBC.new(enc_key).encrypt(plaintext_bytes, initialization_vector: iv)
+      ciphertext = ::Beryl::Crypto::Compatibility::AESCBC.new(enc_key).encrypt(plaintext_bytes, initialization_vector: iv)
 
       payload = Bytes.new(1 + IV_SIZE + ciphertext.size + HMAC_SIZE)
       payload[0] = deterministic ? VERSION_1 | Flags::DETERMINISTIC : VERSION_1
@@ -114,7 +114,7 @@ module Grant::Encryption
       ciphertext.copy_to(payload + 1 + IV_SIZE)
       hmac_sha256(mac_key, payload[0, payload.size - HMAC_SIZE]).copy_to(payload + (payload.size - HMAC_SIZE))
       payload
-    rescue ex : Grant::Beryl::Error
+    rescue ex : ::Beryl::Error
       raise EncryptionError.new("Encryption failed: #{ex.message}")
     end
 
@@ -175,7 +175,7 @@ module Grant::Encryption
         associated_data: encrypted[0, 1],
       )
       opened ? String.new(opened) : nil
-    rescue ex : Grant::Beryl::Error
+    rescue ex : ::Beryl::Error
       raise DecryptionError.new("Decryption failed: #{ex.message}")
     end
 
@@ -185,29 +185,29 @@ module Grant::Encryption
       enc_key, mac_key = derive_version_1_keys(key)
       payload = encrypted[0, encrypted.size - HMAC_SIZE]
       provided_hmac = encrypted[encrypted.size - HMAC_SIZE, HMAC_SIZE]
-      return unless Grant::Beryl::Crypto::V1::HMAC(Grant::Beryl::Crypto::V1::SHA256).verify(payload, provided_hmac, key: mac_key)
+      return unless ::Beryl::Crypto::V1::HMAC(::Beryl::Crypto::V1::SHA256).verify(payload, provided_hmac, key: mac_key)
 
       version = payload[0] & 0x7F_u8
       raise DecryptionError.new("Unsupported encryption version: #{version}") unless version == VERSION_1
       raise DecryptionError.new("Encrypted data too short for IV") if payload.size < 1 + IV_SIZE
 
       # The stored IV is the exact IV used to encrypt (deterministic or random).
-      opened = Grant::Beryl::Crypto::Compatibility::AESCBC.new(enc_key).decrypt(
+      opened = ::Beryl::Crypto::Compatibility::AESCBC.new(enc_key).decrypt(
         payload[1 + IV_SIZE, payload.size - 1 - IV_SIZE],
         initialization_vector: payload[1, IV_SIZE],
       )
       raise DecryptionError.new("Decryption failed: the padding of the value is invalid") unless opened
       String.new(opened)
-    rescue ex : Grant::Beryl::Error
+    rescue ex : ::Beryl::Error
       raise DecryptionError.new("Decryption failed: #{ex.message}")
     end
 
-    private def self.version_2_cipher(key : Bytes) : Grant::Beryl::Crypto::V1::XChaCha20Poly1305
-      Grant::Beryl::Crypto::V1::XChaCha20Poly1305.new(derive_version_2_key(key, ENCRYPTION_KEY_PURPOSE))
+    private def self.version_2_cipher(key : Bytes) : ::Beryl::Crypto::V1::XChaCha20Poly1305
+      ::Beryl::Crypto::V1::XChaCha20Poly1305.new(derive_version_2_key(key, ENCRYPTION_KEY_PURPOSE))
     end
 
     private def self.derive_version_2_key(key : Bytes, purpose : String) : Bytes
-      Grant::Beryl::Crypto::V1::HKDF(Grant::Beryl::Crypto::V1::SHA256).derive_key(key, info: purpose, bytesize: 32)
+      ::Beryl::Crypto::V1::HKDF(::Beryl::Crypto::V1::SHA256).derive_key(key, info: purpose, bytesize: 32)
     end
 
     # The two keys of version 1: one HMAC-SHA256 of a fixed label each,
@@ -217,7 +217,7 @@ module Grant::Encryption
     end
 
     private def self.hmac_sha256(key : Bytes, message : Bytes) : Bytes
-      Grant::Beryl::Crypto::V1::HMAC(Grant::Beryl::Crypto::V1::SHA256).authenticate(message, key: key)
+      ::Beryl::Crypto::V1::HMAC(::Beryl::Crypto::V1::SHA256).authenticate(message, key: key)
     end
   end
 end

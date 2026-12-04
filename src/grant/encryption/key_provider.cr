@@ -1,4 +1,4 @@
-require "../vendor/beryl/crypto"
+require "beryl/crypto"
 require "base64"
 
 module Grant::Encryption
@@ -234,7 +234,7 @@ module Grant::Encryption
 
     # HKDF with SHA-256 (RFC 5869), from Beryl.
     private def self.hkdf(secret : Bytes, salt : String, info : String, length : Int32) : Bytes
-      Grant::Beryl::Crypto::V1::HKDF(Grant::Beryl::Crypto::V1::SHA256).derive_key(secret, salt: salt, info: info, bytesize: length)
+      ::Beryl::Crypto::V1::HKDF(::Beryl::Crypto::V1::SHA256).derive_key(secret, salt: salt, info: info, bytesize: length)
     end
   end
 end

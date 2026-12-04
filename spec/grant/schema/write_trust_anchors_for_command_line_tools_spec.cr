@@ -1,6 +1,6 @@
 require "../../spec_helper"
 
-private alias TrustStore = Grant::Beryl::Certificates::TrustStore
+private alias TrustStore = ::Beryl::Certificates::TrustStore
 
 private def with_ssl_cert_file(path : String?, &)
   previous = ENV["SSL_CERT_FILE"]?
@@ -34,7 +34,7 @@ private def with_three_root_bundle(&)
   end
 end
 
-private def anchors_in(path : String) : Array(Grant::Beryl::Certificates::Certificate)
+private def anchors_in(path : String) : Array(::Beryl::Certificates::Certificate)
   TrustStore.from_pem(File.read(path)).list_of_certificates
 end
 
@@ -82,7 +82,7 @@ describe Grant::Schema::WriteTrustAnchorsForCommandLineTools do
           writer = Grant::Schema::WriteTrustAnchorsForCommandLineTools.new(TrustStore.system, directory)
           path = writer.perform
           content = File.read(path)
-          File.basename(path).should eq("trust-anchors-#{Grant::Beryl::Crypto::V1::SHA256.hexdigest(content)}.pem")
+          File.basename(path).should eq("trust-anchors-#{::Beryl::Crypto::V1::SHA256.hexdigest(content)}.pem")
 
           File.touch(path, Time.utc(2020, 1, 1))
           writer.perform.should eq(path)

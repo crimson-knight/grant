@@ -1,10 +1,10 @@
-require "./vendor/decimal/mica/decimal"
-require "./vendor/decimal/mica/decimal/json"
-require "./vendor/decimal/mica/decimal/yaml"
+require "mica/decimal"
+require "mica/decimal/json"
+require "mica/decimal/yaml"
 
 module Grant
-  # An exact decimal of up to 38 digits (Mica's `Decimal128`, vendored under
-  # `Grant::Mica`). Needs no C library and no `big`, so it is always available.
+  # An exact decimal of up to 38 digits (`Mica::Decimal128`, from the `mica`
+  # shard). Needs no C library and no `big`, so it is always available.
   #
   # ```
   # class Product < Grant::Base
@@ -12,13 +12,13 @@ module Grant
   #   column price : Grant::Decimal128, precision: 12, scale: 2
   # end
   # ```
-  alias Decimal128 = Grant::Mica::Decimal128
+  alias Decimal128 = ::Mica::Decimal128
 
   # An ISO 4217 currency with its minor-unit count (Mica's `Currency`).
-  alias Currency = Grant::Mica::Currency
+  alias Currency = ::Mica::Currency
 
   # A `Decimal128` amount in one `Currency` (Mica's `Money`).
-  alias Money = Grant::Mica::Money
+  alias Money = ::Mica::Money
 
   # Raised when a value assigned to a `Grant::Decimal128` or `Grant::Money`
   # column cannot be stored exactly: it has more fractional digits than the
@@ -76,7 +76,7 @@ end
 # is the caller's choice. Grant writes a Money column as an object of the
 # plain amount text and the currency code, `{"amount": "12.30",
 # "currency": "USD"}`, and reads the same object back.
-struct Grant::Mica::Money
+struct Mica::Money
   # Reads `{"amount": …, "currency": "USD"}`. The amount may be a JSON
   # string or number (see `Decimal128.new(JSON::PullParser)`).
   def self.new(pull : ::JSON::PullParser) : Money

@@ -262,8 +262,8 @@ module Grant::Columns
     # `scale:` exactly (see `Grant::Converters::Decimal128Column`); a value
     # that does not fit raises `Grant::DecimalColumnError` instead of rounding.
     {% exact_type_name = not_nilable_type.resolve.name.stringify %}
-    {% decimal128_column = exact_type_name == "Grant::Mica::Decimal128" %}
-    {% money_column = exact_type_name == "Grant::Mica::Money" %}
+    {% decimal128_column = exact_type_name == "Mica::Decimal128" %}
+    {% money_column = exact_type_name == "Mica::Money" %}
     {% column_precision = options[:precision] %}
     {% column_scale = options[:scale] %}
     {% money_currency = nil %}
