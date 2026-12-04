@@ -20,3 +20,7 @@ bin
 # Grant's own skills in .claude/skills/ stay tracked.
 /.claude/skills/*--docs/
 /.claude/.ai-docs-info.yml
+
+# Minecart (shards-alpha) writes a local audit log here that records who ran
+# each install, so it stays out of the repository.
+/.minecart/
