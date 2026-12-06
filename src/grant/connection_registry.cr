@@ -498,6 +498,7 @@ module Grant
     private def self.register_spec(spec : ConnectionSpec, eager : Bool)
       key = spec.connection_key
       retired = [] of Grant::Adapter::Base
+      stop_replaced_monitor = false
 
       @@mutex.synchronize do
         spec = with_database_options(spec)
@@ -524,9 +525,21 @@ module Grant
           adapters.delete(key)
           @@adapters = adapters
           unlink_replica(spec, key)
+
+          # The replaced adapter's reaper and health monitor would otherwise
+          # keep running against it. A monitor's next probe reopens the pool
+          # of the adapter closed below, and nothing references that adapter
+          # any more, so not even `clear_all` could close it again. The lazy
+          # spec registers fresh ones when it materializes.
+          reapers = @@reapers.dup
+          reapers.delete(key).try(&.stop)
+          @@reapers = reapers
+          stop_replaced_monitor = true
         end
       end
 
+      # Stop the monitor before closing the adapter, so it cannot reopen it.
+      HealthMonitorRegistry.unregister(key) if stop_replaced_monitor
       retire(retired)
     end
 
