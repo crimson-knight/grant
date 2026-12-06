@@ -95,7 +95,7 @@ module Grant
       # after this method gave up waiting.
       channel = Channel(Bool).new(1)
 
-      spawn do
+      spawn_probe do
         answered = begin
           @adapter.verify!
           true
@@ -114,6 +114,23 @@ module Grant
         record_result(false, "timed out (timeout: #{@config.health_check_timeout})")
       end
     end
+
+    # Runs the probe fiber on the caller's thread under `-Dpreview_mt` so
+    # round-robin scheduling cannot strand probes on worker 0 (for example,
+    # a GUI app's main thread parked in its event loop). Under Crystal's
+    # default execution contexts, `spawn(same_thread: true)` is unsupported by
+    # `Parallel::Scheduler`, so normal `spawn` runs inside the active context.
+    {% if flag?(:preview_mt) && !flag?(:execution_context) %}
+      private def spawn_probe(&block : ->) : Nil
+        fiber = Fiber.new { block.call }
+        fiber.set_current_thread
+        fiber.enqueue
+      end
+    {% else %}
+      private def spawn_probe(&block : ->) : Nil
+        spawn { block.call }
+      end
+    {% end %}
 
     private def record_result(result : Bool, failure : String?) : Bool
       previous_health = @healthy.swap(result)
