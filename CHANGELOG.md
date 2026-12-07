@@ -13,7 +13,8 @@ later column of that row came back nil (#186). Read "Check your data" below.
 
 ### Mica and Beryl are shard dependencies, not vendored copies
 
-- Grant depends on the `mica` (0.4.0) and `beryl` (0.2.6) shards. The pinned
+- Grant depends on the `mica` (0.10.1) and `beryl` (0.2.9) shards, the
+  versions Amber v2-dev requires. The pinned
   copies under `src/grant/vendor` (Mica's deflate and decimal components as
   `Grant::Mica`, Beryl as `Grant::Beryl`), their manifests, licenses and
   hash-checking specs are removed, so an app that also uses Amber or
@@ -31,6 +32,19 @@ later column of that row came back nil (#186). Read "Check your data" below.
   "USD"}`). Mica defines none for `Money`, and `Mica::Money` is now shared
   by the whole app, so requiring grant gives every `Mica::Money` in the app
   this form.
+- From Mica 0.4.0 to 0.10.1, `mica/decimal` is unchanged, and
+  `mica/deflate` keeps its startup tables (CRC-32 and the fixed Huffman
+  codes) in read-only static storage, with the same bytes, so compressed
+  output is unchanged.
+- From Beryl 0.2.6 to 0.2.9, the PostgreSQL driver's TLS client offers the
+  post-quantum hybrid group X25519MLKEM768 first and sends an X25519 share
+  beside it, so a PostgreSQL server built on an OpenSSL without ML-KEM still
+  completes the handshake in one round trip. Each handshake flight goes out
+  in one write, and an idle connection keeps no handshake buffers. ML-DSA,
+  ML-KEM-1024 and the CNSA 2.0 profile are new and opt-in; Grant turns none
+  of them on.
+- Development dependency crystal-mysql moves to 3df54bfa (crystal-mysql#11,
+  its Beryl 0.2.9 commit).
 
 ### A NULL in a defaulted nilable column no longer cuts the row short (#186)
 
