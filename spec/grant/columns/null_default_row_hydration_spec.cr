@@ -41,6 +41,33 @@ class Issue186FullWritePost < Grant::Base
   column title : String?
 end
 
+# Writes every column on save. `priority` comes after the NULL column and has
+# its own default, which a load must not put in place of the stored value.
+class Issue186LaterDefaultPost < Grant::Base
+  connection {{ env("CURRENT_ADAPTER") || "sqlite" }}
+  table issue186_later_default_posts
+
+  partial_updates false
+
+  column id : Int64, primary: true
+  column status : String? = "draft"
+  column title : String?
+  column priority : Int32? = 5
+end
+
+# Writes every column on save. The Money column comes before the NULL column;
+# its amount and currency are composed after every column is read.
+class Issue186MoneyFirstEntry < Grant::Base
+  connection {{ env("CURRENT_ADAPTER") || "sqlite" }}
+  table issue186_money_first_entries
+
+  partial_updates false
+
+  column id : Int64, primary: true
+  column fee : Grant::Money?, precision: 10, scale: 2, currency: "USD"
+  column status : String? = "draft"
+end
+
 # One nilable column per supported scalar type, each with a default.
 class Issue186DefaultedRow < Grant::Base
   connection {{ env("CURRENT_ADAPTER") || "sqlite" }}
@@ -165,6 +192,8 @@ describe "issue #186: a NULL in a nilable column with a default" do
     Issue186FullWritePost.migrator.drop_and_create
     Issue186DefaultedRow.migrator.drop_and_create
     Issue186PlainRow.migrator.drop_and_create
+    Issue186LaterDefaultPost.migrator.drop_and_create
+    Issue186MoneyFirstEntry.migrator.drop_and_create
   end
 
   describe "the reported model" do
@@ -255,6 +284,33 @@ describe "issue #186: a NULL in a nilable column with a default" do
 
       conditions = {"status" => nil, "priority" => nil, "title" => "Hello"} of String => Issue186ExpectedValue
       issue186_count_matching_rows(Issue186FullWritePost, id, conditions).should eq(1)
+    end
+
+    it "loads a later column's stored value, not its default, and a full-row save keeps it" do
+      post = Issue186LaterDefaultPost.create!(title: "Hello", priority: 9)
+      id = post.id.not_nil!
+      issue186_set_null(Issue186LaterDefaultPost, id, ["status"])
+
+      loaded = Issue186LaterDefaultPost.find!(id)
+      {loaded.status, loaded.title, loaded.priority}.should eq({nil, "Hello", 9})
+      loaded.save!
+
+      conditions = {"status" => nil, "title" => "Hello", "priority" => 9} of String => Issue186ExpectedValue
+      issue186_count_matching_rows(Issue186LaterDefaultPost, id, conditions).should eq(1)
+    end
+
+    it "loads a Money column declared before the NULL column, and a full-row save keeps it" do
+      fee = Grant::Money.new(Grant::Decimal128.parse("12.30"), "USD")
+      entry = Issue186MoneyFirstEntry.create!(fee: fee)
+      id = entry.id.not_nil!
+      issue186_set_null(Issue186MoneyFirstEntry, id, ["status"])
+
+      loaded = Issue186MoneyFirstEntry.find!(id)
+      {loaded.fee, loaded.status}.should eq({fee, nil})
+      loaded.save!
+
+      Issue186MoneyFirstEntry.find!(id).fee.should eq(fee)
+      issue186_count_matching_rows(Issue186MoneyFirstEntry, id, {"status" => nil} of String => Issue186ExpectedValue).should eq(1)
     end
 
     it "writes the default when the application assigns it to a loaded NULL" do

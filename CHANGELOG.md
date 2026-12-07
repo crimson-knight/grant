@@ -7,15 +7,16 @@
 Grant 0.31.0 depends on the Mica and Beryl shards instead of carrying
 vendored copies, so `Grant::Mica::…` and `Grant::Beryl::…` become `Mica::…`
 and `Beryl::…`. Renaming public constants is a breaking change, so this is a
-minor release. It also fixes a row-loading bug that dates to Granite v0.19.0:
-a stored NULL in a nilable column with a default stopped the load, and every
-later column of that row came back nil (#186). Read "Check your data" below.
+minor release. Mica moves to 0.10.1 and Beryl to 0.2.9, the versions Amber
+v2-dev requires. It also fixes a row-loading bug that dates to Granite
+v0.19.0: a stored NULL in a nilable column with a default stopped the load
+of that row, and a later save could write wrong values back (#186). Read
+"Check your data" below.
 
 ### Mica and Beryl are shard dependencies, not vendored copies
 
 - Grant depends on the `mica` (0.10.1) and `beryl` (0.2.9) shards, the
-  versions Amber v2-dev requires. The pinned
-  copies under `src/grant/vendor` (Mica's deflate and decimal components as
+  versions Amber v2-dev requires. The pinned copies under `src/grant/vendor` (Mica's deflate and decimal components as
   `Grant::Mica`, Beryl as `Grant::Beryl`), their manifests, licenses and
   hash-checking specs are removed, so an app that also uses Amber or
   asset_pipeline compiles one Mica and one Beryl.
@@ -49,12 +50,17 @@ later column of that row came back nil (#186). Read "Check your data" below.
 ### A NULL in a defaulted nilable column no longer cuts the row short (#186)
 
 - Loading a row read its columns in order, and a stored NULL in a nilable
-  column with a default (`column x : T? = value`) returned early: that
-  column loaded as nil and every column declared after it was never read,
-  so those attributes came back nil too. Every column of the row is now
-  read, and the stored NULL loads as nil for plain and converter columns
-  alike. The Crystal default applies only when a new record is built, and
-  a full-row save after a load leaves the NULL in the database (#187).
+  column with a default (`column x : T? = value`) returned early. That
+  column loaded as nil, as it still does, but every column declared after
+  it was never read: each came back nil, or its own Crystal default when it
+  declares one (a stored `priority` of 9 loaded as the default 5). From
+  Grant 0.29.0, the early return also skipped the step that builds Money
+  columns, so every `Grant::Money` column of the row loaded nil, wherever
+  it is declared. Every column of the row is now read, Money columns
+  included (#187).
+- The NULL column itself loads nil as before, for plain and converter
+  columns alike. The Crystal default applies only when a new record is
+  built, and a full-row save after a load leaves the NULL in the database.
 - The bug was introduced in Granite v0.19.0 (2020-01-22) and is in every
   release since, through Grant 0.30.0. Every reader goes through the fixed
   method: `find`, `first`, `where`, `find_by`, `find_by_sql`, `raw_all`,
@@ -74,45 +80,70 @@ later column of that row came back nil (#186). Read "Check your data" below.
   process (#183).
 - New specs prove `clear_all` and `remove_connection` release every file
   handle across 40 connect-and-clear cycles (#182, #181).
-- Development dependency crystal-mysql is pinned at 1d3fc2df (0.19.0 on
-  Beryl 0.2.6), and Minecart's local audit log is no longer tracked
-  (#177, #178).
+- Minecart's local audit log is no longer tracked (#178).
 
 ### Upgrading
 
 - Run `shards update grant` (or `shards-alpha update grant`): Grant now
-  brings `mica` 0.4.0 and `beryl` 0.2.6 as dependencies. An app that also
-  depends on Mica or Beryl directly, or through Amber or asset_pipeline,
-  resolves to those same versions.
+  brings `mica` 0.10.1 and `beryl` 0.2.9 as dependencies, the versions
+  Amber v2-dev requires, so an app with Grant and Amber v2-dev resolves one
+  Mica and one Beryl. An app that pins Mica or Beryl itself moves those
+  pins to 0.10.1 and 0.2.9. Amber 2.0.0-beta.18 pins `mica` 0.4.0 and
+  `beryl` 0.2.6, so an app on that Amber release stays on Grant 0.30.0
+  until it moves to the next Amber.
 - Code that named `Grant::Mica::…` or `Grant::Beryl::…` names `Mica::…` or
   `Beryl::…` instead. `Grant::Decimal128`, `Grant::Money`,
   `Grant::Currency`, `Grant::PQ::TLSSocket` and
   `Grant::PQ::ClientCertificate::TLSContext` keep their names.
 - Every `Mica::Money` in the app serializes to JSON and YAML as
   `{"amount": "12.30", "currency": "USD"}` once grant is required.
+- The PostgreSQL driver offers X25519MLKEM768 first in its TLS handshake.
+  A server that does not support it completes the handshake with X25519,
+  so no setting changes.
 
 ### Check your data
 
-Could saved data be damaged? Yes, if a row with NULL in a defaulted nilable
-column was loaded and then saved while an affected version ran:
+Could saved data be damaged? Yes, for a model with a nilable column that
+has a default (`column x : T? = value`), if a row was loaded while that
+column was NULL and then saved while an affected version ran. Your
+`shard.lock` names the shard: `granite` (amberframework/granite) or
+`grant` (crimson-knight/grant). Both have a release numbered 0.23.4, with
+different save behavior.
 
-- Granite v0.19.0 through the Granite 0.23.x releases: `save` wrote every
-  column, so the columns after the NULL were always written back as NULL.
-- Grant 0.23.4 (2026-11-07) through 0.30.0: `save` writes only changed
-  columns, so the blanks were written back only for a model with
-  `partial_updates false`, for a model with an `Array` column read through a
-  custom converter that `detect_mutation` does not name, or when
-  application code copied or derived values from the blank attributes and
+What a load gave the app: the NULL column loaded nil, as it still does.
+Every column declared after it loaded nil, or its own Crystal default when
+it declares one. On `grant` 0.29.0 and 0.30.0, every `Grant::Money` column
+of the row also loaded nil, wherever it is declared.
+
+What a save wrote back:
+
+- `granite` v0.19.0 through v0.23.4, and `grant` tracked by branch before
+  commit c80bd86e (2026-09-29): `save` wrote every column, so every later
+  column was written back as nil (NULL) or as its default.
+- `grant` 0.23.4 through 0.30.0: `save` writes only changed columns. The
+  wrong values were written back for a model with `partial_updates false`
+  (later columns as NULL or their defaults, and on 0.29.0 and 0.30.0 every
+  Money column as NULL), for a model with an `Array` column read through a
+  custom converter that `detect_mutation` does not name, and wherever
+  application code copied or derived values from the wrong attributes and
   saved them.
+- A damaged row need not hold a NULL any more: if the app set the NULL
+  column before saving (for example `post.status = "live"; post.save`), the
+  save also wrote the wrong later values, and the row now looks ordinary.
 
 What to check:
 
-1. List your models that have a nilable column with a default
-   (`column x : T? = value`) and at least one column declared after it.
-2. In each of those tables, look for rows where that column is NULL and
-   later columns are NULL where they should hold a value, especially rows
-   whose `updated_at` moved while an affected version was running.
-3. Restore those rows from backups or audit history.
+1. List every model with a nilable column that has a default and at least
+   one column declared after it. On `grant` 0.29.0 or 0.30.0, also list
+   every model with such a column and any `Grant::Money` column, wherever
+   the Money column is declared.
+2. In each of those tables, find the rows whose `updated_at` moved while an
+   affected version ran, whether or not the defaulted column is NULL today.
+3. Compare those rows with backups or audit history: later columns that
+   are NULL where they held a value, later columns that hold their Crystal
+   default where another value was stored (a `priority` of 5 where 9 was
+   stored), and Money columns that are NULL where they held an amount.
+4. Restore the values that differ.
 
 Minimum Crystal: 1.19.0
 
