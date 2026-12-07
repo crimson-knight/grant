@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.31.0 (2026-12-07)
+
+Grant 0.31.0 depends on the Mica and Beryl shards instead of carrying
+vendored copies, so `Grant::Mica::…` and `Grant::Beryl::…` become `Mica::…`
+and `Beryl::…`. Renaming public constants is a breaking change, so this is a
+minor release. It also fixes a row-loading bug that dates to Granite v0.19.0:
+a stored NULL in a nilable column with a default stopped the load, and every
+later column of that row came back nil (#186). Read "Check your data" below.
+
 ### Mica and Beryl are shard dependencies, not vendored copies
 
 - Grant depends on the `mica` (0.4.0) and `beryl` (0.2.6) shards. The pinned
@@ -22,6 +31,76 @@
   "USD"}`). Mica defines none for `Money`, and `Mica::Money` is now shared
   by the whole app, so requiring grant gives every `Mica::Money` in the app
   this form.
+
+### A NULL in a defaulted nilable column no longer cuts the row short (#186)
+
+- Loading a row read its columns in order, and a stored NULL in a nilable
+  column with a default (`column x : T? = value`) returned early: that
+  column loaded as nil and every column declared after it was never read,
+  so those attributes came back nil too. Every column of the row is now
+  read, and the stored NULL loads as nil for plain and converter columns
+  alike. The Crystal default applies only when a new record is built, and
+  a full-row save after a load leaves the NULL in the database (#187).
+- The bug was introduced in Granite v0.19.0 (2020-01-22) and is in every
+  release since, through Grant 0.30.0. Every reader goes through the fixed
+  method: `find`, `first`, `where`, `find_by`, `find_by_sql`, `raw_all`,
+  select subsets, `reload`, eager loading, `find_each` and single-table
+  inheritance.
+
+### Connections
+
+- Health-check probes stay on the calling thread under `-Dpreview_mt`, so an
+  app whose main thread stays in a GUI event loop (such as macOS
+  `[NSApp run]`) no longer sees false probe timeouts and stranded fibers
+  (#180, #173).
+- Registering a lazy `url_provider:` connection over an open one now stops
+  the replaced connection's health monitor and pool reaper, inside the
+  registry lock, before closing it. Before, the old monitor reopened the
+  closed pool and leaked it with its file handles for the life of the
+  process (#183).
+- New specs prove `clear_all` and `remove_connection` release every file
+  handle across 40 connect-and-clear cycles (#182, #181).
+- Development dependency crystal-mysql is pinned at 1d3fc2df (0.19.0 on
+  Beryl 0.2.6), and Minecart's local audit log is no longer tracked
+  (#177, #178).
+
+### Upgrading
+
+- Run `shards update grant` (or `shards-alpha update grant`): Grant now
+  brings `mica` 0.4.0 and `beryl` 0.2.6 as dependencies. An app that also
+  depends on Mica or Beryl directly, or through Amber or asset_pipeline,
+  resolves to those same versions.
+- Code that named `Grant::Mica::…` or `Grant::Beryl::…` names `Mica::…` or
+  `Beryl::…` instead. `Grant::Decimal128`, `Grant::Money`,
+  `Grant::Currency`, `Grant::PQ::TLSSocket` and
+  `Grant::PQ::ClientCertificate::TLSContext` keep their names.
+- Every `Mica::Money` in the app serializes to JSON and YAML as
+  `{"amount": "12.30", "currency": "USD"}` once grant is required.
+
+### Check your data
+
+Could saved data be damaged? Yes, if a row with NULL in a defaulted nilable
+column was loaded and then saved while an affected version ran:
+
+- Granite v0.19.0 through the Granite 0.23.x releases: `save` wrote every
+  column, so the columns after the NULL were always written back as NULL.
+- Grant 0.23.4 (2026-11-07) through 0.30.0: `save` writes only changed
+  columns, so the blanks were written back only for a model with
+  `partial_updates false`, for a model with an `Array` column read through a
+  custom converter that `detect_mutation` does not name, or when
+  application code copied or derived values from the blank attributes and
+  saved them.
+
+What to check:
+
+1. List your models that have a nilable column with a default
+   (`column x : T? = value`) and at least one column declared after it.
+2. In each of those tables, look for rows where that column is NULL and
+   later columns are NULL where they should hold a value, especially rows
+   whose `updated_at` moved while an affected version was running.
+3. Restore those rows from backups or audit history.
+
+Minimum Crystal: 1.19.0
 
 ## 0.30.0 (2026-11-29)
 
