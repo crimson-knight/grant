@@ -21,7 +21,8 @@ describe Grant::ConnectionRegistry do
         adapter: Grant::Adapter::Sqlite,
         url: "sqlite3:#{first_path}",
         role: :primary,
-        health_check_interval: 50.milliseconds
+        health_check_interval: 50.milliseconds,
+        idle_timeout: 50.milliseconds
       )
       replaced = Grant::ConnectionRegistry.get_adapter("reregister", :primary)
       replaced.database.scalar("SELECT 1")
@@ -31,14 +32,22 @@ describe Grant::ConnectionRegistry do
         adapter: Grant::Adapter::Sqlite,
         url_provider: -> { "sqlite3:#{second_path}" },
         role: :primary,
-        health_check_interval: 50.milliseconds
+        health_check_interval: 50.milliseconds,
+        idle_timeout: 50.milliseconds
       )
 
-      # Six monitor intervals: a monitor still attached to the old adapter
-      # would have probed it, and reopened its pool, several times by now.
-      sleep 300.milliseconds
+      # A monitor still attached to the old adapter reopens its pool on its
+      # next probe (every 50 ms here). Watch for a full second, so a slow runner
+      # cannot let a regression through. The idle timeout starts a reaper too,
+      # so the replacement path runs with one; a reaper never opens a pool, so
+      # this check cannot see one left running.
+      reopened = false
+      20.times do
+        sleep 50.milliseconds
+        reopened ||= replaced.connected?
+      end
 
-      replaced.connected?.should be_false
+      reopened.should be_false
     ensure
       Grant::HealthMonitor.test_mode = true
       Grant::ConnectionRegistry.clear_all

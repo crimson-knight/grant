@@ -498,7 +498,6 @@ module Grant
     private def self.register_spec(spec : ConnectionSpec, eager : Bool)
       key = spec.connection_key
       retired = [] of Grant::Adapter::Base
-      stop_replaced_monitor = false
 
       @@mutex.synchronize do
         spec = with_database_options(spec)
@@ -534,12 +533,16 @@ module Grant
           reapers = @@reapers.dup
           reapers.delete(key).try(&.stop)
           @@reapers = reapers
-          stop_replaced_monitor = true
+
+          # Inside the lock, like `materialize_adapter`'s `register`: after the
+          # lock is released another fiber's `get_adapter` may materialize the
+          # lazy spec and register its new monitor under this same key, which
+          # an unregister here would then remove. It also runs before
+          # `retire` below, so the old monitor cannot reopen the closed pool.
+          HealthMonitorRegistry.unregister(key)
         end
       end
 
-      # Stop the monitor before closing the adapter, so it cannot reopen it.
-      HealthMonitorRegistry.unregister(key) if stop_replaced_monitor
       retire(retired)
     end
 
