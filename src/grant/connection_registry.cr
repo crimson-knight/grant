@@ -524,6 +524,22 @@ module Grant
           adapters.delete(key)
           @@adapters = adapters
           unlink_replica(spec, key)
+
+          # The replaced adapter's reaper and health monitor would otherwise
+          # keep running against it. A monitor's next probe reopens the pool
+          # of the adapter closed below, and nothing references that adapter
+          # any more, so not even `clear_all` could close it again. The lazy
+          # spec registers fresh ones when it materializes.
+          reapers = @@reapers.dup
+          reapers.delete(key).try(&.stop)
+          @@reapers = reapers
+
+          # Inside the lock, like `materialize_adapter`'s `register`: after the
+          # lock is released another fiber's `get_adapter` may materialize the
+          # lazy spec and register its new monitor under this same key, which
+          # an unregister here would then remove. It also runs before
+          # `retire` below, so the old monitor cannot reopen the closed pool.
+          HealthMonitorRegistry.unregister(key)
         end
       end
 
