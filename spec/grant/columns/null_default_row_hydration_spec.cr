@@ -75,6 +75,9 @@ class Issue186PlainRow < Grant::Base
   column time_value : Time?
 end
 
+# A stored value a spec expects to read back with raw SQL; nil means NULL.
+alias Issue186ExpectedValue = (String | Int32)?
+
 ISSUE186_STORED_TIME = Time.utc(2024, 5, 6, 7, 8, 9)
 
 # The value each matrix column holds before one of them is set to NULL.
@@ -127,7 +130,7 @@ end
 
 # Counts the rows with *id* whose stored values match *conditions* (column name
 # to expected value, nil meaning NULL), read straight from the database.
-private def issue186_count_matching_rows(model_class, id : Int64, conditions : Hash(String, String | Int32 | Nil)) : Int64
+private def issue186_count_matching_rows(model_class, id : Int64, conditions : Hash(String, Issue186ExpectedValue)) : Int64
   list_of_tests = conditions.map do |column_name, expected|
     quoted_column = model_class.quote(column_name)
     if expected.nil?
@@ -237,7 +240,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
 
       Issue186Post.find!(id).save!
 
-      conditions = {"status" => nil, "title" => "Hello", "author_id" => author.id.not_nil!.to_i32} of String => String | Int32 | Nil
+      conditions = {"status" => nil, "title" => "Hello", "author_id" => author.id.not_nil!.to_i32} of String => Issue186ExpectedValue
       issue186_count_matching_rows(Issue186Post, id, conditions).should eq(1)
     end
 
@@ -250,7 +253,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
       {loaded.status, loaded.priority, loaded.title}.should eq({nil, nil, "Hello"})
       loaded.save!
 
-      conditions = {"status" => nil, "priority" => nil, "title" => "Hello"} of String => String | Int32 | Nil
+      conditions = {"status" => nil, "priority" => nil, "title" => "Hello"} of String => Issue186ExpectedValue
       issue186_count_matching_rows(Issue186FullWritePost, id, conditions).should eq(1)
     end
 
@@ -261,7 +264,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
       loaded.status = "draft"
       loaded.save!
 
-      conditions = {"status" => "draft", "title" => "Hello"} of String => String | Int32 | Nil
+      conditions = {"status" => "draft", "title" => "Hello"} of String => Issue186ExpectedValue
       issue186_count_matching_rows(Issue186Post, id, conditions).should eq(1)
     end
 
@@ -271,7 +274,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
       {fresh.status, fresh.priority}.should eq({"draft", 5_i16})
 
       created = Issue186FullWritePost.create!(title: "Hello")
-      conditions = {"status" => "draft", "priority" => 5, "title" => "Hello"} of String => String | Int32 | Nil
+      conditions = {"status" => "draft", "priority" => 5, "title" => "Hello"} of String => Issue186ExpectedValue
       issue186_count_matching_rows(Issue186FullWritePost, created.id.not_nil!, conditions).should eq(1)
     end
   end
