@@ -177,19 +177,10 @@ module Grant::Columns
             {% elsif ann[:converter] %}
               @{{column.id}} = {{ann[:converter]}}.from_rs result
             {% else %}
-              value = Grant::Type.from_rs(result, {{ann[:nilable] ? column.type : column.type.union_types.reject { |t| t == Nil }.first}}, plan.adapter)
-              {% if column.has_default_value? && !column.default_value.nil? %}
-                # A NULL in a column with a default loads as that default. Each
-                # branch assigns and falls through, so the loop goes on to read
-                # every later column of the row (issue #186).
-                if value.nil?
-                  @{{column.id}} = {{column.default_value}}
-                else
-                  @{{column.id}} = value
-                end
-              {% else %}
-                @{{column.id}} = value
-              {% end %}
+              # A stored NULL loads as nil, even in a column with a default: the
+              # default initializes new records only. Every branch assigns and
+              # falls through, so the loop reads each later column (issue #186).
+              @{{column.id}} = Grant::Type.from_rs(result, {{ann[:nilable] ? column.type : column.type.union_types.reject { |t| t == Nil }.first}}, plan.adapter)
             {% end %}
         {% end %}
         else

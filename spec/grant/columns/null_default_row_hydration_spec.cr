@@ -1,8 +1,10 @@
 require "../../spec_helper"
 
 # Issue #186: a NULL in a nilable column that declares a default made the row
-# reader return early, so that column and every column after it loaded as nil.
-# These specs read rows back through the public API and assert every column.
+# reader return early, so every column after it loaded as nil. A stored NULL
+# loads as nil (a default initializes new records only), and every later column
+# loads its stored value. These specs read rows back through the public API and
+# assert every column.
 
 class Issue186Author < Grant::Base
   connection {{ env("CURRENT_ADAPTER") || "sqlite" }}
@@ -25,7 +27,8 @@ class Issue186Post < Grant::Base
   column author_id : Int64?
 end
 
-# Writes every column on save, so a column blanked on load would be written back.
+# Writes every column on save, so whatever a load leaves in a column is written
+# back. `priority` is read through a converter (Int16).
 class Issue186FullWritePost < Grant::Base
   connection {{ env("CURRENT_ADAPTER") || "sqlite" }}
   table issue186_full_write_posts
@@ -34,6 +37,7 @@ class Issue186FullWritePost < Grant::Base
 
   column id : Int64, primary: true
   column status : String? = "draft"
+  column priority : Int16? = 5
   column title : String?
 end
 
@@ -50,11 +54,11 @@ class Issue186DefaultedRow < Grant::Base
   column float32_value : Float32? = 2.5
   column true_flag : Bool? = true
   column false_flag : Bool? = false
-  column small_value : Int16? = 3 # read through a converter: NULL loads as nil
+  column small_value : Int16? = 3 # read through a converter
   column time_value : Time? = Time.utc(2020, 1, 1)
 end
 
-# The same columns with no defaults: a NULL loads as nil.
+# The same columns with no defaults.
 class Issue186PlainRow < Grant::Base
   connection {{ env("CURRENT_ADAPTER") || "sqlite" }}
   table issue186_plain_rows
@@ -86,7 +90,7 @@ ISSUE186_STORED_VALUES = {
   "time_value"    => ISSUE186_STORED_TIME,
 } of String => Grant::Columns::Type
 
-# The value a NULL in each matrix column loads as on the defaulted model.
+# The value each column of a new defaulted record starts with.
 ISSUE186_DEFAULT_VALUES = {
   "text_value"    => "fallback",
   "int32_value"   => 7,
@@ -95,7 +99,7 @@ ISSUE186_DEFAULT_VALUES = {
   "float32_value" => 2.5_f32,
   "true_flag"     => true,
   "false_flag"    => false,
-  "small_value"   => nil, # a converter-read column (Int16) loads NULL as nil, as it always has
+  "small_value"   => 3_i16,
   "time_value"    => Time.utc(2020, 1, 1),
 } of String => Grant::Columns::Type
 
@@ -121,10 +125,22 @@ private def issue186_set_null(model_class, id : Int64, columns : Array(String)) 
     "UPDATE #{model_class.quoted_table_name} SET #{assignments} WHERE #{model_class.quote("id")} = #{id}")
 end
 
-private def issue186_read_status_and_title(model_class, id : Int64) : Tuple(String?, String?)
-  sql = "SELECT #{model_class.quote("status")}, #{model_class.quote("title")} FROM #{model_class.quoted_table_name} WHERE #{model_class.quote("id")} = #{id}"
+# Counts the rows with *id* whose stored values match *conditions* (column name
+# to expected value, nil meaning NULL), read straight from the database.
+private def issue186_count_matching_rows(model_class, id : Int64, conditions : Hash(String, String | Int32 | Nil)) : Int64
+  list_of_tests = conditions.map do |column_name, expected|
+    quoted_column = model_class.quote(column_name)
+    if expected.nil?
+      "#{quoted_column} IS NULL"
+    elsif expected.is_a?(String)
+      "#{quoted_column} = '#{expected}'"
+    else
+      "#{quoted_column} = #{expected}"
+    end
+  end
+  sql = "SELECT COUNT(*) FROM #{model_class.quoted_table_name} WHERE #{model_class.quote("id")} = #{id} AND #{list_of_tests.join(" AND ")}"
   model_class.adapter.open do |db|
-    db.query_one(sql, as: {String?, String?})
+    db.query_one(sql, as: Int64)
   end
 end
 
@@ -135,7 +151,7 @@ private def issue186_insert_reported_row(title : String, author_id : Int64? = ni
 end
 
 private def issue186_assert_reported_row(post : Issue186Post, title : String) : Nil
-  post.status.should eq("draft")
+  post.status.should be_nil
   post.title.should eq(title)
 end
 
@@ -149,7 +165,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
   end
 
   describe "the reported model" do
-    it "loads the default and every later column through first!" do
+    it "loads nil there and every later column through first!" do
       author = Issue186Author.create!(pen_name: "Ana")
       id = issue186_insert_reported_row("Hello", author.id)
 
@@ -199,7 +215,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
       loaded_author = Issue186Author.includes(:posts).where(id: author.id).select.first
       list_of_posts = loaded_author.posts.to_a.sort_by!(&.id.not_nil!)
       list_of_posts.map(&.title).should eq(["First", "Second"])
-      list_of_posts.map(&.status).should eq(["draft", "draft"])
+      list_of_posts.map(&.status).should eq([nil, nil])
       list_of_posts.map(&.author_id).should eq([author.id, author.id])
     end
 
@@ -209,37 +225,67 @@ describe "issue #186: a NULL in a nilable column with a default" do
 
       list_of_titles = [] of String?
       Issue186Post.find_each(batch_size: 1) do |post|
-        post.status.should eq("draft")
+        post.status.should be_nil
         list_of_titles << post.title
       end
       list_of_titles.should eq(["First", "Second"])
     end
 
-    it "keeps a loaded row's stored values when a model with partial updates saves it" do
+    it "keeps the stored NULL and every other column when a model with partial updates saves a loaded row" do
+      author = Issue186Author.create!(pen_name: "Ana")
+      id = issue186_insert_reported_row("Hello", author.id)
+
+      Issue186Post.find!(id).save!
+
+      conditions = {"status" => nil, "title" => "Hello", "author_id" => author.id.not_nil!.to_i32} of String => String | Int32 | Nil
+      issue186_count_matching_rows(Issue186Post, id, conditions).should eq(1)
+    end
+
+    it "keeps the stored NULLs and every other column when a model that writes every column saves a loaded row" do
+      post = Issue186FullWritePost.create!(title: "Hello")
+      id = post.id.not_nil!
+      issue186_set_null(Issue186FullWritePost, id, ["status", "priority"])
+
+      loaded = Issue186FullWritePost.find!(id)
+      {loaded.status, loaded.priority, loaded.title}.should eq({nil, nil, "Hello"})
+      loaded.save!
+
+      conditions = {"status" => nil, "priority" => nil, "title" => "Hello"} of String => String | Int32 | Nil
+      issue186_count_matching_rows(Issue186FullWritePost, id, conditions).should eq(1)
+    end
+
+    it "writes the default when the application assigns it to a loaded NULL" do
       id = issue186_insert_reported_row("Hello")
 
       loaded = Issue186Post.find!(id)
+      loaded.status = "draft"
       loaded.save!
 
-      issue186_read_status_and_title(Issue186Post, id).should eq({nil, "Hello"})
+      conditions = {"status" => "draft", "title" => "Hello"} of String => String | Int32 | Nil
+      issue186_count_matching_rows(Issue186Post, id, conditions).should eq(1)
     end
 
-    it "keeps a loaded row's stored values when a model that writes every column saves it" do
-      post = Issue186FullWritePost.create!(title: "Hello")
-      id = post.id.not_nil!
-      issue186_set_null(Issue186FullWritePost, id, ["status"])
+    it "gives a new record the default for plain and converter columns" do
+      Issue186Post.new.status.should eq("draft")
+      fresh = Issue186FullWritePost.new
+      {fresh.status, fresh.priority}.should eq({"draft", 5_i16})
 
-      loaded = Issue186FullWritePost.find!(id)
-      loaded.title.should eq("Hello")
-      loaded.save!
-
-      issue186_read_status_and_title(Issue186FullWritePost, id)[1].should eq("Hello")
+      created = Issue186FullWritePost.create!(title: "Hello")
+      conditions = {"status" => "draft", "priority" => 5, "title" => "Hello"} of String => String | Int32 | Nil
+      issue186_count_matching_rows(Issue186FullWritePost, created.id.not_nil!, conditions).should eq(1)
     end
   end
 
   describe "the column matrix" do
     column_names = ISSUE186_STORED_VALUES.keys
     positions = {"first" => column_names.first, "middle" => column_names[column_names.size // 2], "last" => column_names.last}
+
+    it "starts a new record with every default" do
+      fresh = Issue186DefaultedRow.new
+      column_names.each do |column_name|
+        {column_name, fresh.read_attribute(column_name)}.should eq({column_name, ISSUE186_DEFAULT_VALUES[column_name]})
+      end
+    end
 
     column_names.each do |null_column|
       position_label = positions.key_for?(null_column).try { |label| " (#{label} column)" } || ""
@@ -251,7 +297,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
         loaded = Issue186DefaultedRow.find!(row.id)
         loaded.id.should eq(row.id)
         column_names.each do |column_name|
-          expected = column_name == null_column ? ISSUE186_DEFAULT_VALUES[column_name] : ISSUE186_STORED_VALUES[column_name]
+          expected = column_name == null_column ? nil : ISSUE186_STORED_VALUES[column_name]
           {column_name, loaded.read_attribute(column_name)}.should eq({column_name, expected})
         end
       end
@@ -276,7 +322,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
 
       loaded = Issue186DefaultedRow.find!(row.id)
       column_names.each do |column_name|
-        expected = chosen_columns.includes?(column_name) ? ISSUE186_DEFAULT_VALUES[column_name] : ISSUE186_STORED_VALUES[column_name]
+        expected = chosen_columns.includes?(column_name) ? nil : ISSUE186_STORED_VALUES[column_name]
         {column_name, loaded.read_attribute(column_name)}.should eq({column_name, expected})
       end
     end
@@ -292,7 +338,7 @@ describe "issue #186: a NULL in a nilable column with a default" do
       loaded_rows.map(&.id).should eq(list_of_ids)
       loaded_rows.each_with_index do |loaded, row_index|
         column_names.each do |column_name|
-          expected = column_name == column_names[row_index] ? ISSUE186_DEFAULT_VALUES[column_name] : ISSUE186_STORED_VALUES[column_name]
+          expected = column_name == column_names[row_index] ? nil : ISSUE186_STORED_VALUES[column_name]
           {loaded.id, column_name, loaded.read_attribute(column_name)}.should eq({loaded.id, column_name, expected})
         end
       end
