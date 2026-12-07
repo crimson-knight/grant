@@ -174,18 +174,13 @@ module Grant::Columns
             {% if ann[:money] %}
               loaded_amount_{{column.id}} = Grant::Converters::Decimal128Column({{ann[:precision]}}, {{ann[:scale]}}).from_rs(result)
               amount_was_read_{{column.id}} = true
+            {% elsif ann[:converter] %}
+              @{{column.id}} = {{ann[:converter]}}.from_rs result
             {% else %}
-            @{{column.id}} = {% if ann[:converter] %}
-              {{ann[:converter]}}.from_rs result
-            {% else %}
-              value = Grant::Type.from_rs(result, {{ann[:nilable] ? column.type : column.type.union_types.reject { |t| t == Nil }.first}}, plan.adapter)
-
-              {% if column.has_default_value? && !column.default_value.nil? %}
-                return {{column.default_value}} if value.nil?
-              {% end %}
-
-              value
-            {% end %}
+              # A stored NULL loads as nil, even in a column with a default: the
+              # default initializes new records only. Every branch assigns and
+              # falls through, so the loop reads each later column (issue #186).
+              @{{column.id}} = Grant::Type.from_rs(result, {{ann[:nilable] ? column.type : column.type.union_types.reject { |t| t == Nil }.first}}, plan.adapter)
             {% end %}
         {% end %}
         else
