@@ -22,10 +22,16 @@ module Grant
     def initialize(@adapter : Grant::Adapter::Base, @config : ConnectionRegistry::ConnectionSpec)
     end
 
-    def start
+    # Starts the background health-check timer fiber. Under `-Dpreview_mt`,
+    # schedules the timer on a background `CRYSTAL-MT-*` worker thread rather
+    # than worker 0 (the main thread) so a GUI event loop parked on the main
+    # thread cannot stall probes; apps on Crystal 1.21+ with a main-thread GUI
+    # loop should prefer Crystal's default execution contexts over deprecated
+    # `-Dpreview_mt`.
+    def start : Nil
       return if @@test_mode || @running.swap(true)
 
-      @check_fiber = spawn do
+      @check_fiber = spawn_timer do
         loop do
           select
           when @stop_signal.receive
@@ -115,20 +121,57 @@ module Grant
       end
     end
 
-    # Runs the probe fiber on the caller's thread under `-Dpreview_mt` so
-    # round-robin scheduling cannot strand probes on worker 0 (for example,
-    # a GUI app's main thread parked in its event loop). Under Crystal's
-    # default execution contexts, `spawn(same_thread: true)` is unsupported by
-    # `Parallel::Scheduler`, so normal `spawn` runs inside the active context.
     {% if flag?(:preview_mt) && !flag?(:execution_context) %}
+      @@next_worker_index = Atomic(UInt64).new(0_u64)
+
+      # Picks a non-main `-Dpreview_mt` scheduler worker (`CRYSTAL-MT-*`) in
+      # round-robin order so timer fibers avoid worker 0 (the main thread).
+      # Returns `nil` when `CRYSTAL_WORKERS=1` leaves only the main thread.
+      private def pick_background_worker_thread : Thread?
+        workers = [] of Thread
+        Thread.each do |thread|
+          if thread.name.try(&.starts_with?("CRYSTAL-MT-")) && thread.scheduler?
+            workers << thread
+          end
+        end
+        return nil if workers.empty?
+
+        index = @@next_worker_index.add(1_u64)
+        workers[(index % workers.size).to_i]
+      end
+
+      # Starts the background timer fiber on a worker thread rather than
+      # worker 0 (the main thread) under `-Dpreview_mt`, falling back to
+      # `spawn` when `CRYSTAL_WORKERS=1` leaves only the main thread.
+      private def spawn_timer(&block : ->) : Fiber
+        if target = pick_background_worker_thread
+          fiber = Fiber.new(&block)
+          fiber.set_current_thread(target)
+          fiber.enqueue
+          fiber
+        else
+          spawn(&block)
+        end
+      end
+
+      # Runs the probe fiber on the caller's thread under `-Dpreview_mt` so
+      # round-robin scheduling cannot strand probes on worker 0 (for example,
+      # a GUI app's main thread parked in its event loop). Under Crystal's
+      # default execution contexts, `spawn(same_thread: true)` is unsupported
+      # by `Parallel::Scheduler`, so normal `spawn` runs inside the active
+      # context.
       private def spawn_probe(&block : ->) : Nil
-        fiber = Fiber.new { block.call }
+        fiber = Fiber.new(&block)
         fiber.set_current_thread
         fiber.enqueue
       end
     {% else %}
+      private def spawn_timer(&block : ->) : Fiber
+        spawn(&block)
+      end
+
       private def spawn_probe(&block : ->) : Nil
-        spawn { block.call }
+        spawn(&block)
       end
     {% end %}
 

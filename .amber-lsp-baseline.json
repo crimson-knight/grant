@@ -652,7 +652,7 @@
     },
     "src/grant/health_monitor.cr": {
       "library/public-method-has-spec": 3,
-      "library/public-return-type": 5,
+      "library/public-return-type": 4,
       "library/swallowed-rescue": 1
     },
     "src/grant/i18n.cr": {
