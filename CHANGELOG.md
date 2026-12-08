@@ -18,6 +18,14 @@ Grant moves to crystal-db 0.15.0 (#196).
   `Engine::Database#sqlite_version`.
 - Development dependency crystal-mysql moves to 0.22.0, which implements the
   same three methods for MySQL and MariaDB.
+- **`HealthMonitor#start` avoids the main thread under `-Dpreview_mt`, and CI
+  runs the `-Dpreview_mt` health monitor specs (#184).** Under `-Dpreview_mt`
+  with multiple workers, `HealthMonitor#start` now schedules timer fibers onto
+  background `CRYSTAL-MT-*` worker threads in round-robin order instead of
+  landing on worker 0 (the main thread), falling back cleanly to `spawn` when
+  `CRYSTAL_WORKERS=1`. Added a `preview-mt-health-spec` job to
+  `.github/workflows/spec.yml` running `spec/grant/connection/health_recovery_spec.cr`
+  under `-Dpreview_mt` with `CRYSTAL_WORKERS=4` and `CRYSTAL_WORKERS=1`.
 
 ### Upgrading
 
