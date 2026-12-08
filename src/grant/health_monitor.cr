@@ -12,42 +12,63 @@ module Grant
     @config : ConnectionRegistry::ConnectionSpec
     @healthy : Atomic(Bool) = Atomic(Bool).new(true)
     @last_check_timestamp : Atomic(Int64) = Atomic(Int64).new(Time.utc.to_unix)
+    @lifecycle_mutex = Mutex.new
     @check_fiber : Fiber?
     @running : Atomic(Bool) = Atomic(Bool).new(false)
+    # Incremented on every `stop` so a background probe queued before `stop`
+    # skips probing even if the monitor is later restarted.
+    @stop_epoch : Atomic(UInt64) = Atomic(UInt64).new(0_u64)
     # True while a probe fiber is still working. At most one probe runs per
     # monitor, so an outage cannot pile up blocked fibers.
     @probing : Atomic(Bool) = Atomic(Bool).new(false)
-    @stop_signal = Channel(Nil).new(1)
+    # Per-generation unbuffered channel closed by `stop` to wake both the timer
+    # sleep and any in-progress `check_health` wait immediately.
+    @stop_signal : Channel(Nil)? = nil
 
     def initialize(@adapter : Grant::Adapter::Base, @config : ConnectionRegistry::ConnectionSpec)
     end
 
-    def start
-      return if @@test_mode || @running.swap(true)
+    # Starts background health probes for `@adapter` unless `@@test_mode` is
+    # enabled, `@adapter` is retired, or monitoring is already running.
+    def start : Nil
+      started = @lifecycle_mutex.synchronize do
+        next false if @@test_mode || @adapter.retired? || @running.get
 
-      @check_fiber = spawn do
-        loop do
-          select
-          when @stop_signal.receive
-            break
-          when timeout(@config.health_check_interval)
-            break unless @running.get
-            check_health
+        @running.set(true)
+        start_epoch = @stop_epoch.get
+        stop_signal = Channel(Nil).new
+        @stop_signal = stop_signal
+        @check_fiber = spawn do
+          loop do
+            select
+            when stop_signal.receive?
+              break
+            when timeout(@config.health_check_interval)
+              break if @adapter.retired? || !@running.get || @stop_epoch.get != start_epoch
+              check_health(from_background: true, expected_epoch: start_epoch, stop_signal: stop_signal)
+            end
           end
         end
+        true
       end
 
-      Log.debug { "Started health monitoring for #{@adapter.name}" }
+      Log.debug { "Started health monitoring for #{@adapter.name}" } if started
     end
 
-    def stop
-      return unless @running.swap(false)
-
-      select
-      when @stop_signal.send(nil)
-      else
+    # Stops background health probes and closes the active stop signal so the
+    # timer fiber and any in-progress `check_health` wait wake immediately.
+    def stop : Nil
+      stopped = @lifecycle_mutex.synchronize do
+        @stop_epoch.add(1_u64)
+        was_running = @running.swap(false)
+        if signal = @stop_signal
+          @stop_signal = nil
+          signal.close
+        end
+        was_running
       end
-      Log.debug { "Stopped health monitoring for #{@adapter.name}" }
+
+      Log.debug { "Stopped health monitoring for #{@adapter.name}" } if stopped
     end
 
     def healthy? : Bool
@@ -58,11 +79,8 @@ module Grant
     # `stop` it turns false once that fiber has woken and returned, and from
     # then on the monitor sends no more probes.
     def monitoring? : Bool
-      if fiber = @check_fiber
-        !fiber.dead?
-      else
-        false
-      end
+      fiber = @lifecycle_mutex.synchronize { @check_fiber }
+      fiber ? !fiber.dead? : false
     end
 
     def last_check_time : Time
@@ -81,38 +99,89 @@ module Grant
       raise Grant::ConnectionFailed.new("Connection #{@adapter.name} failed its health check")
     end
 
-    private def check_health : Bool
+    private def check_health(from_background : Bool = false, expected_epoch : UInt64? = nil, stop_signal : Channel(Nil)? = nil) : Bool
+      return false if probe_cancelled?(from_background, expected_epoch)
       Log.trace { "Checking health for #{@adapter.name}" }
 
       # A probe from an earlier check is still stuck: the connection is
       # unresponsive, and starting another fiber would only add to the pile.
       if @probing.swap(true)
+        return false if probe_cancelled?(from_background, expected_epoch)
         record_result(false, "previous health check still running")
         return false
       end
 
       # Buffered so the probe fiber can always deliver its answer and exit, even
-      # after this method gave up waiting.
-      channel = Channel(Bool).new(1)
+      # after this method gave up waiting. `nil` means the probe was skipped
+      # because the monitor was stopped or its adapter retired before probing.
+      channel = Channel(Bool?).new(1)
 
       spawn_probe do
-        answered = begin
-          @adapter.verify!
-          true
+        answered : Bool? = nil
+        probed = false
+        begin
+          unless probe_cancelled?(from_background, expected_epoch)
+            probed = true
+            @adapter.verify!
+            answered = true
+          end
         rescue ex
           Log.warn { "Health check query failed for #{@adapter.name}: #{ex.message}" }
-          false
+          answered = false
+        ensure
+          begin
+            disconnect_retired_adapter if probed
+          ensure
+            @probing.set(false)
+            channel.send(answered)
+          end
         end
-        @probing.set(false)
-        channel.send(answered)
       end
 
-      select
-      when result = channel.receive
-        record_result(result, nil)
-      when timeout(@config.health_check_timeout)
-        record_result(false, "timed out (timeout: #{@config.health_check_timeout})")
+      await_probe_result(channel, from_background, expected_epoch, stop_signal)
+    end
+
+    private def await_probe_result(channel : Channel(Bool?), from_background : Bool, expected_epoch : UInt64?, stop_signal : Channel(Nil)?) : Bool
+      if stop_signal
+        select
+        when result = channel.receive
+          record_probe_outcome(result, from_background, expected_epoch)
+        when stop_signal.receive?
+          false
+        when timeout(@config.health_check_timeout)
+          record_probe_timeout(from_background, expected_epoch)
+        end
+      else
+        select
+        when result = channel.receive
+          record_probe_outcome(result, from_background, expected_epoch)
+        when timeout(@config.health_check_timeout)
+          record_probe_timeout(from_background, expected_epoch)
+        end
       end
+    end
+
+    private def record_probe_outcome(result : Bool?, from_background : Bool, expected_epoch : UInt64?) : Bool
+      return false if result.nil? || probe_cancelled?(from_background, expected_epoch)
+      record_result(result, nil)
+    end
+
+    private def record_probe_timeout(from_background : Bool, expected_epoch : UInt64?) : Bool
+      return false if probe_cancelled?(from_background, expected_epoch)
+      record_result(false, "timed out (timeout: #{@config.health_check_timeout})")
+    end
+
+    private def probe_cancelled?(from_background : Bool, expected_epoch : UInt64?) : Bool
+      return true if @adapter.retired?
+      return false unless from_background
+      !@running.get || (!expected_epoch.nil? && @stop_epoch.get != expected_epoch)
+    end
+
+    private def disconnect_retired_adapter : Nil
+      return unless @adapter.retired?
+      @adapter.disconnect!
+    rescue ex : IO::Error | DB::Error | Grant::ErrorBase
+      Log.warn { "Failed to close retired adapter #{@adapter.name} after in-flight health probe: #{ex.message}" }
     end
 
     # Runs the probe fiber on the caller's thread under `-Dpreview_mt` so

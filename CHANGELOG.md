@@ -18,6 +18,18 @@ Grant moves to crystal-db 0.15.0 (#196).
   `Engine::Database#sqlite_version`.
 - Development dependency crystal-mysql moves to 0.22.0, which implements the
   same three methods for MySQL and MariaDB.
+- **In-flight health probes cannot leave retired pools open, and lazy
+  re-registration stops its `PoolReaper` under spec (#185).** Added
+  `Grant::Adapter::Base#mark_retired!` and `#retired?`, marked retired adapters
+  inside `Grant::ConnectionRegistry`'s lock on `clear_all`, `remove_connection`,
+  and connection replacement (and moved `HealthMonitorRegistry.unregister` and
+  `.clear` inside the lock so concurrent replacements cannot race), and updated
+  `Grant::HealthMonitor` with a synchronized per-generation stop channel and
+  post-probe cleanup so an already-in-flight probe closes any pool it reopened
+  once `verify!` returns (even across an intervening `configure_database`),
+  while leaving live adapters untouched. Added deterministic in-flight probe
+  teardown specs and a `PoolReaper` sweep-counting spec for lazy
+  re-registration.
 
 ### Upgrading
 

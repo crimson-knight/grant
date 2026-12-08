@@ -41,6 +41,10 @@ abstract class Grant::Adapter::Base
   @active_checkouts = Atomic(Int32).new(0)
   @waiting_checkouts = Atomic(Int32).new(0)
   @last_used_ticks = Atomic(Int64).new(Grant::Adapter::PoolSupport.ticks)
+  # Set when `Grant::ConnectionRegistry` permanently retires this adapter on
+  # replacement, removal, or `clear_all`, so any in-flight background health
+  # probe closes any pool it reopened once `verify!` returns.
+  @retired = Atomic(Bool).new(false)
 
   private SQL_KEYWORDS = Set(String).new(%w[
     ALTER AND ANY AS ASC COLUMN CONSTRAINT COUNT CREATE DEFAULT DELETE DESC
@@ -181,6 +185,19 @@ abstract class Grant::Adapter::Base
   # True once the pool has been opened and not since closed by `#disconnect!`.
   def connected? : Bool
     !@_database.nil?
+  end
+
+  # True once `Grant::ConnectionRegistry` has retired this adapter during
+  # teardown (`remove_connection`, `clear_all`, or connection replacement).
+  # Direct `#open` callers still work after `#disconnect!`; background health
+  # probes check this flag so an in-flight probe cannot leave a retired pool open.
+  def retired? : Bool
+    @retired.get
+  end
+
+  # Marks this adapter as permanently retired from `Grant::ConnectionRegistry`.
+  def mark_retired! : Nil
+    @retired.set(true)
   end
 
   # Closes the pool and every connection in it. The adapter opens a fresh pool
