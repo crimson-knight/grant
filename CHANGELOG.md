@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.31.1 (2026-12-08)
+
+Grant 0.31.1 moves to Beryl 0.2.10 and Mica 0.10.2, the versions the coming
+Amber 2.0.0-beta.20 requires. Grant's own code and API are unchanged.
+
+- `beryl` moves from 0.2.9 to 0.2.10. See the
+  [Beryl 0.2.10 release notes](https://github.com/amberframework/beryl/releases/tag/v0.2.10).
+- `mica` moves from 0.10.1 to 0.10.2. It changes Mica's HTTP/2 component,
+  which Grant does not use.
+- Development dependency crystal-mysql moves to 0.21.1, on Beryl 0.2.10.
+
+### Upgrading
+
+Run `minecart update grant`. An app that pins Mica or Beryl itself moves those
+pins to 0.10.2 and 0.2.10. Amber 2.0.0-beta.19 pins `mica` 0.10.1 and `beryl`
+0.2.9, so an app on that Amber release moves Amber and Grant together, to
+2.0.0-beta.20 and 0.31.1. A MySQL app moves to crystal-mysql 0.21.1 in the
+same step.
+
+Minimum Crystal: 1.19.0
+
 ## 0.31.0 (2026-12-07)
 
 Grant 0.31.0 depends on the Mica and Beryl shards instead of carrying
