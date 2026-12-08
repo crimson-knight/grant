@@ -3,14 +3,21 @@
 ## Checklist
 
 1. Bump `version:` in `shard.yml`. `src/grant/version.cr` reads it through
-   `shards version`, so there is nothing else to bump.
+   `shards version`.
 2. In `CHANGELOG.md`, rename `## Unreleased` to `## X.Y.Z` (a date may
    follow, as in `## X.Y.Z - 2026-10-02`) and start a new empty
    `## Unreleased` above it. The version section must keep its
    `Minimum Crystal: A.B.C` line, matching the `>=` bound of `crystal:` in
    `shard.yml`.
-3. Merge to `main` with CI green.
-4. Tag the merge commit and push the tag:
+3. Re-verify the feature statuses in `docs/parity/parity.json` against the
+   PostgreSQL specs.
+4. Run `ruby scripts/version_references.rb write` after `shards-alpha install
+   --frozen`. It updates `CLAUDE.md`, runs `scripts/generate_parity.cr` for
+   `docs/PARITY.md`, `src/grant/parity.cr` and the `docs/parity/X.Y.Z.md`
+   snapshot, and ends with the check that CI runs on every pull request.
+   `scripts/version_references.yml` lists the places. Commit the snapshot too.
+5. Merge to `main` with CI green.
+6. Tag the merge commit and push the tag:
 
    ```sh
    git tag vX.Y.Z

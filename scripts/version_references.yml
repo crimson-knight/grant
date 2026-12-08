@@ -1,0 +1,39 @@
+# Where this repository shows its current version. Read by
+# scripts/version_references.rb; docs/RELEASING.md has the release steps.
+# In every `text`, {version} stands for the version and the rest is literal.
+
+# The one place the version is typed. src/grant/version.cr reads it too.
+source: {path: shard.yml, text: "\nversion: {version}\n"}
+
+# Newest first; the first version here that is not the current one is the
+# previous version, whose leftovers `check` also looks for.
+previous: {path: CHANGELOG.md, text: "\n## {version} "}
+
+# Text that `write` updates. Each is in its file once, or `count:` times.
+# When other text is joined to the version by a hyphen, include it.
+references:
+  - {path: CLAUDE.md, text: "- **Version**: {version}\n"}
+
+# Files that `write` rebuilds with `command` when the version in them is old.
+generated:
+  - command: [crystal-alpha, run, scripts/generate_parity.cr]
+    files:
+      - {path: docs/PARITY.md, text: "- Grant version: `{version}`"}
+      - {path: src/grant/parity.cr, text: "# - Grant version: `{version}`"}
+
+# Files searched for the current or previous version typed anywhere else.
+scan:
+  - README.md
+  - CLAUDE.md
+  - docs/**/*.md
+  - src/grant/parity.cr
+  - src/grant/version.cr
+
+# History stays as written: whole files, and a version right after one of
+# these words.
+history_files: [docs/parity/*.md]
+history_words: [since, before, until, added in, changed in, fixed in, new in]
+
+# Sentences, as {path, text}, whose numbers stay as written: another
+# project's version, a past release.
+allowed_text: []

@@ -102,8 +102,5 @@ end
 
 ## Releasing
 
-For a release, bump `Grant::VERSION`, re-verify feature statuses against
-PostgreSQL specs, then run `CRYSTAL_CACHE_DIR=$PWD/.crystal-cache crystal-alpha
-run scripts/generate_parity.cr`. Commit the generated
-`docs/parity/<version>.md` snapshot with the release. The generator refuses to
-replace an existing version snapshot.
+[Releasing Grant](./RELEASING.md) has the steps. The parity generator they run
+refuses to replace an existing `docs/parity/<version>.md` snapshot.
