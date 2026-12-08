@@ -18,6 +18,14 @@ Grant moves to crystal-db 0.15.0 (#196).
   `Engine::Database#sqlite_version`.
 - Development dependency crystal-mysql moves to 0.22.0, which implements the
   same three methods for MySQL and MariaDB.
+- **Production switches for disabling background health probes (#172).**
+  Added `Grant.settings.health_checks_enabled=` / `health_checks_enabled?`
+  (default `true`) and a per-connection `health_check : Bool = true` parameter
+  on `Grant::ConnectionRegistry.establish_connection`, `ConnectionSpec`
+  (`#health_check?`), and `establish_connections` so applications running local
+  SQLite files or external liveness checks can disable background
+  `HealthMonitor` probes without setting `Grant::HealthMonitor.test_mode`.
+  On-demand `#verify!` and opt-in `PoolReaper` sweeps remain unaffected.
 
 ### Upgrading
 
