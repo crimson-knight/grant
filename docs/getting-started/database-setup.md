@@ -207,6 +207,18 @@ SET GLOBAL max_connections = 200;
 SET GLOBAL innodb_buffer_pool_size = 268435456; -- 256MB
 ```
 
+### Driver
+
+MySQL needs a driver shard beside Grant in `shard.yml`
+([Installation](installation.md#installation) has the whole block):
+
+```yaml
+dependencies:
+  mysql:
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+```
+
 ### Connection URLs
 
 ```crystal

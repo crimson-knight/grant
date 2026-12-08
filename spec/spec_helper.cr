@@ -73,7 +73,7 @@ end
 
 {% if (env("CURRENT_ADAPTER") || "sqlite") == "mysql" && !flag?(:issue_473) %}
   Spec.after_each do
-    # https://github.com/amberframework/grant/issues/473
+    # https://github.com/amberframework/granite/issues/473
     Grant::Connections["mysql"].not_nil![:writer].try &.database.pool.close
   end
 {% end %}

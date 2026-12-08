@@ -1,6 +1,6 @@
 # MySQL-family compatibility & authentication
 
-Grant talks to MySQL through the `crystal-lang/crystal-mysql` driver. Modern
+Grant talks to MySQL through the `crimson-knight/crystal-mysql` driver. Modern
 MySQL servers default to the **`caching_sha2_password`** authentication plugin,
 which Grant now supports via that driver (upstream PR #123, bridged into Grant —
 see [`testing_mysql_auth.md`](testing_mysql_auth.md) and the project root

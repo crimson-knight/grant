@@ -26,64 +26,85 @@ Database migrations provide version control for your database schema, allowing y
 - Rollback problematic changes
 - Keep multiple environments in sync
 
-Grant integrates with [Micrate](https://github.com/juanedi/micrate) for migration management, providing a robust solution for schema versioning.
+Grant integrates with [Micrate](https://github.com/amberframework/micrate) for migration management, providing a robust solution for schema versioning.
 
 ## Setup and Configuration
 
 ### Installing Micrate
 
-Add Micrate to your `shard.yml`:
+Micrate runs on the drivers Grant and crystal-mysql already use. Add it to your
+`shard.yml`:
 
 ```yaml
 dependencies:
+  grant:
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
   micrate:
-    github: juanedi/micrate
-  
-  # Database drivers
-  pg:
-    github: will/crystal-pg  # PostgreSQL
+    github: amberframework/micrate
+    commit: b8355cfe0cbc1d8f6a4fa705c44e4165efb618a5 # v0.15.1
+
+  # Only for MySQL:
   mysql:
-    github: crystal-lang/crystal-mysql  # MySQL
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+```
+
+This Micrate release asks for older drivers than Grant. Create
+`shard.override.yml` beside `shard.yml` so both use the same ones:
+
+```yaml
+dependencies:
+  db:
+    github: crystal-lang/crystal-db
+    version: 0.14.0
+  mysql:
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+  pg:
+    github: will/crystal-pg
+    commit: 1f4aefd82440cffd6e70ccb02b7d27bfbfc6d25d # v0.30.0
   sqlite3:
-    github: crystal-lang/crystal-sqlite3  # SQLite
+    github: crystal-lang/crystal-sqlite3
+    commit: 271a1314a6c64e6c3d98942a39bf1b3e8326b190 # v0.23.0
+```
+
+Install without Micrate's own build step, which does not read the override.
+`shard.lock` records a sha256 checksum for each dependency:
+
+```bash
+minecart install --skip-postinstall --skip-executables
 ```
 
 ### Creating Migration Runner
 
-Create `bin/micrate`:
+Create `db/micrate.cr`:
 
 ```crystal
-#!/usr/bin/env crystal
-
+require "grant"
+require "grant/adapter/pg" # or mysql, sqlite
 require "micrate"
-require "pg"  # or mysql, sqlite3
 
-# Configuration from environment
 Micrate::DB.connection_url = ENV["DATABASE_URL"]
-
-# Optional: Configure migration directory
-Micrate.migrations_dir = "db/migrations"
-
-# Optional: Configure schema table name
-Micrate.migrations_table = "schema_migrations"
-
-# Run CLI
 Micrate::Cli.run
 ```
 
-Make it executable:
+Build it:
 
 ```bash
-chmod +x bin/micrate
+mkdir -p bin
+crystal build db/micrate.cr -o bin/micrate
 ```
+
+Micrate reads `db/migrations` and records what it ran in the
+`micrate_db_version` table.
 
 ### Advanced Configuration
 
 ```crystal
-#!/usr/bin/env crystal
-
+require "grant"
+require "grant/adapter/pg"
 require "micrate"
-require "./config/database"
 
 # Multiple database support
 case ENV["MIGRATE_DB"]?
@@ -93,13 +114,6 @@ when "analytics"
   Micrate::DB.connection_url = ENV["ANALYTICS_DATABASE_URL"]
 else
   Micrate::DB.connection_url = ENV["DATABASE_URL"]
-end
-
-# Custom configuration
-Micrate.configure do |config|
-  config.migrations_dir = ENV["MIGRATIONS_DIR"]? || "db/migrations"
-  config.migrations_table = ENV["MIGRATIONS_TABLE"]? || "schema_migrations"
-  config.verbose = ENV["VERBOSE"]? == "true"
 end
 
 Micrate::Cli.run
@@ -678,7 +692,10 @@ jobs:
       uses: crystal-lang/install-crystal@v1
       
     - name: Install dependencies
-      run: shards install
+      run: shards install --frozen --skip-postinstall --skip-executables
+
+    - name: Build the migration runner
+      run: mkdir -p bin && crystal build db/micrate.cr -o bin/micrate
       
     - name: Run migrations up
       run: bin/micrate up

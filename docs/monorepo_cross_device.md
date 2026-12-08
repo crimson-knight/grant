@@ -28,7 +28,8 @@ my_app/
 ├── shard.yml                     # declares the build targets
 └── src/
     ├── models.cr                 # the SHARED models — identical for every target
-    ├── boot.cr                   # establish_connection + run the app (per target)
+    ├── boot_device.cr            # SQLite connection, for mobile and desktop
+    ├── boot_web.cr               # Postgres connection, for web
     └── entrypoints/
         ├── mobile.cr             # mobile build entrypoint  (SQLite)
         ├── desktop.cr            # desktop build entrypoint  (SQLite)
@@ -53,7 +54,8 @@ version: 0.1.0
 
 dependencies:
   grant:
-    github: amberframework/grant
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
   # Each build pulls in only the adapter it requires; the PostgreSQL and SQLite
   # drivers ship inside Grant.
 
@@ -66,12 +68,14 @@ targets:
     main: src/entrypoints/web.cr
 ```
 
-Build any variant with the standard toolchain — **no flags**:
+Once the files in sections 2 to 4 are in place, install and build any variant —
+**no flags**:
 
 ```bash
-shards build mobile      # → bin/mobile   (links SQLite only)
-shards build desktop     # → bin/desktop  (links SQLite only)
-shards build web         # → bin/web      (links Postgres only)
+minecart install           # writes shard.lock with a sha256 checksum per dependency
+minecart build mobile      # → bin/mobile   (links SQLite only)
+minecart build desktop     # → bin/desktop  (links SQLite only)
+minecart build web         # → bin/web      (links Postgres only)
 ```
 
 A mobile/desktop binary never links the Postgres client; the web binary never
@@ -164,7 +168,7 @@ require "grant"
 require "grant/adapter/sqlite"   # mobile → SQLite   (adapter selection IS this require)
 require "grant/target/mobile"    # selects the :mobile column set
 require "../models"              # the SHARED models — expand under :mobile
-require "../boot"                # establish_connection + run
+require "../boot_device"         # establish_connection + run
 ```
 
 ```crystal
@@ -173,7 +177,7 @@ require "grant"
 require "grant/adapter/sqlite"   # desktop → SQLite (shares the adapter with mobile)
 require "grant/target/desktop"   # selects the :desktop column set
 require "../models"
-require "../boot"
+require "../boot_device"
 ```
 
 ```crystal
@@ -182,7 +186,7 @@ require "grant"
 require "grant/adapter/pg"        # web → Postgres
 require "grant/target/web"        # selects the :web column set
 require "../models"               # the SAME shared models — expand under :web
-require "../boot"
+require "../boot_web"
 ```
 
 The `require "grant/target/<name>"` files are one-liners Grant ships; each sets
@@ -199,7 +203,7 @@ requiring your models, instead of requiring one of these files.)
 
 ---
 
-## 4. `src/boot.cr` — establish the connection per target
+## 4. The boot files — establish the connection per target
 
 Each target establishes the **same connection name** (`"primary"`, matching the
 `connection "primary"` in the models) but with its own adapter and URL. The
@@ -207,28 +211,29 @@ device targets typically don't know their DB path until the app has booted, so
 they use the **lazy `url_provider`** form:
 
 ```crystal
-# src/boot.cr (device build — SQLite)
+# src/boot_device.cr (SQLite)
 #
 # On a device the DB path is only known after the app boots (an OS-provided
-# app-support directory), so pass a LAZY url_provider instead of an eager url.
+# app-support directory, read here from APP_SUPPORT_DIR), so pass a LAZY
+# url_provider instead of an eager url.
 # The provider runs once, on first connection checkout, and is memoized.
 Grant::ConnectionRegistry.establish_connection(
   database: "primary",
   adapter: Grant::Adapter::Sqlite,
-  url_provider: -> { "sqlite3://#{App.app_support_dir}/app.db" })
+  url_provider: -> { "sqlite3://#{ENV.fetch("APP_SUPPORT_DIR", ".")}/app.db" })
 ```
 
 ```crystal
-# On the web build (Postgres), the URL is known at boot from the environment:
+# src/boot_web.cr (Postgres)
+#
+# On the web build the URL is known at boot from the environment:
 Grant::ConnectionRegistry.establish_connection(
   database: "primary",
   adapter: Grant::Adapter::Pg,
   url:      ENV["DATABASE_URL"])
 ```
 
-(In a real repo you'd put the SQLite establish in the device entrypoints' boot
-path and the Postgres establish in the web one — shown together here for
-contrast. The lazy `url_provider` runs exactly once, on first connection
+(The lazy `url_provider` runs exactly once, on first connection
 checkout, and is memoized.)
 
 If a build defines models but forgets to establish the connection or require the

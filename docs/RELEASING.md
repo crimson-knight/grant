@@ -17,12 +17,35 @@
    snapshot, and ends with the check that CI runs on every pull request.
    `scripts/version_references.yml` lists the places. Commit the snapshot too.
 5. Merge to `main` with CI green.
-6. Tag the merge commit and push the tag:
+6. Tag the merge commit with an annotated tag and push it:
 
    ```sh
-   git tag vX.Y.Z
+   git tag -a vX.Y.Z -m "Grant X.Y.Z" MERGE_COMMIT
    git push origin vX.Y.Z
    ```
+
+7. When the release workflow below is green, build the tarball and its sha256
+   file, then publish the GitHub release with both:
+
+   ```sh
+   git archive --format=tar.gz --prefix=grant-X.Y.Z/ -o grant-X.Y.Z.tar.gz vX.Y.Z
+   shasum -a 256 grant-X.Y.Z.tar.gz > grant-X.Y.Z.tar.gz.sha256
+   gh release create vX.Y.Z --verify-tag --title "X.Y.Z: SUMMARY" \
+     --notes-file NOTES.md grant-X.Y.Z.tar.gz grant-X.Y.Z.tar.gz.sha256
+   ```
+
+   The notes hold the CHANGELOG section and a Verification block: the tag, the
+   commit, the tarball's sha256, and the `shard.lock` checksum that
+   `minecart install` records for `grant` in an empty app pinned to the commit.
+8. Move the install pages to the release, and merge that as its own pull
+   request:
+
+   ```sh
+   ruby scripts/install_pins.rb write vX.Y.Z
+   ```
+
+   When `mysql` in `shard.yml` has moved, also update the crystal-mysql pins
+   (`git grep -n -A1 'github: crimson-knight/crystal-mysql' docs`).
 
 `.github/workflows/release.yml` runs on the tag. It publishes nothing; it
 fails if any of these fails:

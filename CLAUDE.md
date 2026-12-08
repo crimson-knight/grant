@@ -87,7 +87,7 @@ splits any group that passes `SPEC_GROUP_MAX_RSS_GB` (default 10), and retries.
 | Database | Driver | Notes |
 |----------|-------------|-------|
 | PostgreSQL | owned, `src/grant/drivers/pg` (from crystal-pg 0.30.0) | Full feature support (arrays, JSONB, UUID, all lock modes) |
-| MySQL | `crystal-lang/crystal-mysql` shard | Full support (JSON 5.7+, basic lock modes) |
+| MySQL | `crimson-knight/crystal-mysql` shard | Full support (JSON 5.7+, basic lock modes) |
 | SQLite | owned, `src/grant/drivers/sqlite3` (from crystal-sqlite3 0.23.0) on libsqlite3, or `Grant::SQLiteEngine` in Crystal (`require "grant/adapter/sqlite/grant_engine"`) | No row-level locking; libsqlite3 >= 3.24.0 |
 
 ## Branch Convention
