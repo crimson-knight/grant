@@ -503,8 +503,9 @@ module Grant
         spec = with_database_options(spec)
 
         # A replaced connection that was never materialized has no pool; one
-        # that was must be closed.
+        # that was must be marked retired and closed.
         if previous = @@adapters[key]?
+          previous.mark_retired!
           retired << previous
         end
 
@@ -537,8 +538,8 @@ module Grant
           # Inside the lock, like `materialize_adapter`'s `register`: after the
           # lock is released another fiber's `get_adapter` may materialize the
           # lazy spec and register its new monitor under this same key, which
-          # an unregister here would then remove. It also runs before
-          # `retire` below, so the old monitor cannot reopen the closed pool.
+          # an unregister after the lock would then remove. It also runs before
+          # `retire` below, so the old monitor cannot leave the closed pool open.
           HealthMonitorRegistry.unregister(key)
         end
       end
@@ -1134,9 +1135,13 @@ module Grant
           adapters.delete(key)
           @@adapters = adapters
 
+          removed.try(&.mark_retired!)
+
           reapers = @@reapers.dup
           reapers.delete(key).try(&.stop)
           @@reapers = reapers
+
+          HealthMonitorRegistry.unregister(key)
 
           if role == :reading
             lb_key = balancer_key(database, shard)
@@ -1155,7 +1160,6 @@ module Grant
 
       return false unless found
 
-      HealthMonitorRegistry.unregister(key)
       removed.try(&.disconnect!)
       true
     end
@@ -1185,6 +1189,7 @@ module Grant
 
       @@mutex.synchronize do
         retired.concat(@@adapters.values)
+        retired.each(&.mark_retired!)
         reapers = @@reapers
 
         @@adapters = {} of String => Grant::Adapter::Base
@@ -1192,10 +1197,11 @@ module Grant
         @@load_balancers = {} of String => ReplicaLoadBalancer
         @@reapers = {} of String => PoolReaper
         @@default_database = nil
+
+        HealthMonitorRegistry.clear
       end
 
-      # Stopping monitors and closing pools happens outside the lock.
-      HealthMonitorRegistry.clear
+      # Closing pools and stopping reapers happens outside the lock.
       LoadBalancerRegistry.clear
       reapers.try(&.each_value(&.stop))
       retire(retired)
