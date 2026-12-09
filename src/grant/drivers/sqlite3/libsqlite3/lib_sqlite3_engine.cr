@@ -51,6 +51,10 @@
           String.new(LibSQLite3.errmsg(@handle))
         end
 
+        def sqlite_version : String
+          String.new(LibSQLite3.libversion)
+        end
+
         def create_function(name : String, argument_count : Int32, &block : Engine::UserFunction) : Int32
           boxed_block = Box.box(block)
           @list_of_user_functions << boxed_block

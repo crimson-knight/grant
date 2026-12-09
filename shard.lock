@@ -12,8 +12,8 @@ shards:
 
   db:
     git: https://github.com/crystal-lang/crystal-db.git
-    version: 0.14.0+git.commit.9fff44dd1f61446f9aaffafbb50c4118fe92a3dc
-    checksum: sha256:4a4dea15c27b985cd9d8c5c545024daafab347b56986252fd24fcc3f18e5c024
+    version: 0.15.0
+    checksum: sha256-v2:e7bed32e11b4d05384a5f2795808ac86682594a390c3c7b5a12d7e961f7b07f8
 
   mica:
     git: https://github.com/amberframework/mica.git
@@ -22,6 +22,6 @@ shards:
 
   mysql:
     git: https://github.com/crimson-knight/crystal-mysql.git
-    version: 0.21.1+git.commit.a0affd946c97592b05f93caa0c877a79e390b702
-    checksum: sha256-v2:4179737803b56492a8416b1d890eee308929e38895ccbbae83b41e43d2c66e6d
+    version: 0.22.0+git.commit.050e4fffa2c80e3f89454fa9846888306dbf7c51
+    checksum: sha256-v2:c539936370710e91293f99442be2e5f0f8ed9370c4a998de683de0e44d20d35b
 

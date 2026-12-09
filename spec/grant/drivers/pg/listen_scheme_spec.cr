@@ -21,6 +21,10 @@ require "../../../spec_helper"
       raise DB::Error.new("foreign connection")
     end
 
+    def driver_name : String
+      "grant-postgres"
+    end
+
     protected def do_close
       self.class.closed_once = true
     end

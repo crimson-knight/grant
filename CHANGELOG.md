@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+Grant moves to crystal-db 0.15.0 (#196).
+
+- `db` moves from 0.14.0 to 0.15.0. See the
+  [crystal-db 0.15.0 changelog](https://github.com/crystal-lang/crystal-db/blob/v0.15.0/CHANGELOG.md).
+  crystal-db 0.15 makes `DB::Connection#driver_name` abstract and adds
+  `#server_name` and `#server_version`.
+- Grant's PostgreSQL driver: `driver_name` is `"postgres"`, `server_name`
+  `"PostgreSQL"`, and `server_version` the `server_version` the server
+  reports at startup.
+- Grant's SQLite driver: `driver_name` is `"sqlite3"`, `server_name`
+  `"SQLite"`, and `server_version` what `SELECT sqlite_version()` returns on
+  the connection's engine (the linked C library's version, or the version
+  Grant's own engine follows). Each engine database answers
+  `Engine::Database#sqlite_version`.
+- Development dependency crystal-mysql moves to 0.22.0, which implements the
+  same three methods for MySQL and MariaDB.
+
+### Upgrading
+
+An app that pins crystal-db itself moves that pin to 0.15.0. A MySQL app moves
+to crystal-mysql 0.22.0 in the same step; crystal-mysql 0.21.1 asks for
+crystal-db 0.14.
+
 ## 0.31.1 (2026-12-08)
 
 Grant 0.31.1 moves to Beryl 0.2.10 and Mica 0.10.2, the versions the coming

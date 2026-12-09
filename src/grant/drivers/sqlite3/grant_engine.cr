@@ -123,6 +123,10 @@ module Grant::SQLite3
         @session.last_insert_rowid
       end
 
+      def sqlite_version : String
+        SQLiteEngine::Query::Session::SQLITE_VERSION
+      end
+
       def create_function(name : String, argument_count : Int32, &block : Engine::UserFunction) : Int32
         @session.register_function(name, argument_count) { |arguments| block.call(arguments) }
         Engine::OK_CODE
@@ -401,6 +405,10 @@ module Grant::SQLite3
 
       def last_insert_rowid : Int64
         0_i64
+      end
+
+      def sqlite_version : String
+        SQLiteEngine::Query::Session::SQLITE_VERSION
       end
 
       def create_function(name : String, argument_count : Int32, &block : Engine::UserFunction) : Int32

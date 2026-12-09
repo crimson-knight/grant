@@ -93,6 +93,23 @@ class Grant::SQLite3::Connection < DB::Connection
     Statement.new(self, query)
   end
 
+  # Returns `"sqlite3"`, the name `Grant::SQLite3::Driver` registers for apps.
+  def driver_name : String
+    "sqlite3"
+  end
+
+  # Returns `"SQLite"`.
+  def server_name : String?
+    "SQLite"
+  end
+
+  # Returns the SQLite version this connection's engine runs, the value of
+  # `SELECT sqlite_version()`: the linked library's version on the C engine,
+  # the version Grant's own engine follows on that engine.
+  def server_version : String?
+    engine_database.sqlite_version
+  end
+
   # :nodoc:
   #
   # Writes *query* to `Grant.settings.sqlite_statement_capture`, when it is
