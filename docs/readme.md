@@ -4,8 +4,10 @@
 
 ### Installation
 
-Add this library to the dependencies in your `shard.yml` and run
-`minecart install`. This can be used with any framework but was originally
+You need `crystal-alpha` and Minecart; [Installation](getting-started/installation.md#prerequisites)
+shows how to install both. Create a project (`crystal-alpha init app my_app`,
+then `cd my_app`), add this library to the dependencies in its `shard.yml`, and
+run `minecart install`. This can be used with any framework but was originally
 designed to work with the amber framework in mind. This library will work
 with Kemal or any other framework as well.
 
@@ -68,7 +70,9 @@ class Post < Grant::Base
 end
 ```
 
-Create the table, then save a post and read it back:
+Create the table, then save a post and read it back. Put the connection, the
+model and these lines in `src/my_app.cr`, in that order, and run it with
+`crystal-alpha run src/my_app.cr`:
 
 ```crystal
 Post.migrator.drop_and_create

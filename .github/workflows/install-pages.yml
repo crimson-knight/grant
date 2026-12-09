@@ -42,16 +42,28 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      # The noble-updates index keeps only the newest sqlite build, so this pin
+      # fails once Ubuntu publishes the next one. To move it: read the new
+      # version with `apt-cache policy sqlite3` (or the failing log), read its
+      # changelog at https://launchpad.net/ubuntu/+source/sqlite3, then change
+      # all three packages here to that version in one pull request.
       - name: Install SQLite
         run: sudo apt-get update && sudo apt-get install -y --allow-downgrades libsqlite3-0=3.45.1-1ubuntu2.12 libsqlite3-dev=3.45.1-1ubuntu2.12 sqlite3=3.45.1-1ubuntu2.12
 
-      # The pages use crystal-alpha and Minecart. Homebrew pours both from
-      # bottles that their formulas pin by sha256, at reviewed tap commits.
-      - name: Install crystal-alpha and Minecart
+      # The pages use crystal-alpha and Minecart, at reviewed tap commits. Their
+      # Homebrew dependencies come from the Homebrew API, so before installing,
+      # the step compares the two formulas and every dependency (name, version,
+      # bottle sha256) with scripts/install_pages_toolchain.txt, and fails on
+      # any difference. Homebrew then checks each bottle against that sha256 as
+      # it downloads, and the step compares what was poured once more. A
+      # Homebrew update fails here until that list is reviewed and changed.
+      - name: Install crystal-alpha and Minecart, verified against their pins
         env:
           COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
           MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
           HOMEBREW_NO_AUTO_UPDATE: "1"
+          # Keep the API data the check read for the install that follows.
+          HOMEBREW_API_AUTO_UPDATE_SECS: "86400"
         run: |
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           for tap in crimson-knight/agent-crystal:$COMPILER_TAP_COMMIT amberframework/amber_cli:$MINECART_TAP_COMMIT; do
@@ -62,19 +74,16 @@ jobs:
             test "$(git -C "$(brew --repo "$name")" rev-parse HEAD)" = "$commit"
             brew trust --tap "$name"
           done
-          brew install --force-bottle crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-
-      # The two tap formulas are pinned by their tap commits; their Homebrew
-      # dependencies come from the Homebrew API. Every installed formula must
-      # match scripts/install_pages_toolchain.txt: name, version and the sha256
-      # of the bottle Homebrew checked it against. A Homebrew update fails here
-      # until that list is reviewed and changed.
-      - name: Check every Homebrew package against its pin
-        run: |
-          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          # Before anything is downloaded or run: the two formulas and every
+          # dependency Homebrew would install, with the bottle sha256 it will check.
+          formulas="crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart"
+          brew info --json=v2 $formulas $(brew deps --union --full-name $formulas) | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| version = f["versions"]["stable"]; version += "_#{f["revision"]}" if f["revision"].to_i > 0; puts [f["name"], version, f.dig("bottle", "stable", "files", "x86_64_linux", "sha256")].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/resolved-toolchain.txt"
+          diff -u scripts/install_pages_toolchain.txt "$RUNNER_TEMP/resolved-toolchain.txt"
+          brew install --force-bottle $formulas
+          # Again after the install: what was poured.
           brew info --json=v2 --installed | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| i = f["installed"].first; sha = i["poured_from_bottle"] ? f.dig("bottle", "stable", "files", "x86_64_linux", "sha256") : "built-from-source"; puts [f["name"], i["version"], sha].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/installed-toolchain.txt"
           diff -u scripts/install_pages_toolchain.txt "$RUNNER_TEMP/installed-toolchain.txt"
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
       # Host networking, so the pages' localhost and 127.0.0.1 URLs work as written.
       # The servers live only for this job, so their superusers need no password;

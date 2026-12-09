@@ -33,8 +33,10 @@ Grant integrates with [Micrate](https://github.com/amberframework/micrate) for m
 ### Installing Micrate
 
 The runner below uses Grant's own PostgreSQL and SQLite drivers (and
-crystal-mysql for MySQL); Micrate itself needs only crystal-db. Add Micrate to
-your `shard.yml`:
+crystal-mysql for MySQL); Micrate itself needs only crystal-db. In your project
+(a new one starts with `crystal-alpha init app my_app`, then `cd my_app`; see
+[Installation](../../getting-started/installation.md#prerequisites) for
+crystal-alpha and Minecart), add Micrate to `shard.yml`:
 
 ```yaml
 dependencies:
@@ -757,30 +759,18 @@ jobs:
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-    # Homebrew pours crystal-alpha and Minecart from bottles that their
-    # formulas pin by sha256, at reviewed commits of the two taps.
-    - name: Install crystal-alpha and Minecart
+    # crystal-alpha and Minecart come from reviewed tap commits; their Homebrew
+    # dependencies come from the Homebrew API. Before installing, compare the
+    # two formulas and every dependency (name, version, bottle sha256) with a
+    # reviewed list, and stop on any difference. Homebrew then checks each
+    # bottle against that sha256, and the step compares what was poured once
+    # more. A Homebrew update fails here until you review it and change the list.
+    - name: Install crystal-alpha and Minecart, verified against their pins
       env:
         COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
         MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
-      run: |
-        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-        for tap in crimson-knight/agent-crystal:$COMPILER_TAP_COMMIT amberframework/amber_cli:$MINECART_TAP_COMMIT; do
-          name=${tap%%:*}; commit=${tap##*:}
-          brew tap "$name"
-          git -C "$(brew --repo "$name")" fetch --quiet origin "$commit"
-          git -C "$(brew --repo "$name")" checkout --quiet --detach "$commit"
-          test "$(git -C "$(brew --repo "$name")" rev-parse HEAD)" = "$commit"
-          brew trust --tap "$name"
-        done
-        HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart
-        echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-
-    # Their Homebrew dependencies come from the Homebrew API, so check every
-    # installed formula against a reviewed list: name, version and the sha256
-    # of the bottle Homebrew checked. A Homebrew update fails here until you
-    # review it and change the list.
-    - name: Check every Homebrew package against its pin
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_API_AUTO_UPDATE_SECS: "86400"
       run: |
         cat > "$RUNNER_TEMP/expected-toolchain.txt" <<'PINS'
         agent-crystal 1.22.3-incremental-10 07df945fd39a777dd93dfd3a1c514ea2f206ebd33d27cdfd3fe9d8367f57fb9e
@@ -796,8 +786,24 @@ jobs:
         zstd 1.6.0 f9fb6295ab9b8cbaef315f84ed29b42b86e4d54848d67153b2373b9d9a5dab47
         PINS
         eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+        for tap in crimson-knight/agent-crystal:$COMPILER_TAP_COMMIT amberframework/amber_cli:$MINECART_TAP_COMMIT; do
+          name=${tap%%:*}; commit=${tap##*:}
+          brew tap "$name"
+          git -C "$(brew --repo "$name")" fetch --quiet origin "$commit"
+          git -C "$(brew --repo "$name")" checkout --quiet --detach "$commit"
+          test "$(git -C "$(brew --repo "$name")" rev-parse HEAD)" = "$commit"
+          brew trust --tap "$name"
+        done
+        # Before anything is downloaded or run: the two formulas and every
+        # dependency Homebrew would install, with the bottle sha256 it will check.
+        formulas="crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart"
+        brew info --json=v2 $formulas $(brew deps --union --full-name $formulas) | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| version = f["versions"]["stable"]; version += "_#{f["revision"]}" if f["revision"].to_i > 0; puts [f["name"], version, f.dig("bottle", "stable", "files", "x86_64_linux", "sha256")].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/resolved-toolchain.txt"
+        diff -u "$RUNNER_TEMP/expected-toolchain.txt" "$RUNNER_TEMP/resolved-toolchain.txt"
+        brew install --force-bottle $formulas
+        # Again after the install: what was poured.
         brew info --json=v2 --installed | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| i = f["installed"].first; sha = i["poured_from_bottle"] ? f.dig("bottle", "stable", "files", "x86_64_linux", "sha256") : "built-from-source"; puts [f["name"], i["version"], sha].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/installed-toolchain.txt"
         diff -u "$RUNNER_TEMP/expected-toolchain.txt" "$RUNNER_TEMP/installed-toolchain.txt"
+        echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
     # --frozen installs exactly what shard.lock records, and stops if a
     # download does not match its sha256 checksum.

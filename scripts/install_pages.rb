@@ -91,13 +91,12 @@ class InstallPages
     end
   end
 
-  # The readme names no project command; it is the one installation.md gives.
   def readme
     page = 'docs/readme.md'
     set_up('mysql')
-    in_new_app(page, inline(INSTALLATION, 'crystal-alpha init app'), yaml(page, 0), page) do
+    in_new_app(page, inline(page, 'crystal-alpha init app'), yaml(page, 0), page) do
       write('src/my_app.cr', local_ports(crystal(page).join("\n")))
-      expect(page, shell(page, line(INSTALLATION, 'crystal-alpha run')), 'Hello from Grant')
+      expect(page, shell(page, inline(page, 'crystal-alpha run')), 'Hello from Grant')
     end
   end
 
@@ -125,7 +124,7 @@ class InstallPages
 
       label = "#{page} (#{database})"
       set_up(database)
-      in_new_app(label, inline(INSTALLATION, 'crystal-alpha init app'), yaml(page, 0), nil) do
+      in_new_app(label, inline(page, 'crystal-alpha init app'), yaml(page, 0), nil) do
         write('shard.override.yml', yaml(page, 1))
         shell(label, line(page, 'minecart install'))
         runner = named_blocks(page).to_h.fetch('db/micrate.cr')
