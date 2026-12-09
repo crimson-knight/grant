@@ -22,6 +22,6 @@ shards:
 
   mysql:
     git: https://github.com/crimson-knight/crystal-mysql.git
-    version: 0.22.0+git.commit.050e4fffa2c80e3f89454fa9846888306dbf7c51
+    version: 0.22.0+git.commit.ab5128bfe473618e9c86d6303fbf486d61430e8a
     checksum: sha256-v2:c539936370710e91293f99442be2e5f0f8ed9370c4a998de683de0e44d20d35b
 

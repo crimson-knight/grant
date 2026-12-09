@@ -43,9 +43,9 @@ development_dependencies:
     github: crimson-knight/crystal-mysql
     version: "0.22.0"
     # crystal-db 0.15 (driver_name, server_name, server_version) on Beryl 0.2.10,
-    # the same crystal-db and Beryl releases Grant depends on. crystal-mysql#15's
-    # head until v0.22.0 is tagged; then this moves to the tag's commit.
-    commit: 050e4fffa2c80e3f89454fa9846888306dbf7c51
+    # the same crystal-db and Beryl releases Grant depends on. The v0.22.0 tag's
+    # commit (crystal-mysql#15's merge).
+    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
   ameba:
     github: crystal-ameba/ameba
     # Crystal 1.21 compatibility pending Ameba 1.7.0.
