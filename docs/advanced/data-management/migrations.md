@@ -32,8 +32,9 @@ Grant integrates with [Micrate](https://github.com/amberframework/micrate) for m
 
 ### Installing Micrate
 
-Micrate runs on the drivers Grant and crystal-mysql already use. Add it to your
-`shard.yml`:
+The runner below uses Grant's own PostgreSQL and SQLite drivers (and
+crystal-mysql for MySQL); Micrate itself needs only crystal-db. Add Micrate to
+your `shard.yml`:
 
 ```yaml
 dependencies:
@@ -50,8 +51,19 @@ dependencies:
     commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
 ```
 
-This Micrate release asks for older drivers than Grant. Create
-`shard.override.yml` beside `shard.yml` so both use the same ones:
+Micrate 0.15.1, its latest release, asks for crystal-db 0.11 and lists
+crystal-pg, crystal-mysql and crystal-sqlite3 as its own dependencies, while
+Grant pins crystal-db 0.14.0, so the two do not install together. Until that
+is fixed, create this **temporary** `shard.override.yml` beside `shard.yml`. It
+makes Micrate use Grant's crystal-db, and points Micrate's three drivers at
+releases that work with it. Those drivers are installed only to satisfy
+Micrate's list; `db/micrate.cr` below never loads them.
+
+Delete the file once both of these are done: a Micrate release from its main
+branch, which asks for crystal-db 0.15 and keeps its drivers for development
+only ([amberframework/micrate#106](https://github.com/amberframework/micrate/issues/106)),
+and a Grant release that accepts crystal-db 0.15
+([crimson-knight/grant#196](https://github.com/crimson-knight/grant/issues/196)).
 
 ```yaml
 dependencies:
@@ -672,11 +684,11 @@ on: [push, pull_request]
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     
     services:
       postgres:
-        image: postgres:14
+        image: postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
         env:
           POSTGRES_PASSWORD: postgres
         options: >-
@@ -684,28 +696,48 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-    
+        ports:
+          - 5432:5432
+
     steps:
-    - uses: actions/checkout@v2
-    
-    - name: Install Crystal
-      uses: crystal-lang/install-crystal@v1
-      
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+    # Homebrew pours crystal-alpha and Minecart from bottles that their
+    # formulas pin by sha256, at reviewed commits of the two taps.
+    - name: Install crystal-alpha and Minecart
+      env:
+        COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
+        MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
+      run: |
+        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+        for tap in crimson-knight/agent-crystal:$COMPILER_TAP_COMMIT amberframework/amber_cli:$MINECART_TAP_COMMIT; do
+          name=${tap%%:*}; commit=${tap##*:}
+          brew tap "$name"
+          git -C "$(brew --repo "$name")" fetch --quiet origin "$commit"
+          git -C "$(brew --repo "$name")" checkout --quiet --detach "$commit"
+          test "$(git -C "$(brew --repo "$name")" rev-parse HEAD)" = "$commit"
+          brew trust --tap "$name"
+        done
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart
+        echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+    # --frozen installs exactly what shard.lock records, and stops if a
+    # download does not match its sha256 checksum.
     - name: Install dependencies
-      run: shards install --frozen --skip-postinstall --skip-executables
+      run: minecart install --frozen --skip-postinstall --skip-executables
 
     - name: Build the migration runner
-      run: mkdir -p bin && crystal build db/micrate.cr -o bin/micrate
-      
+      run: mkdir -p bin && crystal-alpha build db/micrate.cr -o bin/micrate
+
     - name: Run migrations up
       run: bin/micrate up
       env:
-        DATABASE_URL: postgresql://postgres:postgres@localhost/test
-        
+        DATABASE_URL: postgresql://postgres:postgres@localhost/postgres
+
     - name: Run migrations down
       run: bin/micrate down
       env:
-        DATABASE_URL: postgresql://postgres:postgres@localhost/test
+        DATABASE_URL: postgresql://postgres:postgres@localhost/postgres
 ```
 
 ## Production Deployment

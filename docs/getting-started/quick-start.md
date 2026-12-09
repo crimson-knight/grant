@@ -294,7 +294,7 @@ comment = Comment.create(
 
 # Query data
 puts "\n📝 All published posts:"
-Post.published.recent.each do |p|
+Post.published.recent.includes(:author).each do |p|
   puts "- #{p.title} by #{p.author!.name}"
 end
 

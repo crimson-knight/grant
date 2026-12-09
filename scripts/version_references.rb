@@ -27,7 +27,9 @@ class VersionReferences
   REPLACEABLE = /\A[\d.]+(?:-#{PRERELEASE_WORD}(?:[-.]?\d+)*)?\z/.freeze
 
   LISTS_OF_WORDS = %w[scan version_free history_files history_words].freeze
-  LISTS_OF_TEXTS = %w[references allowed_text].freeze
+  # `pins` is proposed to Mica in amberframework/mica#82; until Mica adopts it,
+  # this copy differs from Mica's by that key.
+  LISTS_OF_TEXTS = %w[references allowed_text pins].freeze
   KNOWN_KEYS = (%w[source previous generated] + LISTS_OF_WORDS + LISTS_OF_TEXTS).freeze
 
   class SettingsError < StandardError; end
@@ -67,7 +69,7 @@ class VersionReferences
 
   # Every file the check reads.
   def paths
-    texts = [@settings['source'], @settings['previous']].compact + declared_references + list('allowed_text')
+    texts = [@settings['source'], @settings['previous']].compact + declared_references + list('allowed_text') + list('pins')
     ([SETTINGS_PATH] + texts.map { |entry| entry['path'] } + %w[scan version_free history_files].flat_map { |key| expand(key) }).uniq
   end
 
@@ -269,10 +271,12 @@ class VersionReferences
     end
   end
 
+  # Sentences in `allowed_text`, and the `pins` that another tool moves after
+  # each release (a commit exists only once its release is tagged).
   def allowed_offsets(path)
-    list('allowed_text').select { |entry| entry['path'] == path }.flat_map do |entry|
+    %w[allowed_text pins].flat_map { |key| list(key).map { |entry| [key, entry] } }.select { |_, entry| entry['path'] == path }.flat_map do |key, entry|
       found = matches(read(path), Regexp.new(Regexp.escape(entry['text'])))
-      raise SettingsError, "#{path}: the `allowed_text` #{entry['text'].inspect} is missing" if found.empty?
+      raise SettingsError, "#{path}: the `#{key}` #{entry['text'].inspect} is missing" if found.empty?
 
       found.map { |match| match.begin(0)...match.end(0) }
     end

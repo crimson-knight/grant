@@ -68,6 +68,14 @@ class Post < Grant::Base
 end
 ```
 
+Create the table, then save a post and read it back:
+
+```crystal
+Post.migrator.drop_and_create
+post = Post.create!(name: "First post", body: "Hello from Grant")
+puts Post.find!(post.id).body # => Hello from Grant
+```
+
 ## Additional Documentation
 
 [ActiveRecord 8 parity tracker](./PARITY.md) - generated feature status, evidence, gaps, and prioritized missing features

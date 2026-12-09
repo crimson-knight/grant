@@ -36,12 +36,14 @@ history_words: [since, before, until, added in, changed in, fixed in, new in]
 
 # Sentences, as {path, text}, whose numbers stay as written: another
 # project's version, a past release.
-#
-# These are the Grant pins of the install pages. A release's commit exists only
-# after its release pull request merges, so `write` leaves them on the last
-# release and `ruby scripts/install_pins.rb write vX.Y.Z` moves them, here and
-# in the pages, once the tag is pushed. CI fails if a release is skipped.
-allowed_text:
+allowed_text: []
+
+# The Grant pins of the install pages (`commit: <sha> # vX.Y.Z`). A release's
+# commit exists only after its release pull request merges, so `write` leaves
+# them on the last release. After the tag is pushed,
+# `ruby scripts/install_pins.rb write vX.Y.Z` moves them, here and in the
+# pages, and the install-pages workflow runs the pages at the new pin.
+pins:
   - {path: docs/quick_start.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
   - {path: docs/readme.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
   - {path: docs/monorepo_cross_device.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}

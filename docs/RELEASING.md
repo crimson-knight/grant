@@ -44,6 +44,10 @@
    ruby scripts/install_pins.rb write vX.Y.Z
    ```
 
+   `write` takes only the tag of the current version. That pull request runs
+   the install-pages workflow (`scripts/install_pages.rb`), which follows each
+   page from an empty folder at the new pin; merge it only when that passes.
+
    When `mysql` in `shard.yml` has moved, also update the crystal-mysql pins
    (`git grep -n -A1 'github: crimson-knight/crystal-mysql' docs`).
 

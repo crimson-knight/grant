@@ -1,0 +1,93 @@
+name: Install pages
+
+# Follows each install page from an empty folder (scripts/install_pages.rb):
+# the page's shard.yml, `minecart install`, its Crystal and SQL blocks, then
+# saved and read-back records on SQLite, PostgreSQL and MySQL, and Micrate up
+# and down. It runs when a page, the pins or Grant's dependencies change, so
+# the pull request that moves the pins after a release proves the pages at
+# the new commit before it merges.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "shard.yml"
+      - "scripts/install_pages.rb"
+      - "scripts/install_pins*.rb"
+      - "scripts/version_references.yml"
+      - ".github/workflows/install-pages.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "shard.yml"
+      - "scripts/install_pages.rb"
+      - "scripts/install_pins*.rb"
+      - "scripts/version_references.yml"
+      - ".github/workflows/install-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install-pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install SQLite
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev sqlite3
+
+      # The pages use crystal-alpha and Minecart. Homebrew pours both from
+      # bottles that their formulas pin by sha256, at reviewed tap commits.
+      - name: Install crystal-alpha and Minecart
+        env:
+          COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
+          MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          for tap in crimson-knight/agent-crystal:$COMPILER_TAP_COMMIT amberframework/amber_cli:$MINECART_TAP_COMMIT; do
+            name=${tap%%:*}; commit=${tap##*:}
+            brew tap "$name"
+            git -C "$(brew --repo "$name")" fetch --quiet origin "$commit"
+            git -C "$(brew --repo "$name")" checkout --quiet --detach "$commit"
+            test "$(git -C "$(brew --repo "$name")" rev-parse HEAD)" = "$commit"
+            brew trust --tap "$name"
+          done
+          brew install --force-bottle crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      # Host networking, so the pages' localhost URLs and their
+      # 'grant_user'@'localhost' MySQL account work as written.
+      # The servers live only for this job, so their superusers need no password;
+      # the pages' own setup SQL creates grant_user with the page's password.
+      - name: Start PostgreSQL and MySQL
+        run: |
+          docker run -d --name install-pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
+          empty_root_password=MYSQL_ALLOW_EMPTY_PASSWORD=yes # secret-scan-gate:allow (a yes/no setting)
+          docker run -d --name install-mysql --network host -e "$empty_root_password" \
+            mysql:9.7.4@sha256:1f2ca53a9e94ff9f1f313099fa7dc7fb2f72e180ca5b2ef83574031e451bbbf1 \
+            --skip-name-resolve=OFF
+          for i in $(seq 90); do
+            docker exec install-pg pg_isready -q -h 127.0.0.1 && \
+              docker exec install-mysql mysqladmin ping -h 127.0.0.1 -uroot --silent && exit 0
+            sleep 2
+          done
+          docker logs install-mysql | tail -20
+          exit 1
+
+      - name: Follow each install page
+        env:
+          CRYSTAL: crystal-alpha
+          INSTALL_PAGES_PSQL: docker exec -i -u postgres install-pg psql -v ON_ERROR_STOP=1 -q
+          INSTALL_PAGES_MYSQL: docker exec -i install-mysql mysql -uroot
+        run: ruby scripts/install_pages.rb sqlite pg mysql
