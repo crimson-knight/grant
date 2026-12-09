@@ -8,7 +8,7 @@
 #   ruby scripts/install_pages.rb sqlite pg mysql   # the databases to run
 #
 # PostgreSQL and MySQL are reached as the pages write them
-# (grant_user:your_password@localhost/grant_db). Set:
+# (grant_user:your_password@localhost/grant_db, and 127.0.0.1 for MySQL). Set:
 #   INSTALL_PAGES_PSQL    a command that runs SQL from stdin as a PostgreSQL superuser
 #   INSTALL_PAGES_MYSQL   a command that runs SQL from stdin as MySQL root
 #   INSTALL_PAGES_PG_PORT, INSTALL_PAGES_MYSQL_PORT   only for servers off the default ports
@@ -93,7 +93,7 @@ class InstallPages
   def readme
     page = 'docs/readme.md'
     setup_sql('mysql', sql('docs/getting-started/installation.md', 1))
-    url = local_ports('mysql://grant_user:your_password@localhost/grant_db')
+    url = local_ports('mysql://grant_user:your_password@127.0.0.1/grant_db')
     new_app(page, 'my_app', yaml(page, 0)) do
       write('src/my_app.cr', crystal(page).join("\n").sub('YOUR_DATABASE_URL', url))
       expect(page, crystal_run('src/my_app.cr'), 'Hello from Grant')
@@ -141,7 +141,8 @@ class InstallPages
         write('db/micrate.cr', runner)
         FileUtils.mkdir_p('bin')
         shell(page, CRYSTAL, 'build', 'db/micrate.cr', '-o', 'bin/micrate')
-        url = { 'DATABASE_URL' => local_ports("#{scheme}://grant_user:your_password@localhost/grant_db") }
+        host = database == 'mysql' ? '127.0.0.1' : 'localhost' # as installation.md writes each URL
+        url = { 'DATABASE_URL' => local_ports("#{scheme}://grant_user:your_password@#{host}/grant_db") }
         shell(page, 'bin/micrate', 'scaffold', 'create_posts', env: url)
         # The page's migration is PostgreSQL SQL; MySQL takes its own types.
         migration = migration.sub('BIGSERIAL', 'BIGINT AUTO_INCREMENT').gsub(/VARCHAR(?!\()/, 'VARCHAR(255)') if database == 'mysql'
@@ -257,7 +258,7 @@ class InstallPages
 
   def local_ports(text)
     text = text.gsub('@localhost/', "@localhost:#{ENV['INSTALL_PAGES_PG_PORT']}/") if ENV['INSTALL_PAGES_PG_PORT'] && text.include?('postgresql://')
-    text = text.gsub('@localhost/', "@localhost:#{ENV['INSTALL_PAGES_MYSQL_PORT']}/") if ENV['INSTALL_PAGES_MYSQL_PORT'] && text.include?('mysql://')
+    text = text.gsub('@127.0.0.1/', "@127.0.0.1:#{ENV['INSTALL_PAGES_MYSQL_PORT']}/") if ENV['INSTALL_PAGES_MYSQL_PORT'] && text.include?('mysql://')
     text
   end
 
@@ -277,7 +278,7 @@ class InstallPages
   def drop_databases
     (@created || []).each do |database|
       command = ENV.fetch(database == 'pg' ? 'INSTALL_PAGES_PSQL' : 'INSTALL_PAGES_MYSQL')
-      drop = database == 'pg' ? "DROP DATABASE IF EXISTS grant_db;\nDROP USER IF EXISTS grant_user;\n" : "DROP DATABASE IF EXISTS grant_db;\nDROP USER IF EXISTS 'grant_user'@'localhost';\n"
+      drop = database == 'pg' ? "DROP DATABASE IF EXISTS grant_db;\nDROP USER IF EXISTS grant_user;\n" : "DROP DATABASE IF EXISTS grant_db;\nDROP USER IF EXISTS 'grant_user'@'127.0.0.1';\n"
       Open3.capture2e(*command.split, stdin_data: drop)
     end
   end

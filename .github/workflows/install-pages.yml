@@ -65,8 +65,7 @@ jobs:
           brew install --force-bottle crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
-      # Host networking, so the pages' localhost URLs and their
-      # 'grant_user'@'localhost' MySQL account work as written.
+      # Host networking, so the pages' localhost and 127.0.0.1 URLs work as written.
       # The servers live only for this job, so their superusers need no password;
       # the pages' own setup SQL creates grant_user with the page's password.
       - name: Start PostgreSQL and MySQL
@@ -75,8 +74,7 @@ jobs:
             postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
           empty_root_password=MYSQL_ALLOW_EMPTY_PASSWORD=yes # secret-scan-gate:allow (a yes/no setting)
           docker run -d --name install-mysql --network host -e "$empty_root_password" \
-            mysql:9.7.4@sha256:1f2ca53a9e94ff9f1f313099fa7dc7fb2f72e180ca5b2ef83574031e451bbbf1 \
-            --skip-name-resolve=OFF
+            mysql:9.7.4@sha256:1f2ca53a9e94ff9f1f313099fa7dc7fb2f72e180ca5b2ef83574031e451bbbf1
           for i in $(seq 90); do
             docker exec install-pg pg_isready -q -h 127.0.0.1 && \
               docker exec install-mysql mysqladmin ping -h 127.0.0.1 -uroot --silent && exit 0

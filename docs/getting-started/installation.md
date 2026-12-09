@@ -78,7 +78,7 @@ require "grant/adapter/mysql"
 
 Grant::Connections << Grant::Adapter::Mysql.new(
   name: "mysql",
-  url: "mysql://grant_user:your_password@localhost/grant_db"
+  url: "mysql://grant_user:your_password@127.0.0.1/grant_db"
 )
 ```
 
@@ -149,14 +149,15 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 ### MySQL Setup
 
 ```sql
--- Create user
-CREATE USER 'grant_user'@'localhost' IDENTIFIED BY 'your_password';
+-- Create user. Grant connects over TCP, and an account for 127.0.0.1 matches
+-- that connection whether or not the server resolves host names.
+CREATE USER 'grant_user'@'127.0.0.1' IDENTIFIED BY 'your_password';
 
 -- Create database
 CREATE DATABASE grant_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 -- Grant privileges
-GRANT ALL PRIVILEGES ON grant_db.* TO 'grant_user'@'localhost';
+GRANT ALL PRIVILEGES ON grant_db.* TO 'grant_user'@'127.0.0.1';
 FLUSH PRIVILEGES;
 ```
 
