@@ -13,6 +13,9 @@
 # Ignore bin because they will be build with shards install
 bin
 .env
+.env.*
+!.env.example
+.envrc
 .luna/
 *.db.grant-lock-*
 
