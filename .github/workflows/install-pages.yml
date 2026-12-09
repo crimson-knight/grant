@@ -13,8 +13,8 @@ on:
       - "docs/**"
       - "README.md"
       - "shard.yml"
-      - "scripts/install_pages.rb"
-      - "scripts/install_pins*.rb"
+      - "scripts/install_pages*"
+      - "scripts/install_pins*"
       - "scripts/version_references.yml"
       - ".github/workflows/install-pages.yml"
   pull_request:
@@ -22,8 +22,8 @@ on:
       - "docs/**"
       - "README.md"
       - "shard.yml"
-      - "scripts/install_pages.rb"
-      - "scripts/install_pins*.rb"
+      - "scripts/install_pages*"
+      - "scripts/install_pins*"
       - "scripts/version_references.yml"
       - ".github/workflows/install-pages.yml"
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install SQLite
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev sqlite3
+        run: sudo apt-get update && sudo apt-get install -y --allow-downgrades libsqlite3-0=3.45.1-1ubuntu2.12 libsqlite3-dev=3.45.1-1ubuntu2.12 sqlite3=3.45.1-1ubuntu2.12
 
       # The pages use crystal-alpha and Minecart. Homebrew pours both from
       # bottles that their formulas pin by sha256, at reviewed tap commits.
@@ -64,6 +64,17 @@ jobs:
           done
           brew install --force-bottle crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      # The two tap formulas are pinned by their tap commits; their Homebrew
+      # dependencies come from the Homebrew API. Every installed formula must
+      # match scripts/install_pages_toolchain.txt: name, version and the sha256
+      # of the bottle Homebrew checked it against. A Homebrew update fails here
+      # until that list is reviewed and changed.
+      - name: Check every Homebrew package against its pin
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew info --json=v2 --installed | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| i = f["installed"].first; sha = i["poured_from_bottle"] ? f.dig("bottle", "stable", "files", "x86_64_linux", "sha256") : "built-from-source"; puts [f["name"], i["version"], sha].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/installed-toolchain.txt"
+          diff -u scripts/install_pages_toolchain.txt "$RUNNER_TEMP/installed-toolchain.txt"
 
       # Host networking, so the pages' localhost and 127.0.0.1 URLs work as written.
       # The servers live only for this job, so their superusers need no password;

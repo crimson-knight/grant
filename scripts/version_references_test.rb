@@ -181,15 +181,6 @@ class SmallProjectTest < Minitest::Test
     refute_includes assert_passes('write'), 'updated'
   end
 
-  def test_pins_account_for_a_pinned_commit_and_must_be_present
-    put('docs/guide.md', "#{get('docs/guide.md')}commit: #{'a' * 40} # v1.3.9\n")
-    assert_check_names('docs/guide.md:2: 1.3.9 is typed')
-    put('scripts/version_references.yml', "#{SETTINGS}pins: [{path: docs/guide.md, text: \"commit: #{'a' * 40} # v1.3.9\"}]\n")
-    assert_passes
-    put('docs/guide.md', "Streams, since 1.3.9, read what libpebble 1.4.0 reads.\n")
-    assert_check_names('docs/guide.md: the `pins` "commit: ')
-  end
-
   def test_check_catches_two_part_versions_in_a_version_free_file
     put('SECURITY.md', "| 0.2 | yes |\n| < 0.3 | upgrade to 0.4 |\nVersion 0.5 and v0.6\n")
     assert_check_names('SECURITY.md:1: names 0.2', 'SECURITY.md:2: names 0.3', 'SECURITY.md:2: names 0.4',

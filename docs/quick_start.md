@@ -10,8 +10,10 @@ this.
 
 ## Project setup — `shard.yml`
 
+You need `crystal-alpha` and Minecart; [Installation](getting-started/installation.md#prerequisites) shows how to install both.
+
 The PostgreSQL and SQLite drivers ship inside Grant, so `grant` is the only
-dependency they need. Create a project (`crystal init app my_app`, then
+dependency they need. Create a project (`crystal-alpha init app my_app`, then
 `cd my_app`) and add this to its `shard.yml`:
 
 ```yaml
@@ -50,7 +52,7 @@ installs with `brew install amberframework/amber_cli/minecart`. Crystal's own
 
 Require Grant and exactly one database adapter, then register a connection.
 Put this and the code below in `src/my_app.cr`, and run it with
-`crystal run src/my_app.cr`.
+`crystal-alpha run src/my_app.cr`.
 **Which adapter you `require` is how you pick your database** — there are no
 flags. For local dev, SQLite:
 

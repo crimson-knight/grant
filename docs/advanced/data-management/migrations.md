@@ -105,11 +105,66 @@ Build it:
 
 ```bash
 mkdir -p bin
-crystal build db/micrate.cr -o bin/micrate
+crystal-alpha build db/micrate.cr -o bin/micrate
 ```
 
 Micrate reads `db/migrations` and records what it ran in the
 `micrate_db_version` table.
+
+### Your first migration
+
+Create the `grant_db` database and its `grant_user` as
+[Installation → Database Setup](../../getting-started/installation.md#database-setup)
+shows, then point Micrate at it and create a migration file:
+
+```bash
+export DATABASE_URL=postgresql://grant_user:your_password@localhost/grant_db
+# MySQL: export DATABASE_URL=mysql://grant_user:your_password@127.0.0.1/grant_db
+bin/micrate scaffold create_posts
+```
+
+Replace the contents of the new `db/migrations/*_create_posts.sql` with the
+form for your database. PostgreSQL:
+
+```sql
+-- +micrate Up
+CREATE TABLE posts (
+  id BIGSERIAL PRIMARY KEY,
+  title VARCHAR NOT NULL,
+  body TEXT NOT NULL,
+  created_at TIMESTAMP,
+  updated_at TIMESTAMP
+);
+
+-- +micrate Down
+DROP TABLE posts;
+```
+
+MySQL, which needs a length on `VARCHAR` and has no `BIGSERIAL`:
+
+```sql
+-- +micrate Up
+CREATE TABLE posts (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(255) NOT NULL,
+  body TEXT NOT NULL,
+  created_at TIMESTAMP NULL,
+  updated_at TIMESTAMP NULL
+);
+
+-- +micrate Down
+DROP TABLE posts;
+```
+
+Apply it, see it applied, and roll it back:
+
+```bash
+bin/micrate up
+bin/micrate status
+bin/micrate down
+```
+
+The examples below are PostgreSQL SQL unless they say otherwise.
 
 ### Advanced Configuration
 
@@ -720,6 +775,29 @@ jobs:
         done
         HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart
         echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+    # Their Homebrew dependencies come from the Homebrew API, so check every
+    # installed formula against a reviewed list: name, version and the sha256
+    # of the bottle Homebrew checked. A Homebrew update fails here until you
+    # review it and change the list.
+    - name: Check every Homebrew package against its pin
+      run: |
+        cat > "$RUNNER_TEMP/expected-toolchain.txt" <<'PINS'
+        agent-crystal 1.22.3-incremental-10 07df945fd39a777dd93dfd3a1c514ea2f206ebd33d27cdfd3fe9d8367f57fb9e
+        libedit 20260512-3.1 4d9a605075987c2f832b9caa24b1a5b56dee88ae662cb6a4efee375fce1d8dcf
+        libffi 3.8.3 9d07d36474c86dff6294f97117eca1af4d8bc97cdf4e9480a7f8f0e8cca6a39c
+        llvm@21 21.1.8_1 b133e6bc26a1c352f3280ed27510617986881da02ed5593354b48e9bb9050956
+        lz4 1.11.1 f89740f8da822dda3870cefc3993db46d721944f4c8eb10755aee79ec5b0706e
+        minecart 2025.11.25.10_7 5369243e32ba7b0b1f19d56d75156b3ebb55de91a4db10cb0bacb73d7b094764
+        ncurses 6.6 12c037b176c3300398cc53f0f278ba14195ae525cb6188dc085fd07236e5db48
+        pkgconf 3.0.11 4657c8c704d846d6b2a0b7e3a7d44513c7f9fe22721debe1a6292b02226f7c62
+        xz 5.8.5 60fa9e09e59eef224c09287035db7e09c36820b8bf876cf4d6ac8657541de4e3
+        zlib-ng-compat 2.3.3_1 b8d7e8802092be9ecc516a0a43f35da61f3a83c73ba2e65b55419195a7ce7718
+        zstd 1.6.0 f9fb6295ab9b8cbaef315f84ed29b42b86e4d54848d67153b2373b9d9a5dab47
+        PINS
+        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+        brew info --json=v2 --installed | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| i = f["installed"].first; sha = i["poured_from_bottle"] ? f.dig("bottle", "stable", "files", "x86_64_linux", "sha256") : "built-from-source"; puts [f["name"], i["version"], sha].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/installed-toolchain.txt"
+        diff -u "$RUNNER_TEMP/expected-toolchain.txt" "$RUNNER_TEMP/installed-toolchain.txt"
 
     # --frozen installs exactly what shard.lock records, and stops if a
     # download does not match its sha256 checksum.

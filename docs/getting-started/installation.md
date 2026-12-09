@@ -19,7 +19,12 @@ Grant is a powerful ORM (Object-Relational Mapping) library for Crystal, origina
 
 ## Prerequisites
 
-- Crystal 1.19.0 or newer (the `crystal:` constraint in Grant's `shard.yml`)
+- `crystal-alpha`, the Crystal compiler the Amber V2 guides use. These pages
+  are checked with it. Install it with
+  `brew install crimson-knight/agent-crystal/agent-crystal`. Grant itself needs
+  Crystal 1.19.0 or newer (the `crystal:` constraint in Grant's `shard.yml`).
+- Minecart, which installs shards and records their checksums:
+  `brew install amberframework/amber_cli/minecart`.
 - Access to one of the supported databases:
   - PostgreSQL 9.5+ (for ON CONFLICT support)
   - MySQL 5.6+ (for ON DUPLICATE KEY UPDATE)
@@ -27,7 +32,7 @@ Grant is a powerful ORM (Object-Relational Mapping) library for Crystal, origina
 
 ## Installation
 
-Create a project (`crystal init app my_app`, then `cd my_app`) and add Grant to its `shard.yml`:
+Create a project (`crystal-alpha init app my_app`, then `cd my_app`) and add Grant to its `shard.yml`:
 
 ```yaml
 dependencies:
@@ -195,7 +200,7 @@ puts "Read back: #{TestModel.find!(saved.id).name}"
 Run it:
 
 ```bash
-crystal run src/my_app.cr
+crystal-alpha run src/my_app.cr
 # Read back: Hello from Grant
 ```
 

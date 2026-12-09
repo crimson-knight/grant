@@ -30,6 +30,7 @@ my_app/
     ├── models.cr                 # the SHARED models — identical for every target
     ├── boot_device.cr            # SQLite connection, for mobile and desktop
     ├── boot_web.cr               # Postgres connection, for web
+    ├── app.cr                    # the app code, identical for every target (section 5)
     └── entrypoints/
         ├── mobile.cr             # mobile build entrypoint  (SQLite)
         ├── desktop.cr            # desktop build entrypoint  (SQLite)
@@ -68,7 +69,7 @@ targets:
     main: src/entrypoints/web.cr
 ```
 
-Once the files in sections 2 to 4 are in place, install and build any variant —
+Once the files in sections 2 to 5 are in place, install and build any variant —
 **no flags**:
 
 ```bash
@@ -168,7 +169,8 @@ require "grant"
 require "grant/adapter/sqlite"   # mobile → SQLite   (adapter selection IS this require)
 require "grant/target/mobile"    # selects the :mobile column set
 require "../models"              # the SHARED models — expand under :mobile
-require "../boot_device"         # establish_connection + run
+require "../boot_device"         # establish_connection
+require "../app"                 # the app itself (section 5)
 ```
 
 ```crystal
@@ -178,6 +180,7 @@ require "grant/adapter/sqlite"   # desktop → SQLite (shares the adapter with m
 require "grant/target/desktop"   # selects the :desktop column set
 require "../models"
 require "../boot_device"
+require "../app"
 ```
 
 ```crystal
@@ -187,6 +190,7 @@ require "grant/adapter/pg"        # web → Postgres
 require "grant/target/web"        # selects the :web column set
 require "../models"               # the SAME shared models — expand under :web
 require "../boot_web"
+require "../app"
 ```
 
 The `require "grant/target/<name>"` files are one-liners Grant ships; each sets
@@ -251,7 +255,13 @@ association traversal, dirty tracking, and validators are adapter-agnostic — e
 adapter's assembler emits the right SQL dialect underneath.
 
 ```crystal
-# Identical on mobile (SQLite) and web (Postgres):
+# src/app.cr — identical on mobile (SQLite) and web (Postgres)
+
+current_tenant_id = 1_i64 # in a real app, the signed-in user's tenant
+
+# Development only: create the tables from the models (use migrations in production).
+User.migrator.drop_and_create
+Todo.migrator.drop_and_create
 
 Grant::Tenant.with(current_tenant_id) do
   # create
@@ -273,7 +283,19 @@ Grant::Tenant.with(current_tenant_id) do
   bad = Todo.new(tenant_id: current_tenant_id, user_id: user.id, title: "")
   bad.valid?            # => false  (validates_presence_of :title)
   bad.errors.full_messages  # => ["Title can't be blank"]
+
+  puts "#{Grant.compile_target}: #{Todo.where(done: false).count} open todo"
 end
+```
+
+Build and run each target. The web build reads its database from
+`DATABASE_URL`; [Installation → Database Setup](getting-started/installation.md#database-setup)
+creates `grant_db` and `grant_user`:
+
+```bash
+minecart build mobile && ./bin/mobile     # mobile: 1 open todo
+minecart build desktop && ./bin/desktop   # desktop: 1 open todo
+minecart build web && DATABASE_URL=postgresql://grant_user:your_password@localhost/grant_db ./bin/web   # web: 1 open todo
 ```
 
 The only difference between targets is which adapter executes that SQL and which

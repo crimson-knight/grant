@@ -30,13 +30,13 @@ installs with `brew install amberframework/amber_cli/minecart`. Crystal's own
 
 ### Register a Connection
 
-Next you will need to register a connection. This should be one of the first things in your main Crystal file, after Grant and the adapter are required and before your models.
+Next you will need to register a connection. This should be one of the first things in your main Crystal file, after Grant and the adapter are required and before your models. The URL below is the database and user that [MySQL Setup](getting-started/installation.md#mysql-setup) creates.
 
 ```crystal
 require "grant"
 require "grant/adapter/mysql"
 
-Grant::Connections << Grant::Adapter::Mysql.new(name: "mysql", url: "YOUR_DATABASE_URL")
+Grant::Connections << Grant::Adapter::Mysql.new(name: "mysql", url: "mysql://grant_user:your_password@127.0.0.1/grant_db")
 
 # Rest of code...
 ```

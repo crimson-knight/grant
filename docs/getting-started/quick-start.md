@@ -27,10 +27,12 @@ A basic blog with:
 
 ## Step 1: Project Setup (2 minutes)
 
+You need `crystal-alpha` and Minecart; [Installation](installation.md#prerequisites) shows how to install both.
+
 Create a new Crystal project:
 
 ```bash
-crystal init app my_blog
+crystal-alpha init app my_blog
 cd my_blog
 ```
 
@@ -248,7 +250,7 @@ CreateTables.run if ARGV.includes?("--migrate")
 Run the migration:
 
 ```bash
-crystal run src/migrations.cr -- --migrate
+crystal-alpha run src/migrations.cr -- --migrate
 ```
 
 ## Step 5: Working with Data (5 minutes)
@@ -346,7 +348,7 @@ puts "Categories with published posts: #{custom_results.size}"
 Run the application:
 
 ```bash
-crystal run src/my_blog.cr
+crystal-alpha run src/my_blog.cr
 ```
 
 To run it again from the start, delete `blog.db` and repeat the migration.
