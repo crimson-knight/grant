@@ -2,6 +2,7 @@
 
 if [ -f .env ]; then
    while IFS= read -r line; do
+       case "$line" in ''|\#*) continue;; esac
        export "$line"
    done < .env
    echo "Environment variables from .env file have been exported."
