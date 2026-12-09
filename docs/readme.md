@@ -4,27 +4,41 @@
 
 ### Installation
 
-Add this library to your projects dependencies along with the driver in
-your `shard.yml`. This can be used with any framework but was originally
+You need `crystal-alpha` and Minecart; [Installation](getting-started/installation.md#prerequisites)
+shows how to install both. Create a project (`crystal-alpha init app my_app`,
+then `cd my_app`), add this library to the dependencies in its `shard.yml`, and
+run `minecart install`. This can be used with any framework but was originally
 designed to work with the amber framework in mind. This library will work
 with Kemal or any other framework as well.
 
 ```yaml
 dependencies:
   grant:
-    github: amberframework/grant
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
 
   # Only MySQL needs a driver shard; PostgreSQL and SQLite drivers ship inside Grant.
   mysql:
-    github: crystal-lang/crystal-mysql
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
 ```
+
+`minecart install` writes `shard.lock` with each dependency's version and
+sha256 checksum. Commit that file: later installs stop if a download does not
+match it. The checksum of `grant` is also in its
+[release notes](https://github.com/crimson-knight/grant/releases). Minecart
+installs with `brew install amberframework/amber_cli/minecart`. Crystal's own
+`shards install` works too, without the checksums.
 
 ### Register a Connection
 
-Next you will need to register a connection. This should be one of the first things in your main Crystal file, before Grant is required.
+Next you will need to register a connection. This should be one of the first things in your main Crystal file, after Grant and the adapter are required and before your models. The URL below is the database and user that [MySQL Setup](getting-started/installation.md#mysql-setup) creates.
 
 ```crystal
-Grant::Connections << Grant::Adapter::Mysql.new(name: "mysql", url: "YOUR_DATABASE_URL")
+require "grant"
+require "grant/adapter/mysql"
+
+Grant::Connections << Grant::Adapter::Mysql.new(name: "mysql", url: "mysql://grant_user:your_password@127.0.0.1/grant_db")
 
 # Rest of code...
 ```
@@ -46,8 +60,6 @@ Note: For SQLite, the library will automatically check the version on startup an
 Here is an example Grant model using the connection registered above.
 
 ```crystal
-require "grant/adapter/mysql"
-
 class Post < Grant::Base
   connection mysql
   table posts # Name of the table to use for the model, defaults to class name snake cased
@@ -56,6 +68,16 @@ class Post < Grant::Base
   column name : String? # Nilable field
   column body : String # Not nil field
 end
+```
+
+Create the table, then save a post and read it back. Put the connection, the
+model and these lines in `src/my_app.cr`, in that order, and run it with
+`crystal-alpha run src/my_app.cr`:
+
+```crystal
+Post.migrator.drop_and_create
+post = Post.create!(name: "First post", body: "Hello from Grant")
+puts Post.find!(post.id).body # => Hello from Grant
 ```
 
 ## Additional Documentation

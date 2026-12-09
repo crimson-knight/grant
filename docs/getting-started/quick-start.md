@@ -27,10 +27,12 @@ A basic blog with:
 
 ## Step 1: Project Setup (2 minutes)
 
+You need `crystal-alpha` and Minecart; [Installation](installation.md#prerequisites) shows how to install both.
+
 Create a new Crystal project:
 
 ```bash
-crystal init app my_blog
+crystal-alpha init app my_blog
 cd my_blog
 ```
 
@@ -39,7 +41,8 @@ Add Grant to `shard.yml`:
 ```yaml
 dependencies:
   grant:
-    github: amberframework/grant
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
 
   # SQLite and PostgreSQL drivers ship inside Grant; there is nothing else to add.
 ```
@@ -47,14 +50,22 @@ dependencies:
 Install dependencies:
 
 ```bash
-shards install
+minecart install
 ```
+
+`minecart install` writes `shard.lock` with each dependency's version and
+sha256 checksum. Commit that file: later installs stop if a download does not
+match it. The checksum of `grant` is also in its
+[release notes](https://github.com/crimson-knight/grant/releases). Minecart
+installs with `brew install amberframework/amber_cli/minecart`. Crystal's own
+`shards install` works too, without the checksums.
 
 ## Step 2: Database Connection (1 minute)
 
 Create `src/db.cr`:
 
 ```crystal
+require "grant"
 require "grant/adapter/sqlite"
 
 # Configure database connection
@@ -120,13 +131,11 @@ class Post < Grant::Base
   column content : String
   column published : Bool = false
   column views : Int32 = 0
-  column author_id : Int64
-  column category_id : Int64?
   timestamps
   
   # Relationships
   belongs_to author : Author
-  belongs_to category : Category?
+  belongs_to category : Category, optional: true
   has_many comments : Comment
   
   # Validations
@@ -136,17 +145,16 @@ class Post < Grant::Base
   }
   
   # Scopes
-  scope published { where(published: true) }
-  scope draft { where(published: false) }
-  scope popular { where("views > ?", [100]).order(views: :desc) }
-  scope recent { order(created_at: :desc) }
+  scope :published, -> { where(published: true) }
+  scope :draft, -> { where(published: false) }
+  scope :popular, -> { where("views > ?", [100]).order(views: :desc) }
+  scope :recent, -> { order(created_at: :desc) }
   
   # Callbacks
-  before_save :generate_slug
+  before_save :tidy_title
   
-  def generate_slug
-    # Simple slug generation (in production, use a proper slugging library)
-    @title = title.downcase.gsub(/[^a-z0-9]+/, "-") if title_changed?
+  def tidy_title
+    self.title = title.strip
   end
 end
 
@@ -157,8 +165,6 @@ class Comment < Grant::Base
   
   column id : Int64, primary: true
   column content : String
-  column author_id : Int64
-  column post_id : Int64
   timestamps
   
   # Relationships
@@ -180,10 +186,8 @@ require "./models"
 # Simple migration runner
 class CreateTables
   def self.run
-    db = Grant::Connections["sqlite"]
-    
     # Create authors table
-    db.exec <<-SQL
+    Author.exec <<-SQL
       CREATE TABLE IF NOT EXISTS authors (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name VARCHAR(255) NOT NULL,
@@ -195,7 +199,7 @@ class CreateTables
     SQL
     
     # Create categories table
-    db.exec <<-SQL
+    Category.exec <<-SQL
       CREATE TABLE IF NOT EXISTS categories (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name VARCHAR(255) NOT NULL,
@@ -206,7 +210,7 @@ class CreateTables
     SQL
     
     # Create posts table
-    db.exec <<-SQL
+    Post.exec <<-SQL
       CREATE TABLE IF NOT EXISTS posts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title VARCHAR(255) NOT NULL,
@@ -223,7 +227,7 @@ class CreateTables
     SQL
     
     # Create comments table
-    db.exec <<-SQL
+    Comment.exec <<-SQL
       CREATE TABLE IF NOT EXISTS comments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         content TEXT NOT NULL,
@@ -246,12 +250,12 @@ CreateTables.run if ARGV.includes?("--migrate")
 Run the migration:
 
 ```bash
-crystal run src/migrations.cr -- --migrate
+crystal-alpha run src/migrations.cr -- --migrate
 ```
 
 ## Step 5: Working with Data (5 minutes)
 
-Create `src/my_blog.cr`:
+Replace the contents of `src/my_blog.cr`:
 
 ```crystal
 require "./models"
@@ -292,8 +296,8 @@ comment = Comment.create(
 
 # Query data
 puts "\n📝 All published posts:"
-Post.published.recent.each do |p|
-  puts "- #{p.title} by #{p.author.name}"
+Post.published.recent.includes(:author).each do |p|
+  puts "- #{p.title} by #{p.author!.name}"
 end
 
 # Find posts with eager loading
@@ -332,19 +336,22 @@ avg_views = Post.published.average(:views)
 puts "Total views: #{total_views}, Average: #{avg_views}"
 
 # Raw SQL when needed
-custom_results = Post.raw_query(
-  "SELECT category_id, COUNT(*) as count 
-   FROM posts 
-   WHERE published = 1 
+custom_results = Post.connection.exec_query(
+  "SELECT category_id, COUNT(*) AS count
+   FROM posts
+   WHERE published = 1
    GROUP BY category_id"
 )
+puts "Categories with published posts: #{custom_results.size}"
 ```
 
 Run the application:
 
 ```bash
-crystal run src/my_blog.cr
+crystal-alpha run src/my_blog.cr
 ```
+
+To run it again from the start, delete `blog.db` and repeat the migration.
 
 ## What You've Learned
 
@@ -366,8 +373,8 @@ In this quick start, you've learned how to:
 
 - **[Dirty Tracking](../advanced/data-management/dirty-tracking.md)** - Track attribute changes
 - **[Encryption](../advanced/security/encrypted-attributes.md)** - Secure sensitive data
-- **[Async Operations](../infrastructure/async-operations/async-queries.md)** - Non-blocking queries
-- **[Sharding](../infrastructure/multiple-databases/sharding-guide.md)** - Scale across databases
+- **[Async Operations](../infrastructure/async-concurrency.md)** - Non-blocking queries
+- **[Sharding](../infrastructure/database-scaling.md)** - Scale across databases
 
 ### Build Something Real
 
@@ -380,17 +387,11 @@ In this quick start, you've learned how to:
 ### Learn Best Practices
 
 - **[Query Optimization](../advanced/performance/query-optimization.md)**
-- **[Testing Models](../development/testing-guide.md)**
 - **[Migration Strategies](../advanced/data-management/migrations.md)**
-
-## Complete Example
-
-Find the complete blog example with additional features at:
-[github.com/amberframework/grant-examples](https://github.com/amberframework/grant-examples)
 
 ## Getting Help
 
-- 📚 [Full Documentation](../README.md)
+- 📚 [Full Documentation](../readme.md)
 - 💬 [Community Chat](https://gitter.im/amberframework/amber)
-- 🐛 [Report Issues](https://github.com/amberframework/grant/issues)
-- 🤝 [Contribute](../development/contributing.md)
+- 🐛 [Report Issues](https://github.com/crimson-knight/grant/issues)
+- 🤝 [Contribute](../../README.md#contributing)

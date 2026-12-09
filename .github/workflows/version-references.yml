@@ -20,3 +20,7 @@ jobs:
         run: ruby scripts/version_references.rb check
       - name: Test the check
         run: ruby scripts/version_references_test.rb
+      - name: Check the install pages' Grant pins
+        run: ruby scripts/install_pins.rb check
+      - name: Test the pin script
+        run: ruby scripts/install_pins_test.rb

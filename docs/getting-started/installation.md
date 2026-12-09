@@ -19,7 +19,12 @@ Grant is a powerful ORM (Object-Relational Mapping) library for Crystal, origina
 
 ## Prerequisites
 
-- Crystal 1.19.0 or newer (the `crystal:` constraint in Grant's `shard.yml`)
+- `crystal-alpha`, the Crystal compiler the Amber V2 guides use. These pages
+  are checked with it. Install it with
+  `brew install crimson-knight/agent-crystal/agent-crystal`. Grant itself needs
+  Crystal 1.19.0 or newer (the `crystal:` constraint in Grant's `shard.yml`).
+- Minecart, which installs shards and records their checksums:
+  `brew install amberframework/amber_cli/minecart`.
 - Access to one of the supported databases:
   - PostgreSQL 9.5+ (for ON CONFLICT support)
   - MySQL 5.6+ (for ON DUPLICATE KEY UPDATE)
@@ -27,44 +32,66 @@ Grant is a powerful ORM (Object-Relational Mapping) library for Crystal, origina
 
 ## Installation
 
-Add Grant and your chosen database driver to your project's `shard.yml`:
+Create a project (`crystal-alpha init app my_app`, then `cd my_app`) and add Grant to its `shard.yml`:
 
 ```yaml
 dependencies:
   grant:
-    github: amberframework/grant
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
 
   # PostgreSQL and SQLite drivers ship inside Grant. Add this only for MySQL:
   mysql:
-    github: crystal-lang/crystal-mysql
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
 ```
 
 Then install the dependencies:
 
 ```bash
-shards install
+minecart install
 ```
+
+`minecart install` writes `shard.lock` with each dependency's version and
+sha256 checksum. Commit that file: later installs stop if a download does not
+match it. The checksum of `grant` is also in its
+[release notes](https://github.com/crimson-knight/grant/releases). Minecart
+installs with `brew install amberframework/amber_cli/minecart`. Crystal's own
+`shards install` works too, without the checksums.
 
 ## Basic Configuration
 
 ### 1. Register a Database Connection
 
-Register your database connection early in your application, before requiring Grant models:
+Require Grant, then the adapter for your database, then register the connection. Do this before requiring your models. Use the block for your database:
 
 ```crystal
 # For PostgreSQL
-Grant::Connections << Grant::Adapter::Pg.new(
-  name: "pg", 
-  url: "postgresql://user:password@localhost/database_name"
-)
+require "grant"
+require "grant/adapter/pg"
 
+Grant::Connections << Grant::Adapter::Pg.new(
+  name: "pg",
+  url: "postgresql://grant_user:your_password@localhost/grant_db"
+)
+```
+
+```crystal
 # For MySQL
+require "grant"
+require "grant/adapter/mysql"
+
 Grant::Connections << Grant::Adapter::Mysql.new(
   name: "mysql",
-  url: "mysql://user:password@localhost/database_name"
+  url: "mysql://grant_user:your_password@127.0.0.1/grant_db"
 )
+```
 
+```crystal
 # For SQLite
+require "grant"
+require "grant/adapter/sqlite"
+
 Grant::Connections << Grant::Adapter::Sqlite.new(
   name: "sqlite",
   url: "sqlite3://./database.db"
@@ -118,10 +145,7 @@ Grant::Connections << Grant::Adapter::Pg.new(
 CREATE USER grant_user WITH PASSWORD 'your_password';
 
 -- Create database
-CREATE DATABASE grant_db;
-
--- Grant privileges
-GRANT ALL PRIVILEGES ON DATABASE grant_db TO grant_user;
+CREATE DATABASE grant_db OWNER grant_user;
 
 -- For UUID support (optional)
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -130,14 +154,15 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 ### MySQL Setup
 
 ```sql
--- Create user
-CREATE USER 'grant_user'@'localhost' IDENTIFIED BY 'your_password';
+-- Create user. Grant connects over TCP, and an account for 127.0.0.1 matches
+-- that connection whether or not the server resolves host names.
+CREATE USER 'grant_user'@'127.0.0.1' IDENTIFIED BY 'your_password';
 
 -- Create database
 CREATE DATABASE grant_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 -- Grant privileges
-GRANT ALL PRIVILEGES ON grant_db.* TO 'grant_user'@'localhost';
+GRANT ALL PRIVILEGES ON grant_db.* TO 'grant_user'@'127.0.0.1';
 FLUSH PRIVILEGES;
 ```
 
@@ -155,34 +180,35 @@ sqlite3 --version
 
 ## Testing Your Setup
 
-Create a simple model to verify your installation:
+Put the connection block for your database in `src/my_app.cr`, and add a model below it:
 
 ```crystal
-require "grant/adapter/pg" # or mysql, sqlite
-
 class TestModel < Grant::Base
-  connection pg # Use your connection name
+  connection sqlite # the name your connection was registered with: pg, mysql or sqlite
   table test_models
-  
+
   column id : Int64, primary: true
   column name : String
   timestamps
 end
 
-# Test the connection
-begin
-  TestModel.first
-  puts "✅ Database connection successful!"
-rescue ex
-  puts "❌ Connection failed: #{ex.message}"
-end
+TestModel.migrator.drop_and_create # creates the test_models table
+saved = TestModel.create!(name: "Hello from Grant")
+puts "Read back: #{TestModel.find!(saved.id).name}"
+```
+
+Run it:
+
+```bash
+crystal-alpha run src/my_app.cr
+# Read back: Hello from Grant
 ```
 
 ## Development vs Production
 
 ### Development Environment
 
-For development, you can use a simple `.env` file:
+Keep the URLs in a `.env` file that git ignores:
 
 ```bash
 # .env
@@ -190,14 +216,10 @@ DATABASE_URL=postgresql://localhost/grant_dev
 TEST_DATABASE_URL=postgresql://localhost/grant_test
 ```
 
-Load it in your application:
+Load it into your shell before running the app:
 
-```crystal
-# Load .env in development
-if ENV["CRYSTAL_ENV"]? != "production"
-  require "dotenv"
-  Dotenv.load
-end
+```bash
+set -a; source .env; set +a
 ```
 
 ### Production Environment
@@ -212,8 +234,9 @@ For production deployments:
 Example production configuration:
 
 ```crystal
-Grant::Connections << Grant::Adapter::Pg.new(
-  name: "primary",
+Grant::ConnectionRegistry.establish_connection(
+  database: "primary",
+  adapter: Grant::Adapter::Pg,
   url: ENV["DATABASE_URL"],
   pool_size: ENV.fetch("DB_POOL_SIZE", "25").to_i,
   checkout_timeout: 5.seconds,
@@ -261,7 +284,7 @@ services:
 
 ### Getting Help
 
-- [GitHub Issues](https://github.com/amberframework/grant/issues)
+- [GitHub Issues](https://github.com/crimson-knight/grant/issues)
 - [Crystal Forum](https://forum.crystal-lang.org/)
 - [Amber Gitter Chat](https://gitter.im/amberframework/amber)
 

@@ -95,45 +95,13 @@ about.
 
 ## Database Migrations with micrate
 
-If you're using Grant to query your data, you likely want to manage your database schema as well. Migrations are a great way to do that, so let's take a look at [micrate](https://github.com/juanedi/micrate), a project to manage migrations. We'll use it as a dependency instead of a pre-build binary.
+If you're using Grant to query your data, you likely want to manage your database schema as well. Migrations are a great way to do that, so let's take a look at [micrate](https://github.com/amberframework/micrate), a project to manage migrations. We'll use it as a dependency instead of a pre-build binary.
 
 ### Install
 
-Add micrate your shards.yml
-
-```yaml
-dependencies:
-  micrate:
-    github: juanedi/micrate
-```
-
-Update shards
-
-```sh
-$ shards update
-```
-
-Create an executable to run the `Micrate::Cli`. For this example, we'll create `bin/micrate` in the root of our project where we're using Grant ORM. This assumes you're exporting the `DATABASE_URL` for your project and an environment variable instead of using a `database.yml`.
-
-```crystal
-#! /usr/bin/env crystal
-#
-# To build a standalone command line client, require the
-# driver you wish to use and use `Micrate::Cli`.
-#
-
-require "micrate"
-require "pg"
-
-Micrate::DB.connection_url = ENV["DATABASE_URL"]
-Micrate::Cli.run
-```
-
-Make it executable:
-
-```sh
-$ chmod +x bin/micrate
-```
+Follow [Installing Micrate](advanced/data-management/migrations.md#installing-micrate),
+which pins the dependencies and builds `bin/micrate`. It reads the database URL
+from `DATABASE_URL`.
 
 We should now be able to run micrate commands.
 

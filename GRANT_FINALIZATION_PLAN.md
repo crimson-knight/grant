@@ -236,8 +236,7 @@ origin (`80fa836..fceb71f`, synced).
   crimson-knight/crystal-mysql:pr-123` + `db ~> 0.14`; resolves to db 0.14 /
   mysql 0.17 / sqlite3 0.23 / pg 0.30; builds clean, SQLite specs at baseline.
   Switch to `version: ">= 0.17.0"` once #123 merges + releases.
-- **Publishing:** Grant publishes as `amberframework/grant` (docs consistent;
-  dev remote is `crimson-knight/grant`).
+- **Publishing:** Grant publishes as `crimson-knight/grant`.
 
 **Follow-ups (documented, not built):** MariaDB `ed25519`/PARSEC; the device↔
 server sync protocol; retire the bridge when crystal-mysql ships #123.

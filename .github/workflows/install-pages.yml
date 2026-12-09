@@ -1,0 +1,111 @@
+name: Install pages
+
+# Follows each install page from an empty folder (scripts/install_pages.rb):
+# the page's shard.yml, `minecart install`, its Crystal and SQL blocks, then
+# saved and read-back records on SQLite, PostgreSQL and MySQL, and Micrate up
+# and down. It runs when a page, the pins or Grant's dependencies change, so
+# the pull request that moves the pins after a release proves the pages at
+# the new commit before it merges.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "shard.yml"
+      - "scripts/install_pages*"
+      - "scripts/install_pins*"
+      - "scripts/version_references.yml"
+      - ".github/workflows/install-pages.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "shard.yml"
+      - "scripts/install_pages*"
+      - "scripts/install_pins*"
+      - "scripts/version_references.yml"
+      - ".github/workflows/install-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install-pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      # The noble-updates index keeps only the newest sqlite build, so this pin
+      # fails once Ubuntu publishes the next one. To move it: read the new
+      # version with `apt-cache policy sqlite3` (or the failing log), read its
+      # changelog at https://launchpad.net/ubuntu/+source/sqlite3, then change
+      # all three packages here to that version in one pull request.
+      - name: Install SQLite
+        run: sudo apt-get update && sudo apt-get install -y --allow-downgrades libsqlite3-0=3.45.1-1ubuntu2.12 libsqlite3-dev=3.45.1-1ubuntu2.12 sqlite3=3.45.1-1ubuntu2.12
+
+      # The pages use crystal-alpha and Minecart, at reviewed tap commits. Their
+      # Homebrew dependencies come from the Homebrew API, so before installing,
+      # the step compares the two formulas and every dependency (name, version,
+      # bottle sha256) with scripts/install_pages_toolchain.txt, and fails on
+      # any difference. Homebrew then checks each bottle against that sha256 as
+      # it downloads, and the step compares what was poured once more. A
+      # Homebrew update fails here until that list is reviewed and changed.
+      - name: Install crystal-alpha and Minecart, verified against their pins
+        env:
+          COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
+          MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          # Keep the API data the check read for the install that follows.
+          HOMEBREW_API_AUTO_UPDATE_SECS: "86400"
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          for tap in crimson-knight/agent-crystal:$COMPILER_TAP_COMMIT amberframework/amber_cli:$MINECART_TAP_COMMIT; do
+            name=${tap%%:*}; commit=${tap##*:}
+            brew tap "$name"
+            git -C "$(brew --repo "$name")" fetch --quiet origin "$commit"
+            git -C "$(brew --repo "$name")" checkout --quiet --detach "$commit"
+            test "$(git -C "$(brew --repo "$name")" rev-parse HEAD)" = "$commit"
+            brew trust --tap "$name"
+          done
+          # Before anything is downloaded or run: the two formulas and every
+          # dependency Homebrew would install, with the bottle sha256 it will check.
+          formulas="crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart"
+          brew info --json=v2 $formulas $(brew deps --union --full-name $formulas) | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| version = f["versions"]["stable"]; version += "_#{f["revision"]}" if f["revision"].to_i > 0; puts [f["name"], version, f.dig("bottle", "stable", "files", "x86_64_linux", "sha256")].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/resolved-toolchain.txt"
+          diff -u scripts/install_pages_toolchain.txt "$RUNNER_TEMP/resolved-toolchain.txt"
+          brew install --force-bottle $formulas
+          # Again after the install: what was poured.
+          brew info --json=v2 --installed | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| i = f["installed"].first; sha = i["poured_from_bottle"] ? f.dig("bottle", "stable", "files", "x86_64_linux", "sha256") : "built-from-source"; puts [f["name"], i["version"], sha].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/installed-toolchain.txt"
+          diff -u scripts/install_pages_toolchain.txt "$RUNNER_TEMP/installed-toolchain.txt"
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      # Host networking, so the pages' localhost and 127.0.0.1 URLs work as written.
+      # The servers live only for this job, so their superusers need no password;
+      # the pages' own setup SQL creates grant_user with the page's password.
+      - name: Start PostgreSQL and MySQL
+        run: |
+          docker run -d --name install-pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
+          empty_root_password=MYSQL_ALLOW_EMPTY_PASSWORD=yes # secret-scan-gate:allow (a yes/no setting)
+          docker run -d --name install-mysql --network host -e "$empty_root_password" \
+            mysql:9.7.4@sha256:1f2ca53a9e94ff9f1f313099fa7dc7fb2f72e180ca5b2ef83574031e451bbbf1
+          for i in $(seq 90); do
+            docker exec install-pg pg_isready -q -h 127.0.0.1 && \
+              docker exec install-mysql mysqladmin ping -h 127.0.0.1 -uroot --silent && exit 0
+            sleep 2
+          done
+          docker logs install-mysql | tail -20
+          exit 1
+
+      - name: Follow each install page
+        env:
+          CRYSTAL: crystal-alpha
+          INSTALL_PAGES_PSQL: docker exec -i -u postgres install-pg psql -v ON_ERROR_STOP=1 -q
+          INSTALL_PAGES_MYSQL: docker exec -i install-mysql mysql -uroot
+        run: ruby scripts/install_pages.rb sqlite pg mysql

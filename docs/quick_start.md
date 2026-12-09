@@ -10,40 +10,49 @@ this.
 
 ## Project setup — `shard.yml`
 
-Grant depends on `db` (crystal-db) at runtime but declares the actual database
-drivers (`sqlite3` / `pg` / `mysql`) only as its **development** dependencies.
-That means **a consumer must add the driver shard for each adapter they use** —
-Grant will not pull a driver in for you. `db` itself comes in transitively
-through `grant`, so you do not list it.
-
-Add `grant` plus the driver(s) you need to your `shard.yml`. For local SQLite
-dev:
-
-```yaml
-dependencies:
-  grant:
-    github: amberframework/grant
-
-```
+You need `crystal-alpha` and Minecart; [Installation](getting-started/installation.md#prerequisites) shows how to install both.
 
 The PostgreSQL and SQLite drivers ship inside Grant, so `grant` is the only
-dependency they need. Add the MySQL driver only if you target MySQL:
+dependency they need. Create a project (`crystal-alpha init app my_app`, then
+`cd my_app`) and add this to its `shard.yml`:
 
 ```yaml
 dependencies:
   grant:
-    github: amberframework/grant
-
-  mysql:                           # MySQL
-    github: crystal-lang/crystal-mysql
-    version: ~> 0.16.0
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
 ```
 
-Then `shards install`. (`db` is pulled in transitively by `grant`.)
+Add the MySQL driver only if you target MySQL:
+
+```yaml
+dependencies:
+  grant:
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
+  mysql:
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+```
+
+Then install:
+
+```bash
+minecart install
+```
+
+`minecart install` writes `shard.lock` with each dependency's version and
+sha256 checksum. Commit that file: later installs stop if a download does not
+match it. The checksum of `grant` is also in its
+[release notes](https://github.com/crimson-knight/grant/releases). Minecart
+installs with `brew install amberframework/amber_cli/minecart`. Crystal's own
+`shards install` works too, without the checksums.
 
 ## Setup (once)
 
 Require Grant and exactly one database adapter, then register a connection.
+Put this and the code below in `src/my_app.cr`, and run it with
+`crystal-alpha run src/my_app.cr`.
 **Which adapter you `require` is how you pick your database** — there are no
 flags. For local dev, SQLite:
 
@@ -239,6 +248,7 @@ class Book < Grant::Base
   table books
   column id : Int64, primary: true
   column title : String
+  column rating : Int32?
   belongs_to :author           # => #author, #author!, #author=, author_id column
 end
 
@@ -272,7 +282,7 @@ Set a `belongs_to` by assigning the parent (sets the FK in memory; `save` to
 persist):
 
 ```crystal
-book.author = another_author
+book.author = Author.create!(name: "Grace")
 book.save
 ```
 
@@ -300,6 +310,8 @@ end
 # accept MULTIPLE fields in one call — `validates_presence_of :email, :name` adds
 # a presence check for each. (Single-field-plus-options validators like
 # `validates_numericality_of`/`validates_format_of` take one field at a time.)
+
+Signup.migrator.drop_and_create
 
 s = Signup.new(email: nil, age: -1)
 s.valid?               # => false (email blank, age not > 0)

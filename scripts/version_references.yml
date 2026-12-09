@@ -7,7 +7,7 @@ source: {path: shard.yml, text: "\nversion: {version}\n"}
 
 # Newest first; the first version here that is not the current one is the
 # previous version, whose leftovers `check` also looks for.
-previous: {path: CHANGELOG.md, text: "\n## {version} "}
+previous: {path: CHANGELOG.md, text: "\n## {version}"}
 
 # Text that `write` updates. Each is in its file once, or `count:` times.
 # When other text is joined to the version by a hyphen, include it.
@@ -36,4 +36,16 @@ history_words: [since, before, until, added in, changed in, fixed in, new in]
 
 # Sentences, as {path, text}, whose numbers stay as written: another
 # project's version, a past release.
-allowed_text: []
+#
+# The entries below are the Grant pins of the install pages
+# (`commit: <sha> # vX.Y.Z`). scripts/install_pins.yml lists them and
+# scripts/install_pins.rb moves both lists after each tag; `check` there fails
+# if they differ. They move to a `pins` key once Mica's script has one
+# (amberframework/mica#82).
+allowed_text:
+  - {path: docs/quick_start.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/readme.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/monorepo_cross_device.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/getting-started/installation.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/getting-started/quick-start.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/advanced/data-management/migrations.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
