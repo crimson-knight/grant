@@ -711,10 +711,10 @@ We are testing against multiple databases so you have to specify which docker-co
 After you have docker installed do the following to run tests:
 #### Environment variable setup
 ##### Option 1
-Export `.env` with `$ source ./export.sh` or `$ source .env`.
+Copy `.env.example` to `.env` (which git ignores), fill in your values, then export it with `$ source ./export.sh` or `$ source .env`.
 
 ##### Option 2
-Modify the `.env` file that docker-compose loads by default. The `.env` file can either be copied to the same directory as the docker-compose.{database_type}.yml files or passed as an option to the docker-compose commands `--env-file ./foo/.env`.
+Copy `.env.example` to `.env` and modify it; docker-compose loads `.env` by default. The `.env` file can either be copied to the same directory as the docker-compose.{database_type}.yml files or passed as an option to the docker-compose commands `--env-file ./foo/.env`.
 
 #### First run
 > Replace "{database_type}" with "mysql" or "pg" or "sqlite". 
@@ -747,7 +747,7 @@ To run the specs for each database adapter use `./spec/run_all_specs.sh`.    Thi
 If you'd like to test without docker you can do so by following the instructions below:
 
 1. Install dependencies with `$ shards install `
-2. Update .env to use appropriate ENV variables, or create appropriate databases.
+2. Copy `.env.example` to `.env` and update it with appropriate ENV variables, or create appropriate databases.
 3. Setup databases:
 
 #### PostgreSQL

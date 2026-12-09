@@ -6,5 +6,5 @@ if [ -f .env ]; then
    done < .env
    echo "Environment variables from .env file have been exported."
 else
-   echo "Error: The .env file does not exist."
+   echo "Error: no .env file found. Copy .env.example to .env and fill it in, or export the variables in your shell."
 fi
