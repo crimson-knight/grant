@@ -15,7 +15,7 @@ dependencies:
     github: crystal-lang/crystal-db
     # Leave this runtime dependency versioned so driver semver ranges resolve.
     # The regenerated lockfile pins the source commit and verifies its hash.
-    version: "0.14.0"
+    version: "0.15.0"
   # Exact decimals and money (`mica/decimal`) and DEFLATE/zlib (`mica/deflate`),
   # in Crystal. Grant requires only those two components.
   mica:
@@ -41,10 +41,11 @@ development_dependencies:
   # password inside the TLS tunnel and skips RSA).
   mysql:
     github: crimson-knight/crystal-mysql
-    version: "0.21.1"
-    # TLS 1.3, the password exchanges and client certificates on Beryl 0.2.10,
-    # the same Beryl release Grant depends on (crystal-mysql 0.21.1, crystal-mysql#13's head).
-    commit: a0affd946c97592b05f93caa0c877a79e390b702
+    version: "0.22.0"
+    # crystal-db 0.15 (driver_name, server_name, server_version) on Beryl 0.2.10,
+    # the same crystal-db and Beryl releases Grant depends on. The v0.22.0 tag's
+    # commit (crystal-mysql#15's merge).
+    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
   ameba:
     github: crystal-ameba/ameba
     # Crystal 1.21 compatibility pending Ameba 1.7.0.

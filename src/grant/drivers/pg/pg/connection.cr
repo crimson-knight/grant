@@ -35,6 +35,23 @@ module Grant::PG
       Statement.new(self, query)
     end
 
+    # Returns `"postgres"`, the name `Grant::PG::Driver` registers for apps.
+    def driver_name : String
+      "postgres"
+    end
+
+    # Returns `"PostgreSQL"`.
+    def server_name : String?
+      "PostgreSQL"
+    end
+
+    # Returns the `server_version` the server reported at startup, unparsed
+    # (for example `"17.2"` or `"16.6 (Debian 16.6-1.pgdg120+1)"`), or `nil`
+    # when the server sent none.
+    def server_version : String?
+      @connection.server_parameters["server_version"]?
+    end
+
     # :nodoc:
     def closed? : Bool
       super || @connection.soc.closed?

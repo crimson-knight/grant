@@ -24,6 +24,105 @@ describe Grant::PG::Connection, "#initialize" do
   end
 end
 
+# Opens one connection, runs the block on it, then closes it and runs the
+# block again, so each spec sees an open and a closed connection.
+private def with_open_then_closed_pg_connection(&block : DB::Connection ->)
+  connection = DB.connect(PG_DRIVER_DB_URL)
+  begin
+    block.call(connection)
+  ensure
+    connection.close
+  end
+  block.call(connection)
+end
+
+describe Grant::PG::Connection, "#driver_name" do
+  context "golden behavior" do
+    it "returns postgres, a name the driver registers" do
+      with_pg_driver_connection do |conn|
+        conn.driver_name.should eq("postgres")
+        DB.driver_class(conn.driver_name).should eq(Grant::PG::Driver)
+      end
+    end
+  end
+
+  context "at the boundary" do
+    it "returns postgres for a connection checked out of a pool" do
+      with_pg_driver_db do |db|
+        db.using_connection(&.driver_name).should eq("postgres")
+      end
+    end
+  end
+
+  context "just past the boundary" do
+    it "returns postgres once the connection is closed, though the connection refuses queries" do
+      with_open_then_closed_pg_connection(&.driver_name.should(eq("postgres")))
+      DB.connect(PG_DRIVER_DB_URL) do |conn|
+        conn.close
+        conn.driver_name.should eq("postgres")
+        expect_raises(DB::ConnectionLost) { conn.scalar("SELECT 1") }
+      end
+    end
+  end
+end
+
+describe Grant::PG::Connection, "#server_name" do
+  context "golden behavior" do
+    it "returns PostgreSQL" do
+      with_pg_driver_connection do |conn|
+        conn.server_name.should eq("PostgreSQL")
+      end
+    end
+  end
+
+  context "at the boundary" do
+    it "returns PostgreSQL for a connection checked out of a pool" do
+      with_pg_driver_db do |db|
+        db.using_connection(&.server_name).should eq("PostgreSQL")
+      end
+    end
+  end
+
+  context "just past the boundary" do
+    it "returns PostgreSQL once the connection is closed, not the driver name" do
+      with_open_then_closed_pg_connection(&.server_name.should_not(eq("postgres")))
+      with_open_then_closed_pg_connection(&.server_name.should(eq("PostgreSQL")))
+    end
+  end
+end
+
+describe Grant::PG::Connection, "#server_version" do
+  context "golden behavior" do
+    it "returns the version the server reported at startup" do
+      with_pg_driver_connection do |conn|
+        conn.server_version.should eq(conn.scalar("SHOW server_version"))
+      end
+    end
+  end
+
+  context "at the boundary" do
+    it "returns a version whose major number is server_version_num's" do
+      with_pg_driver_connection do |conn|
+        reported_version = conn.server_version || fail "server_version is nil"
+        major = conn.scalar("SHOW server_version_num").as(String).to_i // 10000
+        reported_version.split('.').first.to_i.should eq(major)
+      end
+    end
+  end
+
+  context "just past the boundary" do
+    it "returns the startup version once the connection is closed, without the server" do
+      DB.connect(PG_DRIVER_DB_URL) do |conn|
+        startup_version = conn.server_version
+        startup_version.should_not be_nil
+        conn.close
+        conn.server_version.should eq(startup_version)
+        expect_raises(DB::ConnectionLost) { conn.scalar("SHOW server_version") }
+      end
+    end
+  end
+end
+
 describe Grant::PG::Connection, "#on_notice" do
   it "sends notices to on_notice" do
     last_notice = nil
