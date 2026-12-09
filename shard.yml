@@ -1,6 +1,6 @@
 name: grant
 
-version: 0.31.1
+version: 0.31.2
 
 crystal: ">= 1.19.0, < 2.0.0"
 
@@ -20,7 +20,7 @@ dependencies:
   # in Crystal. Grant requires only those two components.
   mica:
     github: amberframework/mica
-    version: "0.10.2"
+    version: "0.10.3"
   # Cryptography and TLS 1.3 in Crystal, for the PostgreSQL and MySQL drivers,
   # encrypted attributes and signed values.
   beryl:

@@ -25,6 +25,26 @@ An app that pins crystal-db itself moves that pin to 0.15.0. A MySQL app moves
 to crystal-mysql 0.22.0 in the same step; crystal-mysql 0.21.1 asks for
 crystal-db 0.14.
 
+## 0.31.2 (2026-12-09)
+
+Grant 0.31.2 moves to Mica 0.10.3. Grant's own code and API are unchanged.
+
+- `mica` moves from 0.10.2 to 0.10.3. Mica 0.10.3 builds the `mica/deflate`
+  CRC-32 fold tables without the CRC-32 instructions, so a program that uses
+  Grant starts on a baseline ARMv8.0 arm64 processor (one without the optional
+  CRC extension) instead of stopping with SIGILL (Mica #52). The tables and the
+  speed of CRC-32 `update` are unchanged, so Grant's compressed output is
+  unchanged, and arm64 Homebrew bottles that depend on Mica pass their ARMv8.0
+  CPU-floor check. See the
+  [Mica 0.10.3 release notes](https://github.com/amberframework/mica/releases/tag/v0.10.3).
+
+### Upgrading
+
+Run `minecart update grant`. An app that pins Mica itself moves that pin to
+0.10.3.
+
+Minimum Crystal: 1.19.0
+
 ## 0.31.1 (2026-12-08)
 
 Grant 0.31.1 moves to Beryl 0.2.10 and Mica 0.10.2, the versions the coming
