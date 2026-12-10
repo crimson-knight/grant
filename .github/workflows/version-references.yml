@@ -24,3 +24,5 @@ jobs:
         run: ruby scripts/install_pins.rb check
       - name: Test the pin script
         run: ruby scripts/install_pins_test.rb
+      - name: Test the shared-server spec harness (naming and hostile names; the database tests skip without admin logins)
+        run: ruby scripts/shared_server_specs_test.rb

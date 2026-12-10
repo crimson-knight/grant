@@ -11,21 +11,31 @@
 #   scripts/shared_server_specs.rb sweep [--older-than 12h] [--adapter pg] [--adapter mysql]
 #   scripts/shared_server_specs.rb list [--adapter pg] [--adapter mysql]
 #
-# `run` names the run `grant_spec_<job>_<created>`: <job> is POOL_JOB_ID (the
-# cluster-pool job id) when it is 1 to 10 letters and digits, otherwise a short
-# hash of it, or a random id outside the pool; <created> is the start time in
-# seconds, base 36. On each server it creates a login and a database of that
-# name, then runs COMMAND with
+# `run` names the run `grant_spec_<job>_<created>_<random>`, 32 characters
+# (MySQL's user name limit):
+#   <job>      the first 6 hex digits of the SHA-256 of POOL_JOB_ID (the
+#              cluster-pool job id, kept in full in the comment on the run's
+#              login and database), or 000000 outside the pool;
+#   <created>  the start time in seconds, base 36, 7 digits;
+#   <random>   6 random base-36 characters, so two runs started in the same
+#              second get different names.
+# On each server it creates a login and a database of that name, then runs
+# COMMAND with
 #   PG_DATABASE_URL / PG_REPLICA_URL, MYSQL_DATABASE_URL / MYSQL_REPLICA_URL
 #     pointing at that database as that login, and
 #   GRANT_SPEC_DATABASE_PREFIX = "<name>_", which the specs put in front of
-#     every further database they create.
+#     every further database they create (at most 63 characters in all).
 # The run's databases (on PostgreSQL every database the login owns, on MySQL
 # every database named <name> or <name>_*) and its login are dropped when
-# COMMAND ends: passed, failed, or stopped by INT, TERM or HUP (cluster-pool
-# sends TERM at the time limit, then KILL 30 s later). Before it starts, a run
-# sweeps runs older than GRANT_SHARED_DB_MAX_AGE, which is how a run stopped
-# by KILL is cleaned up. Only names this script makes are ever dropped.
+# COMMAND ends: passed, failed, or stopped by INT, TERM or HUP. COMMAND runs in
+# this script's own process group, so cluster-pool's TERM at the time limit
+# and its KILL 30 s later reach it as well. A stop signal is also passed on to
+# COMMAND, and a COMMAND still running STOP_GRACE seconds after it is killed
+# with its children, which leaves time to drop the run before the pool's KILL.
+# Before it starts, a run sweeps runs older than GRANT_SHARED_DB_MAX_AGE, which
+# is how a run stopped by KILL is cleaned up. Only names of the exact form
+# above are ever dropped, each quoted as an identifier; any other name a server
+# returns is reported and left alone.
 #
 # Admin logins (from the AgentC Secret Broker or CI secrets, never a file in
 # the repository):
@@ -34,6 +44,7 @@
 #   GRANT_MYSQL_ADMIN_URL  mysql://USER:PASSWORD@HOST:PORT[?params]
 #                          a user with CREATE USER, SELECT on mysql.user, and
 #                          ALL PRIVILEGES WITH GRANT OPTION on `grant\_spec\_%`.*
+#                          (MySQL 8.0.21 or later, for the user comment)
 # The run's URLs keep the admin URL's host, port and query parameters.
 # psql and mysql must be on PATH. Passwords never appear in a command line or
 # in this script's output.
@@ -51,40 +62,67 @@ require 'uri'
 
 module SharedServerSpecs
   PREFIX = 'grant_spec_'
-  NAME_PATTERN = /\Agrant_spec_([a-z0-9]{1,10})_([0-9a-z]{1,7})(?:_|\z)/
-  JOB_PATTERN = /\A[A-Za-z0-9]{1,10}\z/
-  # MySQL user names are at most 32 characters.
+  # A run name, then nothing or "_" and the rest of a further database's name.
+  NAME_PATTERN = /\Agrant_spec_[0-9a-f]{6}_[0-9a-z]{7}_[0-9a-z]{6}(?:_[a-z0-9_]*)?\z/.freeze
+  JOB_DIGITS = 6
+  TIME_DIGITS = 7
+  RANDOM_DIGITS = 6
+  # MySQL user names are at most 32 characters; every run name is exactly that long.
   MAX_NAME_LENGTH = 32
+  # PostgreSQL identifiers are at most 63 bytes (MySQL database names 64 characters).
+  MAX_DATABASE_NAME_LENGTH = 63
   DEFAULT_MAX_AGE = 12 * 3600
+  # Seconds a stopped COMMAND gets before it is killed; cluster-pool sends KILL 30 s after TERM.
+  STOP_GRACE = 15
   ADAPTERS = %w[pg mysql].freeze
   STOP_SIGNALS = %w[INT TERM HUP].freeze
 
   class Error < StandardError; end
 
-  # The run's job part: the pool job id when it fits, otherwise a hash of it.
+  # The run's job part: the same for every run of one pool job.
   def self.job_part(job_id)
-    return "l#{SecureRandom.hex(4)}" if job_id.nil? || job_id.empty?
-    return job_id.downcase if job_id.match?(JOB_PATTERN)
+    return '0' * JOB_DIGITS if job_id.nil? || job_id.empty?
 
-    "h#{Digest::SHA256.hexdigest(job_id)[0, 9]}"
+    Digest::SHA256.hexdigest(job_id)[0, JOB_DIGITS]
   end
 
-  def self.run_name(job_id, now)
-    name = "#{PREFIX}#{job_part(job_id)}_#{now.to_i.to_s(36)}"
-    raise Error, "run name #{name} is longer than #{MAX_NAME_LENGTH}" if name.length > MAX_NAME_LENGTH
+  # The comment stored on the run's login and database: the full job id, printable characters only.
+  def self.job_label(job_id)
+    id = job_id.to_s.gsub(/[^A-Za-z0-9._:-]/, '')[0, 64]
+    "grant shared-server specs, cluster-pool job #{id.empty? ? 'none' : id}"
+  end
 
-    name
+  def self.random_part
+    Array.new(RANDOM_DIGITS) { SecureRandom.random_number(36).to_s(36) }.join
+  end
+
+  def self.run_name(job_id, now, random = random_part)
+    created = now.to_i.to_s(36).rjust(TIME_DIGITS, '0')
+    check_run_name("#{PREFIX}#{job_part(job_id)}_#{created}_#{random}")
+  end
+
+  # Returns *name* when it is a run name of the exact form; raises otherwise.
+  def self.check_run_name(name)
+    text = name.to_s
+    if text.length > MAX_NAME_LENGTH
+      raise Error, "run name #{text.inspect} is #{text.length} characters, more than #{MAX_NAME_LENGTH}"
+    end
+    raise Error, "#{text.inspect} is not a run name made by this script" unless run_of(text) == text
+
+    text
   end
 
   # The run a database or login name belongs to, or nil when this script did not make it.
   def self.run_of(name)
-    match = NAME_PATTERN.match(name)
-    match && "#{PREFIX}#{match[1]}_#{match[2]}"
+    text = name.to_s
+    return nil unless text.length <= MAX_DATABASE_NAME_LENGTH && NAME_PATTERN.match?(text)
+
+    text[0, MAX_NAME_LENGTH]
   end
 
   def self.created_at(name)
-    match = NAME_PATTERN.match(name)
-    match && Time.at(match[2].to_i(36))
+    run = run_of(name)
+    run && Time.at(run.split('_')[3].to_i(36))
   end
 
   # True when *name* is one of ours and its run started more than *max_age* seconds before *now*.
@@ -101,7 +139,15 @@ module SharedServerSpecs
   end
 
   def self.sql_literal(text)
-    "'#{text.gsub("'", "''")}'"
+    "'#{text.gsub('\\') { '\\\\' }.gsub("'", "''")}'"
+  end
+
+  def self.pg_identifier(identifier)
+    %("#{identifier.gsub('"', '""')}")
+  end
+
+  def self.mysql_identifier(identifier)
+    "`#{identifier.gsub('`', '``')}`"
   end
 
   # One server, reached through its admin login.
@@ -130,11 +176,23 @@ module SharedServerSpecs
     ADMIN_ONLY_PARAMS = %w[host socket].freeze
 
     def list_of_names
-      (query(names_sql).lines.map(&:strip).reject(&:empty?).select { |name| SharedServerSpecs.run_of(name) }).uniq
+      query(names_sql).lines.map(&:strip).select { |name| SharedServerSpecs.run_of(name) }.uniq
     end
 
     def list_of_runs
       list_of_names.map { |name| SharedServerSpecs.run_of(name) }.uniq.sort
+    end
+
+    # Drops every database of run *name*, then its login; returns the databases
+    # dropped. A name the server returns that is not of run *name*'s exact form
+    # is reported and left alone, and never goes into a statement.
+    def drop(name)
+      SharedServerSpecs.check_run_name(name)
+      databases = query(databases_sql(name)).lines.map(&:strip).reject(&:empty?).uniq
+      ours, others = databases.partition { |database| SharedServerSpecs.run_of(database) == name }
+      others.each { |other| SharedServerSpecs.say "#{adapter}: left #{other.inspect} alone: not a database of #{name}" }
+      run_sql((ours.map { |database| drop_database_sql(database) } << drop_login_sql(name)).join("\n"))
+      ours
     end
 
     private
@@ -145,33 +203,49 @@ module SharedServerSpecs
 
       output
     end
-    alias query run_sql
+
+    def query(sql)
+      run_sql(sql)
+    end
   end
 
   class PostgresServer < Server
-    def create(name, password)
+    # Creates the run's role in one transaction (afterward it exists or it does
+    # not), yields once the role is the run's own, then creates its database.
+    def create(name, password, label)
+      role = SharedServerSpecs.pg_identifier(SharedServerSpecs.check_run_name(name))
       run_sql(<<~SQL)
-        CREATE ROLE "#{name}" LOGIN CREATEDB PASSWORD #{SharedServerSpecs.sql_literal(password)};
-        GRANT "#{name}" TO CURRENT_USER;
-        CREATE DATABASE "#{name}" OWNER "#{name}";
+        BEGIN;
+        CREATE ROLE #{role} LOGIN CREATEDB PASSWORD #{SharedServerSpecs.sql_literal(password)};
+        GRANT #{role} TO CURRENT_USER;
+        COMMENT ON ROLE #{role} IS #{SharedServerSpecs.sql_literal(label)};
+        COMMIT;
+      SQL
+      yield
+      run_sql(<<~SQL)
+        CREATE DATABASE #{role} OWNER #{role};
+        COMMENT ON DATABASE #{role} IS #{SharedServerSpecs.sql_literal(label)};
       SQL
     end
 
-    # Drops every database run *name* owns or named, then its role.
-    def drop(name)
-      databases = query(<<~SQL).lines.map(&:strip).reject(&:empty?)
+    private
+
+    def databases_sql(name)
+      <<~SQL
         SELECT d.datname FROM pg_database d LEFT JOIN pg_roles r ON r.oid = d.datdba
         WHERE r.rolname = #{SharedServerSpecs.sql_literal(name)}
            OR d.datname = #{SharedServerSpecs.sql_literal(name)}
            OR starts_with(d.datname, #{SharedServerSpecs.sql_literal("#{name}_")});
       SQL
-      statements = databases.map { |database| %(DROP DATABASE IF EXISTS "#{database}" WITH (FORCE);) }
-      statements << %(DROP ROLE IF EXISTS "#{name}";)
-      run_sql(statements.join("\n"))
-      databases
     end
 
-    private
+    def drop_database_sql(database)
+      "DROP DATABASE IF EXISTS #{SharedServerSpecs.pg_identifier(database)} WITH (FORCE);"
+    end
+
+    def drop_login_sql(name)
+      "DROP ROLE IF EXISTS #{SharedServerSpecs.pg_identifier(name)};"
+    end
 
     def names_sql
       "SELECT rolname FROM pg_roles WHERE starts_with(rolname, 'grant_spec_') " \
@@ -192,33 +266,41 @@ module SharedServerSpecs
   end
 
   class MysqlServer < Server
-    # The grants name the databases with their underscores escaped: MySQL
-    # decides whether the admin may grant by matching that text against the
-    # admin's own `grant\_spec\_%` grant, and an unescaped name does not match.
-    def create(name, password)
+    # Creates the run's user (one statement), yields once the user is the run's
+    # own, then creates its database and grants. The grants name the databases
+    # with their underscores escaped: MySQL decides whether the admin may grant
+    # by matching that text against the admin's own `grant\_spec\_%` grant, and
+    # an unescaped name does not match.
+    def create(name, password, label)
+      user = "#{SharedServerSpecs.sql_literal(SharedServerSpecs.check_run_name(name))}@'%'"
       pattern = name.gsub('_', '\\_')
+      run_sql("CREATE USER #{user} IDENTIFIED BY #{SharedServerSpecs.sql_literal(password)} " \
+              "COMMENT #{SharedServerSpecs.sql_literal(label)};\n")
+      yield
       run_sql(<<~SQL)
-        CREATE USER '#{name}'@'%' IDENTIFIED BY #{SharedServerSpecs.sql_literal(password)};
-        CREATE DATABASE `#{name}`;
-        GRANT ALL PRIVILEGES ON `#{pattern}`.* TO '#{name}'@'%';
-        GRANT ALL PRIVILEGES ON `#{pattern}\\_%`.* TO '#{name}'@'%';
+        CREATE DATABASE #{SharedServerSpecs.mysql_identifier(name)};
+        GRANT ALL PRIVILEGES ON #{SharedServerSpecs.mysql_identifier(pattern)}.* TO #{user};
+        GRANT ALL PRIVILEGES ON #{SharedServerSpecs.mysql_identifier("#{pattern}\\_%")}.* TO #{user};
       SQL
     end
 
-    # Drops every database named for run *name*, then its user.
-    def drop(name)
-      databases = query(<<~SQL).lines.map(&:strip).reject(&:empty?)
+    private
+
+    def databases_sql(name)
+      <<~SQL
         SELECT schema_name FROM information_schema.schemata
         WHERE schema_name = #{SharedServerSpecs.sql_literal(name)}
            OR LEFT(schema_name, #{name.length + 1}) = #{SharedServerSpecs.sql_literal("#{name}_")};
       SQL
-      statements = databases.map { |database| "DROP DATABASE IF EXISTS `#{database}`;" }
-      statements << "DROP USER IF EXISTS '#{name}'@'%';"
-      run_sql(statements.join("\n"))
-      databases
     end
 
-    private
+    def drop_database_sql(database)
+      "DROP DATABASE IF EXISTS #{SharedServerSpecs.mysql_identifier(database)};"
+    end
+
+    def drop_login_sql(name)
+      "DROP USER IF EXISTS #{SharedServerSpecs.sql_literal(name)}@'%';"
+    end
 
     def names_sql
       "SELECT user FROM mysql.user WHERE LEFT(user, 11) = 'grant_spec_' " \
@@ -233,12 +315,17 @@ module SharedServerSpecs
       Dir.mktmpdir('grant-mysql') do |dir|
         @options_file = File.join(dir, 'client.cnf')
         File.open(@options_file, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
-          file.write("[client]\nuser=#{URI.decode_www_form_component(@admin.user.to_s)}\npassword=\"#{@password}\"\n")
+          file.write("[client]\nuser=#{option_value(URI.decode_www_form_component(@admin.user.to_s))}\n" \
+                     "password=#{option_value(@password)}\n")
         end
         super
       end
     end
-    alias query run_sql
+
+    # *text* as a double-quoted option-file value, with \ and " escaped.
+    def option_value(text)
+      %("#{text.gsub('\\') { '\\\\' }.gsub('"') { '\\"' }}")
+    end
 
     def client_command
       command = ['mysql', "--defaults-extra-file=#{@options_file}", '-N', '-B', '--connect-timeout=10',
@@ -262,11 +349,14 @@ module SharedServerSpecs
     warn "shared_server_specs: #{message}"
   end
 
+  # Drops each of our runs older than *max_age*; a run that cannot be dropped is reported and skipped.
   def self.sweep(servers, max_age, now = Time.now)
     servers.each do |server|
       server.list_of_runs.select { |run| stale?(run, now, max_age) }.each do |run|
         dropped = server.drop(run)
-        say "#{server.adapter}: swept #{run} (databases: #{dropped.join(', ').then { |text| text.empty? ? 'none' : text }})"
+        say "#{server.adapter}: swept #{run} (databases: #{dropped.empty? ? 'none' : dropped.join(', ')})"
+      rescue Error => e
+        say "#{server.adapter}: could not sweep #{run}: #{e.message}"
       end
     end
   end
@@ -283,44 +373,97 @@ module SharedServerSpecs
     end
   end
 
-  def self.run(servers, command, max_age)
+  # *pid* and every process below it.
+  def self.process_tree(pid)
+    output, = Open3.capture2('ps', '-A', '-o', 'pid=', '-o', 'ppid=')
+    children = Hash.new { |hash, key| hash[key] = [] }
+    output.lines.each do |line|
+      child, parent = line.split.map(&:to_i)
+      children[parent] << child
+    end
+    tree = [pid]
+    tree.each { |member| tree.concat(children[member]) }
+    tree
+  end
+
+  def self.monotonic_now
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  # Waits for *child*; once *stopped_at* (a block giving the time of the first
+  # stop signal, or nil) is STOP_GRACE seconds past, kills it and everything below it.
+  def self.wait_for(child)
+    loop do
+      _, status = Process.wait2(child, Process::WNOHANG)
+      return status if status
+
+      stopped_at = yield
+      if stopped_at && monotonic_now - stopped_at > STOP_GRACE
+        say "the command did not stop within #{STOP_GRACE} s; killing it"
+        process_tree(child).each do |pid|
+          Process.kill('KILL', pid)
+        rescue Errno::ESRCH
+          nil
+        end
+        return Process.wait2(child).last
+      end
+      sleep 0.1
+    end
+  end
+
+  def self.run(servers, command, max_age, name: nil)
     sweep(servers, max_age)
-    name = run_name(ENV.fetch('POOL_JOB_ID', nil), Time.now)
+    job_id = ENV.fetch('POOL_JOB_ID', nil)
+    name = check_run_name(name || run_name(job_id, Time.now))
+    label = job_label(job_id)
     child = nil
     stopped_by = nil
-    STOP_SIGNALS.each do |signal|
-      Signal.trap(signal) do
+    stopped_at = nil
+    previous_handlers = STOP_SIGNALS.map do |signal|
+      [signal, Signal.trap(signal) do
         stopped_by ||= signal
-        Process.kill(signal, -child) if child
+        stopped_at ||= monotonic_now
+        Process.kill(signal, child) if child
       rescue Errno::ESRCH
         nil
-      end
+      end]
     end
+    owned = []
+    status = nil
 
     begin
       environment = { 'GRANT_SPEC_DATABASE_PREFIX' => "#{name}_" }
       servers.each do |server|
+        break if stopped_by
+
         password = SecureRandom.hex(24)
-        server.create(name, password)
+        begin
+          server.create(name, password, label) { owned << server }
+        rescue Error
+          raise unless stopped_by
+
+          break
+        end
         url = server.run_url(name, password)
         environment["#{server.adapter.upcase}_DATABASE_URL"] = url
         environment["#{server.adapter.upcase}_REPLICA_URL"] = url
-        say "#{server.adapter}: created #{name}"
+        say "#{server.adapter}: created #{name} (#{label})"
       end
       unless stopped_by
-        child = Process.spawn(environment, *command, pgroup: true)
+        child = Process.spawn(environment, *command)
         # A signal that arrived while spawn ran found no child to pass on to.
         begin
-          Process.kill(stopped_by, -child) if stopped_by
+          Process.kill(stopped_by, child) if stopped_by
         rescue Errno::ESRCH
           nil
         end
-        _, status = Process.wait2(child)
+        status = wait_for(child) { stopped_at }
       end
     ensure
       STOP_SIGNALS.each { |signal| Signal.trap(signal, 'IGNORE') }
-      left = cleanup(servers, name)
+      left = cleanup(owned, name)
       say "left behind on #{left.map(&:adapter).join(', ')}: run `#{$PROGRAM_NAME} cleanup #{name}`" unless left.empty?
+      previous_handlers.each { |signal, handler| Signal.trap(signal, handler || 'DEFAULT') }
     end
     return 128 + Signal.list.fetch(stopped_by) if stopped_by
     return 3 unless left.empty?
@@ -332,7 +475,7 @@ module SharedServerSpecs
     action = argv.shift
     command = []
     if (separator = argv.index('--'))
-      command = argv[(separator + 1)..]
+      command = argv[(separator + 1)..-1]
       argv = argv[0...separator]
     end
     adapters = []

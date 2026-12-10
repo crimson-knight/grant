@@ -697,12 +697,12 @@ CRYSTAL_CACHE_DIR=$PWD/.crystal-cache CURRENT_ADAPTER=mysql MYSQL_DATABASE_URL=m
 
 ### On PostgreSQL and MySQL servers that other work shares
 
-`scripts/shared_server_specs.rb` runs the specs against servers that are already running and used by other work too (the Mac Studio's, for one). Each run gets its own login and database, named `grant_spec_<job>_<start time>` with `<job>` taken from the cluster-pool job id, and the specs put that name in front of every further database they create. When the run ends, passed, failed, or stopped by INT, TERM or HUP, the script drops the run's databases and login. A run stopped by KILL is dropped by the next run's sweep of runs older than `GRANT_SHARED_DB_MAX_AGE` (default 12h), or at once with `scripts/shared_server_specs.rb cleanup <name>`. The script drops only names of that form.
+`scripts/shared_server_specs.rb` runs the specs against servers that are already running and used by other work too (the Mac Studio's, for one). Each run gets its own login and database, named `grant_spec_<job>_<start time>_<random>` (32 characters, MySQL's user name limit): `<job>` is the first 6 hex digits of the SHA-256 of the cluster-pool job id, whose full text is stored as the comment on the run's login and database; the start time is in seconds, base 36; and 6 random base-36 characters keep two runs started in the same second apart. The specs put that name in front of every further database they create. When the run ends, passed, failed, or stopped by INT, TERM or HUP, the script drops the run's databases and login. The spec command runs in the script's own process group, so cluster-pool's TERM and KILL reach it; a command still running 15 s after a stop signal is killed, so the drop finishes before the pool's KILL. A run stopped by KILL is dropped by the next run's sweep of runs older than `GRANT_SHARED_DB_MAX_AGE` (default 12h), or at once with `scripts/shared_server_specs.rb cleanup <name>`. The script drops only names of exactly that form, quoted as identifiers; any other name a server returns is reported and left alone.
 
 It reads an admin login per server from the environment, set from the AgentC Secret Broker or CI secrets and never from a file in the repository:
 
 - `GRANT_PG_ADMIN_URL=postgres://USER:PASSWORD@HOST:5432/postgres`: a role with `CREATEROLE` and `CREATEDB`.
-- `GRANT_MYSQL_ADMIN_URL=mysql://USER:PASSWORD@HOST:3306`: a user with `CREATE USER`, `SELECT` on `mysql.user`, and `ALL PRIVILEGES ... WITH GRANT OPTION` on `` `grant\_spec\_%`.* ``.
+- `GRANT_MYSQL_ADMIN_URL=mysql://USER:PASSWORD@HOST:3306`: a user with `CREATE USER`, `SELECT` on `mysql.user`, and `ALL PRIVILEGES ... WITH GRANT OPTION` on `` `grant\_spec\_%`.* `` (MySQL 8.0.21 or later).
 
 An admin that logs in over a local socket without a password names the socket in the URL (`postgres://USER@localhost:5432/postgres?host=/tmp`, `mysql://USER@localhost:3306?socket=/tmp/mysql.sock`); the run's own login still connects over TCP with its password.
 
@@ -712,7 +712,7 @@ PATH="$(brew --prefix postgresql@17)/bin:$PATH" CRYSTAL=crystal-alpha \
 scripts/shared_server_specs.rb list    # runs of ours still on the servers
 ```
 
-`ruby scripts/shared_server_specs_test.rb` checks the naming rules everywhere, and the cleanup after a passing, failing, TERM-stopped and KILL-stopped run on each server whose admin login is set.
+`ruby scripts/shared_server_specs_test.rb` checks the naming rules and the refusal of hostile names everywhere (CI runs it), and on each server whose admin login is set the cleanup after a passing, failing and TERM-stopped run, a command that ignores TERM, a run killed with its process group and then swept, and a run whose name is already taken.
 
 ## Running tests
 Grant uses Crystal's built in test framework. The tests can be run either within a [dockerized testing environment](#docker-setup) or [locally](#local-setup). 
