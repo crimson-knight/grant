@@ -4,7 +4,7 @@ require "../../support/m03_fixture"
 # migration, plus raw `execute`, on a PostgreSQL schema, a MySQL database
 # and a SQLite attached database.
 module W6bQualified
-  NS = "w6b_qual_ns"
+  NS = "#{SPEC_DATABASE_PREFIX}w6b_qual_ns"
 
   def self.adapter : Grant::Adapter::Base
     M03Fixture.adapter

@@ -48,7 +48,7 @@ module M03Fixture
   # A second, empty database of the same kind: another SQLite file, or another
   # PostgreSQL or MySQL database on the same server.
   def self.with_second_adapter(& : Grant::Adapter::Base -> T) : T forall T
-    name = "m03_second_#{Random::Secure.hex(4)}"
+    name = "#{SPEC_DATABASE_PREFIX}m03_second_#{Random::Secure.hex(4)}"
     case CURRENT_ADAPTER
     when "pg"
       adapter.open(&.exec("DROP DATABASE IF EXISTS #{name}"))

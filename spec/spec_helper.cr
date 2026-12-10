@@ -35,6 +35,11 @@ else
 end
 ADAPTER_REPLICA_URL = ENV["#{CURRENT_ADAPTER.upcase}_REPLICA_URL"]? || ADAPTER_URL
 
+# Goes in front of the name of every further database a spec creates on the
+# server. scripts/shared_server_specs.rb sets it to its run name plus "_", so
+# that on a server other work shares, the run can find and drop all of them.
+SPEC_DATABASE_PREFIX = ENV["GRANT_SPEC_DATABASE_PREFIX"]? || ""
+
 case CURRENT_ADAPTER
 when "pg"
   Grant::Connections << Grant::Adapter::Pg.new(name: CURRENT_ADAPTER, url: ADAPTER_URL)
