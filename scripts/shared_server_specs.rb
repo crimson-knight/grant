@@ -309,6 +309,12 @@ module SharedServerSpecs
       end
       unless stopped_by
         child = Process.spawn(environment, *command, pgroup: true)
+        # A signal that arrived while spawn ran found no child to pass on to.
+        begin
+          Process.kill(stopped_by, -child) if stopped_by
+        rescue Errno::ESRCH
+          nil
+        end
         _, status = Process.wait2(child)
       end
     ensure
