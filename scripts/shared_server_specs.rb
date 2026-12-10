@@ -15,7 +15,8 @@
 # (MySQL's user name limit):
 #   <job>      the first 6 hex digits of the SHA-256 of POOL_JOB_ID (the
 #              cluster-pool job id, kept in full in the comment on the run's
-#              login and database), or 000000 outside the pool;
+#              login, and on PostgreSQL its database too, since MySQL has no
+#              database comments), or 000000 outside the pool;
 #   <created>  the start time in seconds, base 36, 7 digits;
 #   <random>   6 random base-36 characters, so two runs started in the same
 #              second get different names.
@@ -86,7 +87,7 @@ module SharedServerSpecs
     Digest::SHA256.hexdigest(job_id)[0, JOB_DIGITS]
   end
 
-  # The comment stored on the run's login and database: the full job id, printable characters only.
+  # The comment stored on the run's login (and on PostgreSQL its database): the full job id, printable characters only.
   def self.job_label(job_id)
     id = job_id.to_s.gsub(/[^A-Za-z0-9._:-]/, '')[0, 64]
     "grant shared-server specs, cluster-pool job #{id.empty? ? 'none' : id}"

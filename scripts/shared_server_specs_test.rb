@@ -9,6 +9,7 @@
 require 'digest'
 require 'fileutils'
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'open3'
 require 'rbconfig'
 require 'securerandom'
@@ -64,9 +65,19 @@ class SharedServerSpecsNamingTest < Minitest::Test
   end
 
   def test_two_runs_started_in_the_same_second_get_different_names
-    names = Array.new(1000) { SharedServerSpecs.run_name(POOL_JOB_ID, NOW) }
-    assert_equal 1000, names.uniq.length
-    names.each { |name| assert_equal name, SharedServerSpecs.run_of(name) }
+    first = SharedServerSpecs.run_name(POOL_JOB_ID, NOW, 'aaaaaa')
+    second = SharedServerSpecs.run_name(POOL_JOB_ID, NOW, 'aaaaab')
+    refute_equal first, second
+    assert_equal [first, second], [first, second].map { |name| SharedServerSpecs.run_of(name) }
+  end
+
+  def test_the_random_part_is_six_base_36_characters_drawn_from_the_secure_generator
+    draws = []
+    SecureRandom.stub(:random_number, ->(limit) { assert_equal 36, limit; draws << 35; 35 }) do
+      assert_equal 'zzzzzz', SharedServerSpecs.random_part
+    end
+    assert_equal 6, draws.length
+    assert_match(/\A[0-9a-z]{6}\z/, SharedServerSpecs.random_part)
   end
 
   def test_run_of_finds_the_run_of_its_databases_and_nothing_else
@@ -290,57 +301,57 @@ module SharedServerCleanupTests
     assert_empty left_of(run_name)
   end
 
-# cluster-pool starts a job in a process group of its own and ends it with
-# KILL to that group: the command goes too, and the next sweep removes the
-# run, leaving every name without our prefix alone.
-def test_a_run_killed_with_its_process_group_stops_its_command_and_is_swept
-  pid = Process.spawn(*harness('run'), '--', *run_command('wait'), err: File::NULL, pgroup: true)
-  wait_for_ready(pid)
-  Process.kill('KILL', -pid)
-  Process.wait(pid)
-  name = run_name
-  assert_equal [name, "#{name}_extra"].sort, left_of(name).sort
-  assert_empty processes_of_this_test, 'the command outlived the KILL'
-  decoys = create_decoys
-  sleep 1.1
-  output, status = Open3.capture2e(*harness('sweep', '--older-than', '1s'))
-  assert_equal 0, status.exitstatus, output
-  assert_empty left_of(name)
-  assert_equal decoys.sort, (decoys & names_on_server).sort
-ensure
-  drop_decoys(decoys) if decoys
-end
-
-def test_a_command_that_ignores_term_is_killed_and_the_run_still_leaves_nothing
-  pid = Process.spawn(*harness('run'), '--', *run_command('ignore-term'), err: File::NULL)
-  wait_for_ready(pid)
-  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  Process.kill('TERM', pid)
-  _, status = Process.wait2(pid)
-  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-  assert_equal 143, status.exitstatus
-  assert_operator elapsed, :<, 20
-  assert_operator elapsed, :>=, SharedServerSpecs::STOP_GRACE
-  assert_empty left_of(run_name)
-  assert_empty processes_of_this_test
-end
-
-def test_a_run_whose_name_is_taken_drops_nothing_of_the_other_run
-  taken = SharedServerSpecs.run_name('taken', Time.now)
-  @server.create(taken, SecureRandom.hex(24), 'the other run') {}
-  status = nil
-  _, err = capture_subprocess_io do
-    error = assert_raises(SharedServerSpecs::Error) do
-      status = SharedServerSpecs.run([@server], [RbConfig.ruby, '-e', 'exit 0'], 12 * 3600, name: taken)
-    end
-    assert_match(/already exists|CREATE USER failed/, error.message)
+  # cluster-pool starts a job in a process group of its own and ends it with
+  # KILL to that group: the command goes too, and the next sweep removes the
+  # run, leaving every name without our prefix alone.
+  def test_a_run_killed_with_its_process_group_stops_its_command_and_is_swept
+    pid = Process.spawn(*harness('run'), '--', *run_command('wait'), err: File::NULL, pgroup: true)
+    wait_for_ready(pid)
+    Process.kill('KILL', -pid)
+    Process.wait(pid)
+    name = run_name
+    assert_equal [name, "#{name}_extra"].sort, left_of(name).sort
+    assert_empty processes_of_this_test, 'the command outlived the KILL'
+    decoys = create_decoys
+    sleep 1.1
+    output, status = Open3.capture2e(*harness('sweep', '--older-than', '1s'))
+    assert_equal 0, status.exitstatus, output
+    assert_empty left_of(name)
+    assert_equal decoys.sort, (decoys & names_on_server).sort
+  ensure
+    drop_decoys(decoys) if decoys
   end
-  assert_nil status
-  refute_includes err, "dropped #{taken}"
-  assert_equal [taken], left_of(taken)
-ensure
-  @server&.drop(taken) if taken
-end
+
+  def test_a_command_that_ignores_term_is_killed_and_the_run_still_leaves_nothing
+    pid = Process.spawn(*harness('run'), '--', *run_command('ignore-term'), err: File::NULL)
+    wait_for_ready(pid)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    Process.kill('TERM', pid)
+    _, status = Process.wait2(pid)
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert_equal 143, status.exitstatus
+    assert_operator elapsed, :<, 20
+    assert_operator elapsed, :>=, SharedServerSpecs::STOP_GRACE
+    assert_empty left_of(run_name)
+    assert_empty processes_of_this_test
+  end
+
+  def test_a_run_whose_name_is_taken_drops_nothing_of_the_other_run
+    taken = SharedServerSpecs.run_name('taken', Time.now)
+    @server.create(taken, SecureRandom.hex(24), 'the other run') {}
+    status = nil
+    _, err = capture_subprocess_io do
+      error = assert_raises(SharedServerSpecs::Error) do
+        status = SharedServerSpecs.run([@server], [RbConfig.ruby, '-e', 'exit 0'], 12 * 3600, name: taken)
+      end
+      assert_match(/already exists|CREATE USER failed/, error.message)
+    end
+    assert_nil status
+    refute_includes err, "dropped #{taken}"
+    assert_equal [taken], left_of(taken)
+  ensure
+    @server&.drop(taken) if taken
+  end
 
   def test_the_sweep_drops_runs_older_than_the_maximum_age_only
     stale = SharedServerSpecs.run_name("t#{SecureRandom.hex(3)}", Time.now - 3601)
@@ -367,35 +378,35 @@ end
     flunk 'the run did not become ready within 20 s'
   end
 
-# Processes whose command line names this test's folder: the run's command.
-def processes_of_this_test
-  out, = Open3.capture2('pgrep', '-f', @dir)
-  out.split
-end
+  # Processes whose command line names this test's folder: the run's command.
+  def processes_of_this_test
+    out, = Open3.capture2('pgrep', '-f', @dir)
+    out.split
+  end
 
-def names_on_server
-  sql = if adapter == 'pg'
-          'SELECT datname FROM pg_database UNION SELECT rolname FROM pg_roles;'
-        else
-          'SELECT schema_name FROM information_schema.schemata UNION SELECT user FROM mysql.user;'
-        end
-  @server.send(:query, sql).lines.map(&:strip)
-end
+  def names_on_server
+    sql = if adapter == 'pg'
+            'SELECT datname FROM pg_database UNION SELECT rolname FROM pg_roles;'
+          else
+            'SELECT schema_name FROM information_schema.schemata UNION SELECT user FROM mysql.user;'
+          end
+    @server.send(:query, sql).lines.map(&:strip)
+  end
 
-# Old, look-alike names that are not of the run form; the admin can create
-# databases under its own grant (grant\_spec\_% on MySQL).
-def create_decoys
-  tag = SecureRandom.hex(3)
-  decoys = ["grant_spec_decoy_#{tag}", "grant_spec_000000_0000000_#{tag}x"]
-  quote = adapter == 'pg' ? :pg_identifier : :mysql_identifier
-  @server.send(:run_sql, decoys.map { |decoy| "CREATE DATABASE #{SharedServerSpecs.send(quote, decoy)};" }.join("\n"))
-  decoys
-end
+  # Old, look-alike names that are not of the run form; the admin can create
+  # databases under its own grant (grant\_spec\_% on MySQL).
+  def create_decoys
+    tag = SecureRandom.hex(3)
+    decoys = ["grant_spec_decoy_#{tag}", "grant_spec_000000_0000000_#{tag}x"]
+    quote = adapter == 'pg' ? :pg_identifier : :mysql_identifier
+    @server.send(:run_sql, decoys.map { |decoy| "CREATE DATABASE #{SharedServerSpecs.send(quote, decoy)};" }.join("\n"))
+    decoys
+  end
 
-def drop_decoys(decoys)
-  quote = adapter == 'pg' ? :pg_identifier : :mysql_identifier
-  @server.send(:run_sql, decoys.map { |decoy| "DROP DATABASE IF EXISTS #{SharedServerSpecs.send(quote, decoy)};" }.join("\n"))
-end
+  def drop_decoys(decoys)
+    quote = adapter == 'pg' ? :pg_identifier : :mysql_identifier
+    @server.send(:run_sql, decoys.map { |decoy| "DROP DATABASE IF EXISTS #{SharedServerSpecs.send(quote, decoy)};" }.join("\n"))
+  end
 end
 
 class SharedServerPostgresCleanupTest < Minitest::Test
