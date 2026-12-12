@@ -5,61 +5,71 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   performance-budget:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      BENCH_ADAPTER: sqlite
+      CURRENT_ADAPTER: sqlite
+      CRYSTAL_BIN: crystal-alpha
+      CRYSTAL_SLOT: ""
+      CRYSTAL_WORKERS: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - name: Download source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Refresh apt package index
-        run: sudo apt-get update
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
         with:
-          crystal: 1.21.0
-      - name: Install locked shards
-        run: shards install --frozen --skip-postinstall --skip-executables
-      - name: Check measured budgets or calibrate this runner
+          persist-credentials: false
+      - name: Prove malformed measurements fail the checks
+        run: python3 -B scripts/test_performance_budgets.py
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@4790763c0a3ba4036f72634dc079c4a7dfcd4878
+      - name: Install the verified Alpha toolchain
         shell: bash
         run: |
           set -euo pipefail
-          budget_status="$(python3 scripts/performance_budget_platform.py status)"
-          echo "$budget_status"
-          echo "Performance budget status: $budget_status" >> "$GITHUB_STEP_SUMMARY"
-
-          case "$budget_status" in
-            *" calibration-required:"*)
-              echo "::notice::Linux Crystal 1.21.0 has no measured budget block yet. Running calibration only; this step does not enforce performance limits."
-              echo "Linux budgets are not calibrated. This job measured compile RSS, runtime means, and bytes; add the emitted Linux block to bench/budgets.json before enforcement." >> "$GITHUB_STEP_SUMMARY"
-              CRYSTAL_BIN=crystal CRYSTAL_SLOT="" python3 scripts/compile_memory.py calibrate --runs 1 > /tmp/perf03-compile-calibration.json
-              BENCH_ADAPTER=sqlite CRYSTAL_BIN=crystal CRYSTAL_SLOT="" python3 scripts/check_runtime_budget.py calibrate --runs 3 > /tmp/perf03-runtime-calibration.json
-              ;;
-            *" measured"*)
-              CRYSTAL_BIN=crystal CRYSTAL_SLOT="" python3 scripts/compile_memory.py check --json-output /tmp/perf03-compile-check.json
-              crystal build --release bench/lifecycle_bench.cr --link-flags=-Wl,--no-export-dynamic -o /tmp/grant-lifecycle
-              /tmp/grant-lifecycle --iterations 2000 --rounds 5 --grant-only --label perf03-builder --json /tmp/perf03-lifecycle.json
-              python3 scripts/check_runtime_budget.py check /tmp/perf03-lifecycle.json --mode ci
-              ;;
-            *)
-              echo "Unrecognized performance budget status: $budget_status" >&2
-              exit 2
-              ;;
-          esac
-        env:
-          BENCH_ADAPTER: sqlite
-          BENCH_DATABASE_URL: sqlite3:/tmp/grant-lifecycle.db
-          CRYSTAL_BIN: crystal
-          CRYSTAL_SLOT: ""
-          CRYSTAL_WORKERS: "1"
+          tap="$RUNNER_TEMP/agent-crystal"
+          pin=0f9253ae5b38c046ae06eebb09461812cb59d69a
+          git init -q "$tap"
+          git -C "$tap" fetch -q --depth=1 https://github.com/crimson-knight/homebrew-agent-crystal.git "$pin"
+          git -C "$tap" checkout -q --detach "$pin"
+          test "$(git -C "$tap" rev-parse HEAD)" = "$pin"
+          grep -F '07df945fd39a777dd93dfd3a1c514ea2f206ebd33d27cdfd3fe9d8367f57fb9e' "$tap/Formula/agent-crystal.rb"
+          brew tap --custom-remote crimson-knight/agent-crystal "$tap"
+          test "$(git -C "$(brew --repository crimson-knight/agent-crystal)" rev-parse HEAD)" = "$pin"
+          brew trust --formula crimson-knight/agent-crystal/agent-crystal
+          brew install --force-bottle crimson-knight/agent-crystal/agent-crystal
+          test "$(brew list --versions agent-crystal)" = "agent-crystal 1.22.3-incremental-10"
+          crystal-alpha --version
+          mkdir -p "$RUNNER_TEMP/resolver"
+          curl -fsSL --retry 3 https://github.com/crimson-knight/shards/releases/download/v2025.11.25.8/minecart-linux-x86_64.tar.gz -o "$RUNNER_TEMP/resolver.tar.gz"
+          echo "60e01c2c0839b158eab3450a7c952cf66658c0dff97e30df63ae1f3bad12882d  $RUNNER_TEMP/resolver.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/resolver.tar.gz" -C "$RUNNER_TEMP/resolver"
+          echo "$RUNNER_TEMP/resolver" >> "$GITHUB_PATH"
+      - name: Verify locked shards
+        run: shards-alpha install --frozen --skip-postinstall --skip-executables
+      - name: Collect repeated Linux Alpha samples
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(python3 scripts/performance_budget_platform.py key)" = linux-crystal-alpha-1.22.3
+          python3 scripts/compile_memory.py calibrate --runs 3 > "$RUNNER_TEMP/perf03-compile-calibration.json"
+          python3 scripts/check_runtime_budget.py calibrate --runs 3 > "$RUNNER_TEMP/perf03-runtime-calibration.json"
       - name: Upload raw performance measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: performance-calibration-${{ runner.os }}-crystal-1.21.0
-          path: /tmp/perf03-*.json
+          name: performance-linux-alpha
+          path: ${{ runner.temp }}/perf03-*.json
           if-no-files-found: error
+      - name: Require a reviewed Linux Alpha budget
+        run: test "$(python3 scripts/performance_budget_platform.py status)" = "linux-crystal-alpha-1.22.3 measured"

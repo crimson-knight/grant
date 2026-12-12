@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SLOT = os.environ.get("CRYSTAL_SLOT", "crystal-slot")
 CRYSTAL = os.environ.get("CRYSTAL_BIN", "crystal-alpha")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from performance_budget_platform import BudgetSelectionError, platform_key, select_budget
+from performance_budget_platform import BudgetSelectionError, load_json, platform_key, positive_number, select_budget
 
 COLUMNS = """  column id : Int64, primary: true
   column first_name : String
@@ -77,7 +77,7 @@ def measure(path, mode):
     env = dict(os.environ, CRYSTAL_CACHE_DIR=os.path.join(cache, "cache"))
     env.setdefault("CRYSTAL_WORKERS", "1")
     try:
-        done = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+        done = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=870)
         output = done.stdout + done.stderr
         if done.returncode != 0:
             print(output[-3000:])
@@ -111,14 +111,33 @@ def slope(workload, low=10, high=200):
     return (probe_peak(workload, high) - probe_peak(workload, low)) / (high - low)
 
 
+# A budget can change the limits, but cannot silently change the workload.
+REQUIRED_PROBES = {
+    "assoc_one_200_semantic": dict(kind="peak", mode="semantic", workload="assoc_one", count=200),
+    "assoc_slope_10_200": dict(kind="slope", mode="semantic", workload="assoc", low=10, high=200),
+    "query_slope_10_200": dict(kind="slope", mode="semantic", workload="query", low=10, high=200),
+    "association_regressions_debug": dict(kind="peak", mode="debug",
+                                         path="spec/grant/associations/association_regressions_spec.cr"),
+    "lifecycle_debug": dict(kind="peak", mode="debug", path="bench/lifecycle_bench.cr"),
+}
+
+
+def probe_suite(data):
+    definitions = data.get("compile_probe_suite")
+    if definitions != REQUIRED_PROBES or any(
+            type(value) is not type(REQUIRED_PROBES[name][field])
+            for name, probe in definitions.items() for field, value in probe.items()):
+        raise BudgetSelectionError("compile probe suite must match all five required probe definitions")
+    return definitions
+
+
 def check(raw_json_path=None):
     budget_path = os.path.join(ROOT, "bench", "budgets.json")
-    with open(budget_path, encoding="utf-8") as budget_file:
-        data = json.load(budget_file)
+    data = load_json(budget_path)
 
     key, platform_budget = select_budget(budget_path)
     compile_budget = platform_budget.get("compile")
-    if not compile_budget:
+    if not isinstance(compile_budget, dict):
         raise BudgetSelectionError("performance budget for %s has no compile limits" % key)
     conditions = compile_budget.get("conditions")
     if not isinstance(conditions, dict):
@@ -141,42 +160,33 @@ def check(raw_json_path=None):
             for name in mismatched_conditions
         )
         raise BudgetSelectionError("compile budget for %s has different measurement conditions: %s" % (key, details))
-    definitions = data.get("compile_probe_suite", {})
-    probes = compile_budget.get("probes", {})
-    missing = sorted(set(definitions) - set(probes))
-    unexpected = sorted(set(probes) - set(definitions))
-    if missing or unexpected:
-        raise BudgetSelectionError("compile budget for %s does not match probe suite (missing: %s; unexpected: %s)" % (key, ", ".join(missing) or "none", ", ".join(unexpected) or "none"))
+    definitions = probe_suite(data)
+    probes = compile_budget.get("probes")
+    if not isinstance(probes, dict) or probes.keys() != definitions.keys():
+        raise BudgetSelectionError(f"compile budget for {key} must cover the complete probe suite")
     for name, probe in definitions.items():
         budget = probes[name]
+        if not isinstance(budget, dict):
+            raise BudgetSelectionError(f"invalid probe budget for {name}")
+        positive_number(budget.get("limit_mb"), f"{name} limit_mb")
+        positive_number(budget.get("measured_mb"), f"{name} measured_mb")
         expected_headroom = 10 if probe.get("mode") == "debug" else 5
         if budget.get("headroom_percent") != expected_headroom:
             raise BudgetSelectionError("compile budget for %s probe %s must use %d%% headroom for %s mode" % (key, name, expected_headroom, probe.get("mode", "semantic")))
 
     failures = []
     measurements = {}
-    os.environ["BENCH_ADAPTER"] = "sqlite"
-    os.environ["CURRENT_ADAPTER"] = "sqlite"
     for name, probe in definitions.items():
-        if probe["kind"] == "peak":
-            if "path" in probe:
-                value = measure(probe["path"], probe["mode"])
-            else:
-                value = probe_peak(probe["workload"], probe["count"], probe["mode"])
-        elif probe["kind"] == "slope":
-            value = slope(probe["workload"], probe["low"], probe["high"])
-        else:
-            raise ValueError("unknown compile probe kind for %s: %s" % (name, probe["kind"]))
-
+        value = positive_number(measure_named_probe(probe), f"{name} observation")
         budget = probes[name]
         limit = budget["limit_mb"]
         print("%s [%s]: %.1f MB (limit %.1f; set from %.1f MB)" % (name, key, value, limit, budget["measured_mb"]), flush=True)
         measurements[name] = {
-            "measured_mb": round(value, 1),
+            "measured_mb": value,
             "limit_mb": limit,
             "passed": value <= limit,
         }
-        if value > limit:
+        if not measurements[name]["passed"]:
             failures.append(name)
 
     if raw_json_path:
@@ -213,18 +223,15 @@ def calibrate(runs=1):
     os.environ.setdefault("CRYSTAL_WORKERS", "1")
 
     budget_path = os.path.join(ROOT, "bench", "budgets.json")
-    with open(budget_path, encoding="utf-8") as budget_file:
-        data = json.load(budget_file)
+    data = load_json(budget_path)
     key = platform_key()
-    definitions = data.get("compile_probe_suite", {})
-    if not definitions:
-        raise BudgetSelectionError("compile_probe_suite is empty in %s" % budget_path)
+    definitions = probe_suite(data)
 
     samples = {name: [] for name in definitions}
     for run in range(runs):
         for name, probe in definitions.items():
-            value = measure_named_probe(probe)
-            samples[name].append(round(value, 1))
+            value = positive_number(measure_named_probe(probe), f"{name} observation")
+            samples[name].append(value)
             print("run %d/%d %s: %.1f MB" % (run + 1, runs, name, value), file=sys.stderr, flush=True)
 
     probes = {}

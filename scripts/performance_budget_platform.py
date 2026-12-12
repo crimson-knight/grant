@@ -2,6 +2,7 @@
 """Resolve the performance budget for this operating system and Crystal toolchain."""
 import argparse
 import json
+import math
 import os
 import platform
 import re
@@ -17,6 +18,31 @@ DEFAULT_BUDGETS = ROOT / "bench" / "budgets.json"
 
 class BudgetSelectionError(RuntimeError):
     pass
+
+
+def positive_number(value, field):
+    if type(value) not in (int, float) or value <= 0 or not math.isfinite(value):
+        raise BudgetSelectionError(f"{field} must be a positive finite number")
+    return value
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise BudgetSelectionError(f"duplicate JSON field {key!r}")
+        result[key] = value
+    return result
+
+
+def load_json(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except (OSError, json.JSONDecodeError) as error:
+        raise BudgetSelectionError(f"cannot read JSON {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise BudgetSelectionError(f"expected a JSON object in {path}")
+    return data
 
 
 def crystal_binary() -> str:
@@ -43,17 +69,16 @@ def platform_key() -> str:
 def select_budget(budgets_path: Path = DEFAULT_BUDGETS) -> tuple[str, dict]:
     budgets_path = Path(budgets_path)
     key = platform_key()
-    try:
-        data = json.loads(budgets_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise BudgetSelectionError("cannot read budget file %s: %s" % (budgets_path, error)) from error
-
-    budgets = data.get("platform_budgets", {})
+    budgets = load_json(budgets_path).get("platform_budgets")
+    if not isinstance(budgets, dict):
+        raise BudgetSelectionError("missing platform budgets")
     if key not in budgets:
         available = ", ".join(sorted(budgets)) or "none"
         raise BudgetSelectionError("no performance budget for %s (available: %s); calibrate this platform/toolchain and add its block to %s" % (key, available, budgets_path))
 
     block = budgets[key]
+    if not isinstance(block, dict):
+        raise BudgetSelectionError(f"invalid budget for {key}")
     if block.get("status") != "measured":
         note = block.get("note", "no measured budget is configured")
         raise BudgetSelectionError("performance budget for %s is not enforceable: %s" % (key, note))
@@ -63,12 +88,9 @@ def select_budget(budgets_path: Path = DEFAULT_BUDGETS) -> tuple[str, dict]:
 def status(budgets_path: Path = DEFAULT_BUDGETS) -> tuple[str, str, str]:
     budgets_path = Path(budgets_path)
     key = platform_key()
-    try:
-        data = json.loads(budgets_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise BudgetSelectionError("cannot read budget file %s: %s" % (budgets_path, error)) from error
-
-    budgets = data.get("platform_budgets", {})
+    budgets = load_json(budgets_path).get("platform_budgets")
+    if not isinstance(budgets, dict):
+        raise BudgetSelectionError("missing platform budgets")
     block = budgets.get(key)
     if block is None:
         available = ", ".join(sorted(budgets)) or "none"

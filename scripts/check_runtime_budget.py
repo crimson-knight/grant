@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from performance_budget_platform import BudgetSelectionError, crystal_binary, platform_key, select_budget
+from performance_budget_platform import BudgetSelectionError, crystal_binary, load_json, platform_key, positive_number, select_budget
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,65 +22,87 @@ ITERATIONS = 2000
 ROUNDS = 5
 
 
-def read_json(path: Path) -> dict:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError("cannot read JSON result %s: %s" % (path, error)) from error
+def operation_counts(iterations):
+    warmup = max(10, iterations // 20)
+    page = max(warmup + 10, iterations // 10) - warmup
+    timed = iterations - warmup
+    return {
+        "build (no database)": timed, "create": timed, "find by id": timed,
+        "page of 100 by index": page, f"load all {iterations} rows": 12,
+        "count": page, "load and update": timed, "load and destroy": timed,
+    }
+
+
+def require_field(record, name, expected):
+    value = record.get(name)
+    if type(value) is not type(expected) or value != expected:
+        raise BudgetSelectionError(f"expected {name}={expected!r}, measured {value!r}")
+
+
+def measured_operations(result, key, variant_name, iterations, rounds, workers):
+    # Compare the producer's own metadata even when the checker runs elsewhere.
+    for name, expected in {
+        "adapter": "sqlite", "crystal_workers": workers, "platform_key": key,
+        "crystal_version": key.rsplit("-", 1)[1], "iterations": iterations, "label": variant_name,
+    }.items():
+        require_field(result, name, expected)
+    variants = result.get("list_of_variants")
+    if not isinstance(variants, list) or len(variants) != 1 or not isinstance(variants[0], dict):
+        raise BudgetSelectionError("expected exactly one lifecycle variant")
+    variant = variants[0]
+    require_field(variant, "variant", variant_name)
+    samples = variant.get("list_of_rounds")
+    if not isinstance(samples, list) or len(samples) != rounds:
+        raise BudgetSelectionError(f"expected {rounds} lifecycle rounds")
+    for index, sample in enumerate(samples, 1):
+        if not isinstance(sample, dict):
+            raise BudgetSelectionError(f"invalid round {index}")
+        require_field(sample, "round", index)
+    counts = operation_counts(iterations)
+    rows = variant.get("list_of_operations")
+    if not isinstance(rows, list) or len(rows) != len(counts):
+        raise BudgetSelectionError("expected the complete lifecycle operation list")
+    measured = {}
+    for row in rows:
+        name = row.get("operation") if isinstance(row, dict) else None
+        if not isinstance(name, str) or name not in counts or name in measured:
+            raise BudgetSelectionError(f"unexpected or duplicate operation {name!r}")
+        require_field(row, "iterations", counts[name])
+        for field in ("mean_microseconds", "bytes_per_operation"):
+            positive_number(row.get(field), f"{name} {field}")
+        measured[name] = row
+    return measured
 
 
 def check(result_path: Path, budgets_path: Path, mode: str) -> int:
     key, platform_budget = select_budget(budgets_path)
     runtime = platform_budget.get("runtime")
-    if not runtime:
-        raise BudgetSelectionError("performance budget for %s has no runtime limits" % key)
-
+    if not isinstance(runtime, dict):
+        raise BudgetSelectionError(f"performance budget for {key} has no runtime limits")
     conditions = runtime.get("conditions")
     if not isinstance(conditions, dict):
-        raise BudgetSelectionError("runtime budget for %s has no measurement conditions; run calibrate and add its block" % key)
-    expected_workers = conditions.get("CRYSTAL_WORKERS")
-    if expected_workers is None:
-        raise BudgetSelectionError("runtime budget for %s does not record CRYSTAL_WORKERS" % key)
-    current_conditions = {
-        "adapter": os.environ.get("BENCH_ADAPTER", "sqlite"),
-        "CRYSTAL_WORKERS": os.environ.get("CRYSTAL_WORKERS", "1"),
-    }
-    mismatched_conditions = [
-        name for name, value in current_conditions.items()
-        if str(conditions.get(name)) != value
-    ]
-    if mismatched_conditions:
-        details = ", ".join(
-            "%s measured=%s current=%s" % (name, conditions.get(name), current_conditions[name])
-            for name in mismatched_conditions
-        )
-        raise BudgetSelectionError("runtime budget for %s has different measurement conditions: %s" % (key, details))
-
-    result = read_json(result_path)
-    expected_variant = runtime["variant"]
-    variants = [variant for variant in result["list_of_variants"] if variant["variant"] == expected_variant]
-    if len(variants) != 1:
-        print("expected exactly one %r variant in %s" % (expected_variant, result_path), file=sys.stderr)
-        return 1
-
-    measured = {operation["operation"]: operation for operation in variants[0]["list_of_operations"]}
-    expected = runtime["operations"]
-    missing = sorted(set(expected) - set(measured))
-    unexpected = sorted(set(measured) - set(expected))
-    if missing or unexpected:
-        if missing:
-            print("missing budgeted lifecycle operations: " + ", ".join(missing), file=sys.stderr)
-        if unexpected:
-            print("operations need budgets before this bench can pass: " + ", ".join(unexpected), file=sys.stderr)
-        return 1
-
+        raise BudgetSelectionError(f"runtime budget for {key} has no measurement conditions")
+    require_field(conditions, "adapter", "sqlite")
+    require_field(conditions, "CRYSTAL_WORKERS", "1")
+    require_field(runtime, "variant", VARIANT)
+    require_field(runtime, "adapter", "sqlite")
+    require_field(runtime, "iterations", ITERATIONS)
+    require_field(runtime, "rounds", ROUNDS)
+    measured = measured_operations(load_json(result_path), key, VARIANT, ITERATIONS, ROUNDS,
+                                   conditions["CRYSTAL_WORKERS"])
+    expected = runtime.get("operations")
+    if not isinstance(expected, dict) or expected.keys() != measured.keys():
+        raise BudgetSelectionError("runtime budget must cover every lifecycle operation")
     failures = []
     for name, budget in expected.items():
         operation = measured[name]
         mean = operation["mean_microseconds"]
         bytes_per_operation = operation["bytes_per_operation"]
-        mean_limit = budget[mode]["mean_limit_microseconds"]
-        bytes_limit = budget[mode]["bytes_limit_per_operation"]
+        limits = budget.get(mode) if isinstance(budget, dict) else None
+        if not isinstance(limits, dict):
+            raise BudgetSelectionError(f"missing {mode} limits for {name}")
+        mean_limit = positive_number(limits.get("mean_limit_microseconds"), f"{name} mean limit")
+        bytes_limit = positive_number(limits.get("bytes_limit_per_operation"), f"{name} bytes limit")
         passed = mean <= mean_limit and bytes_per_operation <= bytes_limit
         state = "PASS" if passed else "FAIL"
         print(
@@ -101,7 +123,7 @@ def calibrate(budgets_path: Path, runs: int, iterations: int, rounds: int) -> No
     if runs < 1 or iterations < 1 or rounds < 1:
         raise ValueError("--runs, --iterations, and --rounds must be positive")
 
-    configuration = read_json(budgets_path).get("runtime_probe", {})
+    configuration = load_json(budgets_path).get("runtime_probe", {})
     variant_name = configuration.get("variant", VARIANT)
     key = platform_key()
     crystal = crystal_binary()
@@ -117,7 +139,7 @@ def calibrate(budgets_path: Path, runs: int, iterations: int, rounds: int) -> No
         build_command = ([SLOT] if SLOT else []) + [crystal, "build", "--release", "--no-color", *link_flags, str(bench), "-o", str(binary)]
         build_env = dict(env, CRYSTAL_CACHE_DIR=str(temp / "crystal-cache"))
         print("building lifecycle benchmark for %s" % key, file=sys.stderr, flush=True)
-        subprocess.run(build_command, cwd=ROOT, env=build_env, check=True)
+        subprocess.run(build_command, cwd=ROOT, env=build_env, check=True, timeout=870)
 
         raw_runs = []
         for run in range(1, runs + 1):
@@ -127,7 +149,7 @@ def calibrate(budgets_path: Path, runs: int, iterations: int, rounds: int) -> No
             database_url = "sqlite3:" + str(db_path)
             run_env = dict(env, BENCH_DATABASE_URL=database_url)
             subprocess.run(command, cwd=ROOT, env=run_env, check=True, stdout=subprocess.DEVNULL)
-            raw = read_json(result_path)
+            raw = load_json(result_path)
             raw_runs.append({
                 "run": run,
                 "command": shlex.join(command),
@@ -138,11 +160,10 @@ def calibrate(budgets_path: Path, runs: int, iterations: int, rounds: int) -> No
 
     by_operation = {}
     for raw in raw_runs:
-        variants = [variant for variant in raw["result"]["list_of_variants"] if variant["variant"] == variant_name]
-        if len(variants) != 1:
-            raise ValueError("calibration run %d did not contain exactly one %r variant" % (raw["run"], variant_name))
-        for operation in variants[0]["list_of_operations"]:
-            by_operation.setdefault(operation["operation"], []).append(operation)
+        measured = measured_operations(raw["result"], key, variant_name, iterations, rounds,
+                                       env["CRYSTAL_WORKERS"])
+        for name, operation in measured.items():
+            by_operation.setdefault(name, []).append(operation)
 
     operations = {}
     for name, samples in by_operation.items():
@@ -225,7 +246,7 @@ def main() -> int:
     try:
         if args.command == "check":
             return check(args.result, args.budgets, args.mode)
-        configuration = read_json(args.budgets).get("runtime_probe", {})
+        configuration = load_json(args.budgets).get("runtime_probe", {})
         iterations = args.iterations if args.iterations is not None else configuration.get("iterations", ITERATIONS)
         rounds = args.rounds if args.rounds is not None else configuration.get("rounds", ROUNDS)
         calibrate(args.budgets, args.runs, iterations, rounds)

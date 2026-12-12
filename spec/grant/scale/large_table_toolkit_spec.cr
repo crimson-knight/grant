@@ -299,7 +299,7 @@ describe "Large-table / high-scale toolkit" do
     it "hydrates real Model instances" do
       StreamModel.create(id: 1_i64, name: "only")
       names = [] of String?
-      StreamModel.each_streamed { |r| names << r.name }
+      StreamModel.each_streamed { |record| names << record.name }
       names.should eq(["only"])
     end
 
