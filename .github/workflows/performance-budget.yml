@@ -19,6 +19,7 @@ jobs:
     env:
       BENCH_ADAPTER: sqlite
       CURRENT_ADAPTER: sqlite
+      CRYSTAL: crystal-alpha
       CRYSTAL_BIN: crystal-alpha
       CRYSTAL_SLOT: ""
       CRYSTAL_WORKERS: "1"
@@ -51,10 +52,13 @@ jobs:
           test "$(brew list --versions agent-crystal)" = "agent-crystal 1.22.3-incremental-10"
           crystal-alpha --version
           mkdir -p "$RUNNER_TEMP/resolver"
-          curl -fsSL --retry 3 https://github.com/crimson-knight/shards/releases/download/v2025.11.25.8/minecart-linux-x86_64.tar.gz -o "$RUNNER_TEMP/resolver.tar.gz"
-          echo "60e01c2c0839b158eab3450a7c952cf66658c0dff97e30df63ae1f3bad12882d  $RUNNER_TEMP/resolver.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/resolver.tar.gz" -C "$RUNNER_TEMP/resolver"
-          echo "$RUNNER_TEMP/resolver" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 https://github.com/crimson-knight/shards/releases/download/v2025.11.25.10/minecart-source-2025.11.25.10.tar.gz -o "$RUNNER_TEMP/resolver.tar.gz"
+          echo "fc6727f031031eef05da54054a331c8dc004f8fef23878a30f6d43f77c53e671  $RUNNER_TEMP/resolver.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/resolver.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/resolver"
+          # This version understands the sha256-v2 checksums in shard.lock.
+          (cd "$RUNNER_TEMP/resolver" && /usr/bin/time -v timeout 870 make bin/minecart bin/shards-alpha CRYSTAL=crystal-alpha)
+          "$RUNNER_TEMP/resolver/bin/minecart" --version | grep -F 'Minecart 2025.11.25.10'
+          echo "$RUNNER_TEMP/resolver/bin" >> "$GITHUB_PATH"
       - name: Verify locked shards
         run: shards-alpha install --frozen --skip-postinstall --skip-executables
       - name: Collect repeated Linux Alpha samples
