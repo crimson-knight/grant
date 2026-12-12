@@ -1,5 +1,12 @@
 require "../../spec_helper"
 
+# Simulates a driver refusing a checkout before a statement can run.
+private class CodegenParityRefusingAdapter < Grant::Adapter::Sqlite
+  def database : DB::Database
+    raise DB::ConnectionRefused.new("fixture refused checkout")
+  end
+end
+
 {% begin %}
   {% adapter_literal = (env("CURRENT_ADAPTER") || "sqlite").id %}
 
@@ -199,6 +206,173 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
     clear_codegen_parity_tables!
   end
 
+  describe ".values_differ?" do
+    it "detects a change between two concrete values" do
+      Grant::Dirty.values_differ?("before", "after").should be_true
+    end
+
+    context "at the boundary" do
+      it "treats repeated nil and equal strings as unchanged" do
+        Grant::Dirty.values_differ?(nil, nil).should be_false
+        Grant::Dirty.values_differ?("a", "a").should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "distinguishes false from nil and numbers from text" do
+        Grant::Dirty.values_differ?(false, false).should be_false
+        Grant::Dirty.values_differ?(nil, false).should be_true
+        Grant::Dirty.values_differ?(1_i64, "1").should be_true
+      end
+    end
+  end
+
+  describe ".apply_column_change" do
+    it "reports the saved value even after multiple edits" do
+      originals = {} of String => Grant::Base::DirtyValue
+      Grant::Dirty.apply_column_change(originals, "label", "one", "two")
+      Grant::Dirty.apply_column_change(originals, "label", "two", "three").should eq({"one", "three"})
+    end
+
+    context "at the boundary" do
+      it "retains a nil baseline across consecutive changes" do
+        originals = {} of String => Grant::Base::DirtyValue
+        Grant::Dirty.apply_column_change(originals, "flag", nil, false).should eq({nil, false})
+        Grant::Dirty.apply_column_change(originals, "flag", false, true).should eq({nil, true})
+      end
+    end
+
+    context "just past the boundary" do
+      it "drops a change when the column returns to its nil baseline" do
+        originals = {} of String => Grant::Base::DirtyValue
+        Grant::Dirty.apply_column_change(originals, "flag", nil, true)
+        Grant::Dirty.apply_column_change(originals, "flag", true, nil).should be_nil
+      end
+    end
+  end
+
+  describe ".set_pending_column" do
+    it "keys changes by their column" do
+      pending = {} of String => Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)
+      Grant::Dirty.set_pending_column(pending, "label", {"a", "b"})
+      pending["label"].should eq({"a", "b"})
+      pending["other"]?.should be_nil
+    end
+
+    context "at the boundary" do
+      it "records the first change even with a nil baseline" do
+        pending = {} of String => Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)
+        Grant::Dirty.set_pending_column(pending, "flag", {nil, false})
+        pending["flag"].should eq({nil, false})
+      end
+    end
+
+    context "just past the boundary" do
+      it "replaces the previous pair on the next assignment" do
+        pending = {} of String => Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)
+        Grant::Dirty.set_pending_column(pending, "flag", {nil, false})
+        Grant::Dirty.set_pending_column(pending, "flag", {nil, true})
+        pending["flag"].should eq({nil, true})
+        pending["flag"].should_not eq({nil, false})
+      end
+    end
+  end
+
+  describe ".clear_pending_column" do
+    it "removes the last pending change" do
+      pending = {} of String => Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)
+      Grant::Dirty.set_pending_column(pending, "flag", {nil, true})
+      Grant::Dirty.clear_pending_column(pending, "flag")
+      pending.should be_empty
+    end
+
+    context "at the boundary" do
+      it "clears only the reverted column" do
+        pending = {} of String => Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)
+        Grant::Dirty.set_pending_column(pending, "flag", {true, false})
+        Grant::Dirty.set_pending_column(pending, "label", {nil, "kept"})
+        Grant::Dirty.clear_pending_column(pending, "flag")
+        pending["flag"]?.should be_nil
+        pending["label"].should eq({nil, "kept"})
+      end
+    end
+
+    context "just past the boundary" do
+      it "tolerates missing state and a missing key" do
+        pending = {} of String => Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)
+        Grant::Dirty.clear_pending_column(nil, "flag")
+        Grant::Dirty.clear_pending_column(pending, "flag")
+        pending.should be_empty
+      end
+    end
+  end
+
+  describe "#run_query" do
+    it "delivers all rows in query order" do
+      CodegenParityAuthor.create!(handle: "second")
+      CodegenParityAuthor.create!(handle: "first")
+      list_of_handles = [] of String
+      reader = ->(rows : DB::ResultSet) : Nil {
+        rows.each { list_of_handles << rows.read(String) }
+      }
+      CodegenParityAuthor.adapter.run_query("SELECT handle FROM codegen_parity_authors ORDER BY handle", [] of Grant::Columns::Type, "authors", reader)
+      list_of_handles.should eq(["first", "second"])
+    end
+
+    context "at the boundary" do
+      it "passes the single matching row to the reader" do
+        CodegenParityAuthor.create!(handle: "first")
+        list_of_handles = [] of String
+        reader = ->(rows : DB::ResultSet) : Nil {
+          rows.each { list_of_handles << rows.read(String) }
+        }
+        CodegenParityAuthor.adapter.run_query("SELECT handle FROM codegen_parity_authors", [] of Grant::Columns::Type, nil, reader)
+        list_of_handles.should eq(["first"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "calls the reader once even when the result set is empty" do
+        calls = 0
+        reader = ->(rows : DB::ResultSet) : Nil {
+          calls += 1
+          rows.move_next.should be_false
+        }
+        CodegenParityAuthor.adapter.run_query("SELECT handle FROM codegen_parity_authors", [] of Grant::Columns::Type, nil, reader)
+        calls.should eq(1)
+      end
+    end
+  end
+
+  describe ".run_proc" do
+    it "commits both writes in the same transaction" do
+      Grant::Transaction.run_proc(CodegenParityAuthor.adapter, Grant::Transaction::Options.new, -> : Nil {
+        CodegenParityAuthor.create!(handle: "one")
+        CodegenParityAuthor.create!(handle: "two")
+      })
+      CodegenParityAuthor.order(:id).all.to_a.map(&.handle).should eq(["one", "two"])
+    end
+
+    context "at the boundary" do
+      it "commits the work once" do
+        Grant::Transaction.run_proc(CodegenParityAuthor.adapter, Grant::Transaction::Options.new, -> : Nil {
+          CodegenParityAuthor.create!(handle: "committed")
+        })
+        CodegenParityAuthor.all.to_a.map(&.handle).should eq(["committed"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rolls back a write followed by a rollback signal" do
+        Grant::Transaction.run_proc(CodegenParityAuthor.adapter, Grant::Transaction::Options.new, -> : Nil {
+          CodegenParityAuthor.create!(handle: "rolled_back")
+          raise Grant::Transaction::Rollback.new
+        })
+        CodegenParityAuthor.all.to_a.should be_empty
+      end
+    end
+  end
+
   describe "multiplier 1: shared column-setter dirty tracking and plain-column dirty filters" do
     it "emits zero SQL on clean save, updates only changed columns, and loads identical attributes" do
       insert_events = collect_sql_events do
@@ -278,7 +452,7 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
     end
   end
 
-  describe "multiplier 2: single-yield query cache, index-hint fallback, and typed-once executors" do
+  describe "multiplier 2: query cache, index-hint fallback, and shared executors" do
     it "emits live SQL on cache miss, zero live SQL on cache hit with cloned objects, and re-queries after write" do
       first_author = CodegenParityAuthor.create!(handle: "cached_one", display_name: "One", published_flag: true)
 
@@ -313,10 +487,11 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
         # Uncached block forces a live database read.
         uncached_events = collect_sql_events do
           Grant.uncached do
-            CodegenParityAuthor.where(published_flag: true).exists?.should be_true
+            CodegenParityAuthor.where(published_flag: true).count.should eq(1_i64)
           end
         end
-        uncached_events.reject(&.cached?).select { |event| unquote_sql(event.sql).includes?("codegen_parity_authors") }.size.should eq(1)
+        uncached_events.count { |event| !event.cached? && event.sql == cached_notifications[1].sql && event.binds == cached_notifications[1].binds }.should eq(1)
+        uncached_events.count(&.cached?).should eq(0)
 
         # A write invalidates the query cache and the next read hits the database again.
         second_author = CodegenParityAuthor.create!(handle: "cached_two", display_name: "Two", published_flag: true)
@@ -325,7 +500,7 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
           reloaded_rows.map(&.id).should eq([first_author.id, second_author.id])
           CodegenParityAuthor.where(published_flag: true).count.should eq(2_i64)
         end
-        post_write_events.reject(&.cached?).select { |event| unquote_sql(event.sql).includes?("codegen_parity_authors") }.size.should eq(2)
+        post_write_events.count { |event| !event.cached? && unquote_sql(event.sql).includes?("codegen_parity_authors") }.should eq(2)
       end
     end
 
@@ -374,11 +549,11 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
       # Multitenant UPDATE and DELETE emit SQL constrained by both id and tenant_id.
       tenant_item_id = 0_i64
       Grant::Tenant.with(100_i64) do
-        item = CodegenParityTenantItem.create!(label: "t100_initial")
-        tenant_item_id = item.id!
+        tenant_item = CodegenParityTenantItem.create!(label: "t100_initial")
+        tenant_item_id = tenant_item.id!
 
-        item.label = "t100_saved"
-        save_events = collect_sql_events { item.save! }
+        tenant_item.label = "t100_saved"
+        save_events = collect_sql_events { tenant_item.save! }
         tenant_updates = save_events.select { |event| unquote_sql(event.sql).starts_with?("UPDATE codegen_parity_tenant_items") }
         tenant_updates.size.should eq(1)
         unquote_sql(tenant_updates.first.sql).should contain("tenant_id =")
@@ -386,7 +561,7 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
         tenant_updates.first.binds.should contain(tenant_item_id)
 
         update_col_events = collect_sql_events do
-          item.update_columns(label: "t100_columns").should be_true
+          tenant_item.update_columns(label: "t100_columns").should be_true
         end
         col_updates = update_col_events.select { |event| unquote_sql(event.sql).starts_with?("UPDATE codegen_parity_tenant_items") }
         col_updates.size.should eq(1)
@@ -396,15 +571,21 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
         CodegenParityTenantItem.find!(tenant_item_id).label.should eq("t100_columns")
       end
 
-      stale_copy = CodegenParityTenantItem.unscoped { |query| query.find!(tenant_item_id) }
+      stale_copy = CodegenParityTenantItem.unscoped(&.find!(tenant_item_id))
       Grant::Tenant.with(200_i64) do
         stale_copy.label = "hijack"
         expect_raises(Grant::TenantMismatchError) { stale_copy.save }
-        expect_raises(Grant::TenantMismatchError) { stale_copy.update_columns(label: "hijack2") }
+        mismatch = expect_raises(Grant::TenantMismatchError) { stale_copy.update_columns(label: "hijack2") }
+        mismatch.message.should eq("Cannot save or destroy CodegenParityTenantItem with tenant_id=100 " \
+                                   "while current tenant is 200. Use CodegenParityTenantItem.unscoped { ... } " \
+                                   "for deliberate cross-tenant writes.")
         expect_raises(Grant::TenantMismatchError) { stale_copy.delete }
         expect_raises(Grant::TenantMismatchError) { stale_copy.destroy }
       end
 
+      missing = expect_raises(Grant::NoTenantError) { stale_copy.update_columns(label: "missing") }
+      missing.message.should eq("No current tenant set. Wrap the query in Grant::Tenant.with(id) { ... }, " \
+                                "or use Model.unscoped { ... } for deliberate cross-tenant access.")
       expect_raises(Grant::NoTenantError) { stale_copy.delete }
 
       # Original tenant's row remains untouched, and destroy inside tenant 100 scopes DELETE by tenant_id.
@@ -423,7 +604,124 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
     end
   end
 
-  describe "multiplier 4: monomorphic named scopes via BuildNamedScopeRelation alias" do
+  describe "#update_columns" do
+    after_each do
+      Grant::ConnectionRegistry.remove_connection("parity_timeout", :writing)
+      Grant::ConnectionRegistry.remove_connection("parity_refusal", :writing)
+    end
+
+    it "rejects an empty assignment before changing the row" do
+      Grant::Tenant.with(42_i64) do
+        record = CodegenParityTenantItem.create!(label: "unchanged")
+        expect_raises(ArgumentError, "No columns given to update_columns") do
+          record.update_columns(Grant::ModelArgs.new)
+        end
+        CodegenParityTenantItem.find!(record.id!).label.should eq("unchanged")
+      end
+    end
+
+    context "at the boundary of a single column and tenant" do
+      it "updates one field and clears its pending change" do
+        Grant::Tenant.with(42_i64) do
+          record = CodegenParityTenantItem.create!(label: "before")
+          record.update_columns(label: "after").should be_true
+          record.has_changes_to_save?.should be_false
+          CodegenParityTenantItem.find!(record.id!).label.should eq("after")
+        end
+      end
+    end
+
+    context "just past the boundary of a working connection" do
+      it "propagates the tenant checkout timeout and retains the driver cause" do
+        Grant::ConnectionRegistry.establish_connection(database: "parity_timeout", role: :writing,
+          url: ADAPTER_URL, pool_size: 1, initial_pool_size: 1, checkout_timeout: 200.milliseconds)
+        adapter = Grant::ConnectionRegistry.get_adapter("parity_timeout", :writing)
+        Grant::Tenant.with(42_i64) do
+          record = CodegenParityTenantItem.create!(label: "before")
+          ready = Channel(Nil).new
+          release = Channel(Nil).new
+          finished = Channel(Nil).new
+          spawn(name: "hold tenant connection") do
+            adapter.open do |_|
+              ready.send(nil)
+              release.receive?
+            end
+          ensure
+            ready.close
+            finished.close
+          end
+
+          begin
+            ready.receive
+            CodegenParityTenantItem.connected_to(database: "parity_timeout") do
+              error = expect_raises(Grant::ConnectionTimeoutError) { record.update_columns(label: "after") }
+              error.message.should eq("Could not check out a connection in 0.2 seconds")
+              error.cause.should be_a(DB::PoolTimeout)
+            end
+          ensure
+            release.close
+            finished.receive?
+          end
+          CodegenParityTenantItem.find!(record.id!).label.should eq("before")
+          record.update_columns(label: "retry").should be_true
+          CodegenParityTenantItem.find!(record.id!).label.should eq("retry")
+        end
+      end
+
+      it "propagates a refused connection with its original message and cause" do
+        Grant::ConnectionRegistry.establish_connection(database: "parity_refusal", role: :writing,
+          adapter: CodegenParityRefusingAdapter, url: "sqlite3::memory:", retry_attempts: 0)
+        Grant::Tenant.with(42_i64) do
+          record = CodegenParityTenantItem.create!(label: "before")
+          CodegenParityTenantItem.connected_to(database: "parity_refusal") do
+            error = expect_raises(Grant::ConnectionFailed) { record.update_columns(label: "after") }
+            error.message.should eq("Could not connect to parity_refusal:writing: fixture refused checkout")
+            error.cause.should be_a(DB::ConnectionRefused)
+          end
+          CodegenParityTenantItem.find!(record.id!).label.should eq("before")
+        end
+      end
+    end
+  end
+
+  describe "named scopes" do
+    describe ".adopt" do
+      it "returns the same instance for an existing named scope" do
+        published = CodegenParityAuthor.published
+        CodegenParityAuthor::BuildNamedScopeRelation.adopt(published).same?(published).should be_true
+      end
+
+      context "at the boundary of a plain builder" do
+        it "keeps the concrete relation and its scopes through adoption and chaining" do
+          published = CodegenParityAuthor.create!(handle: "kept", author_rank: 4_i16, published_flag: true)
+          CodegenParityAuthor.create!(handle: "other", author_rank: 5_i16, published_flag: true)
+          plain = CodegenParityAuthor.where(handle: "kept")
+          plain.should_not be_a(CodegenParityAuthor::BuildNamedScopeRelation)
+
+          adopted = CodegenParityAuthor::BuildNamedScopeRelation.adopt(plain)
+          adopted.class.should eq(CodegenParityAuthor::BuildNamedScopeRelation)
+          adopted.responds_to?(:published).should be_true
+          adopted.responds_to?(:with_min_rank).should be_true
+          adopted.responds_to?(:ordered_by_handle).should be_true
+          adopted.responds_to?(:missing_scope).should be_false
+
+          chained = adopted.published.limit(1).with_min_rank(4_i16).ordered_by_handle
+          chained.class.should eq(CodegenParityAuthor::BuildNamedScopeRelation)
+          chained.all.to_a.map(&.id!).should eq([published.id!])
+          adopted.to_sql.should eq(plain.to_sql)
+          adopted.with_min_rank(5_i16).all.to_a.should be_empty
+        end
+      end
+
+      context "just past the boundary of the matching rows" do
+        it "preserves an empty relation through a named scope" do
+          CodegenParityAuthor.create!(handle: "present", published_flag: true)
+          empty = CodegenParityAuthor.where(handle: "missing")
+          CodegenParityAuthor::BuildNamedScopeRelation.adopt(empty).published.all.to_a.should be_empty
+        end
+      end
+    end
+
     it "emits identical SQL, identical binds, and identical loaded objects to explicit Builder chains" do
       CodegenParityAuthor.create!(handle: "zeta", display_name: "Zeta", author_rank: 12_i16, published_flag: true)
       CodegenParityAuthor.create!(handle: "alpha", display_name: "Alpha", author_rank: 8_i16, published_flag: true)
@@ -640,7 +938,7 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
             .to_a
           empty_orgs.should be_empty
         end
-        empty_root_events.select { |event| unquote_sql(event.sql).starts_with?("SELECT ") }.size.should eq(1)
+        empty_root_events.count { |event| unquote_sql(event.sql).starts_with?("SELECT ") }.should eq(1)
 
         # 3. Optional belongs_to with nil foreign key: executes 1 SELECT on tickets, 0 on authors, and caches nil.
         div = CodegenParityDivision.create!(organization_id: lonely_org.id!, division_title: "Ops")
@@ -651,18 +949,65 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
         nil_fk_events = collect_sql_events do
           loaded_tickets = CodegenParityTicket.where(id: unassigned_ticket.id!).includes(:assigned_author).all.to_a
         end
-        nil_fk_events.select { |event| unquote_sql(event.sql).starts_with?("SELECT ") }.size.should eq(1)
+        nil_fk_events.count { |event| unquote_sql(event.sql).starts_with?("SELECT ") }.should eq(1)
 
         nil_walk_events = collect_sql_events do
           loaded_tickets.first.association_loaded?(:assigned_author).should be_true
           loaded_tickets.first.assigned_author.should be_nil
         end
         nil_walk_events.should be_empty
+      end
+    end
+  end
 
-        # Boundary checks on AssociationLoader.where_in.
-        Grant::AssociationLoader.where_in(CodegenParityAuthor.current_scope, "id", [] of Grant::Columns::Type).all.to_a.should be_empty
-        expect_raises(ArgumentError, /Cannot load associations by Bool keys/) do
-          Grant::AssociationLoader.where_in(CodegenParityAuthor.current_scope, "id", [true.as(Grant::Columns::Type)])
+  describe ".where_in" do
+    it "matches only the supplied keys on a populated table" do
+      first = CodegenParityAuthor.create!(handle: "first")
+      CodegenParityAuthor.create!(handle: "excluded")
+      last = CodegenParityAuthor.create!(handle: "last")
+      selected = Grant::AssociationLoader.where_in(CodegenParityAuthor.current_scope, "id", [first.id!, last.id!] of Grant::Columns::Type)
+      selected.order(:id).all.to_a.map(&.id!).should eq([first.id!, last.id!])
+    end
+
+    context "at the boundary of one matching key" do
+      it "binds a SQL-shaped string as a single key" do
+        hostile = "x') OR 1=1 --"
+        author = CodegenParityAuthor.create!(handle: hostile)
+        CodegenParityAuthor.create!(handle: "other")
+        filtered = Grant::AssociationLoader.where_in(CodegenParityAuthor.current_scope, "handle", [hostile] of Grant::Columns::Type)
+        filtered.all.to_a.map(&.id!).should eq([author.id!])
+      end
+
+      it "filters out every row for empty or missing keys even on a populated table" do
+        author = CodegenParityAuthor.create!(handle: "present")
+        relation = CodegenParityAuthor.current_scope
+        relation.all.to_a.map(&.id!).should eq([author.id!])
+        empty = Grant::AssociationLoader.where_in(relation, "id", [] of Grant::Columns::Type)
+        empty.all.to_a.should be_empty
+        unquote_sql(empty.to_sql).should contain("1 = 0")
+        missing = Grant::AssociationLoader.where_in(relation, "id", [nil, author.id!] of Grant::Columns::Type)
+        missing.all.to_a.should be_empty
+        single = Grant::AssociationLoader.where_in(relation, "id", [author.id!] of Grant::Columns::Type)
+        single.all.to_a.map(&.id!).should eq([author.id!])
+      end
+    end
+
+    context "just past the boundary of a homogeneous key list" do
+      it "rejects mixed keys before a query can run" do
+        expect_raises(TypeCastError, /\ACast from String to Int64 failed/) do
+          Grant::AssociationLoader.where_in(CodegenParityAuthor.current_scope, "id", [1_i64, "1"] of Grant::Columns::Type)
+        end
+      end
+
+      it "rejects a trailing nil even after a valid key" do
+        expect_raises(TypeCastError, /\ACast from Nil to Int64 failed/) do
+          Grant::AssociationLoader.where_in(CodegenParityAuthor.current_scope, "id", [1_i64, nil] of Grant::Columns::Type)
+        end
+      end
+
+      it "rejects unsupported first keys" do
+        expect_raises(ArgumentError, "Cannot load associations by Bool keys") do
+          Grant::AssociationLoader.where_in(CodegenParityAuthor.current_scope, "id", [true] of Grant::Columns::Type)
         end
       end
     end
@@ -729,7 +1074,7 @@ describe "Codegen-reduced active-record SQL and loaded-object parity" do
               end
 
               orgs = CodegenParityOrganization.includes(divisions: {teams: :tickets}).order(:id).all.to_a
-              orgs.find! { |item| item.org_code == org_empty.org_code }.divisions.to_a.should be_empty
+              orgs.find! { |organization| organization.org_code == org_empty.org_code }.divisions.to_a.should be_empty
               three_level = extract_eager_three_level_snapshot(orgs)
             end
 

@@ -159,7 +159,7 @@ module Grant::QueryCache
                  name : String?, copy : (T -> T)? = nil, & : -> T) : T forall T
     prepared = prepare_fetch(adapter, sql, binds)
     if prepared
-      state, started, key, slot = prepared
+      state, _, key, slot = prepared
       if slot && (typed = slot.as?(ValueSlot(T)))
         record_cache_hit(state, key, slot, adapter, sql, binds, name)
         stored = typed.value
@@ -183,10 +183,10 @@ module Grant::QueryCache
   private def self.prepare_fetch(adapter : Grant::Adapter::Base, sql : String,
                                  binds : Array(Grant::Columns::Type)) : {State, UInt64, Key, Slot?}?
     state = Fiber.current.grant_query_cache
-    return nil unless state && state.enabled?
-    return nil unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
+    return unless state && state.enabled?
+    return unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
     # Reads that hold row locks must reach the database every time.
-    return nil if Grant::TextMatching.locking_read?(sql)
+    return if Grant::TextMatching.locking_read?(sql)
 
     started = generation
     if state.generation != started

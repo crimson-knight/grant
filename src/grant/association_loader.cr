@@ -54,14 +54,19 @@ module Grant
     # is unknown to the model.
     def self.batch_load(records : Array(Grant::Base), name : String,
                         restriction : Array(Grant::Query::WhereField)? = nil) : Bool
-      batch = records.is_a?(Array(Grant::Base)) ? records : records.map { |record| record.as(Grant::Base) }
-      batch_load_base(batch, name, restriction)
+      batch_load_base(base_records(records), name, restriction)
     end
 
-    # :nodoc:
+    # The dispatcher Proc takes exactly Array(Grant::Base). Widen a concrete
+    # model array once and reuse batches that already have the required type.
+    private def self.base_records(records : Array(Grant::Base)) : Array(Grant::Base)
+      return records if records.is_a?(Array(Grant::Base))
+      Array(Grant::Base).new(records.size) { |index| records[index] }
+    end
+
     @[TypeOnce]
-    def self.batch_load_base(batch : Array(Grant::Base), name : String,
-                             restriction : Array(Grant::Query::WhereField)? = nil) : Bool
+    private def self.batch_load_base(batch : Array(Grant::Base), name : String,
+                                     restriction : Array(Grant::Query::WhereField)? = nil) : Bool
       first = batch.first
       dispatch = @@dispatchers[first.class.name]? || @@dispatchers.each_value.find(&.[:handles].call(first))
       unless dispatch
@@ -80,14 +85,12 @@ module Grant
     def self.load_associations(records : Array(Grant::Base), associations : Array(Grant::Includes),
                                restrictions : Hash(Symbol, Array(Grant::Query::WhereField))? = nil) : Nil
       return if records.empty? || associations.empty?
-      base_records = records.is_a?(Array(Grant::Base)) ? records : records.map { |record| record.as(Grant::Base) }
-      load_associations_base(base_records, associations, restrictions)
+      load_associations_base(base_records(records), associations, restrictions)
     end
 
-    # :nodoc:
     @[TypeOnce]
-    def self.load_associations_base(records : Array(Grant::Base), associations : Array(Grant::Includes),
-                                    restrictions : Hash(Symbol, Array(Grant::Query::WhereField))? = nil) : Nil
+    private def self.load_associations_base(records : Array(Grant::Base), associations : Array(Grant::Includes),
+                                            restrictions : Hash(Symbol, Array(Grant::Query::WhereField))? = nil) : Nil
       return if records.empty? || associations.empty?
 
       associations.each do |association|
@@ -260,27 +263,29 @@ module Grant
 
     @[TypeOnce]
     private def self.narrow_in_values(values : Array(Grant::Columns::Type)) : Grant::Columns::Type
+      # The checked casts enforce homogeneous keys and preserve Crystal's
+      # TypeCastError (including the offending type and source location).
       first = values.first?
-      if first.is_a?(Nil)
-        nil
-      elsif first.is_a?(Int64)
-        values.map { |item| item.as?(Int64) || raise_mixed_key_error(first, item) }
+      return if first.nil?
+      if first.is_a?(Int64)
+        homogeneous_keys(values, Int64)
       elsif first.is_a?(Int32)
-        values.map { |item| item.as?(Int32) || raise_mixed_key_error(first, item) }
+        homogeneous_keys(values, Int32)
       elsif first.is_a?(Int16)
-        values.map { |item| item.as?(Int16) || raise_mixed_key_error(first, item) }
+        homogeneous_keys(values, Int16)
       elsif first.is_a?(String)
-        values.map { |item| item.as?(String) || raise_mixed_key_error(first, item) }
+        homogeneous_keys(values, String)
       elsif first.is_a?(UUID)
-        values.map { |item| item.as?(UUID) || raise_mixed_key_error(first, item) }
+        homogeneous_keys(values, UUID)
       else
         raise ArgumentError.new("Cannot load associations by #{first.class} keys")
       end
     end
 
-    @[TypeOnce]
-    private def self.raise_mixed_key_error(expected : Grant::Columns::Type, actual : Grant::Columns::Type) : NoReturn
-      raise ArgumentError.new("Cannot mix #{actual.class} with #{expected.class} association keys")
+    private def self.homogeneous_keys(values : Array(Grant::Columns::Type), key_type : T.class) : Array(T) forall T
+      values.map do |key_value|
+        key_value.as?(T) || raise TypeCastError.new("Cast from #{key_value.class} to #{key_type} failed, at #{__FILE__}:#{__LINE__}")
+      end
     end
 
     # Distinct non-nil values of *key* across *records*, in first-seen order.
@@ -359,7 +364,7 @@ module Grant
     # Runs the loading and returns the records.
     @[TypeOnce]
     def call : Array(Grant::Base)
-      Grant::AssociationLoader.load_associations_base(@records, @associations)
+      Grant::AssociationLoader.load_associations(@records, @associations)
       @records
     end
   end

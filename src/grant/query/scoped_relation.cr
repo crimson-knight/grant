@@ -78,15 +78,4 @@ class Grant::Query::Builder(Model)
   protected def copy_in_chunk_size_from(source : Grant::Query::Builder(Model)) : Nil
     @in_chunk_size = source.@in_chunk_size
   end
-
-  # Forwards named-scope calls on a relation (e.g. `Post.published.recent` or
-  # `Post.where(active: true).recent`) to `Model.__named_scope_<name>` so
-  # `macro scope` does not need a per-model `Builder` subclass.
-  macro method_missing(call)
-    \{% if Model.class.has_method?({{"__named_scope_#{call.name.id}"}}) %}
-      Model.__named_scope_{{call.name.id}}(self{% unless call.args.empty? %}, {{call.args.splat}}{% end %}{% if call.named_args && !call.named_args.empty? %}, {{call.named_args.splat}}{% end %})
-    \{% else %}
-      \{% raise "undefined method " + {{call.name.stringify}} + " for Grant::Query::Builder(#{Model})" %}
-    \{% end %}
-  end
 end

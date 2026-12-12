@@ -355,10 +355,13 @@ module Grant::Columns
       attribute_before_type_cast({{decl.var.stringify}})
     end
 
+    # Returns whether the next save will change this column.
     def will_save_change_to_{{decl.var.id}}? : Bool
       will_save_change_to_attribute?({{decl.var.stringify}})
     end
 
+    # Tests the pending change against the supplied *from* and *to* values.
+    # An omitted filter matches any value. An explicit nil matches only nil.
     def will_save_change_to_{{decl.var.id}}?(*, from = Grant::Dirty::UNFILTERED, to = Grant::Dirty::UNFILTERED) : Bool
       {% if converter %}
         __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), from, to)
@@ -387,7 +390,8 @@ module Grant::Columns
       end
     {% end %}
 
-    # Thin delegators to the name-keyed methods in `Grant::Dirty`.
+    # Tests the last saved change against the supplied *from* and *to* values.
+    # Converted columns also accept their typed values as filters.
     def saved_change_to_{{decl.var.id}}?(*, from = Grant::Dirty::UNFILTERED, to = Grant::Dirty::UNFILTERED) : Bool
       {% if converter %}
         __dirty_change_matches_{{decl.var.id}}(saved_change_to_attribute({{decl.var.stringify}}), from, to)

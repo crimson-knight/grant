@@ -868,13 +868,19 @@ module Grant::Transactions
       __ensure_current_tenant!
       self.class.mark_write_operation
 
+      # Tenant writes propagate the scoped query's original exception and cause.
+      # Only the direct adapter path wraps unexpected failures in DB::Error.
+      if self.class.__multitenant?
+        __perform_row_update(fields, params, persisted_primary_key)
+        clear_dirty_tracking_for(fields)
+        return true
+      end
+
       params << persisted_primary_key
 
       begin
-        __perform_row_update(fields, params, persisted_primary_key.as(Grant::Columns::Type))
+        self.class.adapter.update(self.class.table_name, self.class.primary_name, fields, params)
         Grant::Logs::Model.debug { "Columns updated - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
-      rescue err : Grant::TenantMismatchError | Grant::NoTenantError | Grant::Transaction::ReadOnlyError
-        raise err
       rescue err : Grant::StatementInvalid
         Grant::Logs::Model.error { "Failed to update_columns - #{self.class.name} [id: #{persisted_primary_key}] - #{err.message}" }
         raise err

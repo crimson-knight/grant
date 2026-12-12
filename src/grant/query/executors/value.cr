@@ -1,15 +1,16 @@
 require "../../strict_annotations"
 
 module Grant::Query::Executor
+  # :nodoc:
   # Runs scalar value queries once per *Scalar* type across all models, rather
   # than duplicating query-cache, connection-pool, and timing code per `Model`.
   # Kept separate from `Value(Model, Scalar)` so callers passing `Grant::Base`
   # itself as `Model` (via `Grant::Base.class` metaclass dispatch) remain valid.
-  #
-  # :nodoc:
   module ValueRunner(Scalar)
     extend Shared
 
+    # :nodoc:
+    # Returns the first scalar or *default* when the query returns no row.
     def self.run(
       adapter : Grant::Adapter::Base,
       model_name : String,
@@ -18,8 +19,6 @@ module Grant::Query::Executor
       default : Scalar,
     ) : Scalar
       log sql, args
-      # db.scalar raises when a query returns 0 results, so I'm using query_one?
-      # https://github.com/crystal-lang/crystal-db/blob/7d30e9f50e478cb6404d16d2ce91e639b6f9c476/src/db/statement.cr#L18
       if default.nil?
         raise "No default provided"
       end
@@ -43,12 +42,15 @@ module Grant::Query::Executor
     end
   end
 
+  # Executes a scalar query using the connection and cache for *Model*.
   class Value(Model, Scalar)
     include Shared
 
+    # Stores *sql*, its bind arguments and the fallback for an empty result.
     def initialize(@sql : String, @args = [] of Grant::Columns::Type, @default : Scalar = nil)
     end
 
+    # Returns the typed scalar or the supplied default when no row matches.
     def run : Scalar
       ValueRunner(Scalar).run(Model.adapter, Model.name, @sql, @args, @default)
     end

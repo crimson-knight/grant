@@ -1283,7 +1283,7 @@ class Grant::Query::Builder(Model)
     # Apply eager loading if any associations are specified
     unless @includes_associations.empty? && @preload_associations.empty? && @eager_load_associations.empty?
       all_associations = @includes_associations + @preload_associations + @eager_load_associations
-      Grant::AssociationLoader.load_associations_base(records.map { |record| record.as(Grant::Base) }, all_associations, restrictions)
+      Grant::AssociationLoader.load_associations(records, all_associations, restrictions)
     end
 
     records

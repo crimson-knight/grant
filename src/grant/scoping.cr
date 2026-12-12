@@ -168,22 +168,39 @@ module Grant::Scoping
   # Post.published.count      # chain any query-builder method
   # ```
   macro scope(name, body)
-    {% unless @type.constants.any? { |constant_name| constant_name.stringify == "BuildNamedScopeRelation" } %}
-      alias BuildNamedScopeRelation = Grant::Query::Builder(::{{@type}})
-    {% end %}
+    # Each model gets a relation subtype so calls like `Post.published.recent`
+    # can resolve all of that model's scope methods at compile time.
+    class BuildNamedScopeRelation < Grant::Query::Builder(::{{@type}})
+      # Relation methods return copies, and a copy keeps this subtype, so the
+      # result of a scope body is normally already the relation to hand back.
+      # A body that returns some other builder is converted, keeping its clauses.
+      def self.adopt(result : Grant::Query::Builder(::{{@type}})) : BuildNamedScopeRelation
+        return result if result.is_a?(BuildNamedScopeRelation)
 
-    # :nodoc:
-    def self.__named_scope_{{name.id}}(query : Grant::Query::Builder(::{{@type}}), *args) : BuildNamedScopeRelation
-      {% if body.args.size > 0 && body.args.first.restriction.stringify.includes?("Grant::Query::Builder") %}
-        ({{body}}).call(query.dup, *args)
-      {% else %}
-        query.dup.merge_builder(({{body}}).call(*args))
-      {% end %}
+        relation = new(result.db_type, result.boolean_operator)
+        result.copy_state_to(relation)
+        relation
+      end
+
+      def {{name.id}}(*args) : BuildNamedScopeRelation
+        {% if body.args.size > 0 && body.args.first.restriction.stringify.includes?("Grant::Query::Builder") %}
+          BuildNamedScopeRelation.adopt(({{body}}).call(self, *args))
+        {% else %}
+          BuildNamedScopeRelation.adopt(chain_copy.merge_builder(({{body}}).call(*args)))
+        {% end %}
+      end
     end
 
     # Define on the model class
-    def self.{{name.id}}(*args) : BuildNamedScopeRelation
-      __named_scope_{{name.id}}(current_scope, *args)
+    def self.{{name.id}}(*args)
+      current_query = current_scope
+      query = BuildNamedScopeRelation.new(current_query.db_type, current_query.boolean_operator)
+      current_query.copy_state_to(query)
+      {% if body.args.size > 0 && body.args.first.restriction.stringify.includes?("Grant::Query::Builder") %}
+        BuildNamedScopeRelation.adopt(({{body}}).call(query, *args))
+      {% else %}
+        BuildNamedScopeRelation.adopt(query.merge_builder(({{body}}).call(*args)))
+      {% end %}
     end
   end
 
