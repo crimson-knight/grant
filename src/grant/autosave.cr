@@ -124,7 +124,7 @@ module Grant::Autosave
   #
   # :nodoc:
   @[TypeOnce]
-  def _autosave_import_errors(association : String, record : Grant::Base, index : Int32?) : Nil
+  def _autosave_import_errors(association : String, record : Grant::Base, index : UInt32?) : Nil
     Grant::Autosave::AssociationOperations.import_errors(self, association, record, index)
   end
 end

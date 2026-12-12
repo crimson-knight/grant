@@ -8,7 +8,7 @@ module Grant::Query::StructuredFieldResolver
   alias Clause = Grant::Query::JoinSupport::Clause
   alias QuoteIdentifier = Proc(String, String)
 
-  def self.resolve(field : String, model_name : String, model_table : String, model_fields : Array(String), joins : Array(Clause), quote_identifier : QuoteIdentifier) : String
+  def self.resolve(field : String, model_name : String, model_table : String, has_column : Proc(String, Bool), joins : Array(Clause), quote_identifier : QuoteIdentifier) : String
     parts = field.split('.')
     unless parts.size.in?(1..2) && parts.all? { |part| Grant::TextMatching.simple_identifier?(part) }
       raise ArgumentError.new("Invalid query field #{field.inspect}")
@@ -24,14 +24,13 @@ module Grant::Query::StructuredFieldResolver
         raise ArgumentError.new("Unknown query field #{column.inspect} for #{model_name}")
       end
     else
-      unless model_fields.includes?(column)
+      unless has_column.call(column)
         raise ArgumentError.new("Unknown query field #{column.inspect} for #{model_name}")
       end
     end
 
     if qualifier
-      allowed_qualifiers = [model_table] + joins.flat_map { |join| Grant::Query::JoinSupport.qualifiers(join) }
-      unless allowed_qualifiers.includes?(qualifier)
+      unless qualifier == model_table || Grant::Query::JoinSupport.joins?(joins, qualifier)
         raise ArgumentError.new("Unknown query table #{qualifier.inspect} for #{model_name}")
       end
       "#{quote_identifier.call(qualifier)}.#{quote_identifier.call(column)}"

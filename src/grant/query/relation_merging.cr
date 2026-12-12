@@ -8,8 +8,11 @@ class Grant::Query::RelationState
     if replacing
       self.order_fields = other.order_fields.dup
     else
-      other.order_fields.each do |term|
-        own_order_fields << term unless @order_fields.includes?(term)
+      unless other.order_fields.empty?
+        known = @order_fields.to_set
+        other.order_fields.each do |term|
+          own_order_fields << term if known.add?(term)
+        end
       end
     end
   end
@@ -26,8 +29,11 @@ class Grant::Query::RelationState
   end
 
   private def merge_group_fields_from!(other : Grant::Query::RelationState) : Nil
-    other.group_fields.each do |field|
-      own_group_fields << field unless @group_fields.includes?(field)
+    unless other.group_fields.empty?
+      known = @group_fields.to_set
+      other.group_fields.each do |field|
+        own_group_fields << field if known.add?(field)
+      end
     end
   end
 
@@ -63,8 +69,11 @@ class Grant::Query::RelationState
   end
 
   private def merge_join_clauses_from!(other : Grant::Query::RelationState) : Nil
-    other.join_clauses.each do |join_clause|
-      own_join_clauses << join_clause unless @join_clauses.includes?(join_clause)
+    unless other.join_clauses.empty?
+      known = @join_clauses.to_set
+      other.join_clauses.each do |join_clause|
+        own_join_clauses << join_clause if known.add?(join_clause)
+      end
     end
   end
 

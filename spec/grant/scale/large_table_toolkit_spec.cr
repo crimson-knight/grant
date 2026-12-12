@@ -167,6 +167,35 @@ describe "Large-table / high-scale toolkit" do
   # 2.2 Large-IN-list chunking
   # -------------------------------------------------------------------------
   describe "IN-list chunking" do
+    it "validates the size before copying the relation and splits just above the threshold" do
+      single = ChunkModel.where(id: [1_i64])
+      single.in_chunks(of: 1).should_chunk_in?.should be_false
+      pair = ChunkModel.where(id: [1_i64, 2_i64])
+      pair.in_chunks(of: 1).should_chunk_in?.should be_true
+      pair.in_chunks(of: 2).should_chunk_in?.should be_false
+      pair.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
+      expect_raises(ArgumentError, "in_chunks size must be positive") { pair.in_chunks(of: 0) }
+      expect_raises(ArgumentError, "in_chunks size must be positive") { pair.in_chunks(of: -1) }
+      expect_raises(ArgumentError, "in_chunks size exceeds 2147483647") { pair.in_chunks(of: 2147483648_i64) }
+      pair.should_chunk_in?.should be_false
+      ChunkModel.where(score: 1).in_chunks(of: 1).should_chunk_in?.should be_false
+    end
+
+    it "rejects missing, raw, non-IN and non-array clauses at the validated index" do
+      state = Grant::Query::RelationState.new(Grant::Query::DbType::Sqlite)
+      expect_raises(ArgumentError, "Expected an IN-list field at index 0") { state.chunk_field(0_u32) }
+      state.own_where_fields.concat(ChunkModel.where("score > ?", 0).where(score: 1).where(id: [1_i64, 2_i64]).where_fields)
+      state.oversized_in_index(2_u32).should be_nil
+      state.oversized_in_index(1_u32).should eq(2_u32)
+      expect_raises(ArgumentError, "Expected an IN-list field at index 0") { state.chunk_field(0_u32) }
+      expect_raises(ArgumentError, "Expected an IN-list field at index 1") { state.chunk_field(1_u32) }
+      state.chunk_field(2_u32)[1].should eq([1_i64, 2_i64])
+      expect_raises(ArgumentError, "Expected an IN-list field at index 3") { state.chunk_field(3_u32) }
+      expect_raises(ArgumentError, "Expected an IN-list field at index 4294967295") { state.chunk_field(UInt32::MAX) }
+      state.own_where_fields << {join: :and, field: "id", operator: :in, value: 1_i64}
+      expect_raises(ArgumentError, "Expected array values in the IN-list field at index 3") { state.chunk_field(3_u32) }
+    end
+
     it "does not chunk when the array is within the limit" do
       Grant.settings.in_clause_limit = 1000
       ChunkModel.where(id: [1_i64, 2_i64, 3_i64]).should_chunk_in?.should be_false

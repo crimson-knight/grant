@@ -101,6 +101,41 @@ describe "unscope for every relation component" do
   end
 
   describe ":includes, :preload and :eager_load" do
+    it "removes only the eager join appended to an owned list" do
+      original = W6usNote.where(kind: "x")
+      relation = original.dup
+      relation.joins!("prior_notes", on: "prior_notes.id = w6us_notes.id")
+      held = relation.join_clauses
+      prior = held.dup
+      prior.map(&.[:table]).should eq(["prior_notes"])
+      relation.distinct?.should be_false
+      relation.eager_load!(:author)
+      held.same?(relation.join_clauses).should be_true
+      held.map(&.[:table]).should eq(["prior_notes", "w6us_authors"])
+      relation.distinct?.should be_true
+      sibling = relation.dup
+      cleared = relation.unscope(:eager_load)
+      cleared.join_clauses.should eq(prior)
+      cleared.distinct?.should be_false
+      sibling.join_clauses.map(&.[:table]).should eq(["prior_notes", "w6us_authors"])
+      sibling.distinct?.should be_true
+      held.should eq(sibling.join_clauses)
+      original.join_clauses.should be_empty
+      original.distinct?.should be_false
+    end
+
+    it "preserves a preexisting distinct and an already joined association" do
+      prior = W6usNote.distinct.left_joins(:author)
+      joins = prior.join_clauses.dup
+      joins.map(&.[:table]).should eq(["w6us_authors"])
+      with_author = prior.eager_load(:author)
+      with_author.join_clauses.should eq(joins)
+      with_author.distinct?.should be_true
+      cleared = with_author.unscope(:eager_load)
+      cleared.join_clauses.should eq(joins)
+      cleared.distinct?.should be_true
+    end
+
     it "drops each eager-loading list" do
       W6usNote.includes(:author).unscope(:includes).includes_associations.should be_empty
       W6usNote.preload(:author).unscope(:preload).preload_associations.should be_empty

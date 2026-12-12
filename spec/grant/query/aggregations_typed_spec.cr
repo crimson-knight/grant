@@ -27,7 +27,60 @@ describe "typed aggregations" do
   end
 
   it "delegates assembler last to the relation's typed finder" do
-    AtLedger.where(kind: "a").order(:id).assembler.last.try(&.cents).should eq(10_i64)
+    AtLedger.where(kind: "a").order(:id).assembler.last.try(&.ratio).should eq(1.25)
+    AtLedger.where(kind: "missing").order(:id).assembler.last.should be_nil
+  end
+
+  it "compares adjacent Int64 values exactly across chunk boundaries" do
+    low = BEYOND_FLOAT_PRECISION - 1
+    high = BEYOND_FLOAT_PRECISION
+    AtLedger.create!(kind: "high", cents: high, ratio: 0.0)
+    AtLedger.create!(kind: "low", cents: low, ratio: 0.0)
+    high_first = AtLedger.where(kind: ["high", "low"]).in_chunks(of: 1)
+    low_first = AtLedger.where(kind: ["low", "high"]).in_chunks(of: 1)
+    high_first.min(:cents).should eq(low)
+    low_first.max(:cents).should eq(high)
+    high_first.order(:cents).select.map(&.cents).should eq([low, high])
+    low_first.order(cents: :desc).select.map(&.cents).should eq([high, low])
+  end
+
+  it "compares decimal values without rounding through Float64 or sorting text" do
+    low = BigDecimal.new("9.99999999999999999999")
+    high = BigDecimal.new("10")
+    Grant::Query::ValueComparison.compare(low, high).should eq(-1)
+    Grant::Query::ValueComparison.compare(high, low).should eq(1)
+    smaller = Grant::Decimal128.parse("9.99999999999999999999")
+    larger = Grant::Decimal128.parse("10")
+    Grant::Query::ValueComparison.compare(smaller, larger).should eq(-1)
+    Grant::Query::ValueComparison.compare(larger, smaller).should eq(1)
+  end
+
+  it "normalizes string windows at the public boundary and clears them with nil" do
+    page = AtLedger.order(:id).limit("1").offset("1")
+    page.last.try(&.ratio).should eq(1.25)
+    page.limit!("0").offset!("0")
+    page.limit.should eq(0_i64)
+    page.offset.should eq(0_i64)
+    page.limit!(Int64::MAX.to_s).offset!(Int64::MAX.to_s)
+    page.limit.should eq(Int64::MAX)
+    page.offset.should eq(Int64::MAX)
+    expect_raises(ArgumentError, /Invalid Int64/) { page.limit!("9223372036854775808") }
+    expect_raises(ArgumentError, /Invalid Int64/) { page.offset!("9223372036854775808") }
+    expect_raises(ArgumentError, /Invalid Int64/) { page.limit!("") }
+    expect_raises(ArgumentError, /Invalid Int64/) { page.offset!("") }
+    page.limit.should eq(Int64::MAX)
+    page.offset.should eq(Int64::MAX)
+    page.limit!(nil).offset!(nil)
+    page.limit.should be_nil
+    page.offset.should be_nil
+    page.last.try(&.ratio).should eq(2.0)
+  end
+
+  it "raises a typed database error from both assembler paths" do
+    invalid = Grant::Query::DbType.new(3)
+    query = Grant::Query::Builder(AtLedger).new(invalid)
+    expect_raises(Grant::UnknownDatabaseType, "Unknown database type: #{invalid}") { query.assembler }
+    expect_raises(Grant::UnknownDatabaseType, "Unknown database type: #{invalid}") { query.pluck(:id) }
   end
 
   describe "count" do

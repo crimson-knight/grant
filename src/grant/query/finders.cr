@@ -29,7 +29,7 @@ end
 
 # :nodoc:
 module Grant::Query::ScopeAttributeCollector
-  def self.collect_equality_attributes(fields : Array(Grant::Query::WhereField), into attrs : Hash(String, Grant::Columns::Type), owner_table : String, model_fields : Array(String)) : Nil
+  def self.collect_equality_attributes(fields : Array(Grant::Query::WhereField), into attrs : Hash(String, Grant::Columns::Type), owner_table : String, has_column : Proc(String, Bool)) : Nil
     fields.each do |condition|
       next unless condition.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
       next unless condition[:join] == :and && condition[:operator] == :eq
@@ -37,20 +37,20 @@ module Grant::Query::ScopeAttributeCollector
       value = condition[:value]
       next if value.nil?
 
-      if column = own_column_name(condition[:field], owner_table, model_fields)
+      if column = own_column_name(condition[:field], owner_table, has_column)
         attrs[column] = value
       end
     end
   end
 
-  private def self.own_column_name(field : String, owner_table : String, model_fields : Array(String)) : String?
+  private def self.own_column_name(field : String, owner_table : String, has_column : Proc(String, Bool)) : String?
     unquoted = field.delete('"').delete('`')
     column = unquoted
     if dot = unquoted.rindex('.')
       return unless unquoted[0, dot] == owner_table
       column = unquoted[(dot + 1)..]
     end
-    model_fields.includes?(column) ? column : nil
+    has_column.call(column) ? column : nil
   end
 end
 
@@ -113,8 +113,9 @@ module Grant::Query::Finders(Model)
   # ```
   def scope_attributes : Hash(String, Grant::Columns::Type)
     attrs = Hash(String, Grant::Columns::Type).new
-    Grant::Query::ScopeAttributeCollector.collect_equality_attributes(default_scope_where_fields, attrs, Model.table_name, Model.fields)
-    Grant::Query::ScopeAttributeCollector.collect_equality_attributes(where_fields, attrs, Model.table_name, Model.fields)
+    has_column = ->(column : String) { Model.__column_ordinal(column) >= 0 }
+    Grant::Query::ScopeAttributeCollector.collect_equality_attributes(default_scope_where_fields, attrs, Model.table_name, has_column)
+    Grant::Query::ScopeAttributeCollector.collect_equality_attributes(where_fields, attrs, Model.table_name, has_column)
     attrs
   end
 

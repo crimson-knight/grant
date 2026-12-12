@@ -78,10 +78,10 @@ module Grant::Query::AssociationConditionPlanner
   private def self.key_entries(value : T) : Array(KeyEntry) forall T
     entries = [] of KeyEntry
     if value.is_a?(Array)
-      value.each { |item| entries.concat(key_entries(item)) }
+      value.each { |association_value| entries.concat(key_entries(association_value)) }
     elsif value.is_a?(Grant::Base)
       key_name = value.class.primary_name || raise ArgumentError.new("#{value.class.name} has no primary key to match an association against")
-      entries << {value.read_attribute(key_name).as(Grant::Columns::Type), value.class.polymorphic_name}
+      entries << {value.read_attribute(key_name), value.class.polymorphic_name}
     elsif value.is_a?(Grant::Columns::Type)
       entries << {value, nil.as(String?)}
     else

@@ -35,7 +35,7 @@ module Grant::Autosave::AssociationOperations
       next if record.valid?
 
       if autosaving
-        owner._autosave_import_errors(name, record, indexed ? position : nil)
+        owner._autosave_import_errors(name, record, indexed ? position.to_u32 : nil)
       else
         owner.errors.add(name, "is invalid", :invalid)
       end
@@ -57,7 +57,7 @@ module Grant::Autosave::AssociationOperations
     end
   end
 
-  def self.import_errors(owner : Grant::Base, association : String, record : Grant::Base, index : Int32?) : Nil
+  def self.import_errors(owner : Grant::Base, association : String, record : Grant::Base, index : UInt32?) : Nil
     prefix = index ? "#{association}[#{index}]" : association
     record.errors.each do |error|
       options = error.options? ? error.options.dup : nil

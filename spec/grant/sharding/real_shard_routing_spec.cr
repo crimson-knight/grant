@@ -66,6 +66,25 @@ describe "Sharded query routing over two real SQLite shard files" do
     S02RoutedThing.order(id: :asc).last.try(&.id).should eq(10_i64)
   end
 
+  it "takes last inside the merged page without changing the receiver" do
+    page = S02RoutedThing.order(id: :asc).limit(3).offset(2)
+    page.last.try(&.id).should eq(5_i64)
+    page.select.map(&.id).should eq([3_i64, 4_i64, 5_i64])
+    S02RoutedThing.order(id: :desc).limit(3).offset(2).last.try(&.id).should eq(6_i64)
+    S02RoutedThing.order(:id).offset(9).last.try(&.id).should eq(10_i64)
+    S02RoutedThing.order(:id).offset(10).last.should be_nil
+    S02RoutedThing.order(:id).limit(0).last.should be_nil
+  end
+
+  it "keeps filters, joins and a pinned shard in last" do
+    S02RoutedThing.where("id < ?", 7_i64).order(:id).last.try(&.id).should eq(6_i64)
+    S02RoutedThing.where("id > ?", 10_i64).last.should be_nil
+    S02RoutedThing.__builder.on_shard(:one).order(:id).last.try(&.id).should eq(9_i64)
+    S02RoutedThing.__builder.on_shard(:one).order(:id).limit(2).offset(1).last.try(&.id).should eq(5_i64)
+    joined = S02RoutedThing.order(:id).joins("INNER JOIN (SELECT 4 AS keep_id) kept ON kept.keep_id = s02_routed_things.id")
+    joined.last.try(&.id).should eq(4_i64)
+  end
+
   it "sends limit plus offset and no OFFSET to each shard" do
     statements = StatementRecorder.statements do
       S02RoutedThing.order(id: :asc).limit(3).offset(2).select

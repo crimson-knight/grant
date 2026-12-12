@@ -15,17 +15,11 @@ class Grant::Query::RelationState
   # Index into the WHERE clauses of the first `:in` field whose values exceed
   # *limit*, or nil when every list fits. This check is relation-state work and
   # does not depend on the model hydrated by the builder.
-  def oversized_in_index(limit : Int32) : Int32?
-    where_fields.each_with_index do |field, idx|
-      if field.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
-        op = field[:operator]
-        val = field[:value]
-        if (op == :in || op == :nin) && val.is_a?(Array) && val.size > limit
-          # NOT IN cannot be chunked by union (would change semantics), so only
-          # chunk plain IN. NOT IN over a huge list is rare; let it fall through.
-          return idx if op == :in
-        end
-      end
+  def oversized_in_index(limit : UInt32) : UInt32?
+    where_fields.each_with_index do |field, field_index|
+      next unless field.is_a?(InField) && field[:operator] == :in
+      field_value = field[:value]
+      return field_index.to_u32 if field_value.is_a?(Grant::Columns::SupportedArrayTypes) && field_value.size > limit
     end
     nil
   end
@@ -35,7 +29,7 @@ class Grant::Query::Builder(Model)
   # Per-query override of `Grant.settings.in_clause_limit`. When set, a
   # `where(col: array)` whose array exceeds this size is split into chunks of
   # this many values instead of the global default.
-  @in_chunk_size : Int32? = nil
+  @in_chunk_size : UInt32? = nil
 
   # Overrides the IN-list chunk size for this query, returning `self` to chain.
   #
@@ -50,23 +44,29 @@ class Grant::Query::Builder(Model)
   # # split a 10_000-element IN list into queries of 500 values each
   # User.where(id: huge_array).in_chunks(of: 500).to_a
   # ```
-  def in_chunks(of size : Int32) : self
-    raise ArgumentError.new("in_chunks size must be positive") if size <= 0
+  def in_chunks(of size : Int32 | Int64) : self
+    validated_size = checked_chunk_size(size)
     copy = chain_copy
-    copy.set_in_chunk_size(size)
+    copy.set_in_chunk_size(validated_size)
     copy
   end
 
+  private def checked_chunk_size(size : Int32 | Int64) : UInt32
+    raise ArgumentError.new("in_chunks size must be positive") if size <= 0
+    raise ArgumentError.new("in_chunks size exceeds 2147483647") if size > Int32::MAX
+    size.to_u32
+  end
+
   # :nodoc:
-  protected def set_in_chunk_size(size : Int32) : Nil
+  protected def set_in_chunk_size(size : UInt32) : Nil
     reset_load_state
     @in_chunk_size = size
   end
 
   # The effective IN-chunk size (per-query override or global setting).
   @[TypeOnce]
-  protected def effective_in_chunk_size : Int32
-    @in_chunk_size || Grant.settings.in_clause_limit
+  protected def effective_in_chunk_size : UInt32
+    @in_chunk_size || checked_chunk_size(Grant.settings.in_clause_limit)
   end
 
   # Copies large-table toolkit state (currently the per-query IN-chunk override)
@@ -77,7 +77,7 @@ class Grant::Query::Builder(Model)
   end
 
   # Internal accessor for the per-query chunk override (used by `copy_scale_state_from`).
-  protected def in_chunk_size_value : Int32?
+  protected def in_chunk_size_value : UInt32?
     @in_chunk_size
   end
 
@@ -86,7 +86,7 @@ class Grant::Query::Builder(Model)
   # oversized IN list (the documented, common large-table case); other WHERE
   # conditions are replayed verbatim on every chunk.
   @[TypeOnce]
-  protected def oversized_in_index : Int32?
+  protected def oversized_in_index : UInt32?
     @relation_state.oversized_in_index(effective_in_chunk_size)
   end
 
@@ -109,18 +109,11 @@ class Grant::Query::Builder(Model)
   # array replaced by the chunk slice. The dup drops limit/offset (the caller
   # re-imposes limit across chunks) and any per-chunk overrides as needed.
   protected def each_in_chunk(work : Proc(Grant::Query::Builder(Model), Bool)) : Nil
-    idx = oversized_in_index
-    return unless idx.is_a?(Int32)
-
-    base_field = @relation_state.where_fields[idx].as(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
     chunk_size = effective_in_chunk_size
+    field_index = @relation_state.oversized_in_index(chunk_size)
+    return unless field_index
 
-    Grant::Logs::Query.debug do
-      "IN-list chunking engaged for #{Model.name}.#{base_field[:field]}: " \
-      "#{@relation_state.chunk_value_count(idx)} values in chunks of #{chunk_size}"
-    end
-
-    @relation_state.each_chunk_where_fields(idx, chunk_size, ->(new_fields : Array(Grant::Query::WhereField)) {
+    @relation_state.each_chunk_where_fields(field_index, chunk_size, ->(new_fields : Array(Grant::Query::WhereField)) {
       chunk_query = dup
       chunk_query.clear_where_fields
       chunk_query.own_where_fields.concat(new_fields)
@@ -299,19 +292,16 @@ class Grant::Query::Builder(Model)
   # ASC/DESC directions; nil sorts last for ASC, first for DESC (SQL default-ish).
   private def merge_sort_records(records : Array(Model)) : Array(Model)
     fields = @relation_state.order_fields
-    records.sort do |a, b|
-      cmp = 0
-      fields.each do |of|
-        va = a.read_attribute(of[:field])
-        vb = b.read_attribute(of[:field])
-        c = Grant::Query::ValueComparison.compare(va, vb)
-        c = -c if of[:direction].sorts_descending?
-        if c != 0
-          cmp = c
-          break
-        end
+    records.sort do |left, right|
+      comparison = 0
+      fields.each do |term|
+        left_value = left.read_attribute(term[:field])
+        right_value = right.read_attribute(term[:field])
+        comparison = Grant::Query::ValueComparison.compare(left_value, right_value)
+        comparison = -comparison if term[:direction].sorts_descending?
+        break unless comparison.zero?
       end
-      cmp
+      comparison
     end
   end
 end

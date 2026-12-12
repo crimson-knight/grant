@@ -93,7 +93,7 @@ module Grant::ConvenienceMethods(Model)
                 when Grant::Query::Builder::DbType::Sqlite
                   Grant::Query::Assembler::Sqlite(Model).new(self)
                 else
-                  raise "Unknown database type: #{db_type}"
+                  raise Grant::UnknownDatabaseType.new("Unknown database type: #{db_type}")
                 end
 
     sql = assembler.pluck_sql(field_names)

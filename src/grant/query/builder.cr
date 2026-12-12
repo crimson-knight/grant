@@ -48,6 +48,10 @@ require "./finders"
 # (`like`, `gt`, `not_in`, …) are available via the no-argument `where`, which
 # returns a `WhereChain`.
 module Grant::Query
+  # Identifies a database type for which Grant has no SQL assembler.
+  class ::Grant::UnknownDatabaseType < Grant::ErrorBase
+  end
+
   enum DbType
     Mysql
     Sqlite
@@ -79,7 +83,7 @@ module Grant::Query
       end
     end
 
-    # Returns the opposite sort direction while preserving its null placement.
+    # Returns the opposite sort direction and reverses explicit NULL placement.
     def reverse : Sort
       case self
       when Ascending            then Descending
@@ -269,7 +273,8 @@ module Grant::Query
       @raw_where_columns = value
     end
 
-    def order_fields=(value : Array(NamedTuple(field: String, direction: Sort)))
+    # Replaces the order terms with an owned array.
+    def order_fields=(value : Array(NamedTuple(field: String, direction: Sort))) : Nil
       @order_fields = value
       @shared_arrays &= ~4_u16
     end
@@ -306,30 +311,12 @@ module Grant::Query
       own_having_clauses << {stmt: stmt, value: value}
     end
 
-    def where_fields_for_chunk(index : Int32, base_field : NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type), slice : Grant::Columns::SupportedArrayTypes) : Array(WhereField)
-      @where_fields.map_with_index do |field, field_index|
-        if field_index == index
-          {join: base_field[:join], field: base_field[:field], operator: :in, value: slice}.as(WhereField)
-        else
-          field
-        end
-      end
-    end
+    alias InField = NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type)
 
-    def each_chunk_where_fields(index : Int32, chunk_size : Int32, work : Proc(Array(WhereField), Bool)) : Nil
-      base_field, full_values = chunk_field(index)
-      full_values.each_slice(chunk_size) do |slice|
-        break unless work.call(where_fields_for_chunk(index, base_field, slice))
-      end
-    end
-
-    def chunk_value_count(index : Int32) : Int32
-      chunk_field(index)[1].size
-    end
-
-    private def chunk_field(index : Int32) : Tuple(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type), Grant::Columns::SupportedArrayTypes)
-      field = @where_fields[index]
-      unless field.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
+    # Validates the selected clause before logging or slicing its values.
+    def chunk_field(index : UInt32) : Tuple(InField, Grant::Columns::SupportedArrayTypes)
+      field = @where_fields[index.to_i32]? if index < @where_fields.size
+      unless field.is_a?(InField) && field[:operator] == :in
         raise ArgumentError.new("Expected an IN-list field at index #{index}")
       end
 
@@ -341,16 +328,29 @@ module Grant::Query
       {field, values}
     end
 
+    # Gives each chunk its own list so a caller may retain an earlier slice.
+    def each_chunk_where_fields(index : UInt32, chunk_size : UInt32, work : Proc(Array(WhereField), Bool)) : Nil
+      base_field, full_values = chunk_field(index)
+      Grant::Logs::Query.debug do
+        "IN-list chunking engaged for #{base_field[:field]}: #{full_values.size} values in chunks of #{chunk_size}"
+      end
+      full_values.each_slice(chunk_size.to_i32) do |slice|
+        fields = @where_fields.dup
+        fields[index.to_i32] = {join: base_field[:join], field: base_field[:field], operator: :in, value: slice}
+        break unless work.call(fields)
+      end
+    end
+
     def reverse_order_fields : Nil
       self.order_fields = @order_fields.map { |field| Grant::Query::OrderSupport.reverse(field) }
     end
 
-    def offset!(value : Number?) : Nil
-      @offset = value.nil? ? nil : value.to_i64
+    def offset!(value : Int64?) : Nil
+      @offset = value
     end
 
-    def limit!(value : Number?) : Nil
-      @limit = value.nil? ? nil : value.to_i64
+    def limit!(value : Int64?) : Nil
+      @limit = value
     end
 
     def distinct! : Nil
@@ -400,28 +400,24 @@ module Grant::Query
 
   # :nodoc:
   module ValueComparison
-    def self.compare(a : Grant::Columns::Type, b : Grant::Columns::Type) : Int32
-      return 0 if a.nil? && b.nil?
-      return 1 if a.nil?
-      return -1 if b.nil?
+    # Compares database values without rounding integers or decimals through Float64.
+    def self.compare(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
+      return 0 if left.nil? && right.nil?
+      return 1 if left.nil?
+      return -1 if right.nil?
 
-      if a.is_a?(Number) && b.is_a?(Number)
-        af = a.to_f
-        bf = b.to_f
-        return af < bf ? -1 : (af > bf ? 1 : 0)
+      if left.is_a?(Grant::Decimal128) && right.is_a?(Grant::Decimal128)
+        return left <=> right
       end
-
-      if a.is_a?(Time) && b.is_a?(Time)
-        return a < b ? -1 : (a > b ? 1 : 0)
+      if left.is_a?(Number) && right.is_a?(Number)
+        return -1 if left < right
+        return 1 if left > right
+        return 0
       end
-
-      if a.is_a?(String) && b.is_a?(String)
-        return a < b ? -1 : (a > b ? 1 : 0)
+      if left.is_a?(Time) && right.is_a?(Time)
+        return left <=> right
       end
-
-      sa = a.to_s
-      sb = b.to_s
-      sa < sb ? -1 : (sa > sb ? 1 : 0)
+      left.to_s <=> right.to_s
     end
   end
 end
@@ -450,91 +446,112 @@ class Grant::Query::Builder(Model)
     @relation_state = Grant::Query::RelationState.new(db_type, boolean_operator)
   end
 
+  # Returns the database dialect used to assemble SQL.
   def db_type : DbType
     @relation_state.db_type
   end
 
+  # Returns the connector for conditions added to this relation.
   def boolean_operator : Symbol
     @relation_state.boolean_operator
   end
 
+  # Returns the explicit WHERE conditions in statement order.
   def where_fields : Array(WhereField)
     @relation_state.where_fields
   end
 
+  # Returns the WHERE conditions inherited from the default scope.
   def default_scope_where_fields : Array(WhereField)
     @relation_state.default_scope_where_fields
   end
 
+  # Returns the ORDER BY terms in priority order.
   def order_fields : Array(NamedTuple(field: String, direction: Sort))
     @relation_state.order_fields
   end
 
+  # Returns the GROUP BY terms.
   def group_fields : Array(NamedTuple(field: String))
     @relation_state.group_fields
   end
 
+  # Returns the joins in SQL order.
   def join_clauses : Array(NamedTuple(type: Symbol, table: String, on: String))
     @relation_state.join_clauses
   end
 
+  # Returns the HAVING expressions and bind values.
   def having_clauses : Array(NamedTuple(stmt: String, value: Grant::Columns::Type))
     @relation_state.having_clauses
   end
 
+  # Returns associations requested through `includes`.
   def includes_associations : Array(Grant::Includes)
     @relation_state.includes_associations
   end
 
+  # Returns associations to fetch in separate queries.
   def preload_associations : Array(Grant::Includes)
     @relation_state.preload_associations
   end
 
+  # Returns associations requested through `eager_load`.
   def eager_load_associations : Array(Grant::Includes)
     @relation_state.eager_load_associations
   end
 
+  # Returns the requested index hints.
   def index_hints : Array(Grant::Query::IndexHint)
     @relation_state.index_hints
   end
 
+  # Returns the optimizer hints emitted in the SELECT comment.
   def optimizer_hint_list : Array(String)
     @relation_state.optimizer_hints
   end
 
+  # Returns the selected lock mode, if any.
   def lock_mode : Grant::Locking::LockMode?
     @relation_state.lock_mode
   end
 
+  # Returns the custom locking clause, if any.
   def lock_clause : Grant::Locking::Clause?
     @relation_state.lock_clause
   end
 
+  # Returns the projected columns, or nil for the default projection.
   def select_columns : Array(String)?
     @relation_state.select_columns
   end
 
-  def select_columns=(value : Array(String)?)
+  # Replaces the projection or restores the default when given nil.
+  def select_columns=(value : Array(String)?) : Array(String)?
     @relation_state.select_columns = value
   end
 
+  # Returns the maximum row count, or nil for an unlimited query.
   def limit : Int64?
     @relation_state.limit
   end
 
+  # Returns the number of rows to skip, if set.
   def offset : Int64?
     @relation_state.offset
   end
 
+  # Returns whether the query removes duplicate rows.
   def distinct? : Bool
     @relation_state.distinct?
   end
 
-  # This relation flag is part of Builder's public API on main.
-  def is_none? : Bool # ameba:disable Naming/PredicateName (preserve the public relation flag from main)
+  # Returns whether this relation always yields an empty result.
+  def is_none? : Bool
     @relation_state.is_none?
   end
 
+  # Returns whether records reject lazy association loads.
   def strict_loading? : Bool
     @relation_state.strict_loading?
   end
@@ -639,7 +656,7 @@ class Grant::Query::Builder(Model)
     when DbType::Sqlite
       Assembler::Sqlite(Model).new self
     else
-      raise "Unknown database type: #{@relation_state.db_type}"
+      raise Grant::UnknownDatabaseType.new("Unknown database type: #{db_type}")
     end
   end
 
@@ -988,7 +1005,7 @@ class Grant::Query::Builder(Model)
   @[TypeOnce]
   private def structured_field_sql(field : String) : String
     quote_identifier = ->(identifier : String) { Model.quote(identifier) }
-    Grant::Query::StructuredFieldResolver.resolve(field, Model.name, Model.table_name, Model.fields, @relation_state.join_clauses, quote_identifier)
+    Grant::Query::StructuredFieldResolver.resolve(field, Model.name, Model.table_name, ->(column : String) { Model.__column_ordinal(column) >= 0 }, join_clauses, quote_identifier)
   end
 
   # Appends an ascending ORDER BY on a single *field*. Returns `self`.
@@ -1480,8 +1497,9 @@ class Grant::Query::Builder(Model)
   # User.order(id: :asc).limit(10).offset(20) # rows 21..30
   # ```
   def offset!(num) : self
+    normalized = num.nil? ? nil : num.to_i64
     reset_load_state
-    @relation_state.offset!(num)
+    @relation_state.offset!(normalized)
     self
   end
 
@@ -1493,8 +1511,9 @@ class Grant::Query::Builder(Model)
   # User.where(active: true).order(id: :desc).limit(10)
   # ```
   def limit!(num) : self
+    normalized = num.nil? ? nil : num.to_i64
     reset_load_state
-    @relation_state.limit!(num)
+    @relation_state.limit!(normalized)
     self
   end
 
@@ -2298,7 +2317,7 @@ class Grant::Query::Builder(Model)
     specs.concat(Grant::AssociationLoader.normalize(nested_associations)) unless nested_associations.empty?
     Grant::AssociationLoader.enable(Model)
     own_eager_load_associations.concat(specs)
-    joins_before = @relation_state.join_clauses
+    prior_join_count = join_clauses.size.to_u32
     was_distinct = @relation_state.distinct
     specs.each do |spec|
       case spec
@@ -2307,7 +2326,7 @@ class Grant::Query::Builder(Model)
       end
     end
     # Remember what this call added, so `unscope(:eager_load)` can take it back.
-    record_eager_load_joins(@relation_state.join_clauses - joins_before, !was_distinct && @relation_state.distinct)
+    record_eager_load_joins(join_clauses[prior_join_count.to_i32..], !was_distinct && @relation_state.distinct)
     self
   end
 
