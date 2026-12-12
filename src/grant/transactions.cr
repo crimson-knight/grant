@@ -448,27 +448,9 @@ module Grant::Transactions
     return if fields.empty?
 
     begin
-      if self.class.__multitenant?
-        assignments = [] of Tuple(String, Grant::Columns::Type)
-        fields.each_with_index do |field, index|
-          assignments << {field, params[index]}
-        end
-        affected = self.class.__tenant_write_scope
-          .where(self.class.primary_name, :eq, @{{primary_key.name.id}}.as(Grant::Columns::Type))
-          .update_all(assignments)
-        if affected == 0 && !self.class._unscoped?
-          row_is_in_scope = self.class.__tenant_write_scope
-            .where(self.class.primary_name, :eq, @{{primary_key.name.id}}.as(Grant::Columns::Type))
-            .exists?
-          unless row_is_in_scope
-            raise Grant::TenantMismatchError.new("#{self.class.name} row #{@{{primary_key.name.id}}} is outside the current tenant.")
-          end
-        end
-      else
-        self.class.adapter.update(self.class.table_name, self.class.primary_name, fields, params)
-      end
+      __perform_row_update(fields, params, @{{primary_key.name.id}}.as(Grant::Columns::Type))
 
-     Grant::Logs::Model.debug { "Record updated - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+      Grant::Logs::Model.debug { "Record updated - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
     rescue ex : Grant::TenantMismatchError | Grant::NoTenantError | Grant::StatementInvalid | Grant::Transaction::ReadOnlyError
       raise ex
     rescue err
@@ -476,6 +458,31 @@ module Grant::Transactions
       raise DB::Error.new(err.message, cause: err)
     end
   {% end %}
+  end
+
+  # Performs the row-level SQL UPDATE for `#__update` and `#update_columns`.
+  # Overridden by `Grant::Scale::MultiTenancy#multitenant` so non-tenant models
+  # avoid instantiating `Builder#update_all` and `Executor::Value` (`#exists?`).
+  #
+  # :nodoc:
+  protected def __perform_row_update(fields : Array(String), params : Array(Grant::Columns::Type), primary_key_val : Grant::Columns::Type) : Nil
+    self.class.adapter.update(self.class.table_name, self.class.primary_name, fields, params)
+  end
+
+  # Performs the row-level SQL DELETE for `#__destroy`. Overridden by
+  # `Grant::Scale::MultiTenancy#multitenant`.
+  #
+  # :nodoc:
+  protected def __perform_row_destroy(primary_key_val : Grant::Columns::Type) : Nil
+    self.class.adapter.delete(self.class.table_name, self.class.primary_name, primary_key_val)
+  end
+
+  # Performs the row-level SQL DELETE for `#delete` (no callbacks). Overridden
+  # by `Grant::Scale::MultiTenancy#multitenant`.
+  #
+  # :nodoc:
+  protected def __perform_row_delete_without_callbacks(primary_key_val : Grant::Columns::Type) : Nil
+    self.class.adapter.delete_with_rows_affected(self.class.table_name, self.class.primary_name, primary_key_val)
   end
 
   # Gives locking modules one place to replace the normal primary-key update
@@ -516,16 +523,7 @@ module Grant::Transactions
 
     Grant::Logs::Model.debug { "Destroying record - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
 
-    if self.class.__multitenant?
-      affected = self.class.__tenant_write_scope
-        .where(self.class.primary_name, :eq, @{{primary_key.name.id}}.as(Grant::Columns::Type))
-        .delete_all
-      if affected == 0 && !self.class._unscoped?
-        raise Grant::TenantMismatchError.new("#{self.class.name} row #{@{{primary_key.name.id}}} is outside the current tenant.")
-      end
-    else
-      self.class.adapter.delete(self.class.table_name, self.class.primary_name, @{{primary_key.name.id}})
-    end
+    __perform_row_destroy(@{{primary_key.name.id}}.as(Grant::Columns::Type))
     @destroyed = true
 
     Grant::Logs::Model.debug { "Record destroyed - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
@@ -582,7 +580,7 @@ module Grant::Transactions
     # Which operation a failed save's after_rollback belongs to, for `on:`.
     save_rollback_action = (@{{primary_key.name.id}} && !new_record?) ? Grant::CommitCallbacks::ACTION_UPDATE : Grant::CommitCallbacks::ACTION_CREATE
 
-    self.class.transaction(save_transaction) do
+    Grant::Transaction.run_proc(self.class.transaction_adapter, save_transaction, -> : Nil {
       enlist_transaction_record
 
       begin
@@ -591,7 +589,7 @@ module Grant::Transactions
           unless valid?(context: save_context)
             @last_save_failed_validation = true
             save_succeeded = false
-            next
+            return
           end
         end
 
@@ -642,7 +640,7 @@ module Grant::Transactions
         )
         raise Grant::Transaction::Rollback.new
       end
-    end
+    })
 
     if save_failed
       if message = failure_message
@@ -870,22 +868,10 @@ module Grant::Transactions
       __ensure_current_tenant!
       self.class.mark_write_operation
 
+      # Tenant writes propagate the scoped query's original exception and cause.
+      # Only the direct adapter path wraps unexpected failures in DB::Error.
       if self.class.__multitenant?
-        assignments = [] of Tuple(String, Grant::Columns::Type)
-        fields.each_with_index do |field, index|
-          assignments << {field, params[index]}
-        end
-        affected = self.class.__tenant_write_scope
-          .where(self.class.primary_name, :eq, persisted_primary_key.as(Grant::Columns::Type))
-          .update_all(assignments)
-        if affected == 0 && !self.class._unscoped?
-          row_is_in_scope = self.class.__tenant_write_scope
-            .where(self.class.primary_name, :eq, persisted_primary_key.as(Grant::Columns::Type))
-            .exists?
-          unless row_is_in_scope
-            raise Grant::TenantMismatchError.new("#{self.class.name} row #{persisted_primary_key} is outside the current tenant.")
-          end
-        end
+        __perform_row_update(fields, params, persisted_primary_key)
         clear_dirty_tracking_for(fields)
         return true
       end
@@ -1076,20 +1062,7 @@ module Grant::Transactions
       persisted_primary_key = primary_key_value.as(Grant::Columns::Type)
       self.class.mark_write_operation
 
-      if self.class.__multitenant?
-        affected = self.class.__tenant_write_scope
-          .where(self.class.primary_name, :eq, persisted_primary_key)
-          .delete_all
-        if affected == 0 && !self.class._unscoped?
-          raise Grant::TenantMismatchError.new("#{self.class.name} row #{persisted_primary_key} is outside the current tenant.")
-        end
-      else
-        self.class.adapter.delete_with_rows_affected(
-          self.class.table_name,
-          self.class.primary_name,
-          persisted_primary_key
-        )
-      end
+      __perform_row_delete_without_callbacks(persisted_primary_key)
     end
 
     mark_destroyed

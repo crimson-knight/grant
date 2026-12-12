@@ -1281,8 +1281,8 @@ class Grant::Query::Builder(Model)
     records.each(&.readonly!) if readonly?
 
     # Apply eager loading if any associations are specified
-    all_associations = @includes_associations + @preload_associations + @eager_load_associations
-    unless all_associations.empty?
+    unless @includes_associations.empty? && @preload_associations.empty? && @eager_load_associations.empty?
+      all_associations = @includes_associations + @preload_associations + @eager_load_associations
       Grant::AssociationLoader.load_associations(records, all_associations, restrictions)
     end
 

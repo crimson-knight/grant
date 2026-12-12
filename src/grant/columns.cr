@@ -355,47 +355,49 @@ module Grant::Columns
       attribute_before_type_cast({{decl.var.stringify}})
     end
 
+    # Returns whether the next save will change this column.
     def will_save_change_to_{{decl.var.id}}? : Bool
       will_save_change_to_attribute?({{decl.var.stringify}})
     end
 
-    def will_save_change_to_{{decl.var.id}}?(*, from) : Bool
-      __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), from, Grant::Dirty::UNFILTERED)
-    end
-
-    def will_save_change_to_{{decl.var.id}}?(*, to) : Bool
-      __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), Grant::Dirty::UNFILTERED, to)
-    end
-
-    def will_save_change_to_{{decl.var.id}}?(*, from, to) : Bool
-      __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), from, to)
-    end
-
-    # Whether a stored change has the given `from:`/`to:` values. A filter may
-    # be the column type (an enum member, say) or the stored representation.
-    private def __dirty_change_matches_{{decl.var.id}}(change : Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)?, from, to) : Bool
-      return false unless change
-      __dirty_value_matches_{{decl.var.id}}(change[0], from) && __dirty_value_matches_{{decl.var.id}}(change[1], to)
-    end
-
-    private def __dirty_value_matches_{{decl.var.id}}(stored : Grant::Base::DirtyValue, filter) : Bool
-      return true if filter.is_a?(Grant::Dirty::Unfiltered)
-      return true if stored == filter
-      {% if !converter %}
-        false
+    # Tests the pending change against the supplied *from* and *to* values.
+    # An omitted filter matches any value. An explicit nil matches only nil.
+    def will_save_change_to_{{decl.var.id}}?(*, from = Grant::Dirty::UNFILTERED, to = Grant::Dirty::UNFILTERED) : Bool
+      {% if converter %}
+        __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), from, to)
       {% else %}
+        dirty_change_matches?(attribute_change_to_be_saved({{decl.var.stringify}}), from, to)
+      {% end %}
+    end
+
+    {% if converter %}
+      # Whether a stored change has the given `from:`/`to:` values. A filter may
+      # be the column type (an enum member, say) or the stored representation.
+      private def __dirty_change_matches_{{decl.var.id}}(change : Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)?, from, to) : Bool
+        return false unless change
+        __dirty_value_matches_{{decl.var.id}}(change[0], from) && __dirty_value_matches_{{decl.var.id}}(change[1], to)
+      end
+
+      private def __dirty_value_matches_{{decl.var.id}}(stored : Grant::Base::DirtyValue, filter) : Bool
+        return true if filter.is_a?(Grant::Dirty::Unfiltered)
+        return true if stored == filter
         {% resolved_filter_converter = parse_type(converter.stringify).resolve %}
         {% if resolved_filter_converter.has_method?(:from_db) || resolved_filter_converter.class.has_method?(:from_db) %}
           __typed_dirty_{{decl.var.id}}(stored) == filter
         {% else %}
           false
         {% end %}
-      {% end %}
-    end
+      end
+    {% end %}
 
-    # Thin delegators to the name-keyed methods in `Grant::Dirty`.
+    # Tests the last saved change against the supplied *from* and *to* values.
+    # Converted columns also accept their typed values as filters.
     def saved_change_to_{{decl.var.id}}?(*, from = Grant::Dirty::UNFILTERED, to = Grant::Dirty::UNFILTERED) : Bool
-      __dirty_change_matches_{{decl.var.id}}(saved_change_to_attribute({{decl.var.stringify}}), from, to)
+      {% if converter %}
+        __dirty_change_matches_{{decl.var.id}}(saved_change_to_attribute({{decl.var.stringify}}), from, to)
+      {% else %}
+        dirty_change_matches?(saved_change_to_attribute({{decl.var.stringify}}), from, to)
+      {% end %}
     end
 
     def saved_change_to_{{decl.var.id}} : Tuple({{not_nilable_type}}?, {{not_nilable_type}}?)?
@@ -561,24 +563,21 @@ module Grant::Columns
         # before this assignment; nothing is captured until a value changes.
         unless @dirty_tracking_suspended
           {% if converter %}
-            old_db_value = {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue)
-            new_db_value = {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            __record_column_dirty_change(
+              {{decl.var.stringify}},
+              {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue),
+              {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            )
           {% else %}
             old_value = @{{decl.var.id}}
-            old_db_value = old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue)
-            new_db_value = value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
-          {% end %}
-
-          if old_db_value != new_db_value
-            originals = dirty_originals
-            originals[{{decl.var.stringify}}] = old_db_value unless originals.has_key?({{decl.var.stringify}})
-            original = originals[{{decl.var.stringify}}]
-            if original == new_db_value
-              @changed_attributes.try(&.delete({{decl.var.stringify}}))
-            else
-              dirty_pending[{{decl.var.stringify}}] = {original, new_db_value}
+            unless old_value == value
+              __record_column_dirty_change(
+                {{decl.var.stringify}},
+                old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue),
+                value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
+              )
             end
-          end
+          {% end %}
         end
 
         discard_before_type_cast({{decl.var.stringify}})
@@ -678,24 +677,21 @@ module Grant::Columns
         # before this assignment; nothing is captured until a value changes.
         unless @dirty_tracking_suspended
           {% if converter %}
-            old_db_value = {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue)
-            new_db_value = {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            __record_column_dirty_change(
+              {{decl.var.stringify}},
+              {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue),
+              {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            )
           {% else %}
             old_value = @{{decl.var.id}}
-            old_db_value = old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue)
-            new_db_value = value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
-          {% end %}
-
-          if old_db_value != new_db_value
-            originals = dirty_originals
-            originals[{{decl.var.stringify}}] = old_db_value unless originals.has_key?({{decl.var.stringify}})
-            original = originals[{{decl.var.stringify}}]
-            if original == new_db_value
-              @changed_attributes.try(&.delete({{decl.var.stringify}}))
-            else
-              dirty_pending[{{decl.var.stringify}}] = {original, new_db_value}
+            unless old_value == value
+              __record_column_dirty_change(
+                {{decl.var.stringify}},
+                old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue),
+                value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
+              )
             end
-          end
+          {% end %}
         end
 
         discard_before_type_cast({{decl.var.stringify}})

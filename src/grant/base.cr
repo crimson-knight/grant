@@ -562,6 +562,19 @@ abstract class Grant::Base
       @changed_attributes ||= {} of String => Tuple(DirtyValue, DirtyValue)
     end
 
+    # Shared per-model dirty recorder called by every column setter. Preserves
+    # `dirty_originals` and `dirty_pending` method dispatch on `self` while
+    # delegating union comparisons and `Hash` operations to `@[TypeOnce]` helpers.
+    private def __record_column_dirty_change(column_name : String, old_db_value : DirtyValue, new_db_value : DirtyValue) : Nil
+      return unless Grant::Dirty.values_differ?(old_db_value, new_db_value)
+
+      if change = Grant::Dirty.apply_column_change(dirty_originals, column_name, old_db_value, new_db_value)
+        Grant::Dirty.set_pending_column(dirty_pending, column_name, change)
+      else
+        Grant::Dirty.clear_pending_column(@changed_attributes, column_name)
+      end
+    end
+
     # True once any dirty hash exists. A record that was loaded and never
     # assigned a column has none.
     #

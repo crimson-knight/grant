@@ -1,3 +1,5 @@
+require "./strict_annotations"
+
 module Grant
   # Loads associations for records that are already in memory, one query per
   # association level: this is what `includes`, `preload`, and `eager_load` run
@@ -52,11 +54,24 @@ module Grant
     # is unknown to the model.
     def self.batch_load(records : Array(Grant::Base), name : String,
                         restriction : Array(Grant::Query::WhereField)? = nil) : Bool
-      first = records.first
+      batch_load_base(base_records(records), name, restriction)
+    end
+
+    # The dispatcher Proc takes exactly Array(Grant::Base). Widen a concrete
+    # model array once and reuse batches that already have the required type.
+    private def self.base_records(records : Array(Grant::Base)) : Array(Grant::Base)
+      return records if records.is_a?(Array(Grant::Base))
+      Array(Grant::Base).new(records.size) { |index| records[index] }
+    end
+
+    @[TypeOnce]
+    private def self.batch_load_base(batch : Array(Grant::Base), name : String,
+                                     restriction : Array(Grant::Query::WhereField)? = nil) : Bool
+      first = batch.first
       dispatch = @@dispatchers[first.class.name]? || @@dispatchers.each_value.find(&.[:handles].call(first))
-      raise Grant::PreloadNotEnabledError.new(first.class.name) unless dispatch
-      # A proc takes the exact array type, where a method takes any subtype.
-      batch = records.map { |record| record.as(Grant::Base) }
+      unless dispatch
+        raise Grant::PreloadNotEnabledError.new(first.class.name)
+      end
       dispatch[:call].call(batch, name, restriction)
     end
 
@@ -68,18 +83,26 @@ module Grant
     # *restrictions* holds, per top-level association, WHERE conditions to add
     # to the query that loads it (see `Grant::Query::Builder#eager_load`).
     def self.load_associations(records : Array(Grant::Base), associations : Array(Grant::Includes),
-                               restrictions : Hash(Symbol, Array(Grant::Query::WhereField))? = nil)
+                               restrictions : Hash(Symbol, Array(Grant::Query::WhereField))? = nil) : Nil
+      return if records.empty? || associations.empty?
+      load_associations_base(base_records(records), associations, restrictions)
+    end
+
+    @[TypeOnce]
+    private def self.load_associations_base(records : Array(Grant::Base), associations : Array(Grant::Includes),
+                                            restrictions : Hash(Symbol, Array(Grant::Query::WhereField))? = nil) : Nil
       return if records.empty? || associations.empty?
 
       associations.each do |association|
-        case association
-        when Symbol
-          load_single_association(records, association, restrictions.try(&.[association]?))
-        when Hash
+        if association.is_a?(Symbol)
+          top_level_restriction = restrictions ? restrictions[association]? : nil
+          load_single_association(records, association, top_level_restriction)
+        elsif association.is_a?(Hash)
           association.each do |name, nested|
-            load_single_association(records, name, restrictions.try(&.[name]?))
+            top_level_restriction = restrictions ? restrictions[name]? : nil
+            load_single_association(records, name, top_level_restriction)
             nested_records = records.flat_map { |record| extract_association_records(record, name) }
-            load_associations(nested_records, nested)
+            load_associations_base(nested_records, nested)
           end
         end
       end
@@ -107,6 +130,7 @@ module Grant
 
     # ---- batch distribution, called from the generated `_eager_batch_load` ----
 
+    @[TypeOnce]
     def self.preload_belongs_to(records : Array(Grant::Base), name : String, foreign_key : String,
                                 primary_key : String, loader : BatchLoader) : Nil
       key_values = key_values(records, foreign_key)
@@ -125,6 +149,7 @@ module Grant
       end
     end
 
+    @[TypeOnce]
     def self.preload_has(records : Array(Grant::Base), name : String, primary_key : String,
                          foreign_key : String, loader : BatchLoader, collection : Bool) : Nil
       owner_values = key_values(records, primary_key)
@@ -156,6 +181,7 @@ module Grant
     # Two hops: join rows whose *join_owner_key* matches the owners'
     # *owner_key*, then targets whose *target_key* matches the join rows'
     # *join_target_key*.
+    @[TypeOnce]
     def self.preload_through(records : Array(Grant::Base), name : String,
                              owner_key : String, join_owner_key : String,
                              join_target_key : String, target_key : String,
@@ -191,6 +217,7 @@ module Grant
       end
     end
 
+    @[TypeOnce]
     def self.preload_polymorphic_belongs_to(records : Array(Grant::Base), name : String, foreign_key : String,
                                             type_column : String, primary_key : String?) : Nil
       ids_by_type = {} of String => Array(Grant::Columns::Type)
@@ -227,19 +254,42 @@ module Grant
     # `Grant.settings.in_clause_limit` are chunked by the builder.
     def self.where_in(relation : Grant::Query::Builder(M), column : String,
                       values : Array(Grant::Columns::Type)) : Grant::Query::Builder(M) forall M
-      case values.first?
-      when Int64  then relation.where(column, :in, values.map(&.as(Int64)))
-      when Int32  then relation.where(column, :in, values.map(&.as(Int32)))
-      when Int16  then relation.where(column, :in, values.map(&.as(Int16)))
-      when String then relation.where(column, :in, values.map(&.as(String)))
-      when UUID   then relation.where(column, :in, values.map(&.as(UUID)))
-      when Nil    then relation.where("1 = 0")
+      if narrowed = narrow_in_values(values)
+        relation.where(column, :in, narrowed)
       else
-        raise ArgumentError.new("Cannot load associations by #{values.first.class} keys")
+        relation.where("1 = 0")
+      end
+    end
+
+    @[TypeOnce]
+    private def self.narrow_in_values(values : Array(Grant::Columns::Type)) : Grant::Columns::Type
+      # The checked casts enforce homogeneous keys and preserve Crystal's
+      # TypeCastError (including the offending type and source location).
+      first = values.first?
+      return if first.nil?
+      if first.is_a?(Int64)
+        homogeneous_keys(values, Int64)
+      elsif first.is_a?(Int32)
+        homogeneous_keys(values, Int32)
+      elsif first.is_a?(Int16)
+        homogeneous_keys(values, Int16)
+      elsif first.is_a?(String)
+        homogeneous_keys(values, String)
+      elsif first.is_a?(UUID)
+        homogeneous_keys(values, UUID)
+      else
+        raise ArgumentError.new("Cannot load associations by #{first.class} keys")
+      end
+    end
+
+    private def self.homogeneous_keys(values : Array(Grant::Columns::Type), key_type : T.class) : Array(T) forall T
+      values.map do |key_value|
+        key_value.as?(T) || raise TypeCastError.new("Cast from #{key_value.class} to #{key_type} failed, at #{__FILE__}:#{__LINE__}")
       end
     end
 
     # Distinct non-nil values of *key* across *records*, in first-seen order.
+    @[TypeOnce]
     def self.key_values(records : Array(Grant::Base), key : String) : Array(Grant::Columns::Type)
       seen = Set(Grant::Columns::Type).new
       values = [] of Grant::Columns::Type
@@ -250,14 +300,15 @@ module Grant
       values
     end
 
+    @[TypeOnce]
     private def self.load_single_association(records : Array(Grant::Base), association_name : Symbol,
-                                             restriction : Array(Grant::Query::WhereField)? = nil)
+                                             restriction : Array(Grant::Query::WhereField)? = nil) : Nil
       records.group_by(&.class).each_value do |group|
         pending = group.reject(&.association_loaded?(association_name))
         next if pending.empty?
         # Delegate to the per-model instance method generated in
         # `Grant::EagerLoading`, which knows the concrete target classes.
-        unless batch_load(pending, association_name.to_s, restriction)
+        unless batch_load_base(pending, association_name.to_s, restriction)
           raise Grant::AssociationNotFoundError.new(pending.first.class.name, association_name.to_s)
         end
       end
@@ -265,6 +316,7 @@ module Grant
 
     # The inverse of a `belongs_to`, when it is a `has_one` on the target
     # (a `has_many` has no single record to point back at).
+    @[TypeOnce]
     private def self.singular_inverse(records : Array(Grant::Base), name : String) : String?
       owner = records.first? || return
       reflection = Grant::AssociationRegistry.reflection(owner.class.name, name) || return
@@ -272,12 +324,12 @@ module Grant
       inverse.has_one? ? inverse.name : nil
     end
 
-    private def self.extract_association_records(record : Grant::Base, association_name : Symbol)
+    @[TypeOnce]
+    private def self.extract_association_records(record : Grant::Base, association_name : Symbol) : Array(Grant::Base)
       data = record.get_loaded_association(association_name)
-      case data
-      when Array(Grant::Base)
+      if data.is_a?(Array(Grant::Base))
         data
-      when Grant::Base
+      elsif data.is_a?(Grant::Base)
         [data]
       else
         [] of Grant::Base
@@ -310,6 +362,7 @@ module Grant
     end
 
     # Runs the loading and returns the records.
+    @[TypeOnce]
     def call : Array(Grant::Base)
       Grant::AssociationLoader.load_associations(@records, @associations)
       @records

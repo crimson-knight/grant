@@ -19,14 +19,12 @@ module Grant::Query::Executor
         copy = ->(rows : Array(Model)) { rows.map(&.clone.as(Model)) }
         results = Grant::QueryCache.fetch(adapter, @sql, @args, Model.name, copy) do
           rows = [] of Model
-          adapter.open(@sql, @args, Model.name) do |db|
-            db.query @sql, args: adapter.normalize_bind_values(@args) do |record_set|
-              plan = Model.__column_plan(record_set, adapter)
-              record_set.each do
-                rows << Model.from_rs(record_set, plan)
-              end
+          adapter.run_query(@sql, @args, Model.name, ->(record_set : DB::ResultSet) : Nil {
+            plan = Model.__column_plan(record_set, adapter)
+            record_set.each do
+              rows << Model.from_rs(record_set, plan)
             end
-          end
+          })
           rows
         end
 

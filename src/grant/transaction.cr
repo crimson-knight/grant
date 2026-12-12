@@ -503,6 +503,18 @@ module Grant::Transaction
     end
   end
 
+  # Non-generic, typed-once variant of `.run` for internal callers (such as
+  # `Grant::Transactions#save`) that do not use non-local `return`/`break`.
+  # Compiles the 12-branch transaction/savepoint state machine once instead of
+  # inlining 12 copies per model.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def self.run_proc(adapter : Grant::Adapter::Base, options : Options, work : Proc(Nil)) : Nil
+    run(adapter, options) { work.call }
+    nil
+  end
+
   private def self.run_nested(state : TransactionState, adapter : Grant::Adapter::Base, options : Options, & : -> T) : T? forall T
     if options.independent
       if Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?

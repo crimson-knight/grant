@@ -124,20 +124,29 @@ class Grant::Query::Builder(Model)
   # end
   # ```
   protected def with_index_hint_fallback(&)
-    yield self
-  rescue ex
-    raise ex unless index_hints?
-    raise ex unless Model.adapter.index_missing_error?(ex)
+    target = self
+    retried = false
+    loop do
+      return yield target
+    rescue ex : ::Exception
+      if retried || !retryable_index_hint_error?(target, ex)
+        raise ex
+      end
 
-    case Grant.settings.index_hint_mode
-    when :strict
-      raise ex
-    when :ignore
-      yield without_index_hints
-    else # :warn
-      Grant::Logs::Query.warn { "Index hint failed (#{ex.message}); re-running #{Model.name} query without hint" }
-      yield without_index_hints
+      mode = Grant.settings.index_hint_mode
+      if mode == :strict
+        raise ex
+      end
+      unless mode == :ignore
+        Grant::Logs::Query.warn { "Index hint failed (#{ex.message}); re-running #{Model.name} query without hint" }
+      end
+      target = target.without_index_hints
+      retried = true
     end
+  end
+
+  private def retryable_index_hint_error?(relation : Grant::Query::Builder(Model), error : ::Exception) : Bool
+    relation.index_hints? && Model.adapter.index_missing_error?(error)
   end
 end
 

@@ -157,11 +157,36 @@ module Grant::QueryCache
   # caller can mutate (arrays, records).
   def self.fetch(adapter : Grant::Adapter::Base, sql : String, binds : Array(Grant::Columns::Type),
                  name : String?, copy : (T -> T)? = nil, & : -> T) : T forall T
+    prepared = prepare_fetch(adapter, sql, binds)
+    if prepared
+      state, _, key, slot = prepared
+      if slot && (typed = slot.as?(ValueSlot(T)))
+        record_cache_hit(state, key, slot, adapter, sql, binds, name)
+        stored = typed.value
+        return copy ? copy.call(stored) : stored
+      end
+      state.record_miss
+    end
+
+    result = yield
+
+    if prepared
+      state, started, key, _ = prepared
+      if should_store?(state, started)
+        store_fetched_slot(state, key, ValueSlot(T).new(copy ? copy.call(result) : result))
+      end
+    end
+    result
+  end
+
+  @[TypeOnce]
+  private def self.prepare_fetch(adapter : Grant::Adapter::Base, sql : String,
+                                 binds : Array(Grant::Columns::Type)) : {State, UInt64, Key, Slot?}?
     state = Fiber.current.grant_query_cache
-    return yield unless state && state.enabled?
-    return yield unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
+    return unless state && state.enabled?
+    return unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
     # Reads that hold row locks must reach the database every time.
-    return yield if Grant::TextMatching.locking_read?(sql)
+    return if Grant::TextMatching.locking_read?(sql)
 
     started = generation
     if state.generation != started
@@ -170,30 +195,34 @@ module Grant::QueryCache
     end
 
     key = {adapter.object_id, connection_id(adapter), Grant::SchemaTenant.current_schema_for?(adapter), sql, binds}
-    if slot = state.entries.delete(key)
-      if typed = slot.as?(ValueSlot(T))
-        state.entries[key] = slot
-        state.record_hit
-        Grant::Logs.log_cached_query(sql, name)
-        Grant::Notifications.publish_sql(adapter, sql, binds, Time::Span.zero, name, cached: true)
-        stored = typed.value
-        return copy ? copy.call(stored) : stored
-      end
-    end
+    {state, started, key, state.entries.delete(key)}
+  end
 
-    state.record_miss
-    result = yield
+  @[TypeOnce]
+  private def self.record_cache_hit(state : State, key : Key, slot : Slot,
+                                    adapter : Grant::Adapter::Base, sql : String,
+                                    binds : Array(Grant::Columns::Type), name : String?) : Nil
+    state.entries[key] = slot
+    state.record_hit
+    Grant::Logs.log_cached_query(sql, name)
+    Grant::Notifications.publish_sql(adapter, sql, binds, Time::Span.zero, name, cached: true)
+  end
+
+  @[TypeOnce]
+  private def self.should_store?(state : State, started : UInt64) : Bool
     # A write that finished while the read ran may make the rows stale.
-    if generation == started && state.enabled?
-      max = Grant.settings.query_cache_max_entries
-      if max > 0
-        while state.entries.size >= max
-          state.entries.shift?
-        end
-        state.entries[{key[0], key[1], key[2], key[3], key[4].dup}] = ValueSlot(T).new(copy ? copy.call(result) : result)
-      end
+    generation == started && state.enabled? && Grant.settings.query_cache_max_entries > 0
+  end
+
+  @[TypeOnce]
+  private def self.store_fetched_slot(state : State, key : Key, slot : Slot) : Nil
+    max = Grant.settings.query_cache_max_entries
+    return unless max > 0
+
+    while state.entries.size >= max
+      state.entries.shift?
     end
-    result
+    state.entries[{key[0], key[1], key[2], key[3], key[4].dup}] = slot
   end
 
   @[TypeOnce]
