@@ -26,64 +26,154 @@ Database migrations provide version control for your database schema, allowing y
 - Rollback problematic changes
 - Keep multiple environments in sync
 
-Grant integrates with [Micrate](https://github.com/juanedi/micrate) for migration management, providing a robust solution for schema versioning.
+Grant integrates with [Micrate](https://github.com/amberframework/micrate) for migration management, providing a robust solution for schema versioning.
 
 ## Setup and Configuration
 
 ### Installing Micrate
 
-Add Micrate to your `shard.yml`:
+The runner below uses Grant's own PostgreSQL and SQLite drivers (and
+crystal-mysql for MySQL); Micrate itself needs only crystal-db. In your project
+(a new one starts with `crystal-alpha init app my_app`, then `cd my_app`; see
+[Installation](../../getting-started/installation.md#prerequisites) for
+crystal-alpha and Minecart), add Micrate to `shard.yml`:
 
 ```yaml
 dependencies:
+  grant:
+    github: crimson-knight/grant
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
   micrate:
-    github: juanedi/micrate
-  
-  # Database drivers
-  pg:
-    github: will/crystal-pg  # PostgreSQL
+    github: amberframework/micrate
+    commit: b8355cfe0cbc1d8f6a4fa705c44e4165efb618a5 # v0.15.1
+
+  # Only for MySQL:
   mysql:
-    github: crystal-lang/crystal-mysql  # MySQL
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+```
+
+Micrate 0.15.1, its latest release, asks for crystal-db 0.11 and lists
+crystal-pg, crystal-mysql and crystal-sqlite3 as its own dependencies, while
+Grant pins crystal-db 0.14.0, so the two do not install together. Until that
+is fixed, create this **temporary** `shard.override.yml` beside `shard.yml`. It
+makes Micrate use Grant's crystal-db, and points Micrate's three drivers at
+releases that work with it. Those drivers are installed only to satisfy
+Micrate's list; `db/micrate.cr` below never loads them.
+
+Delete the file once both of these are done: a Micrate release from its main
+branch, which asks for crystal-db 0.15 and keeps its drivers for development
+only ([amberframework/micrate#106](https://github.com/amberframework/micrate/issues/106)),
+and a Grant release that accepts crystal-db 0.15
+([crimson-knight/grant#196](https://github.com/crimson-knight/grant/issues/196)).
+
+```yaml
+dependencies:
+  db:
+    github: crystal-lang/crystal-db
+    version: 0.14.0
+  mysql:
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+  pg:
+    github: will/crystal-pg
+    commit: 1f4aefd82440cffd6e70ccb02b7d27bfbfc6d25d # v0.30.0
   sqlite3:
-    github: crystal-lang/crystal-sqlite3  # SQLite
+    github: crystal-lang/crystal-sqlite3
+    commit: 271a1314a6c64e6c3d98942a39bf1b3e8326b190 # v0.23.0
+```
+
+Install without Micrate's own build step, which does not read the override.
+`shard.lock` records a sha256 checksum for each dependency:
+
+```bash
+minecart install --skip-postinstall --skip-executables
 ```
 
 ### Creating Migration Runner
 
-Create `bin/micrate`:
+Create `db/micrate.cr`:
 
 ```crystal
-#!/usr/bin/env crystal
-
+require "grant"
+require "grant/adapter/pg" # or mysql, sqlite
 require "micrate"
-require "pg"  # or mysql, sqlite3
 
-# Configuration from environment
 Micrate::DB.connection_url = ENV["DATABASE_URL"]
-
-# Optional: Configure migration directory
-Micrate.migrations_dir = "db/migrations"
-
-# Optional: Configure schema table name
-Micrate.migrations_table = "schema_migrations"
-
-# Run CLI
 Micrate::Cli.run
 ```
 
-Make it executable:
+Build it:
 
 ```bash
-chmod +x bin/micrate
+mkdir -p bin
+crystal-alpha build db/micrate.cr -o bin/micrate
 ```
+
+Micrate reads `db/migrations` and records what it ran in the
+`micrate_db_version` table.
+
+### Your first migration
+
+Create the `grant_db` database and its `grant_user` as
+[Installation → Database Setup](../../getting-started/installation.md#database-setup)
+shows, then point Micrate at it and create a migration file:
+
+```bash
+export DATABASE_URL=postgresql://grant_user:your_password@localhost/grant_db
+# MySQL: export DATABASE_URL=mysql://grant_user:your_password@127.0.0.1/grant_db
+bin/micrate scaffold create_posts
+```
+
+Replace the contents of the new `db/migrations/*_create_posts.sql` with the
+form for your database. PostgreSQL:
+
+```sql
+-- +micrate Up
+CREATE TABLE posts (
+  id BIGSERIAL PRIMARY KEY,
+  title VARCHAR NOT NULL,
+  body TEXT NOT NULL,
+  created_at TIMESTAMP,
+  updated_at TIMESTAMP
+);
+
+-- +micrate Down
+DROP TABLE posts;
+```
+
+MySQL, which needs a length on `VARCHAR` and has no `BIGSERIAL`:
+
+```sql
+-- +micrate Up
+CREATE TABLE posts (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(255) NOT NULL,
+  body TEXT NOT NULL,
+  created_at TIMESTAMP NULL,
+  updated_at TIMESTAMP NULL
+);
+
+-- +micrate Down
+DROP TABLE posts;
+```
+
+Apply it, see it applied, and roll it back:
+
+```bash
+bin/micrate up
+bin/micrate status
+bin/micrate down
+```
+
+The examples below are PostgreSQL SQL unless they say otherwise.
 
 ### Advanced Configuration
 
 ```crystal
-#!/usr/bin/env crystal
-
+require "grant"
+require "grant/adapter/pg"
 require "micrate"
-require "./config/database"
 
 # Multiple database support
 case ENV["MIGRATE_DB"]?
@@ -93,13 +183,6 @@ when "analytics"
   Micrate::DB.connection_url = ENV["ANALYTICS_DATABASE_URL"]
 else
   Micrate::DB.connection_url = ENV["DATABASE_URL"]
-end
-
-# Custom configuration
-Micrate.configure do |config|
-  config.migrations_dir = ENV["MIGRATIONS_DIR"]? || "db/migrations"
-  config.migrations_table = ENV["MIGRATIONS_TABLE"]? || "schema_migrations"
-  config.verbose = ENV["VERBOSE"]? == "true"
 end
 
 Micrate::Cli.run
@@ -658,11 +741,11 @@ on: [push, pull_request]
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     
     services:
       postgres:
-        image: postgres:14
+        image: postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
         env:
           POSTGRES_PASSWORD: postgres
         options: >-
@@ -670,25 +753,75 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-    
+        ports:
+          - 5432:5432
+
     steps:
-    - uses: actions/checkout@v2
-    
-    - name: Install Crystal
-      uses: crystal-lang/install-crystal@v1
-      
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+    # crystal-alpha and Minecart come from reviewed tap commits; their Homebrew
+    # dependencies come from the Homebrew API. Before installing, compare the
+    # two formulas and every dependency (name, version, bottle sha256) with a
+    # reviewed list, and stop on any difference. Homebrew then checks each
+    # bottle against that sha256, and the step compares what was poured once
+    # more. A Homebrew update fails here until you review it and change the list.
+    - name: Install crystal-alpha and Minecart, verified against their pins
+      env:
+        COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
+        MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_API_AUTO_UPDATE_SECS: "86400"
+      run: |
+        cat > "$RUNNER_TEMP/expected-toolchain.txt" <<'PINS'
+        agent-crystal 1.22.3-incremental-10 07df945fd39a777dd93dfd3a1c514ea2f206ebd33d27cdfd3fe9d8367f57fb9e
+        libedit 20260512-3.1 4d9a605075987c2f832b9caa24b1a5b56dee88ae662cb6a4efee375fce1d8dcf
+        libffi 3.8.3 9d07d36474c86dff6294f97117eca1af4d8bc97cdf4e9480a7f8f0e8cca6a39c
+        llvm@21 21.1.8_1 b133e6bc26a1c352f3280ed27510617986881da02ed5593354b48e9bb9050956
+        lz4 1.11.1 f89740f8da822dda3870cefc3993db46d721944f4c8eb10755aee79ec5b0706e
+        minecart 2025.11.25.10_7 5369243e32ba7b0b1f19d56d75156b3ebb55de91a4db10cb0bacb73d7b094764
+        ncurses 6.6 12c037b176c3300398cc53f0f278ba14195ae525cb6188dc085fd07236e5db48
+        pkgconf 3.0.11 4657c8c704d846d6b2a0b7e3a7d44513c7f9fe22721debe1a6292b02226f7c62
+        xz 5.8.5 60fa9e09e59eef224c09287035db7e09c36820b8bf876cf4d6ac8657541de4e3
+        zlib-ng-compat 2.3.3_1 b8d7e8802092be9ecc516a0a43f35da61f3a83c73ba2e65b55419195a7ce7718
+        zstd 1.6.0 f9fb6295ab9b8cbaef315f84ed29b42b86e4d54848d67153b2373b9d9a5dab47
+        PINS
+        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+        for tap in crimson-knight/agent-crystal:$COMPILER_TAP_COMMIT amberframework/amber_cli:$MINECART_TAP_COMMIT; do
+          name=${tap%%:*}; commit=${tap##*:}
+          brew tap "$name"
+          git -C "$(brew --repo "$name")" fetch --quiet origin "$commit"
+          git -C "$(brew --repo "$name")" checkout --quiet --detach "$commit"
+          test "$(git -C "$(brew --repo "$name")" rev-parse HEAD)" = "$commit"
+          brew trust --tap "$name"
+        done
+        # Before anything is downloaded or run: the two formulas and every
+        # dependency Homebrew would install, with the bottle sha256 it will check.
+        formulas="crimson-knight/agent-crystal/agent-crystal amberframework/amber_cli/minecart"
+        brew info --json=v2 $formulas $(brew deps --union --full-name $formulas) | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| version = f["versions"]["stable"]; version += "_#{f["revision"]}" if f["revision"].to_i > 0; puts [f["name"], version, f.dig("bottle", "stable", "files", "x86_64_linux", "sha256")].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/resolved-toolchain.txt"
+        diff -u "$RUNNER_TEMP/expected-toolchain.txt" "$RUNNER_TEMP/resolved-toolchain.txt"
+        brew install --force-bottle $formulas
+        # Again after the install: what was poured.
+        brew info --json=v2 --installed | ruby -rjson -e 'JSON.parse(STDIN.read)["formulae"].each { |f| i = f["installed"].first; sha = i["poured_from_bottle"] ? f.dig("bottle", "stable", "files", "x86_64_linux", "sha256") : "built-from-source"; puts [f["name"], i["version"], sha].join(" ") }' | LC_ALL=C sort > "$RUNNER_TEMP/installed-toolchain.txt"
+        diff -u "$RUNNER_TEMP/expected-toolchain.txt" "$RUNNER_TEMP/installed-toolchain.txt"
+        echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+    # --frozen installs exactly what shard.lock records, and stops if a
+    # download does not match its sha256 checksum.
     - name: Install dependencies
-      run: shards install
-      
+      run: minecart install --frozen --skip-postinstall --skip-executables
+
+    - name: Build the migration runner
+      run: mkdir -p bin && crystal-alpha build db/micrate.cr -o bin/micrate
+
     - name: Run migrations up
       run: bin/micrate up
       env:
-        DATABASE_URL: postgresql://postgres:postgres@localhost/test
-        
+        DATABASE_URL: postgresql://postgres:postgres@localhost/postgres
+
     - name: Run migrations down
       run: bin/micrate down
       env:
-        DATABASE_URL: postgresql://postgres:postgres@localhost/test
+        DATABASE_URL: postgresql://postgres:postgres@localhost/postgres
 ```
 
 ## Production Deployment

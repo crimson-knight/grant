@@ -1,19 +1,7 @@
+require "../../strict_annotations"
+
 module Grant::Query::Executor
-  # The database cursor loop is identical for every model. Keep it in one
-  # non-generic runner and pass only the model-specific row hydration step.
-  # :nodoc:
-  class SharedListRunner
-    alias RowLoader = Proc(DB::ResultSet, Grant::Adapter::Base, Nil)
-
-    def self.run(adapter : Grant::Adapter::Base, sql : String, args : Array(Grant::Columns::Type), model_name : String, row_loader : RowLoader) : Nil
-      adapter.open(sql, args, model_name) do |db|
-        db.query sql, args: adapter.normalize_bind_values(args) do |record_set|
-          row_loader.call(record_set, adapter)
-        end
-      end
-    end
-  end
-
+  @[TypeBound(Model, Grant::Base)]
   class List(Model)
     include Shared
 
@@ -31,14 +19,12 @@ module Grant::Query::Executor
         copy = ->(rows : Array(Model)) { rows.map(&.clone.as(Model)) }
         results = Grant::QueryCache.fetch(adapter, @sql, @args, Model.name, copy) do
           rows = [] of Model
-          row_loader : SharedListRunner::RowLoader = ->(record_set : DB::ResultSet, current_adapter : Grant::Adapter::Base) do
-            plan = Model.__column_plan(record_set, current_adapter)
+          adapter.run_query(@sql, @args, Model.name, ->(record_set : DB::ResultSet) : Nil {
+            plan = Model.__column_plan(record_set, adapter)
             record_set.each do
               rows << Model.from_rs(record_set, plan)
             end
-            nil
-          end
-          SharedListRunner.run(adapter, @sql, @args, Model.name, row_loader)
+          })
           rows
         end
 

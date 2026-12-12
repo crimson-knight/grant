@@ -1,3 +1,5 @@
+require "./attribute_filter"
+
 module Grant
   class Settings
     property default_timezone : Time::Location = Time::Location.load(Grant::TIME_ZONE)
@@ -62,10 +64,12 @@ module Grant
     property implicit_order : Bool = false
 
     # Attribute names (String, matched as a case-insensitive substring) and
-    # patterns (Regex) whose values `inspect` prints as `[FILTERED]`, for every
-    # model. Encrypted columns are always filtered. A model adds its own with
-    # `filter_attributes :token`.
-    property filter_attributes : Array(String | Regex) = [] of String | Regex
+    # patterns (`Grant::AttributeNamePattern`) whose values `inspect` prints as
+    # `[FILTERED]`, for every model. Encrypted columns are always filtered. A
+    # model adds its own with `filter_attributes :token`. To filter with a
+    # `Regex`, `require "grant/regex"`, which also accepts an
+    # `Array(String | Regex)` here.
+    property filter_attributes : Array(Grant::AttributeFilter) = [] of Grant::AttributeFilter
 
     # The most `load_async`/`async_*` queries that run at once, across the
     # process. Each one holds a pool connection while it runs, so keep this at
@@ -87,6 +91,77 @@ module Grant
       raise ArgumentError.new("query_cache_max_entries must not be negative (got #{size})") if size < 0
       @query_cache_max_entries = size
     end
+
+    # The engines `sqlite_engine` accepts.
+    SQLITE_ENGINES = {:libsqlite3, :grant}
+
+    # The engine Grant's SQLite driver runs SQL with. Each connection reads it
+    # when it opens, so set it in `config/initializers/grant.cr` before the
+    # first query.
+    #
+    # - `:libsqlite3` — the system's C SQLite library. The default in a
+    #   program that requires `grant/adapter/sqlite`.
+    # - `:grant` — Grant's pure-Crystal engine (`Grant::SQLiteEngine`), which
+    #   runs SQL with no C library, reads and writes real SQLite files
+    #   (rollback journal and WAL), and raises
+    #   `Grant::SQLiteEngine::UnsupportedSQL` naming any construct it leaves
+    #   out (triggers, virtual tables, `load_extension`). The default in a
+    #   program that requires `grant/adapter/sqlite/grant_engine` instead,
+    #   which links no C SQLite library.
+    #
+    # `:grant` is refused in a program that did not require
+    # `grant/adapter/sqlite/grant_engine` (the engine is compiled in only
+    # then). `:libsqlite3` is refused in a program without the C engine (one that
+    # required only `grant/adapter/sqlite/grant_engine`, or was built with
+    # `-Dgrant_without_libsqlite3`).
+    def sqlite_engine : Symbol
+      @sqlite_engine || (libsqlite3_compiled_in? ? :libsqlite3 : :grant)
+    end
+
+    def sqlite_engine=(engine : Symbol)
+      unless SQLITE_ENGINES.includes?(engine)
+        raise ArgumentError.new("sqlite_engine must be :libsqlite3 or :grant (got #{engine.inspect})")
+      end
+      if engine == :grant && !grant_engine_compiled_in?
+        raise ArgumentError.new("sqlite_engine :grant needs Grant's own SQLite engine: require \"grant/adapter/sqlite/grant_engine\"")
+      end
+      if engine == :libsqlite3 && !libsqlite3_compiled_in?
+        raise ArgumentError.new("sqlite_engine :libsqlite3 needs the C SQLite engine: require \"grant/adapter/sqlite\" " \
+                                "(or \"grant/adapter/sqlite/libsqlite3\"), in a program built without -Dgrant_without_libsqlite3")
+      end
+      @sqlite_engine = engine
+    end
+
+    @sqlite_engine : Symbol? = nil
+
+    # Whether the program has Grant's own SQLite engine compiled in: it
+    # required `grant/adapter/sqlite/grant_engine` (or was built with
+    # -Dgrant_without_libsqlite3). Decided at compile time from what the
+    # program required, so a program without it compiles none of the engine.
+    private def grant_engine_compiled_in? : Bool
+      {% if Grant.has_constant?("SQLite3") %}
+        Grant::SQLite3::Engine.grant_engine_compiled_in?
+      {% else %}
+        false
+      {% end %}
+    end
+
+    # Whether the program has the C SQLite engine compiled in. Decided at
+    # compile time from what the program required, so a program without it
+    # never references (or links) libsqlite3.
+    private def libsqlite3_compiled_in? : Bool
+      {% if Grant.has_constant?("SQLite3") %}
+        Grant::SQLite3::Engine.libsqlite3_compiled_in?
+      {% else %}
+        false
+      {% end %}
+    end
+
+    # When set, every statement a Grant SQLite connection prepares is written
+    # here, one per line, with each newline inside a statement written as a
+    # space. Grant's spec suite sets it from `GRANT_SQL_CAPTURE` to record the
+    # SQL corpus the pure-Crystal engine is tested against.
+    property sqlite_statement_capture : IO? = nil
 
     def index_hint_mode=(mode : Symbol)
       unless {:warn, :strict, :ignore}.includes?(mode)

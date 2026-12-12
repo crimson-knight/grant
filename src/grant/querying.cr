@@ -1,3 +1,5 @@
+require "./strict_annotations"
+
 # The SELECT statements behind `Model.find(id)`, kept per model, adapter family
 # and key type. A key lookup on a plain model (no default scope, scoping block
 # or inheritance filter) always renders the same statement, so it is built
@@ -21,6 +23,7 @@ module Grant::PrimaryKeyLookup
   end
 
   # Drops every kept statement (a model's table or scope changed).
+  @[TypeOnce]
   def self.clear : Nil
     @@mutex.synchronize { @@statements.clear }
   end
@@ -52,6 +55,7 @@ module Grant::Querying
     # models resolve their adapter per query, so they take the relation path.
     #
     # :nodoc:
+    @[TypeOnce]
     def __sharded_model? : Bool
       false
     end
@@ -61,6 +65,7 @@ module Grant::Querying
     # inheritance filter) and nothing tags statements with a comment.
     #
     # :nodoc:
+    @[TypeOnce]
     def __plain_lookup? : Bool
       return false if Fiber.current.grant_scoping_stacks
       return false if __sharded_model?
@@ -73,6 +78,7 @@ module Grant::Querying
     # same list executor a relation does.
     #
     # :nodoc:
+    @[TypeOnce]
     def __find_with_kept_statement(id : Int32 | Int64 | String) : self?
       adapter = self.adapter
       family = adapter.postgres? ? 0 : (adapter.mysql? ? 1 : 2)
@@ -105,6 +111,7 @@ module Grant::Querying
     #   end
     # end
     # ```
+    @[TypeOnce]
     def from_rs(result : DB::ResultSet) : self
       from_rs(result, __column_plan(result, adapter))
     end
@@ -115,6 +122,7 @@ module Grant::Querying
     # models resolve the row's class first and take the unplanned path.
     #
     # :nodoc:
+    @[TypeOnce]
     def from_rs(result : DB::ResultSet, plan : Grant::ColumnPlan) : self
       return from_rs(result) if __sti_model?
 
@@ -131,6 +139,7 @@ module Grant::Querying
     # Executes arbitrary bound SQL and hydrates each row as this model.
     # Raw SQL cannot infer or apply a default scope. Scoped models must call
     # this inside `unscoped { ... }` when bypassing that scope is intentional.
+    @[TypeOnce]
     def find_by_sql(sql : String, binds : Array(Grant::Columns::Type) = [] of Grant::Columns::Type) : Array(self)
       ensure_raw_sql_unscoped!
 
@@ -147,6 +156,7 @@ module Grant::Querying
     # Executes a bound count query and returns its value as `Int64`.
     # The SQL is raw and cannot have a default scope applied; scoped models must
     # call this inside `unscoped { ... }` when appropriate.
+    @[TypeOnce]
     def count_by_sql(sql : String, binds : Array(Grant::Columns::Type) = [] of Grant::Columns::Type) : Int64
       ensure_raw_sql_unscoped!
 
@@ -157,17 +167,20 @@ module Grant::Querying
     # Sanitizes an ActiveRecord-style `[sql, *values]` array for this model's
     # current adapter. Prefer bound query methods for statements sent to a
     # database.
+    @[TypeOnce]
     def sanitize_sql_array(conditions : Array) : String
       Grant::Sanitization.sanitize_sql_array(conditions, adapter)
     end
 
     # Returns a SQL string unchanged, or sanitizes an array condition using
     # this model's current adapter.
+    @[TypeOnce]
     def sanitize_sql(sql : String) : String
       sql
     end
 
     # :ditto:
+    @[TypeOnce]
     def sanitize_sql(conditions : Array) : String
       sanitize_sql_array(conditions)
     end
@@ -249,16 +262,19 @@ module Grant::Querying
     # User.all("WHERE active = ?", [true]) # raw filtered query
     # User.all.each { |user| puts user.email }
     # ```
-    def all(clause = "", params = [] of Grant::Columns::Type, use_primary_adapter = true)
+    def all(clause = "", params = [] of Grant::Columns::Type, use_primary_adapter = true) : Array(self) | Grant::Collection(self)
       mark_write_operation if use_primary_adapter == true
 
       # If we have scoping support, use current_scope
       if responds_to?(:current_scope)
         clean_clause = clause.strip
         # Fall back to raw_all for clauses that the query builder can't handle:
-        # - JOIN clauses (e.g. from :through associations)
+        # - JOIN clauses in any case (e.g. from :through associations)
         # - Multiple parameters (query.where only accepts a single value)
-        if clean_clause.includes?("JOIN ") || params.size > 1 || clean_clause.upcase.starts_with?("ORDER BY ")
+        # - SQL after the condition (ORDER BY, LIMIT, OFFSET, GROUP BY,
+        #   HAVING), which `where` would wrap and the builder would follow
+        #   with its own ORDER BY (issue #43)
+        if Grant::TextMatching.join_clause?(clean_clause) || params.size > 1 || Grant::TextMatching.sql_after_condition?(clean_clause)
           Collection(self).new(-> { raw_all(clause, params) })
         else
           query = current_scope
@@ -295,14 +311,14 @@ module Grant::Querying
     # User.first("WHERE active = ?", [true]) # first active user
     # User.first("ORDER BY id DESC")         # highest id
     # ```
-    def first(clause = "", params = [] of Grant::Columns::Type)
+    def first(clause = "", params = [] of Grant::Columns::Type) : self?
       # If we have scoping support, use current_scope with limit
       if responds_to?(:current_scope)
         clean_clause = clause.strip
         # Fall back to raw_all for clauses that the query builder can't handle:
-        # - JOIN clauses (e.g. from :through associations)
+        # - JOIN clauses in any case (e.g. from :through associations)
         # - Multiple parameters (query.where only accepts a single value)
-        if clean_clause.includes?("JOIN ") || params.size > 1 || clean_clause.upcase.starts_with?("ORDER BY ")
+        if Grant::TextMatching.join_clause?(clean_clause) || params.size > 1 || clean_clause.upcase.starts_with?("ORDER BY ")
           all([clean_clause, "LIMIT 1"].join(" "), params, false).first?
         else
           query = current_scope
@@ -330,7 +346,7 @@ module Grant::Querying
     # User.first!                             # => #<User ...> (raises if table empty)
     # User.first!("WHERE active = ?", [true]) # => first active user or raises
     # ```
-    def first!(clause = "", params = [] of Grant::Columns::Type)
+    def first!(clause = "", params = [] of Grant::Columns::Type) : self
       first(clause, params) || raise NotFound.new("No #{{{@type.name.stringify}}} found with first(#{clause})")
     end
 
@@ -342,7 +358,7 @@ module Grant::Querying
     # User.find(1)   # => #<User id: 1, ...> or nil
     # User.find(999) # => nil
     # ```
-    def find(value)
+    def find(value) : self?
       first("WHERE #{primary_name} = ?", [value])
     end
 
@@ -352,7 +368,7 @@ module Grant::Querying
     # User.find!(1)   # => #<User id: 1, ...>
     # User.find!(999) # raises Grant::Querying::NotFound
     # ```
-    def find!(value)
+    def find!(value) : self
       find(value) || raise Grant::Querying::NotFound.new("No #{{{@type.name.stringify}}} found where #{primary_name} = #{value}")
     end
 
@@ -365,7 +381,7 @@ module Grant::Querying
     # User.find_by(email: "a@example.com") # => #<User ...> or nil
     # User.find_by(active: true, email: "a@b.com")
     # ```
-    def find_by(**criteria : Grant::Columns::Type)
+    def find_by(**criteria : Grant::Columns::Type) : self?
       find_by criteria.to_h
     end
 
@@ -376,7 +392,8 @@ module Grant::Querying
     # ```
     # User.find_by({"email" => "a@example.com", "active" => true})
     # ```
-    def find_by(criteria : Grant::ModelArgs)
+    @[TypeOnce]
+    def find_by(criteria : Grant::ModelArgs) : self?
       if has_attribute_aliases?
         criteria = criteria.transform_keys { |field| resolve_attribute_alias(field.to_s).as(Symbol | String) }
       end
@@ -393,25 +410,25 @@ module Grant::Querying
     # ```
     # User.find_by!(email: "a@example.com") # => #<User ...> or raises
     # ```
-    def find_by!(**criteria : Grant::Columns::Type)
+    def find_by!(**criteria : Grant::Columns::Type) : self
       find_by!(criteria.to_h)
     end
 
     # :ditto:
     #
     # Hash form — accepts a pre-built criteria hash (`Grant::ModelArgs`).
-    def find_by!(criteria : Grant::ModelArgs)
+    def find_by!(criteria : Grant::ModelArgs) : self
       find_by(criteria) || raise NotFound.new("No #{{{@type.name.stringify}}} found where #{criteria.map { |k, v| %(#{k} #{v.nil? ? "is NULL" : "= #{v}"}) }.join(" and ")}")
     end
 
     # Returns the single record that matches the criteria. Raises `NotFound` if no record found.
     # Raises `NotUnique` if more than one record found.
-    def sole(clause = "", params = [] of Grant::Columns::Type)
+    def sole(clause = "", params = [] of Grant::Columns::Type) : self
       # If we have scoping support, use current_scope
       if responds_to?(:current_scope)
         clean_clause = clause.strip
         # Fall back to raw_all for clauses that the query builder can't handle
-        if clean_clause.includes?("JOIN ") || params.size > 1 || clean_clause.upcase.starts_with?("ORDER BY ")
+        if Grant::TextMatching.join_clause?(clean_clause) || params.size > 1 || clean_clause.upcase.starts_with?("ORDER BY ")
           results = all(clause, params, false).to_a
         else
           query = current_scope
@@ -444,12 +461,13 @@ module Grant::Querying
 
     # Returns the single record that matches the given criteria. Raises `NotFound` if no record found.
     # Raises `NotUnique` if more than one record found.
-    def find_sole_by(**criteria : Grant::Columns::Type)
+    def find_sole_by(**criteria : Grant::Columns::Type) : self
       find_sole_by(criteria.to_h)
     end
 
     # :ditto:
-    def find_sole_by(criteria : Grant::ModelArgs)
+    @[TypeOnce]
+    def find_sole_by(criteria : Grant::ModelArgs) : self
       if criteria.empty?
         sole
       else
@@ -464,6 +482,7 @@ module Grant::Querying
     end
 
     # :ditto:
+    @[TypeOnce]
     def destroy_by(criteria : Grant::ModelArgs) : Int32
       guard_writes!
       query = current_scope
@@ -485,6 +504,7 @@ module Grant::Querying
     end
 
     # :ditto:
+    @[TypeOnce]
     def delete_by(criteria : Grant::ModelArgs) : Int64
       guard_writes!
       mark_write_operation
@@ -521,7 +541,7 @@ module Grant::Querying
     #   process(user)
     # end
     # ```
-    def find_each(clause = "", params = [] of Grant::Columns::Type, batch_size limit = 1000, offset = 0, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, &)
+    def find_each(clause = "", params = [] of Grant::Columns::Type, batch_size limit = 1000, offset = 0, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, &) : Nil
       batch_scope(clause, params, offset).find_each(limit, start, finish, cursor, order, error_on_ignore) do |record|
         yield record
       end
@@ -546,7 +566,7 @@ module Grant::Querying
     #   puts "processing #{batch.size} users"
     # end
     # ```
-    def find_in_batches(clause = "", params = [] of Grant::Columns::Type, batch_size limit = 1000, offset = 0, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, &)
+    def find_in_batches(clause = "", params = [] of Grant::Columns::Type, batch_size limit = 1000, offset = 0, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, &) : Nil
       batch_scope(clause, params, offset).find_in_batches(limit, start, finish, cursor, order, error_on_ignore) do |batch|
         yield batch
       end
@@ -559,14 +579,15 @@ module Grant::Querying
 
     # The relation a class-level batching call runs on: the current scope with
     # the legacy raw `WHERE` *clause* and *offset* folded in.
+    @[TypeOnce]
     private def batch_scope(clause : String, params : Array(Grant::Columns::Type), offset : Int) : Grant::Query::Builder(self)
       scope = current_scope
       filter = clause.strip
       unless filter.empty?
-        if filter.matches?(/\b(ORDER\s+BY|LIMIT|OFFSET|GROUP\s+BY)\b/i)
+        if Grant::TextMatching.trailing_clause_keyword?(filter)
           raise ArgumentError.new("find_each/find_in_batches accept only a WHERE clause; use order, limit and offset on the relation instead")
         end
-        scope = scope.where(filter.sub(/\AWHERE\s+/i, ""), params)
+        scope = scope.where(Grant::TextMatching.strip_leading_where(filter), params)
       end
       scope = scope.offset(offset) if offset > 0
       scope
@@ -582,6 +603,7 @@ module Grant::Querying
     # User.exists?(999) # => false
     # User.exists?(nil) # => false
     # ```
+    @[TypeOnce]
     def exists?(id : IdValue?) : Bool
       query = current_scope
       return false if id.nil?
@@ -604,6 +626,7 @@ module Grant::Querying
     # :ditto:
     #
     # Hash form — accepts a pre-built criteria hash (`Grant::ModelArgs`).
+    @[TypeOnce]
     def exists?(criteria : Grant::ModelArgs) : Bool
       current_scope.where(criteria).exists?
     end
@@ -617,6 +640,7 @@ module Grant::Querying
     # ```
     # User.count # => 42 (within the default scope, when present)
     # ```
+    @[TypeOnce]
     def count : Int64
       result = current_scope.count
       if result.is_a?(Int64)
@@ -634,17 +658,19 @@ module Grant::Querying
     # User.count(:deleted_at)            # => 3
     # User.count(:email, distinct: true) # => 40
     # ```
+    @[TypeOnce]
     def count(column : Symbol | String, distinct : Bool = false) : Int64
       result = current_scope.count(column, distinct)
       result.is_a?(Int64) ? result : result.values.sum
     end
 
+    @[TypeOnce]
     def exec(clause : String = "", binds : Array(Grant::Columns::Type) = [] of Grant::Columns::Type) : DB::ExecResult
       ensure_raw_sql_unscoped!
       connection.execute(clause, binds)
     end
 
-    def query(clause = "", params = [] of Grant::Columns::Type, &)
+    def query(clause = "", params = [] of Grant::Columns::Type, & : DB::ResultSet -> T) forall T
       guard_writes!
       ensure_raw_sql_unscoped!
       mark_write_operation
@@ -686,6 +712,7 @@ module Grant::Querying
       end
     end
 
+    @[TypeOnce]
     private def exec_exists(clause : String, params : Array(Grant::Columns::Type)) : Bool
       adapter.exists? quoted_table_name, clause, params
     end
@@ -722,7 +749,7 @@ module Grant::Querying
   # # record gets updated by another process
   # post.reload # refreshes this same object from the database
   # ```
-  def reload
+  def reload : self
     fresh = self.class.find!(primary_key_value)
 
     {% begin %}

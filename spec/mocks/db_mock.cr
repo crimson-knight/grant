@@ -38,9 +38,13 @@ class FakeConnection < DB::Connection
   def build_prepared_statement(query) : FakeStatement
     FakeStatement.new self, query
   end
+
+  def driver_name : String
+    "fake"
+  end
 end
 
-alias EmitterType = DB::Any | PG::Numeric | JSON::Any | Int16
+alias EmitterType = DB::Any | Grant::PG::Numeric | JSON::Any | Int16
 
 # FieldEmitter emulates the subtle and uninformed way that
 # DB::ResultSet emits data. To be used in testing interactions

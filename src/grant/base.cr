@@ -1,3 +1,4 @@
+require "./strict_annotations"
 require "./collection"
 require "./association_collection"
 require "./loaded_association_collection"
@@ -32,7 +33,8 @@ require "./version"
 require "./connections"
 require "./integrators"
 require "./converters"
-require "./converters/decimal"
+require "./converters/small_integer"
+require "./converters/decimal128_column"
 require "./serializers/jsonb"
 require "./type"
 require "./connection_management"
@@ -63,7 +65,7 @@ require "./integration"
 abstract class Grant::Base
   # Dirty tracking storage - using a union of all possible types
   # We use a broad union type to handle all column types including enums
-  alias DirtyValue = (Bool | Int32 | Int64 | Float32 | Float64 | String | Time | UUID | Slice(UInt8) | Array(String) | Array(Int16) | Array(Int32) | Array(Int64) | Array(Float32) | Array(Float64) | Array(Bool) | Array(UUID) | Array(Time))?
+  alias DirtyValue = (Bool | Int32 | Int64 | Float32 | Float64 | String | Time | UUID | Slice(UInt8) | Array(String) | Array(Int16) | Array(Int32) | Array(Int64) | Array(Float32) | Array(Float64) | Array(Bool) | Array(UUID) | Array(Time) | Grant::StoredDecimal)?
 
   # Keyword attributes as the one String-keyed hash `set_attributes` reads,
   # built in a single pass (`args.to_h.transform_keys(&.to_s)` builds two).
@@ -177,18 +179,22 @@ abstract class Grant::Base
   # We override them here with abstract-safe stubs so the abstract base satisfies
   # the `JSON/YAML::Serializable` *type* without instantiating a broken concrete
   # serializer. See issues #39/#41.
+  @[Override]
   protected def self.new(ctx : ::YAML::ParseContext, node : ::YAML::Nodes::Node)
     raise "Grant::Base is abstract and cannot be deserialized directly; deserialize a concrete subclass instead"
   end
 
+  @[Override]
   protected def self.new(pull : ::JSON::PullParser)
     raise "Grant::Base is abstract and cannot be deserialized directly; deserialize a concrete subclass instead"
   end
 
+  @[Override]
   def initialize(*, __context_for_yaml_serializable ctx : ::YAML::ParseContext, __node_for_yaml_serializable node : ::YAML::Nodes::Node)
     raise "Grant::Base is abstract and cannot be deserialized directly; deserialize a concrete subclass instead"
   end
 
+  @[Override]
   def initialize(*, __pull_for_json_serializable pull : ::JSON::PullParser)
     raise "Grant::Base is abstract and cannot be deserialized directly; deserialize a concrete subclass instead"
   end
@@ -239,6 +245,7 @@ abstract class Grant::Base
   # user.destroy
   # user.persisted? # => false  (destroyed)
   # ```
+  @[TypeOnce]
   def persisted? : Bool
     !(new_record? || destroyed?)
   end
@@ -247,6 +254,7 @@ abstract class Grant::Base
   # further persistence: `save`, `update`, `touch` and friends raise
   # `Grant::RecordDestroyedError`. Mirrors ActiveRecord's `frozen?` after
   # `destroy`.
+  @[TypeOnce]
   def frozen? : Bool
     destroyed?
   end
@@ -289,6 +297,7 @@ abstract class Grant::Base
   # User.find!(1) == User.find!(1) # => true
   # User.new == User.new           # => false
   # ```
+  @[TypeOnce]
   def ==(other : Grant::Base) : Bool
     return true if same?(other)
     key = __identity_key
@@ -300,6 +309,7 @@ abstract class Grant::Base
   # Hashes by class and primary key so equal records collapse in a `Set`,
   # `uniq` and as `Hash` keys. A record without a primary key hashes by
   # identity, and so changes hash once it is saved (as in ActiveRecord).
+  @[Override]
   def hash(hasher)
     key = __identity_key
     if key.nil?
@@ -314,6 +324,7 @@ abstract class Grant::Base
   # match `no_touching` / `suppress` blocks declared on a parent class.
   #
   # :nodoc:
+  @[TypeOnce]
   def self.__lineage_names : Array(String)
     [] of String
   end
@@ -321,7 +332,7 @@ abstract class Grant::Base
   macro inherited
     # :nodoc:
     def self.__lineage_names : Array(String)
-      [{{@type.name.stringify}}] + {{@type.superclass}}.__lineage_names
+      [{{@type.name.stringify}}] + ::{{@type.superclass}}.__lineage_names
     end
 
     # Connection settings belong to each model class and resolve through the
@@ -329,22 +340,22 @@ abstract class Grant::Base
     # abstract class) reaches subclasses declared before and after it.
     # :nodoc:
     def self.default_database_name : String
-      @@own_default_database_name || {{@type.superclass}}.default_database_name
+      @@own_default_database_name || ::{{@type.superclass}}.default_database_name
     end
 
     # :nodoc:
     def self.connection_config : Hash(Symbol, String)
-      @@own_connection_config || {{@type.superclass}}.connection_config
+      @@own_connection_config || ::{{@type.superclass}}.connection_config
     end
 
     # :nodoc:
     def self.shard_config : Hash(Symbol, Hash(Symbol, String))
-      @@own_shard_config || {{@type.superclass}}.shard_config
+      @@own_shard_config || ::{{@type.superclass}}.shard_config
     end
 
     # :nodoc:
     def self.__connection_owned_by?(owner : String) : Bool
-      owner == {{@type.name.stringify}} || {{@type.superclass}}.__connection_owned_by?(owner)
+      owner == {{@type.name.stringify}} || ::{{@type.superclass}}.__connection_owned_by?(owner)
     end
 
     # Keep this method concrete per model. A shared class method invoked through
@@ -353,7 +364,7 @@ abstract class Grant::Base
     # in Crystal 1.21. The per-model method keeps Builder's model type concrete
     # and still lets generic class references dispatch to the right scope.
     # :nodoc:
-    def self.__builder : Grant::Query::Builder({{@type}})
+    def self.__builder : Grant::Query::Builder(::{{@type}})
       resolved_adapter = adapter
       db_type = if resolved_adapter.postgres?
                   Grant::Query::Builder::DbType::Pg
@@ -363,18 +374,18 @@ abstract class Grant::Base
                   Grant::Query::Builder::DbType::Sqlite
                 end
 
-      Grant::Query::Builder({{@type}}).new(db_type)
+      Grant::Query::Builder(::{{@type}}).new(db_type)
     end
 
-    def self.current_scope : Grant::Query::Builder({{@type}})
-      if scoped = Grant::Scoping.current_relation({{@type}})
+    def self.current_scope : Grant::Query::Builder(::{{@type}})
+      if scoped = Grant::Scoping.current_relation(::{{@type}})
         return scoped
       end
 
       # `__builder` may be overridden by the sharding macro and Crystal sees
       # the union of builders from STI siblings here. Cast back to this model's
       # builder type while retaining the sharded subclass at runtime.
-      query = __builder.as(Grant::Query::Builder({{@type}}))
+      query = __builder.as(Grant::Query::Builder(::{{@type}}))
 
       if !_unscoped? && _has_default_scope?
         query = apply_default_scope(query)
@@ -527,7 +538,7 @@ abstract class Grant::Base
     protected class_getter select_container : Container = Container.new(table_name: table_name, fields: fields)
 
     # Auto-register for polymorphic associations
-    Grant::Polymorphic.register_polymorphic_type({{@type.name.stringify}}, {{@type}})
+    Grant::Polymorphic.register_polymorphic_type({{@type.name.stringify}}, ::{{@type}})
 
     # The names flagged by `attribute_will_change!`, created on first use.
     private def forced_change_names : Set(String)
@@ -549,6 +560,19 @@ abstract class Grant::Base
     # The pending-change hash, created on the first change of a column.
     private def dirty_pending : Hash(String, Tuple(DirtyValue, DirtyValue))
       @changed_attributes ||= {} of String => Tuple(DirtyValue, DirtyValue)
+    end
+
+    # Shared per-model dirty recorder called by every column setter. Preserves
+    # `dirty_originals` and `dirty_pending` method dispatch on `self` while
+    # delegating union comparisons and `Hash` operations to `@[TypeOnce]` helpers.
+    private def __record_column_dirty_change(column_name : String, old_db_value : DirtyValue, new_db_value : DirtyValue) : Nil
+      return unless Grant::Dirty.values_differ?(old_db_value, new_db_value)
+
+      if change = Grant::Dirty.apply_column_change(dirty_originals, column_name, old_db_value, new_db_value)
+        Grant::Dirty.set_pending_column(dirty_pending, column_name, change)
+      else
+        Grant::Dirty.clear_pending_column(@changed_attributes, column_name)
+      end
     end
 
     # True once any dirty hash exists. A record that was loaded and never
@@ -579,6 +603,12 @@ abstract class Grant::Base
     # Hook for JSON/YAML deserialization
     def after_initialize
       ensure_dirty_tracking_initialized
+      # A Money column's JSON carries its currency inside the money object,
+      # and the companion `<name>_currency` column is not serialized: fill it
+      # in from the money value.
+      \{% for column in @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:money] && !ann[:money_currency] } %}
+        @\{{column.id}}_currency = @\{{column.id}}.try(&.currency.code)
+      \{% end %}
     end
 
     macro finished

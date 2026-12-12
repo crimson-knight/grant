@@ -1,4 +1,3 @@
-require "big"
 require "../../adapter/base"
 
 module Grant::Schema
@@ -12,12 +11,13 @@ module Grant::Schema
   class InvalidDefinition < Grant::ErrorBase
   end
 
-  # A Crystal value usable as a SQL column default.
-  alias DefaultLiteral = ::String | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 | BigDecimal | Bool | ::Time?
-
-  # A MySQL column default that is a literal: a single-quoted string (quotes
-  # doubled or backslash-escaped inside) or a signed decimal number.
-  MYSQL_LITERAL_DEFAULT = /\A(?:'(?:[^'\\]|''|\\.)*'|[-+]?\d+(?:\.\d+)?)\z/
+  # A Crystal value usable as a SQL column default. A `BigDecimal` is one when
+  # `Grant::BIG_DECIMAL_SUPPORT` is true (see `grant/big_decimal`).
+  {% if Grant::BIG_DECIMAL_SUPPORT %}
+    alias DefaultLiteral = ::String | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 | BigDecimal | Bool | ::Time?
+  {% else %}
+    alias DefaultLiteral = ::String | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 | Bool | ::Time?
+  {% end %}
 
   # The SQL flavor a schema statement is written in. Statements are built from
   # a dialect alone, so the SQL for every adapter can be asserted without a
@@ -59,10 +59,10 @@ module Grant::Schema
     # Quotes a value as a SQL literal.
     def quote_literal(value : DefaultLiteral) : String
       case value
-      in Nil                                                     then "NULL"
-      in Bool                                                    then value ? "TRUE" : "FALSE"
-      in Int8, Int16, Int32, Int64, Float32, Float64, BigDecimal then value.to_s
-      in Time                                                    then "'#{value.to_utc.to_s("%F %T.%6N")}'"
+      in Nil    then "NULL"
+      in Bool   then value ? "TRUE" : "FALSE"
+      in Number then value.to_s
+      in Time   then "'#{value.to_utc.to_s("%F %T.%6N")}'"
       in String
         escaped = value.gsub("'", "''")
         escaped = escaped.gsub("\\", "\\\\") if mysql?
@@ -79,9 +79,10 @@ module Grant::Schema
       return expression if pg?
       trimmed = expression.strip
       return trimmed if trimmed.starts_with?('(') && trimmed.ends_with?(')')
-      return trimmed if mysql? && trimmed.matches?(MYSQL_LITERAL_DEFAULT)
-      bare = mysql? ? /\A(CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|NOW|LOCALTIMESTAMP|LOCALTIME)(\(\d*\))?\z/i : /\ACURRENT_(TIMESTAMP|DATE|TIME)\z/i
-      trimmed.matches?(bare) ? trimmed : "(#{trimmed})"
+      # A MySQL literal: a single-quoted string (quotes doubled or
+      # backslash-escaped inside) or a signed decimal number.
+      return trimmed if mysql? && Grant::TextMatching.mysql_literal_default?(trimmed)
+      Grant::TextMatching.bare_time_default?(trimmed, mysql: mysql?) ? trimmed : "(#{trimmed})"
     end
 
     # Like `#default_expression` for a column of native type *type*. MySQL
@@ -91,9 +92,9 @@ module Grant::Schema
     def default_expression(expression : String, type : String) : String
       rendered = default_expression(expression)
       return rendered unless mysql?
-      digits = type.match(/\A(?:DATETIME|TIMESTAMP|TIME)\((\d+)\)/i).try(&.[1])
+      digits = Grant::TextMatching.time_type_precision(type)
       return rendered if digits.nil? || digits == "0"
-      rendered.match(/\A(CURRENT_TIMESTAMP|CURRENT_TIME|NOW|LOCALTIMESTAMP|LOCALTIME)\z/i) ? "#{rendered}(#{digits})" : rendered
+      Grant::TextMatching.current_time_keyword?(rendered) ? "#{rendered}(#{digits})" : rendered
     end
   end
 
@@ -103,30 +104,36 @@ module Grant::Schema
   # existing generated SQL does not change.
   module TypeCatalog
     PG = {
-      "Int8"       => "SMALLINT",
-      "Int16"      => "SMALLINT",
-      "Bytes"      => "BYTEA",
-      "Date"       => "DATE",
-      "JSON::Any"  => "JSONB",
-      "BigDecimal" => "NUMERIC",
+      "Int8"             => "SMALLINT",
+      "Int16"            => "SMALLINT",
+      "Bytes"            => "BYTEA",
+      "Date"             => "DATE",
+      "JSON::Any"        => "JSONB",
+      "BigDecimal"       => "NUMERIC",
+      "Mica::Decimal128" => "NUMERIC",
+      "Mica::Money"      => "NUMERIC",
     }
 
     SQLITE = {
-      "Int8"       => "INTEGER",
-      "Int16"      => "INTEGER",
-      "Bytes"      => "BLOB",
-      "Date"       => "DATE",
-      "JSON::Any"  => "TEXT",
-      "BigDecimal" => "NUMERIC",
+      "Int8"             => "INTEGER",
+      "Int16"            => "INTEGER",
+      "Bytes"            => "BLOB",
+      "Date"             => "DATE",
+      "JSON::Any"        => "TEXT",
+      "BigDecimal"       => "NUMERIC",
+      "Mica::Decimal128" => "INTEGER",
+      "Mica::Money"      => "INTEGER",
     }
 
     MYSQL = {
-      "Int8"       => "TINYINT",
-      "Int16"      => "SMALLINT",
-      "Bytes"      => "BLOB",
-      "Date"       => "DATE",
-      "JSON::Any"  => "JSON",
-      "BigDecimal" => "DECIMAL",
+      "Int8"             => "TINYINT",
+      "Int16"            => "SMALLINT",
+      "Bytes"            => "BLOB",
+      "Date"             => "DATE",
+      "JSON::Any"        => "JSON",
+      "BigDecimal"       => "DECIMAL",
+      "Mica::Decimal128" => "DECIMAL",
+      "Mica::Money"      => "DECIMAL",
     }
 
     # Returns the native type for the Crystal type named *key*, or nil.
@@ -139,6 +146,19 @@ module Grant::Schema
       in .pg?     then PG
       in .mysql?  then MYSQL
       in .sqlite? then SQLITE
+      end
+    end
+
+    # The column type of a `Grant::Decimal128` or `Grant::Money` amount:
+    # `NUMERIC(p, s)` on PostgreSQL, `DECIMAL(p, s)` on MySQL, and on SQLite
+    # `INTEGER` (the coefficient at scale *s*) when *precision* is at most 18,
+    # `TEXT` (the plain decimal at scale *s*) above. SQLite's NUMERIC keeps
+    # only about 15 significant digits, so neither form uses it.
+    def self.exact_decimal_type(dialect : Dialect, precision : Int32, scale : Int32) : String
+      case dialect
+      in .pg?     then "NUMERIC(#{precision}, #{scale})"
+      in .mysql?  then "DECIMAL(#{precision}, #{scale})"
+      in .sqlite? then precision <= 18 ? "INTEGER" : "TEXT"
       end
     end
 
@@ -156,8 +176,10 @@ module Grant::Schema
         else
           base
         end
+      when "Mica::Decimal128", "Mica::Money"
+        exact_decimal_type(dialect, precision || 18, scale || 4)
       when "Time"
-        precision && !dialect.sqlite? ? "#{base.sub(/\(\d+\)/, "")}(#{precision})" : base
+        precision && !dialect.sqlite? ? "#{Grant::TextMatching.remove_parenthesized_number(base)}(#{precision})" : base
       when "Int8", "Int16", "Int32", "Int64"
         limit ? integer_type(dialect, limit) : base
       when "Bytes"
@@ -220,7 +242,7 @@ module Grant::Schema
       array = dialect.pg? && name.ends_with?("[]")
       name = name.rchop("[]") if array
       return "Bool" if dialect.mysql? && name.delete(' ') == "tinyint(1)"
-      name = name.sub(/\s*\(.*\)/, "").strip
+      name = Grant::TextMatching.remove_parenthesized_suffix(name).strip
       table = case dialect
               in .pg?     then CRYSTAL_PG
               in .mysql?  then CRYSTAL_MYSQL

@@ -1,5 +1,5 @@
 require "../grant"
-require "big"
+require "../grant/strict_annotations"
 require "db"
 require "colorize"
 require "../grant/error_taxonomy"
@@ -66,11 +66,22 @@ abstract class Grant::Adapter::Base
     values.map { |value| normalize_bind_value(value) }
   end
 
+  # Whether *value* is a `Grant::Decimal128`, `Grant::Money` or
+  # `Grant::StoredDecimal`, which every adapter binds in its own exact form.
+  protected def exact_decimal_value?(value) : Bool
+    value.is_a?(Grant::StoredDecimal) || value.is_a?(Grant::Decimal128) || value.is_a?(Grant::Money)
+  end
+
   # True for a value `normalize_bind_value` converts. An adapter that converts
   # more types overrides this and adds them to `super`. Every adapter converts
-  # `BigDecimal`, `Int8` and `Int16` (see `Grant::Converters::Decimal`).
+  # `Int8` and `Int16`, and `BigDecimal` when its support is compiled in (see
+  # `Grant::Converters::Decimal`).
   protected def bind_value_needs_normalization?(value) : Bool
-    value.is_a?(::BigDecimal) || value.is_a?(::Int8) || value.is_a?(::Int16)
+    {% if Grant::BIG_DECIMAL_SUPPORT %}
+      value.is_a?(::BigDecimal) || value.is_a?(::Int8) || value.is_a?(::Int16) || exact_decimal_value?(value)
+    {% else %}
+      value.is_a?(::Int8) || value.is_a?(::Int16) || exact_decimal_value?(value)
+    {% end %}
   end
 
   # The INSERT statements built so far, by table and column list. A model
@@ -143,6 +154,14 @@ abstract class Grant::Adapter::Base
     true
   end
 
+  # The URL handed to crystal-db. An adapter whose driver lives inside Grant
+  # overrides this with a scheme only that driver registers, so the connection
+  # keeps Grant's driver when the app also loads a public shard that claims
+  # the same `postgres` or `sqlite3` scheme.
+  protected def driver_url : String
+    @url
+  end
+
   # The connection pool, opened on first use.
   def database : DB::Database
     @_database || open_database
@@ -151,7 +170,7 @@ abstract class Grant::Adapter::Base
   private def open_database : DB::Database
     @database_mutex.synchronize do
       @_database ||= begin
-        opened = DB.open(@url)
+        opened = DB.open(driver_url)
         limit = @statement_limit
         opened.setup_connection(&.statement_cache_limit=(limit)) if limit > 0
         opened
@@ -321,58 +340,45 @@ abstract class Grant::Adapter::Base
   # statement is timed and published once the block ends (also when it raised).
   # *name* labels the event, usually with the model that issued the statement.
   def open(sql : String? = nil, binds = nil, name : String? = nil, &)
-    if sql && Grant::Notifications.subscribed?(Grant::Events::SQL)
-      started = Time.instant # ameba:disable Lint/UselessAssign (read in the ensure below)
-      begin
-        return open_routed(sql, binds) { |conn| yield conn }
-      ensure
-        Grant::Notifications.publish_sql(self, sql, binds, Time.instant - started, name)
-        Grant::QueryCache.invalidate! unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
-      end
-    end
-
+    started = (sql && Grant::Notifications.subscribed?(Grant::Events::SQL)) ? Time.instant : nil
     begin
       open_routed(sql, binds) { |conn| yield conn }
     ensure
+      if started && sql
+        Grant::Notifications.publish_sql(self, sql, binds, Time.instant - started, name)
+      end
       # Anything but a plain read may have changed data, so query caches drop
       # their entries (also for a write made on another connection).
       Grant::QueryCache.invalidate! unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
     end
   end
 
+  # Runs a read query on a routed connection and hands the `DB::ResultSet` to
+  # *reader*. Typed once so `Grant::Query::Executor::List(Model)` does not
+  # inline `open` and connection-pool checkout per model.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def run_query(sql : String, binds : Array(Grant::Columns::Type), name : String?, reader : DB::ResultSet -> Nil) : Nil
+    normalized = normalize_bind_values(binds)
+    open(sql, binds, name) do |db|
+      db.query(sql, args: normalized) do |record_set|
+        reader.call(record_set)
+      end
+    end
+  end
+
   private def open_routed(sql : String?, binds, &)
-    # A schema-tenant block owns one pool connection for its lifetime. Check it
-    # before transaction routing so a model on another adapter cannot bypass
-    # the tenant context merely because that adapter already has a transaction.
-    if schema_conn = Grant::SchemaTenant.current_connection?(self)
+    # Check schema-tenant first (owns one pool connection for its lifetime),
+    # then an open transaction started by this adapter, then a `#with_connection`
+    # pin — preserving exact precedence without duplicating the caller's block.
+    if owned_conn = Grant::SchemaTenant.current_connection?(self) ||
+                    Grant::Transaction.current_connection?(self) ||
+                    pinned_connection?
       begin
-        return yield schema_conn
+        return yield owned_conn
       rescue ex : ::Exception
-        raise translate_exception(ex, sql || schema_conn.grant_last_sql, binds)
-      end
-    end
-
-    # If the current fiber has an open transaction THAT THIS ADAPTER started,
-    # reuse that connection so all DML issued inside the transaction block runs
-    # on the same connection as BEGIN/COMMIT — making the transaction truly
-    # atomic.  DML through a different adapter (multi-database setups) is not
-    # part of this transaction and checks out from its own pool.
-    if tx_conn = Grant::Transaction.current_connection?(self)
-      begin
-        return yield tx_conn
-      rescue ex : ::Exception
-        raise translate_exception(ex, sql || tx_conn.grant_last_sql, binds)
-      end
-    end
-
-    # A connection pinned by `#with_connection` serves every statement of its
-    # block, so session state such as temp tables or advisory locks survives
-    # from one statement to the next.
-    if pinned = pinned_connection?
-      begin
-        return yield pinned
-      rescue ex : ::Exception
-        raise translate_exception(ex, sql || pinned.grant_last_sql, binds)
+        raise translate_exception(ex, sql || owned_conn.grant_last_sql, binds)
       end
     end
 
@@ -441,7 +447,7 @@ abstract class Grant::Adapter::Base
     rescue IO::Error
       raise ::DB::ConnectionLost.new(connection)
     rescue ex : ::Exception
-      if ex.message =~ /client was disconnected/
+      if ex.message.try(&.includes?("client was disconnected"))
         raise ::DB::ConnectionLost.new(connection)
       elsif sql.nil?
         # A caller that passed no SQL still gets the statement that failed.
@@ -871,7 +877,7 @@ abstract class Grant::Adapter::Base
   end
 
   private def shift_parameter_placeholders(clause : String, offset : Int32) : String
-    clause.gsub(/\$(\d+)/) do |match|
+    Grant::TextMatching.replace_numbered_placeholders(clause) do |match|
       "$#{match[1..].to_i + offset}"
     end
   end
@@ -954,10 +960,10 @@ abstract class Grant::Adapter::Base
   end
 
   private def colorize(query : String, params, elapsed_time : Float64) : String
-    q = query.to_s.split(/([a-zA-Z0-9_$']+)/).map do |word|
+    q = Grant::TextMatching.split_sql_words(query.to_s).map do |word|
       if SQL_KEYWORDS.includes?(word.upcase)
         word.colorize.bold.blue.to_s
-      elsif !word.starts_with?('$') && word =~ /\d+/
+      elsif !word.starts_with?('$') && Grant::TextMatching.contains_digit?(word)
         word.colorize.light_red
       elsif word.starts_with?('\'') && word.ends_with?('\'')
         word.colorize(Colorize::Color256.new(193))

@@ -1,3 +1,5 @@
+require "../strict_annotations"
+
 # Helpers used when named scopes create their model-specific relation subtype.
 class Grant::Query::Builder(Model)
   # Copies query state into a different Builder subtype for the same model.
@@ -28,6 +30,7 @@ class Grant::Query::Builder(Model)
   # Merge a plain Builder returned by a scope without requiring the caller's
   # receiver to have the same concrete Builder subtype. Mutates the receiver;
   # callers pass a relation they own (a copy or a fresh one).
+  @[TypeOnce]
   def merge_builder(other : Grant::Query::Builder(Model)) : self
     # Same rules as `merge`: an equality on a column the other relation also
     # constrains replaces ours, and its ORDER BY is appended.

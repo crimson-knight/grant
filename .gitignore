@@ -13,4 +13,17 @@
 # Ignore bin because they will be build with shards install
 bin
 .env
+.env.*
+!.env.example
+.envrc
 .luna/
+*.db.grant-lock-*
+
+# AI docs that shards-alpha installs from dependencies on every install.
+# Grant's own skills in .claude/skills/ stay tracked.
+/.claude/skills/*--docs/
+/.claude/.ai-docs-info.yml
+
+# Minecart (shards-alpha) writes a local audit log here that records who ran
+# each install, so it stays out of the repository.
+/.minecart/

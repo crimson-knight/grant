@@ -1,3 +1,4 @@
+require "./strict_annotations"
 require "./validator_info"
 require "./error"
 require "./errors"
@@ -36,6 +37,7 @@ abstract class Grant::Validator
   # # inside LimitValidator#validate
   # options[:limit] # => 100
   # ```
+  @[TypeOnce]
   def options : Grant::Error::Options
     @validator_options ||= Grant::Error::Options.new
   end
@@ -50,6 +52,7 @@ abstract class Grant::Validator
   end
 
   # :nodoc:
+  @[TypeOnce]
   def __assign_options(options : Grant::Error::Options) : Nil
     @validator_options = options
   end
@@ -86,6 +89,7 @@ abstract class Grant::TypedValidator(T) < Grant::Validator
   abstract def validate(record : T)
 
   # :nodoc:
+  @[Override]
   def validate(record)
     validate(record.as(T))
   end
@@ -119,6 +123,7 @@ abstract class Grant::EachValidator < Grant::Validator
 
   # Runs `validate_each` for each configured attribute. Subclasses normally
   # use this through `validates_with PresenceEachValidator, :a, :b`.
+  @[Override]
   def validate(record)
     @attributes.each do |attribute|
       validate_each(record, attribute, record_attribute(record, attribute))
@@ -190,6 +195,7 @@ module Grant::Validators
   # record.errors.full_messages # => ["Name can't be blank"]
   # record.errors.add(:base, "Something went wrong")
   # ```
+  @[TypeOnce]
   def errors : Errors
     @errors ||= Errors.new(self)
   end
@@ -216,13 +222,23 @@ module Grant::Validators
       # backslash so it evaluates at each subclass's `inherited` expansion.
       @@validators = Array({field: String, message: Grant::Error::Message, block: Proc(Grant::Base, Bool), contexts: Array(Symbol), code: Symbol?, strict: Proc(String, Exception) | Nil, details: Grant::Error::Options?, info: Grant::ValidatorInfo}).new
 
+      # The validation phase of `#valid?`, defined on every model so the
+      # `around_validation` chain expands for that model. `#valid?` is typed
+      # once and reaches each model's chain through this method.
+      disable_grant_docs? def __run_validation_phase(active_contexts : Array(Symbol)) : Nil
+        __run_around_validation do
+          __validate_inside_around_validation(active_contexts)
+        end
+        nil
+      end
+
       \{% if @type.superclass.id == "Grant::Base" %}
       disable_grant_docs? def self.__validators_for_validation
         @@validators
       end
       \{% else %}
       disable_grant_docs? def self.__validators_for_validation
-        \{{@type.superclass}}.__validators_for_validation + @@validators
+        ::\{{@type.superclass}}.__validators_for_validation + @@validators
       end
       \{% end %}
 
@@ -231,7 +247,7 @@ module Grant::Validators
       # still appending to its parent's class variable, producing incompatible
       # Proc types and registering the validator on the wrong class.
       disable_grant_docs? def self.__add_validator(field : (Symbol | String), message : String | Symbol | Proc(self, Grant::Error::Options, String) | Nil, block : self -> Bool, context : Symbol | Array(Symbol) = :save, code : Symbol? = nil, strict : Proc(String, Exception) | Nil = nil, kind : Symbol = :custom, details : Grant::Error::Options? = nil, info_options : Grant::Error::Options? = nil, conditional : Bool = false)
-        wrapped_block = ->(record : Grant::Base) { block.call(record.as(\{{@type}})) }
+        wrapped_block = ->(record : Grant::Base) { block.call(record.as(::\{{@type}})) }
         contexts = context.is_a?(Array) ? context : [context]
         info = Grant::ValidatorInfo.new(kind, field.to_s, info_options || Grant::Error::Options.new, contexts, conditional)
         @@validators << {field: field.to_s, message: Grant::Error.wrap_message(message), block: wrapped_block, contexts: contexts, code: code, strict: strict, details: details, info: info}
@@ -480,7 +496,9 @@ module Grant::Validators
     {% end %}
   end
 
-  # Validates format using regular expressions.
+  # Validates format using regular expressions. Regex support is opt-in:
+  # `require "grant/regex"` after `require "grant"`, before the models that
+  # use it. `validates_email` and `validates_url` need no opt-in.
   #
   # - `with:` — a Regex that the value must match
   # - `without:` — a Regex that the value must NOT match
@@ -488,6 +506,9 @@ module Grant::Validators
   #   `if:` / `unless:`, `on:`, `strict:`
   #
   # ```
+  # require "grant"
+  # require "grant/regex"
+  #
   # validates_format_of :phone, with: /\A\d{3}-\d{3}-\d{4}\z/
   # validates_format_of :username, :nickname, without: /\A(admin|root)\z/, message: "is reserved"
   # ```
@@ -497,19 +518,22 @@ module Grant::Validators
       without_pattern = options[:without]
       message = options[:message]
     %}
+    {% unless parse_type("Grant::Validators::FormatMatching").resolve? %}
+      {% raise "validates_format_of matches a Regex, which is opt-in: add `require \"grant/regex\"` after `require \"grant\"`" %}
+    {% end %}
 
     {% for field in fields %}
       __rule({{field}}, "", :invalid, kind: :format, {{options.double_splat}}) do
         string_value = value.to_s
 
         {% if with_pattern %}
-          unless string_value.matches?({{with_pattern}})
+          unless ::Grant::Validators::FormatMatching.matches?(string_value, {{with_pattern}})
             record.errors.add({{field.id.stringify}}, :invalid, message: Grant::Error.wrap_message({{message}}), value: value)
             next false
           end
         {% end %}
         {% if without_pattern %}
-          if string_value.matches?({{without_pattern}})
+          if ::Grant::Validators::FormatMatching.matches?(string_value, {{without_pattern}})
             record.errors.add({{field.id.stringify}}, :invalid, message: Grant::Error.wrap_message({{message}}), value: value)
             next false
           end
@@ -897,28 +921,46 @@ module Grant::Validators
     {% end %}
   end
 
-  # Validates that a field is a valid email address using
-  # `Grant::Validators::BuiltIn::CommonFormats::EMAIL_REGEX`. Takes the same
-  # options as `validates_format_of` (except `with:`).
+  # Validates that a field is a valid email address with
+  # `Grant::Validators::BuiltIn::CommonFormats.email?`. Takes the same options
+  # as `validates_format_of` (except `with:` and `without:`) and needs no
+  # Regex opt-in.
   #
   # ```
   # validates_email :email
   # validates_email :email, :contact_email, message: "must be a valid email"
   # ```
   macro validates_email(*fields, **options)
-    validates_format_of({{fields.splat}}, with: Grant::Validators::BuiltIn::CommonFormats::EMAIL_REGEX, message: {{options[:message] || :invalid_email}}, {% for k, v in options %}{% unless k.stringify == "message" %}{{k.id}}: {{v}}, {% end %}{% end %})
+    __validates_common_format(email, :invalid_email, {{fields.splat}}, {{options.double_splat}})
   end
 
-  # Validates that a field is a valid URL using
-  # `Grant::Validators::BuiltIn::CommonFormats::URL_REGEX`. Takes the same
-  # options as `validates_format_of` (except `with:`).
+  # Validates that a field is a valid `http`/`https` URL with
+  # `Grant::Validators::BuiltIn::CommonFormats.url?`. Takes the same options
+  # as `validates_format_of` (except `with:` and `without:`) and needs no
+  # Regex opt-in.
   #
   # ```
   # validates_url :website
   # validates_url :homepage, message: "must be a valid URL"
   # ```
   macro validates_url(*fields, **options)
-    validates_format_of({{fields.splat}}, with: Grant::Validators::BuiltIn::CommonFormats::URL_REGEX, message: {{options[:message] || :invalid_url}}, {% for k, v in options %}{% unless k.stringify == "message" %}{{k.id}}: {{v}}, {% end %}{% end %})
+    __validates_common_format(url, :invalid_url, {{fields.splat}}, {{options.double_splat}})
+  end
+
+  # :nodoc:
+  # One rule per field that checks `CommonFormats.<format>?`, recorded as a
+  # `:format` validation like `validates_format_of`.
+  macro __validates_common_format(format, default_message, *fields, **options)
+    {% message = options[:message] || default_message %}
+    {% for field in fields %}
+      __rule({{field}}, "", :invalid, kind: :format, format: {{format.id.symbolize}}, message: {{message}}, {% for key, value in options %}{% unless key.stringify == "message" %}{{key.id}}: {{value}}, {% end %}{% end %}) do
+        unless ::Grant::Validators::BuiltIn::CommonFormats.{{format.id}}?(value.to_s)
+          record.errors.add({{field.id.stringify}}, :invalid, message: Grant::Error.wrap_message({{message}}), value: value)
+          next false
+        end
+        true
+      end
+    {% end %}
   end
 
   # AR-style unified validation macro.
@@ -1020,7 +1062,7 @@ module Grant::Validators
   # record.valid?(context: :update) # keyword form
   # record.valid?(context: [:create, :publish])
   # ```
-  def valid?(skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil)
+  def valid?(skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
     # A value that could not be converted to its column's type was recorded
     # as a `ConversionError`. It fails validation, unless a numericality
     # validator on that attribute takes it over and reports `:not_a_number`
@@ -1043,43 +1085,7 @@ module Grant::Validators
       # (before_validation -> validators -> after_validation), matching AR
       # semantics. If an around_validation callback fails to call its
       # continuation, the validation phase is halted (no validators run).
-      __run_around_validation do
-        # Run before_validation callbacks
-        before_validation if responds_to?(:before_validation)
-
-        run_all = active_contexts.includes?(:save)
-        self.class.__validators_for_validation.each do |validator|
-          unless run_all
-            validator_contexts = validator[:contexts]
-            # No `on:` (stored as :save) always runs; otherwise a context must match
-            next unless validator_contexts.includes?(:save) || validator_contexts.any? { |candidate| active_contexts.includes?(candidate) }
-          end
-
-          errors_before = errors.size
-          unless validator[:block].call(self)
-            message = validator[:message]
-            failure = Error.new(validator[:field], message, validator[:code], options: validator[:details], base: self)
-            # Validators that add their own errors (`validates_with`,
-            # `validates_each`, `validate :method`) carry an empty message.
-            own_errors = message.is_a?(String) && message.empty?
-            strict_factory = validator[:strict]
-            if strict_factory
-              # ActiveRecord raises on the first error a validator adds.
-              added = errors.objects[errors_before]?
-              text = own_errors && added ? added.to_s : failure.to_s
-              # The raised exception carries the failure; the errors the
-              # validator recorded on the way do not stay behind.
-              errors.truncate_to(errors_before)
-              raise strict_factory.call(text)
-            end
-            # They need no placeholder next to the errors they already recorded.
-            errors << failure unless own_errors && errors.size > errors_before
-          end
-        end
-
-        # Run after_validation callbacks
-        after_validation if responds_to?(:after_validation)
-      end
+      __run_validation_phase(active_contexts)
     ensure
       @validation_contexts = previous_contexts
       # Reset the flag
@@ -1089,8 +1095,52 @@ module Grant::Validators
     errors.empty?
   end
 
+  # Runs `before_validation`, the validators of *active_contexts* and
+  # `after_validation`: the part of the validation phase that
+  # `around_validation` wraps (see `__run_validation_phase`, which each model
+  # defines).
+  #
+  # :nodoc:
+  def __validate_inside_around_validation(active_contexts : Array(Symbol)) : Nil
+    # Run before_validation callbacks
+    before_validation if responds_to?(:before_validation)
+
+    run_all = active_contexts.includes?(:save)
+    self.class.__validators_for_validation.each do |validator|
+      unless run_all
+        validator_contexts = validator[:contexts]
+        # No `on:` (stored as :save) always runs; otherwise a context must match
+        next unless validator_contexts.includes?(:save) || validator_contexts.any? { |candidate| active_contexts.includes?(candidate) }
+      end
+
+      errors_before = errors.size
+      unless validator[:block].call(self)
+        message = validator[:message]
+        failure = Error.new(validator[:field], message, validator[:code], options: validator[:details], base: self)
+        # Validators that add their own errors (`validates_with`,
+        # `validates_each`, `validate :method`) carry an empty message.
+        own_errors = message.is_a?(String) && message.empty?
+        strict_factory = validator[:strict]
+        if strict_factory
+          # ActiveRecord raises on the first error a validator adds.
+          added = errors.objects[errors_before]?
+          text = own_errors && added ? added.to_s : failure.to_s
+          # The raised exception carries the failure; the errors the
+          # validator recorded on the way do not stay behind.
+          errors.truncate_to(errors_before)
+          raise strict_factory.call(text)
+        end
+        # They need no placeholder next to the errors they already recorded.
+        errors << failure unless own_errors && errors.size > errors_before
+      end
+    end
+
+    # Run after_validation callbacks
+    after_validation if responds_to?(:after_validation)
+  end
+
   # Positional form: `record.valid?(:publish)`.
-  def valid?(context : Symbol | Array(Symbol))
+  def valid?(context : Symbol | Array(Symbol)) : Bool
     valid?(context: context)
   end
 
@@ -1134,6 +1184,7 @@ module Grant::Validators
   # `:create` for a new record and `:update` for a persisted one.
   #
   # :nodoc:
+  @[TypeOnce]
   def __active_validation_contexts(context : (Symbol | Array(Symbol))?) : Array(Symbol)
     if context.is_a?(Array)
       context
@@ -1155,6 +1206,7 @@ module Grant::Validators
   # numericality validator can report it. Called by mass assignment.
   #
   # :nodoc:
+  @[TypeOnce]
   def __record_unconvertible_input(attribute : String, raw : Grant::Columns::Type) : Nil
     capture_before_type_cast(attribute, raw)
     inputs = @unconvertible_inputs ||= {} of String => Grant::Columns::Type
@@ -1165,6 +1217,7 @@ module Grant::Validators
   # and no typed write has replaced it since; nil otherwise.
   #
   # :nodoc:
+  @[TypeOnce]
   def __unconvertible_input(attribute : String) : Grant::Columns::Type?
     inputs = @unconvertible_inputs
     return if inputs.nil?
@@ -1180,6 +1233,7 @@ module Grant::Validators
   # context, and the raw input is still known.
   #
   # :nodoc:
+  @[TypeOnce]
   def __numericality_claims_conversion_errors?(context : (Symbol | Array(Symbol))?) : Bool
     contexts = __active_validation_contexts(context)
     run_all = contexts.includes?(:save)
@@ -1198,12 +1252,14 @@ module Grant::Validators
   # The context validation is currently running in (the first one when several
   # are active), or nil outside a validation run. Custom validators and
   # validation callbacks can branch on it.
+  @[TypeOnce]
   def validation_context : Symbol?
     contexts = @validation_contexts
     contexts ? contexts.first? : nil
   end
 
   # Every context validation is currently running in; empty outside a run.
+  @[TypeOnce]
   def validation_contexts : Array(Symbol)
     @validation_contexts || [] of Symbol
   end
@@ -1212,6 +1268,7 @@ module Grant::Validators
   # `before_validation` / `after_validation` callbacks.
   #
   # :nodoc:
+  @[TypeOnce]
   def __in_validation_context?(context : Symbol) : Bool
     contexts = @validation_contexts
     contexts ? contexts.includes?(context) : false

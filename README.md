@@ -29,6 +29,97 @@ This project is to provide an ORM in Crystal using the Active Record pattern.
 Crystal 1.19.0 or newer (below 2.0). `shard.yml` declares the minimum, and CI
 proves it on every pull request; see [docs/RELEASING.md](docs/RELEASING.md).
 
+## Regex support is opt-in
+
+Grant's default path (model definition, columns, attributes, associations,
+querying, saving, validating, logging, and the SQLite and PostgreSQL adapters)
+uses hand-written text checks, so an app built on it links no PCRE2. Features
+whose purpose is a regular expression load only when you ask for them:
+
+```crystal
+require "grant"
+require "grant/adapter/sqlite"
+require "grant/regex" # after grant, before the models that use it
+```
+
+`require "grant/regex"` turns on:
+
+- `validates_format_of` (and `validates :field, format: /.../`)
+- Regex entries in `filter_attributes` and `Grant.settings.filter_attributes`
+- the `REGEXP` SQL operator on SQLite connections
+- `Grant::Validators::BuiltIn::CommonFormats::EMAIL_REGEX` and `URL_REGEX`
+
+Without it, `validates_format_of` and a Regex `filter_attributes` stop at
+compile time with a message naming the require, and SQLite reports
+`no such function: REGEXP`. `validates_email` and `validates_url` need no
+opt-in. `scripts/check_pcre2_linkage.rb` builds probe apps and checks that
+their binaries link no PCRE2.
+
+## BigDecimal support is opt-in
+
+Grant's default path requires Crystal's `big` nowhere, so an app without
+decimal columns links no GMP. BigDecimal support loads only when you ask for
+it, before `grant`:
+
+```crystal
+require "grant/big_decimal" # before grant
+require "grant"
+require "grant/adapter/sqlite"
+```
+
+`require "grant/big_decimal"` turns on:
+
+- `column price : BigDecimal` (with `precision:` and `scale:`)
+- `BigDecimal` values in queries, mass assignment and dirty tracking
+  (`Grant::Columns::Type`), and as column defaults in schema statements
+- exact `BigDecimal` sums: `sum(:price)` on a decimal column or expression,
+  and `sum(:price, as: BigDecimal)`
+
+The column value types are fixed as Grant loads, which is why the require
+comes first; `Grant::BIG_DECIMAL_SUPPORT` tells which way an app was built. An
+app that already requires `big` before `grant` has the support without this
+file. Without it, a `BigDecimal` column and `sum(as: BigDecimal)` stop at
+compile time with a message naming the require, and the sum of an expression
+or joined column is an `Int64` when it is a whole number in range and a
+`Float64` otherwise. `scripts/check_gmp_linkage.rb` builds probe apps and
+checks that their binaries link no GMP.
+
+## No libz with `-Dwithout_zlib`
+
+Grant compresses encrypted attributes (`compress: true`) and computes CRC-32
+with the deflate component of the [Mica](https://github.com/amberframework/mica)
+shard, written in Crystal, so it calls no libz. An app built with
+`crystal build -Dwithout_zlib` links no libz;
+`scripts/check_zlib_linkage.rb` builds probe apps that way and checks their
+binaries.
+
+## SQLite on Grant's own engine (no libsqlite3)
+
+Grant includes a SQLite engine written in Crystal (`Grant::SQLiteEngine`). It
+reads and writes ordinary SQLite database files (rollback journal and WAL,
+with the C library's file format and locks), so a database it writes opens in
+the `sqlite3` tool and passes `PRAGMA integrity_check`, and a database the C
+library wrote opens in Grant. It runs the SQL Grant, micrate and the Amber CLI
+emit, with SQLite 3.51.0's results, messages and result codes; a construct it
+leaves out (window functions, RIGHT and FULL joins, `CREATE TABLE ... AS SELECT`, triggers, virtual tables, `load_extension`) raises
+`Grant::SQLiteEngine::UnsupportedSQL` naming it.
+
+To run an app on the engine and link no C SQLite library, require the adapter
+this way:
+
+```crystal
+require "grant"
+require "grant/adapter/sqlite/grant_engine"
+```
+
+`Grant.settings.sqlite_engine` then starts at `:grant`. `require
+"grant/adapter/sqlite"` alone compiles only the C library, and setting
+`:grant` there raises an `ArgumentError` naming the require. An app that
+requires both keeps both engines with the C library as the default; there
+`Grant.settings.sqlite_engine = :grant` (in `config/initializers/grant.cr`)
+moves it onto the engine while keeping the C library one setting away. `scripts/check_sqlite3_linkage.rb` builds
+probe apps both ways and checks their binaries.
+
 ## Comprehensive Feature Examples
 
 Here are 3 example models that demonstrate every feature available in Grant:
@@ -309,6 +400,8 @@ end
 ### Example 3: Product Model (Advanced Features & Sharding)
 
 ```crystal
+require "grant/regex" # for validates_format_of below
+
 class Product < Grant::Base
   # Sharding configuration
   connection :products_shard
@@ -576,11 +669,12 @@ Each model showcases different aspects while remaining realistic examples of how
 
 ## Contributing
 
-1. Fork it ( https://github.com/amberframework/grant/fork )
+1. Fork it ( https://github.com/crimson-knight/grant/fork )
 2. Create your feature branch (git checkout -b my-new-feature)
 3. Commit your changes (git commit -am 'Add some feature')
-4. Push to the branch (git push origin my-new-feature)
-5. Create a new Pull Request
+4. Check that the change is amber-lsp lint clean ([CONTRIBUTING.md, Lint](CONTRIBUTING.md#lint))
+5. Push to the branch (git push origin my-new-feature)
+6. Create a new Pull Request
 
 ## Running the specs
 
@@ -606,6 +700,25 @@ CRYSTAL_CACHE_DIR=$PWD/.crystal-cache CURRENT_ADAPTER=mysql MYSQL_DATABASE_URL=m
 
 `make mysql-spec` starts MySQL 8 and runs the same full suite.
 
+### On PostgreSQL and MySQL servers that other work shares
+
+`scripts/shared_server_specs.rb` runs the specs against servers that are already running and used by other work too (the Mac Studio's, for one). Each run gets its own login and database, named `grant_spec_<job>_<start time>_<random>` (32 characters, MySQL's user name limit): `<job>` is the first 6 hex digits of the SHA-256 of the cluster-pool job id, whose full text is stored as the comment on the run's login (and, on PostgreSQL, its database; MySQL has no database comments); the start time is in seconds, base 36; and 6 random base-36 characters keep two runs started in the same second apart. The specs put that name in front of every further database they create. When the run ends, passed, failed, or stopped by INT, TERM or HUP, the script drops the run's databases and login. The spec command runs in the script's own process group, so cluster-pool's TERM and KILL reach it; a command still running 15 s after a stop signal is killed, so the drop finishes before the pool's KILL. A run stopped by KILL is dropped by the next run's sweep of runs older than `GRANT_SHARED_DB_MAX_AGE` (default 12h), or at once with `scripts/shared_server_specs.rb cleanup <name>`. The script drops only names of exactly that form, quoted as identifiers; any other name a server returns is reported and left alone.
+
+It reads an admin login per server from the environment, set from the AgentC Secret Broker or CI secrets and never from a file in the repository:
+
+- `GRANT_PG_ADMIN_URL=postgres://USER:PASSWORD@HOST:5432/postgres`: a role with `CREATEROLE` and `CREATEDB`.
+- `GRANT_MYSQL_ADMIN_URL=mysql://USER:PASSWORD@HOST:3306`: a user with `CREATE USER`, `SELECT` on `mysql.user`, and `ALL PRIVILEGES ... WITH GRANT OPTION` on `` `grant\_spec\_%`.* `` (MySQL 8.0.21 or later).
+
+An admin that logs in over a local socket without a password names the socket in the URL (`postgres://USER@localhost:5432/postgres?host=/tmp`, `mysql://USER@localhost:3306?socket=/tmp/mysql.sock`); the run's own login still connects over TCP with its password.
+
+```sh
+PATH="$(brew --prefix postgresql@17)/bin:$PATH" CRYSTAL=crystal-alpha \
+  scripts/shared_server_specs.rb run -- scripts/spec-groups.sh pg mysql
+scripts/shared_server_specs.rb list    # runs of ours still on the servers
+```
+
+`ruby scripts/shared_server_specs_test.rb` checks the naming rules and the refusal of hostile names everywhere (CI runs it), and on each server whose admin login is set the cleanup after a passing, failing and TERM-stopped run, a command that ignores TERM, a run killed with its process group and then swept, and a run whose name is already taken.
+
 ## Running tests
 Grant uses Crystal's built in test framework. The tests can be run either within a [dockerized testing environment](#docker-setup) or [locally](#local-setup). 
 
@@ -622,10 +735,10 @@ We are testing against multiple databases so you have to specify which docker-co
 After you have docker installed do the following to run tests:
 #### Environment variable setup
 ##### Option 1
-Export `.env` with `$ source ./export.sh` or `$ source .env`.
+Copy `.env.example` to `.env` (which git ignores), fill in your values, then export it with `$ source ./export.sh` or `$ source .env`.
 
 ##### Option 2
-Modify the `.env` file that docker-compose loads by default. The `.env` file can either be copied to the same directory as the docker-compose.{database_type}.yml files or passed as an option to the docker-compose commands `--env-file ./foo/.env`.
+Copy `.env.example` to `.env` and modify it; docker-compose loads `.env` by default. The `.env` file can either be copied to the same directory as the docker-compose.{database_type}.yml files or passed as an option to the docker-compose commands `--env-file ./foo/.env`.
 
 #### First run
 > Replace "{database_type}" with "mysql" or "pg" or "sqlite". 
@@ -658,7 +771,7 @@ To run the specs for each database adapter use `./spec/run_all_specs.sh`.    Thi
 If you'd like to test without docker you can do so by following the instructions below:
 
 1. Install dependencies with `$ shards install `
-2. Update .env to use appropriate ENV variables, or create appropriate databases.
+2. Copy `.env.example` to `.env` and update it with appropriate ENV variables, or create appropriate databases.
 3. Setup databases:
 
 #### PostgreSQL

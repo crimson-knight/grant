@@ -1,0 +1,524 @@
+module Grant::SQLiteEngine::Query
+  # A SAVEPOINT on the session's stack: its name, the pager's savepoint
+  # depth for it, and the deferred foreign key count when it opened.
+  record SavepointMark, savepoint_name : String, depth : Int32, deferred_violations : Int64
+
+  class Session
+    # PRAGMA foreign_keys (off by default, as C's default build).
+    property? foreign_keys = false
+    # PRAGMA defer_foreign_keys: immediate constraints count as deferred.
+    property? defer_foreign_keys = false
+    # Deferred FOREIGN KEY violations of the open transaction
+    # (db->nDeferredCons), checked at COMMIT.
+    property deferred_violations = 0_i64
+    # PRAGMA busy_timeout, in milliseconds.
+    property busy_timeout = 0
+    # The values the PRAGMAs the engine accepts without acting on report.
+    getter pragma_values = {} of String => Value
+
+    # PRAGMA writable_schema is on: C then lets statements write
+    # sqlite_schema rows, which the engine does not do.
+    def writable_schema? : Bool
+      @pragma_values["writable_schema"]? == 1_i64
+    end
+
+    # True between BEGIN (or a SAVEPOINT outside a transaction) and the
+    # COMMIT or ROLLBACK that ends it.
+    getter? in_transaction = false
+    getter list_of_savepoints = [] of SavepointMark
+    # The transaction was opened by SAVEPOINT, so releasing its outermost
+    # savepoint commits it.
+    @opened_by_savepoint = false
+
+    @write_tables = {} of String => WriteTable?
+    @child_tables : Hash(String, Array(String))? = nil
+
+    def reset_schema : Nil
+      previous_def
+      @write_tables.clear
+      @child_tables = nil
+      @database.forget_layouts
+      each_secondary_database(&.forget_layouts)
+    end
+
+    # The rules for writing rows of *name*, or nil when there is no such
+    # table.
+    def write_table(name : String, schema : String? = nil) : WriteTable?
+      info = table(name, schema)
+      return unless info
+      key = "#{schema.try(&.downcase)}\0#{name.downcase}"
+      cached = @write_tables[key]?
+      return cached if cached && cached.table_info.same?(info)
+      info.check_readable
+      @write_tables[key] = WriteTable.new(info, info.database.write_layout(info.name))
+    end
+
+    # The tables whose foreign keys name *parent* (lower case names).
+    def list_of_child_tables(parent : String) : Array(String)
+      map = @child_tables ||= begin
+        found = {} of String => Array(String)
+        list_of_databases.each do |database|
+          next if database.page_count == 0
+          database.schema.list_of_tables.each do |entry|
+            next unless entry.has_a_btree?
+            sql = entry.sql
+            next unless sql && TextScan.contains_ignoring_case?(sql, "references")
+            rules = write_table(entry.object_name, schema_name_of(database))
+            next unless rules
+            rules.list_of_foreign_keys.each do |rule|
+              list = found[rule.parent_table.downcase] ||= [] of String
+              list << entry.object_name unless list.includes?(entry.object_name)
+            end
+          end
+        end
+        found
+      end
+      # Keys are lower case: a lower-case name is looked up as it is. With
+      # no foreign key in the schema, no name is lowered (a write asks for
+      # every row it changes).
+      return NO_CHILD_TABLES if map.empty?
+      map[parent]? || map[parent.downcase]? || NO_CHILD_TABLES
+    end
+
+    # The child tables of a table no foreign key names; nothing changes it.
+    NO_CHILD_TABLES = [] of String
+
+    # --- Transactions -------------------------------------------------------
+    #
+    # The pagers of temp and of each attached database follow the main
+    # pager's transaction: each joins a write transaction when one is open,
+    # keeps a savepoint for every main savepoint opened while it takes part
+    # (its marks map main depth to its own depth), and commits or rolls
+    # back with main. A rollback to a savepoint opened before a database
+    # joined undoes all of that database's part.
+
+    @secondary_marks = {} of Database => Hash(Int32, Int32)
+
+    private def join_secondary_writes : Nil
+      each_secondary_database { |database| join_one_write(database) }
+    end
+
+    private def join_one_write(database : Database) : Nil
+      database.pager.begin_write unless database.pager.in_write_transaction?
+    end
+
+    private def forget_secondary_marks(database : Database) : Nil
+      @secondary_marks.delete(database)
+    end
+
+    private def each_secondary_in_write(& : Database ->) : Nil
+      each_secondary_database do |database|
+        yield database if database.pager.in_write_transaction?
+      end
+    end
+
+    private def open_savepoint_everywhere : Int32
+      depth = @database.pager.open_savepoint
+      each_secondary_in_write do |database|
+        (@secondary_marks[database] ||= {} of Int32 => Int32)[depth] = database.pager.open_savepoint
+      end
+      depth
+    end
+
+    private def release_savepoint_everywhere(depth : Int32) : Nil
+      @database.pager.release_savepoint(depth)
+      each_secondary_in_write do |database|
+        marks = @secondary_marks[database]?
+        next unless marks
+        if own_depth = marks[depth]?
+          database.pager.release_savepoint(own_depth)
+        end
+        marks.reject! { |main_depth, _| main_depth >= depth }
+      end
+    end
+
+    private def rollback_to_savepoint_everywhere(depth : Int32) : Nil
+      @database.pager.rollback_to_savepoint(depth)
+      each_secondary_in_write do |database|
+        marks = @secondary_marks[database]?
+        if marks && (own_depth = marks[depth]?)
+          database.pager.rollback_to_savepoint(own_depth)
+          marks.reject! { |main_depth, _| main_depth > depth }
+        else
+          database.pager.rollback
+          @secondary_marks.delete(database)
+          database.pager.begin_write
+        end
+      end
+    end
+
+    private def commit_secondaries : Nil
+      each_secondary_in_write(&.pager.commit)
+      @secondary_marks.clear
+    end
+
+    # COMMIT waits up to busy_timeout for the readers of a rollback-journal
+    # database to finish (pager_wait_on_lock); still refused, the
+    # transaction stays open and COMMIT can be tried again.
+    private def commit_everywhere : Nil
+      wait_while_busy { @database.pager.commit }
+      commit_secondaries
+    end
+
+    private def rollback_everywhere : Nil
+      @database.pager.rollback
+      each_secondary_in_write(&.pager.rollback)
+      @secondary_marks.clear
+    end
+
+    # Takes the write lock for the open transaction or for one statement,
+    # waiting up to busy_timeout for another connection to finish. The
+    # SAVEPOINTs of a deferred transaction declared before its first write
+    # open in the pager here.
+    #
+    # A transaction that already read keeps its snapshot (in WAL mode) or
+    # its SHARED lock (with a rollback journal), and so does a connection
+    # with another statement still reading: a busy write lock or a newer
+    # commit fails at once ("database is locked"), as C skips the busy
+    # handler once a read transaction is open (sqlite3BtreeBeginTrans). A
+    # statement that starts a write otherwise waits, holding no lock
+    # between tries, and moves to the newest snapshot; when that changed
+    # the schema, the statement fails with SQLITE_SCHEMA rather than run a
+    # plan compiled for the old one.
+    #
+    # *exclusive* is BEGIN EXCLUSIVE: with a rollback journal the
+    # transaction also takes the EXCLUSIVE lock.
+    def begin_write_transaction(exclusive : Bool = false) : Nil
+      pager = @database.pager
+      if pager.in_write_transaction?
+        join_secondary_writes
+        return
+      end
+      if @transaction_snapshot_pinned || @open_statement_reads > 1
+        begin
+          pager.begin_write(refresh_snapshot: false, exclusive: exclusive)
+        rescue error : Busy
+          raise SQLError.new("database is locked", 5, error.extended_result_code)
+        end
+      else
+        generation = pager.generation
+        cookie = @database.header.try(&.schema_cookie)
+        begin
+          wait_while_busy(yielding_reads: true) { pager.begin_write(exclusive: exclusive) }
+        rescue error : SQLError
+          forget_unpinned_transaction_read
+          raise error
+        end
+        if pager.generation != generation && @database.header.try(&.schema_cookie) != cookie
+          pager.rollback
+          reset_schema
+          raise SQLError.new("database schema has changed", 17)
+        end
+      end
+      join_secondary_writes
+      refresh_after_other_connections
+      @list_of_savepoints.each_with_index do |mark, position|
+        next unless mark.depth < 0
+        @list_of_savepoints[position] = mark.copy_with(depth: open_savepoint_everywhere)
+      end
+    end
+
+    # Runs *block* until it stops raising Busy, sleeping between tries as
+    # C's busy handler does for up to busy_timeout milliseconds
+    # (sqlite3_busy_timeout), then raises "database is locked". With
+    # *yielding_reads* the connection's reads give up their lock before
+    # each sleep (`Pager#yield_read_lock`). *handler* is a busy handler
+    # whose earlier waits count (nil: a new one).
+    private def wait_while_busy(yielding_reads : Bool = false, handler : BusyWait::Handler? = nil, & : ->) : Nil
+      loop do
+        yield
+        return
+      rescue Busy
+        @database.pager.yield_read_lock if yielding_reads
+        handler ||= BusyWait::Handler.new(@busy_timeout.milliseconds)
+        raise SQLError.new("database is locked", 5) unless handler.waited_for_another_try?
+      end
+    end
+
+    # A transaction whose first statement could not take the write lock
+    # has read nothing: it keeps no read of its own, so its next write
+    # waits again, as C's transaction is back to no lock after SQLITE_BUSY.
+    private def forget_unpinned_transaction_read : Nil
+      return unless @holds_transaction_read_lock
+      return if @transaction_snapshot_pinned
+      @holds_transaction_read_lock = false
+      @database.pager.release_read_lock
+    end
+
+    # The statements reading now (stepped and not yet finished), this
+    # connection's own read transactions in C's terms.
+    @open_statement_reads = 0
+
+    @seen_generation = 0
+    @holds_transaction_read_lock = false
+
+    # A statement starts reading: a SHARED lock for the statement, and in a
+    # transaction one more held until it ends, as C keeps SHARED from the
+    # first read to COMMIT. Pages and schema another connection changed are
+    # dropped first.
+    #
+    # With *for_transaction* false (preparing a statement, which reads only
+    # the schema) the open transaction keeps no read of its own, as C's
+    # schema load opens and closes its own read transaction
+    # (sqlite3InitOne): a deferred transaction's first write can then still
+    # wait for the write lock and move to the newest snapshot.
+    def begin_statement_read(for_transaction : Bool = true) : Nil
+      pager = @database.pager
+      wait_while_busy { pager.acquire_read_lock }
+      @open_statement_reads += 1
+      if for_transaction && @in_transaction && !@holds_transaction_read_lock
+        pager.acquire_read_lock
+        @holds_transaction_read_lock = true
+      end
+      refresh_after_other_connections
+    end
+
+    def end_statement_read : Nil
+      @open_statement_reads -= 1
+      @database.pager.release_read_lock
+      @transaction_snapshot_pinned = true if @holds_transaction_read_lock
+    end
+
+    # A statement of the open transaction finished under its read lock, so
+    # the transaction has read from its snapshot.
+    @transaction_snapshot_pinned = false
+
+    # The schema cache goes when the pager reloaded what another
+    # connection committed.
+    private def refresh_after_other_connections : Nil
+      generation = @database.pager.generation
+      return if generation == @seen_generation
+      @seen_generation = generation
+      reset_schema
+    end
+
+    # BEGIN: opens a transaction. IMMEDIATE and EXCLUSIVE take the write
+    # lock at once; DEFERRED takes it at the first write, so connections
+    # that only read never wait for one another.
+    def begin_transaction(immediate : Bool = false, exclusive : Bool = false) : Nil
+      raise SQLError.new("cannot start a transaction within a transaction") if @in_transaction
+      begin_write_transaction(exclusive) if immediate
+      @in_transaction = true
+      @opened_by_savepoint = false
+      @deferred_violations = 0_i64
+    end
+
+    # COMMIT / END: deferred foreign keys must hold.
+    def commit_transaction : Nil
+      raise SQLError.new("cannot commit - no transaction is active") unless @in_transaction
+      if @deferred_violations > 0
+        raise ConstraintError.new("FOREIGN KEY constraint failed")
+      end
+      commit_everywhere if @database.pager.in_write_transaction?
+      end_transaction
+    end
+
+    # ROLLBACK of the whole transaction. The schema caches go only when the
+    # rollback put back a schema change in some database (its pager's
+    # generation moves then), as C resets the schema only after
+    # DBFLAG_SchemaChange.
+    def rollback_transaction : Nil
+      raise SQLError.new("cannot rollback - no transaction is active") unless @in_transaction
+      list_of_pagers = [@database.pager] + list_of_secondary_databases.map(&.pager)
+      list_of_generations = list_of_pagers.map(&.generation)
+      rollback_everywhere
+      end_transaction
+      reset_schema unless list_of_pagers.map(&.generation) == list_of_generations
+    end
+
+    # A transaction's end, committed or rolled back, turns PRAGMA
+    # defer_foreign_keys off again (vdbe.c sqlite3VdbeHalt, main.c
+    # sqlite3RollbackAll).
+    private def end_transaction : Nil
+      @defer_foreign_keys = false
+      @in_transaction = false
+      @transaction_snapshot_pinned = false
+      @opened_by_savepoint = false
+      @list_of_savepoints.clear
+      @deferred_violations = 0_i64
+      if @holds_transaction_read_lock
+        @holds_transaction_read_lock = false
+        @database.pager.release_read_lock
+      end
+    end
+
+    # SAVEPOINT: a pager savepoint once the transaction writes (depth -1
+    # until then, since nothing before the first write needs undoing).
+    def savepoint(name : String) : Nil
+      unless @in_transaction
+        begin_transaction
+        @opened_by_savepoint = true
+      end
+      depth = @database.pager.in_write_transaction? ? open_savepoint_everywhere : -1
+      @list_of_savepoints << SavepointMark.new(name, depth, @deferred_violations)
+    end
+
+    private def savepoint_position(name : String) : Int32
+      position = @list_of_savepoints.rindex { |mark| mark.savepoint_name.compare(name, case_insensitive: true) == 0 }
+      raise SQLError.new("no such savepoint: #{name}") unless position
+      position
+    end
+
+    # RELEASE: closes the savepoint and those inside it; releasing the
+    # outermost savepoint of a transaction SAVEPOINT opened commits it.
+    def release(name : String) : Nil
+      position = savepoint_position(name)
+      if position == 0 && @opened_by_savepoint
+        commit_transaction
+        return
+      end
+      mark = @list_of_savepoints[position]
+      release_savepoint_everywhere(mark.depth) if mark.depth >= 0
+      @list_of_savepoints.truncate(0, position)
+    end
+
+    # ROLLBACK TO: undoes everything since the savepoint, which stays open.
+    def rollback_to(name : String) : Nil
+      position = savepoint_position(name)
+      mark = @list_of_savepoints[position]
+      rollback_to_savepoint_everywhere(mark.depth) if mark.depth >= 0
+      @list_of_savepoints.truncate(0, position + 1)
+      @deferred_violations = mark.deferred_violations
+      reset_schema
+    end
+
+    # Runs one write statement: in the open transaction under a statement
+    # journal, or in a transaction of its own. A failure undoes the
+    # statement (ABORT), keeps its earlier changes (FAIL) or ends the
+    # transaction (ROLLBACK); changes() and total_changes() count the rows
+    # of a statement that finished.
+    #
+    # With *returning*, an autocommit statement that returned rows keeps
+    # its transaction open until those rows are read (or the statement is
+    # reset), as C commits at OP_Halt: `finish_pending_commit`.
+    def run_write(list_of_parameters : Array(Value), counts_changes : Bool = true, returning : Bool = false, & : WriteRun -> T) : T forall T
+      finish_pending_commit
+      autocommit = !@in_transaction
+      begin_write_transaction
+      pager = @database.pager
+      depth = open_savepoint_everywhere
+      saved_deferred = @deferred_violations
+      run = take_write_run(list_of_parameters)
+      run.autocommit = autocommit
+      hold = false
+      begin
+        result = yield run
+        run.finish_autoincrement
+        # RETURNING hands out one row per changed row.
+        hold = autocommit && returning && run.changes > 0
+        if run.immediate_violations > 0 || (autocommit && !hold && @deferred_violations > 0)
+          raise ConstraintError.new("FOREIGN KEY constraint failed")
+        end
+      rescue error : ConstraintError
+        # sqlite3VdbeCheckFk at OP_Halt: a FAIL that leaves immediate
+        # foreign key violations becomes an ABORT of them.
+        if error.action.fail? && run.immediate_violations > 0
+          error = ConstraintError.new("FOREIGN KEY constraint failed")
+        end
+        if error.action.fail?
+          release_savepoint_everywhere(depth)
+          commit_statement_transaction if autocommit
+          record_changes(run.changes) if counts_changes
+        elsif error.action.rollback?
+          rollback_everywhere
+          end_transaction
+          reset_schema
+          record_changes(0_i64) if counts_changes
+        else
+          undo_statement(depth, autocommit, saved_deferred)
+          record_changes(0_i64) if counts_changes
+        end
+        raise error
+      rescue error
+        if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && pager.in_write_transaction?
+          release_savepoint_everywhere(depth)
+        else
+          undo_statement(depth, autocommit, saved_deferred)
+        end
+        record_changes(0_i64) if counts_changes
+        raise error
+      end
+      release_savepoint_everywhere(depth)
+      record_changes(run.changes) if counts_changes
+      if autocommit
+        if hold
+          @pending_commit = true
+        else
+          commit_statement_transaction
+        end
+      end
+      # Nothing holds the run once its statement finished; a run that
+      # failed is not kept.
+      @spare_write_run = run
+      result
+    end
+
+    # A finished WriteRun kept for the next write statement, which
+    # `WriteRun#restart` makes as new; a write inside another write's run
+    # (a nested statement) finds none and makes its own.
+    @spare_write_run : WriteRun? = nil
+
+    private def take_write_run(list_of_parameters : Array(Value)) : WriteRun
+      if spare = @spare_write_run
+        @spare_write_run = nil
+        return spare.restart(list_of_parameters)
+      end
+      WriteRun.new(self, list_of_parameters)
+    end
+
+    # An autocommit statement's RETURNING rows are still being read.
+    getter? pending_commit = false
+
+    # Commits the transaction of an autocommit statement that returned
+    # rows: deferred foreign keys must hold, and a reader of another
+    # connection can refuse the commit ("database is locked"). A failed
+    # commit undoes the statement.
+    def finish_pending_commit : Nil
+      return unless @pending_commit
+      @pending_commit = false
+      if @deferred_violations > 0
+        rollback_everywhere
+        @deferred_violations = 0_i64
+        reset_schema
+        raise ConstraintError.new("FOREIGN KEY constraint failed")
+      end
+      commit_statement_transaction
+    end
+
+    # Commits one autocommit statement's transaction, waiting for readers
+    # on the statement's busy handler, which the statement's cache spills
+    # may have used already (vdbeCommit's sqlite3PagerExclusiveLock); a
+    # commit still refused rolls back.
+    private def commit_statement_transaction : Nil
+      @deferred_violations = 0_i64
+      @defer_foreign_keys = false
+      begin
+        wait_while_busy(handler: @database.pager.busy_handler) { @database.pager.commit }
+        commit_secondaries
+      rescue error
+        rollback_everywhere
+        reset_schema
+        raise error
+      end
+    end
+
+    private def undo_statement(depth : Int32, autocommit : Bool, saved_deferred : Int64) : Nil
+      pager = @database.pager
+      if autocommit
+        rollback_everywhere
+        @deferred_violations = 0_i64
+        @defer_foreign_keys = false
+      elsif pager.in_write_transaction?
+        rollback_to_savepoint_everywhere(depth)
+        release_savepoint_everywhere(depth)
+        @deferred_violations = saved_deferred
+      end
+      reset_schema
+    end
+
+    private def record_changes(count : Int64) : Nil
+      @changes = count
+      @total_changes += count
+    end
+  end
+end

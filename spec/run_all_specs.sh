@@ -1,6 +1,6 @@
 #! /bin/bash
 
-source .env
+[ -f .env ] && source .env
 
 echo "Testing PG"
 

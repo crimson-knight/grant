@@ -48,7 +48,11 @@ module Grant::Polymorphic
   # `load_polymorphic` can map a stored `*_type` string back to a class. Called
   # for you by the zero-arg `register_polymorphic_type` (see below).
   macro register_polymorphic_type(name, klass)
-    {% REGISTERED_TYPES[name] = klass %}
+    # Stores a rooted path: the dispatch tables below expand inside `Grant`,
+    # where an unrooted `Connection` would name `Grant::Connection`. The path is
+    # resolved in an escaped block so it resolves at the call site (the model),
+    # the scope the caller wrote it in.
+    \{% Grant::Polymorphic::REGISTERED_TYPES[{{name}}] = ({{klass}}).resolve? ? parse_type("::#{({{klass}}).resolve}") : {{klass}} %}
   end
 
   # Generate the polymorphic loader after all types are registered
@@ -576,10 +580,23 @@ module Grant::Polymorphic
       {% end %}
     {% end %}
 
-    @[Grant::Relationship(target: {{class_name.id}}, type: :has_many, polymorphic_as: {{poly_as.id.stringify}},
+    # Resolves `class_name` lazily in this model's own namespace, so Grant code
+    # reading the annotation from inside `Grant` reaches the class the model
+    # meant, and a target defined later still resolves. :nodoc:
+    {% grant_target_alias = nil %}
+    {% for _attempt in 1..8 %}
+      {% if grant_target_alias == nil %}
+        {% Grant::Associations::TARGET_ALIAS_SEQUENCE << nil %}
+        {% candidate_alias = "GrantAssociationTarget" + Grant::Associations::TARGET_ALIAS_SEQUENCE.size.stringify %}
+        {% grant_target_alias = candidate_alias unless @type.has_constant?(candidate_alias) %}
+      {% end %}
+    {% end %}
+    alias {{grant_target_alias.id}} = {{class_name.id}}
+
+    @[Grant::Relationship(target: ::{{@type.name(generic_args: false)}}::{{grant_target_alias.id}}, type: :has_many, polymorphic_as: {{poly_as.id.stringify}},
       foreign_key: {{foreign_key.id.stringify}}, type_column: {{type_column.id.stringify}},
       primary_key: {{primary_key_name}}, scope: nil)]
-    def {{method_name.id}}
+    def {{method_name.id}} : Grant::AssociationCollection(self, {{class_name.id}})
       loaded_records = nil.as(Array({{class_name.id}})?)
       if association_loaded?({{method_name.stringify}})
         loaded_data = get_loaded_association({{method_name.stringify}})
@@ -613,7 +630,7 @@ module Grant::Polymorphic
       reset_association({{method_name.stringify}})
     end
 
-    def reload_{{method_name.id}}
+    def reload_{{method_name.id}} : Grant::AssociationCollection(self, {{class_name.id}})
       reload_association({{method_name.stringify}})
       {{method_name.id}}
     end
@@ -710,7 +727,20 @@ module Grant::Polymorphic
       {% class_name = options[:class_name] || name.id.camelcase %}
     {% end %}
 
-    @[Grant::Relationship(target: {{class_name.id}}, type: :has_one, polymorphic_as: {{poly_as.id.stringify}},
+    # Resolves `class_name` lazily in this model's own namespace, so Grant code
+    # reading the annotation from inside `Grant` reaches the class the model
+    # meant, and a target defined later still resolves. :nodoc:
+    {% grant_target_alias = nil %}
+    {% for _attempt in 1..8 %}
+      {% if grant_target_alias == nil %}
+        {% Grant::Associations::TARGET_ALIAS_SEQUENCE << nil %}
+        {% candidate_alias = "GrantAssociationTarget" + Grant::Associations::TARGET_ALIAS_SEQUENCE.size.stringify %}
+        {% grant_target_alias = candidate_alias unless @type.has_constant?(candidate_alias) %}
+      {% end %}
+    {% end %}
+    alias {{grant_target_alias.id}} = {{class_name.id}}
+
+    @[Grant::Relationship(target: ::{{@type.name(generic_args: false)}}::{{grant_target_alias.id}}, type: :has_one, polymorphic_as: {{poly_as.id.stringify}},
       foreign_key: {{foreign_key.id.stringify}}, type_column: {{type_column.id.stringify}},
       primary_key: {{primary_key_name}}, scope: nil)]
     def {{method_name.id}} : {{class_name.id}}?
@@ -818,6 +848,6 @@ module Grant::Polymorphic
   # end
   # ```
   macro register_polymorphic_type
-    Grant::Polymorphic.register_polymorphic_type({{@type.name.stringify}}, {{@type}})
+    Grant::Polymorphic.register_polymorphic_type({{@type.name.stringify}}, ::{{@type}})
   end
 end

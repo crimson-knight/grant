@@ -1,4 +1,4 @@
-require "big"
+require "../strict_annotations"
 require "./builder"
 require "./executors/aggregate"
 
@@ -14,6 +14,7 @@ module Grant
     # Maps the ActiveRecord operation names (`:count`, `:sum`, `:average` or
     # `:avg`, `:minimum` or `:min`, `:maximum` or `:max`) to a `Calculation`.
     # Raises `ArgumentError` for any other symbol.
+    @[TypeOnce]
     def self.from_symbol(name : Symbol) : Calculation
       case name
       when :count         then Count
@@ -31,8 +32,14 @@ end
 class Grant::Query::Builder(Model)
   # An exact sum: `Int64` for integer columns, `Float64` for float columns,
   # `Int64` or `BigDecimal` when the column type is not known at compile time
-  # (an expression, a joined column).
-  alias SumValue = Int64 | Float64 | BigDecimal
+  # (an expression, a joined column). Without `grant/big_decimal` there is no
+  # `BigDecimal`: such a sum is an `Int64` when it is a whole number in range
+  # and a `Float64` otherwise.
+  {% if Grant::BIG_DECIMAL_SUPPORT %}
+    alias SumValue = Int64 | Float64 | BigDecimal | Grant::Decimal128
+  {% else %}
+    alias SumValue = Int64 | Float64 | Grant::Decimal128
+  {% end %}
 
   alias SumResult = SumValue | Hash(Grant::Columns::Type, SumValue) | Hash(Array(Grant::Columns::Type), SumValue)
   alias AverageResult = Float64? | Hash(Grant::Columns::Type, Float64?) | Hash(Array(Grant::Columns::Type), Float64?)
@@ -52,6 +59,7 @@ class Grant::Query::Builder(Model)
   # User.count(:email, distinct: true)      # distinct emails
   # Order.group(:status).count(:shipped_at) # => {"open" => 2, "done" => 5}
   # ```
+  @[TypeOnce]
   def count(column : Symbol | String, distinct : Bool = false) : CountResult
     name = column.to_s
     return count if (name == "all" || name == "*") && !distinct
@@ -80,7 +88,11 @@ class Grant::Query::Builder(Model)
 
   # The sum of *column* over the relation. An integer column gives an exact
   # `Int64` (no Float64 rounding above 2**53), a float column a `Float64`, and
-  # an expression or joined column an `Int64` or `BigDecimal`. An empty relation
+  # an expression or joined column an `Int64` or `BigDecimal` (see `SumValue`
+  # for apps without `grant/big_decimal`). A `Grant::Decimal128` or
+  # `Grant::Money` column gives an exact `Grant::Decimal128` at the column
+  # scale (a Money column sums its amounts; filter by currency first). An
+  # empty relation
   # sums to zero. A grouped relation returns one `Hash` entry per group from a
   # single GROUP BY statement.
   #
@@ -88,8 +100,12 @@ class Grant::Query::Builder(Model)
   # Order.where(paid: true).sum(:cents) # => 1_250_000_i64
   # Order.group(:status).sum(:cents)    # => {"open" => 400_i64, "done" => 850_i64}
   # ```
+  @[TypeOnce]
   def sum(column : Symbol | String) : SumResult
     name = column.to_s
+    if shape = exact_decimal_shape(name)
+      return exact_decimal_sum(name, shape[0], shape[1])
+    end
     kind = numeric_kind(name)
     zero = zero_sum(kind)
     if is_none?
@@ -110,13 +126,19 @@ class Grant::Query::Builder(Model)
 
   # The sum as exactly *type* (`Int64`, `Float64` or `BigDecimal`). Raises
   # `ArgumentError` on a grouped relation or when the sum has a fraction and
-  # *type* is `Int64`.
+  # *type* is `Int64`. `BigDecimal` needs `require "grant/big_decimal"`.
   #
   # ```
   # Invoice.sum(:total, as: BigDecimal) # => 1250.75
   # ```
   def sum(column : Symbol | String, as type : T.class) : T forall T
     raise ArgumentError.new("sum(as:) returns one value; use sum(column) on a grouped relation") unless group_fields.empty?
+    {% if T == Grant::Decimal128 %}
+      if shape = exact_decimal_shape(column.to_s)
+        total = exact_decimal_sum(column.to_s, shape[0], shape[1])
+        return total if total.is_a?(Grant::Decimal128)
+      end
+    {% end %}
     return numeric_from_text("0", type) if is_none?
 
     if should_chunk_in?
@@ -131,6 +153,7 @@ class Grant::Query::Builder(Model)
 
   # The average of *column*, `nil` when no rows match. A grouped relation
   # returns a `Hash` per group.
+  @[TypeOnce]
   def avg(column : Symbol | String) : AverageResult
     name = column.to_s
     if is_none?
@@ -149,26 +172,31 @@ class Grant::Query::Builder(Model)
     end
   end
 
+  @[TypeOnce]
   def average(column : Symbol | String) : AverageResult
     avg(column)
   end
 
   # The smallest value of *column*, `nil` when no rows match. A grouped relation
   # returns a `Hash` per group.
+  @[TypeOnce]
   def min(column : Symbol | String) : ExtremumResult
     extremum("MIN", column.to_s)
   end
 
+  @[TypeOnce]
   def minimum(column : Symbol | String) : ExtremumResult
     min(column)
   end
 
   # The largest value of *column*, `nil` when no rows match. A grouped relation
   # returns a `Hash` per group.
+  @[TypeOnce]
   def max(column : Symbol | String) : ExtremumResult
     extremum("MAX", column.to_s)
   end
 
+  @[TypeOnce]
   def maximum(column : Symbol | String) : ExtremumResult
     max(column)
   end
@@ -184,6 +212,7 @@ class Grant::Query::Builder(Model)
   # Order.calculate(:sum, :cents)
   # Order.group(:status).calculate(:count)
   # ```
+  @[TypeOnce]
   def calculate(operation : Grant::Calculation | Symbol, column : Symbol | String? = nil) : CalculationResult
     calculation = operation.is_a?(Symbol) ? Grant::Calculation.from_symbol(operation) : operation
     if calculation.count?
@@ -201,12 +230,14 @@ class Grant::Query::Builder(Model)
 
   # Executes one aggregate statement (no IN-chunking) and returns its
   # `{group key, value}` rows.
+  @[TypeOnce]
   protected def aggregate_rows(function : String, column : String, cast : Symbol, distinct : Bool) : AggregateRows
     aggregate_assembler = assembler
     sql = aggregate_assembler.aggregate_sql(function, column, cast, distinct)
     Grant::Query::Executor::Aggregate(Model).new(sql, aggregate_assembler.numbered_parameters, group_fields.size).run
   end
 
+  @[TypeOnce]
   private def extremum(function : String, column : String) : ExtremumResult
     if is_none?
       return group_fields.empty? ? nil : {} of Grant::Columns::Type => Grant::Columns::Type
@@ -231,6 +262,7 @@ class Grant::Query::Builder(Model)
     end
   end
 
+  @[TypeOnce]
   private def better_extremum?(function : String, candidate : Grant::Columns::Type, current : Grant::Columns::Type) : Bool
     ordering = Grant::Query::ValueComparison.compare(candidate, current)
     function == "MIN" ? ordering < 0 : ordering > 0
@@ -258,10 +290,12 @@ class Grant::Query::Builder(Model)
     end
   end
 
+  @[TypeOnce]
   private def empty_aggregate_count : CountResult
     group_fields.empty? ? 0_i64 : empty_group_count
   end
 
+  @[TypeOnce]
   private def count_of_rows(rows : AggregateRows) : Int64
     value = rows.first?.try(&.[1])
     value.is_a?(Int) ? value.to_i64 : 0_i64
@@ -272,6 +306,7 @@ class Grant::Query::Builder(Model)
   # `:integer`, `:float` or `:unknown` from the declared type of *column* on this
   # model. Read at compile time from the column annotations, so a sum of an
   # `Int64` column never passes through `Float64`.
+  @[TypeOnce]
   private def numeric_kind(column : String) : Symbol
     parts = column.split('.')
     return :unknown unless parts.size == 1 || (parts.size == 2 && parts[0] == Model.table_name)
@@ -298,26 +333,110 @@ class Grant::Query::Builder(Model)
     {% end %}
   end
 
+  # `{precision, scale}` of *column* when it is a `Grant::Decimal128` or
+  # `Grant::Money` column of this model, else nil.
+  @[TypeOnce]
+  private def exact_decimal_shape(column : String) : {Int32, Int32}?
+    parts = column.split('.')
+    return unless parts.size == 1 || (parts.size == 2 && parts[0] == Model.table_name)
+
+    {% begin %}
+  case parts.last
+  {% for ivar in Model.instance_vars %}
+    {% ann = ivar.annotation(Grant::Column) %}
+    {% if ann && ann[:exact_decimal] %}
+  when {{ivar.name.stringify}}
+    { {{ann[:precision]}}, {{ann[:scale]}} }
+    {% end %}
+  {% end %}
+  else
+    nil
+  end
+  {% end %}
+  end
+
+  # The exact sum of a decimal column at its *scale*. PostgreSQL and MySQL
+  # sum NUMERIC/DECIMAL exactly; SQLite sums an `INTEGER` coefficient column
+  # exactly (an overflow past Int64 is an error, never a rounded total). A
+  # SQLite `TEXT` column (precision 19 to 38) would sum as REAL there, so its
+  # values are read and added as `Grant::Decimal128`, which raises
+  # `Grant::Decimal128::OverflowError` past 38 digits.
+  @[TypeOnce]
+  private def exact_decimal_sum(column : String, precision : Int32, scale : Int32) : SumResult
+    zero = Grant::Decimal128.new(0, scale)
+    if is_none?
+      return group_fields.empty? ? zero : empty_aggregate_hash(SumValue)
+    end
+
+    stored_as_integer = Model.adapter.sqlite? && precision <= 18
+    if Model.adapter.sqlite? && !stored_as_integer
+      raise ArgumentError.new("sum of #{column} on a grouped relation is not exact on SQLite (a TEXT decimal column); sum each group's rows") unless group_fields.empty?
+      total = zero
+      pluck(column).each do |row|
+        value = row.first
+        total += Grant::Decimal128.parse(value.to_s).rescale(scale) unless value.nil?
+      end
+      return total
+    end
+
+    if should_chunk_in?
+      raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct") if group_fields.any? || limit || offset || distinct?
+      total = zero
+      each_in_chunk do |chunk_query|
+        text = chunk_query.aggregate_rows("SUM", column, :text, false).first?.try(&.[1])
+        total += exact_decimal_from_sum_text(text, scale, stored_as_integer)
+      end
+      return total
+    end
+
+    rows = with_index_hint_fallback { |query| query.aggregate_rows("SUM", column, :text, distinct?) }
+    if group_fields.empty?
+      exact_decimal_from_sum_text(rows.first?.try(&.[1]), scale, stored_as_integer)
+    else
+      grouped_values(rows, SumValue) { |value| exact_decimal_from_sum_text(value, scale, stored_as_integer).as(SumValue) }
+    end
+  end
+
+  @[TypeOnce]
+  private def exact_decimal_from_sum_text(value : Grant::Columns::Type, scale : Int32, stored_as_integer : Bool) : Grant::Decimal128
+    return Grant::Decimal128.new(0, scale) if value.nil?
+    text = value.to_s
+    if stored_as_integer
+      coefficient = text.to_i128? || raise ArgumentError.new("SUM returned #{text.inspect} for an INTEGER decimal column")
+      Grant::Decimal128.new(coefficient, scale)
+    else
+      Grant::Decimal128.parse(text).rescale(scale)
+    end
+  end
+
+  @[TypeOnce]
   private def zero_sum(kind : Symbol) : SumValue
     kind == :float ? 0.0 : 0_i64
   end
 
   # Float columns are summed natively; the rest come back as text so no digit
   # passes through a Float64.
+  @[TypeOnce]
   private def sum_cast(kind : Symbol) : Symbol
     kind == :float ? :none : :text
   end
 
+  @[TypeOnce]
   private def parse_sum(value : Grant::Columns::Type, kind : Symbol, zero : SumValue) : SumValue
     case value
     when Float then value.to_f64
     when Int   then value.to_i64
     when String
-      value.to_i64? || BigDecimal.new(value)
+      {% if Grant::BIG_DECIMAL_SUPPORT %}
+        value.to_i64? || BigDecimal.new(value)
+      {% else %}
+        value.to_i64? || value.to_f64
+      {% end %}
     else zero
     end
   end
 
+  @[TypeOnce]
   private def average_value(value : Grant::Columns::Type) : Float64?
     value.is_a?(Float) ? value.to_f64 : nil
   end
@@ -325,48 +444,108 @@ class Grant::Query::Builder(Model)
   # Converts the database's text form of a number to exactly *type*.
   private def numeric_from_text(text : String, type : T.class) : T forall T
     {% if T == Int64 %}
-      text.to_i64? || begin
-        decimal = BigDecimal.new(text)
-        raise ArgumentError.new("#{text} does not fit Int64 exactly") unless decimal == decimal.trunc && decimal.abs <= Int64::MAX
-        decimal.to_i64
-      end
+      {% if Grant::BIG_DECIMAL_SUPPORT %}
+        text.to_i64? || begin
+          decimal = BigDecimal.new(text)
+          raise ArgumentError.new("#{text} does not fit Int64 exactly") unless decimal == decimal.trunc && decimal.abs <= Int64::MAX
+          decimal.to_i64
+        end
+      {% else %}
+        text.to_i64? || whole_number_from_decimal_text(text)
+      {% end %}
     {% elsif T == Float64 %}
       text.to_f64
-    {% elsif T == BigDecimal %}
+    {% elsif T == Grant::Decimal128 %}
+      Grant::Decimal128.parse?(text) || raise ArgumentError.new("#{text} is not a decimal")
+    {% elsif T.stringify == "BigDecimal" && Grant::BIG_DECIMAL_SUPPORT %}
       BigDecimal.new(text)
+    {% elsif T.stringify == "BigDecimal" %}
+      {% raise "sum(as: BigDecimal) needs Grant's BigDecimal support: add `require \"grant/big_decimal\"` before `require \"grant\"`." %}
     {% else %}
-      {% raise "sum(as:) takes Int64, Float64 or BigDecimal, not #{T}" %}
+      {% raise "sum(as:) takes Int64, Float64, Grant::Decimal128 or BigDecimal, not #{T}" %}
     {% end %}
   end
 
+  {% unless Grant::BIG_DECIMAL_SUPPORT %}
+    # The `Int64` a decimal text with an all-zero fraction stands for
+    # (`"1250.00"` is 1250). Raises `ArgumentError` for any other text.
+    private def whole_number_from_decimal_text(text : String) : Int64
+      whole, _, fraction = text.partition('.')
+      value = whole.to_i64?
+      if value && fraction.each_char.all?('0')
+        value
+      else
+        raise ArgumentError.new("#{text} does not fit Int64 exactly")
+      end
+    end
+  {% end %}
+
   # ---- IN-list chunking -----------------------------------------------------
 
-  private def chunked_decimal_total(column : String) : BigDecimal
-    if group_fields.any? || @relation_state.limit || @relation_state.offset || distinct?
+  {% if Grant::BIG_DECIMAL_SUPPORT %}
+    # The running total of the chunk sums: an exact decimal.
+    private alias ChunkTotal = BigDecimal
+
+    private def empty_chunk_total : ChunkTotal
+      BigDecimal.new(0)
+    end
+
+    private def add_chunk_sum(total : ChunkTotal, sum_text : String) : ChunkTotal
+      total + BigDecimal.new(sum_text)
+    end
+  {% else %}
+    # The running total of the chunk sums. Without `grant/big_decimal` it is
+    # an exact `Int64` while every chunk sum is a whole number and the total
+    # stays in range, and a `Float64` from then on.
+    private alias ChunkTotal = Int64 | Float64
+
+    private def empty_chunk_total : ChunkTotal
+      0_i64
+    end
+
+    private def add_chunk_sum(total : ChunkTotal, sum_text : String) : ChunkTotal
+      chunk_sum = sum_text.to_i64?
+      if total.is_a?(Int64) && chunk_sum
+        whole_total = total.to_i128 + chunk_sum
+        return whole_total.to_i64 if Int64::MIN <= whole_total <= Int64::MAX
+      end
+      total.to_f64 + sum_text.to_f64
+    end
+  {% end %}
+
+  @[TypeOnce]
+  private def chunked_decimal_total(column : String) : ChunkTotal
+    if group_fields.any? || limit || offset || distinct?
       raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct")
     end
-    total = BigDecimal.new(0)
+    total = empty_chunk_total
     each_in_chunk do |chunk_query|
       text = chunk_query.aggregate_rows("SUM", column, :text, false).first?.try(&.[1])
-      total += BigDecimal.new(text) if text.is_a?(String)
+      total = add_chunk_sum(total, text) if text.is_a?(String)
     end
     total
   end
 
+  @[TypeOnce]
   private def chunked_sum(column : String, kind : Symbol, zero : SumValue) : SumValue
     total = chunked_decimal_total(column)
-    kind == :float ? total.to_f64 : (total.to_s.to_i64? || total)
+    {% if Grant::BIG_DECIMAL_SUPPORT %}
+      kind == :float ? total.to_f64 : (total.to_s.to_i64? || total)
+    {% else %}
+      kind == :float ? total.to_f64 : total
+    {% end %}
   end
 
+  @[TypeOnce]
   private def chunked_average(column : String) : Float64?
     if group_fields.any? || @relation_state.limit || @relation_state.offset || distinct?
       raise ArgumentError.new("avg with a chunked IN list cannot preserve group, limit, offset or distinct")
     end
-    total = BigDecimal.new(0)
+    total = empty_chunk_total
     counted = 0_i64
     each_in_chunk do |chunk_query|
       sum_text = chunk_query.aggregate_rows("SUM", column, :text, false).first?.try(&.[1])
-      total += BigDecimal.new(sum_text) if sum_text.is_a?(String)
+      total = add_chunk_sum(total, sum_text) if sum_text.is_a?(String)
       counted += count_of_rows(chunk_query.aggregate_rows("COUNT", column, :none, false))
     end
     counted.zero? ? nil : total.to_f64 / counted

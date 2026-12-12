@@ -2,7 +2,28 @@
 
 ## Unreleased
 
-Minimum Crystal: 1.19.0
+Grant moves to crystal-db 0.15.0 (#196).
+
+- `db` moves from 0.14.0 to 0.15.0. See the
+  [crystal-db 0.15.0 changelog](https://github.com/crystal-lang/crystal-db/blob/v0.15.0/CHANGELOG.md).
+  crystal-db 0.15 makes `DB::Connection#driver_name` abstract and adds
+  `#server_name` and `#server_version`.
+- Grant's PostgreSQL driver: `driver_name` is `"postgres"`, `server_name`
+  `"PostgreSQL"`, and `server_version` the `server_version` the server
+  reports at startup.
+- Grant's SQLite driver: `driver_name` is `"sqlite3"`, `server_name`
+  `"SQLite"`, and `server_version` what `SELECT sqlite_version()` returns on
+  the connection's engine (the linked C library's version, or the version
+  Grant's own engine follows). Each engine database answers
+  `Engine::Database#sqlite_version`.
+- Development dependency crystal-mysql moves to 0.22.0, which implements the
+  same three methods for MySQL and MariaDB.
+
+### Upgrading
+
+An app that pins crystal-db itself moves that pin to 0.15.0. A MySQL app moves
+to crystal-mysql 0.22.0 in the same step; crystal-mysql 0.21.1 asks for
+crystal-db 0.14.
 
 ### Performance budgets
 
@@ -11,9 +32,9 @@ Minimum Crystal: 1.19.0
   limits, and measurement commands are checked in; see
   [`docs/PERFORMANCE_BUDGETS.md`](docs/PERFORMANCE_BUDGETS.md).
 - Split performance budgets by operating system and Crystal toolchain. The
-  checker now fails closed when the matching block is missing. Linux Crystal
-  1.21.0 is in explicit calibration mode until a real runner measurement is
-  reviewed; CI uploads its compile and runtime measurement JSON.
+  checker now fails closed when the matching block is missing. The measured Linux
+  Crystal 1.21.0 block records the original stock runner. Alpha measurements
+  have their own platform key and use a hash-verified compiler.
 - Moved relation clauses, copy-on-write state, chunk iteration, field
   validation, eager-load join planning, and unscope dispatch out of the typed
   query builder where model metadata could be supplied as values. Shared
@@ -30,8 +51,7 @@ Minimum Crystal: 1.19.0
   [`docs/compile_memory.md`](docs/compile_memory.md) and
   [`docs/performance/perf03_measurements.jsonl`](docs/performance/perf03_measurements.jsonl).
 - Compile budgets now record and enforce `CRYSTAL_WORKERS=1` by default. They
-  use 5% semantic and 10% debug RSS headroom based on measured sample spread;
-  the Linux block remains explicitly in calibration mode.
+  use 5% semantic and 10% debug RSS headroom based on measured sample spread.
 
 ### Compatibility notes
 
@@ -44,6 +64,845 @@ Minimum Crystal: 1.19.0
   `@where_fields`, `@limit`, `@offset`, or `@boolean_operator` must use the
   relation's query methods instead; those implementation ivars are not a
   supported extension surface.
+
+## 0.31.2 (2026-12-09)
+
+Grant 0.31.2 moves to Mica 0.10.3. Grant's own code and API are unchanged.
+
+- `mica` moves from 0.10.2 to 0.10.3. Mica 0.10.3 builds the `mica/deflate`
+  CRC-32 fold tables without the CRC-32 instructions, so a program that uses
+  Grant starts on a baseline ARMv8.0 arm64 processor (one without the optional
+  CRC extension) instead of stopping with SIGILL (Mica #52). The tables and the
+  speed of CRC-32 `update` are unchanged, so Grant's compressed output is
+  unchanged, and arm64 Homebrew bottles that depend on Mica pass their ARMv8.0
+  CPU-floor check. See the
+  [Mica 0.10.3 release notes](https://github.com/amberframework/mica/releases/tag/v0.10.3).
+
+### Upgrading
+
+Run `minecart update grant`. An app that pins Mica itself moves that pin to
+0.10.3.
+
+Minimum Crystal: 1.19.0
+
+## 0.31.1 (2026-12-08)
+
+Grant 0.31.1 moves to Beryl 0.2.10 and Mica 0.10.2, the versions the coming
+Amber 2.0.0-beta.20 requires. Grant's own code and API are unchanged.
+
+- `beryl` moves from 0.2.9 to 0.2.10. See the
+  [Beryl 0.2.10 release notes](https://github.com/amberframework/beryl/releases/tag/v0.2.10).
+- `mica` moves from 0.10.1 to 0.10.2. It changes Mica's HTTP/2 component,
+  which Grant does not use.
+- Development dependency crystal-mysql moves to 0.21.1, on Beryl 0.2.10.
+
+### Upgrading
+
+Run `minecart update grant`. An app that pins Mica or Beryl itself moves those
+pins to 0.10.2 and 0.2.10. Amber 2.0.0-beta.19 pins `mica` 0.10.1 and `beryl`
+0.2.9, so an app on that Amber release moves Amber and Grant together, to
+2.0.0-beta.20 and 0.31.1. A MySQL app moves to crystal-mysql 0.21.1 in the
+same step.
+
+Minimum Crystal: 1.19.0
+
+## 0.31.0 (2026-12-07)
+
+Grant 0.31.0 depends on the Mica and Beryl shards instead of carrying
+vendored copies, so `Grant::Mica::…` and `Grant::Beryl::…` become `Mica::…`
+and `Beryl::…`. Renaming public constants is a breaking change, so this is a
+minor release. Mica moves to 0.10.1 and Beryl to 0.2.9, the versions Amber
+v2-dev requires. It also fixes a row-loading bug that dates to Granite
+v0.19.0: a stored NULL in a nilable column with a default stopped the load
+of that row, and a later save could write wrong values back (#186). Read
+"Check your data" below.
+
+### Mica and Beryl are shard dependencies, not vendored copies
+
+- Grant depends on the `mica` (0.10.1) and `beryl` (0.2.9) shards, the
+  versions Amber v2-dev requires. The pinned copies under `src/grant/vendor` (Mica's deflate and decimal components as
+  `Grant::Mica`, Beryl as `Grant::Beryl`), their manifests, licenses and
+  hash-checking specs are removed, so an app that also uses Amber or
+  asset_pipeline compiles one Mica and one Beryl.
+- Grant requires only the components it uses: `mica/deflate`,
+  `mica/decimal` (with its JSON and YAML forms), `beryl/crypto`,
+  `beryl/certificates/trust_store` and, for the PostgreSQL driver,
+  `beryl/tls`.
+- `Grant::Decimal128`, `Grant::Money` and `Grant::Currency` keep their names
+  and behavior; they are now aliases of `Mica::Decimal128`, `Mica::Money`
+  and `Mica::Currency`. Code that named `Grant::Mica::…` or `Grant::Beryl::…`
+  directly names `Mica::…` or `Beryl::…` instead.
+- Grant gives `Mica::Money` its JSON and YAML form (an object of the plain
+  amount text and the currency code, `{"amount": "12.30", "currency":
+  "USD"}`). Mica defines none for `Money`, and `Mica::Money` is now shared
+  by the whole app, so requiring grant gives every `Mica::Money` in the app
+  this form.
+- From Mica 0.4.0 to 0.10.1, `mica/decimal` is unchanged, and
+  `mica/deflate` keeps its startup tables (CRC-32 and the fixed Huffman
+  codes) in read-only static storage, with the same bytes, so compressed
+  output is unchanged.
+- From Beryl 0.2.6 to 0.2.9, the PostgreSQL driver's TLS client offers the
+  post-quantum hybrid group X25519MLKEM768 first and sends an X25519 share
+  beside it, so a PostgreSQL server built on an OpenSSL without ML-KEM still
+  completes the handshake in one round trip. Each handshake flight goes out
+  in one write, and an idle connection keeps no handshake buffers. ML-DSA,
+  ML-KEM-1024 and the CNSA 2.0 profile are new and opt-in; Grant turns none
+  of them on.
+- Development dependency crystal-mysql moves to 3df54bfa (crystal-mysql#11,
+  its Beryl 0.2.9 commit).
+
+### A NULL in a defaulted nilable column no longer cuts the row short (#186)
+
+- Loading a row read its columns in order, and a stored NULL in a nilable
+  column with a default (`column x : T? = value`) returned early. That
+  column loaded as nil, as it still does, but every column declared after
+  it was never read: each came back nil, or its own Crystal default when it
+  declares one (a stored `priority` of 9 loaded as the default 5). From
+  Grant 0.29.0, the early return also skipped the step that builds Money
+  columns, so every `Grant::Money` column of the row loaded nil, wherever
+  it is declared. Every column of the row is now read, Money columns
+  included (#187).
+- The NULL column itself loads nil as before, for plain and converter
+  columns alike. The Crystal default applies only when a new record is
+  built, and a full-row save after a load leaves the NULL in the database.
+- The bug was introduced in Granite v0.19.0 (2020-01-22) and is in every
+  release since, through Grant 0.30.0. Every reader goes through the fixed
+  method: `find`, `first`, `where`, `find_by`, `find_by_sql`, `raw_all`,
+  select subsets, `reload`, eager loading, `find_each` and single-table
+  inheritance.
+
+### Connections
+
+- Health-check probes stay on the calling thread under `-Dpreview_mt`, so an
+  app whose main thread stays in a GUI event loop (such as macOS
+  `[NSApp run]`) no longer sees false probe timeouts and stranded fibers
+  (#180, #173).
+- Registering a lazy `url_provider:` connection over an open one now stops
+  the replaced connection's health monitor and pool reaper, inside the
+  registry lock, before closing it. Before, the old monitor reopened the
+  closed pool and leaked it with its file handles for the life of the
+  process (#183).
+- New specs prove `clear_all` and `remove_connection` release every file
+  handle across 40 connect-and-clear cycles (#182, #181).
+- Minecart's local audit log is no longer tracked (#178).
+
+### Upgrading
+
+- Run `shards update grant` (or `shards-alpha update grant`): Grant now
+  brings `mica` 0.10.1 and `beryl` 0.2.9 as dependencies, the versions
+  Amber v2-dev requires, so an app with Grant and Amber v2-dev resolves one
+  Mica and one Beryl. An app that pins Mica or Beryl itself moves those
+  pins to 0.10.1 and 0.2.9. Amber 2.0.0-beta.18 pins `mica` 0.4.0 and
+  `beryl` 0.2.6, so an app on that Amber release stays on Grant 0.30.0
+  until it moves to the next Amber.
+- Code that named `Grant::Mica::…` or `Grant::Beryl::…` names `Mica::…` or
+  `Beryl::…` instead. `Grant::Decimal128`, `Grant::Money`,
+  `Grant::Currency`, `Grant::PQ::TLSSocket` and
+  `Grant::PQ::ClientCertificate::TLSContext` keep their names.
+- Every `Mica::Money` in the app serializes to JSON and YAML as
+  `{"amount": "12.30", "currency": "USD"}` once grant is required.
+- The PostgreSQL driver offers X25519MLKEM768 first in its TLS handshake.
+  A server that does not support it completes the handshake with X25519,
+  so no setting changes.
+
+### Check your data
+
+Could saved data be damaged? Yes, for a model with a nilable column that
+has a default (`column x : T? = value`), if a row was loaded while that
+column was NULL and then saved while an affected version ran. Your
+`shard.lock` names the shard: `granite` (amberframework/granite) or
+`grant` (crimson-knight/grant). Both have a release numbered 0.23.4, with
+different save behavior.
+
+What a load gave the app: the NULL column loaded nil, as it still does.
+Every column declared after it loaded nil, or its own Crystal default when
+it declares one. On `grant` 0.29.0 and 0.30.0, every `Grant::Money` column
+of the row also loaded nil, wherever it is declared.
+
+What a save wrote back:
+
+- `granite` v0.19.0 through v0.23.4, and `grant` tracked by branch before
+  commit c80bd86e (2026-09-29): `save` wrote every column, so every later
+  column was written back as nil (NULL) or as its default.
+- `grant` 0.23.4 through 0.30.0: `save` writes only changed columns. The
+  wrong values were written back for a model with `partial_updates false`
+  (later columns as NULL or their defaults, and on 0.29.0 and 0.30.0 every
+  Money column as NULL), for a model with an `Array` column read through a
+  custom converter that `detect_mutation` does not name, and wherever
+  application code copied or derived values from the wrong attributes and
+  saved them.
+- A damaged row need not hold a NULL any more: if the app set the NULL
+  column before saving (for example `post.status = "live"; post.save`), the
+  save also wrote the wrong later values, and the row now looks ordinary.
+
+What to check:
+
+1. List every model with a nilable column that has a default and at least
+   one column declared after it. On `grant` 0.29.0 or 0.30.0, also list
+   every model with such a column and any `Grant::Money` column, wherever
+   the Money column is declared.
+2. In each of those tables, find the rows whose `updated_at` moved while an
+   affected version ran, whether or not the defaulted column is NULL today.
+3. Compare those rows with backups or audit history: later columns that
+   are NULL where they held a value, later columns that hold their Crystal
+   default where another value was stored (a `priority` of 5 where 9 was
+   stored), and Money columns that are NULL where they held an amount.
+4. Restore the values that differ.
+
+Minimum Crystal: 1.19.0
+
+## 0.30.0 (2026-11-29)
+
+Grant 0.30.0 removes the `-Duse_openssl` opt-out. The PostgreSQL driver
+connects over Beryl TLS 1.3 only, and a Grant app links no OpenSSL with or
+without the flag. Removing a build flag is a breaking change, so this is a
+minor release. The vendored Beryl moves to 0.2.5, which is faster on x86-64
+and AArch64.
+
+### Beryl is the only TLS backend; `-Duse_openssl` is removed
+
+- The PostgreSQL driver connects over Beryl TLS 1.3 only. The `-Duse_openssl`
+  opt-out, kept for one release after 0.28.0, is gone with its OpenSSL
+  context, socket and `OpenSSL::X509::Certificate` extension
+  (`drivers/pg/ext/openssl.cr`). A build that still passes `-Duse_openssl`
+  gets Beryl and links no OpenSSL. `Grant::PQ::TLSSocket` and
+  `Grant::PQ::ClientCertificate::TLSContext` keep their names and now always
+  name Beryl types.
+- A server that stops at TLS 1.2 is refused with the error that names the
+  TLS 1.3 requirement (PostgreSQL 12 or later with
+  `ssl_min_protocol_version = 'TLSv1.3'`).
+- `scripts/check_openssl_linkage.rb` checks that a `-Duse_openssl` build links
+  no OpenSSL; its control is now a program that requires `openssl` itself.
+- The vendored Beryl moves to 0.2.5 (cc0948fd): faster AES-GCM, ChaCha20,
+  SHA-512, MD5, RSA and P-256 on x86-64, X25519 on x86-64 and AArch64, and
+  `TCP_NODELAY` on sockets a Beryl TLS server accepts.
+- Development dependency crystal-mysql moves to 0.19.0, its matching
+  opt-out removal (042276c9, crystal-mysql#7) on Beryl 0.2.5.
+
+### Upgrading
+
+- An app that built with `-Duse_openssl` to reach a TLS 1.2 PostgreSQL
+  server upgrades the server to TLS 1.3 (PostgreSQL 12 or later with
+  `ssl_min_protocol_version = 'TLSv1.3'`) or stays on Grant 0.29.0.
+- In a `-Duse_openssl` build, `Grant::PQ::TLSSocket` and
+  `Grant::PQ::ClientCertificate::TLSContext` named OpenSSL types, and the
+  driver added `scram_signature` to `OpenSSL::X509::Certificate`. Code that
+  used those OpenSSL types through Grant moves to the `Grant::Beryl` types
+  the two names now carry, and code that called `scram_signature` computes
+  the hash itself with the certificate's `digest`.
+- An app on the default Beryl path changes nothing.
+
+Minimum Crystal: 1.19.0
+
+## 0.29.0 (2026-11-28)
+
+Grant 0.29.0 is the release Amber CLI pins when Grant's own SQLite engine
+becomes the default for `amber new -d sqlite`. The engine now runs on
+Windows, matches C SQLite 3.51.0 in the cases found since 0.28.0, writes its
+rollback journal in C's shape, and links no PCRE2. The 0.28.1 and 0.28.2
+fixes, released from a branch, are now on main. Grant also gains exact
+`Grant::Decimal128` and `Grant::Money` columns and PostgreSQL client
+certificates on Beryl TLS.
+
+### The engine is compiled in only when an app asks for it (from 0.28.1)
+
+- `require "grant/adapter/sqlite"` compiles only the C SQLite library;
+  `require "grant/adapter/sqlite/grant_engine"` compiles Grant's engine and
+  links no C SQLite library. An app that requires both keeps both, with the
+  C library as the default. Setting `Grant.settings.sqlite_engine = :grant`
+  (or `Engine.named(:grant)`) in a program without the engine raises
+  `ArgumentError`, naming the require.
+- A program built with `-Dgrant_without_libsqlite3` on
+  `grant/adapter/sqlite` runs on Grant's engine, and
+  `Grant::SQLiteVersionCheck` raises, naming the require, in a program with
+  neither engine.
+- SQL migrations are found on Windows (from 0.28.2): `MigrationContext`
+  globs with a `Path`.
+
+### Grant's engine on Windows
+
+- The engine opens, reads, writes and locks database files on Windows
+  (x86_64-windows-msvc) as SQLite's os_win.c does: `WindowsFileSystem`
+  with `LockFileEx` locks, `FlushFileBuffers`, and a `-shm` wal-index
+  mapped with `MapViewOfFile`, so WAL databases are shared with C SQLite
+  processes. `FileSystem.native` picks the platform's file system. This
+  replaces 0.28.1's stopgap, which raised `UnsupportedPlatform` on Windows
+  (#125).
+- A process that dies with a connection open no longer leaves the next
+  opener failing to reset the wal-index (#129).
+- New CI jobs: `windows-engine` runs an app's round trip and the engine's
+  file, write, WAL, crash-recovery and lock specs on Windows Server 2025;
+  `sqlite-engine-spec` runs the whole SQLite suite on Grant's engine as
+  well as on the C library (#132).
+
+### Grant's engine matches C SQLite in more cases
+
+- A write from a stale WAL snapshot reports `SQLITE_BUSY_SNAPSHOT` (517)
+  as C does; forced-conflict busy cases match C step by step (#146).
+- An UPDATE on a table with triggers reads its SET list from each row as
+  written, so recursive triggers and self-referencing `ON UPDATE CASCADE`
+  give C's rows and change counts (#145, #151).
+- Same-table subqueries in `RETURNING` and upsert `DO UPDATE` read the
+  table, not the one row, as C does (#150).
+- A two-row `UPDATE OR REPLACE` on a self-referencing `ON DELETE SET NULL`
+  key skips the new-parent check exactly where C skips it (#153).
+- Common migrations (Amber CLI's generators, Grant's migrator, and DDL from
+  Rails, Django, Laravel, Prisma and Ecto) give the same database as SQLite
+  3.51.0 (#127); `CREATE TRIGGER` and `DROP TRIGGER` are supported (#126).
+- The engine's regexes are byte scanners, so an app on the engine links no
+  PCRE2 (#124).
+
+### Rollback journal in C's shape
+
+- A hot rollback journal is played back segment by segment, as C does, so
+  a journal left by a C process killed after a cache spill is fully rolled
+  back (#156).
+- The engine writes its journal in C's segmented, spilling shape, with C's
+  per-platform cache defaults and `PRAGMA cache_spill`. COMMIT and a cache
+  spill wait out `busy_timeout` through the busy handler, as C does (#158);
+  a spill's pages stay in memory and COMMIT writes each changed page once.
+
+### Faster deletes and commits
+
+- A delete by rowid in a table without indexes takes one B-tree descent and
+  decodes nothing; COMMIT writes each run of consecutive changed pages with
+  one `pwritev(2)`. The bytes written and the syncs are unchanged (#165).
+- Faster engine writes and reads: fdatasync on Linux, fewer allocations per
+  SELECT prepare and per ORM create, a rollback-journal commit that makes
+  only the system calls C makes, reused row arrays and in-place typed
+  updates, and a cheaper commit path (#136, #137, #138, #139, #140, #141,
+  #142, #144). Varint decode picks a per-chip body once at startup
+  (`Grant::SQLiteEngine::ProcessorKernels`; x86-64-v3 on CPUs that have it,
+  `-Dgrant_generic_kernels` for the generic bodies) (#147).
+
+### ORM
+
+- The transaction stack, the schema tenant and the unscoped model names are
+  kept per fiber on the fiber itself, with no lock, so concurrent fibers no
+  longer contend on a mutex for them (#143).
+- With `sslmode=verify-ca` or `verify-full` and no `sslrootcert`, `pg_dump`
+  and `psql` on macOS trust what the driver trusts (`TrustStore.system`,
+  written once to a cached PEM file), so they no longer refuse a server the
+  app accepts (#135).
+- A SQLite app on the C library alone (`require "grant/adapter/sqlite"`)
+  compiles index introspection, the schema dumper, seeds and advisory locks:
+  the partial-index reader no longer needs the engine, and the
+  PostgreSQL-only checks compare with `true` instead of casting to `Bool`,
+  which failed to compile without the PostgreSQL driver.
+  `scripts/check_sqlite3_linkage.rb` (sqlite-spec in CI) now builds and runs
+  that path.
+
+### Exact decimals and money
+
+- `Grant::Decimal128` and `Grant::Money` columns
+  (`column price : Grant::Decimal128, precision: 10, scale: 2`;
+  `column total : Grant::Money, precision: 12, scale: 2, currency: "USD"`),
+  stored as `NUMERIC`/`DECIMAL` on PostgreSQL and MySQL and as an exact
+  integer or text on SQLite, with exact `where`, comparisons and `sum`. A
+  value with more digits than the column holds raises
+  `Grant::DecimalColumnError`; nothing rounds. No `big` and no GMP (#167).
+- `scripts/check_gmp_linkage.rb` expects no GMP for `BigDecimal` on a
+  pure-Crystal `big` stdlib (#168).
+
+### PostgreSQL client certificates on Beryl TLS
+
+- `sslcert` and `sslkey` now work on the default Beryl TLS path, so an app
+  logs in to a server that requires a client certificate
+  (`clientcert=verify-full`, or the `cert` method) with no
+  `-Duse_openssl`:
+  `postgres://app_user@db.example.com/app_db?sslmode=verify-full&sslrootcert=/etc/app/server-ca.pem&sslcert=/etc/app/client.pem&sslkey=/etc/app/client.key`.
+  The certificate is presented for every `sslmode` that uses TLS.
+- As libpq does, a key file readable by group or others is refused (0600
+  or less when owned by the current user, 0640 or less when owned by
+  root), and `sslcert` without `sslkey` (or the reverse) is an error that
+  names the missing parameter. Unlike libpq, Grant does not fall back to
+  `~/.postgresql/postgresql.crt`: it presents only the files the URL names.
+- The vendored Beryl moves to 0.2.3 (357b10ad, client certificates).
+- Tested against PostgreSQL 17.12 with `ssl_min_protocol_version = TLSv1.3`
+  and `hostssl all all all cert clientcert=verify-full`.
+
+Minimum Crystal: 1.19.0
+
+## 0.28.2 (2026-11-25)
+
+- **SQL migrations are found on Windows.** `MigrationContext` listed a
+  migration directory with `Dir.glob(File.join(directory, "*.sql"))`. On
+  Windows `File.join` puts `\` between the parts, and `Dir.glob` reads `\` as
+  an escape, so the pattern matched no file and `migrate` reported nothing to
+  run. The pattern is now a `Path`, which `Dir.glob` reads with `/` on every
+  platform. Nothing changes on macOS or Linux.
+
+Minimum Crystal: 1.19.0
+
+## 0.28.1 (2026-11-25)
+
+Grant builds on Windows again, and an app on the C SQLite library compiles
+only the C library's path.
+
+- **The engine is compiled in only when an app asks for it.**
+  `require "grant/adapter/sqlite"` (the C library, the default) no longer
+  compiles Grant's own engine; `require "grant/adapter/sqlite/grant_engine"`
+  does, as before. On 0.27.0 and 0.28.0 the driver compiled the engine for
+  every SQLite app, so an app on the C library reached PCRE2 through the
+  engine's regexes on stock Crystal (13 `pcre2_` imports for a one-model app
+  on Crystal 1.22.3; 0 now) and did not compile for Windows. Setting
+  `Grant.settings.sqlite_engine = :grant` in a program that did not require
+  the engine raises `ArgumentError`, naming the require, as `:libsqlite3`
+  already did without the C library.
+- **Windows.** The engine's operating-system files use POSIX locks, mmap(2)
+  and localtime_r. On Windows they are left out: opening a database file
+  through the engine raises `Grant::SQLiteEngine::UnsupportedPlatform`,
+  naming the C library, and the engine's date functions take local time
+  from Crystal's `Time`. Nothing changes on macOS or Linux. A CI job now
+  type-checks Grant for x86_64-windows-msvc
+  (`scripts/windows_type_check.cr`).
+
+Minimum Crystal: 1.19.0
+
+## 0.28.0 (2026-11-25)
+
+Grant 0.28.0 connects to PostgreSQL over Beryl TLS 1.3 and runs its tests
+against MySQL through crimson-knight/crystal-mysql on Beryl, so an app on
+Grant links no OpenSSL with no flag and no setting. It ships in the Amber
+stack's Beryl-adoption release with Amber 2.0.0-beta.16 and Amber CLI
+2.0.17, and carries Beryl 0.2.1 (certificates without an authority key
+identifier, as private database CAs make them, now verify).
+
+### Beryl 0.2.1
+
+- The vendored Beryl moves from ed5f21e7 to 0.2.1: a leaf or intermediate
+  without an authority key identifier is matched to its issuer by name and
+  signature, as Go and OpenSSL do.
+- Without `sslrootcert`, the PostgreSQL driver checks the server against the
+  system roots; on macOS that is now /etc/ssl/cert.pem joined with Beryl's
+  pinned Mozilla roots, since macOS 27.2.1's file lacks roots the keychain
+  trusts (SSL.com TLS ECC Root CA 2022, AAA Certificate Services).
+- The MySQL development dependency (crimson-knight/crystal-mysql) moves to
+  0.18.1 (ce9cbfab), which pins the same Beryl 0.2.1.
+
+### pg_dump and psql check the server as the app does
+
+- `structure_dump` and `schema_load` pass the database URL's `sslmode`,
+  `sslrootcert`, `sslcert` and `sslkey` to `pg_dump` and `psql` (as
+  `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`), with
+  `PGSSLMINPROTOCOLVERSION=TLSv1.3`. With `verify-ca` or `verify-full` and
+  no `sslrootcert` (or `sslrootcert=system`), libpq gets the bundle the
+  driver reads: the file `SSL_CERT_FILE` names, else the operating system's.
+  A URL without `sslmode` gets the driver's default (`disable` on this
+  machine, `prefer` elsewhere), and these values replace the caller's own
+  `PGSSL*` variables. Before, the tools connected with libpq's defaults
+  and did not verify the server.
+
+### PostgreSQL TLS runs on Beryl TLS 1.3; no OpenSSL by default
+
+- The PostgreSQL driver connects over Beryl TLS 1.3, written in Crystal, so
+  an app on the PostgreSQL adapter links neither libssl nor libcrypto with no
+  flag and no setting. `sslmode` `require`, `verify-ca` and `verify-full`
+  work as before; `verify-ca` checks the chain only and `verify-full` the
+  chain and the host name. Without `sslrootcert` (or with
+  `sslrootcert=system`) the chain is checked against the system roots: the
+  file `SSL_CERT_FILE` names, else the operating system bundle.
+- SCRAM-SHA-256-PLUS binds to the server certificate (tls-server-end-point)
+  through Beryl.
+- **TLS 1.3 only.** A server that offers only TLS 1.2 is refused with an
+  error that names the requirement (set `ssl_min_protocol_version =
+  'TLSv1.3'`, PostgreSQL 12 or later). Tested on PostgreSQL 17.12 and 19.0.
+- `-Duse_openssl` keeps the OpenSSL path for one release, for servers that
+  stop at TLS 1.2 and for client certificates (`sslcert`, `sslkey`), which
+  the Beryl path refuses with an error that names the flag.
+  `-Dwithout_openssl` is no longer needed and changes nothing.
+- The driver no longer requires `http` (it needed only `URI::Params`), which
+  had pulled OpenSSL in through `HTTP::Client`.
+- `amber db create` and `drop` keep the TLS parameters of the database URL
+  (`sslmode`, `sslrootcert`, `ssl-mode`, `ssl-ca` and the rest) on their
+  connection to the maintenance database.
+
+## 0.27.0 - 2026-11-24
+
+Grant 0.27.0 ships its own SQLite engine, written in Crystal
+(`Grant::SQLiteEngine`), as an opt-in. An app that requires
+`grant/adapter/sqlite/grant_engine` instead of `grant/adapter/sqlite` runs
+every statement on the engine and links no C SQLite library, with no build
+flag. Its database files are ordinary SQLite files: they open in the
+`sqlite3` tool and pass `PRAGMA integrity_check`, and files the C library
+wrote open in Grant. Apps that keep `require "grant/adapter/sqlite"` are
+unchanged: the C library stays the default, and
+`Grant.settings.sqlite_engine = :grant` moves them onto the engine.
+
+Minimum Crystal: 1.19.0
+
+### Grant's SQLite engine
+
+Added:
+
+- `Grant::SQLiteEngine`: the SQLite file format (reader, b-tree writer,
+  rollback journal, WAL with C SQLite's `-shm` layout and locks, so engine
+  and C processes can share a database), a parser for the SQL Grant, micrate
+  and the Amber CLI emit, a planner and executor with SQLite 3.51.0's
+  results, column names, error messages and result codes. Grant's whole
+  SQLite suite passes on it.
+- `require "grant/adapter/sqlite/grant_engine"`: the SQLite adapter on the
+  engine alone. The program links no libsqlite3 and
+  `Grant.settings.sqlite_engine` starts at `:grant`; `:libsqlite3` is refused
+  with a message naming the require to add. `require
+  "grant/adapter/sqlite/libsqlite3"` is the two-engine adapter under an
+  explicit name. `-Dgrant_without_libsqlite3` still works.
+- `Grant.settings.sqlite_engine` (`:libsqlite3` or `:grant`).
+- SQL the engine now runs as C SQLite 3.51.0 does, each checked by a
+  seeded random comparison with C: VIRTUAL generated columns (read, written,
+  indexed, altered; 3,000 random tables, 0 differences); the date and time
+  functions (`date`, `time`, `datetime`, `julianday`, `unixepoch`,
+  `strftime`, `timediff`, every modifier; 500,000 calls, 0 differences); the
+  JSON builders, editors and aggregates (`json_array`, `json_object`,
+  `json_set`/`insert`/`replace`/`remove`, `json_patch`, `json_group_array`,
+  `json_group_object`, the `jsonb_` forms; 150,000 statements, 0
+  differences); `ANALYZE`, `sqlite_stat1`, `PRAGMA analysis_limit` and
+  `PRAGMA optimize`; the backup API (`Connection#dump`) between any pair of
+  engines and `VACUUM INTO`; `PRAGMA foreign_key_check`, `auto_vacuum`,
+  `incremental_vacuum` and the `pragma_*` table-valued forms;
+  `PRAGMA fullfsync` and `checkpoint_fullfsync` (F_FULLFSYNC on macOS).
+- `scripts/check_sqlite3_linkage.rb` builds the default app workload on
+  `grant_engine` with no flags and with the flag, and a control that must link
+  libsqlite3.
+- `scripts/sqlite_engine_durability_soak.cr`: a resumable multi-day soak
+  (engine and C processes, kills, checkpoints, every acknowledged commit
+  verified, `integrity_check` in `/usr/bin/sqlite3`).
+
+Left out (each raises `Grant::SQLiteEngine::UnsupportedSQL` naming it):
+window functions, RIGHT and FULL joins, `CREATE TABLE ... AS SELECT`,
+triggers, virtual tables, `load_extension`.
+
+Speed against libsqlite3 3.51.0 on the same machine: reads 1.03x to 4.5x as
+fast; every query workload and WAL-mode model writes at least as fast.
+
+Fixed (engine):
+
+- A deferred transaction's first write waits out `busy_timeout` in WAL mode
+  while another process holds the write lock, as C does; it used to fail at
+  once with `database is locked`.
+- Rollback-journal `synchronous` handling and journal headers with
+  `journal_mode=OFF` match C.
+
+Known differences from C SQLite (results are the same unless stated):
+
+- Opening a read-only database file fails with code 14; C opens it read-only. (#106)
+- An all-digit text literal of 1,952+ characters stays TEXT in a NUMERIC column; C stores REAL. (#106)
+- Plain VACUUM inside a transaction, and `VACUUM unknown_schema`, succeed; C refuses both. (#106)
+- VACUUM INTO copies pages (free pages included); C writes a compacted file. Rows, schema and integrity are equal. (#106)
+- PRAGMA synchronous=... inside a transaction is accepted; C refuses. Unusual synchronous values are stored as given. (#105)
+- The directory sync after creating a journal or WAL file (UNIXFILE_DIRSYNC) is not made. (#105)
+- foreign_key_check row order differs from C for schemas with more than three tables (same rows). (#102)
+- date(*) with a star argument is refused; C accepts it. (#103)
+- The planner does not yet read sqlite_stat1, so index choice on an ANALYZEd database follows C's default estimates (results are the same; plans may differ). Follow-up packet G6_CATALOG_B2. ANALYZE sqlite_autoindex_<t>_1 of a WITHOUT ROWID table answers 'no such table'. (#107)
+- JSON subtype is lost through a scalar subquery: json_array((SELECT json('[1]'))) gives ["[1]"], C gives [[1]]. Window use of JSON aggregates and jsonb_each/jsonb_tree are refused with a named error. (#109)
+- `EXPLAIN QUERY PLAN` detail text differs (display only).
+- A VIRTUAL column of REAL affinity reads REAL where C may read an integer after a sorter or index read (C's MEM_IntReal). (#108)
+
+## 0.26.0 - 2026-11-22
+
+An app on Grant 0.26.0 can be built with `-Dwithout_openssl -Dwithout_zlib`
+and, on the SQLite and PostgreSQL adapters, link neither OpenSSL nor libz:
+Grant's cryptography runs on Beryl and its DEFLATE and CRC-32 on Mica, both
+in Crystal, and on Apple Silicon, Linux AArch64 and x86-64 Beryl's hashes and
+ciphers use the processor's own instructions, at least as fast as OpenSSL.
+**Encrypted attributes are now written in format version 2
+(XChaCha20-Poly1305).** Values written by earlier Grant releases are still
+read and are rewritten on the next save, but Grant 0.25.1 and earlier cannot
+read version 2, so roll back only before new values are written.
+
+### Grant's cryptography runs on Beryl, and `-Dwithout_openssl` links no OpenSSL
+
+Behavior changes:
+
+- **Encrypted attributes are written in format version 2.** `encrypts`
+  now stores `header (1 byte) | nonce (24 bytes) | ciphertext | tag (16
+  bytes)`: XChaCha20-Poly1305 under a key derived from the attribute key with
+  HKDF-SHA256. A deterministic attribute takes its nonce from HMAC-SHA256 of
+  the plaintext, so equal plaintext still gives equal ciphertext. Values
+  written by Grant up to 0.25.1 (version 1, AES-256-CBC with HMAC-SHA256) are
+  still read, under the current keys and every previous key, and are rewritten
+  in version 2 the next time the record is saved.
+- **A lookup on a deterministic attribute matches both formats.**
+  `where(email: ...)`, `where_email` and `find_by_email` compare with the
+  version 2 ciphertext and with the version 1 ciphertext Grant 0.25.1 and
+  earlier wrote, so rows saved before the upgrade are still found. A unique
+  index on a deterministic column sees a version 1 row and a version 2 row of
+  the same plaintext as different values; re-save existing rows (or
+  re-encrypt with `Grant::Encryption::MigrationHelpers`) before relying on
+  that index for new writes.
+- **Rolling back.** Grant 0.25.1 and earlier cannot read version 2 values. Roll back only
+  before new values have been written, or keep the newer Grant.
+- `Grant::Encryption::Cipher::VERSION` is now `2`; `VERSION_1`,
+  `payload_version` and `encrypt_in_version_1` are new, and
+  `MIN_PAYLOAD_SIZE` describes version 2 (`MIN_VERSION_1_PAYLOAD_SIZE` the
+  earlier one). `Cipher::ALGORITHM` is removed.
+
+Changed:
+
+- Attribute keys (HKDF-SHA256), signed ids, `generates_token_for` tokens, the
+  replica-selector cookie, advisory-lock ids, the query-cache key and
+  PostgreSQL password authentication (md5 and SCRAM-SHA-256) are computed by a
+  pinned copy of [Beryl](https://github.com/amberframework/beryl) under
+  `src/grant/vendor` (`Grant::Beryl`, pinned by commit and per-file sha256 in
+  `BERYL_VENDORED.json`). Every output is byte-identical to what OpenSSL
+  produced; `spec/grant/encryption/cipher_formats_spec.cr` holds values
+  captured from Grant 0.24.0.
+- OpenSSL is used only for PostgreSQL TLS (and SCRAM-SHA-256-PLUS, which
+  binds to the TLS certificate). An app built with `crystal build
+  -Dwithout_openssl` links neither libssl nor libcrypto on the SQLite and
+  PostgreSQL adapters; in such a build `sslmode=require`, `verify-ca` and
+  `verify-full` raise `Grant::PQ::ConnectionError` naming the flag, and
+  `sslmode=prefer` and `allow` connect without TLS.
+  `scripts/check_openssl_linkage.rb` builds the probes and checks.
+
+### Grant links no libz in an app built with `-Dwithout_zlib`
+
+Grant's DEFLATE and CRC-32 now run on a pinned copy of
+[Mica](https://github.com/amberframework/mica), in Crystal
+(`src/grant/vendor`, under `Grant::Mica`, pinned by commit and per-file
+sha256 in `MICA_VENDORED.json`), in place of Crystal's `Compress::Zlib` and
+`Digest::CRC32`, which call libz:
+
+- `encrypts body, compress: true` writes and reads its zlib stream
+  (RFC 1950) with Mica. Rows compressed through libz by an earlier Grant read
+  back unchanged, and an earlier Grant reads rows written now. The bytes of
+  a newly compressed value can differ from libz's; they sit inside the
+  ciphertext, which already differs on every write.
+- A stored value whose compressed bytes are cut short or damaged raises
+  `Grant::Encryption::Cipher::DecryptionError` (before: an error of the
+  standard library's `Compress` classes).
+- Constraint names (`Grant::Schema::Naming.digest`) and fixture ids
+  (`Grant::TestFixtures.identify`) use Mica's CRC-32. The values are the
+  same.
+
+`scripts/check_zlib_linkage.rb` builds probe apps with `-Dwithout_zlib` and
+fails if their binaries link libz; CI runs it. Without the flag, Crystal's
+own HTTP code still reaches libz in any program that requires `http`.
+
+### Also
+
+- The vendored copy of Mica under `src/grant/vendor` (`Grant::Mica`) moves to
+  amberframework/mica `37e8b019` (amberframework/mica#29, faster Inflate),
+  pinned by commit and per-file sha256 in `MICA_VENDORED.json`. Only
+  the decoder (`mica/deflate/inflater.cr`) changed: it inflates the same
+  bytes faster.
+- The vendored copy of Beryl under `src/grant/vendor` (`Grant::Beryl`) moves from
+  `6eef806d` (B2, portable code) to amberframework/beryl `7d678c08`
+  (F1, amberframework/beryl#3, and F2, amberframework/beryl#4), pinned by
+  commit and per-file sha256 in `BERYL_VENDORED.json`. SHA-2, HMAC, AES-GCM,
+  ChaCha20-Poly1305 and XChaCha20-Poly1305 run on the processor's SHA, AES,
+  carry-less multiply and vector instructions on Apple Silicon, Linux AArch64
+  and x86-64, and on portable code elsewhere; Beryl measures every hash, HMAC
+  and AEAD at least as fast as OpenSSL 4.1.0 on an Apple M1 Max. The bytes
+  each one produces are unchanged.
+
+Minimum Crystal: 1.19.0.
+
+## 0.25.1 - 2026-11-22
+
+Minimum Crystal: 1.19.0
+
+### Every regex in Grant runs on Mica
+
+crystal-alpha 1.21.0-incremental-6 makes Mica the default `Regex` engine.
+Mica runs in linear time and leaves out lookaround, backreferences, atomic
+groups and possessive quantifiers. Grant 0.25.0 still had two patterns that
+use them:
+
+- **Fix: `where` with a union of arrays compiles on a Mica-default
+  compiler.** `where(id: list)` where `list` is, for example,
+  `Array(Int64) | Array(Range(Int64, Int64))` roots each member type in a
+  macro, and the macro ran a pattern with lookbehind, a possessive
+  quantifier and a nested lookahead. The compiler runs macro regexes on its
+  own engine, so the build stopped with `lookbehind is not supported by the
+  Mica regex engine`, and `-Duse_pcre2` did not help. The rooting is now
+  three substitutions without lookaround (`Grant::Query::TypeNameRooting`);
+  on PCRE2 they give the text the old pattern gave.
+- **Fix: a table rebuild no longer raises on Mica.** The check for a column
+  name inside a constraint, index or trigger
+  (`Grant::Schema::TableRebuild::Scanner.mentions?`) built a lookaround
+  pattern at run time, which raised `Regex::UnsupportedSyntaxError` on Mica.
+  It now consumes the neighboring characters instead.
+- The lookahead in `RAW_JOIN_TARGET` (`src/grant/query/joins.cr`) left Grant
+  in 0.24.0. An app on Grant 0.23.4 or older that uses joins does not compile
+  on a Mica-default compiler; upgrade to this release.
+- The specs that compare Grant's hand-written text checks with the patterns
+  they replaced now build each lookaround pattern at run time: on PCRE2 the
+  comparison runs over the whole fuzz corpus, and on every engine the
+  hand-written code is checked against fixed examples.
+- CI checks every regex in `src`, `spec`, `scripts`, `bench` and `examples`
+  against Mica's dialect (`scripts/check_regex_literals.cr` from
+  amberframework/mica, pinned by commit), including code no spec reaches.
+
+No API changes.
+
+## 0.25.0 - 2026-11-22
+
+Minimum Crystal: 1.19.0
+
+### Grant links no GMP by default
+
+**BigDecimal support is now opt-in.** An app with `BigDecimal` columns adds
+`require "grant/big_decimal"` above `require "grant"`:
+
+```crystal
+require "grant/big_decimal"
+require "grant"
+```
+
+Without that line such an app stops at compile time with a message that names
+it. An app without decimal columns needs no change and no longer links libgmp.
+
+Behavior changes:
+
+- **Grant's default path requires `big` nowhere**, so an app without decimal
+  columns links no libgmp. Before, eight source files required `big`, and
+  every app linked GMP for its memory hook alone.
+  `scripts/check_gmp_linkage.rb` builds probe apps and fails if their binaries
+  link GMP; CI runs it.
+- **BigDecimal support is opt-in with `require "grant/big_decimal"`, before
+  `require "grant"`**: `BigDecimal` columns (`precision:`, `scale:`),
+  `BigDecimal` and `Array(BigDecimal)` in `Grant::Columns::Type`, `BigDecimal`
+  in `Grant::Schema::DefaultLiteral` and `Grant::Query::Builder::SumValue`,
+  and `sum(as: BigDecimal)`. With the require, every one behaves as in 0.24.0.
+  The require comes first because those types are fixed as Grant loads; an
+  app that requires `big` before `grant` has the support without the file.
+  `Grant::BIG_DECIMAL_SUPPORT` is true when it is compiled in.
+- **To upgrade an app that has `BigDecimal` columns**, add
+  `require "grant/big_decimal"` above its `require "grant"`. Without it, a
+  `BigDecimal` column, `sum(as: BigDecimal)` and a late
+  `require "grant/big_decimal"` stop at compile time with a message naming
+  the require.
+- **Without the support, the sum of an expression or joined column** is an
+  `Int64` when it is a whole number in range and a `Float64` otherwise (it was
+  an `Int64` or a `BigDecimal`). Sums of integer and float columns are
+  unchanged, and `sum(as: Int64)` still raises for a sum with a fraction.
+- `src/grant/converters/decimal.cr` is now
+  `src/grant/converters/small_integer.cr` (`Grant::Converters::SmallInteger`)
+  and `src/grant/big_decimal/decimal_converter.cr`
+  (`Grant::Converters::Decimal`).
+
+Fixes:
+
+- **A `BigDecimal` column on MySQL reads every digit.** crystal-mysql decodes
+  a DECIMAL as a `Float64`, so a value past about 17 significant digits came
+  back rounded. Grant now reads a DECIMAL as the exact text MySQL sends.
+
+## 0.24.0
+
+Minimum Crystal: 1.19.0
+
+### Grant links no PCRE2 by default
+
+Behavior changes:
+
+- **Grant's default path is regex-free.** Model definition, columns,
+  attributes, associations, querying, saving, validating, logging, the
+  migrator and the SQLite and PostgreSQL adapters use hand-written text checks
+  (`Grant::TextMatching`, `Grant::CharacterClass`), so an app built on them
+  links no libpcre2. Each check accepts and rejects exactly what the regular
+  expression it replaces did, including Unicode `\w`/`\d`/`\s` and
+  case-insensitive folds; `spec/grant/text` compares every one with its old
+  pattern. `scripts/check_pcre2_linkage.rb` builds probe apps and fails if
+  their binaries link PCRE2.
+- **`\w`, `\d` and `\s` follow the PCRE2 10.43+ Unicode tables on every
+  platform.** This is Grant's defined semantics: `\w` is a letter, a number, a
+  nonspacing mark or a connector punctuation; `\d` is a decimal digit in any
+  script; `\s` is Unicode white space. The tables are checked in as
+  `src/grant/text/character_class_data.cr`, so the answers do not depend on
+  the system's PCRE2. On a system with an older PCRE2 (10.42 on Ubuntu 24.04,
+  whose `\w` leaves out combining marks such as U+0301 and connector
+  punctuation such as U+203F, and whose Unicode version is older), Grant's
+  checks differ from the regular expressions they replace for text holding
+  those characters. `scripts/generate_character_classes.cr` regenerates the
+  tables and requires PCRE2 10.43 or later; the specs compare Grant with the
+  linked PCRE2 only where it is 10.43 or later and check the tables directly
+  everywhere.
+- **Regex features are opt-in with `require "grant/regex"`** (after
+  `require "grant"`, before the models that use it): `validates_format_of`
+  (and `validates ... format:`), Regex entries in `filter_attributes` and
+  `Grant.settings.filter_attributes`, the SQLite `REGEXP` operator, and the
+  `CommonFormats::EMAIL_REGEX`/`URL_REGEX` constants. Without the require,
+  `validates_format_of` and a Regex `filter_attributes` fail at compile time
+  with a message naming it, and SQLite reports `no such function: REGEXP`.
+- `validates_email` and `validates_url` no longer go through
+  `validates_format_of`; they call `CommonFormats.email?`/`url?` and need no
+  opt-in. Their reflection options carry `format: :email`/`:url` in place of
+  the `with:` pattern.
+- `Grant.settings.filter_attributes` is now an
+  `Array(Grant::AttributeFilter)` (`String | Grant::AttributeNamePattern`).
+  With `grant/regex`, assigning an `Array(String | Regex)` still works.
+- Internal pattern constants were removed: `Grant::Logs::STDLIB_FRAME`,
+  `FRAME_LOCATION`, `TABLE_AFTER`; `Grant::QueryCache::LOCKING_READ`;
+  `Grant::Transaction::SAVEPOINT_NAME_PATTERN`;
+  `Grant::SecurePassword::DIGEST_FORMAT`; `Grant::Locking::Clause::PATTERN`;
+  `Grant::Encryption::LogFilter::COMPARISON`, `IN_LIST`, `INSERT`,
+  `PLACEHOLDER`; `Grant::Query::OrderSupport::RAW_DIRECTION`;
+  `Grant::Query::Builder::ORDER_TERM`; `Grant::Query::JoinSupport::RAW_JOIN_TARGET`;
+  `Grant::Query::SqlExpression::COLUMN_REFERENCE`, `COLUMN_FUNCTION`;
+  `Grant::Schema::MYSQL_LITERAL_DEFAULT`; `Grant::SQLite3::REGEXP_FN`.
+
+### Fixes
+
+- `Model.all(clause, params)` with a raw clause that carries SQL after its
+  condition (`ORDER BY`, `LIMIT`, `OFFSET`, `GROUP BY`, `HAVING`) runs the
+  clause as written instead of wrapping it in `where` and appending a second
+  `ORDER BY` (issue #43). Words inside single-quoted literals and
+  double-quoted or backtick identifiers do not count, so
+  `all("WHERE title = 'LIMIT'")` still filters inside the default scope.
+- `Model.all`, `first` and `sole` recognize a raw `JOIN` in any case as a
+  whole word outside quoted text (they matched only uppercase `"JOIN "`
+  before), so `all("join children on ...")` runs as written.
+- Polymorphic and STI loaders, `Grant::AssociationLoader`, and array
+  conditions in `where` root the model types they generate with `::`, so an
+  app model named like a Grant type (`Connection`) resolves to the app's
+  class, completing the fix of #63 (PR #72).
+- `Model.migrator` compiles in an app that requires only the SQLite adapter
+  (the PostgreSQL table check no longer casts `DB::Any` to `Bool`).
+
+### PostgreSQL driver fixes
+
+- PostgreSQL `verify-ca` and `verify-full` now verify the certificate chain, with
+  `verify-full` also checking the server host name. A configured
+  `sslrootcert` is the trust source; otherwise the system certificate store is
+  used. `require` remains encrypted without certificate verification, and
+  strict TLS modes refuse servers that decline TLS.
+- PostgreSQL response parsing and value decoding failures close the affected
+  connection while server `ErrorResponse` frames continue to drain through
+  `ReadyForQuery`.
+- PostgreSQL bound statements support up to 65,535 parameters and reject larger
+  counts before writing the extended-query messages. Startup and cleartext
+  password message lengths count UTF-8 bytes.
+
+### Grant owns its Postgres and SQLite drivers
+
+Behavior changes:
+
+- **The PostgreSQL and SQLite drivers now live inside Grant**
+  (`src/grant/drivers`, from crystal-pg 0.30.0 and crystal-sqlite3 0.23.0;
+  see `PROVENANCE.md` in each directory). `crystal-db` is Grant's only
+  database dependency for these two; MySQL stays on its external shard.
+  `require "grant/adapter/pg"` and `require "grant/adapter/sqlite"` work as
+  before, and an app may still depend on the public `pg` or `sqlite3` shard.
+- Apps that name the driver's types must use the new constants:
+  `PG::Numeric` becomes `Grant::PG::Numeric`, `PQ::PQError` becomes
+  `Grant::PQ::PQError`, `SQLite3::Exception` becomes
+  `Grant::SQLite3::Exception`.
+- **Postgres statements are now named.** Each statement object parses once
+  per connection and later calls send only Bind, Describe, Execute and
+  Sync. `prepared_statements: false`, for connection poolers, sends every
+  statement unnamed as before. A statement the server rejects at Bind
+  because its copy is stale (a changed column type, `DEALLOCATE ALL`)
+  re-parses and retries once outside a transaction; inside a transaction
+  the error reaches the caller and the statement re-parses on its next use.
+  A named statement keeps the parameter types from its first parse, so a
+  column changed between types with a cast Postgres applies by itself
+  (`timestamp` to `timestamptz`) reinterprets values on connections that
+  already hold that statement; recycle the pool after such a migration.
+- **Postgres connections to this machine no longer negotiate TLS by default.**
+  A Unix socket, `localhost`, or a loopback address (127.0.0.0/8, ::1) with
+  no `sslmode` in the URL now uses `sslmode=disable`; any other host keeps
+  `prefer`, and an explicit `sslmode` always wins.
 
 ### Minimum Crystal version
 
@@ -61,6 +920,13 @@ Behavior changes:
 
 Fixes:
 
+- Pool parameters in a connection URL are no longer replaced by Grant's
+  defaults (#65). `DATABASE_URL=postgres://...?max_pool_size=4` registered
+  with `Grant::Connections <<` used to open a pool of 25, because
+  `ConnectionSpec#build_pool_url` always wrote the registry's values. Each
+  setting now comes from, in order: the value passed to
+  `establish_connection` (or assigned to the spec), the URL, then Grant's
+  default. Apps that never put pool parameters in the URL see no change.
 - The `run_callbacks` macro in `src/grant/callbacks.cr` no longer puts a
   macro variable right before a macro tag (`%result{% else %}`). Parsers
   before Crystal 1.21.0 (crystal-lang/crystal#16879) rejected that with

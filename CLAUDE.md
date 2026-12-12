@@ -8,7 +8,7 @@ Grant is an ActiveRecord-pattern ORM for the Crystal programming language, pursu
 - **Pattern**: ActiveRecord (models inherit from `Grant::Base`)
 - **Language**: Crystal (>= 1.19.0, < 2.0.0; see `docs/RELEASING.md`)
 - **License**: MIT
-- **Version**: 0.23.4
+- **Version**: 0.31.2
 
 ## Build and Test Commands
 
@@ -25,6 +25,7 @@ about 20 GB of RAM. `scripts/spec-groups.sh` keeps each compile to a few GB,
 splits any group that passes `SPEC_GROUP_MAX_RSS_GB` (default 10), and retries.
 | `crystal tool format --check` | Check formatting |
 | `crystal tool format` | Auto-format code |
+| `amber-lsp check --since origin/main` | Lint changed lines; a pull request must be amber-lsp lint clean, including the whole-repository baseline check (CONTRIBUTING.md, "Lint") |
 | `crystal build src/grant.cr` | Compile library |
 | `crystal docs -D grant_docs src/grant.cr` | Generate API docs (includes Grant methods). Pass the `src/grant.cr` entrypoint explicitly: the bare `crystal docs` form globs all of `src/`, which pulls in the mutually-exclusive `src/target/{mobile,desktop,web}.cr` compile-target files together and fails with "already initialized constant GRANT_COMPILE_TARGET". |
 
@@ -35,7 +36,7 @@ splits any group that passes `SPEC_GROUP_MAX_RSS_GB` (default 10), and retries.
 | `src/grant/` | Core ORM source: base, columns, query builder, associations, validations, callbacks, etc. |
 | `src/grant/query/` | Query::Builder, assemblers, WhereChain |
 | `src/grant/locking/` | Optimistic and pessimistic locking |
-| `src/grant/encryption/` | Encrypted attributes (AES-256-CBC with HMAC) |
+| `src/grant/encryption/` | Encrypted attributes (XChaCha20-Poly1305, format version 2; still reads AES-256-CBC with HMAC, version 1) |
 | `src/grant/sharding/` | Horizontal sharding (experimental) |
 | `src/grant/async/` | Async query operations |
 | `src/grant/validators/` | Built-in validators (numericality, format, length, etc.) |
@@ -84,11 +85,11 @@ splits any group that passes `SPEC_GROUP_MAX_RSS_GB` (default 10), and retries.
 
 ## Database Support
 
-| Database | Driver Shard | Notes |
+| Database | Driver | Notes |
 |----------|-------------|-------|
-| PostgreSQL | `crystal-lang/crystal-pg` | Full feature support (arrays, JSONB, UUID, all lock modes) |
-| MySQL | `crystal-lang/crystal-mysql` | Full support (JSON 5.7+, basic lock modes) |
-| SQLite | `crystal-lang/crystal-sqlite3` | Local dev/testing, no row-level locking, requires >= 3.24.0 |
+| PostgreSQL | owned, `src/grant/drivers/pg` (from crystal-pg 0.30.0) | Full feature support (arrays, JSONB, UUID, all lock modes) |
+| MySQL | `crimson-knight/crystal-mysql` shard | Full support (JSON 5.7+, basic lock modes) |
+| SQLite | owned, `src/grant/drivers/sqlite3` (from crystal-sqlite3 0.23.0) on libsqlite3, or `Grant::SQLiteEngine` in Crystal (`require "grant/adapter/sqlite/grant_engine"`) | No row-level locking; libsqlite3 >= 3.24.0 |
 
 ## Branch Convention
 

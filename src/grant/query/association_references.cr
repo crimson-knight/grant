@@ -1,3 +1,5 @@
+require "../strict_annotations"
+
 # `includes` that filters on an included association's table, and `eager_load`,
 # load the association through a JOIN in ActiveRecord: the rows that match the
 # WHERE are the rows the association holds. Grant loads associations in a second
@@ -39,6 +41,7 @@ module Grant::Query::AssociationRestrictionSupport
     restrictions
   end
 
+  @[TypeOnce]
   private def self.referenced_where_tables(where_fields : Array(WhereField)) : Set(String)
     tables = Set(String).new
     where_fields.each do |field|
@@ -49,6 +52,7 @@ module Grant::Query::AssociationRestrictionSupport
 
   # The WHERE conditions that refer only to *table*, safe to replay on a query
   # over that table alone.
+  @[TypeOnce]
   private def self.where_fields_for_table(where_fields : Array(WhereField), table : String) : Array(WhereField)
     where_fields.select do |field|
       qualifiers = qualifiers_of(field)
@@ -56,6 +60,7 @@ module Grant::Query::AssociationRestrictionSupport
     end
   end
 
+  @[TypeOnce]
   private def self.qualifiers_of(field : WhereField) : Array(String)
     qualifiers = [] of String
     if field.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
@@ -69,10 +74,9 @@ module Grant::Query::AssociationRestrictionSupport
     qualifiers
   end
 
+  @[TypeOnce]
   private def self.scan_qualifiers(statement : String, into qualifiers : Array(String)) : Nil
-    statement.scan(/(?<![\w.])"?([A-Za-z_][A-Za-z0-9_]*)"?\.(?=["A-Za-z_])/) do |match|
-      qualifiers << match[1]
-    end
+    qualifiers.concat(Grant::TextMatching.qualifiers_in(statement))
   end
 end
 

@@ -1,7 +1,7 @@
 require "spec"
 require "db"
-require "pg"
-require "sqlite3"
+require "../../../src/grant/drivers/pg/pg"
+require "../../../src/grant/drivers/sqlite3/sqlite3"
 require "../../../src/grant"
 require "../../../src/adapter/**"
 require "../../../src/grant/locking"
@@ -42,6 +42,12 @@ class Model
 
   def self.implicit_order_columns : Array(String)
     [] of String
+  end
+
+  # The stub has no Grant::Decimal128 or Grant::Money column, so every
+  # condition value binds as given.
+  def self.coerce_exact_decimal_value(field : String, value)
+    value
   end
 end
 

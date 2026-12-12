@@ -1,5 +1,4 @@
-require "big"
-require "big/json"
+require "./strict_annotations"
 require "json"
 require "uuid"
 require "uuid/json"
@@ -18,8 +17,15 @@ class Grant::ColumnPlan
 end
 
 module Grant::Columns
-  alias SupportedArrayTypes = Array(String) | Array(Int16) | Array(Int32) | Array(Int64) | Array(Float32) | Array(Float64) | Array(Bool) | Array(UUID) | Array(Time) | Array(BigDecimal)
-  alias Type = DB::Any | SupportedArrayTypes | UUID | BigDecimal | Int8 | Int16
+  # `BigDecimal` and `Array(BigDecimal)` are column values only when
+  # `Grant::BIG_DECIMAL_SUPPORT` is true (see `grant/big_decimal`).
+  {% if Grant::BIG_DECIMAL_SUPPORT %}
+    alias SupportedArrayTypes = Array(String) | Array(Int16) | Array(Int32) | Array(Int64) | Array(Float32) | Array(Float64) | Array(Bool) | Array(UUID) | Array(Time) | Array(BigDecimal) | Array(Grant::Decimal128)
+    alias Type = DB::Any | SupportedArrayTypes | UUID | BigDecimal | Int8 | Int16 | Grant::Decimal128 | Grant::Money | Grant::StoredDecimal
+  {% else %}
+    alias SupportedArrayTypes = Array(String) | Array(Int16) | Array(Int32) | Array(Int64) | Array(Float32) | Array(Float64) | Array(Bool) | Array(UUID) | Array(Time) | Array(Grant::Decimal128)
+    alias Type = DB::Any | SupportedArrayTypes | UUID | Int8 | Int16 | Grant::Decimal128 | Grant::Money | Grant::StoredDecimal
+  {% end %}
 
   # Virtual attributes can participate in model mass assignment without
   # becoming database columns. Encrypted attributes register their setters
@@ -27,14 +33,17 @@ module Grant::Columns
   module VirtualAttributeRegistry
     @@setters = {} of Tuple(String, String) => Proc(Grant::Base, Type, Nil)
 
+    @[TypeOnce]
     def self.register(model_name : String, attribute_name : String, setter : Proc(Grant::Base, Type, Nil)) : Nil
       @@setters[{model_name, attribute_name}] = setter
     end
 
+    @[TypeOnce]
     def self.registered?(model_name : String, attribute_name : String) : Bool
       @@setters.has_key?({model_name, attribute_name})
     end
 
+    @[TypeOnce]
     def self.assign(record : Grant::Base, attribute_name : String, value : Type) : Bool
       if setter = @@setters[{record.class.name, attribute_name}]?
         setter.call(record, value)
@@ -44,6 +53,7 @@ module Grant::Columns
       end
     end
 
+    @[TypeOnce]
     def self.string_value(value : Type) : String?
       case value
       when Nil    then nil
@@ -83,6 +93,7 @@ module Grant::Columns
     # many rows from one result set does not repeat the work per row.
     #
     # :nodoc:
+    @[TypeOnce]
     def __column_plan(result : DB::ResultSet, adapter : Grant::Adapter::Base) : Grant::ColumnPlan
       names = result.column_names
       ordinals = Array(Int32).new(names.size)
@@ -102,6 +113,7 @@ module Grant::Columns
     #
     # Read-only columns may be set when a record is created. Direct writes via
     # `update_columns` reject them; normal updates omit them.
+    @[TypeOnce]
     def readonly_attributes : Array(String)
       [] of String
     end
@@ -136,6 +148,7 @@ module Grant::Columns
   end
 
   # Consumes the result set to set self's property values.
+  @[TypeOnce]
   def from_rs(result : DB::ResultSet) : Nil
     from_rs(result, self.class.__column_plan(result, self.class.adapter))
   end
@@ -145,6 +158,12 @@ module Grant::Columns
   def from_rs(result : DB::ResultSet, plan : Grant::ColumnPlan) : Nil
     {% begin %}
       {% mapped_columns = @type.instance_vars.select(&.annotation(Grant::Column)) %}
+      {% money_columns = mapped_columns.select { |column| column.annotation(Grant::Column)[:money] } %}
+      {% for column in money_columns %}
+        # A Money column's amount, kept until its currency is read too.
+        loaded_amount_{{column.id}} : Grant::Decimal128? = nil
+        amount_was_read_{{column.id}} = false
+      {% end %}
       ordinals = plan.ordinals
       position = 0
       while position < ordinals.size
@@ -152,16 +171,16 @@ module Grant::Columns
         {% for column, index in mapped_columns %}
           {% ann = column.annotation(Grant::Column) %}
           when {{index}}
-            @{{column.id}} = {% if ann[:converter] %}
-              {{ann[:converter]}}.from_rs result
+            {% if ann[:money] %}
+              loaded_amount_{{column.id}} = Grant::Converters::Decimal128Column({{ann[:precision]}}, {{ann[:scale]}}).from_rs(result)
+              amount_was_read_{{column.id}} = true
+            {% elsif ann[:converter] %}
+              @{{column.id}} = {{ann[:converter]}}.from_rs result
             {% else %}
-              value = Grant::Type.from_rs(result, {{ann[:nilable] ? column.type : column.type.union_types.reject { |t| t == Nil }.first}}, plan.adapter)
-
-              {% if column.has_default_value? && !column.default_value.nil? %}
-                return {{column.default_value}} if value.nil?
-              {% end %}
-
-              value
+              # A stored NULL loads as nil, even in a column with a default: the
+              # default initializes new records only. Every branch assigns and
+              # falls through, so the loop reads each later column (issue #186).
+              @{{column.id}} = Grant::Type.from_rs(result, {{ann[:nilable] ? column.type : column.type.union_types.reject { |t| t == Nil }.first}}, plan.adapter)
             {% end %}
         {% end %}
         else
@@ -172,6 +191,22 @@ module Grant::Columns
         end
         position += 1
       end
+
+      # Each Money column composes its amount with its fixed currency or the
+      # companion `<name>_currency` column read in the same row.
+      {% for column in money_columns %}
+        {% ann = column.annotation(Grant::Column) %}
+        if amount_was_read_{{column.id}}
+          @{{column.id}} = if amount = loaded_amount_{{column.id}}
+            {% if ann[:money_currency] %}
+              Grant::Money.new(amount, Grant::Currency.find({{ann[:money_currency]}}))
+            {% else %}
+              currency_code = @{{column.id}}_currency
+              currency_code ? Grant::Money.new(amount, Grant::Currency.find(currency_code)) : nil
+            {% end %}
+          end
+        end
+      {% end %}
     {% end %}
 
     # Serialized columns compare their raw value with the value loaded, so they
@@ -194,6 +229,13 @@ module Grant::Columns
   # Defines a column *decl* with the given *options*.
   macro column(decl, **options)
     {% type = decl.type %}
+    {% unless Grant::BIG_DECIMAL_SUPPORT %}
+      {% for declared_type in (type.is_a?(Union) ? type.types : [type]) %}
+        {% if ["BigDecimal", "::BigDecimal", "Array(BigDecimal)", "Array(::BigDecimal)", "::Array(BigDecimal)", "::Array(::BigDecimal)"].includes?(declared_type.stringify) %}
+          {% raise "The column #{@type.name}##{decl.var} is a BigDecimal, and Grant's BigDecimal support is opt-in: add `require \"grant/big_decimal\"` before `require \"grant\"`." %}
+        {% end %}
+      {% end %}
+    {% end %}
     {% not_nilable_type = type.is_a?(Path) ? type.resolve : (type.is_a?(Union) ? type.types.reject(&.resolve.nilable?).first : (type.is_a?(Generic) ? type.resolve : type)) %}
 
     # Raise an exception if the delc type has more than 2 union types or if it has 2 types without nil
@@ -209,7 +251,37 @@ module Grant::Columns
     # PostgreSQL and JSON text elsewhere. No converter needs to be declared.
     {% converter = "Grant::Converters::JsonDocument".id if converter == nil && not_nilable_type.resolve == JSON::Any %}
     # A BigDecimal column stores exact decimal text; `scale:` also rounds on assignment.
-    {% converter = "Grant::Converters::Decimal".id if converter == nil && not_nilable_type.resolve == BigDecimal %}
+    {% big_decimal_column = Grant::BIG_DECIMAL_SUPPORT && not_nilable_type.resolve.name.stringify == "BigDecimal" %}
+    {% converter = "Grant::Converters::Decimal".id if converter == nil && big_decimal_column %}
+    # A Grant::Decimal128 or Grant::Money column keeps every value at its
+    # `scale:` exactly (see `Grant::Converters::Decimal128Column`); a value
+    # that does not fit raises `Grant::DecimalColumnError` instead of rounding.
+    {% exact_type_name = not_nilable_type.resolve.name.stringify %}
+    {% decimal128_column = exact_type_name == "Mica::Decimal128" %}
+    {% money_column = exact_type_name == "Mica::Money" %}
+    {% column_precision = options[:precision] %}
+    {% column_scale = options[:scale] %}
+    {% money_currency = nil %}
+    {% if decimal128_column || money_column %}
+      {% column_precision = 18 if column_precision == nil %}
+      {% column_scale = 4 if column_scale == nil %}
+      {% unless column_precision.is_a?(NumberLiteral) && column_precision >= 1 && column_precision <= 38 %}
+        {% raise "The column #{@type.name}##{decl.var} has `precision: #{column_precision}`; a #{exact_type_name.gsub(/Mica::/, "")} column takes a precision from 1 to 38" %}
+      {% end %}
+      {% unless column_scale.is_a?(NumberLiteral) && column_scale >= 0 && column_scale <= column_precision %}
+        {% raise "The column #{@type.name}##{decl.var} has `scale: #{column_scale}`; a #{exact_type_name.gsub(/Mica::/, "")} column takes a scale from 0 to its precision (#{column_precision})" %}
+      {% end %}
+      {% if converter == nil %}
+        {% converter = parse_type("Grant::Converters::#{money_column ? "MoneyColumn".id : "Decimal128Column".id}(#{column_precision}, #{column_scale})") %}
+      {% end %}
+      {% money_currency = options[:currency] if money_column %}
+      {% if money_currency != nil && !money_currency.is_a?(StringLiteral) %}
+        {% raise "The column #{@type.name}##{decl.var} has `currency: #{money_currency}`; give an ISO 4217 code as a string, such as `currency: \"USD\"`" %}
+      {% end %}
+    {% end %}
+    {% if options[:currency] != nil && !money_column %}
+      {% raise "The column #{@type.name}##{decl.var} has `currency:`, which only a Grant::Money column takes" %}
+    {% end %}
     # Int8, Int16 and limited integers are bound and read as Int64 (drivers have nothing narrower).
     {% converter = parse_type("Grant::Converters::SmallInteger(#{not_nilable_type.resolve.id})") if converter == nil && !primary_option && (not_nilable_type.resolve == Int8 || not_nilable_type.resolve == Int16 || (options[:limit] && (not_nilable_type.resolve == Int32 || not_nilable_type.resolve == Int64))) %}
     {% if not_nilable_type.resolve == JSON::Any %}
@@ -269,7 +341,12 @@ module Grant::Columns
     {% end %}
 
     {% if emit %}
-    @[Grant::Column(column_type: {{column_type}}, converter: {{converter}}, auto: {{auto}}, primary: {{primary}}, nilable: {{nilable}}, setter_type: {{not_nilable_type}}, null: {{options[:null]}}, limit: {{options[:limit]}}, precision: {{options[:precision]}}, scale: {{options[:scale]}}, comment: {{options[:comment]}}, collation: {{options[:collation]}}, default_sql: {{options[:default_sql]}}, uuid_version: {{options[:uuid_version]}})]
+    @[Grant::Column(column_type: {{column_type}}, converter: {{converter}}, auto: {{auto}}, primary: {{primary}}, nilable: {{nilable}}, setter_type: {{not_nilable_type}}, null: {{options[:null]}}, limit: {{options[:limit]}}, precision: {{column_precision}}, scale: {{column_scale}}, comment: {{options[:comment]}}, collation: {{options[:collation]}}, default_sql: {{options[:default_sql]}}, uuid_version: {{options[:uuid_version]}}, exact_decimal: {{decimal128_column || money_column}}, money: {{money_column}}, money_currency: {{money_currency}})]
+    {% if options[:money_companion] %}
+      # The currency appears inside the Money column's JSON and YAML object.
+      @[JSON::Field(ignore: true)]
+      @[YAML::Field(ignore: true)]
+    {% end %}
     @{{decl.var}} : {{decl.type}}? {% unless decl.value.is_a? Nop %} = {{decl.value}} {% end %}
 
     # The value assigned by mass assignment before conversion, when it
@@ -278,47 +355,49 @@ module Grant::Columns
       attribute_before_type_cast({{decl.var.stringify}})
     end
 
+    # Returns whether the next save will change this column.
     def will_save_change_to_{{decl.var.id}}? : Bool
       will_save_change_to_attribute?({{decl.var.stringify}})
     end
 
-    def will_save_change_to_{{decl.var.id}}?(*, from) : Bool
-      __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), from, Grant::Dirty::UNFILTERED)
-    end
-
-    def will_save_change_to_{{decl.var.id}}?(*, to) : Bool
-      __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), Grant::Dirty::UNFILTERED, to)
-    end
-
-    def will_save_change_to_{{decl.var.id}}?(*, from, to) : Bool
-      __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), from, to)
-    end
-
-    # Whether a stored change has the given `from:`/`to:` values. A filter may
-    # be the column type (an enum member, say) or the stored representation.
-    private def __dirty_change_matches_{{decl.var.id}}(change : Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)?, from, to) : Bool
-      return false unless change
-      __dirty_value_matches_{{decl.var.id}}(change[0], from) && __dirty_value_matches_{{decl.var.id}}(change[1], to)
-    end
-
-    private def __dirty_value_matches_{{decl.var.id}}(stored : Grant::Base::DirtyValue, filter) : Bool
-      return true if filter.is_a?(Grant::Dirty::Unfiltered)
-      return true if stored == filter
-      {% if !converter %}
-        false
+    # Tests the pending change against the supplied *from* and *to* values.
+    # An omitted filter matches any value. An explicit nil matches only nil.
+    def will_save_change_to_{{decl.var.id}}?(*, from = Grant::Dirty::UNFILTERED, to = Grant::Dirty::UNFILTERED) : Bool
+      {% if converter %}
+        __dirty_change_matches_{{decl.var.id}}(attribute_change_to_be_saved({{decl.var.stringify}}), from, to)
       {% else %}
+        dirty_change_matches?(attribute_change_to_be_saved({{decl.var.stringify}}), from, to)
+      {% end %}
+    end
+
+    {% if converter %}
+      # Whether a stored change has the given `from:`/`to:` values. A filter may
+      # be the column type (an enum member, say) or the stored representation.
+      private def __dirty_change_matches_{{decl.var.id}}(change : Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)?, from, to) : Bool
+        return false unless change
+        __dirty_value_matches_{{decl.var.id}}(change[0], from) && __dirty_value_matches_{{decl.var.id}}(change[1], to)
+      end
+
+      private def __dirty_value_matches_{{decl.var.id}}(stored : Grant::Base::DirtyValue, filter) : Bool
+        return true if filter.is_a?(Grant::Dirty::Unfiltered)
+        return true if stored == filter
         {% resolved_filter_converter = parse_type(converter.stringify).resolve %}
         {% if resolved_filter_converter.has_method?(:from_db) || resolved_filter_converter.class.has_method?(:from_db) %}
           __typed_dirty_{{decl.var.id}}(stored) == filter
         {% else %}
           false
         {% end %}
-      {% end %}
-    end
+      end
+    {% end %}
 
-    # Thin delegators to the name-keyed methods in `Grant::Dirty`.
+    # Tests the last saved change against the supplied *from* and *to* values.
+    # Converted columns also accept their typed values as filters.
     def saved_change_to_{{decl.var.id}}?(*, from = Grant::Dirty::UNFILTERED, to = Grant::Dirty::UNFILTERED) : Bool
-      __dirty_change_matches_{{decl.var.id}}(saved_change_to_attribute({{decl.var.stringify}}), from, to)
+      {% if converter %}
+        __dirty_change_matches_{{decl.var.id}}(saved_change_to_attribute({{decl.var.stringify}}), from, to)
+      {% else %}
+        dirty_change_matches?(saved_change_to_attribute({{decl.var.stringify}}), from, to)
+      {% end %}
     end
 
     def saved_change_to_{{decl.var.id}} : Tuple({{not_nilable_type}}?, {{not_nilable_type}}?)?
@@ -363,8 +442,26 @@ module Grant::Columns
 
     # Assignment hook applied by the setter (see `normalizes`).
     private def __assign_hook_{{decl.var.id}}(value)
-      {% if options[:scale] && not_nilable_type.resolve == BigDecimal %}
+      {% if options[:scale] && big_decimal_column %}
         value.is_a?(BigDecimal) ? value.round({{options[:scale]}}, mode: :ties_away) : value
+      {% elsif decimal128_column %}
+        return value unless value.is_a?(Grant::Decimal128)
+        if reason = {{converter}}.reason_value_does_not_fit(value)
+          raise Grant::DecimalColumnError.new({{@type.name.stringify}}, {{decl.var.stringify}}, reason)
+        end
+        {{converter}}.at_column_scale(value)
+      {% elsif money_column %}
+        return value unless value.is_a?(Grant::Money)
+        {% if money_currency %}
+          unless value.currency.code == {{money_currency}}
+            raise Grant::DecimalColumnError.new({{@type.name.stringify}}, {{decl.var.stringify}}, "holds #{{{money_currency}}} only, and #{value} is in #{value.currency.code}")
+          end
+        {% end %}
+        amount_column = Grant::Converters::Decimal128Column({{column_precision}}, {{column_scale}})
+        if reason = amount_column.reason_value_does_not_fit(value.amount)
+          raise Grant::DecimalColumnError.new({{@type.name.stringify}}, {{decl.var.stringify}}, reason)
+        end
+        Grant::Money.new(amount_column.at_column_scale(value.amount), value.currency)
       {% else %}
         value
       {% end %}
@@ -372,13 +469,69 @@ module Grant::Columns
 
     # Called by the setter after the value is accepted (see `enum_attribute`).
     private def __after_assign_{{decl.var.id}}(value)
+      {% if money_column && !money_currency %}
+        # The companion column holds the currency of a Money column.
+        self.{{decl.var.id}}_currency = value.try(&.currency.code)
+      {% end %}
     end
 
     # Lets a column take over mass assignment of a raw value (see
     # `enum_attribute`); returns true when it consumed the value.
     private def __mass_assign_special_{{decl.var.id}}(value) : Bool
-      false
+      {% if money_column %}
+        # A String is "12.30 USD", or a bare amount in the column's fixed
+        # currency (or the currency the record already holds).
+        return false unless value.is_a?(String)
+        begin
+          amount_text, _, code = value.strip.partition(' ')
+          code = code.strip
+          {% if money_currency %}
+            code = {{money_currency}} if code.empty?
+          {% else %}
+            code = @{{decl.var.id}}_currency.to_s if code.empty?
+          {% end %}
+          raise ArgumentError.new("#{value.inspect} names no currency") if code.empty?
+          amount = Grant::Decimal128.parse?(amount_text) || raise ArgumentError.new("Invalid amount: #{value.inspect}")
+          currency = Grant::Currency.find?(code) || raise ArgumentError.new("Unknown currency: #{code.inspect}")
+          self.{{decl.var.id}} = Grant::Money.new(amount, currency)
+        rescue ex : ArgumentError
+          errors << Grant::ConversionError.new({{decl.var.stringify}}, ex.message)
+        end
+        true
+      {% else %}
+        false
+      {% end %}
     end
+
+    {% if decimal128_column || money_column %}
+      # The value a query condition on this column binds for *value* (see
+      # `Grant::Normalization::ClassMethods#coerce_where_value`).
+      #
+      # :nodoc:
+      def self.__coerce_where_{{decl.var.id}}(value)
+        __decimal_bind_{{decl.var.id}}(value)
+      end
+
+      # :nodoc:
+      def self.__decimal_bind_{{decl.var.id}}(value)
+        amount_column = Grant::Converters::Decimal128Column({{column_precision}}, {{column_scale}})
+        if value.is_a?(Grant::Decimal128)
+          amount_column.bind_value(value, adapter)
+        elsif value.is_a?(Grant::Money)
+          amount_column.bind_value(value.amount, adapter)
+        elsif value.is_a?(Array(Grant::Decimal128))
+          amount_column.bind_values(value, adapter)
+        elsif value.is_a?(Array(Grant::Money))
+          amount_column.bind_values(value.map(&.amount), adapter)
+        else
+          value
+        end
+      end
+    {% end %}
+
+    {% if money_column && !money_currency %}
+      column {{decl.var.id}}_currency : String?, limit: 3, null: {{nilable ? true : false}}, money_companion: true
+    {% end %}
 
     # Turns a value kept by dirty tracking (the database representation) back
     # into the column type. A converter must define `from_db` for this.
@@ -410,24 +563,21 @@ module Grant::Columns
         # before this assignment; nothing is captured until a value changes.
         unless @dirty_tracking_suspended
           {% if converter %}
-            old_db_value = {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue)
-            new_db_value = {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            __record_column_dirty_change(
+              {{decl.var.stringify}},
+              {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue),
+              {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            )
           {% else %}
             old_value = @{{decl.var.id}}
-            old_db_value = old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue)
-            new_db_value = value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
-          {% end %}
-
-          if old_db_value != new_db_value
-            originals = dirty_originals
-            originals[{{decl.var.stringify}}] = old_db_value unless originals.has_key?({{decl.var.stringify}})
-            original = originals[{{decl.var.stringify}}]
-            if original == new_db_value
-              @changed_attributes.try(&.delete({{decl.var.stringify}}))
-            else
-              dirty_pending[{{decl.var.stringify}}] = {original, new_db_value}
+            unless old_value == value
+              __record_column_dirty_change(
+                {{decl.var.stringify}},
+                old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue),
+                value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
+              )
             end
-          end
+          {% end %}
         end
 
         discard_before_type_cast({{decl.var.stringify}})
@@ -527,24 +677,21 @@ module Grant::Columns
         # before this assignment; nothing is captured until a value changes.
         unless @dirty_tracking_suspended
           {% if converter %}
-            old_db_value = {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue)
-            new_db_value = {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            __record_column_dirty_change(
+              {{decl.var.stringify}},
+              {{converter}}.to_db(@{{decl.var.id}}).as(Grant::Base::DirtyValue),
+              {{converter}}.to_db(value).as(Grant::Base::DirtyValue)
+            )
           {% else %}
             old_value = @{{decl.var.id}}
-            old_db_value = old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue)
-            new_db_value = value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
-          {% end %}
-
-          if old_db_value != new_db_value
-            originals = dirty_originals
-            originals[{{decl.var.stringify}}] = old_db_value unless originals.has_key?({{decl.var.stringify}})
-            original = originals[{{decl.var.stringify}}]
-            if original == new_db_value
-              @changed_attributes.try(&.delete({{decl.var.stringify}}))
-            else
-              dirty_pending[{{decl.var.stringify}}] = {original, new_db_value}
+            unless old_value == value
+              __record_column_dirty_change(
+                {{decl.var.stringify}},
+                old_value.is_a?(Grant::Base::DirtyValue) ? old_value : old_value.to_s.as(Grant::Base::DirtyValue),
+                value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s.as(Grant::Base::DirtyValue)
+              )
             end
-          end
+          {% end %}
         end
 
         discard_before_type_cast({{decl.var.stringify}})
@@ -703,11 +850,17 @@ module Grant::Columns
         if !val.is_a? {{setter_type}}
           error = Grant::ConversionError.new({{column.name.stringify}}, "Expected {{column.id}} to be {{setter_type}} but got #{typeof(val)}.")
         else
-          self.{{column}} = val
-          # Keep the raw input only when conversion changed it.
-          raw_input = hash[{{column.stringify}}]
-          if raw_input.is_a?(Grant::Columns::Type) && raw_input != val
-            capture_before_type_cast({{column.stringify}}, raw_input)
+          begin
+            self.{{column}} = val
+            # Keep the raw input only when conversion changed it.
+            raw_input = hash[{{column.stringify}}]
+            if raw_input.is_a?(Grant::Columns::Type) && raw_input != val
+              capture_before_type_cast({{column.stringify}}, raw_input)
+            end
+          rescue ex : ArgumentError
+            # A setter that refuses the value (a decimal past its column's
+            # scale, say) is a conversion error, as on the keyword path.
+            error = Grant::ConversionError.new({{column.name.stringify}}, ex.message)
           end
         end
 
@@ -901,6 +1054,7 @@ module Grant::Columns
   end
 
   # Check if model has composite primary key
+  @[TypeOnce]
   def self.composite_primary_key? : Bool
     primary_key_columns.size > 1
   end

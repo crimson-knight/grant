@@ -26,9 +26,20 @@ module Grant::Logs
   end
 
   GRANT_SOURCE_ROOT = File.expand_path("..", __DIR__)
-  STDLIB_FRAME      = %r{/(?:share/[\w.-]*crystal[\w.-]*|crystal)/src/}
-  FRAME_LOCATION    = /\A(.+?:\d+(?::\d+)?)(.*)\z/m
-  TABLE_AFTER       = /\b(?:FROM|INTO|UPDATE)\s+(?:ONLY\s+)?[`"\[]?([\w.$]+)/i
+
+  # The directory of the Crystal standard library this program was compiled
+  # against, read from the file that defines `Object`, so standard-library
+  # frames are recognized wherever the compiler keeps its sources (a source
+  # checkout, a release tarball, any install prefix). `nil` when the
+  # compiler does not report where `Object` is defined.
+  STDLIB_SOURCE_ROOT = {% begin %}
+    {% object_file = ::Object.methods.map(&.filename).find { |file| file && file.ends_with?("/object.cr") } %}
+    {% if object_file %}
+      {{ object_file[0...-"/object.cr".size] }}
+    {% else %}
+      nil
+    {% end %}
+  {% end %}
 
   # Writes the verbose lines for one executed statement. Called by
   # `Adapter::Base#log` after the statement's own entry.
@@ -61,7 +72,7 @@ module Grant::Logs
   # The name of the model whose table *sql* targets, or `nil` when no model
   # owns that table. Only used to label verbose lines, never on the hot path.
   private def self.model_name_in(sql : String) : String?
-    table = TABLE_AFTER.match(sql).try(&.[1])
+    table = Grant::TextMatching.statement_table(sql)
     table ? model_name_for_table(table) : nil
   end
 
@@ -84,16 +95,26 @@ module Grant::Logs
   # the Crystal standard library and not another shard under `lib/`.
   def self.source_location(frames : Array(String)) : String?
     frames.each do |frame|
-      next unless match = FRAME_LOCATION.match(frame)
+      next unless Grant::TextMatching.frame_with_line?(frame)
       path = frame.split(':', 2).first
       absolute = File.expand_path(path)
       next if absolute.starts_with?(GRANT_SOURCE_ROOT)
-      next if STDLIB_FRAME.matches?(absolute) || absolute.includes?("/lib/")
+      next if stdlib_file?(absolute) || absolute.includes?("/lib/")
       next if path == "??" || File.extname(path) != ".cr"
 
-      return "#{match[1]}#{match[2]}"
+      return frame
     end
     nil
+  end
+
+  # Whether *absolute* is a file of the Crystal standard library: under the
+  # directory this program was compiled against, or at a path shaped like a
+  # standard install (`.../crystal/src/`, `.../share/<name>crystal<name>/src/`).
+  private def self.stdlib_file?(absolute : String) : Bool
+    if root = STDLIB_SOURCE_ROOT
+      return true if absolute.starts_with?("#{root}/")
+    end
+    Grant::TextMatching.stdlib_path?(absolute)
   end
 
   # A short name for a statement, from its kind and the model *name* (or the
@@ -112,7 +133,7 @@ module Grant::Logs
            end
     return "SQL" unless kind
 
-    table = name || TABLE_AFTER.match(sql).try(&.[1])
+    table = name || Grant::TextMatching.statement_table(sql)
     table ? "#{table} #{kind}" : kind
   end
 
@@ -129,7 +150,7 @@ macro finished
     names = {} of String => String
     {% for klass in Grant::Base.all_subclasses %}
       {% unless klass.abstract? || !klass.type_vars.empty? || klass.name.starts_with?("Validators::") || klass.name.starts_with?("Spec::") %}
-        names[{{klass}}.table_name] ||= {{klass.name.stringify}}
+        names[::{{klass}}.table_name] ||= {{klass.name.stringify}}
       {% end %}
     {% end %}
     names

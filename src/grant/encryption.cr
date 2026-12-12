@@ -1,3 +1,4 @@
+require "./strict_annotations"
 require "./encryption/key_provider"
 require "./encryption/cipher"
 require "./encryption/encrypted_attribute"
@@ -20,9 +21,10 @@ require "./encryption/migration_helpers"
 #
 # ### Cipher
 #
-# Values are sealed with **AES-256-CBC** and authenticated with **HMAC-SHA256**
-# (Encrypt-then-MAC). This is *not* AES-GCM — GCM's tag API is not available in
-# Crystal's OpenSSL bindings, so an explicit HMAC provides the integrity check.
+# Values are sealed with **XChaCha20-Poly1305** (format version 2), an
+# authenticated cipher written in Crystal in Beryl; nothing here calls OpenSSL.
+# Values written by Grant up to 0.25.1 (version 1: AES-256-CBC authenticated
+# with HMAC-SHA256) are still read. See `Grant::Encryption::Cipher`.
 # The ciphertext is Base64-encoded before being written to the column.
 #
 # ### Deterministic vs non-deterministic
@@ -92,6 +94,7 @@ module Grant::Encryption
   # Grant::Encryption.configure { |c| c.primary_key = Grant::Encryption::Config.generate_key }
   # Grant::Encryption.configured? # => true
   # ```
+  @[TypeOnce]
   def self.configured? : Bool
     !KeyProvider.primary_key.nil?
   end
@@ -109,12 +112,14 @@ module Grant::Encryption
   # sealed = Grant::Encryption.encrypt("123-45-6789", "User", "ssn")
   # sealed # => Base64 ciphertext (String), differs each call (non-deterministic)
   # ```
+  @[TypeOnce]
   def self.encrypt(value : String, model_name : String, attribute_name : String, deterministic : Bool = false) : String
     key = KeyProvider.derive_key(model_name, attribute_name, deterministic)
     encrypted_bytes = Cipher.encrypt(value, key, deterministic)
     Base64.strict_encode(encrypted_bytes)
   end
 
+  @[TypeOnce]
   def self.encrypt(value : String?, model_name : String, attribute_name : String, deterministic : Bool = false) : String?
     return if value.nil?
     encrypt(value, model_name, attribute_name, deterministic)
@@ -134,6 +139,7 @@ module Grant::Encryption
   # sealed = Grant::Encryption.encrypt("hello", "User", "note").not_nil!
   # Grant::Encryption.decrypt(sealed, "User", "note") # => "hello"
   # ```
+  @[TypeOnce]
   def self.decrypt(encrypted : String?, model_name : String, attribute_name : String) : String?
     return if encrypted.nil? || encrypted.empty?
 
@@ -156,6 +162,7 @@ module Grant::Encryption
   end
 
   # :nodoc:
+  @[TypeOnce]
   def self.encrypt_with_keys(
     value : String,
     model_name : String,
@@ -172,6 +179,7 @@ module Grant::Encryption
   end
 
   # :nodoc:
+  @[TypeOnce]
   def self.decrypt_with_keys(
     encrypted : String,
     model_name : String,
@@ -212,6 +220,7 @@ module Grant::Encryption
   # cache. You normally do not include this directly — `Grant::Base` already does.
   module Model
     module ClassMethods
+      @[TypeOnce]
       def encrypted_attributes : Hash(String, Grant::Encryption::EncryptedAttribute)
         Grant::Encryption::EncryptedAttributeRegistry.for(name)
       end
@@ -219,6 +228,7 @@ module Grant::Encryption
       # The encrypted attribute *field* names, if it is one. Used by the query
       # builder to encrypt values in `where(email: ...)`; a plain hash probe,
       # with no copy of the registry.
+      @[TypeOnce]
       def encrypted_query_attribute(field : String) : Grant::Encryption::EncryptedAttribute?
         Grant::Encryption::EncryptedAttributeRegistry.lookup(name, field)
       end
@@ -232,6 +242,7 @@ module Grant::Encryption
     # user.encrypted_attribute?(:email) # => true
     # user.encrypted_attribute?(:name)  # => false
     # ```
+    @[TypeOnce]
     def encrypted_attribute?(attribute_name : Symbol | String) : Bool
       return false unless self.class.encrypted_query_attribute(attribute_name.to_s)
       stored = ciphertext_for(attribute_name)
@@ -249,6 +260,7 @@ module Grant::Encryption
     # ```
     # user.ciphertext_for(:email) # => "AQ3x..." (Base64)
     # ```
+    @[TypeOnce]
     def ciphertext_for(attribute_name : Symbol | String) : String?
       encrypted_attribute_named(attribute_name).ciphertext_for(self)
     end
@@ -272,10 +284,12 @@ module Grant::Encryption
     # before a whole-record serialization.
     #
     # :nodoc:
+    @[TypeOnce]
     def __unseal_lazy_attributes : Nil
       self.class.encrypted_attributes.each_value(&.unseal(self))
     end
 
+    @[TypeOnce]
     private def encrypted_attribute_named(attribute_name : Symbol | String) : Grant::Encryption::EncryptedAttribute
       self.class.encrypted_query_attribute(attribute_name.to_s) ||
         raise ArgumentError.new("#{self.class.name}##{attribute_name} is not an encrypted attribute")
@@ -419,13 +433,13 @@ module Grant::Encryption
             {{deterministic}},
             {% if typed %}
               ->(record : Grant::Base, value : String?) do
-                record.as({{@type}}).{{attr}} = value.try { |text| Grant::Encryption::Serializer.load(text, {{base}}) }
+                record.as(::{{@type}}).{{attr}} = value.try { |text| Grant::Encryption::Serializer.load(text, {{base}}) }
                 nil
               end,
               column_name: {{attr_name}},
             {% else %}
               ->(record : Grant::Base, value : String?) do
-                record.as({{@type}}).{{attr}} = value
+                record.as(::{{@type}}).{{attr}} = value
               end,
             {% end %}
             options: Grant::Encryption::EncryptedAttribute::Options.new(
@@ -450,15 +464,15 @@ module Grant::Encryption
             ),
             {% if lazy_on %}
               unsealer: ->(record : Grant::Base) do
-                record.as({{@type}}).__unseal_{{attr}}
+                record.as(::{{@type}}).__unseal_{{attr}}
                 nil
               end,
             {% end %}
             plain_reader: ->(record : Grant::Base) do
               {% if typed %}
-                record.as({{@type}}).{{attr}}.try { |value| Grant::Encryption::Serializer.dump(value) }
+                record.as(::{{@type}}).{{attr}}.try { |value| Grant::Encryption::Serializer.dump(value) }
               {% else %}
-                record.as({{@type}}).{{attr}}
+                record.as(::{{@type}}).{{attr}}
               {% end %}
             end,
             {% if typed %}
@@ -490,7 +504,7 @@ module Grant::Encryption
               # Still sealed: the column already holds this ciphertext.
               return Grant::Encryption::Sealed.stored(value) if Grant::Encryption::Sealed.sealed?(value)
             {% end %}
-            {{@type}}.{{attr}}_encrypted_attribute.seal(Grant::Encryption::Serializer.dump(value))
+            ::{{@type}}.{{attr}}_encrypted_attribute.seal(Grant::Encryption::Serializer.dump(value))
           end
 
           def from_rs(result : ::DB::ResultSet) : {{base}}?
@@ -505,7 +519,7 @@ module Grant::Encryption
                 raise Grant::Encryption::UnsupportedTypeError.new("{{@type}}.{{attr_name.id}} is a {{base}} and cannot be read raw inside without_encryption")
               end
             {% end %}
-            Grant::Encryption::Serializer.load({{@type}}.{{attr}}_encrypted_attribute.open(stored), {{base}})
+            Grant::Encryption::Serializer.load(::{{@type}}.{{attr}}_encrypted_attribute.open(stored), {{base}})
           end
         end
 
@@ -655,7 +669,7 @@ module Grant::Encryption
           {{@type.name.stringify}},
           {{attr_name}},
           ->(record : Grant::Base, value : Grant::Columns::Type) : Nil do
-            record.as({{@type}}).{{attr}} = Grant::Columns::VirtualAttributeRegistry.string_value(value)
+            record.as(::{{@type}}).{{attr}} = Grant::Columns::VirtualAttributeRegistry.string_value(value)
             nil
           end
         )
@@ -664,7 +678,7 @@ module Grant::Encryption
         {% if deterministic %}
           # Class method for querying encrypted attributes
           def self.where_{{attr}}(value : String)
-            where({{attr}}_encrypted: {{attr}}_encrypted_attribute.query_value(value))
+            where({{attr}}_encrypted: {{attr}}_encrypted_attribute.query_values(value))
           end
 
           # Also support find_by for deterministic fields

@@ -1,3 +1,5 @@
+require "./strict_annotations"
+
 # Query cache: memoizes the result of identical read statements inside a
 # `Grant.cache { ... }` block (or one HTTP request, with
 # `Grant::Middleware::QueryCache`), like ActiveRecord's query cache.
@@ -30,9 +32,6 @@
 module Grant::QueryCache
   @@generation = Atomic(UInt64).new(0_u64)
 
-  # Reads that hold row locks must reach the database every time.
-  LOCKING_READ = /\bfor\s+(update|share|no\s+key\s+update|key\s+share)\b/i
-
   # Adapter, connection, schema-tenant schema, SQL and binds. The schema is
   # part of the key because `Grant::SchemaTenant.with` switches `search_path`
   # on one connection without a write, so the same SQL on the same connection
@@ -64,20 +63,24 @@ module Grant::QueryCache
     end
 
     # Drops every entry.
+    @[TypeOnce]
     def clear : Nil
       @entries.clear
     end
 
+    @[TypeOnce]
     def size : Int32
       @entries.size
     end
 
     # :nodoc:
+    @[TypeOnce]
     def record_hit : Nil
       @hits += 1
     end
 
     # :nodoc:
+    @[TypeOnce]
     def record_miss : Nil
       @misses += 1
     end
@@ -86,22 +89,26 @@ module Grant::QueryCache
   # Marks that data may have changed; every fiber's cache empties on its next
   # read. Called by the adapter around each statement that is not a plain read
   # and whenever a transaction begins, commits or rolls back.
+  @[TypeOnce]
   def self.invalidate! : Nil
     @@generation.add(1_u64)
   end
 
   # The number of times `invalidate!` ran; a cache entry is only trusted while
   # this is unchanged.
+  @[TypeOnce]
   def self.generation : UInt64
     @@generation.get
   end
 
   # The current fiber's cache, or `nil` outside a `cache` block.
+  @[TypeOnce]
   def self.current? : State?
     Fiber.current.grant_query_cache
   end
 
   # True inside a `cache` block that is not shadowed by `uncached`.
+  @[TypeOnce]
   def self.enabled? : Bool
     current?.try(&.enabled?) || false
   end
@@ -150,10 +157,36 @@ module Grant::QueryCache
   # caller can mutate (arrays, records).
   def self.fetch(adapter : Grant::Adapter::Base, sql : String, binds : Array(Grant::Columns::Type),
                  name : String?, copy : (T -> T)? = nil, & : -> T) : T forall T
+    prepared = prepare_fetch(adapter, sql, binds)
+    if prepared
+      state, _, key, slot = prepared
+      if slot && (typed = slot.as?(ValueSlot(T)))
+        record_cache_hit(state, key, slot, adapter, sql, binds, name)
+        stored = typed.value
+        return copy ? copy.call(stored) : stored
+      end
+      state.record_miss
+    end
+
+    result = yield
+
+    if prepared
+      state, started, key, _ = prepared
+      if should_store?(state, started)
+        store_fetched_slot(state, key, ValueSlot(T).new(copy ? copy.call(result) : result))
+      end
+    end
+    result
+  end
+
+  @[TypeOnce]
+  private def self.prepare_fetch(adapter : Grant::Adapter::Base, sql : String,
+                                 binds : Array(Grant::Columns::Type)) : {State, UInt64, Key, Slot?}?
     state = Fiber.current.grant_query_cache
-    return yield unless state && state.enabled?
-    return yield unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
-    return yield if LOCKING_READ.matches?(sql)
+    return unless state && state.enabled?
+    return unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
+    # Reads that hold row locks must reach the database every time.
+    return if Grant::TextMatching.locking_read?(sql)
 
     started = generation
     if state.generation != started
@@ -162,32 +195,37 @@ module Grant::QueryCache
     end
 
     key = {adapter.object_id, connection_id(adapter), Grant::SchemaTenant.current_schema_for?(adapter), sql, binds}
-    if slot = state.entries.delete(key)
-      if typed = slot.as?(ValueSlot(T))
-        state.entries[key] = slot
-        state.record_hit
-        Grant::Logs.log_cached_query(sql, name)
-        Grant::Notifications.publish_sql(adapter, sql, binds, Time::Span.zero, name, cached: true)
-        stored = typed.value
-        return copy ? copy.call(stored) : stored
-      end
-    end
-
-    state.record_miss
-    result = yield
-    # A write that finished while the read ran may make the rows stale.
-    if generation == started && state.enabled?
-      max = Grant.settings.query_cache_max_entries
-      if max > 0
-        while state.entries.size >= max
-          state.entries.shift?
-        end
-        state.entries[{key[0], key[1], key[2], key[3], key[4].dup}] = ValueSlot(T).new(copy ? copy.call(result) : result)
-      end
-    end
-    result
+    {state, started, key, state.entries.delete(key)}
   end
 
+  @[TypeOnce]
+  private def self.record_cache_hit(state : State, key : Key, slot : Slot,
+                                    adapter : Grant::Adapter::Base, sql : String,
+                                    binds : Array(Grant::Columns::Type), name : String?) : Nil
+    state.entries[key] = slot
+    state.record_hit
+    Grant::Logs.log_cached_query(sql, name)
+    Grant::Notifications.publish_sql(adapter, sql, binds, Time::Span.zero, name, cached: true)
+  end
+
+  @[TypeOnce]
+  private def self.should_store?(state : State, started : UInt64) : Bool
+    # A write that finished while the read ran may make the rows stale.
+    generation == started && state.enabled? && Grant.settings.query_cache_max_entries > 0
+  end
+
+  @[TypeOnce]
+  private def self.store_fetched_slot(state : State, key : Key, slot : Slot) : Nil
+    max = Grant.settings.query_cache_max_entries
+    return unless max > 0
+
+    while state.entries.size >= max
+      state.entries.shift?
+    end
+    state.entries[{key[0], key[1], key[2], key[3], key[4].dup}] = slot
+  end
+
+  @[TypeOnce]
   private def self.connection_id(adapter : Grant::Adapter::Base) : UInt64
     connection = Grant::SchemaTenant.current_connection?(adapter) ||
                  Grant::Transaction.current_connection?(adapter) ||
@@ -206,6 +244,7 @@ module Grant::QueryCache
     end
 
     # True while a query cache answers this fiber's reads.
+    @[TypeOnce]
     def query_cache_enabled? : Bool
       Grant::QueryCache.enabled?
     end

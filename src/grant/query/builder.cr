@@ -1,4 +1,5 @@
-require "digest/md5"
+require "../strict_annotations"
+require "beryl/crypto"
 require "../columns"
 require "../async"
 require "./where_chain"
@@ -555,6 +556,7 @@ class Grant::Query::Builder(Model)
   {% end %}
 
   # Drops memoized records so the next read runs a fresh query.
+  @[TypeOnce]
   private def reset_load_state : Nil
     @records = nil
     @cache_version = nil
@@ -597,6 +599,7 @@ class Grant::Query::Builder(Model)
   end
 
   # :nodoc:
+  @[TypeOnce]
   protected def forget_copied_state : Nil
     @records = nil
     @cache_version = nil
@@ -753,7 +756,9 @@ class Grant::Query::Builder(Model)
   # ```
   # User.where(active: true).and(:id, :gt, 100)
   # ```
+  @[TypeOnce]
   def and!(field : (Symbol | String), operator : Symbol, value : Grant::Columns::Type) : self
+    value = Model.coerce_exact_decimal_value(field.to_s, value)
     own_where_fields << {join: :and, field: field.to_s, operator: operator, value: value}
 
     self
@@ -764,16 +769,19 @@ class Grant::Query::Builder(Model)
   # ```
   # User.where(active: true).and("LENGTH(email) > ?", 10)
   # ```
+  @[TypeOnce]
   def and!(stmt : String) : self
     own_where_fields << {join: :and, stmt: stmt, value: nil.as(Grant::Columns::Type)}
     self
   end
 
+  @[TypeOnce]
   def and!(stmt : String, value : Nil) : self
     own_where_fields << {join: :and, stmt: stmt, values: [value.as(Grant::Columns::Type)]}
     self
   end
 
+  @[TypeOnce]
   def and!(stmt : String, value : Grant::Columns::Type) : self
     if values = raw_bind_values(value)
       own_where_fields << {join: :and, stmt: stmt, values: values}
@@ -802,6 +810,8 @@ class Grant::Query::Builder(Model)
   # This overload keeps nil inside the list semantics without passing an
   # unsupported Array(Union(...)) value through the DB driver.
   def and_in!(field : Symbol | String, values : Array, negated : Bool = false) : self
+    coerced = Model.coerce_exact_decimal_value(field.to_s, values)
+    values = coerced if coerced.is_a?(Array)
     and_array(field.to_s, negated ? :nin : :in, values)
   end
 
@@ -839,6 +849,7 @@ class Grant::Query::Builder(Model)
     self
   end
 
+  @[TypeOnce]
   private def raw_bind_values(value : Grant::Columns::Type) : Array(Grant::Columns::Type)?
     if value.is_a?(Array)
       values = [] of Grant::Columns::Type
@@ -894,6 +905,7 @@ class Grant::Query::Builder(Model)
   # # => WHERE active = true OR id < 10
   # ```
   def or!(field : (Symbol | String), operator : Symbol, value : Grant::Columns::Type) : self
+    value = Model.coerce_exact_decimal_value(field.to_s, value)
     own_where_fields << {join: :or, field: field.to_s, operator: operator, value: value}
 
     self
@@ -934,6 +946,8 @@ class Grant::Query::Builder(Model)
   # Adds an OR `IN`/`NOT IN` condition. A nullable array becomes one grouped
   # predicate, so a following condition cannot split its NULL branch.
   def or_in!(field : Symbol | String, values : Array, negated : Bool = false) : self
+    coerced = Model.coerce_exact_decimal_value(field.to_s, values)
+    values = coerced if coerced.is_a?(Array)
     or_array(field.to_s, negated ? :nin : :in, values)
   end
 
@@ -971,6 +985,7 @@ class Grant::Query::Builder(Model)
     self
   end
 
+  @[TypeOnce]
   private def structured_field_sql(field : String) : String
     quote_identifier = ->(identifier : String) { Model.quote(identifier) }
     Grant::Query::StructuredFieldResolver.resolve(field, Model.name, Model.table_name, Model.fields, @relation_state.join_clauses, quote_identifier)
@@ -1160,6 +1175,7 @@ class Grant::Query::Builder(Model)
   # Parent.left_joins(:students)
   # # => SELECT ... FROM parents LEFT JOIN students ON students.parent_id = parents.id
   # ```
+  @[TypeOnce]
   def left_joins!(association : Symbol) : self
     add_join_clauses(resolve_association_join(association, :left))
     self
@@ -1184,6 +1200,7 @@ class Grant::Query::Builder(Model)
   #   model's PK, so `target.foreign_key = current.primary_key`.
   #
   # Raises `ArgumentError` if the association is unknown.
+  @[TypeOnce]
   private def resolve_association_join(association : Symbol, type : Symbol) : Array(NamedTuple(type: Symbol, table: String, on: String))
     Grant::Query::JoinSupport.resolve(Model, association, type, nil, @relation_state.join_clauses)
   end
@@ -1232,6 +1249,7 @@ class Grant::Query::Builder(Model)
   # User.where(active: true).distinct
   # # => SELECT DISTINCT ... FROM users WHERE active = true
   # ```
+  @[TypeOnce]
   def distinct! : self
     reset_load_state
     @relation_state.distinct!
@@ -1520,8 +1538,8 @@ class Grant::Query::Builder(Model)
     records.each(&.readonly!) if readonly?
 
     # Apply eager loading if any associations are specified
-    all_associations = @relation_state.includes_associations + @relation_state.preload_associations + @relation_state.eager_load_associations
-    unless all_associations.empty?
+    unless includes_associations.empty? && preload_associations.empty? && eager_load_associations.empty?
+      all_associations = includes_associations + preload_associations + eager_load_associations
       Grant::AssociationLoader.load_associations(records, all_associations, restrictions)
     end
 
@@ -1652,7 +1670,7 @@ class Grant::Query::Builder(Model)
   def cache_key : String
     query_assembler = assembler
     sql = query_assembler.select.raw_sql
-    digest = Digest::MD5.hexdigest("#{sql}|#{query_assembler.numbered_parameters.inspect}")
+    digest = ::Beryl::Crypto::Compatibility::MD5.hexdigest("#{sql}|#{query_assembler.numbered_parameters.inspect}")
     "#{Model.table_name}/query-#{digest}"
   end
 
@@ -1703,7 +1721,7 @@ class Grant::Query::Builder(Model)
             when Time
               newest.to_utc.to_s("%Y%m%d%H%M%S%6N")
             when String
-              newest.gsub(/[^0-9]/, "")
+              newest.delete { |char| !char.ascii_number? }
             else
               ""
             end
@@ -2293,6 +2311,7 @@ class Grant::Query::Builder(Model)
     self
   end
 
+  @[TypeOnce]
   private def add_association_specs(target : Array(Grant::Includes), positional : Tuple, nested : NamedTuple) : Nil
     Grant::AssociationLoader.enable(Model)
     positional.each { |spec| target.concat(Grant::AssociationLoader.normalize(spec)) }

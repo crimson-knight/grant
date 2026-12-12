@@ -1,0 +1,13 @@
+# The Grant pins of the install pages: `commit: <sha> # vX.Y.Z`, the commit of
+# a release tag. A release's commit exists only after its release pull request
+# merges, so `ruby scripts/install_pins.rb write vX.Y.Z` moves these after the
+# tag is pushed, here and in the pages (docs/RELEASING.md, step 8).
+# scripts/version_references.yml repeats them under `allowed_text` until
+# Mica's script has a `pins` key (amberframework/mica#82).
+pins:
+  - {path: docs/quick_start.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/readme.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/monorepo_cross_device.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/getting-started/installation.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/getting-started/quick-start.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}
+  - {path: docs/advanced/data-management/migrations.md, text: "commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1"}

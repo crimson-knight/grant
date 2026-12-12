@@ -1,3 +1,4 @@
+# crystal: strict
 # Association scope lambdas, reachable at run time.
 #
 # A scope declared on an association (`has_many :posts, -> { where(published: true) }`)
@@ -54,10 +55,10 @@ class Grant::Query::Builder(Model)
     values = renderer.numbered_parameters.dup
     return if sql.empty?
 
-    sql = sql.gsub(/\$\d+/, "?") if @relation_state.db_type.pg?
+    sql = Grant::TextMatching.replace_numbered_placeholders(sql) { "?" } if @relation_state.db_type.pg?
     table = Model.table_name
     sql = sql.gsub("#{Model.quote(table)}.", "#{qualifier}.")
-    sql = sql.gsub(/(?<![\w."`])#{Regex.escape(table)}\./, "#{qualifier}.")
+    sql = Grant::TextMatching.replace_table_qualifier(sql, table, "#{qualifier}.")
     {sql, values}
   end
 end

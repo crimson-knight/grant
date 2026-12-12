@@ -207,6 +207,18 @@ SET GLOBAL max_connections = 200;
 SET GLOBAL innodb_buffer_pool_size = 268435456; -- 256MB
 ```
 
+### Driver
+
+MySQL needs a driver shard beside Grant in `shard.yml`
+([Installation](installation.md#installation) has the whole block):
+
+```yaml
+dependencies:
+  mysql:
+    github: crimson-knight/crystal-mysql
+    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+```
+
 ### Connection URLs
 
 ```crystal
@@ -225,7 +237,7 @@ Grant::Connections << Grant::Adapter::Mysql.new(
 # With SSL
 Grant::Connections << Grant::Adapter::Mysql.new(
   name: "production",
-  url: "mysql://grant_user:password@host:3306/grant_production?sslmode=REQUIRED"
+  url: "mysql://grant_user:password@host:3306/grant_production?ssl-mode=required"
 )
 ```
 
@@ -509,12 +521,31 @@ Grant::Connections << Grant::Adapter::Pg.new(
 
 ### SSL/TLS Configuration
 ```crystal
-# PostgreSQL with SSL
-url = "postgresql://user:pass@host/db?sslmode=require&sslcert=/path/to/cert"
+# PostgreSQL: chain and host name checked against your CA
+url = "postgresql://user:pass@host/db?sslmode=verify-full&sslrootcert=/path/to/ca.pem"
 
-# MySQL with SSL
-url = "mysql://user:pass@host/db?sslmode=REQUIRED&sslca=/path/to/ca.pem"
+# PostgreSQL with a client certificate (mutual TLS), for a server whose
+# pg_hba.conf says `cert` or `clientcert=verify-full`: the certificate's CN
+# is the user, and the key file must be mode 0600
+url = "postgresql://user@host/db?sslmode=verify-full&sslrootcert=/path/to/ca.pem" \
+      "&sslcert=/path/to/client.pem&sslkey=/path/to/client.key"
+
+# MySQL: chain and host name checked against your CA
+url = "mysql://user:pass@host/db?ssl-mode=verify_identity&ssl-ca=/path/to/ca.pem"
 ```
+
+TLS runs on Beryl TLS 1.3, written in Crystal, so an app links no OpenSSL
+and needs no flag or setting. The server must offer TLS 1.3 (PostgreSQL 12
+or later, MySQL 8.0.16 or later); a server that stops at TLS 1.2 is refused
+with an error that says so. Without `sslrootcert` / `ssl-ca` the chain is
+checked against the system roots (the file `SSL_CERT_FILE` names, else the
+operating system bundle). PostgreSQL client certificates (`sslcert` and
+`sslkey`, given together) work on Beryl with no flag; as with libpq, a key
+file readable by group or others is refused, and unlike libpq no
+`~/.postgresql/postgresql.crt` default is read. MySQL client certificates
+(`ssl-cert` and `ssl-key`, given together) work on Beryl with no flag too
+(crystal-mysql 0.18.2 or later). Beryl is the only TLS backend: there is no
+OpenSSL build option.
 
 ## Troubleshooting
 

@@ -1,3 +1,5 @@
+require "./strict_annotations"
+
 # Dirty tracking API, mirroring ActiveRecord::AttributeMethods::Dirty.
 #
 # The storage (three hashes for baseline values, pending changes, and the
@@ -48,6 +50,53 @@ module Grant::Dirty
   end
 
   UNFILTERED = Unfiltered.new
+
+  # Compares two `DirtyValue` union values once across the whole program so
+  # generated column setters avoid inlining 20-branch union equality.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def self.values_differ?(left : Grant::Base::DirtyValue, right : Grant::Base::DirtyValue) : Bool
+    left != right
+  end
+
+  # Records *old_db_value* in *originals* on the first mutation of *column_name*
+  # and returns `{original, new_db_value}` when the attribute differs from its
+  # baseline, or `nil` when the assignment reverted *column_name* to *original*.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def self.apply_column_change(
+    originals : Hash(String, Grant::Base::DirtyValue),
+    column_name : String,
+    old_db_value : Grant::Base::DirtyValue,
+    new_db_value : Grant::Base::DirtyValue,
+  ) : Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)?
+    originals[column_name] = old_db_value unless originals.has_key?(column_name)
+    original = originals[column_name]
+    original == new_db_value ? nil : {original, new_db_value}
+  end
+
+  # :nodoc:
+  @[TypeOnce]
+  def self.set_pending_column(
+    pending : Hash(String, Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)),
+    column_name : String,
+    change : Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue),
+  ) : Nil
+    pending[column_name] = change
+  end
+
+  # :nodoc:
+  @[TypeOnce]
+  def self.clear_pending_column(
+    changed : Hash(String, Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue))?,
+    column_name : String,
+  ) : Nil
+    if changed
+      changed.delete(column_name)
+    end
+  end
 
   # Defines `Model.mutation_detection_columns`, opting the model in to
   # in-place mutation detection of serialized columns and converter-backed
@@ -289,6 +338,11 @@ module Grant::Dirty
       {% end %}
     {% end %}
     name
+  end
+
+  private def dirty_change_matches?(change : Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)?, from, to) : Bool
+    return false unless change
+    dirty_filter_matches?(change[0], from) && dirty_filter_matches?(change[1], to)
   end
 
   private def dirty_filter_matches?(value : Grant::Base::DirtyValue, filter) : Bool

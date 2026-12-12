@@ -170,6 +170,40 @@ module Grant::Scale::MultiTenancy
     before_save :__ensure_current_tenant!
     before_destroy :__ensure_current_tenant!
 
+    # :nodoc:
+    protected def __perform_row_update(fields : Array(String), params : Array(Grant::Columns::Type), primary_key_val : Grant::Columns::Type) : Nil
+      assignments = [] of Tuple(String, Grant::Columns::Type)
+      fields.each_with_index do |field, index|
+        assignments << {field, params[index]}
+      end
+      affected = self.class.__tenant_write_scope
+        .where(self.class.primary_name, :eq, primary_key_val)
+        .update_all(assignments)
+      if affected == 0 && !self.class._unscoped?
+        row_is_in_scope = self.class.__tenant_write_scope
+          .where(self.class.primary_name, :eq, primary_key_val)
+          .exists?
+        unless row_is_in_scope
+          raise Grant::TenantMismatchError.new("#{self.class.name} row #{primary_key_val} is outside the current tenant.")
+        end
+      end
+    end
+
+    # :nodoc:
+    protected def __perform_row_destroy(primary_key_val : Grant::Columns::Type) : Nil
+      affected = self.class.__tenant_write_scope
+        .where(self.class.primary_name, :eq, primary_key_val)
+        .delete_all
+      if affected == 0 && !self.class._unscoped?
+        raise Grant::TenantMismatchError.new("#{self.class.name} row #{primary_key_val} is outside the current tenant.")
+      end
+    end
+
+    # :nodoc:
+    protected def __perform_row_delete_without_callbacks(primary_key_val : Grant::Columns::Type) : Nil
+      __perform_row_destroy(primary_key_val)
+    end
+
     private def __assign_current_tenant_if_missing
       return if self.class._unscoped?
       return unless read_attribute({{ column.id.stringify }}).nil?

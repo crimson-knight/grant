@@ -4,9 +4,9 @@ require "uri"
 # Real databases for the connection and sharding specs of batch C04. Each spec
 # names the databases it needs; the same example then runs on whichever adapter
 # CURRENT_ADAPTER selects: one SQLite file per name, or one PostgreSQL database
-# named `grant_w6_c04_<name>`. Rows are written and read through plain
-# crystal-db connections, so what a Grant query returns names the database it
-# actually reached.
+# named `grant_w6_c04_<name>` (after GRANT_SPEC_DATABASE_PREFIX, when set).
+# Rows are written and read through plain crystal-db connections, so what a
+# Grant query returns names the database it actually reached.
 module W6C04
   @@provisioned = [] of String
 
@@ -25,14 +25,16 @@ module W6C04
   end
 
   def self.database_name(name : String) : String
-    "grant_w6_c04_#{name}"
+    "#{SPEC_DATABASE_PREFIX}grant_w6_c04_#{name}"
   end
 
-  # A URL on the PostgreSQL server of `PG_DATABASE_URL`, naming *database*.
+  # A URL on the PostgreSQL server of `PG_DATABASE_URL`, naming *database*,
+  # with the same parameters (the TLS settings among them).
   def self.pg_url(database : String) : String
     uri = URI.parse(ADAPTER_URL)
     uri.path = "/#{database}"
-    uri.query = nil
+    # Re-encoded the way the adapter writes the URL back, so the two compare.
+    uri.query = uri.query_params.to_s.presence
     uri.to_s
   end
 

@@ -1,22 +1,30 @@
-# Add missing libversion bindings to LibSQLite3
-lib LibSQLite3
-  fun libversion = sqlite3_libversion : UInt8*
-  fun libversion_number = sqlite3_libversion_number : Int32
-end
-
 module Grant
   module SQLiteVersionCheck
     # SQLite version 3.24.0 = 3024000
     MINIMUM_VERSION = 3024000
 
-    # Get SQLite version as a string
+    # Get SQLite version as a string. A program without the C engine (see
+    # `Grant::SQLite3::Engine.libsqlite3_compiled_in?`) reports the version
+    # Grant's engine follows; one with neither engine raises.
     def self.version_string : String
-      String.new(LibSQLite3.libversion)
+      {% if Grant::SQLite3::Engine.has_constant?("LibSQLite3Engine") %}
+        String.new(LibSQLite3.libversion)
+      {% elsif Grant::SQLite3::Engine.has_constant?("GrantEngine") %}
+        Grant::SQLiteEngine::Query::Session::SQLITE_VERSION
+      {% else %}
+        raise ArgumentError.new(Grant::SQLite3::Engine::GRANT_ENGINE_LEFT_OUT)
+      {% end %}
     end
 
     # Get SQLite version as an integer (e.g., 3024000 for 3.24.0)
     def self.version_number : Int32
-      LibSQLite3.libversion_number
+      {% if Grant::SQLite3::Engine.has_constant?("LibSQLite3Engine") %}
+        LibSQLite3.libversion_number
+      {% elsif Grant::SQLite3::Engine.has_constant?("GrantEngine") %}
+        Grant::SQLiteEngine::Pager::WRITER_VERSION_NUMBER.to_i32
+      {% else %}
+        raise ArgumentError.new(Grant::SQLite3::Engine::GRANT_ENGINE_LEFT_OUT)
+      {% end %}
     end
 
     # Check if SQLite version meets minimum requirements
