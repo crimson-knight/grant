@@ -13,15 +13,18 @@ USAGE = <<-TEXT
          check_amber_lsp_baseline write REPORT BASELINE AMBER_LSP_COMMIT
   TEXT
 
-def read_report(path : String) : GrantLintBaseline::Report
+# Reads and parses the amber-lsp report at *path*.
+private def read_report(path : String) : GrantLintBaseline::Report
   GrantLintBaseline::Report.parse(File.read(path))
 end
 
-def read_baseline(path : String) : GrantLintBaseline::Baseline
+# Reads and parses the baseline at *path*.
+private def read_baseline(path : String) : GrantLintBaseline::Baseline
   GrantLintBaseline::Baseline.parse(File.read(path))
 end
 
-def run_check(report_path : String, baseline_path : String, base_baseline_path : String, amber_lsp_commit : String) : Int32
+# Prints each problem and returns 1, or prints a pass line and returns 0.
+private def run_check(report_path : String, baseline_path : String, base_baseline_path : String, amber_lsp_commit : String) : Int32
   current_counts = GrantLintBaseline::CountBlockingFindings.new(read_report(report_path)).perform
   list_of_problems = GrantLintBaseline::CompareWithBaseline.new(
     current_counts,
@@ -39,7 +42,8 @@ def run_check(report_path : String, baseline_path : String, base_baseline_path :
   1
 end
 
-def run_write(report_path : String, baseline_path : String, amber_lsp_commit : String) : Int32
+# Rewrites the baseline from the report's blocking findings and returns 0.
+private def run_write(report_path : String, baseline_path : String, amber_lsp_commit : String) : Int32
   current_counts = GrantLintBaseline::CountBlockingFindings.new(read_report(report_path)).perform
   File.write(baseline_path, GrantLintBaseline::Baseline.new(amber_lsp_commit, current_counts).to_sorted_json)
   STDOUT.puts "amber-lsp baseline: wrote #{baseline_path}"

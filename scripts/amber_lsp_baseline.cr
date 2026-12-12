@@ -99,6 +99,8 @@ module GrantLintBaseline
     def initialize(@report : Report)
     end
 
+    # Returns, for each file with a blocking finding, the number of blocking
+    # findings of each rule; advisory findings are left out.
     def perform : CountsByPath
       counts = CountsByPath.new
       @report.list_of_findings.each do |finding|
@@ -127,6 +129,8 @@ module GrantLintBaseline
     )
     end
 
+    # Returns one line per problem, sorted by file and rule, then the totals
+    # problems by rule; an empty list means the check passes.
     def perform : Array(String)
       list_of_problems = [] of String
       if @baseline.amber_lsp_commit != @amber_lsp_commit
