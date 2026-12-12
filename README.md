@@ -14,54 +14,20 @@
 
 <p align="center">
   <b>Grant is the Active Record ORM for Crystal.</b><br>
-  Define a model, and the compiler checks every column, query and association. It is the ORM that <a href="https://github.com/amberframework/amber">Amber V2</a> apps use, and it works in any Crystal program.
+  Define typed model columns and associations, then build queries with Crystal methods. Some checks, including unknown field names, happen at runtime. It is the ORM that <a href="https://github.com/amberframework/amber">Amber V2</a> apps use, and it works in any Crystal program.
 </p>
 
 ## Install
 
-```yaml
-dependencies:
-  grant:
-    github: crimson-knight/grant
-    commit: 4f8363ecfa22504dafa618554ec7b0a61ce9a5a3 # v0.31.2
-```
+Follow the [installation guide](docs/getting-started/installation.md) for the pinned Grant dependency and database setup. Install with [Minecart](https://github.com/crimson-knight/shards) and commit the resulting `shard.lock`.
 
-Install with [Minecart](https://github.com/crimson-knight/shards) (`minecart install`), which records each dependency's checksum in `shard.lock`; commit that file. PostgreSQL and SQLite drivers ship inside Grant. MySQL needs one extra dependency: see the [installation guide](docs/getting-started/installation.md).
-
-## A model in a minute
-
-```crystal
-require "grant"
-require "grant/adapter/sqlite"
-
-Grant::Connections << Grant::Adapter::Sqlite.new(name: "sqlite", url: "sqlite3://./app.db")
-
-class Post < Grant::Base
-  connection sqlite
-  table posts
-
-  column id : Int64, primary: true
-  column title : String
-  column published : Bool = false
-  timestamps
-
-  validates_presence_of :title
-end
-
-Post.migrator.drop_and_create # development and tests; real apps use migrations
-post = Post.create(title: "Hello, Grant")
-post.persisted?                      # => true
-Post.where(published: false).count   # => 1
-Post.new(title: "").valid?           # => false
-```
-
-Next: the [quick start](docs/getting-started/quick-start.md) builds a blog in 15 minutes, and the [documentation](docs/readme.md) covers the rest.
+The [SQLite quick start](docs/quick_start.md) walks through creating a model, saving it, and reading records back. For a complete application, [build a blog](docs/getting-started/quick-start.md).
 
 ## How a query travels
 
 ```mermaid
 flowchart LR
-  A["Post.where(published: false)"] --> B["Query::Builder<br/>checked by the compiler"]
+  A["Post.where(published: false)"] --> B["Query::Builder<br/>builds the query"]
   B --> C["adapter<br/>PostgreSQL, MySQL, SQLite"]
   C --> D[("your database")]
   D --> E["typed Post records<br/>(Enumerable)"]

@@ -15,7 +15,7 @@ with Kemal or any other framework as well.
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: 4f8363ecfa22504dafa618554ec7b0a61ce9a5a3 # v0.31.2
+    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
 
   # Only MySQL needs a driver shard; PostgreSQL and SQLite drivers ship inside Grant.
   mysql:

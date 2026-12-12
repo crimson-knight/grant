@@ -8,8 +8,8 @@ Thank you for helping. Grant is part of the [Amber](https://github.com/amberfram
 2. **Read it all.** Read the issue, every comment on it, and its linked pull requests. If someone has claimed it, or an open pull request already fixes it, pick another issue or ask whether they want help.
 3. **Claim it.** Comment `/claim` on a line of its own. A workflow assigns you and adds the `claimed` label. Comment `/release` on a line of its own when you stop, so someone else can take it.
 4. **Build it small.** One issue, one branch, one pull request. Write the spec that fails first, then the change that makes it pass. [Running the specs](README.md#running-the-specs) in the README starts the databases the specs need.
-5. **Open the pull request.** Fill in the template and write `Closes #N` (or `Part of #N` when the issue has more items) in the description. The check named *Pull request links an issue its author claimed* runs on every pull request and fails without that link. For a typo or a broken link, write `No issue: <why>` instead.
-6. **Review.** A fresh reviewer, a person or an agent that did not write the change, reviews every pull request, using [Amber's review criteria](https://github.com/amberframework/amber/blob/v2-dev/.claude/skills/code-review/SKILL.md). A pull request merges when its review has no MAJOR finding on the head it names.
+5. **Open the pull request.** Fill in the template and write `Closes #N` (or `Part of #N` when the issue has more items) in the description. The check named *Pull request links an issue its author claimed* runs on every pull request and fails without that link. For a typo or a broken link, write `No issue: fix a typo` with at least three words after the colon instead. The check validates syntax. A maintainer must review each exemption, including the one-time rollout of this workflow.
+6. **Review.** A fresh reviewer, a person or an agent that did not write the change, reviews every pull request, using the [pinned review criteria](#code-review). A pull request merges when its review has no MAJOR finding on the head it names.
 
 ## Checks that run on every pull request
 
@@ -63,3 +63,11 @@ crystal-alpha run scripts/check_amber_lsp_baseline.cr -- write /tmp/amber-lsp-al
 ```
 
 Moving the amber-lsp pin regenerates the baseline the same way, in the pull request that moves it. The `--carried-in` paths hold code copied from upstream drivers; amber-lsp checks them only for swallowed rescues, unchecked casts, unsynchronized class variables and disabled certificate verification.
+
+## Pull request inputs
+
+Under `## Issue`, write `Closes #N` or `Part of #N` for each of up to ten distinct issues in this repository. For a typo or broken link, use `No issue:` followed by at least three words on the same line. A reason never overrides a linked issue in that section. Dependabot is exempt.
+
+Use one command per comment. Retry `/claim` if assignment succeeds but the label is missing. A holder's `/release` removes only their assignment. A maintainer with write access who is not a holder can release all assignments. Retry an interrupted release with `/release`.
+
+Run `node --test .github/contributor.test.cjs` from the repository root with Node.js and Ruby to exercise both workflow scripts against simulated GitHub responses.
