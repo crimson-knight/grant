@@ -1,4 +1,5 @@
 require "../grant"
+require "../grant/strict_annotations"
 require "db"
 require "colorize"
 require "../grant/error_taxonomy"
@@ -339,58 +340,45 @@ abstract class Grant::Adapter::Base
   # statement is timed and published once the block ends (also when it raised).
   # *name* labels the event, usually with the model that issued the statement.
   def open(sql : String? = nil, binds = nil, name : String? = nil, &)
-    if sql && Grant::Notifications.subscribed?(Grant::Events::SQL)
-      started = Time.instant # ameba:disable Lint/UselessAssign (read in the ensure below)
-      begin
-        return open_routed(sql, binds) { |conn| yield conn }
-      ensure
-        Grant::Notifications.publish_sql(self, sql, binds, Time.instant - started, name)
-        Grant::QueryCache.invalidate! unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
-      end
-    end
-
+    started = (sql && Grant::Notifications.subscribed?(Grant::Events::SQL)) ? Time.instant : nil
     begin
       open_routed(sql, binds) { |conn| yield conn }
     ensure
+      if started && sql
+        Grant::Notifications.publish_sql(self, sql, binds, Time.instant - started, name)
+      end
       # Anything but a plain read may have changed data, so query caches drop
       # their entries (also for a write made on another connection).
       Grant::QueryCache.invalidate! unless Grant::Adapter::PoolSupport.idempotent_read?(sql)
     end
   end
 
+  # Runs a read query on a routed connection and hands the `DB::ResultSet` to
+  # *reader*. Typed once so `Grant::Query::Executor::List(Model)` does not
+  # inline `open` and connection-pool checkout per model.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def run_query(sql : String, binds : Array(Grant::Columns::Type), name : String?, reader : DB::ResultSet -> Nil) : Nil
+    normalized = normalize_bind_values(binds)
+    open(sql, binds, name) do |db|
+      db.query(sql, args: normalized) do |record_set|
+        reader.call(record_set)
+      end
+    end
+  end
+
   private def open_routed(sql : String?, binds, &)
-    # A schema-tenant block owns one pool connection for its lifetime. Check it
-    # before transaction routing so a model on another adapter cannot bypass
-    # the tenant context merely because that adapter already has a transaction.
-    if schema_conn = Grant::SchemaTenant.current_connection?(self)
+    # Check schema-tenant first (owns one pool connection for its lifetime),
+    # then an open transaction started by this adapter, then a `#with_connection`
+    # pin — preserving exact precedence without duplicating the caller's block.
+    if owned_conn = Grant::SchemaTenant.current_connection?(self) ||
+                    Grant::Transaction.current_connection?(self) ||
+                    pinned_connection?
       begin
-        return yield schema_conn
+        return yield owned_conn
       rescue ex : ::Exception
-        raise translate_exception(ex, sql || schema_conn.grant_last_sql, binds)
-      end
-    end
-
-    # If the current fiber has an open transaction THAT THIS ADAPTER started,
-    # reuse that connection so all DML issued inside the transaction block runs
-    # on the same connection as BEGIN/COMMIT — making the transaction truly
-    # atomic.  DML through a different adapter (multi-database setups) is not
-    # part of this transaction and checks out from its own pool.
-    if tx_conn = Grant::Transaction.current_connection?(self)
-      begin
-        return yield tx_conn
-      rescue ex : ::Exception
-        raise translate_exception(ex, sql || tx_conn.grant_last_sql, binds)
-      end
-    end
-
-    # A connection pinned by `#with_connection` serves every statement of its
-    # block, so session state such as temp tables or advisory locks survives
-    # from one statement to the next.
-    if pinned = pinned_connection?
-      begin
-        return yield pinned
-      rescue ex : ::Exception
-        raise translate_exception(ex, sql || pinned.grant_last_sql, binds)
+        raise translate_exception(ex, sql || owned_conn.grant_last_sql, binds)
       end
     end
 
