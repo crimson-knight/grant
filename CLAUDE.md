@@ -25,6 +25,7 @@ about 20 GB of RAM. `scripts/spec-groups.sh` keeps each compile to a few GB,
 splits any group that passes `SPEC_GROUP_MAX_RSS_GB` (default 10), and retries.
 | `crystal tool format --check` | Check formatting |
 | `crystal tool format` | Auto-format code |
+| `amber-lsp check --since origin/main` | Lint changed lines; a pull request must be amber-lsp lint clean, including the whole-repository baseline check (CONTRIBUTING.md, "Lint") |
 | `crystal build src/grant.cr` | Compile library |
 | `crystal docs -D grant_docs src/grant.cr` | Generate API docs (includes Grant methods). Pass the `src/grant.cr` entrypoint explicitly: the bare `crystal docs` form globs all of `src/`, which pulls in the mutually-exclusive `src/target/{mobile,desktop,web}.cr` compile-target files together and fails with "already initialized constant GRANT_COMPILE_TARGET". |
 
