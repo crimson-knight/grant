@@ -28,7 +28,7 @@ The [SQLite quick start](docs/quick_start.md) walks through creating a model, sa
 ```mermaid
 flowchart LR
   A["Post.where(published: false)"] --> B["Query::Builder<br/>builds the query"]
-  B --> C["adapter<br/>PostgreSQL, MySQL, SQLite"]
+  B -->|".to_a"| C["adapter<br/>PostgreSQL, MySQL, SQLite"]
   C --> D[("your database")]
   D --> E["typed Post records<br/>(Enumerable)"]
   classDef amber fill:#FFF0D7,stroke:#A93D08,color:#211914
