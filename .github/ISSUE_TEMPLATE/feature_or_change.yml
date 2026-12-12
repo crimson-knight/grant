@@ -7,7 +7,7 @@ body:
       value: |
         Keep it short: people read an issue they can take in at a glance. Mark every type, method, file and setting as code.
 
-        An idea nobody has agreed to yet is welcome in [Discussions](https://github.com/amberframework/amber/discussions) first. Planning to build it yourself? Read [CONTRIBUTING.md](https://github.com/crimson-knight/grant/blob/main/CONTRIBUTING.md) and comment `/claim` on the issue before you write code.
+        An idea nobody has agreed to yet is welcome in [Discussions](https://github.com/amberframework/amber/discussions) first. Planning to build it yourself? Read [CONTRIBUTING.md](https://github.com/crimson-knight/grant/blob/main/CONTRIBUTING.md). Read the thread and ask a maintainer to confirm who will take the work.
   - type: checkboxes
     id: before
     attributes:
@@ -35,7 +35,7 @@ body:
       label: What done looks like
       description: Checks a contributor can run, one per line. Each is a spec name or a command, with its expected result.
       placeholder: |
-        - [ ] `crystal spec spec/some_spec.cr`: the new example passes.
+        - [ ] `crystal-alpha spec spec/some_spec.cr`: the new example passes.
     validations:
       required: true
   - type: textarea

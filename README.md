@@ -8,7 +8,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/badges-dark.svg">
-    <img src="docs/brand/badges-light.svg" alt="Crystal 1.19 or newer. PostgreSQL, MySQL, SQLite. Its own SQLite engine. MIT license.">
+    <img src="docs/brand/badges-light.svg" alt="Crystal 1.19 or newer, below 2.0. PostgreSQL, MySQL, SQLite. Its own SQLite engine. MIT license.">
   </picture>
 </p>
 
@@ -694,7 +694,7 @@ Each model showcases different aspects while remaining realistic examples of how
 
 ## Contributing
 
-Grant follows [Amber's contributor process](CONTRIBUTING.md): start from an issue, comment `/claim` on it, then open a pull request that says `Closes #N`. A check on every pull request reads that link, and every change must be [amber-lsp lint clean](CONTRIBUTING.md#lint). [Questions and help](.github/SUPPORT.md) go to Discord or Discussions, and [security problems](.github/SECURITY.md) go to private reporting.
+Grant follows [Amber's contributor process](CONTRIBUTING.md). Discuss your plan on the issue and link it from your pull request. Every change must be [amber-lsp lint clean](CONTRIBUTING.md#lint). [Questions and help](.github/SUPPORT.md) go to Discord or Discussions, and [security problems](.github/SECURITY.md) go to private reporting.
 
 ## Running the specs
 
