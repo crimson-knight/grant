@@ -115,6 +115,7 @@ module Grant
       property replica_weight : Int32 = 1
 
       # Health check configuration
+      property? health_check : Bool = true
       property health_check_interval : Time::Span = 30.seconds
       property health_check_timeout : Time::Span = 5.seconds
 
@@ -126,7 +127,8 @@ module Grant
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
                      @prepared_statements = true, @statement_limit = 1000,
-                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
+                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds,
+                     @health_check = true)
         @url = url
         @url_provider = nil
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
@@ -142,7 +144,8 @@ module Grant
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
                      @prepared_statements = true, @statement_limit = 1000,
-                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
+                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds,
+                     @health_check = true)
         @url = nil
         @url_provider = url_provider
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
@@ -348,6 +351,9 @@ module Grant
     #   `nil` disables) is probed with `SELECT 1` when taken from the pool and
     #   replaced when it is dead, so a restarted server does not fail one
     #   statement per idle connection. Busier connections are never probed.
+    # * *health_check* — whether to run background health probes for this
+    #   connection (`true` by default; `false` disables background probes while
+    #   keeping on-demand `#verify!` available).
     # * *health_check_interval* / *health_check_timeout* — the health monitor.
     #
     # For a URL that is only known at runtime (a device's data directory, say),
@@ -384,6 +390,7 @@ module Grant
       replica_index : Int32 = 0,
       replica_weight : Int32 = 1,
       verify_idle_after : Time::Span? = 30.seconds,
+      health_check : Bool = true,
     )
       spec = ConnectionSpec.new(
         database, adapter, url, role, shard,
@@ -394,7 +401,8 @@ module Grant
         keepalive: keepalive, max_age: max_age, reaping_frequency: reaping_frequency,
         min_connections: min_connections, prepared_statements: prepared_statements,
         statement_limit: statement_limit, replica_index: replica_index,
-        replica_weight: replica_weight, verify_idle_after: verify_idle_after
+        replica_weight: replica_weight, verify_idle_after: verify_idle_after,
+        health_check: health_check
       )
       register_spec(spec, eager: true)
     end
@@ -451,6 +459,7 @@ module Grant
       replica_index : Int32 = 0,
       replica_weight : Int32 = 1,
       verify_idle_after : Time::Span? = 30.seconds,
+      health_check : Bool = true,
     )
       spec = ConnectionSpec.new(
         database, adapter, role, url_provider: url_provider, shard: shard,
@@ -462,7 +471,8 @@ module Grant
         keepalive: keepalive, max_age: max_age, reaping_frequency: reaping_frequency,
         min_connections: min_connections, prepared_statements: prepared_statements,
         statement_limit: statement_limit, replica_index: replica_index,
-        replica_weight: replica_weight, verify_idle_after: verify_idle_after
+        replica_weight: replica_weight, verify_idle_after: verify_idle_after,
+        health_check: health_check
       )
       # eager: false → the adapter instance (and therefore the URL provider) is
       # not materialized until first use.
@@ -670,7 +680,8 @@ module Grant
     # * `pool:` — a `NamedTuple` of pool options (`max_pool_size`,
     #   `initial_pool_size`, `max_idle_pool_size`, `checkout_timeout`,
     #   `retry_attempts`, `retry_delay`).
-    # * `health_check:` — a `NamedTuple` with `interval` / `timeout`.
+    # * `health_check:` — `false` to disable background probes, or a `NamedTuple`
+    #   with `enabled`, `interval`, and/or `timeout`.
     #
     # Each present URL/provider is forwarded to `#establish_connection`.
     #
@@ -689,8 +700,18 @@ module Grant
         # Extract settings with defaults
         adapter = settings[:adapter].as(Adapter::Base.class)
 
-        # Extract pool settings if provided
+        # Extract pool and health check settings if provided
         pool_config = settings[:pool]?.as?(NamedTuple)
+        health_check_setting = settings[:health_check]?
+        health_check_config = health_check_setting.as?(NamedTuple)
+        health_check_enabled = if health_check_setting.is_a?(Bool)
+                                 health_check_setting
+                               elsif health_check_config
+                                 enabled = health_check_config[:enabled]?
+                                 enabled.is_a?(Bool) ? enabled : true
+                               else
+                                 true
+                               end
         options = {
           pool_size:             pool_config.try(&.[:max_pool_size]?.as?(Int32)),
           initial_pool_size:     pool_config.try(&.[:initial_pool_size]?.as?(Int32)),
@@ -698,8 +719,9 @@ module Grant
           checkout_timeout:      pool_config.try(&.[:checkout_timeout]?.as?(Time::Span)),
           retry_attempts:        pool_config.try(&.[:retry_attempts]?.as?(Int32)),
           retry_delay:           pool_config.try(&.[:retry_delay]?.as?(Time::Span)),
-          health_check_interval: settings[:health_check]?.as?(NamedTuple).try(&.[:interval]?.as?(Time::Span)) || 30.seconds,
-          health_check_timeout:  settings[:health_check]?.as?(NamedTuple).try(&.[:timeout]?.as?(Time::Span)) || 5.seconds,
+          health_check:          health_check_enabled,
+          health_check_interval: health_check_config.try(&.[:interval]?.as?(Time::Span)) || 30.seconds,
+          health_check_timeout:  health_check_config.try(&.[:timeout]?.as?(Time::Span)) || 5.seconds,
         }
 
         if writer_url = settings[:writer]?.as?(String)

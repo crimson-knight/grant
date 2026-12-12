@@ -1,4 +1,5 @@
 require "log"
+require "./settings"
 
 module Grant
   # Monitors database connection health
@@ -22,8 +23,13 @@ module Grant
     def initialize(@adapter : Grant::Adapter::Base, @config : ConnectionRegistry::ConnectionSpec)
     end
 
-    def start
-      return if @@test_mode || @running.swap(true)
+    # Starts the background health-probe timer fiber unless `@@test_mode` is
+    # enabled, `Grant.settings.health_checks_enabled?` is `false`, the
+    # connection's `health_check?` option is `false`, or monitoring is already
+    # running.
+    def start : Nil
+      return if @@test_mode || !Grant.settings.health_checks_enabled? || !@config.health_check?
+      return if @running.swap(true)
 
       @check_fiber = spawn do
         loop do
@@ -174,8 +180,10 @@ module Grant
       end
 
       # Stop the old monitor and start the new one outside the lock.
+      # `HealthMonitor#start` skips spawning when test mode, global health
+      # checks, or the connection's own `health_check` option disables probes.
       previous.try(&.stop)
-      monitor.start unless HealthMonitor.test_mode
+      monitor.start
     end
 
     def self.unregister(key : String)
