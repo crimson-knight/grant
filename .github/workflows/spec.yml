@@ -29,17 +29,86 @@ jobs:
           crystal: 1.21.0
       - name: Install shards
         run: shards install --frozen
-      - name: Build ameba
-        # Ameba 1.7.0-dev ships no postinstall or executables, so shards
-        # install leaves no bin/ameba; build it from the locked source.
-        run: mkdir -p bin && crystal build lib/ameba/src/cli.cr -o bin/ameba
       - name: Check runtime dependencies' Crystal floors
         # No runtime dependency may need a newer Crystal than shard.yml declares.
         run: scripts/crystal-floor.sh check-deps
       - name: Check formatting
         run: crystal tool format --check
-      - name: Check linting
-        run: ./bin/ameba
+
+  # amber-lsp is Grant's linter. Two checks, both required:
+  # - the whole repository against .amber-lsp-baseline.json, today's blocking
+  #   findings per file and rule: a finding beyond it fails, an entry above
+  #   today's count fails (lower it), and on pull requests a rule's total may
+  #   not rise above the base branch's baseline, so the baseline only shrinks;
+  # - on pull requests, every changed line, with every rule blocking.
+  # See CONTRIBUTING.md, "Lint".
+  lint:
+    name: amber-lsp lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Download source with history for the changed-line comparison
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download amber-lsp at its pinned commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: amberframework/amber_cli
+          ref: ede25163faa5574a0b7d28c83a97eef288d9f272 # amberframework/amber_cli#54 reviewed head
+          path: .amber_cli_for_lint
+          persist-credentials: false
+      - name: Refresh apt package index
+        # install-crystal runs apt-get install without an update, and the
+        # runner image's index goes stale.
+        run: sudo apt-get update
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - name: Build amber-lsp
+        working-directory: .amber_cli_for_lint
+        run: crystal build src/amber_lsp.cr -o "$RUNNER_TEMP/amber-lsp"
+      - name: Prove the baseline check fails on a new finding
+        run: crystal spec --warnings all spec/scripts/amber_lsp_baseline_spec.cr
+      - name: Check the whole repository against the baseline
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          # --advisory: findings exit 0 here and the baseline decides; a
+          # checker error still exits 2 and fails the step.
+          "$RUNNER_TEMP/amber-lsp" check --all \
+            --carried-in src/grant/drivers \
+            --carried-in spec/grant/drivers/pg/upstream \
+            --carried-in spec/grant/drivers/sqlite3/upstream \
+            --format json --advisory > "$RUNNER_TEMP/amber-lsp-all.json"
+          base_baseline="$RUNNER_TEMP/base-amber-lsp-baseline.json"
+          if [ "$EVENT_NAME" = "pull_request" ] && git cat-file -e "origin/$BASE_REF:.amber-lsp-baseline.json" 2>/dev/null; then
+            git show "origin/$BASE_REF:.amber-lsp-baseline.json" > "$base_baseline"
+          else
+            # A push, a scheduled run, or a base branch without a baseline yet.
+            cp .amber-lsp-baseline.json "$base_baseline"
+          fi
+          crystal build scripts/check_amber_lsp_baseline.cr -o "$RUNNER_TEMP/check_amber_lsp_baseline"
+          "$RUNNER_TEMP/check_amber_lsp_baseline" check \
+            "$RUNNER_TEMP/amber-lsp-all.json" \
+            .amber-lsp-baseline.json \
+            "$base_baseline" \
+            "$(git -C .amber_cli_for_lint rev-parse HEAD)"
+      - name: Check changed lines with every rule blocking
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: >-
+          "$RUNNER_TEMP/amber-lsp" check
+          --since "origin/$BASE_REF"
+          --carried-in src/grant/drivers
+          --carried-in spec/grant/drivers/pg/upstream
+          --carried-in spec/grant/drivers/sqlite3/upstream
+          --format github
 
   # crystal-alpha's default Regex engine is Mica, which leaves out lookaround,
   # backreferences, atomic groups and possessive quantifiers. This job checks
@@ -158,8 +227,9 @@ jobs:
         with:
           crystal: ${{ steps.below.outputs.version }}
       - name: Install shards
-        # Ameba (development only) declares crystal ~> 1.19; this job only
-        # type-checks Grant, so dependency Crystal constraints are not enforced.
+        # crystal-mysql (development only) declares crystal >= 1.21.0; this job
+        # only type-checks Grant, so dependency Crystal constraints are not
+        # enforced.
         run: shards install --frozen --skip-postinstall --skip-executables --ignore-crystal-version
       - name: Expect Grant not to compile
         env:

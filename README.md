@@ -668,8 +668,9 @@ Each model showcases different aspects while remaining realistic examples of how
 1. Fork it ( https://github.com/crimson-knight/grant/fork )
 2. Create your feature branch (git checkout -b my-new-feature)
 3. Commit your changes (git commit -am 'Add some feature')
-4. Push to the branch (git push origin my-new-feature)
-5. Create a new Pull Request
+4. Check that the change is amber-lsp lint clean ([CONTRIBUTING.md, Lint](CONTRIBUTING.md#lint))
+5. Push to the branch (git push origin my-new-feature)
+6. Create a new Pull Request
 
 ## Running the specs
 
