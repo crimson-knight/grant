@@ -136,6 +136,39 @@ describe "association autosave and validate:" do
     AsvAuthor.clear
   end
 
+  describe "#_autosave_import_errors" do
+    it "retains the unindexed association prefix" do
+      author = AsvAuthor.new
+      post = AsvPost.new(title: "")
+      post.valid?.should be_false
+      author._autosave_import_errors("asv_posts", post, nil)
+      author.errors["asv_posts.title"].should eq(["can't be blank"])
+    end
+
+    context "at the boundary" do
+      it "preserves zero and the largest unsigned position" do
+        author = AsvAuthor.new
+        post = AsvPost.new(title: "")
+        post.valid?.should be_false
+        author._autosave_import_errors("asv_posts", post, 0_u32)
+        author._autosave_import_errors("asv_posts", post, UInt32::MAX)
+        author.errors["asv_posts[0].title"].should eq(["can't be blank"])
+        author.errors["asv_posts[4294967295].title"].should eq(["can't be blank"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "prevents wraparound into the first position" do
+        author = AsvAuthor.new
+        post = AsvPost.new(title: "")
+        post.valid?.should be_false
+        position = UInt32::MAX.to_u64 + 1_u64
+        expect_raises(OverflowError, /overflow/i) { author._autosave_import_errors("asv_posts", post, position.to_u32) }
+        author.errors["asv_posts[0].title"].should be_empty
+      end
+    end
+  end
+
   describe "autosave: true" do
     it "makes owner.save return false for an invalid new child, writing nothing" do
       author = AsvAuthor.new(name: "Ann")

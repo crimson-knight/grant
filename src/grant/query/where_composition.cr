@@ -256,7 +256,7 @@ class Grant::Query::Builder(Model)
   # given records. Only the key of each record is read; nothing is loaded.
   private def add_association_condition(join : Symbol, name : String, value) : Nil
     reflection = Grant::AssociationRegistry.reflection(Model.name, name) || raise Grant::AssociationNotFoundError.new(Model.name, name)
-    field_sql = ->(field : String) { structured_field_sql(field) }
+    field_sql = Proc(String, String).new { |field| structured_field_sql(field) }
     plan = Grant::Query::AssociationConditionPlanner.build(join, name, Model.name, reflection, value, field_sql)
     own_where_fields.concat(plan.where_fields) unless plan.where_fields.empty?
     plan.raw_columns.each do |stmt, field, equality|

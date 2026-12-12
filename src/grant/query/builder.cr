@@ -1004,8 +1004,8 @@ class Grant::Query::Builder(Model)
 
   @[TypeOnce]
   private def structured_field_sql(field : String) : String
-    quote_identifier = ->(identifier : String) { Model.quote(identifier) }
-    Grant::Query::StructuredFieldResolver.resolve(field, Model.name, Model.table_name, ->(column : String) { Model.__column_ordinal(column) >= 0 }, join_clauses, quote_identifier)
+    quote_identifier = Proc(String, String).new { |identifier| Model.quote(identifier) }
+    Grant::Query::StructuredFieldResolver.resolve(field, Model.name, Model.table_name, Proc(String, Bool).new { |column| Model.__column_ordinal(column) >= 0 }, join_clauses, quote_identifier)
   end
 
   # Appends an ascending ORDER BY on a single *field*. Returns `self`.
@@ -1470,7 +1470,7 @@ class Grant::Query::Builder(Model)
   # Applies `unscope!` for a list of components (shared with `only`).
   protected def unscope_components!(components : Array(Symbol)) : self
     reset_load_state
-    extra = ->(component : Symbol) do
+    extra = Proc(Symbol, Bool).new do |component|
       case component
       when :from
         clear_from_source!

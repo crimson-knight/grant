@@ -83,6 +83,303 @@ describe "typed aggregations" do
     expect_raises(Grant::UnknownDatabaseType, "Unknown database type: #{invalid}") { query.pluck(:id) }
   end
 
+  describe "#limit!" do
+    it "accepts a decimal string" do
+      AtLedger.all.limit!("10").limit.should eq(10_i64)
+    end
+
+    context "at the boundary" do
+      it "accepts the largest signed SQL window" do
+        AtLedger.all.limit!("9223372036854775807").limit.should eq(Int64::MAX)
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the original window if conversion fails" do
+        page = AtLedger.all.limit!(1)
+        expect_raises(ArgumentError, /Invalid Int64/) { page.limit!("9223372036854775808") }
+        page.limit.should eq(1_i64)
+        page.limit!(nil).limit.should be_nil
+      end
+    end
+  end
+
+  describe "#offset!" do
+    it "accepts a decimal string" do
+      AtLedger.all.offset!("10").offset.should eq(10_i64)
+    end
+
+    context "at the boundary" do
+      it "accepts the largest signed SQL window" do
+        AtLedger.all.offset!("9223372036854775807").offset.should eq(Int64::MAX)
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the original window if conversion fails" do
+        page = AtLedger.all.offset!(1)
+        expect_raises(ArgumentError, /Invalid Int64/) { page.offset!("9223372036854775808") }
+        page.offset.should eq(1_i64)
+        page.offset!(nil).offset.should be_nil
+      end
+    end
+  end
+
+  describe "#first" do
+    it "starts at the ordered head" do
+      AtLedger.order(:id).first.try(&.ratio).should eq(0.5)
+    end
+
+    context "at the boundary" do
+      it "reads the final one-row page" do
+        AtLedger.order(:id).offset(2).limit(1).first.try(&.ratio).should eq(2.0)
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil past the end" do
+        AtLedger.order(:id).offset(3).limit(1).first.should be_nil
+      end
+    end
+  end
+
+  describe "#last" do
+    it "finishes at the ordered tail" do
+      AtLedger.order(:id).last.try(&.ratio).should eq(2.0)
+    end
+
+    context "at the boundary" do
+      it "respects the last row of a partial page" do
+        AtLedger.order(:id).offset(1).limit(1).last.try(&.ratio).should eq(1.25)
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil for a zero-width window" do
+        AtLedger.order(:id).limit(0).last.should be_nil
+      end
+    end
+  end
+
+  describe "#one?" do
+    it "recognizes the single matching row" do
+      AtLedger.where(kind: "b").one?.should be_true
+    end
+
+    context "at the boundary" do
+      it "counts at most the window size" do
+        AtLedger.order(:id).limit(1).one?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "distinguishes two rows and no rows from one" do
+        AtLedger.order(:id).limit(2).one?.should be_false
+        AtLedger.where(kind: "absent").one?.should be_false
+      end
+    end
+  end
+
+  describe "#assembler" do
+    it "carries the filter into an aggregate" do
+      AtLedger.where(kind: "b").assembler.last.try(&.cents).should eq(30_i64)
+    end
+
+    context "at the boundary" do
+      it "supports the final declared dialect" do
+        Grant::Query::Builder(AtLedger).new(Grant::Query::DbType::Pg).assembler.should be_a(Grant::Query::Assembler::Pg(AtLedger))
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an unregistered dialect" do
+        dialect = Grant::Query::DbType.new(3)
+        expect_raises(Grant::UnknownDatabaseType, "Unknown database type: #{dialect}") do
+          Grant::Query::Builder(AtLedger).new(dialect).assembler
+        end
+      end
+    end
+  end
+
+  describe "#pluck" do
+    it "projects a single row" do
+      AtLedger.where(kind: "b").pluck(:cents).should eq([[30_i64]])
+    end
+
+    context "at the boundary" do
+      it "does not require a row to project" do
+        AtLedger.where(kind: "absent").pluck(:cents).should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an unregistered dialect" do
+        dialect = Grant::Query::DbType.new(3)
+        expect_raises(Grant::UnknownDatabaseType, "Unknown database type: #{dialect}") do
+          Grant::Query::Builder(AtLedger).new(dialect).pluck(:cents)
+        end
+      end
+    end
+  end
+
+  describe "#count" do
+    it "counts non-null values" do
+      AtLedger.all.count(:note).should eq(2_i64)
+    end
+
+    context "at the boundary" do
+      it "adds counts from single-value chunks" do
+        AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).count(:note).should eq(2_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a count window across chunks" do
+        expect_raises(ArgumentError, /count.*cannot preserve/) do
+          AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).limit(1).count(:note)
+        end
+      end
+    end
+  end
+
+  describe "#avg" do
+    it "reads all three rows" do
+      AtLedger.all.avg(:cents).should eq(50.0 / 3)
+    end
+
+    context "at the boundary" do
+      it "includes the final one-key chunk" do
+        AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).avg(:cents).should eq(50.0 / 3)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a shape that cannot be merged exactly" do
+        expect_raises(ArgumentError, /avg.*chunked/) do
+          AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).limit(1).avg(:cents)
+        end
+      end
+    end
+  end
+
+  describe "#sum" do
+    it "reads all three rows" do
+      AtLedger.all.sum(:cents).should eq(50_i64)
+    end
+
+    context "at the boundary" do
+      it "includes the final one-key chunk" do
+        AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).sum(:cents).should eq(50_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a shape that cannot be merged exactly" do
+        expect_raises(ArgumentError, /sum.*chunked/) do
+          AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).limit(1).sum(:cents)
+        end
+      end
+    end
+  end
+
+  describe "#min" do
+    it "reads all three rows" do
+      AtLedger.all.min(:cents).should eq(10_i64)
+    end
+
+    context "at the boundary" do
+      it "includes the final one-key chunk" do
+        AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).min(:cents).should eq(10_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a shape that cannot be merged exactly" do
+        expect_raises(ArgumentError, /min.*chunked/) do
+          AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).group(:kind).min(:cents)
+        end
+      end
+    end
+  end
+
+  describe "#select" do
+    it "returns ordered rows from both chunks" do
+      AtLedger.where(kind: ["b", "a"]).in_chunks(of: 1).order(:id).select.map(&.ratio).should eq([0.5, 1.25, 2.0])
+    end
+
+    context "at the boundary" do
+      it "limits after the global merge" do
+        AtLedger.where(kind: ["b", "a"]).in_chunks(of: 1).order(:id).limit(1).select.map(&.ratio).should eq([0.5])
+      end
+    end
+
+    context "just past the boundary" do
+      it "yields nothing when neither chunk matches" do
+        AtLedger.where(kind: ["c", "d"]).in_chunks(of: 1).select.should be_empty
+      end
+    end
+  end
+
+  describe "#ids" do
+    it "includes each matching key" do
+      AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).ids.size.should eq(3)
+    end
+
+    context "at the boundary" do
+      it "includes one repeated key once" do
+        AtLedger.where(kind: ["b", "b"]).in_chunks(of: 1).ids.should eq(AtLedger.where(kind: "b").ids)
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns an empty array when all chunks miss" do
+        AtLedger.where(kind: ["c", "d"]).in_chunks(of: 1).ids.should be_empty
+      end
+    end
+  end
+
+  describe "#update_all" do
+    it "returns the affected row count" do
+      AtLedger.where(kind: "b").update_all(note: "changed").should eq(1_i64)
+    end
+
+    context "at the boundary" do
+      it "handles a last chunk matching no rows" do
+        AtLedger.where(kind: ["b", "missing"]).in_chunks(of: 1).update_all(note: "changed").should eq(1_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a window before changing any rows" do
+        expect_raises(ArgumentError, "Bulk writes with a chunked IN list cannot preserve limit or offset") do
+          AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).limit(1).update_all(note: "changed")
+        end
+        AtLedger.order(:id).select.map(&.note).should eq(["x", "x", nil])
+      end
+    end
+  end
+
+  describe "#delete_all" do
+    it "returns the affected row count" do
+      AtLedger.where(kind: "b").delete_all.should eq(1_i64)
+    end
+
+    context "at the boundary" do
+      it "handles a last chunk matching no rows" do
+        AtLedger.where(kind: ["b", "missing"]).in_chunks(of: 1).delete_all.should eq(1_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a window before changing any rows" do
+        expect_raises(ArgumentError, "Bulk writes with a chunked IN list cannot preserve limit or offset") do
+          AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1).limit(1).delete_all
+        end
+        AtLedger.order(:id).select.map(&.note).should eq(["x", "x", nil])
+      end
+    end
+  end
+
   describe "count" do
     it "counts rows with a value for a column" do
       AtLedger.count.should eq(3_i64)

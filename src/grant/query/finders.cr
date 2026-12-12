@@ -113,7 +113,7 @@ module Grant::Query::Finders(Model)
   # ```
   def scope_attributes : Hash(String, Grant::Columns::Type)
     attrs = Hash(String, Grant::Columns::Type).new
-    has_column = ->(column : String) { Model.__column_ordinal(column) >= 0 }
+    has_column = Proc(String, Bool).new { |column| Model.__column_ordinal(column) >= 0 }
     Grant::Query::ScopeAttributeCollector.collect_equality_attributes(default_scope_where_fields, attrs, Model.table_name, has_column)
     Grant::Query::ScopeAttributeCollector.collect_equality_attributes(where_fields, attrs, Model.table_name, has_column)
     attrs

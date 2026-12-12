@@ -113,7 +113,7 @@ class Grant::Query::Builder(Model)
     field_index = @relation_state.oversized_in_index(chunk_size)
     return unless field_index
 
-    @relation_state.each_chunk_where_fields(field_index, chunk_size, ->(new_fields : Array(Grant::Query::WhereField)) {
+    @relation_state.each_chunk_where_fields(field_index, chunk_size, Proc(Array(Grant::Query::WhereField), Bool).new { |new_fields|
       chunk_query = dup
       chunk_query.clear_where_fields
       chunk_query.own_where_fields.concat(new_fields)
@@ -122,7 +122,7 @@ class Grant::Query::Builder(Model)
   end
 
   protected def each_in_chunk(&block : Grant::Query::Builder(Model) ->)
-    each_in_chunk(->(chunk_query : Grant::Query::Builder(Model)) {
+    each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
       block.call(chunk_query)
       true
     })
@@ -157,7 +157,7 @@ class Grant::Query::Builder(Model)
     seen = Set(Grant::Columns::Type).new
     pk = Model.primary_name
 
-    each_in_chunk(->(chunk_query : Grant::Query::Builder(Model)) {
+    each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
       # Drop offset on chunks (offset across chunks is ambiguous; applied last).
       chunk_query.offset!(nil)
       # If a limit is set, each chunk need only fetch up to that many rows when
@@ -205,7 +205,7 @@ class Grant::Query::Builder(Model)
   # chunks, prefer `ids` (which de-duplicates) and count the result.
   protected def chunked_count : Int64
     total = 0_i64
-    each_in_chunk(->(chunk_query : Grant::Query::Builder(Model)) {
+    each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
       chunk_query.limit!(nil)
       chunk_query.offset!(nil)
       total += chunk_query.count_single
@@ -218,7 +218,7 @@ class Grant::Query::Builder(Model)
   protected def chunked_ids : Array(Grant::Columns::Type)
     seen = Set(Grant::Columns::Type).new
     result = [] of Grant::Columns::Type
-    each_in_chunk(->(chunk_query : Grant::Query::Builder(Model)) {
+    each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
       chunk_query.limit!(nil)
       chunk_query.offset!(nil)
       chunk_query.ids_single.each do |id|
@@ -246,7 +246,7 @@ class Grant::Query::Builder(Model)
   # ```
   protected def chunked_pluck(field_names : Array(String)) : Array(Array(Grant::Columns::Type))
     result = [] of Array(Grant::Columns::Type)
-    each_in_chunk(->(chunk_query : Grant::Query::Builder(Model)) {
+    each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
       chunk_query.limit!(nil)
       chunk_query.offset!(nil)
       result.concat(chunk_query.pluck_single(field_names))
@@ -262,7 +262,7 @@ class Grant::Query::Builder(Model)
   protected def chunked_update_all(assignments : Array(Tuple(String, Grant::Columns::Type))) : Int64
     total = 0_i64
     Grant::Query::InChunks.in_transaction(Model.transaction_adapter, -> {
-      each_in_chunk(->(chunk_query : Grant::Query::Builder(Model)) {
+      each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
         chunk_query.limit!(nil)
         chunk_query.offset!(nil)
         total += chunk_query.update_all_single(assignments)
@@ -277,7 +277,7 @@ class Grant::Query::Builder(Model)
   protected def chunked_delete_all : Int64
     total = 0_i64
     Grant::Query::InChunks.in_transaction(Model.transaction_adapter, -> {
-      each_in_chunk(->(chunk_query : Grant::Query::Builder(Model)) {
+      each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
         chunk_query.limit!(nil)
         chunk_query.offset!(nil)
         total += chunk_query.delete_all_single

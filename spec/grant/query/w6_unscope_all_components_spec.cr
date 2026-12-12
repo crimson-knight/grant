@@ -42,6 +42,349 @@ describe "unscope for every relation component" do
     W6usNote.create!(title: "c", kind: "x", rank: 1)
   end
 
+  describe "#joins!" do
+    it "keeps the correct rows for a missing author" do
+      W6usNote.all.joins!(:author).select.size.should eq(2)
+    end
+
+    context "at the boundary" do
+      it "reuses the same join on a second request" do
+        relation = W6usNote.all.joins!(:author)
+        relation.joins!(:author)
+        relation.join_clauses.map(&.[:table]).should eq(["w6us_authors"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an undeclared association" do
+        expect_raises(ArgumentError, /Unknown association/) { W6usNote.all.joins!(:missing) }
+      end
+    end
+  end
+
+  describe "#left_joins!" do
+    it "keeps the correct rows for a missing author" do
+      W6usNote.all.left_joins!(:author).select.size.should eq(3)
+    end
+
+    context "at the boundary" do
+      it "reuses the same join on a second request" do
+        relation = W6usNote.all.left_joins!(:author)
+        relation.left_joins!(:author)
+        relation.join_clauses.map(&.[:table]).should eq(["w6us_authors"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an undeclared association" do
+        expect_raises(ArgumentError, /Unknown association/) { W6usNote.all.left_joins!(:missing) }
+      end
+    end
+  end
+
+  describe "#eager_load!" do
+    it "adds a join and distinct" do
+      query = W6usNote.all.eager_load!(:author)
+      query.join_clauses.map(&.[:table]).should eq(["w6us_authors"])
+      query.distinct?.should be_true
+    end
+
+    context "at the boundary" do
+      it "keeps the original join after two requests" do
+        relation = W6usNote.all.eager_load!(:author)
+        relation.eager_load!(:author)
+        relation.join_clauses.size.should eq(1)
+        relation.unscope(:eager_load).join_clauses.should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an unknown association" do
+        expect_raises(Grant::AssociationNotFoundError, /missing/) { W6usNote.all.eager_load!(:missing) }
+      end
+    end
+  end
+
+  describe "#unscope!" do
+    it "drops the requested component only" do
+      query = W6usNote.order(:id).limit(1).unscope!(:limit)
+      query.limit.should be_nil
+      query.order_fields.map(&.[:field]).should eq(["id"])
+    end
+
+    context "at the boundary" do
+      it "leaves an already cleared component empty" do
+        W6usNote.all.unscope!(:order).unscope!(:order).order_fields.should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an unknown component" do
+        expect_raises(ArgumentError, /unknown component/) { W6usNote.all.unscope!(:missing) }
+      end
+    end
+  end
+
+  describe "#merge!" do
+    it "combines disjoint filters" do
+      relation = W6usNote.where(kind: "x").merge!(W6usNote.where(rank: 2))
+      titles(relation).should eq(["b"])
+    end
+
+    context "at the boundary" do
+      it "deduplicates a term shared by both order lists" do
+        relation = W6usNote.order(:kind).merge!(W6usNote.order(:kind).order(:rank))
+        relation.order_fields.map(&.[:field]).should eq(["kind", "rank"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "removes the replaced equality and leaves the source intact" do
+        original = W6usNote.where(kind: "x")
+        replacement = original.dup.merge!(W6usNote.where(kind: "y"))
+        titles(replacement).should_not contain("a")
+        titles(replacement).should eq(["c"])
+        titles(original).sort.should eq(["a", "b"])
+      end
+    end
+  end
+
+  describe "#reverse_order!" do
+    it "reverses explicit order" do
+      titles(W6usNote.order(:rank).reverse_order!).should eq(["a", "b", "c"])
+    end
+
+    context "at the boundary" do
+      it "uses the implicit primary key for an unordered relation" do
+        titles(W6usNote.all.reverse_order!).should eq(["c", "b", "a"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves the sibling order intact" do
+        sibling = W6usNote.order(:rank)
+        reversed = sibling.dup.reverse_order!
+        sibling.order_fields.should_not eq(reversed.order_fields)
+        reversed.reverse_order!.order_fields.should eq(sibling.order_fields)
+      end
+    end
+  end
+
+  describe "#select_columns=" do
+    it "assigns a projection" do
+      query = W6usNote.all
+      query.select_columns = ["title"]
+      query.select_columns.should eq(["title"])
+    end
+
+    context "at the boundary" do
+      it "clears the projection with nil" do
+        query = W6usNote.select(:title)
+        query.select_columns = nil
+        query.select_columns.should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "does not overwrite the projection on another relation" do
+        source = W6usNote.all.select(:title)
+        copy = source.dup
+        copy.select_columns = ["kind"]
+        source.select_columns.should_not eq(copy.select_columns)
+      end
+    end
+  end
+
+  describe "#select!" do
+    it "replaces the previous projection" do
+      W6usNote.all.select(:kind).select!(:title).select_columns.should eq(["title"])
+    end
+
+    context "at the boundary" do
+      it "allows one validated expression" do
+        W6usNote.all.select!("rank").select_columns.should eq(["rank"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a statement separator" do
+        expect_raises(ArgumentError, /statement separator/) { W6usNote.all.select!("rank;") }
+      end
+    end
+  end
+
+  describe "#reselect!" do
+    it "replaces the previous projection" do
+      W6usNote.all.select(:kind).reselect!([:title]).select_columns.should eq(["title"])
+    end
+
+    context "at the boundary" do
+      it "allows one validated expression" do
+        W6usNote.all.reselect!(["rank"]).select_columns.should eq(["rank"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a statement separator" do
+        expect_raises(ArgumentError, /statement separator/) { W6usNote.all.reselect!(["rank;"]) }
+      end
+    end
+  end
+
+  describe "#locked?" do
+    it "reports a selected mode" do
+      W6usNote.all.lock!(true).locked?.should be_true
+    end
+
+    context "at the boundary" do
+      it "keeps the lock on a copied query" do
+        W6usNote.all.lock!(true).dup.locked?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "reports false after unlock" do
+        W6usNote.all.lock!(true).unlock!.locked?.should be_false
+      end
+    end
+  end
+
+  describe "#lock_sql" do
+    it "renders a lock only on supporting adapters" do
+      sql = W6usNote.all.lock!(true).lock_sql(W6usNote.adapter)
+      sql.should eq(CURRENT_ADAPTER == "sqlite" ? "" : "FOR UPDATE")
+    end
+
+    context "at the boundary" do
+      it "keeps the selected mode when copied" do
+        query = W6usNote.all.lock!(true)
+        query.dup.lock_sql(W6usNote.adapter).should eq(query.lock_sql(W6usNote.adapter))
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil without a lock" do
+        W6usNote.all.lock_sql(W6usNote.adapter).should be_nil
+      end
+    end
+  end
+
+  describe "#or!" do
+    it "combines two compatible relations" do
+      combined = W6usNote.where(kind: "x").or!(W6usNote.where(kind: "y"))
+      titles(combined).sort.should eq(["a", "b", "c"])
+    end
+
+    context "at the boundary" do
+      it "accepts identical window sizes" do
+        combined = W6usNote.where(kind: "x").limit(1).or!(W6usNote.where(kind: "y").limit(1))
+        combined.limit.should eq(1_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects unequal windows" do
+        expect_raises(ArgumentError, /structurally compatible/) do
+          W6usNote.where(kind: "x").limit(1).or!(W6usNote.where(kind: "y").limit(2))
+        end
+      end
+    end
+  end
+
+  describe "#and!" do
+    it "combines two compatible relations" do
+      combined = W6usNote.where(kind: "x").and!(W6usNote.where(rank: 2))
+      titles(combined).sort.should eq(["b"])
+    end
+
+    context "at the boundary" do
+      it "accepts identical window sizes" do
+        combined = W6usNote.where(kind: "x").limit(1).and!(W6usNote.where(rank: 2).limit(1))
+        combined.limit.should eq(1_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects unequal windows" do
+        expect_raises(ArgumentError, /structurally compatible/) do
+          W6usNote.where(kind: "x").limit(1).and!(W6usNote.where(rank: 2).limit(2))
+        end
+      end
+    end
+  end
+
+  describe "#not!" do
+    it "excludes matching rows" do
+      titles(W6usNote.all.not! { |query| query.where(kind: "x") }).should eq(["c"])
+    end
+
+    context "at the boundary" do
+      it "negates a single matching row" do
+        titles(W6usNote.all.not! { |query| query.where(kind: "y") }).sort.should eq(["a", "b"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns no rows when the negated predicate matches everything" do
+        W6usNote.all.not! { |query| query.where("rank > ?", 0) }.select.should be_empty
+      end
+    end
+  end
+
+  describe "#invert_where!" do
+    it "inverts one equality" do
+      titles(W6usNote.where(kind: "x").invert_where!).should eq(["c"])
+    end
+
+    context "at the boundary" do
+      it "leaves a query with no filters alone" do
+        W6usNote.all.invert_where!.where_fields.should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns no rows for an inverted universal predicate" do
+        W6usNote.where("rank > ?", 0).invert_where!.select.should be_empty
+      end
+    end
+  end
+
+  describe "#json_path!" do
+    it "appends one predicate" do
+      W6usNote.all.json_path!(:kind, "key", "value").where_fields.size.should eq(1)
+    end
+
+    context "at the boundary" do
+      it "retains the preceding filter" do
+        W6usNote.where(rank: 1).json_path!(:kind, "key", "value").where_fields.size.should eq(2)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a missing query component" do
+        expect_raises(ArgumentError, /at least one path segment/) { W6usNote.all.json_path!(:kind, "", "value") }
+      end
+    end
+  end
+
+  describe "#json_has_key!" do
+    it "appends one predicate" do
+      W6usNote.all.json_has_key!(:kind, "key").where_fields.size.should eq(1)
+    end
+
+    context "at the boundary" do
+      it "retains the preceding filter" do
+        W6usNote.where(rank: 1).json_has_key!(:kind, "key").where_fields.size.should eq(2)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a missing query component" do
+        expect_raises(ArgumentError, /Unknown query field/) { W6usNote.all.json_has_key!(:missing, "key") }
+      end
+    end
+  end
+
   describe "components that already worked" do
     it "unscopes where, order, limit, offset, group, having, joins, select and distinct" do
       base = W6usNote.where(kind: "x").order(:title).limit(1).offset(1).group_by(:kind).having("COUNT(*) > ?", 1).joins(:author).select(:title).distinct

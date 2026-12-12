@@ -89,8 +89,8 @@ class Grant::Query::Builder(Model)
 
     Grant::Query::AssociationRestrictionSupport.resolve(
       Model.name, @relation_state.includes_associations, @relation_state.eager_load_associations, @relation_state.where_fields,
-      ->(table : String) { @relation_state.join_clauses.any? { |clause| clause[:table] == table } },
-      ->(association : Symbol) { add_eager_load_join(association); nil }
+      Proc(String, Bool).new { |table| @relation_state.join_clauses.any? { |clause| clause[:table] == table } },
+      Proc(Symbol, Nil).new { |association| add_eager_load_join(association) }
     )
   end
 end

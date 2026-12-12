@@ -166,6 +166,24 @@ describe "Large-table / high-scale toolkit" do
   # -------------------------------------------------------------------------
   # 2.2 Large-IN-list chunking
   # -------------------------------------------------------------------------
+  describe "#in_chunks" do
+    it "splits a pair into singleton chunks" do
+      ChunkModel.where(id: [1_i64, 2_i64]).in_chunks(of: 1).should_chunk_in?.should be_true
+    end
+
+    context "at the boundary" do
+      it "allows a single full chunk" do
+        ChunkModel.where(id: [1_i64]).in_chunks(of: 1).should_chunk_in?.should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an empty chunk size" do
+        expect_raises(ArgumentError, "in_chunks size must be positive") { ChunkModel.all.in_chunks(of: 0) }
+      end
+    end
+  end
+
   describe "IN-list chunking" do
     it "validates the size before copying the relation and splits just above the threshold" do
       single = ChunkModel.where(id: [1_i64])
