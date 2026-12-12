@@ -216,7 +216,7 @@ module Grant::Schema
 
     # Runs the block only when migrating up; a rollback skips it.
     def up_only(&block : ->) : Nil
-      reversible { |direction| direction.up(&block) } # ameba:disable Style/VerboseBlock (forwards the block)
+      reversible { |direction| direction.up(&block) } # forwards the block
     end
 
     # Raw SQL, run on the migration's connection (and only printed in a dry

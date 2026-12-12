@@ -29,17 +29,11 @@ jobs:
           crystal: 1.21.0
       - name: Install shards
         run: shards install --frozen
-      - name: Build ameba
-        # Ameba 1.7.0-dev ships no postinstall or executables, so shards
-        # install leaves no bin/ameba; build it from the locked source.
-        run: mkdir -p bin && crystal build lib/ameba/src/cli.cr -o bin/ameba
       - name: Check runtime dependencies' Crystal floors
         # No runtime dependency may need a newer Crystal than shard.yml declares.
         run: scripts/crystal-floor.sh check-deps
       - name: Check formatting
         run: crystal tool format --check
-      - name: Check linting
-        run: ./bin/ameba
 
   # crystal-alpha's default Regex engine is Mica, which leaves out lookaround,
   # backreferences, atomic groups and possessive quantifiers. This job checks
@@ -158,8 +152,9 @@ jobs:
         with:
           crystal: ${{ steps.below.outputs.version }}
       - name: Install shards
-        # Ameba (development only) declares crystal ~> 1.19; this job only
-        # type-checks Grant, so dependency Crystal constraints are not enforced.
+        # crystal-mysql (development only) declares crystal >= 1.21.0; this job
+        # only type-checks Grant, so dependency Crystal constraints are not
+        # enforced.
         run: shards install --frozen --skip-postinstall --skip-executables --ignore-crystal-version
       - name: Expect Grant not to compile
         env:

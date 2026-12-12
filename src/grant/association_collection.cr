@@ -354,7 +354,7 @@ class Grant::AssociationCollection(Owner, Target)
   # The primary keys as the target's key type (`Array(Int64)` for an `Int64`
   # key) instead of the `Grant::Columns::Type` union.
   def typed_ids
-    ids.compact_map(&.as?(typeof(Target.new.primary_key_value.not_nil!))) # ameba:disable Lint/NotNil (typeof only, never runs)
+    ids.compact_map(&.as?(typeof(Target.new.primary_key_value.not_nil!))) # typeof only, never runs
   end
 
   # Replaces the collection with the records whose primary keys are *new_ids*.

@@ -1,10 +1,5 @@
 version: 2.0
 shards:
-  ameba:
-    git: https://github.com/crystal-ameba/ameba.git
-    version: 1.7.0-dev+git.commit.cdd58b34b0d8a9c785d67183a7a8f07541549e55
-    checksum: sha256:18ee1d2c96b1b32707b7e43e37f66b8809ee024927d6ba508f0e56e06a5d9876
-
   beryl:
     git: https://github.com/amberframework/beryl.git
     version: 0.2.10
