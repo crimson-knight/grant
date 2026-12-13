@@ -83,7 +83,10 @@ describe "JSON document columns" do
       context "at the boundary of a second rendering" do
         it "binds the JSON key once inside a nested negation" do
           grouped = JsonbTypeDoc.all.not { |query| query.json_has_key!(:settings, "theme") }
-          jsonb_titles(grouped).should eq(["empty"])
+          # SQLite implements key presence with IS NOT NULL, so negating
+          # it also matches the SQL NULL document.
+          expected = CURRENT_ADAPTER == "sqlite" ? ["empty", "none"] : ["empty"]
+          jsonb_titles(grouped).should eq(expected)
           jsonb_titles(grouped.invert_where).should eq(["dark", "light"])
         end
       end

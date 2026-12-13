@@ -258,15 +258,15 @@ module Grant::Sharding
       0
     end
 
-    # NULL sorts first ascending and last descending (the SQLite and MySQL
-    # convention), matching the row merge.
+    # Both records and projections honor explicit NULL placement. With no
+    # modifier the default remains first ascending and last descending.
     private def compare_nullable(val_a : Grant::Columns::Type, val_b : Grant::Columns::Type, direction : Grant::Query::Builder::Sort) : Int32
       if val_a.nil? && val_b.nil?
         0
-      elsif val_a.nil?
-        direction.sorts_descending? ? 1 : -1
-      elsif val_b.nil?
-        direction.sorts_descending? ? -1 : 1
+      elsif val_a.nil? || val_b.nil?
+        placement = direction.nulls_placement
+        nulls_first = placement ? placement == :first : !direction.sorts_descending?
+        val_a.nil? == nulls_first ? -1 : 1
       else
         comparison = Grant::Sharding.compare_column_values(val_a, val_b)
         direction.sorts_descending? ? -comparison : comparison

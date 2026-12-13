@@ -731,7 +731,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/query/assembler/predicate_renderer.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/unchecked-cast": 4
     },
     "src/grant/query/assembler/where.cr": {

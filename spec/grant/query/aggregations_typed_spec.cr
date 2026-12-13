@@ -98,15 +98,23 @@ describe "typed aggregations" do
 
   it "rejects negative windows before mutating or discarding a previously loaded page" do
     page = AtLedger.order(:id).limit(1).offset(1)
-    loaded = page.to_a
+    page.loaded?.should be_false
+    loaded = page.records
+    page.loaded?.should be_true
     loaded.map(&.ratio).should eq([1.25])
     expect_raises(ArgumentError, "limit must be nonnegative") { page.limit!(-1) }
+    page.records.same?(loaded).should be_true
     expect_raises(ArgumentError, "offset must be nonnegative") { page.offset!("-1") }
+    page.loaded?.should be_true
+    page.records.same?(loaded).should be_true
     page.limit.should eq(1_i64)
     page.offset.should eq(1_i64)
     page.to_a.map(&.ratio).should eq([1.25])
     page.limit!("0").offset!("0")
+    page.loaded?.should be_false
+    page.records.same?(loaded).should be_false
     page.to_a.should be_empty
+    loaded.map(&.ratio).should eq([1.25])
     page.limit!(nil).offset!(nil)
     page.to_a.map(&.ratio).should eq([0.5, 1.25, 2.0])
   end

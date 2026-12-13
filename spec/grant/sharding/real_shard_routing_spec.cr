@@ -27,7 +27,8 @@ describe "Sharded query routing over two real SQLite shard files" do
     S02_ROUTING_FIXTURE.set_up
     (1_i64..10_i64).each do |id|
       shard = id.odd? ? :one : :two
-      S02_ROUTING_FIXTURE.exec(shard, "INSERT INTO s02_routed_things (id, tenant_id, label) VALUES (?, ?, ?)", id, id.odd? ? 1_i64 : 2_i64, "row #{id}")
+      label = id == 1 || id == 4 ? nil : "row #{id}"
+      S02_ROUTING_FIXTURE.exec(shard, "INSERT INTO s02_routed_things (id, tenant_id, label) VALUES (?, ?, ?)", id, id.odd? ? 1_i64 : 2_i64, label)
     end
   end
 
@@ -48,6 +49,18 @@ describe "Sharded query routing over two real SQLite shard files" do
     end
     overflow.should be_empty
     query.offset.should be_nil
+  end
+
+  it "merges explicit null placement across shards before slicing records and projections" do
+    base = S02RoutedThing.where("id <= ?", 4_i64)
+    first = base.order(:label, :asc, nulls: :first).order(:id)
+    last = base.order(:label, :desc, nulls: :last).order(:id)
+    first.select.map(&.id).should eq([1_i64, 4_i64, 2_i64, 3_i64])
+    last.select.map(&.id).should eq([3_i64, 2_i64, 1_i64, 4_i64])
+    first.limit(2).offset(1).pluck(:id).should eq([4_i64, 2_i64])
+    last.limit(2).offset(1).pluck(:id).should eq([2_i64, 1_i64])
+    base.order(:label, :desc, nulls: :first).order(:id).limit(2).select.map(&.id).should eq([1_i64, 4_i64])
+    base.order(:label, :asc, nulls: :last).order(:id).offset(2).select.map(&.id).should eq([1_i64, 4_i64])
   end
 
   describe "#execute" do
