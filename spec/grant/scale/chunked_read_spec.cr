@@ -704,20 +704,20 @@ describe Grant::Query::Builder do
   describe "#or!" do
     it "applies the grouped alternative to the combined page" do
       query = ChunkedReadItem.where(id: [1_i64, 3_i64]).in_chunks(of: 1).order(:id)
-      query.or! { |nested| nested.where(label: "middle") }.ids.should eq([1_i64, 2_i64, 3_i64])
+      query.or!(&.where(label: "middle")).ids.should eq([1_i64, 2_i64, 3_i64])
     end
 
     context "at the boundary of an inclusive alternative" do
       it "matches the exact operand" do
         query = ChunkedReadItem.where(id: [1_i64, 2_i64]).in_chunks(of: 1).order(:id)
-        query.or! { |nested| nested.where(:score, :gteq, 50_i64) }.ids.should eq([1_i64, 2_i64, 5_i64])
+        query.or!(&.where(:score, :gteq, 50_i64)).ids.should eq([1_i64, 2_i64, 5_i64])
       end
     end
 
     context "just past the boundary of supported operators" do
       it "refuses an unknown operator" do
         expect_raises(ArgumentError, /Unsupported operator in OR clause/) do
-          ordered_items.or! { |nested| nested.where(:score, :unknown, 1_i64) }
+          ordered_items.or!(&.where(:score, :unknown, 1_i64))
         end
       end
     end
@@ -726,20 +726,20 @@ describe Grant::Query::Builder do
   describe "#not!" do
     it "applies a negated comparison in every partition" do
       query = ordered_items.in_chunks(of: 2)
-      query.not! { |nested| nested.where(label: "middle") }.ids.should eq([5_i64, 4_i64, 1_i64])
+      query.not!(&.where(label: "middle")).ids.should eq([5_i64, 4_i64, 1_i64])
     end
 
     context "at the boundary of an inclusive predicate" do
       it "excludes its exact operand" do
         query = ordered_items.in_chunks(of: 2)
-        query.not! { |nested| nested.where(:score, :lteq, 40_i64) }.ids.should eq([5_i64])
+        query.not!(&.where(:score, :lteq, 40_i64)).ids.should eq([5_i64])
       end
     end
 
     context "just past the boundary of supported operators" do
       it "refuses an unknown operator" do
         expect_raises(ArgumentError, /Unsupported operator in NOT clause/) do
-          ordered_items.not! { |nested| nested.where(:score, :unknown, 1_i64) }
+          ordered_items.not!(&.where(:score, :unknown, 1_i64))
         end
       end
     end
