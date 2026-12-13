@@ -53,8 +53,8 @@ class Grant::Query::RelationState
 
   # collar: none, Builder#merge! applies window precedence. See merge_spec.cr.
   private def merge_limits_and_offsets_from!(other : Grant::Query::RelationState) : Nil
-    @limit = other.limit if other.limit
-    @offset = other.offset if other.offset
+    self.limit = other.limit if other.limit
+    self.offset = other.offset if other.offset
   end
 
   private def merge_association_loads_from!(other : Grant::Query::RelationState) : Nil
@@ -205,6 +205,22 @@ class Grant::Query::Builder(Model)
     else
       @relation_state.merge_order_fields!(other.relation_state, false)
     end
+  end
+
+  # Explicit joins and DISTINCT from either side survive unscoping. A note
+  # can outlive a removed join, so intersect it with the live clauses first.
+  protected def merge_eager_ownership!(other : Grant::Query::Builder(Model)) : Nil
+    return if eager_load_associations.empty? && other.eager_load_associations.empty?
+
+    own_eager = notes.eager_load_joins & join_clauses
+    incoming_eager = other.notes.eager_load_joins & other.join_clauses
+    explicit = (join_clauses - own_eager) | (other.join_clauses - incoming_eager)
+    has_explicit_distinct = (distinct? && !notes.eager_load_distinct?) ||
+                            (other.distinct? && !other.notes.eager_load_distinct?)
+    @notes = notes.with(
+      eager_load_joins: (own_eager | incoming_eager) - explicit,
+      eager_load_distinct: (distinct? || other.distinct?) && !has_explicit_distinct
+    )
   end
 
   # Remembers the JOIN clauses (and the DISTINCT) that `eager_load` added, so

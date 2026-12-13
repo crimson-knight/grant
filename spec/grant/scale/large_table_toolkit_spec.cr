@@ -166,6 +166,22 @@ describe "Large-table / high-scale toolkit" do
   # -------------------------------------------------------------------------
   # 2.2 Large-IN-list chunking
   # -------------------------------------------------------------------------
+  it "applies the offset once after merging, ordering and deduplicating IN chunks" do
+    (1..4).each { |index| ChunkModel.create!(id: index.to_i64, name: "row#{index}", score: index) }
+    query = ChunkModel.where(id: [4_i64, 2_i64, 2_i64, 3_i64, 1_i64]).in_chunks(of: 2).order(:id)
+    query.offset(1).limit(2).select.map(&.id).should eq([2_i64, 3_i64])
+    query.offset(1).limit(2).assembler.last.try(&.id).should eq(3_i64)
+    query.offset(1).select.map(&.id).should eq([2_i64, 3_i64, 4_i64])
+    query.offset(3).limit(2).select.map(&.id).should eq([4_i64])
+    query.offset(4).select.should be_empty
+    query.limit(0).select.should be_empty
+    query.offset(Int64::MAX).limit(1).select.should be_empty
+    query.offset(1).limit(Int64::MAX).select.map(&.id).should eq([2_i64, 3_i64, 4_i64])
+    query.select.map(&.id).should eq([1_i64, 2_i64, 3_i64, 4_i64])
+    unordered = ChunkModel.where(id: [1_i64, 2_i64, 3_i64, 4_i64]).in_chunks(of: 1)
+    unordered.offset(2).limit(1).select.map(&.id).should eq([3_i64])
+  end
+
   describe "#in_chunks" do
     it "splits a pair into singleton chunks" do
       ChunkModel.where(id: [1_i64, 2_i64]).in_chunks(of: 1).should_chunk_in?.should be_true

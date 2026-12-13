@@ -152,8 +152,27 @@ module Grant::Query
     getter index_hints : Array(Grant::Query::IndexHint) = EmptyClauses::INDEX_HINTS
     getter optimizer_hints : Array(String) = EmptyClauses::OPTIMIZER_HINTS
     property select_columns : Array(String)?
-    property limit : Int64?
-    property offset : Int64?
+    # SQL adapters accept signed BIGINT windows. Store only the nonnegative
+    # subset and convert back for the existing public and adapter interfaces.
+    @limit : UInt64?
+    @offset : UInt64?
+
+    def limit : Int64?
+      @limit.try(&.to_i64)
+    end
+
+    def offset : Int64?
+      @offset.try(&.to_i64)
+    end
+
+    def limit=(value : Int64?) : Nil
+      @limit = value.try(&.to_u64)
+    end
+
+    def offset=(value : Int64?) : Nil
+      @offset = value.try(&.to_u64)
+    end
+
     property lock_mode : Grant::Locking::LockMode?
     property lock_clause : Grant::Locking::Clause?
     property? readonly : Bool = false
@@ -217,7 +236,7 @@ module Grant::Query
     end
 
     # collar: none, Builder#merge! replaces conflicting predicates. See merge_spec.cr.
-    def merge_where_fields(incoming : Array(WhereField), incoming_raw_columns : Hash(String, Tuple(String, Bool))?, owner_table : String) : Bool
+    def merge_where_fields(incoming : Array(WhereField), incoming_raw_columns : Hash(String, Tuple(String, Bool)), owner_table : String) : Bool
       return true if incoming.empty?
 
       incoming_flat = incoming.all? { |clause| clause[:join] == :and }
@@ -228,7 +247,7 @@ module Grant::Query
       incoming.each do |clause|
         if clause.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
           replaced << where_column_key(clause[:field], owner_table) if clause[:operator] == :eq || clause[:operator] == :in
-        elsif registered = incoming_raw_columns.try(&.[clause[:stmt]]?)
+        elsif registered = incoming_raw_columns[clause[:stmt]]?
           replaced << registered[0] if registered[1]
         end
       end
@@ -238,7 +257,7 @@ module Grant::Query
         next if clause.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
 
         stmt = clause[:stmt]
-        if registered = incoming_raw_columns.try(&.[stmt]?)
+        if registered = incoming_raw_columns[stmt]?
           register_raw_where_column(stmt, registered[0], registered[1])
         end
       end
@@ -353,14 +372,6 @@ module Grant::Query
 
     def reverse_order_fields : Nil
       self.order_fields = @order_fields.map { |field| Grant::Query::OrderSupport.reverse(field) }
-    end
-
-    def offset!(value : Int64?) : Nil
-      @offset = value
-    end
-
-    def limit!(value : Int64?) : Nil
-      @limit = value
     end
 
     def distinct! : Nil
@@ -592,8 +603,9 @@ class Grant::Query::Builder(Model)
 
   # Returns a copy of this relation that shares its clause arrays with the
   # receiver until either side writes to one (copy-on-write). This is what
-  # every non-bang chain method starts from, so chaining allocates one small
-  # object plus a copy of only the arrays the step touches.
+  # every non-bang chain method starts from. A step allocates a builder and
+  # a relation state, duplicates the raw-column map when present, and copies
+  # each shared clause array on its first write.
   #
   # The copy has the receiver's runtime class (named-scope relations, sharded
   # builders). Builder's own state is a shallow memory copy; a subclass that
@@ -1013,10 +1025,20 @@ class Grant::Query::Builder(Model)
     self
   end
 
+  # Lightweight query models can expose just fields. Grant models also
+  # expose the generated ordinal lookup, which needs no per-query array.
+  private def model_column?(column : String) : Bool
+    {% if Model.class.has_method?(:__column_ordinal) %}
+      Model.__column_ordinal(column) >= 0
+    {% else %}
+      Model.fields.includes?(column)
+    {% end %}
+  end
+
   @[TypeOnce]
   private def structured_field_sql(field : String) : String
     quote_identifier = Proc(String, String).new { |identifier| Model.quote(identifier) }
-    Grant::Query::StructuredFieldResolver.resolve(field, Model.name, Model.table_name, Proc(String, Bool).new { |column| Model.__column_ordinal(column) >= 0 }, join_clauses, quote_identifier)
+    Grant::Query::StructuredFieldResolver.resolve(field, Model.name, Model.table_name, Proc(String, Bool).new { |column| model_column?(column) }, join_clauses, quote_identifier)
   end
 
   # Appends an ascending ORDER BY on a single *field*. Returns `self`.
@@ -1509,8 +1531,9 @@ class Grant::Query::Builder(Model)
   # ```
   def offset!(num) : self
     normalized = num.nil? ? nil : num.to_i64
+    raise ArgumentError.new("offset must be nonnegative") if normalized && normalized < 0
     reset_load_state
-    @relation_state.offset!(normalized)
+    @relation_state.offset = normalized
     self
   end
 
@@ -1523,8 +1546,9 @@ class Grant::Query::Builder(Model)
   # ```
   def limit!(num) : self
     normalized = num.nil? ? nil : num.to_i64
+    raise ArgumentError.new("limit must be nonnegative") if normalized && normalized < 0
     reset_load_state
-    @relation_state.limit!(normalized)
+    @relation_state.limit = normalized
     self
   end
 
@@ -1937,7 +1961,11 @@ class Grant::Query::Builder(Model)
     return [] of Model if effective <= 0
 
     copy = ordered_copy
-    copy.offset!((@relation_state.offset || 0_i64) + index) unless index.zero?
+    unless index.zero?
+      start = @relation_state.offset || 0_i64
+      return [] of Model if start > Int64::MAX - index
+      copy.offset!(start + index)
+    end
     copy.limit!(effective).select
   end
 
@@ -2562,6 +2590,7 @@ class Grant::Query::Builder(Model)
     # ActiveRecord), or replace ours when it was built with `reorder`.
     merge_order!(other)
 
+    merge_eager_ownership!(other)
     @relation_state.merge_components_from!(other.relation_state)
     merge_from_and_with!(other)
 

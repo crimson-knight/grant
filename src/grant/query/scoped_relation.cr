@@ -38,6 +38,7 @@ class Grant::Query::Builder(Model)
     merge_where_fields!(other)
     merge_order!(other)
     reset_load_state
+    merge_eager_ownership!(other)
     @relation_state.merge_scope_components_from!(other.relation_state)
     adopt_create_with_defaults(other.create_with_attributes)
     self

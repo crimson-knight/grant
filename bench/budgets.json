@@ -881,6 +881,224 @@
         "runner_note": "Six release lifecycle samples from two real GitHub Actions calibration attempts for workflow run 37175528324. CI timing is allowed 1.5x the maximum sample mean; allocation is allowed 5% above the maximum sample."
       },
       "calibration_source": "GitHub Actions run 37175528324, attempts 1 and 2; artifacts are recorded in the measurement ledger."
+    },
+    "linux-crystal-alpha-1.22.3": {
+      "status": "measured",
+      "source_commit": "32524bb2686f2c347c63c732a68932e9d9ab81be",
+      "calibration_run": 49043420637,
+      "artifact_id": 16646546533,
+      "artifact_digest": "sha256:c32a681d2ac61f0695a67f79c186ab4d64befa4dbc1eacb5a0b07fc879367ac0",
+      "compiler": "1.22.3-incremental-10",
+      "compile": {
+        "conditions": {
+          "CRYSTAL_WORKERS": "1",
+          "adapter": "sqlite",
+          "cache": "empty"
+        },
+        "headroom_percent": {
+          "debug": 10,
+          "semantic": 5
+        },
+        "measurement_runs": 3,
+        "probes": {
+          "assoc_one_200_semantic": {
+            "command": "BENCH_ADAPTER=sqlite CURRENT_ADAPTER=sqlite CRYSTAL_WORKERS=1 CRYSTAL_SLOT= CRYSTAL_BIN=crystal-alpha python3 scripts/compile_memory.py probe assoc_one 200 semantic",
+            "headroom_percent": 5,
+            "limit_mb": 941.8,
+            "measured_mb": 896.999424,
+            "samples_mb": [
+              896.598016,
+              896.999424,
+              896.712704
+            ]
+          },
+          "assoc_slope_10_200": {
+            "command": "BENCH_ADAPTER=sqlite CURRENT_ADAPTER=sqlite CRYSTAL_WORKERS=1 CRYSTAL_SLOT= CRYSTAL_BIN=crystal-alpha python3 scripts/compile_memory.py slope assoc 10 200",
+            "headroom_percent": 5,
+            "limit_mb": 5.6,
+            "measured_mb": 5.3403648,
+            "samples_mb": [
+              5.3403648,
+              5.327645642105263,
+              5.326653978947368
+            ]
+          },
+          "association_regressions_debug": {
+            "command": "BENCH_ADAPTER=sqlite CURRENT_ADAPTER=sqlite CRYSTAL_WORKERS=1 CRYSTAL_SLOT= CRYSTAL_BIN=crystal-alpha python3 scripts/compile_memory.py file spec/grant/associations/association_regressions_spec.cr debug",
+            "headroom_percent": 10,
+            "limit_mb": 1637.0,
+            "measured_mb": 1488.162816,
+            "samples_mb": [
+              1488.162816,
+              1484.51328,
+              1487.286272
+            ]
+          },
+          "lifecycle_debug": {
+            "command": "BENCH_ADAPTER=sqlite CURRENT_ADAPTER=sqlite CRYSTAL_WORKERS=1 CRYSTAL_SLOT= CRYSTAL_BIN=crystal-alpha python3 scripts/compile_memory.py file bench/lifecycle_bench.cr debug",
+            "headroom_percent": 10,
+            "limit_mb": 740.8,
+            "measured_mb": 673.42336,
+            "samples_mb": [
+              660.762624,
+              673.42336,
+              669.904896
+            ]
+          },
+          "query_slope_10_200": {
+            "command": "BENCH_ADAPTER=sqlite CURRENT_ADAPTER=sqlite CRYSTAL_WORKERS=1 CRYSTAL_SLOT= CRYSTAL_BIN=crystal-alpha python3 scripts/compile_memory.py slope query 10 200",
+            "headroom_percent": 5,
+            "limit_mb": 4.7,
+            "measured_mb": 4.5064838736842106,
+            "samples_mb": [
+              4.440344252631579,
+              4.5064838736842106,
+              4.4445264842105265
+            ]
+          }
+        },
+        "unit": "decimal MB of peak RSS"
+      },
+      "runtime": {
+        "adapter": "sqlite",
+        "ci_bytes_headroom_percent": 5,
+        "ci_time_multiplier": 1.5,
+        "commands": {
+          "build": "BENCH_ADAPTER=sqlite CRYSTAL_WORKERS=1 \"${CRYSTAL_SLOT:-crystal-slot}\" \"$CRYSTAL_BIN\" build --release --no-color --link-flags=-Wl,--no-export-dynamic bench/lifecycle_bench.cr -o /tmp/grant-lifecycle",
+          "calibrate": "BENCH_ADAPTER=sqlite CRYSTAL_BIN=crystal-alpha CRYSTAL_SLOT= CRYSTAL_WORKERS=1 python3 scripts/check_runtime_budget.py calibrate --runs 3 --iterations 2000 --rounds 5",
+          "calibration_build_actual": "crystal-alpha build --release --no-color --link-flags=-Wl,--no-export-dynamic /home/runner/work/grant/grant/bench/lifecycle_bench.cr -o /tmp/grant-runtime-calibration-jwzyf1af/lifecycle_bench",
+          "run": "BENCH_DATABASE_URL=sqlite3:/tmp/grant-lifecycle.sqlite /tmp/grant-lifecycle --iterations 2000 --rounds 5 --grant-only --label perf03-builder --json /tmp/perf03-lifecycle.json"
+        },
+        "conditions": {
+          "CRYSTAL_WORKERS": "1",
+          "adapter": "sqlite"
+        },
+        "environment": {
+          "BENCH_ADAPTER": "sqlite",
+          "CRYSTAL_BIN": "crystal-alpha",
+          "CRYSTAL_SLOT": "",
+          "CRYSTAL_WORKERS": "1"
+        },
+        "iterations": 2000,
+        "local_headroom_percent": 10,
+        "operations": {
+          "build (no database)": {
+            "ci": {
+              "bytes_limit_per_operation": 1227,
+              "mean_limit_microseconds": 0.808
+            },
+            "local": {
+              "bytes_limit_per_operation": 1286,
+              "mean_limit_microseconds": 0.592
+            },
+            "maximum_observed_bytes_per_operation": 1168.564,
+            "maximum_observed_mean_microseconds": 0.53841,
+            "measured_bytes_per_operation": 1168.104,
+            "measured_mean_microseconds": 0.522662
+          },
+          "count": {
+            "ci": {
+              "bytes_limit_per_operation": 3680,
+              "mean_limit_microseconds": 67.203
+            },
+            "local": {
+              "bytes_limit_per_operation": 3855,
+              "mean_limit_microseconds": 49.282
+            },
+            "maximum_observed_bytes_per_operation": 3504.16,
+            "maximum_observed_mean_microseconds": 44.80187,
+            "measured_bytes_per_operation": 3499.893,
+            "measured_mean_microseconds": 44.32886
+          },
+          "create": {
+            "ci": {
+              "bytes_limit_per_operation": 13828,
+              "mean_limit_microseconds": 63.922
+            },
+            "local": {
+              "bytes_limit_per_operation": 14486,
+              "mean_limit_microseconds": 46.876
+            },
+            "maximum_observed_bytes_per_operation": 13168.876,
+            "maximum_observed_mean_microseconds": 42.614699,
+            "measured_bytes_per_operation": 13166.902,
+            "measured_mean_microseconds": 41.146735
+          },
+          "find by id": {
+            "ci": {
+              "bytes_limit_per_operation": 1819,
+              "mean_limit_microseconds": 5.457
+            },
+            "local": {
+              "bytes_limit_per_operation": 1906,
+              "mean_limit_microseconds": 4.002
+            },
+            "maximum_observed_bytes_per_operation": 1732.126,
+            "maximum_observed_mean_microseconds": 3.638033,
+            "measured_bytes_per_operation": 1728.138,
+            "measured_mean_microseconds": 3.62482
+          },
+          "load all 2000 rows": {
+            "ci": {
+              "bytes_limit_per_operation": 1352693,
+              "mean_limit_microseconds": 1474.614
+            },
+            "local": {
+              "bytes_limit_per_operation": 1417107,
+              "mean_limit_microseconds": 1081.384
+            },
+            "maximum_observed_bytes_per_operation": 1288278.667,
+            "maximum_observed_mean_microseconds": 983.076083,
+            "measured_bytes_per_operation": 1288215.556,
+            "measured_mean_microseconds": 976.94875
+          },
+          "load and destroy": {
+            "ci": {
+              "bytes_limit_per_operation": 3327,
+              "mean_limit_microseconds": 62.082
+            },
+            "local": {
+              "bytes_limit_per_operation": 3485,
+              "mean_limit_microseconds": 45.527
+            },
+            "maximum_observed_bytes_per_operation": 3167.882,
+            "maximum_observed_mean_microseconds": 41.388138,
+            "measured_bytes_per_operation": 3166.159,
+            "measured_mean_microseconds": 39.067313
+          },
+          "load and update": {
+            "ci": {
+              "bytes_limit_per_operation": 15896,
+              "mean_limit_microseconds": 40.585
+            },
+            "local": {
+              "bytes_limit_per_operation": 16653,
+              "mean_limit_microseconds": 29.762
+            },
+            "maximum_observed_bytes_per_operation": 15138.669,
+            "maximum_observed_mean_microseconds": 27.056744,
+            "measured_bytes_per_operation": 15136.918,
+            "measured_mean_microseconds": 24.343394
+          },
+          "page of 100 by index": {
+            "ci": {
+              "bytes_limit_per_operation": 28802,
+              "mean_limit_microseconds": 40.765
+            },
+            "local": {
+              "bytes_limit_per_operation": 30173,
+              "mean_limit_microseconds": 29.895
+            },
+            "maximum_observed_bytes_per_operation": 27429.6,
+            "maximum_observed_mean_microseconds": 27.17689,
+            "measured_bytes_per_operation": 27422.187,
+            "measured_mean_microseconds": 26.63996
+          }
+        },
+        "rounds": 5,
+        "runs_averaged": 3,
+        "variant": "perf03-builder"
+      }
     }
   },
   "runtime_probe": {

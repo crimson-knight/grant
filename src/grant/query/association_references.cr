@@ -12,7 +12,7 @@ module Grant::Query::AssociationRestrictionSupport
   # Resolves which eager-loaded associations need joins and which WHERE
   # fields can safely be replayed while loading those associations.
   # collar: none, Builder#select joins referenced tables. See same_table_includes_spec.cr.
-  def self.resolve(model_name : String, includes : Array(Grant::Includes), eager_load : Array(Grant::Includes), where_fields : Array(WhereField), has_join_for_table : Proc(String, Bool), add_eager_load_join : Proc(Symbol, Nil)) : Hash(Symbol, Array(WhereField))
+  def self.resolve(model_name : String, includes : Array(Grant::Includes), eager_load : Array(Grant::Includes), where_fields : Array(WhereField), ensure_matching_join : Proc(String, Symbol, Bool)) : Hash(Symbol, Array(WhereField))
     restrictions = {} of Symbol => Array(WhereField)
     referenced = referenced_where_tables(where_fields)
 
@@ -35,7 +35,9 @@ module Grant::Query::AssociationRestrictionSupport
         joined = eager_load.any? { |eager| eager == name || (eager.is_a?(Hash) && eager.has_key?(name)) }
         next unless joined || referenced.includes?(target_table)
 
-        add_eager_load_join.call(name) unless has_join_for_table.call(target_table)
+        # Two foreign keys can target the same table. Only the association
+        # whose ON clause bound the unaliased table owns its WHERE filter.
+        next unless ensure_matching_join.call(target_table, name)
         restrictions[name] = replayable ? where_fields_for_table(where_fields, target_table) : [] of WhereField
       end
     end
@@ -93,8 +95,15 @@ class Grant::Query::Builder(Model)
 
     Grant::Query::AssociationRestrictionSupport.resolve(
       Model.name, @relation_state.includes_associations, @relation_state.eager_load_associations, @relation_state.where_fields,
-      Proc(String, Bool).new { |table| @relation_state.join_clauses.any? { |clause| clause[:table] == table } },
-      Proc(Symbol, Nil).new { |association| add_eager_load_join(association) }
+      Proc(String, Symbol, Bool).new { |table, association|
+        if existing = join_clauses.find { |clause| clause[:table] == table }
+          expected = Grant::Query::JoinSupport.resolve(Model, association, existing[:type])
+          expected.any? { |clause| clause[:on] == existing[:on] }
+        else
+          add_eager_load_join(association)
+          true
+        end
+      }
     )
   end
 end

@@ -83,6 +83,21 @@ describe "typed aggregations" do
     expect_raises(Grant::UnknownDatabaseType, "Unknown database type: #{invalid}") { query.pluck(:id) }
   end
 
+  it "rejects negative windows before mutating or discarding a previously loaded page" do
+    page = AtLedger.order(:id).limit(1).offset(1)
+    loaded = page.to_a
+    loaded.map(&.ratio).should eq([1.25])
+    expect_raises(ArgumentError, "limit must be nonnegative") { page.limit!(-1) }
+    expect_raises(ArgumentError, "offset must be nonnegative") { page.offset!("-1") }
+    page.limit.should eq(1_i64)
+    page.offset.should eq(1_i64)
+    page.to_a.map(&.ratio).should eq([1.25])
+    page.limit!("0").offset!("0")
+    page.to_a.should be_empty
+    page.limit!(nil).offset!(nil)
+    page.to_a.map(&.ratio).should eq([0.5, 1.25, 2.0])
+  end
+
   describe "#limit!" do
     it "accepts a decimal string" do
       AtLedger.all.limit!("10").limit.should eq(10_i64)

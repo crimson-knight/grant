@@ -125,6 +125,35 @@ describe "unscope for every relation component" do
     end
   end
 
+  it "transfers only eager-owned joins and DISTINCT across both merge directions" do
+    base = W6usNote.where(kind: "x")
+    eager = W6usNote.eager_load(:author)
+    held = eager.join_clauses
+    held.map(&.[:table]).should eq(["w6us_authors"])
+    base.join_clauses.should be_empty
+    base.distinct?.should be_false
+    [base.merge(eager), eager.merge(base)].each do |combined|
+      combined.join_clauses.should eq(held)
+      combined.distinct?.should be_true
+      sibling = combined.dup
+      combined.unscope!(:eager_load)
+      combined.join_clauses.should be_empty
+      combined.distinct?.should be_false
+      sibling.join_clauses.should eq(held)
+      sibling.distinct?.should be_true
+    end
+    explicit = W6usNote.left_joins(:author).distinct
+    [explicit.merge(eager), eager.merge(explicit)].each do |combined|
+      combined.join_clauses.should eq(held)
+      cleared = combined.unscope(:eager_load)
+      cleared.join_clauses.should eq(held)
+      cleared.distinct?.should be_true
+    end
+    eager.join_clauses.same?(held).should be_true
+    eager.unscope(:eager_load).join_clauses.should be_empty
+    base.join_clauses.should be_empty
+  end
+
   describe "#merge!" do
     it "combines disjoint filters" do
       relation = W6usNote.where(kind: "x").merge!(W6usNote.where(rank: 1))
@@ -529,8 +558,9 @@ describe "unscope for every relation component" do
     it "copies literal equality values into a new record" do
       query = W6usNote.where(kind: "x", rank: 2)
       query.scope_attributes.should eq({"kind" => "x", "rank" => 2})
-      query.build.title.should be_nil
-      query.build.kind.should eq("x")
+      record = query.build(title: "draft")
+      record.title.should eq("draft")
+      record.kind.should eq("x")
     end
 
     context "at the boundary" do

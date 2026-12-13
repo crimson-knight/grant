@@ -149,6 +149,9 @@ class Grant::Query::Builder(Model)
   # ```
   protected def chunked_select : Array(Model)
     requested_limit = @relation_state.limit
+    return [] of Model if requested_limit == 0
+    start = @relation_state.offset || 0_i64
+    fetch_limit = requested_limit + Math.min(start, Int64::MAX - requested_limit) if requested_limit
     has_order = !@relation_state.order_fields.empty?
     if @relation_state.order_fields.any?(&.[:direction].raw?)
       raise ArgumentError.new("Raw ORDER BY expressions cannot be merged across chunked IN queries")
@@ -159,16 +162,9 @@ class Grant::Query::Builder(Model)
     pk = Model.primary_name
 
     each_in_chunk(Proc(Grant::Query::Builder(Model), Bool).new { |chunk_query|
-      # Drop offset on chunks (offset across chunks is ambiguous; applied last).
+      # The offset belongs to the deduplicated, globally ordered result.
       chunk_query.offset!(nil)
-      # If a limit is set, each chunk need only fetch up to that many rows when
-      # there is no global ordering (early-stop optimization). With ordering we
-      # must fetch each chunk's limit-worth to merge correctly.
-      if requested_limit
-        chunk_query.limit!(requested_limit)
-      else
-        chunk_query.limit!(nil)
-      end
+      chunk_query.limit!(fetch_limit)
 
       records = chunk_query.select_single
       records.each do |record|
@@ -178,23 +174,15 @@ class Grant::Query::Builder(Model)
         collected << record
       end
 
-      # Fast path: no order, limit satisfied -> stop scanning further chunks.
-      if requested_limit && !has_order && collected.size >= requested_limit
-        false
-      else
-        true
-      end
+      has_order || fetch_limit.nil? || collected.size < fetch_limit
     })
 
-    if has_order
-      collected = merge_sort_records(collected)
-    end
+    return [] of Model if start >= collected.size
+    collected = merge_sort_records(collected) if has_order
+    return collected if start.zero? && requested_limit.nil?
 
-    if requested_limit
-      collected = collected[0, requested_limit]
-    end
-
-    collected
+    available = (collected.size - start).to_u32
+    collected[start, Math.min(requested_limit || available, available)]
   end
 
   # Chunked COUNT: sums per-chunk counts.

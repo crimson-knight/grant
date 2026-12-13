@@ -35,6 +35,45 @@ describe "Sharded query routing over two real SQLite shard files" do
     S02_ROUTING_FIXTURE.tear_down
   end
 
+  describe "#execute" do
+    it "applies one global page to both shards" do
+      S02RoutedThing.order(:id).limit(3).offset(2).select.map(&.id).should eq([3_i64, 4_i64, 5_i64])
+    end
+
+    context "at the boundary" do
+      it "saturates a full-width limit before adding the offset" do
+        page = S02RoutedThing.order(:id).limit(Int64::MAX).offset(1)
+        page.last.try(&.id).should eq(10_i64)
+        page.select.map(&.id).should eq((2_i64..10_i64).to_a)
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns no rows when the offset exceeds the array index domain" do
+        S02RoutedThing.order(:id).offset(2147483648_i64).limit(1).last.should be_nil
+        S02RoutedThing.order(:id).offset(Int64::MAX).limit(Int64::MAX).last.should be_nil
+      end
+    end
+  end
+
+  describe "#pluck" do
+    it "slices plucked rows over both shards" do
+      S02RoutedThing.order(:id).limit(2).offset(1).pluck(:id).should eq([2_i64, 3_i64])
+    end
+
+    context "at the boundary" do
+      it "allows the maximum fetch size and a nonzero offset" do
+        S02RoutedThing.order(:id).limit(Int64::MAX).offset(9).pluck(:id).should eq([10_i64])
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns an empty projection beyond the final row" do
+        S02RoutedThing.order(:id).offset(Int64::MAX).limit(2).pluck(:id).should be_empty
+      end
+    end
+  end
+
   describe "#select_without_routing" do
     it "reads only the shard selected by the router" do
       rows = S02RoutedThing.__builder.on_shard(:one).order(:id).select

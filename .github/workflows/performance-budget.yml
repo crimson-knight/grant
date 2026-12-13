@@ -61,13 +61,17 @@ jobs:
           echo "$RUNNER_TEMP/resolver/bin" >> "$GITHUB_PATH"
       - name: Verify locked shards
         run: shards-alpha install --frozen --skip-postinstall --skip-executables
-      - name: Collect repeated Linux Alpha samples
+      - name: Enforce Linux Alpha compile and runtime budgets
         shell: bash
         run: |
           set -euo pipefail
-          test "$(python3 scripts/performance_budget_platform.py key)" = linux-crystal-alpha-1.22.3
-          python3 scripts/compile_memory.py calibrate --runs 3 > "$RUNNER_TEMP/perf03-compile-calibration.json"
-          python3 scripts/check_runtime_budget.py calibrate --runs 3 > "$RUNNER_TEMP/perf03-runtime-calibration.json"
+          test "$(python3 scripts/performance_budget_platform.py status)" = "linux-crystal-alpha-1.22.3 measured"
+          python3 scripts/compile_memory.py check --json-output "$RUNNER_TEMP/perf03-compile-check.json"
+          export CRYSTAL_CACHE_DIR="$RUNNER_TEMP/lifecycle-cache"
+          /usr/bin/time -v timeout 870 crystal-alpha build --release bench/lifecycle_bench.cr --link-flags=-Wl,--no-export-dynamic -o "$RUNNER_TEMP/lifecycle"
+          export BENCH_DATABASE_URL="sqlite3:$RUNNER_TEMP/lifecycle.db"
+          "$RUNNER_TEMP/lifecycle" --iterations 2000 --rounds 5 --grant-only --label perf03-builder --json "$RUNNER_TEMP/perf03-lifecycle.json"
+          python3 scripts/check_runtime_budget.py check "$RUNNER_TEMP/perf03-lifecycle.json" --mode ci
       - name: Upload raw performance measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -75,5 +79,3 @@ jobs:
           name: performance-linux-alpha
           path: ${{ runner.temp }}/perf03-*.json
           if-no-files-found: error
-      - name: Require a reviewed Linux Alpha budget
-        run: test "$(python3 scripts/performance_budget_platform.py status)" = "linux-crystal-alpha-1.22.3 measured"

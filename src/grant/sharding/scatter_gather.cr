@@ -173,7 +173,7 @@ module Grant::Sharding
 
       fetch = @query.dup
       fetch.offset!(nil)
-      fetch.limit!(limit + offset) if limit
+      fetch.limit!(limit + Math.min(offset, Int64::MAX - limit)) if limit
       fetch
     end
 
@@ -242,11 +242,10 @@ module Grant::Sharding
         rows = indexed.map(&.[0])
       end
 
-      start = offset.to_i
-      return [] of Array(Grant::Columns::Type) if start >= rows.size
+      return [] of Array(Grant::Columns::Type) if offset >= rows.size
 
-      last = limit ? Math.min(start + limit.to_i, rows.size) : rows.size
-      rows[start...last].map { |row| row[0, width] }
+      available = (rows.size - offset).to_u32
+      rows[offset, Math.min(limit || available, available)].map { |row| row[0, width] }
     end
 
     # Orders two plucked rows by their ORDER BY values, which follow the
@@ -314,11 +313,10 @@ module Grant::Sharding
         merged = indexed.map(&.[0])
       end
 
-      start = offset.to_i
-      return [] of Model if start >= merged.size
+      return [] of Model if offset >= merged.size
 
-      last = limit ? Math.min(start + limit.to_i, merged.size) : merged.size
-      merged[start...last]
+      available = (merged.size - offset).to_u32
+      merged[offset, Math.min(limit || available, available)]
     end
 
     private def compare_by_order_fields(a : Model, b : Model, order_fields : Array(NamedTuple(field: String, direction: Grant::Query::Builder::Sort))) : Int32

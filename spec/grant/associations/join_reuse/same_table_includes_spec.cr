@@ -49,5 +49,25 @@ describe "includes that filter on one shared association table" do
     select_sql = statements.find! { |sql| sql.lstrip.upcase.starts_with?("SELECT") && sql.includes?("join_reuse_posts") }
     select_sql.scan(/LEFT JOIN join_reuse_users\b/i).size.should eq(1)
     records.map(&.id).should eq([post.id])
+
+    access = StatementRecorder.statements do
+      records.first.author.try(&.id).should eq(active_author.id)
+      records.first.editor.try(&.id).should eq(inactive_editor.id)
+    end
+    access.should be_empty
+  end
+
+  it "replays the predicate on an existing editor join even when author comes first" do
+    author = JoinReuseUser.create!(active: false)
+    editor = JoinReuseUser.create!(active: true)
+    post = JoinReusePost.create!(title: "matching editor", author_id: author.id, editor_id: editor.id)
+    records = JoinReusePost.joins(:editor).includes(:author, :editor)
+      .where("join_reuse_users.active = ?", true).to_a
+    records.map(&.id).should eq([post.id])
+    access = StatementRecorder.statements do
+      records.first.author.try(&.id).should eq(author.id)
+      records.first.editor.try(&.id).should eq(editor.id)
+    end
+    access.should be_empty
   end
 end
