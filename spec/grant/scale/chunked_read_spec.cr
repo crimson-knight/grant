@@ -22,7 +22,14 @@ end
 
 describe Grant::Query::Builder do
   before_all do
-    ChunkedReadItem.adapter.name.should eq(CURRENT_ADAPTER)
+    ChunkedReadItem.adapter.name.split(':').first.should eq(CURRENT_ADAPTER)
+    {% if env("CURRENT_ADAPTER") == "pg" %}
+      ChunkedReadItem.adapter.should be_a(Grant::Adapter::Pg)
+    {% elsif env("CURRENT_ADAPTER") == "mysql" %}
+      ChunkedReadItem.adapter.should be_a(Grant::Adapter::Mysql)
+    {% else %}
+      ChunkedReadItem.adapter.should be_a(Grant::Adapter::Sqlite)
+    {% end %}
     ChunkedReadItem.migrator.drop_and_create
   end
 
