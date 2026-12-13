@@ -39,7 +39,6 @@ module Grant::Schema
     # True when the tracking table exists right now (asked of the catalog, not
     # of the schema cache, because another process may have created it).
     def table_exists? : Bool
-      return true if @table_present
       found = @adapter.open do |db|
         case @dialect
         in .pg?     then db.query_one("SELECT to_regclass($1) IS NOT NULL", table_name, as: Bool)
@@ -52,7 +51,8 @@ module Grant::Schema
 
     # Creates the tracking table unless it exists.
     def create_table : Nil
-      return if table_exists?
+      # Bulk recording reuses the last successful creation or catalog check.
+      return if @table_present || table_exists?
       @adapter.open(&.exec(create_table_sql))
       @table_present = true
     end

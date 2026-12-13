@@ -33,8 +33,8 @@ crystal-db 0.14.
   [`docs/PERFORMANCE_BUDGETS.md`](docs/PERFORMANCE_BUDGETS.md).
 - Split performance budgets by operating system and Crystal toolchain. The
   checker now fails closed when the matching block is missing. The measured Linux
-  Crystal 1.21.0 block records the original stock runner. Alpha measurements
-  have their own platform key and use a hash-verified compiler.
+  Crystal 1.21.0 block records the original stock runner. CI enforces the
+  measured Linux Alpha 1.22.3 block with a hash-verified compiler and resolver.
 - Moved relation clauses, copy-on-write state, chunk iteration, field
   validation, eager-load join planning, and unscope dispatch out of the typed
   query builder where model metadata could be supplied as values. Shared
@@ -54,6 +54,13 @@ crystal-db 0.14.
   use 5% semantic and 10% debug RSS headroom based on measured sample spread.
 
 ### Compatibility notes
+
+- Limit and offset accept nonnegative counts through Int64::MAX, including
+  decimal strings. Nil clears the window. Negative values raise ArgumentError
+  before changing the relation. Chunked and sharded selections apply offsets
+  once across the combined results.
+- Unscoping eager loading after a merge preserves explicit joins and DISTINCT.
+  Two associations sharing one table retain independent preload results.
 
 - Model save operations select their adapter through `transaction_adapter` and
   use Grant's shared transaction runner. An override of

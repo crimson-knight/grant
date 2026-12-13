@@ -4,6 +4,35 @@ describe "Grant tracking table visibility across adapters" do
   before_each { M03Fixture.reset! }
   after_each { M03Fixture.reset! }
 
+  describe "#create_table" do
+    it "creates an empty version table" do
+      tracker = Grant::Schema::SchemaMigration.new(M03Fixture.adapter)
+      tracker.create_table
+      tracker.versions.should be_empty
+      tracker.table_exists?.should be_true
+    end
+
+    context "at the boundary" do
+      it "retains the first version when asked twice" do
+        tracker = Grant::Schema::SchemaMigration.new(M03Fixture.adapter)
+        tracker.record(1_i64)
+        tracker.create_table
+        tracker.versions.to_a.should eq([1_i64])
+      end
+    end
+
+    context "just past the boundary" do
+      it "forgets a prior creation after the catalog reports a drop" do
+        tracker = Grant::Schema::SchemaMigration.new(M03Fixture.adapter)
+        tracker.record(1_i64)
+        M03Fixture.reset!
+        tracker.table_exists?.should be_false
+        tracker.create_table
+        tracker.versions.should be_empty
+      end
+    end
+  end
+
   describe "#table_exists?" do
     it "sees the table from a fresh tracker" do
       Grant::Schema::SchemaMigration.new(M03Fixture.adapter).create_table
@@ -23,8 +52,11 @@ describe "Grant tracking table visibility across adapters" do
       it "reports a dropped table as absent" do
         tracker = Grant::Schema::SchemaMigration.new(M03Fixture.adapter)
         tracker.create_table
+        tracker.table_exists?.should be_true
         M03Fixture.reset!
         tracker.table_exists?.should be_false
+        tracker.create_table
+        tracker.table_exists?.should be_true
       end
     end
   end

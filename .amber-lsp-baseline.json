@@ -360,7 +360,7 @@
       "library/public-method-has-spec": 12
     },
     "src/grant/advisory_lock.cr": {
-      "library/public-method-has-spec": 7
+      "library/public-method-has-spec": 6
     },
     "src/grant/aggregations.cr": {
       "library/public-method-has-spec": 6,
@@ -488,7 +488,7 @@
       "library/unchecked-cast": 3
     },
     "src/grant/connection.cr": {
-      "library/public-method-has-spec": 12,
+      "library/public-method-has-spec": 11,
       "library/public-return-type": 2
     },
     "src/grant/connection_handling.cr": {
@@ -761,7 +761,7 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/query/builder.cr": {
-      "library/public-method-has-spec": 35,
+      "library/public-method-has-spec": 28,
       "library/public-return-type": 1,
       "library/typed-raise": 4,
       "library/unchecked-cast": 15
@@ -842,12 +842,12 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/query/tuple_conditions.cr": {
-      "library/public-method-has-spec": 18,
+      "library/public-method-has-spec": 17,
       "library/public-return-type": 5,
       "library/unchecked-cast": 4
     },
     "src/grant/query/typed_predicates.cr": {
-      "library/public-method-has-spec": 18,
+      "library/public-method-has-spec": 16,
       "library/unchecked-cast": 18
     },
     "src/grant/query/update_forms.cr": {
@@ -858,7 +858,7 @@
       "library/public-return-type": 25
     },
     "src/grant/query/where_composition.cr": {
-      "library/public-method-has-spec": 20,
+      "library/public-method-has-spec": 18,
       "library/public-return-type": 1,
       "library/unchecked-cast": 3
     },
@@ -915,7 +915,7 @@
       "library/public-return-type": 2
     },
     "src/grant/scale/index_hints.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 5
     },
     "src/grant/scale/schema_tenant.cr": {
       "library/public-method-has-spec": 5
@@ -927,14 +927,14 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/alter_table.cr": {
-      "library/public-method-has-spec": 77,
+      "library/public-method-has-spec": 76,
       "library/public-return-type": 12
     },
     "src/grant/schema/column_info.cr": {
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/command_recorder.cr": {
-      "library/public-method-has-spec": 105,
+      "library/public-method-has-spec": 104,
       "library/public-return-type": 66
     },
     "src/grant/schema/constraint_catalog.cr": {
@@ -968,7 +968,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/schema/migration.cr": {
-      "library/public-method-has-spec": 21,
+      "library/public-method-has-spec": 20,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
@@ -986,7 +986,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/schema/schema_statements.cr": {
-      "library/public-method-has-spec": 26,
+      "library/public-method-has-spec": 23,
       "library/public-return-type": 1,
       "library/unchecked-cast": 1
     },
@@ -1003,7 +1003,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/scoping.cr": {
-      "library/public-method-has-spec": 17,
+      "library/public-method-has-spec": 16,
       "library/public-return-type": 13
     },
     "src/grant/secure_password.cr": {
@@ -1014,7 +1014,7 @@
       "library/typed-raise": 1
     },
     "src/grant/seeds.cr": {
-      "library/public-method-has-spec": 8,
+      "library/public-method-has-spec": 7,
       "library/unchecked-cast": 3
     },
     "src/grant/serialized_column.cr": {

@@ -13,14 +13,24 @@ The compile checker runs five serial probes with an empty `CRYSTAL_CACHE_DIR`:
 - debug RSS for the lifecycle benchmark and the association regression spec;
 - semantic query and association slopes from 10 to 200 models.
 
-No probe is skipped or scaled on the 16 GB Ubuntu runner. The latest Darwin
-association regression debug probe peaked at 4,985.3 MB; the earlier PERF02
-sample was 6,887 MB. Linux was measured on GitHub Actions run 37175528324,
-attempts 1 and 2, using stock Crystal 1.21.0, SQLite, an empty cache, and one
-worker. Compile limits use the maximum of the two samples plus 5% for semantic
-probes and 10% for debug probes. The five probe values, samples, limits, and
-artifact paths are recorded in the measurement ledger. Linux probes use
-`--link-flags=-Wl,--no-export-dynamic`, as in `scripts/spec-groups.sh`.
+The Linux check uses Crystal Alpha 1.22.3 incremental-10 and Minecart
+2025.11.25.10. CI verifies the compiler bottle and resolver source hashes and
+runs the frozen installer. [Calibration run 49043420637](https://github.com/crimson-knight/grant/actions/runs/49043420637)
+collected three cold samples per probe on commit `32524bb2`. Its final
+requirement for an existing measured block failed as intended. The artifact
+ID and SHA-256 are recorded with the new block in `bench/budgets.json`.
+
+| Compile probe | Maximum observed | Enforced limit |
+| --- | ---: | ---: |
+| 200 models, one association query | 897.0 MB | 941.8 MB |
+| Association slope | 5.340 MB/model | 5.6 MB/model |
+| Association regressions, debug | 1,488.2 MB | 1,637.0 MB |
+| Lifecycle, debug | 673.4 MB | 740.8 MB |
+| Query slope | 4.506 MB/model | 4.7 MB/model |
+
+The 200-model association and query slopes each use separate 10-model
+and 200-model builds. A slope describes growth per model. Only a peak
+measurement establishes the memory consumed by an individual build.
 
 The runtime checker covers every Grant operation in
 [`bench/lifecycle_bench.cr`](../bench/lifecycle_bench.cr): object build, create,
@@ -36,35 +46,31 @@ version, such as `darwin-crystal-alpha-1.21.0` or
 with a clear error; a result from one platform is never used as another
 platform's budget.
 
-The Darwin block is measured with crystal-alpha 1.21.0. The Linux block is
-measured with stock Crystal 1.21.0 from two attempts of workflow run
-37175528324, and CI enforces it. The workflow retains a calibration branch for
-platform/toolchain entries marked `calibration-required`; it uploads both raw
-calibration JSON files so a future block can be based on real runner data.
-Missing platform entries fail closed and must first be added as calibration
-placeholders.
+CI selects `linux-crystal-alpha-1.22.3`. The earlier Darwin Alpha and Linux
+stock Crystal 1.21.0 blocks retain their original measurements. The toolchain
+and Grant source changed, so those numbers do not isolate the effect of
+sharing query work. This PR adds an Alpha baseline and leaves both historical
+limits unchanged.
 
-## Why timing and bytes have different CI limits
+## Measurement conditions
 
-Semantic compile RSS is stable enough to use a 5% limit above the highest
-sample; the Darwin block uses three samples and Linux uses two. Debug compile
-probes use 10% headroom: the latest
-one-worker association regression samples ranged from 4,611.5 to 4,985.3 MB, a
-7.5% spread relative to the maximum, so 5% would be vulnerable to a repeatable
-measurement fluctuation. Both checkers compare the recorded
-`CRYSTAL_WORKERS` condition with the current value (default 1) and fail closed
-if it differs. Runtime limits also record the SQLite adapter and worker count.
-The runtime values come from the Grant-only SQLite variant with
-2,000 iterations and five leak-check rounds. The Linux block averages six runs
-from the two calibration attempts. Local limits add 10% above the highest
-observed mean and allocation. On shared CI runners, CPU scheduling and
-filesystem activity make timing noisy, so CI allows 1.5 times the measured
-maximum mean. Bytes per operation are less affected by runner contention, so CI
-keeps them within 5% of the maximum measured allocation.
+Each compile measurement uses an empty cache and one worker. The checker
+requires exactly the five named workloads, with their original parameters.
+It adds 5% to the largest semantic sample and 10% to the largest debug sample.
+
+The lifecycle benchmark embeds its adapter, compiler version, platform key
+and compiler worker count. The runtime checker matches these fields to the
+selected budget and verifies the variant, 2,000 iterations, five numbered
+rounds, all eight distinct operations and their timed iteration counts.
+It rejects missing, duplicate, Boolean, nonpositive or nonfinite measurements.
+Runtime limits use three release samples. Local limits add 10% to the
+largest mean and allocation per operation. On shared CI runners, time may
+reach 1.5 times the largest mean. Allocations may grow by at most 5%, rounded
+up to the next byte.
 
 ## Measure locally
 
-Use the locked dependencies, Crystal Alpha 1.21.0, and the machine's
+Use the locked dependencies, the selected Alpha toolchain, and the machine's
 `crystal-slot` limiter. Set `CRYSTAL_SLOT` to its path if it is not on `PATH`.
 
 ```sh
@@ -102,12 +108,9 @@ the 200-model association slope with its default worker count. CI also sets one
 worker so the probe has the same execution shape. Calibration records this
 condition in its paste-ready block; do not copy a budget across worker counts.
 
-For a platform with a `calibration-required` entry, the workflow announces
-calibration mode in its log and step summary, runs the compile probes once and
-the runtime benchmark three times without enforcement, then uploads the
-compile/runtime JSON as an artifact. Linux now has a measured block, so CI
-enforces both compile RSS and lifecycle limits there and continues uploading
-the raw compile check and lifecycle result JSON.
+The workflow requires a measured block and always invokes both checkers on
+a successful run. It uploads the raw compile and lifecycle reports. New
+platforms need separately reviewed calibration evidence before enforcement.
 
 ## Raise a budget
 

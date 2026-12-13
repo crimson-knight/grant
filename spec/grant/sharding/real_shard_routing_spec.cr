@@ -56,6 +56,26 @@ describe "Sharded query routing over two real SQLite shard files" do
     end
   end
 
+  describe "#pluck_rows" do
+    it "merges projections from two shards in the requested order" do
+      rows = S02RoutedThing.order(:id).limit(2).offset(1).pluck(:id, :tenant_id)
+      rows.should eq([[2_i64, 2_i64], [3_i64, 1_i64]])
+    end
+
+    context "at the boundary" do
+      it "retains the last projected row for a maximum limit" do
+        rows = S02RoutedThing.order(:id).limit(Int64::MAX).offset(9).pluck(:id, :tenant_id)
+        rows.should eq([[10_i64, 2_i64]])
+      end
+    end
+
+    context "just past the boundary" do
+      it "empties the projection before narrowing a large offset" do
+        S02RoutedThing.order(:id).offset(Int64::MAX).limit(2).pluck(:id, :tenant_id).should be_empty
+      end
+    end
+  end
+
   describe "#pluck" do
     it "slices plucked rows over both shards" do
       S02RoutedThing.order(:id).limit(2).offset(1).pluck(:id).should eq([2_i64, 3_i64])
