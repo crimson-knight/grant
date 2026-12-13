@@ -35,6 +35,15 @@ describe "Sharded query routing over two real SQLite shard files" do
     S02_ROUTING_FIXTURE.tear_down
   end
 
+  it "bounds ordinal lookups at the final row and at the signed SQL offset limit" do
+    query = S02RoutedThing.order(:id)
+    query.offset(8).second.try(&.id).should eq(10_i64)
+    query.offset(9).second.should be_nil
+    query.offset(Int64::MAX - 1).second.should be_nil
+    query.offset(Int64::MAX).second.should be_nil
+    query.offset.should be_nil
+  end
+
   describe "#execute" do
     it "applies one global page to both shards" do
       S02RoutedThing.order(:id).limit(3).offset(2).select.map(&.id).should eq([3_i64, 4_i64, 5_i64])

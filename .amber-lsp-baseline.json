@@ -934,7 +934,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/command_recorder.cr": {
-      "library/public-method-has-spec": 104,
+      "library/public-method-has-spec": 103,
       "library/public-return-type": 66
     },
     "src/grant/schema/constraint_catalog.cr": {
@@ -968,7 +968,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/schema/migration.cr": {
-      "library/public-method-has-spec": 20,
+      "library/public-method-has-spec": 19,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
@@ -986,7 +986,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/schema/schema_statements.cr": {
-      "library/public-method-has-spec": 23,
+      "library/public-method-has-spec": 22,
       "library/public-return-type": 1,
       "library/unchecked-cast": 1
     },
@@ -1077,7 +1077,7 @@
       "library/public-method-has-spec": 9
     },
     "src/grant/sharding/scatter_gather.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/unchecked-cast": 1
     },
     "src/grant/sharding/shard_manager.cr": {
@@ -1129,7 +1129,7 @@
       "library/public-method-has-spec": 20
     },
     "src/grant/sqlite_engine/database_writer.cr": {
-      "library/public-method-has-spec": 5
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/dump.cr": {
       "library/public-method-has-spec": 2

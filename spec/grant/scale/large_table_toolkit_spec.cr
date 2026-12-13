@@ -166,6 +166,14 @@ describe "Large-table / high-scale toolkit" do
   # -------------------------------------------------------------------------
   # 2.2 Large-IN-list chunking
   # -------------------------------------------------------------------------
+  it "keeps chunk arrival order across ties when slicing an ordered page" do
+    ids = (1_i64..24_i64).to_a.reverse!
+    ids.each { |key| ChunkModel.create!(id: key, name: "tied", score: 1) }
+    query = ChunkModel.where(id: ids).in_chunks(of: 1).order(:score)
+    query.select.map(&.id!).should eq(ids)
+    query.offset(10).limit(3).select.map(&.id!).should eq([14_i64, 13_i64, 12_i64])
+  end
+
   it "applies the offset once after merging, ordering and deduplicating IN chunks" do
     (1..4).each { |index| ChunkModel.create!(id: index.to_i64, name: "row#{index}", score: index) }
     query = ChunkModel.where(id: [4_i64, 2_i64, 2_i64, 3_i64, 1_i64]).in_chunks(of: 2).order(:id)

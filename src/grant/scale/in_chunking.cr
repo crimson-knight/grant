@@ -276,21 +276,31 @@ class Grant::Query::Builder(Model)
     total
   end
 
-  # Stable in-memory sort honoring the query's ORDER fields, used to merge
-  # ordered results across IN chunks. Supports multi-column order with mixed
-  # ASC/DESC directions; nil sorts last for ASC, first for DESC (SQL default-ish).
+  # Sort across chunks before slicing the page. The original position breaks
+  # ties because Array#sort! does not guarantee a stable order.
   private def merge_sort_records(records : Array(Model)) : Array(Model)
     fields = @relation_state.order_fields
-    records.sort do |left, right|
+    indexed = records.map_with_index { |record, position| {record, position.to_u32} }
+    indexed.sort! do |left, right|
       comparison = 0
       fields.each do |term|
-        left_value = left.read_attribute(term[:field])
-        right_value = right.read_attribute(term[:field])
+        left_value = left[0].read_attribute(term[:field])
+        right_value = right[0].read_attribute(term[:field])
+        direction = term[:direction]
         comparison = Grant::Query::ValueComparison.compare(left_value, right_value)
-        comparison = -comparison if term[:direction].sorts_descending?
-        break unless comparison.zero?
+        next if comparison.zero?
+
+        if left_value.nil? || right_value.nil?
+          placement = direction.nulls_placement
+          nulls_first = placement ? placement == :first : db_type.pg? == direction.sorts_descending?
+          comparison = -comparison if nulls_first
+        elsif direction.sorts_descending?
+          comparison = -comparison
+        end
+        break
       end
-      comparison
+      comparison.zero? ? left[1] <=> right[1] : comparison
     end
+    indexed.map(&.[0])
   end
 end

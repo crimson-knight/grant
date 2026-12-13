@@ -44,6 +44,17 @@ describe "typed aggregations" do
     low_first.order(cents: :desc).select.map(&.cents).should eq([high, low])
   end
 
+  it "uses explicit null placement before applying the page and secondary order" do
+    query = AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1)
+    first_null = query.order(:note, :asc, nulls: :first).order(:id)
+    last_null = query.order(:note, :desc, nulls: :last).order(id: :desc)
+    first_null.select.map(&.ratio).should eq([2.0, 0.5, 1.25])
+    last_null.select.map(&.ratio).should eq([1.25, 0.5, 2.0])
+    first_null.limit(1).offset(1).last.try(&.ratio).should eq(0.5)
+    last_null.limit(1).offset(2).last.try(&.ratio).should eq(2.0)
+    last_null.limit(1).offset(3).last.should be_nil
+  end
+
   it "compares decimal values without rounding through Float64 or sorting text" do
     low = BigDecimal.new("9.99999999999999999999")
     high = BigDecimal.new("10")
