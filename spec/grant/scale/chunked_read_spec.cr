@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../support/relation_sql_capture"
+require "../sti/sti_models"
 
 class ChunkedReadItem < Grant::Base
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
@@ -275,6 +276,64 @@ describe Grant::Query::Builder do
       it "returns no keys" do
         ordered_items.in_chunks(of: 2).limit(1).offset(5).ids.should be_empty
       end
+    end
+  end
+
+  describe "overlapping and computed projections" do
+    it "keeps one copy of each matching source record across OR branches" do
+      plain = ChunkedReadItem.where(id: [1_i64, 4_i64, 5_i64]).or(:label, :eq, "middle").order(:id)
+      query = plain.in_chunks(of: 1)
+      query.select.map(&.id!).should eq(plain.select.map(&.id!))
+      query.count.should eq(plain.count)
+      query.ids.should eq(plain.ids)
+      query.pluck(:label).should eq(plain.pluck(:label))
+      query.pluck_as(label: String).should eq(plain.pluck_as(label: String))
+      query.offset(1).limit(3).select(:label).select.map(&.label).should eq(["middle", "middle", "high"])
+      query.offset(1).limit(3).count.should eq(3_i64)
+    end
+
+    it "preserves computed aliases in an ordered projection" do
+      plain = ordered_items.reorder(nil).select(:id, "score + 1 AS next_score").order("next_score DESC")
+      rows = plain.in_chunks(of: 2).select
+      rows.map(&.id!).should eq(plain.select.map(&.id!))
+      rows.map(&.extra_attribute("next_score")).should eq([51, 41, 31, 21, 11])
+    end
+
+    {% if (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" %}
+      # PostgreSQL and MySQL require DISTINCT ordering terms in the projection.
+      it "keeps the next distinct value when a hidden key varies in a slice" do
+        plain = ChunkedReadItem.where(id: [3_i64, 2_i64, 1_i64, 99_i64]).order(score: :desc).select(:label).distinct.limit(2)
+        query = plain.in_chunks(of: 3)
+        query.select.map(&.label).should eq(plain.select.map(&.label))
+        query.select.map(&.label).should eq(["middle", "low"])
+        query.pluck(:label).should eq(plain.pluck(:label))
+        query.pluck_as(label: String).should eq(plain.pluck_as(label: String))
+      end
+    {% end %}
+  end
+
+  describe "single-table inheritance" do
+    it "keeps subclass resolution and trailing keys separate in the root reader" do
+      setup_sti_tables
+      first = AdminPersona.create!(name: "Zebra", role: "ops")
+      second = MemberPersona.create!(name: "Ant", role: "team")
+      plain = Persona.where(id: [first.id!, second.id!]).order(:name).select(:id, :type)
+      rows = plain.in_chunks(of: 1).select
+      rows.map(&.id!).should eq(plain.select.map(&.id!))
+      rows.first.should be_a(MemberPersona)
+      rows.first.name.should be_nil
+      rows.last.should be_a(AdminPersona)
+      rows.last.name.should be_nil
+    end
+
+    it "keeps an unselected ordering field out of a subclass" do
+      setup_sti_tables
+      first = AdminPersona.create!(name: "Zebra", role: "ops")
+      second = AdminPersona.create!(name: "Ant", role: "team")
+      plain = AdminPersona.where(id: [first.id!, second.id!]).order(:name).select(:id, :type)
+      rows = plain.in_chunks(of: 1).select
+      rows.map(&.id!).should eq(plain.select.map(&.id!))
+      rows.first.name.should be_nil
     end
   end
 end
