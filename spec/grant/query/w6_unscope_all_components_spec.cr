@@ -299,6 +299,16 @@ describe "unscope for every relation component" do
   end
 
   describe "#or!" do
+    it "quotes reserved column names inside a block and preserves the preceding bind" do
+      relation = W6usNote.where(title: "c").or! { |query| query.where(:rank, :gt, 2) }
+      titles(relation).sort!.should eq(["a", "c"])
+    end
+
+    it "uses the assembled bind list for a grouped IN predicate" do
+      relation = W6usNote.where(title: "absent").or! { |query| query.where(rank: [1, 2]) }
+      titles(relation).sort!.should eq(["b", "c"])
+    end
+
     it "combines two compatible relations" do
       combined = W6usNote.where(kind: "x").or!(W6usNote.where(kind: "y"))
       titles(combined).sort.should eq(["a", "b", "c"])
@@ -343,6 +353,11 @@ describe "unscope for every relation component" do
   end
 
   describe "#not!" do
+    it "renders a grouped null check without an extra bind" do
+      relation = W6usNote.all.not! { |query| query.where(author_id: nil) }
+      titles(relation).sort!.should eq(["a", "b"])
+    end
+
     it "excludes matching rows" do
       titles(W6usNote.all.not! { |query| query.where(kind: "x") }).should eq(["b"])
     end

@@ -2426,49 +2426,11 @@ class Grant::Query::Builder(Model)
     built = yield or_builder
     or_builder = built if built.is_a?(Builder(Model))
 
-    # Add the OR conditions as a group
-    if or_builder.where_fields.any?
-      # Build the OR clause directly without creating assembler
-      or_clauses = or_builder.where_fields.map_with_index do |field, idx|
-        stmt = case field
-               when NamedTuple(join: Symbol, stmt: String, value: Grant::Columns::Type)
-                 field[:stmt]
-               when NamedTuple(join: Symbol, stmt: String, values: Array(Grant::Columns::Type))
-                 field[:stmt]
-               when NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type)
-                 # Simple operator to SQL mapping for OR clauses
-                 case field[:operator]
-                 when :eq    then "#{field[:field]} = ?"
-                 when :neq   then "#{field[:field]} != ?"
-                 when :gt    then "#{field[:field]} > ?"
-                 when :lt    then "#{field[:field]} < ?"
-                 when :gteq  then "#{field[:field]} >= ?"
-                 when :lteq  then "#{field[:field]} <= ?"
-                 when :in    then "#{field[:field]} IN (?)"
-                 when :nin   then "#{field[:field]} NOT IN (?)"
-                 when :like  then "#{field[:field]} LIKE ?"
-                 when :nlike then "#{field[:field]} NOT LIKE ?"
-                 else
-                   raise "Unsupported operator in OR clause: #{field[:operator]}"
-                 end
-               else
-                 raise "Unknown where field type"
-               end
+    return self if or_builder.where_fields.empty?
 
-        if idx == 0
-          stmt
-        else
-          "#{field[:join].to_s.upcase} #{stmt}"
-        end
-      end.join(" ")
-
-      own_where_fields << {
-        join:   :or,
-        stmt:   "(#{or_clauses})",
-        values: collect_group_values(or_builder.where_fields),
-      }
-    end
-
+    group_assembler = assembler
+    sql = group_assembler.where_group_sql(or_builder.where_fields)
+    own_where_fields << {join: :or, stmt: "(#{sql})", values: group_assembler.numbered_parameters}
     self
   end
 
@@ -2491,71 +2453,7 @@ class Grant::Query::Builder(Model)
     built = yield not_builder
     not_builder = built if built.is_a?(Builder(Model))
 
-    # Add the NOT conditions as a negated group
-    if not_builder.where_fields.any?
-      # Build the NOT clause directly without creating assembler
-      not_clauses = not_builder.where_fields.map_with_index do |field, idx|
-        stmt = case field
-               when NamedTuple(join: Symbol, stmt: String, value: Grant::Columns::Type)
-                 field[:stmt]
-               when NamedTuple(join: Symbol, stmt: String, values: Array(Grant::Columns::Type))
-                 field[:stmt]
-               when NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type)
-                 # Simple operator to SQL mapping for NOT clauses
-                 case field[:operator]
-                 when :eq    then "#{field[:field]} = ?"
-                 when :neq   then "#{field[:field]} != ?"
-                 when :gt    then "#{field[:field]} > ?"
-                 when :lt    then "#{field[:field]} < ?"
-                 when :gteq  then "#{field[:field]} >= ?"
-                 when :lteq  then "#{field[:field]} <= ?"
-                 when :in    then "#{field[:field]} IN (?)"
-                 when :nin   then "#{field[:field]} NOT IN (?)"
-                 when :like  then "#{field[:field]} LIKE ?"
-                 when :nlike then "#{field[:field]} NOT LIKE ?"
-                 else
-                   raise "Unsupported operator in NOT clause: #{field[:operator]}"
-                 end
-               else
-                 raise "Unknown where field type"
-               end
-
-        if idx == 0
-          stmt
-        else
-          "#{field[:join].to_s.upcase} #{stmt}"
-        end
-      end.join(" ")
-
-      own_where_fields << {
-        join:   :and,
-        stmt:   "NOT (#{not_clauses})",
-        values: collect_group_values(not_builder.where_fields),
-      }
-    end
-
-    self
-  end
-
-  # Collects all parameter values from a sub-builder's where_fields in order.
-  # Used by grouped or { } and not { } block methods to preserve bind values.
-  private def collect_group_values(fields : Array(WhereField)) : Array(Grant::Columns::Type)
-    result = [] of Grant::Columns::Type
-    fields.each do |field|
-      case field
-      when NamedTuple(join: Symbol, stmt: String, value: Grant::Columns::Type)
-        result << field[:value] unless field[:value].nil?
-      when NamedTuple(join: Symbol, stmt: String, values: Array(Grant::Columns::Type))
-        result.concat(field[:values])
-      when NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type)
-        next if field[:value].nil?
-        val = field[:value]
-        # For IN/NOT IN the value is a typed array — store it as-is (the assembler
-        # will expand it into individual bind parameters).
-        result << val
-      end
-    end
-    result
+    append_where_group(not_builder, negated: true)
   end
 
   # Delete all records matching the query.
