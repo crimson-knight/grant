@@ -1,0 +1,183 @@
+require "../../spec_helper"
+require "../../support/relation_sql_capture"
+
+class ChunkedReadItem < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table chunked_read_items
+  column id : Int64, primary: true
+  column score : Int64?
+  column label : String?
+end
+
+# Keep the actual builders alive across callbacks to expose slice reuse.
+private class ChunkProbe < Grant::Query::Builder(ChunkedReadItem)
+  def visit(& : Grant::Query::Builder(ChunkedReadItem) ->) : Nil
+    each_in_chunk { |chunk| yield chunk }
+  end
+end
+
+private def ordered_items : Grant::Query::Builder(ChunkedReadItem)
+  ChunkedReadItem.where(id: [4_i64, 1_i64, 5_i64, 2_i64, 3_i64]).order(score: :desc).order(:id)
+end
+
+describe Grant::Query::Builder do
+  before_all do
+    ChunkedReadItem.adapter.name.should eq(CURRENT_ADAPTER)
+    ChunkedReadItem.migrator.drop_and_create
+  end
+
+  before_each do
+    ChunkedReadItem.clear
+    ChunkedReadItem.create!(id: 1_i64, score: 10_i64, label: "low")
+    ChunkedReadItem.create!(id: 2_i64, score: 20_i64, label: "middle")
+    ChunkedReadItem.create!(id: 3_i64, score: 30_i64, label: "middle")
+    ChunkedReadItem.create!(id: 4_i64, score: 40_i64, label: "high")
+    ChunkedReadItem.create!(id: 5_i64, score: 50_i64, label: "top")
+  end
+
+  describe "#in_chunks" do
+    it "keeps the original SQL and gives each partition the full page prefix" do
+      plain = ordered_items.offset(1).limit(2)
+      query = plain.in_chunks(of: 2)
+      query.raw_sql.should eq(plain.raw_sql)
+      reference = plain.select.map(&.id!)
+      reference.should eq([4_i64, 3_i64])
+      statements = capture_sql { query.load }
+      statements.should eq([[4_i64, 1_i64], [5_i64, 2_i64], [3_i64]].map do |keys|
+        ChunkedReadItem.where(id: keys).order(score: :desc).order(:id).limit(3).raw_sql
+      end)
+      query.records.map(&.id!).should eq(reference)
+      plain.loaded?.should be_false
+    end
+
+    it "keeps projected duplicates while hiding the primary key and order columns" do
+      plain = ordered_items.select(:label).offset(1).limit(3)
+      rows = plain.in_chunks(of: 2).select
+      rows.map(&.label).should eq(plain.select.map(&.label))
+      rows.map(&.label).should eq(["high", "middle", "middle"])
+      rows.each do |row|
+        row.id.should be_nil
+        row.score.should be_nil
+        row.extra_attributes.should be_empty
+      end
+    end
+
+    it "orders a projected id by an omitted column" do
+      plain = ordered_items.select(:id).offset(2).limit(2)
+      rows = plain.in_chunks(of: 2).select
+      rows.map(&.id!).should eq(plain.select.map(&.id!))
+      rows.map(&.id!).should eq([3_i64, 2_i64])
+      rows.each(&.score.should(be_nil))
+    end
+
+    it "uses the same offset for ids, pluck, pick and their typed forms" do
+      plain = ordered_items.offset(1).limit(2)
+      query = plain.in_chunks(of: 2)
+      query.ids.should eq(plain.ids)
+      query.pluck(:label, :id).should eq(plain.pluck(:label, :id))
+      query.pick(:label).should eq(plain.pick(:label))
+      query.pluck_as(label: String).should eq(plain.pluck_as(label: String))
+      query.pick_as(label: String).should eq(plain.pick_as(label: String))
+    end
+
+    it "keeps one matching row per key across overlapping input slices" do
+      plain = ChunkedReadItem.where(id: [4_i64, 1_i64, 4_i64, 2_i64, 1_i64]).order(:id)
+      query = plain.in_chunks(of: 2)
+      query.count.should eq(plain.count)
+      query.ids.should eq(plain.ids)
+      query.pluck(:label).should eq(plain.pluck(:label))
+      query.pluck_as(label: String).should eq(plain.pluck_as(label: String))
+    end
+
+    it "answers the same cardinality questions before and after loading" do
+      query = ordered_items.offset(2).limit(1).in_chunks(of: 2)
+      query.loaded?.should be_false
+      query.one?.should be_true
+      query.size.should eq(1_i64)
+      query.loaded?.should be_false
+      query.count.should eq(1_i64)
+      retained = query.records
+      retained.map(&.id!).should eq([3_i64])
+      query.loaded?.should be_true
+      capture_sql do
+        query.one?.should be_true
+        query.size.should eq(1_i64)
+        query.records.should be(retained)
+      end.should be_empty
+      query.limit(0).empty?.should be_true
+      query.records.should be(retained)
+    end
+
+    it "handles zero, missing and extreme windows before narrowing array indices" do
+      query = ordered_items.in_chunks(of: 2)
+      query.limit(0).select.should be_empty
+      query.limit(0).ids.should be_empty
+      query.offset(3).select.map(&.id!).should eq(ordered_items.limit(Int64::MAX).offset(3).select.map(&.id!))
+      query.offset(4).limit(Int64::MAX).ids.should eq([1_i64])
+      query.offset(5).limit(1).select.should be_empty
+      query.offset(Int64::MAX).limit(1).select.should be_empty
+      query.offset(Int64::MAX).limit(Int64::MAX).count.should eq(0_i64)
+    end
+
+    it "orders nullable keys across slices using each adapter default and explicit placement" do
+      ChunkedReadItem.create!(id: 6_i64, label: "absent")
+      plain = ChunkedReadItem.where(id: [2_i64, 6_i64, 1_i64, 3_i64])
+      [:asc, :desc].each do |direction|
+        [nil, :first, :last].each do |placement|
+          page = plain.order(:score, direction, nulls: placement).order(:id).offset(1).limit(2)
+          query = page.in_chunks(of: 2)
+          query.select.map(&.id!).should eq(page.select.map(&.id!))
+          query.ids.should eq(page.ids)
+          query.pluck(:label).should eq(page.pluck(:label))
+        end
+      end
+    end
+
+    it "distinguishes adjacent integers above the Float64 precision boundary" do
+      ChunkedReadItem.create!(id: 6_i64, score: 9_007_199_254_740_992_i64)
+      ChunkedReadItem.create!(id: 7_i64, score: 9_007_199_254_740_993_i64)
+      high_first = ChunkedReadItem.where(id: [7_i64, 6_i64]).in_chunks(of: 1)
+      low_first = ChunkedReadItem.where(id: [6_i64, 7_i64]).in_chunks(of: 1)
+      high_first.order(:score).select.map(&.id!).should eq([6_i64, 7_i64])
+      high_first.min(:score).should eq(9_007_199_254_740_992_i64)
+      low_first.max(:score).should eq(9_007_199_254_740_993_i64)
+    end
+
+    it "retains both neighboring predicates and earlier binds through two full slices and the tail" do
+      probe = ChunkProbe.new(ordered_items.db_type)
+      probe.where!(:id, :gt, 0_i64)
+      probe.where!(id: [4_i64, 1_i64, 5_i64, 2_i64, 3_i64])
+      probe.where!(:score, :lt, 60_i64)
+      query = probe.in_chunks(of: 2)
+      original = query.raw_sql
+      retained = [] of Grant::Query::Builder(ChunkedReadItem)
+      expected = [[4_i64, 1_i64], [5_i64, 2_i64], [3_i64]]
+      query.visit do |chunk|
+        keys = expected[retained.size]
+        reference = ChunkedReadItem.where(:id, :gt, 0_i64).where(id: keys).where(:score, :lt, 60_i64)
+        chunk.raw_sql.should eq(reference.raw_sql)
+        assembler = chunk.assembler
+        assembler.select
+        assembler.numbered_parameters.should eq([0_i64] + keys + [60_i64])
+        retained << chunk
+        retained.first.order(:id).ids.should eq([1_i64, 4_i64])
+        query.raw_sql.should eq(original)
+      end
+      retained.size.should eq(3)
+      retained.map(&.order(:id).ids).should eq([[1_i64, 4_i64], [2_i64, 5_i64], [3_i64]])
+      query.raw_sql.should eq(original)
+    end
+
+    it "stops after the first full unordered page and checks both sides of the threshold" do
+      ChunkedReadItem.where(id: [1_i64, 2_i64]).in_chunks(of: 2).should_chunk_in?.should be_false
+      query = ChunkedReadItem.where(id: [1_i64, 2_i64, 3_i64]).in_chunks(of: 2)
+      query.should_chunk_in?.should be_true
+      capture_sql { query.limit(2).select }.size.should eq(1)
+      capture_sql { query.limit(3).select }.size.should eq(2)
+      ordered_items.in_chunks(of: 1).should_chunk_in?.should be_true
+      ordered_items.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
+      expect_raises(ArgumentError, /positive/) { ordered_items.in_chunks(of: 0) }
+      expect_raises(ArgumentError, /positive/) { ordered_items.in_chunks(of: -1) }
+    end
+  end
+end
