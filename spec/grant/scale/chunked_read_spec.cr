@@ -175,16 +175,106 @@ describe Grant::Query::Builder do
       query.raw_sql.should eq(original)
     end
 
-    it "stops after the first full unordered page and checks both sides of the threshold" do
-      ChunkedReadItem.where(id: [1_i64, 2_i64]).in_chunks(of: 2).should_chunk_in?.should be_false
-      query = ChunkedReadItem.where(id: [1_i64, 2_i64, 3_i64]).in_chunks(of: 2)
-      query.should_chunk_in?.should be_true
-      capture_sql { query.limit(2).select }.size.should eq(1)
-      capture_sql { query.limit(3).select }.size.should eq(2)
-      ordered_items.in_chunks(of: 1).should_chunk_in?.should be_true
-      ordered_items.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
-      expect_raises(ArgumentError, /positive/) { ordered_items.in_chunks(of: 0) }
-      expect_raises(ArgumentError, /positive/) { ordered_items.in_chunks(of: -1) }
+    context "at the boundary of each slice" do
+      it "stops after the first full unordered page and checks both sides of the threshold" do
+        ChunkedReadItem.where(id: [1_i64, 2_i64]).in_chunks(of: 2).should_chunk_in?.should be_false
+        query = ChunkedReadItem.where(id: [1_i64, 2_i64, 3_i64]).in_chunks(of: 2)
+        query.should_chunk_in?.should be_true
+        capture_sql { query.limit(2).select }.size.should eq(1)
+        capture_sql { query.limit(3).select }.size.should eq(2)
+        ordered_items.in_chunks(of: 1).should_chunk_in?.should be_true
+        ordered_items.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
+        ordered_items.in_chunks(of: Int32::MAX.to_i64).should_chunk_in?.should be_false
+      end
+    end
+
+    context "just past the boundary of a legal slice" do
+      it "rejects zero, negative and oversized inputs before copying a loaded page" do
+        query = ordered_items.load
+        retained = query.records
+        expect_raises(ArgumentError, /exceeds 2147483647/) { query.in_chunks(of: 2_147_483_648_i64) }
+        query.records.should be(retained)
+        expect_raises(ArgumentError, /positive/) { query.in_chunks(of: 0) }
+        expect_raises(ArgumentError, /positive/) { query.in_chunks(of: -1) }
+        query.records.should be(retained)
+      end
+    end
+  end
+
+  describe "#select" do
+    it "keeps cached projection keys paired with rows" do
+      query = ordered_items.in_chunks(of: 2).select(:label).offset(1).limit(2)
+      Grant.cache do
+        first = query.select
+        first.map(&.label).should eq(["high", "middle"])
+        query.select.map(&.label).should eq(["high", "middle"])
+        first.each(&.score.should(be_nil))
+      end
+    end
+
+    context "at the boundary of the last page" do
+      it "returns the last remaining distinct value" do
+        plain = ordered_items.reorder(:label).select(:label).distinct.offset(3).limit(1)
+        query = plain.in_chunks(of: 2)
+        query.select.map(&.label).should eq(plain.select.map(&.label))
+        query.select.map(&.label).should eq(["top"])
+      end
+    end
+
+    context "just past the boundary of structured ordering" do
+      it "refuses a raw expression before reading a slice" do
+        query = ordered_items.reorder(nil).order("lower(label)").in_chunks(of: 2)
+        capture_sql do
+          expect_raises(ArgumentError, /Raw ORDER BY/) { query.select }
+        end.should be_empty
+      end
+    end
+  end
+
+  describe "#count" do
+    it "counts distinct projected values across partitions" do
+      plain = ordered_items.reorder(:label).select(:label).distinct
+      plain.in_chunks(of: 2).count.should eq(plain.count)
+    end
+
+    context "at the boundary of the page" do
+      it "counts the remaining row once" do
+        ordered_items.in_chunks(of: 1).offset(4).limit(2).count.should eq(1_i64)
+      end
+    end
+
+    context "just past the boundary of the last row" do
+      it "returns an empty page before loading" do
+        query = ordered_items.in_chunks(of: 1).offset(5).limit(2)
+        query.count.should eq(0_i64)
+        query.loaded?.should be_false
+      end
+    end
+  end
+
+  describe "#ids" do
+    it "uses the implicit primary key order when enabled" do
+      previous = Grant.settings.implicit_order
+      begin
+        Grant.settings.implicit_order = true
+        plain = ordered_items.reorder(nil).offset(1).limit(2)
+        plain.in_chunks(of: 2).ids.should eq(plain.ids)
+        plain.in_chunks(of: 2).ids.should eq([4_i64, 3_i64])
+      ensure
+        Grant.settings.implicit_order = previous
+      end
+    end
+
+    context "at the boundary of one remaining key" do
+      it "keeps the final key" do
+        ordered_items.in_chunks(of: 2).limit(1).offset(4).ids.should eq([1_i64])
+      end
+    end
+
+    context "just past the boundary of the final key" do
+      it "returns no keys" do
+        ordered_items.in_chunks(of: 2).limit(1).offset(5).ids.should be_empty
+      end
     end
   end
 end

@@ -39,6 +39,36 @@ module Grant::Query::Executor
       results
     end
 
+    private alias OrderKeys = Array(Array(Grant::Columns::Type))
+
+    # Reads the trailing ORDER BY values into *keys* separately from the
+    # requested model projection. The query cache stores both together.
+    # :nodoc:
+    def run_with_order_keys(width : UInt32, keys : Array(Array(Grant::Columns::Type))) : Array(Model)
+      start_time = Time.instant
+      adapter = Model.adapter
+      copy = Proc(Tuple(Array(Model), OrderKeys), Tuple(Array(Model), OrderKeys)).new do |batch|
+        {batch[0].map(&.clone), batch[1].dup}
+      end
+      records, order_values = Grant::QueryCache.fetch(adapter, @sql, @args, Model.name, copy) do
+        rows = [] of Model
+        values = [] of Array(Grant::Columns::Type)
+        reader = Proc(DB::ResultSet, Nil).new do |result|
+          plan = Model.__column_plan(result, adapter)
+          plan.ordinals.pop(width)
+          result.each do
+            rows << Model.from_rs(result, plan)
+            values << Array(Grant::Columns::Type).new(width) { result.read(Grant::Columns::Type) }
+          end
+        end
+        adapter.run_query(@sql, @args, Model.name, reader)
+        {rows, values}
+      end
+      keys.concat(order_values)
+      log_query_with_timing(@sql, @args, Time.instant - start_time, records.size, Model.name)
+      records
+    end
+
     delegate :[], :first?, :first, :each, :group_by, to: :run
     delegate :to_s, to: :run
   end
