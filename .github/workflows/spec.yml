@@ -4,7 +4,8 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master]
+    # release/* holds patch releases cut from an earlier tag.
+    branches: [main, master, "release/**"]
   schedule:
     - cron: "0 6 * * 6" # Every Saturday 6 AM
 

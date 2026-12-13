@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.31.3 (2026-12-13)
+
+Grant 0.31.3 moves to Mica 0.10.4. Grant's own code and API are unchanged.
+It is cut from 0.31.2, so it carries none of the changes on `main` since then
+(crystal-db 0.15 among them).
+
+- `mica` moves from 0.10.3 to 0.10.4. Mica 0.10.4 lets `crystal docs` build
+  for every program that requires `mica/hpack`, so an app that uses Grant and
+  Amber can generate its API docs again, and it adds two HTTP/2 APIs that
+  Grant does not use. See the
+  [Mica 0.10.4 release notes](https://github.com/amberframework/mica/releases/tag/v0.10.4).
+
+### Upgrading
+
+Run `minecart update grant`. An app that pins Mica itself moves that pin to
+0.10.4.
+
+Minimum Crystal: 1.19.0
+
 ## 0.31.2 (2026-12-09)
 
 Grant 0.31.2 moves to Mica 0.10.3. Grant's own code and API are unchanged.
