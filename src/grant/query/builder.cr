@@ -189,29 +189,29 @@ class Grant::Query::Builder(Model)
   {% for pair in [{"where_fields", 1, "WHERE_FIELDS"}, {"default_scope_where_fields", 2, "DEFAULT_SCOPE_WHERE_FIELDS"}, {"order_fields", 4, "ORDER_FIELDS"}, {"group_fields", 8, "GROUP_FIELDS"}, {"join_clauses", 16, "JOIN_CLAUSES"}, {"having_clauses", 32, "HAVING_CLAUSES"}, {"includes_associations", 64, "INCLUDES_ASSOCIATIONS"}, {"preload_associations", 128, "PRELOAD_ASSOCIATIONS"}, {"eager_load_associations", 256, "EAGER_LOAD_ASSOCIATIONS"}, {"index_hints", 512, "INDEX_HINTS"}] %}
     {% name = pair[0].id %}
     {% bit = pair[1] %}
-    # Returns the writable `{{name}}` array, copying it first when another
+    # Returns the writable `{{ name }}` array, copying it first when another
     # relation still shares it. Every in-place write goes through here.
     #
     # :nodoc:
-    def own_{{name}}
-      if (@shared_arrays & {{bit}}_u16) != 0_u16
+    def own_{{ name }}
+      if (@shared_arrays & {{ bit }}_u16) != 0_u16
         # Room for the element the caller is about to add, so the write does
         # not reallocate the buffer it was just given.
-        writable = @{{name}}.class.new(@{{name}}.size + 1)
-        writable.concat(@{{name}})
-        @{{name}} = writable
-        @shared_arrays &= ~{{bit}}_u16
+        writable = @{{ name }}.class.new(@{{ name }}.size + 1)
+        writable.concat(@{{ name }})
+        @{{ name }} = writable
+        @shared_arrays &= ~{{ bit }}_u16
       end
       reset_load_state
-      @{{name}}
+      @{{ name }}
     end
 
-    # Replaces `{{name}}` with the shared empty list.
+    # Replaces `{{ name }}` with the shared empty list.
     #
     # :nodoc:
-    def clear_{{name}} : Nil
-      @{{name}} = Grant::Query::EmptyClauses::{{pair[2].id}}
-      @shared_arrays |= {{bit}}_u16
+    def clear_{{ name }} : Nil
+      @{{ name }} = Grant::Query::EmptyClauses::{{ pair[2].id }}
+      @shared_arrays |= {{ bit }}_u16
       reset_load_state
     end
   {% end %}
@@ -1139,7 +1139,7 @@ class Grant::Query::Builder(Model)
   # ```
   def regroup!(*fields : Symbol) : self
     clear_group_fields
-    fields.each { |f| group_by!(f) }
+    fields.each { |field| group_by!(field) }
     self
   end
 
@@ -1194,22 +1194,29 @@ class Grant::Query::Builder(Model)
         @select_columns = nil
       when :distinct
         @distinct = false
-      when :lock
-        @lock_mode = nil
-        @lock_clause = nil
-      when :readonly
-        @readonly = false
-      when :optimizer_hints
-        @optimizer_hints = [] of String
-      when :from
-        clear_from_source!
-      when :with
-        clear_common_tables!
       else
-        raise ArgumentError.new("unscope: unknown component #{component.inspect}") unless unscope_extra_component!(component)
+        unscope_query_option!(component)
       end
     end
     self
+  end
+
+  private def unscope_query_option!(component : Symbol) : Nil
+    case component
+    when :lock
+      @lock_mode = nil
+      @lock_clause = nil
+    when :readonly
+      @readonly = false
+    when :optimizer_hints
+      @optimizer_hints = [] of String
+    when :from
+      clear_from_source!
+    when :with
+      clear_common_tables!
+    else
+      raise ArgumentError.new("unscope: unknown component #{component.inspect}") unless unscope_extra_component!(component)
+    end
   end
 
   # Sets the OFFSET — the number of leading rows to skip. Returns `self`.
@@ -1267,8 +1274,8 @@ class Grant::Query::Builder(Model)
       return chunked_select
     end
 
-    with_index_hint_fallback do |q|
-      q.select_single
+    with_index_hint_fallback do |query|
+      query.select_single
     end
   end
 
@@ -1276,7 +1283,11 @@ class Grant::Query::Builder(Model)
   # the chunked/fallback paths and directly when no chunking is needed.
   protected def select_single : Array(Model)
     restrictions = association_restrictions
-    records = assembler.select.run
+    finish_selection(assembler.select.run, restrictions)
+  end
+
+  # Apply identical model policies to ordinary and ordered partition results.
+  protected def finish_selection(records : Array(Model), restrictions : Hash(Symbol, Array(WhereField))) : Array(Model)
     records.each(&.strict_loading!) if strict_loading?
     records.each(&.readonly!) if readonly?
 
@@ -1445,10 +1456,10 @@ class Grant::Query::Builder(Model)
     adapter = Model.adapter
     started = Time.instant
     adapter.open(sql, version_assembler.numbered_parameters, Model.name) do |db|
-      db.query(sql, args: adapter.normalize_bind_values(version_assembler.numbered_parameters)) do |rs|
-        rs.each do
-          count = rs.read(Int64)
-          newest_value = rs.read(Grant::Columns::Type) if has_updated_at
+      db.query(sql, args: adapter.normalize_bind_values(version_assembler.numbered_parameters)) do |result_set|
+        result_set.each do
+          count = result_set.read(Int64)
+          newest_value = result_set.read(Grant::Columns::Type) if has_updated_at
         end
       end
     end
@@ -1585,28 +1596,28 @@ class Grant::Query::Builder(Model)
   end
 
   {% for pair in [{"second", 1}, {"third", 2}, {"fourth", 3}, {"fifth", 4}, {"forty_two", 41}] %}
-    # Returns the {{pair[0].id}} record of the ordered relation (`LIMIT 1 OFFSET {{pair[1]}}`
+    # Returns the {{ pair[0].id }} record of the ordered relation (`LIMIT 1 OFFSET {{ pair[1] }}`
     # from the relation's own offset), or `nil` when there are fewer.
-    def {{pair[0].id}} : Model?
-      nth_record({{pair[1]}})
+    def {{ pair[0].id }} : Model?
+      nth_record({{ pair[1] }})
     end
 
-    # Like `{{pair[0].id}}`, but raises `Grant::Querying::NotFound` when missing.
-    def {{pair[0].id}}! : Model
-      {{pair[0].id}} || raise Grant::Querying::NotFound.new("No record found")
+    # Like `{{ pair[0].id }}`, but raises `Grant::Querying::NotFound` when missing.
+    def {{ pair[0].id }}! : Model
+      {{ pair[0].id }} || raise Grant::Querying::NotFound.new("No record found")
     end
   {% end %}
 
   {% for pair in [{"second_to_last", 1}, {"third_to_last", 2}] %}
-    # Returns the {{pair[0].id.gsub(/_/, " ")}} record of the ordered relation, counting from the
+    # Returns the {{ pair[0].id.gsub(/_/, " ") }} record of the ordered relation, counting from the
     # end, or `nil` when there are fewer.
-    def {{pair[0].id}} : Model?
-      nth_record({{pair[1]}}, reverse: true)
+    def {{ pair[0].id }} : Model?
+      nth_record({{ pair[1] }}, reverse: true)
     end
 
-    # Like `{{pair[0].id}}`, but raises `Grant::Querying::NotFound` when missing.
-    def {{pair[0].id}}! : Model
-      {{pair[0].id}} || raise Grant::Querying::NotFound.new("No record found")
+    # Like `{{ pair[0].id }}`, but raises `Grant::Querying::NotFound` when missing.
+    def {{ pair[0].id }}! : Model
+      {{ pair[0].id }} || raise Grant::Querying::NotFound.new("No record found")
     end
   {% end %}
 
@@ -1840,7 +1851,7 @@ class Grant::Query::Builder(Model)
   end
 
   protected def count_without_routing : CountResult
-    if group_fields.any?
+    unless group_fields.empty?
       return empty_group_count if is_none?
 
       grouped = if should_chunk_in?
@@ -1857,8 +1868,8 @@ class Grant::Query::Builder(Model)
       return chunked_count
     end
 
-    with_index_hint_fallback do |q|
-      q.count_single
+    with_index_hint_fallback do |query|
+      query.count_single
     end
   end
 
@@ -1880,17 +1891,8 @@ class Grant::Query::Builder(Model)
   end
 
   private def chunked_grouped_count : Hash(Array(Grant::Columns::Type), Int64)
-    if @limit || @offset || @having_clauses.any? || @distinct
-      raise ArgumentError.new("Grouped counts with chunked IN lists cannot preserve limit, offset, having, or distinct")
-    end
-
-    results = {} of Array(Grant::Columns::Type) => Int64
-    each_in_chunk do |chunk_query|
-      chunk_query.grouped_count_single.each do |key, count|
-        results[key] = results.fetch(key, 0_i64) + count
-      end
-    end
-    results
+    validate_chunk_window
+    database_chunk_query.grouped_count_single
   end
 
   private def shape_group_count(results : Hash(Array(Grant::Columns::Type), Int64)) : CountResult
@@ -1975,8 +1977,8 @@ class Grant::Query::Builder(Model)
       return chunked_ids
     end
 
-    with_index_hint_fallback do |q|
-      q.ids_single
+    with_index_hint_fallback do |query|
+      query.ids_single
     end
   end
 
@@ -2075,7 +2077,7 @@ class Grant::Query::Builder(Model)
   # the relation it built (`q.where(...)`); a block that only mutates its
   # argument in place through bang methods is honored too.
   def or(& : self ->) : self
-    chain_copy.or! { |q| yield q }
+    chain_copy.or! { |query| yield query }
   end
 
   def or!(& : self ->) : self
@@ -2085,40 +2087,8 @@ class Grant::Query::Builder(Model)
     or_builder = built if built.is_a?(Builder(Model))
 
     # Add the OR conditions as a group
-    if or_builder.where_fields.any?
-      # Build the OR clause directly without creating assembler
-      or_clauses = or_builder.where_fields.map_with_index do |field, idx|
-        stmt = case field
-               when NamedTuple(join: Symbol, stmt: String, value: Grant::Columns::Type)
-                 field[:stmt]
-               when NamedTuple(join: Symbol, stmt: String, values: Array(Grant::Columns::Type))
-                 field[:stmt]
-               when NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type)
-                 # Simple operator to SQL mapping for OR clauses
-                 case field[:operator]
-                 when :eq    then "#{field[:field]} = ?"
-                 when :neq   then "#{field[:field]} != ?"
-                 when :gt    then "#{field[:field]} > ?"
-                 when :lt    then "#{field[:field]} < ?"
-                 when :gteq  then "#{field[:field]} >= ?"
-                 when :lteq  then "#{field[:field]} <= ?"
-                 when :in    then "#{field[:field]} IN (?)"
-                 when :nin   then "#{field[:field]} NOT IN (?)"
-                 when :like  then "#{field[:field]} LIKE ?"
-                 when :nlike then "#{field[:field]} NOT LIKE ?"
-                 else
-                   raise "Unsupported operator in OR clause: #{field[:operator]}"
-                 end
-               else
-                 raise "Unknown where field type"
-               end
-
-        if idx == 0
-          stmt
-        else
-          "#{field[:join].to_s.upcase} #{stmt}"
-        end
-      end.join(" ")
+    unless or_builder.where_fields.empty?
+      or_clauses = grouped_conditions(or_builder.where_fields, :or)
 
       own_where_fields << {
         join:   :or,
@@ -2140,7 +2110,7 @@ class Grant::Query::Builder(Model)
   #
   # Returns a new relation; the receiver is unchanged. See `or`.
   def not(& : self ->) : self
-    chain_copy.not! { |q| yield q }
+    chain_copy.not! { |query| yield query }
   end
 
   def not!(& : self ->) : self
@@ -2150,40 +2120,8 @@ class Grant::Query::Builder(Model)
     not_builder = built if built.is_a?(Builder(Model))
 
     # Add the NOT conditions as a negated group
-    if not_builder.where_fields.any?
-      # Build the NOT clause directly without creating assembler
-      not_clauses = not_builder.where_fields.map_with_index do |field, idx|
-        stmt = case field
-               when NamedTuple(join: Symbol, stmt: String, value: Grant::Columns::Type)
-                 field[:stmt]
-               when NamedTuple(join: Symbol, stmt: String, values: Array(Grant::Columns::Type))
-                 field[:stmt]
-               when NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type)
-                 # Simple operator to SQL mapping for NOT clauses
-                 case field[:operator]
-                 when :eq    then "#{field[:field]} = ?"
-                 when :neq   then "#{field[:field]} != ?"
-                 when :gt    then "#{field[:field]} > ?"
-                 when :lt    then "#{field[:field]} < ?"
-                 when :gteq  then "#{field[:field]} >= ?"
-                 when :lteq  then "#{field[:field]} <= ?"
-                 when :in    then "#{field[:field]} IN (?)"
-                 when :nin   then "#{field[:field]} NOT IN (?)"
-                 when :like  then "#{field[:field]} LIKE ?"
-                 when :nlike then "#{field[:field]} NOT LIKE ?"
-                 else
-                   raise "Unsupported operator in NOT clause: #{field[:operator]}"
-                 end
-               else
-                 raise "Unknown where field type"
-               end
-
-        if idx == 0
-          stmt
-        else
-          "#{field[:join].to_s.upcase} #{stmt}"
-        end
-      end.join(" ")
+    unless not_builder.where_fields.empty?
+      not_clauses = grouped_conditions(not_builder.where_fields, :not)
 
       own_where_fields << {
         join:   :and,
@@ -2197,6 +2135,36 @@ class Grant::Query::Builder(Model)
 
   # Collects all parameter values from a sub-builder's where_fields in order.
   # Used by grouped or { } and not { } block methods to preserve bind values.
+  # Both block forms retain the same operators and bind ordering.
+  private def grouped_conditions(fields : Array(WhereField), connector : Symbol) : String
+    fields.map_with_index do |field, index|
+      statement = if field.is_a?(InField)
+                    operator = grouped_operator(field[:operator], connector)
+                    "#{field[:field]} #{operator}"
+                  else
+                    field[:stmt]
+                  end
+      index.zero? ? statement : "#{field[:join].to_s.upcase} #{statement}"
+    end.join(" ")
+  end
+
+  private def grouped_operator(operator : Symbol, connector : Symbol) : String
+    case operator
+    when :eq    then "= ?"
+    when :neq   then "!= ?"
+    when :gt    then "> ?"
+    when :lt    then "< ?"
+    when :gteq  then ">= ?"
+    when :lteq  then "<= ?"
+    when :in    then "IN (?)"
+    when :nin   then "NOT IN (?)"
+    when :like  then "LIKE ?"
+    when :nlike then "NOT LIKE ?"
+    else
+      raise ArgumentError.new("Unsupported operator in #{connector.to_s.upcase} clause: #{operator}")
+    end
+  end
+
   private def collect_group_values(fields : Array(WhereField)) : Array(Grant::Columns::Type)
     result = [] of Grant::Columns::Type
     fields.each do |field|
@@ -2298,16 +2266,16 @@ class Grant::Query::Builder(Model)
     take_lock_from!(other)
 
     # Merge join clauses
-    other.join_clauses.each do |jc|
-      own_join_clauses << jc unless @join_clauses.includes?(jc)
+    other.join_clauses.each do |clause|
+      own_join_clauses << clause unless @join_clauses.includes?(clause)
     end
 
     # Merge distinct flag
     @distinct = true if other.distinct?
 
     # Merge having clauses
-    other.having_clauses.each do |hc|
-      own_having_clauses << hc
+    other.having_clauses.each do |clause|
+      own_having_clauses << clause
     end
 
     # Merge none flag
@@ -2369,8 +2337,8 @@ class Grant::Query::Builder(Model)
     {% n = m.name.stringify %}
     {% if n.ends_with?("!") && chain.includes?(n[0...-1]) && !m.accepts_block? && m.visibility == :public %}
       # :nodoc:
-      def {{n[0...-1].id}}({% for arg, i in m.args %}{% if m.splat_index == i %}*{% end %}{% if arg.name.stringify.size > 0 %}{{arg.name}}{% if arg.restriction %} : {{arg.restriction}}{% end %}{% unless arg.default_value.is_a?(Nop) %} = {{arg.default_value}}{% end %}{% end %}, {% end %}{% if m.double_splat %}**{{m.double_splat.name}}, {% end %}) : self
-        chain_copy.{{n.id}}({% for arg, i in m.args %}{% if arg.name.stringify.size > 0 %}{% if m.splat_index && i > m.splat_index %}{{arg.name}}: {{arg.name}}{% elsif m.splat_index == i %}*{{arg.name}}{% else %}{{arg.name}}{% end %}, {% end %}{% end %}{% if m.double_splat %}**{{m.double_splat.name}}{% end %})
+      def {{ n[0...-1].id }}({% for arg, i in m.args %}{% if m.splat_index == i %}*{% end %}{% if arg.name.stringify.size > 0 %}{{ arg.name }}{% if arg.restriction %} : {{ arg.restriction }}{% end %}{% unless arg.default_value.is_a?(Nop) %} = {{ arg.default_value }}{% end %}{% end %}, {% end %}{% if m.double_splat %}**{{ m.double_splat.name }}, {% end %}) : self
+        chain_copy.{{ n.id }}({% for arg, i in m.args %}{% if arg.name.stringify.size > 0 %}{% if m.splat_index && i > m.splat_index %}{{ arg.name }}: {{ arg.name }}{% elsif m.splat_index == i %}*{{ arg.name }}{% else %}{{ arg.name }}{% end %}, {% end %}{% end %}{% if m.double_splat %}**{{ m.double_splat.name }}{% end %})
       end
     {% end %}
   {% end %}

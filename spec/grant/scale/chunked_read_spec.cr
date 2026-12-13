@@ -9,6 +9,20 @@ class ChunkedReadItem < Grant::Base
   column id : Int64, primary: true
   column score : Int64?
   column label : String?
+  column recorded_at : Time?
+
+  after_find do
+    if label == "flip" && (value = score)
+      self.score = -value
+    end
+  end
+end
+
+class ChunkedTextKey < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table chunked_text_keys
+  column code : String, primary: true, auto: false
+  column sequence_number : Int64
 end
 
 # Keep the actual builders alive across callbacks to expose slice reuse.
@@ -59,10 +73,22 @@ describe Grant::Query::Builder do
       reference.should eq([4_i64, 3_i64])
       statements = capture_sql { query.load }
       statements.should eq([[4_i64, 1_i64], [5_i64, 2_i64], [3_i64]].map do |keys|
-        ChunkedReadItem.where(id: keys).order(score: :desc).order(:id).limit(3).raw_sql
+        # The final two columns retain the database order before after_find.
+        ChunkedReadItem.where(id: keys).select(:id, :score, :label, :recorded_at, :score, :id).order(score: :desc).order(:id).limit(3).raw_sql
       end)
       query.records.map(&.id!).should eq(reference)
       plain.loaded?.should be_false
+    end
+
+    it "returns the issue's exact score projection without loading IDs" do
+      plain = ordered_items.offset(1).limit(2)
+      query = plain.in_chunks(of: 2)
+      rows = query.select(:score).select
+      rows.map(&.score).should eq(plain.select(:score).select.map(&.score))
+      rows.map(&.score).should eq([40_i64, 30_i64])
+      rows.each(&.id.should(be_nil))
+      query.pluck(:score).should eq(plain.pluck(:score))
+      query.pluck(:score).should eq([[40_i64], [30_i64]])
     end
 
     it "keeps projected duplicates while hiding the primary key and order columns" do
@@ -193,6 +219,8 @@ describe Grant::Query::Builder do
         ordered_items.in_chunks(of: 1).should_chunk_in?.should be_true
         ordered_items.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
         ordered_items.in_chunks(of: Int32::MAX.to_i64).should_chunk_in?.should be_false
+        ordered_items.in_chunks(of: 1_u32).should_chunk_in?.should be_true
+        ordered_items.in_chunks(of: 2_147_483_647_u32).should_chunk_in?.should be_false
       end
     end
 
@@ -200,6 +228,8 @@ describe Grant::Query::Builder do
       it "rejects zero, negative and oversized inputs before copying a loaded page" do
         query = ordered_items.load
         retained = query.records
+        expect_raises(ArgumentError, /positive/) { query.in_chunks(of: 0_u32) }
+        expect_raises(ArgumentError, /exceeds 2147483647/) { query.in_chunks(of: 2_147_483_648_u32) }
         expect_raises(ArgumentError, /exceeds 2147483647/) { query.in_chunks(of: 2_147_483_648_i64) }
         query.records.should be(retained)
         expect_raises(ArgumentError, /positive/) { query.in_chunks(of: 0) }
@@ -495,5 +525,114 @@ describe Grant::Query::Builder do
       query.delete_all.should eq(3_i64)
       ordered_items.ids.should eq([5_i64, 4_i64])
     end
+  end
+
+  describe "grouped and aliased partitions" do
+    it "counts and sums overlapping predicate matches only once" do
+      plain = ChunkedReadItem.where(id: [1_i64, 4_i64]).or(:label, :eq, "middle")
+      query = plain.in_chunks(of: 1)
+      query.group(:label).count.should eq(plain.group(:label).count)
+      query.sum(:score).should eq(plain.sum(:score))
+      query.avg(:score).should eq(plain.avg(:score))
+      query.sum(:score).should eq(100_i64)
+    end
+
+    it "keeps the visible source name and prior binds on a derived table" do
+      base = ChunkedReadItem.where(:score, :gt, 0_i64)
+      plain = ChunkedReadItem.all.from(base, as: "entries").where(id: [1_i64, 4_i64, 2_i64]).order(:label)
+      expected = plain.ids
+      expected.should eq([4_i64, 1_i64, 2_i64])
+      query = plain.in_chunks(of: 2)
+      query.ids.should eq(expected)
+      query.select.map(&.id!).should eq(expected)
+      query.pluck_as(id: Int64).map(&.first).should eq(expected)
+    end
+
+    it "groups timestamps according to the precision the adapter actually binds" do
+      timestamp = Time.utc(2025, 1, 2)
+      adjacent = Time.utc(2025, 1, 2, nanosecond: 1)
+      ChunkedReadItem.create!(id: 6_i64, score: 60_i64, recorded_at: timestamp)
+      plain = ChunkedReadItem.where(recorded_at: [timestamp, adjacent]).order(:id)
+      expected = plain.ids
+      expected.should eq([6_i64])
+      query = plain.in_chunks(of: 1)
+      query.ids.should eq(expected)
+      query.select.map(&.id!).should eq(expected)
+      query.count.should eq(1_i64)
+      query.sum(:score).should eq(60_i64)
+      query.pluck(:id).should eq(plain.pluck(:id))
+      query.pluck_as(id: Int64).should eq(plain.pluck_as(id: Int64))
+    end
+  end
+
+  describe "partition strategy" do
+    it "orders by the stored score before after_find changes the model" do
+      ChunkedReadItem.where(id: [1_i64, 2_i64, 3_i64]).update_all(label: "flip")
+      plain = ChunkedReadItem.where(id: [3_i64, 1_i64, 2_i64]).order(:score).limit(2)
+      query = plain.in_chunks(of: 1)
+      rows = query.select
+      rows.map(&.score).should eq([-10_i64, -20_i64])
+      rows.map(&.id!).should eq(plain.select.map(&.id!))
+      query.select(:id).select.map(&.id!).should eq(plain.ids)
+      query.ids.should eq(plain.ids)
+    end
+
+    it "splits a numeric key list beyond the driver ceiling with a small string filter" do
+      limit = ChunkedReadItem.adapter.bulk_bind_limit
+      keys = Array(Int64).new(limit + 1, &.to_i64)
+      query = ChunkedReadItem.where(id: keys).where(label: ["middle"]).order(:id)
+      query.in_chunks(of: 1000).ids.should eq([2_i64, 3_i64])
+    end
+
+    it "applies grouped counts, HAVING and pagination once" do
+      plain = ordered_items.reorder(:label).group(:label)
+      window = plain.limit(1).offset(2)
+      window.in_chunks(of: 2).count.should eq(window.count)
+      window.in_chunks(of: 2).count.should eq({"middle" => 2_i64})
+      filtered = plain.having("COUNT(*) > ?", 1_i64)
+      filtered.in_chunks(of: 1).count.should eq(filtered.count)
+      filtered.in_chunks(of: 1).count.should eq({"middle" => 2_i64})
+    end
+
+    it "keeps CTE binds before and outer filter binds after the partitions" do
+      source = ChunkedReadItem.where(:score, :gt, 10_i64)
+      plain = ChunkedReadItem.with(:ranked_rows, source).from(:ranked_rows)
+        .where(id: [1_i64, 4_i64, 2_i64, 5_i64]).where(:score, :lt, 50_i64).order(:label)
+      plain.ids.should eq([4_i64, 2_i64])
+      query = plain.in_chunks(of: 2)
+      query.ids.should eq(plain.ids)
+      query.count.should eq(plain.count)
+      query.select.map(&.id!).should eq(plain.ids)
+    end
+
+    {% if (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" %}
+      it "keeps a collated string primary key under implicit database ordering" do
+        previous = Grant.settings.implicit_order
+        ChunkedTextKey.adapter.open do |database|
+          database.exec("CREATE TABLE chunked_text_keys (code TEXT COLLATE NOCASE PRIMARY KEY, sequence_number INTEGER)")
+        end
+        begin
+          ChunkedTextKey.create!(code: "Z", sequence_number: 1_i64)
+          ChunkedTextKey.create!(code: "a", sequence_number: 2_i64)
+          Grant.settings.implicit_order = true
+          plain = ChunkedTextKey.where(sequence_number: [1_i64, 2_i64]).limit(1)
+          plain.ids.should eq(["Z"])
+          plain.in_chunks(of: 1).ids.should eq(plain.ids)
+        ensure
+          Grant.settings.implicit_order = previous
+          ChunkedTextKey.adapter.open { |database| database.exec("DROP TABLE chunked_text_keys") }
+        end
+      end
+
+      it "preserves odd tails and surrounding binds across the SQLite expression depth boundary" do
+        [999_u16, 1000_u16, 1001_u16].each do |size|
+          keys = Array(Int64).new(size, &.to_i64)
+          plain = ChunkedReadItem.where(:id, :gt, 1_i64).where(id: keys).where(:score, :lt, 50_i64).order(:label).order(:id)
+          expected = plain.ids
+          expected.should eq([4_i64, 2_i64, 3_i64])
+          plain.in_chunks(of: 1).ids.should eq(expected)
+        end
+      end
+    {% end %}
   end
 end

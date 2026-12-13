@@ -118,8 +118,9 @@ module Grant::Querying
 
     # Hydrates the current row using a *plan* built once for the whole result
     # set (`__column_plan`), so reading many rows does not repeat the column
-    # lookups or the adapter resolution for each one. Single table inheritance
-    # models resolve the row's class first and take the unplanned path.
+    # lookups or the adapter resolution for each one. Single-table inheritance
+    # readers consume this plan before resolving the subtype. The one-argument
+    # overload constructs a full plan for ordinary reads.
     #
     # :nodoc:
     @[TypeOnce]
@@ -347,7 +348,7 @@ module Grant::Querying
     # User.first!("WHERE active = ?", [true]) # => first active user or raises
     # ```
     def first!(clause = "", params = [] of Grant::Columns::Type) : self
-      first(clause, params) || raise NotFound.new("No #{{{@type.name.stringify}}} found with first(#{clause})")
+      first(clause, params) || raise NotFound.new("No #{{{ @type.name.stringify }}} found with first(#{clause})")
     end
 
     # Returns the record whose primary key equals *value*, or `nil` if none.
@@ -369,7 +370,7 @@ module Grant::Querying
     # User.find!(999) # raises Grant::Querying::NotFound
     # ```
     def find!(value) : self
-      find(value) || raise Grant::Querying::NotFound.new("No #{{{@type.name.stringify}}} found where #{primary_name} = #{value}")
+      find(value) || raise Grant::Querying::NotFound.new("No #{{{ @type.name.stringify }}} found where #{primary_name} = #{value}")
     end
 
     # Returns the first record matching every column in *criteria*, or `nil`.
@@ -418,7 +419,7 @@ module Grant::Querying
     #
     # Hash form — accepts a pre-built criteria hash (`Grant::ModelArgs`).
     def find_by!(criteria : Grant::ModelArgs) : self
-      find_by(criteria) || raise NotFound.new("No #{{{@type.name.stringify}}} found where #{criteria.map { |k, v| %(#{k} #{v.nil? ? "is NULL" : "= #{v}"}) }.join(" and ")}")
+      find_by(criteria) || raise NotFound.new("No #{{{ @type.name.stringify }}} found where #{criteria.map { |k, v| %(#{k} #{v.nil? ? "is NULL" : "= #{v}"}) }.join(" and ")}")
     end
 
     # Returns the single record that matches the criteria. Raises `NotFound` if no record found.
@@ -451,11 +452,11 @@ module Grant::Querying
 
       case results.size
       when 0
-        raise NotFound.new("No #{{{@type.name.stringify}}} found")
+        raise NotFound.new("No #{{{ @type.name.stringify }}} found")
       when 1
         results.first
       else
-        raise NotUnique.new("Multiple #{{{@type.name.stringify}}} records found (expected exactly one)")
+        raise NotUnique.new("Multiple #{{{ @type.name.stringify }}} records found (expected exactly one)")
       end
     end
 
@@ -676,7 +677,7 @@ module Grant::Querying
       mark_write_operation
       clause = Grant::QueryLogs.append(adapter.ensure_clause_template(clause))
       Grant::Logs.timed(adapter, clause, params) do
-        adapter.open(clause, params, name) { |db| db.query(clause, args: adapter.normalize_bind_values(params)) { |rs| yield rs } }
+        adapter.open(clause, params, name) { |db| db.query(clause, args: adapter.normalize_bind_values(params)) { |result_set| yield result_set } }
       end
     end
 
@@ -754,7 +755,7 @@ module Grant::Querying
 
     {% begin %}
       {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
-        @{{column.name.id}} = fresh.@{{column.name.id}}
+        @{{ column.name.id }} = fresh.@{{ column.name.id }}
       {% end %}
     {% end %}
 

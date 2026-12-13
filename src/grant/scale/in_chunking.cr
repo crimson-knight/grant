@@ -105,12 +105,25 @@ class Grant::Query::Builder(Model)
   # # split a 10_000-element IN list into queries of 500 values each
   # User.where(id: huge_array).in_chunks(of: 500).to_a
   # ```
-  def in_chunks(of size : Int32 | Int64) : self
-    raise ArgumentError.new("in_chunks size must be positive") if size <= 0
+  def in_chunks(of size : UInt32) : self
+    raise ArgumentError.new("in_chunks size must be positive") if size.zero?
     raise ArgumentError.new("in_chunks size exceeds 2147483647") if size > Int32::MAX
     copy = chain_copy
-    copy.set_in_chunk_size(size.to_u32)
+    copy.set_in_chunk_size(size)
     copy
+  end
+
+  # Accepts existing signed caller input after checking its lower bound.
+  def in_chunks(of size : Int32) : self
+    raise ArgumentError.new("in_chunks size must be positive") if size <= 0
+    in_chunks(of: size.to_u32)
+  end
+
+  # Validates a size supplied by a signed 64-bit configuration source.
+  def in_chunks(of size : Int64) : self
+    raise ArgumentError.new("in_chunks size must be positive") if size <= 0
+    raise ArgumentError.new("in_chunks size exceeds 2147483647") if size > Int32::MAX
+    in_chunks(of: size.to_u32)
   end
 
   # :nodoc:
@@ -174,6 +187,14 @@ class Grant::Query::Builder(Model)
   # duplicate input values before partitioning so equal projected rows from
   # different source records keep their multiplicity.
   protected def each_in_chunk(& : Grant::Query::Builder(Model) ->) : Nil
+    if database_predicates?
+      yield database_chunk_query
+    else
+      each_partition { |chunk| yield chunk }
+    end
+  end
+
+  private def each_partition(& : Grant::Query::Builder(Model) ->) : Nil
     index = oversized_in_index
     return unless index
     field = @where_fields[index]
@@ -192,31 +213,45 @@ class Grant::Query::Builder(Model)
     end
   end
 
-  private def chunk_page : ChunkPage
+  private def chunk_order : Array(Grant::Query::OrderSupport::Term)
     fields = @order_fields
     if fields.empty? && Grant.settings.implicit_order && assembler.order
       fields = [{field: Model.primary_name, direction: Sort::Descending}]
     end
-    ChunkPage.new(fields, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
+    fields
+  end
+
+  private def chunk_page : ChunkPage
+    ChunkPage.new(chunk_order, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
   end
 
   # The database owns collation, duplicate elimination and grouping. Keep
   # those operations above all the IN partitions in a single statement.
-  private def database_chunk_read? : Bool
+  private def validate_chunk_window : Nil
     raise ArgumentError.new("chunked IN limit must be nonnegative") if (@limit || 0_i64) < 0
     raise ArgumentError.new("chunked IN offset must be nonnegative") if (@offset || 0_i64) < 0
+  end
+
+  private def database_chunk_read? : Bool
+    validate_chunk_window
     return true if distinct? || !group_fields.empty? || !having_clauses.empty?
     return true if database_predicates?
     if fields = select_columns
       return true if fields.any? { |field| !Grant::Query::SqlExpression.identifier?(field) }
     end
-    @order_fields.any? { |term| !term[:direction].raw? && numeric_kind(term[:field]) == :unknown }
+    chunk_order.any? { |term| !term[:direction].raw? && numeric_kind(term[:field]) == :unknown }
   end
 
+  # Only the split predicate can create overlap between conjunctive slices.
+  # The database can equate different timestamps, text or converted values.
   private def database_predicates? : Bool
-    @where_fields.any? do |field|
-      field[:join] == :or || (field.is_a?(InField) && field[:operator] == :in && field[:value].is_a?(Array(String)))
-    end
+    return true if @where_fields.any? { |field| field[:join] == :or }
+    index = oversized_in_index
+    return false unless index
+    field = @where_fields[index]
+    return false unless field.is_a?(InField)
+    values = field[:value]
+    !values.is_a?(Array(Int16) | Array(Int32) | Array(Int64)) || numeric_kind(field[:field]) != :integer
   end
 
   # Each predicate is rendered through the ordinary adapter so qualification,
@@ -224,12 +259,21 @@ class Grant::Query::Builder(Model)
   protected def database_chunk_query : Grant::Query::Builder(Model)
     index = oversized_in_index
     raise ArgumentError.new("Expected an oversized IN predicate") unless index
-    renderer = assembler
+    # The outer assembler assigns the final placeholder numbers once. Use
+    # ordinary WHERE qualification, since the source may be a CTE or alias.
+    parameters = [] of Grant::Columns::Type
+    quote = Grant::Query::Assembler::PredicateRenderer::QuoteIdentifier.new { |column| Model.quote(column) }
+    bind = Grant::Query::Assembler::PredicateRenderer::BindParameter.new do |value|
+      parameters << value
+      "?"
+    end
+    record = Grant::Query::Assembler::PredicateRenderer::RecordField.new { |_| nil }
+    renderer = Grant::Query::Assembler::PredicateRenderer.new(Model.name, Model.table_name, Model.fields, quote, bind, record, @join_clauses)
     parts = [] of String
     maximum = Model.adapter.bulk_bind_limit.to_u32
-    each_in_chunk do |chunk|
-      parts << renderer.where_group_sql([chunk.where_fields[index]] of WhereField)
-      check_chunk_binds(renderer.numbered_parameters.size.to_u32, maximum)
+    each_partition do |chunk|
+      parts << renderer.render_where_fields([chunk.where_fields[index]] of WhereField)
+      check_chunk_binds(parameters.size.to_u32, maximum)
     end
     # A flat chain of 1,000 ORs reaches SQLite's expression depth limit.
     # Pair adjacent predicates so the depth grows logarithmically.
@@ -239,7 +283,7 @@ class Grant::Query::Builder(Model)
       parts = level
     end
     copy = chain_copy
-    copy.own_where_fields[index] = {join: @where_fields[index][:join], stmt: parts.first, values: renderer.numbered_parameters}
+    copy.own_where_fields[index] = {join: @where_fields[index][:join], stmt: parts.first, values: parameters}
     copy.limit!(Int64::MAX) if @offset && !@limit
     check = copy.assembler
     check.select
@@ -282,19 +326,11 @@ class Grant::Query::Builder(Model)
   private def read_chunk_records(chunk : Grant::Query::Builder(Model), page : ChunkPage) : Array(Model)
     fields = page.list_of_columns
     return chunk.select_single if fields.empty?
-    if select_columns || fields.any?(&.includes?('.'))
-      chunk.select_columns = (select_columns || Model.fields) + fields
-      restrictions = chunk.association_restrictions
-      records = chunk.assembler.select.run_with_order_keys(fields.size.to_u32, page.list_of_keys)
-      records.each(&.strict_loading!) if strict_loading?
-      records.each(&.readonly!) if readonly?
-      associations = @includes_associations + @preload_associations + @eager_load_associations
-      Grant::AssociationLoader.load_associations(records, associations, restrictions) unless associations.empty?
-      return records
-    end
-    records = chunk.select_single
-    records.each { |record| page.list_of_keys << fields.map { |column| record.read_attribute(column) } }
-    records
+    # Capture order values before after_find can mutate the public record.
+    chunk.select_columns = (select_columns || Model.fields) + fields
+    restrictions = chunk.association_restrictions
+    records = chunk.assembler.select.run_with_order_keys(fields.size.to_u32, page.list_of_keys)
+    chunk.finish_selection(records, restrictions)
   end
 
   protected def chunked_count : Int64
