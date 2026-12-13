@@ -6,8 +6,8 @@
   refer to the merged page. When grouping, collation or duplicate elimination
   requires the database, Grant combines bounded IN predicates in one statement
   and rejects a bind total beyond the adapter ceiling. The global size must be
-  positive when used. `in_chunks(of:)` also accepts an `Int64` in the existing
-  positive `Int32` range. See [large tables](docs/large_tables.md#4-large-in-list-chunking).
+  positive when used. `in_chunks(of:)` uses `UInt32` and accepts signed
+  inputs within 1 through 2,147,483,647. See [large tables](docs/large_tables.md#4-large-in-list-chunking).
 
 Grant moves to crystal-db 0.15.0 (#196).
 

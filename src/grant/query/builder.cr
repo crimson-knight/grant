@@ -1287,7 +1287,7 @@ class Grant::Query::Builder(Model)
   end
 
   # Apply identical model policies to ordinary and ordered partition results.
-  protected def finish_selection(records : Array(Model), restrictions : Hash(Symbol, Array(WhereField))) : Array(Model)
+  private def finish_selection(records : Array(Model), restrictions : Hash(Symbol, Array(WhereField))) : Array(Model)
     records.each(&.strict_loading!) if strict_loading?
     records.each(&.readonly!) if readonly?
 
@@ -2134,7 +2134,6 @@ class Grant::Query::Builder(Model)
   end
 
   # Collects all parameter values from a sub-builder's where_fields in order.
-  # Used by grouped or { } and not { } block methods to preserve bind values.
   # Both block forms retain the same operators and bind ordering.
   private def grouped_conditions(fields : Array(WhereField), connector : Symbol) : String
     fields.map_with_index do |field, index|

@@ -767,7 +767,7 @@
     "src/grant/query/builder.cr": {
       "library/public-method-has-spec": 63,
       "library/public-return-type": 1,
-      "library/typed-raise": 5,
+      "library/typed-raise": 1,
       "library/unchecked-cast": 15
     },
     "src/grant/query/executors/aggregate.cr": {

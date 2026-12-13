@@ -501,7 +501,7 @@ describe Grant::Query::Builder do
       it "preserves the column NOCASE collation when each slice contains one value" do
         ChunkedReadItem.adapter.open do |database|
           database.exec("DROP TABLE chunked_read_items")
-          database.exec("CREATE TABLE chunked_read_items (id INTEGER PRIMARY KEY, score INTEGER, label TEXT COLLATE NOCASE)")
+          database.exec("CREATE TABLE chunked_read_items (id INTEGER PRIMARY KEY, score INTEGER, label TEXT COLLATE NOCASE, recorded_at TEXT)")
         end
         begin
           ChunkedReadItem.create!(id: 1_i64, label: "Z")
@@ -634,5 +634,197 @@ describe Grant::Query::Builder do
         end
       end
     {% end %}
+  end
+
+  describe "#cache_version" do
+    it "returns the cardinality of the requested page" do
+      ordered_items.in_chunks(of: 2).limit(2).cache_version.should eq("2")
+    end
+
+    context "at the boundary of one remaining row" do
+      it "counts the last row" do
+        ordered_items.in_chunks(of: 2).offset(4).limit(2).cache_version.should eq("1")
+      end
+    end
+
+    context "just past the boundary of the relation" do
+      it "changes the memoized version when a new window is set" do
+        query = ordered_items.in_chunks(of: 2).limit(1)
+        query.cache_version.should eq("1")
+        query.offset!(5)
+        query.cache_version.should_not eq("1")
+        query.cache_version.should eq("0")
+      end
+    end
+  end
+
+  describe "#unscope!" do
+    it "removes the offset while retaining the original page on a sibling" do
+      sibling = ordered_items.in_chunks(of: 2).limit(1).offset(1)
+      sibling.dup.unscope!(:offset).ids.should eq([5_i64])
+      sibling.ids.should eq([4_i64])
+    end
+
+    context "at the boundary of a read-only projection" do
+      it "clears the restriction on just the requested relation" do
+        query = ordered_items.in_chunks(of: 2).readonly
+        query.dup.unscope!(:readonly).readonly?.should be_false
+        query.readonly?.should be_true
+      end
+    end
+
+    context "just past the boundary of supported options" do
+      it "rejects unknown options" do
+        expect_raises(ArgumentError, /unknown component/) { ordered_items.unscope!(:unknown) }
+      end
+    end
+  end
+
+  describe "#merge!" do
+    it "adds a filter to each partition" do
+      query = ordered_items.in_chunks(of: 2)
+      query.merge!(ChunkedReadItem.where(label: "middle")).ids.should eq([3_i64, 2_i64])
+    end
+
+    context "at the boundary of a one-row page" do
+      it "retains the merged limit" do
+        query = ordered_items.in_chunks(of: 2)
+        query.merge!(ChunkedReadItem.where(label: "middle").limit(1)).ids.should eq([3_i64])
+      end
+    end
+
+    context "just past the boundary of the filtered rows" do
+      it "keeps the merged offset" do
+        query = ordered_items.in_chunks(of: 2)
+        query.merge!(ChunkedReadItem.where(label: "middle").offset(2)).ids.should be_empty
+      end
+    end
+  end
+
+  describe "#or!" do
+    it "applies the grouped alternative to the combined page" do
+      query = ChunkedReadItem.where(id: [1_i64, 3_i64]).in_chunks(of: 1).order(:id)
+      query.or! { |nested| nested.where(label: "middle") }.ids.should eq([1_i64, 2_i64, 3_i64])
+    end
+
+    context "at the boundary of an inclusive alternative" do
+      it "matches the exact operand" do
+        query = ChunkedReadItem.where(id: [1_i64, 2_i64]).in_chunks(of: 1).order(:id)
+        query.or! { |nested| nested.where(:score, :gteq, 50_i64) }.ids.should eq([1_i64, 2_i64, 5_i64])
+      end
+    end
+
+    context "just past the boundary of supported operators" do
+      it "refuses an unknown operator" do
+        expect_raises(ArgumentError, /Unsupported operator in OR clause/) do
+          ordered_items.or! { |nested| nested.where(:score, :unknown, 1_i64) }
+        end
+      end
+    end
+  end
+
+  describe "#not!" do
+    it "applies a negated comparison in every partition" do
+      query = ordered_items.in_chunks(of: 2)
+      query.not! { |nested| nested.where(label: "middle") }.ids.should eq([5_i64, 4_i64, 1_i64])
+    end
+
+    context "at the boundary of an inclusive predicate" do
+      it "excludes its exact operand" do
+        query = ordered_items.in_chunks(of: 2)
+        query.not! { |nested| nested.where(:score, :lteq, 40_i64) }.ids.should eq([5_i64])
+      end
+    end
+
+    context "just past the boundary of supported operators" do
+      it "refuses an unknown operator" do
+        expect_raises(ArgumentError, /Unsupported operator in NOT clause/) do
+          ordered_items.not! { |nested| nested.where(:score, :unknown, 1_i64) }
+        end
+      end
+    end
+  end
+end
+
+# Class-level callers share the same planned record reader.
+describe Grant::Querying::ClassMethods do
+  before_all { ChunkedReadItem.migrator.drop_and_create }
+
+  before_each do
+    ChunkedReadItem.clear
+    ChunkedReadItem.create!(id: 1_i64, score: 10_i64, label: "single")
+    ChunkedReadItem.create!(id: 2_i64, score: 20_i64, label: "last")
+  end
+
+  describe "#first!" do
+    it "hydrates the first matching record" do
+      ChunkedReadItem.first!("WHERE id = 1").score.should eq(10_i64)
+    end
+
+    context "at the boundary of the final key" do
+      it "returns the stored value" do
+        ChunkedReadItem.first!("WHERE id = 2").score.should eq(20_i64)
+      end
+    end
+
+    context "just past the boundary of the stored keys" do
+      it "reports a missing record" do
+        expect_raises(Grant::RecordNotFound) { ChunkedReadItem.first!("WHERE id = 3") }
+      end
+    end
+  end
+
+  describe "#find!" do
+    it "hydrates the first matching record" do
+      ChunkedReadItem.find!(1_i64).score.should eq(10_i64)
+    end
+
+    context "at the boundary of the final key" do
+      it "returns the stored value" do
+        ChunkedReadItem.find!(2_i64).score.should eq(20_i64)
+      end
+    end
+
+    context "just past the boundary of the stored keys" do
+      it "reports a missing record" do
+        expect_raises(Grant::RecordNotFound) { ChunkedReadItem.find!(3_i64) }
+      end
+    end
+  end
+
+  describe "#find_by!" do
+    it "hydrates the first matching record" do
+      ChunkedReadItem.find_by!(label: "single").score.should eq(10_i64)
+    end
+
+    context "at the boundary of the final key" do
+      it "returns the stored value" do
+        ChunkedReadItem.find_by!(label: "last").score.should eq(20_i64)
+      end
+    end
+
+    context "just past the boundary of the stored keys" do
+      it "reports a missing record" do
+        expect_raises(Grant::RecordNotFound) { ChunkedReadItem.find_by!(label: "absent") }
+      end
+    end
+  end
+
+  describe "#sole" do
+    it "hydrates the first matching record" do
+      ChunkedReadItem.sole("WHERE id = 1").score.should eq(10_i64)
+    end
+
+    context "at the boundary of the final key" do
+      it "returns the stored value" do
+        ChunkedReadItem.sole("WHERE id = 2").score.should eq(20_i64)
+      end
+    end
+
+    context "just past the boundary of the stored keys" do
+      it "reports a missing record" do
+        expect_raises(Grant::RecordNotFound) { ChunkedReadItem.sole("WHERE id = 3") }
+      end
+    end
   end
 end

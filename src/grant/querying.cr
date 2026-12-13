@@ -419,7 +419,7 @@ module Grant::Querying
     #
     # Hash form — accepts a pre-built criteria hash (`Grant::ModelArgs`).
     def find_by!(criteria : Grant::ModelArgs) : self
-      find_by(criteria) || raise NotFound.new("No #{{{ @type.name.stringify }}} found where #{criteria.map { |k, v| %(#{k} #{v.nil? ? "is NULL" : "= #{v}"}) }.join(" and ")}")
+      find_by(criteria) || raise NotFound.new("No #{{{ @type.name.stringify }}} found where #{criteria.map { |field, value| %(#{field} #{value.nil? ? "is NULL" : "= #{value}"}) }.join(" and ")}")
     end
 
     # Returns the single record that matches the criteria. Raises `NotFound` if no record found.

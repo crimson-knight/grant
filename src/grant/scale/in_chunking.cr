@@ -330,7 +330,7 @@ class Grant::Query::Builder(Model)
     chunk.select_columns = (select_columns || Model.fields) + fields
     restrictions = chunk.association_restrictions
     records = chunk.assembler.select.run_with_order_keys(fields.size.to_u32, page.list_of_keys)
-    chunk.finish_selection(records, restrictions)
+    finish_selection(records, restrictions)
   end
 
   protected def chunked_count : Int64

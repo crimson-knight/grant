@@ -224,7 +224,7 @@ predicates of at most that size. A per-query override takes precedence.
   as soon as the page fills. Supply an explicit unique final ordering column
   for deterministic pages.
 - **Database-wide operations** combine the partition predicates with
-  parenthesized `OR` in one statement. This keeps text collation, grouped
+  parenthesized `OR` in one statement. This keeps adapter value conversion, text collation, grouped
   projections, computed expressions, overlapping conditions and `DISTINCT`
   under the database's own rules. The total binds in that statement,
   including surrounding conditions, must fit the adapter's
@@ -246,8 +246,9 @@ total value count, and chunk size.
 ### Caveats
 
 - The global chunk size is checked when a positive IN predicate needs it.
-  Zero or a negative size raises `ArgumentError`. The per-query size accepts
-  `Int32` or `Int64` from 1 through 2,147,483,647. A negative limit or offset
+  Zero or a negative size raises `ArgumentError`. The per-query size uses
+  `UInt32` from 1 through 2,147,483,647. Signed `Int32` and `Int64` inputs
+  are validated before conversion. A negative limit or offset
   raises `ArgumentError` at the chunked read.
 - Use column orders for independent reads. Grant rejects raw ORDER expressions
   it cannot merge. Numeric keys retain their native precision. NULL placement
