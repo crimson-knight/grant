@@ -465,10 +465,8 @@ ledger.
 | Lifecycle benchmark, debug | 1,740.9, 1,741.3 | 1,741.1 | 1,915.4 |
 | Association regression spec, debug | 5,091.1, 5,096.5 | 5,093.8 | 5,606.2 |
 
-Linux now enforces these measured limits in CI. The compile probes fit the
-16 GB runner and none are skipped or scaled. The runtime block averages all six
-SQLite release samples and gives CI timing 1.5x the largest observed mean and
-bytes/op 5% over the largest observed allocation. Future platform/toolchain
-keys with a `calibration-required` placeholder still use the explicit
-calibration workflow branch and upload their raw measurements; a missing key
-fails closed.
+These are the historical stock Linux limits. The current workflow verifies
+Crystal Alpha 1.22.3 incremental-10 and Minecart 2025.11.25.10, then enforces
+the separately measured Linux Alpha block. The checker rejects missing or
+calibration-only blocks. See [Performance budgets](PERFORMANCE_BUDGETS.md)
+for the calibration archive, current limits, and reproduction commands.

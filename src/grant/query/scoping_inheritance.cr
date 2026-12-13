@@ -61,8 +61,8 @@ class Grant::Query::RelationState
     state.own_eager_load_associations.concat(other.eager_load_associations)
     state.own_index_hints.concat(other.index_hints)
     state.select_columns = other.select_columns
-    state.limit = other.limit
-    state.offset = other.offset
+    state.limit = other.limit.try(&.to_u64)
+    state.offset = other.offset.try(&.to_u64)
     state.distinct = other.distinct?
     state.is_none = other.none?
     state.readonly = true if other.readonly?

@@ -128,6 +128,7 @@ def calibrate(budgets_path: Path, runs: int, iterations: int, rounds: int) -> No
     key = platform_key()
     crystal = crystal_binary()
     env = dict(os.environ)
+    env["CRYSTAL_BIN"] = crystal
     env["BENCH_ADAPTER"] = "sqlite"
     env.setdefault("CRYSTAL_WORKERS", "1")
     bench = ROOT / "bench" / "lifecycle_bench.cr"

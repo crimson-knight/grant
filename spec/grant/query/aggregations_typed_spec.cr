@@ -48,6 +48,8 @@ describe "typed aggregations" do
     query = AtLedger.where(kind: ["a", "b"]).in_chunks(of: 1)
     first_null = query.order(:note, :asc, nulls: :first).order(:id)
     last_null = query.order(:note, :desc, nulls: :last).order(id: :desc)
+    query.order(:note, :asc, nulls: :last).order(:id).select.map(&.ratio).should eq([0.5, 1.25, 2.0])
+    query.order(:note, :desc, nulls: :first).order(:id).select.map(&.ratio).should eq([2.0, 0.5, 1.25])
     first_null.select.map(&.ratio).should eq([2.0, 0.5, 1.25])
     last_null.select.map(&.ratio).should eq([1.25, 0.5, 2.0])
     first_null.limit(1).offset(1).last.try(&.ratio).should eq(0.5)

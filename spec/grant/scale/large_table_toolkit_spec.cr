@@ -190,6 +190,39 @@ describe "Large-table / high-scale toolkit" do
     unordered.offset(2).limit(1).select.map(&.id).should eq([3_i64])
   end
 
+  it "retains earlier slices through the final partial slice and stops at a false callback" do
+    ids = [1_i64, 2_i64, 3_i64, 4_i64, 5_i64]
+    original = ChunkModel.where(score: 1).where(id: ids).where(name: "kept").where_fields
+    state = Grant::Query::RelationState.new(Grant::Query::DbType::Sqlite)
+    state.own_where_fields.concat(original)
+    state.oversized_in_index(2_u32).should eq(1_u32)
+    state.chunk_field(1_u32)[1].should eq(ids)
+    slices = [] of Array(Grant::Query::WhereField)
+    expected = [[1_i64, 2_i64], [3_i64, 4_i64], [5_i64]]
+    state.each_chunk_where_fields(1_u32, 2_u32, Proc(Array(Grant::Query::WhereField), Bool).new { |fields|
+      fields.first.should eq(original.first)
+      fields.last.should eq(original.last)
+      fields[1].should eq(ChunkModel.where(id: expected[slices.size]).where_fields.first)
+      slices << fields
+      slices.first[1].should eq(ChunkModel.where(id: expected.first).where_fields.first)
+      state.where_fields.should eq(original)
+      true
+    })
+    slices.size.should eq(3)
+    slices[0].same?(slices[1]).should be_false
+    slices[1].same?(slices[2]).should be_false
+    retained = slices.first
+    stopped = [] of Array(Grant::Query::WhereField)
+    state.each_chunk_where_fields(1_u32, 2_u32, Proc(Array(Grant::Query::WhereField), Bool).new { |fields|
+      stopped << fields
+      stopped.size < 2
+    })
+    stopped.should eq(slices[0, 2])
+    retained[1].should eq(ChunkModel.where(id: expected.first).where_fields.first)
+    state.chunk_field(1_u32)[1].should eq(ids)
+    state.where_fields.should eq(original)
+  end
+
   describe "#in_chunks" do
     it "splits a pair into singleton chunks" do
       ChunkModel.where(id: [1_i64, 2_i64]).in_chunks(of: 1).should_chunk_in?.should be_true

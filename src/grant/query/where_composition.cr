@@ -425,11 +425,11 @@ class Grant::Query::Builder(Model)
     differing << :order if @relation_state.order_fields != other.order_fields
     differing << :group if @relation_state.group_fields != other.group_fields
     differing << :joins if @relation_state.join_clauses != other.join_clauses
-    differing << :limit if @relation_state.limit != other.limit
-    differing << :offset if @relation_state.offset != other.offset
+    differing << :limit if @relation_state.limit != other.relation_state.limit
+    differing << :offset if @relation_state.offset != other.relation_state.offset
     differing << :lock if @relation_state.lock_mode != other.lock_mode || @relation_state.lock_clause != other.lock_clause
     differing << :select if @relation_state.select_columns != other.select_columns
-    differing << :distinct if @relation_state.distinct != other.distinct?
+    differing << :distinct if @relation_state.distinct? != other.distinct?
     differing << :includes if @relation_state.includes_associations != other.includes_associations
     differing << :preload if @relation_state.preload_associations != other.preload_associations
     differing << :eager_load if @relation_state.eager_load_associations != other.eager_load_associations

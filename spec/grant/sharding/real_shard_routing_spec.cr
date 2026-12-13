@@ -39,8 +39,14 @@ describe "Sharded query routing over two real SQLite shard files" do
     query = S02RoutedThing.order(:id)
     query.offset(8).second.try(&.id).should eq(10_i64)
     query.offset(9).second.should be_nil
-    query.offset(Int64::MAX - 1).second.should be_nil
-    query.offset(Int64::MAX).second.should be_nil
+    last_legal = StatementRecorder.statements do
+      query.offset(Int64::MAX - 1).second.should be_nil
+    end
+    last_legal.count(&.includes?("s02_routed_things")).should eq(2)
+    overflow = StatementRecorder.statements do
+      query.offset(Int64::MAX).second.should be_nil
+    end
+    overflow.should be_empty
     query.offset.should be_nil
   end
 

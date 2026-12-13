@@ -58,7 +58,11 @@ crystal-db 0.14.
 - Limit and offset accept nonnegative counts through Int64::MAX, including
   decimal strings. Nil clears the window. Negative values raise ArgumentError
   before changing the relation. Chunked and sharded selections apply offsets
-  once across the combined results.
+  once across the combined results. Previously the adapter received negative
+  counts and sharded `last` could read outside the requested page.
+- `in_chunks(of:)` also accepts Int64 sizes in 1..Int32::MAX. Oversized
+  values raise ArgumentError at the call site. Unsupported database dialects
+  now raise Grant::UnknownDatabaseType in place of an untyped exception.
 - Unscoping eager loading after a merge preserves explicit joins and DISTINCT.
   Two associations sharing one table retain independent preload results.
 

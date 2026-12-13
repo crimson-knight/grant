@@ -154,6 +154,39 @@ describe "unscope for every relation component" do
     base.join_clauses.should be_empty
   end
 
+  describe "#distinct!" do
+    it "keeps an explicit distinct after removing a merged eager association" do
+      eager = W6usNote.eager_load(:author)
+      merged = W6usNote.all.merge(eager)
+      held = merged.join_clauses
+      merged.distinct?.should be_true
+      held.map(&.[:table]).should eq(["w6us_authors"])
+      sibling = merged.dup
+      merged.distinct!
+      merged.distinct?.should be_true
+      merged.join_clauses.same?(held).should be_true
+      merged.unscope!(:eager_load)
+      merged.join_clauses.should be_empty
+      merged.distinct?.should be_true
+      sibling.join_clauses.same?(held).should be_true
+      sibling.unscope(:eager_load).distinct?.should be_false
+      eager.unscope(:eager_load).distinct?.should be_false
+    end
+
+    context "at the boundary" do
+      it "keeps an explicit request made after direct eager loading" do
+        W6usNote.eager_load(:author).distinct.unscope(:eager_load).distinct?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "clears only the eager-owned distinct on repeated eager loading" do
+        query = W6usNote.eager_load(:author).eager_load(:author)
+        query.unscope(:eager_load).distinct?.should be_false
+      end
+    end
+  end
+
   describe "#merge!" do
     it "combines disjoint filters" do
       relation = W6usNote.where(kind: "x").merge!(W6usNote.where(rank: 1))

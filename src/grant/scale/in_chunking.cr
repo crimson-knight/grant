@@ -150,8 +150,8 @@ class Grant::Query::Builder(Model)
   protected def chunked_select : Array(Model)
     requested_limit = @relation_state.limit
     return [] of Model if requested_limit == 0
-    start = @relation_state.offset || 0_i64
-    fetch_limit = requested_limit + Math.min(start, Int64::MAX - requested_limit) if requested_limit
+    start = @relation_state.offset || 0_u64
+    fetch_limit = requested_limit + Math.min(start, Int64::MAX.to_u64 - requested_limit) if requested_limit
     has_order = !@relation_state.order_fields.empty?
     if @relation_state.order_fields.any?(&.[:direction].raw?)
       raise ArgumentError.new("Raw ORDER BY expressions cannot be merged across chunked IN queries")
@@ -181,8 +181,8 @@ class Grant::Query::Builder(Model)
     collected = merge_sort_records(collected) if has_order
     return collected if start.zero? && requested_limit.nil?
 
-    available = (collected.size - start).to_u32
-    collected[start, Math.min(requested_limit || available, available)]
+    available = collected.size.to_u32 - start.to_u32
+    collected[start.to_i32, Math.min(requested_limit || available, available).to_i32]
   end
 
   # Chunked COUNT: sums per-chunk counts.

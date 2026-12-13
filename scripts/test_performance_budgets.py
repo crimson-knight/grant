@@ -116,6 +116,28 @@ class BudgetTest(unittest.TestCase):
             with self.subTest(field=field), patch.dict(operation, {field: math.nextafter(operation[field], math.inf)}):
                 self.assertEqual(self.runtime_check(self.result), 1)
 
+    def test_default_compiler_identity_survives_calibration(self):
+        self.path.write_text(json.dumps(self.data))
+        key = "linux-crystal-alpha-1.22.3"
+        result = dict(self.result, platform_key=key, crystal_version="1.22.3")
+        calls = []
+
+        def run(command, **options):
+            if "build" in command:
+                self.assertIn("crystal-alpha", command)
+                self.assertEqual(options["env"].get("CRYSTAL_BIN"), "crystal-alpha")
+                calls.append("build")
+            else:
+                path = Path(command[command.index("--json") + 1])
+                path.write_text(json.dumps(result))
+                calls.append("measure")
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(runtime, "platform_key", return_value=key), \
+             patch.object(runtime.subprocess, "run", side_effect=run):
+            runtime.calibrate(self.path, 1, 2000, 5)
+            self.assertNotIn("CRYSTAL_BIN", os.environ)
+        self.assertEqual(calls, ["build", "measure"])
+
     def test_runtime_producer_metadata(self):
         for field, wrong in dict(adapter="pg", iterations=1999, crystal_version="1.22.0",
                                  platform_key="darwin-crystal-1.21.0", crystal_workers="2",

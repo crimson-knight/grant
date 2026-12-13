@@ -175,37 +175,16 @@ module Grant::Query
     getter index_hints : Array(Grant::Query::IndexHint) = EmptyClauses::INDEX_HINTS
     getter optimizer_hints : Array(String) = EmptyClauses::OPTIMIZER_HINTS
     property select_columns : Array(String)?
-    # SQL adapters accept signed BIGINT windows. Store only the nonnegative
-    # subset and convert back for the existing public and adapter interfaces.
-    @limit : UInt64?
-    @offset : UInt64?
 
-    def limit : Int64?
-      @limit.try(&.to_i64)
-    end
-
-    def offset : Int64?
-      @offset.try(&.to_i64)
-    end
-
-    def limit=(value : Int64?) : Nil
-      @limit = value.try(&.to_u64)
-    end
-
-    def offset=(value : Int64?) : Nil
-      @offset = value.try(&.to_u64)
-    end
-
+    # Keep row counts unsigned until the SQL or public compatibility boundary.
+    property limit : UInt64?
+    property offset : UInt64?
     property lock_mode : Grant::Locking::LockMode?
     property lock_clause : Grant::Locking::Clause?
     property? readonly : Bool = false
     getter? distinct : Bool = false
     getter? is_none : Bool = false
     getter? strict_loading : Bool = false
-
-    def distinct : Bool
-      distinct?
-    end
 
     @shared_arrays : UInt16 = 0x3FF_u16
     @raw_where_columns : Hash(String, Tuple(String, Bool))? = nil
@@ -487,6 +466,8 @@ class Grant::Query::Builder(Model)
   # Memoized `cache_version`, cleared together with `@records`.
   @cache_version : String?
 
+  # Starts an empty relation for *db_type*. Conditions use AND unless the
+  # caller supplies another *boolean_operator* for a nested group.
   def initialize(db_type : DbType, boolean_operator : Symbol = :and)
     @relation_state = Grant::Query::RelationState.new(db_type, boolean_operator)
   end
@@ -578,12 +559,12 @@ class Grant::Query::Builder(Model)
 
   # Returns the maximum row count, or nil for an unlimited query.
   def limit : Int64?
-    @relation_state.limit
+    @relation_state.limit.try(&.to_i64)
   end
 
   # Returns the number of rows to skip, if set.
   def offset : Int64?
-    @relation_state.offset
+    @relation_state.offset.try(&.to_i64)
   end
 
   # Returns whether the query removes duplicate rows.
@@ -1289,7 +1270,7 @@ class Grant::Query::Builder(Model)
 
     if reflection.polymorphic_as
       add_polymorphic_as_eager_load_join(reflection)
-      distinct!
+      @relation_state.distinct!
       return
     end
 
@@ -1301,7 +1282,7 @@ class Grant::Query::Builder(Model)
     else
       left_joins!(association)
     end
-    distinct!
+    @relation_state.distinct!
   end
 
   # `has_many/has_one ..., as:` joins on the key and on the stored type name.
@@ -1327,6 +1308,8 @@ class Grant::Query::Builder(Model)
   @[TypeOnce]
   def distinct! : self
     reset_load_state
+    # An explicit request takes ownership even if eager loading set it first.
+    @notes = notes.with(eager_load_distinct: false) if notes.eager_load_distinct?
     @relation_state.distinct!
     self
   end
@@ -1558,7 +1541,7 @@ class Grant::Query::Builder(Model)
     normalized = num.nil? ? nil : num.to_i64
     raise ArgumentError.new("offset must be nonnegative") if normalized && normalized < 0
     reset_load_state
-    @relation_state.offset = normalized
+    @relation_state.offset = normalized.try(&.to_u64)
     self
   end
 
@@ -1573,7 +1556,7 @@ class Grant::Query::Builder(Model)
     normalized = num.nil? ? nil : num.to_i64
     raise ArgumentError.new("limit must be nonnegative") if normalized && normalized < 0
     reset_load_state
-    @relation_state.limit = normalized
+    @relation_state.limit = normalized.try(&.to_u64)
     self
   end
 
@@ -1979,17 +1962,19 @@ class Grant::Query::Builder(Model)
   # `find_nth_with_limit` does): `limit(3).first(10)` returns three rows and
   # `limit(1).second` returns `nil`.
   private def first_records_from(index : Int32, count : Int32) : Array(Model)
-    effective = count.to_i64
+    return [] of Model if count <= 0
+    effective = count.to_u64
+    position = index.to_u64
     if window = @relation_state.limit
-      effective = Math.min(window - index, effective)
+      return [] of Model if window <= position
+      effective = Math.min(window - position, effective)
     end
-    return [] of Model if effective <= 0
 
     copy = ordered_copy
-    unless index.zero?
-      start = @relation_state.offset || 0_i64
-      return [] of Model if start > Int64::MAX - index
-      copy.offset!(start + index)
+    unless position.zero?
+      start = @relation_state.offset || 0_u64
+      return [] of Model if start > Int64::MAX.to_u64 - position
+      copy.offset!(start + position)
     end
     copy.limit!(effective).select
   end
@@ -2060,8 +2045,8 @@ class Grant::Query::Builder(Model)
 
     probe = chain_copy
     probe.clear_order_fields
-    probe_limit = (@relation_state.limit || limit.to_i64)
-    probe.limit!(Math.min(probe_limit, limit.to_i64))
+    probe_limit = @relation_state.limit || limit.to_u64
+    probe.limit!(Math.min(probe_limit, limit.to_u64))
     probe.ids.size
   end
 
@@ -2222,7 +2207,7 @@ class Grant::Query::Builder(Model)
   end
 
   private def chunked_grouped_count : Hash(Array(Grant::Columns::Type), Int64)
-    if @relation_state.limit || @relation_state.offset || @relation_state.having_clauses.any? || @relation_state.distinct
+    if @relation_state.limit || @relation_state.offset || @relation_state.having_clauses.any? || @relation_state.distinct?
       raise ArgumentError.new("Grouped counts with chunked IN lists cannot preserve limit, offset, having, or distinct")
     end
 
@@ -2384,7 +2369,7 @@ class Grant::Query::Builder(Model)
     Grant::AssociationLoader.enable(Model)
     own_eager_load_associations.concat(specs)
     prior_join_count = join_clauses.size.to_u32
-    was_distinct = @relation_state.distinct
+    was_distinct = @relation_state.distinct?
     specs.each do |spec|
       case spec
       when Symbol then add_eager_load_join(spec)
@@ -2392,7 +2377,7 @@ class Grant::Query::Builder(Model)
       end
     end
     # Remember what this call added, so `unscope(:eager_load)` can take it back.
-    record_eager_load_joins(join_clauses[prior_join_count.to_i32..], !was_distinct && @relation_state.distinct)
+    record_eager_load_joins(join_clauses[prior_join_count.to_i32..], !was_distinct && @relation_state.distinct?)
     self
   end
 
