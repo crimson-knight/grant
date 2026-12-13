@@ -74,6 +74,29 @@ describe "JSON document columns" do
       jsonb_titles(JsonbTypeDoc.where.json_path(:settings, %w[tags 0], "b")).should eq ["light"]
     end
 
+    describe "#bind_raw_statement" do
+      it "preserves the JSON key operator and row binds across a grouped OR" do
+        grouped = JsonbTypeDoc.where(title: "empty").or { |query| query.json_has_key!(:settings, "theme") }
+        jsonb_titles(grouped).should eq(["dark", "empty", "light"])
+      end
+
+      context "at the boundary of a second rendering" do
+        it "binds the JSON key once inside a nested negation" do
+          grouped = JsonbTypeDoc.all.not { |query| query.json_has_key!(:settings, "theme") }
+          jsonb_titles(grouped).should eq(["empty"])
+          jsonb_titles(grouped.invert_where).should eq(["dark", "light"])
+        end
+      end
+
+      context "just past the boundary of the supplied values" do
+        it "still rejects an unbound placeholder" do
+          expect_raises(ArgumentError, /placeholder count does not match/) do
+            JsonbTypeDoc.where(title: "empty").or { |query| query.where("title = ? AND id = ?", "dark") }.select
+          end
+        end
+      end
+    end
+
     it "json_has_key matches a top-level key" do
       jsonb_titles(JsonbTypeDoc.where.json_has_key(:settings, "theme")).should eq ["dark", "light"]
       jsonb_titles(JsonbTypeDoc.where.json_has_key(:settings, "nope")).should be_empty

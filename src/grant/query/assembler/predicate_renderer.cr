@@ -200,6 +200,9 @@ class Grant::Query::Assembler::PredicateRenderer
       elsif char == '?' && index + 1 < chars.size && chars[index + 1] == '?'
         # `??` is the escape for a literal `?` (PostgreSQL's JSONB `?`, `?|`
         # and `?&` operators), matching `Adapter::Base#ensure_clause_template`.
+        # A parenthesized group becomes input to the next renderer. Keep
+        # the escape until the final statement so it never consumes a bind.
+        output << '?' if @rendering_where_group
         output << '?'
         index += 1
       elsif char == '?'

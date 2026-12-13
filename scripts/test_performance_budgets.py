@@ -72,8 +72,11 @@ class BudgetTest(unittest.TestCase):
         self.compile_check()
         self.assertTrue(all(row["passed"] for row in json.loads(
             self.result_path.read_text())["compile_probe_results"].values()))
-        with self.assertRaises(SystemExit) as error:
-            self.compile_check(math.nextafter(10.0, math.inf))
+        log = io.StringIO()
+        just_over = math.nextafter(10.0, math.inf)
+        with self.assertRaises(SystemExit) as error, redirect_stdout(log):
+            self.compile_check(just_over)
+        self.assertIn(f"{just_over!r} MB/model (limit 10,", log.getvalue())
         self.assertEqual(error.exception.code, 1)
         report = json.loads(self.result_path.read_text())["compile_probe_results"]
         self.assertEqual(len(report), 5)

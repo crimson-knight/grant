@@ -26,6 +26,38 @@ class Grant::Query::RelationState
   end
 end
 
+# Sorting model-specific tuples creates another full sort instantiation for
+# every model. Sort a single UInt32 array and use the original position to
+# keep ties stable across the page boundary.
+private module InChunkOrder
+  alias ReadValue = Proc(UInt32, String, Grant::Columns::Type)
+  alias OrderTerm = NamedTuple(field: String, direction: Grant::Query::Sort)
+
+  def self.positions(size : UInt32, fields : Array(OrderTerm), db_type : Grant::Query::DbType, read : ReadValue) : Array(UInt32)
+    positions = Array(UInt32).new(size.to_i32) { |position| position.to_u32 }
+    positions.sort! do |left, right|
+      comparison = 0
+      fields.each do |term|
+        left_value = read.call(left, term[:field])
+        right_value = read.call(right, term[:field])
+        direction = term[:direction]
+        comparison = Grant::Query::ValueComparison.compare(left_value, right_value)
+        next if comparison.zero?
+
+        if left_value.nil? || right_value.nil?
+          placement = direction.nulls_placement
+          nulls_first = placement ? placement == :first : db_type.pg? == direction.sorts_descending?
+          comparison = -comparison if nulls_first
+        elsif direction.sorts_descending?
+          comparison = -comparison
+        end
+        break
+      end
+      comparison.zero? ? left <=> right : comparison
+    end
+  end
+end
+
 class Grant::Query::Builder(Model)
   # Per-query override of `Grant.settings.in_clause_limit`. When set, a
   # `where(col: array)` whose array exceeds this size is split into chunks of
@@ -276,31 +308,11 @@ class Grant::Query::Builder(Model)
     total
   end
 
-  # Sort across chunks before slicing the page. The original position breaks
-  # ties because Array#sort! does not guarantee a stable order.
+  # The sorter sees only positions and column values. Each model supplies
+  # a reader and projects the resulting order onto its own records.
   private def merge_sort_records(records : Array(Model)) : Array(Model)
-    fields = @relation_state.order_fields
-    indexed = records.map_with_index { |record, position| {record, position.to_u32} }
-    indexed.sort! do |left, right|
-      comparison = 0
-      fields.each do |term|
-        left_value = left[0].read_attribute(term[:field])
-        right_value = right[0].read_attribute(term[:field])
-        direction = term[:direction]
-        comparison = Grant::Query::ValueComparison.compare(left_value, right_value)
-        next if comparison.zero?
-
-        if left_value.nil? || right_value.nil?
-          placement = direction.nulls_placement
-          nulls_first = placement ? placement == :first : db_type.pg? == direction.sorts_descending?
-          comparison = -comparison if nulls_first
-        elsif direction.sorts_descending?
-          comparison = -comparison
-        end
-        break
-      end
-      comparison.zero? ? left[1] <=> right[1] : comparison
-    end
-    indexed.map(&.[0])
+    read = InChunkOrder::ReadValue.new { |position, field| records[position].read_attribute(field) }
+    positions = InChunkOrder.positions(records.size.to_u32, order_fields, db_type, read)
+    positions.map { |position| records[position] }
   end
 end

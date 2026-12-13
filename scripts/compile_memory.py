@@ -180,7 +180,8 @@ def check(raw_json_path=None):
         value = positive_number(measure_named_probe(probe), f"{name} observation")
         budget = probes[name]
         limit = budget["limit_mb"]
-        print("%s [%s]: %.1f MB (limit %.1f; set from %.1f MB)" % (name, key, value, limit, budget["measured_mb"]), flush=True)
+        unit = "MB/model" if probe["kind"] == "slope" else "MB"
+        print(f"{name} [{key}] {value!r} {unit} (limit {limit!r}, baseline {budget['measured_mb']!r})", flush=True)
         measurements[name] = {
             "measured_mb": value,
             "limit_mb": limit,
