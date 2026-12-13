@@ -25,6 +25,9 @@ class Grant::Query::Builder(Model)
     return rows if is_none?
 
     if should_chunk_in?
+      if database_chunk_read? || columns.keys.any? { |field| !Grant::Query::SqlExpression.identifier?(field.to_s) }
+        return database_chunk_query.pluck_as_single([] of String, **columns) { }
+      end
       page = chunk_page
       each_read_chunk(page) do |chunk_query|
         batch = chunk_query.pluck_as_single(page.list_of_columns, **columns) do |keys|
@@ -33,7 +36,7 @@ class Grant::Query::Builder(Model)
         rows.concat(batch)
         rows.size.to_u32
       end
-      return page.finish(rows, distinct?) { |row| row }
+      return page.finish(rows)
     end
 
     with_index_hint_fallback { |query| query.pluck_as_single([] of String, **columns) { } }

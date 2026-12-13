@@ -41,9 +41,9 @@ module Grant::Query::Executor
 
     private alias OrderKeys = Array(Array(Grant::Columns::Type))
 
+    # :nodoc:
     # Reads the trailing ORDER BY values into *keys* separately from the
     # requested model projection. The query cache stores both together.
-    # :nodoc:
     def run_with_order_keys(width : UInt32, keys : Array(Array(Grant::Columns::Type))) : Array(Model)
       start_time = Time.instant
       adapter = Model.adapter

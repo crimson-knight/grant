@@ -33,35 +33,18 @@ private class ChunkPage
   getter list_of_keys = [] of Array(Value)
   getter list_of_columns : Array(String)
   getter prefix : UInt64?
-  getter? overlapping : Bool
 
   # Checks mergeability before executing the first statement.
-  def initialize(@order : Array(Term), @postgres : Bool, @offset : UInt64, @limit : UInt64?, identity : String? = nil)
+  def initialize(@order : Array(Term), @postgres : Bool, @offset : UInt64, @limit : UInt64?)
     if @order.any?(&.[:direction].raw?)
       raise ArgumentError.new("Raw ORDER BY expressions cannot be merged across chunked IN queries")
     end
     @list_of_columns = @order.map(&.[:field])
-    # A separate OR arm can contribute the same source row to every slice.
-    # Track its identity even when the public projection excludes that key.
-    @overlapping = !identity.nil?
-    @list_of_columns << identity if identity
     # Each input is at most Int64::MAX. Their sum fits UInt64, while the
     # database LIMIT and the legacy builder writer require a signed value.
     if limit = @limit
       @prefix = Math.min(@offset + limit, Int64::MAX.to_u64)
     end
-  end
-
-  # An ORDER term can name a computed column. A SELECT list cannot refer
-  # to another alias in the same list, so reuse the trusted expression.
-  def projection(fields : Array(String)) : Array(String)
-    aliases = {} of String => String
-    fields.each do |field|
-      before_alias, _, column = field.strip.rpartition(' ')
-      expression, _, keyword = before_alias.rstrip.rpartition(' ')
-      aliases[column] = expression.rstrip if keyword.downcase == "as"
-    end
-    fields + list_of_columns.map { |column| aliases.fetch(column, column) }
   end
 
   # Counts rows in the page without narrowing the requested offset.
@@ -71,16 +54,11 @@ private class ChunkPage
     Math.min(@limit || available, available)
   end
 
-  # Preserves tie order, removes duplicate projections for DISTINCT, and slices once.
-  def finish(rows : Array(T), distinct : Bool, & : T -> U) : Array(T) forall T, U
-    return rows if !distinct && !overlapping? && @order.empty? && @offset.zero? && @limit.nil?
+  # Retains the original position as the last tie breaker, then slices once.
+  def finish(rows : Array(T)) : Array(T) forall T
+    return rows if @order.empty? && @offset.zero? && @limit.nil?
     positions = Array(UInt32).new(rows.size, &.to_u32)
     positions.sort! { |left, right| compare(left, right) } unless @order.empty?
-    if distinct
-      positions.uniq! { |position| yield rows[position] }
-    elsif overlapping?
-      positions.uniq! { |position| {@list_of_keys[position].last, yield rows[position]} }
-    end
     count = length(positions.size.to_u64)
     return [] of T if count.zero?
     positions[@offset.to_i32, count.to_i32].map { |position| rows[position] }
@@ -115,9 +93,11 @@ class Grant::Query::Builder(Model)
   # Overrides the IN-list chunk size for this query, returning `self` to chain.
   #
   # When a `where(col: array)` carries more values than *size*, Grant
-  # transparently splits it into multiple queries of at most *size* values each
-  # and stitches the results back together (avoiding adapter IN-list limits and
-  # huge single statements). Without this call the global
+  # splits its values into predicates of at most *size* entries. Independent
+  # reads use one statement per partition. A database-wide operation such as
+  # DISTINCT, GROUP BY or collated ordering joins the partitions with OR in
+  # one statement. Grant raises `ArgumentError` if its binds exceed the
+  # adapter limit. Without this call the global
   # `Grant.settings.in_clause_limit` is used. Raises `ArgumentError` if *size*
   # falls outside 1 through Int32::MAX, the Array size bound.
   #
@@ -167,11 +147,10 @@ class Grant::Query::Builder(Model)
   # Only a positive IN partitions rows. Splitting NOT IN would require intersection.
   @[TypeOnce]
   protected def oversized_in_index : UInt32?
-    size = effective_in_chunk_size
     @where_fields.each_with_index do |field, index|
       next unless field.is_a?(InField) && field[:operator] == :in
       values = field[:value]
-      return index.to_u32 if values.is_a?(Grant::Columns::SupportedArrayTypes) && values.size > size
+      return index.to_u32 if values.is_a?(Grant::Columns::SupportedArrayTypes) && values.size > effective_in_chunk_size
     end
     nil
   end
@@ -218,37 +197,84 @@ class Grant::Query::Builder(Model)
     if fields.empty? && Grant.settings.implicit_order && assembler.order
       fields = [{field: Model.primary_name, direction: Sort::Descending}]
     end
-    identity = Model.primary_name if overlapping_chunks? && !distinct?
-    ChunkPage.new(fields, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64), identity)
+    ChunkPage.new(fields, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
   end
 
-  private def overlapping_chunks? : Bool
-    @where_fields.any? { |field| field[:join] == :or }
+  # The database owns collation, duplicate elimination and grouping. Keep
+  # those operations above all the IN partitions in a single statement.
+  private def database_chunk_read? : Bool
+    raise ArgumentError.new("chunked IN limit must be nonnegative") if (@limit || 0_i64) < 0
+    raise ArgumentError.new("chunked IN offset must be nonnegative") if (@offset || 0_i64) < 0
+    return true if distinct? || !group_fields.empty? || !having_clauses.empty?
+    return true if database_predicates?
+    if fields = select_columns
+      return true if fields.any? { |field| !Grant::Query::SqlExpression.identifier?(field) }
+    end
+    @order_fields.any? { |term| !term[:direction].raw? && numeric_kind(term[:field]) == :unknown }
+  end
+
+  private def database_predicates? : Bool
+    @where_fields.any? do |field|
+      field[:join] == :or || (field.is_a?(InField) && field[:operator] == :in && field[:value].is_a?(Array(String)))
+    end
+  end
+
+  # Each predicate is rendered through the ordinary adapter so qualification,
+  # encryption and placeholder numbering follow the single-query path.
+  protected def database_chunk_query : Grant::Query::Builder(Model)
+    index = oversized_in_index
+    raise ArgumentError.new("Expected an oversized IN predicate") unless index
+    renderer = assembler
+    parts = [] of String
+    maximum = Model.adapter.bulk_bind_limit.to_u32
+    each_in_chunk do |chunk|
+      parts << renderer.where_group_sql([chunk.where_fields[index]] of WhereField)
+      check_chunk_binds(renderer.numbered_parameters.size.to_u32, maximum)
+    end
+    # A flat chain of 1,000 ORs reaches SQLite's expression depth limit.
+    # Pair adjacent predicates so the depth grows logarithmically.
+    while parts.size > 1
+      level = [] of String
+      parts.each_slice(2) { |pair| level << "(#{pair.join(" OR ")})" }
+      parts = level
+    end
+    copy = chain_copy
+    copy.own_where_fields[index] = {join: @where_fields[index][:join], stmt: parts.first, values: renderer.numbered_parameters}
+    copy.limit!(Int64::MAX) if @offset && !@limit
+    check = copy.assembler
+    check.select
+    check_chunk_binds(check.numbered_parameters.size.to_u32, maximum)
+    copy
+  end
+
+  private def check_chunk_binds(count : UInt32, maximum : UInt32) : Nil
+    if count > maximum
+      raise ArgumentError.new("This chunked IN read needs one database statement and exceeds the adapter limit of #{maximum} binds")
+    end
   end
 
   # Apply the offset once. A sorted partition can contribute
   # any of the first offset + limit rows. An unordered read can stop early.
   private def each_read_chunk(page : ChunkPage, & : Grant::Query::Builder(Model) -> UInt32) : Nil
     return if @limit == 0
-    # Hidden sort values can make two otherwise equal DISTINCT projections
-    # different inside a slice. A local limit could discard the next value.
-    prefix = page.prefix unless distinct? || page.overlapping?
+    prefix = page.prefix
     each_in_chunk do |chunk|
       chunk.offset!(nil)
       chunk.limit!(prefix.try(&.to_i64))
       collected = yield chunk
-      break if prefix && page.list_of_columns.empty? && !distinct? && collected >= prefix
+      break if prefix && page.list_of_columns.empty? && collected >= prefix
     end
   end
 
   protected def chunked_select : Array(Model)
+    return database_chunk_query.select_single if database_chunk_read?
     page = chunk_page
     rows = [] of Model
     each_read_chunk(page) do |chunk|
       rows.concat(read_chunk_records(chunk, page))
       rows.size.to_u32
     end
-    page.finish(rows, distinct?) { |record| {record.to_h, record.extra_attributes} }
+    page.finish(rows)
   end
 
   # Keep hidden sort keys outside the column plan. A projected record keeps
@@ -257,7 +283,7 @@ class Grant::Query::Builder(Model)
     fields = page.list_of_columns
     return chunk.select_single if fields.empty?
     if select_columns || fields.any?(&.includes?('.'))
-      chunk.select_columns = page.projection(select_columns || Model.fields)
+      chunk.select_columns = (select_columns || Model.fields) + fields
       restrictions = chunk.association_restrictions
       records = chunk.assembler.select.run_with_order_keys(fields.size.to_u32, page.list_of_keys)
       records.each(&.strict_loading!) if strict_loading?
@@ -272,9 +298,8 @@ class Grant::Query::Builder(Model)
   end
 
   protected def chunked_count : Int64
+    return database_chunk_query.count_single if database_chunk_read?
     return 0_i64 if @limit == 0
-    return chunked_select.size.to_i64 if distinct?
-    return chunked_ids.size.to_i64 if overlapping_chunks?
     page = ChunkPage.new([] of Grant::Query::OrderSupport::Term, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
     total = 0_u64
     each_in_chunk do |chunk|
@@ -289,8 +314,11 @@ class Grant::Query::Builder(Model)
   end
 
   protected def chunked_pluck(field_names : Array(String)) : Array(Array(Grant::Columns::Type))
+    if database_chunk_read? || field_names.any? { |field| !Grant::Query::SqlExpression.identifier?(field) }
+      return database_chunk_query.pluck_single(field_names)
+    end
     page = chunk_page
-    projection = page.projection(field_names)
+    projection = field_names + page.list_of_columns
     rows = [] of Array(Grant::Columns::Type)
     each_read_chunk(page) do |chunk|
       chunk.pluck_single(projection).each do |row|
@@ -299,7 +327,7 @@ class Grant::Query::Builder(Model)
       end
       rows.size.to_u32
     end
-    page.finish(rows, distinct?) { |row| row }
+    page.finish(rows)
   end
 
   private def compare_values(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32

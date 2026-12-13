@@ -13,6 +13,12 @@ end
 
 # Keep the actual builders alive across callbacks to expose slice reuse.
 private class ChunkProbe < Grant::Query::Builder(ChunkedReadItem)
+  def partition_binds : Array(Grant::Columns::Type)
+    statement = database_chunk_query.assembler
+    statement.select
+    statement.numbered_parameters
+  end
+
   def visit(& : Grant::Query::Builder(ChunkedReadItem) ->) : Nil
     each_in_chunk { |chunk| yield chunk }
   end
@@ -336,9 +342,14 @@ describe Grant::Query::Builder do
       rows = plain.in_chunks(of: 1).select
       rows.map(&.id!).should eq(plain.select.map(&.id!))
       rows.first.should be_a(MemberPersona)
-      rows.first.name.should be_nil
+      rows.first.read_attribute("name").should be_nil
+      by_key = Persona.where(id: [first.id!, second.id!]).order(id: :desc).select(:name, :type).in_chunks(of: 1)
+      projected = by_key.select
+      projected.map(&.name).should eq(["Ant", "Zebra"])
+      projected.first.should be_a(MemberPersona)
+      projected.each(&.id.should(be_nil))
       rows.last.should be_a(AdminPersona)
-      rows.last.name.should be_nil
+      rows.last.read_attribute("name").should be_nil
     end
 
     it "keeps an unselected ordering field out of a subclass" do
@@ -348,7 +359,10 @@ describe Grant::Query::Builder do
       plain = AdminPersona.where(id: [first.id!, second.id!]).order(:name).select(:id, :type)
       rows = plain.in_chunks(of: 1).select
       rows.map(&.id!).should eq(plain.select.map(&.id!))
-      rows.first.name.should be_nil
+      rows.first.read_attribute("name").should be_nil
+      projected = AdminPersona.where(id: [first.id!, second.id!]).order(id: :desc).select(:name, :type).in_chunks(of: 1).select
+      projected.map(&.name).should eq(["Ant", "Zebra"])
+      projected.each(&.id.should(be_nil))
     end
   end
 
@@ -390,6 +404,31 @@ describe Grant::Query::Builder do
   end
 
   describe "database comparison and grouping" do
+    it "accepts the adapter bind ceiling and rejects one extra surrounding predicate" do
+      limit = ChunkedReadItem.adapter.bulk_bind_limit
+      keys = Array(Int64).new(limit, &.to_i64)
+      probe = ChunkProbe.new(ordered_items.db_type)
+      probe.where!(id: keys)
+      query = probe.in_chunks(of: 1000)
+      query.partition_binds.should eq(keys)
+      query.where!(:score, :gt, 0_i64)
+      expect_raises(ArgumentError, /exceeds the adapter limit/) { query.partition_binds }
+      keys << limit.to_i64
+      overflow = ChunkProbe.new(ordered_items.db_type)
+      overflow.where!(id: keys)
+      expect_raises(ArgumentError, /exceeds the adapter limit/) { overflow.in_chunks(of: 1000).partition_binds }
+    end
+
+    it "keeps binds in order across an odd number of levels" do
+      probe = ChunkProbe.new(ordered_items.db_type)
+      probe.where!(:id, :gt, 0_i64)
+      probe.where!(id: [5_i64, 1_i64, 4_i64, 2_i64, 3_i64])
+      probe.where!(:score, :lt, 60_i64)
+      query = probe.in_chunks(of: 1)
+      query.partition_binds.should eq([0_i64, 5_i64, 1_i64, 4_i64, 2_i64, 3_i64, 60_i64])
+      query.order(:label).order(:id).ids.should eq(probe.order(:label).order(:id).ids)
+    end
+
     it "counts the distinct projection in SQL without instantiating records" do
       plain = ordered_items.reorder(:label).select(:label).distinct.offset(1).limit(2)
       expected = plain.count
