@@ -7,7 +7,7 @@ require "./builder"
 module Grant::Query::EagerLoadJoinPlanner
   alias Clause = Grant::Query::JoinSupport::Clause
 
-  # collar: none, Builder#eager_load! plans a polymorphic join. See polymorphic_spec.cr.
+  # collar: none, Builder#eager_load! plans a polymorphic join. See polymorphic_preload_spec.cr.
   def self.polymorphic_as(owner_model : Grant::Base.class, reflection : Grant::Reflection) : Clause?
     target_model = reflection.klass
     type_column = reflection.foreign_type

@@ -155,7 +155,7 @@ describe "polymorphic association preloading" do
     it "eager_loads through a join on the key and the stored type" do
       post = PpPost.create!(title: "post")
       photo = PpPhoto.create!(caption: "photo")
-      PpComment.create!(body: "hit", commentable_id: post.id, commentable_type: "PpPost")
+      matching_comment = PpComment.create!(body: "hit", commentable_id: post.id, commentable_type: "PpPost")
       PpComment.create!(body: "miss", commentable_id: post.id, commentable_type: "PpPost")
       PpComment.create!(body: "hit", commentable_id: photo.id, commentable_type: "PpPhoto")
 
@@ -165,7 +165,11 @@ describe "polymorphic association preloading" do
 
       posts = PpPost.eager_load(:pp_comments).where("pp_comments.body = ?", "hit").select
       posts.map(&.id).should eq([post.id])
-      posts.first.pp_comments.map(&.body).should eq(["hit"])
+      posts.first.association_loaded?(:pp_comments).should be_true
+      AssociationQueryCounter.selects do
+        posts.first.pp_comments.map(&.id).should eq([matching_comment.id])
+        posts.first.pp_comments.map(&.body).should eq(["hit"])
+      end.should eq(0)
     end
 
     it "counts and filters in SQL without loading rows" do

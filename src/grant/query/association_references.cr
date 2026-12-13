@@ -12,7 +12,7 @@ module Grant::Query::AssociationRestrictionSupport
   # Resolves which eager-loaded associations need joins and which WHERE
   # fields can safely be replayed while loading those associations.
   # collar: none, Builder#select joins referenced tables. See same_table_includes_spec.cr.
-  def self.resolve(model_name : String, includes : Array(Grant::Includes), eager_load : Array(Grant::Includes), where_fields : Array(WhereField), ensure_matching_join : Proc(String, Symbol, Bool)) : Hash(Symbol, Array(WhereField))
+  def self.resolve(model_name : String, includes : Array(Grant::Includes), eager_load : Array(Grant::Includes), where_fields : Array(WhereField), ensure_matching_join : Proc(String, Symbol, Grant::Reflection, Bool)) : Hash(Symbol, Array(WhereField))
     restrictions = {} of Symbol => Array(WhereField)
     referenced = referenced_where_tables(where_fields)
     claimed_tables = Set(String).new
@@ -46,7 +46,7 @@ module Grant::Query::AssociationRestrictionSupport
 
         # Two foreign keys can target the same table. Only the association
         # whose ON clause bound the unaliased table owns its WHERE filter.
-        next unless ensure_matching_join.call(target_table, name)
+        next unless ensure_matching_join.call(target_table, name, reflection)
         claimed_tables << target_table
         restrictions[name] = replayable ? where_fields_for_table(where_fields, target_table) : [] of WhereField
       end
@@ -107,10 +107,16 @@ class Grant::Query::Builder(Model)
     join_clauses.each { |clause| joins_by_table[clause[:table]] ||= clause }
     Grant::Query::AssociationRestrictionSupport.resolve(
       Model.name, @relation_state.includes_associations, @relation_state.eager_load_associations, @relation_state.where_fields,
-      Proc(String, Symbol, Bool).new { |table, association|
+      Proc(String, Symbol, Grant::Reflection, Bool).new { |table, association, reflection|
         if existing = joins_by_table[table]?
-          expected = Grant::Query::JoinSupport.resolve(Model, association, existing[:type])
-          expected.any? { |clause| clause[:on] == existing[:on] }
+          # Polymorphic joins also bind the owner's discriminator. Compare
+          # against the same plan that produced the eager-loading join.
+          if reflection.polymorphic_as
+            Grant::Query::EagerLoadJoinPlanner.polymorphic_as(Model, reflection) == existing
+          else
+            expected = Grant::Query::JoinSupport.resolve(Model, association, existing[:type])
+            expected.any? { |clause| clause[:on] == existing[:on] }
+          end
         else
           add_eager_load_join(association)
           true
