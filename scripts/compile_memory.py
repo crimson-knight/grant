@@ -80,7 +80,7 @@ def measure(path, mode):
         done = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=870)
         output = done.stdout + done.stderr
         if done.returncode != 0:
-            print(output[-3000:])
+            print(output[-3000:], file=sys.stderr)
             sys.exit(done.returncode)
 
         if platform.system() == "Darwin":

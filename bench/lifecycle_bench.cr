@@ -164,6 +164,9 @@ module LifecycleBench
     end
   end
 
+  BUILD_OS        = {{ flag?(:linux) ? "linux" : (flag?(:darwin) ? "darwin" : "unknown") }}
+  COMPILER_FLAVOR = {{ (env("CRYSTAL_BIN") || "").includes?("alpha") ? "crystal-alpha" : "crystal" }}
+
   struct RunResult
     include JSON::Serializable
 
@@ -172,17 +175,7 @@ module LifecycleBench
     getter iterations : Int32
     getter crystal_version : String
     getter crystal_workers : String = {{ env("CRYSTAL_WORKERS") || "" }}
-    getter platform_key : String = begin
-      {% if flag?(:linux) %}
-        system = "linux"
-      {% elsif flag?(:darwin) %}
-        system = "darwin"
-      {% else %}
-        system = "unknown"
-      {% end %}
-      flavor = {{ (env("CRYSTAL_BIN") || "").includes?("alpha") ? "crystal-alpha" : "crystal" }}
-      "#{system}-#{flavor}-#{Crystal::VERSION}"
-    end
+    getter platform_key : String = "#{BUILD_OS}-#{COMPILER_FLAVOR}-#{Crystal::VERSION}"
     getter list_of_variants : Array(VariantResult)
 
     def initialize(@label, @adapter, @iterations, @crystal_version, @list_of_variants)
