@@ -367,7 +367,7 @@
       "library/public-return-type": 1
     },
     "src/grant/association_collection.cr": {
-      "library/public-method-has-spec": 14,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 2,
       "library/unchecked-cast": 6
     },
@@ -382,7 +382,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/associations/collection_finders.cr": {
-      "library/public-method-has-spec": 23,
+      "library/public-method-has-spec": 20,
       "library/unchecked-cast": 1
     },
     "src/grant/associations/collection_relation.cr": {
@@ -664,7 +664,7 @@
       "library/public-return-type": 27
     },
     "src/grant/loaded_association_collection.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 4,
       "library/public-return-type": 7,
       "library/unchecked-cast": 1
     },
@@ -765,7 +765,7 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/query/builder.cr": {
-      "library/public-method-has-spec": 63,
+      "library/public-method-has-spec": 54,
       "library/public-return-type": 1,
       "library/typed-raise": 1,
       "library/unchecked-cast": 15
@@ -803,7 +803,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/query/finders.cr": {
-      "library/public-method-has-spec": 12
+      "library/public-method-has-spec": 8
     },
     "src/grant/query/from_and_with.cr": {
       "library/public-method-has-spec": 23,
@@ -846,7 +846,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/query/tuple_conditions.cr": {
-      "library/public-method-has-spec": 18,
+      "library/public-method-has-spec": 16,
       "library/public-return-type": 5,
       "library/unchecked-cast": 4
     },
@@ -862,7 +862,7 @@
       "library/public-return-type": 25
     },
     "src/grant/query/where_composition.cr": {
-      "library/public-method-has-spec": 24,
+      "library/public-method-has-spec": 21,
       "library/public-return-type": 1,
       "library/unchecked-cast": 4
     },
@@ -884,7 +884,7 @@
       "library/unsynchronized-class-variable": 3
     },
     "src/grant/querying.cr": {
-      "library/public-method-has-spec": 13,
+      "library/public-method-has-spec": 10,
       "library/public-return-type": 6,
       "library/unchecked-cast": 2
     },
@@ -1008,7 +1008,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/scoping.cr": {
-      "library/public-method-has-spec": 18,
+      "library/public-method-has-spec": 15,
       "library/public-return-type": 13
     },
     "src/grant/secure_password.cr": {
@@ -1091,7 +1091,7 @@
       "library/typed-raise": 2
     },
     "src/grant/sharding/sharded_query_builder.cr": {
-      "library/public-method-has-spec": 13,
+      "library/public-method-has-spec": 11,
       "library/public-return-type": 13,
       "library/typed-raise": 1,
       "library/unchecked-cast": 2
