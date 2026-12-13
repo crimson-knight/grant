@@ -1,6 +1,41 @@
-# Grant
+<a href="#install">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/hero-dark.svg">
+  <img src="docs/brand/hero-light.svg" width="100%" alt="Grant: your models, your database. Grant, the Amber crew's records keeper, holds a file in a records warehouse. Beside him a panel types a User model that extends Grant::Base and lists its email column, an email validation and an orders association.">
+</picture>
+</a>
 
-The `Grant` ORM is an Active Record pattern ORM that aims to achieve feature parity with Rails 8+.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/badges-dark.svg">
+    <img src="docs/brand/badges-light.svg" alt="Crystal 1.19 or newer, below 2.0. PostgreSQL, MySQL, SQLite. Its own SQLite engine. MIT license.">
+  </picture>
+</p>
+
+<p align="center">
+  <b>Grant is the Active Record ORM for Crystal.</b><br>
+  Define typed model columns and associations, then build queries with Crystal methods. Some checks, including unknown field names, happen at runtime. It is the ORM that <a href="https://github.com/amberframework/amber">Amber V2</a> apps use, and it works in any Crystal program.
+</p>
+
+## Install
+
+Follow the [installation guide](docs/getting-started/installation.md) for the pinned Grant dependency and database setup. Install with [Minecart](https://github.com/crimson-knight/shards) and commit the resulting `shard.lock`.
+
+The [SQLite quick start](docs/quick_start.md) walks through creating a model, saving it, and reading records back. For a complete application, [build a blog](docs/getting-started/quick-start.md).
+
+## How a query travels
+
+```mermaid
+flowchart LR
+  A["Post.where(published: false)"] --> B["Query::Builder<br/>builds the query"]
+  B -->|".to_a"| C["adapter<br/>PostgreSQL, MySQL, SQLite"]
+  C --> D[("your database")]
+  D --> E["typed Post records<br/>(Enumerable)"]
+  classDef amber fill:#FFF0D7,stroke:#A93D08,color:#211914
+  classDef store fill:#A93D08,stroke:#A93D08,color:#FFF9EF
+  class A,B,C,E amber
+  class D store
+```
 
 ## ActiveRecord compatibility
 
@@ -13,16 +48,10 @@ features.
 - **Enumerable Query Builder**: `Query::Builder` includes `Enumerable(Model)` — use `map`, `select`, `reduce`, and all standard collection methods directly on query chains without `.all`
 - **Crystal Type Safety**: Compile-time type checking eliminates many runtime errors
 - **Fiber-based Concurrency**: Native async support without callback complexity
-- **Zero-cost Abstractions**: Performance comparable to hand-written SQL
 
-Compile-memory and SQLite lifecycle performance run in CI, with enforcement
-for platforms that have measured budgets. See [Performance budgets](docs/PERFORMANCE_BUDGETS.md)
-for limits, local measurement commands, and Linux calibration status.
-
-[Amber](https://github.com/amberframework/amber) is a web framework written in
-the [Crystal](https://github.com/crystal-lang/crystal) language.
-
-This project is to provide an ORM in Crystal using the Active Record pattern.
+CI checks compile memory and eight SQLite lifecycle operations on Linux with
+Crystal Alpha. See [Performance budgets](docs/PERFORMANCE_BUDGETS.md) for
+measured limits and commands to reproduce the checks.
 
 ## Requirements
 
@@ -669,12 +698,7 @@ Each model showcases different aspects while remaining realistic examples of how
 
 ## Contributing
 
-1. Fork it ( https://github.com/crimson-knight/grant/fork )
-2. Create your feature branch (git checkout -b my-new-feature)
-3. Commit your changes (git commit -am 'Add some feature')
-4. Check that the change is amber-lsp lint clean ([CONTRIBUTING.md, Lint](CONTRIBUTING.md#lint))
-5. Push to the branch (git push origin my-new-feature)
-6. Create a new Pull Request
+Grant follows [Amber's contributor process](CONTRIBUTING.md). Discuss your plan on the issue and link it from your pull request. Every change must be [amber-lsp lint clean](CONTRIBUTING.md#lint). [Questions and help](.github/SUPPORT.md) go to Discord or Discussions, and [security problems](.github/SECURITY.md) go to private reporting.
 
 ## Running the specs
 
@@ -796,3 +820,14 @@ GRANT ALL PRIVILEGES ON grant_db.* TO 'grant'@'localhost' WITH GRANT OPTION;
 
 4. Export `.env` with `$ source ./export.sh` or `$ source .env`.
 5. `$ crystal spec`
+
+[MIT license](LICENSE)
+
+<p align="center">
+<a href="https://amberframework.org">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/amber-lockup-dark.svg">
+  <img src="docs/brand/amber-lockup-light.svg" height="64" alt="Amber Framework">
+</picture>
+</a>
+</p>
