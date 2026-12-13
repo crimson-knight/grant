@@ -42,7 +42,7 @@ crystal-alpha and Minecart), add Micrate to `shard.yml`:
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: 702e1c5b59ae18a11d4d0a853c274eab8baa758c # v0.31.1
+    commit: 4f8363ecfa22504dafa618554ec7b0a61ce9a5a3 # v0.31.2
   micrate:
     github: amberframework/micrate
     commit: b8355cfe0cbc1d8f6a4fa705c44e4165efb618a5 # v0.15.1
