@@ -88,7 +88,7 @@ module LifecycleBench
     getter name : String
     getter email : String
     getter age : Int32
-    getter active : Bool
+    getter? active : Bool
     getter score : Float64
     getter created_at : Time?
     getter updated_at : Time?
@@ -110,7 +110,7 @@ module LifecycleBench
   class StatementCounter < Log::Backend
     getter count = 0_i64
     getter list_of_recorded_statements = [] of String
-    property recording = false
+    property? recording = false
 
     def initialize
       super(:direct)
@@ -119,11 +119,11 @@ module LifecycleBench
     def write(entry : Log::Entry) : Nil
       return unless entry.message == "Executing query"
       @count += 1
-      @list_of_recorded_statements << entry.data[:query].to_s if recording
+      @list_of_recorded_statements << entry.data[:query].to_s if recording?
     end
   end
 
-  class_property trace = false
+  class_property? trace = false
 
   struct OperationResult
     include JSON::Serializable
@@ -407,7 +407,7 @@ module LifecycleBench
     counter.recording = false
     (1...warmup).each { |index| yield index }
     Log.builder.unbind("db", :debug, counter)
-    if trace
+    if trace?
       STDERR.puts "-- #{operation}"
       counter.list_of_recorded_statements.each { |statement| STDERR.puts "   #{statement}" }
     end

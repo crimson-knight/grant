@@ -48,6 +48,7 @@ end
 
 # :nodoc:
 class Grant::Query::RelationState
+  # collar: none, Builder#merge_foreign_relation! imports a different model on the same table. See the scoping specs.
   def self.from_foreign_relation(db_type : Grant::Query::DbType, other : Grant::Query::ForeignRelation) : Grant::Query::RelationState
     state = new(db_type)
     state.own_where_fields.concat(other.where_fields)

@@ -57,27 +57,6 @@ describe "advisory locks" do
     finished.receive
   end
 
-  it "times out while another holder keeps the key, then succeeds once it lets go" do
-    inside = Channel(Nil).new
-    release = Channel(Nil).new
-    finished = Channel(Nil).new
-    spawn do
-      Grant.with_advisory_lock("m03-timeout", M03Fixture.adapter) do
-        inside.send(nil)
-        release.receive
-      end
-      finished.send(nil)
-    end
-    inside.receive
-    error = expect_raises(Grant::AdvisoryLockTimeout) do
-      Grant.with_advisory_lock("m03-timeout", M03Fixture.adapter, 100.milliseconds) { }
-    end
-    error.key.should eq "m03-timeout"
-    release.send(nil)
-    finished.receive
-    Grant.with_advisory_lock("m03-timeout", M03Fixture.adapter, 1.second) { }
-  end
-
   it "releases the lock when the block raises" do
     expect_raises(Exception, /inside the lock/) do
       Grant.with_advisory_lock("m03-raise", M03Fixture.adapter) { raise "inside the lock" }
@@ -85,15 +64,42 @@ describe "advisory locks" do
     Grant.with_advisory_lock("m03-raise", M03Fixture.adapter, 200.milliseconds) { }
   end
 
-  it "lets the holder take the same key again" do
-    value = Grant.with_advisory_lock("m03-reenter", M03Fixture.adapter, 200.milliseconds) do
-      Grant.with_advisory_lock("m03-reenter", M03Fixture.adapter, 200.milliseconds) { 42 }
+  describe ".try_acquire" do
+    it "returns the block's value" do
+      Grant.with_advisory_lock("m03-value", M03Fixture.adapter) { "done" }.should eq "done"
     end
-    value.should eq 42
-  end
 
-  it "returns the block's value" do
-    Grant.with_advisory_lock("m03-value", M03Fixture.adapter) { "done" }.should eq "done"
+    context "at the boundary of reentering a held key" do
+      it "lets the holder take the same key again" do
+        value = Grant.with_advisory_lock("m03-reenter", M03Fixture.adapter, 200.milliseconds) do
+          Grant.with_advisory_lock("m03-reenter", M03Fixture.adapter, 200.milliseconds) { 42 }
+        end
+        value.should eq 42
+      end
+    end
+
+    context "just past the boundary of one holder" do
+      it "times out while another holder keeps the key, then succeeds once it lets go" do
+        inside = Channel(Nil).new
+        release = Channel(Nil).new
+        finished = Channel(Nil).new
+        spawn do
+          Grant.with_advisory_lock("m03-timeout", M03Fixture.adapter) do
+            inside.send(nil)
+            release.receive
+          end
+          finished.send(nil)
+        end
+        inside.receive
+        error = expect_raises(Grant::AdvisoryLockTimeout) do
+          Grant.with_advisory_lock("m03-timeout", M03Fixture.adapter, 100.milliseconds) { }
+        end
+        error.key.should eq "m03-timeout"
+        release.send(nil)
+        finished.receive
+        Grant.with_advisory_lock("m03-timeout", M03Fixture.adapter, 1.second) { }
+      end
+    end
   end
 
   if CURRENT_ADAPTER == "pg"

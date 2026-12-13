@@ -127,8 +127,8 @@ describe "unscope for every relation component" do
 
   describe "#merge!" do
     it "combines disjoint filters" do
-      relation = W6usNote.where(kind: "x").merge!(W6usNote.where(rank: 2))
-      titles(relation).should eq(["b"])
+      relation = W6usNote.where(kind: "x").merge!(W6usNote.where(rank: 1))
+      titles(relation).should eq(["c"])
     end
 
     context "at the boundary" do
@@ -143,8 +143,8 @@ describe "unscope for every relation component" do
         original = W6usNote.where(kind: "x")
         replacement = original.dup.merge!(W6usNote.where(kind: "y"))
         titles(replacement).should_not contain("a")
-        titles(replacement).should eq(["c"])
-        titles(original).sort.should eq(["a", "b"])
+        titles(replacement).should eq(["b"])
+        titles(original).sort.should eq(["a", "c"])
       end
     end
   end
@@ -293,13 +293,13 @@ describe "unscope for every relation component" do
 
   describe "#and!" do
     it "combines two compatible relations" do
-      combined = W6usNote.where(kind: "x").and!(W6usNote.where(rank: 2))
-      titles(combined).sort.should eq(["b"])
+      combined = W6usNote.where(kind: "x").and!(W6usNote.where(rank: 1))
+      titles(combined).sort.should eq(["c"])
     end
 
     context "at the boundary" do
       it "accepts identical window sizes" do
-        combined = W6usNote.where(kind: "x").limit(1).and!(W6usNote.where(rank: 2).limit(1))
+        combined = W6usNote.where(kind: "x").limit(1).and!(W6usNote.where(rank: 1).limit(1))
         combined.limit.should eq(1_i64)
       end
     end
@@ -307,7 +307,7 @@ describe "unscope for every relation component" do
     context "just past the boundary" do
       it "rejects unequal windows" do
         expect_raises(ArgumentError, /structurally compatible/) do
-          W6usNote.where(kind: "x").limit(1).and!(W6usNote.where(rank: 2).limit(2))
+          W6usNote.where(kind: "x").limit(1).and!(W6usNote.where(rank: 1).limit(2))
         end
       end
     end
@@ -315,12 +315,12 @@ describe "unscope for every relation component" do
 
   describe "#not!" do
     it "excludes matching rows" do
-      titles(W6usNote.all.not! { |query| query.where(kind: "x") }).should eq(["c"])
+      titles(W6usNote.all.not! { |query| query.where(kind: "x") }).should eq(["b"])
     end
 
     context "at the boundary" do
       it "negates a single matching row" do
-        titles(W6usNote.all.not! { |query| query.where(kind: "y") }).sort.should eq(["a", "b"])
+        titles(W6usNote.all.not! { |query| query.where(kind: "y") }).sort.should eq(["a", "c"])
       end
     end
 
@@ -333,7 +333,7 @@ describe "unscope for every relation component" do
 
   describe "#invert_where!" do
     it "inverts one equality" do
-      titles(W6usNote.where(kind: "x").invert_where!).should eq(["c"])
+      titles(W6usNote.where(kind: "x").invert_where!).should eq(["b"])
     end
 
     context "at the boundary" do
@@ -381,6 +381,231 @@ describe "unscope for every relation component" do
     context "just past the boundary" do
       it "refuses a missing query component" do
         expect_raises(ArgumentError, /Unknown query field/) { W6usNote.all.json_has_key!(:missing, "key") }
+      end
+    end
+  end
+
+  describe "#where_tuples!" do
+    it "matches a complete composite key" do
+      keys = [["x", 3] of Grant::Columns::Type]
+      titles(W6usNote.all.where_tuples!(["kind", "rank"], keys)).should eq(["a"])
+    end
+
+    context "at the boundary" do
+      it "accepts one column with one key" do
+        keys = [["y"] of Grant::Columns::Type]
+        titles(W6usNote.all.where_tuples!(["kind"], keys)).should eq(["b"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a tuple missing its last element" do
+        keys = [["x"] of Grant::Columns::Type]
+        expect_raises(ArgumentError, /has 1 values for 2 columns/) do
+          W6usNote.all.where_tuples!(["kind", "rank"], keys)
+        end
+      end
+    end
+  end
+
+  describe "#json_contains!" do
+    it "retains the preceding condition" do
+      W6usNote.where(rank: 3).json_contains!(:kind, {key: "x"}).where_fields.size.should eq(2)
+    end
+
+    context "at the boundary" do
+      it "records a single predicate" do
+        W6usNote.all.json_contains!(:kind, {key: "x"}).where_fields.size.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a missing column" do
+        expect_raises(ArgumentError, /Unknown query field/) { W6usNote.all.json_contains!(:absent, {key: "x"}) }
+      end
+    end
+  end
+
+  describe "#array_any!" do
+    it "builds an array predicate for PostgreSQL" do
+      query = Grant::Query::Builder(W6usNote).new(Grant::Query::DbType::Pg)
+      query.array_any!(:kind, "x").where_fields.size.should eq(1)
+    end
+
+    context "at the boundary" do
+      it "accepts a single column comparison with a nil bind" do
+        query = Grant::Query::Builder(W6usNote).new(Grant::Query::DbType::Pg)
+        query.array_any!(:kind, nil).where_fields.size.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects the predicate on SQLite before appending a condition" do
+        query = Grant::Query::Builder(W6usNote).new(Grant::Query::DbType::Sqlite)
+        expect_raises(Grant::Schema::UnsupportedOperation, /array_any need PostgreSQL/) do
+          query.array_any!(:kind, "x")
+        end
+        query.where_fields.should be_empty
+      end
+    end
+  end
+
+  describe "#optimizer_hints!" do
+    it "preserves insertion order" do
+      W6usNote.all.optimizer_hints!("A", "B").optimizer_hint_list.should eq(["A", "B"])
+    end
+
+    context "at the boundary" do
+      it "keeps only one copy of a repeated hint" do
+        W6usNote.all.optimizer_hints!("A", "A").optimizer_hint_list.should eq(["A"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "discards an empty hint after sanitizing comment delimiters" do
+        W6usNote.all.optimizer_hints!(" /* */ ").optimizer_hint_list.should be_empty
+      end
+    end
+  end
+
+  describe ".untouched?" do
+    it "starts with empty shared defaults" do
+      Grant::Query::EmptyClauses.untouched?.should be_true
+    end
+
+    context "at the boundary" do
+      it "detaches the first order term" do
+        original = W6usNote.all
+        shared = original.order_fields
+        original.order!(:rank)
+        shared.should be_empty
+        original.order_fields.map(&.[:field]).should eq(["rank"])
+        Grant::Query::EmptyClauses.untouched?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps a retained sibling isolated on a second append" do
+        original = W6usNote.order(:rank)
+        sibling = original.dup
+        held = original.order_fields
+        sibling.order!(:kind)
+        sibling.order_fields.same?(held).should be_false
+        held.map(&.[:field]).should eq(["rank"])
+        sibling.order_fields.map(&.[:field]).should eq(["rank", "kind"])
+        Grant::Query::EmptyClauses.untouched?.should be_true
+      end
+    end
+  end
+
+  describe "#drop_eager_load_joins_from" do
+    it "preserves the exact eager join in the removal plan" do
+      joins = W6usNote.left_joins(:author).join_clauses
+      notes = Grant::Query::RelationNotes.new(eager_load_joins: joins, eager_load_distinct: true)
+      plan = notes.drop_eager_load_joins_from || fail("expected an eager join")
+      plan[:join_clauses].should eq(joins)
+      plan[:distinct].should be_true
+      plan[:notes].drop_eager_load_joins_from.should be_nil
+      notes.eager_load_joins.should eq(joins)
+    end
+
+    context "at the boundary" do
+      it "clears distinct when the eager join was already present" do
+        notes = Grant::Query::RelationNotes.new(eager_load_distinct: true)
+        plan = notes.drop_eager_load_joins_from || fail("expected a distinct change")
+        plan[:join_clauses].should be_empty
+        plan[:distinct].should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil if neither joins nor distinct changed" do
+        Grant::Query::RelationNotes.new.drop_eager_load_joins_from.should be_nil
+      end
+    end
+  end
+
+  describe "#scope_attributes" do
+    it "copies literal equality values into a new record" do
+      query = W6usNote.where(kind: "x", rank: 2)
+      query.scope_attributes.should eq({"kind" => "x", "rank" => 2})
+      query.build.title.should be_nil
+      query.build.kind.should eq("x")
+    end
+
+    context "at the boundary" do
+      it "accepts the final declared column by its qualified name" do
+        query = W6usNote.where("w6us_notes.author_id": 7_i64)
+        query.scope_attributes.should eq({"author_id" => 7_i64})
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves ranges, nulls and fields from a joined table out of defaults" do
+        relation = W6usNote.joins(:author).where("w6us_authors.name": "ann").where(rank: 1..2).where(title: nil)
+        relation.scope_attributes.should be_empty
+      end
+    end
+  end
+
+  describe "#where!" do
+    it "uses the primary key of a matching association" do
+      author = W6usAuthor.where(name: "ann").first!
+      query = W6usNote.all.where!(author: author)
+      titles(query).sort.should eq(["a", "b"])
+    end
+
+    context "at the boundary" do
+      it "matches a one-element array without changing a sibling" do
+        author = W6usAuthor.where(name: "ann").first!
+        query = W6usNote.all
+        sibling = query.dup
+        query.where!(author: [author])
+        titles(query).sort.should eq(["a", "b"])
+        sibling.where_fields.should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns no records for a missing key list" do
+        W6usNote.all.where!(author: [] of W6usAuthor).select.should be_empty
+      end
+    end
+  end
+
+  describe "#merge" do
+    it "retains the ordered union of joins, groups and projections" do
+      left = W6usNote.joins(:author).group(:kind).select(:kind)
+      right = W6usNote.joins(:author).group(:kind).group(:rank).select(:rank)
+      combined = left.merge(right)
+      combined.join_clauses.size.should eq(1)
+      combined.group_fields.map(&.[:field]).should eq(["kind", "rank"])
+      combined.select_columns.should eq(["kind", "rank"])
+      left.group_fields.map(&.[:field]).should eq(["kind"])
+      left.select_columns.should eq(["kind"])
+    end
+
+    context "at the boundary" do
+      it "keeps a zero offset, lock and distinct from the incoming copy" do
+        original = W6usNote.order(:rank).limit(3).offset(1)
+        incoming = W6usNote.all.lock(true).distinct.limit(1).offset(0)
+        combined = original.merge(incoming)
+        combined.limit.should eq(1_i64)
+        combined.offset.should eq(0_i64)
+        combined.locked?.should be_true
+        combined.distinct?.should be_true
+        original.locked?.should be_false
+        original.offset.should eq(1_i64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "drops a removed join without discarding the other kind" do
+        original = W6usNote.all.joins!("prior_notes", on: "prior_notes.id = w6us_notes.id").left_joins(:author)
+        cleared = original.unscope(:left_joins)
+        cleared.join_clauses.map(&.[:table]).should eq(["prior_notes"])
+        cleared.unscope(:joins).join_clauses.should be_empty
+        original.join_clauses.size.should eq(2)
       end
     end
   end

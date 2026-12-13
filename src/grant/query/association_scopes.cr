@@ -47,6 +47,7 @@ class Grant::Query::Builder(Model)
   # apply an association scope inside a JOIN ... ON or an EXISTS subquery.
   #
   # :nodoc:
+  # collar: none, AssociationRegistry calls the generated scope renderer. See w6_joins_scope_alias_spec.cr.
   def association_scope_fragment(qualifier : String) : Grant::AssociationRegistry::ScopeFragment?
     return if @relation_state.where_fields.empty?
 

@@ -2,6 +2,7 @@
 module Grant::Query::KeyListPredicate
   # Builds `field IN (...)` for non-nil keys. Nil is represented with an
   # `IS NULL` branch; an empty list matches no rows.
+  # collar: none, Builder#where! emits empty, single and multiple key predicates. See the #where! specs.
   def self.build(field_sql : String, keys : Array(Grant::Columns::Type)) : Tuple(String, Array(Grant::Columns::Type))
     present = keys.reject(&.nil?) # ameba:disable Style/IsAFilter (reject(Nil) would narrow the element type)
     has_nil = present.size != keys.size

@@ -192,6 +192,7 @@ module Grant::Query
       raw_columns[stmt] = {field_key, equality}
     end
 
+    # collar: none, Builder#merge! and #rewhere! read generated conditions. See unscope_where_column_spec.cr.
     def raw_where_column(stmt : String) : Tuple(String, Bool)?
       if raw_columns = @raw_where_columns
         raw_columns[stmt]?
@@ -200,6 +201,7 @@ module Grant::Query
 
     # Merges another relation's WHERE fields, including the raw-clause column
     # registrations that make later rewhere/unscope operations work.
+    # collar: none, Builder#merge! merges filters from another relation. See merge_spec.cr.
     def merge_where_relation(other : RelationState, owner_table : String) : Bool
       incoming = other.where_fields
       incoming_raw_columns = {} of String => Tuple(String, Bool)
@@ -214,6 +216,7 @@ module Grant::Query
       merge_where_fields(incoming, incoming_raw_columns, owner_table)
     end
 
+    # collar: none, Builder#merge! replaces conflicting predicates. See merge_spec.cr.
     def merge_where_fields(incoming : Array(WhereField), incoming_raw_columns : Hash(String, Tuple(String, Bool))?, owner_table : String) : Bool
       return true if incoming.empty?
 
@@ -242,12 +245,14 @@ module Grant::Query
       true
     end
 
+    # collar: none, Builder#rewhere! and #unscope! remove predicates. See unscope_where_column_spec.cr.
     def remove_where_columns(columns : Set(String), owner_table : String) : Nil
       return unless @where_fields.any? { |clause| where_clause_on?(clause, columns, owner_table) }
 
       own_where_fields.reject! { |clause| where_clause_on?(clause, columns, owner_table) }
     end
 
+    # collar: none, Builder#unscope! resolves the affected columns. See unscope_where_column_spec.cr.
     private def where_clause_on?(clause : WhereField, columns : Set(String), owner_table : String) : Bool
       if column = where_clause_column(clause, owner_table)
         columns.includes?(column)
@@ -256,6 +261,7 @@ module Grant::Query
       end
     end
 
+    # collar: none, Builder#unscope! matches raw and structured predicates. See unscope_where_column_spec.cr.
     private def where_clause_column(clause : WhereField, owner_table : String) : String?
       if clause.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
         where_column_key(clause[:field], owner_table)
@@ -264,6 +270,7 @@ module Grant::Query
       end
     end
 
+    # collar: none, Builder#rewhere! normalizes qualified predicates. See rewhere_reorder_spec.cr.
     def where_column_key(field : String, owner_table : String) : String
       prefix = "#{owner_table}."
       field.starts_with?(prefix) ? field[prefix.size..] : field
@@ -287,6 +294,7 @@ module Grant::Query
       own_order_fields.concat(fields)
     end
 
+    # collar: none, Builder#order! resolves directions. See w6_merge_order_spec.cr.
     def order_direction(value : String | Symbol) : Sort
       value == "desc" || value == :desc ? Sort::Descending : Sort::Ascending
     end
@@ -314,6 +322,7 @@ module Grant::Query
     alias InField = NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type)
 
     # Validates the selected clause before logging or slicing its values.
+    # collar: none, Builder#in_chunks checks clause shape. Direct index boundaries live in large_table_toolkit_spec.cr.
     def chunk_field(index : UInt32) : Tuple(InField, Grant::Columns::SupportedArrayTypes)
       field = @where_fields[index.to_i32]? if index < @where_fields.size
       unless field.is_a?(InField) && field[:operator] == :in
@@ -329,6 +338,7 @@ module Grant::Query
     end
 
     # Gives each chunk its own list so a caller may retain an earlier slice.
+    # collar: none, Builder#select slices a validated list. See #in_chunks and #select boundary specs.
     def each_chunk_where_fields(index : UInt32, chunk_size : UInt32, work : Proc(Array(WhereField), Bool)) : Nil
       base_field, full_values = chunk_field(index)
       Grant::Logs::Query.debug do
@@ -401,6 +411,7 @@ module Grant::Query
   # :nodoc:
   module ValueComparison
     # Compares database values without rounding integers or decimals through Float64.
+    # collar: none, Builder#min, #max and #select compare chunk values. See aggregations_typed_spec.cr.
     def self.compare(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
       return 0 if left.nil? && right.nil?
       return 1 if left.nil?
@@ -1550,6 +1561,7 @@ class Grant::Query::Builder(Model)
 
   # Executes a single SELECT (no IN-chunking), applying eager loading. Used by
   # the chunked/fallback paths and directly when no chunking is needed.
+  # collar: none, The index-hint block dispatches through its argument. See #select in aggregations_typed_spec.cr.
   protected def select_single : Array(Model)
     restrictions = association_restrictions
     records = assembler.select.run
@@ -1953,6 +1965,7 @@ class Grant::Query::Builder(Model)
   end
 
   # :nodoc:
+  # collar: none, The copied builder applies the order. See #first and #last in aggregations_typed_spec.cr.
   protected def apply_ordered_finder_order(reverse : Bool) : Nil
     if @relation_state.order_fields.empty?
       direction = reverse ? Sort::Descending : Sort::Ascending

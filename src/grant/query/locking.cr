@@ -71,6 +71,7 @@ class Grant::Query::Builder(Model)
   # Takes *other*'s lock, if it has one, in place of this relation's.
   #
   # :nodoc:
+  # collar: none, The target of #copy_state_to receives the lock. See #locked? and #lock_sql specs.
   def take_lock_from!(other : Grant::Query::Builder(Model)) : Nil
     if mode = other.lock_mode
       @relation_state.lock_clause = nil

@@ -7,6 +7,7 @@ require "./builder"
 module Grant::Query::EagerLoadJoinPlanner
   alias Clause = Grant::Query::JoinSupport::Clause
 
+  # collar: none, Builder#eager_load! plans a polymorphic join. See polymorphic_spec.cr.
   def self.polymorphic_as(owner_model : Grant::Base.class, reflection : Grant::Reflection) : Clause?
     target_model = reflection.klass
     type_column = reflection.foreign_type
@@ -18,6 +19,7 @@ module Grant::Query::EagerLoadJoinPlanner
     {type: :left, table: target_model.table_name, on: on}
   end
 
+  # collar: none, Builder#eager_load! plans both through joins. See has_many_through_spec.cr.
   def self.through(owner_model : Grant::Base.class, metadata : Grant::AssociationRegistry::AssociationMeta) : Array(Clause)?
     through_name = metadata[:through]
     source_name = metadata[:source]

@@ -15,6 +15,27 @@ describe Grant::Seeds do
   before_each { m04_reset_seeds }
   after_all { m04_reset_seeds }
 
+  describe ".any_applied?" do
+    it "recognizes a recorded seed" do
+      Grant::Seeds.load_once("recorded", m04_seed_adapter) { true }
+      Grant::Seeds.any_applied?(m04_seed_adapter).should be_true
+    end
+
+    context "at the boundary" do
+      it "returns false after the final key is forgotten" do
+        Grant::Seeds.load_once("only", m04_seed_adapter) { true }
+        Grant::Seeds.forget("only", m04_seed_adapter)
+        Grant::Seeds.any_applied?(m04_seed_adapter).should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns false before the tracking table exists" do
+        Grant::Seeds.any_applied?(m04_seed_adapter).should be_false
+      end
+    end
+  end
+
   describe ".load_once" do
     it "runs the block once and records the name" do
       count = 0

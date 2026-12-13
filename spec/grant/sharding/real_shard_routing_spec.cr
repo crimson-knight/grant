@@ -35,6 +35,26 @@ describe "Sharded query routing over two real SQLite shard files" do
     S02_ROUTING_FIXTURE.tear_down
   end
 
+  describe "#select_without_routing" do
+    it "reads only the shard selected by the router" do
+      rows = S02RoutedThing.__builder.on_shard(:one).order(:id).select
+      rows.map(&.id).should eq([1_i64, 3_i64, 5_i64, 7_i64, 9_i64])
+      rows.map(&.current_shard).uniq.should eq([:one])
+    end
+
+    context "at the boundary" do
+      it "keeps the final row on a pinned shard" do
+        S02RoutedThing.__builder.on_shard(:one).order(:id).offset(4).limit(1).select.map(&.id).should eq([9_i64])
+      end
+    end
+
+    context "just past the boundary" do
+      it "cannot see a row belonging to the other shard" do
+        S02RoutedThing.__builder.on_shard(:one).where(id: 10_i64).select.should be_empty
+      end
+    end
+  end
+
   it "keeps odd ids in shard one and even ids in shard two" do
     S02_ROUTING_FIXTURE.int_values(:one, "SELECT id FROM s02_routed_things ORDER BY id").should eq [1_i64, 3_i64, 5_i64, 7_i64, 9_i64]
     S02_ROUTING_FIXTURE.int_values(:two, "SELECT id FROM s02_routed_things ORDER BY id").should eq [2_i64, 4_i64, 6_i64, 8_i64, 10_i64]

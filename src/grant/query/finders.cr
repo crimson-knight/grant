@@ -29,6 +29,7 @@ end
 
 # :nodoc:
 module Grant::Query::ScopeAttributeCollector
+  # collar: none, Builder#scope_attributes delegates default extraction. See the #scope_attributes specs.
   def self.collect_equality_attributes(fields : Array(Grant::Query::WhereField), into attrs : Hash(String, Grant::Columns::Type), owner_table : String, has_column : Proc(String, Bool)) : Nil
     fields.each do |condition|
       next unless condition.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
@@ -43,6 +44,7 @@ module Grant::Query::ScopeAttributeCollector
     end
   end
 
+  # collar: none, Builder#scope_attributes filters columns by owner. See the #scope_attributes specs.
   private def self.own_column_name(field : String, owner_table : String, has_column : Proc(String, Bool)) : String?
     unquoted = field.delete('"').delete('`')
     column = unquoted

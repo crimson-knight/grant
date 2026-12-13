@@ -11,6 +11,7 @@ module Grant::Query::AssociationRestrictionSupport
 
   # Resolves which eager-loaded associations need joins and which WHERE
   # fields can safely be replayed while loading those associations.
+  # collar: none, Builder#select joins referenced tables. See same_table_includes_spec.cr.
   def self.resolve(model_name : String, includes : Array(Grant::Includes), eager_load : Array(Grant::Includes), where_fields : Array(WhereField), has_join_for_table : Proc(String, Bool), add_eager_load_join : Proc(Symbol, Nil)) : Hash(Symbol, Array(WhereField))
     restrictions = {} of Symbol => Array(WhereField)
     referenced = referenced_where_tables(where_fields)
@@ -53,6 +54,7 @@ module Grant::Query::AssociationRestrictionSupport
   # The WHERE conditions that refer only to *table*, safe to replay on a query
   # over that table alone.
   @[TypeOnce]
+  # collar: none, Builder#select passes table filters to the loader. See same_table_includes_spec.cr.
   private def self.where_fields_for_table(where_fields : Array(WhereField), table : String) : Array(WhereField)
     where_fields.select do |field|
       qualifiers = qualifiers_of(field)
@@ -61,6 +63,7 @@ module Grant::Query::AssociationRestrictionSupport
   end
 
   @[TypeOnce]
+  # collar: none, Builder#select resolves table references. See same_table_includes_spec.cr.
   private def self.qualifiers_of(field : WhereField) : Array(String)
     qualifiers = [] of String
     if field.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
@@ -84,6 +87,7 @@ class Grant::Query::Builder(Model)
   # Joins the tables of included associations that the WHERE conditions refer
   # to (so `includes` behaves as `eager_load` there), and returns, for each
   # association loaded through a join, the conditions that mention only its table.
+  # collar: none, The index-hint block calls #select_single. See the #select and eager-loading specs.
   protected def association_restrictions : Hash(Symbol, Array(WhereField))
     return {} of Symbol => Array(WhereField) if @relation_state.includes_associations.empty? && @relation_state.eager_load_associations.empty?
 

@@ -2,6 +2,7 @@ require "./builder"
 
 # :nodoc:
 class Grant::Query::RelationState
+  # collar: none, Builder#unscope! dispatches named clauses. See w6_unscope_all_components_spec.cr.
   def unscope_component!(component : Symbol, extra : Proc(Symbol, Bool)) : Nil
     return if unscope_query_clause!(component)
     return if unscope_relation_option!(component)
@@ -10,6 +11,7 @@ class Grant::Query::RelationState
     raise ArgumentError.new("unscope: unknown component #{component.inspect}")
   end
 
+  # collar: none, Builder#unscope! clears query clauses. See w6_unscope_all_components_spec.cr.
   private def unscope_query_clause!(component : Symbol) : Bool
     case component
     when :where
@@ -47,6 +49,7 @@ class Grant::Query::RelationState
     end
   end
 
+  # collar: none, Builder#unscope! clears relation options. See w6_unscope_all_components_spec.cr.
   private def unscope_relation_option!(component : Symbol) : Bool
     case component
     when :lock
@@ -64,6 +67,7 @@ class Grant::Query::RelationState
     end
   end
 
+  # collar: none, Builder#unscope! removes one join kind. See w6_unscope_all_components_spec.cr.
   private def drop_join_clauses(left : Bool) : Nil
     return unless @join_clauses.any? { |clause| (clause[:type] == :left) == left }
 

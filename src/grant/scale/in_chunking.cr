@@ -15,6 +15,7 @@ class Grant::Query::RelationState
   # Index into the WHERE clauses of the first `:in` field whose values exceed
   # *limit*, or nil when every list fits. This check is relation-state work and
   # does not depend on the model hydrated by the builder.
+  # collar: none, Builder#in_chunks locates the first oversized list. See large_table_toolkit_spec.cr.
   def oversized_in_index(limit : UInt32) : UInt32?
     where_fields.each_with_index do |field, field_index|
       next unless field.is_a?(InField) && field[:operator] == :in

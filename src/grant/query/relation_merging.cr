@@ -4,6 +4,7 @@ require "./builder"
 # Copies the relation components that need no model-specific interpretation.
 # :nodoc:
 class Grant::Query::RelationState
+  # collar: none, Builder#merge! combines order terms. See w6_merge_order_spec.cr.
   def merge_order_fields!(other : Grant::Query::RelationState, replacing : Bool) : Nil
     if replacing
       self.order_fields = other.order_fields.dup
@@ -17,6 +18,7 @@ class Grant::Query::RelationState
     end
   end
 
+  # collar: none, Builder#merge! delegates the combined state change. See relation_components_spec.cr.
   def merge_components_from!(other : Grant::Query::RelationState, include_select : Bool = true, include_strict_loading : Bool = true) : Nil
     merge_group_fields_from!(other)
     merge_select_columns_from!(other) if include_select
@@ -28,6 +30,7 @@ class Grant::Query::RelationState
     merge_simple_flags_from!(other)
   end
 
+  # collar: none, Builder#merge! combines groups. See relation_components_spec.cr.
   private def merge_group_fields_from!(other : Grant::Query::RelationState) : Nil
     unless other.group_fields.empty?
       known = @group_fields.to_set
@@ -37,6 +40,7 @@ class Grant::Query::RelationState
     end
   end
 
+  # collar: none, Builder#merge! combines projections. See relation_components_spec.cr.
   private def merge_select_columns_from!(other : Grant::Query::RelationState) : Nil
     if other_columns = other.select_columns
       if current_columns = @select_columns
@@ -47,6 +51,7 @@ class Grant::Query::RelationState
     end
   end
 
+  # collar: none, Builder#merge! applies window precedence. See merge_spec.cr.
   private def merge_limits_and_offsets_from!(other : Grant::Query::RelationState) : Nil
     @limit = other.limit if other.limit
     @offset = other.offset if other.offset
@@ -58,6 +63,7 @@ class Grant::Query::RelationState
     own_includes_associations.concat(other.includes_associations).uniq!
   end
 
+  # collar: none, Builder#merge! inherits a lock. See relation_components_spec.cr.
   private def merge_locking_from!(other : Grant::Query::RelationState) : Nil
     if mode = other.lock_mode
       @lock_clause = nil
@@ -68,6 +74,7 @@ class Grant::Query::RelationState
     end
   end
 
+  # collar: none, Builder#merge! unifies joins. See relation_components_spec.cr.
   private def merge_join_clauses_from!(other : Grant::Query::RelationState) : Nil
     unless other.join_clauses.empty?
       known = @join_clauses.to_set
@@ -77,6 +84,7 @@ class Grant::Query::RelationState
     end
   end
 
+  # collar: none, Builder#merge! copies relation flags. See relation_components_spec.cr.
   private def merge_simple_flags_from!(other : Grant::Query::RelationState) : Nil
     @distinct = true if other.distinct?
     own_having_clauses.concat(other.having_clauses)
@@ -217,14 +225,6 @@ class Grant::Query::Builder(Model)
       @relation_state.distinct = false if removal[:distinct]
       @notes = removal[:notes]
     end
-  end
-
-  # Drops the LEFT JOIN clauses (`left: true`) or every other join clause.
-  @[TypeOnce]
-  protected def drop_join_clauses!(left : Bool) : Nil
-    return unless @relation_state.join_clauses.any? { |clause| (clause[:type] == :left) == left }
-
-    own_join_clauses.reject! { |clause| (clause[:type] == :left) == left }
   end
 
   # Components `unscope` accepts that carry relation state of their own.

@@ -14,6 +14,7 @@ module Grant::Query::AssociationConditionPlanner
 
   # Resolves an association value into the WHERE clauses and raw-column
   # bookkeeping the Builder applies to its typed relation.
+  # collar: none, Builder#where! resolves association keys. See the #where! specs.
   def self.build(join : Symbol, name : String, model_name : String,
                  reflection : Grant::Reflection, value : T,
                  field_sql : FieldSQL) : Plan forall T
@@ -75,6 +76,7 @@ module Grant::Query::AssociationConditionPlanner
     Plan.new(where_fields, raw_columns)
   end
 
+  # collar: none, Builder#where builds keys from association arguments. See the #where! specs.
   private def self.key_entries(value : T) : Array(KeyEntry) forall T
     entries = [] of KeyEntry
     if value.is_a?(Array)
