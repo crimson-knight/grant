@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../support/relation_sql_capture"
+require "../../support/statement_recorder"
 require "../sti/sti_models"
 
 class ChunkedReadItem < Grant::Base
@@ -206,10 +207,24 @@ describe Grant::Query::Builder do
     it "keeps cached projection keys paired with rows" do
       query = ordered_items.in_chunks(of: 2).select(:label).offset(1).limit(2)
       Grant.cache do
+        state = Grant::QueryCache.current? || raise "expected active cache"
+        state.hits.should eq(0)
+        state.misses.should eq(0)
         first = query.select
         first.map(&.label).should eq(["high", "middle"])
+        state.hits.should eq(0)
+        state.misses.should eq(3)
+        first.first.label = "mutated"
         query.select.map(&.label).should eq(["high", "middle"])
+        state.hits.should eq(3)
+        state.misses.should eq(3)
+        first.first.label.should eq("mutated")
         first.each(&.score.should(be_nil))
+        ChunkedReadItem.where(id: 1_i64).update_all(score: 60_i64)
+        query.select.map(&.label).should eq(["top", "high"])
+        state.hits.should eq(3)
+        state.misses.should eq(6)
+        first.first.label.should eq("mutated")
       end
     end
 
@@ -334,6 +349,112 @@ describe Grant::Query::Builder do
       rows = plain.in_chunks(of: 1).select
       rows.map(&.id!).should eq(plain.select.map(&.id!))
       rows.first.name.should be_nil
+    end
+  end
+
+  describe "global IN limits" do
+    it "validates only positive IN lists, with a local override taking precedence" do
+      original = Grant.settings.in_clause_limit
+      begin
+        plain = ChunkedReadItem.where(id: 1_i64)
+        Grant.settings.in_clause_limit = 1
+        ordered_items.should_chunk_in?.should be_true
+        Grant.settings.in_clause_limit = Int32::MAX
+        ordered_items.should_chunk_in?.should be_false
+        [0, -1].each do |invalid|
+          Grant.settings.in_clause_limit = invalid
+          plain.should_chunk_in?.should be_false
+          plain.ids.should eq([1_i64])
+          expect_raises(ArgumentError, "in_clause_limit must be positive") { ordered_items.ids }
+          ordered_items.in_chunks(of: 2).ids.should eq([5_i64, 4_i64, 3_i64, 2_i64, 1_i64])
+        end
+      ensure
+        Grant.settings.in_clause_limit = original
+      end
+    end
+  end
+
+  describe "invalid page bounds" do
+    it "rejects negative limits and offsets before executing any statement" do
+      base = ordered_items.in_chunks(of: 2)
+      StatementRecorder.statements do
+        [base.offset(-1), base.limit(-1)].each do |query|
+          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.select }
+          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.count }
+          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.ids }
+          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.pluck(:label) }
+          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.pluck_as(label: String) }
+        end
+      end.should be_empty
+    end
+  end
+
+  describe "database comparison and grouping" do
+    it "counts the distinct projection in SQL without instantiating records" do
+      plain = ordered_items.reorder(:label).select(:label).distinct.offset(1).limit(2)
+      expected = plain.count
+      instances = [] of String
+      subscription = Grant::Notifications.subscribe(Grant::Events::Instantiation) do |event|
+        instances << event.class_name
+        nil
+      end
+      begin
+        statements = capture_sql { plain.in_chunks(of: 2).count.should eq(expected) }
+        instances.should be_empty
+        statements.size.should eq(1)
+        statements.first.should contain("COUNT(*)")
+        statements.first.should contain("SELECT DISTINCT")
+        statements.first.should contain(" OR ")
+      ensure
+        subscription.unsubscribe
+      end
+    end
+
+    it "groups a shared key once before taking a page of typed tuples" do
+      plain = ordered_items.reorder(:label).group(:label).offset(2).limit(1)
+      reference = plain.pluck_as(label: String, "COUNT(*)": Int64)
+      reference.should eq([{"middle", 2_i64}])
+      plain.in_chunks(of: 2).pluck_as(label: String, "COUNT(*)": Int64).should eq(reference)
+    end
+
+    it "lets the database decide letter case across partitions" do
+      ChunkedReadItem.where(id: 1_i64).update_all(label: "Z")
+      ChunkedReadItem.where(id: 2_i64).update_all(label: "a")
+      plain = ChunkedReadItem.where(id: [1_i64, 2_i64]).order(:label).limit(1)
+      query = plain.in_chunks(of: 1)
+      query.ids.should eq(plain.ids)
+      query.select.map(&.id!).should eq(plain.select.map(&.id!))
+      query.pluck(:id).should eq(plain.pluck(:id))
+      query.pluck_as(id: Int64).should eq(plain.pluck_as(id: Int64))
+    end
+
+    {% if (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" %}
+      it "preserves the column NOCASE collation when each slice contains one value" do
+        ChunkedReadItem.adapter.open do |database|
+          database.exec("DROP TABLE chunked_read_items")
+          database.exec("CREATE TABLE chunked_read_items (id INTEGER PRIMARY KEY, score INTEGER, label TEXT COLLATE NOCASE)")
+        end
+        begin
+          ChunkedReadItem.create!(id: 1_i64, label: "Z")
+          ChunkedReadItem.create!(id: 2_i64, label: "a")
+          plain = ChunkedReadItem.where(id: [1_i64, 2_i64]).order(:label).limit(1)
+          plain.ids.should eq([2_i64])
+          plain.in_chunks(of: 1).ids.should eq(plain.ids)
+        ensure
+          ChunkedReadItem.migrator.drop_and_create
+        end
+      end
+    {% end %}
+  end
+
+  describe "repeated inputs at neighboring terminals" do
+    it "aggregates and modifies a repeated key once" do
+      query = ChunkedReadItem.where(id: [1_i64, 2_i64, 1_i64, 3_i64]).in_chunks(of: 2)
+      query.sum(:score).should eq(60_i64)
+      query.avg(:score).should eq(20.0)
+      query.update_all(score: 0_i64).should eq(3_i64)
+      query.delete_all.should eq(3_i64)
+      ordered_items.ids.should eq([5_i64, 4_i64])
     end
   end
 end
