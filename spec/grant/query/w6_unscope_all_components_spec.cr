@@ -355,7 +355,7 @@ describe "unscope for every relation component" do
 
     context "just past the boundary" do
       it "returns no rows when the negated predicate matches everything" do
-        W6usNote.all.not! { |query| query.where("rank > ?", 0) }.select.should be_empty
+        W6usNote.all.not! { |query| query.where(:rank, :gt, 0) }.select.should be_empty
       end
     end
   end
@@ -373,7 +373,7 @@ describe "unscope for every relation component" do
 
     context "just past the boundary" do
       it "returns no rows for an inverted universal predicate" do
-        W6usNote.where("rank > ?", 0).invert_where!.select.should be_empty
+        W6usNote.where(:rank, :gt, 0).invert_where!.select.should be_empty
       end
     end
   end

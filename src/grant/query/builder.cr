@@ -52,6 +52,7 @@ module Grant::Query
   class ::Grant::UnknownDatabaseType < Grant::ErrorBase
   end
 
+  # Selects the SQL dialect for statement assembly and bind placeholders.
   enum DbType
     Mysql
     Sqlite
@@ -108,17 +109,39 @@ module Grant::Query
   # therefore never allocates its (empty) ORDER, GROUP, JOIN, HAVING or
   # association lists.
   module EmptyClauses
-    WHERE_FIELDS               = [] of Grant::Query::WhereField
-    DEFAULT_SCOPE_WHERE_FIELDS = [] of Grant::Query::WhereField
-    ORDER_FIELDS               = [] of NamedTuple(field: String, direction: Grant::Query::Sort)
-    GROUP_FIELDS               = [] of NamedTuple(field: String)
-    JOIN_CLAUSES               = [] of NamedTuple(type: Symbol, table: String, on: String)
-    HAVING_CLAUSES             = [] of NamedTuple(stmt: String, value: Grant::Columns::Type)
-    INCLUDES_ASSOCIATIONS      = [] of Grant::Includes
-    PRELOAD_ASSOCIATIONS       = [] of Grant::Includes
-    EAGER_LOAD_ASSOCIATIONS    = [] of Grant::Includes
-    INDEX_HINTS                = [] of Grant::Query::IndexHint
-    OPTIMIZER_HINTS            = [] of String
+    # :nodoc:
+    alias WhereFields = Array(Grant::Query::WhereField)
+    WHERE_FIELDS = WhereFields.new
+    # :nodoc:
+    alias DefaultScopeWhereFields = Array(Grant::Query::WhereField)
+    DEFAULT_SCOPE_WHERE_FIELDS = DefaultScopeWhereFields.new
+    # :nodoc:
+    alias OrderFields = Array(NamedTuple(field: String, direction: Grant::Query::Sort))
+    ORDER_FIELDS = OrderFields.new
+    # :nodoc:
+    alias GroupFields = Array(NamedTuple(field: String))
+    GROUP_FIELDS = GroupFields.new
+    # :nodoc:
+    alias JoinClauses = Array(NamedTuple(type: Symbol, table: String, on: String))
+    JOIN_CLAUSES = JoinClauses.new
+    # :nodoc:
+    alias HavingClauses = Array(NamedTuple(stmt: String, value: Grant::Columns::Type))
+    HAVING_CLAUSES = HavingClauses.new
+    # :nodoc:
+    alias IncludesAssociations = Array(Grant::Includes)
+    INCLUDES_ASSOCIATIONS = IncludesAssociations.new
+    # :nodoc:
+    alias PreloadAssociations = Array(Grant::Includes)
+    PRELOAD_ASSOCIATIONS = PreloadAssociations.new
+    # :nodoc:
+    alias EagerLoadAssociations = Array(Grant::Includes)
+    EAGER_LOAD_ASSOCIATIONS = EagerLoadAssociations.new
+    # :nodoc:
+    alias IndexHints = Array(Grant::Query::IndexHint)
+    INDEX_HINTS = IndexHints.new
+    # :nodoc:
+    alias OptimizerHints = Array(String)
+    OPTIMIZER_HINTS = OptimizerHints.new
 
     # True while every shared list is still empty. A list that has been
     # written through the wrong path would show up here.
@@ -397,7 +420,7 @@ module Grant::Query
       # relation still shares it. Every in-place write goes through here.
       #
       # :nodoc:
-      def own_{{name}}
+      def own_{{name}} : Grant::Query::EmptyClauses::{{pair[0].camelcase.id}}
         if (@shared_arrays & {{bit}}_u16) != 0_u16
           writable = @{{name}}.class.new(@{{name}}.size + 1)
           writable.concat(@{{name}})
@@ -583,11 +606,13 @@ class Grant::Query::Builder(Model)
   end
 
   {% for name in %w[where_fields default_scope_where_fields order_fields group_fields join_clauses having_clauses includes_associations preload_associations eager_load_associations index_hints] %}
-    def own_{{name.id}}
+    # :nodoc:
+    def own_{{name.id}} : Grant::Query::EmptyClauses::{{name.camelcase.id}}
       reset_load_state
       @relation_state.own_{{name.id}}
     end
 
+    # :nodoc:
     def clear_{{name.id}} : Nil
       @relation_state.clear_{{name.id}}
       reset_load_state

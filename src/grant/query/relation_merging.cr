@@ -237,7 +237,8 @@ class Grant::Query::Builder(Model)
   protected def drop_eager_load_joins! : Nil
     if removal = notes.drop_eager_load_joins_from
       reset_load_state
-      @relation_state.own_join_clauses.reject! { |clause| removal[:join_clauses].includes?(clause) }
+      owned_joins = removal[:join_clauses].to_set
+      @relation_state.own_join_clauses.reject! { |clause| owned_joins.includes?(clause) }
       @relation_state.distinct = false if removal[:distinct]
       @notes = removal[:notes]
     end

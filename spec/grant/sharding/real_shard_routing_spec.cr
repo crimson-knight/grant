@@ -98,7 +98,7 @@ describe "Sharded query routing over two real SQLite shard files" do
     it "reads only the shard selected by the router" do
       rows = S02RoutedThing.__builder.on_shard(:one).order(:id).select
       rows.map(&.id).should eq([1_i64, 3_i64, 5_i64, 7_i64, 9_i64])
-      rows.map(&.current_shard).uniq.should eq([:one])
+      rows.map(&.current_shard).uniq!.should eq([:one])
     end
 
     context "at the boundary" do
