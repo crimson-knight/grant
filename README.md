@@ -729,6 +729,8 @@ CRYSTAL_CACHE_DIR=$PWD/.crystal-cache CURRENT_ADAPTER=mysql MYSQL_DATABASE_URL=m
 
 Both adapters check every candidate before issuing any drops. Database names must use 1–63 lowercase ASCII letters, digits or underscores. Cleanup quotes each identifier and stops for review if any candidate fails the check.
 
+If MySQL cannot verify schema grants, the harness reports the affected account and leaves its login and databases in place. Restore the admin's access to `mysql.*`, then retry `scripts/shared_server_specs.rb cleanup <name> --adapter mysql`. A failed drop returns status 3 from `cleanup` or `sweep`. If the initial sweep fails, `run` returns 3 before starting the command. Repeating a completed cleanup reports `nothing to drop`.
+
 It reads an admin login per server from the environment, set from the AgentC Secret Broker or CI secrets and never from a file in the repository:
 
 - `GRANT_PG_ADMIN_URL=postgres://USER:PASSWORD@HOST:5432/postgres`: a role with `CREATEROLE` and `CREATEDB`.

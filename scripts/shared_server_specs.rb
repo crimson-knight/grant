@@ -184,12 +184,12 @@ module SharedServerSpecs
       query_values(logins_sql).select { |name| SharedServerSpecs.run_of(name) == name }.uniq.sort
     end
 
-    # Check the entire catalog result before writing
-    # so a rejected identifier leaves the login available for recovery.
+    # Check the entire catalog before writing. Return nil for a missing run
+    # and an empty array when only the login needed removal.
     def drop(name)
       SharedServerSpecs.check_run_name(name)
-      databases = query_values(databases_sql(name)).uniq
-      return [] if databases.empty? && !list_of_runs.include?(name)
+      databases = databases_for(name).uniq
+      return nil if databases.empty? && !list_of_runs.include?(name)
 
       unsafe = databases.reject do |database|
         database.bytesize <= MAX_DATABASE_NAME_LENGTH && /\A[a-z0-9_]+\z/.match?(database)
@@ -206,10 +206,15 @@ module SharedServerSpecs
     private
 
     def run_sql(sql)
-      output, error, status = Open3.capture3(environment, *client_command, stdin_data: sql)
-      raise Error, "#{adapter}: #{error.strip}" unless status.success?
+      command = client_command
+      output, error, status = Open3.capture3(environment, *command, stdin_data: sql)
+      return output if status.success?
+      raise Error, "#{adapter}: #{error.strip}" unless error.strip.empty?
 
-      output
+      reason = status.exitstatus ? "exited with status #{status.exitstatus}" : "received signal #{status.termsig}"
+      detail = output.strip
+      message = "#{adapter}: #{command.first} #{reason}"
+      raise Error, detail.empty? ? message : "#{message}: #{detail}"
     end
 
     def query(sql)
@@ -218,7 +223,8 @@ module SharedServerSpecs
 
     # psql -0 delimits records with NUL. mysql -B escapes embedded newlines.
     def query_values(sql)
-      query(sql).split(adapter == 'pg' ? "\0" : "\n")
+      separator = adapter == 'pg' ? "\0" : "\n"
+      query(sql).each_line(separator).map { |row| row.delete_suffix(separator) }
     end
   end
 
@@ -243,8 +249,8 @@ module SharedServerSpecs
 
     private
 
-    def databases_sql(name)
-      <<~SQL
+    def databases_for(name)
+      query_values(<<~SQL)
         SELECT d.datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
         WHERE r.rolname = #{SharedServerSpecs.sql_literal(name)};
       SQL
@@ -328,10 +334,13 @@ module SharedServerSpecs
     # Accept exact schema grants (including escaped underscores) and only
     # the wildcard issued by create. Accounts from before the snapshot was
     # recorded can only establish their original, run-prefixed scope.
-    def databases_sql(name)
+    def databases_for(name)
       wildcard = "#{name.gsub('_', '\\_')}\\_%"
       prefix_match = "CAST(LEFT(s.schema_name, #{name.length + 1}) AS BINARY) = #{SharedServerSpecs.sql_literal("#{name}_")}"
-      <<~SQL
+      # schema_privileges can silently hide other users' grants. Check access
+      # to the underlying table in the same session, without adding result rows.
+      query_values(<<~SQL)
+        SELECT 1 FROM mysql.db LIMIT 0;
         SELECT DISTINCT s.schema_name FROM information_schema.schemata s
         JOIN (#{grants_sql(name)}) p
           ON CAST(p.table_schema AS BINARY) IN (s.schema_name, REPLACE(s.schema_name, '_', CONCAT(CHAR(92), '_')))
@@ -343,6 +352,8 @@ module SharedServerSpecs
           CAST(s.schema_name AS BINARY) = u.user OR #{prefix_match}
         );
       SQL
+    rescue Error => e
+      raise Error, "cannot verify schema grants for '#{name}'@'%': #{e.message}"
     end
 
     def drop_databases_sql(_name, databases)
@@ -403,23 +414,35 @@ module SharedServerSpecs
     warn "shared_server_specs: #{message}"
   end
 
-  # Drops each of our runs older than *max_age*; a run that cannot be dropped is reported and skipped.
+  # A login alone is still a successful drop. Only a missing run is a no-op.
+  def self.drop_run(server, name, action)
+    dropped = server.drop(name)
+    if dropped
+      say "#{server.adapter}: #{action} #{name} (databases: #{dropped.empty? ? 'none' : dropped.join(', ')})"
+    else
+      say "#{server.adapter}: nothing to drop for #{name}"
+    end
+  end
+  private_class_method :drop_run
+
+  # Try every stale run and report whether all drops succeeded.
   def self.sweep(servers, max_age, now = Time.now)
+    success = true
     servers.each do |server|
       server.list_of_runs.select { |run| stale?(run, now, max_age) }.each do |run|
-        dropped = server.drop(run)
-        say "#{server.adapter}: swept #{run} (databases: #{dropped.empty? ? 'none' : dropped.join(', ')})"
+        drop_run(server, run, 'swept')
       rescue Error => e
         say "#{server.adapter}: could not sweep #{run}: #{e.message}"
+        success = false
       end
     end
+    success
   end
 
   # Drops run *name* on every server; returns the servers where something was left.
   def self.cleanup(servers, name)
     servers.reject do |server|
-      dropped = server.drop(name)
-      say "#{server.adapter}: dropped #{name} (databases: #{dropped.empty? ? 'none' : dropped.join(', ')})"
+      drop_run(server, name, 'dropped')
       !server.list_of_runs.include?(name)
     rescue Error => e
       say "#{server.adapter}: cleanup of #{name} failed: #{e.message}"
@@ -466,7 +489,8 @@ module SharedServerSpecs
   end
 
   def self.run(servers, command, max_age, name: nil)
-    sweep(servers, max_age)
+    return 3 unless sweep(servers, max_age)
+
     job_id = ENV.fetch('POOL_JOB_ID', nil)
     name = check_run_name(name || run_name(job_id, Time.now))
     label = job_label(job_id)
@@ -559,8 +583,7 @@ module SharedServerSpecs
 
       cleanup(servers, name).empty? ? 0 : 3
     when 'sweep'
-      sweep(servers, max_age)
-      0
+      sweep(servers, max_age) ? 0 : 3
     when 'list'
       servers.each { |server| server.list_of_runs.each { |run| puts "#{server.adapter} #{run}" } }
       0
