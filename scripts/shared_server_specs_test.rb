@@ -144,23 +144,26 @@ end
 # create a database whose name starts like one of our runs. These servers
 # record every statement instead of running it.
 module RecordingServer
-  attr_reader :list_of_sql
+  attr_reader :list_of_sql, :writes
 
   def initialize(adapter, url, rows)
     super(adapter, url)
     @rows = rows
     @list_of_sql = []
+    @writes = []
   end
 
   private
 
   def query(sql)
     @list_of_sql << sql
-    @rows.join("\n")
+    @rows.join(adapter == 'pg' ? "\0" : "\n")
   end
 
   def run_sql(sql)
     @list_of_sql << sql
+    @writes << sql
+    @rows = [] if sql.match?(/DROP (ROLE|USER) IF EXISTS/)
     ''
   end
 end
@@ -173,6 +176,105 @@ class RecordingMysqlServer < SharedServerSpecs::MysqlServer
   include RecordingServer
 end
 
+class SharedServerSpecsOwnershipTest < Minitest::Test
+  RUN = SharedServerSpecs.run_name('job', Time.at(1_796_000_000), 'abc123')
+  FOREIGN = 'grant_w5_m04_t_56ab997c'
+
+  def test_postgres_drops_every_owned_database_before_owned_objects_and_the_role
+    server = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [FOREIGN, RUN])
+    assert_equal [FOREIGN, RUN], server.drop(RUN)
+    assert_equal <<~SQL.strip, server.writes.join("\n").strip
+      SET ROLE "#{RUN}";
+      DROP DATABASE IF EXISTS "#{FOREIGN}" WITH (FORCE);
+      DROP DATABASE IF EXISTS "#{RUN}" WITH (FORCE);
+      RESET ROLE;
+      DROP OWNED BY "#{RUN}";
+      DROP ROLE IF EXISTS "#{RUN}";
+    SQL
+  end
+
+  def test_postgres_filters_the_catalog_by_owner_only
+    server = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [RUN])
+    server.drop(RUN)
+    sql = server.list_of_sql.first
+    assert_match(/JOIN pg_roles r ON r\.oid = d\.datdba/i, sql)
+    assert_match(/WHERE r\.rolname = '#{RUN}'\s*;\s*\z/i, sql)
+    refute_match(/starts_with|\bOR\b/i, sql)
+  end
+
+  def test_mysql_requires_schema_creation_grants_for_the_exact_run_account
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [RUN, "#{RUN}_extra", FOREIGN, FOREIGN])
+    assert_equal [RUN, "#{RUN}_extra", FOREIGN], server.drop(RUN)
+    sql = server.list_of_sql.first
+    assert_match(/information_schema\.schema_privileges/i, sql)
+    assert_includes sql, SharedServerSpecs.sql_literal("'#{RUN}'@'%'")
+    assert_includes sql, "'CREATE'"
+    assert_includes sql, SharedServerSpecs.sql_literal("#{RUN.gsub('_', '\\_')}\\_%")
+    assert_includes sql, '$.existing_schemas'
+    assert_equal <<~SQL.strip, server.writes.join("\n").strip
+      DROP DATABASE IF EXISTS `#{RUN}`;
+      DROP DATABASE IF EXISTS `#{RUN}_extra`;
+      DROP DATABASE IF EXISTS `#{FOREIGN}`;
+      DROP USER IF EXISTS '#{RUN}'@'%';
+    SQL
+  end
+
+  def test_mysql_remembers_preexisting_schemas_across_a_kill
+    digest = Digest::SHA256.hexdigest(FOREIGN)
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [digest])
+    server.create(RUN, 'pw', 'test') {}
+    assert_match(/SHA2\(schema_name, 256\).*information_schema.schemata/i, server.list_of_sql.first)
+    assert_includes server.writes.first, %("existing_schemas":["#{digest}"])
+    assert_includes server.writes.first, %("comment":"test")
+    assert_match(/CREATE DATABASE/, server.writes.last)
+  end
+
+  def test_mysql_refuses_to_claim_an_existing_database_with_the_run_name
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [Digest::SHA256.hexdigest(RUN)])
+    assert_raises(SharedServerSpecs::Error) { server.create(RUN, 'pw', 'test') { flunk 'claimed' } }
+    assert_empty server.writes
+  end
+
+  def test_mysql_checks_grant_visibility_before_creating_a_database
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [])
+    error = assert_raises(SharedServerSpecs::Error) { server.create(RUN, 'pw', 'test') {} }
+    assert_includes error.message, 'cannot verify schema grants'
+    refute_includes server.writes.join, 'CREATE DATABASE'
+  end
+
+  def test_one_and_63_byte_database_names_are_quoted
+    names = ['a', 'z' * 63]
+    pg = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', names)
+    mysql = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', names)
+    [pg, mysql].each { |server| assert_equal names, server.drop(RUN) }
+    names.each do |name|
+      assert_includes pg.writes.join, %(DROP DATABASE IF EXISTS "#{name}" WITH (FORCE);)
+      assert_includes mysql.writes.join, "DROP DATABASE IF EXISTS `#{name}`;"
+    end
+  end
+
+  def test_a_second_cleanup_only_reads_the_catalog
+    [RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [RUN]),
+     RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [RUN])].each do |server|
+      capture_io { assert_empty SharedServerSpecs.cleanup([server], RUN) }
+      refute_empty server.writes
+      server.writes.clear
+      capture_io { assert_empty SharedServerSpecs.cleanup([server], RUN) }
+      assert_empty server.writes
+    end
+  end
+
+  def test_a_login_without_databases_still_needs_cleanup
+    [RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', []),
+     RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [])].each do |server|
+      server.stub(:list_of_runs, [RUN]) do
+        assert_empty server.drop(RUN)
+        assert_match(/DROP (ROLE|USER) IF EXISTS/, server.writes.fetch(0))
+      end
+    end
+  end
+end
+
 class SharedServerSpecsHostileNameTest < Minitest::Test
   RUN = SharedServerSpecs.run_name('job', Time.at(1_796_000_000), 'abc123')
   HOSTILE = [%(#{RUN}_x" WITH (FORCE); DROP ROLE victim; --), "#{RUN}_x`; DROP USER victim; --", "#{RUN}_X"].freeze
@@ -182,17 +284,29 @@ class SharedServerSpecsHostileNameTest < Minitest::Test
      RecordingMysqlServer.new('mysql', 'mysql://a@127.0.0.1:1', ["#{RUN}_extra", *HOSTILE])]
   end
 
-  def test_a_hostile_name_read_back_is_left_out_of_every_drop_statement
+  def test_a_hostile_name_read_back_stops_cleanup_before_any_drop_statement
     servers.each do |server|
-      _, err = capture_io { server.drop(RUN) }
-      statements = server.list_of_sql.last
+      _, err = capture_io { assert_raises(SharedServerSpecs::Error) { server.drop(RUN) } }
+      assert_empty server.writes
       HOSTILE.each do |hostile|
-        refute_includes statements, hostile
-        assert_includes err, "#{server.adapter}: left #{hostile.inspect} alone: not a database of #{RUN}"
+        refute_includes server.list_of_sql.join, hostile
+        assert_includes err, "#{server.adapter}: left #{hostile.inspect} alone: unsafe database identifier"
       end
-      assert_includes statements, "#{RUN}_extra"
-      refute_match(/victim/, statements)
+      refute_match(/victim/, server.list_of_sql.join)
     end
+  end
+
+  def test_catalog_identifiers_are_checked_without_trimming_or_splitting_a_name
+    [" #{RUN}_extra", "#{RUN}_extra ", 'a' * 64, 'other"db', 'other`db'].each do |bad|
+      [RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [bad]),
+       RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [bad])].each do |server|
+        capture_io { assert_raises(SharedServerSpecs::Error) { server.drop(RUN) } }
+        assert_empty server.writes
+      end
+    end
+    server = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', ["#{RUN}_extra\nother"])
+    capture_io { assert_raises(SharedServerSpecs::Error) { server.drop(RUN) } }
+    assert_empty server.writes
   end
 
   def test_a_hostile_run_name_is_refused_before_any_sql_runs
@@ -390,7 +504,7 @@ module SharedServerCleanupTests
           else
             'SELECT schema_name FROM information_schema.schemata UNION SELECT user FROM mysql.user;'
           end
-    @server.send(:query, sql).lines.map(&:strip)
+    @server.send(:query_values, sql)
   end
 
   # Old, look-alike names that are not of the run form; the admin can create
@@ -415,6 +529,26 @@ class SharedServerPostgresCleanupTest < Minitest::Test
   def adapter
     'pg'
   end
+
+  def test_cleanup_drops_a_foreign_name_and_keeps_a_prefixed_database_owned_by_the_admin
+    name = SharedServerSpecs.run_name('owner', Time.now)
+    foreign = "grant_w5_m04_t_#{SecureRandom.hex(4)}"
+    neighbor = "#{name}_neighbor"
+    created = false
+    @server.create(name, SecureRandom.hex(24), 'test') { created = true }
+    @server.send(:run_sql, %(CREATE DATABASE "#{foreign}" OWNER "#{name}";))
+    @server.send(:run_sql, %(CREATE DATABASE "#{neighbor}";))
+    made_neighbor = true
+    @server.send(:run_sql, %(GRANT CONNECT ON DATABASE "#{neighbor}" TO "#{name}";))
+    2.times do
+      output, status = Open3.capture2e(*harness('cleanup', name))
+      assert_equal 0, status.exitstatus, output
+      assert_equal [neighbor], names_on_server & [name, foreign, neighbor]
+    end
+  ensure
+    @server.send(:run_sql, %(DROP DATABASE IF EXISTS "#{neighbor}";)) if made_neighbor
+    @server.drop(name) if created
+  end
 end
 
 class SharedServerMysqlCleanupTest < Minitest::Test
@@ -422,5 +556,30 @@ class SharedServerMysqlCleanupTest < Minitest::Test
 
   def adapter
     'mysql'
+  end
+
+  def test_cleanup_keeps_preexisting_schemas_and_drops_a_new_one_with_an_explicit_grant
+    name = SharedServerSpecs.run_name('owner', Time.now)
+    password = SecureRandom.hex(24)
+    foreign = "grant_spec_foreign_#{SecureRandom.hex(4)}"
+    neighbor = "#{name}_neighbor"
+    @server.send(:run_sql, "CREATE DATABASE `#{neighbor}`;")
+    made_neighbor = true
+    created = false
+    @server.create(name, password, 'test') { created = true }
+    grant = SharedServerSpecs.mysql_identifier(foreign.gsub('_', '\\_'))
+    @server.send(:run_sql, "GRANT ALL PRIVILEGES ON #{grant}.* TO '#{name}'@'%';")
+    run = SharedServerSpecs::MysqlServer.new('mysql', @server.run_url(name, password))
+    run.send(:run_sql, "CREATE DATABASE `#{foreign}`;")
+    made_foreign = true
+    2.times do
+      output, status = Open3.capture2e(*harness('cleanup', name))
+      assert_equal 0, status.exitstatus, output
+      assert_equal [neighbor], names_on_server & [name, foreign, neighbor]
+    end
+  ensure
+    @server.send(:run_sql, "DROP DATABASE IF EXISTS `#{foreign}`;") if made_foreign
+    @server.send(:run_sql, "DROP DATABASE IF EXISTS `#{neighbor}`;") if made_neighbor
+    @server.drop(name) if created
   end
 end
