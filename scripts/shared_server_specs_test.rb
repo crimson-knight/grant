@@ -52,7 +52,7 @@ class SharedServerSpecsNamingTest < Minitest::Test
     assert_equal 'run name "grant_spec_' + SharedServerSpecs.job_part(POOL_JOB_ID) + '_0' + NOW.to_i.to_s(36) +
                  '_abc1234" is 33 characters, more than 32', error.message
     error = assert_raises(SharedServerSpecs::Error) { SharedServerSpecs.run_name(nil, Time.at(36**7), 'abc123') }
-    assert_includes error.message, 'is 33 characters, more than 32'
+    assert_equal 'run name "grant_spec_000000_10000000_abc123" is 33 characters, more than 32', error.message
   end
 
   def test_a_database_name_at_63_characters_is_ours_and_at_64_is_not
@@ -124,17 +124,17 @@ class SharedServerSpecsNamingTest < Minitest::Test
     output, status = Open3.capture2e({ 'GRANT_PG_ADMIN_URL' => 'postgres://nobody@127.0.0.1:1/postgres' },
                                      RbConfig.ruby, SCRIPT, 'cleanup', 'grant_db')
     assert_equal 2, status.exitstatus
-    assert_includes output, 'cleanup takes a run name made by this script, not "grant_db"'
+    assert_equal "shared_server_specs: cleanup takes a run name made by this script, not \"grant_db\"\n", output
   end
 
   def test_unknown_adapters_and_no_admin_login_are_refused
     output, status = Open3.capture2e({ 'GRANT_PG_ADMIN_URL' => nil, 'GRANT_MYSQL_ADMIN_URL' => nil },
                                      RbConfig.ruby, SCRIPT, 'list')
     assert_equal 2, status.exitstatus
-    assert_includes output, 'no adapter: set GRANT_PG_ADMIN_URL or GRANT_MYSQL_ADMIN_URL'
+    assert_equal "shared_server_specs: no adapter: set GRANT_PG_ADMIN_URL or GRANT_MYSQL_ADMIN_URL\n", output
     output, status = Open3.capture2e(RbConfig.ruby, SCRIPT, 'list', '--adapter', 'sqlite')
     assert_equal 2, status.exitstatus
-    assert_includes output, 'unknown adapter sqlite; use pg or mysql'
+    assert_equal "shared_server_specs: unknown adapter sqlite; use pg or mysql\n", output
   end
 
   SCRIPT = File.join(__dir__, 'shared_server_specs.rb')
@@ -144,23 +144,27 @@ end
 # create a database whose name starts like one of our runs. These servers
 # record every statement instead of running it.
 module RecordingServer
-  attr_reader :list_of_sql
+  attr_reader :list_of_sql, :writes
 
   def initialize(adapter, url, rows)
     super(adapter, url)
     @rows = rows
     @list_of_sql = []
+    @writes = []
   end
 
   private
 
   def query(sql)
     @list_of_sql << sql
-    @rows.join("\n")
+    separator = adapter == 'pg' ? "\0" : "\n"
+    @rows.map { |row| row + separator }.join
   end
 
   def run_sql(sql)
     @list_of_sql << sql
+    @writes << sql
+    @rows = [] if sql.match?(/DROP (ROLE|USER) IF EXISTS/)
     ''
   end
 end
@@ -173,6 +177,158 @@ class RecordingMysqlServer < SharedServerSpecs::MysqlServer
   include RecordingServer
 end
 
+# An admin can list accounts even when schema_privileges silently hides grants.
+class RestrictedMysqlServer < RecordingMysqlServer
+  private
+
+  def query(sql)
+    rows = super
+    raise SharedServerSpecs::Error, 'SELECT denied on mysql.db' if sql.include?('mysql.db')
+
+    sql.include?('mysql.user') ? rows : ''
+  end
+end
+
+class SharedServerSpecsOwnershipTest < Minitest::Test
+  RUN = SharedServerSpecs.run_name('job', Time.at(1_796_000_000), 'abc123')
+  FOREIGN = 'grant_w5_m04_t_56ab997c'
+
+  def test_postgres_drops_every_owned_database_before_owned_objects_and_the_role
+    server = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [FOREIGN, RUN])
+    assert_equal [FOREIGN, RUN], server.drop(RUN)
+    assert_equal <<~SQL.strip, server.writes.join("\n").strip
+      SET ROLE "#{RUN}";
+      DROP DATABASE IF EXISTS "#{FOREIGN}" WITH (FORCE);
+      DROP DATABASE IF EXISTS "#{RUN}" WITH (FORCE);
+      RESET ROLE;
+      DROP OWNED BY "#{RUN}";
+      DROP ROLE IF EXISTS "#{RUN}";
+    SQL
+  end
+
+  def test_postgres_filters_the_catalog_by_owner_only
+    server = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [RUN])
+    server.drop(RUN)
+    sql = server.list_of_sql.first
+    assert_match(/JOIN pg_roles r ON r\.oid = d\.datdba/i, sql)
+    assert_match(/WHERE r\.rolname = '#{RUN}'\s*;\s*\z/i, sql)
+    refute_match(/starts_with|\bOR\b/i, sql)
+  end
+
+  def test_mysql_requires_schema_creation_grants_for_the_exact_run_account
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [RUN, "#{RUN}_extra", FOREIGN, FOREIGN])
+    assert_equal [RUN, "#{RUN}_extra", FOREIGN], server.drop(RUN)
+    sql = server.list_of_sql.first
+    assert_match(/\ASELECT 1 FROM mysql\.db LIMIT 0;/i, sql)
+    assert_match(/information_schema\.schema_privileges/i, sql)
+    assert_includes sql, SharedServerSpecs.sql_literal("'#{RUN}'@'%'")
+    assert_includes sql, "'CREATE'"
+    assert_includes sql, SharedServerSpecs.sql_literal("#{RUN.gsub('_', '\\_')}\\_%")
+    assert_includes sql, '$.existing_schemas'
+    assert_equal <<~SQL.strip, server.writes.join("\n").strip
+      DROP DATABASE IF EXISTS `#{RUN}`;
+      DROP DATABASE IF EXISTS `#{RUN}_extra`;
+      DROP DATABASE IF EXISTS `#{FOREIGN}`;
+      DROP USER IF EXISTS '#{RUN}'@'%';
+    SQL
+  end
+
+  def test_mysql_remembers_preexisting_schemas_across_a_kill
+    digest = Digest::SHA256.hexdigest(FOREIGN)
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [digest])
+    server.create(RUN, 'pw', 'test') {}
+    assert_match(/SHA2\(schema_name, 256\).*information_schema.schemata/i, server.list_of_sql.first)
+    assert_includes server.writes.first, %("existing_schemas":["#{digest}"])
+    assert_includes server.writes.first, %("comment":"test")
+    assert_match(/CREATE DATABASE/, server.writes.last)
+  end
+
+  def test_mysql_refuses_to_claim_an_existing_database_with_the_run_name
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [Digest::SHA256.hexdigest(RUN)])
+    error = assert_raises(SharedServerSpecs::Error) { server.create(RUN, 'pw', 'test') { flunk 'claimed' } }
+    assert_equal "database #{RUN} already exists", error.message
+    assert_empty server.writes
+  end
+
+  def test_mysql_checks_grant_visibility_before_creating_a_database
+    server = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [])
+    error = assert_raises(SharedServerSpecs::Error) { server.create(RUN, 'pw', 'test') {} }
+    assert_equal "cannot verify schema grants for '#{RUN}'@'%'", error.message
+    refute_includes server.writes.join, 'CREATE DATABASE'
+  end
+
+  def test_mysql_keeps_the_login_when_schema_grants_are_hidden
+    server = RestrictedMysqlServer.new('mysql', 'mysql://a@localhost', [RUN])
+    error = assert_raises(SharedServerSpecs::Error) { server.drop(RUN) }
+    assert_equal "cannot verify schema grants for '#{RUN}'@'%': SELECT denied on mysql.db", error.message
+    assert_empty server.writes
+    assert_equal [RUN], server.list_of_runs
+  end
+
+  def test_cleanup_and_sweeps_report_hidden_grants_and_exit_nonzero
+    name = SharedServerSpecs.run_name(nil, Time.at(1), 'abc123')
+    [['cleanup', name], ['sweep'], ['run', '--', RbConfig.ruby, '-e', 'exit 0']].each do |action, *args|
+      server = RestrictedMysqlServer.new('mysql', 'mysql://a@localhost', [name])
+      _, err = capture_io do
+        SharedServerSpecs.stub(:server_for, server) do
+          assert_equal 3, SharedServerSpecs.main([action, '--adapter', 'mysql', '--older-than', '1s', *args])
+        end
+      end
+      context = action == 'cleanup' ? "cleanup of #{name} failed" : "could not sweep #{name}"
+      reason = "cannot verify schema grants for '#{name}'@'%': SELECT denied on mysql.db"
+      assert_equal "shared_server_specs: mysql: #{context}: #{reason}\n", err
+      assert_empty server.writes
+      assert_equal [name], server.list_of_runs
+    end
+  end
+
+  def test_client_failure_with_empty_stderr_names_the_command_and_exit_status
+    server = SharedServerSpecs::PostgresServer.new('pg', 'postgres://a@localhost/postgres')
+    _, _, status = Open3.capture3(RbConfig.ruby, '-e', 'exit 7')
+    ['', "client detail\n"].each do |stdout|
+      Open3.stub(:capture3, [stdout, '', status]) do
+        error = assert_raises(SharedServerSpecs::Error) { server.list_of_runs }
+        expected = stdout.empty? ? 'psql exited with status 7' : 'psql exited with status 7: client detail'
+        assert_equal "pg: #{expected}", error.message
+      end
+    end
+  end
+
+  def test_one_and_63_byte_database_names_are_quoted
+    names = ['a', 'z' * 63]
+    pg = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', names)
+    mysql = RecordingMysqlServer.new('mysql', 'mysql://a@localhost', names)
+    [pg, mysql].each { |server| assert_equal names, server.drop(RUN) }
+    names.each do |name|
+      assert_includes pg.writes.join, %(DROP DATABASE IF EXISTS "#{name}" WITH (FORCE);)
+      assert_includes mysql.writes.join, "DROP DATABASE IF EXISTS `#{name}`;"
+    end
+  end
+
+  def test_a_second_cleanup_only_reads_the_catalog
+    [RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [RUN]),
+     RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [RUN])].each do |server|
+      _, first = capture_io { assert_empty SharedServerSpecs.cleanup([server], RUN) }
+      assert_equal "shared_server_specs: #{server.adapter}: dropped #{RUN} (databases: #{RUN})\n", first
+      refute_empty server.writes
+      server.writes.clear
+      _, second = capture_io { assert_empty SharedServerSpecs.cleanup([server], RUN) }
+      assert_equal "shared_server_specs: #{server.adapter}: nothing to drop for #{RUN}\n", second
+      assert_empty server.writes
+    end
+  end
+
+  def test_a_login_without_databases_still_needs_cleanup
+    [RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', []),
+     RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [])].each do |server|
+      server.stub(:list_of_runs, [RUN]) do
+        assert_empty server.drop(RUN)
+        assert_match(/DROP (ROLE|USER) IF EXISTS/, server.writes.fetch(0))
+      end
+    end
+  end
+end
+
 class SharedServerSpecsHostileNameTest < Minitest::Test
   RUN = SharedServerSpecs.run_name('job', Time.at(1_796_000_000), 'abc123')
   HOSTILE = [%(#{RUN}_x" WITH (FORCE); DROP ROLE victim; --), "#{RUN}_x`; DROP USER victim; --", "#{RUN}_X"].freeze
@@ -182,25 +338,56 @@ class SharedServerSpecsHostileNameTest < Minitest::Test
      RecordingMysqlServer.new('mysql', 'mysql://a@127.0.0.1:1', ["#{RUN}_extra", *HOSTILE])]
   end
 
-  def test_a_hostile_name_read_back_is_left_out_of_every_drop_statement
-    servers.each do |server|
-      _, err = capture_io { server.drop(RUN) }
-      statements = server.list_of_sql.last
-      HOSTILE.each do |hostile|
-        refute_includes statements, hostile
-        assert_includes err, "#{server.adapter}: left #{hostile.inspect} alone: not a database of #{RUN}"
-      end
-      assert_includes statements, "#{RUN}_extra"
-      refute_match(/victim/, statements)
+  def assert_unsafe_database(server)
+    _, err = capture_io do
+      error = assert_raises(SharedServerSpecs::Error) { server.drop(RUN) }
+      assert_equal "unsafe database identifier for #{RUN}", error.message
     end
+    assert_empty server.writes
+    err
+  end
+
+  def test_a_hostile_name_read_back_stops_cleanup_before_any_drop_statement
+    servers.each do |server|
+      err = assert_unsafe_database(server)
+      HOSTILE.each do |hostile|
+        refute_includes server.list_of_sql.join, hostile
+        assert_includes err, "#{server.adapter}: left #{hostile.inspect} alone: unsafe database identifier"
+      end
+      refute_match(/victim/, server.list_of_sql.join)
+    end
+  end
+
+  def test_zero_byte_catalog_identifier_stops_the_entire_drop
+    [[''], [RUN, '']].each do |rows|
+      assert_unsafe_database(RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', rows))
+      assert_unsafe_database(RecordingMysqlServer.new('mysql', 'mysql://a@localhost', rows))
+    end
+  end
+
+  def test_catalog_identifiers_are_checked_without_trimming_or_splitting_a_name
+    [" #{RUN}_extra", "#{RUN}_extra ", 'a' * 64, 'other"db', 'other`db'].each do |bad|
+      [RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', [bad]),
+       RecordingMysqlServer.new('mysql', 'mysql://a@localhost', [bad])].each do |server|
+        assert_unsafe_database(server)
+      end
+    end
+    server = RecordingPostgresServer.new('pg', 'postgres://a@localhost/postgres', ["#{RUN}_extra\nother"])
+    assert_unsafe_database(server)
   end
 
   def test_a_hostile_run_name_is_refused_before_any_sql_runs
     servers.each do |server|
-      HOSTILE.each do |hostile|
+      [RUN.chop, RUN.upcase, "#{RUN}x", *HOSTILE].each do |hostile|
+        expected = if hostile.length > 32
+                     "run name #{hostile.inspect} is #{hostile.length} characters, more than 32"
+                   else
+                     "#{hostile.inspect} is not a run name made by this script"
+                   end
         error = assert_raises(SharedServerSpecs::Error) { server.drop(hostile) }
-        assert_includes error.message, hostile.inspect
-        assert_raises(SharedServerSpecs::Error) { server.create(hostile, 'pw', 'label') { flunk 'created' } }
+        assert_equal expected, error.message
+        error = assert_raises(SharedServerSpecs::Error) { server.create(hostile, 'pw', 'label') { flunk 'created' } }
+        assert_equal expected, error.message
       end
       assert_empty server.list_of_sql
     end
@@ -344,7 +531,12 @@ module SharedServerCleanupTests
       error = assert_raises(SharedServerSpecs::Error) do
         status = SharedServerSpecs.run([@server], [RbConfig.ruby, '-e', 'exit 0'], 12 * 3600, name: taken)
       end
-      assert_match(/already exists|CREATE USER failed/, error.message)
+      if adapter == 'mysql'
+        assert_equal "database #{taken} already exists", error.message
+      else
+        # psql prefixes the server's error with the input file and line number.
+        assert_equal %(role "#{taken}" already exists), error.message.split('ERROR:').last.strip
+      end
     end
     assert_nil status
     refute_includes err, "dropped #{taken}"
@@ -390,7 +582,7 @@ module SharedServerCleanupTests
           else
             'SELECT schema_name FROM information_schema.schemata UNION SELECT user FROM mysql.user;'
           end
-    @server.send(:query, sql).lines.map(&:strip)
+    @server.send(:query_values, sql)
   end
 
   # Old, look-alike names that are not of the run form; the admin can create
@@ -415,6 +607,26 @@ class SharedServerPostgresCleanupTest < Minitest::Test
   def adapter
     'pg'
   end
+
+  def test_cleanup_drops_a_foreign_name_and_keeps_a_prefixed_database_owned_by_the_admin
+    name = SharedServerSpecs.run_name('owner', Time.now)
+    foreign = "grant_w5_m04_t_#{SecureRandom.hex(4)}"
+    neighbor = "#{name}_neighbor"
+    created = false
+    @server.create(name, SecureRandom.hex(24), 'test') { created = true }
+    @server.send(:run_sql, %(CREATE DATABASE "#{foreign}" OWNER "#{name}";))
+    @server.send(:run_sql, %(CREATE DATABASE "#{neighbor}";))
+    made_neighbor = true
+    @server.send(:run_sql, %(GRANT CONNECT ON DATABASE "#{neighbor}" TO "#{name}";))
+    2.times do
+      output, status = Open3.capture2e(*harness('cleanup', name))
+      assert_equal 0, status.exitstatus, output
+      assert_equal [neighbor], names_on_server & [name, foreign, neighbor]
+    end
+  ensure
+    @server.send(:run_sql, %(DROP DATABASE IF EXISTS "#{neighbor}";)) if made_neighbor
+    @server.drop(name) if created
+  end
 end
 
 class SharedServerMysqlCleanupTest < Minitest::Test
@@ -422,5 +634,30 @@ class SharedServerMysqlCleanupTest < Minitest::Test
 
   def adapter
     'mysql'
+  end
+
+  def test_cleanup_keeps_preexisting_schemas_and_drops_a_new_one_with_an_explicit_grant
+    name = SharedServerSpecs.run_name('owner', Time.now)
+    password = SecureRandom.hex(24)
+    foreign = "grant_spec_foreign_#{SecureRandom.hex(4)}"
+    neighbor = "#{name}_neighbor"
+    @server.send(:run_sql, "CREATE DATABASE `#{neighbor}`;")
+    made_neighbor = true
+    created = false
+    @server.create(name, password, 'test') { created = true }
+    grant = SharedServerSpecs.mysql_identifier(foreign.gsub('_', '\\_'))
+    @server.send(:run_sql, "GRANT ALL PRIVILEGES ON #{grant}.* TO '#{name}'@'%';")
+    run = SharedServerSpecs::MysqlServer.new('mysql', @server.run_url(name, password))
+    run.send(:run_sql, "CREATE DATABASE `#{foreign}`;")
+    made_foreign = true
+    2.times do
+      output, status = Open3.capture2e(*harness('cleanup', name))
+      assert_equal 0, status.exitstatus, output
+      assert_equal [neighbor], names_on_server & [name, foreign, neighbor]
+    end
+  ensure
+    @server.send(:run_sql, "DROP DATABASE IF EXISTS `#{foreign}`;") if made_foreign
+    @server.send(:run_sql, "DROP DATABASE IF EXISTS `#{neighbor}`;") if made_neighbor
+    @server.drop(name) if created
   end
 end

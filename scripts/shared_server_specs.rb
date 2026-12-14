@@ -24,26 +24,24 @@
 # COMMAND with
 #   PG_DATABASE_URL / PG_REPLICA_URL, MYSQL_DATABASE_URL / MYSQL_REPLICA_URL
 #     pointing at that database as that login, and
-#   GRANT_SPEC_DATABASE_PREFIX = "<name>_", which the specs put in front of
-#     every further database they create (at most 63 characters in all).
+#   GRANT_SPEC_DATABASE_PREFIX = "<name>_", for further spec databases.
 # The run's databases (on PostgreSQL every database the login owns, on MySQL
-# every database named <name> or <name>_*) and its login are dropped when
+# schemas covered by the run account's creation grants) and its login are dropped when
 # COMMAND ends: passed, failed, or stopped by INT, TERM or HUP. COMMAND runs in
 # this script's own process group, so cluster-pool's TERM at the time limit
 # and its KILL 30 s later reach it as well. A stop signal is also passed on to
 # COMMAND, and a COMMAND still running STOP_GRACE seconds after it is killed
 # with its children, which leaves time to drop the run before the pool's KILL.
 # Before it starts, a run sweeps runs older than GRANT_SHARED_DB_MAX_AGE, which
-# is how a run stopped by KILL is cleaned up. Only names of the exact form
-# above are ever dropped, each quoted as an identifier; any other name a server
-# returns is reported and left alone.
+# is how a run stopped by KILL is cleaned up. Only exact run logins qualify.
+# Database identifiers are checked separately and quoted before use.
 #
 # Admin logins (from the AgentC Secret Broker or CI secrets, never a file in
 # the repository):
 #   GRANT_PG_ADMIN_URL     postgres://USER:PASSWORD@HOST:PORT/postgres[?params]
 #                          a role with CREATEROLE and CREATEDB
 #   GRANT_MYSQL_ADMIN_URL  mysql://USER:PASSWORD@HOST:PORT[?params]
-#                          a user with CREATE USER, SELECT on mysql.user, and
+#                          a user with CREATE USER, SELECT on mysql.*, and
 #                          ALL PRIVILEGES WITH GRANT OPTION on `grant\_spec\_%`.*
 #                          (MySQL 8.0.21 or later, for the user comment)
 # The run's URLs keep the admin URL's host, port and query parameters.
@@ -56,6 +54,7 @@
 #                            12h, longer than any spec job's time limit)
 
 require 'digest'
+require 'json'
 require 'open3'
 require 'securerandom'
 require 'tmpdir'
@@ -177,36 +176,55 @@ module SharedServerSpecs
     ADMIN_ONLY_PARAMS = %w[host socket].freeze
 
     def list_of_names
-      query(names_sql).lines.map(&:strip).select { |name| SharedServerSpecs.run_of(name) }.uniq
+      query_values(names_sql).select { |name| SharedServerSpecs.run_of(name) }.uniq
     end
 
+    # A surviving database with a similar name says nothing about the login.
     def list_of_runs
-      list_of_names.map { |name| SharedServerSpecs.run_of(name) }.uniq.sort
+      query_values(logins_sql).select { |name| SharedServerSpecs.run_of(name) == name }.uniq.sort
     end
 
-    # Drops every database of run *name*, then its login; returns the databases
-    # dropped. A name the server returns that is not of run *name*'s exact form
-    # is reported and left alone, and never goes into a statement.
+    # Check the entire catalog before writing. Return nil for a missing run
+    # and an empty array when only the login needed removal.
     def drop(name)
       SharedServerSpecs.check_run_name(name)
-      databases = query(databases_sql(name)).lines.map(&:strip).reject(&:empty?).uniq
-      ours, others = databases.partition { |database| SharedServerSpecs.run_of(database) == name }
-      others.each { |other| SharedServerSpecs.say "#{adapter}: left #{other.inspect} alone: not a database of #{name}" }
-      run_sql((ours.map { |database| drop_database_sql(database) } << drop_login_sql(name)).join("\n"))
-      ours
+      databases = databases_for(name).uniq
+      return nil if databases.empty? && !list_of_runs.include?(name)
+
+      unsafe = databases.reject do |database|
+        database.bytesize <= MAX_DATABASE_NAME_LENGTH && /\A[a-z0-9_]+\z/.match?(database)
+      end
+      unsafe.each { |other| SharedServerSpecs.say "#{adapter}: left #{other.inspect} alone: unsafe database identifier" }
+      raise Error, "unsafe database identifier for #{name}" unless unsafe.empty?
+
+      statements = drop_databases_sql(name, databases)
+      statements << drop_login_sql(name)
+      run_sql(statements.join("\n"))
+      databases
     end
 
     private
 
     def run_sql(sql)
-      output, status = Open3.capture2e(environment, *client_command, stdin_data: sql)
-      raise Error, "#{adapter}: #{output.strip}" unless status.success?
+      command = client_command
+      output, error, status = Open3.capture3(environment, *command, stdin_data: sql)
+      return output if status.success?
+      raise Error, "#{adapter}: #{error.strip}" unless error.strip.empty?
 
-      output
+      reason = status.exitstatus ? "exited with status #{status.exitstatus}" : "received signal #{status.termsig}"
+      detail = output.strip
+      message = "#{adapter}: #{command.first} #{reason}"
+      raise Error, detail.empty? ? message : "#{message}: #{detail}"
     end
 
     def query(sql)
       run_sql(sql)
+    end
+
+    # psql -0 delimits records with NUL. mysql -B escapes embedded newlines.
+    def query_values(sql)
+      separator = adapter == 'pg' ? "\0" : "\n"
+      query(sql).each_line(separator).map { |row| row.delete_suffix(separator) }
     end
   end
 
@@ -231,26 +249,36 @@ module SharedServerSpecs
 
     private
 
-    def databases_sql(name)
-      <<~SQL
-        SELECT d.datname FROM pg_database d LEFT JOIN pg_roles r ON r.oid = d.datdba
-        WHERE r.rolname = #{SharedServerSpecs.sql_literal(name)}
-           OR d.datname = #{SharedServerSpecs.sql_literal(name)}
-           OR starts_with(d.datname, #{SharedServerSpecs.sql_literal("#{name}_")});
+    def databases_for(name)
+      query_values(<<~SQL)
+        SELECT d.datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+        WHERE r.rolname = #{SharedServerSpecs.sql_literal(name)};
       SQL
     end
 
-    def drop_database_sql(database)
-      "DROP DATABASE IF EXISTS #{SharedServerSpecs.pg_identifier(database)} WITH (FORCE);"
+    # Use the owner's privileges for the drops, so a database reassigned
+    # between discovery and execution is protected even under a superuser admin.
+    def drop_databases_sql(name, databases)
+      return [] if databases.empty?
+
+      statements = ["SET ROLE #{SharedServerSpecs.pg_identifier(name)};"]
+      databases.each do |database|
+        statements << "DROP DATABASE IF EXISTS #{SharedServerSpecs.pg_identifier(database)} WITH (FORCE);"
+      end
+      statements << 'RESET ROLE;'
     end
 
     def drop_login_sql(name)
-      "DROP ROLE IF EXISTS #{SharedServerSpecs.pg_identifier(name)};"
+      role = SharedServerSpecs.pg_identifier(name)
+      "DROP OWNED BY #{role};\nDROP ROLE IF EXISTS #{role};"
+    end
+
+    def logins_sql
+      "SELECT rolname FROM pg_roles WHERE starts_with(rolname, 'grant_spec_')"
     end
 
     def names_sql
-      "SELECT rolname FROM pg_roles WHERE starts_with(rolname, 'grant_spec_') " \
-        "UNION SELECT datname FROM pg_database WHERE starts_with(datname, 'grant_spec_');"
+      "#{logins_sql} UNION SELECT datname FROM pg_database WHERE starts_with(datname, 'grant_spec_');"
     end
 
     def environment
@@ -261,51 +289,87 @@ module SharedServerSpecs
       url = @admin.dup
       url.user = nil
       url.password = nil
-      ['psql', '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-U', URI.decode_www_form_component(@admin.user.to_s),
+      ['psql', '-X', '-q', '-A', '-t', '-0', '-v', 'ON_ERROR_STOP=1', '-U', URI.decode_www_form_component(@admin.user.to_s),
        '-d', url.to_s, '-f', '-']
     end
   end
 
   class MysqlServer < Server
     # Creates the run's user (one statement), yields once the user is the run's
-    # own, then creates its database and grants. The grants name the databases
+    # own, then creates its grants and database. The grants name the databases
     # with their underscores escaped: MySQL decides whether the admin may grant
     # by matching that text against the admin's own `grant\_spec\_%` grant, and
     # an unescaped name does not match.
     def create(name, password, label)
       user = "#{SharedServerSpecs.sql_literal(SharedServerSpecs.check_run_name(name))}@'%'"
       pattern = name.gsub('_', '\\_')
+      # A later grant cannot establish that a preexisting schema was ours.
+      # Keep the baseline on the account so a sweep after KILL can use it too.
+      existing = query_values('SELECT SHA2(schema_name, 256) FROM information_schema.schemata;')
+      raise Error, "database #{name} already exists" if existing.include?(Digest::SHA256.hexdigest(name))
+
+      attributes = JSON.generate(comment: label, existing_schemas: existing)
       run_sql("CREATE USER #{user} IDENTIFIED BY #{SharedServerSpecs.sql_literal(password)} " \
-              "COMMENT #{SharedServerSpecs.sql_literal(label)};\n")
+              "ATTRIBUTE #{SharedServerSpecs.sql_literal(attributes)};\n")
       yield
       run_sql(<<~SQL)
-        CREATE DATABASE #{SharedServerSpecs.mysql_identifier(name)};
         GRANT ALL PRIVILEGES ON #{SharedServerSpecs.mysql_identifier(pattern)}.* TO #{user};
         GRANT ALL PRIVILEGES ON #{SharedServerSpecs.mysql_identifier("#{pattern}\\_%")}.* TO #{user};
       SQL
+      raise Error, "cannot verify schema grants for #{user}" if query_values(grants_sql(name)).empty?
+
+      run_sql("CREATE DATABASE #{SharedServerSpecs.mysql_identifier(name)};")
     end
 
     private
 
-    def databases_sql(name)
+    def grants_sql(name)
       <<~SQL
-        SELECT schema_name FROM information_schema.schemata
-        WHERE schema_name = #{SharedServerSpecs.sql_literal(name)}
-           OR LEFT(schema_name, #{name.length + 1}) = #{SharedServerSpecs.sql_literal("#{name}_")};
+        SELECT table_schema FROM information_schema.schema_privileges
+        WHERE CAST(grantee AS BINARY) = #{SharedServerSpecs.sql_literal("'#{name}'@'%'")}
+          AND privilege_type = 'CREATE'
       SQL
     end
 
-    def drop_database_sql(database)
-      "DROP DATABASE IF EXISTS #{SharedServerSpecs.mysql_identifier(database)};"
+    # Accept exact schema grants (including escaped underscores) and only
+    # the wildcard issued by create. Accounts from before the snapshot was
+    # recorded can only establish their original, run-prefixed scope.
+    def databases_for(name)
+      wildcard = "#{name.gsub('_', '\\_')}\\_%"
+      prefix_match = "CAST(LEFT(s.schema_name, #{name.length + 1}) AS BINARY) = #{SharedServerSpecs.sql_literal("#{name}_")}"
+      # schema_privileges can silently hide other users' grants. Check access
+      # to the underlying table in the same session, without adding result rows.
+      query_values(<<~SQL)
+        SELECT 1 FROM mysql.db LIMIT 0;
+        SELECT DISTINCT s.schema_name FROM information_schema.schemata s
+        JOIN (#{grants_sql(name)}) p
+          ON CAST(p.table_schema AS BINARY) IN (s.schema_name, REPLACE(s.schema_name, '_', CONCAT(CHAR(92), '_')))
+          OR (CAST(p.table_schema AS BINARY) = #{SharedServerSpecs.sql_literal(wildcard)} AND #{prefix_match})
+        JOIN information_schema.user_attributes u
+          ON CAST(u.user AS BINARY) = #{SharedServerSpecs.sql_literal(name)} AND u.host = '%'
+        WHERE COALESCE(
+          JSON_CONTAINS(u.attribute, JSON_QUOTE(SHA2(s.schema_name, 256)), '$.existing_schemas') = 0,
+          CAST(s.schema_name AS BINARY) = u.user OR #{prefix_match}
+        );
+      SQL
+    rescue Error => e
+      raise Error, "cannot verify schema grants for '#{name}'@'%': #{e.message}"
+    end
+
+    def drop_databases_sql(_name, databases)
+      databases.map { |database| "DROP DATABASE IF EXISTS #{SharedServerSpecs.mysql_identifier(database)};" }
     end
 
     def drop_login_sql(name)
       "DROP USER IF EXISTS #{SharedServerSpecs.sql_literal(name)}@'%';"
     end
 
+    def logins_sql
+      "SELECT user FROM mysql.user WHERE host = '%' AND LEFT(user, 11) = 'grant_spec_'"
+    end
+
     def names_sql
-      "SELECT user FROM mysql.user WHERE LEFT(user, 11) = 'grant_spec_' " \
-        "UNION SELECT schema_name FROM information_schema.schemata WHERE LEFT(schema_name, 11) = 'grant_spec_';"
+      "#{logins_sql} UNION SELECT schema_name FROM information_schema.schemata WHERE LEFT(schema_name, 11) = 'grant_spec_';"
     end
 
     def environment
@@ -350,24 +414,36 @@ module SharedServerSpecs
     warn "shared_server_specs: #{message}"
   end
 
-  # Drops each of our runs older than *max_age*; a run that cannot be dropped is reported and skipped.
+  # A login alone is still a successful drop. Only a missing run is a no-op.
+  def self.drop_run(server, name, action)
+    dropped = server.drop(name)
+    if dropped
+      say "#{server.adapter}: #{action} #{name} (databases: #{dropped.empty? ? 'none' : dropped.join(', ')})"
+    else
+      say "#{server.adapter}: nothing to drop for #{name}"
+    end
+  end
+  private_class_method :drop_run
+
+  # Try every stale run and report whether all drops succeeded.
   def self.sweep(servers, max_age, now = Time.now)
+    success = true
     servers.each do |server|
       server.list_of_runs.select { |run| stale?(run, now, max_age) }.each do |run|
-        dropped = server.drop(run)
-        say "#{server.adapter}: swept #{run} (databases: #{dropped.empty? ? 'none' : dropped.join(', ')})"
+        drop_run(server, run, 'swept')
       rescue Error => e
         say "#{server.adapter}: could not sweep #{run}: #{e.message}"
+        success = false
       end
     end
+    success
   end
 
   # Drops run *name* on every server; returns the servers where something was left.
   def self.cleanup(servers, name)
     servers.reject do |server|
-      dropped = server.drop(name)
-      say "#{server.adapter}: dropped #{name} (databases: #{dropped.empty? ? 'none' : dropped.join(', ')})"
-      server.list_of_names.none? { |left| run_of(left) == name }
+      drop_run(server, name, 'dropped')
+      !server.list_of_runs.include?(name)
     rescue Error => e
       say "#{server.adapter}: cleanup of #{name} failed: #{e.message}"
       false
@@ -413,7 +489,8 @@ module SharedServerSpecs
   end
 
   def self.run(servers, command, max_age, name: nil)
-    sweep(servers, max_age)
+    return 3 unless sweep(servers, max_age)
+
     job_id = ENV.fetch('POOL_JOB_ID', nil)
     name = check_run_name(name || run_name(job_id, Time.now))
     label = job_label(job_id)
@@ -506,8 +583,7 @@ module SharedServerSpecs
 
       cleanup(servers, name).empty? ? 0 : 3
     when 'sweep'
-      sweep(servers, max_age)
-      0
+      sweep(servers, max_age) ? 0 : 3
     when 'list'
       servers.each { |server| server.list_of_runs.each { |run| puts "#{server.adapter} #{run}" } }
       0
