@@ -50,7 +50,7 @@ module Grant::STI
     # where an unrooted `Connection` would name `Grant::Connection`. The path is
     # resolved in an escaped block so it resolves at the call site (the model),
     # the scope the caller wrote it in.
-    \{% Grant::STI::REGISTERED_TYPES[{{name}}] = ({{klass}}).resolve? ? parse_type("::#{({{klass}}).resolve}") : {{klass}} %}
+    \{% Grant::STI::REGISTERED_TYPES[{{ name }}] = ({{ klass }}).resolve? ? parse_type("::#{({{ klass }}).resolve}") : {{ klass }} %}
   end
 
   # Raised when a `type` value in the database does not map to a registered
@@ -72,7 +72,7 @@ module Grant::STI
   # registration without re-including the module.
   macro included
     # Register the root itself in the STI registry.
-    Grant::STI.register_sti_type({{@type.name.stringify}}, ::{{@type}})
+    Grant::STI.register_sti_type({{ @type.name.stringify }}, ::{{ @type }})
 
     extend Grant::STI::ClassMethods
     include Grant::STI::InstanceMethods
@@ -111,7 +111,8 @@ module Grant::STI
       true
     end
 
-    # Polymorphic loader for base-class queries.
+    # Polymorphic loader for base-class queries. A caller can restrict the
+    # plan to visible columns and then read trailing sort keys itself.
     #
     # The row carries only the root's columns (the columns shared by every
     # member of the hierarchy). We read them with the standard sequential
@@ -123,10 +124,10 @@ module Grant::STI
     #
     # Defined on the root only; subclasses get the standard reader (see the
     # `inherited` hook), so subclass queries hydrate every column.
-    def self.from_rs(result : ::DB::ResultSet) : self
+    def self.from_rs(result : ::DB::ResultSet, plan : Grant::ColumnPlan = __column_plan(result, adapter)) : self
       base = allocate_root_instance
       base.new_record = false
-      base.from_rs result
+      base.from_rs result, plan
       base.after_find if base.responds_to?(:after_find)
 
       type_col = inheritance_column
@@ -177,10 +178,10 @@ module Grant::STI
       # re-homed onto the descendant so the instance is correctly typed.
       # Descendant-only columns are not in this subclass's SELECT, so they stay
       # nil (the documented base-query limitation, applied at each level).
-      def self.from_rs(result : ::DB::ResultSet) : self
+      def self.from_rs(result : ::DB::ResultSet, plan : Grant::ColumnPlan = __column_plan(result, adapter)) : self
         model = Grant::Scoping.hydrating { new }
         model.new_record = false
-        model.from_rs result
+        model.from_rs result, plan
         model.after_find if model.responds_to?(:after_find)
 
         type_value = model.read_attribute(inheritance_column)
@@ -258,7 +259,7 @@ module Grant::STI
       {% if @type.superclass.id == "Grant::Base" %}
         self
       {% else %}
-        ::{{@type.superclass}}.sti_root
+        ::{{ @type.superclass }}.sti_root
       {% end %}
     end
 
@@ -462,11 +463,11 @@ module Grant::STI
     def self.find_sti_class_by_name(type_name : String) : Grant::Base.class | Nil
       case type_name
       {% for name, klass in REGISTERED_TYPES %}
-      when {{name}}
+      when {{ name }}
         {% if name.starts_with?("Validators::") || name.starts_with?("Spec::") %}
           nil
         {% else %}
-          {{klass}}
+          {{ klass }}
         {% end %}
       {% end %}
       else
@@ -485,14 +486,14 @@ module Grant::STI
     def self.descendant_names(class_name : String) : Array(String)
       case class_name
       {% for outer_name, outer_klass in REGISTERED_TYPES %}
-      when {{outer_name}}
+      when {{ outer_name }}
         {% descendants = [] of StringLiteral %}
         {% for inner_name, inner_klass in REGISTERED_TYPES %}
           {% if inner_klass.resolve <= outer_klass.resolve %}
             {% descendants << inner_name %}
           {% end %}
         {% end %}
-        {{descendants}} of String
+        {{ descendants }} of String
       {% end %}
       else
         [class_name]
@@ -519,15 +520,15 @@ module Grant::STI
       case klass.name
       {% for name, kl in REGISTERED_TYPES %}
       {% unless name.starts_with?("Validators::") || name.starts_with?("Spec::") %}
-      when {{name}}
-        instance = {{kl}}.new
+      when {{ name }}
+        instance = {{ kl }}.new
         instance.new_record = false
         instance._sti_type_mutable = true
         # Copy every field the subclass shares with the loaded base instance,
         # preserving nil and false. These are loaded values, so an
         # `attr_readonly` column must not trip the assignment guard.
         instance.__assigning_loaded_attributes do
-          {{kl}}.fields.each do |f|
+          {{ kl }}.fields.each do |f|
             if base.class.fields.includes?(f)
               instance.write_attribute(f, base.read_attribute(f))
             end

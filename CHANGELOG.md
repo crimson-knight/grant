@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #207 fixes ordered and projected chunked IN reads. Offset and limit now
+  refer to the merged page. When grouping, collation or duplicate elimination
+  requires the database, Grant combines bounded IN predicates in one statement
+  and rejects a bind total beyond the adapter ceiling. The global size must be
+  positive when used. `in_chunks(of:)` uses `UInt32` and accepts signed
+  inputs within 1 through 2,147,483,647. See [large tables](docs/large_tables.md#4-large-in-list-chunking).
+
 Grant moves to crystal-db 0.15.0 (#196).
 
 - `db` moves from 0.14.0 to 0.15.0. See the

@@ -212,21 +212,26 @@ plan with it. If the plans are identical, the hint isn't helping — remove it.
 `IN (?, ?, ... ×1M)` and blow the driver's bind-parameter cap
 (SQLite's `SQLITE_MAX_VARIABLE_NUMBER`, etc.). Grant transparently splits it.
 
-When `array.size > Grant.settings.in_clause_limit` (default **1000**):
+When an IN list exceeds `Grant.settings.in_clause_limit` (default **1000**),
+Grant removes repeated input values and partitions the remaining values into
+predicates of at most that size. A per-query override takes precedence.
 
-- **Reads** (`select` / `pluck` / `ids` / `count`) split the list into chunks,
-  run one query per chunk, and combine:
-  - `select` concatenates and **de-duplicates full records by primary key**.
-  - `count` **sums** chunk counts.
-  - `ids` concatenates and de-duplicates primary keys.
-  - `pluck` concatenates rows.
-- **`order` + `limit` are honored across chunks.** With an `order`, chunk results
-  are **merge-sorted in memory** to produce the correct global ordering (this
-  costs O(total rows) memory for the merged set). With a `limit` and no order,
-  collection **stops early** once enough rows are gathered.
-- **Writes** (`update_all` / `delete_all`) chunk the conditions and run N
-  statements **inside a single transaction**, returning the **summed**
-  `rows_affected`.
+- **Independent reads** run one statement per partition. A numeric order and
+  a page of `offset(10).limit(5)` require up to 15 rows from each partition.
+  Grant sorts the candidates, skips ten once and returns up to five. A
+  projected record still contains only the requested fields. The same page
+  applies to `ids`, `pluck`, `pluck_as` and `count`. Unordered reads can stop
+  as soon as the page fills. Supply an explicit unique final ordering column
+  for deterministic pages.
+- **Database-wide operations** combine the partition predicates with
+  parenthesized `OR` in one statement. This keeps adapter value conversion, text collation, grouped
+  projections, computed expressions, overlapping conditions and `DISTINCT`
+  under the database's own rules. The total binds in that statement,
+  including surrounding conditions, must fit the adapter's
+  `bulk_bind_limit`. A larger total raises `ArgumentError` before execution.
+  For larger inputs, load the keys into a table and join it.
+- **Writes** (`update_all` and `delete_all`) use a single transaction and
+  return the sum of the affected rows.
 
 Override the chunk size per query, or globally:
 
@@ -240,19 +245,20 @@ total value count, and chunk size.
 
 ### Caveats
 
-- **`count` is a sum of per-chunk counts.** Because `IN`-list chunks partition
-  the value set, a plain `COUNT(*)` over a single oversized `IN` column is not
-  double-counted. If you need a `DISTINCT` count across chunks (e.g. the rows
-  could match via overlapping conditions), prefer `ids` (which de-duplicates) and
-  count the result: `query.ids.size`.
-- Only a **single oversized `IN` list** is chunked (the documented common case).
-  Other `WHERE` conditions are replayed verbatim on every chunk.
-- `NOT IN` is **not** chunked (splitting a `NOT IN` by union would change
-  semantics); keep `NOT IN` lists under the limit.
+- The global chunk size is checked when a positive IN predicate needs it.
+  Zero or a negative size raises `ArgumentError`. The per-query size uses
+  `UInt32` from 1 through 2,147,483,647. Signed `Int32` and `Int64` inputs
+  are validated before conversion. A negative limit or offset
+  raises `ArgumentError` at the chunked read.
+- Use column orders for independent reads. Grant rejects raw ORDER expressions
+  it cannot merge. Numeric keys retain their native precision. NULL placement
+  follows the adapter default unless the query specifies `nulls:`.
+- Only the first oversized positive IN list is partitioned. Other conditions
+  remain in place. `NOT IN` uses a single predicate.
 
 ### What to expect / EXPLAIN / index
 
-Each chunk is an ordinary `IN (...)` query — `EXPLAIN` it like any other. Ensure
+Use `EXPLAIN` on the actual partition statements. Ensure
 the `IN` column is indexed (often the primary key, already indexed). The
 in-memory merge for `order` is the price of correctness across chunks; if you
 can express the filter as a range (`BETWEEN`) instead of a giant `IN`, prefer the
