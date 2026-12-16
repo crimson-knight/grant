@@ -17,6 +17,21 @@ example `001_init.sql`) now raises `Grant::Schema::InvalidMigration`; rename it
 to a 14-digit timestamp before it runs. Two files naming the same moment raise
 the same error. Crystal migration classes keep any `migration_version`.
 
+- #212 covers each chunked IN caller at the adapter's bind ceiling and one
+  past it. `delete_all` over a text, UUID or other non-integer key list
+  larger than the ceiling deletes again, one statement per partition, as it
+  did before #207. `update_all` counts its `SET` values toward the ceiling,
+  so it raises `ArgumentError` instead of sending the database more binds
+  than it accepts. The unused `in_chunks(of : Int64)` overload is removed.
+
+### Upgrading (#207, #212)
+
+- `in_chunks(of:)` takes a `UInt32` or an `Int32`. Convert an `Int64` size
+  with `to_u32` after checking it is 1 through 2,147,483,647.
+- `or!` and `not!` raise `ArgumentError` for an
+  unsupported operator, where they raised a plain `Exception` before. A
+  `rescue ArgumentError` now catches it; a `rescue Exception` still does.
+
 - #207 fixes ordered and projected chunked IN reads. Offset and limit now
   refer to the merged page. When grouping, collation or duplicate elimination
   requires the database, Grant combines bounded IN predicates in one statement

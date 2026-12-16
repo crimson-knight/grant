@@ -119,13 +119,6 @@ class Grant::Query::Builder(Model)
     in_chunks(of: size.to_u32)
   end
 
-  # Validates a size supplied by a signed 64-bit configuration source.
-  def in_chunks(of size : Int64) : self
-    raise ArgumentError.new("in_chunks size must be positive") if size <= 0
-    raise ArgumentError.new("in_chunks size exceeds 2147483647") if size > Int32::MAX
-    in_chunks(of: size.to_u32)
-  end
-
   # :nodoc:
   protected def set_in_chunk_size(size : UInt32) : Nil
     reset_load_state
@@ -185,10 +178,12 @@ class Grant::Query::Builder(Model)
 
   # A copied predicate list owns its slice, even after the next yield. Remove
   # duplicate input values before partitioning so equal projected rows from
-  # different source records keep their multiplicity.
-  protected def each_in_chunk(& : Grant::Query::Builder(Model) ->) : Nil
+  # different source records keep their multiplicity. *reserved_binds* counts
+  # binds the caller's statement adds to the combined one (an UPDATE's SET
+  # values).
+  protected def each_in_chunk(reserved_binds : UInt32 = 0_u32, & : Grant::Query::Builder(Model) ->) : Nil
     if database_predicates?
-      yield database_chunk_query
+      yield database_chunk_query(reserved_binds)
     else
       each_partition { |chunk| yield chunk }
     end
@@ -256,7 +251,9 @@ class Grant::Query::Builder(Model)
 
   # Each predicate is rendered through the ordinary adapter so qualification,
   # encryption and placeholder numbering follow the single-query path.
-  protected def database_chunk_query : Grant::Query::Builder(Model)
+  # *reserved_binds* are binds the caller's statement adds; they count toward
+  # the adapter limit.
+  protected def database_chunk_query(reserved_binds : UInt32 = 0_u32) : Grant::Query::Builder(Model)
     index = oversized_in_index
     raise ArgumentError.new("Expected an oversized IN predicate") unless index
     # The outer assembler assigns the final placeholder numbers once. Use
@@ -287,7 +284,7 @@ class Grant::Query::Builder(Model)
     copy.limit!(Int64::MAX) if @offset && !@limit
     check = copy.assembler
     check.select
-    check_chunk_binds(check.numbered_parameters.size.to_u32, maximum)
+    check_chunk_binds(check.numbered_parameters.size.to_u32 + reserved_binds, maximum)
     copy
   end
 
@@ -373,11 +370,12 @@ class Grant::Query::Builder(Model)
   # ---- Chunked write terminals -----------------------------------------------
 
   # Chunked UPDATE: runs one UPDATE per chunk inside a single transaction and
-  # returns the summed rows_affected.
+  # returns the summed rows_affected. A combined statement counts its SET
+  # values toward the adapter's bind limit.
   protected def chunked_update_all(assignments : Array(Tuple(String, Grant::Columns::Type))) : Int64
     total = 0_i64
     Grant::Query::InChunks.in_transaction(Model.transaction_adapter, -> {
-      each_in_chunk do |chunk_query|
+      each_in_chunk(assignments.size.to_u32) do |chunk_query|
         chunk_query.limit!(nil)
         chunk_query.offset!(nil)
         total += chunk_query.update_all_single(assignments)
@@ -386,12 +384,16 @@ class Grant::Query::Builder(Model)
     total
   end
 
-  # Chunked DELETE: runs one DELETE per chunk inside a single transaction and
-  # returns the summed rows_affected.
+  # Chunked DELETE: runs one DELETE per partition inside a single transaction
+  # and returns the summed rows_affected. Unlike a read, a DELETE never needs
+  # the combined statement: the rows the partitions match together are the
+  # rows the whole list matches, whatever the key type, collation or OR
+  # branches, and a row two partitions match is deleted, and counted, by the
+  # first one only. So it has no bind ceiling.
   protected def chunked_delete_all : Int64
     total = 0_i64
     Grant::Query::InChunks.in_transaction(Model.transaction_adapter, -> {
-      each_in_chunk do |chunk_query|
+      each_partition do |chunk_query|
         chunk_query.limit!(nil)
         chunk_query.offset!(nil)
         total += chunk_query.delete_all_single
