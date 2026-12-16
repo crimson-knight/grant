@@ -88,79 +88,75 @@ module OverwriteParity
     (0...c_copy.size // 1024).select { |page| engine_copy[page * 1024, 1024] != c_copy[page * 1024, 1024] }.map { |page| page + 1 }
   end
 
-  # Whether C's file changes, and the engine's equals it, after the case.
-  def self.changes_file?(list_of_statements : Array(String)) : Bool
-    c_before, c_file = file_after(:libsqlite3, list_of_statements)
-    _engine_before, engine_file = file_after(:grant, list_of_statements)
-    differing_pages(engine_file, c_file).should be_nil
-    c_file != c_before
-  end
-
-  # Runs the case on both engines; checks the files are equal and, when
-  # *clean*, that C left the file as it was (the case writes no page).
-  def self.check(list_of_statements : Array(String), clean : Bool,
-                 list_of_schema_statements : Array(String) = [] of String) : Nil
+  # What the case leaves: the pages where the engine's file differs from
+  # C's (nil: none) and whether C's file changed. A case that writes no
+  # page leaves CLEAN, one that writes pages WRITTEN.
+  def self.outcome(list_of_statements : Array(String),
+                   list_of_schema_statements : Array(String) = [] of String) : {Array(Int32)?, Bool}
     c_before, c_file = file_after(:libsqlite3, list_of_statements, list_of_schema_statements)
     _engine_before, engine_file = file_after(:grant, list_of_statements, list_of_schema_statements)
-    differing_pages(engine_file, c_file).should be_nil
-    (c_file == c_before).should eq(clean)
+    {differing_pages(engine_file, c_file), c_file != c_before}
   end
+
+  CLEAN   = {nil, false}
+  WRITTEN = {nil, true}
 end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#update_row" do
     it "writes no page when every column is set to the value it holds" do
-      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true)
+      OverwriteParity.outcome(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"]).should eq(OverwriteParity::CLEAN)
     end
 
     it "writes no page when the SET list reads the row it writes" do
-      OverwriteParity.check(["UPDATE t SET n = n WHERE id = 5"], clean: true)
-      OverwriteParity.check(["UPDATE t SET n = n"], clean: true)
+      OverwriteParity.outcome(["UPDATE t SET n = n WHERE id = 5"]).should eq(OverwriteParity::CLEAN)
+      OverwriteParity.outcome(["UPDATE t SET n = n"]).should eq(OverwriteParity::CLEAN)
     end
 
     it "writes no page when a column no index holds keeps its value" do
-      OverwriteParity.check(["UPDATE t SET n = 15 WHERE id = 5"], clean: true)
+      OverwriteParity.outcome(["UPDATE t SET n = 15 WHERE id = 5"]).should eq(OverwriteParity::CLEAN)
     end
 
     it "writes no page for a row before or after UPDATE triggers or with foreign keys on" do
       trigger = "CREATE TRIGGER u_before BEFORE UPDATE ON u BEGIN SELECT 1; END"
-      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: [trigger])
+      OverwriteParity.outcome(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], [trigger]).should eq(OverwriteParity::CLEAN)
       trigger = "CREATE TRIGGER u_after AFTER UPDATE ON u BEGIN SELECT 1; END"
-      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: [trigger])
-      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: ["PRAGMA foreign_keys=ON"])
+      OverwriteParity.outcome(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], [trigger]).should eq(OverwriteParity::CLEAN)
+      OverwriteParity.outcome(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], ["PRAGMA foreign_keys=ON"]).should eq(OverwriteParity::CLEAN)
     end
 
     it "writes no leaf or overflow page of a row whose overflowing payload keeps its bytes" do
-      OverwriteParity.check(["UPDATE t SET b = b WHERE id = 30"], clean: true)
-      OverwriteParity.check(["UPDATE t SET b = zeroblob(3000) WHERE id = 30"], clean: true)
+      OverwriteParity.outcome(["UPDATE t SET b = b WHERE id = 30"]).should eq(OverwriteParity::CLEAN)
+      OverwriteParity.outcome(["UPDATE t SET b = zeroblob(3000) WHERE id = 30"]).should eq(OverwriteParity::CLEAN)
     end
 
     it "writes the one page of an overflowing payload whose bytes change there" do
-      OverwriteParity.check(["UPDATE t SET b = zeroblob(1000) || x'07' || zeroblob(1999) WHERE id = 30"], clean: false)
-      OverwriteParity.check(["UPDATE t SET b = zeroblob(2999) || x'01' WHERE id = 30"], clean: false)
-      OverwriteParity.check(["UPDATE t SET b = x'09' || zeroblob(2999) WHERE id = 30"], clean: false)
+      OverwriteParity.outcome(["UPDATE t SET b = zeroblob(1000) || x'07' || zeroblob(1999) WHERE id = 30"]).should eq(OverwriteParity::WRITTEN)
+      OverwriteParity.outcome(["UPDATE t SET b = zeroblob(2999) || x'01' WHERE id = 30"]).should eq(OverwriteParity::WRITTEN)
+      OverwriteParity.outcome(["UPDATE t SET b = x'09' || zeroblob(2999) WHERE id = 30"]).should eq(OverwriteParity::WRITTEN)
     end
 
     it "rewrites the entry of an index whose column the SET list names, with the same value" do
-      OverwriteParity.check(["UPDATE t SET s = s WHERE id = 7"], clean: false)
-      OverwriteParity.check(["UPDATE t SET n = 21, s = 'row7', b = x'0102' WHERE id = 7"], clean: false)
+      OverwriteParity.outcome(["UPDATE t SET s = s WHERE id = 7"]).should eq(OverwriteParity::WRITTEN)
+      OverwriteParity.outcome(["UPDATE t SET n = 21, s = 'row7', b = x'0102' WHERE id = 7"]).should eq(OverwriteParity::WRITTEN)
     end
 
     it "writes no page of a WITHOUT ROWID row whose columns keep their values" do
-      OverwriteParity.check(["UPDATE w SET v = v WHERE k = 'k9'"], clean: true)
+      OverwriteParity.outcome(["UPDATE w SET v = v WHERE k = 'k9'"]).should eq(OverwriteParity::CLEAN)
     end
 
     context "at the boundary of an overwrite: a record of the old payload's size" do
       it "writes the new bytes over the old ones" do
-        OverwriteParity.check(["UPDATE u SET n = 16 WHERE id = 5"], clean: false)
-        OverwriteParity.check(["UPDATE w SET v = 28 WHERE k = 'k9'"], clean: false)
+        OverwriteParity.outcome(["UPDATE u SET n = 16 WHERE id = 5"]).should eq(OverwriteParity::WRITTEN)
+        OverwriteParity.outcome(["UPDATE w SET v = 28 WHERE k = 'k9'"]).should eq(OverwriteParity::WRITTEN)
       end
     end
 
     context "just past the boundary of an overwrite: a record one byte longer" do
       it "replaces the cell on its page" do
-        OverwriteParity.check(["UPDATE u SET s = 'row05' WHERE id = 5"], clean: false)
-        OverwriteParity.changes_file?(["UPDATE u SET s = 'row05' WHERE id = 5"]).should_not be_false
+        differing, changed = OverwriteParity.outcome(["UPDATE u SET s = 'row05' WHERE id = 5"])
+        differing.should be_nil
+        changed.should_not be_false
       end
     end
   end
@@ -256,18 +252,20 @@ end
 describe Grant::SQLiteEngine::Database do
   describe "#overwrite_row" do
     it "leaves the file as it was when the row is the stored one" do
-      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true)
+      OverwriteParity.outcome(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"]).should eq(OverwriteParity::CLEAN)
     end
 
     context "at the boundary of an overwrite: a WITHOUT ROWID row of the stored size" do
       it "writes the new bytes over the old ones" do
-        OverwriteParity.check(["UPDATE w SET v = 28 WHERE k = 'k9'"], clean: false)
+        OverwriteParity.outcome(["UPDATE w SET v = 28 WHERE k = 'k9'"]).should eq(OverwriteParity::WRITTEN)
       end
     end
 
     context "just past the boundary of an overwrite: a WITHOUT ROWID row one byte longer" do
       it "replaces the entry as C does" do
-        OverwriteParity.changes_file?(["UPDATE w SET v = 280 WHERE k = 'k9'"]).should_not be_false
+        differing, changed = OverwriteParity.outcome(["UPDATE w SET v = 280 WHERE k = 'k9'"])
+        differing.should be_nil
+        changed.should_not be_false
       end
     end
   end
