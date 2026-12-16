@@ -63,14 +63,14 @@ describe Grant::Query::Builder do
   end
 
   describe "#select" do
-    context "at the bind ceiling" do
+    context "at the boundary of the bind ceiling" do
       it "reads every matching row of a text key list" do
         seed_parents(3)
         InChunkCeilingParent.where(code: text_keys(bind_ceiling)).order(:id).map(&.code).should eq(["k0", "k1", "k2"])
       end
     end
 
-    context "one text key past the bind ceiling" do
+    context "just past the boundary of the bind ceiling, by one text key" do
       it "raises ArgumentError before reading" do
         seed_parents(3)
         expect_raises(ArgumentError, CEILING_ERROR) do
@@ -81,14 +81,14 @@ describe Grant::Query::Builder do
   end
 
   describe "#sum" do
-    context "at the bind ceiling" do
+    context "at the boundary of the bind ceiling" do
       it "sums the matching rows of a text key list" do
         seed_parents(3)
         InChunkCeilingParent.where(code: text_keys(bind_ceiling)).sum(:score).should eq(60_i64)
       end
     end
 
-    context "one text key past the bind ceiling" do
+    context "just past the boundary of the bind ceiling, by one text key" do
       it "raises ArgumentError" do
         seed_parents(3)
         expect_raises(ArgumentError, CEILING_ERROR) do
@@ -99,14 +99,14 @@ describe Grant::Query::Builder do
   end
 
   describe "#avg" do
-    context "at the bind ceiling" do
+    context "at the boundary of the bind ceiling" do
       it "averages the matching rows of a text key list" do
         seed_parents(3)
         InChunkCeilingParent.where(code: text_keys(bind_ceiling)).avg(:score).should eq(20.0)
       end
     end
 
-    context "one text key past the bind ceiling" do
+    context "just past the boundary of the bind ceiling, by one text key" do
       it "raises ArgumentError" do
         seed_parents(3)
         expect_raises(ArgumentError, CEILING_ERROR) do
@@ -117,14 +117,14 @@ describe Grant::Query::Builder do
   end
 
   describe "#count" do
-    context "grouped, at the bind ceiling" do
+    context "at the boundary of the bind ceiling, grouped" do
       it "counts each group of an integer key list in one statement" do
         seed_parents(3)
         InChunkCeilingParent.where(id: integer_keys(bind_ceiling)).group(:label).count.should eq({"even" => 1_i64, "odd" => 2_i64})
       end
     end
 
-    context "grouped, one integer key past the bind ceiling" do
+    context "just past the boundary of the bind ceiling, grouped, by one integer key" do
       it "raises ArgumentError" do
         seed_parents(3)
         expect_raises(ArgumentError, CEILING_ERROR) do
@@ -135,7 +135,7 @@ describe Grant::Query::Builder do
   end
 
   describe "#update_all" do
-    context "at the bind ceiling: a text key list one short of it, and the SET value" do
+    context "at the boundary of the bind ceiling: a text key list one short of it, and the SET value" do
       it "updates every matching row in one statement" do
         seed_parents(3)
         InChunkCeilingParent.where(code: text_keys(bind_ceiling - 1)).update_all(score: 7_i64).should eq(3_i64)
@@ -143,7 +143,7 @@ describe Grant::Query::Builder do
       end
     end
 
-    context "one bind past the ceiling: a text key list at it, and the SET value" do
+    context "just past the boundary of the bind ceiling: a text key list at it, and the SET value" do
       it "raises ArgumentError and changes no row" do
         seed_parents(3)
         expect_raises(ArgumentError, CEILING_ERROR) do
@@ -155,7 +155,7 @@ describe Grant::Query::Builder do
   end
 
   describe "#delete_all" do
-    context "at the bind ceiling" do
+    context "at the boundary of the bind ceiling" do
       it "deletes every matching row of a text key list" do
         seed_parents(3)
         InChunkCeilingParent.create!(id: 4_i64, code: "kept", score: 40_i64, label: "even")
@@ -164,7 +164,7 @@ describe Grant::Query::Builder do
       end
     end
 
-    context "one text key past the bind ceiling" do
+    context "just past the boundary of the bind ceiling, by one text key" do
       it "deletes every matching row, one statement per partition" do
         seed_parents(3)
         InChunkCeilingParent.create!(id: 4_i64, code: "kept", score: 40_i64, label: "even")
@@ -185,7 +185,7 @@ describe Grant::Query::Builder do
   end
 
   describe "#includes" do
-    context "at the bind ceiling" do
+    context "at the boundary of the bind ceiling" do
       it "preloads a has_many over text keys in one statement" do
         seed_parents(bind_ceiling)
         InChunkCeilingItem.create!(id: 1_i64, parent_code: "k0", title: "first")
@@ -197,7 +197,7 @@ describe Grant::Query::Builder do
       end
     end
 
-    context "one parent past the bind ceiling" do
+    context "just past the boundary of the bind ceiling, by one parent" do
       it "raises ArgumentError while preloading" do
         seed_parents(bind_ceiling + 1)
         expect_raises(ArgumentError, CEILING_ERROR) do
