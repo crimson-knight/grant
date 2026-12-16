@@ -1,0 +1,56 @@
+name: Windows lock-wait repeat
+
+# Runs the lock-wait specs' insert examples many times in a row on Windows,
+# Grant's engine against the pinned C SQLite 3.51.0, as the windows-engine
+# job of spec.yml sets them up. A flaky lock wait (issue #170) shows here as
+# one failed run among many; the job stops at the first failure. Started by
+# hand: Actions, "Windows lock-wait repeat", "Run workflow".
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Consecutive runs (1 to 200)"
+        required: true
+        default: "50"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lock-wait-repeat:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - name: Install shards
+        run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Build C SQLite 3.51.0 from the amalgamation pinned by hash
+        run: scripts/windows/build_sqlite.ps1 "$env:RUNNER_TEMP\sqlite"
+      - name: Run the insert examples the requested number of times
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          $Runs = 0
+          if (-not [int]::TryParse($env:RUNS, [ref]$Runs) -or $Runs -lt 1 -or $Runs -gt 200) {
+            throw "runs must be a whole number from 1 to 200, got '$env:RUNS'"
+          }
+          crystal build --no-color spec/grant/sqlite_engine/lock_wait_processes_spec.cr -o lock_wait_processes_spec.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          for ($Run = 1; $Run -le $Runs; $Run++) {
+            Write-Output "Run $Run of $Runs"
+            ./lock_wait_processes_spec.exe --no-color -e "insert at once"
+            if ($LASTEXITCODE -ne 0) { throw "run $Run of $Runs failed" }
+          }
+          Write-Output "$Runs consecutive runs passed"
