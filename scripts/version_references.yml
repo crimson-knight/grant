@@ -43,9 +43,9 @@ history_words: [since, before, until, added in, changed in, fixed in, new in]
 # if they differ. They move to a `pins` key once Mica's script has one
 # (amberframework/mica#82).
 allowed_text:
-  - {path: docs/quick_start.md, text: "commit: 10e5c8157d77790ec0f3c87bbfb1fc305b233878 # v0.31.3"}
-  - {path: docs/readme.md, text: "commit: 10e5c8157d77790ec0f3c87bbfb1fc305b233878 # v0.31.3"}
-  - {path: docs/monorepo_cross_device.md, text: "commit: 10e5c8157d77790ec0f3c87bbfb1fc305b233878 # v0.31.3"}
-  - {path: docs/getting-started/installation.md, text: "commit: 10e5c8157d77790ec0f3c87bbfb1fc305b233878 # v0.31.3"}
-  - {path: docs/getting-started/quick-start.md, text: "commit: 10e5c8157d77790ec0f3c87bbfb1fc305b233878 # v0.31.3"}
-  - {path: docs/advanced/data-management/migrations.md, text: "commit: 10e5c8157d77790ec0f3c87bbfb1fc305b233878 # v0.31.3"}
+  - {path: docs/quick_start.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
+  - {path: docs/readme.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
+  - {path: docs/monorepo_cross_device.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
+  - {path: docs/getting-started/installation.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
+  - {path: docs/getting-started/quick-start.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
+  - {path: docs/advanced/data-management/migrations.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
