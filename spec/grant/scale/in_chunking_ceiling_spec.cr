@@ -63,6 +63,11 @@ describe Grant::Query::Builder do
   end
 
   describe "#select" do
+    it "reads the matching rows of a text key list that needs partitions" do
+      seed_parents(3)
+      InChunkCeilingParent.where(code: ["k2", "k0", "none"]).in_chunks(of: 1_u32).order(:id).map(&.code).should eq(["k0", "k2"])
+    end
+
     context "at the boundary of the bind ceiling" do
       it "reads every matching row of a text key list" do
         seed_parents(3)
@@ -81,6 +86,11 @@ describe Grant::Query::Builder do
   end
 
   describe "#sum" do
+    it "sums the matching rows of a text key list that needs partitions" do
+      seed_parents(3)
+      InChunkCeilingParent.where(code: ["k2", "k0", "none"]).in_chunks(of: 1_u32).sum(:score).should eq(40_i64)
+    end
+
     context "at the boundary of the bind ceiling" do
       it "sums the matching rows of a text key list" do
         seed_parents(3)
@@ -99,6 +109,11 @@ describe Grant::Query::Builder do
   end
 
   describe "#avg" do
+    it "averages the matching rows of a text key list that needs partitions" do
+      seed_parents(3)
+      InChunkCeilingParent.where(code: ["k2", "k0", "none"]).in_chunks(of: 1_u32).avg(:score).should eq(20.0)
+    end
+
     context "at the boundary of the bind ceiling" do
       it "averages the matching rows of a text key list" do
         seed_parents(3)
@@ -117,6 +132,11 @@ describe Grant::Query::Builder do
   end
 
   describe "#count" do
+    it "counts each group of an integer key list that needs partitions" do
+      seed_parents(3)
+      InChunkCeilingParent.where(id: [3_i64, 1_i64, 2_i64]).in_chunks(of: 1_u32).group(:label).count.should eq({"even" => 1_i64, "odd" => 2_i64})
+    end
+
     context "at the boundary of the bind ceiling, grouped" do
       it "counts each group of an integer key list in one statement" do
         seed_parents(3)
@@ -135,6 +155,12 @@ describe Grant::Query::Builder do
   end
 
   describe "#update_all" do
+    it "updates the matching rows of a text key list that needs partitions" do
+      seed_parents(3)
+      InChunkCeilingParent.where(code: ["k2", "k0", "none"]).in_chunks(of: 1_u32).update_all(score: 7_i64).should eq(2_i64)
+      InChunkCeilingParent.order(:id).map(&.score).should eq([7_i64, 20_i64, 7_i64])
+    end
+
     context "at the boundary of the bind ceiling: a text key list one short of it, and the SET value" do
       it "updates every matching row in one statement" do
         seed_parents(3)
@@ -155,36 +181,56 @@ describe Grant::Query::Builder do
   end
 
   describe "#delete_all" do
-    context "at the boundary of the bind ceiling" do
-      it "deletes every matching row of a text key list" do
+    it "deletes every matching row of a text key list at the bind ceiling" do
+      seed_parents(3)
+      InChunkCeilingParent.create!(id: 4_i64, code: "kept", score: 40_i64, label: "even")
+      InChunkCeilingParent.where(code: text_keys(bind_ceiling)).delete_all.should eq(3_i64)
+      InChunkCeilingParent.all.map(&.code).should eq(["kept"])
+    end
+
+    it "deletes every matching row of a text key list one past the bind ceiling, one statement per partition" do
+      seed_parents(3)
+      InChunkCeilingParent.create!(id: 4_i64, code: "kept", score: 40_i64, label: "even")
+      InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).delete_all.should eq(3_i64)
+      InChunkCeilingParent.all.map(&.code).should eq(["kept"])
+    end
+
+    it "deletes and counts once a row two partitions match" do
+      seed_parents(2)
+      # MySQL's default collation matches "K0" to the row "k0" as well;
+      # the other adapters match only "k0". Either way one row goes.
+      InChunkCeilingParent.where(code: ["k0", "K0"]).in_chunks(of: 1_u32).delete_all.should eq(1_i64)
+      InChunkCeilingParent.all.map(&.code).should eq(["k1"])
+    end
+
+    # A partitioned DELETE has no bind ceiling; its limit is the window: a
+    # chunked delete cannot keep a LIMIT or OFFSET.
+    context "at the boundary of a chunked delete's window: none" do
+      it "deletes every matching row" do
         seed_parents(3)
-        InChunkCeilingParent.create!(id: 4_i64, code: "kept", score: 40_i64, label: "even")
-        InChunkCeilingParent.where(code: text_keys(bind_ceiling)).delete_all.should eq(3_i64)
-        InChunkCeilingParent.all.map(&.code).should eq(["kept"])
+        InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).limit(nil).delete_all.should eq(3_i64)
       end
     end
 
-    context "just past the boundary of the bind ceiling, by one text key" do
-      it "deletes every matching row, one statement per partition" do
+    context "just past the boundary of a chunked delete's window: a limit" do
+      it "raises ArgumentError and deletes no row" do
         seed_parents(3)
-        InChunkCeilingParent.create!(id: 4_i64, code: "kept", score: 40_i64, label: "even")
-        InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).delete_all.should eq(3_i64)
-        InChunkCeilingParent.all.map(&.code).should eq(["kept"])
-      end
-    end
-
-    context "when two partitions match the same row" do
-      it "deletes and counts it once" do
-        seed_parents(2)
-        # MySQL's default collation matches "K0" to the row "k0" as well;
-        # the other adapters match only "k0". Either way one row goes.
-        InChunkCeilingParent.where(code: ["k0", "K0"]).in_chunks(of: 1_u32).delete_all.should eq(1_i64)
-        InChunkCeilingParent.all.map(&.code).should eq(["k1"])
+        expect_raises(ArgumentError, "Bulk writes with a chunked IN list cannot preserve limit or offset") do
+          InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).limit(1).delete_all
+        end
+        InChunkCeilingParent.count.should eq(3_i64)
       end
     end
   end
 
   describe "#includes" do
+    it "preloads a has_many over a few text keys" do
+      seed_parents(3)
+      InChunkCeilingItem.create!(id: 1_i64, parent_code: "k2", title: "third")
+      parents = InChunkCeilingParent.order(:id).in_chunks(of: 1_u32).includes(:in_chunk_ceiling_items).to_a
+      parents.map(&.in_chunk_ceiling_items.map(&.title)).should eq([[] of String?, [] of String?, ["third"]])
+    end
+
     context "at the boundary of the bind ceiling" do
       it "preloads a has_many over text keys in one statement" do
         seed_parents(bind_ceiling)
