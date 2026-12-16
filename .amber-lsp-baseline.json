@@ -950,7 +950,7 @@
       "library/public-method-has-spec": 8
     },
     "src/grant/schema/dumper.cr": {
-      "library/public-method-has-spec": 10,
+      "library/public-method-has-spec": 8,
       "library/unchecked-cast": 2
     },
     "src/grant/schema/generator.cr": {
@@ -970,7 +970,7 @@
       "library/public-method-has-spec": 14
     },
     "src/grant/schema/loader.cr": {
-      "library/public-method-has-spec": 5
+      "library/public-method-has-spec": 3
     },
     "src/grant/schema/migration.cr": {
       "library/public-method-has-spec": 21,
@@ -978,12 +978,12 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/schema/migration_context.cr": {
-      "library/public-method-has-spec": 14,
+      "library/public-method-has-spec": 11,
       "library/public-return-type": 2,
       "library/unchecked-cast": 1
     },
     "src/grant/schema/multi_database_migrator.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 3,
       "library/swallowed-rescue": 1
     },
     "src/grant/schema/schema_migration.cr": {
@@ -1451,7 +1451,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/tasks/database.cr": {
-      "library/public-method-has-spec": 12,
+      "library/public-method-has-spec": 10,
       "library/unchecked-cast": 2
     },
     "src/grant/test_fixtures.cr": {

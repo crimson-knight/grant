@@ -113,6 +113,15 @@ crystal-alpha build db/micrate.cr -o bin/micrate
 Micrate reads `db/migrations` and records what it ran in the
 `micrate_db_version` table.
 
+A migration file's version is a timestamp: 14 digits (`YYYYMMDDHHMMSS`, what
+`micrate scaffold` and amber_cli write) or 17 digits with milliseconds
+(`YYYYMMDDHHMMSSmmm`, what earlier amber_cli releases wrote). Grant's
+`MigrationContext` (and so `amber database`) runs, rolls back and reports
+versions by the moment they name, so the two lengths can sit side by side.
+A `.sql` file with any other version length, or two files naming the same
+moment (`20220906195432` and `20220906195432000`), raises
+`Grant::Schema::InvalidMigration` naming them.
+
 ### Your first migration
 
 Create the `grant_db` database and its `grant_user` as

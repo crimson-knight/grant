@@ -33,13 +33,15 @@ module Grant::Schema
     def initialize(@versions : Hash(::String, Int64))
     end
 
+    # The newest version any target has, by the moment it names.
     def latest : Int64
-      @versions.values.max? || 0_i64
+      Schema.latest_version(@versions.values)
     end
 
     # Targets below the newest version any target has.
     def behind : Array(::String)
-      @versions.select { |_, version| version < latest }.keys
+      moment_of_latest = Schema.version_with_milliseconds(latest)
+      @versions.select { |_, version| Schema.version_with_milliseconds(version) < moment_of_latest }.keys
     end
 
     def skewed? : Bool

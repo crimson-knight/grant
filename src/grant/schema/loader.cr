@@ -188,8 +188,9 @@ module Grant::Schema
       migration = SchemaMigration.new(@adapter, @tracking)
       migration.create_table
       applied = migration.versions
-      wanted = (@known_versions.select { |known| known <= version } + [version]).uniq!.reject { |known| known == 0 || applied.includes?(known) }
-      record_versions(migration, wanted.sort!)
+      moment_of_version = Schema.version_with_milliseconds(version)
+      wanted = (@known_versions.select { |known| Schema.version_with_milliseconds(known) <= moment_of_version } + [version]).uniq!.reject { |known| known == 0 || applied.includes?(known) }
+      record_versions(migration, wanted.sort_by! { |known| Schema.version_with_milliseconds(known) })
       if current = @environment
         metadata = InternalMetadata.new(@adapter)
         metadata.record_environment(current) if metadata.environment.nil?

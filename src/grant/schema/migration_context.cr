@@ -122,8 +122,10 @@ module Grant::Schema
       in_scope { @schema_migration.versions }
     end
 
+    # The newest applied version by the moment it names, so a 14-digit
+    # version applied after a 17-digit one is current.
     def current_version : Int64
-      applied_versions.max? || 0_i64
+      Schema.latest_version(applied_versions)
     end
 
     # Migrations that have not run, oldest first.
@@ -149,7 +151,7 @@ module Grant::Schema
       files = migrations.map(&.version).to_set
       missing = applied.reject { |version| files.includes?(version) }
         .map { |version| MigrationStatus.new(version, MigrationStatus::NO_FILE, true, true) }
-      (known + missing).sort_by!(&.version)
+      (known + missing).sort_by! { |row| {Schema.version_with_milliseconds(row.version), row.version} }
     end
 
     # ---- running ------------------------------------------------------------
@@ -263,17 +265,17 @@ module Grant::Schema
       if target && target != 0 && migrations.none? { |entry| entry.version == target }
         raise UnknownMigrationVersion.new(target)
       end
-      limit = target || Int64::MAX
-      current = applied.max? || 0_i64
-      if target && target < current
+      limit = target ? Schema.version_with_milliseconds(target) : Int64::MAX
+      current = Schema.version_with_milliseconds(Schema.latest_version(applied))
+      if target && limit < current
         migrations.reverse_each do |entry|
-          next unless entry.version > limit && applied.includes?(entry.version)
+          next unless Schema.version_with_milliseconds(entry.version) > limit && applied.includes?(entry.version)
           run_entry(entry, false, applied)
           ran << entry.version
         end
       end
       migrations.each do |entry|
-        next if entry.version > limit || applied.includes?(entry.version)
+        next if Schema.version_with_milliseconds(entry.version) > limit || applied.includes?(entry.version)
         run_entry(entry, true, applied)
         ran << entry.version
       end
@@ -283,7 +285,8 @@ module Grant::Schema
     private def rollback_locked(step : Int32) : Array(Int64)
       applied = @schema_migration.versions
       ran = [] of Int64
-      applied.to_a.sort!.reverse!.first(step).each do |version|
+      list_of_applied_newest_first = applied.to_a.sort_by! { |version| Schema.version_with_milliseconds(version) }.reverse!
+      list_of_applied_newest_first.first(step).each do |version|
         entry = migrations.find { |candidate| candidate.version == version } || raise UnknownMigrationVersion.new(version)
         run_entry(entry, false, applied)
         ran << version
@@ -344,10 +347,15 @@ module Grant::Schema
           all << sql_entry(path)
         end
       end
-      all.sort_by!(&.version)
+      # Ordered by the moment each version names, so 14-digit and 17-digit
+      # versions interleave by time. Two that name the same moment
+      # (`20220906195432` and `20220906195432000`) cannot be ordered.
+      all.sort_by! { |entry| {Schema.version_with_milliseconds(entry.version), entry.version} }
       all.each_cons(2) do |pair|
-        if pair[0].version == pair[1].version
-          raise InvalidMigration.new("Two migrations have version #{pair[0].version}: #{pair[0].name} and #{pair[1].name}")
+        if Schema.version_with_milliseconds(pair[0].version) == Schema.version_with_milliseconds(pair[1].version)
+          raise InvalidMigration.new("Two migrations have version #{pair[0].version}: #{pair[0].name} and #{pair[1].name}") if pair[0].version == pair[1].version
+          raise InvalidMigration.new("Migrations #{pair[0].name} (#{pair[0].version}) and #{pair[1].name} (#{pair[1].version}) name the same moment. " \
+                                     "Rename one of them so each has its own version")
         end
       end
       all
@@ -356,7 +364,14 @@ module Grant::Schema
     private def sql_entry(path : ::String) : MigrationEntry
       file = File.basename(path)
       match = file.match(/\A(\d+)_(.+)\.sql\z/) || raise InvalidMigration.new("#{path}: a migration file is named <version>_<name>.sql")
-      version = match[1].to_i64
+      written_version = match[1]
+      # A Micrate file's version is a timestamp: 14 digits, or 17 with
+      # milliseconds. Any other length names no moment to order it by.
+      unless written_version.matches?(/\A[1-9]\d{13}(?:\d{3})?\z/)
+        raise InvalidMigration.new("#{path}: version #{written_version} has #{written_version.size} digits. " \
+                                   "A migration file's version is 14 digits (YYYYMMDDHHMMSS) or 17 (YYYYMMDDHHMMSSmmm)")
+      end
+      version = written_version.to_i64
       name = match[2].split('_').map(&.capitalize).join
       migration = SqlFileMigration.parse(version, name, File.read(path))
       MigrationEntry.new(version, name, -> { migration.as(Migration) })

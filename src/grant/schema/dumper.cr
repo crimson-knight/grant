@@ -855,7 +855,9 @@ module Grant::Schema
     end
 
     private def append_versions(io : IO) : Nil
-      versions = SchemaMigration.new(@adapter, @tracking).versions.to_a.sort!
+      # Oldest moment first: Micrate reads its current version from the
+      # newest row, so the rows are written in the order the versions name.
+      versions = SchemaMigration.new(@adapter, @tracking).versions.to_a.sort_by! { |version| Schema.version_with_milliseconds(version) }
       return if versions.empty?
       table = @dialect.quote(@tracking.micrate? ? SchemaMigration::MICRATE_TABLE : SchemaMigration::TABLE)
       # pg_dump output empties the search_path, so name the schema.
