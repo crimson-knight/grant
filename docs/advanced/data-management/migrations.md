@@ -75,10 +75,10 @@ dependencies:
     commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
   pg:
     github: will/crystal-pg
-    commit: 1f4aefd82440cffd6e70ccb02b7d27bfbfc6d25d # v0.30.0
+    commit: 8b63363430edb5c09d5612f9776e6398efe48bce # v0.31.0
   sqlite3:
     github: crystal-lang/crystal-sqlite3
-    commit: 271a1314a6c64e6c3d98942a39bf1b3e8326b190 # v0.23.0
+    commit: 91f6c13d8f1df08f2659dfce7261ec9c40666302 # v0.24.0
 ```
 
 Install without Micrate's own build step, which does not read the override.
