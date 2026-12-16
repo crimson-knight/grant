@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- #213 orders migration versions by the moment they name. A 14-digit version
+  (`YYYYMMDDHHMMSS`) reads as its second with `000` milliseconds, so it
+  compares by time with a 17-digit version (`YYYYMMDDHHMMSSmmm`). `migrate`,
+  `rollback`, `redo`, `current_version`, `status`, the multi-database skew
+  report, the schema loader and the structure dump all use this order. Stored
+  versions keep their value. New: `Grant::Schema.version_with_milliseconds`
+  and `Grant::Schema.latest_version`.
+
+### Upgrading (#213)
+
+A Micrate `.sql` migration file whose version is not 14 or 17 digits (for
+example `001_init.sql`) now raises `Grant::Schema::InvalidMigration`; rename it
+to a 14-digit timestamp before it runs. Two files naming the same moment raise
+the same error. Crystal migration classes keep any `migration_version`.
+
 - #207 fixes ordered and projected chunked IN reads. Offset and limit now
   refer to the merged page. When grouping, collation or duplicate elimination
   requires the database, Grant combines bounded IN predicates in one statement

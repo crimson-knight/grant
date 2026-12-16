@@ -12,6 +12,37 @@ module Grant::Schema
     Micrate
   end
 
+  # Versions of 14 digits (`YYYYMMDDHHMMSS`), which `micrate scaffold` and
+  # amber_cli write.
+  FOURTEEN_DIGIT_VERSIONS = 10_000_000_000_000_i64..99_999_999_999_999_i64
+
+  # Versions of 17 digits (`YYYYMMDDHHMMSSmmm`, with milliseconds), which
+  # earlier amber_cli releases wrote.
+  SEVENTEEN_DIGIT_VERSIONS = 10_000_000_000_000_000_i64..99_999_999_999_999_999_i64
+
+  # The value a migration version is ordered by: a 14-digit version is read
+  # as its second with `000` milliseconds, so it compares with 17-digit
+  # versions by the moment both name. Every other version, a 17-digit one or
+  # a Crystal migration's own number, is ordered as written.
+  #
+  # ```
+  # Grant::Schema.version_with_milliseconds(20220906195432_i64)    # => 20220906195432000
+  # Grant::Schema.version_with_milliseconds(20220907021800909_i64) # => 20220907021800909
+  # Grant::Schema.version_with_milliseconds(42_i64)                # => 42
+  # ```
+  #
+  # Versions stay `Int64`: `micrate_db_version.version_id` is a signed
+  # `BIGINT`, and every migration API in Grant takes `Int64`. A negative
+  # value never falls in either range, so it is ordered as written.
+  def self.version_with_milliseconds(version : Int64) : Int64
+    FOURTEEN_DIGIT_VERSIONS.includes?(version) ? version * 1000 : version
+  end
+
+  # The newest of *versions* by the moment each names, or `0` for none.
+  def self.latest_version(versions : Enumerable(Int64)) : Int64
+    versions.max_by? { |version| version_with_milliseconds(version) } || 0_i64
+  end
+
   # Applied-version bookkeeping for one database.
   #
   # Every call works on the adapter it was built with; under a schema-tenant
@@ -86,8 +117,10 @@ module Grant::Schema
       applied
     end
 
+    # The newest applied version by the moment it names (see
+    # `Schema.version_with_milliseconds`), or `0`.
     def current_version : Int64
-      versions.max? || 0_i64
+      Schema.latest_version(versions)
     end
 
     def applied?(version : Int64) : Bool
