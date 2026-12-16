@@ -320,17 +320,34 @@ module Grant::SQLiteEngine
       balance(path, node)
     end
 
-    # Writes *key* over the entry its key columns equal when the two
-    # records have the same size (btreeOverwriteCell, as sqlite3BtreeInsert
-    # does when the cursor is on an equal entry: a WITHOUT ROWID row whose
-    # primary key the UPDATE leaves alone). Returns false, changing nothing,
-    # when there is no such entry or the sizes differ.
-    def index_overwrite(root : UInt32, key : Array(Value), comparator : KeyComparator) : Bool
+    # Writes the record of *row* over the entry whose key columns (the
+    # first `comparator.list_of_key_columns.size` values) equal *row*'s, as
+    # sqlite3BtreeInsert does when the cursor is on an equal entry (a
+    # WITHOUT ROWID row whose primary key the UPDATE leaves alone): a
+    # record of the old size goes over the old bytes (btreeOverwriteCell),
+    # and on a leaf a record of another size replaces the cell there
+    # (dropCell, insertCell). Returns false, changing nothing, when there
+    # is no such entry, or when one of another size is on an interior page.
+    def index_overwrite(root : UInt32, row : Array(Value), comparator : KeyComparator) : Bool
       borrowing_scratch do
-        _path, page_number, index, found, leaf = seek_key(root, key, comparator)
+        key = row[0, Math.min(row.size, comparator.list_of_key_columns.size)]
+        path, page_number, index, found, leaf = seek_key(root, key, comparator)
         next false unless found
-        record = RecordEncoder.encode(key.size, @encoding, @schema_format, @scratch.record_buffer) { |position| key.unsafe_fetch(position) }
-        overwrite_payload(page_number, leaf ? PageType::LeafIndex : PageType::InteriorIndex, index, record)
+        record = RecordEncoder.encode(row.size, @encoding, @schema_format, @scratch.record_buffer) { |position| row.unsafe_fetch(position) }
+        next true if overwrite_payload(page_number, leaf ? PageType::LeafIndex : PageType::InteriorIndex, index, record)
+        next false unless leaf
+        cell = build_cell(PageType::LeafIndex, record, scratch: true)
+        editor = PageEditor.new(@pager.page_for_write(page_number), page_number, usable)
+        free_overflow(editor.cell(index), PageType::LeafIndex)
+        editor.remove_cell(index)
+        if editor.insert_cell(index, cell)
+          balance(path, load_node(page_number)) if underfull?(path, editor)
+          next true
+        end
+        node = load_node(page_number)
+        node.list_of_cells.insert(index, cell)
+        balance(path, node)
+        true
       end
     end
 

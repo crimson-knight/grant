@@ -16,7 +16,8 @@ require "../../../src/grant/drivers/sqlite3/libsqlite3"
 # transaction on Grant's engine and on C SQLite, each on a copy of one
 # database C built, and compares the two files byte for byte (but the
 # version fields, header bytes 92 to 99), the file change counter included:
-# a page written with its own bytes bumps it (#159).
+# a page written with its own bytes bumps it (#159). Both run with
+# secure_delete off, upstream's default.
 module OverwriteParity
   alias Engine = Grant::SQLite3::Engine
 
@@ -64,7 +65,9 @@ module OverwriteParity
     {path, "#{path}-journal"}.each { |file| File.delete?(file) }
     File.write(path, original)
     database = open(engine, path)
-    run(database, "PRAGMA journal_mode=DELETE")
+    # secure_delete's default is a build option: the macOS library reads 2
+    # and zeroes freed cell bytes, upstream 3.51.0 and Grant's engine read 0.
+    run(database, "PRAGMA journal_mode=DELETE; PRAGMA secure_delete=0")
     list_of_schema_statements.each { |sql| run(database, sql) }
     before = File.open(path, "rb", &.getb_to_end)
     run(database, "BEGIN")
@@ -85,6 +88,14 @@ module OverwriteParity
     (0...c_copy.size // 1024).select { |page| engine_copy[page * 1024, 1024] != c_copy[page * 1024, 1024] }.map { |page| page + 1 }
   end
 
+  # Whether C's file changes, and the engine's equals it, after the case.
+  def self.changes_file?(list_of_statements : Array(String)) : Bool
+    c_before, c_file = file_after(:libsqlite3, list_of_statements)
+    _engine_before, engine_file = file_after(:grant, list_of_statements)
+    differing_pages(engine_file, c_file).should be_nil
+    c_file != c_before
+  end
+
   # Runs the case on both engines; checks the files are equal and, when
   # *clean*, that C left the file as it was (the case writes no page).
   def self.check(list_of_statements : Array(String), clean : Bool,
@@ -96,58 +107,168 @@ module OverwriteParity
   end
 end
 
-describe "An UPDATE that keeps the row's key, on Grant's engine and C SQLite" do
-  it "writes no page when every column is set to the value it holds" do
-    OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true)
-  end
+describe Grant::SQLiteEngine::Query::WriteRun do
+  describe "#update_row" do
+    it "writes no page when every column is set to the value it holds" do
+      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true)
+    end
 
-  it "writes no page when the SET list reads the row it writes" do
-    OverwriteParity.check(["UPDATE t SET n = n WHERE id = 5"], clean: true)
-    OverwriteParity.check(["UPDATE t SET n = n"], clean: true)
-  end
+    it "writes no page when the SET list reads the row it writes" do
+      OverwriteParity.check(["UPDATE t SET n = n WHERE id = 5"], clean: true)
+      OverwriteParity.check(["UPDATE t SET n = n"], clean: true)
+    end
 
-  it "writes no page when a column no index holds keeps its value" do
-    OverwriteParity.check(["UPDATE t SET n = 15 WHERE id = 5"], clean: true)
-  end
+    it "writes no page when a column no index holds keeps its value" do
+      OverwriteParity.check(["UPDATE t SET n = 15 WHERE id = 5"], clean: true)
+    end
 
-  it "writes no page for a row before or after UPDATE triggers or with foreign keys on" do
-    trigger = "CREATE TRIGGER u_before BEFORE UPDATE ON u BEGIN SELECT 1; END"
-    OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: [trigger])
-    trigger = "CREATE TRIGGER u_after AFTER UPDATE ON u BEGIN SELECT 1; END"
-    OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: [trigger])
-    OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: ["PRAGMA foreign_keys=ON"])
-  end
+    it "writes no page for a row before or after UPDATE triggers or with foreign keys on" do
+      trigger = "CREATE TRIGGER u_before BEFORE UPDATE ON u BEGIN SELECT 1; END"
+      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: [trigger])
+      trigger = "CREATE TRIGGER u_after AFTER UPDATE ON u BEGIN SELECT 1; END"
+      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: [trigger])
+      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true, list_of_schema_statements: ["PRAGMA foreign_keys=ON"])
+    end
 
-  it "writes no leaf or overflow page of a row whose overflowing payload keeps its bytes" do
-    OverwriteParity.check(["UPDATE t SET b = b WHERE id = 30"], clean: true)
-    OverwriteParity.check(["UPDATE t SET b = zeroblob(3000) WHERE id = 30"], clean: true)
-  end
+    it "writes no leaf or overflow page of a row whose overflowing payload keeps its bytes" do
+      OverwriteParity.check(["UPDATE t SET b = b WHERE id = 30"], clean: true)
+      OverwriteParity.check(["UPDATE t SET b = zeroblob(3000) WHERE id = 30"], clean: true)
+    end
 
-  it "writes the one page of an overflowing payload whose bytes change there" do
-    OverwriteParity.check(["UPDATE t SET b = zeroblob(1000) || x'07' || zeroblob(1999) WHERE id = 30"], clean: false)
-    OverwriteParity.check(["UPDATE t SET b = zeroblob(2999) || x'01' WHERE id = 30"], clean: false)
-    OverwriteParity.check(["UPDATE t SET b = x'09' || zeroblob(2999) WHERE id = 30"], clean: false)
-  end
+    it "writes the one page of an overflowing payload whose bytes change there" do
+      OverwriteParity.check(["UPDATE t SET b = zeroblob(1000) || x'07' || zeroblob(1999) WHERE id = 30"], clean: false)
+      OverwriteParity.check(["UPDATE t SET b = zeroblob(2999) || x'01' WHERE id = 30"], clean: false)
+      OverwriteParity.check(["UPDATE t SET b = x'09' || zeroblob(2999) WHERE id = 30"], clean: false)
+    end
 
-  it "rewrites the entry of an index whose column the SET list names, with the same value" do
-    OverwriteParity.check(["UPDATE t SET s = s WHERE id = 7"], clean: false)
-    OverwriteParity.check(["UPDATE t SET n = 21, s = 'row7', b = x'0102' WHERE id = 7"], clean: false)
-  end
+    it "rewrites the entry of an index whose column the SET list names, with the same value" do
+      OverwriteParity.check(["UPDATE t SET s = s WHERE id = 7"], clean: false)
+      OverwriteParity.check(["UPDATE t SET n = 21, s = 'row7', b = x'0102' WHERE id = 7"], clean: false)
+    end
 
-  it "writes no page of a WITHOUT ROWID row whose columns keep their values" do
-    OverwriteParity.check(["UPDATE w SET v = v WHERE k = 'k9'"], clean: true)
-  end
+    it "writes no page of a WITHOUT ROWID row whose columns keep their values" do
+      OverwriteParity.check(["UPDATE w SET v = v WHERE k = 'k9'"], clean: true)
+    end
 
-  context "at the boundary of an overwrite: a record of the old payload's size" do
-    it "writes the new bytes over the old ones" do
-      OverwriteParity.check(["UPDATE u SET n = 16 WHERE id = 5"], clean: false)
-      OverwriteParity.check(["UPDATE w SET v = 28 WHERE k = 'k9'"], clean: false)
+    context "at the boundary of an overwrite: a record of the old payload's size" do
+      it "writes the new bytes over the old ones" do
+        OverwriteParity.check(["UPDATE u SET n = 16 WHERE id = 5"], clean: false)
+        OverwriteParity.check(["UPDATE w SET v = 28 WHERE k = 'k9'"], clean: false)
+      end
+    end
+
+    context "just past the boundary of an overwrite: a record one byte longer" do
+      it "replaces the cell on its page" do
+        OverwriteParity.check(["UPDATE u SET s = 'row05' WHERE id = 5"], clean: false)
+        OverwriteParity.changes_file?(["UPDATE u SET s = 'row05' WHERE id = 5"]).should_not be_false
+      end
+    end
+  end
+end
+
+# One row in `u` (rowid 1, root page 2) and one in WITHOUT ROWID `w` (root
+# page 3), in a database Grant's engine builds with 1,024-byte pages.
+private def overwrite_database(name : String) : String
+  path = File.join(OverwriteParity.scratch, "#{name}.db")
+  {path, "#{path}-journal"}.each { |file| File.delete?(file) }
+  database = Grant::SQLiteEngine::Database.open(path, read_write: true, page_size: 1024)
+  database.create_table("CREATE TABLE u(id INTEGER PRIMARY KEY, s TEXT)")
+  database.create_table("CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID")
+  database.insert("u", 1_i64, [1_i64, "same"] of Grant::SQLiteEngine::Value)
+  database.insert("w", nil, ["a", "same"] of Grant::SQLiteEngine::Value)
+  database.close
+  path
+end
+
+private def record_of(list : Array(Grant::SQLiteEngine::Value)) : Bytes
+  Grant::SQLiteEngine::RecordEncoder.encode(list, Grant::SQLiteEngine::TextEncoding::UTF8)
+end
+
+private def key_order : Grant::SQLiteEngine::KeyComparator
+  column = Grant::SQLiteEngine::KeyColumn.new(Grant::SQLiteEngine::Collation::Binary, false)
+  Grant::SQLiteEngine::KeyComparator.new([column], Grant::SQLiteEngine::TextEncoding::UTF8)
+end
+
+# Runs *block* in a write transaction on the database at *path*; returns
+# its answer and whether the file changed.
+private def overwriting(path : String, & : Grant::SQLiteEngine::BTreeWriter -> Bool) : {Bool, Bool}
+  before = File.open(path, "rb", &.getb_to_end)
+  database = Grant::SQLiteEngine::Database.open(path, read_write: true)
+  answer = false
+  database.transaction { |writer| answer = yield writer.tree_writer }
+  database.close
+  {answer, File.open(path, "rb", &.getb_to_end) != before}
+end
+
+describe Grant::SQLiteEngine::BTreeWriter do
+  describe "#table_overwrite" do
+    it "leaves the file as it was when the record is the stored one" do
+      path = overwrite_database("table_same")
+      overwriting(path, &.table_overwrite(2_u32, 1_i64, record_of([nil, "same"] of Grant::SQLiteEngine::Value))).should eq({true, false})
+    end
+
+    context "at the boundary of an overwrite: a record of the stored size" do
+      it "writes the new bytes over the old ones" do
+        path = overwrite_database("table_size")
+        overwriting(path, &.table_overwrite(2_u32, 1_i64, record_of([nil, "diff"] of Grant::SQLiteEngine::Value))).should eq({true, true})
+      end
+    end
+
+    context "just past the boundary of an overwrite: a rowid the table lacks" do
+      it "changes nothing and answers false" do
+        path = overwrite_database("table_missing")
+        answer, changed = overwriting(path, &.table_overwrite(2_u32, 2_i64, record_of([nil, "same"] of Grant::SQLiteEngine::Value)))
+        answer.should be_false
+        changed.should be_false
+      end
     end
   end
 
-  context "just past the boundary of an overwrite: a record one byte longer" do
-    it "replaces the cell on its page" do
-      OverwriteParity.check(["UPDATE u SET s = 'row05' WHERE id = 5"], clean: false)
+  describe "#index_overwrite" do
+    it "leaves the file as it was when the entry is the stored one" do
+      path = overwrite_database("index_same")
+      overwriting(path, &.index_overwrite(3_u32, ["a", "same"] of Grant::SQLiteEngine::Value, key_order)).should eq({true, false})
+    end
+
+    context "at the boundary of an overwrite: an entry of the stored size" do
+      it "writes the new bytes over the old ones" do
+        path = overwrite_database("index_size")
+        overwriting(path, &.index_overwrite(3_u32, ["a", "diff"] of Grant::SQLiteEngine::Value, key_order)).should eq({true, true})
+      end
+    end
+
+    context "just past the boundary of an overwrite: an entry one byte longer" do
+      it "replaces the cell on its leaf" do
+        path = overwrite_database("index_longer")
+        overwriting(path, &.index_overwrite(3_u32, ["a", "longer"] of Grant::SQLiteEngine::Value, key_order)).should eq({true, true})
+      end
+
+      it "changes nothing and answers false for a key the table lacks" do
+        path = overwrite_database("index_missing")
+        answer, changed = overwriting(path, &.index_overwrite(3_u32, ["b", "same"] of Grant::SQLiteEngine::Value, key_order))
+        answer.should be_false
+        changed.should be_false
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Database do
+  describe "#overwrite_row" do
+    it "leaves the file as it was when the row is the stored one" do
+      OverwriteParity.check(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"], clean: true)
+    end
+
+    context "at the boundary of an overwrite: a WITHOUT ROWID row of the stored size" do
+      it "writes the new bytes over the old ones" do
+        OverwriteParity.check(["UPDATE w SET v = 28 WHERE k = 'k9'"], clean: false)
+      end
+    end
+
+    context "just past the boundary of an overwrite: a WITHOUT ROWID row one byte longer" do
+      it "replaces the entry as C does" do
+        OverwriteParity.changes_file?(["UPDATE w SET v = 280 WHERE k = 'k9'"]).should_not be_false
+      end
     end
   end
 end
