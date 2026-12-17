@@ -1,6 +1,6 @@
 # 0001. The SQLite engine's printf() and format() match C SQLite byte for byte, and refuse only the forms C keeps for itself
 
-Date: 2026-12-17. Pull request: (this pull request). Issue: #235. Decided by Seth, 2026-12-17.
+Date: 2026-12-17. Pull request: #248. Issue: #235. Decided by Seth, 2026-12-17.
 
 ## What was chosen
 `Grant::SQLiteEngine` implements `printf()` and `format()` as one function with two names (`src/grant/sqlite_engine/query/printf_function.cr`), ported from `sqlite3_str_vappendf` (printf.c) and `printfFunc` (func.c) of SQLite 3.51.0. It covers the conversions `%d %i %u %f %e %E %g %G %x %X %o %c %s %z %q %Q %w %%`, the flags `-`, `+`, space, `0`, `#` and `,`, the `l` and `ll` length flags (read and ignored, as C does for SQL arguments), and width and precision, fixed or from an argument (`*`).
