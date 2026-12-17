@@ -6,6 +6,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../../support/sqlite_engine/counting_file_system"
+require "../../../support/sqlite_engine/reference_library"
 
 # Runs statements through Grant's engine and libsqlite3, each in one
 # connection of its own, and compares result code, column names and rows.
@@ -45,9 +46,10 @@ private module DurabilityDifferential
     end
   end
 
-  # Apple's build marks its source id with "apl".
-  class_getter? linked_to_apple_build : Bool do
-    outcomes(Engine::LibSQLite3Engine.new, ":memory:", ["SELECT sqlite_source_id()"]).first.includes?("apl\"]]")
+  # Whether the linked C library is Apple's build, read from the library
+  # itself (SQLiteEngineReferenceLibrary.apple_build?).
+  def self.linked_to_apple_build? : Bool
+    SQLiteEngineReferenceLibrary.apple_build?
   end
 
   # True when the linked C library is the build this platform ships, whose

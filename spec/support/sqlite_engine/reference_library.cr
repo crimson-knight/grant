@@ -19,6 +19,7 @@ module SQLiteEngineReferenceLibrary
   @[Link("sqlite3")]
   lib LibReference
     fun sourceid = sqlite3_sourceid : UInt8*
+    fun compileoption_used = sqlite3_compileoption_used(name : UInt8*) : Int32
   end
 
   # Whether the linked library is the pinned reference build.
@@ -41,6 +42,20 @@ module SQLiteEngineReferenceLibrary
 
   def self.source_id : String
     String.new(LibReference.sourceid)
+  end
+
+  # Whether the linked library was compiled with *option*, named without its
+  # `SQLITE_` prefix (sqlite3_compileoption_used).
+  def self.compile_option?(option : String) : Bool
+    LibReference.compileoption_used(option) == 1
+  end
+
+  # Whether the linked library is the one macOS ships. Apple ends the source
+  # id's hash with "apl", which no upstream id can carry (its hash is
+  # hexadecimal), and compiles in DEFAULT_CKPTFULLFSYNC, the default the
+  # engine takes on macOS.
+  def self.apple_build? : Bool
+    source_id.ends_with?("apl") && compile_option?("DEFAULT_CKPTFULLFSYNC")
   end
 
   # The linked library's release and source id, for a pending example's
