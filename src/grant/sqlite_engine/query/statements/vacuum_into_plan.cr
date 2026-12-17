@@ -29,10 +29,18 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("cannot VACUUM from within a transaction") if @session.in_transaction?
       source = source_database
       # An empty name is a private temporary database, gone when the
-      # statement ends; so is the copy held in ":memory:".
-      return NO_ROWS if file.empty? || file == ":memory:"
+      # statement ends; so is the copy held in ":memory:". Under PRAGMA
+      # query_only C refuses its first write to either.
+      if file.empty? || file == ":memory:"
+        raise_if_query_only
+        return NO_ROWS
+      end
       write_copy(source.pager, file)
       NO_ROWS
+    end
+
+    private def raise_if_query_only : Nil
+      raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE) if @session.query_only?
     end
 
     private def source_database : Database
@@ -55,6 +63,9 @@ module Grant::SQLiteEngine::Query
       end
       begin
         raise SQLError.new("output file already exists") if File.size(file) > 0
+        # C has attached (and so made) the file before its first write is
+        # refused.
+        raise_if_query_only
         target.replace_contents_with(source)
         target.leave_wal_mode
       rescue File::Error
@@ -62,6 +73,22 @@ module Grant::SQLiteEngine::Query
       ensure
         target.close
       end
+    end
+  end
+
+  # VACUUM [schema] without INTO (sqlite3Vacuum, sqlite3RunVacuum): the
+  # engine keeps its files compact as it writes, so there is nothing to
+  # rebuild. It refuses what C refuses: a VACUUM inside a transaction, and
+  # (PRAGMA query_only) any write, whatever schema it names, an unknown one
+  # included.
+  class VacuumPlan < StatementPlan
+    def initialize(@session : Session, @statement : SQL::Vacuum)
+    end
+
+    def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      raise SQLError.new("cannot VACUUM from within a transaction") if @session.in_transaction?
+      raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE) if @session.query_only?
+      NO_ROWS
     end
   end
 end

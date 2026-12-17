@@ -127,6 +127,9 @@ module Grant::SQLiteEngine::Query
         if remembered = REMEMBERED[name]?
           if value
             number = PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
+            # A flag (PragTyp_FLAG) keeps only whether it is on, as C's
+            # db->flags bit does.
+            number = number != 0 ? 1_i64 : 0_i64 if name == "query_only"
             @session.pragma_values[name] = number
             apply_to_pager(name, number)
             return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #242: Grant's SQLite engine now enforces `PRAGMA query_only`, as C SQLite
+  does. While it is on, every statement that would write fails with
+  `attempt to write a readonly database` (code 8) and changes nothing. That
+  covers INSERT, UPDATE, DELETE, schema changes, `PRAGMA user_version = N`,
+  `BEGIN IMMEDIATE`, ANALYZE, VACUUM and VACUUM INTO. Reads still work, and
+  the PRAGMA reads back 1 or 0. Plain `VACUUM` inside a transaction is now
+  refused with `cannot VACUUM from within a transaction`, as in C.
+
 - #212 covers each chunked IN caller at the adapter's bind ceiling and one
   past it. `delete_all` over a text, UUID or other non-integer key list
   larger than the ceiling deletes again, one statement per partition, as it
