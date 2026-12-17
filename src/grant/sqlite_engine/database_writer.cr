@@ -161,6 +161,7 @@ module Grant::SQLiteEngine
         end
         check_new_name(name)
         check_table(definition)
+        @pager.set_unset_schema_format(text_encoding)
         writer = btree_writer
         root = writer.create_tree(table: !definition.without_rowid?)
         insert_schema_row(writer, "table", name, name, root, statement.stored_sql)

@@ -235,6 +235,7 @@ module Grant::SQLiteEngine::Query
     private def create_view(statement : SQL::CreateView) : Nil
       name = statement.name.value
       return unless check_new_object(name, statement.name.text, statement.if_not_exists, "view")
+      database.pager.set_unset_schema_format(database.text_encoding)
       database.add_schema_row("view", name, name, 0_u32, "CREATE VIEW #{SchemaPlan.text_from_name(@text, statement.name)}")
       database.note_schema_change
     end
