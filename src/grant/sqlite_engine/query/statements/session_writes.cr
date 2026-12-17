@@ -433,6 +433,18 @@ module Grant::SQLiteEngine::Query
           record_changes(0_i64) if counts_changes
         end
         raise error
+      rescue error : DatabaseFull
+        # sqlite3VdbeHalt: SQLITE_FULL undoes only the statement when it
+        # has a statement journal, and otherwise the whole transaction.
+        if run.statement_journal?
+          undo_statement(depth, autocommit, saved_deferred)
+        else
+          rollback_everywhere
+          end_transaction
+          reset_schema
+        end
+        record_changes(0_i64) if counts_changes
+        raise error
       rescue error
         if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && pager.in_write_transaction?
           release_savepoint_everywhere(depth)
