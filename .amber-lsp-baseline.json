@@ -363,7 +363,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/aggregations.cr": {
-      "library/public-method-has-spec": 9,
+      "library/public-method-has-spec": 7,
       "library/public-return-type": 1
     },
     "src/grant/association_collection.cr": {
@@ -386,7 +386,6 @@
       "library/unchecked-cast": 1
     },
     "src/grant/associations/collection_relation.cr": {
-      "library/public-method-has-spec": 2,
       "library/public-return-type": 1
     },
     "src/grant/associations/composite_association.cr": {
@@ -723,7 +722,7 @@
       "library/swallowed-rescue": 1
     },
     "src/grant/query/aggregations.cr": {
-      "library/public-method-has-spec": 10,
+      "library/public-method-has-spec": 7,
       "library/unchecked-cast": 1
     },
     "src/grant/query/assembler/base.cr": {
@@ -874,7 +873,6 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/query_extensions.cr": {
-      "library/public-method-has-spec": 5,
       "library/public-return-type": 1,
       "library/unchecked-cast": 4
     },
@@ -1082,7 +1080,7 @@
       "library/public-method-has-spec": 9
     },
     "src/grant/sharding/scatter_gather.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 4,
       "library/unchecked-cast": 1
     },
     "src/grant/sharding/shard_manager.cr": {
@@ -1091,7 +1089,7 @@
       "library/typed-raise": 2
     },
     "src/grant/sharding/sharded_query_builder.cr": {
-      "library/public-method-has-spec": 11,
+      "library/public-method-has-spec": 8,
       "library/public-return-type": 13,
       "library/typed-raise": 1,
       "library/unchecked-cast": 2
