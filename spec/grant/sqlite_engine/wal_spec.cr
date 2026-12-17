@@ -65,6 +65,50 @@ describe "Grant::SQLiteEngine WAL mode" do
       engine_rows(database, "t").should eq([values(1_i64)])
       database.close
     end
+
+    # The switch's lock waits share one busy budget, started over for it,
+    # as a statement's are (#216).
+    context "at the boundary: a busy handler used up before, and a reader that lets go within busy_timeout" do
+      it "starts the handler over, waits for the reader and switches" do
+        path = wal_database("used_up_handler")
+        sqlite3(path, "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+        database = Engine::Database.open(path, read_write: true)
+        shell = SQLiteEngineShell.new(path)
+        begin
+          database.pager.busy_timeout = 300.milliseconds
+          while database.pager.busy_handler.waited_for_another_try?
+          end
+          shell.run("BEGIN; SELECT count(*) FROM t;")
+          shell.send_without_waiting(".system sleep 0.1\nCOMMIT;")
+          database.journal_mode = Engine::JournalMode::Wal
+          database.journal_mode.should eq(Engine::JournalMode::Wal)
+        ensure
+          shell.close
+          database.close
+        end
+      end
+    end
+
+    context "just past the boundary: another connection holds RESERVED" do
+      it "refuses the switch at once, as C's sqlite3BtreeSetVersion does from a read transaction" do
+        path = wal_database("reserved_held")
+        sqlite3(path, "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+        database = Engine::Database.open(path, read_write: true)
+        shell = SQLiteEngineShell.new(path)
+        begin
+          database.pager.busy_timeout = 1.second
+          shell.run("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);")
+          started = Time.instant
+          expect_raises(Engine::Busy) { database.journal_mode = Engine::JournalMode::Wal }
+          (Time.instant - started).should be < 100.milliseconds
+          database.journal_mode.should_not eq(Engine::JournalMode::Wal)
+        ensure
+          shell.run("COMMIT;")
+          shell.close
+          database.close
+        end
+      end
+    end
   end
 
   describe "the -wal and -shm files" do

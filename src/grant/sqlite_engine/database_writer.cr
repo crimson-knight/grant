@@ -91,8 +91,10 @@ module Grant::SQLiteEngine
 
     # Switches between a rollback journal and WAL (PRAGMA journal_mode).
     # Leaving WAL mode raises `Busy` while another connection has the
-    # database open.
+    # database open. The switch's lock waits share one busy budget, as one
+    # statement's do.
     def journal_mode=(mode : JournalMode) : JournalMode
+      @pager.start_busy_handler
       if mode.wal?
         @pager.enter_wal_mode
       else
