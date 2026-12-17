@@ -1125,7 +1125,7 @@
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/database.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/database_header.cr": {
       "library/public-method-has-spec": 2
@@ -1183,7 +1183,7 @@
       "library/public-method-has-spec": 8
     },
     "src/grant/sqlite_engine/query/catalog.cr": {
-      "library/public-method-has-spec": 7
+      "library/public-method-has-spec": 6
     },
     "src/grant/sqlite_engine/query/collation.cr": {
       "library/public-method-has-spec": 7
@@ -1288,7 +1288,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/durability_pragmas.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/generated_columns.cr": {
       "library/public-method-has-spec": 4
@@ -1297,7 +1297,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/statements/pragma_extras.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/statements/pragma_file_access.cr": {
       "library/public-method-has-spec": 4
