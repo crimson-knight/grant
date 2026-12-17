@@ -128,6 +128,9 @@ module Grant::SQLiteEngine
     @file_system : FileSystem? = nil
     @path = ""
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
+    # BTS_PAGESIZE_FIXED: set when this connection writes the first page of
+    # a new database (newDatabase), and never cleared by a rollback.
+    @page_size_fixed = false
     @new_text_encoding = TextEncoding::UTF8
     @dirty = PageTable.new
     # Changed pages that went to the freelist as leaves while no savepoint
@@ -304,7 +307,7 @@ module Grant::SQLiteEngine
 
     # numberOfCachePages: *size* pages when positive, else -*size* KiB of
     # pages of *page_size* bytes plus C's per-page extra, at most 10^9.
-    def self.cache_page_count(size : Int64, page_size : Int32) : Int64
+    def self.cache_page_count(size : Int64, page_size : UInt32) : Int64
       return size if size >= 0
       Math.min(-1024_i64 * size // (page_size + C_PAGE_EXTRA), 1_000_000_000_i64)
     end
@@ -316,16 +319,18 @@ module Grant::SQLiteEngine
 
     # The page size: the file's, or for a database with no page yet the
     # size its first page will take (what PRAGMA page_size reads).
-    def current_page_size : Int32
-      @page_size > 0 ? @page_size : @new_page_size
+    def current_page_size : UInt32
+      (@page_size > 0 ? @page_size : @new_page_size).to_u32
     end
 
     # PRAGMA page_size N (sqlite3BtreeSetPageSize): a database with no page
     # yet takes *size* for its first page; a size that is no power of two
     # from 512 to 65,536 is ignored, and so is any size once the file has a
-    # page (BTS_PAGESIZE_FIXED).
+    # page (BTS_PAGESIZE_FIXED). Once this connection has written a first
+    # page the size stays fixed, even when a rollback takes that page away
+    # again, as C's flag stays set.
     def request_page_size(size : UInt32) : Nil
-      return unless @page_size == 0
+      return unless @page_size == 0 && !@page_size_fixed
       return unless size >= Limits::MIN_PAGE_SIZE && size <= Limits::MAX_PAGE_SIZE && (size & (size - 1)) == 0
       @new_page_size = size.to_i32
     end
@@ -1504,6 +1509,7 @@ module Grant::SQLiteEngine
 
     # Page 1 of a new database: the header and an empty sqlite_schema leaf.
     private def create_first_page : Nil
+      @page_size_fixed = true
       @page_size = @new_page_size
       @usable_size = @new_page_size
       @page_count = 1_u32

@@ -111,8 +111,9 @@ module Grant::SQLiteEngine::Query
       when "page_size"
         # Setting it reports nothing; a database with no page yet takes it.
         if value
-          size = PragmaPlan.integer(value)
-          @session.database.pager.request_page_size(size.to_u32) if size && size > 0 && size <= UInt32::MAX
+          # sqlite3Atoi: leading digits, so 1024.0 and 0x400 are 1,024.
+          size = PragmaPlan.c_int32(value)
+          @session.database.pager.request_page_size(size.to_u32) if size && size > 0
           return [] of Array(Value)
         end
         [[@session.database.pager.current_page_size.to_i64] of Value]

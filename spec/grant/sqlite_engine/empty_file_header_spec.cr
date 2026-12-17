@@ -99,6 +99,24 @@ module EmptyFileHeader
     read
   end
 
+  # *sql* refused after *list_of_statements* on a new database (or, given
+  # *pragmas*, on a file C made with only those PRAGMAs): the result code
+  # and message, and the header left behind.
+  def self.refusal(engine : Symbol, list_of_statements : Array(String), sql : String, pragmas : String? = nil) : {String, Header}
+    path = self.path("refused_#{engine}")
+    if pragmas
+      c = open(:libsqlite3, path)
+      exec(c, pragmas)
+      c.close
+    end
+    database = open(engine, path)
+    list_of_statements.each { |statement| exec(database, statement) }
+    code = database.exec(sql)
+    outcome = "#{code} #{database.error_message}"
+    database.close
+    {outcome, header(path)}
+  end
+
   TABLE_AND_DESC_INDEX = [
     "CREATE TABLE t (a INTEGER)",
     "CREATE INDEX t_a ON t (a DESC)",
@@ -138,6 +156,60 @@ describe Grant::SQLiteEngine::Pager do
           engine[0].page_size.should_not eq(size.to_u32)
           engine[0].page_size.should eq(4_096_u32)
         end
+      end
+
+      it "ignores a size set after a first table was rolled back, keeping the first, as C does" do
+        list = ["PRAGMA page_size = 1024", "BEGIN", "CREATE TABLE a (x)", "ROLLBACK", "PRAGMA page_size = 2048", "CREATE TABLE b (x)"]
+        engine = EmptyFileHeader.new_database(:grant, list)
+        engine.should eq(EmptyFileHeader.new_database(:libsqlite3, list))
+        engine[0].page_size.should_not eq(2_048_u32)
+        engine[1].should eq(["1024"])
+      end
+    end
+  end
+
+  describe "#begin_write" do
+    it "writes the first page of a new database at the requested size" do
+      list = ["PRAGMA page_size = 2048", "CREATE TABLE a (x)"]
+      engine = EmptyFileHeader.new_database(:grant, list)
+      engine.should eq(EmptyFileHeader.new_database(:libsqlite3, list))
+      engine[0].file_size.should eq(4096)
+    end
+
+    context "at the boundary: the first write is rolled back" do
+      it "writes the next first page at the size the rolled-back one had" do
+        list = ["PRAGMA page_size = 2048", "BEGIN", "CREATE TABLE a (x)", "ROLLBACK", "CREATE TABLE b (x)"]
+        engine = EmptyFileHeader.new_database(:grant, list)
+        engine.should eq(EmptyFileHeader.new_database(:libsqlite3, list))
+        engine[0].page_size.should eq(2_048_u32)
+      end
+    end
+
+    context "just past the boundary: a new size requested after the rollback" do
+      it "is refused, as C keeps BTS_PAGESIZE_FIXED" do
+        list = ["PRAGMA page_size = 2048", "BEGIN", "CREATE TABLE a (x)", "ROLLBACK", "PRAGMA page_size = 512", "CREATE TABLE b (x)"]
+        engine = EmptyFileHeader.new_database(:grant, list)
+        engine.should eq(EmptyFileHeader.new_database(:libsqlite3, list))
+        engine[0].page_size.should_not eq(512_u32)
+      end
+    end
+  end
+
+  describe ".cache_page_count" do
+    it "turns cache_size -2000 at 4,096-byte pages into C's 483 pages" do
+      Grant::SQLiteEngine::Pager.cache_page_count(-2000_i64, 4096_u32).should eq(483_i64)
+    end
+
+    context "at the boundary: the largest page size, 65,536" do
+      it "gives 31 pages for -2000 KiB" do
+        Grant::SQLiteEngine::Pager.cache_page_count(-2000_i64, 65_536_u32).should eq(31_i64)
+      end
+    end
+
+    context "just past the boundary: a size of 0 or more" do
+      it "is a page count already and is not converted" do
+        Grant::SQLiteEngine::Pager.cache_page_count(0_i64, 4096_u32).should eq(0_i64)
+        Grant::SQLiteEngine::Pager.cache_page_count(2000_i64, 65_536_u32).should_not eq(31_i64)
       end
     end
   end
@@ -218,13 +290,18 @@ describe Grant::SQLiteEngine::Database do
     end
 
     context "just past the boundary: a table that already exists" do
-      it "is refused and leaves the header as it was" do
-        path = EmptyFileHeader.path("exists_grant")
-        database = EmptyFileHeader.open(:grant, path)
-        EmptyFileHeader.exec(database, "CREATE TABLE t (a)")
-        database.exec("CREATE TABLE t (a)").should_not eq(Grant::SQLite3::Engine::OK_CODE)
-        database.close
-        EmptyFileHeader.header(path).schema_format.should eq(4_u32)
+      it "is refused with C's error, leaving C's header" do
+        engine = EmptyFileHeader.refusal(:grant, ["CREATE TABLE t (a)"], "CREATE TABLE t (a)")
+        engine.should eq(EmptyFileHeader.refusal(:libsqlite3, ["CREATE TABLE t (a)"], "CREATE TABLE t (a)"))
+        engine[0].should eq("1 table t already exists")
+      end
+
+      it "leaves format 0 when the first CREATE TABLE on a PRAGMA-only C file is refused" do
+        arguments = {[] of String, "CREATE TABLE sqlite_t (a)", "PRAGMA user_version = 1"}
+        engine = EmptyFileHeader.refusal(:grant, *arguments)
+        engine.should eq(EmptyFileHeader.refusal(:libsqlite3, *arguments))
+        engine[0].should eq("1 object name reserved for internal use: sqlite_t")
+        engine[1].schema_format.should_not eq(4_u32)
       end
     end
   end
@@ -240,6 +317,14 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
     context "at the boundary: 65,536" do
       it "reads back 65536" do
         EmptyFileHeader.page_size_read(:grant, ["PRAGMA page_size = 65536"]).should eq(["65536"])
+      end
+
+      it "takes 1024.0 and 0x400 as 1,024, reading C's leading digits" do
+        ["PRAGMA page_size = 1024.0", "PRAGMA page_size = 0x400"].each do |sql|
+          engine = EmptyFileHeader.page_size_read(:grant, [sql])
+          engine.should eq(EmptyFileHeader.page_size_read(:libsqlite3, [sql]))
+          engine.should eq(["1024"])
+        end
       end
     end
 
@@ -270,12 +355,11 @@ describe Grant::SQLiteEngine::Query::SchemaPlan do
     end
 
     context "just past the boundary: CREATE VIEW of a name already taken" do
-      it "is refused" do
-        path = EmptyFileHeader.path("view_grant")
-        database = EmptyFileHeader.open(:grant, path)
-        EmptyFileHeader.exec(database, "CREATE VIEW v AS SELECT 1")
-        database.exec("CREATE VIEW v AS SELECT 2").should_not eq(Grant::SQLite3::Engine::OK_CODE)
-        database.close
+      it "is refused with C's error, leaving C's header" do
+        engine = EmptyFileHeader.refusal(:grant, ["CREATE VIEW v AS SELECT 1"], "CREATE VIEW v AS SELECT 2")
+        engine.should eq(EmptyFileHeader.refusal(:libsqlite3, ["CREATE VIEW v AS SELECT 1"], "CREATE VIEW v AS SELECT 2"))
+        engine[0].should eq("1 view v already exists")
+        engine[0].should_not start_with("0 ")
       end
     end
   end

@@ -1131,7 +1131,7 @@
       "library/public-method-has-spec": 19
     },
     "src/grant/sqlite_engine/database_writer.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/dump.cr": {
       "library/public-method-has-spec": 2
@@ -1158,7 +1158,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/pager.cr": {
-      "library/public-method-has-spec": 14
+      "library/public-method-has-spec": 12
     },
     "src/grant/sqlite_engine/pager_copy.cr": {
       "library/public-method-has-spec": 1
@@ -1424,7 +1424,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/write_ahead_log.cr": {
-      "library/public-method-has-spec": 10
+      "library/public-method-has-spec": 9
     },
     "src/grant/sqlite_version_check.cr": {
       "library/public-return-type": 1,
