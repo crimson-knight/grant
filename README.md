@@ -1,7 +1,7 @@
 <a href="#install">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/hero-dark.svg">
-  <img src="docs/brand/hero-light.svg" width="100%" alt="Grant: your models, your database. Grant, the Amber crew's records keeper, holds a file in a records warehouse. Beside him a panel types a User model that extends Grant::Base and lists its email column, an email validation and an orders association.">
+  <img src="docs/brand/hero-light.svg" width="100%" alt="Install Grant: jump to the Install section below. The artwork reads Grant: your models, your database. Grant, the Amber crew's records keeper, holds a file in a records warehouse. Beside him a panel types a User model that extends Grant::Base and lists its email column, an email validation and an orders association.">
 </picture>
 </a>
 
