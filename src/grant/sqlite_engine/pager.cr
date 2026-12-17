@@ -729,11 +729,10 @@ module Grant::SQLiteEngine
     end
 
     # Writes *version* into header bytes 18 and 19 when they differ, in a
-    # transaction of its own, waiting for other connections on the
-    # statement's busy handler (sqlite3BtreeSetVersion's
-    # sqlite3BtreeBeginTrans) and holding no lock between tries.
+    # transaction of its own, waiting up to busy_timeout for other
+    # connections and holding no lock between tries.
     private def set_file_format_version(version : UInt8) : Nil
-      done = BusyWait.attempt(@busy_handler) do
+      done = BusyWait.attempt(@busy_timeout) do
         begin_write
         begin
           page = read_page(1_u32)

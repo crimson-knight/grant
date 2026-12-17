@@ -149,6 +149,38 @@ module BusyBudget
     Outcome.new(code, (Time.instant - started).total_milliseconds.to_u32)
   end
 
+  # On C and on Grant's engine: the rows a statement reads, stepped once
+  # through, reset, then stepped again after *change_sql* runs on the same
+  # connection; and the code its last step gave.
+  def self.rows_after_change(change_sql : String) : { {Int32, Array(String)}, {Int32, Array(String)} }
+    outcome = {:libsqlite3, :grant}.map do |engine|
+      path = File.join(scratch, "#{engine}_schema_change.db")
+      create_table_t(path)
+      code, database = Engine.named(engine).open(path)
+      raise "open #{code}" unless code == Engine::OK_CODE
+      begin
+        exec(database, "INSERT INTO t (v) VALUES ('old')")
+        code, statement = database.prepare("SELECT v FROM t ORDER BY id")
+        raise "prepare #{code}" unless code == Engine::OK_CODE
+        list_of_rows = [] of String
+        while statement.step == Engine::ROW_CODE
+          list_of_rows << statement.column_text(0)
+        end
+        statement.reset
+        exec(database, change_sql)
+        last_code = Engine::ROW_CODE
+        while (last_code = statement.step) == Engine::ROW_CODE
+          list_of_rows << statement.column_text(0)
+        end
+        statement.finalize_statement
+        {last_code, list_of_rows}
+      ensure
+        database.close
+      end
+    end
+    {outcome[0], outcome[1]}
+  end
+
   # Opens a new connection with busy_timeout *timeout* (no schema read yet)
   # on a database a `sqlite3` process holds EXCLUSIVE, runs each of
   # *list_of_sql* in turn (prepare, then step), and gives each outcome.
@@ -258,6 +290,7 @@ describe Grant::SQLiteEngine::Pager do
       it "refuses the switch with SQLITE_BUSY on both engines, before the second hold ends" do
         c, engine = BusyBudget.both(BusyBudget::WAL, [BusyBudget::PAST_THE_BUDGET, BusyBudget::PAST_THE_BUDGET], second_lock: :shared)
         {c.code, engine.code}.should eq({BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
+        engine.code.should_not eq(Grant::SQLite3::Engine::ROW_CODE)
         engine.milliseconds.should be < BusyBudget::PAST_THE_BUDGET.to_u32 * 2
       end
     end
@@ -363,23 +396,36 @@ end
 # statement's prepare reads the schema.
 describe Grant::SQLite3::Engine::GrantEngine::Database do
   describe "#prepare" do
-    it "refuses a schema read at once after a step used up the handler, and waits a full timeout on the next prepare, as C does" do
-      list_of_sql = ["BEGIN IMMEDIATE", BusyBudget::SELECT, BusyBudget::SELECT]
-      {:libsqlite3, :grant}.each do |engine|
-        used_up, at_once, after_a_prepare = BusyBudget.while_exclusive(engine, BusyBudget::SHORT_TIMEOUT, list_of_sql)
-        {engine, used_up.code, at_once.code, after_a_prepare.code}.should eq({engine, BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
-        {engine, BusyBudget.about?(used_up.milliseconds, BusyBudget::SHORT_TIMEOUT)}.should eq({engine, true})
-        {engine, at_once.milliseconds < BusyBudget::AT_ONCE}.should eq({engine, true})
-        {engine, BusyBudget.about?(after_a_prepare.milliseconds, BusyBudget::SHORT_TIMEOUT)}.should eq({engine, true})
-      end
-    end
-
     it "starts the handler over for a PRAGMA that reads the schema, as C's SQLITE_FCNTL_PRAGMA does" do
       list_of_sql = ["BEGIN IMMEDIATE", "PRAGMA table_info(t)"]
       {:libsqlite3, :grant}.each do |engine|
         used_up, pragma = BusyBudget.while_exclusive(engine, BusyBudget::SHORT_TIMEOUT, list_of_sql)
         {engine, used_up.code, pragma.code}.should eq({engine, BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
         {engine, BusyBudget.about?(pragma.milliseconds, BusyBudget::SHORT_TIMEOUT)}.should eq({engine, true})
+      end
+    end
+
+    context "at the boundary: the prepare after one the used-up handler refused" do
+      it "waits a full timeout, as sqlite3_prepare's end set nBusy to 0" do
+        list_of_sql = ["BEGIN IMMEDIATE", BusyBudget::SELECT, BusyBudget::SELECT]
+        {:libsqlite3, :grant}.each do |engine|
+          _used_up, _refused, after_a_prepare = BusyBudget.while_exclusive(engine, BusyBudget::SHORT_TIMEOUT, list_of_sql)
+          {engine, after_a_prepare.code}.should eq({engine, BusyBudget::BUSY_CODE})
+          {engine, BusyBudget.about?(after_a_prepare.milliseconds, BusyBudget::SHORT_TIMEOUT)}.should eq({engine, true})
+        end
+      end
+    end
+
+    context "just past the boundary: the first prepare after a step used up the handler" do
+      it "refuses the schema read at once, as C's nBusy of -1 does" do
+        list_of_sql = ["BEGIN IMMEDIATE", BusyBudget::SELECT]
+        {:libsqlite3, :grant}.each do |engine|
+          used_up, refused = BusyBudget.while_exclusive(engine, BusyBudget::SHORT_TIMEOUT, list_of_sql)
+          {engine, used_up.code, refused.code}.should eq({engine, BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
+          {engine, BusyBudget.about?(used_up.milliseconds, BusyBudget::SHORT_TIMEOUT)}.should eq({engine, true})
+          refused.code.should_not eq(Grant::SQLite3::Engine::OK_CODE)
+          {engine, refused.milliseconds < BusyBudget::AT_ONCE}.should eq({engine, true})
+        end
       end
     end
   end
@@ -392,34 +438,26 @@ end
 describe Grant::SQLite3::Engine::GrantEngine::PreparedStatement do
   describe "#step" do
     it "reads the new table after a schema change, as C does" do
-      outcome = {:libsqlite3, :grant}.map do |engine|
-        path = File.join(BusyBudget.scratch, "#{engine}_schema_change.db")
-        BusyBudget.create_table_t(path)
-        code, database = Grant::SQLite3::Engine.named(engine).open(path)
-        raise "open #{code}" unless code == Grant::SQLite3::Engine::OK_CODE
-        begin
-          BusyBudget.exec(database, "INSERT INTO t (v) VALUES ('old')")
-          code, statement = database.prepare("SELECT v FROM t ORDER BY id")
-          raise "prepare #{code}" unless code == Grant::SQLite3::Engine::OK_CODE
-          list_of_rows = [] of String
-          while statement.step == Grant::SQLite3::Engine::ROW_CODE
-            list_of_rows << statement.column_text(0)
-          end
-          statement.reset
-          BusyBudget.exec(database, "DROP TABLE t; CREATE TABLE filler(x); INSERT INTO filler VALUES (zeroblob(5000)); " \
-                                    "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (v) VALUES ('new 1'), ('new 2')")
-          last_code = Grant::SQLite3::Engine::ROW_CODE
-          while (last_code = statement.step) == Grant::SQLite3::Engine::ROW_CODE
-            list_of_rows << statement.column_text(0)
-          end
-          statement.finalize_statement
-          {last_code, list_of_rows}
-        ensure
-          database.close
-        end
+      c, engine = BusyBudget.rows_after_change("DROP TABLE t; CREATE TABLE filler(x); INSERT INTO filler VALUES (zeroblob(5000)); " \
+                                               "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (v) VALUES ('new 1'), ('new 2')")
+      engine.should eq(c)
+      c.should eq({Grant::SQLite3::Engine::DONE_CODE, ["old", "new 1", "new 2"]})
+    end
+
+    context "at the boundary: a change that leaves the schema as it was" do
+      it "reads the table's new rows on the same plan, as C does" do
+        c, engine = BusyBudget.rows_after_change("INSERT INTO t (v) VALUES ('new')")
+        engine.should eq(c)
+        c.should eq({Grant::SQLite3::Engine::DONE_CODE, ["old", "old", "new"]})
       end
-      outcome[1].should eq(outcome[0])
-      outcome[0].should eq({Grant::SQLite3::Engine::DONE_CODE, ["old", "new 1", "new 2"]})
+    end
+
+    context "just past the boundary: the table is dropped" do
+      it "fails the step as C does" do
+        c, engine = BusyBudget.rows_after_change("DROP TABLE t")
+        engine.should eq(c)
+        engine[0].should_not eq(Grant::SQLite3::Engine::DONE_CODE)
+      end
     end
   end
 end
