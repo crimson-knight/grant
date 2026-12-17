@@ -400,6 +400,10 @@ module Grant::SQLiteEngine::Query
       begin_write_transaction
       pager = @database.pager
       depth = open_savepoint_everywhere
+      # OP_Transaction opens a statement journal only inside a transaction
+      # (db->autoCommit==0): an autocommit statement is no savepoint of C's
+      # pager.
+      pager.uncount_statement if autocommit
       saved_deferred = @deferred_violations
       run = take_write_run(list_of_parameters)
       run.autocommit = autocommit

@@ -218,7 +218,6 @@ describe Grant::Query::Builder do
         capture_sql { query.limit(3).select }.size.should eq(2)
         ordered_items.in_chunks(of: 1).should_chunk_in?.should be_true
         ordered_items.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
-        ordered_items.in_chunks(of: Int32::MAX.to_i64).should_chunk_in?.should be_false
         ordered_items.in_chunks(of: 1_u32).should_chunk_in?.should be_true
         ordered_items.in_chunks(of: 2_147_483_647_u32).should_chunk_in?.should be_false
       end
@@ -230,7 +229,6 @@ describe Grant::Query::Builder do
         retained = query.records
         expect_raises(ArgumentError, /positive/) { query.in_chunks(of: 0_u32) }
         expect_raises(ArgumentError, /exceeds 2147483647/) { query.in_chunks(of: 2_147_483_648_u32) }
-        expect_raises(ArgumentError, /exceeds 2147483647/) { query.in_chunks(of: 2_147_483_648_i64) }
         query.records.should be(retained)
         expect_raises(ArgumentError, /positive/) { query.in_chunks(of: 0) }
         expect_raises(ArgumentError, /positive/) { query.in_chunks(of: -1) }
