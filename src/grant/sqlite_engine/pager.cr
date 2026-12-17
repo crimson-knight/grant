@@ -633,25 +633,28 @@ module Grant::SQLiteEngine
     # PRAGMA journal_mode=WAL: writes 2 into header bytes 18 and 19 in a
     # rollback-journal transaction (sqlite3BtreeSetVersion), creating the
     # database when it is empty, then uses the WAL. Raises `Busy` when
-    # another connection keeps the write from committing.
+    # another connection keeps the write from committing. Every lock wait
+    # draws from the statement's busy handler (`#busy_handler`), as all of
+    # OP_JournalMode's waits go through db->busyHandler, so the switch
+    # sleeps at most one busy_timeout in all (#216).
     def enter_wal_mode : Nil
       return if wal_mode?
       if @in_write_transaction || @read_depth > 1
         raise Error.new("cannot change into wal mode from within a transaction")
       end
-      set_file_format_version(2_u8)
+      write_wal_file_format_version
       # Another connection turned the database to WAL while this one
       # waited: the read that found it out already uses the WAL.
       return if wal_mode?
       # WAL mode holds SHARED on the database file until the connection closes.
-      raise Busy.new unless BusyWait.attempt(@busy_timeout) { writer_file.lock(LockLevel::Shared) }
+      raise Busy.new unless BusyWait.attempt(@busy_handler) { writer_file.lock(LockLevel::Shared) }
       @read_lock_yielded = false
       open_log
       log = @wal_log
       return unless log && @read_depth > 0
       # Several connections starting the WAL at once take turns building
       # its index (SQLITE_BUSY_RECOVERY goes through the busy handler).
-      began = BusyWait.attempt(@busy_timeout) do
+      began = BusyWait.attempt(@busy_handler) do
         reload if log.begin_read
         true
       rescue Busy
@@ -689,11 +692,48 @@ module Grant::SQLiteEngine
       end
     end
 
+    # sqlite3BtreeSetVersion(2) for PRAGMA journal_mode=WAL: a read
+    # transaction first (sqlite3BtreeBeginTrans(0): SHARED, waiting on the
+    # busy handler), and when header bytes 18 and 19 are not yet 2, a write
+    # transaction from inside it (sqlite3BtreeBeginTrans(2)). From a read
+    # transaction C calls no busy handler for RESERVED, so another
+    # connection's write transaction refuses the switch at once; the
+    # EXCLUSIVE lock waits for readers on the handler (pager_wait_on_lock).
+    private def write_wal_file_format_version : Nil
+      raise Busy.new unless BusyWait.attempt(@busy_handler) do
+                              acquire_read_lock
+                              true
+                            rescue Busy
+                              false
+                            end
+      begin
+        # An empty database gets its first page in the write transaction.
+        if @page_count > 0
+          page = read_page(1_u32)
+          return if page[18] == 2_u8 && page[19] == 2_u8
+        end
+        begin_write
+        begin
+          page = page_for_write(1_u32)
+          page[18] = 2_u8
+          page[19] = 2_u8
+          raise Busy.new unless BusyWait.attempt(@busy_handler) { writer_file.lock(LockLevel::Exclusive) }
+          commit
+        rescue error
+          rollback
+          raise error
+        end
+      ensure
+        release_read_lock
+      end
+    end
+
     # Writes *version* into header bytes 18 and 19 when they differ, in a
-    # transaction of its own, waiting up to busy_timeout for other
-    # connections and holding no lock between tries.
+    # transaction of its own, waiting for other connections on the
+    # statement's busy handler (sqlite3BtreeSetVersion's
+    # sqlite3BtreeBeginTrans) and holding no lock between tries.
     private def set_file_format_version(version : UInt8) : Nil
-      done = BusyWait.attempt(@busy_timeout) do
+      done = BusyWait.attempt(@busy_handler) do
         begin_write
         begin
           page = read_page(1_u32)
