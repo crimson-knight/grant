@@ -117,7 +117,7 @@ module Grant::SQLiteEngine
       borrowing_scratch do
         _path, leaf, index, found = seek_rowid(root, rowid)
         next false unless found
-        next true if overwrite_payload(leaf, PageType::LeafTable, index, record)
+        next true if overwrite_payload(leaf, PageType::LeafTable, index.to_u16, record)
         table_insert_borrowing(root, rowid, record, Placement::Existing)
       end
     end
@@ -334,7 +334,7 @@ module Grant::SQLiteEngine
         path, page_number, index, found, leaf = seek_key(root, key, comparator)
         next false unless found
         record = RecordEncoder.encode(row.size, @encoding, @schema_format, @scratch.record_buffer) { |position| row.unsafe_fetch(position) }
-        next true if overwrite_payload(page_number, leaf ? PageType::LeafIndex : PageType::InteriorIndex, index, record)
+        next true if overwrite_payload(page_number, leaf ? PageType::LeafIndex : PageType::InteriorIndex, index.to_u16, record)
         next false unless leaf
         cell = build_cell(PageType::LeafIndex, record, scratch: true)
         editor = PageEditor.new(@pager.page_for_write(page_number), page_number, usable)
@@ -516,10 +516,11 @@ module Grant::SQLiteEngine
     # when the old payload has the same size, as btreeOverwriteCell does:
     # the bytes kept on the page first, then each overflow page in chain
     # order. Returns false, changing nothing, when the sizes differ.
-    private def overwrite_payload(page_number : UInt32, page_type : PageType, index : Int32, payload : Bytes) : Bool
+    # A cell index is below 65,536 (a page holds fewer cells than bytes).
+    private def overwrite_payload(page_number : UInt32, page_type : PageType, index : UInt16, payload : Bytes) : Bool
       editor = PageEditor.new(@pager.read_page(page_number), page_number, usable)
-      cell_offset = editor.cell_offset(index)
-      cell = editor.cell(index)
+      cell_offset = editor.cell_offset(index.to_i32)
+      cell = editor.cell(index.to_i32)
       start = page_type.interior_index? ? 4 : 0
       size, length = Varint.decode(cell, start)
       return false unless size == payload.size
@@ -530,15 +531,16 @@ module Grant::SQLiteEngine
       end
       local = PageEditor.local_payload_size(usable, size, page_type.leaf_table?)
       next_page = local < size ? get_u32(cell, position + local) : 0_u32
-      overwrite_content(page_number, cell_offset + position, payload, 0, local)
-      written = local
-      capacity = usable - 4
-      while written < payload.size
+      overwrite_content(page_number, (cell_offset + position).to_u16, payload, 0_u32, local.to_u16)
+      written = local.to_u32
+      capacity = (usable - 4).to_u32
+      total = payload.size.to_u32
+      while written < total
         raise CorruptDatabase.new("overflow chain ends early", page_number) if next_page == 0
         @pager.check_page_number(next_page)
         following = get_u32(@pager.read_page(next_page), 0)
-        amount = Math.min(capacity, payload.size - written)
-        overwrite_content(next_page, 4, payload, written, amount)
+        amount = Math.min(capacity, total - written)
+        overwrite_content(next_page, 4_u16, payload, written, amount.to_u16)
         written += amount
         next_page = following
       end
@@ -549,7 +551,9 @@ module Grant::SQLiteEngine
     # *page_number*, changing the page only when the bytes there differ
     # (btreeOverwriteContent compares before sqlite3PagerWrite), so a row
     # rewritten with its own bytes leaves the page clean and unjournaled.
-    private def overwrite_content(page_number : UInt32, at : Int32, payload : Bytes, from : Int32, amount : Int32) : Nil
+    # *at* and *amount* fall within one page (below 65,536 bytes); *from* is
+    # an offset into a payload (below 2^31 bytes).
+    private def overwrite_content(page_number : UInt32, at : UInt16, payload : Bytes, from : UInt32, amount : UInt16) : Nil
       source = payload[from, amount]
       return if @pager.read_page(page_number)[at, amount] == source
       (@pager.page_for_write(page_number) + at).copy_from(source.to_unsafe, amount)

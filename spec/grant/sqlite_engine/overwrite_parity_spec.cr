@@ -4,6 +4,8 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
+require "file_utils"
+require "../../support/sqlite_engine/counting_file_system"
 
 # An UPDATE that keeps a row's key writes the new record over the old one,
 # as C does (sqlite3BtreeInsert on the cursor at the row): a record of the
@@ -15,13 +17,19 @@ require "../../../src/grant/drivers/sqlite3/libsqlite3"
 # (indexColumnIsBeingUpdated). Each case runs the same UPDATE in its own
 # transaction on Grant's engine and on C SQLite, each on a copy of one
 # database C built, and compares the two files byte for byte (but the
-# version fields, header bytes 92 to 99), the file change counter included:
-# a page written with its own bytes bumps it (#159). Both run with
-# secure_delete off, upstream's default.
+# version fields, header bytes 92 to 99), the file change counter included,
+# and the pages each one wrote: C's are the pages its kept (PERSIST)
+# journal holds and the pages it added past the old end; the engine's are
+# its writes to the database file, recorded by a file system in memory. A
+# page written with its own bytes shows in that list though the file looks
+# the same (#159). Both run with secure_delete off, upstream's default.
 module OverwriteParity
   alias Engine = Grant::SQLite3::Engine
 
+  # Removed after the suite (Spec.after_suite below).
   class_getter scratch : String { File.tempname("grant_overwrite_parity").tap { |path| Dir.mkdir_p(path) } }
+
+  PAGE_SIZE = 1024
 
   # 1,024-byte pages: every tenth row of `t` holds a 3,000-byte blob kept
   # on the leaf and two overflow pages. `t` has an index on `s`, `u` has
@@ -55,26 +63,77 @@ module OverwriteParity
     database
   end
 
-  # The file *engine* leaves after *list_of_statements* run in one
-  # transaction (rollback journal) on a copy of the original database, and
-  # the file before that transaction. *list_of_schema_statements* run
-  # first, committed on their own.
-  def self.file_after(engine : Symbol, list_of_statements : Array(String),
-                      list_of_schema_statements : Array(String) = [] of String) : {Bytes, Bytes}
-    path = File.join(scratch, "#{engine}.db")
+  # What C does with *list_of_statements* in one transaction on a copy of
+  # the original database: the file before that transaction, the file
+  # after it, and the pages it wrote (in its kept journal, or past the old
+  # end of the file). *list_of_schema_statements* run first, on their own.
+  def self.c_run(list_of_statements : Array(String),
+                 list_of_schema_statements : Array(String) = [] of String) : {Bytes, Bytes, Set(UInt32)}
+    path = File.join(scratch, "c.db")
     {path, "#{path}-journal"}.each { |file| File.delete?(file) }
     File.write(path, original)
-    database = open(engine, path)
+    database = open(:libsqlite3, path)
     # secure_delete's default is a build option: the macOS library reads 2
     # and zeroes freed cell bytes, upstream 3.51.0 and Grant's engine read 0.
-    run(database, "PRAGMA journal_mode=DELETE; PRAGMA secure_delete=0")
+    run(database, "PRAGMA secure_delete=0")
     list_of_schema_statements.each { |sql| run(database, sql) }
     before = File.open(path, "rb", &.getb_to_end)
+    File.delete?("#{path}-journal")
+    run(database, "PRAGMA journal_mode=PERSIST")
     run(database, "BEGIN")
     list_of_statements.each { |sql| run(database, sql) }
     run(database, "COMMIT")
     database.close
-    {before, File.open(path, "rb", &.getb_to_end)}
+    after = File.open(path, "rb", &.getb_to_end)
+    journal = File.exists?("#{path}-journal") ? File.open("#{path}-journal", "rb", &.getb_to_end) : Bytes.empty
+    {before, after, journaled_pages(journal) + added_pages(before, after)}
+  end
+
+  # The page numbers of a kept journal's records: one header sector (512
+  # bytes, the macOS sector size), then records of a page number, the page
+  # and a checksum. PERSIST zeroes only the header, so the records stay.
+  def self.journaled_pages(journal : Bytes) : Set(UInt32)
+    pages = Set(UInt32).new
+    offset = 512
+    while offset + PAGE_SIZE + 8 <= journal.size
+      page_number = IO::ByteFormat::BigEndian.decode(UInt32, journal[offset, 4])
+      pages << page_number unless page_number == 0
+      offset += PAGE_SIZE + 8
+    end
+    pages
+  end
+
+  # The pages past the end of *before* that *after* holds.
+  def self.added_pages(before : Bytes, after : Bytes) : Set(UInt32)
+    ((before.size // PAGE_SIZE + 1)..(after.size // PAGE_SIZE)).map(&.to_u32).to_set
+  end
+
+  # What Grant's engine does with the same statements, on a file system in
+  # memory that records its writes: the file after the transaction and the
+  # pages it wrote to the database file.
+  def self.engine_run(list_of_statements : Array(String),
+                      list_of_schema_statements : Array(String) = [] of String) : {Bytes, Set(UInt32)}
+    file_system = SQLiteEngineCountingFileSystem.new
+    file_system.open("engine.db").write_at(0_i64, original)
+    database = Grant::SQLiteEngine::Database.open("engine.db", read_write: true, file_system: file_system)
+    session = Grant::SQLiteEngine::Query::Session.new(database)
+    list_of_schema_statements.each { |sql| step(session, sql) }
+    file_system.list_of_database_write_offsets.clear
+    step(session, "BEGIN")
+    list_of_statements.each { |sql| step(session, sql) }
+    step(session, "COMMIT")
+    pages = file_system.list_of_database_write_offsets.map { |offset| (offset // PAGE_SIZE + 1).to_u32 }.to_set
+    database.close
+    file = file_system.open("engine.db")
+    bytes = Bytes.new(file.size)
+    file.read_at(0_i64, bytes)
+    {bytes, pages}
+  end
+
+  def self.step(session : Grant::SQLiteEngine::Query::Session, sql : String) : Nil
+    query = session.prepare(sql)
+    while query.step
+    end
   end
 
   # Nil when the two files are equal but for header bytes 92 to 99;
@@ -89,18 +148,24 @@ module OverwriteParity
   end
 
   # What the case leaves: the pages where the engine's file differs from
-  # C's (nil: none) and whether C's file changed. A case that writes no
-  # page leaves CLEAN, one that writes pages WRITTEN.
+  # C's (nil: none), whether C's file changed, and the pages the engine
+  # wrote that C did not, or C wrote that the engine did not (empty: the
+  # same pages). A case that writes no page leaves CLEAN, one that writes
+  # pages WRITTEN.
   def self.outcome(list_of_statements : Array(String),
-                   list_of_schema_statements : Array(String) = [] of String) : {Array(Int32)?, Bool}
-    c_before, c_file = file_after(:libsqlite3, list_of_statements, list_of_schema_statements)
-    _engine_before, engine_file = file_after(:grant, list_of_statements, list_of_schema_statements)
-    {differing_pages(engine_file, c_file), c_file != c_before}
+                   list_of_schema_statements : Array(String) = [] of String) : {Array(Int32)?, Bool, Set(UInt32)}
+    c_before, c_file, c_pages = c_run(list_of_statements, list_of_schema_statements)
+    engine_file, engine_pages = engine_run(list_of_statements, list_of_schema_statements)
+    {differing_pages(engine_file, c_file), c_file != c_before, (c_pages ^ engine_pages)}
   end
 
-  CLEAN   = {nil, false}
-  WRITTEN = {nil, true}
+  NO_PAGES = Set(UInt32).new
+  CLEAN    = {nil, false, NO_PAGES}
+  WRITTEN  = {nil, true, NO_PAGES}
 end
+
+# The scratch folder goes once every example has run.
+Spec.after_suite { FileUtils.rm_rf(OverwriteParity.scratch) }
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#update_row" do
@@ -154,8 +219,9 @@ describe Grant::SQLiteEngine::Query::WriteRun do
 
     context "just past the boundary of an overwrite: a record one byte longer" do
       it "replaces the cell on its page" do
-        differing, changed = OverwriteParity.outcome(["UPDATE u SET s = 'row05' WHERE id = 5"])
+        differing, changed, other_pages = OverwriteParity.outcome(["UPDATE u SET s = 'row05' WHERE id = 5"])
         differing.should be_nil
+        other_pages.should be_empty
         changed.should_not be_false
       end
     end
@@ -263,8 +329,9 @@ describe Grant::SQLiteEngine::Database do
 
     context "just past the boundary of an overwrite: a WITHOUT ROWID row one byte longer" do
       it "replaces the entry as C does" do
-        differing, changed = OverwriteParity.outcome(["UPDATE w SET v = 280 WHERE k = 'k9'"])
+        differing, changed, other_pages = OverwriteParity.outcome(["UPDATE w SET v = 280 WHERE k = 'k9'"])
         differing.should be_nil
+        other_pages.should be_empty
         changed.should_not be_false
       end
     end
