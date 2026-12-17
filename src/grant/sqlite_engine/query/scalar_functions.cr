@@ -498,6 +498,7 @@ module Grant::SQLiteEngine::Query
           separator = text(arguments[0])
           separator ? concat(arguments[1..], separator) : nil
         end,
+        define("format", 0, -1) { |arguments, _| PrintfFunction.format_arguments(arguments, "format") },
         define("glob", 2, 2) { |arguments, _| like(arguments, glob: true) },
         define("hex", 1, 1) { |arguments, _| hex(arguments[0]) },
         define("unhex", 1, 2) { |arguments, _| unhex(arguments) },
@@ -516,6 +517,7 @@ module Grant::SQLiteEngine::Query
           ValueSemantics.compare(arguments[0], arguments[1], context.collation) != 0 ? arguments[0] : nil
         end,
         define("octet_length", 1, 1) { |arguments, _| arguments[0].nil? ? nil : byte_size(arguments[0]).to_i64 },
+        define("printf", 0, -1) { |arguments, _| PrintfFunction.format_arguments(arguments, "printf") },
         define("quote", 1, 1) { |arguments, _| quote(arguments[0]) },
         define("random", 0, 0) { |_, _| Random::Secure.rand(Int64::MIN..Int64::MAX) },
         define("randomblob", 1, 1) do |arguments, _|
