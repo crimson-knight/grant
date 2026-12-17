@@ -418,7 +418,7 @@
       "library/public-return-type": 2
     },
     "src/grant/async/promise.cr": {
-      "library/public-method-has-spec": 2,
+      "library/public-method-has-spec": 1,
       "library/public-return-type": 2,
       "library/unchecked-cast": 1
     },
@@ -753,7 +753,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/query/association_exists.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/public-return-type": 1
     },
     "src/grant/query/association_scopes.cr": {
@@ -761,7 +761,7 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/query/builder.cr": {
-      "library/public-method-has-spec": 54,
+      "library/public-method-has-spec": 50,
       "library/public-return-type": 1,
       "library/typed-raise": 1,
       "library/unchecked-cast": 15
@@ -809,7 +809,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/query/joins.cr": {
-      "library/public-method-has-spec": 27
+      "library/public-method-has-spec": 21
     },
     "src/grant/query/locking.cr": {
       "library/public-method-has-spec": 3
@@ -828,9 +828,6 @@
     },
     "src/grant/query/relation_rewrites.cr": {
       "library/public-method-has-spec": 8
-    },
-    "src/grant/query/scoped_relation.cr": {
-      "library/public-method-has-spec": 2
     },
     "src/grant/query/scoping_inheritance.cr": {
       "library/public-method-has-spec": 4
@@ -1042,13 +1039,13 @@
       "library/public-return-type": 8
     },
     "src/grant/sharding.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 4,
       "library/public-return-type": 6,
       "library/swallowed-rescue": 2,
       "library/typed-raise": 2
     },
     "src/grant/sharding/geo_resolver.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 4,
       "library/public-return-type": 2,
       "library/typed-raise": 1,
       "library/unsynchronized-class-variable": 1
@@ -1064,14 +1061,14 @@
       "library/unchecked-cast": 4
     },
     "src/grant/sharding/range_resolver.cr": {
-      "library/public-method-has-spec": 8,
+      "library/public-method-has-spec": 7,
       "library/unchecked-cast": 24
     },
     "src/grant/sharding/resolvers/hash_resolver.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/sharding/resolvers/lookup_resolver.cr": {
-      "library/public-method-has-spec": 2
+      "library/public-method-has-spec": 1
     },
     "src/grant/sharding/resolvers/time_range_resolver.cr": {
       "library/public-method-has-spec": 9
@@ -1327,7 +1324,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/statements/trigger_program.cr": {
-      "library/public-method-has-spec": 23
+      "library/public-method-has-spec": 22
     },
     "src/grant/sqlite_engine/query/statements/trigger_schema.cr": {
       "library/public-method-has-spec": 3

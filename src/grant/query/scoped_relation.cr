@@ -22,8 +22,7 @@ class Grant::Query::Builder(Model)
     target.own_preload_associations.concat(preload_associations)
     target.own_includes_associations.concat(includes_associations)
     target.take_lock_from!(self)
-    target.own_join_clauses.concat(join_clauses)
-    target.distinct! if distinct?
+    target.merge_join_state!(self)
     target.own_having_clauses.concat(having_clauses)
     target.none! if is_none?
     target.select_columns = select_columns.try(&.dup)
@@ -62,11 +61,7 @@ class Grant::Query::Builder(Model)
 
     take_lock_from!(other)
 
-    other.join_clauses.each do |clause|
-      own_join_clauses << clause unless join_clauses.includes?(clause)
-    end
-
-    distinct! if other.distinct?
+    merge_join_state!(other)
     own_having_clauses.concat(other.having_clauses)
     none! if other.is_none?
     readonly! if other.readonly?
