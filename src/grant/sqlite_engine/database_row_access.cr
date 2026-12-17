@@ -93,9 +93,15 @@ module Grant::SQLiteEngine
     # in the table b-tree; the caller removed its index entries.
     #
     # *list_of_entries* pairs each index that holds the row with its entry.
+    # The index entries go in before the row, as sqlite3CompleteInsertion
+    # codes OP_IdxInsert ahead of OP_Insert, so pages a split needs come
+    # from the freelist (or the end of the file) in C's order.
     def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
       writer = btree_writer
       if rowid
+        list_of_entries.each do |index, entry|
+          writer.index_insert(index.entry.root_page, entry, index.comparator)
+        end
         alias_index = layout.definition.rowid_alias_index
         positions = layout.list_of_stored_positions
         # Encoded into the database's record buffer: the table b-tree
@@ -108,9 +114,9 @@ module Grant::SQLiteEngine
       else
         comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
         writer.index_insert(layout.entry.root_page, layout.list_of_stored_positions.map { |position| row[position] }, comparator)
-      end
-      list_of_entries.each do |index, entry|
-        writer.index_insert(index.entry.root_page, entry, index.comparator)
+        list_of_entries.each do |index, entry|
+          writer.index_insert(index.entry.root_page, entry, index.comparator)
+        end
       end
     end
 

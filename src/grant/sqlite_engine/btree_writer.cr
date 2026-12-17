@@ -1,6 +1,6 @@
 module Grant::SQLiteEngine
-  # A b-tree page held in memory while it is rebalanced: its cells (content
-  # bytes, without padding) and, for interior pages, the right child.
+  # A b-tree page read whole: its cells (content bytes, without padding)
+  # and, for interior pages, the right child.
   class TreeNode
     property page_number : UInt32
     property page_type : PageType
@@ -11,14 +11,58 @@ module Grant::SQLiteEngine
     end
   end
 
+  # A b-tree page a change is editing, with the cells that did not fit on
+  # it (btree.c's MemPage and its apOvfl[] and aiOvfl[]): each waiting cell
+  # and the cell index it takes. Balancing moves them onto pages.
+  class BalancePage
+    getter editor : PageEditor
+    getter list_of_waiting_cells = [] of {UInt16, Bytes}
+
+    def initialize(@editor : PageEditor)
+    end
+
+    def number : UInt32
+      @editor.number
+    end
+  end
+
+  # The cells balance_nonroot spreads over the new pages, in key order
+  # (btree.c's CellArray): each cell's bytes as a page stores them (at
+  # least four), and for a cell stored on one of the old pages, that
+  # page's position among them and the cell's offset there; a waiting cell
+  # or a divider from the parent has source -1.
+  class CellRun
+    getter list_of_cells = [] of Bytes
+    getter list_of_sources = [] of Int8
+    getter list_of_offsets = [] of UInt16
+
+    def clear : Nil
+      @list_of_cells.clear
+      @list_of_sources.clear
+      @list_of_offsets.clear
+    end
+
+    def add(cell : Bytes, source : Int8, offset : UInt16) : Nil
+      @list_of_cells << cell
+      @list_of_sources << source
+      @list_of_offsets << offset
+    end
+
+    def size : Int32
+      @list_of_cells.size
+    end
+  end
+
   # Inserts and deletes cells of table and index b-trees
   # (fileformat2.html §1.6), allocating and releasing overflow chains, and
-  # keeps every page within its size by balancing: a full page splits, its
-  # contents spread over up to three siblings (btree.c's balance_nonroot is
-  # the reference, not byte for byte), a page left under a third full merges
-  # with its siblings, a full root moves its contents into a new child
-  # (balance_deeper) and an empty interior root takes its only child's
-  # contents back (the end of balance_nonroot).
+  # keeps every page within its size by balancing as btree.c does, step for
+  # step, so the same writes leave the same bytes on every page: a cell
+  # that does not fit waits on its page, and the page and up to two
+  # siblings share out their cells (balance_nonroot), a page left more
+  # than two thirds free does the same, a full root moves its contents
+  # into a new child (balance_deeper), an appended row past a full
+  # rightmost leaf starts a new leaf (balance_quick), and an empty interior
+  # root takes its only child's contents back.
   class BTreeWriter
     # A path entry: a page and the child taken from it (a cell index, or
     # the cell count for the right child).
@@ -50,6 +94,7 @@ module Grant::SQLiteEngine
     end
 
     @change_depth = 0
+    @cell_run = CellRun.new
 
     private def usable : Int32
       @pager.usable_size
@@ -60,8 +105,10 @@ module Grant::SQLiteEngine
     # A new empty b-tree: a table leaf or an index leaf page.
     def create_tree(table : Bool) : UInt32
       @pager.start_change if @change_depth == 0
-      root = @pager.allocate_page
-      write_node(TreeNode.new(root, table ? PageType::LeafTable : PageType::LeafIndex, [] of Bytes, 0_u32))
+      # btreeCreateTable asks for a page near page 1 and zeroPage writes
+      # only its header.
+      root = @pager.allocate_page(1_u32)
+      PageEditor.new(@pager.page_for_write(root), root, usable).zero_page(table ? PageType::LeafTable : PageType::LeafIndex)
       root
     end
 
@@ -138,7 +185,8 @@ module Grant::SQLiteEngine
       path, leaf, index, found = seek_rowid(root, rowid)
       return false if found ? placement.new? : placement.existing?
       cell = build_cell(PageType::LeafTable, record, rowid, scratch: true)
-      editor = PageEditor.new(@pager.page_for_write(leaf), leaf, usable)
+      page = open_page(leaf)
+      editor = page.editor
       if found
         old = editor.cell(index)
         if old.size == cell.size && !spills?(old, PageType::LeafTable) && !spills?(cell, PageType::LeafTable)
@@ -150,17 +198,10 @@ module Grant::SQLiteEngine
         free_overflow(old, PageType::LeafTable)
         editor.remove_cell(index)
       end
-      if editor.insert_cell(index, cell)
-        balance(path, load_node(leaf)) if found && underfull?(path, editor)
-        return true
-      end
-      if !found && index == editor.cell_count && quick_balance_possible?(path)
-        balance_quick(path, editor, cell)
-        return true
-      end
-      node = load_node(leaf)
-      node.list_of_cells.insert(index, cell)
-      balance(path, node)
+      # sqlite3BtreeInsert balances only a page left holding a waiting
+      # cell; a smaller row written over a larger one leaves the page as it is.
+      insert_into(page, index.to_u16, cell)
+      balance(path, page) unless page.list_of_waiting_cells.empty?
       true
     end
 
@@ -172,10 +213,11 @@ module Grant::SQLiteEngine
     private def table_delete_borrowing(root : UInt32, rowid : Int64) : Bool
       path, leaf, index, found = seek_rowid(root, rowid)
       return false unless found
-      editor = PageEditor.new(@pager.page_for_write(leaf), leaf, usable)
+      page = open_page(leaf)
+      editor = page.editor
       free_overflow(editor.cell(index), PageType::LeafTable)
       editor.remove_cell(index)
-      balance(path, load_node(leaf)) if underfull?(path, editor)
+      balance(path, page) if underfull?(editor)
       true
     end
 
@@ -313,11 +355,9 @@ module Grant::SQLiteEngine
       raise CorruptDatabase.new("index b-tree already holds the entry", page_number) if found
       record = RecordEncoder.encode(key.size, @encoding, @schema_format, @scratch.record_buffer) { |position| key.unsafe_fetch(position) }
       cell = build_cell(PageType::LeafIndex, record, scratch: true)
-      editor = PageEditor.new(@pager.page_for_write(page_number), page_number, usable)
-      return if editor.insert_cell(index, cell)
-      node = load_node(page_number)
-      node.list_of_cells.insert(index, cell)
-      balance(path, node)
+      page = open_page(page_number)
+      insert_into(page, index.to_u16, cell)
+      balance(path, page) unless page.list_of_waiting_cells.empty?
     end
 
     # Writes the record of *row* over the entry whose key columns (the
@@ -362,17 +402,26 @@ module Grant::SQLiteEngine
       path, page_number, index, found, leaf = seek_key(root, key, comparator)
       return false unless found
       if leaf
-        editor = PageEditor.new(@pager.page_for_write(page_number), page_number, usable)
+        page = open_page(page_number)
+        editor = page.editor
         free_overflow(editor.cell(index), PageType::LeafIndex)
         editor.remove_cell(index)
-        balance(path, load_node(page_number)) if underfull?(path, editor)
+        balance(path, page) if underfull?(editor)
         return true
       end
-      interior = load_node(page_number)
-      doomed = interior.list_of_cells[index]
+      # sqlite3BtreeDelete: the entry leaves its interior page, and the
+      # largest entry of its left subtree takes its place there (waiting
+      # when it does not fit). The leaf is balanced first, then the
+      # interior page if the leaf's balance stopped below it.
+      depth = path.size
+      interior = open_page(page_number)
+      doomed = interior.editor.cell(index)
+      left_child = get_u32(doomed, 0)
       free_overflow(doomed, PageType::InteriorIndex)
-      predecessor_path = path + [{page_number, index}]
-      child = get_u32(doomed, 0)
+      interior.editor.remove_cell(index)
+      predecessor_path = path.dup
+      predecessor_path << {page_number, index}
+      child = left_child
       Limits::MAX_BTREE_DEPTH.times do
         page = BTreePage.read(@pager, child)
         page.corrupt("#{page.page_type} page in an index b-tree") if page.page_type.table?
@@ -380,11 +429,17 @@ module Grant::SQLiteEngine
         predecessor_path << {child, page.cell_count}
         child = page.right_child
       end
-      leaf_node = load_node(child)
-      raise CorruptDatabase.new("index leaf has no entries", child) unless leaf_node.page_type.leaf_index?
-      predecessor = leaf_node.list_of_cells.pop? || raise CorruptDatabase.new("index leaf has no entries", child)
-      interior.list_of_cells[index] = with_child(get_u32(doomed, 0), predecessor)
-      balance(predecessor_path, leaf_node, {page_number => interior})
+      leaf_page = open_page(child)
+      leaf_editor = leaf_page.editor
+      raise CorruptDatabase.new("index leaf has no entries", child) unless leaf_editor.page_type.leaf_index? && leaf_editor.cell_count > 0
+      last = leaf_editor.cell_count - 1
+      insert_into(interior, index.to_u16, with_child(left_child, leaf_editor.cell(last)))
+      leaf_editor.remove_cell(last)
+      balance(predecessor_path, leaf_page, interior) if underfull?(leaf_editor)
+      if predecessor_path.size > depth
+        predecessor_path.pop(predecessor_path.size - depth)
+        balance(predecessor_path, interior)
+      end
       true
     end
 
@@ -496,9 +551,14 @@ module Grant::SQLiteEngine
       previous = nil
       position = from
       capacity = usable - 4
+      page_number = 0_u32
       while position < payload.size
-        page_number = @pager.allocate_page
+        # fillInCell asks for each page near the one before it.
+        page_number = @pager.allocate_page(page_number)
         buffer = @pager.page_for_write(page_number)
+        # fillInCell writes the next-page pointer (0 until the next page
+        # exists) and the chunk; the rest of the page keeps its bytes.
+        put_u32(buffer, 0, 0_u32)
         if previous
           put_u32(previous, 0, page_number)
         else
@@ -598,286 +658,372 @@ module Grant::SQLiteEngine
       TreeNode.new(page_number, type, list_of_cells, type.interior? ? editor.right_child : 0_u32)
     end
 
-    private def write_node(node : TreeNode) : Nil
-      editor = PageEditor.new(@pager.page_for_write(node.page_number), node.page_number, usable)
-      editor.rebuild(node.page_type, node.list_of_cells, node.right_child)
+    # The page *page_number*, made writable, to change in place.
+    private def open_page(page_number : UInt32) : BalancePage
+      BalancePage.new(PageEditor.new(@pager.page_for_write(page_number), page_number, usable))
     end
 
-    private def used_space(node : TreeNode) : Int32
-      node.list_of_cells.sum { |cell| PageEditor.cost(cell.size) }
+    # insertCell: *cell* becomes cell *index* of *page* when the page has
+    # room and no cell is waiting; otherwise a copy of it waits for
+    # balancing.
+    private def insert_into(page : BalancePage, index : UInt16, cell : Bytes) : Nil
+      waiting = page.list_of_waiting_cells
+      return if waiting.empty? && page.editor.insert_cell(index.to_i32, cell)
+      waiting << {index, cell.dup}
     end
 
-    private def fits?(node : TreeNode) : Bool
-      used_space(node) <= PageEditor.capacity(node.page_number, node.page_type, usable)
+    # Whether *editor*'s page is more than two thirds free, when btree.c
+    # balances a page that holds no waiting cell.
+    private def underfull?(editor : PageEditor) : Bool
+      editor.free_space * 3 > usable * 2
     end
 
-    # Whether *node* fits its page and is not underfull: btree.c balances a
-    # non-root page whose free space passes two thirds of the page. The
-    # cells are summed once (a parent after balance_nonroot holds every
-    # divider).
-    private def fits_without_balancing?(node : TreeNode) : Bool
-      capacity = PageEditor.capacity(node.page_number, node.page_type, usable)
-      used = used_space(node)
-      used <= capacity && !((capacity - used) * 3 > usable * 2)
+    # balance: from *page* at the end of *path* upward, each page that has
+    # cells waiting or is more than two thirds free is balanced with its
+    # siblings under its parent, and then the parent is checked. A root
+    # with waiting cells moves its content into a new child first
+    # (balance_deeper); a root is never balanced for being underfull. A
+    # table leaf whose one waiting cell is its new last row, under a
+    # parent other than page 1 that it is the right child of, gets a new
+    # right sibling holding that row (balance_quick). *held* is a page of
+    # the path already open with waiting cells (an index entry moved up
+    # from its leaf). Stops at the first page that needs nothing; *path*
+    # then leads to that page.
+    private def balance(path : Array(PathEntry), page : BalancePage, held : BalancePage? = nil) : Nil
+      loop do
+        waiting = page.list_of_waiting_cells
+        return if waiting.empty? && !underfull?(page.editor)
+        if path.empty?
+          return if waiting.empty?
+          child = balance_deeper(page)
+          path << {page.number, 0}
+          page = child
+          next
+        end
+        parent_number, child_index = path.pop
+        parent = held && held.number == parent_number ? held : open_page(parent_number)
+        if page.editor.page_type.leaf_table? && waiting.size == 1 && waiting[0][0] == page.editor.cell_count &&
+           parent_number != 1 && parent.editor.cell_count == child_index
+          balance_quick(parent, page)
+        else
+          balance_nonroot(parent, child_index, page, path.empty?)
+        end
+        waiting.clear
+        page = parent
+      end
     end
 
-    private def underfull?(path : Array(PathEntry), editor : PageEditor) : Bool
-      !path.empty? && editor.free_space * 3 > usable * 2
-    end
-
-    private def quick_balance_possible?(path : Array(PathEntry)) : Bool
-      parent_entry = path.last?
-      return false unless parent_entry
-      parent_number, child_index = parent_entry
-      return false if parent_number == 1
-      child_index == BTreePage.read(@pager, parent_number).cell_count
+    # balance_deeper: the root's content, waiting cells included, moves to a
+    # new child page, and the root becomes an empty interior page whose
+    # right child it is.
+    private def balance_deeper(root : BalancePage) : BalancePage
+      child = open_page(@pager.allocate_page(root.number))
+      root.editor.copy_node_content_to(child.editor)
+      child.list_of_waiting_cells.concat(root.list_of_waiting_cells)
+      root.list_of_waiting_cells.clear
+      type = root.editor.page_type
+      root.editor.zero_page(type.table? ? PageType::InteriorTable : PageType::InteriorIndex)
+      root.editor.right_child = child.number
+      child
     end
 
     # balance_quick: a row appended past the end of the rightmost leaf goes
     # to a new right sibling of its own, leaving the full leaf full, as
-    # SQLite does for ascending inserts.
-    private def balance_quick(path : Array(PathEntry), leaf : PageEditor, new_cell : Bytes) : Nil
-      last_rowid = cell_rowid(leaf.cell(leaf.cell_count - 1))
-      new_page = @pager.allocate_page
-      write_node(TreeNode.new(new_page, PageType::LeafTable, [new_cell], 0_u32))
-      parent_number, _child_index = path.pop
-      divider = interior_table_cell(leaf.number, last_rowid)
-      parent = PageEditor.new(@pager.page_for_write(parent_number), parent_number, usable)
-      # The divider goes after the parent's last cell, and the new leaf
-      # becomes its right child; only when the parent is full does it need
-      # balancing (SQLite's balance_quick, then balance of the parent).
-      if parent.insert_cell(parent.cell_count, divider)
-        parent.right_child = new_page
-        return
-      end
-      node = load_node(parent_number)
-      node.list_of_cells << divider
-      node.right_child = new_page
-      balance(path, node)
+    # SQLite does for ascending inserts. The divider (the leaf's largest
+    # rowid) goes after the parent's last cell.
+    private def balance_quick(parent : BalancePage, leaf : BalancePage) : Nil
+      new_page = open_page(@pager.allocate_page)
+      new_page.editor.zero_page(PageType::LeafTable)
+      new_page.editor.rebuild_cells({padded(leaf.list_of_waiting_cells[0][1])})
+      last_rowid = cell_rowid(leaf.editor.cell(leaf.editor.cell_count - 1))
+      insert_into(parent, parent.editor.cell_count.to_u16, interior_table_cell(leaf.number, last_rowid))
+      parent.editor.right_child = new_page.number
     end
 
+    # *cell* as a page stores it: at least four bytes.
+    private def padded(cell : Bytes) : Bytes
+      return cell if cell.size >= PageEditor::MIN_CELL_SPACE
+      copy = Bytes.new(PageEditor::MIN_CELL_SPACE)
+      copy.copy_from(cell.to_unsafe, cell.size)
+      copy
+    end
+
+    # The bytes the cell at *offset* of *page_bytes* (a copy of *editor*'s
+    # page) takes, at least four. Both fit a 65,536-byte page.
+    private def cell_space(page_bytes : Bytes, editor : PageEditor, offset : UInt32, type : PageType) : UInt32
+      size = Math.max(PageEditor::MIN_CELL_SPACE, PageEditor.cell_content_size(page_bytes, offset.to_i32, type, usable, editor.number)).to_u32
+      raise CorruptDatabase.new("cell at #{offset} runs past the usable size", editor.number) if offset + size > usable
+      size
+    end
+
+    # A copy of *bytes* in the scratch space.
+    private def scratch_copy(bytes : Bytes) : Bytes
+      copy = @scratch.page(bytes.size)
+      copy.copy_from(bytes.to_unsafe, bytes.size)
+      copy
+    end
+
+    # balance_nonroot, step for step: the child at *parent_index* of
+    # *parent* (*page*, perhaps holding waiting cells) and up to two
+    # neighbors give up their cells and the dividers between them; the
+    # cells are spread over as many pages as they need, filled left to
+    # right and then evened out right to left; the old pages are reused and
+    # new ones allocated, and the page numbers are handed out in ascending
+    # order; the dividers go back into *parent* (waiting there when they do
+    # not fit); each page is edited in place (only the cells that leave or
+    # join it move) or rebuilt when that fails. Under a *root* parent left
+    # without cells, the one remaining child's content moves up into the
+    # root.
+    private def balance_nonroot(parent : BalancePage, parent_index : Int32, page : BalancePage, root : Bool) : Nil
+      parent_editor = parent.editor
+      parent_waiting = parent.list_of_waiting_cells
+      waiting_count = parent_waiting.size
+      sibling_count = waiting_count + parent_editor.cell_count
+      first_divider = 0
+      if sibling_count >= 2
+        first_divider = if parent_index == 0
+                          0
+                        elsif parent_index == sibling_count
+                          sibling_count - 2
+                        else
+                          parent_index - 1
+                        end
+        sibling_count = 2
+      end
+      old_count = sibling_count + 1
+      right_index = sibling_count + first_divider - waiting_count
+      right_offset = right_index == parent_editor.cell_count ? nil : parent_editor.cell_offset(right_index)
+      page_number = right_offset ? get_u32(parent_editor.data, right_offset) : parent_editor.right_child
+      list_of_old = StaticArray(BalancePage?, 3).new(nil)
+      list_of_dividers = StaticArray(Bytes, 2).new(Bytes.empty)
+      position = old_count - 1
+      loop do
+        list_of_old[position] = page_number == page.number ? page : BalancePage.new(PageEditor.new(@pager.read_page(page_number), page_number, usable))
+        break if position == 0
+        position -= 1
+        if !parent_waiting.empty? && position + first_divider == parent_waiting[0][0]
+          divider = parent_waiting[0][1]
+          parent_waiting.clear
+          waiting_count = 0
+        else
+          index = position + first_divider - waiting_count
+          offset = parent_editor.cell_offset(index)
+          divider = scratch_copy(parent_editor.data[offset, cell_space(parent_editor.data, parent_editor, offset.to_u32, parent_editor.page_type)])
+          parent_editor.remove_cell(index)
+        end
+        page_number = get_u32(divider, 0)
+        list_of_dividers[position] = divider
+      end
+      list_of_pages = StaticArray(BalancePage, 3).new { |slot| list_of_old[slot] || page }
+      type = list_of_pages[0].editor.page_type
+      leaf_correction = type.leaf? ? 4 : 0
+      leaf_data = type.leaf_table?
+      run = @cell_run
+      run.clear
+      list_of_old_counts = StaticArray(Int32, 5).new(0)
+      list_of_snapshots = StaticArray(Bytes, 3).new(Bytes.empty)
+      old_count.times do |slot|
+        old = list_of_pages[slot]
+        editor = old.editor
+        if editor.page_type != type
+          raise CorruptDatabase.new("#{editor.page_type} page beside a #{type} page", editor.number)
+        end
+        snapshot = scratch_copy(editor.data)
+        list_of_snapshots[slot] = snapshot
+        count = editor.cell_count
+        waiting = old.list_of_waiting_cells
+        limit = waiting.empty? ? count : waiting[0][0].to_i32
+        raise CorruptDatabase.new("waiting cell past the page's cells", editor.number) if limit > count
+        limit.times { |index| add_page_cell(run, snapshot, editor, index.to_u16, type, slot.to_u8) }
+        waiting.each { |_index, cell| run.add(padded(cell), -1_i8, 0_u16) }
+        limit.upto(count - 1) { |index| add_page_cell(run, snapshot, editor, index.to_u16, type, slot.to_u8) }
+        list_of_old_counts[slot] = run.size
+        next unless slot < old_count - 1 && !leaf_data
+        divider = list_of_dividers[slot]
+        cell_size = Math.max(divider.size - leaf_correction, PageEditor::MIN_CELL_SPACE)
+        cell = @scratch.page(cell_size)
+        cell.to_unsafe.clear(cell_size)
+        cell.copy_from((divider + leaf_correction).to_unsafe, divider.size - leaf_correction)
+        put_u32(cell, 0, editor.right_child) unless type.leaf?
+        run.add(cell, -1_i8, 0_u16)
+      end
+      total = run.size
+
+      # Fill the pages left to right from their old contents, then move
+      # cells right while the right page gains by it.
+      usable_space = usable - 12 + leaf_correction
+      list_of_sizes = StaticArray(Int32, 5).new(0)
+      list_of_new_counts = StaticArray(Int32, 5).new(0)
+      old_count.times do |slot|
+        old = list_of_pages[slot]
+        list_of_sizes[slot] = usable_space - old.editor.free_space
+        old.list_of_waiting_cells.each { |_index, cell| list_of_sizes[slot] += 2 + Math.max(PageEditor::MIN_CELL_SPACE, cell.size) }
+        list_of_new_counts[slot] = list_of_old_counts[slot]
+      end
+      new_count = old_count
+      slot = 0
+      while slot < new_count
+        while list_of_sizes[slot] > usable_space
+          if slot + 1 >= new_count
+            new_count = slot + 2
+            raise CorruptDatabase.new("balancing needs more than five pages", parent.number) if new_count > 5
+            list_of_sizes[new_count - 1] = 0
+            list_of_new_counts[new_count - 1] = total
+          end
+          size = 2 + run.list_of_cells[list_of_new_counts[slot] - 1].size
+          list_of_sizes[slot] -= size
+          unless leaf_data
+            size = list_of_new_counts[slot] < total ? 2 + run.list_of_cells[list_of_new_counts[slot]].size : 0
+          end
+          list_of_sizes[slot + 1] += size
+          list_of_new_counts[slot] -= 1
+        end
+        while list_of_new_counts[slot] < total
+          size = 2 + run.list_of_cells[list_of_new_counts[slot]].size
+          break if list_of_sizes[slot] + size > usable_space
+          list_of_sizes[slot] += size
+          list_of_new_counts[slot] += 1
+          unless leaf_data
+            size = list_of_new_counts[slot] < total ? 2 + run.list_of_cells[list_of_new_counts[slot]].size : 0
+          end
+          list_of_sizes[slot + 1] -= size
+        end
+        if list_of_new_counts[slot] >= total
+          new_count = slot + 1
+        elsif list_of_new_counts[slot] <= (slot > 0 ? list_of_new_counts[slot - 1] : 0)
+          raise CorruptDatabase.new("a balanced page would hold no cells", parent.number)
+        end
+        slot += 1
+      end
+      (new_count - 1).downto(1) do |right|
+        size_right = list_of_sizes[right]
+        size_left = list_of_sizes[right - 1]
+        last_left = list_of_new_counts[right - 1] - 1
+        first_right = last_left + 1 - (leaf_data ? 1 : 0)
+        loop do
+          size_last = run.list_of_cells[last_left].size
+          size_first = run.list_of_cells[first_right].size
+          break if size_right != 0 && size_right + size_first + 2 > size_left - (size_last + (right == new_count - 1 ? 0 : 2))
+          size_right += size_first + 2
+          size_left -= size_last + 2
+          list_of_new_counts[right - 1] = last_left
+          last_left -= 1
+          first_right -= 1
+          break if last_left < 0
+        end
+        list_of_sizes[right] = size_right
+        list_of_sizes[right - 1] = size_left
+        if list_of_new_counts[right - 1] <= (right > 1 ? list_of_new_counts[right - 2] : 0)
+          raise CorruptDatabase.new("a balanced page would hold no cells", parent.number)
+        end
+      end
+
+      # The old pages are reused in order and new pages allocated near the
+      # previous one; each is worked on in a copy and written back under
+      # its final page number.
+      list_of_buffers = StaticArray(Bytes, 5).new(Bytes.empty)
+      list_of_numbers = StaticArray(UInt32, 5).new(0_u32)
+      nearby = list_of_pages[0].number
+      new_count.times do |slot|
+        if slot < old_count
+          number = list_of_pages[slot].number
+          @pager.page_for_write(number)
+          list_of_buffers[slot] = scratch_copy(list_of_snapshots[slot])
+        else
+          number = @pager.allocate_page(nearby)
+          nearby = number
+          buffer = scratch_copy(@pager.page_for_write(number))
+          PageEditor.new(buffer, number, usable).zero_page(type)
+          list_of_buffers[slot] = buffer
+          list_of_old_counts[slot] = total
+        end
+        list_of_numbers[slot] = number
+      end
+      (new_count - 1).times do |slot|
+        best = slot
+        (slot + 1).upto(new_count - 1) { |other| best = other if list_of_numbers[other] < list_of_numbers[best] }
+        next if best == slot
+        list_of_numbers[slot], list_of_numbers[best] = list_of_numbers[best], list_of_numbers[slot]
+      end
+      last_number = list_of_numbers[new_count - 1]
+      if offset = right_offset
+        put_u32(parent_editor.data, offset, last_number)
+      else
+        parent_editor.right_child = last_number
+      end
+      if type.interior? && old_count != new_count
+        source = new_count > old_count ? list_of_buffers[old_count - 1] : list_of_snapshots[old_count - 1]
+        (list_of_buffers[new_count - 1] + 8).copy_from((source + 8).to_unsafe, 4)
+      end
+
+      # The dividers between the new pages go into the parent.
+      (new_count - 1).times do |slot|
+        index = list_of_new_counts[slot]
+        cell = run.list_of_cells[index]
+        number = list_of_numbers[slot]
+        divider = if type.interior?
+                    (list_of_buffers[slot] + 8).copy_from(cell.to_unsafe, 4)
+                    with_child(number, cell[4, cell.size - 4])
+                  elsif leaf_data
+                    interior_table_cell(number, cell_rowid(run.list_of_cells[index - 1]))
+                  else
+                    size = cell.size
+                    size = PageEditor.cell_content_size(cell, 0, PageType::LeafIndex, usable, number) if size == PageEditor::MIN_CELL_SPACE
+                    with_child(number, cell[0, size])
+                  end
+        insert_into(parent, (first_divider + slot).to_u16, divider)
+      end
+
+      # Each page is changed once, in an order that reads every cell before
+      # its old page gives up its space: pages losing cells to the right
+      # first, from the right, then the rest from the left.
+      list_of_done = StaticArray(Bool, 5).new(false)
+      (1 - new_count).upto(new_count - 1) do |step|
+        slot = step.abs
+        next if list_of_done[slot]
+        next unless step >= 0 || list_of_old_counts[slot - 1] >= list_of_new_counts[slot - 1]
+        if slot == 0
+          old_first = new_first = 0
+          cell_count = list_of_new_counts[0]
+        else
+          old_first = slot < old_count ? list_of_old_counts[slot - 1] + (leaf_data ? 0 : 1) : total
+          new_first = list_of_new_counts[slot - 1] + (leaf_data ? 0 : 1)
+          cell_count = list_of_new_counts[slot] - new_first
+        end
+        list_of_waiting_cells = slot < old_count ? list_of_pages[slot].list_of_waiting_cells : NO_WAITING_CELLS
+        editor = PageEditor.new(list_of_buffers[slot], list_of_numbers[slot], usable)
+        editor.edit(run, slot.to_i8, old_first.to_u16, new_first.to_u16, cell_count.to_u16, list_of_waiting_cells)
+        list_of_done[slot] = true
+      end
+
+      shallower = root && parent_editor.cell_count == 0 && parent_editor.header_offset <= usable_space - list_of_sizes[0]
+      if shallower
+        first = PageEditor.new(list_of_buffers[0], list_of_numbers[0], usable)
+        first.defragment
+        first.copy_node_content_to(parent_editor)
+      end
+      new_count.times do |slot|
+        @pager.page_for_write(list_of_numbers[slot]).copy_from(list_of_buffers[slot].to_unsafe, list_of_buffers[slot].size)
+      end
+      @pager.free_page(list_of_numbers[0]) if shallower
+      new_count.upto(old_count - 1) { |slot| @pager.free_page(list_of_pages[slot].number) }
+    end
+
+    # The waiting cells of a new page: none. Only read.
+    NO_WAITING_CELLS = [] of {UInt16, Bytes}
+
+    # Adds cell *index* of *editor* to *run*, read from *snapshot* (a copy
+    # of the page at position *slot*, 0 to 2, among the old pages).
+    private def add_page_cell(run : CellRun, snapshot : Bytes, editor : PageEditor, index : UInt16, type : PageType, slot : UInt8) : Nil
+      offset = editor.cell_offset(index.to_i32)
+      run.add(snapshot[offset, cell_space(snapshot, editor, offset.to_u32, type)], slot.to_i8, offset.to_u16)
+    end
+
+    # The rowid of a table leaf cell.
     private def cell_rowid(cell : Bytes) : Int64
       _size, length = Varint.decode(cell, 0)
       rowid, _rowid_length = Varint.decode(cell, length)
       rowid
-    end
-
-    # Writes *node* back, balancing it and then its ancestors as needed.
-    # *list_of_pending* holds changed ancestors (by page) that are written or
-    # balanced after the pages below them.
-    private def balance(path : Array(PathEntry), node : TreeNode, list_of_pending : Hash(UInt32, TreeNode) = {} of UInt32 => TreeNode) : Nil
-      loop do
-        if path.empty?
-          if !fits?(node)
-            balance_deeper(node)
-            next
-          end
-          if node.page_type.interior? && node.list_of_cells.empty?
-            balance_shallower(node)
-          else
-            write_node(node)
-          end
-          return
-        end
-        if fits_without_balancing?(node)
-          write_node(node)
-          return if list_of_pending.empty?
-          pending = nil
-          while entry = path.pop?
-            if pending = list_of_pending.delete(entry[0])
-              break
-            end
-          end
-          return unless pending
-          node = pending
-          next
-        end
-        parent_number, child_index = path.pop
-        parent = list_of_pending.delete(parent_number) || load_node(parent_number)
-        balance_nonroot(parent, child_index, node)
-        node = parent
-      end
-    end
-
-    # balance_deeper: the root's contents move to a new child, and the root
-    # becomes an interior page above it.
-    private def balance_deeper(root : TreeNode) : Nil
-      child = TreeNode.new(@pager.allocate_page, root.page_type, root.list_of_cells, root.right_child)
-      root.page_type = root.page_type.table? ? PageType::InteriorTable : PageType::InteriorIndex
-      root.list_of_cells = [] of Bytes
-      root.right_child = child.page_number
-      balance_nonroot(root, 0, child)
-    end
-
-    # An interior root with no cells takes its only child's contents when
-    # they fit (page 1 has 100 bytes less room).
-    private def balance_shallower(root : TreeNode) : Nil
-      child = load_node(root.right_child)
-      lifted = TreeNode.new(root.page_number, child.page_type, child.list_of_cells, child.right_child)
-      if fits?(lifted)
-        write_node(lifted)
-        @pager.free_page(child.page_number)
-      else
-        write_node(root)
-      end
-    end
-
-    # Spreads the cells of the child at *child_index* of *parent* (given as
-    # *node*) and of up to two neighbors over as many pages as they need,
-    # and updates the dividers in *parent* (which is changed in memory and
-    # not written).
-    private def balance_nonroot(parent : TreeNode, child_index : Int32, node : TreeNode) : Nil
-      # The parent's cells hold each child but the last (its right child)
-      # and the divider after it; both are read from the cells as needed.
-      child_count = parent.list_of_cells.size + 1
-      first = if child_count <= 3 || child_index == 0
-                0
-              elsif child_index == child_count - 1
-                child_count - 3
-              else
-                child_index - 1
-              end
-      last = Math.min(first + 2, child_count - 1)
-      siblings = (first..last).map do |position|
-        position == child_index ? node : load_node(child_of(parent, position))
-      end
-      type = node.page_type
-      siblings.each do |sibling|
-        if sibling.page_type != type
-          raise CorruptDatabase.new("#{sibling.page_type} page beside a #{type} page", sibling.page_number)
-        end
-      end
-      cells = @scratch.cell_list
-      siblings.each_with_index do |sibling, position|
-        cells.concat(sibling.list_of_cells)
-        next if position == siblings.size - 1
-        divider = parent.list_of_cells[first + position][4..]
-        case type
-        when .interior_table?, .interior_index?
-          cells << with_child(sibling.right_child, divider)
-        when .leaf_index?
-          cells << divider
-        end
-      end
-      final_right = siblings.last.right_child
-      consume = !type.leaf_table?
-      starts, counts, divider_positions = distribute(cells, consume, PageEditor.capacity(2_u32, type, usable))
-      page_total = starts.size
-      old_pages = siblings.map(&.page_number)
-      new_pages = Array(UInt32).new(page_total) { |position| position < old_pages.size ? old_pages[position] : @pager.allocate_page }
-      old_pages.each_with_index { |page_number, position| @pager.free_page(page_number) if position >= page_total }
-      new_dividers = [] of Bytes
-      page_total.times do |position|
-        # A view of the run, read before `cells` changes again.
-        list_of_group_cells = Slice.new(cells.to_unsafe + starts[position], counts[position], read_only: true)
-        right = type.interior? ? final_right : 0_u32
-        if position < page_total - 1
-          if type.leaf_table?
-            last_cell = list_of_group_cells.last? || raise Error.new("empty page while splitting a table leaf")
-            new_dividers << interior_table_cell(0_u32, cell_rowid(last_cell))[4..]
-          else
-            divider = cells[divider_positions[position]]
-            if type.interior?
-              right = get_u32(divider, 0)
-              new_dividers << divider[4..]
-            else
-              new_dividers << divider
-            end
-          end
-        end
-        editor = PageEditor.new(@pager.page_for_write(new_pages[position]), new_pages[position], usable)
-        editor.rebuild(type, list_of_group_cells, right)
-      end
-      # The parent's cells before *first* and after *last* keep their
-      # children and dividers; only the run between is built again.
-      old_cells = parent.list_of_cells
-      list_of_cells = @scratch.cell_list
-      first.times { |position| list_of_cells << old_cells[position] }
-      new_pages.each_with_index do |page_number, position|
-        divider = if position < new_dividers.size
-                    new_dividers[position]
-                  elsif last < old_cells.size
-                    old_cells[last][4..]
-                  end
-        list_of_cells << with_child(page_number, divider) if divider
-      end
-      (last + 1).upto(old_cells.size - 1) { |position| list_of_cells << old_cells[position] }
-      parent.list_of_cells = list_of_cells
-      parent.right_child = last < old_cells.size ? parent.right_child : new_pages.last
-    end
-
-    # The child at *position* of an interior *parent*: the left child of
-    # that cell, or the right child past the last cell.
-    private def child_of(parent : TreeNode, position : Int32) : UInt32
-      position < parent.list_of_cells.size ? get_u32(parent.list_of_cells[position], 0) : parent.right_child
-    end
-
-    # Splits *cells* into the fewest pages of *capacity*, then evens them
-    # out right to left. With *consume*, the cell between two pages moves up
-    # to the parent as their divider (index pages and interior pages).
-    # Each page takes a run of consecutive cells: returns the first cell
-    # and the cell count of each page, and the cell position of each
-    # divider.
-    private def distribute(cells : Array(Bytes), consume : Bool, capacity : Int32) : {Array(Int32), Array(Int32), Array(Int32)}
-      starts = [0]
-      counts = [] of Int32
-      used = [] of Int32
-      dividers = [] of Int32
-      # The page being filled is counted in locals and recorded when the
-      # next one starts: this loop runs once per cell of every balance.
-      page_cell_count = 0
-      page_used = 0
-      cells.each_with_index do |cell, position|
-        cost = PageEditor.cost(cell.size)
-        if page_used + cost <= capacity
-          page_cell_count += 1
-          page_used += cost
-          next
-        end
-        counts << page_cell_count
-        used << page_used
-        if consume
-          dividers << position
-          starts << position + 1
-          page_cell_count = 0
-          page_used = 0
-        else
-          starts << position
-          page_cell_count = 1
-          page_used = cost
-        end
-      end
-      counts << page_cell_count
-      used << page_used
-      if consume && starts.size > 1 && counts.last == 0
-        # The last page is empty: the last divider moves down into it and
-        # the previous page's last cell becomes the divider.
-        moved_down = dividers.pop
-        moved_up = starts[-2] + counts[-2] - 1
-        counts[-2] -= 1
-        used[-2] -= PageEditor.cost(cells[moved_up].size)
-        dividers << moved_up
-        starts[-1] = moved_down
-        counts[-1] = 1
-        used[-1] = PageEditor.cost(cells[moved_down].size)
-      end
-      (starts.size - 1).downto(1) do |right|
-        loop do
-          break if counts[right - 1] <= 1
-          leaving = starts[right - 1] + counts[right - 1] - 1
-          arriving = consume ? dividers[right - 1] : leaving
-          new_right = used[right] + PageEditor.cost(cells[arriving].size)
-          new_left = used[right - 1] - PageEditor.cost(cells[leaving].size)
-          break if new_right > capacity || new_right > new_left
-          starts[right] = arriving
-          counts[right] += 1
-          counts[right - 1] -= 1
-          used[right] = new_right
-          used[right - 1] = new_left
-          dividers[right - 1] = leaving if consume
-        end
-      end
-      {starts, counts, dividers}
     end
 
     private def get_u32(bytes : Bytes, offset : Int32) : UInt32

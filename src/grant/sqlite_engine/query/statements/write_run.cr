@@ -40,7 +40,9 @@ module Grant::SQLiteEngine::Query
     # from the WAL or the rollback journal. Inside a transaction the level
     # keeps its images, so a failed statement is undone alone.
     def statement_journal=(value : Bool) : Bool
-      @session.database.pager.skip_savepoint_images if autocommit? && !value
+      pager = @session.database.pager
+      pager.skip_savepoint_images if autocommit? && !value
+      pager.uncount_statement unless value
       @statement_journal = value
     end
 
