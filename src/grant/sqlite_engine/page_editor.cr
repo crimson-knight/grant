@@ -337,8 +337,12 @@ module Grant::SQLiteEngine
     # it are placed in freeblocks or the gap (pageInsertArray). When they
     # do not fit, the page is rebuilt. *page_index* is the page's position
     # among the old pages, which `CellRun#list_of_sources` names.
-    def edit(run : CellRun, page_index : Int8, old_first : Int32, new_first : Int32, new_count : Int32,
-             list_of_waiting_cells : Array({Int32, Bytes})) : Nil
+    def edit(run : CellRun, page_index : Int8, old_first : UInt16, new_first : UInt16, new_count : UInt16,
+             list_of_waiting_cells : Array({UInt16, Bytes})) : Nil
+      # editPage's arithmetic is C's int: differences below go negative.
+      old_first = old_first.to_i32
+      new_first = new_first.to_i32
+      new_count = new_count.to_i32
       pointers = pointer_array_offset
       count = cell_count
       old_end = old_first + count + list_of_waiting_cells.size
@@ -363,7 +367,7 @@ module Grant::SQLiteEngine
         count += added
       end
       list_of_waiting_cells.each do |waiting_index, _cell|
-        cell_index = old_first + waiting_index - new_first
+        cell_index = old_first + waiting_index.to_i32 - new_first
         next unless 0 <= cell_index < new_count
         at = pointers + cell_index * 2
         (@data + at + 2).move_from((@data + at).to_unsafe, (count - cell_index) * 2) if count > cell_index

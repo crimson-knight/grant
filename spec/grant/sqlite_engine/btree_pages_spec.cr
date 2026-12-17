@@ -421,7 +421,7 @@ describe Grant::SQLiteEngine::PageEditor do
         run.add(cell, 0_i8, editor.cell_offset(index).to_u16)
       end
       run.add(list[3], -1_i8, 0_u16)
-      editor.edit(run, 0_i8, 0, 1, 3, [] of {Int32, Bytes})
+      editor.edit(run, 0_i8, 0_u16, 1_u16, 3_u16, [] of {UInt16, Bytes})
       editor.list_of_cells.should eq(list[1, 3])
     end
 
@@ -435,7 +435,7 @@ describe Grant::SQLiteEngine::PageEditor do
         run.add(first, 0_i8, editor.cell_offset(0).to_u16)
         run.add(waiting, -1_i8, 0_u16)
         run.add(last, 0_i8, editor.cell_offset(1).to_u16)
-        editor.edit(run, 0_i8, 0, 0, 3, [{1, waiting}])
+        editor.edit(run, 0_i8, 0_u16, 0_u16, 3_u16, [{1_u16, waiting}])
         editor.list_of_cells.should eq([first, waiting, last])
       end
     end
@@ -448,7 +448,7 @@ describe Grant::SQLiteEngine::PageEditor do
         editor.insert_cell(0, list[0])
         run.add(list[0], 0_i8, editor.cell_offset(0).to_u16)
         list[1, 2].each { |cell| run.add(cell, -1_i8, 0_u16) }
-        expect_raises(Grant::SQLiteEngine::CorruptDatabase) { editor.edit(run, 0_i8, 0, 0, 3, [] of {Int32, Bytes}) }
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase) { editor.edit(run, 0_i8, 0_u16, 0_u16, 3_u16, [] of {UInt16, Bytes}) }
       end
     end
   end

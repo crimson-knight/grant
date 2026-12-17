@@ -16,7 +16,7 @@ module Grant::SQLiteEngine
   # and the cell index it takes. Balancing moves them onto pages.
   class BalancePage
     getter editor : PageEditor
-    getter list_of_waiting_cells = [] of {Int32, Bytes}
+    getter list_of_waiting_cells = [] of {UInt16, Bytes}
 
     def initialize(@editor : PageEditor)
     end
@@ -577,7 +577,7 @@ module Grant::SQLiteEngine
     private def insert_into(page : BalancePage, index : Int32, cell : Bytes) : Nil
       waiting = page.list_of_waiting_cells
       return if waiting.empty? && page.editor.insert_cell(index, cell)
-      waiting << {index, cell.dup}
+      waiting << {index.to_u16, cell.dup}
     end
 
     # Whether *editor*'s page is more than two thirds free, when btree.c
@@ -740,7 +740,7 @@ module Grant::SQLiteEngine
         list_of_snapshots[slot] = snapshot
         count = editor.cell_count
         waiting = old.list_of_waiting_cells
-        limit = waiting.empty? ? count : waiting[0][0]
+        limit = waiting.empty? ? count : waiting[0][0].to_i32
         raise CorruptDatabase.new("waiting cell past the page's cells", editor.number) if limit > count
         limit.times { |index| add_page_cell(run, snapshot, editor, index, type, slot) }
         waiting.each { |_index, cell| run.add(padded(cell), -1_i8, 0_u16) }
@@ -900,7 +900,7 @@ module Grant::SQLiteEngine
         end
         list_of_waiting_cells = slot < old_count ? list_of_pages[slot].list_of_waiting_cells : NO_WAITING_CELLS
         editor = PageEditor.new(list_of_buffers[slot], list_of_numbers[slot], usable)
-        editor.edit(run, slot.to_i8, old_first, new_first, cell_count, list_of_waiting_cells)
+        editor.edit(run, slot.to_i8, old_first.to_u16, new_first.to_u16, cell_count.to_u16, list_of_waiting_cells)
         list_of_done[slot] = true
       end
 
@@ -918,7 +918,7 @@ module Grant::SQLiteEngine
     end
 
     # The waiting cells of a new page: none. Only read.
-    NO_WAITING_CELLS = [] of {Int32, Bytes}
+    NO_WAITING_CELLS = [] of {UInt16, Bytes}
 
     # Adds cell *index* of *editor* to *run*, read from *snapshot* (a copy
     # of the page at position *slot* among the old pages).
