@@ -34,21 +34,46 @@ module Grant::SQLiteEngine::Query
       # The conversion letter; 0 when the format ends inside the directive.
       getter conversion : UInt8
       # The index of the conversion letter in the format.
-      getter conversion_index : Int32
+      getter conversion_index : UInt32
 
       def initialize(@left_justify : Bool, @sign_flag : UInt8, @alternate_form : Bool, @alternate_form_2 : Bool,
                      @zero_pad : Bool, @thousands : Bool, @width_from_argument : Bool, @precision_from_argument : Bool,
-                     @width : UInt32, @precision : UInt32?, @conversion : UInt8, @conversion_index : Int32)
+                     @width : UInt32, @precision : UInt32?, @conversion : UInt8, @conversion_index : UInt32)
       end
 
-      # Whether C's conversion table (fmtinfo) has the letter.
-      def known_conversion? : Bool
-        "dsgzqQwcouxXfeEGin%pTSr".to_slice.includes?(@conversion)
+      # The `UnsupportedSQL` error for a refused form, naming *name*; nil
+      # for a form the engine implements.
+      def refusal(name : String) : UnsupportedSQL?
+        return UnsupportedSQL.new("#{name}() flag !") if @alternate_form_2
+        return unless REFUSED_CONVERSIONS.includes?(@conversion)
+        UnsupportedSQL.new("#{name}() conversion %#{@conversion.unsafe_chr}")
+      end
+
+      # The most bytes this directive can add to the text or ask for as
+      # scratch, whatever its argument is; nil when that depends on the
+      # argument (a text, a `*`) or C stops here (an unknown letter).
+      def static_bound : UInt64?
+        return if @width_from_argument || @precision_from_argument
+        width = @width.to_u64
+        case @conversion
+        when '%'.ord
+          width + 1
+        when 'd'.ord, 'i'.ord, 'u'.ord, 'x'.ord, 'X'.ord, 'o'.ord
+          # Digits (at most 22), sign, prefix and separators, or the
+          # zero-padded precision with its separators.
+          precision = (@precision || 0_u32).to_u64
+          width + precision + precision // 3 + 40
+        when 'f'.ord, 'e'.ord, 'E'.ord, 'g'.ord, 'G'.ord
+          # At most 1,000 digits before the point (a zero-padded infinity),
+          # their separators, the precision (capped) and the exponent.
+          precision = Math.min((@precision || 6_u32).to_u64, 100_000_000_u64)
+          width + precision + 1_400
+        end
       end
 
       # The flag loop of sqlite3_str_vappendf, from *start* (the byte after
       # the `%`). The `l` and `ll` length flags are read and have no effect.
-      def self.read(format : Bytes, start : Int32) : Directive
+      def self.read(format : Bytes, start : UInt32) : Directive
         left_justify = alternate_form = alternate_form_2 = zero_pad = thousands = false
         width_from_argument = precision_from_argument = false
         sign_flag = 0_u8
@@ -133,41 +158,52 @@ module Grant::SQLiteEngine::Query
 
       # The byte at *index*, or 0 past the end, as C reads its terminator.
       @[AlwaysInline]
-      private def self.byte_at(format : Bytes, index : Int32) : UInt8
+      private def self.byte_at(format : Bytes, index : UInt32) : UInt8
         index < format.size ? format.unsafe_fetch(index) : 0_u8
       end
     end
 
+    # SQLITE_LIMIT_LENGTH, the most text a call may give.
+    DEFAULT_LIMIT = Limits::MAX_VALUE_BYTES.to_u32
+
     # printfFunc: NULL without a format or with a NULL one; otherwise the
-    # formatted text, NULL when it would pass the length limit. *name* is
-    # the name the call used, for the refusal message.
-    def self.format_arguments(arguments : Array(Value), name : String) : Value
+    # formatted text, NULL when the text or a scratch buffer would pass
+    # *limit* (mxAlloc) on the way. *name* is the name the call used, for
+    # the refusal message. Raises `UnsupportedSQL` at the first refused form
+    # the format reaches while the text is still whole, and "string or blob
+    # too big" when the finished text is longer than *limit*.
+    def self.format_arguments(arguments : Array(Value), name : String, limit : UInt32 = DEFAULT_LIMIT) : Value
       return if arguments.empty?
       format = RenderFormatWithArguments.c_text(arguments[0])
       return unless format
-      refuse_unsupported_forms(format, name)
-      RenderFormatWithArguments.new(format, arguments, Limits::MAX_VALUE_BYTES.to_u32).perform
+      RenderFormatWithArguments.new(format, arguments, name, limit).perform
     end
 
-    # Raises `UnsupportedSQL` naming the first refused form C's parser
-    # reaches in *format* (the text up to its first zero byte).
-    def self.refuse_unsupported_forms(format : Bytes, name : String) : Nil
+    # The check a literal format gets at prepare: raises `UnsupportedSQL`
+    # naming the first refused form in *format* (the text up to its first
+    # zero byte) that C reaches whatever the arguments are. The scan ends,
+    # leaving the decision to the call, at the first conversion where C
+    # might stop or drop the text first: an unknown letter, a `*`, a text
+    # conversion, or numbers that could add up to *limit* bytes.
+    def self.refuse_unsupported_forms(format : Bytes, name : String, limit : UInt32 = DEFAULT_LIMIT) : Nil
       cut = format.index(0_u8)
       format = format[0, cut] if cut
-      position = 0
+      position = 0_u32
+      # The most bytes the text can hold before the current directive.
+      bound = 0_u64
       while position < format.size
         if format[position] != '%'.ord
           position += 1
+          bound += 1
           next
         end
         return if position + 1 >= format.size
         directive = Directive.read(format, position + 1)
-        raise UnsupportedSQL.new("#{name}() flag !") if directive.alternate_form_2?
-        conversion = directive.conversion
-        if REFUSED_CONVERSIONS.includes?(conversion)
-          raise UnsupportedSQL.new("#{name}() conversion %#{conversion.unsafe_chr}")
-        end
-        return unless directive.known_conversion?
+        refusal = directive.refusal(name)
+        raise refusal if refusal
+        return unless addition = directive.static_bound
+        bound += addition
+        return if bound + 1 > limit
         position = directive.conversion_index + 1
       end
     end
@@ -199,9 +235,9 @@ module Grant::SQLiteEngine::Query
           fail
           return false
         end
-        allocation = ((wanted + 7) & ~7_u64).to_u32
+        allocation = TextAccumulator.allocation_size(wanted)
         @buffer = @buffer.null? ? Pointer(UInt8).malloc(allocation) : @buffer.realloc(allocation)
-        @allocated = allocation
+        @allocated = allocation.to_u32
         true
       end
 
@@ -228,6 +264,15 @@ module Grant::SQLiteEngine::Query
         append(Slice.new(@buffer + @size - count, count))
       end
 
+      # sqlite3DbMallocSize of a request for *wanted* bytes as the Linux
+      # reference build reports it: SQLite rounds every request to 8 bytes
+      # and records that size itself. (On macOS it asks malloc_size, which
+      # depends on what the process freed before, so the macOS build's
+      # answer near the limit cannot be predicted; see decision 0001.)
+      def self.allocation_size(wanted : UInt64) : UInt64
+        (wanted + 7) & ~7_u64
+      end
+
       # printfTempBuf's check: whether a scratch buffer of *count* bytes is
       # allowed. Drops the text when it is not.
       def scratch_allowed?(count : UInt64) : Bool
@@ -243,6 +288,9 @@ module Grant::SQLiteEngine::Query
       # or when nothing was ever appended.
       def result : Value
         return if @failed || @buffer.null?
+        # sqlite3_result_text: a text longer than the limit, which the
+        # allocator's rounding can let through, is an error.
+        raise SQLError.new("string or blob too big", SQLError::TOO_BIG) if @size > @limit
         String.new(Slice.new(@buffer, @size))
       end
 
@@ -263,7 +311,8 @@ module Grant::SQLiteEngine::Query
       LOWER_DIGITS          = "0123456789abcdef".to_slice
       UPPER_DIGITS          = "0123456789ABCDEF".to_slice
 
-      @used : Int32 = 1
+      # The next argument to read (argument 0 is the format).
+      @used : UInt32 = 1_u32
 
       # sqlite3_value_text as a C string: the text up to its first zero byte;
       # nil for NULL.
@@ -278,12 +327,12 @@ module Grant::SQLiteEngine::Query
         cut ? bytes[0, cut] : bytes
       end
 
-      def initialize(@format : Bytes, @arguments : Array(Value), limit : UInt32)
+      def initialize(@format : Bytes, @arguments : Array(Value), @name : String, limit : UInt32)
         @output = TextAccumulator.new(limit)
       end
 
       def perform : Value
-        position = 0
+        position = 0_u32
         while position < @format.size
           byte = @format[position]
           if byte != '%'.ord
@@ -299,7 +348,15 @@ module Grant::SQLiteEngine::Query
             break
           end
           directive = Directive.read(@format, position + 1)
+          # Reached with the text whole: the engine refuses. (After a step
+          # past the limit the loop has already returned C's NULL.)
+          if refusal = directive.refusal(@name)
+            raise refusal
+          end
           break unless convert(directive)
+          # After a failed step C keeps reading the format, but its result
+          # is NULL whatever follows, a refused form included.
+          return if @output.failed?
           position = directive.conversion_index + 1
         end
         @output.result
