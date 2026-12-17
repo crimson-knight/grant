@@ -1231,9 +1231,10 @@ module Grant::SQLiteEngine
         end
         if leaf_count > 0
           closest = closest_leaf(trunk_page, leaf_count, nearby)
-          page_number = get_u32(trunk_page, 8 + closest * 4)
+          slot_offset = 8 + closest.to_i32 * 4
+          page_number = get_u32(trunk_page, slot_offset)
           check_page_number(page_number)
-          put_u32(trunk_page, 8 + closest * 4, get_u32(trunk_page, 4 + leaf_count.to_i32 * 4)) if closest < leaf_count - 1
+          put_u32(trunk_page, slot_offset, get_u32(trunk_page, 4 + leaf_count.to_i32 * 4)) if closest < leaf_count - 1
           put_u32(trunk_page, 4, leaf_count - 1)
         else
           page_number = trunk
@@ -1270,13 +1271,15 @@ module Grant::SQLiteEngine
     end
 
     # The slot of the trunk leaf allocateBtreePage takes: 0, or with
-    # *nearby* the first leaf at the smallest distance from it.
-    private def closest_leaf(trunk_page : Bytes, leaf_count : UInt32, nearby : UInt32) : Int32
-      return 0 if nearby == 0
-      closest = 0
+    # *nearby* the first leaf at the smallest distance from it. A trunk
+    # holds at most 16,382 leaves (a 65,536-byte page), so the slot fits
+    # 16 bits.
+    private def closest_leaf(trunk_page : Bytes, leaf_count : UInt32, nearby : UInt32) : UInt16
+      return 0_u16 if nearby == 0
+      closest = 0_u16
       distance = (get_u32(trunk_page, 8).to_i64 - nearby).abs
-      1.upto(leaf_count.to_i32 - 1) do |slot|
-        candidate = (get_u32(trunk_page, 8 + slot * 4).to_i64 - nearby).abs
+      1_u16.upto((leaf_count - 1).to_u16) do |slot|
+        candidate = (get_u32(trunk_page, 8 + slot.to_i32 * 4).to_i64 - nearby).abs
         if candidate < distance
           closest = slot
           distance = candidate

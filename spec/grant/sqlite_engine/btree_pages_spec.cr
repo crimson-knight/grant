@@ -2,6 +2,7 @@ require "spec"
 require "file_utils"
 require "../../support/sqlite_engine/hot_journal_differential"
 require "../../support/sqlite_engine/reference_library"
+require "../../support/sqlite_engine/write_driver"
 
 # The b-tree page code ported from C's btree.c (balance, editPage,
 # defragmentPage, allocateBtreePage, freePage2, sqlite3PagerDontWrite),
@@ -533,6 +534,18 @@ describe Grant::SQLiteEngine::Pager do
       end
     end
 
+    it "takes the leaf in a full trunk's last slot when it is the nearest" do
+      BTreePages.memory_database do |database, _file_system|
+        database.transaction do |writer|
+          pager = writer.pager
+          # A 4,096-byte trunk lists 1,016 leaves (1,024 slots, 8 kept free).
+          list = (1..1_017).map { pager.allocate_page }
+          list.each { |number| pager.free_page(number) }
+          pager.allocate_page(list.last + 10).should eq(list.last)
+        end
+      end
+    end
+
     context "at the boundary: two leaves equally near" do
       it "takes the first and moves the last leaf into its slot" do
         BTreePages.memory_database do |database, _file_system|
@@ -697,6 +710,15 @@ describe Grant::SQLiteEngine::Pager do
         end
         BTreePages.file_page(file_system, 4_u32)[50].should eq(0x55_u8)
       end
+    end
+
+    it "keeps the overflow chain of a row whose delete a rollback undid, end to end, so C reads the row intact" do
+      # Sequence 47 of seed 20261123: the write run that found the bug. Its
+      # rows go through the engine's write API, and C checks the file
+      # (integrity_check, then every row against its own file).
+      summary = SQLiteEngineWriteDriver.run(1, 20_261_123_i64, first: 47)
+      summary.list_of_failures.should be_empty
+      summary.list_of_unexpected.should be_empty
     end
 
     context "at the boundary: the savepoint opened just before the change" do

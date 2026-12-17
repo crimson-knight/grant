@@ -186,7 +186,7 @@ module Grant::SQLiteEngine
       end
       # sqlite3BtreeInsert balances only a page left holding a waiting
       # cell; a smaller row written over a larger one leaves the page as it is.
-      insert_into(page, index, cell)
+      insert_into(page, index.to_u16, cell)
       balance(path, page) unless page.list_of_waiting_cells.empty?
       true
     end
@@ -342,7 +342,7 @@ module Grant::SQLiteEngine
       record = RecordEncoder.encode(key.size, @encoding, @schema_format, @scratch.record_buffer) { |position| key.unsafe_fetch(position) }
       cell = build_cell(PageType::LeafIndex, record, scratch: true)
       page = open_page(page_number)
-      insert_into(page, index, cell)
+      insert_into(page, index.to_u16, cell)
       balance(path, page) unless page.list_of_waiting_cells.empty?
     end
 
@@ -388,7 +388,7 @@ module Grant::SQLiteEngine
       leaf_editor = leaf_page.editor
       raise CorruptDatabase.new("index leaf has no entries", child) unless leaf_editor.page_type.leaf_index? && leaf_editor.cell_count > 0
       last = leaf_editor.cell_count - 1
-      insert_into(interior, index, with_child(left_child, leaf_editor.cell(last)))
+      insert_into(interior, index.to_u16, with_child(left_child, leaf_editor.cell(last)))
       leaf_editor.remove_cell(last)
       balance(predecessor_path, leaf_page, interior) if underfull?(leaf_editor)
       if predecessor_path.size > depth
@@ -574,10 +574,10 @@ module Grant::SQLiteEngine
     # insertCell: *cell* becomes cell *index* of *page* when the page has
     # room and no cell is waiting; otherwise a copy of it waits for
     # balancing.
-    private def insert_into(page : BalancePage, index : Int32, cell : Bytes) : Nil
+    private def insert_into(page : BalancePage, index : UInt16, cell : Bytes) : Nil
       waiting = page.list_of_waiting_cells
-      return if waiting.empty? && page.editor.insert_cell(index, cell)
-      waiting << {index.to_u16, cell.dup}
+      return if waiting.empty? && page.editor.insert_cell(index.to_i32, cell)
+      waiting << {index, cell.dup}
     end
 
     # Whether *editor*'s page is more than two thirds free, when btree.c
@@ -644,7 +644,7 @@ module Grant::SQLiteEngine
       new_page.editor.zero_page(PageType::LeafTable)
       new_page.editor.rebuild_cells({padded(leaf.list_of_waiting_cells[0][1])})
       last_rowid = cell_rowid(leaf.editor.cell(leaf.editor.cell_count - 1))
-      insert_into(parent, parent.editor.cell_count, interior_table_cell(leaf.number, last_rowid))
+      insert_into(parent, parent.editor.cell_count.to_u16, interior_table_cell(leaf.number, last_rowid))
       parent.editor.right_child = new_page.number
     end
 
@@ -657,9 +657,9 @@ module Grant::SQLiteEngine
     end
 
     # The bytes the cell at *offset* of *page_bytes* (a copy of *editor*'s
-    # page) takes, at least four.
-    private def cell_space(page_bytes : Bytes, editor : PageEditor, offset : Int32, type : PageType) : Int32
-      size = Math.max(PageEditor::MIN_CELL_SPACE, PageEditor.cell_content_size(page_bytes, offset, type, usable, editor.number))
+    # page) takes, at least four. Both fit a 65,536-byte page.
+    private def cell_space(page_bytes : Bytes, editor : PageEditor, offset : UInt32, type : PageType) : UInt32
+      size = Math.max(PageEditor::MIN_CELL_SPACE, PageEditor.cell_content_size(page_bytes, offset.to_i32, type, usable, editor.number)).to_u32
       raise CorruptDatabase.new("cell at #{offset} runs past the usable size", editor.number) if offset + size > usable
       size
     end
@@ -716,7 +716,7 @@ module Grant::SQLiteEngine
         else
           index = position + first_divider - waiting_count
           offset = parent_editor.cell_offset(index)
-          divider = scratch_copy(parent_editor.data[offset, cell_space(parent_editor.data, parent_editor, offset, parent_editor.page_type)])
+          divider = scratch_copy(parent_editor.data[offset, cell_space(parent_editor.data, parent_editor, offset.to_u32, parent_editor.page_type)])
           parent_editor.remove_cell(index)
         end
         page_number = get_u32(divider, 0)
@@ -742,9 +742,9 @@ module Grant::SQLiteEngine
         waiting = old.list_of_waiting_cells
         limit = waiting.empty? ? count : waiting[0][0].to_i32
         raise CorruptDatabase.new("waiting cell past the page's cells", editor.number) if limit > count
-        limit.times { |index| add_page_cell(run, snapshot, editor, index, type, slot) }
+        limit.times { |index| add_page_cell(run, snapshot, editor, index.to_u16, type, slot.to_u8) }
         waiting.each { |_index, cell| run.add(padded(cell), -1_i8, 0_u16) }
-        limit.upto(count - 1) { |index| add_page_cell(run, snapshot, editor, index, type, slot) }
+        limit.upto(count - 1) { |index| add_page_cell(run, snapshot, editor, index.to_u16, type, slot.to_u8) }
         list_of_old_counts[slot] = run.size
         next unless slot < old_count - 1 && !leaf_data
         divider = list_of_dividers[slot]
@@ -879,7 +879,7 @@ module Grant::SQLiteEngine
                     size = PageEditor.cell_content_size(cell, 0, PageType::LeafIndex, usable, number) if size == PageEditor::MIN_CELL_SPACE
                     with_child(number, cell[0, size])
                   end
-        insert_into(parent, first_divider + slot, divider)
+        insert_into(parent, (first_divider + slot).to_u16, divider)
       end
 
       # Each page is changed once, in an order that reads every cell before
@@ -921,10 +921,10 @@ module Grant::SQLiteEngine
     NO_WAITING_CELLS = [] of {UInt16, Bytes}
 
     # Adds cell *index* of *editor* to *run*, read from *snapshot* (a copy
-    # of the page at position *slot* among the old pages).
-    private def add_page_cell(run : CellRun, snapshot : Bytes, editor : PageEditor, index : Int32, type : PageType, slot : Int32) : Nil
-      offset = editor.cell_offset(index)
-      run.add(snapshot[offset, cell_space(snapshot, editor, offset, type)], slot.to_i8, offset.to_u16)
+    # of the page at position *slot*, 0 to 2, among the old pages).
+    private def add_page_cell(run : CellRun, snapshot : Bytes, editor : PageEditor, index : UInt16, type : PageType, slot : UInt8) : Nil
+      offset = editor.cell_offset(index.to_i32)
+      run.add(snapshot[offset, cell_space(snapshot, editor, offset.to_u32, type)], slot.to_i8, offset.to_u16)
     end
 
     # The rowid of a table leaf cell.

@@ -219,7 +219,7 @@ module Grant::SQLiteEngine
       floor = pointers + count * 2
       limit = Math.min(@usable_size, @data.size)
       raise CorruptDatabase.new("cell pointer array runs past the usable size", @number) if floor > limit
-      return if defragment_two_freeblocks?(max_fragments, pointers, count)
+      return if defragment_two_freeblocks?(max_fragments, pointers.to_u16, count.to_u16)
       scratch = uninitialized UInt8[65536]
       raise Error.new("page #{@number} is larger than any SQLite page") if @data.size > scratch.size
       original = scratch.to_slice[0, @data.size]
@@ -249,14 +249,16 @@ module Grant::SQLiteEngine
         page[at + 1] = top.to_u8!
       end
       @data[@header_offset + 7] = 0_u8
-      finish_defragment(top, floor)
+      finish_defragment(top.to_u32, floor.to_u32)
     end
 
     # defragmentPage's first branch: with one freeblock, or two where the
     # second is the last on the page (its next pointer zero), the content
     # between the top of the content area and each freeblock slides up by
     # the freeblock sizes, and the pointers to the cells it held follow.
-    private def defragment_two_freeblocks?(max_fragments : Int32, pointers : Int32, count : Int32) : Bool
+    private def defragment_two_freeblocks?(max_fragments : Int32, pointers : UInt16, count : UInt16) : Bool
+      pointers = pointers.to_i32
+      count = count.to_i32
       return false unless @data[@header_offset + 7].to_i32 <= max_fragments
       first = u16(@header_offset + 1)
       raise CorruptDatabase.new("freeblock #{first} is outside the page", @number) if first > @usable_size - 4
@@ -288,14 +290,14 @@ module Grant::SQLiteEngine
           put_u16(at, offset + second_size)
         end
       end
-      finish_defragment(content, pointers + count * 2)
+      finish_defragment(content.to_u32, (pointers + count * 2).to_u32)
       true
     end
 
-    # defragment_out: the content area starts at *top*, no freeblocks are
-    # left, and the gap from *floor* is zeroed.
-    private def finish_defragment(top : Int32, floor : Int32) : Nil
-      set_content_start(top)
+    # defragment_out: the content area starts at *top* (up to 65,536), no
+    # freeblocks are left, and the gap from *floor* is zeroed.
+    private def finish_defragment(top : UInt32, floor : UInt32) : Nil
+      set_content_start(top.to_i32)
       @data[@header_offset + 1] = 0_u8
       @data[@header_offset + 2] = 0_u8
       (@data + floor).to_unsafe.clear(top - floor)
@@ -348,22 +350,22 @@ module Grant::SQLiteEngine
       old_end = old_first + count + list_of_waiting_cells.size
       new_end = new_first + new_count
       if old_first < new_first
-        shifted = free_cells(run, page_index, old_first, new_first - old_first)
+        shifted = free_cells(run, page_index, old_first.to_u16, (new_first - old_first).to_u16).to_i32
         raise CorruptDatabase.new("more cells shifted off the page than it holds", @number) if shifted > count
         (@data + pointers).move_from((@data + pointers + shifted * 2).to_unsafe, count * 2)
         count -= shifted
       end
       if new_end < old_end
-        count -= free_cells(run, page_index, new_end, old_end - new_end)
+        count -= free_cells(run, page_index, new_end.to_u16, (old_end - new_end).to_u16).to_i32
       end
       floor = pointers + new_count * 2
       top = u16(@header_offset + 5)
-      return rebuild_run(run, new_first, new_count) if top < floor || top > @usable_size
+      return rebuild_run(run, new_first.to_u16, new_count.to_u16) if top < floor || top > @usable_size
       if new_first < old_first
         added = Math.min(new_count, old_first - new_first)
         (@data + pointers + added * 2).move_from((@data + pointers).to_unsafe, count * 2)
-        top = insert_cells(run, floor, top, pointers, new_first, added)
-        return rebuild_run(run, new_first, new_count) unless top
+        top = insert_cells(run, floor.to_u32, top.to_u32, pointers.to_u32, new_first.to_u16, added.to_u16).try(&.to_i32)
+        return rebuild_run(run, new_first.to_u16, new_count.to_u16) unless top
         count += added
       end
       list_of_waiting_cells.each do |waiting_index, _cell|
@@ -372,33 +374,34 @@ module Grant::SQLiteEngine
         at = pointers + cell_index * 2
         (@data + at + 2).move_from((@data + at).to_unsafe, (count - cell_index) * 2) if count > cell_index
         count += 1
-        top = insert_cells(run, floor, top, at, cell_index + new_first, 1)
-        return rebuild_run(run, new_first, new_count) unless top
+        top = insert_cells(run, floor.to_u32, top.to_u32, at.to_u32, (cell_index + new_first).to_u16, 1_u16).try(&.to_i32)
+        return rebuild_run(run, new_first.to_u16, new_count.to_u16) unless top
       end
-      top = insert_cells(run, floor, top, pointers + count * 2, new_first + count, new_count - count)
-      return rebuild_run(run, new_first, new_count) unless top
+      top = insert_cells(run, floor.to_u32, top.to_u32, (pointers + count * 2).to_u32, (new_first + count).to_u16, (new_count - count).to_u16).try(&.to_i32)
+      return rebuild_run(run, new_first.to_u16, new_count.to_u16) unless top
       put_u16(@header_offset + 3, new_count)
       put_u16(@header_offset + 5, top)
     end
 
-    private def rebuild_run(run : CellRun, first : Int32, count : Int32) : Nil
-      raise CorruptDatabase.new("a balanced page would hold no cells", @number) if count < 1
-      rebuild_cells(Slice.new(run.list_of_cells.to_unsafe + first, count, read_only: true))
+    private def rebuild_run(run : CellRun, first : UInt16, count : UInt16) : Nil
+      raise CorruptDatabase.new("a balanced page would hold no cells", @number) if count == 0
+      rebuild_cells(Slice.new(run.list_of_cells.to_unsafe + first, count.to_i32, read_only: true))
     end
 
     # pageFreeArray: returns to the page the space of the cells
     # *first*...*first + count* of *run* that are stored on it (cells of
     # page *page_index* before balancing), merging neighbors before each
     # freeSpace as C does, and returns how many there were.
-    private def free_cells(run : CellRun, page_index : Int8, first : Int32, count : Int32) : Int32
-      list_of_starts = StaticArray(Int32, 10).new(0)
-      list_of_ends = StaticArray(Int32, 10).new(0)
-      pending = 0
-      freed = 0
-      first.upto(first + count - 1) do |index|
+    private def free_cells(run : CellRun, page_index : Int8, first : UInt16, count : UInt16) : UInt16
+      # Freeblock bounds reach 65,536, the end of the largest page.
+      list_of_starts = StaticArray(UInt32, 10).new(0_u32)
+      list_of_ends = StaticArray(UInt32, 10).new(0_u32)
+      pending = 0_u8
+      freed = 0_u16
+      first.to_i32.upto(first.to_i32 + count.to_i32 - 1) do |index|
         next unless run.list_of_sources[index] == page_index
-        start = run.list_of_offsets[index].to_i32
-        finish = start + run.list_of_cells[index].size
+        start = run.list_of_offsets[index].to_u32
+        finish = start + run.list_of_cells[index].size.to_u32
         merged = false
         pending.times do |slot|
           if list_of_starts[slot] == finish
@@ -413,8 +416,8 @@ module Grant::SQLiteEngine
         end
         unless merged
           if pending >= 10
-            pending.times { |slot| free_space_at(list_of_starts[slot], list_of_ends[slot] - list_of_starts[slot]) }
-            pending = 0
+            pending.times { |slot| free_space_at(list_of_starts[slot].to_i32, (list_of_ends[slot] - list_of_starts[slot]).to_i32) }
+            pending = 0_u8
           end
           list_of_starts[pending] = start
           list_of_ends[pending] = finish
@@ -423,7 +426,7 @@ module Grant::SQLiteEngine
         end
         freed += 1
       end
-      pending.times { |slot| free_space_at(list_of_starts[slot], list_of_ends[slot] - list_of_starts[slot]) }
+      pending.times { |slot| free_space_at(list_of_starts[slot].to_i32, (list_of_ends[slot] - list_of_starts[slot]).to_i32) }
       freed
     end
 
@@ -431,18 +434,19 @@ module Grant::SQLiteEngine
     # freeblock that fits or at the top of the gap above *floor*, writing
     # their pointers from *pointer*. Returns the new top of the content
     # area, or nil when a cell does not fit.
-    private def insert_cells(run : CellRun, floor : Int32, top : Int32, pointer : Int32, first : Int32, count : Int32) : Int32?
-      first.upto(first + count - 1) do |index|
+    # Offsets reach 65,536, the end of the largest page.
+    private def insert_cells(run : CellRun, floor : UInt32, top : UInt32, pointer : UInt32, first : UInt16, count : UInt16) : UInt32?
+      first.to_i32.upto(first.to_i32 + count.to_i32 - 1) do |index|
         cell = run.list_of_cells[index]
-        size = cell.size
-        slot = (@data[1] == 0 && @data[2] == 0) ? nil : find_slot(size)
+        size = cell.size.to_u32
+        slot = (@data[1] == 0 && @data[2] == 0) ? nil : find_slot(size.to_i32)
         unless slot
-          return if top - floor < size
+          return if top < floor || top - floor < size
           top -= size
-          slot = top
+          slot = top.to_i32
         end
         (@data + slot).move_from(cell.to_unsafe, size)
-        put_u16(pointer, slot)
+        put_u16(pointer.to_i32, slot)
         pointer += 2
       end
       top
