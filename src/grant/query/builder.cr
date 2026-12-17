@@ -906,7 +906,7 @@ class Grant::Query::Builder(Model)
     Grant::Query::JoinSupport.resolve(Model, association, type, nil, @join_clauses)
   end
 
-  private def add_eager_load_join(association : Symbol, *, eager : Bool = true) : Nil
+  private def add_eager_load_join(association : Symbol, target : Builder(Model), *, eager : Bool) : Nil
     reflection = Grant::AssociationRegistry.reflection(Model.name, association.to_s)
     raise Grant::AssociationNotFoundError.new(Model.name, association.to_s) unless reflection
     if reflection.polymorphic?
@@ -914,26 +914,28 @@ class Grant::Query::Builder(Model)
     end
 
     if reflection.polymorphic_as
-      add_polymorphic_as_eager_load_join(reflection, eager)
+      add_polymorphic_as_eager_load_join(reflection, target, eager)
     elsif eager
       # The same resolver builds every through hop, including its scopes
       # and aliases, for both explicit and eager requests.
-      resolve_association_join(association, :left).each { |clause| add_eager_join_clause(clause) }
+      Grant::Query::JoinSupport.resolve(Model, association, :left, existing: target.join_clauses).each do |clause|
+        target.add_eager_join_clause(clause)
+      end
     else
-      left_joins!(association)
+      target.left_joins!(association)
     end
-    request_distinct!(eager)
+    target.request_distinct!(eager)
   end
 
   # `has_many/has_one ..., as:` joins on the key and on the stored type name.
-  private def add_polymorphic_as_eager_load_join(reflection : Grant::Reflection, eager : Bool) : Nil
+  private def add_polymorphic_as_eager_load_join(reflection : Grant::Reflection, target : Builder(Model), eager : Bool) : Nil
     target_model = reflection.klass
     type_column = reflection.foreign_type || return
     type_name = Model.polymorphic_name.gsub("'", "''")
     on = "#{target_model.quote(target_model.table_name)}.#{target_model.quote(reflection.foreign_key)} = #{Model.quote(Model.table_name)}.#{Model.quote(reflection.primary_key)}" \
          " AND #{target_model.quote(target_model.table_name)}.#{target_model.quote(type_column)} = '#{type_name}'"
     clause = {type: :left, table: target_model.table_name, on: on}
-    eager ? add_eager_join_clause(clause) : add_join_clause(clause)
+    eager ? target.add_eager_join_clause(clause) : target.add_join_clause(clause)
   end
 
   # Sets the query to return only distinct (unique) rows.
@@ -2018,10 +2020,12 @@ class Grant::Query::Builder(Model)
     associations.each { |spec| specs.concat(Grant::AssociationLoader.normalize(spec)) }
     specs.concat(Grant::AssociationLoader.normalize(nested_associations)) unless nested_associations.empty?
     Grant::AssociationLoader.enable(Model)
-    specs.each do |spec|
-      case spec
-      when Symbol then add_eager_load_join(spec)
-      when Hash   then spec.each_key { |name| add_eager_load_join(name) }
+    stage_join_requests do |staged|
+      specs.each do |spec|
+        case spec
+        when Symbol then add_eager_load_join(spec, staged, eager: true)
+        when Hash   then spec.each_key { |name| add_eager_load_join(name, staged, eager: true) }
+        end
       end
     end
     own_eager_load_associations.concat(specs)

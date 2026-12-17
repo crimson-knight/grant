@@ -104,6 +104,23 @@ describe "joins scope in ON and automatic aliasing" do
   end
 
   describe "association scope in the ON clause" do
+    it "keeps the actual scoped join used by an include filter on the same table" do
+      eager = W6jAuthor.eager_load(:published_posts)
+      relation = W6jAuthor.includes(:posts).merge(eager).where("w6j_posts.title", :eq, "ann live")
+      control = W6jAuthor.left_joins(:published_posts).distinct.where("w6j_posts.title", :eq, "ann live")
+      relation.join_clauses.should eq(control.join_clauses)
+      relation.select.map(&.name).should eq(["ann"])
+      relation.join_clauses.should eq(control.join_clauses)
+      restored = relation.unscope(:eager_load)
+      restored.to_sql.should eq(control.to_sql)
+      restored.count.should eq(1_i64)
+      rows = restored.select
+      rows.map(&.name).should eq(["ann"])
+      rows.first.association_loaded?(:posts).should be_true
+      rows.first.posts.map(&.title).should eq(["ann live"])
+      eager.unscope(:eager_load).join_clauses.should be_empty
+    end
+
     it "reuses both through joins in either request and merge order" do
       explicit = W6jPost.left_joins(:tags)
       eager = W6jPost.eager_load(:tags)

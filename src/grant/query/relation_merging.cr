@@ -120,7 +120,7 @@ class Grant::Query::Builder(Model)
 
   # An explicit request keeps DISTINCT even if eager loading requested it first.
   @[TypeOnce]
-  private def request_distinct!(eager : Bool) : Nil
+  protected def request_distinct!(eager : Bool) : Nil
     reset_load_state
     if eager && !@distinct
       @notes = notes.with(eager_load_distinct: true)

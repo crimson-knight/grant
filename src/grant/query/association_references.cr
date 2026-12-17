@@ -38,9 +38,15 @@ class Grant::Query::Builder(Model)
   # A filtered include still needs its join after eager loading leaves.
   # collar: none, Builder#select reaches this through the index hint block. See the filtered includes cases in w6_unscope_all_components_spec.cr.
   private def ensure_association_join(association : Symbol, target_table : String, filtered : Bool) : Nil
-    present = @join_clauses.any? { |clause| clause[:table] == target_table }
-    if !present || (filtered && notes.eager_load_joins.any? { |clause| clause[:table] == target_table })
-      add_eager_load_join(association, eager: !filtered)
+    if clause = @join_clauses.find { |candidate| candidate[:table] == target_table }
+      # The qualifier binds this exact clause. Resolving another association
+      # for the same table can produce an alias with a different ON predicate.
+      if filtered && notes.eager_load_joins.includes?(clause)
+        add_join_clause(clause)
+        distinct!
+      end
+    else
+      add_eager_load_join(association, self, eager: !filtered)
     end
   end
 

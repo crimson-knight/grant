@@ -263,7 +263,24 @@ class Grant::Query::Builder(Model)
 
   @[TypeOnce]
   protected def add_join_clauses(clauses : Array(Grant::Query::JoinSupport::Clause)) : Nil
-    clauses.each { |clause| add_join_clause(clause) }
+    return if clauses.empty?
+    return add_join_clause(clauses.first) if clauses.size == 1
+
+    stage_join_requests do |staged|
+      clauses.each { |clause| staged.add_join_clause(clause) }
+    end
+  end
+
+  # Placement checks run during insertion. Publish the changed clauses only
+  # after the last step succeeds. chain_copy keeps the receiver's arrays
+  # marked shared and preserves the concrete sharded builder on the copy.
+  private def stage_join_requests(& : self ->) : Nil
+    staged = chain_copy
+    yield staged
+    @join_clauses = staged.join_clauses
+    @notes = staged.@notes
+    @distinct = staged.distinct?
+    reset_load_state
   end
 
   # Adds a raw JOIN fragment such as `"INNER JOIN posts ON posts.user_id = users.id"`.

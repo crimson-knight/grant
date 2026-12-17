@@ -120,6 +120,37 @@ describe "Cross-shard join detection" do
     eager.join_clauses.size.should eq(1)
   end
 
+  it "preserves prior eager ownership after a late nested placement refusal" do
+    eager = S02JoinAuthor.eager_load(:posts)
+    merged = S02JoinAuthor.all.merge(eager)
+    before = merged.to_sql
+    expect_raises(Grant::Sharding::CrossShardJoinError, /S02JoinRating does not share the shard key/) do
+      merged.left_joins!(:posts, posts: {author: :ratings})
+    end
+    merged.to_sql.should eq(before)
+    merged.eager_load_associations.should eq([:posts])
+    merged.unscope(:eager_load).to_sql.should eq(S02JoinAuthor.all.to_sql)
+    eager.to_sql.should eq(before)
+    merged.left_joins!(:posts, posts: :author)
+    merged.unscope(:eager_load).join_clauses.size.should eq(2)
+  end
+
+  it "publishes an eager batch only after every shard placement is accepted" do
+    relation = S02JoinAuthor.all
+    before = relation.to_sql
+    expect_raises(Grant::Sharding::CrossShardJoinError, /S02JoinRating does not share the shard key/) do
+      relation.eager_load!(:posts, :ratings)
+    end
+    relation.to_sql.should eq(before)
+    relation.eager_load_associations.should be_empty
+    relation.distinct?.should be_false
+    relation.unscope(:eager_load).join_clauses.should be_empty
+    relation.eager_load!(:posts)
+    relation.eager_load_associations.should eq([:posts])
+    relation.join_clauses.size.should eq(1)
+    relation.unscope(:eager_load).to_sql.should eq(before)
+  end
+
   it "refuses a join to a table it cannot place" do
     expect_raises(Grant::Sharding::CrossShardJoinError, /placement is unknown/) do
       S02JoinAuthor.joins("s02_join_elsewhere", on: "s02_join_elsewhere.author_id = s02_join_authors.id")
