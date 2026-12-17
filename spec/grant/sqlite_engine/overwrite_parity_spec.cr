@@ -29,7 +29,8 @@ module OverwriteParity
   # Removed after the suite (Spec.after_suite below).
   class_getter scratch : String { File.tempname("grant_overwrite_parity").tap { |path| Dir.mkdir_p(path) } }
 
-  PAGE_SIZE = 1024
+  PAGE_SIZE    =   1024_u32
+  LARGEST_PAGE = 65_536_u32
 
   # 1,024-byte pages: every tenth row of `t` holds a 3,000-byte blob kept
   # on the leaf and two overflow pages. `t` has an index on `s`, `u` has
@@ -42,14 +43,29 @@ module OverwriteParity
           "CREATE TABLE u(id INTEGER PRIMARY KEY, n INTEGER, s TEXT); INSERT INTO u SELECT id, n, s FROM t; " \
           "CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO w SELECT 'k' || id, n FROM t;"
 
-  # The database C built from SETUP, made once.
-  class_getter original : Bytes do
-    path = File.join(scratch, "original.db")
-    File.delete?(path)
-    database = open(:libsqlite3, path)
-    run(database, SETUP)
-    database.close
-    File.open(path, "rb", &.getb_to_end)
+  # The largest page SQLite allows, 65,536 bytes, where the offsets and
+  # sizes overwrite_payload narrows to UInt16 come nearest their ceiling:
+  # row 10 of `t` holds a 200,000-byte blob (8,199 bytes on the leaf, the
+  # rest on overflow pages of 65,532 bytes each), row 11 a 65,490-byte blob
+  # kept whole on its leaf, so its last byte sits at the page's last offsets.
+  LARGEST_PAGE_SETUP = "PRAGMA page_size=65536; " \
+                       "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, b BLOB); " \
+                       "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20) " \
+                       "INSERT INTO t SELECT i, i, CASE i WHEN 10 THEN zeroblob(200000) WHEN 11 THEN zeroblob(65490) ELSE x'0102' END FROM c; " \
+                       "CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO w SELECT 'k' || id, n FROM t;"
+
+  # The database C built from the setup for *page_size*, made once per size.
+  @@list_of_originals = {} of UInt32 => Bytes
+
+  def self.original(page_size : UInt32 = PAGE_SIZE) : Bytes
+    @@list_of_originals[page_size] ||= begin
+      path = File.join(scratch, "original-#{page_size}.db")
+      File.delete?(path)
+      database = open(:libsqlite3, path)
+      run(database, page_size == LARGEST_PAGE ? LARGEST_PAGE_SETUP : SETUP)
+      database.close
+      File.open(path, "rb", &.getb_to_end)
+    end
   end
 
   def self.run(database : Engine::Database, sql : String) : Nil
@@ -68,10 +84,11 @@ module OverwriteParity
   # after it, and the pages it wrote (in its kept journal, or past the old
   # end of the file). *list_of_schema_statements* run first, on their own.
   def self.c_run(list_of_statements : Array(String),
-                 list_of_schema_statements : Array(String) = [] of String) : {Bytes, Bytes, Set(UInt32)}
+                 list_of_schema_statements : Array(String) = [] of String,
+                 page_size : UInt32 = PAGE_SIZE) : {Bytes, Bytes, Set(UInt32)}
     path = File.join(scratch, "c.db")
     {path, "#{path}-journal"}.each { |file| File.delete?(file) }
-    File.write(path, original)
+    File.write(path, original(page_size))
     database = open(:libsqlite3, path)
     # secure_delete's default is a build option: the macOS library reads 2
     # and zeroes freed cell bytes, upstream 3.51.0 and Grant's engine read 0.
@@ -79,42 +96,45 @@ module OverwriteParity
     list_of_schema_statements.each { |sql| run(database, sql) }
     before = File.open(path, "rb", &.getb_to_end)
     File.delete?("#{path}-journal")
-    run(database, "PRAGMA journal_mode=PERSIST")
+    # The macOS library caps a kept journal at 32,768 bytes, less than one
+    # record of a 65,536-byte page; no limit keeps every record.
+    run(database, "PRAGMA journal_size_limit=-1; PRAGMA journal_mode=PERSIST")
     run(database, "BEGIN")
     list_of_statements.each { |sql| run(database, sql) }
     run(database, "COMMIT")
     database.close
     after = File.open(path, "rb", &.getb_to_end)
     journal = File.exists?("#{path}-journal") ? File.open("#{path}-journal", "rb", &.getb_to_end) : Bytes.empty
-    {before, after, journaled_pages(journal) + added_pages(before, after)}
+    {before, after, journaled_pages(journal, page_size) + added_pages(before, after, page_size)}
   end
 
   # The page numbers of a kept journal's records: one header sector (512
   # bytes, the macOS sector size), then records of a page number, the page
   # and a checksum. PERSIST zeroes only the header, so the records stay.
-  def self.journaled_pages(journal : Bytes) : Set(UInt32)
+  def self.journaled_pages(journal : Bytes, page_size : UInt32) : Set(UInt32)
     pages = Set(UInt32).new
-    offset = 512
-    while offset + PAGE_SIZE + 8 <= journal.size
+    offset = 512_u32
+    while offset + page_size + 8 <= journal.size
       page_number = IO::ByteFormat::BigEndian.decode(UInt32, journal[offset, 4])
       pages << page_number unless page_number == 0
-      offset += PAGE_SIZE + 8
+      offset += page_size + 8
     end
     pages
   end
 
   # The pages past the end of *before* that *after* holds.
-  def self.added_pages(before : Bytes, after : Bytes) : Set(UInt32)
-    ((before.size // PAGE_SIZE + 1)..(after.size // PAGE_SIZE)).map(&.to_u32).to_set
+  def self.added_pages(before : Bytes, after : Bytes, page_size : UInt32) : Set(UInt32)
+    ((before.size.to_u32 // page_size + 1)..(after.size.to_u32 // page_size)).to_set
   end
 
   # What Grant's engine does with the same statements, on a file system in
   # memory that records its writes: the file after the transaction and the
   # pages it wrote to the database file.
   def self.engine_run(list_of_statements : Array(String),
-                      list_of_schema_statements : Array(String) = [] of String) : {Bytes, Set(UInt32)}
+                      list_of_schema_statements : Array(String) = [] of String,
+                      page_size : UInt32 = PAGE_SIZE) : {Bytes, Set(UInt32)}
     file_system = SQLiteEngineCountingFileSystem.new
-    file_system.open("engine.db").write_at(0_i64, original)
+    file_system.open("engine.db").write_at(0_i64, original(page_size))
     database = Grant::SQLiteEngine::Database.open("engine.db", read_write: true, file_system: file_system)
     session = Grant::SQLiteEngine::Query::Session.new(database)
     list_of_schema_statements.each { |sql| step(session, sql) }
@@ -122,7 +142,7 @@ module OverwriteParity
     step(session, "BEGIN")
     list_of_statements.each { |sql| step(session, sql) }
     step(session, "COMMIT")
-    pages = file_system.list_of_database_write_offsets.map { |offset| (offset // PAGE_SIZE + 1).to_u32 }.to_set
+    pages = file_system.list_of_database_write_offsets.map { |offset| (offset // page_size + 1).to_u32 }.to_set
     database.close
     file = file_system.open("engine.db")
     bytes = Bytes.new(file.size)
@@ -138,13 +158,14 @@ module OverwriteParity
 
   # Nil when the two files are equal but for header bytes 92 to 99;
   # otherwise the pages (1-based) that differ.
-  def self.differing_pages(engine_file : Bytes, c_file : Bytes) : Array(Int32)?
+  def self.differing_pages(engine_file : Bytes, c_file : Bytes, page_size : UInt32) : Array(Int32)?
     return [-1] unless engine_file.size == c_file.size
     engine_copy = engine_file.dup
     c_copy = c_file.dup
     (92..99).each { |offset| engine_copy[offset] = 0_u8; c_copy[offset] = 0_u8 }
     return if engine_copy == c_copy
-    (0...c_copy.size // 1024).select { |page| engine_copy[page * 1024, 1024] != c_copy[page * 1024, 1024] }.map { |page| page + 1 }
+    size = page_size.to_i32
+    (0...c_copy.size // size).select { |page| engine_copy[page * size, size] != c_copy[page * size, size] }.map { |page| page + 1 }
   end
 
   # What the case leaves: the pages where the engine's file differs from
@@ -153,10 +174,11 @@ module OverwriteParity
   # same pages). A case that writes no page leaves CLEAN, one that writes
   # pages WRITTEN.
   def self.outcome(list_of_statements : Array(String),
-                   list_of_schema_statements : Array(String) = [] of String) : {Array(Int32)?, Bool, Set(UInt32)}
-    c_before, c_file, c_pages = c_run(list_of_statements, list_of_schema_statements)
-    engine_file, engine_pages = engine_run(list_of_statements, list_of_schema_statements)
-    {differing_pages(engine_file, c_file), c_file != c_before, (c_pages ^ engine_pages)}
+                   list_of_schema_statements : Array(String) = [] of String,
+                   page_size : UInt32 = PAGE_SIZE) : {Array(Int32)?, Bool, Set(UInt32)}
+    c_before, c_file, c_pages = c_run(list_of_statements, list_of_schema_statements, page_size)
+    engine_file, engine_pages = engine_run(list_of_statements, list_of_schema_statements, page_size)
+    {differing_pages(engine_file, c_file, page_size), c_file != c_before, (c_pages ^ engine_pages)}
   end
 
   NO_PAGES = Set(UInt32).new
@@ -223,6 +245,35 @@ describe Grant::SQLiteEngine::Query::WriteRun do
         differing.should be_nil
         other_pages.should be_empty
         changed.should_not be_false
+      end
+    end
+
+    # The largest legal page; one step past it (131,072 bytes) is not a
+    # page size SQLite accepts, so the edge is the last case.
+    context "at the boundary of a page: 65,536 bytes" do
+      it "writes no page of an overflowing row whose payload keeps its bytes" do
+        OverwriteParity.outcome(["UPDATE t SET b = b, n = n WHERE id = 10"], page_size: OverwriteParity::LARGEST_PAGE).should eq(OverwriteParity::CLEAN)
+      end
+
+      it "writes the leaf when the bytes kept on it change" do
+        OverwriteParity.outcome(["UPDATE t SET b = x'01' || zeroblob(199999) WHERE id = 10"], page_size: OverwriteParity::LARGEST_PAGE).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "writes the first overflow page when its last bytes change" do
+        OverwriteParity.outcome(["UPDATE t SET b = zeroblob(131000) || x'01' || zeroblob(68999) WHERE id = 10"], page_size: OverwriteParity::LARGEST_PAGE).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "writes the last overflow page when the last byte changes" do
+        OverwriteParity.outcome(["UPDATE t SET b = zeroblob(199999) || x'01' WHERE id = 10"], page_size: OverwriteParity::LARGEST_PAGE).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "writes the leaf when the last byte of a payload kept whole on it changes" do
+        OverwriteParity.outcome(["UPDATE t SET b = zeroblob(65489) || x'01' WHERE id = 11"], page_size: OverwriteParity::LARGEST_PAGE).should eq(OverwriteParity::WRITTEN)
+        OverwriteParity.outcome(["UPDATE t SET b = b WHERE id = 11"], page_size: OverwriteParity::LARGEST_PAGE).should eq(OverwriteParity::CLEAN)
+      end
+
+      it "writes a WITHOUT ROWID row of the stored size over itself" do
+        OverwriteParity.outcome(["UPDATE w SET v = 28 WHERE k = 'k9'"], page_size: OverwriteParity::LARGEST_PAGE).should eq(OverwriteParity::WRITTEN)
       end
     end
   end

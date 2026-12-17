@@ -377,16 +377,14 @@ module Grant::SQLiteEngine
         next true if overwrite_payload(page_number, leaf ? PageType::LeafIndex : PageType::InteriorIndex, index.to_u16, record)
         next false unless leaf
         cell = build_cell(PageType::LeafIndex, record, scratch: true)
-        editor = PageEditor.new(@pager.page_for_write(page_number), page_number, usable)
+        page = open_page(page_number)
+        editor = page.editor
         free_overflow(editor.cell(index), PageType::LeafIndex)
         editor.remove_cell(index)
-        if editor.insert_cell(index, cell)
-          balance(path, load_node(page_number)) if underfull?(path, editor)
-          next true
-        end
-        node = load_node(page_number)
-        node.list_of_cells.insert(index, cell)
-        balance(path, node)
+        # sqlite3BtreeInsert balances only a page left holding a waiting
+        # cell, as table_insert_borrowing does.
+        insert_into(page, index.to_u16, cell)
+        balance(path, page) unless page.list_of_waiting_cells.empty?
         true
       end
     end
