@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #232: on macOS, Grant's SQLite engine now starts each connection with
+  `PRAGMA checkpoint_fullfsync` on, as Apple's libsqlite3 does
+  (`DEFAULT_CKPTFULLFSYNC`). A checkpoint then flushes the database file
+  with `F_FULLFSYNC` before the WAL starts over. Elsewhere the default stays
+  off, as in upstream SQLite. To keep the old behavior on macOS, run
+  `PRAGMA checkpoint_fullfsync = OFF`.
+
 - #212 covers each chunked IN caller at the adapter's bind ceiling and one
   past it. `delete_all` over a text, UUID or other non-integer key list
   larger than the ceiling deletes again, one statement per partition, as it
