@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- #241: Grant's SQLite engine now enforces `PRAGMA secure_delete`, as C
+  SQLite does, byte for byte:
+  - `1` zeroes the bytes of every removed cell, the body of every emptied
+    page, and every page put on the freelist.
+  - `FAST` zeroes removed cells and emptied pages only.
+  - `0` zeroes none of them.
+  - Setting it without a schema reaches every attached database, and each
+    setting returns C's row.
+  - The engine's default stays 0, as in upstream SQLite.
+  - The last cell of a page now goes back to the page's free space as C
+    does it.
+
 - #212 covers each chunked IN caller at the adapter's bind ceiling and one
   past it. `delete_all` over a text, UUID or other non-integer key list
   larger than the ceiling deletes again, one statement per partition, as it

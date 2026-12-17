@@ -126,6 +126,9 @@ module Grant::SQLiteEngine
     @file_system : FileSystem? = nil
     @path = ""
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
+    # PRAGMA secure_delete: 0 off, 1 on (BTS_SECURE_DELETE), 2 FAST
+    # (BTS_OVERWRITE).
+    @secure_delete : UInt8 = 0_u8
     @new_text_encoding = TextEncoding::UTF8
     @dirty = PageTable.new
     # Changed pages that went to the freelist as leaves while no savepoint
@@ -1288,12 +1291,31 @@ module Grant::SQLiteEngine
       closest
     end
 
+    # PRAGMA secure_delete (sqlite3BtreeSecureDelete): 0 turns zeroing off,
+    # 1 zeroes removed cells, emptied pages and freed pages, and 2 (FAST)
+    # zeroes removed cells and emptied pages only.
+    getter secure_delete : UInt8
+
+    def secure_delete=(mode : UInt8) : UInt8
+      raise ArgumentError.new("secure_delete #{mode} is not 0, 1 or 2") if mode > 2
+      @secure_delete = mode
+    end
+
+    # BTS_FAST_SECURE: secure_delete is 1 or FAST.
+    def fast_secure? : Bool
+      @secure_delete != 0
+    end
+
     # Puts *page_number* on the freelist: as a leaf of the first trunk when
     # it has room (SQLite leaves 8 slots unused for old readers), otherwise
     # as a new first trunk.
     def free_page(page_number : UInt32) : Nil
       page_one = page_for_write(1_u32)
       put_u32(page_one, FREELIST_COUNT_OFFSET, get_u32(page_one, FREELIST_COUNT_OFFSET) + 1)
+      # freePage2 with BTS_SECURE_DELETE: the whole page is zeroed, and
+      # written even as a freelist leaf.
+      secure = @secure_delete == 1_u8
+      page_for_write(page_number).fill(0_u8) if secure
       trunk = get_u32(page_one, FREELIST_TRUNK_OFFSET)
       if trunk != 0
         trunk_page = page_for_write(trunk)
@@ -1304,7 +1326,7 @@ module Grant::SQLiteEngine
           # sqlite3PagerDontWrite: a changed page that becomes a leaf while
           # no savepoint is open keeps its bytes in memory but is not
           # written; the file keeps what it held.
-          if @dirty.has_key?(page_number) && @path != ":memory:" && @list_of_savepoint_levels.none? { |level| level.keeps_images? && level.statement_journal? }
+          if !secure && @dirty.has_key?(page_number) && @path != ":memory:" && @list_of_savepoint_levels.none? { |level| level.keeps_images? && level.statement_journal? }
             @dont_write << page_number
             if level = @list_of_savepoint_levels.last?
               level.list_of_unwritten_pages << page_number

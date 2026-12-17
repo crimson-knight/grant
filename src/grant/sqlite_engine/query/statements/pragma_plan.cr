@@ -17,7 +17,6 @@ module Grant::SQLiteEngine::Query
       "automatic_index"           => {1_i64, "automatic_index"},
       "legacy_alter_table"        => {0_i64, "legacy_alter_table"},
       "case_sensitive_like"       => {0_i64, "case_sensitive_like"},
-      "secure_delete"             => {0_i64, "secure_delete"},
       "cell_size_check"           => {0_i64, "cell_size_check"},
       "mmap_size"                 => {0_i64, "mmap_size"},
       "query_only"                => {0_i64, "query_only"},
@@ -46,6 +45,7 @@ module Grant::SQLiteEngine::Query
                               when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
                                 Catalog.function_columns("pragma_#{name}")
                               when "database_list"                  then %w[seq name file]
+                              when "secure_delete"                  then %w[secure_delete]
                               when "table_list"                     then Catalog.function_columns("pragma_table_list")
                               when "integrity_check", "quick_check" then [name]
                               when "busy_timeout"                   then %w[timeout]
@@ -90,6 +90,8 @@ module Grant::SQLiteEngine::Query
           @session.database.pager.busy_timeout = @session.busy_timeout.milliseconds
         end
         [[@session.busy_timeout.to_i64] of Value]
+      when "secure_delete"
+        secure_delete(value)
       when "cache_spill"
         cache_spill(value)
       when "journal_mode"
@@ -135,6 +137,33 @@ module Grant::SQLiteEngine::Query
         end
         [] of Array(Value)
       end
+    end
+
+    # PRAGMA [schema.]secure_delete [= value] (PragTyp_SECURE_DELETE):
+    # "fast" sets 2, any other value 1 or 0 as sqlite3GetBoolean reads it.
+    # Without a schema the setting reaches every database of the
+    # connection. The row is the named database's mode.
+    private def secure_delete(value : String?) : Array(Array(Value))
+      mode = value.try { |text| PragmaPlan.secure_delete_mode(text) }
+      schema = @statement.schema
+      database = schema ? @session.existing_database_named(schema.value) : @session.database
+      return [] of Array(Value) unless database
+      if mode
+        if schema
+          database.pager.secure_delete = mode
+        else
+          @session.list_of_databases.each { |each_database| each_database.pager.secure_delete = mode }
+        end
+      end
+      [[database.pager.secure_delete.to_i64] of Value]
+    end
+
+    # The secure_delete mode *text* sets: 2 for "fast" in any case, else 1
+    # or 0 as sqlite3GetBoolean reads it (off for a value that is no
+    # boolean).
+    def self.secure_delete_mode(text : String) : UInt8
+      return 2_u8 if text.compare("fast", case_insensitive: true) == 0
+      boolean(text) ? 1_u8 : 0_u8
     end
 
     # PRAGMA cache_spill (pragma.c, PragTyp_CACHE_SPILL): read, the spill
