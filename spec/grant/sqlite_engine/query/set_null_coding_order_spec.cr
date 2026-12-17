@@ -34,10 +34,11 @@ module SetNullOrderFixture
     end
   end
 
-  # The ids in p after BASE and *list_of_statements* run on a new database.
-  def self.ids_after(list_of_statements : Array(String)) : Array(Int64)
+  # The ids in p after BASE (or *base*) and *list_of_statements* run on a
+  # new database.
+  def self.ids_after(list_of_statements : Array(String), base : Array(String) = BASE) : Array(Int64)
     session = self.session
-    (BASE + list_of_statements).each { |sql| run(session, sql) }
+    (base + list_of_statements).each { |sql| run(session, sql) }
     query = session.prepare("SELECT id FROM p ORDER BY id")
     ids = [] of Int64
     while query.step
@@ -64,6 +65,23 @@ module SetNullOrderFixture
     "INSERT INTO q VALUES (1)",
     "CREATE TABLE r(id INTEGER PRIMARY KEY, q_id INTEGER REFERENCES q(id) ON DELETE CASCADE)",
     "INSERT INTO r VALUES (1, 1)",
+  ]
+
+  # p with a unique column u and an UPDATE trigger, so a SET NULL action's
+  # UPDATE codes a program after it.
+  UNIQUE_U = [
+    "PRAGMA foreign_keys = ON",
+    "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL, u INTEGER UNIQUE)",
+    "INSERT INTO p VALUES (1, NULL, 1), (2, 1, 2)",
+    "CREATE TRIGGER p_au AFTER UPDATE ON p BEGIN SELECT 1; END",
+  ]
+
+  # A view over log with an INSTEAD OF INSERT trigger, and t2, whose
+  # trigger body the examples write.
+  VIEW = [
+    "CREATE VIEW v AS SELECT x FROM log",
+    "CREATE TABLE t2(x)",
+    "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
   ]
 
   # Table p with two unique indexes, read by a session of its own.
@@ -200,6 +218,36 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       it "is another site" do
         _, rule = SetNullOrderFixture.trigger_and_rule
         Grant::SQLiteEngine::Query::WriteRun.action_site(rule, true).should_not eq(Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false))
+      end
+    end
+  end
+
+  describe "#code_view_write_order" do
+    it "codes an INSTEAD OF trigger body, whose delete then insert C skips" do
+      SetNullOrderFixture.ids_after([
+        "CREATE VIEW v AS SELECT x FROM log",
+        "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO p VALUES (6, 66, 0); END",
+        "INSERT INTO v VALUES (1)",
+      ]).should eq([1_i64, 2_i64, 6_i64])
+    end
+
+    context "at the boundary: a view write coded before the action" do
+      it "accepts the body's orphan" do
+        SetNullOrderFixture.ids_after(SetNullOrderFixture::VIEW + [
+          "CREATE TRIGGER t2_bi BEFORE INSERT ON t2 BEGIN INSERT INTO v VALUES (1); #{SetNullOrderFixture::DELETES}; INSERT INTO p VALUES (6, 66, 0); END",
+          "INSERT INTO t2 VALUES (1)",
+        ]).should eq([1_i64, 2_i64, 6_i64])
+      end
+    end
+
+    context "just past the boundary: a view write coded after the action" do
+      it "refuses the body's orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(SetNullOrderFixture::VIEW + [
+            "CREATE TRIGGER t2_bi BEFORE INSERT ON t2 BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO v VALUES (1); INSERT INTO p VALUES (6, 66, 0); END",
+            "INSERT INTO t2 VALUES (1)",
+          ])
+        end
       end
     end
   end
@@ -538,6 +586,33 @@ describe Grant::SQLiteEngine::Query::DeletePlan do
             "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN INSERT INTO p VALUES (7, 99, 0); #{SetNullOrderFixture::DELETES}; END",
             "DELETE FROM q WHERE id = 1",
           ])
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::InsertPlan do
+  describe "#code_set_null_order" do
+    it "codes an upsert on one index before a REPLACE index's delete, as C does" do
+      base = SetNullOrderFixture::UNIQUE_U.dup
+      base[1] = "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL, k INTEGER UNIQUE, u INTEGER UNIQUE ON CONFLICT REPLACE)"
+      base[2] = "INSERT INTO p VALUES (1, NULL, 1, 1), (2, 1, 2, 2)"
+      SetNullOrderFixture.ids_after(["INSERT INTO p VALUES (5, 77, 5, 2) ON CONFLICT(k) DO UPDATE SET k = excluded.k"], base).should eq([1_i64, 5_i64])
+    end
+
+    context "at the boundary: the rowid's upsert, coded before the index's REPLACE delete" do
+      it "accepts the orphan parent" do
+        SetNullOrderFixture.ids_after(["INSERT OR REPLACE INTO p VALUES (5, 77, 2) ON CONFLICT(id) DO UPDATE SET u = excluded.u"],
+          SetNullOrderFixture::UNIQUE_U).should eq([1_i64, 5_i64])
+      end
+    end
+
+    context "just past the boundary: the rowid's REPLACE delete, coded before the index's upsert" do
+      it "refuses the orphan parent" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(["INSERT OR REPLACE INTO p VALUES (2, 77, 9) ON CONFLICT(u) DO UPDATE SET parent = excluded.parent"],
+            SetNullOrderFixture::UNIQUE_U)
         end
       end
     end
