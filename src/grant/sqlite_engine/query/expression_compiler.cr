@@ -813,7 +813,13 @@ module Grant::SQLiteEngine::Query
         end
         return PassThroughExpr.new(compile_expression(call.arguments[0], context))
       when "printf", "format"
-        raise UnsupportedSQL.new("function #{name}()")
+        # A literal format is checked here, so a refused form fails the
+        # prepare as an unsupported construct does; any other format is
+        # checked when the call runs.
+        format = call.arguments.first?
+        if format.is_a?(SQL::Literal) && format.kind.string?
+          PrintfFunction.refuse_unsupported_forms(SQL::Parser.dequote(format.text).to_slice, lower)
+        end
       end
       if !ScalarFunctions.known?(lower) && ExpressionCompiler.json_function_name?(lower)
         raise UnsupportedSQL.new("JSON function #{name}() (milestone G6)")

@@ -114,6 +114,8 @@ module Grant::SQLiteEngine::Query
       unless index >= 1 && index <= @parameter_count
         raise SQLError.new("column index out of range", SQLError::RANGE)
       end
+      # sqlite3_bind_double stores a NaN as NULL (sqlite3VdbeMemSetDouble).
+      value = nil if value.is_a?(Float64) && value.nan?
       @parameters[index - 1] = value
     end
 
@@ -122,10 +124,19 @@ module Grant::SQLiteEngine::Query
     end
 
     # Moves to the next row: true with `row` holding it, false when the
-    # query is finished.
+    # query is finished. The step's lock waits share one busy handler,
+    # started over here (sqlite3VdbeExec sets nBusy to 0).
     def step : Bool
       return false if @done
       @session.database.pager.start_busy_handler
+      step_on_started_busy_handler
+    end
+
+    # `#step` on the busy handler the caller started for this step, which
+    # the caller's own lock waits before it (the driver's SHARED wait) have
+    # drawn from.
+    def step_on_started_busy_handler : Bool
+      return false if @done
       outer_clock = @session.statement_clock
       @session.statement_clock = @statement_clock
       begin

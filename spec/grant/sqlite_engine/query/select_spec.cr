@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/query_oracle"
 
 # Fixed SELECT statements over a database C SQLite builds, each run on both
@@ -272,15 +273,18 @@ describe "Grant::SQLiteEngine::Query SELECT" do
   database = Grant::SQLiteEngine::Database.open(path)
   session = Grant::SQLiteEngine::Query::Session.new(database)
 
-  # The engine follows C SQLite 3.51.0; these cases show behavior older
-  # libraries lack (OP_IfEmpty before INTERSECT and EXCEPT; quote() of an
-  # infinity as 9.0e+999).
-  reference_only = {"SELECT 1 WHERE 0 INTERSECT SELECT abs(-9223372036854775807 - 1)", "SELECT quote(1e999), quote(-1e999), quote(0.1)"}
-  library_is_reference = SQLiteSQLOracle.version.split(' ').first.split('.').map(&.to_i) >= [3, 51, 0]
+  # The engine follows C SQLite 3.51.0; these cases show behavior other
+  # libraries lack (OP_IfEmpty before INTERSECT and EXCEPT, which macOS's
+  # 2025-06-12 "3.51.0" does not have; quote() of an infinity as 9.0e+999)
+  # or a build option (load_extension(), which a build without
+  # SQLITE_OMIT_LOAD_EXTENSION refuses as "not authorized").
+  reference_only = {"SELECT 1 WHERE 0 INTERSECT SELECT abs(-9223372036854775807 - 1)", "SELECT quote(1e999), quote(-1e999), quote(0.1)",
+                    "SELECT load_extension('nothing')"}
+  library_is_reference = SQLiteEngineReferenceLibrary.linked?
 
   SelectSpecFixture::QUERIES.each do |(sql, parameters)|
     if reference_only.includes?(sql) && !library_is_reference
-      pending "returns C SQLite 3.51.0's result for #{sql} (the linked libsqlite3 is #{SQLiteSQLOracle.version.split(' ').first})"
+      pending SQLiteEngineReferenceLibrary.pending_reason("returning C SQLite 3.51.0's result for #{sql}")
       next
     end
     it "returns C SQLite's result for #{sql}" do
