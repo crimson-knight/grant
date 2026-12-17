@@ -38,7 +38,8 @@ module Grant::Query::JoinSupport
     getter added = [] of Clause
     @existing : Array(Clause)
 
-    def initialize(@root_table : String, existing : Array(Clause) = [] of Clause)
+    # With *include_existing*, reports reused clauses once in request order.
+    def initialize(@root_table : String, existing : Array(Clause) = [] of Clause, @include_existing : Bool = false)
       @existing = existing
     end
 
@@ -155,7 +156,12 @@ module Grant::Query::JoinSupport
 
     @[TypeOnce]
     private def holds?(clause : Clause) : Bool
-      @existing.includes?(clause) || @added.includes?(clause)
+      return true if @added.includes?(clause)
+      return false unless @existing.includes?(clause)
+
+      # Explicit joins need to claim reused clauses as well as new ones.
+      @added << clause if @include_existing
+      true
     end
 
     @[TypeOnce]
@@ -202,10 +208,11 @@ module Grant::Query::JoinSupport
   #   owner's PK.
   # - `has_many :through`: two clauses, owner to through table to target.
   #
+  # With *include_existing*, returns reused clauses as well as new ones.
   # Raises `ArgumentError` if the association is unknown or polymorphic.
   @[TypeOnce]
-  def self.resolve(owner : Grant::Base.class, association : Symbol, type : Symbol, alias_name : String? = nil, existing : Array(Clause) = [] of Clause, root_table : String = owner.table_name) : Array(Clause)
-    collector = Collector.new(root_table, existing)
+  def self.resolve(owner : Grant::Base.class, association : Symbol, type : Symbol, alias_name : String? = nil, existing : Array(Clause) = [] of Clause, root_table : String = owner.table_name, *, include_existing : Bool = false) : Array(Clause)
+    collector = Collector.new(root_table, existing, include_existing)
     collector.step(owner, association, type, owner.table_name, alias_name)
     collector.added
   end
@@ -213,8 +220,9 @@ module Grant::Query::JoinSupport
   # Resolves a nested spec such as `{posts: :comments}` or
   # `{posts: [:comments, {likes: :user}]}` depth first, so each level joins from
   # the model the previous level reached. A table reached twice is aliased.
-  def self.resolve_nested(owner : Grant::Base.class, spec, type : Symbol, existing : Array(Clause) = [] of Clause, root_table : String = owner.table_name) : Array(Clause)
-    collector = Collector.new(root_table, existing)
+  # With *include_existing*, returns reused steps in the same path order.
+  def self.resolve_nested(owner : Grant::Base.class, spec, type : Symbol, existing : Array(Clause) = [] of Clause, root_table : String = owner.table_name, *, include_existing : Bool = false) : Array(Clause)
+    collector = Collector.new(root_table, existing, include_existing)
     collector.nested(owner, spec, type, owner.table_name)
     collector.added
   end
@@ -233,9 +241,15 @@ class Grant::Query::Builder(Model)
   # requested through two paths (`joins(:posts).joins(posts: :comments)`) is
   # joined once.
   @[TypeOnce]
-  protected def add_join_clause(clause : Grant::Query::JoinSupport::Clause) : Nil
-    return if @join_clauses.includes?(clause)
+  protected def add_join_clause(clause : Grant::Query::JoinSupport::Clause, *, eager : Bool = false) : Nil
+    if @join_clauses.includes?(clause)
+      if !eager && notes.eager_load_joins.includes?(clause)
+        @notes = notes.with(eager_load_joins: notes.eager_load_joins.reject(clause))
+      end
+      return
+    end
     own_join_clauses << clause
+    @notes = notes.with(eager_load_joins: notes.eager_load_joins + [clause]) if eager
   end
 
   @[TypeOnce]
@@ -343,13 +357,13 @@ class Grant::Query::Builder(Model)
   end
 
   def left_joins!(**nested) : self
-    add_join_clauses(Grant::Query::JoinSupport.resolve_nested(Model, nested, :left, @join_clauses))
+    add_join_clauses(Grant::Query::JoinSupport.resolve_nested(Model, nested, :left, @join_clauses, include_existing: true))
     self
   end
 
   @[TypeOnce]
   def left_joins!(association : Symbol, *, as as_name : String) : self
-    add_join_clauses(Grant::Query::JoinSupport.resolve(Model, association, :left, as_name, @join_clauses))
+    add_join_clauses(Grant::Query::JoinSupport.resolve(Model, association, :left, as_name, @join_clauses, include_existing: true))
     self
   end
 

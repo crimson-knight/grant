@@ -145,6 +145,7 @@ describe "unscope for every relation component" do
     it "keeps one explicit join in both orders of reuse and merge" do
       eager = W6usAuthor.eager_load(:notes)
       joined = W6usAuthor.left_joins(:notes)
+      joined.join_clauses.size.should eq(1)
       merged = W6usAuthor.all.merge(eager)
       list_of_relations = [eager.left_joins(:notes), joined.eager_load(:notes),
                            eager.merge(joined), joined.merge(eager), merged.left_joins(:notes)]
@@ -157,6 +158,7 @@ describe "unscope for every relation component" do
     it "keeps explicit DISTINCT independently of the join in either order" do
       eager = W6usAuthor.eager_load(:notes)
       unique = W6usAuthor.all.distinct
+      unique.distinct?.should be_true
       list_of_relations = [eager.distinct, unique.eager_load(:notes), eager.merge(unique), unique.merge(eager)]
       list_of_relations.each do |relation|
         check_explicit_authors(relation, unique, ["ann"])
@@ -201,13 +203,192 @@ describe "unscope for every relation component" do
       check_explicit_authors(relation, W6usAuthor.all, ["ann"])
       check_explicit_authors(eager.eager_load(:notes), W6usAuthor.all, ["ann"])
     end
+  end
 
-    it "preserves ownership through named scope copies and merges" do
-      eager = W6usAuthor.eager_load(:notes)
-      target = W6usAuthor.all
-      eager.copy_state_to(target)
-      check_explicit_authors(target, W6usAuthor.all, ["ann"])
-      check_explicit_authors(W6usAuthor.all.merge_builder(eager), W6usAuthor.all, ["ann"])
+  describe Grant::Query::Builder do
+    describe "#left_joins!" do
+      it "claims the existing eager join once" do
+        relation = W6usAuthor.eager_load(:notes)
+        relation.left_joins!(:notes, :notes)
+        relation.join_clauses.size.should eq(1)
+        check_explicit_authors(relation, W6usAuthor.left_joins(:notes), ["ann", "ann"])
+      end
+
+      context "at the boundary of a shared path" do
+        it "keeps the explicitly reused parent of a nested join" do
+          relation = W6usAuthor.eager_load(:notes)
+          relation.left_joins!(notes: :author)
+          relation.join_clauses.size.should eq(2)
+          restored = relation.unscope(:eager_load)
+          restored.to_sql.should eq(W6usAuthor.all.left_joins(notes: :author).to_sql)
+          restored.select.map(&.name).should eq(["ann", "ann"])
+        end
+      end
+
+      context "just past the boundary of registered paths" do
+        it "leaves the eager clause alone when a child cannot resolve" do
+          relation = W6usAuthor.eager_load(:notes)
+          expect_raises(ArgumentError, "Unknown association :missing for W6usNote") do
+            relation.left_joins!(notes: :missing)
+          end
+          relation.unscope(:eager_load).join_clauses.should be_empty
+        end
+      end
+    end
+
+    describe "#eager_load!" do
+      it "owns a newly added left join" do
+        relation = W6usAuthor.all
+        relation.eager_load!(:notes)
+        relation.unscope(:eager_load).join_clauses.should be_empty
+      end
+
+      context "at the boundary of reuse" do
+        it "leaves a repeated eager request removable" do
+          relation = W6usAuthor.eager_load(:notes)
+          relation.eager_load!(:notes)
+          relation.join_clauses.size.should eq(1)
+          relation.unscope(:eager_load).to_sql.should eq(W6usAuthor.all.to_sql)
+        end
+      end
+
+      context "just past the boundary of registered associations" do
+        it "rejects an unknown name before adding a join" do
+          relation = W6usAuthor.all
+          expect_raises(Grant::AssociationNotFoundError, "Association named 'missing' was not found on W6usAuthor; perhaps you misspelled it?") do
+            relation.eager_load!(:missing)
+          end
+          relation.join_clauses.should be_empty
+        end
+      end
+    end
+
+    describe "#copy_state_to" do
+      it "copies join ownership into a fresh relation" do
+        target = W6usAuthor.all
+        W6usAuthor.eager_load(:notes).copy_state_to(target)
+        target.join_clauses.size.should eq(1)
+        check_explicit_authors(target, W6usAuthor.all, ["ann"])
+      end
+
+      context "at the boundary of explicit ownership" do
+        it "keeps an explicit join in the copy" do
+          target = W6usAuthor.all
+          W6usAuthor.left_joins(:notes).eager_load(:notes).copy_state_to(target)
+          target.unscope(:eager_load).join_clauses.size.should eq(1)
+        end
+      end
+
+      context "just past the boundary of eager ownership" do
+        it "copies a removed join as absent" do
+          target = W6usAuthor.all
+          W6usAuthor.eager_load(:notes).unscope(:left_joins).copy_state_to(target)
+          target.join_clauses.should be_empty
+          target.unscope(:eager_load).distinct?.should be_false
+        end
+      end
+    end
+
+    describe "#merge_builder" do
+      it "imports an eager join with its ownership" do
+        relation = W6usAuthor.all.merge_builder(W6usAuthor.eager_load(:notes))
+        relation.join_clauses.size.should eq(1)
+        check_explicit_authors(relation, W6usAuthor.all, ["ann"])
+      end
+
+      context "at the boundary of explicit ownership" do
+        it "promotes the identical join in a named scope" do
+          relation = W6usAuthor.eager_load(:notes).merge_builder(W6usAuthor.left_joins(:notes))
+          relation.unscope(:eager_load).join_clauses.size.should eq(1)
+        end
+      end
+
+      context "just past the boundary of eager ownership" do
+        it "drops the last eager join when the incoming scope removes eager loading" do
+          relation = W6usAuthor.eager_load(:notes).merge_builder(W6usAuthor.unscope(:eager_load))
+          relation.join_clauses.should be_empty
+          relation.distinct?.should be_false
+        end
+      end
+    end
+  end
+
+  describe Grant::Query::JoinSupport do
+    describe ".resolve" do
+      it "reports an existing clause only when requested" do
+        clauses = W6usAuthor.eager_load(:notes).join_clauses
+        Grant::Query::JoinSupport.resolve(W6usAuthor, :notes, :left, existing: clauses).should be_empty
+        Grant::Query::JoinSupport.resolve(W6usAuthor, :notes, :left, existing: clauses, include_existing: true).should eq(clauses)
+      end
+
+      context "at the boundary of alias reuse" do
+        it "reports only the matching alias" do
+          clauses = W6usAuthor.all.left_joins(:notes, as: "archive").join_clauses
+          Grant::Query::JoinSupport.resolve(W6usAuthor, :notes, :left, "archive", clauses, include_existing: true).should eq(clauses)
+        end
+      end
+
+      context "just past the boundary of valid aliases" do
+        it "rejects an empty qualifier" do
+          expect_raises(ArgumentError, "Join alias must be an identifier (got \"\")") do
+            Grant::Query::JoinSupport.resolve(W6usAuthor, :notes, :left, "", include_existing: true)
+          end
+        end
+      end
+    end
+
+    describe ".resolve_nested" do
+      it "reports a reused parent before a new child" do
+        clauses = W6usAuthor.eager_load(:notes).join_clauses
+        nested = {notes: :author}
+        child = Grant::Query::JoinSupport.resolve_nested(W6usAuthor, nested, :left, clauses)
+        child.size.should eq(1)
+        Grant::Query::JoinSupport.resolve_nested(W6usAuthor, nested, :left, clauses, include_existing: true).should eq(clauses + child)
+      end
+
+      context "at the boundary of a fully resolved path" do
+        it "reports both previously held clauses once" do
+          clauses = W6usAuthor.all.left_joins(notes: :author).join_clauses
+          Grant::Query::JoinSupport.resolve_nested(W6usAuthor, {notes: :author}, :left, clauses, include_existing: true).should eq(clauses)
+        end
+      end
+
+      context "just past the boundary of registered paths" do
+        it "refuses an unknown child" do
+          expect_raises(ArgumentError, "Unknown association :missing for W6usNote") do
+            Grant::Query::JoinSupport.resolve_nested(W6usAuthor, {notes: :missing}, :left, include_existing: true)
+          end
+        end
+      end
+    end
+  end
+
+  describe Grant::Query::JoinSupport::Collector do
+    describe "#step" do
+      it "returns the existing qualifier and records the requested clause" do
+        clauses = W6usAuthor.eager_load(:notes).join_clauses
+        collector = Grant::Query::JoinSupport::Collector.new("w6us_authors", clauses, true)
+        collector.step(W6usAuthor, :notes, :left, "w6us_authors").should eq("w6us_notes")
+        collector.added.should eq(clauses)
+      end
+
+      context "at the boundary of reuse" do
+        it "reports one clause after the second request" do
+          collector = Grant::Query::JoinSupport::Collector.new("w6us_authors", include_existing: true)
+          2_u8.times { collector.step(W6usAuthor, :notes, :left, "w6us_authors") }
+          collector.added.size.should eq(1)
+        end
+      end
+
+      context "just past the boundary of registered associations" do
+        it "rejects an unknown association" do
+          collector = Grant::Query::JoinSupport::Collector.new("w6us_authors")
+          expect_raises(ArgumentError, "Unknown association :missing for W6usAuthor") do
+            collector.step(W6usAuthor, :missing, :left, "w6us_authors")
+          end
+          collector.added.should be_empty
+        end
+      end
     end
   end
 

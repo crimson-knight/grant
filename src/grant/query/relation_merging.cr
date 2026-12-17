@@ -104,13 +104,31 @@ class Grant::Query::Builder(Model)
     end
   end
 
-  # Remembers the JOIN clauses (and the DISTINCT) that `eager_load` added, so
-  # `unscope(:eager_load)` can take them back.
-  @[TypeOnce]
-  protected def record_eager_load_joins(added : Array(Grant::Query::JoinSupport::Clause), distinct_added : Bool) : Nil
-    return if added.empty? && !distinct_added
+  # A shared clause belongs to eager loading only if every request was eager.
+  # Import the source's ownership along with the SQL in all same-model merges.
+  protected def merge_join_state!(other : Builder(Model)) : Nil
+    source = other.notes
+    other.join_clauses.each do |clause|
+      add_join_clause(clause, eager: source.eager_load_joins.includes?(clause))
+    end
+    request_distinct!(source.eager_load_distinct?) if other.distinct?
+  end
 
-    @notes = notes.with(eager_load_joins: notes.eager_load_joins + added, eager_load_distinct: notes.eager_load_distinct? || distinct_added)
+  # An explicit request keeps DISTINCT even if eager loading requested it first.
+  @[TypeOnce]
+  private def request_distinct!(eager : Bool) : Nil
+    reset_load_state
+    if eager && !@distinct
+      @notes = notes.with(eager_load_distinct: true)
+    elsif !eager
+      forget_eager_distinct!
+    end
+    @distinct = true
+  end
+
+  @[TypeOnce]
+  private def forget_eager_distinct! : Nil
+    @notes = notes.with(eager_load_distinct: false) if notes.eager_load_distinct?
   end
 
   # Removes the joins and DISTINCT `eager_load` added, for `unscope(:eager_load)`.
@@ -131,6 +149,9 @@ class Grant::Query::Builder(Model)
     return unless @join_clauses.any? { |clause| (clause[:type] == :left) == left }
 
     own_join_clauses.reject! { |clause| (clause[:type] == :left) == left }
+    if left && !notes.eager_load_joins.empty?
+      @notes = notes.with(eager_load_joins: Grant::Query::EmptyClauses::JOIN_CLAUSES)
+    end
   end
 
   # Components `unscope` accepts that carry relation state of their own.
