@@ -121,6 +121,27 @@ describe "joins scope in ON and automatic aliasing" do
       eager.unscope(:eager_load).join_clauses.should be_empty
     end
 
+    it "keeps the earlier through hop a filtered include's join depends on" do
+      eager = W6jAuthor.eager_load(:approved_post_comments)
+      relation = W6jAuthor.includes(:comments).merge(eager).where("w6j_comments.body", :eq, "on live, approved")
+      control = W6jAuthor.left_joins(:approved_post_comments).distinct.where("w6j_comments.body", :eq, "on live, approved")
+      relation.join_clauses.should eq(control.join_clauses)
+      relation.join_clauses.size.should eq(2)
+      relation.select.map(&.name).should eq(["ann"])
+      relation.join_clauses.should eq(control.join_clauses)
+      restored = relation.unscope(:eager_load)
+      restored.join_clauses.should eq(control.join_clauses)
+      restored.to_sql.should eq(control.to_sql)
+      restored.count.should eq(1_i64)
+      restored.select.map(&.name).should eq(["ann"])
+      control.select.map(&.name).should eq(["ann"])
+      missing = W6jAuthor.includes(:comments).merge(eager).where("w6j_comments.body", :eq, "no such body")
+      missing.select.should be_empty
+      missing.unscope(:eager_load).count.should eq(0_i64)
+      eager.unscope(:eager_load).join_clauses.should be_empty
+      eager.join_clauses.size.should eq(2)
+    end
+
     it "reuses both through joins in either request and merge order" do
       explicit = W6jPost.left_joins(:tags)
       eager = W6jPost.eager_load(:tags)

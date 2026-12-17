@@ -42,12 +42,31 @@ class Grant::Query::Builder(Model)
       # The qualifier binds this exact clause. Resolving another association
       # for the same table can produce an alias with a different ON predicate.
       if filtered && notes.eager_load_joins.includes?(clause)
-        add_join_clause(clause)
+        clause_with_prerequisites(clause).each { |needed| add_join_clause(needed) }
         distinct!
       end
     else
       add_eager_load_join(association, self, eager: !filtered)
     end
+  end
+
+  # *clause* and every earlier clause its ON condition depends on, in join
+  # order. A through hop such as `w6j_comments ON w6j_comments.post_id =
+  # w6j_posts.id` needs the `w6j_posts` clause that precedes it.
+  # collar: none, Builder#select reaches this through the index hint block. See the filtered through-path case in w6_joins_scope_alias_spec.cr.
+  private def clause_with_prerequisites(clause : Grant::Query::JoinSupport::Clause) : Array(Grant::Query::JoinSupport::Clause)
+    position = @join_clauses.index(clause) || return [clause]
+    needed_names = Grant::TextMatching.qualifiers_in(clause[:on]).to_set
+    list_of_needed_clauses = [clause]
+    position.downto(1) do |offset|
+      candidate = @join_clauses[offset - 1]
+      provided = Grant::Query::JoinSupport.qualifiers(candidate)
+      next unless provided.any? { |name| needed_names.includes?(name) }
+
+      list_of_needed_clauses.unshift(candidate)
+      Grant::TextMatching.qualifiers_in(candidate[:on]).each { |name| needed_names << name }
+    end
+    list_of_needed_clauses
   end
 
   # collar: none, Builder#select reaches these names via select_single in the index hint block. See w6_unscope_all_components_spec.cr.
