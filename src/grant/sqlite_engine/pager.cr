@@ -8,6 +8,11 @@ module Grant::SQLiteEngine
     # are imaged for the level around it, if any). A failure rolls the
     # whole transaction back, so nothing reads the images.
     property? keeps_images = true
+    # False for a statement C runs without a statement journal inside a
+    # transaction (a single-row write): C's pager counts no savepoint for
+    # it (Pager.nSavepoint), so a page freed under it is not written
+    # (sqlite3PagerDontWrite).
+    property? statement_journal = true
 
     def initialize(@page_count : UInt32)
     end
@@ -17,6 +22,7 @@ module Grant::SQLiteEngine
       @images.clear
       @page_count = page_count
       @keeps_images = true
+      @statement_journal = true
       self
     end
   end
@@ -117,6 +123,19 @@ module Grant::SQLiteEngine
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
     @new_text_encoding = TextEncoding::UTF8
     @dirty = PageTable.new
+    # Changed pages that went to the freelist as leaves while no savepoint
+    # was open: COMMIT leaves them out of a rollback-journal database
+    # (PGHDR_DONT_WRITE).
+    @dont_write = Set(UInt32).new
+    # The pages that went to the freelist as leaves in this transaction,
+    # and the page count when the first did (BtShared.pHasContent and its
+    # size): see `#content_kept?`.
+    @content_kept = Set(UInt32).new
+    # The bytes a spill took of pages changed again since: what C's spill
+    # wrote to the file, written at COMMIT if the page is then freed
+    # unwritten.
+    @spill_copies = {} of UInt32 => Bytes
+    @content_kept_limit : UInt32? = nil
     @journal_images = PageTable.new
     @original_page_count = 0_u32
     @in_write_transaction = false
@@ -834,13 +853,30 @@ module Grant::SQLiteEngine
       @journal_writer.sync_segment(new_segment: false)
       list_of_pages = @commit_pages
       list_of_pages.clear
-      @dirty.each { |page_number, buffer| list_of_pages << {page_number, buffer} }
+      # A freelist leaf freed while no savepoint was open is not written
+      # (pager_write_pagelist skips PGHDR_DONT_WRITE): the file keeps the
+      # bytes it held.
+      @dirty.each do |page_number, buffer|
+        if @dont_write.includes?(page_number)
+          spilled = @spill_copies[page_number]? || @spilled[page_number]?
+          list_of_pages << {page_number, spilled} if spilled && !spilled.same?(buffer)
+        else
+          list_of_pages << {page_number, buffer}
+        end
+      end
       @spilled.each do |page_number, buffer|
-        list_of_pages << {page_number, buffer} unless page_number > @page_count || @dirty.has_key?(page_number)
+        next if page_number > @page_count || @dirty.has_key?(page_number)
+        if @dont_write.includes?(page_number)
+          copy = @spill_copies[page_number]?
+          list_of_pages << {page_number, copy} if copy
+        else
+          list_of_pages << {page_number, buffer}
+        end
       end
       list_of_pages.sort! { |left, right| left[0] <=> right[0] }
       @database_file_changed = true
       write_page_runs(file, list_of_pages)
+      extend_to_page_count(file)
       file.sync(sync_mode) unless @synchronous.off?
       end_journal
       list_of_pages.clear
@@ -878,6 +914,16 @@ module Grant::SQLiteEngine
     end
 
     @commit_run = [] of Bytes
+
+    # pager_truncate after the pages are written: when pages left unwritten
+    # at the end (freelist leaves, `@dont_write`) leave the file shorter
+    # than the database, a zeroed last page brings it to full size.
+    private def extend_to_page_count(file : DatabaseFile) : Nil
+      page_total = @page_count - (@page_count == lock_byte_page ? 1 : 0)
+      size = page_total.to_i64 * @page_size
+      return unless file.size + @page_size <= size
+      file.write_at(size - @page_size, Bytes.new(@page_size))
+    end
 
     # Ends the open write transaction without writing anything.
     def rollback : Nil
@@ -948,6 +994,10 @@ module Grant::SQLiteEngine
 
     private def finish_transaction(file : DatabaseFile) : Nil
       @dirty.clear
+      @dont_write.clear
+      @spill_copies.clear
+      @content_kept.clear
+      @content_kept_limit = nil
       # The journal's page images are written (or the transaction rolled
       # back); the next transaction's images reuse them.
       @journal_images.each_value { |image| recycle_image(image) }
@@ -974,8 +1024,12 @@ module Grant::SQLiteEngine
 
     # Starts a statement inside the write transaction: a failed statement
     # puts back exactly the pages it changed (the statement journal).
+    # Its one caller is the write API's single-row write, for which C opens
+    # no statement journal, so the level is no savepoint of C's pager
+    # (`SavepointLevel#statement_journal?`).
     def begin_statement : Nil
       open_savepoint
+      uncount_statement
     end
 
     def end_statement : Nil
@@ -1002,6 +1056,13 @@ module Grant::SQLiteEngine
     # The number of open savepoint levels.
     def savepoint_depth : Int32
       @list_of_savepoint_levels.size
+    end
+
+    # Marks the innermost level as one C's pager does not count as a
+    # savepoint: a statement C runs without a statement journal (see
+    # `SavepointLevel#statement_journal?`).
+    def uncount_statement : Nil
+      @list_of_savepoint_levels.last?.try(&.statement_journal = false)
     end
 
     # Stops the innermost level from imaging the pages it changes (see
@@ -1069,6 +1130,8 @@ module Grant::SQLiteEngine
       while @list_of_savepoint_levels.size >= depth
         level = @list_of_savepoint_levels.pop
         level.images.each do |page_number, image|
+          # A page played back from the sub-journal is changed again.
+          @dont_write.delete(page_number)
           if image
             if buffer = @dirty[page_number]?
               buffer.copy_from(image.to_unsafe, image.size)
@@ -1087,8 +1150,12 @@ module Grant::SQLiteEngine
             # stays (the journal holds it already); a spill took changed
             # bytes, which give way to the original, back as a changed page
             # (as C's cache counts it).
-            if @spilled.delete(page_number) && (original = @journal_images[page_number]?)
-              @dirty[page_number] = image_of(original)
+            if spilled = @spilled.delete(page_number)
+              # C's spill wrote these bytes to the file.
+              @spill_copies[page_number] = spilled unless @spill_copies.has_key?(page_number)
+              if original = @journal_images[page_number]?
+                @dirty[page_number] = image_of(original)
+              end
             end
           end
         end
@@ -1106,6 +1173,8 @@ module Grant::SQLiteEngine
     def page_for_write(page_number : UInt32) : Bytes
       raise Error.new("no write transaction is open") unless @in_write_transaction
       @change_count &+= 1
+      # Changed again, a page freed earlier is written after all.
+      @dont_write.delete(page_number) unless @dont_write.empty?
       if buffer = @dirty[page_number]?
         if level = imaging_level
           level.images[page_number] = image_of(buffer) unless level.images.has_key?(page_number)
@@ -1113,6 +1182,11 @@ module Grant::SQLiteEngine
         return buffer
       end
       spill_when_full if page_number > @page_count
+      if (spilled = @spilled[page_number]?) && !@spill_copies.has_key?(page_number)
+        # The bytes C's spill wrote to the file, which stay there if the
+        # page is freed unwritten (`@dont_write`).
+        @spill_copies[page_number] = image_of(spilled)
+      end
       buffer = page_number <= @page_count ? read_page(page_number) : Bytes.new(@page_size)
       # A rollback journal needs each page's original, appended as the page
       # is first changed; in WAL mode a rollback reads the originals back
@@ -1130,10 +1204,14 @@ module Grant::SQLiteEngine
       buffer
     end
 
-    # A page for new content, zeroed: the last page of the freelist's first
-    # trunk, the trunk itself when it lists none, or a new page at the end of
-    # the file (past the lock-byte page).
-    def allocate_page : UInt32
+    # A page for new content (allocateBtreePage): a leaf of the freelist's
+    # first trunk, the trunk itself when it lists none, or a new page at the
+    # end of the file (past the lock-byte page). The leaf taken is the first
+    # one, or with *nearby* the first of those closest to it; the trunk's
+    # last leaf moves into its slot. A new page, and a leaf C fetches with
+    # PAGER_GET_NOCONTENT, comes zeroed; a trunk, and a leaf freed earlier
+    # in this transaction (`#content_kept?`), keeps the bytes it holds.
+    def allocate_page(nearby : UInt32 = 0_u32) : UInt32
       page_one = page_for_write(1_u32)
       trunk = get_u32(page_one, FREELIST_TRUNK_OFFSET)
       if trunk != 0
@@ -1144,8 +1222,10 @@ module Grant::SQLiteEngine
           raise CorruptDatabase.new("freelist trunk lists #{leaf_count} leaves", trunk)
         end
         if leaf_count > 0
-          page_number = get_u32(trunk_page, 4 + leaf_count.to_i32 * 4)
+          closest = closest_leaf(trunk_page, leaf_count, nearby)
+          page_number = get_u32(trunk_page, 8 + closest * 4)
           check_page_number(page_number)
+          put_u32(trunk_page, 8 + closest * 4, get_u32(trunk_page, 4 + leaf_count.to_i32 * 4)) if closest < leaf_count - 1
           put_u32(trunk_page, 4, leaf_count - 1)
         else
           page_number = trunk
@@ -1153,7 +1233,7 @@ module Grant::SQLiteEngine
         end
         put_u32(page_one, FREELIST_COUNT_OFFSET, get_u32(page_one, FREELIST_COUNT_OFFSET) - 1)
         buffer = page_for_write(page_number)
-        buffer.fill(0_u8)
+        buffer.fill(0_u8) unless page_number == trunk || content_kept?(page_number)
         return page_number
       end
       page_number = @page_count + 1
@@ -1171,6 +1251,32 @@ module Grant::SQLiteEngine
       page_number
     end
 
+    # btreeGetHasContent: whether a freelist leaf taken now keeps its bytes.
+    # Once a page has gone to the freelist as a leaf in this transaction,
+    # those pages do, and so does every page past the page count at that
+    # first free.
+    private def content_kept?(page_number : UInt32) : Bool
+      limit = @content_kept_limit
+      return false unless limit
+      page_number > limit || @content_kept.includes?(page_number)
+    end
+
+    # The slot of the trunk leaf allocateBtreePage takes: 0, or with
+    # *nearby* the first leaf at the smallest distance from it.
+    private def closest_leaf(trunk_page : Bytes, leaf_count : UInt32, nearby : UInt32) : Int32
+      return 0 if nearby == 0
+      closest = 0
+      distance = (get_u32(trunk_page, 8).to_i64 - nearby).abs
+      1.upto(leaf_count.to_i32 - 1) do |slot|
+        candidate = (get_u32(trunk_page, 8 + slot * 4).to_i64 - nearby).abs
+        if candidate < distance
+          closest = slot
+          distance = candidate
+        end
+      end
+      closest
+    end
+
     # Puts *page_number* on the freelist: as a leaf of the first trunk when
     # it has room (SQLite leaves 8 slots unused for old readers), otherwise
     # as a new first trunk.
@@ -1184,12 +1290,23 @@ module Grant::SQLiteEngine
         if leaf_count < (@usable_size // 4 - 8).to_u32
           put_u32(trunk_page, 8 + leaf_count.to_i32 * 4, page_number)
           put_u32(trunk_page, 4, leaf_count + 1)
+          # sqlite3PagerDontWrite: a changed page that becomes a leaf while
+          # no savepoint is open keeps its bytes in memory but is not
+          # written; the file keeps what it held.
+          if @dirty.has_key?(page_number) && @path != ":memory:" && @list_of_savepoint_levels.none? { |level| level.keeps_images? && level.statement_journal? }
+            @dont_write << page_number
+          end
+          # btreeSetHasContent.
+          limit = @content_kept_limit ||= @page_count
+          @content_kept << page_number if page_number <= limit
           return
         end
       end
+      # freePage2 writes only the next-trunk pointer and the leaf count; the
+      # rest of the page keeps the bytes it held.
       new_trunk = page_for_write(page_number)
-      new_trunk.fill(0_u8)
       put_u32(new_trunk, 0, trunk)
+      put_u32(new_trunk, 4, 0_u32)
       put_u32(page_one, FREELIST_TRUNK_OFFSET, page_number)
     end
 
@@ -1262,6 +1379,10 @@ module Grant::SQLiteEngine
       list_of_pages.each do |page_number, buffer|
         @dirty.delete(page_number)
         @spilled[page_number] = buffer
+        # C's spill writes the page now, unless it is freed unwritten.
+        unless @dont_write.includes?(page_number)
+          @spill_copies.delete(page_number)
+        end
       end
       list_of_pages.clear
       @spill_due = false

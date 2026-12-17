@@ -1,0 +1,865 @@
+require "spec"
+require "file_utils"
+require "../../support/sqlite_engine/hot_journal_differential"
+require "../../support/sqlite_engine/reference_library"
+
+# The b-tree page code ported from C's btree.c (balance, editPage,
+# defragmentPage, allocateBtreePage, freePage2, sqlite3PagerDontWrite),
+# method by method. The cases that run SQL run it on Grant's engine and on
+# C SQLite 3.51.0 against fresh 512-byte-page databases and compare every
+# page byte for byte, apart from the header's writer fields (bytes 92 to
+# 99). C runs with secure_delete off, its own build's default (the build
+# macOS ships turns it on, which zeroes freed bytes).
+module BTreePages
+  alias Engine = Grant::SQLite3::Engine
+  alias Core = Grant::SQLiteEngine
+
+  PAGE_SIZE = 512
+
+  # 45-byte cells (a 40-byte blob): ten fill a root leaf.
+  SMALL_ROWS = "CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB); " \
+               "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) " \
+               "INSERT INTO t SELECT i, zeroblob(40) FROM n"
+  # Rows with an index on a text column, inserted in a shuffled order.
+  INDEXED_ROWS = "CREATE TABLE e (id INTEGER PRIMARY KEY, label TEXT); CREATE INDEX e_label ON e (label); " \
+                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) " \
+                 "INSERT INTO e SELECT (i * 7919) %% %d + 1, 'label-' || ((i * 104729) %% 9973) FROM n"
+
+  # Rows with a UNIQUE index on a text column.
+  UNIQUE_ROWS = "CREATE TABLE u (id INTEGER PRIMARY KEY, label TEXT); CREATE UNIQUE INDEX u_label ON u (label); " \
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) " \
+                "INSERT INTO u SELECT i, 'label-' || i FROM n"
+
+  class_getter scratch : String { File.tempname("grant_btree_pages").tap { |path| Dir.mkdir_p(path) } }
+
+  def self.open(engine : Symbol, path : String) : Engine::Database
+    code, database = Engine.named(engine).open(path)
+    raise "#{engine} open #{code}: #{database.error_message}" unless code == Engine::OK_CODE
+    database
+  end
+
+  def self.run(database : Engine::Database, sql : String) : Nil
+    code = database.exec(sql)
+    raise "#{sql}: #{code} #{database.error_message}" unless code == Engine::OK_CODE
+  end
+
+  # A fresh database at *name* in the scratch folder for *engine*, after
+  # *script* (statements, each with the result code it must give); returns
+  # the file's bytes. C starts each file: 512-byte pages and one table,
+  # seed (page 2), so the schema format and text encoding are set.
+  def self.file_after(engine : Symbol, name : String, script : Array({String, Int32})) : Bytes
+    path = File.join(scratch, "#{name}_#{engine}.db")
+    {path, "#{path}-journal"}.each { |file| File.delete?(file) }
+    database = open(:libsqlite3, path)
+    run(database, "PRAGMA page_size = #{PAGE_SIZE}")
+    run(database, "CREATE TABLE seed (x)")
+    database.close
+    database = open(engine, path)
+    run(database, "PRAGMA secure_delete = 0") if engine == :libsqlite3
+    script.each do |sql, expected|
+      code = database.exec(sql)
+      raise "#{engine}: #{sql[0, 120]} gave #{code} (#{database.error_message}), not #{expected}" unless code == expected
+    end
+    database.close
+    File.open(path, "rb", &.getb_to_end)
+  end
+
+  # Each statement of *list_of_sql* with result code 0.
+  def self.succeeding(list_of_sql : Array(String)) : Array({String, Int32})
+    list_of_sql.map { |sql| {sql, 0} }
+  end
+
+  # The pages, by number, where Grant's file after *script* differs from
+  # C's; [0] when the files differ in length.
+  def self.differing_pages(name : String, script : Array({String, Int32})) : Array(UInt32)
+    engine_bytes = file_after(:grant, name, script)
+    c_bytes = file_after(:libsqlite3, name, script)
+    return [0_u32] unless engine_bytes.size == c_bytes.size
+    (92...100).each { |offset| engine_bytes[offset] = c_bytes[offset] }
+    (1_u32..(c_bytes.size // PAGE_SIZE).to_u32).reject do |number|
+      start = (number - 1) * PAGE_SIZE
+      engine_bytes[start, PAGE_SIZE] == c_bytes[start, PAGE_SIZE]
+    end
+  end
+
+  # The page count of the file C leaves after *script* (header bytes 28
+  # to 31).
+  def self.c_page_count(name : String, script : Array({String, Int32})) : UInt32
+    IO::ByteFormat::BigEndian.decode(UInt32, file_after(:libsqlite3, "#{name}_count", script)[28, 4])
+  end
+
+  # A table-leaf cell of a *size*-byte payload, rowid *rowid* (under 128).
+  def self.cell(rowid : UInt8, size : UInt8, fill : UInt8 = 0xAA_u8) : Bytes
+    size_bytes = size < 128 ? Bytes[size] : Bytes[0x80_u8 | (size >> 7), size & 0x7F_u8]
+    bytes = Bytes.new(size_bytes.size + 1 + size.to_i32, fill)
+    bytes.copy_from(size_bytes)
+    bytes[size_bytes.size] = rowid
+    bytes
+  end
+
+  # An empty table leaf of *size* bytes as page *number*.
+  def self.leaf(number : UInt32 = 2_u32, size : Int32 = PAGE_SIZE) : Core::PageEditor
+    editor = Core::PageEditor.new(Bytes.new(size), number, size)
+    editor.initialize_page(Core::PageType::LeafTable)
+    editor
+  end
+
+  # The freeblock offsets of *editor*'s page, in chain order.
+  def self.freeblocks(editor : Core::PageEditor) : Array(UInt16)
+    list = [] of UInt16
+    page = editor.data
+    block = IO::ByteFormat::BigEndian.decode(UInt16, page[editor.header_offset + 1, 2])
+    while block != 0
+      list << block
+      block = IO::ByteFormat::BigEndian.decode(UInt16, page[block, 2])
+    end
+    list
+  end
+
+  def self.content_start(editor : Core::PageEditor) : UInt16
+    IO::ByteFormat::BigEndian.decode(UInt16, editor.data[editor.header_offset + 5, 2])
+  end
+
+  # The pages where a file Grant's engine writes through `Database#insert`
+  # (*rows* rows of an indexed table) differs from the file C's INSERT
+  # writes; [0] when the lengths differ.
+  def self.api_differing_pages(name : String, rows : Int64) : Array(UInt32)
+    path = File.join(scratch, "#{name}_api.db")
+    File.delete?(path)
+    seed = open(:libsqlite3, path)
+    run(seed, "PRAGMA page_size = #{PAGE_SIZE}")
+    run(seed, "CREATE TABLE seed (x)")
+    seed.close
+    database = Core::Database.open(path, read_write: true)
+    database.create_table("CREATE TABLE e (id INTEGER PRIMARY KEY, label TEXT)")
+    database.create_index("CREATE INDEX e_label ON e (label)")
+    database.transaction do |writer|
+      (1_i64..rows).each { |id| writer.insert("e", id, [id, "label-#{(id * 104_729) % 9973}"] of Core::Value) }
+    end
+    database.close
+    engine_bytes = File.open(path, "rb", &.getb_to_end)
+    c_bytes = file_after(:libsqlite3, name, succeeding([
+      "CREATE TABLE e (id INTEGER PRIMARY KEY, label TEXT)", "CREATE INDEX e_label ON e (label)",
+      "BEGIN",
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < #{rows}) " \
+      "INSERT INTO e SELECT i, 'label-' || ((i * 104729) % 9973) FROM n",
+      "COMMIT",
+    ]))
+    return [0_u32] unless engine_bytes.size == c_bytes.size
+    (92...100).each { |offset| engine_bytes[offset] = c_bytes[offset] }
+    (1_u32..(c_bytes.size // PAGE_SIZE).to_u32).reject do |number|
+      start = (number - 1) * PAGE_SIZE
+      engine_bytes[start, PAGE_SIZE] == c_bytes[start, PAGE_SIZE]
+    end
+  end
+
+  # Yields an in-memory database file system holding `unit.db`: page 1 and
+  # the root of table t (page 2), with 4,096-byte pages.
+  def self.memory_database(& : Core::Database, Core::MemoryFileSystem ->) : Nil
+    file_system = Core::MemoryFileSystem.new
+    database = Core::Database.open("unit.db", read_write: true, file_system: file_system)
+    database.create_table("CREATE TABLE t (x)")
+    begin
+      yield database, file_system
+    ensure
+      database.close
+    end
+  end
+
+  # Page *number* of `unit.db` as the file holds it.
+  def self.file_page(file_system : Core::MemoryFileSystem, number : UInt32) : Bytes
+    page = Bytes.new(4096)
+    file_system.open("unit.db").read_at((number - 1).to_i64 * 4096, page)
+    page
+  end
+end
+
+Spec.after_suite { FileUtils.rm_rf(BTreePages.scratch) }
+
+describe Grant::SQLiteEngine::BTreeWriter do
+  describe "#create_tree" do
+    it "takes the freelist page nearest page 1 for a new table's root, as C does" do
+      script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 60, "DELETE FROM t WHERE id > 0", "CREATE TABLE c (x)"])
+      BTreePages.differing_pages("create_after_drop", script).should be_empty
+    end
+
+    context "at the boundary: an empty freelist" do
+      it "puts the root at the end of the file, as C does" do
+        BTreePages.differing_pages("create_fresh", BTreePages.succeeding(["CREATE TABLE a (x)", "CREATE TABLE b (y)"])).should be_empty
+      end
+    end
+
+    context "just past the boundary: no write transaction" do
+      it "raises and allocates nothing" do
+        BTreePages.memory_database do |database, _file_system|
+          writer = Grant::SQLiteEngine::BTreeWriter.new(database.pager, Grant::SQLiteEngine::TextEncoding::UTF8)
+          expect_raises(Grant::SQLiteEngine::Error, /no write transaction/) { writer.create_tree(true) }
+          database.pager.page_count.should eq(2_u32)
+        end
+      end
+    end
+  end
+
+  describe "#table_insert" do
+    it "splits leaves and fills interior pages as C does" do
+      BTreePages.differing_pages("insert_many", BTreePages.succeeding([BTreePages::SMALL_ROWS % 300])).should be_empty
+    end
+
+    context "at the boundary: the rows that just fill the root leaf" do
+      it "keeps one leaf, as C does" do
+        script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 10])
+        BTreePages.c_page_count("insert_full_root", script).should eq(3_u32)
+        BTreePages.differing_pages("insert_full_root", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: one row more than the root leaf holds" do
+      it "moves the root's cells to a child and splits it (balance_deeper), as C does" do
+        script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 11])
+        BTreePages.c_page_count("insert_root_split", script).should_not eq(3_u32)
+        BTreePages.differing_pages("insert_root_split", script).should be_empty
+      end
+    end
+  end
+
+  describe "#table_delete" do
+    it "merges and redistributes underfull leaves as C does" do
+      script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 300, "DELETE FROM t WHERE id % 3 <> 0"])
+      BTreePages.differing_pages("delete_many", script).should be_empty
+    end
+
+    context "at the boundary: every row deleted but one" do
+      it "leaves the tree as C does" do
+        script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 300, "DELETE FROM t WHERE id <> 150"])
+        BTreePages.differing_pages("delete_all_but_one", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: every row deleted" do
+      it "leaves an empty root and frees the rest as C does" do
+        script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 300, "DELETE FROM t WHERE id > 0"])
+        BTreePages.differing_pages("delete_all", script).should be_empty
+      end
+    end
+  end
+
+  describe "#index_insert" do
+    it "splits index pages as C does" do
+      BTreePages.differing_pages("index_insert", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {400, 400}])).should be_empty
+    end
+
+    context "at the boundary: every key the same" do
+      it "orders the entries by rowid as C does" do
+        script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {300, 300}, "UPDATE e SET label = 'same'"])
+        BTreePages.differing_pages("index_same_key", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: keys longer than an index page holds locally" do
+      it "spills them to overflow pages as C does" do
+        script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {60, 60}, "UPDATE e SET label = label || hex(zeroblob(200))"])
+        BTreePages.differing_pages("index_overflow", script).should be_empty
+      end
+    end
+  end
+
+  describe "#index_delete" do
+    it "deletes entries from leaves and interior pages as C does" do
+      script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id % 4 <> 1"])
+      BTreePages.differing_pages("index_delete", script).should be_empty
+    end
+
+    context "at the boundary: one entry left" do
+      it "leaves the index as C does" do
+        script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id <> 300"])
+        BTreePages.differing_pages("index_delete_one_left", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: every entry deleted" do
+      it "leaves empty roots as C does" do
+        script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id > 0"])
+        BTreePages.differing_pages("index_delete_all", script).should be_empty
+      end
+    end
+  end
+
+  describe "#build_cell" do
+    it "chains overflow pages near each other as C does" do
+      script = BTreePages.succeeding(["CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)", "INSERT INTO t VALUES (1, zeroblob(3000)), (2, zeroblob(5000))"])
+      BTreePages.differing_pages("overflow_chain", script).should be_empty
+    end
+
+    context "at the boundary: a payload of exactly the largest local size" do
+      it "keeps it on the leaf as C does" do
+        script = BTreePages.succeeding(["CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)", "INSERT INTO t VALUES (1, zeroblob(473))"])
+        BTreePages.c_page_count("local_largest", script).should eq(3_u32)
+        BTreePages.differing_pages("local_largest", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: one byte more" do
+      it "spills to an overflow page as C does" do
+        script = BTreePages.succeeding(["CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)", "INSERT INTO t VALUES (1, zeroblob(474))"])
+        BTreePages.c_page_count("local_spill", script).should_not eq(3_u32)
+        BTreePages.differing_pages("local_spill", script).should be_empty
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::PageEditor do
+  describe "#defragment" do
+    it "packs the cells at the end of the page in cell order and leaves no freeblock" do
+      editor = BTreePages.leaf
+      list = (0_u8..4_u8).map { |rowid| BTreePages.cell(rowid, 3_u8) }
+      list.each_with_index { |cell, index| editor.insert_cell(index, cell).should be_true }
+      editor.remove_cell(3)
+      editor.remove_cell(1)
+      editor.defragment
+      BTreePages.freeblocks(editor).should be_empty
+      BTreePages.content_start(editor).should eq(BTreePages::PAGE_SIZE - 15)
+      editor.list_of_cells.should eq([list[0], list[2], list[4]])
+      editor.data[8 + 3 * 2, BTreePages::PAGE_SIZE - 15 - 14].all?(&.zero?).should be_true
+    end
+
+    context "at the boundary: two freeblocks, the second the last, and no more fragments than allowed" do
+      it "slides the cells above the freeblocks up over them" do
+        editor = BTreePages.leaf
+        list = (0_u8..4_u8).map { |rowid| BTreePages.cell(rowid, 3_u8) }
+        list.each_with_index { |cell, index| editor.insert_cell(index, cell) }
+        editor.remove_cell(3)
+        editor.remove_cell(1)
+        BTreePages.freeblocks(editor).size.should eq(2)
+        editor.defragment(0)
+        BTreePages.freeblocks(editor).should be_empty
+        BTreePages.content_start(editor).should eq(BTreePages::PAGE_SIZE - 15)
+        editor.list_of_cells.should eq([list[0], list[2], list[4]])
+      end
+    end
+
+    context "just past the boundary: one fragmented byte more than allowed" do
+      it "packs the whole page instead" do
+        editor = BTreePages.leaf
+        list = (0_u8..4_u8).map { |rowid| BTreePages.cell(rowid, 3_u8) }
+        list.each_with_index { |cell, index| editor.insert_cell(index, cell) }
+        editor.remove_cell(3)
+        editor.remove_cell(1)
+        editor.data[7] = 1_u8
+        editor.defragment(0)
+        BTreePages.freeblocks(editor).should be_empty
+        editor.data[7].should_not eq(1_u8)
+        editor.list_of_cells.should eq([list[0], list[2], list[4]])
+      end
+    end
+  end
+
+  describe "#zero_page" do
+    it "writes an empty header and leaves the rest of the page as it was" do
+      editor = BTreePages.leaf
+      editor.insert_cell(0, BTreePages.cell(1_u8, 3_u8))
+      editor.zero_page(Grant::SQLiteEngine::PageType::LeafIndex)
+      editor.page_type.should eq(Grant::SQLiteEngine::PageType::LeafIndex)
+      editor.cell_count.should eq(0)
+      BTreePages.content_start(editor).should eq(BTreePages::PAGE_SIZE)
+      editor.data[BTreePages::PAGE_SIZE - 1].should eq(0xAA_u8)
+    end
+
+    context "at the boundary: page 1, whose header follows the database header" do
+      it "writes the header at offset 100 and keeps the database header" do
+        bytes = Bytes.new(BTreePages::PAGE_SIZE, 7_u8)
+        Grant::SQLiteEngine::PageEditor.new(bytes, 1_u32, BTreePages::PAGE_SIZE).zero_page(Grant::SQLiteEngine::PageType::LeafTable)
+        bytes[0, 100].all?(7_u8).should be_true
+        bytes[100].should eq(13_u8)
+      end
+    end
+
+    context "just past the boundary: a 65,536-byte page" do
+      it "stores the content start as 0" do
+        editor = BTreePages.leaf(2_u32, 65_536)
+        editor.zero_page(Grant::SQLiteEngine::PageType::LeafTable)
+        BTreePages.content_start(editor).should_not eq(65_535_u16)
+        BTreePages.content_start(editor).should eq(0_u16)
+      end
+    end
+  end
+
+  describe "#rebuild_cells" do
+    it "writes the cells from the end of the page in order" do
+      editor = BTreePages.leaf
+      list = [BTreePages.cell(1_u8, 3_u8), BTreePages.cell(2_u8, 10_u8), BTreePages.cell(3_u8, 6_u8)]
+      editor.rebuild_cells(list)
+      editor.list_of_cells.should eq(list)
+      editor.cell_offset(0).should eq(BTreePages::PAGE_SIZE - 5)
+      BTreePages.freeblocks(editor).should be_empty
+    end
+
+    context "at the boundary: one cell that fills the page from the pointer array to the end" do
+      it "fits" do
+        editor = BTreePages.leaf
+        cell = Bytes.new(BTreePages::PAGE_SIZE - 8 - 2, 1_u8)
+        editor.rebuild_cells([cell])
+        BTreePages.content_start(editor).should eq(10_u16)
+      end
+    end
+
+    context "just past the boundary: one byte more" do
+      it "raises" do
+        editor = BTreePages.leaf
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase) { editor.rebuild_cells([Bytes.new(BTreePages::PAGE_SIZE - 8 - 1, 1_u8)]) }
+      end
+    end
+  end
+
+  describe "#edit" do
+    it "drops the cells that leave the page and places the cells that join it" do
+      editor = BTreePages.leaf
+      list = (0_u8..3_u8).map { |rowid| BTreePages.cell(rowid, 3_u8) }
+      run = Grant::SQLiteEngine::CellRun.new
+      list[0, 3].each_with_index do |cell, index|
+        editor.insert_cell(index, cell)
+        run.add(cell, 0_i8, editor.cell_offset(index).to_u16)
+      end
+      run.add(list[3], -1_i8, 0_u16)
+      editor.edit(run, 0_i8, 0, 1, 3, [] of {Int32, Bytes})
+      editor.list_of_cells.should eq(list[1, 3])
+    end
+
+    context "at the boundary: a waiting cell takes its place among the page's cells" do
+      it "places it at its index" do
+        editor = BTreePages.leaf
+        first, waiting, last = (0_u8..2_u8).map { |rowid| BTreePages.cell(rowid, 3_u8) }
+        run = Grant::SQLiteEngine::CellRun.new
+        editor.insert_cell(0, first)
+        editor.insert_cell(1, last)
+        run.add(first, 0_i8, editor.cell_offset(0).to_u16)
+        run.add(waiting, -1_i8, 0_u16)
+        run.add(last, 0_i8, editor.cell_offset(1).to_u16)
+        editor.edit(run, 0_i8, 0, 0, 3, [{1, waiting}])
+        editor.list_of_cells.should eq([first, waiting, last])
+      end
+    end
+
+    context "just past the boundary: more cells than the page holds" do
+      it "raises" do
+        editor = BTreePages.leaf
+        list = (0_u8..2_u8).map { |rowid| BTreePages.cell(rowid, 248_u8) }
+        run = Grant::SQLiteEngine::CellRun.new
+        editor.insert_cell(0, list[0])
+        run.add(list[0], 0_i8, editor.cell_offset(0).to_u16)
+        list[1, 2].each { |cell| run.add(cell, -1_i8, 0_u16) }
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase) { editor.edit(run, 0_i8, 0, 0, 3, [] of {Int32, Bytes}) }
+      end
+    end
+  end
+
+  describe "#copy_node_content_to" do
+    it "copies the content at the same offsets and the header to the target's header offset" do
+      source = BTreePages.leaf(3_u32)
+      list = (0_u8..2_u8).map { |rowid| BTreePages.cell(rowid, 5_u8) }
+      list.each_with_index { |cell, index| source.insert_cell(index, cell) }
+      bytes = Bytes.new(BTreePages::PAGE_SIZE, 9_u8)
+      target = Grant::SQLiteEngine::PageEditor.new(bytes, 1_u32, BTreePages::PAGE_SIZE)
+      source.copy_node_content_to(target)
+      target.list_of_cells.should eq(list)
+      bytes[0, 100].all?(9_u8).should be_true
+    end
+
+    context "at the boundary: a source with no cells" do
+      it "leaves the target an empty page" do
+        target = BTreePages.leaf(4_u32)
+        target.insert_cell(0, BTreePages.cell(1_u8, 3_u8))
+        BTreePages.leaf(3_u32).copy_node_content_to(target)
+        target.cell_count.should eq(0)
+      end
+    end
+
+    context "just past the boundary: a target smaller than the source's page" do
+      it "raises" do
+        source = BTreePages.leaf(3_u32)
+        source.insert_cell(0, BTreePages.cell(1_u8, 3_u8))
+        target = Grant::SQLiteEngine::PageEditor.new(Bytes.new(256), 4_u32, 256)
+        expect_raises(IndexError) { source.copy_node_content_to(target) }
+      end
+    end
+  end
+
+  describe "#insert_cell" do
+    it "places a cell at the top of the gap" do
+      editor = BTreePages.leaf
+      editor.insert_cell(0, BTreePages.cell(1_u8, 3_u8)).should be_true
+      editor.cell_offset(0).should eq(BTreePages::PAGE_SIZE - 5)
+    end
+
+    context "at the boundary: room only once two freeblocks are packed" do
+      it "defragments and places the cell" do
+        editor = BTreePages.leaf
+        list = (0_u8..3_u8).map { |rowid| BTreePages.cell(rowid, 120_u8) }
+        list.each_with_index { |cell, index| editor.insert_cell(index, cell).should be_true }
+        editor.remove_cell(2)
+        editor.remove_cell(0)
+        wide = BTreePages.cell(9_u8, 200_u8)
+        editor.insert_cell(2, wide).should be_true
+        editor.list_of_cells.should eq([list[1], list[3], wide])
+        BTreePages.freeblocks(editor).should be_empty
+      end
+    end
+
+    context "just past the boundary: a cell larger than the free space" do
+      it "returns false and changes nothing" do
+        editor = BTreePages.leaf
+        editor.insert_cell(0, BTreePages.cell(1_u8, 250_u8)).should be_true
+        before = editor.data.dup
+        editor.insert_cell(1, BTreePages.cell(2_u8, 250_u8)).should be_false
+        editor.data.should eq(before)
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Pager do
+  describe "#allocate_page" do
+    it "takes the freelist leaf nearest the page asked for, and a leaf freed in this transaction keeps its bytes" do
+      BTreePages.memory_database do |database, _file_system|
+        database.transaction do |writer|
+          pager = writer.pager
+          list = (1..6).map { pager.allocate_page }
+          list.should eq([3_u32, 4_u32, 5_u32, 6_u32, 7_u32, 8_u32])
+          pager.page_for_write(5_u32)[100] = 0xAB_u8
+          [3_u32, 8_u32, 5_u32, 6_u32].each { |number| pager.free_page(number) }
+          pager.allocate_page(4_u32).should eq(5_u32)
+          pager.page_for_write(5_u32)[100].should eq(0xAB_u8)
+        end
+      end
+    end
+
+    context "at the boundary: two leaves equally near" do
+      it "takes the first and moves the last leaf into its slot" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            pager = writer.pager
+            6.times { pager.allocate_page }
+            [3_u32, 8_u32, 5_u32, 6_u32].each { |number| pager.free_page(number) }
+            pager.allocate_page(7_u32).should eq(8_u32)
+            pager.allocate_page.should eq(6_u32)
+            pager.allocate_page.should eq(5_u32)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: the first trunk lists no leaf" do
+      it "takes the trunk itself, which keeps its bytes" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            pager = writer.pager
+            3.times { pager.allocate_page }
+            pager.page_for_write(3_u32)[100] = 0xCD_u8
+            pager.free_page(3_u32)
+            pager.allocate_page(5_u32).should eq(3_u32)
+            pager.page_for_write(3_u32)[100].should_not eq(0_u8)
+          end
+        end
+      end
+    end
+  end
+
+  describe "#free_page" do
+    it "makes the first freed page a trunk, writing only its first 8 bytes" do
+      BTreePages.memory_database do |database, _file_system|
+        database.transaction do |writer|
+          pager = writer.pager
+          number = pager.allocate_page
+          pager.page_for_write(number).fill(5_u8)
+          pager.free_page(number)
+          page = pager.page_for_write(number)
+          page[0, 8].should eq(Bytes.new(8))
+          page[8, 4088].all?(5_u8).should be_true
+          IO::ByteFormat::BigEndian.decode(UInt32, pager.page_for_write(1_u32)[32, 4]).should eq(number)
+        end
+      end
+    end
+
+    context "at the boundary: a trunk one leaf short of full" do
+      it "adds the page as a leaf" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            pager = writer.pager
+            list = (1..1017).map { pager.allocate_page }
+            list.each { |number| pager.free_page(number) }
+            IO::ByteFormat::BigEndian.decode(UInt32, pager.page_for_write(1_u32)[32, 4]).should eq(list.first)
+            IO::ByteFormat::BigEndian.decode(UInt32, pager.page_for_write(list.first)[4, 4]).should eq(1016_u32)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: a full trunk" do
+      it "makes the page the new first trunk" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            pager = writer.pager
+            list = (1..1018).map { pager.allocate_page }
+            list.each { |number| pager.free_page(number) }
+            IO::ByteFormat::BigEndian.decode(UInt32, pager.page_for_write(1_u32)[32, 4]).should_not eq(list.first)
+            IO::ByteFormat::BigEndian.decode(UInt32, pager.page_for_write(list.last)[0, 4]).should eq(list.first)
+          end
+        end
+      end
+    end
+  end
+
+  describe "#commit" do
+    it "leaves a page freed as a leaf in the file as it was (sqlite3PagerDontWrite)" do
+      BTreePages.memory_database do |database, file_system|
+        database.transaction do |writer|
+          2.times { writer.pager.allocate_page }
+          writer.pager.page_for_write(4_u32)[50] = 0x11_u8
+        end
+        database.transaction do |writer|
+          writer.pager.page_for_write(4_u32)[50] = 0x22_u8
+          writer.pager.free_page(3_u32)
+          writer.pager.free_page(4_u32)
+        end
+        BTreePages.file_page(file_system, 4_u32)[50].should eq(0x11_u8)
+      end
+    end
+
+    context "at the boundary: the unwritten leaf is the last page" do
+      it "still gives the file every page" do
+        BTreePages.memory_database do |database, file_system|
+          database.transaction do |writer|
+            2.times { writer.pager.allocate_page }
+            writer.pager.page_for_write(4_u32)[50] = 0x22_u8
+            writer.pager.free_page(3_u32)
+            writer.pager.free_page(4_u32)
+          end
+          file_system.open("unit.db").size.should eq(4 * 4096)
+        end
+      end
+    end
+
+    context "just past the boundary: a savepoint open when the leaf is freed" do
+      it "writes the page" do
+        BTreePages.memory_database do |database, file_system|
+          database.transaction do |writer|
+            2.times { writer.pager.allocate_page }
+            writer.pager.page_for_write(4_u32)[50] = 0x11_u8
+          end
+          database.transaction do |writer|
+            writer.pager.page_for_write(4_u32)[50] = 0x22_u8
+            writer.pager.open_savepoint
+            writer.pager.free_page(3_u32)
+            writer.pager.free_page(4_u32)
+            writer.pager.release_savepoint(1)
+          end
+          BTreePages.file_page(file_system, 4_u32)[50].should_not eq(0x11_u8)
+        end
+      end
+    end
+  end
+
+  describe "#rollback_to_savepoint" do
+    it "writes a page it restores, though the page was freed unwritten" do
+      BTreePages.memory_database do |database, file_system|
+        database.transaction do |writer|
+          2.times { writer.pager.allocate_page }
+          writer.pager.page_for_write(4_u32)[50] = 0x11_u8
+        end
+        database.transaction do |writer|
+          pager = writer.pager
+          pager.page_for_write(4_u32)[50] = 0x33_u8
+          pager.free_page(3_u32)
+          depth = pager.open_savepoint
+          pager.uncount_statement
+          pager.page_for_write(4_u32)[50] = 0x44_u8
+          pager.free_page(4_u32)
+          pager.rollback_to_savepoint(depth)
+        end
+        BTreePages.file_page(file_system, 4_u32)[50].should eq(0x33_u8)
+      end
+    end
+
+    context "at the boundary: the savepoint opened just before the change" do
+      it "puts the page back" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            pager = writer.pager
+            depth = pager.open_savepoint
+            pager.page_for_write(2_u32)[200] = 0x44_u8
+            pager.rollback_to_savepoint(depth)
+            pager.page_for_write(2_u32)[200].should eq(0_u8)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: a depth no savepoint has" do
+      it "changes nothing" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            pager = writer.pager
+            depth = pager.open_savepoint
+            pager.page_for_write(2_u32)[200] = 0x44_u8
+            pager.rollback_to_savepoint(depth + 1)
+            pager.page_for_write(2_u32)[200].should_not eq(0_u8)
+          end
+        end
+      end
+    end
+  end
+
+  describe "#page_for_write" do
+    it "writes a page freed unwritten when it is changed again" do
+      BTreePages.memory_database do |database, file_system|
+        database.transaction do |writer|
+          2.times { writer.pager.allocate_page }
+        end
+        database.transaction do |writer|
+          writer.pager.free_page(3_u32)
+          writer.pager.page_for_write(4_u32)[50] = 0x22_u8
+          writer.pager.free_page(4_u32)
+          writer.pager.page_for_write(4_u32)[60] = 0x23_u8
+        end
+        BTreePages.file_page(file_system, 4_u32)[60].should eq(0x23_u8)
+      end
+    end
+
+    context "at the boundary: the last page of the file" do
+      it "returns its bytes" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            writer.pager.page_for_write(writer.pager.page_count).size.should eq(4096)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: no write transaction" do
+      it "raises" do
+        BTreePages.memory_database do |database, _file_system|
+          expect_raises(Grant::SQLiteEngine::Error, /no write transaction/) { database.pager.page_for_write(1_u32) }
+        end
+      end
+    end
+  end
+
+  describe "#start_change" do
+    it "leaves C's bytes after a transaction whose cache spills" do
+      script = BTreePages.succeeding(["PRAGMA cache_size = 10", "PRAGMA cache_spill = 1", "BEGIN", BTreePages::SMALL_ROWS % 2000, "COMMIT"])
+      BTreePages.differing_pages("spill_inserts", script).should be_empty
+    end
+
+    context "at the boundary: a transaction that fits the cache" do
+      it "leaves C's bytes" do
+        script = BTreePages.succeeding(["PRAGMA cache_size = 10", "PRAGMA cache_spill = 1", "BEGIN", BTreePages::SMALL_ROWS % 20, "COMMIT"])
+        BTreePages.differing_pages("spill_none", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: no write transaction" do
+      it "does nothing" do
+        BTreePages.memory_database do |database, _file_system|
+          database.pager.start_change
+          database.pager.in_write_transaction?.should be_false
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Database do
+  describe "#write_row" do
+    it "inserts index entries before the row, as C does" do
+      BTreePages.differing_pages("write_row", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {500, 500}])).should be_empty
+    end
+
+    context "at the boundary: a NULL indexed value" do
+      it "leaves C's bytes" do
+        script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {300, 300}, "INSERT INTO e VALUES (1000, NULL)"])
+        BTreePages.differing_pages("write_row_null", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: a duplicate in a UNIQUE index" do
+      it "fails and leaves C's bytes" do
+        script = BTreePages.succeeding(["CREATE TABLE u (id INTEGER PRIMARY KEY, label TEXT)", "CREATE UNIQUE INDEX u_label ON u (label)", "INSERT INTO u VALUES (1, 'a')"])
+        script << {"INSERT INTO u VALUES (2, 'a')", 19}
+        BTreePages.differing_pages("write_row_unique", script).should be_empty
+      end
+    end
+  end
+
+  describe "#insert" do
+    it "writes rows and index entries as C's INSERT does" do
+      BTreePages.api_differing_pages("api_insert", 400_i64).should be_empty
+    end
+
+    context "at the boundary: one row" do
+      it "leaves C's bytes" do
+        BTreePages.api_differing_pages("api_insert_one", 1_i64).should be_empty
+      end
+    end
+
+    context "just past the boundary: a rowid already in the table" do
+      it "raises and keeps nothing" do
+        BTreePages.memory_database do |database, _file_system|
+          database.insert("t", 1_i64, ["a"] of Grant::SQLiteEngine::Value)
+          expect_raises(Grant::SQLiteEngine::ConstraintViolation) do
+            database.insert("t", 1_i64, ["b"] of Grant::SQLiteEngine::Value)
+          end
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Session do
+  describe "#run_write" do
+    it "leaves freed leaves unwritten after an autocommit DELETE, as C does without a statement journal" do
+      script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 300, "DELETE FROM t WHERE id % 2 = 0"])
+      BTreePages.differing_pages("run_write_autocommit", script).should be_empty
+    end
+
+    context "at the boundary: the same DELETE inside BEGIN and COMMIT" do
+      it "leaves C's bytes" do
+        script = BTreePages.succeeding([BTreePages::SMALL_ROWS % 300, "BEGIN", "DELETE FROM t WHERE id % 2 = 0", "COMMIT"])
+        BTreePages.differing_pages("run_write_transaction", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: a statement that fails inside the transaction" do
+      it "undoes the statement alone and leaves C's bytes" do
+        script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 3 = 0"])
+        script << {"UPDATE u SET label = CASE WHEN id = 290 THEN 'label-1' ELSE label || '-moved' END WHERE id > 100", 19}
+        script.concat(BTreePages.succeeding(["COMMIT"]))
+        BTreePages.differing_pages("run_write_failure", script).should be_empty
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::WriteRun do
+  describe "#statement_journal=" do
+    it "gives a multi-row statement inside a transaction the pages C gives it" do
+      script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0", "INSERT INTO u SELECT id + 1000, label || '-copy' FROM u", "COMMIT"])
+      BTreePages.differing_pages("statement_journal_multi", script).should be_empty
+    end
+
+    context "at the boundary: a single-row statement, which needs no statement journal" do
+      it "leaves C's bytes" do
+        script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0", "INSERT INTO u VALUES (5000, 'single')", "COMMIT"])
+        BTreePages.differing_pages("statement_journal_single", script).should be_empty
+      end
+    end
+
+    context "just past the boundary: the multi-row statement fails at its last row" do
+      it "is undone alone and leaves C's bytes" do
+        script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0"])
+        script << {"INSERT INTO u SELECT id + 1000, CASE WHEN id = 299 THEN 'label-1' ELSE label || '-copy' END FROM u", 19}
+        script.concat(BTreePages.succeeding(["COMMIT"]))
+        BTreePages.differing_pages("statement_journal_failure", script).should be_empty
+      end
+    end
+  end
+end

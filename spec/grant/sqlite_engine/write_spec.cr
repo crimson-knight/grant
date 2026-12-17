@@ -24,6 +24,31 @@ private def sqlite3(path : String, sql : String) : String
   output.to_s
 end
 
+# The pages of the database at *path* that differ from the database at
+# *c_path*, by number, every byte compared but the header's
+# version-valid-for and SQLite version fields (bytes 92 to 99), which name
+# the writer. A file of another length gives [0].
+private def pages_differing_from(path : String, c_path : String) : Array(Int32)
+  engine = File.open(path, "rb", &.getb_to_end)
+  c = File.open(c_path, "rb", &.getb_to_end)
+  return [0] unless engine.size == c.size
+  (92...100).each { |offset| engine[offset] = c[offset] }
+  page_size = IO::ByteFormat::BigEndian.decode(UInt16, c[16, 2]).to_i32
+  page_size = 65_536 if page_size == 1
+  (0...c.size // page_size).compact_map do |index|
+    index + 1 unless engine[index * page_size, page_size] == c[index * page_size, page_size]
+  end
+end
+
+# The same statements through the sqlite3 tool in one transaction, with
+# secure_delete off (the default of SQLite's own build; some systems'
+# builds turn it on, which zeroes freed bytes). Fed on standard input:
+# 1,100 statements are past the length of a Windows command line.
+private def sqlite3_transaction(path : String, list_of_statements : Array(String)) : Nil
+  script = IO::Memory.new("PRAGMA secure_delete = 0;\nBEGIN;\n" + list_of_statements.join { |sql| "#{sql};\n" } + "COMMIT;\n")
+  Process.run("sqlite3", [path], input: script).success?.should be_true
+end
+
 describe Engine::RecordEncoder do
   it "stores each integer in the fewest bytes and 0 and 1 in the header" do
     list = values(0_i64, 1_i64, 127_i64, -129_i64, 8_388_607_i64, 2_147_483_648_i64, 140_737_488_355_328_i64, nil, 1.5, "hi", Bytes[1, 2])
@@ -128,7 +153,7 @@ describe "Grant::SQLiteEngine writes" do
     sqlite3(path, "SELECT count(*), sum(a) FROM t;").should eq("666|#{(1..666).sum { |n| n * 3 - 1 }}\n")
   end
 
-  it "deletes rows by rowid in a table without indexes as C does: the same rows, pages and freelist, overflow pages and emptied leaves included" do
+  it "deletes rows by rowid in a table without indexes as C does: the same bytes on every page, overflow pages, emptied leaves and freelist included" do
     path = temporary_database("deletes_without_indexes")
     database = Engine::Database.open(path, read_write: true, page_size: 512)
     database.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, body BLOB)")
@@ -147,12 +172,46 @@ describe "Grant::SQLiteEngine writes" do
     end
     database.delete("t", 1_501_i64).should be_false
     database.close
-    # On sqlite3's input: 1,100 statements are past the length of a Windows command line.
-    deletes_sql = IO::Memory.new("BEGIN;\n" + list_of_deletes.map { |rowid| "DELETE FROM t WHERE rowid = #{rowid};\n" }.join + "COMMIT;\n")
-    Process.run("sqlite3", [c_path], input: deletes_sql).success?.should be_true
+    sqlite3_transaction(c_path, list_of_deletes.map { |rowid| "DELETE FROM t WHERE rowid = #{rowid}" })
     check = "PRAGMA integrity_check; PRAGMA page_count; PRAGMA freelist_count; SELECT count(*), sum(id), sum(length(body)) FROM t;"
     sqlite3(path, check).should eq(sqlite3(c_path, check))
     sqlite3(path, "PRAGMA integrity_check;").should eq("ok\n")
+    # balance_nonroot's cell placement (editPage, freeSpace), the freelist
+    # leaf each allocation takes, and the freed pages C leaves unwritten.
+    pages_differing_from(path, c_path).should be_empty
+  end
+
+  it "inserts and deletes rows of an indexed table as C does: the same bytes on every page" do
+    path = temporary_database("indexed_writes")
+    database = Engine::Database.open(path, read_write: true, page_size: 512)
+    database.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, body BLOB)")
+    database.create_index("CREATE INDEX t_label ON t(label)")
+    database.close
+    c_path = "#{path}.c.db"
+    File.copy(path, c_path)
+    random = Random.new(23)
+    # Labels from 1 to 160 bytes: index cells past the 102 bytes an index
+    # page keeps spill, and interior index cells are deleted and replaced.
+    list_of_rows = (1..1_200).map { |number| {"#{random.rand(1_000)} #{"k" * random.rand(150)} #{number}", number % 13 == 0 ? 900 : random.rand(60)} }
+    list_of_deletes = (1_i64..1_200_i64).to_a.shuffle(random).first(900)
+    database = Engine::Database.open(path, read_write: true)
+    database.transaction do |writer|
+      list_of_rows.each { |label, size| writer.insert("t", nil, values(nil, label, Bytes.new(size, 5_u8))) }
+    end
+    database.close
+    sqlite3_transaction(c_path, list_of_rows.map { |label, size| "INSERT INTO t VALUES (NULL, '#{label}', x'#{"05" * size}')" })
+    # balance_deeper, balance_quick and the index entry written before the row.
+    pages_differing_from(path, c_path).should be_empty
+    database = Engine::Database.open(path, read_write: true)
+    database.transaction do |writer|
+      list_of_deletes.each { |rowid| writer.delete("t", rowid).should be_true }
+    end
+    database.close
+    sqlite3_transaction(c_path, list_of_deletes.map { |rowid| "DELETE FROM t WHERE rowid = #{rowid}" })
+    sqlite3(path, "PRAGMA integrity_check;").should eq("ok\n")
+    # An entry deleted from an interior index page takes the largest entry
+    # of its left subtree, and both pages are balanced as C balances them.
+    pages_differing_from(path, c_path).should be_empty
   end
 
   it "maintains index entries on update and keeps nothing of a failed statement" do
