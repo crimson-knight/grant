@@ -100,9 +100,16 @@ module Grant::SQLiteEngine
     getter? checkpoint_fullfsync = false
     # PRAGMA wal_autocheckpoint; 0 or less turns it off.
     property wal_autocheckpoint : Int32 = DEFAULT_WAL_AUTOCHECKPOINT
-    # How long a checkpoint or `Database#transaction` waits for another
-    # connection's lock (sqlite3_busy_timeout).
-    property busy_timeout : Time::Span = Time::Span.zero
+    # How long a checkpoint, `Database#transaction` or one statement waits
+    # for another connection's lock (sqlite3_busy_timeout).
+    getter busy_timeout : Time::Span = Time::Span.zero
+
+    # Sets busy_timeout and starts the busy handler over with it, as
+    # sqlite3_busy_timeout sets nBusy to 0.
+    def busy_timeout=(@busy_timeout : Time::Span) : Time::Span
+      @busy_handler.restart(@busy_timeout)
+      @busy_timeout
+    end
 
     # The WAL in use when the database is in WAL mode.
     @wal_log : WriteAheadLog? = nil

@@ -219,18 +219,18 @@ module Grant::SQLiteEngine::Query
     end
 
     # Runs *block* until it stops raising Busy, sleeping between tries as
-    # C's busy handler does for up to busy_timeout milliseconds
-    # (sqlite3_busy_timeout), then raises "database is locked". With
-    # *yielding_reads* the connection's reads give up their lock before
-    # each sleep (`Pager#yield_read_lock`). *handler* is a busy handler
-    # whose earlier waits count (nil: a new one).
-    private def wait_while_busy(yielding_reads : Bool = false, handler : BusyWait::Handler? = nil, & : ->) : Nil
+    # C's busy handler does, then raises "database is locked". The sleeps
+    # draw from the statement's busy handler (`Pager#busy_handler`), which
+    # every lock wait of one step shares, so together they last no longer
+    # than busy_timeout (#216). With *yielding_reads* the connection's
+    # reads give up their lock before each sleep (`Pager#yield_read_lock`).
+    private def wait_while_busy(yielding_reads : Bool = false, & : ->) : Nil
+      handler = @database.pager.busy_handler
       loop do
         yield
         return
       rescue Busy
         @database.pager.yield_read_lock if yielding_reads
-        handler ||= BusyWait::Handler.new(@busy_timeout.milliseconds)
         raise SQLError.new("database is locked", 5) unless handler.waited_for_another_try?
       end
     end
@@ -493,7 +493,7 @@ module Grant::SQLiteEngine::Query
       @deferred_violations = 0_i64
       @defer_foreign_keys = false
       begin
-        wait_while_busy(handler: @database.pager.busy_handler) { @database.pager.commit }
+        wait_while_busy { @database.pager.commit }
         commit_secondaries
       rescue error
         rollback_everywhere
