@@ -813,7 +813,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/query/joins.cr": {
-      "library/public-method-has-spec": 28
+      "library/public-method-has-spec": 27
     },
     "src/grant/query/locking.cr": {
       "library/public-method-has-spec": 3
@@ -1177,7 +1177,7 @@
       "library/unchecked-cast": 4
     },
     "src/grant/sqlite_engine/query/aggregate_functions.cr": {
-      "library/public-method-has-spec": 12
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/query/btree_cursor.cr": {
       "library/public-method-has-spec": 8
@@ -1226,7 +1226,7 @@
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/query/json_aggregates.cr": {
-      "library/public-method-has-spec": 7
+      "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/json_cache.cr": {
       "library/public-method-has-spec": 13
@@ -1320,7 +1320,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/statements/session_writes.cr": {
-      "library/public-method-has-spec": 9
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/query/statements/statement_compiler.cr": {
       "library/public-method-has-spec": 5
