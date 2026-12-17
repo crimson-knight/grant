@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # Expressions a write statement evaluates per row that read the target
@@ -208,8 +209,7 @@ module SameTableReadsDifferentialFixture
 end
 
 describe "Grant::SQLiteEngine::Query writes that read their own table against C SQLite 3.51.0" do
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+  if SQLiteEngineReferenceLibrary.linked?
     list = SameTableReadsDifferentialFixture.list_of_returning_scenarios +
            SameTableReadsDifferentialFixture.list_of_returning_order_scenarios +
            SameTableReadsDifferentialFixture.list_of_upsert_scenarios +
@@ -228,6 +228,6 @@ describe "Grant::SQLiteEngine::Query writes that read their own table against C 
       end
     end
   else
-    pending "matches C on writes that read their own table (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C on writes that read their own table")
   end
 end

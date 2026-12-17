@@ -13,11 +13,17 @@ module Grant::SQLiteEngine::Query
       @compiled_schema_cookie = @session.schema_stamp
     end
 
-    def step : Bool
+    # Both `#step` and the driver's step (which starts the busy handler
+    # itself) come through here, so a statement stepped either way
+    # compiles again after a schema change.
+    def step_on_started_busy_handler : Bool
       recompile_after_schema_change if @frame.nil? && !@done
       previous_def
     end
 
+    # The busy handler goes on as the step started it: C finds the schema
+    # changed in OP_Transaction after that step's lock waits, so its
+    # re-prepare (which starts nBusy over) comes after every wait.
     private def recompile_after_schema_change : Nil
       cookie = @session.schema_stamp
       return if cookie == @compiled_schema_cookie

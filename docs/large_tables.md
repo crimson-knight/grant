@@ -230,8 +230,16 @@ predicates of at most that size. A per-query override takes precedence.
   including surrounding conditions, must fit the adapter's
   `bulk_bind_limit`. A larger total raises `ArgumentError` before execution.
   For larger inputs, load the keys into a table and join it.
+  The callers that combine are: reads, `count`, `sum`, `avg`, `ids` and
+  `pluck` over a text, UUID, timestamp or other non-integer key list (or a
+  query with `OR` branches); any grouped, `HAVING` or `DISTINCT` read,
+  integer keys included; association preloads over such keys; and
+  `update_all` over such keys, whose `SET` values count toward the limit.
 - **Writes** (`update_all` and `delete_all`) use a single transaction and
-  return the sum of the affected rows.
+  return the sum of the affected rows. `delete_all` always runs one `DELETE`
+  per partition, whatever the key type, so it has no bind ceiling: together
+  the partitions match exactly the rows the whole list matches, and a row
+  two partitions match is deleted and counted once.
 
 Override the chunk size per query, or globally:
 
@@ -247,8 +255,8 @@ total value count, and chunk size.
 
 - The global chunk size is checked when a positive IN predicate needs it.
   Zero or a negative size raises `ArgumentError`. The per-query size uses
-  `UInt32` from 1 through 2,147,483,647. Signed `Int32` and `Int64` inputs
-  are validated before conversion. A negative limit or offset
+  `UInt32` from 1 through 2,147,483,647. A signed `Int32` input is
+  validated before conversion. A negative limit or offset
   raises `ArgumentError` at the chunked read.
 - Use column orders for independent reads. Grant rejects raw ORDER expressions
   it cannot merge. Numeric keys retain their native precision. NULL placement

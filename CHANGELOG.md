@@ -9,6 +9,23 @@
   off, as in upstream SQLite. To keep the old behavior on macOS, run
   `PRAGMA checkpoint_fullfsync = OFF`.
 
+- #212 covers each chunked IN caller at the adapter's bind ceiling and one
+  past it. `delete_all` over a text, UUID or other non-integer key list
+  larger than the ceiling deletes again, one statement per partition, as it
+  did before 0.32.0. `update_all` counts its `SET` values toward the
+  ceiling, so it raises `ArgumentError` instead of sending the database more
+  binds than it accepts. The ceiling error now reads "This chunked IN
+  statement needs one database statement and exceeds ...".
+
+### Upgrading (#212)
+
+- `in_chunks(of : Int64)`, released in 0.32.0 and called by no caller, is
+  removed; `in_chunks(of:)` takes a `UInt32` or an `Int32`. Convert an
+  `Int64` size with `to_u32` after checking it is 1 through 2,147,483,647.
+- Since 0.32.0, `or!` and `not!` raise `ArgumentError` for an unsupported
+  operator, where 0.31.3 raised a plain `Exception`. A `rescue ArgumentError`
+  now catches it; a `rescue Exception` still does.
+
 ## 0.32.0 (2026-12-16)
 
 Grant 0.32.0 orders migration versions by the moment they name (#213), fixes

@@ -1,0 +1,68 @@
+name: Windows lock-wait repeat
+
+# Runs the lock-wait specs' insert examples many times in a row on Windows,
+# Grant's engine against the pinned C SQLite 3.51.0, as the windows-engine
+# job of spec.yml sets them up. A flaky lock wait (issue #170) shows here as
+# one failed run among many; the job stops at the first failure. Started by
+# hand (Actions, "Windows lock-wait repeat", "Run workflow"), and on a pull
+# request that changes the lock-wait spec, its helper or this check, which
+# runs it 50 times: #170's done-test.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Consecutive runs (1 to 200)"
+        required: true
+        default: "50"
+  pull_request:
+    paths:
+      - ".github/workflows/windows-lock-wait-repeat.yml"
+      - "spec/grant/sqlite_engine/lock_wait_processes_spec.cr"
+      - "spec/support/sqlite_engine/lock_wait_helper.cr"
+      - "scripts/windows/check_repeat_count*.ps1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lock-wait-repeat:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - name: Install shards
+        run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Build C SQLite 3.51.0 from the amalgamation pinned by hash
+        run: scripts/windows/build_sqlite.ps1 "$env:RUNNER_TEMP\sqlite"
+      - name: Test the runs check at its boundaries
+        run: |
+          pwsh -NoProfile -File scripts/windows/check_repeat_count_test.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run the insert examples the requested number of times
+        env:
+          # A pull request runs the 50 the issue asks for.
+          RUNS: ${{ inputs.runs || '50' }}
+        run: |
+          $Runs = pwsh -NoProfile -File scripts/windows/check_repeat_count.ps1 "$env:RUNS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Runs = [int]$Runs
+          crystal build --no-color spec/grant/sqlite_engine/lock_wait_processes_spec.cr -o lock_wait_processes_spec.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          for ($Run = 1; $Run -le $Runs; $Run++) {
+            Write-Output "Run $Run of $Runs"
+            ./lock_wait_processes_spec.exe --no-color -e "insert at once"
+            if ($LASTEXITCODE -ne 0) { throw "run $Run of $Runs failed" }
+          }
+          Write-Output "$Runs consecutive runs passed"

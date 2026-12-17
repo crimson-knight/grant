@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/date_time_generator"
 require "../../../support/sqlite_engine/write_oracle"
 
@@ -79,9 +80,8 @@ describe "Grant::SQLiteEngine::Query date and time functions" do
 
   # The engine follows date.c of 3.51.0; older libraries lack modifiers
   # (ceiling, floor), conversions and the zero-offset UTC rule.
-  library_version = SQLiteSQLOracle.version.split(" ").first
-  if library_version.split(".").map(&.to_i) < [3, 51, 0]
-    pending "matches C SQLite 3.51.0 (the linked libsqlite3 is #{library_version})"
+  unless SQLiteEngineReferenceLibrary.linked?
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0")
     next
   end
 

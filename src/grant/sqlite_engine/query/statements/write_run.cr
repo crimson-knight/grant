@@ -40,7 +40,9 @@ module Grant::SQLiteEngine::Query
     # from the WAL or the rollback journal. Inside a transaction the level
     # keeps its images, so a failed statement is undone alone.
     def statement_journal=(value : Bool) : Bool
-      @session.database.pager.skip_savepoint_images if autocommit? && !value
+      pager = @session.database.pager
+      pager.skip_savepoint_images if autocommit? && !value
+      pager.uncount_statement unless value
       @statement_journal = value
     end
 
@@ -556,13 +558,55 @@ module Grant::SQLiteEngine::Query
     # the same values in both rows, every entry stays and no key is built;
     # otherwise the entries of both rows are built and compared.
     private def moved_index_entries(table : WriteTable, old_row : Array(Value), new_row : Array(Value),
-                                    rowid : Int64) : {Array({IndexLayout, Array(Value)}), Array({IndexLayout, Array(Value)})}
-      if table.list_of_index_layouts.all? { |index| !index.needs_evaluation? && same_columns?(index, old_row, new_row) }
+                                    rowid : Int64?, list_of_changed : Array(Int32)) : {Array({IndexLayout, Array(Value)}), Array({IndexLayout, Array(Value)})}
+      if table.list_of_index_layouts.all? { |index| !index.needs_evaluation? && !names_a_set_column?(index, list_of_changed) && same_columns?(index, old_row, new_row) }
         return {NO_INDEX_ENTRIES, NO_INDEX_ENTRIES}
       end
       old_entries = index_entries(table, old_row, rowid)
       new_entries = index_entries(table, new_row, rowid)
-      {WriteRun.entries_not_in(old_entries, new_entries), WriteRun.entries_not_in(new_entries, old_entries)}
+      # C deletes and inserts again the entry of every index that holds a
+      # column the SET list names, even when its value is the same
+      # (indexColumnIsBeingUpdated), and leaves the other indexes alone.
+      removed = old_entries.select do |(index, key)|
+        names_a_set_column?(index, list_of_changed) || !new_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
+      end
+      added = new_entries.select do |(index, key)|
+        names_a_set_column?(index, list_of_changed) || !old_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
+      end
+      {removed, added}
+    end
+
+    # Whether the SET list names a column *index* holds (an index on
+    # expressions, or a partial index, is moved by what its entries hold).
+    private def names_a_set_column?(index : IndexLayout, list_of_changed : Array(Int32)) : Bool
+      return false if index.needs_evaluation?
+      index.list_of_key_positions.any? { |position| list_of_changed.includes?(position) } ||
+        index.list_of_tail_positions.any? { |position| list_of_changed.includes?(position) }
+    end
+
+    # Whether the UPDATE keeps the row's key: a rowid table's SET list
+    # names neither the INTEGER PRIMARY KEY nor the rowid (chngRowid; a SET
+    # of the same value still moves the row), a WITHOUT ROWID table's
+    # names no primary key column (chngKey).
+    private def keeps_key?(table : WriteTable, rowid : Int64?, old_rowid : Int64?, list_of_changed : Array(Int32)) : Bool
+      if table.without_rowid?
+        !WithoutRowidScan.primary_key_changed?(table, list_of_changed)
+      else
+        return false unless rowid && rowid == old_rowid
+        alias_index = table.rowid_alias
+        !list_of_changed.includes?(-1) && !(alias_index && list_of_changed.includes?(alias_index))
+      end
+    end
+
+    # Writes the row over itself, as C's UPDATE does for a row that keeps
+    # its key: the index entries the SET list moves come out first, the
+    # record is written over the old one (a page whose bytes stay the same
+    # stays clean, btreeOverwriteContent), and the new entries go in.
+    private def overwrite_in_place(table : WriteTable, rowid : Int64?, old_row : Array(Value), new_row : Array(Value),
+                                   list_of_changed : Array(Int32)) : Nil
+      removed, added = moved_index_entries(table, old_row, new_row, rowid, list_of_changed)
+      table.database.remove_index_entries(table.layout, removed)
+      table.database.overwrite_row(table.layout, rowid, old_row, new_row, added)
     end
 
     # Whether *old_row* and *new_row* hold the same values (as same_key?
@@ -734,13 +778,8 @@ module Grant::SQLiteEngine::Query
         child_removed(table, old_row, new_row, list_of_changed)
         parent_removed(table, old_rowid, old_row, new_row, list_of_changed)
       end
-      if rowid && rowid == old_rowid && replaced.nil?
-        # The row keeps its rowid: its cell is overwritten in place, and only
-        # the index entries whose keys changed move (C leaves an index whose
-        # columns the UPDATE does not change alone).
-        removed, added = moved_index_entries(table, old_row, new_row, rowid)
-        table.database.remove_index_entries(table.layout, removed)
-        table.database.write_row(table.layout, rowid, new_row, added)
+      if replaced.nil? && keeps_key?(table, rowid, old_rowid, list_of_changed)
+        overwrite_in_place(table, rowid, stored_row, new_row, list_of_changed)
       else
         old_entries = index_entries(table, stored_row, old_rowid)
         new_entries = index_entries(table, new_row, rowid)

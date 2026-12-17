@@ -704,6 +704,19 @@ Use the project `crystal-alpha` toolchain. When `CURRENT_ADAPTER` is unset, the 
 CRYSTAL_CACHE_DIR=$PWD/.crystal-cache crystal-alpha spec
 ```
 
+Grant's SQLite engine specs compare the engine with C SQLite 3.51.0, the
+reference build from `sqlite-amalgamation-3510000.zip` (pinned by sha256 in
+the script). Link that build ahead of the system's library:
+
+```sh
+export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh /tmp/sqlite-3510000)
+crystal-alpha spec spec/grant/sqlite_engine/query/select_spec.cr
+```
+
+Against any other libsqlite3, such as the one macOS ships, the comparisons
+whose answers depend on the SQLite release or its build options are
+pending, and each pending line names the library that is linked.
+
 Run against the Dockerized PostgreSQL service with:
 
 ```sh
