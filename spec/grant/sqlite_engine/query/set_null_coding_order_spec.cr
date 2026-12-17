@@ -84,6 +84,27 @@ module SetNullOrderFixture
     "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
   ]
 
+  # A WITHOUT ROWID table whose PRIMARY KEY is ON CONFLICT REPLACE (C
+  # lists it after the other indexes), with unique k and REPLACE index u:
+  # the table and its k and u rules.
+  def self.keyless_table : {Grant::SQLiteEngine::Query::WriteTable, Grant::SQLiteEngine::Query::IndexRule, Grant::SQLiteEngine::Query::IndexRule}
+    session = self.session
+    run(session, "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, k INTEGER UNIQUE, u INTEGER UNIQUE ON CONFLICT REPLACE) WITHOUT ROWID")
+    table = session.write_table("p") || raise "no table p"
+    rules = table.list_of_indexes
+    k = rules.find { |rule| rule.layout.list_of_key_positions.first? == 1 } || raise "no index on k"
+    u = rules.find { |rule| rule.layout.list_of_key_positions.first? == 2 } || raise "no index on u"
+    {table, k, u}
+  end
+
+  # The check order of an upsert with *clauses* on *table*.
+  def self.upsert_order(table : Grant::SQLiteEngine::Query::WriteTable, clauses : String) : Array(Grant::SQLiteEngine::Query::IndexRule?)
+    statement = Grant::SQLiteEngine::SQL::Parser.parse("INSERT INTO p VALUES (1, 1, 1) #{clauses}")
+    raise "not an INSERT" unless statement.is_a?(Grant::SQLiteEngine::SQL::Insert)
+    plan = Grant::SQLiteEngine::Query::UpsertPlan.compile(table, statement.upserts, "p") || raise "no upsert"
+    plan.list_of_rules_in_check_order(table)
+  end
+
   # Table p with two unique indexes, read by a session of its own.
   def self.indexed_table : Grant::SQLiteEngine::Query::WriteTable
     session = self.session
@@ -204,7 +225,9 @@ describe Grant::SQLiteEngine::Query::WriteRun do
   describe ".action_site" do
     it "names the foreign key's ON DELETE action" do
       _, rule = SetNullOrderFixture.trigger_and_rule
-      Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false).should eq({rule.object_id, -1, 0_u32, Grant::SQLiteEngine::Query::WriteRun::NO_UPSERT})
+      Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false).should eq(
+        Grant::SQLiteEngine::Query::CheckSite.new(Grant::SQLiteEngine::Query::CheckSiteKind::OnDeleteAction, rule.object_id,
+          Grant::SQLiteEngine::Query::ConflictAction::Abort, 0_u32, Grant::SQLiteEngine::Query::WriteRun::NO_UPSERT))
     end
 
     context "at the boundary: the same action twice" do
@@ -614,6 +637,55 @@ describe Grant::SQLiteEngine::Query::InsertPlan do
           SetNullOrderFixture.ids_after(["INSERT OR REPLACE INTO p VALUES (2, 77, 9) ON CONFLICT(u) DO UPDATE SET parent = excluded.parent"],
             SetNullOrderFixture::UNIQUE_U)
         end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::UpsertPlan do
+  describe "#list_of_rules_in_check_order" do
+    it "puts each targeted key first, in clause order, then the rest" do
+      table, k, u = SetNullOrderFixture.keyless_table
+      SetNullOrderFixture.upsert_order(table, "ON CONFLICT(u) DO NOTHING ON CONFLICT(k) DO NOTHING").should eq([u, k, nil])
+    end
+
+    context "at the boundary: the first clause targets the WITHOUT ROWID primary key" do
+      it "checks the primary key first" do
+        table, k, u = SetNullOrderFixture.keyless_table
+        SetNullOrderFixture.upsert_order(table, "ON CONFLICT(id) DO NOTHING ON CONFLICT(k) DO NOTHING").should eq([nil, k, u])
+      end
+    end
+
+    context "just past the boundary: the second clause targets the primary key" do
+      it "checks it second, not in the table's order" do
+        table, k, u = SetNullOrderFixture.keyless_table
+        order = SetNullOrderFixture.upsert_order(table, "ON CONFLICT(k) DO NOTHING ON CONFLICT(id) DO NOTHING")
+        order.should eq([k, nil, u])
+        order.should_not eq(table.list_of_rules_in_check_order)
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::CheckSite do
+  describe "#for_upsert" do
+    it "keeps the site and names the constraint" do
+      site = Grant::SQLiteEngine::Query::WriteRun::TOP_SITE.for_upsert(2_u16)
+      site.kind.should eq(Grant::SQLiteEngine::Query::CheckSiteKind::Statement)
+      site.upsert_constraint.should eq(2_u16)
+    end
+
+    context "at the boundary: the largest constraint number" do
+      it "keeps it" do
+        Grant::SQLiteEngine::Query::WriteRun::TOP_SITE.for_upsert(UInt16::MAX).upsert_constraint.should eq(UInt16::MAX)
+      end
+    end
+
+    context "just past the boundary: no upsert" do
+      it "is the site itself, and another site than any upsert's" do
+        top = Grant::SQLiteEngine::Query::WriteRun::TOP_SITE
+        top.for_upsert(Grant::SQLiteEngine::Query::WriteRun::NO_UPSERT).should eq(top)
+        top.for_upsert(1_u16).should_not eq(top)
       end
     end
   end

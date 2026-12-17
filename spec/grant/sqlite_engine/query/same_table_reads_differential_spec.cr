@@ -292,6 +292,23 @@ module SameTableReadsDifferentialFixture
       plain + ["INSERT OR REPLACE INTO p VALUES (5, 77, 2) ON CONFLICT(id) DO UPDATE SET u = excluded.u"] + finish)
     list << TriggerScenario.new("INSERT OR REPLACE with an upsert on an index: C codes the rowid's REPLACE delete first, then the DO UPDATE, and checks",
       plain + ["INSERT OR REPLACE INTO p VALUES (2, 77, 9) ON CONFLICT(u) DO UPDATE SET parent = excluded.parent"] + finish)
+    # A WITHOUT ROWID table's PRIMARY KEY is an index like any other in
+    # C's upsert order: a later clause that targets it is checked second,
+    # after the first clause's index, not after the REPLACE indexes.
+    keyless = [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, c INTEGER UNIQUE, parent INTEGER REFERENCES p(c) ON DELETE SET NULL, " \
+      "k INTEGER UNIQUE, u INTEGER UNIQUE ON CONFLICT REPLACE) WITHOUT ROWID",
+      "INSERT INTO p VALUES (1, 1, NULL, 1, 1), (2, 2, 1, 2, 2), (3, 3, 1, 3, 3)",
+      "CREATE TABLE log(x)",
+      "CREATE TRIGGER p_au AFTER UPDATE ON p BEGIN SELECT 1; END",
+    ]
+    list << TriggerScenario.new("WITHOUT ROWID: the primary key's upsert as the first clause, before the REPLACE indexes: C checks",
+      keyless + ["INSERT INTO p VALUES (3, 30, 1, 9, 8) ON CONFLICT(id) DO UPDATE SET parent = 77 ON CONFLICT(k) DO UPDATE SET k = excluded.k"] + finish)
+    list << TriggerScenario.new("WITHOUT ROWID: the primary key's upsert as the second clause is still checked before the REPLACE indexes: C checks",
+      keyless + ["INSERT INTO p VALUES (3, 30, 1, 9, 8) ON CONFLICT(k) DO UPDATE SET k = excluded.k ON CONFLICT(id) DO UPDATE SET parent = 77"] + finish)
+    list << TriggerScenario.new("WITHOUT ROWID: the second clause's primary key upsert with a REPLACE index conflicting too: C checks and writes nothing",
+      keyless + ["INSERT INTO p VALUES (3, 30, 1, 9, 2) ON CONFLICT(k) DO UPDATE SET k = excluded.k ON CONFLICT(id) DO UPDATE SET parent = 77"] + finish)
     list << TriggerScenario.new("an upsert's DO UPDATE coded after the REPLACE delete: its own check follows the action's UPDATE trigger",
       plain + [
         "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{deletes}; END",

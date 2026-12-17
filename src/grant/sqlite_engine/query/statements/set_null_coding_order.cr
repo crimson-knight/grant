@@ -1,14 +1,29 @@
 module Grant::SQLiteEngine::Query
+  # What kind of program a new-parent check is coded in.
+  enum CheckSiteKind : UInt8
+    # The statement itself.
+    Statement
+    # One step of a trigger program.
+    TriggerStep
+    # The UPDATE of a foreign key's ON DELETE action.
+    OnDeleteAction
+    # The UPDATE of a foreign key's ON UPDATE action.
+    OnUpdateAction
+  end
+
   # Where C codes a new-parent check (sqlite3FkCheck with regNew): the
-  # statement itself, one step of a trigger program, or a foreign key
-  # action's UPDATE, and which upsert DO UPDATE there, if any (C codes one
-  # for each constraint the clause takes, sqlite3UpsertDoUpdate).
-  # The owner is the trigger or the foreign key (0 for the statement); the
-  # variant is the program's conflict policy, -1 for an ON DELETE action,
-  # -2 for ON UPDATE; the index is the trigger step; the last is
-  # `WriteRun::NO_UPSERT`, or the constraint the DO UPDATE was coded for
-  # (`WriteRun.upsert_constraint`).
-  alias CheckSite = {UInt64, Int32, UInt32, UInt16}
+  # *kind* of program, its *owner* (the trigger or the foreign key, 0 for
+  # the statement), the conflict *policy* a trigger program was coded for,
+  # the trigger *step*, and *upsert_constraint*: `WriteRun::NO_UPSERT`, or
+  # the constraint an upsert DO UPDATE there was coded for
+  # (`WriteRun.upsert_constraint`; C codes one for each constraint the
+  # clause takes, sqlite3UpsertDoUpdate).
+  record CheckSite, kind : CheckSiteKind, owner : UInt64, policy : ConflictAction, step : UInt32, upsert_constraint : UInt16 do
+    # This site, for the DO UPDATE coded for *constraint*.
+    def for_upsert(constraint : UInt16) : CheckSite
+      copy_with(upsert_constraint: constraint)
+    end
+  end
 
   # The trigger programs one statement codes, in the order C codes them,
   # and which foreign key's new-parent check each check site skips
@@ -23,8 +38,8 @@ module Grant::SQLiteEngine::Query
   # UPDATE codes for its column mask, BEFORE triggers, a REPLACE delete's
   # triggers and actions, trigger bodies in turn, and actions' bodies (#155).
   class SetNullCodingOrder
-    # The programs coded: {trigger or foreign key, conflict policy or action}.
-    getter coded = Set({UInt64, Int32}).new
+    # The programs coded: {kind, trigger or foreign key, conflict policy}.
+    getter coded = Set({CheckSiteKind, UInt64, ConflictAction}).new
     # The foreign key whose SET NULL action is the newest program, or nil
     # when the newest is another program (or none is coded).
     property newest_set_null : ForeignKeyRule? = nil
@@ -43,7 +58,7 @@ module Grant::SQLiteEngine::Query
     # The last part of a check site that is no upsert's DO UPDATE.
     NO_UPSERT = 0_u16
     # The statement's own check site.
-    TOP_SITE = {0_u64, 0, 0_u32, NO_UPSERT}
+    TOP_SITE = CheckSite.new(CheckSiteKind::Statement, 0_u64, ConflictAction::Default, 0_u32, NO_UPSERT)
 
     # The plan of the statement this run writes for (nil for a write that
     # is no statement of its own, such as DROP TABLE's delete).
@@ -55,13 +70,15 @@ module Grant::SQLiteEngine::Query
 
     # The check site of step *index* of *trigger*'s program for *override*.
     def self.trigger_site(trigger : TriggerDefinition, override : ConflictAction, index : UInt32) : CheckSite
-      {trigger.object_id, override.value, index, NO_UPSERT}
+      CheckSite.new(CheckSiteKind::TriggerStep, trigger.object_id, override, index, NO_UPSERT)
     end
 
     # The check site of the UPDATE of *rule*'s ON UPDATE (or ON DELETE)
     # action.
     def self.action_site(rule : ForeignKeyRule, on_update : Bool) : CheckSite
-      {rule.object_id, on_update ? -2 : -1, 0_u32, NO_UPSERT}
+      kind = on_update ? CheckSiteKind::OnUpdateAction : CheckSiteKind::OnDeleteAction
+      # fkActionTrigger's program runs with OE_Abort.
+      CheckSite.new(kind, rule.object_id, ConflictAction::Abort, 0_u32, NO_UPSERT)
     end
 
     # Runs the block with the rows it writes at *site*.
@@ -89,7 +106,7 @@ module Grant::SQLiteEngine::Query
     # UPDATE coded for that constraint), or nil.
     def unchecked_new_parent(table : WriteTable, upsert_constraint : UInt16 = NO_UPSERT) : ForeignKeyRule?
       site = @check_site
-      unchecked_new_parent_at({site[0], site[1], site[2], upsert_constraint}, table)
+      unchecked_new_parent_at(site.for_upsert(upsert_constraint), table)
     end
 
     # The foreign key of *table* whose new parent C does not look up for
@@ -146,12 +163,7 @@ module Grant::SQLiteEngine::Query
       if codes_rowid_check && !table.without_rowid?
         code_conflict_order(site, table, override, table.rowid_conflict, upsert.try(&.clause_for_rowid), nil)
       end
-      ordered = table.list_of_rules_in_check_order
-      if upsert
-        targeted = upsert.list_of_clauses.compact_map(&.index_rule).uniq!.map(&.as(IndexRule?))
-        targeted.unshift(nil) if table.without_rowid? && upsert.list_of_clauses.first?.try(&.targets_rowid?)
-        ordered = targeted + ordered.reject { |rule| targeted.includes?(rule) }
-      end
+      ordered = upsert ? upsert.list_of_rules_in_check_order(table) : table.list_of_rules_in_check_order
       ordered.each do |rule|
         if rule
           next unless rule.unique?
@@ -168,7 +180,7 @@ module Grant::SQLiteEngine::Query
                                     clause : UpsertClause?, rule : IndexRule?) : Nil
       if clause
         return unless clause.do_update?
-        upsert_site = {site[0], site[1], site[2], WriteRun.upsert_constraint(table, rule)}
+        upsert_site = site.for_upsert(WriteRun.upsert_constraint(table, rule))
         code_update_order(upsert_site, table, ConflictAction::Abort, clause.list_of_positions, nil, false)
       elsif (override.default? ? conflict : override).replace?
         code_row_delete_order(table, ConflictAction::Replace, @session.recursive_triggers?)
@@ -219,7 +231,7 @@ module Grant::SQLiteEngine::Query
     private def code_trigger_order(trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : Nil
       order = @set_null_order
       return unless order
-      return unless order.coded.add?({trigger.object_id, override.value})
+      return unless order.coded.add?({CheckSiteKind::TriggerStep, trigger.object_id, override})
       order.newest_set_null = nil
       program = (@trigger_programs ||= TriggerProgramCache.new).program_for(@session, trigger, target, override)
       program.list_of_steps.each_with_index do |step, index|
@@ -241,7 +253,7 @@ module Grant::SQLiteEngine::Query
         action = on_update ? rule.on_update : rule.on_delete
         next unless action_program?(action)
         site = WriteRun.action_site(rule, on_update)
-        next unless order.coded.add?({site[0], site[1]})
+        next unless order.coded.add?({site.kind, site.owner, site.policy})
         order.newest_set_null = action == "SET NULL" ? rule : nil
         case action
         when "SET NULL", "SET DEFAULT"

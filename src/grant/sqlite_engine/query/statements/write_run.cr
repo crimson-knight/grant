@@ -342,12 +342,7 @@ module Grant::SQLiteEngine::Query
         rowid_checked = true
       end
       # nil stands for a WITHOUT ROWID table's PRIMARY KEY.
-      ordered = table.list_of_rules_in_check_order
-      if upsert
-        targeted = upsert.list_of_clauses.compact_map(&.index_rule).uniq!.map(&.as(IndexRule?))
-        targeted.unshift(nil) if table.without_rowid? && upsert.list_of_clauses.first?.try(&.targets_rowid?)
-        ordered = targeted + ordered.reject { |rule| targeted.includes?(rule) }
-      end
+      ordered = upsert ? upsert.list_of_rules_in_check_order(table) : table.list_of_rules_in_check_order
       ordered.each do |rule|
         unless rule
           outcome = check_primary_key(table, row, old, unique_override, upsert, clause_for_all)
