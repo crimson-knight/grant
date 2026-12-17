@@ -1,0 +1,141 @@
+require "spec"
+require "../../../../src/grant/sqlite_engine"
+
+# ParentLookup on Grant's engine alone: how it finds a foreign key's
+# parent key and parent rows, a WITHOUT ROWID table's PRIMARY KEY among
+# them (#253). without_rowid_foreign_key_differential_spec.cr compares the
+# same shapes with C SQLite 3.51.0.
+module ParentLookupFixture
+  SCHEMA = [
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES t(id)) WITHOUT ROWID",
+    "INSERT INTO t VALUES (1, NULL), (5, 5)",
+    "CREATE TABLE p(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID",
+    "INSERT INTO p VALUES (1, 2)",
+    "CREATE TABLE c(x, y, FOREIGN KEY(x, y) REFERENCES p(b, a))",
+    "CREATE TABLE n(k TEXT COLLATE NOCASE PRIMARY KEY) WITHOUT ROWID",
+    "CREATE TABLE nc(x REFERENCES n(k))",
+    "CREATE TABLE m(k TEXT, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+    "CREATE TABLE mc(x REFERENCES m(k))",
+  ]
+
+  def self.session : Grant::SQLiteEngine::Query::Session
+    pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
+    session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
+    SCHEMA.each do |sql|
+      query = session.prepare(sql)
+      while query.step
+      end
+    end
+    session
+  end
+
+  # Yields a run of *session*, the first foreign key of *child* and the
+  # table it names.
+  def self.with_rule(session : Grant::SQLiteEngine::Query::Session, child : String, & : Grant::SQLiteEngine::Query::WriteRun, Grant::SQLiteEngine::Query::ForeignKeyRule, Grant::SQLiteEngine::Query::WriteTable ->) : Nil
+    child_table = session.write_table(child) || raise "no table #{child}"
+    rule = child_table.list_of_foreign_keys.first
+    parent = session.write_table(rule.parent_table) || raise "no table #{rule.parent_table}"
+    session.run_write([] of Grant::SQLiteEngine::Value) do |run|
+      yield run, rule, parent
+    end
+  end
+
+  # The lookup for the first foreign key of *child*, used in the block.
+  def self.with_lookup(child : String, & : Grant::SQLiteEngine::Query::ParentLookup ->) : Nil
+    session = self.session
+    with_rule(session, child) do |run, rule, parent|
+      yield Grant::SQLiteEngine::Query::ParentLookup.locate(run, rule, parent)
+    end
+  end
+
+  def self.values(*list : Grant::SQLiteEngine::Value) : Array(Grant::SQLiteEngine::Value)
+    list.to_a.map(&.as(Grant::SQLiteEngine::Value))
+  end
+end
+
+describe Grant::SQLiteEngine::Query::ParentLookup do
+  describe ".new" do
+    it "keeps the parent positions it is given, in the key's order" do
+      session = ParentLookupFixture.session
+      ParentLookupFixture.with_rule(session, "c") do |run, rule, parent|
+        Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [1, 0], nil, without_rowid_key: true).list_of_parent_positions.should eq([1, 0])
+      end
+    end
+
+    context "at the boundary: a WITHOUT ROWID key of one column" do
+      it "finds the parent row by the primary key" do
+        session = ParentLookupFixture.session
+        ParentLookupFixture.with_rule(session, "t") do |run, rule, parent|
+          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], nil, without_rowid_key: true)
+          lookup.parent_exists?(ParentLookupFixture.values(1_i64)).should be_true
+        end
+      end
+    end
+
+    context "just past the boundary: a key value no row holds" do
+      it "finds no parent row" do
+        session = ParentLookupFixture.session
+        ParentLookupFixture.with_rule(session, "t") do |run, rule, parent|
+          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], nil, without_rowid_key: true)
+          lookup.parent_exists?(ParentLookupFixture.values(2_i64)).should_not be_true
+        end
+      end
+    end
+  end
+
+  describe ".locate" do
+    it "takes a WITHOUT ROWID table's INTEGER PRIMARY KEY as the parent key of its own foreign key" do
+      ParentLookupFixture.with_lookup("t", &.list_of_parent_positions.should(eq([0])))
+    end
+
+    context "at the boundary: a PRIMARY KEY that keeps its column's NOCASE collation" do
+      it "takes it as the parent key" do
+        ParentLookupFixture.with_lookup("nc", &.list_of_parent_positions.should(eq([0])))
+      end
+    end
+
+    context "just past the boundary: a PRIMARY KEY with another collation than its column" do
+      it "raises C's foreign key mismatch" do
+        expect_raises(Grant::SQLiteEngine::SQLError, %(foreign key mismatch - "mc" referencing "m")) do
+          ParentLookupFixture.with_lookup("mc") { }
+        end
+      end
+    end
+  end
+
+  describe "#parent_exists?" do
+    it "finds the parent row of a self-reference" do
+      ParentLookupFixture.with_lookup("t", &.parent_exists?(ParentLookupFixture.values(5_i64)).should(be_true))
+    end
+
+    context "at the boundary: a two-column key named in the other order" do
+      it "maps each child value to its parent column" do
+        ParentLookupFixture.with_lookup("c", &.parent_exists?(ParentLookupFixture.values(2_i64, 1_i64)).should(be_true))
+      end
+    end
+
+    context "just past the boundary: the same values in the key's own order" do
+      it "finds no parent row" do
+        ParentLookupFixture.with_lookup("c", &.parent_exists?(ParentLookupFixture.values(1_i64, 2_i64)).should_not(be_true))
+      end
+    end
+  end
+
+  describe "#self_reference?" do
+    it "tells a row that is its own parent" do
+      ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64)).should(be_true))
+    end
+
+    context "at the boundary: the key value as text, compared after the parent column's affinity" do
+      it "is still its own parent" do
+        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, "5"), ParentLookupFixture.values("5")).should(be_true))
+      end
+    end
+
+    context "just past the boundary: a row whose key differs from the value by one" do
+      it "is not its own parent" do
+        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, 6_i64), ParentLookupFixture.values(6_i64)).should_not(be_true))
+      end
+    end
+  end
+end
