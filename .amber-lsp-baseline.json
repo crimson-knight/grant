@@ -264,7 +264,7 @@
       "library/collared-spec": 14
     },
     "spec/grant/sqlite_engine/wal_spec.cr": {
-      "library/collared-spec": 4
+      "library/collared-spec": 2
     },
     "spec/grant/sti/sti_personas_spec.cr": {
       "library/collared-spec": 4
@@ -1318,7 +1318,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/statements/session_writes.cr": {
-      "library/public-method-has-spec": 7
+      "library/public-method-has-spec": 6
     },
     "src/grant/sqlite_engine/query/statements/statement_compiler.cr": {
       "library/public-method-has-spec": 5
