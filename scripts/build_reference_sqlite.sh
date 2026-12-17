@@ -4,10 +4,12 @@
 # the amalgamation pinned by hash: the same zip scripts/windows/build_sqlite.ps1
 # builds on Windows, compiled with the amalgamation's own defaults. Writes
 # libsqlite3.a and the sqlite3 shell to DESTINATION and prints the
-# CRYSTAL_LIBRARY_PATH that links a spec against it ahead of the system's:
+# CRYSTAL_LIBRARY_PATH that links a spec against it ahead of the system's.
+# CRYSTAL names the compiler whose library path follows it (crystal-alpha
+# unless set):
 #
 #   export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh /tmp/sqlite-3510000)
-#   crystal spec spec/grant/sqlite_engine/query/select_spec.cr
+#   crystal-alpha spec spec/grant/sqlite_engine/query/select_spec.cr
 set -euo pipefail
 
 destination=${1:?usage: scripts/build_reference_sqlite.sh DESTINATION}
@@ -44,5 +46,5 @@ source=$destination/$name
 )
 "$source/sqlite3" -version >&2
 
-library_path=$("${CRYSTAL:-crystal}" env CRYSTAL_LIBRARY_PATH)
+library_path=$("${CRYSTAL:-crystal-alpha}" env CRYSTAL_LIBRARY_PATH)
 echo "$source${library_path:+:$library_path}"

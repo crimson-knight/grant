@@ -268,6 +268,8 @@ jobs:
       - name: Build C SQLite 3.51.0, the library the engine is compared with
         # Pinned by sha256 in the script; spec/support/sqlite_engine/reference_library.cr
         # runs the release- and build-dependent comparisons only against it.
+        env:
+          CRYSTAL: crystal
         run: |
           library_path=$(scripts/build_reference_sqlite.sh "$RUNNER_TEMP/sqlite")
           echo "CRYSTAL_LIBRARY_PATH=$library_path" >> "$GITHUB_ENV"
