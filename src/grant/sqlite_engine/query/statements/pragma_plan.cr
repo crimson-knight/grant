@@ -109,9 +109,13 @@ module Grant::SQLiteEngine::Query
       when "schema_version"
         [[header_field(40).to_i64] of Value]
       when "page_size"
-        # Setting it reports nothing (the engine keeps its page size).
-        return [] of Array(Value) if value
-        [[(@session.database.header.try(&.page_size) || Limits::DEFAULT_PAGE_SIZE).to_i64] of Value]
+        # Setting it reports nothing; a database with no page yet takes it.
+        if value
+          size = PragmaPlan.integer(value)
+          @session.database.pager.request_page_size(size.to_u32) if size && size > 0 && size <= UInt32::MAX
+          return [] of Array(Value)
+        end
+        [[@session.database.pager.current_page_size.to_i64] of Value]
       when "page_count"
         [[@session.database.page_count.to_i64] of Value]
       when "freelist_count"

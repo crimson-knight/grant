@@ -47,6 +47,8 @@ module Grant::SQLiteEngine
     FREELIST_TRUNK_OFFSET    = 32
     FREELIST_COUNT_OFFSET    = 36
     SCHEMA_COOKIE_OFFSET     = 40
+    SCHEMA_FORMAT_OFFSET     = 44
+    TEXT_ENCODING_OFFSET     = 56
     VERSION_VALID_FOR_OFFSET = 92
     VERSION_NUMBER_OFFSET    = 96
 
@@ -288,8 +290,32 @@ module Grant::SQLiteEngine
       Pager.cache_page_count(@cache_size, current_page_size)
     end
 
-    private def current_page_size : Int32
+    # The page size: the file's, or for a database with no page yet the
+    # size its first page will take (what PRAGMA page_size reads).
+    def current_page_size : Int32
       @page_size > 0 ? @page_size : @new_page_size
+    end
+
+    # PRAGMA page_size N (sqlite3BtreeSetPageSize): a database with no page
+    # yet takes *size* for its first page; a size that is no power of two
+    # from 512 to 65,536 is ignored, and so is any size once the file has a
+    # page (BTS_PAGESIZE_FIXED).
+    def request_page_size(size : UInt32) : Nil
+      return unless @page_size == 0
+      return unless size >= Limits::MIN_PAGE_SIZE && size <= Limits::MAX_PAGE_SIZE && (size & (size - 1)) == 0
+      @new_page_size = size.to_i32
+    end
+
+    # sqlite3StartTable: a database whose header has no schema format yet
+    # (0, as a file C made with only PRAGMAs has) takes format 4 and
+    # *encoding* when its first table or view is created. Without them C
+    # reads the file as format 1 and ignores DESC in its indexes.
+    def set_unset_schema_format(encoding : TextEncoding) : Nil
+      return if @page_count == 0
+      return unless header_field(SCHEMA_FORMAT_OFFSET) == 0
+      set_header_field(SCHEMA_FORMAT_OFFSET, 4_u32)
+      set_header_field(TEXT_ENCODING_OFFSET, encoding.value.to_u32)
+      @header = DatabaseHeader.parse(read_page(1_u32))
     end
 
     # pcache1's n90pct: once this many pages are pinned (changed and not
