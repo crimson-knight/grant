@@ -1,0 +1,140 @@
+require "spec"
+require "../../../support/sqlite_engine/trigger_differential"
+
+# Foreign keys whose parent key is a WITHOUT ROWID table's PRIMARY KEY, on
+# Grant's engine against C SQLite 3.51.0 (#253). C finds that key as an
+# index of its own (sqlite3FkLocateIndex walks pTab->pIndex, the primary
+# key index pPk among them), so the table can refer to itself or be any
+# other table's parent; a key whose collation differs from its columns'
+# is no parent key there, and C reports "foreign key mismatch". Every
+# statement's rows, error, changes() and total_changes() are compared,
+# then both files.
+module WithoutRowidForeignKeyFixture
+  FINISH = ["SELECT changes(), total_changes()", "PRAGMA foreign_key_check"]
+
+  # t refers to itself through its INTEGER PRIMARY KEY (no rowid alias in
+  # a WITHOUT ROWID table), with *action* for *event*.
+  def self.self_reference(event : String, action : String) : Array(String)
+    [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, parent INTEGER DEFAULT 1 REFERENCES t(id) ON #{event} #{action}, n INTEGER) WITHOUT ROWID",
+      "INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0), (3, 2, 0)",
+    ]
+  end
+
+  def self.list_of_scenarios : Array(TriggerScenario)
+    list = [] of TriggerScenario
+    list << TriggerScenario.new("a self-reference through the INTEGER PRIMARY KEY: valid rows go in, an orphan is refused",
+      self_reference("DELETE", "NO ACTION") + [
+        "INSERT INTO t VALUES (4, 4, 0)",
+        "INSERT INTO t VALUES (5, 99, 0)",
+        "INSERT INTO t VALUES (6, NULL, 0), (7, 6, 0)",
+        "UPDATE t SET parent = 77 WHERE id = 3",
+        "UPDATE t SET parent = 1 WHERE id = 3",
+        "DELETE FROM t WHERE id = 1",
+        "SELECT * FROM t ORDER BY id",
+      ] + FINISH)
+    {"CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT"}.each do |action|
+      list << TriggerScenario.new("a self-reference with ON DELETE #{action}",
+        self_reference("DELETE", action) + [
+          "DELETE FROM t WHERE id = 2",
+          "SELECT * FROM t ORDER BY id",
+        ] + FINISH)
+      list << TriggerScenario.new("a self-reference with ON UPDATE #{action}",
+        self_reference("UPDATE", action) + [
+          "UPDATE t SET id = 20 WHERE id = 2",
+          "SELECT * FROM t ORDER BY id",
+        ] + FINISH)
+    end
+    list << TriggerScenario.new("a TEXT PRIMARY KEY parent, named and implied",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+        "CREATE TABLE c(x REFERENCES p(k) ON DELETE CASCADE, y REFERENCES p ON UPDATE CASCADE)",
+        "INSERT INTO p VALUES ('a', 1), ('b', 2)",
+        "INSERT INTO c VALUES ('a', 'b')",
+        "INSERT INTO c VALUES ('z', 'a')",
+        "INSERT INTO c VALUES ('a', 'z')",
+        "UPDATE p SET k = 'bb' WHERE k = 'b'",
+        "DELETE FROM p WHERE k = 'a'",
+        "SELECT * FROM c ORDER BY rowid",
+      ] + FINISH)
+    list << TriggerScenario.new("a two-column PRIMARY KEY parent referred to in the other column order",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID",
+        "CREATE TABLE c(x, y, FOREIGN KEY(x, y) REFERENCES p(b, a))",
+        "INSERT INTO p VALUES (1, 2)",
+        "INSERT INTO c VALUES (2, 1)",
+        "INSERT INTO c VALUES (1, 2)",
+        "DELETE FROM p",
+        "SELECT * FROM c ORDER BY rowid",
+      ] + FINISH)
+    list << TriggerScenario.new("a rowid table's UNIQUE(a, b) parent referred to as (b, a): a DELETE finds the child",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a, b, UNIQUE(a, b))",
+        "CREATE TABLE c(x, y, FOREIGN KEY(x, y) REFERENCES p(b, a) ON UPDATE CASCADE)",
+        "INSERT INTO p VALUES (1, 2), (3, 4)",
+        "INSERT INTO c VALUES (2, 1), (4, 3)",
+        "DELETE FROM p WHERE a = 1",
+        "UPDATE p SET b = 40 WHERE a = 3",
+        "SELECT * FROM c ORDER BY rowid",
+      ] + FINISH)
+    list << TriggerScenario.new("at the boundary: a NOCASE column whose PRIMARY KEY keeps the column's collation is a parent key",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(k TEXT COLLATE NOCASE PRIMARY KEY) WITHOUT ROWID",
+        "CREATE TABLE c(x REFERENCES p(k))",
+        "INSERT INTO p VALUES ('a')",
+        "INSERT INTO c VALUES ('A')",
+        "INSERT INTO c VALUES ('b')",
+      ] + FINISH)
+    list << TriggerScenario.new("just past the boundary: a PRIMARY KEY with another collation than its column is no parent key, C's mismatch",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(k TEXT, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+        "INSERT INTO p VALUES ('a')",
+        "CREATE TABLE c(x REFERENCES p(k))",
+        # changes() is 0 before the refused INSERT on both: C refuses it
+        # while preparing, the engine while writing (#255).
+        "CREATE TABLE q(a)",
+        "UPDATE q SET a = 1 WHERE 0",
+        "INSERT INTO c VALUES ('a')",
+      ] + FINISH)
+    list << TriggerScenario.new("just past the boundary: a key naming part of a two-column PRIMARY KEY is no parent key, C's mismatch",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID",
+        "INSERT INTO p VALUES (1, 2)",
+        "CREATE TABLE c(x REFERENCES p(a))",
+        # changes() is 0 before the refused INSERT on both: C refuses it
+        # while preparing, the engine while writing (#255).
+        "CREATE TABLE q(a)",
+        "UPDATE q SET a = 1 WHERE 0",
+        "INSERT INTO c VALUES (1)",
+      ] + FINISH)
+    list
+  end
+end
+
+describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID parent against C SQLite 3.51.0" do
+  linked = SQLiteSQLOracle.version.split(' ').first
+  if linked == "3.51.0"
+    WithoutRowidForeignKeyFixture.list_of_scenarios.each do |scenario|
+      it "matches C: #{scenario.name}" do
+        report = TriggerReport.new
+        work = File.join(Dir.tempdir, "grant-without-rowid-fk-#{Random::Secure.hex(6)}")
+        begin
+          TriggerDifferential.new(report, work).run(scenario)
+        ensure
+          FileUtils.rm_rf(work)
+        end
+        report.list_of_differences.should eq([] of String)
+        report.list_of_unexpressed.should eq([] of String)
+      end
+    end
+  else
+    pending "matches C for WITHOUT ROWID parent keys (the linked libsqlite3 is #{linked})"
+  end
+end

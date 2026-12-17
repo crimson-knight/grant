@@ -1123,13 +1123,33 @@ module Grant::SQLiteEngine::Query
   end
 
   # sqlite3FkLocateIndex and fkLookupParent: the parent key of a foreign
-  # key (its INTEGER PRIMARY KEY, or a UNIQUE index whose columns and
-  # collations equal the key's) and the search for a parent row.
+  # key (its INTEGER PRIMARY KEY, a WITHOUT ROWID table's PRIMARY KEY, or a
+  # UNIQUE index whose columns and collations equal the key's) and the
+  # search for a parent row.
   class ParentLookup
+    # The parent columns, in the foreign key's order: the one at each
+    # offset holds the child column at the same offset.
     getter list_of_parent_positions : Array(Int32)
 
+    # How the parent row is found: by rowid, by a WITHOUT ROWID table's
+    # primary key (the table b-tree's own key), or through a UNIQUE index.
+    enum Key : UInt8
+      Rowid
+      PrimaryKey
+      Index
+    end
+
+    @key : Key
+
     def initialize(@run : WriteRun, @rule : ForeignKeyRule, @parent : WriteTable, @list_of_parent_positions : Array(Int32),
-                   @index : IndexLayout?)
+                   @index : IndexLayout?, without_rowid_key : Bool = false)
+      @key = if @index
+               Key::Index
+             elsif without_rowid_key
+               Key::PrimaryKey
+             else
+               Key::Rowid
+             end
     end
 
     def self.locate(run : WriteRun, rule : ForeignKeyRule, parent : WriteTable) : ParentLookup
@@ -1150,6 +1170,16 @@ module Grant::SQLiteEngine::Query
       if positions.size == 1 && positions[0] == info.rowid_alias
         return new(run, rule, parent, positions, nil)
       end
+      # A WITHOUT ROWID table's PRIMARY KEY is an index of its own in C
+      # (pPk), found like any UNIQUE index: the same columns, each with its
+      # column's default collation (#253).
+      if parent.without_rowid? && (comparator = parent.layout.comparator)
+        key_positions = parent.layout.list_of_primary_key_positions
+        if key_positions.size == positions.size && positions.all? { |position| key_positions.includes?(position) } &&
+           key_positions.each_with_index.all? { |position, offset| comparator.list_of_key_columns[offset].collation == info.list_of_collations[position] }
+          return new(run, rule, parent, positions, nil, without_rowid_key: true)
+        end
+      end
       index = info.list_of_indexes.find do |candidate|
         candidate.unique? && candidate.entry.sql.try { |sql| SQL::Parser.parse_schema(sql).as?(SQL::CreateIndex).try(&.where) }.nil? &&
           candidate.list_of_key_positions.size == positions.size &&
@@ -1159,8 +1189,10 @@ module Grant::SQLiteEngine::Query
           end
       end
       raise mismatch unless index
-      ordered = index.list_of_key_positions
-      new(run, rule, parent, ordered, index)
+      # In the key's own order, so each parent position pairs with the
+      # child column at the same offset (fkScanChildren's aiCol), whatever
+      # order the index lists them in.
+      new(run, rule, parent, positions, index)
     end
 
     # Child values (in the rule's order) mapped to the parent key order.
@@ -1170,7 +1202,7 @@ module Grant::SQLiteEngine::Query
       @list_of_parent_positions.map do |position|
         offset = if declared
                    declared.index { |name| info.column_index(name) == position } || 0
-                 elsif @index
+                 elsif !@key.rowid?
                    info.definition.list_of_primary_key_columns.index { |name| info.column_index(name) == position } || 0
                  else
                    0
@@ -1187,6 +1219,11 @@ module Grant::SQLiteEngine::Query
         @list_of_parent_positions.each_with_index { |position, offset| probe[position] = key[offset] }
         entry = index.entry_for(probe, 0_i64)
         !database.index_entry_matching(index, entry).nil?
+      elsif @key.primary_key?
+        key = key_values(values)
+        probe = Array(Value).new(@parent.list_of_columns.size, nil)
+        @list_of_parent_positions.each_with_index { |position, offset| probe[position] = key[offset] }
+        !database.row_with_key_of(@parent.layout, probe).nil?
       else
         value = ValueSemantics.apply_affinity(values[0], ExpressionAffinity::Integer)
         return false unless value.is_a?(Int64)
