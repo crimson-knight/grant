@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../support/sqlite_engine/crash_file"
 
 private alias Engine = Grant::SQLiteEngine
@@ -7,8 +8,15 @@ private def values(*list) : Array(Engine::Value)
   list.to_a.map(&.as(Engine::Value))
 end
 
+# The scratch folder of this file's databases, removed when the run ends.
+private def scratch_folder : Path
+  Path[Dir.tempdir] / "grant-sqlite-engine-writes-#{Process.pid}"
+end
+
+Spec.after_suite { FileUtils.rm_rf(scratch_folder) }
+
 private def temporary_database(name : String) : String
-  directory = Path[Dir.tempdir] / "grant-sqlite-engine-writes-#{Process.pid}"
+  directory = scratch_folder
   Dir.mkdir_p(directory)
   path = (directory / "#{name}.db").to_s
   File.delete?(path)
