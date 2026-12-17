@@ -680,6 +680,25 @@ describe Grant::SQLiteEngine::Pager do
       end
     end
 
+    it "writes a page freed unwritten under the savepoint, though the savepoint never changed it" do
+      BTreePages.memory_database do |database, file_system|
+        database.transaction do |writer|
+          2.times { writer.pager.allocate_page }
+          writer.pager.page_for_write(4_u32)[50] = 0x11_u8
+        end
+        database.transaction do |writer|
+          pager = writer.pager
+          pager.page_for_write(4_u32)[50] = 0x55_u8
+          pager.free_page(3_u32)
+          depth = pager.open_savepoint
+          pager.uncount_statement
+          pager.free_page(4_u32)
+          pager.rollback_to_savepoint(depth)
+        end
+        BTreePages.file_page(file_system, 4_u32)[50].should eq(0x55_u8)
+      end
+    end
+
     context "at the boundary: the savepoint opened just before the change" do
       it "puts the page back" do
         BTreePages.memory_database do |database, _file_system|
@@ -703,6 +722,64 @@ describe Grant::SQLiteEngine::Pager do
             pager.page_for_write(2_u32)[200] = 0x44_u8
             pager.rollback_to_savepoint(depth + 1)
             pager.page_for_write(2_u32)[200].should_not eq(0_u8)
+          end
+        end
+      end
+    end
+  end
+
+  describe "#release_savepoint" do
+    it "hands the pages freed unwritten to the level around it, so its rollback writes them" do
+      BTreePages.memory_database do |database, file_system|
+        database.transaction do |writer|
+          2.times { writer.pager.allocate_page }
+          writer.pager.page_for_write(4_u32)[50] = 0x11_u8
+        end
+        database.transaction do |writer|
+          pager = writer.pager
+          pager.page_for_write(4_u32)[50] = 0x66_u8
+          pager.free_page(3_u32)
+          outer = pager.open_savepoint
+          pager.uncount_statement
+          inner = pager.open_savepoint
+          pager.uncount_statement
+          pager.free_page(4_u32)
+          pager.release_savepoint(inner)
+          pager.rollback_to_savepoint(outer)
+        end
+        BTreePages.file_page(file_system, 4_u32)[50].should eq(0x66_u8)
+      end
+    end
+
+    context "at the boundary: the outermost level" do
+      it "closes every level, and the freed page stays unwritten" do
+        BTreePages.memory_database do |database, file_system|
+          database.transaction do |writer|
+            2.times { writer.pager.allocate_page }
+            writer.pager.page_for_write(4_u32)[50] = 0x11_u8
+          end
+          database.transaction do |writer|
+            pager = writer.pager
+            pager.page_for_write(4_u32)[50] = 0x66_u8
+            pager.free_page(3_u32)
+            depth = pager.open_savepoint
+            pager.uncount_statement
+            pager.free_page(4_u32)
+            pager.release_savepoint(depth)
+            pager.savepoint_depth.should eq(0)
+          end
+          BTreePages.file_page(file_system, 4_u32)[50].should eq(0x11_u8)
+        end
+      end
+    end
+
+    context "just past the boundary: a depth no savepoint has" do
+      it "closes nothing" do
+        BTreePages.memory_database do |database, _file_system|
+          database.transaction do |writer|
+            depth = writer.pager.open_savepoint
+            writer.pager.release_savepoint(depth + 1)
+            writer.pager.savepoint_depth.should_not eq(0)
           end
         end
       end

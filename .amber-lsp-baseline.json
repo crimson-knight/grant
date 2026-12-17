@@ -1161,7 +1161,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/pager.cr": {
-      "library/public-method-has-spec": 15
+      "library/public-method-has-spec": 14
     },
     "src/grant/sqlite_engine/pager_copy.cr": {
       "library/public-method-has-spec": 1

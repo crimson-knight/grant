@@ -13,6 +13,10 @@ module Grant::SQLiteEngine
     # it (Pager.nSavepoint), so a page freed under it is not written
     # (sqlite3PagerDontWrite).
     property? statement_journal = true
+    # Pages freed under this level that COMMIT would leave unwritten
+    # (sqlite3PagerDontWrite). A rollback to the level puts them back in
+    # the tree, so they are written after all.
+    getter list_of_unwritten_pages = [] of UInt32
 
     def initialize(@page_count : UInt32)
     end
@@ -20,6 +24,7 @@ module Grant::SQLiteEngine
     # Makes a released level a new one, keeping its emptied image table.
     def reopen(page_count : UInt32) : self
       @images.clear
+      @list_of_unwritten_pages.clear
       @page_count = page_count
       @keeps_images = true
       @statement_journal = true
@@ -1086,6 +1091,7 @@ module Grant::SQLiteEngine
       while @list_of_savepoint_levels.size >= depth && !@list_of_savepoint_levels.empty?
         level = @list_of_savepoint_levels.pop
         parent = @list_of_savepoint_levels.last?
+        parent.list_of_unwritten_pages.concat(level.list_of_unwritten_pages) if parent
         level.images.each do |page_number, image|
           if parent && !parent.images.has_key?(page_number)
             parent.images[page_number] = image
@@ -1129,6 +1135,8 @@ module Grant::SQLiteEngine
       @rightmost_path_hint = nil
       while @list_of_savepoint_levels.size >= depth
         level = @list_of_savepoint_levels.pop
+        # A page freed unwritten under the level is in the tree again.
+        level.list_of_unwritten_pages.each { |page_number| @dont_write.delete(page_number) }
         level.images.each do |page_number, image|
           # A page played back from the sub-journal is changed again.
           @dont_write.delete(page_number)
@@ -1295,6 +1303,9 @@ module Grant::SQLiteEngine
           # written; the file keeps what it held.
           if @dirty.has_key?(page_number) && @path != ":memory:" && @list_of_savepoint_levels.none? { |level| level.keeps_images? && level.statement_journal? }
             @dont_write << page_number
+            if level = @list_of_savepoint_levels.last?
+              level.list_of_unwritten_pages << page_number
+            end
           end
           # btreeSetHasContent.
           limit = @content_kept_limit ||= @page_count
