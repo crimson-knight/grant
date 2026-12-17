@@ -114,6 +114,8 @@ module Grant::SQLiteEngine::Query
       unless index >= 1 && index <= @parameter_count
         raise SQLError.new("column index out of range", SQLError::RANGE)
       end
+      # sqlite3_bind_double stores a NaN as NULL (sqlite3VdbeMemSetDouble).
+      value = nil if value.is_a?(Float64) && value.nan?
       @parameters[index - 1] = value
     end
 
