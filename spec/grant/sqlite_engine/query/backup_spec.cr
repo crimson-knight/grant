@@ -5,6 +5,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../../support/sqlite_engine/reference_library"
 
 # Copies databases with `Engine::Database#backup_to` and `VACUUM INTO`
 # through Grant's engine and libsqlite3, in every pairing of the two, and
@@ -452,8 +453,11 @@ describe "VACUUM INTO" do
         one_byte_path = File.join(directory, "one-byte.db")
         File.write(one_byte_path, "x")
         File.write(taken_path, "xy")
-        list_of_statements = [
-          "VACUUM INTO '#{taken_path}'",
+        # A two-byte file that is no database: the reference build refuses
+        # it as "file is not a database" when ATTACH reads it, and macOS's
+        # build as "output file already exists" before reading it.
+        list_of_statements = SQLiteEngineReferenceLibrary.linked? ? ["VACUUM INTO '#{taken_path}'"] : [] of String
+        list_of_statements.concat([
           "VACUUM INTO '#{empty_path}'",
           "VACUUM INTO '#{one_byte_path}'",
           "VACUUM INTO '#{empty_path}'",
@@ -471,7 +475,7 @@ describe "VACUUM INTO" do
           "VACUUM",
           "VACUUM main",
           "SELECT count(*) FROM posts",
-        ]
+        ])
         list_of_statements.each do |sql|
           results << "#{sql} => #{BackupDifferential.outcome(database, sql)}".gsub(directory, "DIR")
         end

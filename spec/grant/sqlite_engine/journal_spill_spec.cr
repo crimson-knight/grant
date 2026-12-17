@@ -264,7 +264,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
   end
 
   it "spills where the linked C library does with this platform's page cache defaults" do
-    pending!("needs C SQLite 3.51.0 with this platform's page cache defaults") unless SQLiteEngineReferenceLibrary.linked? && JournalSpill.same_cache_defaults?
+    pending!("needs C SQLite 3.51.0 with this platform's page cache defaults") unless SQLiteEngineReferenceLibrary.linked_release? && JournalSpill.same_cache_defaults?
     setup = JournalSpill::PAGE_ROWS % 2600
     statements = JournalSpill.page_statements(2600)[0, 2600]
     engine = JournalSpill.segment_layout(:grant, setup, statements, 0, pragmas: "")

@@ -118,7 +118,7 @@ describe "Grant::SQLiteEngine PRAGMA cache_spill" do
     {% else %}
       engine_lines.should eq(["PRAGMA cache_size => 101 [cache_size] [\"-2000\"]", "PRAGMA cache_spill => 101 [cache_spill] [\"483\"]"])
     {% end %}
-    engine_lines.should eq(c_lines) if CacheSpillPragma.platform_build? && SQLiteEngineReferenceLibrary.linked?
+    engine_lines.should eq(c_lines) if CacheSpillPragma.platform_build? && SQLiteEngineReferenceLibrary.linked_release?
   end
 
   it "reads the same default at every page size" do
@@ -128,7 +128,7 @@ describe "Grant::SQLiteEngine PRAGMA cache_spill" do
       {% if flag?(:darwin) %}
         engine_lines.last.should end_with("[\"20000\"]")
       {% end %}
-      engine_lines.last.should eq(c_lines.last) if CacheSpillPragma.platform_build? && SQLiteEngineReferenceLibrary.linked?
+      engine_lines.last.should eq(c_lines.last) if CacheSpillPragma.platform_build? && SQLiteEngineReferenceLibrary.linked_release?
     end
   end
 

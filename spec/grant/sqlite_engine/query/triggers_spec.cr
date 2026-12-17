@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # CREATE TRIGGER and DROP TRIGGER on Grant's engine: what the triggers do,
@@ -187,8 +188,7 @@ describe "Grant::SQLiteEngine::Query triggers" do
   end
 
   describe "against C SQLite 3.51.0" do
-    linked = SQLiteSQLOracle.version.split(' ').first
-    if linked == "3.51.0"
+    if SQLiteEngineReferenceLibrary.linked?
       it "matches C on every scenario of the trigger corpus" do
         report = TriggerReport.new
         work = File.join(Dir.tempdir, "grant-trigger-corpus-#{Random::Secure.hex(6)}")
@@ -202,7 +202,7 @@ describe "Grant::SQLiteEngine::Query triggers" do
         report.counts["statements matching C"].should be > 300
       end
     else
-      pending "matches C on every scenario of the trigger corpus (the linked libsqlite3 is #{linked})"
+      pending SQLiteEngineReferenceLibrary.pending_reason("matching C on every scenario of the trigger corpus")
     end
   end
 end

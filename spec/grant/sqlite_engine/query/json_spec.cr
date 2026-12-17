@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/query_oracle"
 
 # The JSON functions compared with C SQLite: every document below under
@@ -120,10 +121,9 @@ describe "Grant::SQLiteEngine::Query JSON functions" do
   # The engine follows C SQLite 3.51.0, and older libraries render and
   # validate JSON differently (JSON5 escapes, control characters, integer
   # overflow, negative array indexes after ->), so the comparison needs that
-  # library or a newer one.
-  library_version = SQLiteSQLOracle.version.split(" ").first
-  if library_version.split(".").map(&.to_i) < [3, 51, 0]
-    pending "matches C SQLite 3.51.0 on every document, path and function (the linked libsqlite3 is #{library_version})"
+  # library, and later releases change answers again.
+  unless SQLiteEngineReferenceLibrary.linked?
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on every document, path and function")
     next
   end
 
