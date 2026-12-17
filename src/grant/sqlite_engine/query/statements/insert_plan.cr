@@ -115,6 +115,7 @@ module Grant::SQLiteEngine::Query
         run.single_row = !multi
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
+        run.top_plan = self
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
@@ -127,10 +128,14 @@ module Grant::SQLiteEngine::Query
       write_returning_rows(run, list_of_parameters)
     end
 
+    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
+      run.code_insert_order(site, @table, @override, @codes_replace, @upsert)
+    end
+
     private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
       run.open_autoincrement(@table)
       @upsert.try(&.start_run)
-      unchecked = @codes_replace ? run.unchecked_after_replace(@table) : nil
+      unchecked = run.unchecked_new_parent(@table)
       each_source_row(list_of_parameters) do |values|
         row = take_row_buffer
         begin

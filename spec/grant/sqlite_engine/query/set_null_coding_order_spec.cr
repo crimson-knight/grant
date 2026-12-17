@@ -1,0 +1,512 @@
+require "spec"
+require "file_utils"
+require "../../../../src/grant/sqlite_engine"
+
+# The new-parent check C skips while the SET NULL action of a foreign key is
+# the newest trigger program a statement has coded (fkey.c isSetNullAction),
+# reached through every coding order #155 names: a BEFORE trigger, a trigger
+# body, another table's trigger, a reused program, an upsert, an action's
+# own DELETE. same_table_reads_differential_spec.cr runs the same shapes
+# against C SQLite 3.51.0; these examples pin each method's part on Grant's
+# engine alone. "Accepted" keeps a row whose parent is missing, as C does;
+# "refused" is C's "FOREIGN KEY constraint failed".
+module SetNullOrderFixture
+  # Removed after the suite (Spec.after_suite below).
+  class_getter scratch : String { File.tempname("grant_set_null_order").tap { |path| Dir.mkdir_p(path) } }
+
+  BASE = [
+    "PRAGMA foreign_keys = ON",
+    "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL, n INTEGER)",
+    "INSERT INTO p VALUES (1, NULL, 0), (2, 1, 0)",
+    "CREATE TABLE log(x)",
+  ]
+  DELETES = "DELETE FROM p WHERE id = 1000"
+
+  # A session on a new database.
+  def self.session : Grant::SQLiteEngine::Query::Session
+    path = File.join(scratch, "#{Random::Secure.hex(6)}.db")
+    Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(path, read_write: true))
+  end
+
+  def self.run(session : Grant::SQLiteEngine::Query::Session, sql : String) : Nil
+    query = session.prepare(sql)
+    while query.step
+    end
+  end
+
+  # The ids in p after BASE and *list_of_statements* run on a new database.
+  def self.ids_after(list_of_statements : Array(String)) : Array(Int64)
+    session = self.session
+    (BASE + list_of_statements).each { |sql| run(session, sql) }
+    query = session.prepare("SELECT id FROM p ORDER BY id")
+    ids = [] of Int64
+    while query.step
+      ids << query.row[0].as(Int64)
+    end
+    session.database.close
+    ids
+  end
+
+  BEFORE_INSERT_DELETES = "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{DELETES}; END"
+  INSERT_ORPHAN         = "INSERT INTO p VALUES (5, 77, 0)"
+
+  # A trigger body on log that deletes, then inserts an orphan (accepted),
+  # or inserts first (refused).
+  BODY_DELETE_THEN_INSERT = "CREATE TRIGGER log_bi BEFORE INSERT ON log BEGIN #{DELETES}; INSERT INTO p VALUES (6, 66, 0); END"
+  BODY_INSERT_THEN_DELETE = "CREATE TRIGGER log_bi BEFORE INSERT ON log BEGIN INSERT INTO p VALUES (6, 66, 0); #{DELETES}; END"
+
+  # A program coded after the action: log's AFTER INSERT trigger.
+  LOG_AFTER_INSERT = "CREATE TRIGGER log_ai AFTER INSERT ON log BEGIN SELECT 1; END"
+
+  # ON DELETE CASCADE from q into r, whose DELETE trigger codes the action.
+  CASCADE = [
+    "CREATE TABLE q(id INTEGER PRIMARY KEY)",
+    "INSERT INTO q VALUES (1)",
+    "CREATE TABLE r(id INTEGER PRIMARY KEY, q_id INTEGER REFERENCES q(id) ON DELETE CASCADE)",
+    "INSERT INTO r VALUES (1, 1)",
+  ]
+
+  # The first trigger on p and the foreign key of p, read by a session.
+  def self.trigger_and_rule : {Grant::SQLiteEngine::Query::TriggerDefinition, Grant::SQLiteEngine::Query::ForeignKeyRule}
+    session = self.session
+    (BASE + [BEFORE_INSERT_DELETES]).each { |sql| run(session, sql) }
+    table = session.write_table("p") || raise "no table p"
+    {table.list_of_triggers(session).first, table.list_of_foreign_keys.first}
+  end
+end
+
+Spec.after_suite { FileUtils.rm_rf(SetNullOrderFixture.scratch) }
+
+describe Grant::SQLiteEngine::Query::WriteRun do
+  describe "#unchecked_new_parent" do
+    it "skips the INSERT's check after a BEFORE INSERT trigger codes the SET NULL action" do
+      SetNullOrderFixture.ids_after([SetNullOrderFixture::BEFORE_INSERT_DELETES, SetNullOrderFixture::INSERT_ORPHAN]).should eq([1_i64, 2_i64, 5_i64])
+    end
+
+    context "at the boundary: the action is the last program coded before the check" do
+      it "accepts the orphan" do
+        SetNullOrderFixture.ids_after([
+          "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN INSERT INTO log VALUES (1); #{SetNullOrderFixture::DELETES}; END",
+          SetNullOrderFixture::LOG_AFTER_INSERT, SetNullOrderFixture::INSERT_ORPHAN,
+        ]).should eq([1_i64, 2_i64, 5_i64])
+      end
+    end
+
+    context "just past the boundary: one program coded after the action" do
+      it "refuses the orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([
+            "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO log VALUES (1); END",
+            SetNullOrderFixture::LOG_AFTER_INSERT, SetNullOrderFixture::INSERT_ORPHAN,
+          ])
+        end
+      end
+    end
+  end
+
+  describe "#unchecked_new_parent_at" do
+    it "skips the check of a trigger step coded after the body's delete" do
+      SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_DELETE_THEN_INSERT, "INSERT INTO log VALUES (1)"]).should eq([1_i64, 2_i64, 6_i64])
+    end
+
+    context "at the boundary: the step right after the delete" do
+      it "accepts the orphan the step inserts" do
+        SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_DELETE_THEN_INSERT, "INSERT INTO log VALUES (1)"]).size.should eq(3)
+      end
+    end
+
+    context "just past the boundary: the step before the delete" do
+      it "refuses the orphan the step inserts" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_INSERT_THEN_DELETE, "INSERT INTO log VALUES (1)"])
+        end
+      end
+    end
+  end
+
+  describe "#with_check_site" do
+    it "gives every firing of a reused program the site it was coded at" do
+      SetNullOrderFixture.ids_after([
+        "CREATE TRIGGER log_bi BEFORE INSERT ON log BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO p VALUES (new.x + 10, new.x + 70, 0); END",
+        "INSERT INTO log VALUES (1), (2)",
+      ]).should eq([1_i64, 2_i64, 11_i64, 12_i64])
+    end
+
+    context "at the boundary: one firing" do
+      it "accepts its orphan" do
+        SetNullOrderFixture.ids_after([
+          "CREATE TRIGGER log_bi BEFORE INSERT ON log BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO p VALUES (new.x + 10, new.x + 70, 0); END",
+          "INSERT INTO log VALUES (1)",
+        ]).should eq([1_i64, 2_i64, 11_i64])
+      end
+    end
+
+    context "just past the boundary: the statement's own rows, outside the trigger's site" do
+      it "refuses the statement's orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_DELETE_THEN_INSERT, SetNullOrderFixture::INSERT_ORPHAN])
+        end
+      end
+    end
+  end
+
+  describe ".trigger_site" do
+    it "tells the steps of one program apart" do
+      trigger, _ = SetNullOrderFixture.trigger_and_rule
+      default = Grant::SQLiteEngine::Query::ConflictAction::Default
+      Grant::SQLiteEngine::Query::WriteRun.trigger_site(trigger, default, 0_u32).should_not eq(
+        Grant::SQLiteEngine::Query::WriteRun.trigger_site(trigger, default, 1_u32))
+    end
+
+    context "at the boundary: the same step of the same program" do
+      it "is the same site" do
+        trigger, _ = SetNullOrderFixture.trigger_and_rule
+        default = Grant::SQLiteEngine::Query::ConflictAction::Default
+        Grant::SQLiteEngine::Query::WriteRun.trigger_site(trigger, default, 0_u32).should eq(
+          Grant::SQLiteEngine::Query::WriteRun.trigger_site(trigger, default, 0_u32))
+      end
+    end
+
+    context "just past the boundary: the same step coded for another conflict policy" do
+      it "is another site" do
+        trigger, _ = SetNullOrderFixture.trigger_and_rule
+        Grant::SQLiteEngine::Query::WriteRun.trigger_site(trigger, Grant::SQLiteEngine::Query::ConflictAction::Default, 0_u32).should_not eq(
+          Grant::SQLiteEngine::Query::WriteRun.trigger_site(trigger, Grant::SQLiteEngine::Query::ConflictAction::Abort, 0_u32))
+      end
+    end
+  end
+
+  describe ".action_site" do
+    it "names the foreign key's ON DELETE action" do
+      _, rule = SetNullOrderFixture.trigger_and_rule
+      Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false).should eq({rule.object_id, -1, 0_u32, false})
+    end
+
+    context "at the boundary: the same action twice" do
+      it "is the same site" do
+        _, rule = SetNullOrderFixture.trigger_and_rule
+        Grant::SQLiteEngine::Query::WriteRun.action_site(rule, true).should eq(Grant::SQLiteEngine::Query::WriteRun.action_site(rule, true))
+      end
+    end
+
+    context "just past the boundary: the ON UPDATE action of the same key" do
+      it "is another site" do
+        _, rule = SetNullOrderFixture.trigger_and_rule
+        Grant::SQLiteEngine::Query::WriteRun.action_site(rule, true).should_not eq(Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false))
+      end
+    end
+  end
+
+  describe "#code_insert_order" do
+    it "codes BEFORE INSERT triggers before the check" do
+      SetNullOrderFixture.ids_after([SetNullOrderFixture::BEFORE_INSERT_DELETES, SetNullOrderFixture::INSERT_ORPHAN]).should eq([1_i64, 2_i64, 5_i64])
+    end
+
+    context "at the boundary: an upsert's DO UPDATE, coded with the constraint checks" do
+      it "accepts the orphan parent its UPDATE sets" do
+        SetNullOrderFixture.ids_after([
+          SetNullOrderFixture::BEFORE_INSERT_DELETES,
+          "INSERT INTO p VALUES (2, 1, 0) ON CONFLICT(id) DO UPDATE SET parent = 88",
+        ]).should eq([1_i64, 2_i64])
+      end
+    end
+
+    context "just past the boundary: an AFTER INSERT trigger, coded after the check" do
+      it "refuses the orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(["CREATE TRIGGER p_ai AFTER INSERT ON p BEGIN #{SetNullOrderFixture::DELETES}; END", SetNullOrderFixture::INSERT_ORPHAN])
+        end
+      end
+    end
+  end
+
+  describe "#code_update_order" do
+    it "codes BEFORE UPDATE OF triggers before the check" do
+      SetNullOrderFixture.ids_after([
+        "CREATE TRIGGER p_bu BEFORE UPDATE OF n ON p BEGIN #{SetNullOrderFixture::DELETES}; END",
+        "UPDATE p SET n = 9, parent = 77 WHERE id = 2",
+      ]).should eq([1_i64, 2_i64])
+    end
+
+    context "at the boundary: an AFTER UPDATE OF trigger, coded first for the column mask" do
+      it "accepts the orphan parent" do
+        SetNullOrderFixture.ids_after([
+          "CREATE TRIGGER p_au AFTER UPDATE OF n ON p BEGIN #{SetNullOrderFixture::DELETES}; END",
+          "UPDATE p SET n = 3, parent = 77 WHERE id = 2",
+        ]).should eq([1_i64, 2_i64])
+      end
+    end
+
+    context "just past the boundary: a trigger the action's own UPDATE codes again" do
+      it "refuses the orphan parent" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([
+            "CREATE TRIGGER p_bu BEFORE UPDATE ON p BEGIN #{SetNullOrderFixture::DELETES}; END",
+            "UPDATE p SET parent = 77 WHERE id = 2",
+          ])
+        end
+      end
+    end
+  end
+
+  describe "#code_delete_order" do
+    it "codes the CASCADE delete's triggers, whose body codes the action" do
+      SetNullOrderFixture.ids_after(SetNullOrderFixture::CASCADE + [
+        "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO p VALUES (7, 99, 0); END",
+        "DELETE FROM q WHERE id = 1",
+      ]).should eq([1_i64, 2_i64, 7_i64])
+    end
+
+    context "at the boundary: the body's insert right after its delete" do
+      it "accepts the orphan" do
+        SetNullOrderFixture.ids_after(SetNullOrderFixture::CASCADE + [
+          "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO p VALUES (7, 99, 0); END",
+          "DELETE FROM q WHERE id = 1",
+        ]).includes?(7_i64).should be_true
+      end
+    end
+
+    context "just past the boundary: the body's insert before its delete" do
+      it "refuses the orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(SetNullOrderFixture::CASCADE + [
+            "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN INSERT INTO p VALUES (7, 99, 0); #{SetNullOrderFixture::DELETES}; END",
+            "DELETE FROM q WHERE id = 1",
+          ])
+        end
+      end
+    end
+  end
+
+  describe "#check_constraints" do
+    it "runs the upsert's DO UPDATE at the upsert's own site" do
+      SetNullOrderFixture.ids_after([
+        SetNullOrderFixture::BEFORE_INSERT_DELETES,
+        "INSERT INTO p VALUES (2, 1, 0) ON CONFLICT(id) DO UPDATE SET parent = 88",
+      ]).should eq([1_i64, 2_i64])
+    end
+
+    context "at the boundary: DO UPDATE to an existing parent" do
+      it "keeps the row" do
+        SetNullOrderFixture.ids_after(["INSERT INTO p VALUES (2, 1, 0) ON CONFLICT(id) DO UPDATE SET parent = 1"]).should eq([1_i64, 2_i64])
+      end
+    end
+
+    context "just past the boundary: DO UPDATE to a missing parent with no action coded" do
+      it "refuses it" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(["INSERT INTO p VALUES (2, 1, 0) ON CONFLICT(id) DO UPDATE SET parent = 88"])
+        end
+      end
+    end
+  end
+
+  describe "#update_row" do
+    it "skips the check of an UPDATE whose AFTER trigger coded the action for the column mask" do
+      SetNullOrderFixture.ids_after([
+        "CREATE TRIGGER p_au AFTER UPDATE OF n ON p BEGIN #{SetNullOrderFixture::DELETES}; END",
+        "UPDATE p SET n = 3, parent = 77 WHERE id = 2",
+      ]).should eq([1_i64, 2_i64])
+    end
+
+    context "at the boundary: an UPDATE to an existing parent" do
+      it "keeps the row" do
+        SetNullOrderFixture.ids_after(["UPDATE p SET parent = 1 WHERE id = 2"]).should eq([1_i64, 2_i64])
+      end
+    end
+
+    context "just past the boundary: an UPDATE to a missing parent with no action coded" do
+      it "refuses it" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(["UPDATE p SET parent = 77 WHERE id = 2"])
+        end
+      end
+    end
+  end
+
+  describe "#delete_row" do
+    it "sets the children's key to NULL with the SET NULL action" do
+      SetNullOrderFixture.ids_after(["DELETE FROM p WHERE id = 1", "DELETE FROM p WHERE parent IS NULL AND id = 2"]).should eq([] of Int64)
+    end
+
+    context "at the boundary: deleting a parent with one child" do
+      it "keeps the child" do
+        SetNullOrderFixture.ids_after(["DELETE FROM p WHERE id = 1"]).should eq([2_i64])
+      end
+    end
+
+    context "just past the boundary: a CASCADE delete whose trigger inserts an orphan before coding the action" do
+      it "refuses the orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(SetNullOrderFixture::CASCADE + [
+            "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN INSERT INTO p VALUES (7, 99, 0); #{SetNullOrderFixture::DELETES}; END",
+            "DELETE FROM q WHERE id = 1",
+          ])
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::StatementPlan do
+  describe "#code_set_null_order" do
+    it "codes nothing for a SELECT step, so the action stays the newest program" do
+      SetNullOrderFixture.ids_after([
+        "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{SetNullOrderFixture::DELETES}; SELECT 1; END",
+        SetNullOrderFixture::INSERT_ORPHAN,
+      ]).should eq([1_i64, 2_i64, 5_i64])
+    end
+
+    context "at the boundary: an INSERT step into a table with no trigger" do
+      it "codes nothing either" do
+        SetNullOrderFixture.ids_after([
+          "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO log VALUES (1); END",
+          SetNullOrderFixture::INSERT_ORPHAN,
+        ]).should eq([1_i64, 2_i64, 5_i64])
+      end
+    end
+
+    context "just past the boundary: an INSERT step into a table with a trigger" do
+      it "codes that trigger, and the orphan is refused" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([
+            "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO log VALUES (1); END",
+            SetNullOrderFixture::LOG_AFTER_INSERT, SetNullOrderFixture::INSERT_ORPHAN,
+          ])
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::TriggerProgram do
+  describe "#compile" do
+    it "keeps the conflict policy it was compiled for" do
+      session = SetNullOrderFixture.session
+      (SetNullOrderFixture::BASE + [SetNullOrderFixture::BEFORE_INSERT_DELETES]).each { |sql| SetNullOrderFixture.run(session, sql) }
+      table = session.write_table("p") || raise "no table p"
+      program = Grant::SQLiteEngine::Query::TriggerProgram.new(table.list_of_triggers(session).first, table.trigger_target)
+      program.compile(session, Grant::SQLiteEngine::Query::ConflictAction::Replace)
+      program.override.should eq(Grant::SQLiteEngine::Query::ConflictAction::Replace)
+      program.list_of_steps.size.should eq(1)
+    end
+
+    context "at the boundary: a program compiled for the default policy" do
+      it "keeps Default, so each step uses its own" do
+        SetNullOrderFixture.ids_after([SetNullOrderFixture::BEFORE_INSERT_DELETES, SetNullOrderFixture::INSERT_ORPHAN]).size.should eq(3)
+      end
+    end
+
+    context "just past the boundary: the same trigger compiled for another policy is another program" do
+      it "lets the action's UPDATE code it again, and the orphan is refused" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([
+            "CREATE TRIGGER p_bu BEFORE UPDATE ON p BEGIN #{SetNullOrderFixture::DELETES}; END",
+            "UPDATE p SET parent = 77 WHERE id = 2",
+          ])
+        end
+      end
+    end
+  end
+
+  describe "#fire" do
+    it "runs each step at its own check site" do
+      SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_DELETE_THEN_INSERT, "INSERT INTO log VALUES (1)"]).should eq([1_i64, 2_i64, 6_i64])
+    end
+
+    context "at the boundary: the second step" do
+      it "is skipped after the first step's delete" do
+        SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_DELETE_THEN_INSERT, "INSERT INTO log VALUES (1)"]).last.should eq(6_i64)
+      end
+    end
+
+    context "just past the boundary: the first step" do
+      it "is checked, and the orphan is refused" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_INSERT_THEN_DELETE, "INSERT INTO log VALUES (1)"])
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::InsertPlan do
+  describe "#run" do
+    it "skips the statement's own check when its trigger codes the action" do
+      SetNullOrderFixture.ids_after([SetNullOrderFixture::BEFORE_INSERT_DELETES, SetNullOrderFixture::INSERT_ORPHAN]).should eq([1_i64, 2_i64, 5_i64])
+    end
+
+    context "at the boundary: a WHEN that is false still codes the program" do
+      it "accepts the orphan" do
+        SetNullOrderFixture.ids_after([
+          "CREATE TRIGGER p_bi BEFORE INSERT ON p WHEN 0 BEGIN #{SetNullOrderFixture::DELETES}; END",
+          SetNullOrderFixture::INSERT_ORPHAN,
+        ]).should eq([1_i64, 2_i64, 5_i64])
+      end
+    end
+
+    context "just past the boundary: no trigger codes the action" do
+      it "refuses the orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after([SetNullOrderFixture::INSERT_ORPHAN])
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::UpdatePlan do
+  describe "#run" do
+    it "skips the UPDATE's check when its column mask codes a trigger that codes the action" do
+      SetNullOrderFixture.ids_after([
+        "CREATE TRIGGER p_au AFTER UPDATE OF n ON p BEGIN #{SetNullOrderFixture::DELETES}; END",
+        "UPDATE p SET n = 3, parent = 77 WHERE id = 2",
+      ]).should eq([1_i64, 2_i64])
+    end
+
+    context "at the boundary: an UPDATE OR REPLACE whose REPLACE delete codes the action last" do
+      it "accepts the orphan parent" do
+        SetNullOrderFixture.ids_after([
+          "INSERT INTO p VALUES (3, NULL, 0), (4, 2, 0)",
+          "UPDATE OR REPLACE p SET id = CASE id WHEN 4 THEN 3 ELSE id END, parent = 77 WHERE id IN (2, 4)",
+        ]).should eq([1_i64, 2_i64, 3_i64])
+      end
+    end
+
+    context "just past the boundary: an UPDATE OR REPLACE that codes no REPLACE" do
+      it "refuses the orphan parent" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(["UPDATE OR REPLACE p SET parent = 9 WHERE id = 2"])
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::DeletePlan do
+  describe "#run" do
+    it "codes the action its rows' parents need, and the trigger body after it skips the check" do
+      SetNullOrderFixture.ids_after(SetNullOrderFixture::CASCADE + [
+        "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN #{SetNullOrderFixture::DELETES}; INSERT INTO p VALUES (7, 99, 0); END",
+        "DELETE FROM q WHERE id = 1",
+      ]).should eq([1_i64, 2_i64, 7_i64])
+    end
+
+    context "at the boundary: a DELETE of a parent with a child" do
+      it "sets the child's key to NULL and keeps it" do
+        SetNullOrderFixture.ids_after(["DELETE FROM p WHERE id = 1"]).should eq([2_i64])
+      end
+    end
+
+    context "just past the boundary: the trigger body inserts before it deletes" do
+      it "refuses the orphan" do
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
+          SetNullOrderFixture.ids_after(SetNullOrderFixture::CASCADE + [
+            "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN INSERT INTO p VALUES (7, 99, 0); #{SetNullOrderFixture::DELETES}; END",
+            "DELETE FROM q WHERE id = 1",
+          ])
+        end
+      end
+    end
+  end
+end

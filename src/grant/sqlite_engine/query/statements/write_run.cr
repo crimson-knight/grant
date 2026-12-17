@@ -100,7 +100,7 @@ module Grant::SQLiteEngine::Query
     # outcome, the rowid and the row as stored.
     #
     # *unchecked* is a foreign key whose new parent C does not look up for
-    # this statement's rows (`unchecked_after_replace`).
+    # this statement's rows (`unchecked_new_parent`).
     def insert_row(table : WriteTable, row : Array(Value), explicit_rowid : Value, override : ConflictAction,
                    upsert : UpsertPlan? = nil, unchecked : ForeignKeyRule? = nil) : {InsertResult, Int64?, Array(Value)}
       if triggers_fire?(table, SQL::TriggerEvent::Insert, before: true)
@@ -668,7 +668,8 @@ module Grant::SQLiteEngine::Query
           new_row[position] = values[index]
         end
       end
-      updated = update_row(table, target[0], target[1], new_row, explicit_rowid, ConflictAction::Abort, clause.list_of_positions)
+      updated = update_row(table, target[0], target[1], new_row, explicit_rowid, ConflictAction::Abort, clause.list_of_positions,
+        unchecked: unchecked_new_parent(table, upsert: true))
       return {InsertResult::Ignored, target[0], target[1], nil} unless updated
       {InsertResult::Upserted, updated[0], updated[1], nil}
     end
@@ -929,34 +930,6 @@ module Grant::SQLiteEngine::Query
       parent_positions.each_with_index.all? { |position, offset| WriteRun.same_value?(child_row[position], key[offset]) }
     end
 
-    # The foreign key whose new parent C does not look up for the rows of a
-    # statement that codes a REPLACE delete on *table*, or nil.
-    #
-    # isSetNullAction (fkey.c) skips the new-parent check when the newest
-    # trigger program the statement has coded is the foreign key's own SET
-    # NULL action. The REPLACE delete codes the ON DELETE action of every
-    # foreign key that names *table* (sqlite3FkActions, newest key first);
-    # its DELETE triggers were coded before them, for their column mask
-    # (sqlite3TriggerColmask). When the last program coded is a
-    # self-reference's SET NULL whose UPDATE codes no program of its own (no
-    # UPDATE trigger on the key's columns, no ON UPDATE action on them), C
-    # skips that key's check of every new row of the statement.
-    def unchecked_after_replace(table : WriteTable) : ForeignKeyRule?
-      return unless foreign_keys?
-      coded = referencing(table).select { |_, candidate, _| action_program?(candidate.on_delete) }
-      last = coded.last?
-      return unless last
-      child, rule, _ = last
-      return unless rule.on_delete == "SET NULL" && same_table?(child.name, table.name) && child.database.same?(table.database)
-      list_of_triggers = table.list_of_triggers(@session)
-      names = rule.list_of_child_positions.map { |position| table.list_of_columns[position].column_name }
-      return if list_of_triggers.any? { |trigger| trigger.event.update? && trigger.fires_for?(names) }
-      return if referencing(table).any? do |_, other, parent_positions|
-                  action_program?(other.on_update) && parent_positions.any? { |position| rule.list_of_child_positions.includes?(position) }
-                end
-      rule
-    end
-
     # fkActionTrigger makes a program for every action but NO ACTION, and
     # for RESTRICT only while foreign keys are not deferred.
     private def action_program?(action : String) : Bool
@@ -990,6 +963,8 @@ module Grant::SQLiteEngine::Query
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
         @nested += 1
+        site = WriteRun.action_site(rule, !new_row.nil?)
+        unchecked = unchecked_new_parent_at(site, child_table)
         begin
           children.each do |child_rowid, child_row|
             current = refreshed(child_table, child_rowid, child_row)
@@ -1001,16 +976,24 @@ module Grant::SQLiteEngine::Query
                 rule.list_of_child_positions.each_with_index do |position, offset|
                   updated[position] = changed_row[parent_positions[offset]]
                 end
-                update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, rule.list_of_child_positions)
+                with_check_site(site) do
+                  update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, rule.list_of_child_positions,
+                    unchecked: unchecked)
+                end
               else
-                delete_row(child_table, child_rowid, current, override: ConflictAction::Abort)
+                # The action's DELETE codes the child's triggers with
+                # OE_Default (sqlite3DeleteFrom), as any DELETE does.
+                with_check_site(site) { delete_row(child_table, child_rowid, current) }
               end
             when "SET NULL", "SET DEFAULT"
               updated = current.dup
               rule.list_of_child_positions.each do |position|
                 updated[position] = action == "SET NULL" ? nil : default_value(child_table, child_table.list_of_columns[position])
               end
-              update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, rule.list_of_child_positions)
+              with_check_site(site) do
+                update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, rule.list_of_child_positions,
+                  unchecked: unchecked)
+              end
             end
           end
         ensure
