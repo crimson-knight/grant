@@ -191,15 +191,17 @@ module SQLiteEngineWriteDriver
   #
   # With *wal*, both sides write in journal_mode=WAL, and every tenth
   # sequence is read by sqlite3 (integrity_check and a row count) while the
-  # engine still holds it open with frames in the WAL.
-  def self.run(count : Int32, seed : Int64, size : String = "regular", chunk : Int32 = 200, keep : String? = nil, wal : Bool = false) : Summary
+  # engine still holds it open with frames in the WAL. *first* is the
+  # number of the first sequence, so one sequence of a seed runs alone.
+  def self.run(count : Int32, seed : Int64, size : String = "regular", chunk : Int32 = 200, keep : String? = nil, wal : Bool = false,
+               first : Int32 = 0) : Summary
     failures = [] of String
     unexpected = [] of String
     operations = 0
     rows = 0
-    start = 0
-    while start < count
-      batch = Math.min(chunk, count - start)
+    start = first
+    while start < first + count
+      batch = Math.min(chunk, first + count - start)
       directory = Path[Dir.tempdir] / "grant-sqlite-engine-writes-#{Process.pid}-#{start}"
       Dir.mkdir_p(directory)
       ruby(["sequences", directory.to_s, "--count", batch.to_s, "--seed", seed.to_s, "--start", start.to_s, "--size", size, "--wal", wal ? "1" : "0"])

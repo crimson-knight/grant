@@ -167,9 +167,67 @@ module JournalSpill
   end
 
   # Runs *script* (statements, each with the result code it must give) on
+  # *engine* against a fresh database at *name* and returns its path. C
+  # runs with secure_delete off, its own build's default (the build macOS
+  # ships turns it on, which zeroes freed bytes).
+  def self.file_after(engine : Symbol, name : String, script : Array({String, Int32})) : String
+    path = fresh_database(name, INDEXED_ROWS % 1500)
+    database = open(engine, path)
+    run(database, "PRAGMA secure_delete = 0") if engine == :libsqlite3
+    script.each do |sql, expected|
+      code = database.exec(sql)
+      raise "#{engine}: #{sql[0, 120]} gave #{code} (#{database.error_message}), not #{expected}" unless code == expected
+    end
+    database.close
+    path
+  end
+
+  # The 4,096-byte pages of *bytes* that differ from *c_bytes*, by number,
+  # leaving out the header's writer fields (bytes 92 to 99) and the pages
+  # in *list_of_skipped*.
+  def self.differing_pages(bytes : Bytes, c_bytes : Bytes, list_of_skipped : Array(UInt32) = [] of UInt32) : Array(UInt32)
+    return [0_u32] unless bytes.size == c_bytes.size
+    bytes = bytes.dup
+    (92...100).each { |offset| bytes[offset] = c_bytes[offset] }
+    (1_u32..(c_bytes.size // 4096).to_u32).reject do |number|
+      start = (number - 1) * 4096
+      list_of_skipped.includes?(number) || bytes[start, 4096] == c_bytes[start, 4096]
+    end
+  end
+
+  # The freelist's leaf pages (fileformat2.html §1.5), trunk by trunk.
+  def self.freelist_leaves(bytes : Bytes) : Array(UInt32)
+    list = [] of UInt32
+    trunk = IO::ByteFormat::BigEndian.decode(UInt32, bytes[32, 4])
+    while trunk != 0
+      page = bytes[(trunk - 1) * 4096, 4096]
+      count = IO::ByteFormat::BigEndian.decode(UInt32, page[4, 4])
+      count.times { |slot| list << IO::ByteFormat::BigEndian.decode(UInt32, page[8 + slot * 4, 4]) }
+      trunk = IO::ByteFormat::BigEndian.decode(UInt32, page[0, 4])
+    end
+    list
+  end
+
+  # The script of the savepoint case below: inserts and updates, a
+  # savepoint rolled back to, an UPDATE that fails at its last row, and a
+  # DELETE of a third of the rows once the savepoint is released.
+  def self.savepoint_script(pragmas : Array(String)) : Array({String, Int32})
+    script = pragmas.map { |sql| {sql, 0} } + [{"BEGIN", 0}]
+    indexed_statements(60, 1500).each { |sql| script << {sql, 0} }
+    script << {"SAVEPOINT inner_work", 0}
+    indexed_statements(120, 1500)[60..].each { |sql| script << {sql, 0} }
+    script << {"ROLLBACK TO inner_work", 0}
+    script << {"UPDATE entries SET payload = hex(zeroblob(150)) || (id + 100000) WHERE id <= 400", 0}
+    # Fails at its last row (a duplicate payload).
+    script << {"UPDATE entries SET payload = CASE WHEN id = 1400 THEN hex(zeroblob(150)) || 100001 ELSE hex(zeroblob(150)) || (id + 200000) END WHERE id > 450", 19}
+    script << {"RELEASE inner_work", 0}
+    script << {"DELETE FROM entries WHERE id % 3 = 0", 0}
+    script << {"COMMIT", 0}
+  end
+
+  # Runs *script* (statements, each with the result code it must give) on
   # *engine* against a fresh database and returns the rows and
-  # integrity_check afterward. (The page and freelist counts are left out:
-  # after this script they differ from C's with no spill at all.)
+  # integrity_check afterward.
   def self.rows_after(engine : Symbol, script : Array({String, Int32})) : String
     path = fresh_database("rows_#{engine}.db", INDEXED_ROWS % 1500)
     database = open(engine, path)
@@ -374,21 +432,32 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
   end
 
   it "gives C's rows after a savepoint and a failed statement are rolled back over spilled pages" do
-    script = [
-      {"PRAGMA cache_size=10", 0}, {"PRAGMA cache_spill=1", 0}, {"BEGIN", 0},
-    ] of {String, Int32}
-    JournalSpill.indexed_statements(60, 1500).each { |sql| script << {sql, 0} }
-    script << {"SAVEPOINT inner_work", 0}
-    JournalSpill.indexed_statements(120, 1500)[60..].each { |sql| script << {sql, 0} }
-    script << {"ROLLBACK TO inner_work", 0}
-    script << {"UPDATE entries SET payload = hex(zeroblob(150)) || (id + 100000) WHERE id <= 400", 0}
-    # Fails at its last row (a duplicate payload), after many spills.
-    script << {"UPDATE entries SET payload = CASE WHEN id = 1400 THEN hex(zeroblob(150)) || 100001 ELSE hex(zeroblob(150)) || (id + 200000) END WHERE id > 450", 19}
-    script << {"RELEASE inner_work", 0}
-    script << {"DELETE FROM entries WHERE id % 3 = 0", 0}
-    script << {"COMMIT", 0}
+    script = JournalSpill.savepoint_script(["PRAGMA cache_size=10", "PRAGMA cache_spill=1"])
     engine = JournalSpill.rows_after(:grant, script)
     JournalSpill.first_difference(engine.lines, JournalSpill.rows_after(:libsqlite3, script).lines).should be_nil
     engine.lines.last.should eq("ok")
+  end
+
+  # #160: the index entry goes in before its row, a freelist leaf is taken
+  # where C takes it and keeps the bytes C keeps, and a page freed outside
+  # any savepoint or statement journal is left unwritten, as C leaves it.
+  it "leaves C's bytes on every page after the savepoint script without spills" do
+    script = JournalSpill.savepoint_script([] of String)
+    bytes = JournalSpill.read(JournalSpill.file_after(:grant, "pages_grant.db", script))
+    c_bytes = JournalSpill.read(JournalSpill.file_after(:libsqlite3, "pages_c.db", script))
+    {28, 36}.each { |offset| bytes[offset, 4].should eq(c_bytes[offset, 4]) } # page_count and freelist_count
+    JournalSpill.differing_pages(bytes, c_bytes).should be_empty
+  end
+
+  # With spills, every page but the freelist's leaves (none of which
+  # dbstat lists) holds C's bytes.
+  it "leaves C's page and freelist counts and C's bytes on every b-tree page after the savepoint script with spills" do
+    script = JournalSpill.savepoint_script(["PRAGMA cache_size=10", "PRAGMA cache_spill=1"])
+    bytes = JournalSpill.read(JournalSpill.file_after(:grant, "spilled_pages_grant.db", script))
+    c_bytes = JournalSpill.read(JournalSpill.file_after(:libsqlite3, "spilled_pages_c.db", script))
+    {28, 32, 36}.each { |offset| bytes[offset, 4].should eq(c_bytes[offset, 4]) } # page_count, first trunk, freelist_count
+    list_of_leaves = JournalSpill.freelist_leaves(c_bytes)
+    JournalSpill.freelist_leaves(bytes).should eq(list_of_leaves)
+    JournalSpill.differing_pages(bytes, c_bytes, list_of_leaves).should be_empty
   end
 end

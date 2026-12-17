@@ -159,6 +159,7 @@ module Grant::SQLiteEngine
         end
         check_new_name(name)
         check_table(definition)
+        @pager.set_unset_schema_format(text_encoding)
         writer = btree_writer
         root = writer.create_tree(table: !definition.without_rowid?)
         insert_schema_row(writer, "table", name, name, root, statement.stored_sql)
@@ -596,10 +597,12 @@ module Grant::SQLiteEngine
         end
         layout.list_of_indexes.each_with_index { |index, position| check_unique(writer, index, layout.table_name, entries[position]) }
       end
+      # The index entries go in before the row (sqlite3CompleteInsertion);
+      # with indexes the rowid was checked above, so the row goes in.
+      layout.list_of_indexes.each_with_index { |index, position| writer.index_insert(index.entry.root_page, entries[position], index.comparator) }
       unless writer.table_insert_new(layout.entry.root_page, rowid, record)
         raise ConstraintViolation.new(ConstraintViolation::Kind::PrimaryKey, "#{layout.table_name}.#{key_name}")
       end
-      layout.list_of_indexes.each_with_index { |index, position| writer.index_insert(index.entry.root_page, entries[position], index.comparator) }
       record_sequence(writer, layout.table_name, rowid) if update_sequence && definition.autoincrement?
       rowid
     end
