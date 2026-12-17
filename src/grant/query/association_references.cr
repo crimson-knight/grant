@@ -50,7 +50,7 @@ class Grant::Query::Builder(Model)
     list_of_requests.each do |request|
       if request.is_a?(Symbol)
         names << request
-      else
+      elsif request.is_a?(Hash)
         request.each_key { |name| names << name }
       end
     end
