@@ -81,14 +81,16 @@ module Grant::SQLiteEngine
       # Apple's build: PRAGMA cache_spill reads 20000 on a new connection at
       # page sizes 1,024, 4,096 and 65,536 alike, so its szSpill starts at
       # 20,000 pages (no compile option names it).
-      DEFAULT_CACHE_SPILL_PAGES = 20_000_i64
+      DEFAULT_CACHE_SPILL_PAGES    = 20_000_i64
+      DEFAULT_CHECKPOINT_FULLFSYNC = true
     {% else %}
       # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h (Ubuntu 24.04's
       # libsqlite3 3.45.1 too): 2,000 KiB of pages.
       DEFAULT_CACHE_SIZE = -2_000_i64
       # sqlite3PcacheOpen in upstream pcache.c sets szSpill = 1, so the cache
       # spills as soon as pcache1 refuses a page.
-      DEFAULT_CACHE_SPILL_PAGES = 1_i64
+      DEFAULT_CACHE_SPILL_PAGES    = 1_i64
+      DEFAULT_CHECKPOINT_FULLFSYNC = false
     {% end %}
     # PRAGMA synchronous: FULL (sync at every commit) by default, as C's
     # default build.
@@ -96,8 +98,12 @@ module Grant::SQLiteEngine
     # PRAGMA fullfsync: every sync is a `SyncMode::Full` one.
     getter? fullfsync = false
     # PRAGMA checkpoint_fullfsync: the syncs of a checkpoint are
-    # `SyncMode::Full` ones. fullfsync turns them on as well.
-    getter? checkpoint_fullfsync = false
+    # `SyncMode::Full` ones. fullfsync turns them on as well. On by default
+    # on macOS, as Apple's /usr/lib/libsqlite3.dylib is built
+    # (DEFAULT_CKPTFULLFSYNC in its PRAGMA compile_options), so a
+    # checkpoint there pushes the database to the disk itself before the
+    # WAL starts over; off elsewhere, as upstream's default build.
+    getter? checkpoint_fullfsync = DEFAULT_CHECKPOINT_FULLFSYNC
     # PRAGMA wal_autocheckpoint; 0 or less turns it off.
     property wal_autocheckpoint : Int32 = DEFAULT_WAL_AUTOCHECKPOINT
     # How long a checkpoint or `Database#transaction` waits for another

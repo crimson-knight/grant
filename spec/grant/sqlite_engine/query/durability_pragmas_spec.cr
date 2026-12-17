@@ -45,6 +45,22 @@ private module DurabilityDifferential
     end
   end
 
+  # Apple's build marks its source id with "apl".
+  class_getter? linked_to_apple_build : Bool do
+    outcomes(Engine::LibSQLite3Engine.new, ":memory:", ["SELECT sqlite_source_id()"]).first.includes?("apl\"]]")
+  end
+
+  # True when the linked C library is the build this platform ships, whose
+  # checkpoint_fullfsync default the engine takes: Apple's on macOS (on), an
+  # upstream one elsewhere (off).
+  def self.platform_build? : Bool
+    {% if flag?(:darwin) %}
+      linked_to_apple_build?
+    {% else %}
+      !linked_to_apple_build?
+    {% end %}
+  end
+
   def self.differences(list_of_statements : Array(String)) : Array(String)
     directory = File.tempname("durability-pragmas")
     Dir.mkdir_p(directory)
@@ -115,7 +131,14 @@ private class CountedConnection
   # A table made and filled in rollback-journal mode, then in WAL mode two
   # commits, a TRUNCATE checkpoint, the commit that starts the WAL over,
   # and the close that checkpoints it; the syncs of all of it.
+  # Both flags start off, as upstream's build has them, whatever this
+  # platform's default; *pragmas* then sets what the example needs.
   def self.list_of_sync_lines(pragmas : String) : Array(String)
+    list_of_sync_lines_from_defaults("PRAGMA checkpoint_fullfsync=OFF; #{pragmas}")
+  end
+
+  # The same run from a new connection's own defaults.
+  def self.list_of_sync_lines_from_defaults(pragmas : String) : Array(String)
     connection = new
     connection.run("pragma", pragmas)
     connection.run("journal commit", "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
@@ -130,8 +153,44 @@ private class CountedConnection
   end
 end
 
+describe Grant::SQLiteEngine::Pager do
+  describe "#checkpoint_fullfsync?" do
+    it "starts as the C library this platform ships starts it: on on macOS, off elsewhere" do
+      DurabilityDifferential.outcomes(Grant::SQLite3::Engine::GrantEngine.new, ":memory:", ["PRAGMA checkpoint_fullfsync", "PRAGMA fullfsync"]).should eq([
+        %(PRAGMA checkpoint_fullfsync => code=101  ["checkpoint_fullfsync"] [["i:#{{{ flag?(:darwin) ? 1 : 0 }}}"]]),
+        %(PRAGMA fullfsync => code=101  ["fullfsync"] [["i:0"]]),
+      ])
+      if DurabilityDifferential.platform_build?
+        DurabilityDifferential.differences(["PRAGMA checkpoint_fullfsync", "SELECT * FROM pragma_checkpoint_fullfsync"]).should be_empty
+      end
+    end
+
+    context "at the boundary" do
+      it "syncs a new connection's checkpoints as this platform's default has it" do
+        lines = CountedConnection.list_of_sync_lines_from_defaults("PRAGMA synchronous=FULL")
+        {% if flag?(:darwin) %}
+          lines.should eq(CountedConnection.list_of_sync_lines("PRAGMA synchronous=FULL; PRAGMA checkpoint_fullfsync=ON"))
+          lines.select(&.starts_with?("checkpoint ")).should eq(["checkpoint wal full", "checkpoint database full"])
+        {% else %}
+          lines.should eq(CountedConnection.list_of_sync_lines("PRAGMA synchronous=FULL"))
+        {% end %}
+        lines.size.should eq(18)
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps every sync a normal one once checkpoint_fullfsync is turned off" do
+        lines = CountedConnection.list_of_sync_lines_from_defaults("PRAGMA synchronous=FULL; PRAGMA checkpoint_fullfsync=OFF")
+        lines.select(&.ends_with?(" full")).should be_empty
+        lines.size.should eq(18)
+      end
+    end
+  end
+end
+
 describe "Grant::SQLiteEngine PRAGMA fullfsync and checkpoint_fullfsync" do
   it "reads, sets and lists both flags as C does" do
+    pending!("compares the defaults of the C library this platform ships") unless DurabilityDifferential.platform_build?
     list_of_statements = [
       "PRAGMA fullfsync", "PRAGMA checkpoint_fullfsync", "SELECT * FROM pragma_fullfsync",
       "SELECT * FROM pragma_checkpoint_fullfsync", "PRAGMA fullfsync=ON", "PRAGMA fullfsync",
@@ -167,12 +226,17 @@ describe "Grant::SQLiteEngine PRAGMA fullfsync and checkpoint_fullfsync" do
   end
 
   it "matches C over 4,000 seeded random statements in 200 connections" do
+    # Apple's build also turns synchronous down to NORMAL in WAL mode
+    # (DEFAULT_WAL_SYNCHRONOUS=1), where upstream's keeps FULL, as the
+    # engine does; each connection starts both flags off, as upstream's
+    # build has them.
+    pending!("compares with an upstream build of C SQLite") if DurabilityDifferential.linked_to_apple_build?
     random = Random.new(20261124)
     list_of_differences = [] of String
     statement_count = 0
     200.times do
-      list_of_statements = Array.new(20) { DurabilityDifferential.random_statement(random) }
-      statement_count += list_of_statements.size
+      list_of_statements = ["PRAGMA checkpoint_fullfsync=OFF"] + Array.new(20) { DurabilityDifferential.random_statement(random) }
+      statement_count += list_of_statements.size - 1
       list_of_differences.concat(DurabilityDifferential.differences(list_of_statements))
     end
     STDOUT.puts "\n  durability PRAGMA differential: #{statement_count} statements, seed 20261124, #{list_of_differences.size} differences"

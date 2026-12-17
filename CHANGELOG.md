@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #232: on macOS, Grant's SQLite engine now starts each connection with
+  `PRAGMA checkpoint_fullfsync` on, as Apple's libsqlite3 does
+  (`DEFAULT_CKPTFULLFSYNC`). A checkpoint then flushes the database file
+  with `F_FULLFSYNC` before the WAL starts over. Elsewhere the default stays
+  off, as in upstream SQLite. To keep the old behavior on macOS, run
+  `PRAGMA checkpoint_fullfsync = OFF`.
+
 ## 0.32.0 (2026-12-16)
 
 Grant 0.32.0 orders migration versions by the moment they name (#213), fixes
