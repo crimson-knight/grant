@@ -441,6 +441,11 @@ describe "VACUUM INTO" do
   end
 
   it "reports the same code and message as C for each refusal" do
+    # macOS's build refuses any file that exists, an empty or one-byte one
+    # too, as "output file already exists"; the reference reads the file
+    # first (a two-byte one is "file is not a database") and writes over an
+    # empty one.
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("matching C's VACUUM INTO refusals")) unless SQLiteEngineReferenceLibrary.linked?
     list_of_outcomes = BackupDifferential::ENGINES.map do |_label, engine|
       results = [] of String
       BackupDifferential.in_directory("vacuum-into-spec") do |directory|
@@ -453,11 +458,8 @@ describe "VACUUM INTO" do
         one_byte_path = File.join(directory, "one-byte.db")
         File.write(one_byte_path, "x")
         File.write(taken_path, "xy")
-        # A two-byte file that is no database: the reference build refuses
-        # it as "file is not a database" when ATTACH reads it, and macOS's
-        # build as "output file already exists" before reading it.
-        list_of_statements = SQLiteEngineReferenceLibrary.linked? ? ["VACUUM INTO '#{taken_path}'"] : [] of String
-        list_of_statements.concat([
+        list_of_statements = [
+          "VACUUM INTO '#{taken_path}'",
           "VACUUM INTO '#{empty_path}'",
           "VACUUM INTO '#{one_byte_path}'",
           "VACUUM INTO '#{empty_path}'",
@@ -475,7 +477,7 @@ describe "VACUUM INTO" do
           "VACUUM",
           "VACUUM main",
           "SELECT count(*) FROM posts",
-        ])
+        ]
         list_of_statements.each do |sql|
           results << "#{sql} => #{BackupDifferential.outcome(database, sql)}".gsub(directory, "DIR")
         end
