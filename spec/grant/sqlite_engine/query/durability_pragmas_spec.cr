@@ -188,6 +188,70 @@ describe Grant::SQLiteEngine::Pager do
   end
 end
 
+# A session on a database of its own, in memory behind the counting file
+# system, for the module's own methods.
+private def durability_session : Grant::SQLiteEngine::Query::Session
+  database = Grant::SQLiteEngine::Database.open("session.db", read_write: true, file_system: SQLiteEngineCountingFileSystem.new)
+  Grant::SQLiteEngine::Query::Session.new(database)
+end
+
+describe Grant::SQLiteEngine::Query::DurabilityPragmas do
+  platform_default = {{ flag?(:darwin) ? 1_i64 : 0_i64 }}
+  name = Grant::SQLiteEngine::Query::DurabilityPragmas::CHECKPOINT_FULLFSYNC
+
+  describe ".rows" do
+    it "reads checkpoint_fullfsync as the platform default before the session sets it" do
+      Grant::SQLiteEngine::Query::DurabilityPragmas.rows(durability_session, name, nil).should eq([[platform_default]])
+    end
+
+    context "at the boundary" do
+      it "keeps the default once the session sets only fullfsync" do
+        session = durability_session
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, "fullfsync", "1").should be_empty
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, nil).should eq([[platform_default]])
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, "fullfsync", nil).should eq([[1_i64]])
+      end
+    end
+
+    context "just past the boundary" do
+      it "reads the session's own setting once it sets checkpoint_fullfsync" do
+        session = durability_session
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, platform_default == 1 ? "0" : "1")
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, nil).should_not eq([[platform_default]])
+      end
+    end
+  end
+
+  describe ".share_with" do
+    it "hands a pager the platform default the session has not changed" do
+      session = durability_session
+      pager = session.database.pager
+      pager.checkpoint_fullfsync = platform_default == 0
+      Grant::SQLiteEngine::Query::DurabilityPragmas.share_with(session, pager)
+      pager.checkpoint_fullfsync?.should eq(platform_default == 1)
+      pager.fullfsync?.should be_false
+    end
+
+    context "at the boundary" do
+      it "keeps the default after the session sets fullfsync off" do
+        session = durability_session
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, "fullfsync", "off")
+        Grant::SQLiteEngine::Query::DurabilityPragmas.share_with(session, session.database.pager)
+        session.database.pager.checkpoint_fullfsync?.should eq(platform_default == 1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "hands over the session's checkpoint_fullfsync once it is set" do
+        session = durability_session
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, "off")
+        Grant::SQLiteEngine::Query::DurabilityPragmas.share_with(session, session.database.pager)
+        session.database.pager.checkpoint_fullfsync?.should be_false
+      end
+    end
+  end
+end
+
 describe "Grant::SQLiteEngine PRAGMA fullfsync and checkpoint_fullfsync" do
   it "reads, sets and lists both flags as C does" do
     pending!("compares the defaults of the C library this platform ships") unless DurabilityDifferential.platform_build?
