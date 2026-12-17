@@ -24,7 +24,7 @@ class InChunkCeilingItem < Grant::Base
   column title : String?
 end
 
-private CEILING_ERROR = "This chunked IN read needs one database statement and exceeds the adapter limit of #{InChunkCeilingParent.adapter.bulk_bind_limit} binds"
+private CEILING_ERROR = "This chunked IN statement needs one database statement and exceeds the adapter limit of #{InChunkCeilingParent.adapter.bulk_bind_limit} binds"
 
 # The bind ceiling of the adapter the specs run on.
 private def bind_ceiling : Int32
@@ -203,12 +203,19 @@ describe Grant::Query::Builder do
       InChunkCeilingParent.all.map(&.code).should eq(["k1"])
     end
 
+    it "deletes the rows an OR branch matches once, beside the partitions" do
+      seed_parents(4)
+      query = InChunkCeilingParent.where(code: ["k0", "k1", "none"]).in_chunks(of: 1_u32).or!(:score, :eq, 40_i64)
+      query.delete_all.should eq(3_i64)
+      InChunkCeilingParent.all.map(&.code).should eq(["k2"])
+    end
+
     # A partitioned DELETE has no bind ceiling; its limit is the window: a
     # chunked delete cannot keep a LIMIT or OFFSET.
-    context "at the boundary of a chunked delete's window: none" do
-      it "deletes every matching row" do
+    context "at the boundary of a chunked delete's window: neither LIMIT nor OFFSET" do
+      it "deletes every matching row, with the limit and offset cleared" do
         seed_parents(3)
-        InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).limit(nil).delete_all.should eq(3_i64)
+        InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).limit(1).offset(1).limit(nil).offset(nil).delete_all.should eq(3_i64)
       end
     end
 
@@ -217,6 +224,16 @@ describe Grant::Query::Builder do
         seed_parents(3)
         expect_raises(ArgumentError, "Bulk writes with a chunked IN list cannot preserve limit or offset") do
           InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).limit(1).delete_all
+        end
+        InChunkCeilingParent.count.should eq(3_i64)
+      end
+    end
+
+    context "just past the boundary of a chunked delete's window: an offset" do
+      it "raises ArgumentError and deletes no row" do
+        seed_parents(3)
+        expect_raises(ArgumentError, "Bulk writes with a chunked IN list cannot preserve limit or offset") do
+          InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).offset(1).delete_all
         end
         InChunkCeilingParent.count.should eq(3_i64)
       end

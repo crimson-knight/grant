@@ -290,7 +290,7 @@ class Grant::Query::Builder(Model)
 
   private def check_chunk_binds(count : UInt32, maximum : UInt32) : Nil
     if count > maximum
-      raise ArgumentError.new("This chunked IN read needs one database statement and exceeds the adapter limit of #{maximum} binds")
+      raise ArgumentError.new("This chunked IN statement needs one database statement and exceeds the adapter limit of #{maximum} binds")
     end
   end
 

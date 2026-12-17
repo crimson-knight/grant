@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- #212 covers each chunked IN caller at the adapter's bind ceiling and one
+  past it. `delete_all` over a text, UUID or other non-integer key list
+  larger than the ceiling deletes again, one statement per partition, as it
+  did before 0.32.0. `update_all` counts its `SET` values toward the
+  ceiling, so it raises `ArgumentError` instead of sending the database more
+  binds than it accepts. The ceiling error now reads "This chunked IN
+  statement needs one database statement and exceeds ...".
+
+### Upgrading (#212)
+
+- `in_chunks(of : Int64)`, released in 0.32.0 and called by no caller, is
+  removed; `in_chunks(of:)` takes a `UInt32` or an `Int32`. Convert an
+  `Int64` size with `to_u32` after checking it is 1 through 2,147,483,647.
+- Since 0.32.0, `or!` and `not!` raise `ArgumentError` for an unsupported
+  operator, where 0.31.3 raised a plain `Exception`. A `rescue ArgumentError`
+  now catches it; a `rescue Exception` still does.
+
+## 0.32.0 (2026-12-16)
+
+Grant 0.32.0 orders migration versions by the moment they name (#213), fixes
+ordered and projected chunked IN reads (#207), and moves to crystal-db 0.15.0
+(#196) and Mica 0.10.4. A Micrate `.sql` migration file whose version is not
+14 or 17 digits now raises, so this is a minor release. Read "Upgrading"
+below.
+
 - #213 orders migration versions by the moment they name. A 14-digit version
   (`YYYYMMDDHHMMSS`) reads as its second with `000` milliseconds, so it
   compares by time with a 17-digit version (`YYYYMMDDHHMMSSmmm`). `migrate`,
@@ -9,35 +34,15 @@
   report, the schema loader and the structure dump all use this order. Stored
   versions keep their value. New: `Grant::Schema.version_with_milliseconds`
   and `Grant::Schema.latest_version`.
-
-### Upgrading (#213)
-
-A Micrate `.sql` migration file whose version is not 14 or 17 digits (for
-example `001_init.sql`) now raises `Grant::Schema::InvalidMigration`; rename it
-to a 14-digit timestamp before it runs. Two files naming the same moment raise
-the same error. Crystal migration classes keep any `migration_version`.
-
-- #212 covers each chunked IN caller at the adapter's bind ceiling and one
-  past it. `delete_all` over a text, UUID or other non-integer key list
-  larger than the ceiling deletes again, one statement per partition, as it
-  did before #207. `update_all` counts its `SET` values toward the ceiling,
-  so it raises `ArgumentError` instead of sending the database more binds
-  than it accepts. The unused `in_chunks(of : Int64)` overload is removed.
-
-### Upgrading (#207, #212)
-
-- `in_chunks(of:)` takes a `UInt32` or an `Int32`. Convert an `Int64` size
-  with `to_u32` after checking it is 1 through 2,147,483,647.
-- `or!` and `not!` raise `ArgumentError` for an
-  unsupported operator, where they raised a plain `Exception` before. A
-  `rescue ArgumentError` now catches it; a `rescue Exception` still does.
-
 - #207 fixes ordered and projected chunked IN reads. Offset and limit now
   refer to the merged page. When grouping, collation or duplicate elimination
   requires the database, Grant combines bounded IN predicates in one statement
   and rejects a bind total beyond the adapter ceiling. The global size must be
   positive when used. `in_chunks(of:)` uses `UInt32` and accepts signed
   inputs within 1 through 2,147,483,647. See [large tables](docs/large_tables.md#4-large-in-list-chunking).
+- #203 shares more of the code behind generated setters, queries and writes
+  across models, so an app that uses Grant compiles in less time and memory.
+  The model API is unchanged.
 
 Grant moves to crystal-db 0.15.0 (#196).
 
@@ -56,11 +61,47 @@ Grant moves to crystal-db 0.15.0 (#196).
 - Development dependency crystal-mysql moves to 0.22.0, which implements the
   same three methods for MySQL and MariaDB.
 
+Grant moves to Mica 0.10.4, as Grant 0.31.3 did.
+
+- `mica` moves from 0.10.3 to 0.10.4. Mica 0.10.4 lets `crystal docs` build
+  for every program that requires `mica/hpack`, so an app that uses Grant and
+  Amber can generate its API docs again, and it adds two HTTP/2 APIs that
+  Grant does not use. See the
+  [Mica 0.10.4 release notes](https://github.com/amberframework/mica/releases/tag/v0.10.4).
+
 ### Upgrading
+
+Run `minecart update grant`.
+
+A Micrate `.sql` migration file whose version is not 14 or 17 digits (for
+example `001_init.sql`) now raises `Grant::Schema::InvalidMigration`; rename it
+to a 14-digit timestamp before it runs. Two files naming the same moment raise
+the same error. Crystal migration classes keep any `migration_version`.
 
 An app that pins crystal-db itself moves that pin to 0.15.0. A MySQL app moves
 to crystal-mysql 0.22.0 in the same step; crystal-mysql 0.21.1 asks for
-crystal-db 0.14.
+crystal-db 0.14. An app that pins Mica itself moves that pin to 0.10.4.
+
+Minimum Crystal: 1.19.0
+
+## 0.31.3 (2026-12-13)
+
+Grant 0.31.3 moves to Mica 0.10.4. Grant's own code and API are unchanged.
+It is cut from 0.31.2, so it carries none of the changes on `main` since then
+(crystal-db 0.15 among them).
+
+- `mica` moves from 0.10.3 to 0.10.4. Mica 0.10.4 lets `crystal docs` build
+  for every program that requires `mica/hpack`, so an app that uses Grant and
+  Amber can generate its API docs again, and it adds two HTTP/2 APIs that
+  Grant does not use. See the
+  [Mica 0.10.4 release notes](https://github.com/amberframework/mica/releases/tag/v0.10.4).
+
+### Upgrading
+
+Run `minecart update grant`. An app that pins Mica itself moves that pin to
+0.10.4.
+
+Minimum Crystal: 1.19.0
 
 ## 0.31.2 (2026-12-09)
 
