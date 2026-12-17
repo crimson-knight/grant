@@ -106,6 +106,20 @@ describe "Cross-shard join detection" do
     expect_raises(Grant::Sharding::CrossShardJoinError) { S02JoinAuthor.eager_load(:notes) }
   end
 
+  it "checks placement before recording another eager join on a merged relation" do
+    eager = S02JoinAuthor.eager_load(:posts)
+    merged = S02JoinAuthor.all.merge(eager)
+    merged.join_clauses.size.should eq(1)
+    before = merged.to_sql
+    expect_raises(Grant::Sharding::CrossShardJoinError, /S02JoinRating does not share the shard key/) do
+      merged.eager_load!(:ratings)
+    end
+    merged.to_sql.should eq(before)
+    merged.eager_load_associations.should eq(eager.eager_load_associations)
+    merged.unscope(:eager_load).join_clauses.should be_empty
+    eager.join_clauses.size.should eq(1)
+  end
+
   it "refuses a join to a table it cannot place" do
     expect_raises(Grant::Sharding::CrossShardJoinError, /placement is unknown/) do
       S02JoinAuthor.joins("s02_join_elsewhere", on: "s02_join_elsewhere.author_id = s02_join_authors.id")

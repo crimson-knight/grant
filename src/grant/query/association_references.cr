@@ -9,6 +9,7 @@ class Grant::Query::Builder(Model)
   # Joins the tables of included associations that the WHERE conditions refer
   # to (so `includes` behaves as `eager_load` there), and returns, for each
   # association loaded through a join, the conditions that mention only its table.
+  # collar: none, Builder#select calls select_single via the index hint block. Its filtered includes cases are in w6_unscope_all_components_spec.cr.
   protected def association_restrictions : Hash(Symbol, Array(WhereField))
     restrictions = {} of Symbol => Array(WhereField)
     return restrictions if @includes_associations.empty? && @eager_load_associations.empty?
@@ -18,26 +19,42 @@ class Grant::Query::Builder(Model)
     # OR chain would change meaning on the association query and drop rows the
     # join matched. With an OR present the association loads all its rows.
     replayable = @where_fields.each_with_index.none? { |field, index| index > 0 && field[:join] == :or }
-    (@includes_associations + @eager_load_associations).each do |spec|
-      names = case spec
-              when Symbol then [spec]
-              when Hash   then spec.keys
-              else             [] of Symbol
-              end
-      names.each do |name|
-        next if restrictions.has_key?(name)
-        reflection = Grant::AssociationRegistry.reflection(Model.name, name.to_s)
-        next unless reflection
-        next if reflection.polymorphic? || reflection.through?
-        target_table = reflection.klass.table_name
-        joined = @eager_load_associations.any? { |eager| eager == name || (eager.is_a?(Hash) && eager.has_key?(name)) }
-        next unless joined || referenced.includes?(target_table)
+    included = requested_association_names(@includes_associations)
+    eager = requested_association_names(@eager_load_associations)
+    (included | eager).each do |name|
+      reflection = Grant::AssociationRegistry.reflection(Model.name, name.to_s)
+      next unless reflection
+      next if reflection.polymorphic? || reflection.through?
+      target_table = reflection.klass.table_name
+      filtered = included.includes?(name) && referenced.includes?(target_table)
+      next unless filtered || eager.includes?(name)
 
-        add_eager_load_join(name) unless @join_clauses.any? { |clause| clause[:table] == target_table }
-        restrictions[name] = replayable ? where_fields_for_table(target_table) : [] of WhereField
-      end
+      ensure_association_join(name, target_table, filtered)
+      restrictions[name] = replayable ? where_fields_for_table(target_table) : [] of WhereField
     end
     restrictions
+  end
+
+  # A filtered include still needs its join after eager loading leaves.
+  # collar: none, Builder#select reaches this through the index hint block. See the filtered includes cases in w6_unscope_all_components_spec.cr.
+  private def ensure_association_join(association : Symbol, target_table : String, filtered : Bool) : Nil
+    present = @join_clauses.any? { |clause| clause[:table] == target_table }
+    if !present || (filtered && notes.eager_load_joins.any? { |clause| clause[:table] == target_table })
+      add_eager_load_join(association, eager: !filtered)
+    end
+  end
+
+  # collar: none, Builder#select reaches these names via select_single in the index hint block. See w6_unscope_all_components_spec.cr.
+  private def requested_association_names(list_of_requests : Array(Grant::Includes)) : Set(Symbol)
+    names = Set(Symbol).new
+    list_of_requests.each do |request|
+      if request.is_a?(Symbol)
+        names << request
+      else
+        request.each_key { |name| names << name }
+      end
+    end
+    names
   end
 
   @[TypeOnce]

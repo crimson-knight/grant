@@ -221,7 +221,7 @@ module Grant::Query::JoinSupport
   # `{posts: [:comments, {likes: :user}]}` depth first, so each level joins from
   # the model the previous level reached. A table reached twice is aliased.
   # With *include_existing*, returns reused steps in the same path order.
-  def self.resolve_nested(owner : Grant::Base.class, spec, type : Symbol, existing : Array(Clause) = [] of Clause, root_table : String = owner.table_name, *, include_existing : Bool = false) : Array(Clause)
+  def self.resolve_nested(owner : Grant::Base.class, spec : Symbol | Array | Hash | NamedTuple, type : Symbol, existing : Array(Clause) = [] of Clause, root_table : String = owner.table_name, *, include_existing : Bool = false) : Array(Clause)
     collector = Collector.new(root_table, existing, include_existing)
     collector.nested(owner, spec, type, owner.table_name)
     collector.added
@@ -241,15 +241,24 @@ class Grant::Query::Builder(Model)
   # requested through two paths (`joins(:posts).joins(posts: :comments)`) is
   # joined once.
   @[TypeOnce]
-  protected def add_join_clause(clause : Grant::Query::JoinSupport::Clause, *, eager : Bool = false) : Nil
+  protected def add_join_clause(clause : Grant::Query::JoinSupport::Clause) : Nil
     if @join_clauses.includes?(clause)
-      if !eager && notes.eager_load_joins.includes?(clause)
+      if notes.eager_load_joins.includes?(clause)
         @notes = notes.with(eager_load_joins: notes.eager_load_joins.reject(clause))
       end
       return
     end
     own_join_clauses << clause
-    @notes = notes.with(eager_load_joins: notes.eager_load_joins + [clause]) if eager
+  end
+
+  # Keep the one-argument dispatch through ShardedQueryBuilder. A rejected
+  # clause must never enter the list removed by unscope(:eager_load).
+  @[TypeOnce]
+  protected def add_eager_join_clause(clause : Grant::Query::JoinSupport::Clause) : Nil
+    return if @join_clauses.includes?(clause)
+
+    add_join_clause(clause)
+    @notes = notes.with(eager_load_joins: notes.eager_load_joins + [clause])
   end
 
   @[TypeOnce]

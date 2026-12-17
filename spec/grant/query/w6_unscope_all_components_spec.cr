@@ -37,8 +37,12 @@ private def check_explicit_authors(relation : Grant::Query::Builder(W6usAuthor),
   restored.to_sql.should eq(control.to_sql)
   restored.select.map(&.name).should eq(list_of_names)
   control.select.map(&.name).should eq(list_of_names)
-  restored.unscope(:eager_load).to_sql.should eq(control.to_sql)
+  twice = restored.unscope(:eager_load)
+  twice.to_sql.should eq(control.to_sql)
+  twice.select.map(&.name).should eq(list_of_names)
   relation.to_sql.should eq(original)
+  relation.eager_load_associations.should contain(:notes)
+  relation.select.first.association_loaded?(:notes).should be_true
 end
 
 describe "unscope for every relation component" do
@@ -138,8 +142,24 @@ describe "unscope for every relation component" do
       plain.distinct?.should be_false
 
       notes = W6usNote.all.merge(W6usNote.eager_load(:author))
+      notes.to_sql.should eq(W6usNote.eager_load(:author).to_sql)
+      notes.eager_load_associations.should eq([:author])
+      notes.order(:title).select.first.association_loaded?(:author).should be_true
       notes.unscope(:eager_load).to_sql.should eq(W6usNote.all.to_sql)
       titles(notes.unscope(:eager_load).order(:title)).should eq(["a", "b", "c"])
+    end
+
+    it "keeps the join needed by filtered includes after removing eager loading" do
+      included = W6usAuthor.includes(:notes).where("w6us_notes.title", :eq, "a")
+      list_of_relations = [included, included.eager_load(:notes)]
+      list_of_relations.each do |relation|
+        relation.select.first.notes.map(&.title).should eq(["a"])
+        before = relation.to_sql
+        restored = relation.unscope(:eager_load)
+        restored.to_sql.should eq(before)
+        restored.count.should eq(1_i64)
+        restored.select.first.notes.map(&.title).should eq(["a"])
+      end
     end
 
     it "keeps one explicit join in both orders of reuse and merge" do
@@ -206,6 +226,30 @@ describe "unscope for every relation component" do
   end
 
   describe Grant::Query::Builder do
+    describe "#select" do
+      it "keeps both matching rows for an unfiltered include" do
+        relation = W6usAuthor.includes(:notes)
+        relation.select.first.notes.size.should eq(2)
+        relation.join_clauses.should be_empty
+      end
+
+      context "at the boundary of a referenced association" do
+        it "keeps a single qualifying join after removing eager loading" do
+          relation = W6usAuthor.includes(:notes).where("w6us_notes.title", :eq, "b")
+          relation.select.first.notes.map(&.title).should eq(["b"])
+          relation.unscope(:eager_load).join_clauses.size.should eq(1)
+        end
+      end
+
+      context "just past the boundary of a matching filter" do
+        it "retains a valid empty query for a missing title" do
+          relation = W6usAuthor.includes(:notes).where("w6us_notes.title", :eq, "missing")
+          relation.select.should be_empty
+          relation.unscope(:eager_load).count.should eq(0_i64)
+        end
+      end
+    end
+
     describe "#left_joins!" do
       it "claims the existing eager join once" do
         relation = W6usAuthor.eager_load(:notes)
@@ -226,6 +270,16 @@ describe "unscope for every relation component" do
       end
 
       context "just past the boundary of registered paths" do
+        it "rejects a mixed request before claiming its positional join" do
+          relation = W6usAuthor.eager_load(:notes)
+          before = relation.to_sql
+          expect_raises(ArgumentError, "Unknown association :missing for W6usNote") do
+            relation.left_joins!(:notes, notes: :missing)
+          end
+          relation.to_sql.should eq(before)
+          check_explicit_authors(relation, W6usAuthor.all, ["ann"])
+        end
+
         it "leaves the eager clause alone when a child cannot resolve" do
           relation = W6usAuthor.eager_load(:notes)
           expect_raises(ArgumentError, "Unknown association :missing for W6usNote") do

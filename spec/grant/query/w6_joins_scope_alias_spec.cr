@@ -104,6 +104,24 @@ describe "joins scope in ON and automatic aliasing" do
   end
 
   describe "association scope in the ON clause" do
+    it "reuses both through joins in either request and merge order" do
+      explicit = W6jPost.left_joins(:tags)
+      eager = W6jPost.eager_load(:tags)
+      control = explicit.where("w6j_tags.label", :eq, "ruby").order(:id)
+      list_of_relations = [eager.left_joins(:tags), explicit.eager_load(:tags),
+                           eager.merge(explicit), explicit.merge(eager),
+                           W6jPost.all.merge(eager).left_joins(:tags)]
+      list_of_relations.each do |relation|
+        relation.join_clauses.should eq(explicit.join_clauses)
+        relation.join_clauses.size.should eq(2)
+        restored = relation.where("w6j_tags.label", :eq, "ruby").order(:id).unscope(:eager_load)
+        restored.to_sql.should eq(control.to_sql)
+        restored.select.map(&.title).should eq(["ann live", "ann draft"])
+      end
+      eager.unscope(:eager_load).join_clauses.should be_empty
+      control.select.map(&.title).should eq(["ann live", "ann draft"])
+    end
+
     it "keeps only rows that match the scope with an inner join" do
       names(W6jAuthor.joins(:published_posts)).should eq(["ann"])
       names(W6jAuthor.joins(:posts)).should eq(["ann", "ann", "bob"])

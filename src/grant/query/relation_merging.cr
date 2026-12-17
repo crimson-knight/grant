@@ -109,7 +109,11 @@ class Grant::Query::Builder(Model)
   protected def merge_join_state!(other : Builder(Model)) : Nil
     source = other.notes
     other.join_clauses.each do |clause|
-      add_join_clause(clause, eager: source.eager_load_joins.includes?(clause))
+      if source.eager_load_joins.includes?(clause)
+        add_eager_join_clause(clause)
+      else
+        add_join_clause(clause)
+      end
     end
     request_distinct!(source.eager_load_distinct?) if other.distinct?
   end
