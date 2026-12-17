@@ -261,6 +261,105 @@ module SameTableReadsDifferentialFixture
         "INSERT INTO p VALUES (5, 77, 0)",
         "COMMIT",
       ] + finish)
+    list.concat(list_of_constraint_order_scenarios(finish, deletes))
+    list.concat(list_of_view_write_scenarios(base, finish, deletes))
+    list
+  end
+
+  # sqlite3GenerateConstraintChecks codes the rowid check first, then the
+  # indexes upsert clauses target, then the other indexes in list order
+  # (REPLACE indexes last): an upsert's DO UPDATE coded before an index's
+  # REPLACE delete leaves the delete's SET NULL action the newest program.
+  def self.list_of_constraint_order_scenarios(finish : Array(String), deletes : String) : Array(TriggerScenario)
+    keyed = [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL, k INTEGER UNIQUE, u INTEGER UNIQUE ON CONFLICT REPLACE)",
+      "INSERT INTO p VALUES (1, NULL, 1, 1), (2, 1, 2, 2)",
+      "CREATE TABLE log(x)",
+      "CREATE TRIGGER p_au AFTER UPDATE ON p BEGIN SELECT 1; END",
+    ]
+    plain = [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL, u INTEGER UNIQUE)",
+      "INSERT INTO p VALUES (1, NULL, 1), (2, 1, 2)",
+      "CREATE TABLE log(x)",
+      "CREATE TRIGGER p_au AFTER UPDATE ON p BEGIN SELECT 1; END",
+    ]
+    list = [] of TriggerScenario
+    list << TriggerScenario.new("an upsert on one index before a REPLACE index's delete: C codes the DO UPDATE first and skips the check",
+      keyed + ["INSERT INTO p VALUES (5, 77, 5, 2) ON CONFLICT(k) DO UPDATE SET k = excluded.k"] + finish)
+    list << TriggerScenario.new("INSERT OR REPLACE with an upsert on the rowid: C codes the DO UPDATE, then the index's REPLACE delete, and skips the check",
+      plain + ["INSERT OR REPLACE INTO p VALUES (5, 77, 2) ON CONFLICT(id) DO UPDATE SET u = excluded.u"] + finish)
+    list << TriggerScenario.new("INSERT OR REPLACE with an upsert on an index: C codes the rowid's REPLACE delete first, then the DO UPDATE, and checks",
+      plain + ["INSERT OR REPLACE INTO p VALUES (2, 77, 9) ON CONFLICT(u) DO UPDATE SET parent = excluded.parent"] + finish)
+    list << TriggerScenario.new("an upsert's DO UPDATE coded after the REPLACE delete: its own check follows the action's UPDATE trigger",
+      plain + [
+        "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{deletes}; END",
+        "INSERT OR REPLACE INTO p VALUES (7, 1, 2) ON CONFLICT(u) DO UPDATE SET parent = 66",
+      ] + finish)
+    list
+  end
+
+  # A write of a view codes its INSTEAD OF trigger programs like any
+  # trigger: one coded after the SET NULL action is the newest program.
+  def self.list_of_view_write_scenarios(base : Array(String), finish : Array(String), deletes : String) : Array(TriggerScenario)
+    view = base + [
+      "CREATE VIEW v AS SELECT x FROM log",
+      "CREATE TABLE t2(x)",
+    ]
+    list = [] of TriggerScenario
+    list << TriggerScenario.new("a trigger body writes a view after the action: its INSTEAD OF program is the newest, C checks the body's insert",
+      view + [
+        "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+        "CREATE TRIGGER t2_bi BEFORE INSERT ON t2 BEGIN #{deletes}; INSERT INTO v VALUES (1); INSERT INTO p VALUES (6, 66, 0); END",
+        "INSERT INTO t2 VALUES (1)",
+      ] + finish)
+    list << TriggerScenario.new("a trigger body writes a view before the action: C skips the body's insert",
+      view + [
+        "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+        "CREATE TRIGGER t2_bi BEFORE INSERT ON t2 BEGIN INSERT INTO v VALUES (1); #{deletes}; INSERT INTO p VALUES (6, 66, 0); END",
+        "INSERT INTO t2 VALUES (1)",
+      ] + finish)
+    list << TriggerScenario.new("an INSTEAD OF trigger body deletes, then inserts a row with a missing parent: C skips the check",
+      view + [
+        "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN #{deletes}; INSERT INTO p VALUES (6, 66, 0); END",
+        "INSERT INTO v VALUES (1)",
+      ] + finish)
+    list << TriggerScenario.new("an INSTEAD OF UPDATE trigger body deletes, then updates to a missing parent: C skips the check",
+      view + [
+        "INSERT INTO log VALUES (1)",
+        "CREATE TRIGGER v_iu INSTEAD OF UPDATE ON v BEGIN #{deletes}; UPDATE p SET n = 5, parent = 66 WHERE id = 2; END",
+        "UPDATE v SET x = 2",
+      ] + finish)
+    list
+  end
+
+  # sqlite3DeleteFrom codes the row delete with OE_Default, so the DELETE
+  # triggers an ON DELETE CASCADE runs keep each step's own OR clause.
+  def self.list_of_cascade_policy_scenarios : Array(TriggerScenario)
+    cascade = [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE log(x UNIQUE)",
+      "INSERT INTO log VALUES (1)",
+      "CREATE TABLE q(id INTEGER PRIMARY KEY)",
+      "INSERT INTO q VALUES (1), (2)",
+      "CREATE TABLE r(id INTEGER PRIMARY KEY, q_id INTEGER REFERENCES q(id) ON DELETE CASCADE)",
+      "INSERT INTO r VALUES (1, 1), (2, 2)",
+    ]
+    finish = ["SELECT changes(), total_changes()", "SELECT * FROM q ORDER BY id", "SELECT * FROM r ORDER BY id", "SELECT * FROM log ORDER BY x"]
+    list = [] of TriggerScenario
+    {"BEFORE", "AFTER"}.each do |time|
+      list << TriggerScenario.new("a CASCADE delete runs the child's #{time} DELETE trigger with each step's own OR IGNORE",
+        cascade + [
+          "CREATE TRIGGER r_d #{time} DELETE ON r BEGIN INSERT OR IGNORE INTO log VALUES (1); INSERT INTO log VALUES (old.id + 1); END",
+          "DELETE FROM q WHERE id = 1",
+        ] + finish)
+      list << TriggerScenario.new("a CASCADE delete runs the child's #{time} DELETE trigger with each step's own OR REPLACE",
+        cascade + [
+          "CREATE TRIGGER r_d #{time} DELETE ON r BEGIN INSERT OR REPLACE INTO log VALUES (1); INSERT INTO log VALUES (old.id + 5); END",
+          "DELETE FROM q WHERE id = 2",
+        ] + finish)
+    end
     list
   end
 
@@ -306,6 +405,7 @@ module SameTableReadsDifferentialFixture
     end
     list.concat(list_of_replace_set_null_scenarios)
     list.concat(list_of_coded_set_null_scenarios)
+    list.concat(list_of_cascade_policy_scenarios)
     list << TriggerScenario.new("UPDATE of a parent whose child table has ON UPDATE CASCADE", [
       "PRAGMA foreign_keys = ON",
       "CREATE TABLE parent_rows(id INTEGER PRIMARY KEY, n INTEGER)",

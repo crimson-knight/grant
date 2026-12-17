@@ -374,7 +374,7 @@ module Grant::SQLiteEngine::Query
           return {InsertResult::Ignored, rowid, row, nil}
         when .update?
           target = existing_row(table, existing_key) || raise CorruptDatabase.new("index #{index.entry.object_name} names a missing row of #{table.name}")
-          return upsert_update(table, target, row, clause || raise Error.new("upsert without a clause"))
+          return upsert_update(table, target, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, rule))
         when .replace?
           victim = existing_row(table, existing_key)
           if victim
@@ -408,7 +408,7 @@ module Grant::SQLiteEngine::Query
         {InsertResult::Ignored, rowid, row, nil}
       when .update?
         target = table.database.row_at(table.layout, rowid) || return
-        upsert_update(table, {rowid.as(Int64?), target}, row, clause || raise Error.new("upsert without a clause"))
+        upsert_update(table, {rowid.as(Int64?), target}, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, nil))
       when .replace?
         nil
       else
@@ -437,7 +437,7 @@ module Grant::SQLiteEngine::Query
       when .ignore?
         {InsertResult::Ignored, nil.as(Int64?), row, nil}
       when .update?
-        upsert_update(table, {nil.as(Int64?), existing}, row, clause || raise Error.new("upsert without a clause"))
+        upsert_update(table, {nil.as(Int64?), existing}, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, nil))
       when .replace?
         delete_row(table, nil, existing, replace: true, override: ConflictAction::Replace)
         nil
@@ -652,7 +652,7 @@ module Grant::SQLiteEngine::Query
     # sqlite3UpsertDoUpdate: the conflicting row *target* takes the DO
     # UPDATE assignments, with `excluded` holding the row that was refused.
     private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed : Array(Value),
-                              clause : UpsertClause) : {InsertResult, Int64?, Array(Value), {Int64?, Array(Value)}?}
+                              clause : UpsertClause, constraint : UInt16) : {InsertResult, Int64?, Array(Value), {Int64?, Array(Value)}?}
       program = clause.program(self, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
@@ -671,7 +671,7 @@ module Grant::SQLiteEngine::Query
         end
       end
       updated = update_row(table, target[0], target[1], new_row, explicit_rowid, ConflictAction::Abort, clause.list_of_positions,
-        unchecked: unchecked_new_parent(table, upsert: true))
+        unchecked: unchecked_new_parent(table, constraint))
       return {InsertResult::Ignored, target[0], target[1], nil} unless updated
       {InsertResult::Upserted, updated[0], updated[1], nil}
     end

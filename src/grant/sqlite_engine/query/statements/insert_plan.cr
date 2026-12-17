@@ -12,8 +12,6 @@ module Grant::SQLiteEngine::Query
     @source : CompiledSelect?
     @override : ConflictAction
     @upsert : UpsertPlan?
-    # Whether C codes a REPLACE delete for this INSERT.
-    @codes_replace = false
     @returning : RowProgram?
 
     @trigger_programs : TriggerProgramCache?
@@ -77,7 +75,6 @@ module Grant::SQLiteEngine::Query
         compiled.producer.lend_rows if single_values_row?
       end
       @upsert = UpsertPlan.compile(@table, @statement.upserts, @target_name)
-      @codes_replace = StatementJournal.insert_codes_replace?(@table, @statement, @override, @list_of_source_positions)
       if (upsert = @upsert) && (scope = @session.trigger_scope)
         upsert.list_of_clauses.each(&.trigger_scope=(scope))
       end
@@ -129,7 +126,14 @@ module Grant::SQLiteEngine::Query
     end
 
     def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
-      run.code_insert_order(site, @table, @override, @codes_replace, @upsert)
+      run.code_insert_order(site, @table, @override, gives_rowid?, @upsert)
+    end
+
+    # Whether the INSERT gives the rowid (C's pkChng), so C codes the rowid
+    # uniqueness check.
+    private def gives_rowid? : Bool
+      positions = @list_of_source_positions
+      positions.includes?(-1) || (@table.rowid_alias.try { |position| positions.includes?(position) } || false)
     end
 
     private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil

@@ -1,11 +1,14 @@
 module Grant::SQLiteEngine::Query
   # Where C codes a new-parent check (sqlite3FkCheck with regNew): the
   # statement itself, one step of a trigger program, or a foreign key
-  # action's UPDATE, and whether it is the DO UPDATE of an upsert there.
+  # action's UPDATE, and which upsert DO UPDATE there, if any (C codes one
+  # for each constraint the clause takes, sqlite3UpsertDoUpdate).
   # The owner is the trigger or the foreign key (0 for the statement); the
   # variant is the program's conflict policy, -1 for an ON DELETE action,
-  # -2 for ON UPDATE; the index is the trigger step.
-  alias CheckSite = {UInt64, Int32, UInt32, Bool}
+  # -2 for ON UPDATE; the index is the trigger step; the last is
+  # `WriteRun::NO_UPSERT`, or the constraint the DO UPDATE was coded for
+  # (`WriteRun.upsert_constraint`).
+  alias CheckSite = {UInt64, Int32, UInt32, UInt16}
 
   # The trigger programs one statement codes, in the order C codes them,
   # and which foreign key's new-parent check each check site skips
@@ -37,8 +40,10 @@ module Grant::SQLiteEngine::Query
   end
 
   class WriteRun
+    # The last part of a check site that is no upsert's DO UPDATE.
+    NO_UPSERT = 0_u16
     # The statement's own check site.
-    TOP_SITE = {0_u64, 0, 0_u32, false}
+    TOP_SITE = {0_u64, 0, 0_u32, NO_UPSERT}
 
     # The plan of the statement this run writes for (nil for a write that
     # is no statement of its own, such as DROP TABLE's delete).
@@ -50,13 +55,13 @@ module Grant::SQLiteEngine::Query
 
     # The check site of step *index* of *trigger*'s program for *override*.
     def self.trigger_site(trigger : TriggerDefinition, override : ConflictAction, index : UInt32) : CheckSite
-      {trigger.object_id, override.value, index, false}
+      {trigger.object_id, override.value, index, NO_UPSERT}
     end
 
     # The check site of the UPDATE of *rule*'s ON UPDATE (or ON DELETE)
     # action.
     def self.action_site(rule : ForeignKeyRule, on_update : Bool) : CheckSite
-      {rule.object_id, on_update ? -2 : -1, 0_u32, false}
+      {rule.object_id, on_update ? -2 : -1, 0_u32, NO_UPSERT}
     end
 
     # Runs the block with the rows it writes at *site*.
@@ -70,11 +75,21 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Which constraint of *table* an upsert's DO UPDATE was coded for:
+    # 1 for the rowid (or a WITHOUT ROWID table's PRIMARY KEY, *rule*
+    # nil), 2 and up for the unique indexes in `list_of_indexes` order.
+    def self.upsert_constraint(table : WriteTable, rule : IndexRule?) : UInt16
+      return 1_u16 unless rule
+      position = table.list_of_indexes.index(&.same?(rule)) || raise Error.new("index rule not of table #{table.name}")
+      (position + 2).to_u16
+    end
+
     # The foreign key of *table* whose new parent C does not look up for
-    # the rows written now (the upsert's DO UPDATE with *upsert*), or nil.
-    def unchecked_new_parent(table : WriteTable, upsert : Bool = false) : ForeignKeyRule?
+    # the rows written now (with *upsert_constraint*, the upsert's DO
+    # UPDATE coded for that constraint), or nil.
+    def unchecked_new_parent(table : WriteTable, upsert_constraint : UInt16 = NO_UPSERT) : ForeignKeyRule?
       site = @check_site
-      unchecked_new_parent_at(upsert ? {site[0], site[1], site[2], true} : site, table)
+      unchecked_new_parent_at({site[0], site[1], site[2], upsert_constraint}, table)
     end
 
     # The foreign key of *table* whose new parent C does not look up for
@@ -94,20 +109,70 @@ module Grant::SQLiteEngine::Query
       order
     end
 
-    # sqlite3Insert: BEFORE INSERT triggers, the constraint checks (a
-    # REPLACE delete, an upsert's DO UPDATE), the new-parent check, then
-    # AFTER INSERT triggers.
-    def code_insert_order(site : CheckSite, table : WriteTable, override : ConflictAction, codes_replace : Bool,
+    # sqlite3Insert: BEFORE INSERT triggers, the constraint checks (each
+    # REPLACE delete and upsert DO UPDATE in C's order), the new-parent
+    # check, then AFTER INSERT triggers. *codes_rowid_check* is C's pkChng:
+    # the INSERT gives the rowid.
+    def code_insert_order(site : CheckSite, table : WriteTable, override : ConflictAction, codes_rowid_check : Bool,
                           upsert : UpsertPlan?) : Nil
       code_triggers_order(table, SQL::TriggerEvent::Insert, nil, override, before: true)
-      code_row_delete_order(table, ConflictAction::Replace, @session.recursive_triggers?) if codes_replace
-      upsert.try &.list_of_clauses.each do |clause|
-        next unless clause.do_update?
-        # sqlite3UpsertDoUpdate codes an UPDATE with OE_Abort.
-        code_update_order({site[0], site[1], site[2], true}, table, ConflictAction::Abort, clause.list_of_positions, nil, false)
-      end
+      code_constraint_checks_order(site, table, override, codes_rowid_check, upsert)
       note_check_site(site, table)
       code_triggers_order(table, SQL::TriggerEvent::Insert, nil, override, before: false)
+    end
+
+    # The INSTEAD OF triggers a write of a view codes (sqlite3Insert,
+    # sqlite3Update and sqlite3DeleteFrom on a view code them as BEFORE
+    # triggers), in list order, with the statement's *override*.
+    def code_view_write_order(list_of_triggers : Array(TriggerDefinition), target : TriggerTarget, event : SQL::TriggerEvent,
+                              list_of_changed_names : Array(String)?, override : ConflictAction) : Nil
+      return if @silent || @triggers_disabled
+      list_of_triggers.each do |trigger|
+        next unless trigger.event == event && trigger.fires_for?(list_of_changed_names)
+        code_trigger_order(trigger, target, override)
+      end
+    end
+
+    # sqlite3GenerateConstraintChecks codes (A) the rowid check, then each
+    # unique index in its iterator's order: the indexes upsert clauses
+    # target first (in clause order), then the rest in list order, which
+    # puts REPLACE indexes last (sqlite3CreateIndex). A constraint an upsert
+    # clause takes codes its DO UPDATE (sqlite3UpsertDoUpdate, an UPDATE with
+    # OE_Abort) or nothing for DO NOTHING; otherwise a REPLACE codes the
+    # conflicting row's delete. The run may defer the rowid check
+    # (ipkTop, upsertIpkDelay), but C codes it first.
+    private def code_constraint_checks_order(site : CheckSite, table : WriteTable, override : ConflictAction,
+                                             codes_rowid_check : Bool, upsert : UpsertPlan?) : Nil
+      if codes_rowid_check && !table.without_rowid?
+        code_conflict_order(site, table, override, table.rowid_conflict, upsert.try(&.clause_for_rowid), nil)
+      end
+      ordered = table.list_of_rules_in_check_order
+      if upsert
+        targeted = upsert.list_of_clauses.compact_map(&.index_rule).uniq!.map(&.as(IndexRule?))
+        targeted.unshift(nil) if table.without_rowid? && upsert.list_of_clauses.first?.try(&.targets_rowid?)
+        ordered = targeted + ordered.reject { |rule| targeted.includes?(rule) }
+      end
+      ordered.each do |rule|
+        if rule
+          next unless rule.unique?
+          code_conflict_order(site, table, override, rule.conflict, upsert.try(&.clause_for(rule)), rule)
+        else
+          code_conflict_order(site, table, override, table.primary_key_conflict, upsert.try(&.clause_for_rowid), nil)
+        end
+      end
+    end
+
+    # What one constraint check codes: the DO UPDATE of *clause*, or the
+    # REPLACE delete when the constraint resolves to REPLACE.
+    private def code_conflict_order(site : CheckSite, table : WriteTable, override : ConflictAction, conflict : ConflictAction,
+                                    clause : UpsertClause?, rule : IndexRule?) : Nil
+      if clause
+        return unless clause.do_update?
+        upsert_site = {site[0], site[1], site[2], WriteRun.upsert_constraint(table, rule)}
+        code_update_order(upsert_site, table, ConflictAction::Abort, clause.list_of_positions, nil, false)
+      elsif (override.default? ? conflict : override).replace?
+        code_row_delete_order(table, ConflictAction::Replace, @session.recursive_triggers?)
+      end
     end
 
     # sqlite3Update: the UPDATE triggers its column mask codes (BEFORE and
@@ -144,19 +209,19 @@ module Grant::SQLiteEngine::Query
       return if @silent || @triggers_disabled
       table.list_of_triggers(@session).each do |trigger|
         next unless trigger.event == event && (before.nil? || trigger.before? == before) && trigger.fires_for?(names)
-        code_trigger_order(trigger, table, override)
+        code_trigger_order(trigger, table.trigger_target, override)
       end
     end
 
     # codeRowTrigger: a program not coded yet is linked as the newest, then
     # its body is coded, each step with the program's conflict policy when
     # it has one (codeTriggerProgram's eOrconf, which the step plans hold).
-    private def code_trigger_order(trigger : TriggerDefinition, table : WriteTable, override : ConflictAction) : Nil
+    private def code_trigger_order(trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : Nil
       order = @set_null_order
       return unless order
       return unless order.coded.add?({trigger.object_id, override.value})
       order.newest_set_null = nil
-      program = (@trigger_programs ||= TriggerProgramCache.new).program_for(@session, trigger, table.trigger_target, override)
+      program = (@trigger_programs ||= TriggerProgramCache.new).program_for(@session, trigger, target, override)
       program.list_of_steps.each_with_index do |step, index|
         step.code_set_null_order(self, WriteRun.trigger_site(trigger, override, index.to_u32))
       end

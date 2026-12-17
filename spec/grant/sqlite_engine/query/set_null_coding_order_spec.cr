@@ -66,6 +66,13 @@ module SetNullOrderFixture
     "INSERT INTO r VALUES (1, 1)",
   ]
 
+  # Table p with two unique indexes, read by a session of its own.
+  def self.indexed_table : Grant::SQLiteEngine::Query::WriteTable
+    session = self.session
+    (BASE + ["CREATE UNIQUE INDEX p_n ON p(id, n)", "CREATE UNIQUE INDEX p_parent ON p(parent, id)"]).each { |sql| run(session, sql) }
+    session.write_table("p") || raise "no table p"
+  end
+
   # The first trigger on p and the foreign key of p, read by a session.
   def self.trigger_and_rule : {Grant::SQLiteEngine::Query::TriggerDefinition, Grant::SQLiteEngine::Query::ForeignKeyRule}
     session = self.session
@@ -179,7 +186,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
   describe ".action_site" do
     it "names the foreign key's ON DELETE action" do
       _, rule = SetNullOrderFixture.trigger_and_rule
-      Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false).should eq({rule.object_id, -1, 0_u32, false})
+      Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false).should eq({rule.object_id, -1, 0_u32, Grant::SQLiteEngine::Query::WriteRun::NO_UPSERT})
     end
 
     context "at the boundary: the same action twice" do
@@ -193,6 +200,32 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       it "is another site" do
         _, rule = SetNullOrderFixture.trigger_and_rule
         Grant::SQLiteEngine::Query::WriteRun.action_site(rule, true).should_not eq(Grant::SQLiteEngine::Query::WriteRun.action_site(rule, false))
+      end
+    end
+  end
+
+  describe ".upsert_constraint" do
+    it "names the rowid 1" do
+      table = SetNullOrderFixture.indexed_table
+      Grant::SQLiteEngine::Query::WriteRun.upsert_constraint(table, nil).should eq(1_u16)
+    end
+
+    context "at the boundary: the first and the last index" do
+      it "names them 2 and one past their count" do
+        table = SetNullOrderFixture.indexed_table
+        list = table.list_of_indexes
+        Grant::SQLiteEngine::Query::WriteRun.upsert_constraint(table, list.first).should eq(2_u16)
+        Grant::SQLiteEngine::Query::WriteRun.upsert_constraint(table, list.last).should eq((list.size + 1).to_u16)
+      end
+    end
+
+    context "just past the boundary: an index of another table" do
+      it "raises" do
+        table = SetNullOrderFixture.indexed_table
+        other = SetNullOrderFixture.indexed_table
+        expect_raises(Grant::SQLiteEngine::Error, "index rule not of table p") do
+          Grant::SQLiteEngine::Query::WriteRun.upsert_constraint(table, other.list_of_indexes.first)
+        end
       end
     end
   end
