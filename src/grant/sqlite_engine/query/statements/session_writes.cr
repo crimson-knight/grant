@@ -16,6 +16,10 @@ module Grant::SQLiteEngine::Query
     # The values the PRAGMAs the engine accepts without acting on report.
     getter pragma_values = {} of String => Value
 
+    # PRAGMA case_sensitive_like: LIKE and like() compare ASCII case while
+    # it is on (sqlite3RegisterLikeFunctions with caseSensitive).
+    property? case_sensitive_like = false
+
     # PRAGMA writable_schema is on: C then lets statements write
     # sqlite_schema rows, which the engine does not do.
     def writable_schema? : Bool

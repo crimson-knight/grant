@@ -16,7 +16,6 @@ module Grant::SQLiteEngine::Query
       "recursive_triggers"        => {0_i64, "recursive_triggers"},
       "automatic_index"           => {1_i64, "automatic_index"},
       "legacy_alter_table"        => {0_i64, "legacy_alter_table"},
-      "case_sensitive_like"       => {0_i64, "case_sensitive_like"},
       "secure_delete"             => {0_i64, "secure_delete"},
       "cell_size_check"           => {0_i64, "cell_size_check"},
       "mmap_size"                 => {0_i64, "mmap_size"},
@@ -46,6 +45,7 @@ module Grant::SQLiteEngine::Query
                               when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
                                 Catalog.function_columns("pragma_#{name}")
                               when "database_list"                  then %w[seq name file]
+                              when "case_sensitive_like"            then [] of String
                               when "table_list"                     then Catalog.function_columns("pragma_table_list")
                               when "integrity_check", "quick_check" then [name]
                               when "busy_timeout"                   then %w[timeout]
@@ -90,6 +90,11 @@ module Grant::SQLiteEngine::Query
           @session.database.pager.busy_timeout = @session.busy_timeout.milliseconds
         end
         [[@session.busy_timeout.to_i64] of Value]
+      when "case_sensitive_like"
+        # PragTyp_CASE_SENSITIVE_LIKE: set only (sqlite3GetBoolean, off for
+        # a value that is no boolean); reading it returns nothing.
+        @session.case_sensitive_like = PragmaPlan.boolean(value) if value
+        [] of Array(Value)
       when "cache_spill"
         cache_spill(value)
       when "journal_mode"

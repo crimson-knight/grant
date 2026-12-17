@@ -449,13 +449,18 @@ module Grant::SQLiteEngine::Query
       real < 0.0 ? -1_i64 : (real > 0.0 ? 1_i64 : 0_i64)
     end
 
-    # The LIKE and GLOB functions: like(pattern, text [, escape]).
-    def self.like(arguments : Array(Value), glob : Bool) : Value
+    # The LIKE and GLOB functions: like(pattern, text [, escape]). LIKE
+    # folds ASCII case unless *case_sensitive* (PRAGMA case_sensitive_like).
+    def self.like(arguments : Array(Value), glob : Bool, case_sensitive : Bool = false) : Value
       pattern = arguments[0]
       if byte_size(pattern) > 50_000
         raise SQLError.new("LIKE or GLOB pattern too complex")
       end
-      rules = glob ? PatternMatch::GLOB_RULES : PatternMatch::LIKE_RULES
+      rules = if glob
+                PatternMatch::GLOB_RULES
+              else
+                case_sensitive ? PatternMatch::CASE_SENSITIVE_LIKE_RULES : PatternMatch::LIKE_RULES
+              end
       escape = rules.match_set
       if arguments.size == 3
         escape_text = text(arguments[2])
@@ -507,7 +512,7 @@ module Grant::SQLiteEngine::Query
         define("instr", 2, 2) { |arguments, _| instr(arguments[0], arguments[1]) },
         define("last_insert_rowid", 0, 0) { |_, context| context.session.last_insert_rowid },
         define("length", 1, 1) { |arguments, _| length(arguments[0]) },
-        define("like", 2, 3) { |arguments, _| like(arguments, glob: false) },
+        define("like", 2, 3) { |arguments, context| like(arguments, glob: false, case_sensitive: context.session.case_sensitive_like?) },
         define("lower", 1, 1) { |arguments, _| case_mapped(arguments[0], upper: false) },
         define("ltrim", 1, 2) { |arguments, _| trim(arguments, TrimSide::Left) },
         define("max", 2, -1, needs_collation: true) { |arguments, context| min_max(arguments, context.collation, maximum: true) },

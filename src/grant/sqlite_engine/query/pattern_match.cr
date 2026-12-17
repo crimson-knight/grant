@@ -12,7 +12,9 @@ module Grant::SQLiteEngine::Query
     record Rules, match_all : UInt32, match_one : UInt32, match_set : UInt32, no_case : Bool
 
     LIKE_RULES = Rules.new('%'.ord.to_u32, '_'.ord.to_u32, 0_u32, true)
-    GLOB_RULES = Rules.new('*'.ord.to_u32, '?'.ord.to_u32, '['.ord.to_u32, false)
+    # likeInfoAlt: LIKE once PRAGMA case_sensitive_like is on.
+    CASE_SENSITIVE_LIKE_RULES = Rules.new('%'.ord.to_u32, '_'.ord.to_u32, 0_u32, false)
+    GLOB_RULES                = Rules.new('*'.ord.to_u32, '?'.ord.to_u32, '['.ord.to_u32, false)
 
     # A pointer into a zero-terminated copy of some text.
     private struct Cursor

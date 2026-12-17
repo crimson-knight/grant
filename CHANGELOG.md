@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- #243: Grant's SQLite engine now enforces `PRAGMA case_sensitive_like`, as
+  C SQLite does. While it is on, LIKE and `like()` compare ASCII letters by
+  case, including the indexed prefix scan; GLOB is unchanged. Reading the
+  PRAGMA now returns no rows, as in C (it is set-only).
+
 - #212 covers each chunked IN caller at the adapter's bind ceiling and one
   past it. `delete_all` over a text, UUID or other non-integer key list
   larger than the ceiling deletes again, one statement per partition, as it
