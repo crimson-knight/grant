@@ -58,6 +58,8 @@ module Grant::SQLiteEngine
     FREELIST_TRUNK_OFFSET    = 32
     FREELIST_COUNT_OFFSET    = 36
     SCHEMA_COOKIE_OFFSET     = 40
+    SCHEMA_FORMAT_OFFSET     = 44
+    TEXT_ENCODING_OFFSET     = 56
     VERSION_VALID_FOR_OFFSET = 92
     VERSION_NUMBER_OFFSET    = 96
 
@@ -92,14 +94,16 @@ module Grant::SQLiteEngine
       # Apple's build: PRAGMA cache_spill reads 20000 on a new connection at
       # page sizes 1,024, 4,096 and 65,536 alike, so its szSpill starts at
       # 20,000 pages (no compile option names it).
-      DEFAULT_CACHE_SPILL_PAGES = 20_000_i64
+      DEFAULT_CACHE_SPILL_PAGES    = 20_000_i64
+      DEFAULT_CHECKPOINT_FULLFSYNC = true
     {% else %}
       # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h (Ubuntu 24.04's
       # libsqlite3 3.45.1 too): 2,000 KiB of pages.
       DEFAULT_CACHE_SIZE = -2_000_i64
       # sqlite3PcacheOpen in upstream pcache.c sets szSpill = 1, so the cache
       # spills as soon as pcache1 refuses a page.
-      DEFAULT_CACHE_SPILL_PAGES = 1_i64
+      DEFAULT_CACHE_SPILL_PAGES    = 1_i64
+      DEFAULT_CHECKPOINT_FULLFSYNC = false
     {% end %}
     # PRAGMA synchronous: FULL (sync at every commit) by default, as C's
     # default build.
@@ -107,13 +111,24 @@ module Grant::SQLiteEngine
     # PRAGMA fullfsync: every sync is a `SyncMode::Full` one.
     getter? fullfsync = false
     # PRAGMA checkpoint_fullfsync: the syncs of a checkpoint are
-    # `SyncMode::Full` ones. fullfsync turns them on as well.
-    getter? checkpoint_fullfsync = false
+    # `SyncMode::Full` ones. fullfsync turns them on as well. On by default
+    # on macOS, as Apple's /usr/lib/libsqlite3.dylib is built
+    # (DEFAULT_CKPTFULLFSYNC in its PRAGMA compile_options), so a
+    # checkpoint there pushes the database to the disk itself before the
+    # WAL starts over; off elsewhere, as upstream's default build.
+    getter? checkpoint_fullfsync = DEFAULT_CHECKPOINT_FULLFSYNC
     # PRAGMA wal_autocheckpoint; 0 or less turns it off.
     property wal_autocheckpoint : Int32 = DEFAULT_WAL_AUTOCHECKPOINT
-    # How long a checkpoint or `Database#transaction` waits for another
-    # connection's lock (sqlite3_busy_timeout).
-    property busy_timeout : Time::Span = Time::Span.zero
+    # How long a checkpoint, `Database#transaction` or one statement waits
+    # for another connection's lock (sqlite3_busy_timeout).
+    getter busy_timeout : Time::Span = Time::Span.zero
+
+    # Sets busy_timeout and starts the busy handler over with it, as
+    # sqlite3_busy_timeout sets nBusy to 0.
+    def busy_timeout=(@busy_timeout : Time::Span) : Time::Span
+      @busy_handler.restart(@busy_timeout)
+      @busy_timeout
+    end
 
     # The WAL in use when the database is in WAL mode.
     @wal_log : WriteAheadLog? = nil
@@ -128,6 +143,9 @@ module Grant::SQLiteEngine
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
     # mxPgno: the most pages a write may grow the database to.
     @max_page_count : UInt32 = Limits::MAX_PAGE_NUMBER
+    # BTS_PAGESIZE_FIXED: set when this connection writes the first page of
+    # a new database (newDatabase), and never cleared by a rollback.
+    @page_size_fixed = false
     @new_text_encoding = TextEncoding::UTF8
     @dirty = PageTable.new
     # Changed pages that went to the freelist as leaves while no savepoint
@@ -304,7 +322,7 @@ module Grant::SQLiteEngine
 
     # numberOfCachePages: *size* pages when positive, else -*size* KiB of
     # pages of *page_size* bytes plus C's per-page extra, at most 10^9.
-    def self.cache_page_count(size : Int64, page_size : Int32) : Int64
+    def self.cache_page_count(size : Int64, page_size : UInt32) : Int64
       return size if size >= 0
       Math.min(-1024_i64 * size // (page_size + C_PAGE_EXTRA), 1_000_000_000_i64)
     end
@@ -314,8 +332,34 @@ module Grant::SQLiteEngine
       Pager.cache_page_count(@cache_size, current_page_size)
     end
 
-    private def current_page_size : Int32
-      @page_size > 0 ? @page_size : @new_page_size
+    # The page size: the file's, or for a database with no page yet the
+    # size its first page will take (what PRAGMA page_size reads).
+    def current_page_size : UInt32
+      (@page_size > 0 ? @page_size : @new_page_size).to_u32
+    end
+
+    # PRAGMA page_size N (sqlite3BtreeSetPageSize): a database with no page
+    # yet takes *size* for its first page; a size that is no power of two
+    # from 512 to 65,536 is ignored, and so is any size once the file has a
+    # page (BTS_PAGESIZE_FIXED). Once this connection has written a first
+    # page the size stays fixed, even when a rollback takes that page away
+    # again, as C's flag stays set.
+    def request_page_size(size : UInt32) : Nil
+      return unless @page_size == 0 && !@page_size_fixed
+      return unless size >= Limits::MIN_PAGE_SIZE && size <= Limits::MAX_PAGE_SIZE && (size & (size - 1)) == 0
+      @new_page_size = size.to_i32
+    end
+
+    # sqlite3StartTable: a database whose header has no schema format yet
+    # (0, as a file C made with only PRAGMAs has) takes format 4 and
+    # *encoding* when its first table or view is created. Without them C
+    # reads the file as format 1 and ignores DESC in its indexes.
+    def set_unset_schema_format(encoding : TextEncoding) : Nil
+      return if @page_count == 0
+      return unless header_field(SCHEMA_FORMAT_OFFSET) == 0
+      set_header_field(SCHEMA_FORMAT_OFFSET, 4_u32)
+      set_header_field(TEXT_ENCODING_OFFSET, encoding.value.to_u32)
+      @header = DatabaseHeader.parse(read_page(1_u32))
     end
 
     # pcache1's n90pct: once this many pages are pinned (changed and not
@@ -628,25 +672,28 @@ module Grant::SQLiteEngine
     # PRAGMA journal_mode=WAL: writes 2 into header bytes 18 and 19 in a
     # rollback-journal transaction (sqlite3BtreeSetVersion), creating the
     # database when it is empty, then uses the WAL. Raises `Busy` when
-    # another connection keeps the write from committing.
+    # another connection keeps the write from committing. Every lock wait
+    # draws from the statement's busy handler (`#busy_handler`), as all of
+    # OP_JournalMode's waits go through db->busyHandler, so the switch
+    # sleeps at most one busy_timeout in all (#216).
     def enter_wal_mode : Nil
       return if wal_mode?
       if @in_write_transaction || @read_depth > 1
         raise Error.new("cannot change into wal mode from within a transaction")
       end
-      set_file_format_version(2_u8)
+      write_wal_file_format_version
       # Another connection turned the database to WAL while this one
       # waited: the read that found it out already uses the WAL.
       return if wal_mode?
       # WAL mode holds SHARED on the database file until the connection closes.
-      raise Busy.new unless BusyWait.attempt(@busy_timeout) { writer_file.lock(LockLevel::Shared) }
+      raise Busy.new unless BusyWait.attempt(@busy_handler) { writer_file.lock(LockLevel::Shared) }
       @read_lock_yielded = false
       open_log
       log = @wal_log
       return unless log && @read_depth > 0
       # Several connections starting the WAL at once take turns building
       # its index (SQLITE_BUSY_RECOVERY goes through the busy handler).
-      began = BusyWait.attempt(@busy_timeout) do
+      began = BusyWait.attempt(@busy_handler) do
         reload if log.begin_read
         true
       rescue Busy
@@ -681,6 +728,42 @@ module Grant::SQLiteEngine
       ensure
         @leaving_wal = false
         file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
+      end
+    end
+
+    # sqlite3BtreeSetVersion(2) for PRAGMA journal_mode=WAL: a read
+    # transaction first (sqlite3BtreeBeginTrans(0): SHARED, waiting on the
+    # busy handler), and when header bytes 18 and 19 are not yet 2, a write
+    # transaction from inside it (sqlite3BtreeBeginTrans(2)). From a read
+    # transaction C calls no busy handler for RESERVED, so another
+    # connection's write transaction refuses the switch at once; the
+    # EXCLUSIVE lock waits for readers on the handler (pager_wait_on_lock).
+    private def write_wal_file_format_version : Nil
+      raise Busy.new unless BusyWait.attempt(@busy_handler) do
+                              acquire_read_lock
+                              true
+                            rescue Busy
+                              false
+                            end
+      begin
+        # An empty database gets its first page in the write transaction.
+        if @page_count > 0
+          page = read_page(1_u32)
+          return if page[18] == 2_u8 && page[19] == 2_u8
+        end
+        begin_write
+        begin
+          page = page_for_write(1_u32)
+          page[18] = 2_u8
+          page[19] = 2_u8
+          raise Busy.new unless BusyWait.attempt(@busy_handler) { writer_file.lock(LockLevel::Exclusive) }
+          commit
+        rescue error
+          rollback
+          raise error
+        end
+      ensure
+        release_read_lock
       end
     end
 
@@ -1490,6 +1573,7 @@ module Grant::SQLiteEngine
 
     # Page 1 of a new database: the header and an empty sqlite_schema leaf.
     private def create_first_page : Nil
+      @page_size_fixed = true
       @page_size = @new_page_size
       @usable_size = @new_page_size
       @page_count = 1_u32

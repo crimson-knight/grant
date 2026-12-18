@@ -199,7 +199,9 @@ module Grant::SQLiteEngine::Query
         generation = pager.generation
         cookie = @database.header.try(&.schema_cookie)
         begin
-          wait_while_busy(yielding_reads: true) { pager.begin_write(exclusive: exclusive) }
+          # On the statement's busy handler, which its SHARED wait drew
+          # from already: one budget per step, as C's nBusy (#216).
+          wait_while_busy(yielding_reads: true, handler: pager.busy_handler) { pager.begin_write(exclusive: exclusive) }
         rescue error : SQLError
           forget_unpinned_transaction_read
           raise error
@@ -255,7 +257,8 @@ module Grant::SQLiteEngine::Query
     # A statement starts reading: a SHARED lock for the statement, and in a
     # transaction one more held until it ends, as C keeps SHARED from the
     # first read to COMMIT. Pages and schema another connection changed are
-    # dropped first.
+    # dropped first. The wait for SHARED draws from the statement's busy
+    # handler (`Pager#busy_handler`), as C's pager_wait_on_lock does.
     #
     # With *for_transaction* false (preparing a statement, which reads only
     # the schema) the open transaction keeps no read of its own, as C's
@@ -264,7 +267,7 @@ module Grant::SQLiteEngine::Query
     # wait for the write lock and move to the newest snapshot.
     def begin_statement_read(for_transaction : Bool = true) : Nil
       pager = @database.pager
-      wait_while_busy { pager.acquire_read_lock }
+      wait_while_busy(handler: pager.busy_handler) { pager.acquire_read_lock }
       @open_statement_reads += 1
       if for_transaction && @in_transaction && !@holds_transaction_read_lock
         pager.acquire_read_lock
