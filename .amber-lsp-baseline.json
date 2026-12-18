@@ -1344,7 +1344,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/statements/write_run.cr": {
-      "library/public-method-has-spec": 21,
+      "library/public-method-has-spec": 18,
       "library/unchecked-cast": 7
     },
     "src/grant/sqlite_engine/query/statements/write_table.cr": {
