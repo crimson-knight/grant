@@ -32,6 +32,14 @@ module Grant::SQLiteEngine
     end
   end
 
+  # PRAGMA secure_delete's modes, with C's values: On is
+  # BTS_SECURE_DELETE and Fast is BTS_OVERWRITE.
+  enum SecureDelete : UInt8
+    Off  = 0
+    On   = 1
+    Fast = 2
+  end
+
   # Reads pages by number from the database file, overlaid with the committed
   # frames of the WAL when one exists, and caches recently read pages.
   #
@@ -126,9 +134,7 @@ module Grant::SQLiteEngine
     @file_system : FileSystem? = nil
     @path = ""
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
-    # PRAGMA secure_delete: 0 off, 1 on (BTS_SECURE_DELETE), 2 FAST
-    # (BTS_OVERWRITE).
-    @secure_delete : UInt8 = 0_u8
+    @secure_delete = SecureDelete::Off
     @new_text_encoding = TextEncoding::UTF8
     @dirty = PageTable.new
     # Changed pages that went to the freelist as leaves while no savepoint
@@ -1291,19 +1297,14 @@ module Grant::SQLiteEngine
       closest
     end
 
-    # PRAGMA secure_delete (sqlite3BtreeSecureDelete): 0 turns zeroing off,
-    # 1 zeroes removed cells, emptied pages and freed pages, and 2 (FAST)
-    # zeroes removed cells and emptied pages only.
-    getter secure_delete : UInt8
+    # PRAGMA secure_delete (sqlite3BtreeSecureDelete): Off leaves removed
+    # bytes, On zeroes removed cells, emptied pages and freed pages, and
+    # Fast zeroes removed cells and emptied pages only.
+    property secure_delete : SecureDelete
 
-    def secure_delete=(mode : UInt8) : UInt8
-      raise ArgumentError.new("secure_delete #{mode} is not 0, 1 or 2") if mode > 2
-      @secure_delete = mode
-    end
-
-    # BTS_FAST_SECURE: secure_delete is 1 or FAST.
+    # BTS_FAST_SECURE: secure_delete is On or Fast.
     def fast_secure? : Bool
-      @secure_delete != 0
+      !@secure_delete.off?
     end
 
     # Puts *page_number* on the freelist: as a leaf of the first trunk when
@@ -1314,7 +1315,7 @@ module Grant::SQLiteEngine
       put_u32(page_one, FREELIST_COUNT_OFFSET, get_u32(page_one, FREELIST_COUNT_OFFSET) + 1)
       # freePage2 with BTS_SECURE_DELETE: the whole page is zeroed, and
       # written even as a freelist leaf.
-      secure = @secure_delete == 1_u8
+      secure = @secure_delete.on?
       page_for_write(page_number).fill(0_u8) if secure
       trunk = get_u32(page_one, FREELIST_TRUNK_OFFSET)
       if trunk != 0
