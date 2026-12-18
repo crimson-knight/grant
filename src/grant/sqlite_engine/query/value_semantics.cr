@@ -234,6 +234,11 @@ module Grant::SQLiteEngine::Query
       parse.value
     end
 
+    # sqlite3_result_double (sqlite3VdbeMemSetDouble): a NaN result is NULL.
+    def self.double_result(real : Float64) : Float64?
+      real.nan? ? nil : real
+    end
+
     # sqlite3VdbeBooleanValue: nil for NULL.
     def self.truth(value : Value) : Bool?
       case value

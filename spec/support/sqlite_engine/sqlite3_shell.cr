@@ -48,6 +48,14 @@ class SQLiteEngineShell
     collected
   end
 
+  # Sends *script* (SQL and dot-commands, one per line) and returns at
+  # once: sqlite3 runs it on its own clock while the spec acts. The next
+  # `run` collects whatever it printed first.
+  def send_without_waiting(script : String) : Nil
+    @process.input.puts(script)
+    @process.input.flush
+  end
+
   # True when the lines name SQLITE_BUSY ("database is locked").
   def self.busy?(lines : Array(String)) : Bool
     lines.any?(&.includes?("database is locked"))

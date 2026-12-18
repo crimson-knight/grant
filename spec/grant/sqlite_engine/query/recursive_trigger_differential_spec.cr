@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # Recursive triggers on Grant's engine against C SQLite 3.51.0 (issue #145):
@@ -205,8 +206,7 @@ module RecursiveTriggerDifferentialFixture
 end
 
 describe "Grant::SQLiteEngine::Query recursive triggers against C SQLite 3.51.0" do
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+  if SQLiteEngineReferenceLibrary.linked?
     RecursiveTriggerDifferentialFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
@@ -233,6 +233,6 @@ describe "Grant::SQLiteEngine::Query recursive triggers against C SQLite 3.51.0"
       engine.should eq(c)
     end
   else
-    pending "matches C on recursive triggers (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C on recursive triggers")
   end
 end

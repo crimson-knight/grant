@@ -155,6 +155,20 @@ module Grant::SQLiteEngine
       borrowing_scratch { table_insert_borrowing(root, rowid, record, Placement::Existing) }
     end
 
+    # Writes *record* as the row with *rowid*, as an UPDATE that keeps the
+    # rowid does: C's cursor already points at the row, so sqlite3BtreeInsert
+    # writes a record whose payload is the old one's size over it
+    # (btreeOverwriteCell), and a record of another size replaces the cell.
+    # Returns false (changing nothing) when there is no such row.
+    def table_overwrite(root : UInt32, rowid : Int64, record : Bytes) : Bool
+      borrowing_scratch do
+        _path, leaf, index, found = seek_rowid(root, rowid)
+        next false unless found
+        next true if overwrite_payload(leaf, PageType::LeafTable, index.to_u16, record)
+        table_insert_borrowing(root, rowid, record, Placement::Existing)
+      end
+    end
+
     # Which rows a table insert may land on: only an absent rowid, either,
     # or only a present one.
     private enum Placement
@@ -346,6 +360,35 @@ module Grant::SQLiteEngine
       balance(path, page) unless page.list_of_waiting_cells.empty?
     end
 
+    # Writes the record of *row* over the entry whose key columns (the
+    # first `comparator.list_of_key_columns.size` values) equal *row*'s, as
+    # sqlite3BtreeInsert does when the cursor is on an equal entry (a
+    # WITHOUT ROWID row whose primary key the UPDATE leaves alone): a
+    # record of the old size goes over the old bytes (btreeOverwriteCell),
+    # and on a leaf a record of another size replaces the cell there
+    # (dropCell, insertCell). Returns false, changing nothing, when there
+    # is no such entry, or when one of another size is on an interior page.
+    def index_overwrite(root : UInt32, row : Array(Value), comparator : KeyComparator) : Bool
+      borrowing_scratch do
+        key = row[0, Math.min(row.size, comparator.list_of_key_columns.size)]
+        path, page_number, index, found, leaf = seek_key(root, key, comparator)
+        next false unless found
+        record = RecordEncoder.encode(row.size, @encoding, @schema_format, @scratch.record_buffer) { |position| row.unsafe_fetch(position) }
+        next true if overwrite_payload(page_number, leaf ? PageType::LeafIndex : PageType::InteriorIndex, index.to_u16, record)
+        next false unless leaf
+        cell = build_cell(PageType::LeafIndex, record, scratch: true)
+        page = open_page(page_number)
+        editor = page.editor
+        free_overflow(editor.cell(index), PageType::LeafIndex)
+        editor.remove_cell(index)
+        # sqlite3BtreeInsert balances only a page left holding a waiting
+        # cell, as table_insert_borrowing does.
+        insert_into(page, index.to_u16, cell)
+        balance(path, page) unless page.list_of_waiting_cells.empty?
+        true
+      end
+    end
+
     # Removes the entry equal to *key*. Returns false when there is none.
     # An entry on an interior page is replaced by its predecessor, the
     # largest entry of its left subtree, as sqlite3BtreeDelete does.
@@ -525,6 +568,53 @@ module Grant::SQLiteEngine
         position += chunk
       end
       first
+    end
+
+    # Writes *payload* over the payload of cell *index* on *page_number*
+    # when the old payload has the same size, as btreeOverwriteCell does:
+    # the bytes kept on the page first, then each overflow page in chain
+    # order. Returns false, changing nothing, when the sizes differ.
+    # A cell index is below 65,536 (a page holds fewer cells than bytes).
+    private def overwrite_payload(page_number : UInt32, page_type : PageType, index : UInt16, payload : Bytes) : Bool
+      editor = PageEditor.new(@pager.read_page(page_number), page_number, usable)
+      cell_offset = editor.cell_offset(index.to_i32)
+      cell = editor.cell(index.to_i32)
+      start = page_type.interior_index? ? 4 : 0
+      size, length = Varint.decode(cell, start)
+      return false unless size == payload.size
+      position = start + length
+      if page_type.leaf_table?
+        _rowid, rowid_length = Varint.decode(cell, position)
+        position += rowid_length
+      end
+      local = PageEditor.local_payload_size(usable, size, page_type.leaf_table?)
+      next_page = local < size ? get_u32(cell, position + local) : 0_u32
+      overwrite_content(page_number, (cell_offset + position).to_u16, payload, 0_u32, local.to_u16)
+      written = local.to_u32
+      capacity = (usable - 4).to_u32
+      total = payload.size.to_u32
+      while written < total
+        raise CorruptDatabase.new("overflow chain ends early", page_number) if next_page == 0
+        @pager.check_page_number(next_page)
+        following = get_u32(@pager.read_page(next_page), 0)
+        amount = Math.min(capacity, total - written)
+        overwrite_content(next_page, 4_u16, payload, written, amount.to_u16)
+        written += amount
+        next_page = following
+      end
+      true
+    end
+
+    # Copies *amount* bytes of *payload* from *from* to *at* on
+    # *page_number*, changing the page only when the bytes there differ
+    # (btreeOverwriteContent compares before sqlite3PagerWrite), so a row
+    # rewritten with its own bytes leaves the page clean and unjournaled.
+    # *at* and *amount* fall within one page (below 65,536 bytes); *from* is
+    # an offset into a payload (below 2^31 bytes).
+    private def overwrite_content(page_number : UInt32, at : UInt16, payload : Bytes, from : UInt32, amount : UInt16) : Nil
+      source = payload[from, amount]
+      return if @pager.read_page(page_number)[at, amount] == source
+      (@pager.page_for_write(page_number) + at).copy_from(source.to_unsafe, amount)
     end
 
     # Whether *cell* keeps part of its payload on overflow pages.
