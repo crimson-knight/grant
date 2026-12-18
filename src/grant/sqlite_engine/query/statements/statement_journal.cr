@@ -212,26 +212,6 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # Whether C codes a REPLACE delete for an INSERT: the rowid's when the
-    # INSERT gives the rowid, a WITHOUT ROWID primary key's or a unique
-    # index's, unless an upsert takes that conflict.
-    def self.insert_codes_replace?(table : WriteTable, statement : SQL::Insert, override : ConflictAction,
-                                   list_of_positions : Array(Int32)) : Bool
-      untargeted_nothing = statement.upserts.any? { |upsert| upsert.target.nil? && upsert.assignments.nil? }
-      rowid_given = table.rowid_alias.try { |position| list_of_positions.includes?(position) } || list_of_positions.includes?(-1)
-      if rowid_given && !table.without_rowid? && !untargeted_nothing && !targets_rowid_in?(table, statement)
-        return true if resolved(override, table.rowid_conflict).replace?
-      end
-      if table.without_rowid? && !untargeted_nothing && !targets_columns?(statement, table.definition.list_of_primary_key_columns)
-        return true if resolved(override, table.primary_key_conflict).replace?
-      end
-      table.list_of_indexes.any? do |rule|
-        next false unless rule.unique?
-        names = rule.layout.list_of_key_positions.map { |position| position >= 0 ? table.list_of_columns[position].column_name : "" }
-        !untargeted_nothing && !targets_columns?(statement, names) && resolved(override, rule.conflict).replace?
-      end
-    end
-
     def self.for_delete(session : Session, table : WriteTable, statement : SQL::Delete) : Bool
       multi = !single_row?(table, statement.where) || !statement.returning.nil?
       texts = [] of String

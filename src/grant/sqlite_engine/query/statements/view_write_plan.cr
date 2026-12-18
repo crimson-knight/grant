@@ -169,9 +169,16 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       @session.run_write(list_of_parameters) do |run|
         run.trigger_programs = @trigger_programs
+        run.top_plan = self
         write_rows(run, list_of_parameters)
       end
       NO_ROWS
+    end
+
+    # A write of a view codes its INSTEAD OF trigger programs, each linked
+    # as the newest when first coded, like any trigger (#155).
+    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
+      run.code_view_write_order(@list_of_triggers, @target, @event, @list_of_changed_names, @override)
     end
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
