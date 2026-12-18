@@ -874,15 +874,19 @@ class Grant::Query::Builder(Model)
   # ```
   @[TypeOnce]
   def left_joins!(association : Symbol) : self
-    add_join_clauses(resolve_association_join(association, :left))
+    add_join_clauses(Grant::Query::JoinSupport.resolve(Model, association, :left, existing: @join_clauses, include_existing: true))
     self
   end
 
   # Adds LEFT JOINs for several association names at once, optionally with
   # nested associations.
   def left_joins!(*associations : Symbol, **nested) : self
-    associations.each { |assoc| left_joins!(assoc) }
-    add_join_clauses(Grant::Query::JoinSupport.resolve_nested(Model, nested, :left, @join_clauses)) unless nested.empty?
+    # Resolve the whole request before assigning any reused clause to the
+    # caller. A missing nested name can still invalidate the final step.
+    collector = Grant::Query::JoinSupport::Collector.new(Model.table_name, @join_clauses, include_existing: true)
+    associations.each { |association| collector.step(Model, association, :left, Model.table_name) }
+    collector.nested(Model, nested, :left, Model.table_name) unless nested.empty?
+    add_join_clauses(collector.added)
     self
   end
 
@@ -902,7 +906,7 @@ class Grant::Query::Builder(Model)
     Grant::Query::JoinSupport.resolve(Model, association, type, nil, @join_clauses)
   end
 
-  private def add_eager_load_join(association : Symbol) : Nil
+  private def add_eager_load_join(association : Symbol, target : Builder(Model), *, eager : Bool) : Nil
     reflection = Grant::AssociationRegistry.reflection(Model.name, association.to_s)
     raise Grant::AssociationNotFoundError.new(Model.name, association.to_s) unless reflection
     if reflection.polymorphic?
@@ -910,54 +914,28 @@ class Grant::Query::Builder(Model)
     end
 
     if reflection.polymorphic_as
-      add_polymorphic_as_eager_load_join(reflection)
-      distinct!
-      return
-    end
-
-    metadata = Grant::AssociationRegistry.get(Model.name, association.to_s)
-    raise Grant::AssociationNotFoundError.new(Model.name, association.to_s) unless metadata
-
-    if metadata[:through]
-      raise ArgumentError.new("Cannot eager_load through association #{Model.name}##{association}: unresolved through/source metadata") unless add_through_eager_load_join(metadata)
+      add_polymorphic_as_eager_load_join(reflection, target, eager)
+    elsif eager
+      # The same resolver builds every through hop, including its scopes
+      # and aliases, for both explicit and eager requests.
+      Grant::Query::JoinSupport.resolve(Model, association, :left, existing: target.join_clauses).each do |clause|
+        target.add_eager_join_clause(clause)
+      end
     else
-      left_joins!(association)
+      target.left_joins!(association)
     end
-    distinct!
+    target.request_distinct!(eager)
   end
 
   # `has_many/has_one ..., as:` joins on the key and on the stored type name.
-  private def add_polymorphic_as_eager_load_join(reflection : Grant::Reflection) : Nil
+  private def add_polymorphic_as_eager_load_join(reflection : Grant::Reflection, target : Builder(Model), eager : Bool) : Nil
     target_model = reflection.klass
     type_column = reflection.foreign_type || return
     type_name = Model.polymorphic_name.gsub("'", "''")
     on = "#{target_model.quote(target_model.table_name)}.#{target_model.quote(reflection.foreign_key)} = #{Model.quote(Model.table_name)}.#{Model.quote(reflection.primary_key)}" \
          " AND #{target_model.quote(target_model.table_name)}.#{target_model.quote(type_column)} = '#{type_name}'"
-    left_joins!(target_model.table_name, on: on)
-  end
-
-  private def add_through_eager_load_join(metadata : Grant::AssociationRegistry::AssociationMeta) : Bool
-    through_name = metadata[:through]
-    source_name = metadata[:source]
-    return false unless through_name && source_name
-
-    through_metadata = Grant::AssociationRegistry.get(Model.name, through_name)
-    return false unless through_metadata
-    source_metadata = Grant::AssociationRegistry.get(through_metadata[:target_class].name, source_name)
-    return false unless source_metadata
-
-    through_model = through_metadata[:target_class]
-    target_model = metadata[:target_class]
-    owner_join = "#{through_model.quote(through_model.table_name)}.#{through_model.quote(through_metadata[:foreign_key])} = #{Model.quote(Model.table_name)}.#{Model.quote(through_metadata[:primary_key])}"
-    left_joins!(through_model.table_name, on: owner_join)
-
-    target_join = if source_metadata[:type] == :belongs_to
-                    "#{target_model.quote(target_model.table_name)}.#{target_model.quote(source_metadata[:primary_key])} = #{through_model.quote(through_model.table_name)}.#{through_model.quote(source_metadata[:foreign_key])}"
-                  else
-                    "#{target_model.quote(target_model.table_name)}.#{target_model.quote(source_metadata[:foreign_key])} = #{through_model.quote(through_model.table_name)}.#{through_model.quote(source_metadata[:primary_key])}"
-                  end
-    left_joins!(target_model.table_name, on: target_join)
-    true
+    clause = {type: :left, table: target_model.table_name, on: on}
+    eager ? target.add_eager_join_clause(clause) : target.add_join_clause(clause)
   end
 
   # Sets the query to return only distinct (unique) rows.
@@ -970,8 +948,7 @@ class Grant::Query::Builder(Model)
   # ```
   @[TypeOnce]
   def distinct! : self
-    reset_load_state
-    @distinct = true
+    request_distinct!(eager: false)
     self
   end
 
@@ -1194,6 +1171,7 @@ class Grant::Query::Builder(Model)
         @select_columns = nil
       when :distinct
         @distinct = false
+        forget_eager_distinct!
       else
         unscope_query_option!(component)
       end
@@ -2042,17 +2020,15 @@ class Grant::Query::Builder(Model)
     associations.each { |spec| specs.concat(Grant::AssociationLoader.normalize(spec)) }
     specs.concat(Grant::AssociationLoader.normalize(nested_associations)) unless nested_associations.empty?
     Grant::AssociationLoader.enable(Model)
-    own_eager_load_associations.concat(specs)
-    joins_before = @join_clauses
-    was_distinct = @distinct
-    specs.each do |spec|
-      case spec
-      when Symbol then add_eager_load_join(spec)
-      when Hash   then spec.each_key { |name| add_eager_load_join(name) }
+    stage_join_requests do |staged|
+      specs.each do |spec|
+        case spec
+        when Symbol then add_eager_load_join(spec, staged, eager: true)
+        when Hash   then spec.each_key { |name| add_eager_load_join(name, staged, eager: true) }
+        end
       end
     end
-    # Remember what this call added, so `unscope(:eager_load)` can take it back.
-    record_eager_load_joins(@join_clauses - joins_before, !was_distinct && @distinct)
+    own_eager_load_associations.concat(specs)
     self
   end
 
@@ -2264,13 +2240,7 @@ class Grant::Query::Builder(Model)
     # Use other's lock if set
     take_lock_from!(other)
 
-    # Merge join clauses
-    other.join_clauses.each do |clause|
-      own_join_clauses << clause unless @join_clauses.includes?(clause)
-    end
-
-    # Merge distinct flag
-    @distinct = true if other.distinct?
+    merge_join_state!(other)
 
     # Merge having clauses
     other.having_clauses.each do |clause|

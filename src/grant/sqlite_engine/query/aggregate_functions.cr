@@ -160,18 +160,20 @@ module Grant::SQLiteEngine::Query
         end
       end
 
+      # Each REAL result goes through sqlite3_result_double, which stores a
+      # NaN (the sum of +Inf and -Inf) as NULL.
       def finish : Value
         case @result
         in .sum?
           return if @count == 0
           return @integer_sum unless @approximate
           raise SQLError.new("integer overflow") if @overflowed
-          @error_term.finite? ? @real_sum + @error_term : @real_sum
+          ValueSemantics.double_result(@error_term.finite? ? @real_sum + @error_term : @real_sum)
         in .total?
-          combined
+          ValueSemantics.double_result(combined)
         in .average?
           return if @count == 0
-          combined / @count.to_f64
+          ValueSemantics.double_result(combined / @count.to_f64)
         end
       end
 

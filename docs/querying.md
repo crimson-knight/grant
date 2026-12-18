@@ -2,6 +2,20 @@
 
 The query macro and where clause combine to give you full control over your query.
 
+## Removing eager loading
+
+`unscope(:eager_load)` removes the joins and `DISTINCT` added solely for eager loading. Explicit requests survive in either order, including across a merge.
+
+```crystal
+authors = Author.all.merge(Author.eager_load(:notes))
+authors.unscope(:eager_load)                             # plain authors
+authors.left_joins(:notes).unscope(:eager_load)          # one LEFT JOIN
+authors.distinct.unscope(:eager_load)                    # DISTINCT authors
+authors.left_joins(:notes).distinct.unscope(:eager_load) # both
+```
+
+An author with two notes appears twice in the joined result and once with `DISTINCT`. The original `authors` relation still eager loads its notes.
+
 ## Where
 
 Where is using a QueryBuilder that allows you to chain where clauses together to build up a complete query.
