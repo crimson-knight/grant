@@ -198,6 +198,7 @@ describe Grant::SQLiteEngine::Query::UpdatePlan do
         session = PlanForeignKeyPreparationFixture.session
         session.prepare("PRAGMA foreign_keys = OFF").step
         plan = PlanForeignKeyPreparationFixture.update(session, "UPDATE p SET b = 2 WHERE 0")
+        session.prepare("PRAGMA foreign_keys = ON").step
         preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should_not be_empty
