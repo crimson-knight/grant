@@ -59,10 +59,11 @@ module Grant::SQLiteEngine::Query
     def update(table : WriteTable, list_of_changed : Array(Int32), codes_replace : Bool) : Nil
       # update.c counts a generated column that reads an assigned column
       # as assigned before sqlite3FkRequired.
-      list_of_changed = table.list_of_changed_with_generated(@session, list_of_changed)
+      changes = UpdateChanges.new(@session, table, list_of_changed)
+      list_of_changed = changes.list_of_changed
       # sqlite3FkRequired 0: no old-row mask and no check, not even of a
       # key naming the table itself.
-      required = update_needs_foreign_keys?(table, list_of_changed)
+      required = !changes.foreign_key_requirement(@session).none?
       old_row_mask(table) if required
       record(check_row(table, list_of_changed)) if required
       delete(table) if codes_replace
@@ -106,13 +107,6 @@ module Grant::SQLiteEngine::Query
     # reads, found by locating each one; each failure records its message.
     private def old_row_mask(table : WriteTable) : Nil
       referencing(table).each { |_, rule| record(locate(rule, table)) }
-    end
-
-    # sqlite3FkRequired for an UPDATE: a child column of the table's own
-    # keys, or a parent column of a key naming it, is assigned.
-    private def update_needs_foreign_keys?(table : WriteTable, list_of_changed : Array(Int32)) : Bool
-      table.list_of_foreign_keys.any? { |rule| ForeignKeyPreparation.child_modified?(rule, table, list_of_changed) } ||
-        referencing(table).any? { |_, rule| ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed) }
     end
 
     private def record(message : String?) : Nil

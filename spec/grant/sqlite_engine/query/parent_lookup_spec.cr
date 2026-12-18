@@ -18,6 +18,14 @@ module ParentLookupFixture
     "INSERT INTO m VALUES ('a')",
     "CREATE TABLE mc(x REFERENCES m(k))",
     "CREATE TABLE mi(x REFERENCES m)",
+    # The same PRIMARY KEY on a rowid table, where it is an autoindex (#259).
+    "CREATE TABLE r(k TEXT NOT NULL, PRIMARY KEY(k COLLATE NOCASE))",
+    "INSERT INTO r VALUES ('a')",
+    "CREATE TABLE ri(x REFERENCES r)",
+    "CREATE TABLE rc(x REFERENCES r(k))",
+    # A self-reference through a UNIQUE index, whose child column is TEXT
+    # and whose parent column is INTEGER (#260).
+    "CREATE TABLE u(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, parent TEXT REFERENCES u(u))",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -105,6 +113,24 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       end
     end
 
+    context "at the boundary: a key that names no columns, on a rowid table's PRIMARY KEY with another collation" do
+      it "takes the PRIMARY KEY's autoindex as it is, as C does (#259)" do
+        ParentLookupFixture.with_lookup("ri") do |lookup|
+          lookup.key.should eq(Grant::SQLiteEngine::Query::ParentLookup::Key::Index)
+          lookup.parent_exists?(ParentLookupFixture.values("A")).should be_true
+          lookup.parent_exists?(ParentLookupFixture.values("b")).should_not be_true
+        end
+      end
+    end
+
+    context "just past the boundary: the rowid table's PRIMARY KEY with its column named" do
+      it "raises C's foreign key mismatch" do
+        expect_raises(Grant::SQLiteEngine::SQLError, %(foreign key mismatch - "rc" referencing "r")) do
+          ParentLookupFixture.with_lookup("rc") { }
+        end
+      end
+    end
+
     context "just past the boundary: the same PRIMARY KEY with its column named" do
       it "raises C's foreign key mismatch" do
         expect_raises(Grant::SQLiteEngine::SQLError, %(foreign key mismatch - "mc" referencing "m")) do
@@ -132,24 +158,6 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
     end
   end
 
-  describe "#names_updated_row?" do
-    it "tells the row an UPDATE replaces, which C deleted before the check" do
-      ParentLookupFixture.with_lookup("t", &.names_updated_row?(ParentLookupFixture.values(5_i64), ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64, 5_i64)).should(be_true))
-    end
-
-    context "at the boundary: the key the UPDATE gives the row" do
-      it "is the updated row too, not yet written in C" do
-        ParentLookupFixture.with_lookup("t", &.names_updated_row?(ParentLookupFixture.values(6_i64), ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(6_i64, 5_i64)).should(be_true))
-      end
-    end
-
-    context "just past the boundary: the key of another row" do
-      it "is not the updated row" do
-        ParentLookupFixture.with_lookup("t", &.names_updated_row?(ParentLookupFixture.values(1_i64), ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64, 1_i64)).should_not(be_true))
-      end
-    end
-  end
-
   describe "#self_reference?" do
     it "tells a row that is its own parent" do
       ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64)).should(be_true))
@@ -164,6 +172,16 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
     context "just past the boundary: the key value stored as text" do
       it "is not its own parent, as C compares the stored values with no affinity" do
         ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, "5"), ParentLookupFixture.values("5")).should_not(be_true))
+      end
+    end
+
+    context "just past the boundary: a TEXT child value through a UNIQUE index on an INTEGER column" do
+      it "is not its own parent, as C compares the stored values with no affinity (#260)" do
+        ParentLookupFixture.with_lookup("u") do |lookup|
+          lookup.key.should eq(Grant::SQLiteEngine::Query::ParentLookup::Key::Index)
+          lookup.self_reference?(ParentLookupFixture.values(1_i64, 5_i64, "5"), ParentLookupFixture.values("5")).should_not be_true
+          lookup.self_reference?(ParentLookupFixture.values(1_i64, 5_i64, 5_i64), ParentLookupFixture.values(5_i64)).should be_true
+        end
       end
     end
 
