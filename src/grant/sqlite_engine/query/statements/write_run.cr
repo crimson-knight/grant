@@ -952,7 +952,10 @@ module Grant::SQLiteEngine::Query
     # violations.
     private def parent_added(table : WriteTable, rowid : Int64?, row : Array(Value), old_row : Array(Value)? = nil,
                              list_of_changed : Array(Int32)? = nil) : Nil
-      referencing(table).each do |child_table, rule, parent_positions|
+      # sqlite3FkCheck: a single-row INSERT at the top level looks up no
+      # immediate key naming the table, not even its parent key.
+      single_row_insert = @single_row && @nested == 0 && old_row.nil?
+      referencing(table, list_of_changed, single_row_insert).each do |child_table, rule, parent_positions|
         next unless touches?(parent_positions, list_of_changed, table)
         next if no_violations_counted?(rule)
         key = parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
@@ -972,7 +975,7 @@ module Grant::SQLiteEngine::Query
     # action resolves them.
     private def parent_removed(table : WriteTable, rowid : Int64?, row : Array(Value), new_row : Array(Value)? = nil,
                                list_of_changed : Array(Int32)? = nil) : Nil
-      referencing(table).each do |child_table, rule, parent_positions|
+      referencing(table, list_of_changed).each do |child_table, rule, parent_positions|
         next unless touches?(parent_positions, list_of_changed, table)
         key = parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
         next if key.any?(Nil)
@@ -1013,7 +1016,7 @@ module Grant::SQLiteEngine::Query
     # parent row changed.
     private def parent_actions(table : WriteTable, old_row : Array(Value), new_row : Array(Value)?,
                                list_of_changed : Array(Int32)? = nil) : Nil
-      referencing(table).each do |child_table, rule, parent_positions|
+      referencing(table, list_of_changed).each do |child_table, rule, parent_positions|
         next unless touches?(parent_positions, list_of_changed, table)
         action = new_row ? rule.on_update : rule.on_delete
         next if action == "NO ACTION"
@@ -1086,7 +1089,13 @@ module Grant::SQLiteEngine::Query
     # foreign key at the head of its parent's list (sqlite3CreateForeignKey,
     # fkeyHash), so sqlite3FkActions runs a later table's CASCADE before an
     # earlier table's RESTRICT stops the statement.
-    private def referencing(table : WriteTable) : Array({WriteTable, ForeignKeyRule, Array(Int32)})
+    #
+    # As in C, a key whose parent columns *list_of_changed* leaves alone
+    # (fkParentIsModified) is not looked up, and with *single_row_insert*
+    # neither is an immediate one; so a key without a parent key fails
+    # only the statements whose preparation refused it already (#255).
+    private def referencing(table : WriteTable, list_of_changed : Array(Int32)? = nil,
+                            single_row_insert : Bool = false) : Array({WriteTable, ForeignKeyRule, Array(Int32)})
       list_of_children = @session.list_of_child_tables(table.name)
       # Callers only read the list, so a table no foreign key names shares
       # one empty list instead of a new one for every row written.
@@ -1096,6 +1105,8 @@ module Grant::SQLiteEngine::Query
         child = table(child_name)
         child.list_of_foreign_keys.each do |rule|
           next unless same_table?(rule.parent_table, table.name)
+          next unless ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
+          next if single_row_insert && !rule.deferred? && !@session.defer_foreign_keys?
           lookup = parent_lookup(rule)
           next unless lookup
           list << {child, rule, lookup.list_of_parent_positions}

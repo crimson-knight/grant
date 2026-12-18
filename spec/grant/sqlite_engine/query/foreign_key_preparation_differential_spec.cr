@@ -1,0 +1,151 @@
+require "spec"
+require "../../../support/sqlite_engine/trigger_differential"
+
+# When "foreign key mismatch" and a missing parent table are reported, on
+# Grant's engine against C SQLite 3.51.0 (#255). C locates a foreign key's
+# parent key while it prepares a statement, for the keys the statement's
+# program looks up (sqlite3FkCheck, sqlite3FkOldmask, sqlite3FkActions),
+# so a statement that writes no row can fail, a single-row INSERT into the
+# parent can run, and a refused statement leaves changes() as it was.
+# Every statement's rows, error, changes() and total_changes() are
+# compared, then both files.
+module ForeignKeyPreparationFixture
+  FINISH = ["SELECT changes(), total_changes()", "PRAGMA foreign_key_check"]
+
+  # p's column b has no UNIQUE index, so a key naming it has no parent key.
+  MISMATCH = [
+    "PRAGMA foreign_keys = ON",
+    "CREATE TABLE p(a INTEGER PRIMARY KEY, b, d)",
+    "CREATE TABLE c(x REFERENCES p(b))",
+  ]
+
+  def self.list_of_scenarios : Array(TriggerScenario)
+    list = [] of TriggerScenario
+    list << TriggerScenario.new("at the boundary: a single-row INSERT into the parent runs, and an UPDATE of a column no key names",
+      MISMATCH + [
+        "INSERT INTO p VALUES (1, 2, 3)",
+        "UPDATE p SET a = 30 WHERE a = 1",
+        "UPDATE p SET d = 4 WHERE a = 30",
+        "SELECT * FROM p",
+      ] + FINISH)
+    list << TriggerScenario.new("just past the boundary: a two-row INSERT into the parent is refused",
+      MISMATCH + [
+        "INSERT INTO p VALUES (1, 2, 3), (2, 3, 4)",
+        "INSERT INTO p SELECT 5, 6, 7",
+        "SELECT * FROM p",
+      ] + FINISH)
+    list << TriggerScenario.new("statements that write no row are refused while they are prepared",
+      MISMATCH + [
+        "DELETE FROM p WHERE 0",
+        "UPDATE p SET b = 9 WHERE 0",
+        "INSERT INTO c SELECT 1 WHERE 0",
+        "DELETE FROM c WHERE 0",
+        "UPDATE c SET x = 1 WHERE 0",
+      ] + FINISH)
+    list << TriggerScenario.new("a refused statement leaves changes() at the count of the statement before it",
+      MISMATCH + [
+        "CREATE TABLE q(a)",
+        "INSERT INTO q VALUES (1), (2)",
+        "INSERT INTO c VALUES (1)",
+      ] + FINISH)
+    list << TriggerScenario.new("the last failed lookup is the one reported: keys, actions, REPLACE and upsert",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a INTEGER PRIMARY KEY, b, d)",
+        "CREATE TABLE c1(x REFERENCES p(b) ON DELETE CASCADE)",
+        "CREATE TABLE c2(y REFERENCES p(d) ON DELETE SET NULL)",
+        "CREATE TABLE c3(z REFERENCES p(b))",
+        "DELETE FROM p WHERE 0",
+        "UPDATE p SET b = 1, d = 2 WHERE 0",
+        "UPDATE p SET d = 2 WHERE 0",
+        "INSERT INTO p VALUES (1, 2, 3)",
+        "INSERT OR REPLACE INTO p VALUES (2, 2, 3)",
+        "INSERT INTO p VALUES (3, 2, 3) ON CONFLICT(a) DO UPDATE SET b = 5",
+        "INSERT INTO p VALUES (4, 2, 3) ON CONFLICT(a) DO UPDATE SET a = 5",
+        "REPLACE INTO p(b) VALUES (9)",
+        "SELECT * FROM p",
+      ] + FINISH)
+    list << TriggerScenario.new("a trigger body's single-row INSERT into the parent is refused with the statement that fires it",
+      MISMATCH + [
+        "CREATE TABLE t(v)",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO p VALUES (NEW.v, 0, 0); END",
+        "INSERT INTO t VALUES (10)",
+        "SELECT * FROM t",
+      ] + FINISH)
+    list << TriggerScenario.new("a missing parent table is reported while the child's statement is prepared",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE c0(x REFERENCES nosuch(a))",
+        "INSERT INTO c0 VALUES (NULL)",
+        "DELETE FROM c0 WHERE 0",
+        "UPDATE c0 SET x = 1 WHERE 0",
+      ] + FINISH)
+    list << TriggerScenario.new("the newest of two keys is located first, and the older one's mismatch is reported",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p2(k, l, PRIMARY KEY(k))",
+        "CREATE TABLE c5(w, FOREIGN KEY(w) REFERENCES p2(l), FOREIGN KEY(w) REFERENCES p2(k))",
+        "INSERT INTO c5 VALUES (1)",
+      ] + FINISH)
+    list << TriggerScenario.new("a deferred key, or PRAGMA defer_foreign_keys, makes a single-row INSERT into the parent locate it",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a INTEGER PRIMARY KEY, b)",
+        "CREATE TABLE c(x REFERENCES p(b) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO p VALUES (1, 2)",
+        "CREATE TABLE p2(a INTEGER PRIMARY KEY, b)",
+        "CREATE TABLE cc(x REFERENCES p2(b))",
+        "PRAGMA defer_foreign_keys = ON",
+        "INSERT INTO p2 VALUES (1, 2)",
+        "PRAGMA defer_foreign_keys = OFF",
+        "INSERT INTO p2 VALUES (1, 2)",
+        "SELECT * FROM p2",
+      ] + FINISH)
+    list << TriggerScenario.new("an action's own UPDATE or DELETE of the child locates the keys naming the child",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE g(a INTEGER PRIMARY KEY, b UNIQUE, d)",
+        "CREATE TABLE g1(x REFERENCES g(a) ON DELETE CASCADE ON UPDATE SET NULL, y)",
+        "CREATE TABLE g2(z REFERENCES g1(y))",
+        "DELETE FROM g WHERE 0",
+        "UPDATE g SET a = 2 WHERE 0",
+        "UPDATE g SET d = 2 WHERE 0",
+        "UPDATE g1 SET x = 2 WHERE 0",
+        "CREATE TABLE h(a INTEGER PRIMARY KEY)",
+        "CREATE TABLE h1(x REFERENCES h(a) ON DELETE SET NULL, y REFERENCES h1(nope))",
+        "DELETE FROM h WHERE 0",
+      ] + FINISH)
+    list << TriggerScenario.new("ON DELETE RESTRICT locates its key unless foreign keys are deferred, and the check locates it anyway",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE k(a INTEGER PRIMARY KEY, b)",
+        "CREATE TABLE k1(x REFERENCES k(b) ON DELETE RESTRICT)",
+        "PRAGMA defer_foreign_keys = ON",
+        "DELETE FROM k WHERE 0",
+        "PRAGMA defer_foreign_keys = OFF",
+        "DELETE FROM k WHERE 0",
+      ] + FINISH)
+    list
+  end
+end
+
+describe "Grant::SQLiteEngine::Query::ForeignKeyPreparation against C SQLite 3.51.0" do
+  linked = SQLiteSQLOracle.version.split(' ').first
+  if linked == "3.51.0"
+    ForeignKeyPreparationFixture.list_of_scenarios.each do |scenario|
+      it "matches C: #{scenario.name}" do
+        report = TriggerReport.new
+        work = File.join(Dir.tempdir, "grant-fk-preparation-#{Random::Secure.hex(6)}")
+        begin
+          TriggerDifferential.new(report, work).run(scenario)
+        ensure
+          FileUtils.rm_rf(work)
+        end
+        report.list_of_differences.should eq([] of String)
+        report.list_of_unexpressed.should eq([] of String)
+      end
+    end
+  else
+    pending "matches C for foreign key preparation (the linked libsqlite3 is #{linked})"
+  end
+end

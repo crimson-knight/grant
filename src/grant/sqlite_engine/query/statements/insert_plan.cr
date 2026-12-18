@@ -89,11 +89,26 @@ module Grant::SQLiteEngine::Query
       # A loop among the generated columns fails the statement when it is
       # prepared, whatever rows it would write.
       @table.list_of_generated_in_order(@session)
+      # C locates the parent keys before it codes the AFTER triggers, and
+      # an error of its own is the one it reports.
+      prepare_foreign_keys(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Insert, nil, @override)
     end
 
+    protected def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+      multi_write = @table.has_triggers_for?(@session, SQL::TriggerEvent::Insert) ||
+                    StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
+                      !(@source.nil? || single_values_row?))[0]
+      list_of_upsert_changes = [] of Array(Int32)
+      @upsert.try &.list_of_clauses.each do |clause|
+        clause.assignments.try { |assignments| list_of_upsert_changes << assignments.list_of_positions }
+      end
+      preparation.insert(@table, multi_write, @codes_replace, list_of_upsert_changes)
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
       @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
         # A single-row INSERT (no SELECT, one VALUES row, no RETURNING
