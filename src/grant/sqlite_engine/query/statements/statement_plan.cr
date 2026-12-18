@@ -41,7 +41,7 @@ module Grant::SQLiteEngine::Query
     # Runs the plan's foreign key preparation (`ForeignKeyPreparation`)
     # unless it passed already for the session's settings; raises C's
     # "foreign key mismatch" or "no such table" error.
-    protected def prepare_foreign_keys(session : Session) : Nil
+    def prepare_foreign_keys(session : Session) : Nil
       settings = {session.foreign_keys?, session.defer_foreign_keys?}
       return if settings == @foreign_key_settings
       ForeignKeyPreparation.check(session) { |preparation| prepare_foreign_keys_with(preparation) }
