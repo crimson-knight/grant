@@ -1134,23 +1134,24 @@ module Grant::SQLiteEngine::Query
       return unless pattern.is_a?(String)
       prefix = literal_prefix(pattern)
       return unless prefix
-      prefix_matches?(subject, prefix) != @negated
+      prefix_matches?(subject, prefix, frame.session.case_sensitive_like?) != @negated
     end
 
     def evaluate(frame : Frame) : Value
       pattern = @pattern.evaluate(frame)
+      case_sensitive = frame.session.case_sensitive_like?
       if !@glob && @escape.nil? && pattern.is_a?(String) && (prefix = literal_prefix(pattern))
         subject = @operand.evaluate(frame)
         if subject.is_a?(String)
-          return negate(prefix_matches?(subject.to_slice, prefix) ? 1_i64 : 0_i64)
+          return negate(prefix_matches?(subject.to_slice, prefix, case_sensitive) ? 1_i64 : 0_i64)
         end
-        return negate(ScalarFunctions.like([pattern, subject] of Value, @glob))
+        return negate(ScalarFunctions.like([pattern, subject] of Value, @glob, case_sensitive))
       end
       arguments = [pattern, @operand.evaluate(frame)] of Value
       if escape = @escape
         arguments << escape.evaluate(frame)
       end
-      negate(ScalarFunctions.like(arguments, @glob))
+      negate(ScalarFunctions.like(arguments, @glob, case_sensitive))
     end
 
     private def negate(result : Value) : Value
@@ -1160,7 +1161,8 @@ module Grant::SQLiteEngine::Query
 
     # A LIKE pattern of ASCII literal characters ending in one `%` matches
     # exactly the texts that start with those characters, ASCII case
-    # folded (patternCompare returns SQLITE_MATCH at a final `%`). The
+    # folded unless PRAGMA case_sensitive_like is on (patternCompare
+    # returns SQLITE_MATCH at a final `%`). The
     # prefix is kept for the pattern object the last row used.
     private def literal_prefix(pattern : String) : Bytes?
       return @cached_prefix if pattern.same?(@cached_pattern)
@@ -1175,12 +1177,12 @@ module Grant::SQLiteEngine::Query
       @cached_prefix = prefix
     end
 
-    private def prefix_matches?(subject : Bytes, prefix : Bytes) : Bool
+    private def prefix_matches?(subject : Bytes, prefix : Bytes, case_sensitive : Bool) : Bool
       return false if subject.size < prefix.size
       prefix.each_with_index do |byte, index|
         other = subject.unsafe_fetch(index)
         next if other == byte
-        return false unless ascii_lower(other) == ascii_lower(byte)
+        return false if case_sensitive || ascii_lower(other) != ascii_lower(byte)
       end
       true
     end

@@ -16,6 +16,28 @@ module Grant::SQLiteEngine::Query
     # The values the PRAGMAs the engine accepts without acting on report.
     getter pragma_values = {} of String => Value
 
+    # PRAGMA case_sensitive_like: LIKE and like() compare ASCII case while
+    # it is on (sqlite3RegisterLikeFunctions with caseSensitive).
+    property? case_sensitive_like = false
+
+    # Set once PRAGMA case_sensitive_like is given any value: C's
+    # sqlite3RegisterLikeFunctions registers like() again without
+    # SQLITE_FUNC_CONSTANT, so for the rest of the connection LIKE is a
+    # non-deterministic function, which generated columns, index
+    # expressions and partial-index WHERE clauses refuse.
+    property? like_registered_again = false
+
+    # True for LIKE (the operator, or like() with two or three arguments)
+    # once like() is no longer deterministic; GLOB keeps its flag.
+    def nondeterministic_like?(expression : SQL::Expression) : Bool
+      return false unless like_registered_again?
+      case expression
+      when SQL::LikeOperation then expression.operator == "LIKE"
+      when SQL::FunctionCall  then expression.name.value.compare("like", case_insensitive: true) == 0 && expression.arguments.size.in?(2..3)
+      else                         false
+      end
+    end
+
     # SQLITE_READONLY.
     READONLY_CODE = 8
 

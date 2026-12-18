@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- #243: Grant's SQLite engine now enforces `PRAGMA case_sensitive_like`, as
+  C SQLite does. While it is on, LIKE and `like()` compare ASCII letters by
+  case, including the indexed prefix scan; GLOB is unchanged. Reading the
+  PRAGMA now returns no rows, as in C (it is set-only). Its value is read
+  as C's sqlite3GetBoolean reads it. Once it has been set to any value,
+  LIKE and `like()` count as non-deterministic for the rest of the
+  connection, so generated columns, index expressions and partial-index
+  WHERE clauses that use them are refused with C's messages. Indexes built
+  under the other setting are rebuilt by REINDEX, which now refills every
+  index it names as C does, and `PRAGMA integrity_check` checks each
+  index entry with its rowid and no longer counts partial-index entries,
+  as C 3.51 does. `PRAGMA quick_check` checks only each index's entry
+  count, as C's does, and no longer looks up each row's entries. REINDEX
+  rebuilds a table's newest index first, as C does. Unlike C, the engine
+  still loads an existing schema that uses LIKE in those places after the
+  PRAGMA is set (#276).
+
 - #242: Grant's SQLite engine now enforces `PRAGMA query_only`, as C SQLite
   does. While it is on, a statement C codes as a write fails with
   `attempt to write a readonly database` (code 8) and changes nothing:

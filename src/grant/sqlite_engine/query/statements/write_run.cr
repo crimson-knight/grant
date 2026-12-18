@@ -529,7 +529,8 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("subqueries prohibited in #{context}")
       end
       raise SQLError.new("parameters prohibited in #{context}") if expression.is_a?(SQL::Parameter)
-      if expression.is_a?(SQL::FunctionCall) && INDEX_PROHIBITED_FUNCTIONS.includes?(expression.name.value.downcase)
+      if (expression.is_a?(SQL::FunctionCall) && INDEX_PROHIBITED_FUNCTIONS.includes?(expression.name.value.downcase)) ||
+         @session.nondeterministic_like?(expression)
         raise SQLError.new("non-deterministic functions prohibited in #{context}")
       end
       index_compiler.children_of(expression).each { |child| refuse_in_index(child, context) }

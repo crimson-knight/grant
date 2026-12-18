@@ -16,7 +16,6 @@ module Grant::SQLiteEngine::Query
       "recursive_triggers"        => {0_i64, "recursive_triggers"},
       "automatic_index"           => {1_i64, "automatic_index"},
       "legacy_alter_table"        => {0_i64, "legacy_alter_table"},
-      "case_sensitive_like"       => {0_i64, "case_sensitive_like"},
       "cell_size_check"           => {0_i64, "cell_size_check"},
       "mmap_size"                 => {0_i64, "mmap_size"},
       "query_only"                => {0_i64, "query_only"},
@@ -44,6 +43,7 @@ module Grant::SQLiteEngine::Query
                               when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
                                 Catalog.function_columns("pragma_#{name}")
                               when "database_list"                  then %w[seq name file]
+                              when "case_sensitive_like"            then [] of String
                               when "secure_delete"                  then %w[secure_delete]
                               when "max_page_count"                 then %w[max_page_count]
                               when "table_list"                     then Catalog.function_columns("pragma_table_list")
@@ -93,6 +93,14 @@ module Grant::SQLiteEngine::Query
           @session.database.pager.busy_timeout = @session.busy_timeout.milliseconds
         end
         [[@session.busy_timeout.to_i64] of Value]
+      when "case_sensitive_like"
+        # PragTyp_CASE_SENSITIVE_LIKE: set only (sqlite3GetBoolean, off for
+        # a value that is no boolean); reading it returns nothing.
+        if value
+          @session.case_sensitive_like = PragmaValue.boolean(value, false)
+          @session.like_registered_again = true
+        end
+        [] of Array(Value)
       when "secure_delete"
         secure_delete(value)
       when "max_page_count"
@@ -131,7 +139,7 @@ module Grant::SQLiteEngine::Query
       when "encoding"
         [["UTF-8"] of Value]
       when "integrity_check", "quick_check"
-        IntegrityCheck.new(@session).rows
+        IntegrityCheck.new(@session, quick: name == "quick_check").rows
       when "foreign_key_check"
         ForeignKeyCheck.new(@session, value).rows
       else
@@ -323,10 +331,13 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # PRAGMA integrity_check: every table and index b-tree is read, and each
-  # row's entry in every index of its table is present, as are no others.
+  # PRAGMA integrity_check: every table and index b-tree is read, each
+  # row's whole entry (key and rowid) in every index of its table is
+  # present, and an index without a WHERE holds no others (C counts the
+  # entries of a partial index nowhere). PRAGMA quick_check (*quick*,
+  # C's isQuick) skips the per-row lookup and keeps the entry count.
   class IntegrityCheck
-    def initialize(@session : Session)
+    def initialize(@session : Session, @quick : Bool = false)
     end
 
     def rows : Array(Array(Value))
@@ -344,14 +355,15 @@ module Grant::SQLiteEngine::Query
             table.list_of_index_layouts.each do |index|
               next unless run.index_includes?(table, index, row, rowid)
               counts[index.entry.object_name] += 1
+              next if @quick
               entry_values = run.index_entry(table, index, database.stored_values(table.definition, row), rowid)
-              matched = database.index_entry_matching(index, entry_values)
-              if matched.nil? && entry_values[0, index.key_count].none?(Nil)
+              unless database.index_holds?(index, entry_values)
                 problems << "row #{rowid} missing from index #{index.entry.object_name}"
               end
             end
           end
           table.list_of_index_layouts.each do |index|
+            next if index.partial?
             entries = 0_i64
             database.each_index_entry(index.entry) { entries += 1 }
             if entries != counts[index.entry.object_name]

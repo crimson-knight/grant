@@ -48,9 +48,6 @@ module MigrationDifferential
     Remaining.new("frameworks/table_features.sql", "PRAGMA table_list\n",
       "the unfiltered PRAGMA table_list lists C's schema hash order, which depends on the allocator; the engine lists " \
       "sqlite_schema order with the same rows (compared by the ORDER BY query next to it)"),
-    Remaining.new("frameworks/pragmas_and_errors.sql", "PRAGMA case_sensitive_like\n",
-      "PRAGMA case_sensitive_like is write-only in C and LIKE honors it; the engine remembers the value, reads it " \
-      "back and keeps LIKE case-insensitive (no migration in the corpus sets it)"),
     Remaining.new("frameworks/pragmas_and_errors.sql", "PRAGMA schema_version",
       "plain VACUUM is a no-op in the engine: C rebuilds the file and adds 1 to schema_version"),
     Remaining.new("frameworks/shapes_and_backfills.sql", "TEMP views",
