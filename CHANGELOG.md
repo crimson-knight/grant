@@ -15,8 +15,9 @@
   index entry with its rowid and no longer counts partial-index entries,
   as C 3.51 does. `PRAGMA quick_check` checks only each index's entry
   count, as C's does, and no longer looks up each row's entries. REINDEX
-  rebuilds a table's newest index first, as C does. Unlike C, the engine still loads an existing schema
-  that uses LIKE in those places after the PRAGMA is set (#276).
+  rebuilds a table's newest index first, as C does. Unlike C, the engine
+  still loads an existing schema that uses LIKE in those places after the
+  PRAGMA is set (#276).
 
 - #242: Grant's SQLite engine now enforces `PRAGMA query_only`, as C SQLite
   does. While it is on, a statement C codes as a write fails with
