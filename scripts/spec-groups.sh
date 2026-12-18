@@ -10,8 +10,11 @@
 # retried; a single file over the limit is reported as a failure.
 #
 # Usage:
-#   scripts/spec-groups.sh [--list] [--only <dir>]... [--shard <k>/<n>] [adapter ...]
+#   scripts/spec-groups.sh [--list | --list-files] [--only <dir>]... [--shard <k>/<n>] [adapter ...]
 #
+# --list prints each group's size and label; --list-files prints each group's
+# spec files, space-separated, one group per line (scripts/coverage-groups.sh
+# builds the coverage groups from it).
 # --only may be given more than once to run several directories.
 # --shard k/n runs only the k-th of n near-equal slices of the groups (1-based),
 # so n CI jobs can run the suite side by side. Each group carries a cost
@@ -88,6 +91,7 @@ case "$cache_mode" in
   *) echo "SPEC_GROUP_CACHE must be adapter or per-group, not $cache_mode" >&2; exit 2 ;;
 esac
 list_only=false
+list_files=false
 only=()
 adapters=()
 shard=""
@@ -97,6 +101,7 @@ dir_weights="${SPEC_GROUP_WEIGHTS-spec/grant/associations=3}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --list) list_only=true ;;
+    --list-files) list_files=true ;;
     --only) shift; only+=("${1%/}") ;;
     --shard)
       shift
@@ -105,7 +110,7 @@ while [ $# -gt 0 ]; do
         echo "--shard takes k/n with 1 <= k <= n, not $shard" >&2; exit 2
       fi
       ;;
-    -h|--help) sed -n '2,53p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,56p' "$0"; exit 0 ;;
     *) adapters+=("$1") ;;
   esac
   shift
@@ -181,6 +186,14 @@ if [ -n "$shard" ]; then
     [ "$lightest" -eq "$shard_index" ] && kept+=("$group")
   done < <(printf '%s\n' "${weighted[@]}" | sort -k1,1nr -k2,2)
   groups=(${kept[@]+"${kept[@]}"})
+fi
+
+if $list_files; then
+  for group in "${groups[@]}"; do
+    group_files "$group" | tr '\n' ' ' | sed 's/ $//'
+    echo
+  done
+  exit 0
 fi
 
 if $list_only; then
