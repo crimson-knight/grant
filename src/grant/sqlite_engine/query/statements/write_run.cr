@@ -925,7 +925,7 @@ module Grant::SQLiteEngine::Query
         # one, the row being updated is not its own parent through the lookup.
         next if lookup.parent_exists?(values) &&
                 !(old_row && list_of_changed && lookup.names_updated_row?(values, old_row, row) &&
-                  deletes_old_row_first?(table, list_of_changed))
+                deletes_old_row_first?(table, list_of_changed))
         if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && old_row.nil?
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end

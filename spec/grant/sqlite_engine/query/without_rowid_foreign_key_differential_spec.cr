@@ -225,6 +225,18 @@ module WithoutRowidForeignKeyFixture
         "UPDATE g SET a = 2 WHERE id = 1",
         "SELECT id, a, b, p FROM g ORDER BY id",
       ] + FINISH)
+    list << TriggerScenario.new("a generated child column that reads the INTEGER PRIMARY KEY changes with it, assigned by name or as the rowid",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE o(x INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "CREATE TABLE g(id INTEGER PRIMARY KEY, p AS (id + 0) REFERENCES o(x))",
+        "INSERT INTO g(id) VALUES (1)",
+        "UPDATE g SET rowid = 99 WHERE id = 1",
+        "UPDATE g SET id = 98 WHERE id = 1",
+        "UPDATE g SET id = 2 WHERE id = 1",
+        "SELECT id, p FROM g ORDER BY id",
+      ] + FINISH)
     list << TriggerScenario.new("just past the boundary: a key naming part of a two-column PRIMARY KEY is no parent key, C's mismatch",
       [
         "PRAGMA foreign_keys = ON",
