@@ -207,3 +207,49 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
     end
   end
 end
+
+describe Grant::SQLiteEngine::Query::ConflictProgram do
+  describe ".upsert_update" do
+    it "keeps the positions the DO UPDATE assigns" do
+      program = Grant::SQLiteEngine::Query::ConflictProgram.upsert_update([2, 0])
+      program.kind.should eq(Grant::SQLiteEngine::Query::ConflictProgram::Kind::UpsertUpdate)
+      program.list_of_changed.should eq([2, 0])
+    end
+
+    context "at the boundary: a DO UPDATE of the rowid only" do
+      it "keeps -1" do
+        Grant::SQLiteEngine::Query::ConflictProgram.upsert_update([-1]).list_of_changed.should eq([-1])
+      end
+    end
+
+    context "just past the boundary: a REPLACE delete instead" do
+      it "is another kind, assigning no column" do
+        program = Grant::SQLiteEngine::Query::ConflictProgram.replace_delete
+        program.kind.should_not eq(Grant::SQLiteEngine::Query::ConflictProgram::Kind::UpsertUpdate)
+        program.list_of_changed.should eq([] of Int32)
+      end
+    end
+  end
+
+  describe ".replace_delete" do
+    it "is the REPLACE delete" do
+      Grant::SQLiteEngine::Query::ConflictProgram.replace_delete.kind.should eq(Grant::SQLiteEngine::Query::ConflictProgram::Kind::ReplaceDelete)
+    end
+
+    context "at the boundary: an INSERT OR REPLACE into the parent, which codes it" do
+      it "records the mismatch of every key naming the table" do
+        ForeignKeyPreparationSpecFixture.messages do |preparation, session|
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [Grant::SQLiteEngine::Query::ConflictProgram.replace_delete])
+        end.last.should eq(ForeignKeyPreparationSpecFixture::MISMATCH)
+      end
+    end
+
+    context "just past the boundary: no program at all" do
+      it "records nothing for a single-row INSERT" do
+        ForeignKeyPreparationSpecFixture.messages do |preparation, session|
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [] of Grant::SQLiteEngine::Query::ConflictProgram)
+        end.should_not contain(ForeignKeyPreparationSpecFixture::MISMATCH)
+      end
+    end
+  end
+end
