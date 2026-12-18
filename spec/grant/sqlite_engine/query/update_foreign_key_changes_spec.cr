@@ -56,7 +56,9 @@ describe Grant::SQLiteEngine::Query::WriteTable do
     context "just past the boundary: a column no generated column reads" do
       it "adds nothing" do
         session = UpdateForeignKeyChangesFixture.session
-        UpdateForeignKeyChangesFixture.table(session, "g").list_of_changed_with_generated(session, [4]).should eq([4])
+        changed = UpdateForeignKeyChangesFixture.table(session, "g").list_of_changed_with_generated(session, [4])
+        changed.should eq([4])
+        changed.should_not contain(5)
       end
     end
   end
