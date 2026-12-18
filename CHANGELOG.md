@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- #241: Grant's SQLite engine now enforces `PRAGMA secure_delete`, as C
+  SQLite does, byte for byte:
+  - `1` zeroes the bytes of every removed cell, the body of every emptied
+    page, and every page put on the freelist.
+  - `FAST` zeroes removed cells and emptied pages only.
+  - `0` zeroes none of them.
+  - Setting it without a schema reaches every attached database, a
+    database attached later takes main's mode, and each setting returns
+    C's row.
+  - Its value is read as C's sqlite3GetBoolean reads it: `'0x10'`, `1.5`
+    and `'1abc'` turn it on, and `'full'` and `-1` leave it off.
+  - The engine's default stays 0, as in upstream SQLite.
+  - The last cell of a page now goes back to the page's free space as C
+    does it.
+
 - #244: Grant's SQLite engine now enforces `PRAGMA max_page_count`, as C
   SQLite does. A write that needs a page past the limit fails with
   `database or disk is full` (code 13). That rolls back the statement when

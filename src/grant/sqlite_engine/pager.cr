@@ -32,6 +32,14 @@ module Grant::SQLiteEngine
     end
   end
 
+  # PRAGMA secure_delete's modes, with C's values: On is
+  # BTS_SECURE_DELETE and Fast is BTS_OVERWRITE.
+  enum SecureDelete : UInt8
+    Off  = 0
+    On   = 1
+    Fast = 2
+  end
+
   # Reads pages by number from the database file, overlaid with the committed
   # frames of the WAL when one exists, and caches recently read pages.
   #
@@ -141,6 +149,7 @@ module Grant::SQLiteEngine
     @file_system : FileSystem? = nil
     @path = ""
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
+    @secure_delete = SecureDelete::Off
     # mxPgno: the most pages a write may grow the database to.
     @max_page_count : UInt32 = Limits::MAX_PAGE_NUMBER
     # BTS_PAGESIZE_FIXED: set when this connection writes the first page of
@@ -1383,12 +1392,26 @@ module Grant::SQLiteEngine
       closest
     end
 
+    # PRAGMA secure_delete (sqlite3BtreeSecureDelete): Off leaves removed
+    # bytes, On zeroes removed cells, emptied pages and freed pages, and
+    # Fast zeroes removed cells and emptied pages only.
+    property secure_delete : SecureDelete
+
+    # BTS_FAST_SECURE: secure_delete is On or Fast.
+    def fast_secure? : Bool
+      !@secure_delete.off?
+    end
+
     # Puts *page_number* on the freelist: as a leaf of the first trunk when
     # it has room (SQLite leaves 8 slots unused for old readers), otherwise
     # as a new first trunk.
     def free_page(page_number : UInt32) : Nil
       page_one = page_for_write(1_u32)
       put_u32(page_one, FREELIST_COUNT_OFFSET, get_u32(page_one, FREELIST_COUNT_OFFSET) + 1)
+      # freePage2 with BTS_SECURE_DELETE: the whole page is zeroed, and
+      # written even as a freelist leaf.
+      secure = @secure_delete.on?
+      page_for_write(page_number).fill(0_u8) if secure
       trunk = get_u32(page_one, FREELIST_TRUNK_OFFSET)
       if trunk != 0
         trunk_page = page_for_write(trunk)
@@ -1399,7 +1422,7 @@ module Grant::SQLiteEngine
           # sqlite3PagerDontWrite: a changed page that becomes a leaf while
           # no savepoint is open keeps its bytes in memory but is not
           # written; the file keeps what it held.
-          if @dirty.has_key?(page_number) && @path != ":memory:" && @list_of_savepoint_levels.none? { |level| level.keeps_images? && level.statement_journal? }
+          if !secure && @dirty.has_key?(page_number) && @path != ":memory:" && @list_of_savepoint_levels.none? { |level| level.keeps_images? && level.statement_journal? }
             @dont_write << page_number
             if level = @list_of_savepoint_levels.last?
               level.list_of_unwritten_pages << page_number

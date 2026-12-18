@@ -108,7 +108,7 @@ module Grant::SQLiteEngine
       # btreeCreateTable asks for a page near page 1 and zeroPage writes
       # only its header.
       root = @pager.allocate_page(1_u32)
-      PageEditor.new(@pager.page_for_write(root), root, usable).zero_page(table ? PageType::LeafTable : PageType::LeafIndex)
+      PageEditor.new(@pager.page_for_write(root), root, usable, @pager.fast_secure?).zero_page(table ? PageType::LeafTable : PageType::LeafIndex)
       root
     end
 
@@ -650,7 +650,7 @@ module Grant::SQLiteEngine
 
     private def load_node(page_number : UInt32) : TreeNode
       data = @pager.read_page(page_number)
-      editor = PageEditor.new(data, page_number, usable)
+      editor = PageEditor.new(data, page_number, usable, @pager.fast_secure?)
       type = editor.page_type
       list_of_cells = editor.list_of_cells(@scratch.page(data.size), @scratch.cell_list)
       TreeNode.new(page_number, type, list_of_cells, type.interior? ? editor.right_child : 0_u32)
@@ -658,7 +658,7 @@ module Grant::SQLiteEngine
 
     # The page *page_number*, made writable, to change in place.
     private def open_page(page_number : UInt32) : BalancePage
-      BalancePage.new(PageEditor.new(@pager.page_for_write(page_number), page_number, usable))
+      BalancePage.new(PageEditor.new(@pager.page_for_write(page_number), page_number, usable, @pager.fast_secure?))
     end
 
     # insertCell: *cell* becomes cell *index* of *page* when the page has
@@ -796,7 +796,7 @@ module Grant::SQLiteEngine
       list_of_dividers = StaticArray(Bytes, 2).new(Bytes.empty)
       position = old_count - 1
       loop do
-        list_of_old[position] = page_number == page.number ? page : BalancePage.new(PageEditor.new(@pager.read_page(page_number), page_number, usable))
+        list_of_old[position] = page_number == page.number ? page : BalancePage.new(PageEditor.new(@pager.read_page(page_number), page_number, usable, @pager.fast_secure?))
         break if position == 0
         position -= 1
         if !parent_waiting.empty? && position + first_divider == parent_waiting[0][0]
@@ -931,7 +931,7 @@ module Grant::SQLiteEngine
           number = @pager.allocate_page(nearby)
           nearby = number
           buffer = scratch_copy(@pager.page_for_write(number))
-          PageEditor.new(buffer, number, usable).zero_page(type)
+          PageEditor.new(buffer, number, usable, @pager.fast_secure?).zero_page(type)
           list_of_buffers[slot] = buffer
           list_of_old_counts[slot] = total
         end
@@ -989,14 +989,14 @@ module Grant::SQLiteEngine
           cell_count = list_of_new_counts[slot] - new_first
         end
         list_of_waiting_cells = slot < old_count ? list_of_pages[slot].list_of_waiting_cells : NO_WAITING_CELLS
-        editor = PageEditor.new(list_of_buffers[slot], list_of_numbers[slot], usable)
+        editor = PageEditor.new(list_of_buffers[slot], list_of_numbers[slot], usable, @pager.fast_secure?)
         editor.edit(run, slot.to_i8, old_first.to_u16, new_first.to_u16, cell_count.to_u16, list_of_waiting_cells)
         list_of_done[slot] = true
       end
 
       shallower = root && parent_editor.cell_count == 0 && parent_editor.header_offset <= usable_space - list_of_sizes[0]
       if shallower
-        first = PageEditor.new(list_of_buffers[0], list_of_numbers[0], usable)
+        first = PageEditor.new(list_of_buffers[0], list_of_numbers[0], usable, @pager.fast_secure?)
         first.defragment
         first.copy_node_content_to(parent_editor)
       end
