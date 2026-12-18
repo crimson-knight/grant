@@ -124,7 +124,7 @@ describe Grant::SQLiteEngine::Query::PragmaValue do
 
     context "just past the boundary: one past either end, or text that starts with no digit" do
       it "is nil" do
-        {"2147483648", "-2147483649", "0x80000000", "4294967296", "  1", "", "x1", "0xg"}.each do |text|
+        {"2147483648", "-2147483649", "0x80000000", "4294967296", "  1", "", "x1", "-x"}.each do |text|
           Grant::SQLiteEngine::Query::PragmaValue.int32(text).should be_nil
         end
       end

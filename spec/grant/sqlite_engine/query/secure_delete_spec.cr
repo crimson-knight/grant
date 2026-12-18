@@ -42,8 +42,6 @@ private module SecureDeleteDifferential
   end
 
   # Grant's outcomes and C's, statement by statement, each on a new file.
-
-  # Grant's outcomes and C's, statement by statement, each on a new file.
   def self.both(list_of_statements : Array(String)) : {Array(String), Array(String)}
     {run(Engine::GrantEngine.new, list_of_statements), run(Engine::LibSQLite3Engine.new, list_of_statements)}
   end
@@ -58,40 +56,46 @@ private module SecureDeleteDifferential
     end
   end
 
-  # Runs *list_of_statements* on a new file with *engine* and returns the
-  # file's bytes after the connection closed.
-  def self.file_after(engine : Engine, list_of_statements : Array(String)) : Bytes
+  # Runs *list_of_statements* on a new main.db with *engine* and returns
+  # the bytes of *file* in the same directory (DIR in a statement names
+  # it) after the connection closed.
+  def self.file_after(engine : Engine, list_of_statements : Array(String), file : String = "main.db") : Bytes
     directory = File.tempname("secure-delete")
     Dir.mkdir_p(directory)
     begin
-      path = File.join(directory, "main.db")
-      list = outcomes(engine, path, list_of_statements)
+      list = outcomes(engine, File.join(directory, "main.db"), list_of_statements.map(&.gsub("DIR", directory)))
       failed = list.find { |line| !line.includes?("=> 101 ") && !line.includes?("=> 100 ") }
       raise "#{engine.class.name}: #{failed}" if failed
-      File.read(path).to_slice
+      File.read(File.join(directory, file)).to_slice
     ensure
       FileUtils.rm_rf(directory)
     end
   end
 
-  # Whether Grant's file and C's still hold *text* after *list_of_statements*.
-  def self.holds_in_both(list_of_statements : Array(String), text : String) : {Bool, Bool}
+  # Whether Grant's *file* and C's still hold *text* after
+  # *list_of_statements*.
+  def self.holds_in_both(list_of_statements : Array(String), text : String, file : String = "main.db") : {Bool, Bool}
     needle = text.to_slice.hexstring
-    {file_after(Engine::GrantEngine.new, list_of_statements).hexstring.includes?(needle),
-     file_after(Engine::LibSQLite3Engine.new, list_of_statements).hexstring.includes?(needle)}
+    {file_after(Engine::GrantEngine.new, list_of_statements, file).hexstring.includes?(needle),
+     file_after(Engine::LibSQLite3Engine.new, list_of_statements, file).hexstring.includes?(needle)}
   end
 
-  # The pages where the two files differ, each with its first differing
-  # offset, or the sizes when they differ; empty when the files are equal.
-  def self.differences(list_of_statements : Array(String)) : Array(String)
-    grant = file_after(Engine::GrantEngine.new, list_of_statements)
-    c = file_after(Engine::LibSQLite3Engine.new, list_of_statements)
+  # Bytes 96 to 99 of the file: SQLITE_VERSION_NUMBER of the library that
+  # last wrote it, which names the linked libsqlite3 rather than a layout.
+  LIBRARY_VERSION = 96...100
+
+  # The pages where the two *file*s differ, each with its first differing
+  # offset (the library version excepted), or the sizes when they differ;
+  # empty when the files are equal.
+  def self.differences(list_of_statements : Array(String), file : String = "main.db") : Array(String)
+    grant = file_after(Engine::GrantEngine.new, list_of_statements, file)
+    c = file_after(Engine::LibSQLite3Engine.new, list_of_statements, file)
     return ["sizes #{grant.size} and #{c.size}"] if grant.size != c.size
     list = [] of String
     page_size = 4096
     (grant.size // page_size).times do |page|
       offset = page * page_size
-      first = (0...page_size).find { |index| grant[offset + index] != c[offset + index] }
+      first = (0...page_size).find { |index| grant[offset + index] != c[offset + index] && !(page == 0 && LIBRARY_VERSION.includes?(index)) }
       list << "page #{page + 1} offset #{first}: grant #{grant[offset + first.not_nil!, 8].hexstring} c #{c[offset + first.not_nil!, 8].hexstring}" if first
     end
     list
@@ -112,6 +116,14 @@ private module SecureDeleteDifferential
   # a transaction.
   DROPS = ["CREATE TABLE u (a, b)", "INSERT INTO u SELECT id, body FROM t",
            "BEGIN", "DELETE FROM u WHERE a % 2 = 0", "ROLLBACK", "DELETE FROM u WHERE a > 0", "DELETE FROM t WHERE id > 0"]
+
+  # Sets *mode*, then attaches DIR/aux.db and deletes a row there.
+  def self.attached_list(mode : String) : Array(String)
+    ["PRAGMA secure_delete = #{mode}", "ATTACH 'DIR/aux.db' AS aux", "PRAGMA aux.journal_mode = DELETE",
+     "CREATE TABLE aux.s (id INTEGER PRIMARY KEY, body TEXT)",
+     "INSERT INTO aux.s VALUES (1, 'kept'), (2, 'SECRETATTACHED'), (3, 'also kept')",
+     "DELETE FROM aux.s WHERE id = 2"]
+  end
 
   def self.list(mode : String, list_of_statements : Array(String)) : Array(String)
     ["PRAGMA secure_delete = #{mode}"] + SETUP + list_of_statements
@@ -196,24 +208,25 @@ describe Grant::SQLiteEngine::Pager do
   end
 
   describe "#secure_delete=" do
-    it "takes 0, 1 and 2" do
+    it "takes each SecureDelete mode" do
       pager = Grant::SQLiteEngine::Pager.new(Grant::SQLiteEngine::MemoryByteSource.new(Bytes.empty))
-      pager.secure_delete = 1_u8
-      pager.secure_delete.should eq(1_u8)
+      pager.secure_delete = Grant::SQLiteEngine::SecureDelete::On
+      pager.secure_delete.should eq(Grant::SQLiteEngine::SecureDelete::On)
     end
 
-    context "at the boundary: 2 (FAST)" do
+    context "at the boundary: Fast, the largest mode" do
       it "is fast_secure" do
         pager = Grant::SQLiteEngine::Pager.new(Grant::SQLiteEngine::MemoryByteSource.new(Bytes.empty))
-        pager.secure_delete = 2_u8
+        pager.secure_delete = Grant::SQLiteEngine::SecureDelete::Fast
+        pager.secure_delete.value.should eq(2_u8)
         pager.fast_secure?.should be_true
       end
     end
 
     context "just past the boundary: 3" do
-      it "is refused" do
-        pager = Grant::SQLiteEngine::Pager.new(Grant::SQLiteEngine::MemoryByteSource.new(Bytes.empty))
-        expect_raises(ArgumentError, "secure_delete 3 is not 0, 1 or 2") { pager.secure_delete = 3_u8 }
+      it "is no mode" do
+        Grant::SQLiteEngine::SecureDelete.from_value?(3_u8).should be_nil
+        expect_raises(Exception, "Unknown enum") { Grant::SQLiteEngine::SecureDelete.from_value(3_u8) }
       end
     end
   end
@@ -226,7 +239,7 @@ describe Grant::SQLiteEngine::Pager do
     context "at the boundary: secure_delete 1" do
       it "is on" do
         pager = Grant::SQLiteEngine::Pager.new(Grant::SQLiteEngine::MemoryByteSource.new(Bytes.empty))
-        pager.secure_delete = 1_u8
+        pager.secure_delete = Grant::SQLiteEngine::SecureDelete::On
         pager.fast_secure?.should be_true
       end
     end
@@ -234,8 +247,8 @@ describe Grant::SQLiteEngine::Pager do
     context "just past the boundary: back to 0" do
       it "is off" do
         pager = Grant::SQLiteEngine::Pager.new(Grant::SQLiteEngine::MemoryByteSource.new(Bytes.empty))
-        pager.secure_delete = 1_u8
-        pager.secure_delete = 0_u8
+        pager.secure_delete = Grant::SQLiteEngine::SecureDelete::On
+        pager.secure_delete = Grant::SQLiteEngine::SecureDelete::Off
         pager.fast_secure?.should be_false
       end
     end
@@ -248,6 +261,15 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
       list = ["PRAGMA secure_delete = 1", "PRAGMA secure_delete", "PRAGMA secure_delete = fast", "PRAGMA secure_delete = FAST",
               "PRAGMA secure_delete = 2", "PRAGMA secure_delete = off", "PRAGMA secure_delete = maybe", "PRAGMA main.secure_delete = yes",
               "PRAGMA main.secure_delete", "SELECT * FROM pragma_secure_delete"]
+      grant, c = SecureDeleteDifferential.both(list)
+      grant.should eq(c)
+    end
+
+    it "opens the temp database for PRAGMA temp.secure_delete, as C does" do
+      # Each read follows a setting: a new database's mode is a build
+      # option (Apple's build starts it at FAST).
+      list = ["PRAGMA temp.secure_delete = 1", "PRAGMA temp.secure_delete", "PRAGMA temp.secure_delete = fast",
+              "PRAGMA temp.secure_delete", "PRAGMA main.secure_delete = 0", "PRAGMA main.secure_delete"]
       grant, c = SecureDeleteDifferential.both(list)
       grant.should eq(c)
     end
@@ -271,20 +293,21 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
   end
 
   describe ".secure_delete_mode" do
-    it "reads fast as 2" do
-      Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("Fast").should eq(2_u8)
+    it "reads fast as Fast" do
+      Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("Fast").should eq(Grant::SQLiteEngine::SecureDelete::Fast)
     end
 
     context "at the boundary: 2 written as a number" do
-      it "is 1, as sqlite3GetBoolean reads it" do
-        Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("2").should eq(1_u8)
+      it "is On, as sqlite3GetBoolean reads it" do
+        Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("2").should eq(Grant::SQLiteEngine::SecureDelete::On)
       end
     end
 
     context "just past the boundary: a value that is no boolean" do
-      it "is 0" do
-        Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("faster").should_not eq(2_u8)
-        Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("faster").should eq(0_u8)
+      it "is Off" do
+        Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("faster").should_not eq(Grant::SQLiteEngine::SecureDelete::Fast)
+        Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("faster").should eq(Grant::SQLiteEngine::SecureDelete::Off)
+        Grant::SQLiteEngine::Query::PragmaPlan.secure_delete_mode("full").should eq(Grant::SQLiteEngine::SecureDelete::Off)
       end
     end
   end
@@ -363,6 +386,36 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
         grant, c = SecureDeleteDifferential.both(["PRAGMA nowhere.secure_delete"])
         grant.should eq(c)
         grant.first.should_not contain("101")
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Session do
+  describe "#attach" do
+    # A database attached after the PRAGMA takes main's mode (attachFunc),
+    # so a delete in it zeroes the row as C's does.
+    it "gives a database attached after secure_delete = 1 main's mode, byte for byte as C" do
+      list = SecureDeleteDifferential.attached_list("1")
+      SecureDeleteDifferential.both(["PRAGMA secure_delete = 1", "ATTACH ':memory:' AS aux", "PRAGMA aux.secure_delete"]).tap { |grant, c| grant.should eq(c) }
+      SecureDeleteDifferential.differences(list, "aux.db").should be_empty
+      SecureDeleteDifferential.holds_in_both(list, "SECRETATTACHED", "aux.db").should eq({false, false})
+    end
+
+    context "at the boundary: FAST" do
+      it "gives the attached database FAST, byte for byte as C" do
+        list = SecureDeleteDifferential.attached_list("fast")
+        SecureDeleteDifferential.both(["PRAGMA secure_delete = fast", "ATTACH ':memory:' AS aux", "PRAGMA aux.secure_delete"]).tap { |grant, c| grant.should eq(c) }
+        SecureDeleteDifferential.differences(list, "aux.db").should be_empty
+        SecureDeleteDifferential.holds_in_both(list, "SECRETATTACHED", "aux.db").should eq({false, false})
+      end
+    end
+
+    context "just past the boundary: secure_delete = 0" do
+      it "leaves the deleted row in the attached file, as C does" do
+        list = SecureDeleteDifferential.attached_list("0")
+        SecureDeleteDifferential.differences(list, "aux.db").should be_empty
+        SecureDeleteDifferential.holds_in_both(list, "SECRETATTACHED", "aux.db").should_not eq({false, false})
       end
     end
   end
