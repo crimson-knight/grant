@@ -89,11 +89,50 @@ module Grant::SQLiteEngine::Query
       # A loop among the generated columns fails the statement when it is
       # prepared, whatever rows it would write.
       @table.list_of_generated_in_order(@session)
+      # C locates the parent keys before it codes the AFTER triggers, and
+      # an error of its own is the one it reports.
+      prepare_foreign_keys(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Insert, nil, @override)
     end
 
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+      multi_write = @table.has_triggers_for?(@session, SQL::TriggerEvent::Insert) ||
+                    StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
+                      !(@source.nil? || single_values_row?))[0]
+      preparation.insert(@table, multi_write, list_of_conflict_programs)
+    end
+
+    # The programs sqlite3GenerateConstraintChecks codes for the
+    # constraints, in its order (`WriteRun#code_insert_order`).
+    private def list_of_conflict_programs : Array(ConflictProgram)
+      list = [] of ConflictProgram
+      upsert = @upsert
+      if gives_rowid? && !@table.without_rowid?
+        add_conflict_program(list, @table.rowid_conflict, upsert.try(&.clause_for_rowid))
+      end
+      ordered = upsert ? upsert.list_of_rules_in_check_order(@table) : @table.list_of_rules_in_check_order
+      ordered.each do |rule|
+        if rule
+          next unless rule.unique?
+          add_conflict_program(list, rule.conflict, upsert.try(&.clause_for(rule)))
+        else
+          add_conflict_program(list, @table.primary_key_conflict, upsert.try(&.clause_for_rowid))
+        end
+      end
+      list
+    end
+
+    private def add_conflict_program(list : Array(ConflictProgram), conflict : ConflictAction, clause : UpsertClause?) : Nil
+      if clause
+        list << ConflictProgram.upsert_update(clause.list_of_positions) if clause.do_update?
+      elsif (@override.default? ? conflict : @override).replace?
+        list << ConflictProgram.replace_delete
+      end
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
       @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
         # A single-row INSERT (no SELECT, one VALUES row, no RETURNING

@@ -248,7 +248,7 @@ module Grant::SQLiteEngine::Query
       order = @set_null_order
       return unless order
       on_update = !list_of_changed.nil?
-      referencing(table).each do |child, rule, parent_positions|
+      referencing(table, list_of_changed).each do |child, rule, parent_positions|
         next if list_of_changed && !touches?(parent_positions, list_of_changed, table)
         action = on_update ? rule.on_update : rule.on_delete
         next unless action_program?(action)

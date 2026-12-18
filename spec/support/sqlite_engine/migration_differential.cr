@@ -50,10 +50,6 @@ module MigrationDifferential
       "sqlite_schema order with the same rows (compared by the ORDER BY query next to it)"),
     Remaining.new("frameworks/pragmas_and_errors.sql", "PRAGMA schema_version",
       "plain VACUUM is a no-op in the engine: C rebuilds the file and adds 1 to schema_version"),
-    Remaining.new("frameworks/pragmas_and_errors.sql", "changes(): C 1, engine 0",
-      "an INSERT into a table whose FOREIGN KEY names a missing table, with foreign_keys on, fails in C while it is " \
-      "prepared (changes() untouched) and in the engine while it runs (changes() set to 0); C's changes() stays 1 " \
-      "until the next INSERT, UPDATE or DELETE"),
     Remaining.new("frameworks/shapes_and_backfills.sql", "TEMP views",
       "CREATE TEMP VIEW (views of the temp schema) is not implemented (UnsupportedSQL)"),
     Remaining.new("frameworks/shapes_and_backfills.sql", "FROM recent",

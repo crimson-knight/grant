@@ -96,10 +96,6 @@ module WithoutRowidForeignKeyFixture
         "CREATE TABLE p(k TEXT, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
         "INSERT INTO p VALUES ('a')",
         "CREATE TABLE c(x REFERENCES p(k))",
-        # changes() is 0 before the refused INSERT on both: C refuses it
-        # while preparing, the engine while writing (#255).
-        "CREATE TABLE q(a)",
-        "UPDATE q SET a = 1 WHERE 0",
         "INSERT INTO c VALUES ('a')",
       ] + FINISH)
     list << TriggerScenario.new("at the boundary: a key that names no columns takes a PRIMARY KEY with another collation than its column",
@@ -243,10 +239,6 @@ module WithoutRowidForeignKeyFixture
         "CREATE TABLE p(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID",
         "INSERT INTO p VALUES (1, 2)",
         "CREATE TABLE c(x REFERENCES p(a))",
-        # changes() is 0 before the refused INSERT on both: C refuses it
-        # while preparing, the engine while writing (#255).
-        "CREATE TABLE q(a)",
-        "UPDATE q SET a = 1 WHERE 0",
         "INSERT INTO c VALUES (1)",
       ] + FINISH)
     list
