@@ -269,6 +269,9 @@ private module LikeDeterminism
     "CREATE INDEX i4 ON t (a) WHERE b = 'y' AND like('x%', a)",
   ]
 
+  GENERATED = DEFINITIONS.first(4)
+  INDEXES   = DEFINITIONS.last(4)
+
   # The definitions C accepts after the PRAGMA all the same.
   STILL_DETERMINISTIC = [
     "CREATE TABLE k1 (a TEXT, g AS (a GLOB 'x*'))",
@@ -325,6 +328,58 @@ describe Grant::SQLiteEngine::Query::Session do
         grant.join("\n").should_not contain("non-deterministic functions prohibited in")
         untouched, c_untouched = LikeDeterminism.outcomes(Array(String).new, LikeDeterminism::DEFINITIONS)
         untouched.should eq(c_untouched)
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::CheckGeneratedColumnsOfTable do
+  describe "#parse_error" do
+    it "refuses a generated column that calls LIKE once the PRAGMA is set, with C's message" do
+      grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1"], LikeDeterminism::GENERATED)
+      grant.should eq(c)
+      grant.count(&.includes?("non-deterministic functions prohibited in generated columns")).should eq(LikeDeterminism::GENERATED.size)
+    end
+
+    context "at the boundary: turned off again" do
+      it "still refuses it, as C does" do
+        grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1", "PRAGMA case_sensitive_like = off"], LikeDeterminism::GENERATED)
+        grant.should eq(c)
+        grant.count(&.includes?("non-deterministic functions prohibited in generated columns")).should eq(LikeDeterminism::GENERATED.size)
+      end
+    end
+
+    context "just past the boundary: GLOB after the PRAGMA" do
+      it "accepts the column, as C does" do
+        grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1"], LikeDeterminism::STILL_DETERMINISTIC.first(1))
+        grant.should eq(c)
+        grant.join("\n").should_not contain("non-deterministic")
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::WriteRun do
+  describe "#check_index_expressions" do
+    it "refuses LIKE in an index expression or a partial-index WHERE once the PRAGMA is set, with C's messages" do
+      grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1"], LikeDeterminism::INDEXES)
+      grant.should eq(c)
+      grant.count(&.includes?("non-deterministic functions prohibited in")).should eq(LikeDeterminism::INDEXES.size)
+    end
+
+    context "at the boundary: turned off again" do
+      it "still refuses it, as C does" do
+        grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1", "PRAGMA case_sensitive_like = off"], LikeDeterminism::INDEXES)
+        grant.should eq(c)
+        grant.count(&.includes?("non-deterministic functions prohibited in")).should eq(LikeDeterminism::INDEXES.size)
+      end
+    end
+
+    context "just past the boundary: GLOB, or like() of the wrong arity, after the PRAGMA" do
+      it "is not refused as non-deterministic, as C does" do
+        grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1"], [LikeDeterminism::STILL_DETERMINISTIC[1], LikeDeterminism::STILL_DETERMINISTIC[3]])
+        grant.should eq(c)
+        grant.join("\n").should_not contain("non-deterministic")
       end
     end
   end
