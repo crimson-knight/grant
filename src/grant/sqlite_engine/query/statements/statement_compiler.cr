@@ -25,7 +25,7 @@ module Grant::SQLiteEngine::Query
                SchemaPlan.new(session, statement, text)
              when SQL::Explain             then ExplainPlan.new(session, statement)
              when SQL::Analyze             then AnalyzePlan.new(session, statement)
-             when SQL::Reindex             then NoRowsPlan.new
+             when SQL::Reindex             then ReindexPlan.new(session)
              when SQL::Vacuum              then VacuumIntoPlan.for(session, statement) || VacuumPlan.new(session, statement)
              when SQL::Attach, SQL::Detach then AttachPlan.new(session, statement)
              else
@@ -36,10 +36,15 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # A statement that does nothing on this engine and returns no rows
-  # (REINDEX and VACUUM leave a correct database as it is).
-  class NoRowsPlan < StatementPlan
+  # REINDEX (sqlite3Reindex): the engine's indexes are always in order,
+  # so there is nothing to rebuild and no rows. C codes it as a write
+  # (sqlite3BeginWriteOperation), so PRAGMA query_only refuses it.
+  class ReindexPlan < StatementPlan
+    def initialize(@session : Session)
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE) if @session.query_only?
       [] of Array(Value)
     end
   end

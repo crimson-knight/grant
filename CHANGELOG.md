@@ -6,9 +6,13 @@
   does. While it is on, every statement that would write fails with
   `attempt to write a readonly database` (code 8) and changes nothing. That
   covers INSERT, UPDATE, DELETE, schema changes, `PRAGMA user_version = N`,
-  `BEGIN IMMEDIATE`, ANALYZE, VACUUM and VACUUM INTO. Reads still work, and
-  the PRAGMA reads back 1 or 0. Plain `VACUUM` inside a transaction is now
-  refused with `cannot VACUUM from within a transaction`, as in C.
+  `PRAGMA schema_version = N`, `PRAGMA incremental_vacuum`, REINDEX,
+  `BEGIN IMMEDIATE`, ANALYZE, VACUUM and VACUUM INTO. Reads still work, as
+  do `CREATE ... IF NOT EXISTS` and `DROP ... IF EXISTS` that change
+  nothing. The value is read as C's sqlite3GetBoolean reads it, and the
+  PRAGMA reads back 1 or 0. Plain `VACUUM` inside a transaction is now
+  refused with `cannot VACUUM from within a transaction`, and `VACUUM`
+  of an unknown schema with `unknown database NAME`, as in C.
 
 - #241: Grant's SQLite engine now enforces `PRAGMA secure_delete`, as C
   SQLite does, byte for byte:

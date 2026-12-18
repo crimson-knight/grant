@@ -78,11 +78,15 @@ module Grant::SQLiteEngine::Query
 
   # VACUUM [schema] without INTO (sqlite3Vacuum, sqlite3RunVacuum): the
   # engine keeps its files compact as it writes, so there is nothing to
-  # rebuild. It refuses what C refuses: a VACUUM inside a transaction, and
-  # (PRAGMA query_only) any write, whatever schema it names, an unknown one
-  # included.
+  # rebuild. It refuses what C refuses: an unknown schema when prepared,
+  # and when run a VACUUM inside a transaction or under PRAGMA query_only.
   class VacuumPlan < StatementPlan
     def initialize(@session : Session, @statement : SQL::Vacuum)
+      # sqlite3Vacuum: an unknown schema name is refused when the statement
+      # is prepared.
+      if (schema = @statement.schema) && !@session.schema?(schema.value)
+        raise SQLError.new("unknown database #{schema.value}")
+      end
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))

@@ -83,6 +83,7 @@ module Grant::SQLiteEngine::Query
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       return [] of Array(Value) if @drops_nothing
+      return [] of Array(Value) if @session.query_only? && changes_nothing?
       statement = @statement
       # sqlite3FkDropTable codes a DELETE first, which sets changes().
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? && !@session.table(statement.name.value).nil? &&
@@ -108,6 +109,49 @@ module Grant::SQLiteEngine::Query
 
     private def database : Database
       @target || @session.database
+    end
+
+    # CREATE ... IF NOT EXISTS naming an object of that kind that exists,
+    # or DROP ... IF EXISTS naming none: C codes no write transaction for
+    # either (sqlite3StartTable, sqlite3DropTable and their kin only verify
+    # the schema), so PRAGMA query_only lets them through as no-ops.
+    private def changes_nothing? : Bool
+      chosen = @target
+      begin
+        no_op?
+      ensure
+        @target = chosen
+      end
+    end
+
+    private def no_op? : Bool
+      statement = @statement
+      case statement
+      when SQL::CreateIndex
+        return false unless statement.if_not_exists
+        choose_target(statement)
+        entry_named(statement.name.value).try(&.object_type) == "index"
+      when SQL::CreateTable, SQL::CreateView, SQL::CreateTrigger
+        return false unless statement.if_not_exists
+        # The database it would create the object in, without bringing
+        # the temp database into being.
+        schema = statement.schema
+        @target = schema ? @session.existing_database_named(schema.value) : nil
+        @target ||= @session.existing_database_named("temp") if statement.temporary
+        return false if statement.temporary && @target.nil?
+        kind = case statement
+               when SQL::CreateTable then "table"
+               when SQL::CreateView  then "view"
+               else                       "trigger"
+               end
+        entry_named(statement.name.value).try(&.object_type) == kind
+      when SQL::Drop
+        return false unless statement.if_exists
+        choose_target(statement)
+        entry_named(statement.name.value).nil?
+      else
+        false
+      end
     end
 
     private def entry_named(name : String) : SchemaEntry?

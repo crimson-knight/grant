@@ -68,6 +68,11 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       name = @statement.name.value.downcase
       value = @statement.value.try { |text| PragmaPlan.unquote(text) }
+      # C codes these as writes (sqlite3BeginWriteOperation, OP_SetCookie)
+      # whether or not they change anything, so query_only refuses them.
+      if @session.query_only? && (name == "incremental_vacuum" || (name == "schema_version" && value))
+        raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE)
+      end
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
         return [] of Array(Value) unless value
@@ -135,10 +140,13 @@ module Grant::SQLiteEngine::Query
         return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
         if remembered = REMEMBERED[name]?
           if value
-            number = PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
-            # A flag (PragTyp_FLAG) keeps only whether it is on, as C's
-            # db->flags bit does.
-            number = number != 0 ? 1_i64 : 0_i64 if name == "query_only"
+            number = if name == "query_only"
+                       # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
+                       # whether it is on is kept, as C's db->flags bit.
+                       PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
+                     else
+                       PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
+                     end
             @session.pragma_values[name] = number
             apply_to_pager(name, number)
             return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)

@@ -5,6 +5,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../../support/sqlite_engine/reference_library"
 
 # PRAGMA query_only (#242): while it is on, C SQLite refuses every
 # statement that would start a write (OP_Transaction with a write flag)
@@ -76,8 +77,19 @@ private module QueryOnlyDifferential
     {grant[-2], c[-2]}
   end
 
-  SETUP    = ["CREATE TABLE t (a INTEGER)", "INSERT INTO t VALUES (1)", "CREATE TABLE gone (b)"]
-  READONLY = "8 attempt to write a readonly database"
+  SETUP = ["CREATE TABLE t (a INTEGER)", "INSERT INTO t VALUES (1)", "CREATE TABLE gone (b)", "CREATE INDEX t_idx ON t (a)",
+           "CREATE VIEW sv AS SELECT 1", "CREATE TRIGGER st AFTER INSERT ON t BEGIN SELECT 1; END"]
+
+  # Schema statements that change nothing: C codes no write for them.
+  NO_OPS = ["CREATE TABLE IF NOT EXISTS t (a)", "CREATE INDEX IF NOT EXISTS t_idx ON t (a)",
+            "CREATE VIEW IF NOT EXISTS sv AS SELECT 2", "CREATE TRIGGER IF NOT EXISTS st AFTER INSERT ON t BEGIN SELECT 2; END",
+            "DROP TABLE IF EXISTS missing", "DROP INDEX IF EXISTS missing", "DROP VIEW IF EXISTS missing", "DROP TRIGGER IF EXISTS missing",
+            "DROP TABLE IF EXISTS main.missing"]
+
+  # Spellings of the PRAGMA's value that C's sqlite3GetBoolean reads
+  # otherwise than a plain integer parse would.
+  SPELLINGS = ["'0x10'", "1.5", "'1abc'", "'full'", "-1", "'  1'", "4294967296", "256"]
+  READONLY  = "8 attempt to write a readonly database"
 end
 
 describe Grant::SQLiteEngine::Query::Session do
@@ -88,7 +100,8 @@ describe Grant::SQLiteEngine::Query::Session do
         "INSERT INTO t VALUES (2)", "UPDATE t SET a = 3", "DELETE FROM t", "REPLACE INTO t VALUES (4)",
         "CREATE TABLE u (b)", "DROP TABLE gone", "CREATE INDEX t_a ON t (a)", "CREATE VIEW v AS SELECT 1",
         "ALTER TABLE t ADD COLUMN c", "PRAGMA user_version = 5", "PRAGMA user_version",
-        "CREATE TEMP TABLE scratch (x)", "VACUUM", "VACUUM main", "VACUUM INTO ''", "VACUUM INTO ':memory:'", "VACUUM INTO 'DIR/copy.db'", "ANALYZE",
+        "CREATE TEMP TABLE scratch (x)", "REINDEX", "REINDEX t", "REINDEX t_idx", "PRAGMA incremental_vacuum",
+        "PRAGMA schema_version = 99", "PRAGMA schema_version", "VACUUM", "VACUUM main", "VACUUM INTO ''", "VACUUM INTO ':memory:'", "VACUUM INTO 'DIR/copy.db'", "ANALYZE",
         "BEGIN", "SELECT count(*) FROM t", "COMMIT", "BEGIN IMMEDIATE", "ROLLBACK",
         "SELECT a FROM t", "SELECT name FROM sqlite_schema ORDER BY name",
       ]
@@ -170,6 +183,15 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
       grant.should eq(%(PRAGMA query_only => 101  ["1"]))
     end
 
+    it "reads each spelling of the value as C's sqlite3GetBoolean does" do
+      list = QueryOnlyDifferential::SETUP + QueryOnlyDifferential::SPELLINGS.flat_map do |spelling|
+        ["PRAGMA query_only = #{spelling}", "PRAGMA query_only", "INSERT INTO t VALUES (9)", "PRAGMA query_only = 0"]
+      end
+      grant, c = QueryOnlyDifferential.both(list)
+      grant.should eq(c)
+      grant.should contain("PRAGMA query_only = '0x10' => 101  []")
+    end
+
     context "at the boundary: query_only = on" do
       it "reads back 1, as C does" do
         grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = on", "PRAGMA query_only"])
@@ -202,10 +224,14 @@ describe Grant::SQLiteEngine::Query::StatementCompiler do
     end
 
     context "just past the boundary: VACUUM of an unknown schema" do
-      it "is refused inside a transaction, as C refuses it" do
-        grant, c = QueryOnlyDifferential.last_both(["BEGIN", "VACUUM nowhere"])
+      it "is refused when prepared, as C refuses it" do
+        # Apple's June 2025 snapshot runs it; 3.51.0 refuses it when prepared.
+        pending!(SQLiteEngineReferenceLibrary.pending_reason("VACUUM of an unknown schema")) unless SQLiteEngineReferenceLibrary.linked?
+        grant, c = QueryOnlyDifferential.last_both(["VACUUM nowhere"])
         grant.should eq(c)
         grant.should_not end_with("101  []")
+        grant.should eq("VACUUM nowhere => 1 unknown database nowhere")
+        QueryOnlyDifferential.last_both(["BEGIN", "VACUUM nowhere"]).tap { |inside, in_c| inside.should eq(in_c) }
       end
     end
   end
@@ -251,10 +277,13 @@ describe Grant::SQLiteEngine::Query::VacuumPlan do
     end
 
     context "just past the boundary: VACUUM of an unknown schema under query_only" do
-      it "is refused as a write, as C refuses it" do
+      it "is refused as an unknown database, as C refuses it" do
+        # Apple's June 2025 snapshot runs it; 3.51.0 refuses it when prepared.
+        pending!(SQLiteEngineReferenceLibrary.pending_reason("VACUUM of an unknown schema")) unless SQLiteEngineReferenceLibrary.linked?
         grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "VACUUM nowhere"])
         grant.should eq(c)
         grant.should_not end_with("101  []")
+        grant.should end_with("1 unknown database nowhere")
       end
     end
   end
@@ -278,6 +307,61 @@ describe Grant::SQLiteEngine::Query::VacuumPlan do
         grant, c = QueryOnlyDifferential.last_both(["BEGIN", "VACUUM"])
         grant.should eq(c)
         grant.should_not eq("VACUUM => 101  []")
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::SchemaPlan do
+  describe "#run" do
+    it "runs CREATE ... IF NOT EXISTS and DROP ... IF EXISTS that change nothing under query_only, as C does" do
+      list = QueryOnlyDifferential::SETUP + ["PRAGMA query_only = 1"] + QueryOnlyDifferential::NO_OPS + ["SELECT name FROM sqlite_schema ORDER BY name"]
+      grant, c = QueryOnlyDifferential.both(list)
+      grant.should eq(c)
+      QueryOnlyDifferential::NO_OPS.each { |sql| grant.should contain("#{sql} => 101  []") }
+    end
+
+    context "at the boundary: IF NOT EXISTS naming an object that is missing" do
+      it "is refused as a write, as C refuses it" do
+        grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "CREATE TABLE IF NOT EXISTS fresh (a)"])
+        grant.should eq(c)
+        grant.should end_with(QueryOnlyDifferential::READONLY + " []")
+      end
+    end
+
+    context "just past the boundary: IF EXISTS naming an object that exists" do
+      it "is refused as a write, as C refuses it" do
+        {"DROP TABLE IF EXISTS gone", "DROP INDEX IF EXISTS t_idx", "DROP VIEW IF EXISTS sv", "DROP TRIGGER IF EXISTS st"}.each do |sql|
+          grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", sql])
+          grant.should eq(c)
+          grant.should_not end_with("101  []")
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::ReindexPlan do
+  describe "#run" do
+    it "succeeds while query_only is off, as C does" do
+      grant, c = QueryOnlyDifferential.last_both(["REINDEX t"])
+      grant.should eq(c)
+      grant.should eq("REINDEX t => 101  []")
+    end
+
+    context "at the boundary: query_only on, REINDEX of every index" do
+      it "is refused as a write, as C refuses it" do
+        grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "REINDEX"])
+        grant.should eq(c)
+        grant.should end_with(QueryOnlyDifferential::READONLY + " []")
+      end
+    end
+
+    context "just past the boundary: query_only turned off again" do
+      it "runs, as C does" do
+        grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "PRAGMA query_only = 0", "REINDEX t_idx"])
+        grant.should eq(c)
+        grant.should_not end_with(QueryOnlyDifferential::READONLY + " []")
       end
     end
   end
