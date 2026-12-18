@@ -4,12 +4,14 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
+require "./reference_library"
 
 # Runs statements over tables with STORED and VIRTUAL generated columns
 # through Grant's engine and libsqlite3, and compares every statement's
 # result code, error message, column names and typed rows. The files each
-# engine wrote are then read by the other one and checked by the sqlite3
-# shell's `PRAGMA integrity_check`.
+# engine wrote are then read by the other one, and Grant's is checked by the
+# pinned C SQLite 3.51.0 shell's `PRAGMA integrity_check` when that shell is
+# built (SQLiteEngineReferenceLibrary.shell).
 module GeneratedColumnDifferential
   alias Engine = Grant::SQLite3::Engine
 
@@ -54,10 +56,11 @@ module GeneratedColumnDifferential
     end
   end
 
-  # What the sqlite3 shell's integrity_check says of the file at *path*.
-  def self.shell_integrity_check(path : String) : String
+  # What the sqlite3 shell *shell* says of the file at *path* in
+  # `PRAGMA integrity_check`.
+  def self.shell_integrity_check(shell : String, path : String) : String
     output = IO::Memory.new
-    Process.run("/usr/bin/sqlite3", [path, "PRAGMA integrity_check;"], output: output, error: output)
+    Process.run(shell, [path, "PRAGMA integrity_check;"], output: output, error: output)
     output.to_s.strip
   end
 
@@ -78,8 +81,8 @@ module GeneratedColumnDifferential
 
   # Every difference between the two engines: running *list_of_statements*
   # on a new file each; *list_of_queries* in a new connection on the file
-  # each wrote, and on the file the other one wrote; and the sqlite3
-  # shell's integrity_check of the file Grant wrote.
+  # each wrote, and on the file the other one wrote; and, when the pinned
+  # 3.51.0 shell is built, its integrity_check of the file Grant wrote.
   def self.differences(list_of_statements : Array(String), list_of_queries : Array(String)) : Array(String)
     directory = File.tempname("generated-columns")
     Dir.mkdir_p(directory)
@@ -94,8 +97,10 @@ module GeneratedColumnDifferential
       compare("own file", expected, outcomes(grant_engine, grant_path, list_of_queries), found)
       compare("Grant reads C's file", expected, outcomes(grant_engine, c_path, list_of_queries), found)
       compare("C reads Grant's file", expected, outcomes(c_engine, grant_path, list_of_queries), found)
-      check = shell_integrity_check(grant_path)
-      found << "sqlite3 integrity_check of Grant's file: #{check}" unless check == "ok"
+      if shell = SQLiteEngineReferenceLibrary.shell
+        check = shell_integrity_check(shell, grant_path)
+        found << "sqlite3 integrity_check of Grant's file: #{check}" unless check == "ok"
+      end
       found
     ensure
       FileUtils.rm_rf(directory)
