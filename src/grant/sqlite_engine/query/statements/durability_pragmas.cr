@@ -1,8 +1,10 @@
 module Grant::SQLiteEngine::Query
   # PRAGMA fullfsync and PRAGMA checkpoint_fullfsync (pragma.html): the
   # two flags of a connection that make its syncs `SyncMode::Full` ones.
-  # Both are off by default, read as one row named after the PRAGMA, and
-  # act on the main database and every attached one (setAllPagerFlags).
+  # fullfsync is off by default; checkpoint_fullfsync is on on macOS and off
+  # elsewhere (`Pager::DEFAULT_CHECKPOINT_FULLFSYNC`). Both read as one row
+  # named after the PRAGMA, and act on the main database and every attached
+  # one (setAllPagerFlags).
   module DurabilityPragmas
     FULLFSYNC            = "fullfsync"
     CHECKPOINT_FULLFSYNC = "checkpoint_fullfsync"
@@ -35,8 +37,12 @@ module Grant::SQLiteEngine::Query
       pager.checkpoint_fullfsync = on?(session, CHECKPOINT_FULLFSYNC)
     end
 
+    # The session's setting of *name*, or the pager's default when the
+    # session has not set it (checkpoint_fullfsync starts on on macOS).
     private def self.on?(session : Session, name : String) : Bool
-      session.pragma_values[name]? == 1_i64
+      value = session.pragma_values[name]?
+      return value == 1_i64 unless value.nil?
+      name == CHECKPOINT_FULLFSYNC && Pager::DEFAULT_CHECKPOINT_FULLFSYNC
     end
 
     # sqlite3GetBoolean with a default of off: a value that starts with a

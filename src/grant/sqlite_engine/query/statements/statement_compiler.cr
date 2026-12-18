@@ -25,8 +25,8 @@ module Grant::SQLiteEngine::Query
                SchemaPlan.new(session, statement, text)
              when SQL::Explain             then ExplainPlan.new(session, statement)
              when SQL::Analyze             then AnalyzePlan.new(session, statement)
-             when SQL::Reindex             then NoRowsPlan.new
-             when SQL::Vacuum              then VacuumIntoPlan.for(session, statement) || NoRowsPlan.new
+             when SQL::Reindex             then ReindexPlan.new(session, statement)
+             when SQL::Vacuum              then VacuumIntoPlan.for(session, statement) || VacuumPlan.new(session, statement)
              when SQL::Attach, SQL::Detach then AttachPlan.new(session, statement)
              else
                raise UnsupportedSQL.new("#{PreparedQuery.statement_kind(statement)} statements")
@@ -36,11 +36,102 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # A statement that does nothing on this engine and returns no rows
-  # (REINDEX and VACUUM leave a correct database as it is).
-  class NoRowsPlan < StatementPlan
+  # REINDEX (sqlite3Reindex): the engine's indexes are always in order, so
+  # there is nothing to rebuild and no rows. The name resolves as C
+  # resolves it when the statement is prepared: a collation (when
+  # unqualified), then a table or view, then an index; an unknown schema
+  # or name is refused. C codes a write only for an index it rebuilds, so
+  # PRAGMA query_only refuses REINDEX only then.
+  class ReindexPlan < StatementPlan
+    COLLATIONS = {"BINARY" => SQLiteEngine::Collation::Binary, "NOCASE" => SQLiteEngine::Collation::NoCase, "RTRIM" => SQLiteEngine::Collation::RTrim}
+
+    def initialize(@session : Session, @statement : SQL::Reindex)
+      rebuilds_an_index?
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      @session.begin_write_check if rebuilds_an_index?
       [] of Array(Value)
+    end
+
+    # Whether C would rebuild at least one index; raises C's error for a
+    # name it cannot resolve.
+    private def rebuilds_an_index? : Bool
+      name = @statement.name
+      return any_table? { |table| !collations_of_indexes(table).empty? } unless name
+      schema = @statement.schema
+      if schema.nil? && (collation = COLLATIONS[name.value.upcase]?)
+        # reindexDatabases with a collation: collationMatch.
+        return any_table? { |table| collations_of_indexes(table).any?(&.includes?(collation)) }
+      end
+      list_of_databases = if schema
+                            raise SQLError.new("unknown database #{schema.value}") unless @session.schema?(schema.value)
+                            [@session.existing_database_named(schema.value)].compact
+                          else
+                            @session.list_of_databases
+                          end
+      list_of_databases.each do |database|
+        next if database.page_count == 0
+        entry = database.schema.list_of_entries.find { |candidate| (candidate.table? || candidate.object_type == "view") && same_name?(candidate.object_name, name.value) }
+        next unless entry
+        # reindexTable: every index of the table; a view has none.
+        return false unless entry.table?
+        table = @session.table(entry.object_name, @session.schema_name_of(database))
+        return table ? !collations_of_indexes(table).empty? : false
+      end
+      list_of_databases.each do |database|
+        next if database.page_count == 0
+        return true if database.schema.list_of_indexes.any? { |entry| same_name?(entry.object_name, name.value) }
+      end
+      raise SQLError.new("unable to identify the object to be reindexed")
+    end
+
+    private def same_name?(left : String, right : String) : Bool
+      left.compare(right, case_insensitive: true) == 0
+    end
+
+    # Whether the block accepts a table of any database of the connection.
+    private def any_table?(& : TableInfo -> Bool) : Bool
+      @session.list_of_databases.any? do |database|
+        next false if database.page_count == 0
+        database.schema.list_of_tables.any? do |entry|
+          next false if entry.object_name.downcase.starts_with?("sqlite_")
+          table = @session.table(entry.object_name, @session.schema_name_of(database))
+          table ? yield table : false
+        end
+      end
+    end
+
+    # The indexes C keeps on *table* (pTab->pIndex), each as the collations
+    # of its columns that are table columns, as collationMatch reads them
+    # (aiColumn >= 0): the rowid and expression columns are left out. A
+    # WITHOUT ROWID table's primary key is one of them, though it has no
+    # sqlite_schema row: its key columns, then the table's other stored
+    # columns as BINARY.
+    private def collations_of_indexes(table : TableInfo) : Array(Array(SQLiteEngine::Collation))
+      list = table.list_of_indexes.map do |layout|
+        keys = layout.comparator.list_of_key_columns
+        collations = [] of SQLiteEngine::Collation
+        layout.list_of_key_positions.each_with_index do |position, index|
+          collations << keys[index].collation if position >= 0
+        end
+        layout.list_of_tail_positions.each_with_index do |position, index|
+          collations << (keys[layout.key_count + index]?.try(&.collation) || SQLiteEngine::Collation::Binary) if position >= 0
+        end
+        collations
+      end
+      if table.without_rowid?
+        # convertToWithoutRowidTable: the key columns, then every other
+        # column that is not VIRTUAL, as BINARY.
+        definition = table.definition
+        key = IndexLayout.primary_key_columns(definition)
+        collations = key.map { |(_, column)| column.collation }
+        definition.stored_column_order.each do |index|
+          collations << SQLiteEngine::Collation::Binary unless key.any? { |(position, _)| position == index }
+        end
+        list << collations
+      end
+      list
     end
   end
 
@@ -98,6 +189,8 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new(error.message || "database disk image is malformed", 11)
       rescue ReadOnlyDatabase
         raise SQLError.new("attempt to write a readonly database", 8)
+      rescue DatabaseFull
+        raise SQLError.new("database or disk is full", 13)
       rescue error : Error
         raise SQLError.new(error.message || "SQL logic error")
       end

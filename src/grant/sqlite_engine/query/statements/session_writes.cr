@@ -20,6 +20,22 @@ module Grant::SQLiteEngine::Query
     # it is on (sqlite3RegisterLikeFunctions with caseSensitive).
     property? case_sensitive_like = false
 
+    # SQLITE_READONLY.
+    READONLY_CODE = 8
+
+    # PRAGMA query_only: every write is refused while it is on.
+    def query_only? : Bool
+      (@pragma_values["query_only"]? || 0_i64) != 0_i64
+    end
+
+    # OP_Transaction with a write flag: the one place C refuses a write
+    # under PRAGMA query_only, with SQLITE_READONLY, before anything
+    # changes. A statement calls it when C would code a write transaction
+    # for it; one that compiles to no write never does, and succeeds.
+    def begin_write_check : Nil
+      raise SQLError.new("attempt to write a readonly database", READONLY_CODE) if query_only?
+    end
+
     # PRAGMA writable_schema is on: C then lets statements write
     # sqlite_schema rows, which the engine does not do.
     def writable_schema? : Bool
@@ -188,6 +204,9 @@ module Grant::SQLiteEngine::Query
     # *exclusive* is BEGIN EXCLUSIVE: with a rollback journal the
     # transaction also takes the EXCLUSIVE lock.
     def begin_write_transaction(exclusive : Bool = false) : Nil
+      # A write while PRAGMA query_only is on fails before it changes
+      # anything, inside a transaction too.
+      begin_write_check
       pager = @database.pager
       if pager.in_write_transaction?
         join_secondary_writes
@@ -203,7 +222,9 @@ module Grant::SQLiteEngine::Query
         generation = pager.generation
         cookie = @database.header.try(&.schema_cookie)
         begin
-          wait_while_busy(yielding_reads: true) { pager.begin_write(exclusive: exclusive) }
+          # On the statement's busy handler, which its SHARED wait drew
+          # from already: one budget per step, as C's nBusy (#216).
+          wait_while_busy(yielding_reads: true, handler: pager.busy_handler) { pager.begin_write(exclusive: exclusive) }
         rescue error : SQLError
           forget_unpinned_transaction_read
           raise error
@@ -259,7 +280,8 @@ module Grant::SQLiteEngine::Query
     # A statement starts reading: a SHARED lock for the statement, and in a
     # transaction one more held until it ends, as C keeps SHARED from the
     # first read to COMMIT. Pages and schema another connection changed are
-    # dropped first.
+    # dropped first. The wait for SHARED draws from the statement's busy
+    # handler (`Pager#busy_handler`), as C's pager_wait_on_lock does.
     #
     # With *for_transaction* false (preparing a statement, which reads only
     # the schema) the open transaction keeps no read of its own, as C's
@@ -268,7 +290,7 @@ module Grant::SQLiteEngine::Query
     # wait for the write lock and move to the newest snapshot.
     def begin_statement_read(for_transaction : Bool = true) : Nil
       pager = @database.pager
-      wait_while_busy { pager.acquire_read_lock }
+      wait_while_busy(handler: pager.busy_handler) { pager.acquire_read_lock }
       @open_statement_reads += 1
       if for_transaction && @in_transaction && !@holds_transaction_read_lock
         pager.acquire_read_lock
@@ -436,6 +458,18 @@ module Grant::SQLiteEngine::Query
           undo_statement(depth, autocommit, saved_deferred)
           record_changes(0_i64) if counts_changes
         end
+        raise error
+      rescue error : DatabaseFull
+        # sqlite3VdbeHalt: SQLITE_FULL undoes only the statement when it
+        # has a statement journal, and otherwise the whole transaction.
+        if run.statement_journal?
+          undo_statement(depth, autocommit, saved_deferred)
+        else
+          rollback_everywhere
+          end_transaction
+          reset_schema
+        end
+        record_changes(0_i64) if counts_changes
         raise error
       rescue error
         if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && pager.in_write_transaction?

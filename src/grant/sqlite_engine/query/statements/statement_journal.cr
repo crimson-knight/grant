@@ -191,7 +191,7 @@ module Grant::SQLiteEngine::Query
     # sqlite3FkRequired's 2 for an UPDATE: it changes a child key of a
     # self-reference, or a parent key whose foreign key has an ON UPDATE
     # action; update.c then visits every index.
-    private def self.fk_required_twice?(session : Session, table : WriteTable, list_of_changed : Array(Int32)) : Bool
+    def self.fk_required_twice?(session : Session, table : WriteTable, list_of_changed : Array(Int32)) : Bool
       return false unless session.foreign_keys?
       self_reference_changed = table.list_of_foreign_keys.any? do |rule|
         rule.parent_table.compare(table.name, case_insensitive: true) == 0 &&
@@ -209,26 +209,6 @@ module Grant::SQLiteEngine::Query
           next rowid_changed unless parent_columns
           parent_columns.any? { |name| table.table_info.column_index(name).try { |position| list_of_changed.includes?(position) } }
         end
-      end
-    end
-
-    # Whether C codes a REPLACE delete for an INSERT: the rowid's when the
-    # INSERT gives the rowid, a WITHOUT ROWID primary key's or a unique
-    # index's, unless an upsert takes that conflict.
-    def self.insert_codes_replace?(table : WriteTable, statement : SQL::Insert, override : ConflictAction,
-                                   list_of_positions : Array(Int32)) : Bool
-      untargeted_nothing = statement.upserts.any? { |upsert| upsert.target.nil? && upsert.assignments.nil? }
-      rowid_given = table.rowid_alias.try { |position| list_of_positions.includes?(position) } || list_of_positions.includes?(-1)
-      if rowid_given && !table.without_rowid? && !untargeted_nothing && !targets_rowid_in?(table, statement)
-        return true if resolved(override, table.rowid_conflict).replace?
-      end
-      if table.without_rowid? && !untargeted_nothing && !targets_columns?(statement, table.definition.list_of_primary_key_columns)
-        return true if resolved(override, table.primary_key_conflict).replace?
-      end
-      table.list_of_indexes.any? do |rule|
-        next false unless rule.unique?
-        names = rule.layout.list_of_key_positions.map { |position| position >= 0 ? table.list_of_columns[position].column_name : "" }
-        !untargeted_nothing && !targets_columns?(statement, names) && resolved(override, rule.conflict).replace?
       end
     end
 

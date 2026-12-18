@@ -12,8 +12,6 @@ module Grant::SQLiteEngine::Query
     @source : CompiledSelect?
     @override : ConflictAction
     @upsert : UpsertPlan?
-    # Whether C codes a REPLACE delete for this INSERT.
-    @codes_replace = false
     @returning : RowProgram?
 
     @trigger_programs : TriggerProgramCache?
@@ -77,7 +75,6 @@ module Grant::SQLiteEngine::Query
         compiled.producer.lend_rows if single_values_row?
       end
       @upsert = UpsertPlan.compile(@table, @statement.upserts, @target_name)
-      @codes_replace = StatementJournal.insert_codes_replace?(@table, @statement, @override, @list_of_source_positions)
       if (upsert = @upsert) && (scope = @session.trigger_scope)
         upsert.list_of_clauses.each(&.trigger_scope=(scope))
       end
@@ -115,6 +112,7 @@ module Grant::SQLiteEngine::Query
         run.single_row = !multi
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
+        run.top_plan = self
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
@@ -127,10 +125,21 @@ module Grant::SQLiteEngine::Query
       write_returning_rows(run, list_of_parameters)
     end
 
+    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
+      run.code_insert_order(site, @table, @override, gives_rowid?, @upsert)
+    end
+
+    # Whether the INSERT gives the rowid (C's pkChng), so C codes the rowid
+    # uniqueness check.
+    private def gives_rowid? : Bool
+      positions = @list_of_source_positions
+      positions.includes?(-1) || (@table.rowid_alias.try { |position| positions.includes?(position) } || false)
+    end
+
     private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
       run.open_autoincrement(@table)
       @upsert.try(&.start_run)
-      unchecked = @codes_replace ? run.unchecked_after_replace(@table) : nil
+      unchecked = run.unchecked_new_parent(@table)
       each_source_row(list_of_parameters) do |values|
         row = take_row_buffer
         begin

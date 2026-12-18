@@ -93,10 +93,15 @@ module Grant::SQLite3
         !SQLiteEngine::Query::PragmaFileAccess.compile_reads_schema?(pragma_name)
       end
 
+      # Compiles *sql*. Its schema read waits on the connection's busy
+      # handler as the last step left it (a PRAGMA starts it over first, as
+      # C's SQLITE_FCNTL_PRAGMA call does), and the handler starts over at
+      # the end, as sqlite3_prepare sets nBusy to 0.
       def prepare(sql : String) : {Int32, Engine::PreparedStatement}
         query = if Database.compiles_without_the_schema?(sql)
                   @session.prepare(sql)
                 else
+                  @session.database.pager.start_busy_handler if SQLiteEngine::Query::PragmaFileAccess.name_in(sql)
                   # Compiling reads the schema only; it leaves the open
                   # transaction's snapshot unpinned, as C does.
                   @session.begin_statement_read(for_transaction: false)
@@ -113,6 +118,8 @@ module Grant::SQLite3
         {fail(error.result_code, error.message || "SQL error", error.extended_result_code), FailedStatement.new.as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::Error
         {fail(Engine::ERROR_CODE, error.message || "SQL error"), FailedStatement.new.as(Engine::PreparedStatement)}
+      ensure
+        @session.database.pager.start_busy_handler
       end
 
       def changes : Int64
@@ -270,13 +277,17 @@ module Grant::SQLite3
       # the session holds a SHARED lock for it meanwhile.
       @reading = false
 
+      # One sqlite3_step: its SHARED wait and the statement's own lock
+      # waits share one busy handler, started over here.
       def step : Int32
         return Engine::MISUSE_CODE if @finalized
+        session = @database.session
+        session.database.pager.start_busy_handler
         if !@reading && @query.reads_database?
-          @database.session.begin_statement_read
+          session.begin_statement_read
           @reading = true
         end
-        @last_code = @query.step ? Engine::ROW_CODE : Engine::DONE_CODE
+        @last_code = @query.step_on_started_busy_handler ? Engine::ROW_CODE : Engine::DONE_CODE
         finish_reading unless @last_code == Engine::ROW_CODE
         @database.succeed
         @last_code

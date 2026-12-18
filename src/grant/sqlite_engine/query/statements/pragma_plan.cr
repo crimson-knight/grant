@@ -16,13 +16,11 @@ module Grant::SQLiteEngine::Query
       "recursive_triggers"        => {0_i64, "recursive_triggers"},
       "automatic_index"           => {1_i64, "automatic_index"},
       "legacy_alter_table"        => {0_i64, "legacy_alter_table"},
-      "secure_delete"             => {0_i64, "secure_delete"},
       "cell_size_check"           => {0_i64, "cell_size_check"},
       "mmap_size"                 => {0_i64, "mmap_size"},
       "query_only"                => {0_i64, "query_only"},
       "reverse_unordered_selects" => {0_i64, "reverse_unordered_selects"},
       "trusted_schema"            => {1_i64, "trusted_schema"},
-      "max_page_count"            => {4294967294_i64, "max_page_count"},
       "threads"                   => {0_i64, "threads"},
       "writable_schema"           => {0_i64, "writable_schema"},
     }
@@ -32,7 +30,7 @@ module Grant::SQLiteEngine::Query
       page_size page_count freelist_count encoding]
 
     # PRAGMAs whose setting returns the new value as a row.
-    SETTING_RETURNS_ROW = %w[busy_timeout wal_autocheckpoint mmap_size max_page_count threads]
+    SETTING_RETURNS_ROW = %w[busy_timeout wal_autocheckpoint mmap_size threads]
 
     def initialize(@session : Session, @statement : SQL::Pragma)
       if schema = @statement.schema
@@ -46,6 +44,8 @@ module Grant::SQLiteEngine::Query
                                 Catalog.function_columns("pragma_#{name}")
                               when "database_list"                  then %w[seq name file]
                               when "case_sensitive_like"            then [] of String
+                              when "secure_delete"                  then %w[secure_delete]
+                              when "max_page_count"                 then %w[max_page_count]
                               when "table_list"                     then Catalog.function_columns("pragma_table_list")
                               when "integrity_check", "quick_check" then [name]
                               when "busy_timeout"                   then %w[timeout]
@@ -68,6 +68,9 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       name = @statement.name.value.downcase
       value = @statement.value.try { |text| PragmaPlan.unquote(text) }
+      # C codes these as writes (sqlite3BeginWriteOperation, OP_SetCookie)
+      # whether or not they change anything.
+      @session.begin_write_check if name == "incremental_vacuum" || (name == "schema_version" && value)
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
         return [] of Array(Value) unless value
@@ -93,8 +96,12 @@ module Grant::SQLiteEngine::Query
       when "case_sensitive_like"
         # PragTyp_CASE_SENSITIVE_LIKE: set only (sqlite3GetBoolean, off for
         # a value that is no boolean); reading it returns nothing.
-        @session.case_sensitive_like = PragmaPlan.boolean(value) if value
+        @session.case_sensitive_like = PragmaValue.boolean(value, false) if value
         [] of Array(Value)
+      when "secure_delete"
+        secure_delete(value)
+      when "max_page_count"
+        max_page_count(value)
       when "cache_spill"
         cache_spill(value)
       when "journal_mode"
@@ -114,9 +121,14 @@ module Grant::SQLiteEngine::Query
       when "schema_version"
         [[header_field(40).to_i64] of Value]
       when "page_size"
-        # Setting it reports nothing (the engine keeps its page size).
-        return [] of Array(Value) if value
-        [[(@session.database.header.try(&.page_size) || Limits::DEFAULT_PAGE_SIZE).to_i64] of Value]
+        # Setting it reports nothing; a database with no page yet takes it.
+        if value
+          # sqlite3Atoi: leading digits, so 1024.0 and 0x400 are 1,024.
+          size = PragmaValue.int32(value)
+          @session.database.pager.request_page_size(size.to_u32) if size && size > 0
+          return [] of Array(Value)
+        end
+        [[@session.database.pager.current_page_size.to_i64] of Value]
       when "page_count"
         [[@session.database.page_count.to_i64] of Value]
       when "freelist_count"
@@ -131,7 +143,13 @@ module Grant::SQLiteEngine::Query
         return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
         if remembered = REMEMBERED[name]?
           if value
-            number = PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
+            number = if name == "query_only"
+                       # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
+                       # whether it is on is kept, as C's db->flags bit.
+                       PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
+                     else
+                       PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
+                     end
             @session.pragma_values[name] = number
             apply_to_pager(name, number)
             return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
@@ -142,6 +160,64 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # PRAGMA [schema.]secure_delete [= value] (PragTyp_SECURE_DELETE):
+    # "fast" sets 2, any other value 1 or 0 as sqlite3GetBoolean reads it.
+    # Without a schema the setting reaches every database of the
+    # connection. The row is the named database's mode. Naming `temp` opens
+    # the temp database first, as C's sqlite3Pragma does.
+    private def secure_delete(value : String?) : Array(Array(Value))
+      mode = value.try { |text| PragmaPlan.secure_delete_mode(text) }
+      schema = @statement.schema
+      database = schema ? @session.database_named(schema.value) : @session.database
+      return [] of Array(Value) unless database
+      if mode
+        if schema
+          database.pager.secure_delete = mode
+        else
+          @session.list_of_databases.each { |each_database| each_database.pager.secure_delete = mode }
+        end
+      end
+      [[database.pager.secure_delete.value.to_i64] of Value]
+    end
+
+    # The secure_delete mode *text* sets: Fast for "fast" in any case, else
+    # On or Off as sqlite3GetBoolean reads it (Off for a value that is no
+    # boolean).
+    def self.secure_delete_mode(text : String) : SecureDelete
+      return SecureDelete::Fast if text.compare("fast", case_insensitive: true) == 0
+      PragmaValue.boolean(text, false) ? SecureDelete::On : SecureDelete::Off
+    end
+
+    # PRAGMA max_page_count (PragTyp_PAGE_COUNT): a value
+    # sqlite3DecOrHexToI64 reads whole, clamped to 0 through 4294967294,
+    # sets the limit of the named database's pager; anything else reads
+    # it. Either way the row is the limit in force. Naming `temp` opens the
+    # temp database first, as C's sqlite3CodeVerifySchema does, so a limit
+    # set before the first temp table holds.
+    private def max_page_count(value : String?) : Array(Array(Value))
+      requested = value ? PragmaPlan.page_limit(value) : 0_u32
+      schema = @statement.schema
+      database = schema ? @session.database_named(schema.value) : @session.database
+      return [] of Array(Value) unless database
+      [[database.pager.max_page_count(requested).to_i64] of Value]
+    end
+
+    # sqlite3DecOrHexToI64 of *text* for PRAGMA max_page_count: decimal with
+    # an optional sign and surrounding spaces, or 0x and up to 16 hex digits
+    # after any leading zeros (which may wrap negative), clamped to 0
+    # through 4294967294; 0 when the text is not wholly such a number.
+    def self.page_limit(text : String) : UInt32
+      number = if text.size > 2 && text[0] == '0' && text[1].in?('x', 'X')
+                 digits = text[2..].lstrip('0')
+                 hex = digits.size <= 16 && digits.each_char.all?(&.hex?)
+                 hex && !digits.empty? ? digits.to_u64(16).to_i64! : 0_i64
+               else
+                 text.to_i64?(whitespace: true) || 0_i64
+               end
+      return 0_u32 if number <= 0
+      Math.min(number, Limits::MAX_PAGE_NUMBER.to_i64).to_u32
+    end
+
     # PRAGMA cache_spill (pragma.c, PragTyp_CACHE_SPILL): read, the spill
     # size in pages, or 0 while spills are off. Set, a value that reads as
     # a 32-bit integer (sqlite3GetInt32) sets the size, and the value as a
@@ -150,9 +226,9 @@ module Grant::SQLiteEngine::Query
     private def cache_spill(value : String?) : Array(Array(Value))
       pager = @session.database.pager
       return [[pager.cache_spill_report] of Value] unless value
-      size = PragmaPlan.c_int32(value)
+      size = PragmaValue.int32(value)
       pager.cache_spill_size = size.to_i64 if size
-      pager.cache_spill_allowed = PragmaPlan.c_boolean(value, (size || 1) != 0)
+      pager.cache_spill_allowed = PragmaValue.boolean(value, (size || 1) != 0)
       [] of Array(Value)
     end
 
@@ -236,67 +312,6 @@ module Grant::SQLiteEngine::Query
 
     def self.integer(text : String) : Int64?
       text.strip.to_i64?
-    end
-
-    # sqlite3GetInt32: an optional sign and decimal digits (whatever
-    # follows them is ignored), or unsigned hex with 0x, that fit in 31
-    # bits and a sign; nil when the text does not start so.
-    def self.c_int32(text : String) : Int32?
-      bytes = text.to_slice
-      position = 0
-      negative = false
-      first = bytes[0]?
-      if first == '-'.ord
-        negative = true
-        position = 1
-      elsif first == '+'.ord
-        position = 1
-      elsif first == '0'.ord && (bytes[1]? == 'x'.ord || bytes[1]? == 'X'.ord) && hex_digit(bytes[2]?)
-        position = 2
-        while bytes[position]? == '0'.ord
-          position += 1
-        end
-        hex = 0_u32
-        count = 0
-        while count < 8 && (digit = hex_digit(bytes[position + count]?))
-          hex = hex &* 16 &+ digit
-          count += 1
-        end
-        return if (hex & 0x80000000_u32) != 0 || hex_digit(bytes[position + count]?)
-        return hex.to_i32
-      end
-      byte = bytes[position]?
-      return unless byte && byte.chr.ascii_number?
-      while bytes[position]? == '0'.ord
-        position += 1
-      end
-      number = 0_i64
-      count = 0
-      while count < 11 && (byte = bytes[position + count]?) && byte.chr.ascii_number?
-        number = number * 10 + (byte - '0'.ord)
-        count += 1
-      end
-      return if count > 10 || number - (negative ? 1 : 0) > Int32::MAX
-      (negative ? -number : number).to_i32
-    end
-
-    private def self.hex_digit(byte : UInt8?) : UInt32?
-      return unless byte
-      byte.chr.to_u32?(16)
-    end
-
-    # sqlite3GetBoolean (getSafetyLevel with omitFull): text starting with
-    # a digit is its sqlite3Atoi value cut to 8 bits, nonzero for true;
-    # on, yes and true are true, no, off and false are false, ignoring
-    # case; anything else is *default*.
-    def self.c_boolean(text : String, default : Bool) : Bool
-      first = text.to_slice[0]?
-      return ((c_int32(text) || 0) & 0xff) != 0 if first && first.chr.ascii_number?
-      case text.downcase
-      when "on", "yes", "true"  then true
-      when "no", "off", "false" then false
-      else                           default
-      end
     end
 
     # The keyword levels of synchronous and temp_store.
