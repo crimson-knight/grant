@@ -208,3 +208,124 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
     end
   end
 end
+
+# sqlite3GetBoolean reads the value as getSafetyLevel does: a leading digit
+# is read by sqlite3Atoi and cut to its low byte, a name is looked up, and
+# anything else is off.
+private module LikeSpellings
+  ON  = ["'0x10'", "1.5", "'1abc'", "2", "'yes'", "'on'"]
+  OFF = ["'full'", "-1", "'  1'", "4294967296", "256", "0.5", "''"]
+
+  def self.queries(list_of_values : Array(String)) : Array(String)
+    list_of_values.flat_map { |value| ["PRAGMA case_sensitive_like = #{value}", "SELECT 'a' LIKE 'A'"] }
+  end
+
+  def self.answers(outcomes : Array(String)) : Array(String)
+    outcomes.select(&.starts_with?("SELECT")).map(&.split(" => ").last)
+  end
+end
+
+describe Grant::SQLiteEngine::Query::PragmaValue do
+  describe ".boolean" do
+    it "reads every spelling of PRAGMA case_sensitive_like as C's sqlite3GetBoolean does" do
+      grant, c = LikeDifferential.both(LikeSpellings.queries(LikeSpellings::ON + LikeSpellings::OFF))
+      grant.should eq(c)
+      LikeSpellings.answers(grant).should eq(["101  [\"0\"]"] * LikeSpellings::ON.size + ["101  [\"1\"]"] * LikeSpellings::OFF.size)
+    end
+
+    context "at the boundary: spellings C reads as on" do
+      it "turns case-sensitive LIKE on, as C does" do
+        grant, c = LikeDifferential.both(LikeSpellings.queries(LikeSpellings::ON))
+        grant.should eq(c)
+        LikeSpellings.answers(grant).uniq.should eq(["101  [\"0\"]"])
+      end
+    end
+
+    context "just past the boundary: spellings C reads as off ('full', a sign, a leading space, a low byte of 0)" do
+      it "leaves LIKE folding case, as C does" do
+        grant, c = LikeDifferential.both(["PRAGMA case_sensitive_like = 1"] + LikeSpellings.queries(LikeSpellings::OFF))
+        grant.should eq(c)
+        LikeSpellings.answers(grant).should_not contain("101  [\"0\"]")
+      end
+    end
+  end
+end
+
+# Once PRAGMA case_sensitive_like is given a value, C registers like() again
+# without SQLITE_FUNC_CONSTANT (sqlite3RegisterLikeFunctions), and for the
+# rest of the connection LIKE is refused where only deterministic functions
+# may appear: generated columns, index expressions and partial-index WHERE.
+private module LikeDeterminism
+  TABLE = "CREATE TABLE t (a TEXT, b TEXT)"
+
+  DEFINITIONS = [
+    "CREATE TABLE g1 (a TEXT, g AS (a LIKE 'x%'))",
+    "CREATE TABLE g2 (a TEXT, g AS (like('x%', a)) STORED)",
+    "CREATE TABLE g3 (a TEXT, g AS (a NOT LIKE 'x\\%' ESCAPE '\\'))",
+    "ALTER TABLE t ADD COLUMN g AS (b LIKE 'x%')",
+    "CREATE INDEX i1 ON t (a LIKE 'x%')",
+    "CREATE INDEX i2 ON t (like('x%', a, '\\'))",
+    "CREATE INDEX i3 ON t (a) WHERE a LIKE 'x%'",
+    "CREATE INDEX i4 ON t (a) WHERE b = 'y' AND like('x%', a)",
+  ]
+
+  # The definitions C accepts after the PRAGMA all the same.
+  STILL_DETERMINISTIC = [
+    "CREATE TABLE k1 (a TEXT, g AS (a GLOB 'x*'))",
+    "CREATE INDEX k2 ON t (a) WHERE a GLOB 'x*'",
+    "CREATE TABLE k3 (a TEXT CHECK (a LIKE 'x%'))",
+    "CREATE INDEX k4 ON t (like('x%', a, 'b', 'c'))",
+  ]
+
+  # Each definition on a table of its own, after *pragmas*. An error keeps
+  # its code and message and drops the rows: C reports these when the
+  # statement is prepared and the engine when it is stepped (#271).
+  def self.outcomes(pragmas : Array(String), list_of_definitions : Array(String)) : {Array(String), Array(String)}
+    grant = [] of String
+    c = [] of String
+    list_of_definitions.each do |definition|
+      one_grant, one_c = LikeDifferential.both([TABLE] + pragmas + [definition, "INSERT INTO t (a, b) VALUES ('xy', 'z')"])
+      grant.concat(one_grant.last(2).map { |outcome| without_error_rows(outcome) })
+      c.concat(one_c.last(2).map { |outcome| without_error_rows(outcome) })
+    end
+    {grant, c}
+  end
+
+  def self.without_error_rows(outcome : String) : String
+    outcome.includes?(" => 1 ") ? outcome.chomp(" []") : outcome
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Session do
+  describe "#nondeterministic_like?" do
+    it "refuses LIKE and like() in generated columns, index expressions and partial-index WHERE once the PRAGMA is set, with C's messages" do
+      grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1"], LikeDeterminism::DEFINITIONS)
+      grant.should eq(c)
+      grant.count(&.includes?("non-deterministic functions prohibited in")).should eq(LikeDeterminism::DEFINITIONS.size)
+    end
+
+    context "at the boundary: set and then turned off again" do
+      it "still refuses LIKE in those places, as C does" do
+        grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1", "PRAGMA case_sensitive_like = 0"], LikeDeterminism::DEFINITIONS)
+        grant.should eq(c)
+        grant.count(&.includes?("non-deterministic functions prohibited in")).should eq(LikeDeterminism::DEFINITIONS.size)
+      end
+
+      it "refuses LIKE after a value of 0 alone, and accepts GLOB, CHECK and a like() of the wrong arity as C does" do
+        grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 0"], LikeDeterminism::DEFINITIONS.first(1) + LikeDeterminism::STILL_DETERMINISTIC)
+        grant.should eq(c)
+        grant.count(&.includes?("non-deterministic functions prohibited in")).should eq(1)
+      end
+    end
+
+    context "just past the boundary: the PRAGMA only read, or never named" do
+      it "accepts LIKE in those places, as C does" do
+        grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like"], LikeDeterminism::DEFINITIONS)
+        grant.should eq(c)
+        grant.join("\n").should_not contain("non-deterministic functions prohibited in")
+        untouched, c_untouched = LikeDeterminism.outcomes(Array(String).new, LikeDeterminism::DEFINITIONS)
+        untouched.should eq(c_untouched)
+      end
+    end
+  end
+end

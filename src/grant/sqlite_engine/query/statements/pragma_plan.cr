@@ -96,7 +96,10 @@ module Grant::SQLiteEngine::Query
       when "case_sensitive_like"
         # PragTyp_CASE_SENSITIVE_LIKE: set only (sqlite3GetBoolean, off for
         # a value that is no boolean); reading it returns nothing.
-        @session.case_sensitive_like = PragmaValue.boolean(value, false) if value
+        if value
+          @session.case_sensitive_like = PragmaValue.boolean(value, false)
+          @session.like_registered_again = true
+        end
         [] of Array(Value)
       when "secure_delete"
         secure_delete(value)

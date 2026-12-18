@@ -231,7 +231,8 @@ module Grant::SQLiteEngine::Query
       if expression.is_a?(SQL::ScalarSubquery) || expression.is_a?(SQL::Exists) || expression.is_a?(SQL::InSelect)
         raise SQLError.new("subqueries prohibited in generated columns")
       end
-      if expression.is_a?(SQL::FunctionCall) && ExpressionWalk::NONDETERMINISTIC.includes?(expression.name.value.downcase)
+      if (expression.is_a?(SQL::FunctionCall) && ExpressionWalk::NONDETERMINISTIC.includes?(expression.name.value.downcase)) ||
+         @session.nondeterministic_like?(expression)
         raise SQLError.new("non-deterministic functions prohibited in generated columns")
       end
       if expression.is_a?(SQL::ColumnReference) && expression.table.nil?
