@@ -97,9 +97,11 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
 
     context "just past the boundary: an upsert DO UPDATE of the column c's key names" do
       it "records the mismatch of the DO UPDATE's program" do
-        ForeignKeyPreparationSpecFixture.messages do |preparation, session|
+        messages = ForeignKeyPreparationSpecFixture.messages do |preparation, session|
           preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [Grant::SQLiteEngine::Query::ConflictProgram.upsert_update([1])])
-        end.should eq([ForeignKeyPreparationSpecFixture::MISMATCH, ForeignKeyPreparationSpecFixture::MISMATCH, ForeignKeyPreparationSpecFixture::MISMATCH])
+        end
+        messages.should_not be_empty
+        messages.should eq([ForeignKeyPreparationSpecFixture::MISMATCH, ForeignKeyPreparationSpecFixture::MISMATCH, ForeignKeyPreparationSpecFixture::MISMATCH])
       end
     end
 
