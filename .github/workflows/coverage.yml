@@ -71,6 +71,12 @@ jobs:
       - name: Install shards
         run: shards install --frozen --skip-postinstall --skip-executables
 
+      - name: Check the coverage scripts' formatting
+        run: crystal tool format --check scripts/coverage_report.cr
+
+      - name: Test the coverage scripts
+        run: scripts/coverage_test.sh
+
       - name: Measure line coverage and check the floor
         run: scripts/coverage.sh
         env:
