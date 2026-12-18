@@ -191,7 +191,7 @@ module Grant::SQLiteEngine::Query
     # sqlite3FkRequired's 2 for an UPDATE: it changes a child key of a
     # self-reference, or a parent key whose foreign key has an ON UPDATE
     # action; update.c then visits every index.
-    private def self.fk_required_twice?(session : Session, table : WriteTable, list_of_changed : Array(Int32)) : Bool
+    def self.fk_required_twice?(session : Session, table : WriteTable, list_of_changed : Array(Int32)) : Bool
       return false unless session.foreign_keys?
       self_reference_changed = table.list_of_foreign_keys.any? do |rule|
         rule.parent_table.compare(table.name, case_insensitive: true) == 0 &&

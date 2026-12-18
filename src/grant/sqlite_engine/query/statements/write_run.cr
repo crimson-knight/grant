@@ -770,9 +770,12 @@ module Grant::SQLiteEngine::Query
         fill_virtual_columns(table, current, old_rowid)
         stored_row = current
       end
+      # The foreign key code sees the generated columns that read an
+      # assigned column as changed too.
+      fk_changed = foreign_keys? ? table.list_of_changed_with_generated(@session, list_of_changed) : list_of_changed
       if foreign_keys?
-        child_removed(table, old_row, new_row, list_of_changed)
-        parent_removed(table, old_rowid, old_row, new_row, list_of_changed)
+        child_removed(table, old_row, new_row, fk_changed)
+        parent_removed(table, old_rowid, old_row, new_row, fk_changed)
       end
       if replaced.nil? && keeps_key?(table, rowid, old_rowid, list_of_changed)
         overwrite_in_place(table, rowid, stored_row, new_row, list_of_changed)
@@ -783,9 +786,9 @@ module Grant::SQLiteEngine::Query
         table.database.write_row(table.layout, rowid, new_row, new_entries)
       end
       if foreign_keys?
-        child_added(table, new_row, old_row, list_of_changed, unchecked)
-        parent_added(table, rowid, new_row, old_row, list_of_changed)
-        parent_actions(table, old_row, new_row, list_of_changed)
+        child_added(table, new_row, old_row, fk_changed, unchecked)
+        parent_added(table, rowid, new_row, old_row, fk_changed)
+        parent_actions(table, old_row, new_row, fk_changed)
       end
       count_change
       capture_returning(rowid, new_row)
@@ -893,6 +896,19 @@ module Grant::SQLiteEngine::Query
         referencing(table).any? { |_, _, parent_positions| touches?(parent_positions, list_of_changed, table) }
     end
 
+    # update.c deletes the old row before it checks the new row's foreign
+    # keys only when the UPDATE changes the table's key (chngKey) or
+    # sqlite3FkRequired returns 2 (`hasFK>1 || chngKey`); otherwise the
+    # old row is still there for the lookup to find.
+    private def deletes_old_row_first?(table : WriteTable, list_of_changed : Array(Int32)) : Bool
+      key_changed = if table.without_rowid?
+                      WithoutRowidScan.primary_key_changed?(table, list_of_changed)
+                    else
+                      list_of_changed.includes?(-1) || (table.rowid_alias.try { |position| list_of_changed.includes?(position) } || false)
+                    end
+      key_changed || StatementJournal.fk_required_twice?(@session, table, list_of_changed)
+    end
+
     # A child row was added: a missing parent is a violation.
     private def child_added(table : WriteTable, row : Array(Value), old_row : Array(Value)? = nil,
                             list_of_changed : Array(Int32)? = nil, unchecked : ForeignKeyRule? = nil) : Nil
@@ -905,9 +921,11 @@ module Grant::SQLiteEngine::Query
         values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
         next if values.any?(Nil)
         next if lookup.self_reference?(row, values)
-        # sqlite3Update deletes the old row before it checks the new one, so
-        # the row being updated is never its own parent through the lookup.
-        next if lookup.parent_exists?(values) && !(old_row && lookup.names_updated_row?(values, old_row, row))
+        # When sqlite3Update deletes the old row before it checks the new
+        # one, the row being updated is not its own parent through the lookup.
+        next if lookup.parent_exists?(values) &&
+                !(old_row && list_of_changed && lookup.names_updated_row?(values, old_row, row) &&
+                  deletes_old_row_first?(table, list_of_changed))
         if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && old_row.nil?
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end

@@ -175,6 +175,56 @@ module WithoutRowidForeignKeyFixture
         "UPDATE t SET parent = parent WHERE id = 6",
         "SELECT * FROM t ORDER BY id",
       ] + FINISH)
+    list << TriggerScenario.new("at the boundary: an UPDATE of another table's key column keeps the old row for the lookup (sqlite3FkRequired 1)",
+      [
+        "CREATE TABLE o(x INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), oo REFERENCES o(x)) WITHOUT ROWID",
+        "INSERT INTO t VALUES (5, '5', 1)",
+        "CREATE TABLE n(k TEXT NOT NULL, p TEXT REFERENCES n, oo REFERENCES o(x), PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+        "INSERT INTO n VALUES ('a', 'A', 1)",
+        "PRAGMA foreign_keys = ON",
+        "UPDATE t SET oo = 2 WHERE id = 5",
+        "UPDATE n SET oo = 2 WHERE k = 'a'",
+        "SELECT * FROM t ORDER BY id",
+        "SELECT * FROM n ORDER BY k",
+      ] + FINISH)
+    list << TriggerScenario.new("an UPDATE of a UNIQUE column another table's key names: with NO ACTION the old row stays for the lookup; with ON UPDATE CASCADE (sqlite3FkRequired 2) it is deleted first",
+      [
+        "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), u UNIQUE) WITHOUT ROWID",
+        "CREATE TABLE c(x REFERENCES t(u) ON UPDATE NO ACTION)",
+        "INSERT INTO t VALUES (5, '5', 1)",
+        "CREATE TABLE s(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES s(id), u UNIQUE) WITHOUT ROWID",
+        "CREATE TABLE d(x REFERENCES s(u) ON UPDATE CASCADE)",
+        "INSERT INTO s VALUES (5, '5', 1)",
+        "PRAGMA foreign_keys = ON",
+        "UPDATE t SET u = 9 WHERE id = 5",
+        "UPDATE s SET u = 9 WHERE id = 5",
+        "SELECT * FROM t ORDER BY id",
+        "SELECT * FROM s ORDER BY id",
+      ] + FINISH)
+    {"", " WITHOUT ROWID"}.each do |kind|
+      list << TriggerScenario.new("a generated child column that reads the assigned column is changed too#{kind.empty? ? " (rowid table)" : ""}",
+        [
+          "PRAGMA foreign_keys = ON",
+          "CREATE TABLE g(id INTEGER NOT NULL PRIMARY KEY, a, p AS (a) REFERENCES g(id))#{kind}",
+          "INSERT INTO g(id, a) VALUES (1, 1), (2, 2)",
+          "UPDATE g SET a = 99 WHERE id = 1",
+          "UPDATE g SET a = 2 WHERE id = 1",
+          "SELECT id, a, p FROM g ORDER BY id",
+        ] + FINISH)
+    end
+    list << TriggerScenario.new("a generated child column's key to another table is checked when the column it reads changes",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE o(x INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "CREATE TABLE g(id INTEGER PRIMARY KEY, a, b AS (a + 0), p AS (b) STORED REFERENCES o(x))",
+        "INSERT INTO g(id, a) VALUES (1, 1)",
+        "UPDATE g SET a = 99 WHERE id = 1",
+        "UPDATE g SET a = 2 WHERE id = 1",
+        "SELECT id, a, b, p FROM g ORDER BY id",
+      ] + FINISH)
     list << TriggerScenario.new("just past the boundary: a key naming part of a two-column PRIMARY KEY is no parent key, C's mismatch",
       [
         "PRAGMA foreign_keys = ON",

@@ -37,6 +37,29 @@ module Grant::SQLiteEngine::Query
 
     @list_of_generated_in_order : Array(ColumnRule)? = nil
 
+    # The positions an UPDATE changes as C's foreign key code sees them:
+    # the SET list's (-1: the rowid), and every generated column that
+    # reads one of them, or reads a generated column added before it
+    # (sqlite3Update marks those changed before sqlite3FkRequired).
+    def list_of_changed_with_generated(session : Session, list_of_changed : Array(Int32)) : Array(Int32)
+      return list_of_changed unless has_generated_columns?
+      cache = @changed_with_generated ||= {} of Array(Int32) => Array(Int32)
+      if cached = cache[list_of_changed]?
+        return cached
+      end
+      changed = list_of_changed.dup
+      compiler = Compiler.new(session)
+      list_of_generated_in_order(session).each do |column|
+        next if changed.includes?(column.position)
+        expression = column.generated_expression || next
+        read = compiler.columns_read_by(@table_info, expression)
+        changed << column.position if read.any? { |position| changed.includes?(position) }
+      end
+      cache[list_of_changed.dup] = changed
+    end
+
+    @changed_with_generated : Hash(Array(Int32), Array(Int32))? = nil
+
     # The order NOT NULL is checked in: the ordinary columns, then the
     # generated ones (sqlite3GenerateConstraintChecks leaves them to its
     # second pass).
