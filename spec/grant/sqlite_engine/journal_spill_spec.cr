@@ -77,13 +77,6 @@ module JournalSpill
     text
   end
 
-  # True when the engine's page cache defaults (cache_size and the
-  # cache_spill it reads) are the linked C library's: the C library is
-  # the build this platform ships, whose defaults the engine takes.
-  def self.same_cache_defaults? : Bool
-    {"PRAGMA cache_size", "PRAGMA cache_spill"}.all? { |sql| answer(:grant, sql) == answer(:libsqlite3, sql) }
-  end
-
   # The sector size field (header bytes 20 to 23) of the hot journal
   # *engine* leaves once its transaction has synced a journal segment.
   def self.journal_sector_size(engine : Symbol) : UInt32
@@ -321,19 +314,16 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
     JournalSpill.first_difference(engine, c_layout).should be_nil
   end
 
-  it "spills where the linked C library does with this platform's page cache defaults" do
-    pending!("needs C SQLite 3.51.0 with this platform's page cache defaults") unless SQLiteEngineReferenceLibrary.linked_release? && JournalSpill.same_cache_defaults?
+  it "spills where C 3.51.0 does with a new connection's page cache defaults" do
     setup = JournalSpill::PAGE_ROWS % 2600
     statements = JournalSpill.page_statements(2600)[0, 2600]
     engine = JournalSpill.segment_layout(:grant, setup, statements, 0, pragmas: "")
-    c_layout = JournalSpill.segment_layout(:libsqlite3, setup, statements, 0, pragmas: "")
-    JournalSpill.first_difference(engine, c_layout).should be_nil
-    {% if flag?(:darwin) %}
-      # Apple's build holds 20,000 pages before it spills.
-      engine.should be_empty
-    {% else %}
-      engine.size.should be > 3
-    {% end %}
+    # C 3.51.0 spills past 483 pages; Apple's build would hold 20,000.
+    engine.size.should be > 3
+    if SQLiteEngineReferenceLibrary.linked?
+      c_layout = JournalSpill.segment_layout(:libsqlite3, setup, statements, 0, pragmas: "")
+      JournalSpill.first_difference(engine, c_layout).should be_nil
+    end
   end
 
   it "spills where C does when cache_spill lies past the cache size (cache_size=2000, cache_spill=2500)" do

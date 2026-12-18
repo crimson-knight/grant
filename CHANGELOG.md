@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- #270: Grant's SQLite engine now starts every connection with upstream C
+  SQLite 3.51.0's defaults on every platform, macOS included. On macOS a
+  new connection read Apple's libsqlite3 defaults; it now reads
+  `PRAGMA cache_size` -2000 (was 2000), `PRAGMA cache_spill` 483 at
+  4,096-byte pages (was 20000), and `PRAGMA checkpoint_fullfsync` 0 (was
+  1, from #234). `PRAGMA secure_delete` reads 0 as before. Other platforms
+  are unchanged. `PRAGMA cache_size = N` now reads N as C's sqlite3Atoi
+  does: a value past the 32-bit range, or text that does not start with an
+  integer, sets 0, and `1.5` sets 1. Upgrade note: a macOS app that relied
+  on checkpoints syncing with `F_FULLFSYNC` runs
+  `PRAGMA checkpoint_fullfsync = ON`; one that relied on the larger page
+  cache runs `PRAGMA cache_size = 2000` and `PRAGMA cache_spill = 20000`.
+
 - #243: Grant's SQLite engine now enforces `PRAGMA case_sensitive_like`, as
   C SQLite does. While it is on, LIKE and `like()` compare ASCII letters by
   case, including the indexed prefix scan; GLOB is unchanged. Reading the

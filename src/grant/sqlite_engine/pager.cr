@@ -92,38 +92,25 @@ module Grant::SQLiteEngine
     # many frames in the WAL runs a passive checkpoint.
     DEFAULT_WAL_AUTOCHECKPOINT = 1_000
 
-    # The page cache defaults of the C library each platform ships, so a
-    # transaction spills changed pages where that library does.
-    {% if flag?(:darwin) %}
-      # Apple's /usr/lib/libsqlite3.dylib (SQLite 3.51.0 on macOS 26): its
-      # PRAGMA compile_options lists DEFAULT_CACHE_SIZE=2000, and PRAGMA
-      # cache_size reads 2000 (pages) on a new connection.
-      DEFAULT_CACHE_SIZE = 2_000_i64
-      # Apple's build: PRAGMA cache_spill reads 20000 on a new connection at
-      # page sizes 1,024, 4,096 and 65,536 alike, so its szSpill starts at
-      # 20,000 pages (no compile option names it).
-      DEFAULT_CACHE_SPILL_PAGES    = 20_000_i64
-      DEFAULT_CHECKPOINT_FULLFSYNC = true
-    {% else %}
-      # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h (Ubuntu 24.04's
-      # libsqlite3 3.45.1 too): 2,000 KiB of pages.
-      DEFAULT_CACHE_SIZE = -2_000_i64
-      # sqlite3PcacheOpen in upstream pcache.c sets szSpill = 1, so the cache
-      # spills as soon as pcache1 refuses a page.
-      DEFAULT_CACHE_SPILL_PAGES    = 1_i64
-      DEFAULT_CHECKPOINT_FULLFSYNC = false
-    {% end %}
+    # Every default follows upstream C SQLite 3.51.0 on every platform,
+    # macOS included; Apple's libsqlite3 build options are not the reference (#270).
+    # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h: 2,000 KiB of pages.
+    DEFAULT_CACHE_SIZE = -2_000_i64
+    # sqlite3PcacheOpen in upstream pcache.c sets szSpill = 1, so the cache
+    # spills as soon as pcache1 refuses a page; PRAGMA cache_spill then
+    # reads the cache size in pages (483 at 4,096-byte pages).
+    DEFAULT_CACHE_SPILL_PAGES = 1_i64
+    # SQLITE_DEFAULT_CKPTFULLFSYNC is not set in upstream's build.
+    DEFAULT_CHECKPOINT_FULLFSYNC = false
+
     # PRAGMA synchronous: FULL (sync at every commit) by default, as C's
     # default build.
     getter synchronous : Synchronous = Synchronous::Full
     # PRAGMA fullfsync: every sync is a `SyncMode::Full` one.
     getter? fullfsync = false
     # PRAGMA checkpoint_fullfsync: the syncs of a checkpoint are
-    # `SyncMode::Full` ones. fullfsync turns them on as well. On by default
-    # on macOS, as Apple's /usr/lib/libsqlite3.dylib is built
-    # (DEFAULT_CKPTFULLFSYNC in its PRAGMA compile_options), so a
-    # checkpoint there pushes the database to the disk itself before the
-    # WAL starts over; off elsewhere, as upstream's default build.
+    # `SyncMode::Full` ones. fullfsync turns them on as well. Off by
+    # default on every platform, as upstream's build has it.
     getter? checkpoint_fullfsync = DEFAULT_CHECKPOINT_FULLFSYNC
     # PRAGMA wal_autocheckpoint; 0 or less turns it off.
     property wal_autocheckpoint : Int32 = DEFAULT_WAL_AUTOCHECKPOINT

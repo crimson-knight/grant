@@ -52,8 +52,8 @@ module SQLiteEngineReferenceLibrary
 
   # Whether the linked library is the one macOS ships. Apple ends the source
   # id's hash with "apl", which no upstream id can carry (its hash is
-  # hexadecimal), and compiles in DEFAULT_CKPTFULLFSYNC, the default the
-  # engine takes on macOS.
+  # hexadecimal), and compiles in DEFAULT_CKPTFULLFSYNC. Its defaults are
+  # not the engine's, which follows upstream's on every platform (#270).
   def self.apple_build? : Bool
     source_id.ends_with?("apl") && compile_option?("DEFAULT_CKPTFULLFSYNC")
   end

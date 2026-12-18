@@ -63,19 +63,9 @@ private module CacheSpillPragma
   # Apple's build marks its source id with "apl".
   class_getter? linked_to_apple_build : Bool { c_answer("SELECT sqlite_source_id()").ends_with?("apl") }
 
-  # True when the linked C library is the build this platform ships, whose
-  # defaults the engine takes: Apple's on macOS, an upstream one elsewhere.
-  def self.platform_build? : Bool
-    {% if flag?(:darwin) %}
-      linked_to_apple_build?
-    {% else %}
-      !linked_to_apple_build?
-    {% end %}
-  end
-
   # Every statement starts from the same settings in both libraries
   # (cache_spill=1 is upstream's own szSpill), so the defaults of the
-  # platform's build do not enter.
+  # linked build do not enter.
   START = ["PRAGMA cache_size=-2000", "PRAGMA cache_spill=1"]
 
   # Values on which Apple's build and upstream's pragma.c agree.
@@ -110,25 +100,19 @@ private module CacheSpillPragma
 end
 
 describe "Grant::SQLiteEngine PRAGMA cache_spill" do
-  it "starts with the page cache defaults of the C library this platform ships" do
+  it "starts with upstream C 3.51.0's page cache defaults on every platform" do
     statements = ["PRAGMA cache_size", "PRAGMA cache_spill"]
     engine_lines, c_lines = CacheSpillPragma.both(statements)
-    {% if flag?(:darwin) %}
-      engine_lines.should eq(["PRAGMA cache_size => 101 [cache_size] [\"2000\"]", "PRAGMA cache_spill => 101 [cache_spill] [\"20000\"]"])
-    {% else %}
-      engine_lines.should eq(["PRAGMA cache_size => 101 [cache_size] [\"-2000\"]", "PRAGMA cache_spill => 101 [cache_spill] [\"483\"]"])
-    {% end %}
-    engine_lines.should eq(c_lines) if CacheSpillPragma.platform_build? && SQLiteEngineReferenceLibrary.linked_release?
+    engine_lines.should eq(["PRAGMA cache_size => 101 [cache_size] [\"-2000\"]", "PRAGMA cache_spill => 101 [cache_spill] [\"483\"]"])
+    engine_lines.should eq(c_lines) if SQLiteEngineReferenceLibrary.linked?
   end
 
-  it "reads the same default at every page size" do
-    {1024, 4096, 65536}.each do |page_size|
-      statements = ["PRAGMA page_size=#{page_size}", "CREATE TABLE t (x)", "PRAGMA cache_spill"]
+  it "reads the cache size in pages of each page size, as C 3.51.0 does" do
+    {512 => "3160", 1024 => "1765", 4096 => "483", 65536 => "31"}.each do |page_size, pages|
+      statements = ["PRAGMA page_size=#{page_size}", "CREATE TABLE t (x)", "PRAGMA cache_spill", "PRAGMA cache_size"]
       engine_lines, c_lines = CacheSpillPragma.both(statements)
-      {% if flag?(:darwin) %}
-        engine_lines.last.should end_with("[\"20000\"]")
-      {% end %}
-      engine_lines.last.should eq(c_lines.last) if CacheSpillPragma.platform_build? && SQLiteEngineReferenceLibrary.linked_release?
+      engine_lines.last(2).should eq(["PRAGMA cache_spill => 101 [cache_spill] [\"#{pages}\"]", "PRAGMA cache_size => 101 [cache_size] [\"-2000\"]"])
+      engine_lines.should eq(c_lines) if SQLiteEngineReferenceLibrary.linked?
     end
   end
 
