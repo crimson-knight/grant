@@ -1312,7 +1312,7 @@
       "library/public-method-has-spec": 6
     },
     "src/grant/sqlite_engine/query/statements/statement_compiler.cr": {
-      "library/public-method-has-spec": 2
+      "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/statement_journal.cr": {
       "library/public-method-has-spec": 8
