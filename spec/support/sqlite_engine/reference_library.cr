@@ -64,6 +64,48 @@ module SQLiteEngineReferenceLibrary
     "#{String.new(Grant::LibSQLite3.libversion)} #{source_id}"
   end
 
+  # The reference build's own `sqlite3` shell, which
+  # scripts/build_reference_sqlite.sh (scripts/windows/build_sqlite.ps1 on
+  # Windows) builds next to the library: the first CRYSTAL_LIBRARY_PATH
+  # directory whose shell reports the pinned release and source id. Nil
+  # when no such shell is there. A shell of another release reads a file
+  # differently (3.53 renders a REAL as text with 17 digits instead of 15,
+  # so an index on such a text holds entries it no longer computes, #280).
+  def self.shell : String?
+    return @@shell if @@shell_searched
+    @@shell_searched = true
+    @@shell = shell_in(ENV["CRYSTAL_LIBRARY_PATH"]? || "")
+  end
+
+  @@shell : String? = nil
+  @@shell_searched = false
+
+  # The first directory of *library_path* (a CRYSTAL_LIBRARY_PATH value)
+  # holding a `sqlite3` file (`sqlite3.exe` on Windows) that runs and
+  # reports the pinned release and source id; nil when none does. A
+  # directory named `sqlite3`, or a file that is not executable, is passed
+  # over.
+  def self.shell_in(library_path : String) : String?
+    name = {% if flag?(:windows) %} "sqlite3.exe" {% else %} "sqlite3" {% end %}
+    wanted = "3.51.0 #{SOURCE_ID}"
+    library_path.split(Process::PATH_DELIMITER).each do |directory|
+      next if directory.empty?
+      candidate = File.join(directory, name)
+      next unless File.file?(candidate) && File::Info.executable?(candidate)
+      output = IO::Memory.new
+      Process.run(candidate, ["-version"], output: output, error: Process::Redirect::Close)
+      return candidate if output.to_s.starts_with?(wanted)
+    end
+    nil
+  end
+
+  # The pending description of the sqlite3 shell's check of a file, without
+  # the reference build's shell.
+  def self.shell_pending_reason(what : String) : String
+    "#{what} needs the sqlite3 shell of C SQLite 3.51.0 as scripts/build_reference_sqlite.sh builds it " \
+    "(none on CRYSTAL_LIBRARY_PATH reports #{SOURCE_ID})"
+  end
+
   # The pending description of a comparison that needs the reference build.
   def self.pending_reason(what : String) : String
     "#{what} needs C SQLite 3.51.0 as scripts/build_reference_sqlite.sh builds it (the linked libsqlite3 is #{linked_description})"

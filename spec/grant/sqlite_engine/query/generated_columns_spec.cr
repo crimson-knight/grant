@@ -5,6 +5,14 @@ require "../../../support/sqlite_engine/reference_library"
 private def assert_same(list_of_statements : Array(String), list_of_queries : Array(String)) : Nil
   list_of_differences = GeneratedColumnDifferential.differences(list_of_statements, list_of_queries)
   fail(list_of_differences.join("\n")) unless list_of_differences.empty?
+  pending_without_reference_shell
+end
+
+# The engines agreed; the check of Grant's file by the pinned 3.51.0 shell
+# is still to come when that shell is not built (#280).
+private def pending_without_reference_shell : Nil
+  return if SQLiteEngineReferenceLibrary.shell
+  pending!(SQLiteEngineReferenceLibrary.shell_pending_reason("the integrity_check of Grant's file"))
 end
 
 describe "Grant::SQLiteEngine generated columns" do
@@ -211,6 +219,7 @@ describe "Grant::SQLiteEngine generated columns" do
                                  "#{list_of_differences.size} differing tables\n")
       end
       fail(list_of_differences.join("\n")) unless list_of_differences.empty?
+      pending_without_reference_shell
     end
   end
 end
