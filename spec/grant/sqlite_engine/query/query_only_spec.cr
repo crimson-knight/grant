@@ -173,9 +173,12 @@ private module QueryOnlyDifferential
                            "SELECT name FROM main.sqlite_schema WHERE type = 'trigger'"],
     "pragmas" => ["PRAGMA query_only = 1", "PRAGMA user_version = 1", "PRAGMA temp.user_version = 2", "PRAGMA application_id = 0", "PRAGMA auto_vacuum = 0", "PRAGMA auto_vacuum = 1",
                   "PRAGMA auto_vacuum = 2", "PRAGMA page_size = 1024", "PRAGMA journal_mode = delete", "PRAGMA journal_mode = memory", "PRAGMA journal_mode = delete",
-                  "PRAGMA cache_size = 10", "PRAGMA foreign_keys = 1", "PRAGMA secure_delete = 1", "PRAGMA optimize(0x10002)", "PRAGMA analysis_limit = 10",
+                  "PRAGMA cache_size = 10", "PRAGMA foreign_keys = 1", "PRAGMA secure_delete = 1", "PRAGMA analysis_limit = 10",
                   "PRAGMA incremental_vacuum(0)", "PRAGMA schema_version", "PRAGMA user_version", "PRAGMA synchronous = 0",
                   "PRAGMA recursive_triggers = 1", "PRAGMA case_sensitive_like = 1", "PRAGMA temp_store = 2", "PRAGMA writable_schema = 1", "PRAGMA writable_schema = 0"],
+    # PRAGMA optimize under query_only: 3.51.0 refuses it as a write, an
+    # older library (Ubuntu's 3.45) runs it.
+    "pragmas optimize" => ["PRAGMA query_only = 1", "PRAGMA optimize(0x10002)", "PRAGMA optimize"],
     "pragmas empty db" => ["DROP TRIGGER st", "DROP VIEW sv", "DROP TABLE t", "DROP TABLE gone", "PRAGMA query_only = 1", "PRAGMA user_version = 1", "PRAGMA page_size = 1024", "PRAGMA auto_vacuum = 1",
                            "PRAGMA incremental_vacuum", "PRAGMA schema_version = 3", "VACUUM", "ANALYZE", "REINDEX"],
     "analyze" => ["PRAGMA query_only = 1", "ANALYZE", "ANALYZE main", "ANALYZE temp", "ANALYZE t", "ANALYZE t_idx", "ANALYZE gone", "ANALYZE sv", "ANALYZE missing", "ANALYZE nowhere.t",
@@ -199,10 +202,11 @@ private module QueryOnlyDifferential
                  "PRAGMA query_only = 0", "VACUUM temp INTO 'DIR/q.db'", "VACUUM main INTO nocol"],
   }
 
-  # Scenarios Apple's June 2025 snapshot answers otherwise (VACUUM of an
-  # unknown schema, and its build options), so they run only against the
-  # pinned 3.51.0.
-  REFERENCE_ONLY = {"vacuum into", "vacuum into off", "other statements"}
+  # Scenarios another library answers otherwise: Apple's June 2025
+  # snapshot (VACUUM of an unknown schema, and its build options), and an
+  # older release such as Ubuntu's 3.45 (PRAGMA optimize). They run only
+  # against the pinned 3.51.0.
+  REFERENCE_ONLY = {"vacuum into", "vacuum into off", "other statements", "pragmas optimize"}
 
   # Spellings of the PRAGMA's value that C's sqlite3GetBoolean reads
   # otherwise than a plain integer parse would.
