@@ -3,16 +3,21 @@
 ## Unreleased
 
 - #242: Grant's SQLite engine now enforces `PRAGMA query_only`, as C SQLite
-  does. While it is on, every statement that would write fails with
-  `attempt to write a readonly database` (code 8) and changes nothing. That
-  covers INSERT, UPDATE, DELETE, schema changes, `PRAGMA user_version = N`,
-  `PRAGMA schema_version = N`, `PRAGMA incremental_vacuum`, REINDEX,
-  `BEGIN IMMEDIATE`, ANALYZE, VACUUM and VACUUM INTO. Reads still work, as
-  do `CREATE ... IF NOT EXISTS` and `DROP ... IF EXISTS` that change
-  nothing. The value is read as C's sqlite3GetBoolean reads it, and the
-  PRAGMA reads back 1 or 0. Plain `VACUUM` inside a transaction is now
-  refused with `cannot VACUUM from within a transaction`, and `VACUUM`
-  of an unknown schema with `unknown database NAME`, as in C.
+  does. While it is on, a statement C codes as a write fails with
+  `attempt to write a readonly database` (code 8) and changes nothing:
+  INSERT, UPDATE, DELETE, schema changes, `PRAGMA user_version = N`,
+  `PRAGMA schema_version = N`, `PRAGMA incremental_vacuum`, `BEGIN
+  IMMEDIATE`, ANALYZE, a REINDEX that rebuilds an index, VACUUM of main or
+  an attached database, and VACUUM INTO. A statement C compiles to no write
+  still succeeds: reads, `CREATE ... IF NOT EXISTS` naming an object that
+  exists, `DROP ... IF EXISTS` naming none of that kind, a REINDEX with no
+  index to rebuild, and VACUUM of the temp schema. The value is read as
+  C's sqlite3GetBoolean reads it, and the PRAGMA reads back 1 or 0.
+- Plain `VACUUM` inside a transaction is now refused with `cannot VACUUM
+  from within a transaction`, VACUUM of an unknown schema with `unknown
+  database NAME`, and REINDEX of a name that is no collation, table, view
+  or index with `unable to identify the object to be reindexed`, as in C.
+  `VACUUM temp` and `VACUUM temp INTO ...` do nothing, as in C.
 
 - #241: Grant's SQLite engine now enforces `PRAGMA secure_delete`, as C
   SQLite does, byte for byte:

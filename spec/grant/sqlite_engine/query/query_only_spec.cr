@@ -86,6 +86,64 @@ private module QueryOnlyDifferential
             "DROP TABLE IF EXISTS missing", "DROP INDEX IF EXISTS missing", "DROP VIEW IF EXISTS missing", "DROP TRIGGER IF EXISTS missing",
             "DROP TABLE IF EXISTS main.missing"]
 
+  # The scenarios of the round-2 review (probe_query_only_spec.cr), each
+  # run after SETUP. Statements where the engine reports at step time an
+  # error C reports when preparing, and the other differences main has
+  # too, are left out (#271).
+  SCENARIOS = {
+    "attached" => ["ATTACH 'DIR/aux.db' AS aux", "CREATE TABLE aux.a (x)", "INSERT INTO aux.a VALUES (1)", "CREATE INDEX aux.a_i ON a (x)",
+                   "PRAGMA query_only = 1",
+                   "INSERT INTO aux.a VALUES (2)", "UPDATE aux.a SET x = 5", "CREATE TABLE IF NOT EXISTS aux.a (x)", "DROP TABLE IF EXISTS aux.missing",
+                   "CREATE TABLE IF NOT EXISTS aux.t (x)", "DROP TABLE IF EXISTS aux.t", "DROP INDEX IF EXISTS aux.t_idx", "CREATE INDEX IF NOT EXISTS aux.a_i ON a (x)",
+                   "CREATE INDEX IF NOT EXISTS aux.t_idx ON a (x)", "DROP TABLE IF EXISTS a", "VACUUM aux", "VACUUM aux INTO 'DIR/c2.db'", "REINDEX aux.a",
+                   "SELECT x FROM aux.a", "DETACH aux", "ATTACH 'DIR/aux.db' AS aux2", "SELECT x FROM aux2.a", "PRAGMA aux2.user_version = 3",
+                   "PRAGMA aux2.schema_version = 9"],
+    "temp" => ["CREATE TEMP TABLE tt (x)", "PRAGMA query_only = 1", "INSERT INTO tt VALUES (1)", "CREATE TEMP TABLE IF NOT EXISTS tt (x)",
+               "CREATE TABLE IF NOT EXISTS temp.tt (x)", "CREATE TABLE IF NOT EXISTS tt (x)", "DROP TABLE IF EXISTS temp.missing",
+               "DROP TABLE IF EXISTS tt", "VACUUM temp", "CREATE TEMP TABLE IF NOT EXISTS t (a)",
+               "CREATE TEMP TRIGGER IF NOT EXISTS st AFTER INSERT ON t BEGIN SELECT 1; END",
+               "DROP TRIGGER IF EXISTS temp.st", "SELECT count(*) FROM tt"],
+    "temp never made" => ["PRAGMA query_only = 1", "CREATE TEMP TABLE IF NOT EXISTS t (a)", "DROP TABLE IF EXISTS temp.x",
+                          "CREATE TABLE IF NOT EXISTS temp.t (a)", "CREATE TEMP TRIGGER IF NOT EXISTS st AFTER INSERT ON t BEGIN SELECT 1; END",
+                          "VACUUM temp", "VACUUM temp INTO ':memory:'"],
+    "cross kind" => ["PRAGMA query_only = 1", "CREATE TABLE IF NOT EXISTS sv (a)", "CREATE VIEW IF NOT EXISTS t AS SELECT 1",
+                     "DROP INDEX IF EXISTS t", "DROP TRIGGER IF EXISTS t",
+                     "DROP TABLE IF EXISTS t_idx", "DROP INDEX IF EXISTS sv",
+                     "CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON t BEGIN SELECT 1; END",
+                     "CREATE INDEX IF NOT EXISTS t_idx ON t (nocol)",
+                     "CREATE TABLE IF NOT EXISTS T (a)", "DROP TABLE IF EXISTS nowhere.x", "CREATE TABLE IF NOT EXISTS nowhere.t (a)",
+                     "CREATE TABLE IF NOT EXISTS sqlite_schema (a)"],
+    "triggers and views" => ["CREATE TABLE log (m)", "CREATE TRIGGER vi INSTEAD OF INSERT ON sv BEGIN SELECT 1; END",
+                             "CREATE VIEW wv AS SELECT a FROM t", "CREATE TRIGGER wi INSTEAD OF INSERT ON wv BEGIN INSERT INTO log VALUES (new.a); END",
+                             "PRAGMA query_only = 1", "INSERT INTO sv VALUES (1)", "INSERT INTO wv VALUES (2)", "UPDATE t SET a = a WHERE 0",
+                             "DELETE FROM t WHERE 0", "INSERT INTO t SELECT a FROM t WHERE 0", "INSERT OR IGNORE INTO t VALUES (1)",
+                             "WITH c AS (SELECT 1) SELECT * FROM c", "SELECT count(*) FROM log", "PRAGMA query_only = 0",
+                             "INSERT INTO wv VALUES (3)", "SELECT count(*) FROM log"],
+    "vacuum into" => ["PRAGMA query_only = 1", "VACUUM INTO 'DIR/main.db'", "VACUUM nowhere INTO 'DIR/x.db'", "VACUUM temp INTO ':memory:'",
+                      "VACUUM main INTO ''", "VACUUM INTO 'DIR/nodir/x.db'", "BEGIN", "VACUUM INTO ':memory:'", "VACUUM INTO 'DIR/y.db'", "COMMIT"],
+    "vacuum into off"  => ["VACUUM nowhere INTO 'DIR/x.db'", "VACUUM nowhere", "BEGIN", "VACUUM nowhere", "VACUUM main", "COMMIT", "VACUUM temp"],
+    "other statements" => ["PRAGMA query_only = 1", "BEGIN EXCLUSIVE", "BEGIN DEFERRED", "SAVEPOINT s", "RELEASE s", "COMMIT", "SAVEPOINT s2", "ROLLBACK TO s2", "RELEASE s2",
+                           "PRAGMA application_id = 5", "PRAGMA application_id", "PRAGMA incremental_vacuum(2)", "PRAGMA main.schema_version = 5",
+                           "PRAGMA temp.schema_version = 1", "PRAGMA schema_version", "PRAGMA journal_mode = wal", "PRAGMA journal_mode",
+                           "PRAGMA auto_vacuum = 1", "PRAGMA integrity_check", "PRAGMA optimize", "ANALYZE t",
+                           "PRAGMA temp.query_only", "PRAGMA query_only = yes", "PRAGMA query_only", "PRAGMA query_only = 'off'", "PRAGMA query_only"],
+    "narrow" => ["CREATE TEMP TABLE tt (x)", "PRAGMA query_only = 1", "REINDEX gone", "REINDEX binary", "REINDEX nocase", "REINDEX sv", "REINDEX tt",
+                 "VACUUM temp", "VACUUM temp INTO ':memory:'", "VACUUM temp INTO 'DIR/tcopy.db'", "DROP VIEW IF EXISTS st", "DROP TRIGGER IF EXISTS sv",
+                 "DROP TABLE IF EXISTS st", "DROP INDEX IF EXISTS gone", "DROP TRIGGER IF EXISTS t_idx", "DROP INDEX IF EXISTS tt", "DROP INDEX IF EXISTS temp.tt"],
+    "no indexes"  => ["DROP INDEX t_idx", "PRAGMA query_only = 1", "REINDEX", "REINDEX t", "REINDEX main"],
+    "narrow off"  => ["CREATE TEMP TABLE tt (x)", "VACUUM temp INTO ':memory:'", "VACUUM temp INTO 'DIR/tcopy.db'", "VACUUM temp"],
+    "reindex off" => ["REINDEX", "REINDEX t", "REINDEX t_idx", "REINDEX nocase", "REINDEX binary", "REINDEX rtrim", "REINDEX missing",
+                      "REINDEX main.t", "REINDEX main.t_idx", "REINDEX main.missing", "REINDEX nowhere.t", "REINDEX temp.t", "REINDEX sv",
+                      "REINDEX main.nocase", "BEGIN", "REINDEX t", "COMMIT"],
+    "reindex on"         => ["PRAGMA query_only = 1", "REINDEX nocase", "REINDEX missing", "REINDEX sv", "REINDEX main.t", "REINDEX nowhere.t"],
+    "schema_version off" => ["PRAGMA incremental_vacuum", "PRAGMA incremental_vacuum(3)"],
+  }
+
+  # Scenarios Apple's June 2025 snapshot answers otherwise (VACUUM of an
+  # unknown schema, and its build options), so they run only against the
+  # pinned 3.51.0.
+  REFERENCE_ONLY = {"vacuum into", "vacuum into off", "other statements"}
+
   # Spellings of the PRAGMA's value that C's sqlite3GetBoolean reads
   # otherwise than a plain integer parse would.
   SPELLINGS = ["'0x10'", "1.5", "'1abc'", "'full'", "-1", "'  1'", "4294967296", "256"]
@@ -238,6 +296,32 @@ describe Grant::SQLiteEngine::Query::StatementCompiler do
 end
 
 describe Grant::SQLiteEngine::Query::VacuumIntoPlan do
+  describe ".new" do
+    it "prepares VACUUM main INTO, as C does" do
+      grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + ["VACUUM main INTO 'DIR/copy.db'"])
+      grant.should eq(c)
+    end
+
+    context "at the boundary: VACUUM temp INTO before the temp database exists" do
+      it "prepares and does nothing, making no file, as C does" do
+        grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + ["VACUUM temp INTO 'DIR/copy.db'"])
+        grant.should eq(c)
+        grant.last.should_not contain("copy.db")
+      end
+    end
+
+    context "just past the boundary: VACUUM INTO from an unknown schema" do
+      it "is refused when prepared, as C refuses it" do
+        # Apple's June 2025 snapshot runs it; 3.51.0 refuses it when prepared.
+        pending!(SQLiteEngineReferenceLibrary.pending_reason("VACUUM INTO from an unknown schema")) unless SQLiteEngineReferenceLibrary.linked?
+        grant, c = QueryOnlyDifferential.last_both(["VACUUM nowhere INTO ':memory:'"])
+        grant.should eq(c)
+        grant.should_not end_with("101  []")
+        grant.should eq("VACUUM nowhere INTO ':memory:' => 1 unknown database nowhere")
+      end
+    end
+  end
+
   describe "#run" do
     it "copies the database while query_only is off, as C does" do
       grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + ["VACUUM INTO 'DIR/copy.db'"])
@@ -362,6 +446,43 @@ describe Grant::SQLiteEngine::Query::ReindexPlan do
         grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "PRAGMA query_only = 0", "REINDEX t_idx"])
         grant.should eq(c)
         grant.should_not end_with(QueryOnlyDifferential::READONLY + " []")
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Session do
+  describe "#begin_write_check" do
+    it "refuses a statement that writes under query_only, and changes nothing, as C does" do
+      grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + ["PRAGMA query_only = 1", "INSERT INTO t VALUES (2)", "SELECT count(*) FROM t"])
+      grant.should eq(c)
+      grant[-3].should end_with(QueryOnlyDifferential::READONLY + " []")
+    end
+
+    QueryOnlyDifferential::SCENARIOS.each do |name, list|
+      it "answers the #{name} scenario as C does" do
+        if QueryOnlyDifferential::REFERENCE_ONLY.includes?(name) && !SQLiteEngineReferenceLibrary.linked?
+          pending!(SQLiteEngineReferenceLibrary.pending_reason("the #{name} scenario"))
+        end
+        grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + list)
+        grant.should eq(c)
+      end
+    end
+
+    context "at the boundary: a statement that compiles to no write" do
+      it "succeeds under query_only, as C does" do
+        grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "DROP INDEX IF EXISTS t"])
+        grant.should eq(c)
+        grant.should eq("DROP INDEX IF EXISTS t => 101  []")
+      end
+    end
+
+    context "just past the boundary: a statement that rebuilds an index" do
+      it "is refused under query_only, as C refuses it" do
+        grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "REINDEX t"])
+        grant.should eq(c)
+        grant.should_not end_with("101  []")
+        grant.should end_with(QueryOnlyDifferential::READONLY + " []")
       end
     end
   end

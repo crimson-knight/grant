@@ -83,7 +83,7 @@ module Grant::SQLiteEngine::Query
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       return [] of Array(Value) if @drops_nothing
-      return [] of Array(Value) if @session.query_only? && changes_nothing?
+      return [] of Array(Value) if changes_nothing?
       statement = @statement
       # sqlite3FkDropTable codes a DELETE first, which sets changes().
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? && !@session.table(statement.name.value).nil? &&
@@ -111,47 +111,76 @@ module Grant::SQLiteEngine::Query
       @target || @session.database
     end
 
-    # CREATE ... IF NOT EXISTS naming an object of that kind that exists,
-    # or DROP ... IF EXISTS naming none: C codes no write transaction for
-    # either (sqlite3StartTable, sqlite3DropTable and their kin only verify
-    # the schema), so PRAGMA query_only lets them through as no-ops.
+    # Whether C codes no write for the statement, so it does nothing and
+    # succeeds (with PRAGMA query_only on too): CREATE ... IF NOT EXISTS
+    # naming an object C finds, or DROP ... IF EXISTS naming none.
+    # Anything else runs as a write and meets its errors there.
     private def changes_nothing? : Bool
-      chosen = @target
-      begin
-        no_op?
-      ensure
-        @target = chosen
-      end
-    end
-
-    private def no_op? : Bool
       statement = @statement
       case statement
+      when SQL::CreateTable, SQL::CreateView
+        # sqlite3StartTable: a table or a view of that name in the
+        # database the statement creates in.
+        return false unless statement.if_not_exists
+        found_in?(creation_database(statement.schema, statement.temporary), statement.name.value) { |entry| entry.table? || entry.object_type == "view" }
       when SQL::CreateIndex
+        # sqlite3CreateIndex: the table first, then an index of that name
+        # in the table's database.
         return false unless statement.if_not_exists
-        choose_target(statement)
-        entry_named(statement.name.value).try(&.object_type) == "index"
-      when SQL::CreateTable, SQL::CreateView, SQL::CreateTrigger
+        return false unless present?(statement.schema)
+        table = @session.table(statement.table.value, statement.schema.try(&.value))
+        table ? found_in?(table.database, statement.name.value, &.index?) : false
+      when SQL::CreateTrigger
+        # sqlite3BeginTrigger: the table or view first, then a trigger of
+        # that name.
         return false unless statement.if_not_exists
-        # The database it would create the object in, without bringing
-        # the temp database into being.
-        schema = statement.schema
-        @target = schema ? @session.existing_database_named(schema.value) : nil
-        @target ||= @session.existing_database_named("temp") if statement.temporary
-        return false if statement.temporary && @target.nil?
-        kind = case statement
-               when SQL::CreateTable then "table"
-               when SQL::CreateView  then "view"
-               else                       "trigger"
-               end
-        entry_named(statement.name.value).try(&.object_type) == kind
+        return false unless present?(statement.table_schema)
+        table_schema = statement.table_schema.try(&.value)
+        subject = @session.table(statement.table.value, table_schema) || @session.view(statement.table.value)
+        return false unless subject
+        found_in?(creation_database(statement.schema, statement.temporary), statement.name.value) { |entry| entry.object_type == "trigger" }
       when SQL::Drop
         return false unless statement.if_exists
-        choose_target(statement)
-        entry_named(statement.name.value).nil?
+        name = statement.name.value
+        # The schema tables are always found, and refused on the write path.
+        return false if statement.kind.table? && Session.schema_table_name(name, statement.schema.try(&.value) || "main")
+        list_of_databases = if schema = statement.schema
+                              [@session.existing_database_named(schema.value)].compact
+                            else
+                              @session.list_of_databases
+                            end
+        list_of_databases.none? do |database|
+          found_in?(database, name) do |entry|
+            case statement.kind
+            when .index?   then entry.index?
+            when .trigger? then entry.object_type == "trigger"
+            else                entry.table? || entry.object_type == "view"
+            end
+          end
+        end
       else
         false
       end
+    end
+
+    # The database a CREATE names, or temp for TEMP, else main; nil when
+    # it names temp before the temp database exists.
+    private def creation_database(schema : SQL::Name?, temporary : SQL::Name?) : Database?
+      return @session.existing_database_named(schema.value) if schema
+      temporary ? @session.existing_database_named("temp") : @session.database
+    end
+
+    # Whether *schema*, when given, names a database that exists (temp
+    # included only once made), so a lookup in it makes nothing.
+    private def present?(schema : SQL::Name?) : Bool
+      schema.nil? || !@session.existing_database_named(schema.value).nil?
+    end
+
+    # Whether *database* holds an entry named *name* that the block accepts.
+    private def found_in?(database : Database?, name : String, & : SchemaEntry -> Bool) : Bool
+      return false unless database
+      return false if database.page_count == 0
+      database.schema.list_of_entries.any? { |entry| entry.object_name.compare(name, case_insensitive: true) == 0 && yield entry }
     end
 
     private def entry_named(name : String) : SchemaEntry?

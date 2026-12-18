@@ -69,10 +69,8 @@ module Grant::SQLiteEngine::Query
       name = @statement.name.value.downcase
       value = @statement.value.try { |text| PragmaPlan.unquote(text) }
       # C codes these as writes (sqlite3BeginWriteOperation, OP_SetCookie)
-      # whether or not they change anything, so query_only refuses them.
-      if @session.query_only? && (name == "incremental_vacuum" || (name == "schema_version" && value))
-        raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE)
-      end
+      # whether or not they change anything.
+      @session.begin_write_check if name == "incremental_vacuum" || (name == "schema_version" && value)
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
         return [] of Array(Value) unless value

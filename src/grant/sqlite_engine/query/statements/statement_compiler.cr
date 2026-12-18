@@ -25,7 +25,7 @@ module Grant::SQLiteEngine::Query
                SchemaPlan.new(session, statement, text)
              when SQL::Explain             then ExplainPlan.new(session, statement)
              when SQL::Analyze             then AnalyzePlan.new(session, statement)
-             when SQL::Reindex             then ReindexPlan.new(session)
+             when SQL::Reindex             then ReindexPlan.new(session, statement)
              when SQL::Vacuum              then VacuumIntoPlan.for(session, statement) || VacuumPlan.new(session, statement)
              when SQL::Attach, SQL::Detach then AttachPlan.new(session, statement)
              else
@@ -36,16 +36,74 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # REINDEX (sqlite3Reindex): the engine's indexes are always in order,
-  # so there is nothing to rebuild and no rows. C codes it as a write
-  # (sqlite3BeginWriteOperation), so PRAGMA query_only refuses it.
+  # REINDEX (sqlite3Reindex): the engine's indexes are always in order, so
+  # there is nothing to rebuild and no rows. The name resolves as C
+  # resolves it when the statement is prepared: a collation (when
+  # unqualified), then a table or view, then an index; an unknown schema
+  # or name is refused. C codes a write only for an index it rebuilds, so
+  # PRAGMA query_only refuses REINDEX only then.
   class ReindexPlan < StatementPlan
-    def initialize(@session : Session)
+    COLLATIONS = {"BINARY" => SQLiteEngine::Collation::Binary, "NOCASE" => SQLiteEngine::Collation::NoCase, "RTRIM" => SQLiteEngine::Collation::RTrim}
+
+    def initialize(@session : Session, @statement : SQL::Reindex)
+      rebuilds_an_index?
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE) if @session.query_only?
+      @session.begin_write_check if rebuilds_an_index?
       [] of Array(Value)
+    end
+
+    # Whether C would rebuild at least one index; raises C's error for a
+    # name it cannot resolve.
+    private def rebuilds_an_index? : Bool
+      name = @statement.name
+      return any_index? { true } unless name
+      schema = @statement.schema
+      if schema.nil? && (collation = COLLATIONS[name.value.upcase]?)
+        return any_index? { |database, entry| uses?(database, entry, collation) }
+      end
+      list_of_databases = if schema
+                            raise SQLError.new("unknown database #{schema.value}") unless @session.schema?(schema.value)
+                            [@session.existing_database_named(schema.value)].compact
+                          else
+                            @session.list_of_databases
+                          end
+      list_of_databases.each do |database|
+        next if database.page_count == 0
+        entries = database.schema.list_of_entries
+        if entries.any? { |entry| (entry.table? || entry.object_type == "view") && same_name?(entry.object_name, name.value) }
+          return entries.any? { |entry| entry.index? && same_name?(entry.table_name, name.value) }
+        end
+      end
+      list_of_databases.each do |database|
+        next if database.page_count == 0
+        return true if database.schema.list_of_indexes.any? { |entry| same_name?(entry.object_name, name.value) }
+      end
+      raise SQLError.new("unable to identify the object to be reindexed")
+    end
+
+    private def same_name?(left : String, right : String) : Bool
+      left.compare(right, case_insensitive: true) == 0
+    end
+
+    # Whether the block accepts an index of any database of the
+    # connection.
+    private def any_index?(& : Database, SchemaEntry -> Bool) : Bool
+      @session.list_of_databases.any? do |database|
+        database.page_count > 0 && database.schema.list_of_indexes.any? { |entry| yield database, entry }
+      end
+    end
+
+    # collationMatch: whether a column of the index *entry* sorts by
+    # *collation*. A rowid table's index ends in the BINARY rowid.
+    private def uses?(database : Database, entry : SchemaEntry, collation : SQLiteEngine::Collation) : Bool
+      table = @session.table(entry.table_name, @session.schema_name_of(database))
+      return false unless table
+      return true if collation.binary? && !table.without_rowid?
+      layout = table.list_of_indexes.find { |candidate| same_name?(candidate.entry.object_name, entry.object_name) }
+      return false unless layout
+      layout.comparator.list_of_key_columns.any? { |key| key.collation == collation }
     end
   end
 

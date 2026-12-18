@@ -13,7 +13,13 @@ module Grant::SQLiteEngine::Query
     def initialize(@session : Session, @statement : SQL::Vacuum, @into : SQL::Expression)
       @program = RowProgram.new(@session, RowProgram.columns([@into]), [] of PseudoTable)
       # An unknown schema name is refused when the statement is prepared.
-      source_database
+      source_database unless temp?
+    end
+
+    # sqlite3Vacuum codes nothing for the temp schema (iDb 1): no
+    # filename is read, no file made, nothing refused.
+    private def temp? : Bool
+      @statement.schema.try(&.value.compare("temp", case_insensitive: true)) == 0
     end
 
     # The plan of *statement* when it has an INTO clause.
@@ -23,24 +29,21 @@ module Grant::SQLiteEngine::Query
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      return NO_ROWS if temp?
       row = @program.evaluate(list_of_parameters)
       file = row ? row[0] : nil
       raise SQLError.new("non-text filename") unless file.is_a?(String)
       raise SQLError.new("cannot VACUUM from within a transaction") if @session.in_transaction?
       source = source_database
       # An empty name is a private temporary database, gone when the
-      # statement ends; so is the copy held in ":memory:". Under PRAGMA
-      # query_only C refuses its first write to either.
+      # statement ends; so is the copy held in ":memory:". C still writes
+      # it, so PRAGMA query_only refuses it.
       if file.empty? || file == ":memory:"
-        raise_if_query_only
+        @session.begin_write_check
         return NO_ROWS
       end
       write_copy(source.pager, file)
       NO_ROWS
-    end
-
-    private def raise_if_query_only : Nil
-      raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE) if @session.query_only?
     end
 
     private def source_database : Database
@@ -65,7 +68,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("output file already exists") if File.size(file) > 0
         # C has attached (and so made) the file before its first write is
         # refused.
-        raise_if_query_only
+        @session.begin_write_check
         target.replace_contents_with(source)
         target.leave_wal_mode
       rescue File::Error
@@ -78,20 +81,23 @@ module Grant::SQLiteEngine::Query
 
   # VACUUM [schema] without INTO (sqlite3Vacuum, sqlite3RunVacuum): the
   # engine keeps its files compact as it writes, so there is nothing to
-  # rebuild. It refuses what C refuses: an unknown schema when prepared,
-  # and when run a VACUUM inside a transaction or under PRAGMA query_only.
+  # rebuild. It answers as C does: an unknown schema is refused when
+  # prepared; the temp schema is left alone (C codes nothing for it); any
+  # other is refused inside a transaction, and under PRAGMA query_only,
+  # where C's rebuild writes.
   class VacuumPlan < StatementPlan
     def initialize(@session : Session, @statement : SQL::Vacuum)
-      # sqlite3Vacuum: an unknown schema name is refused when the statement
-      # is prepared.
-      if (schema = @statement.schema) && !@session.schema?(schema.value)
+      schema = @statement.schema
+      if schema && !@session.schema?(schema.value)
         raise SQLError.new("unknown database #{schema.value}")
       end
+      @temp = !schema.nil? && schema.value.compare("temp", case_insensitive: true) == 0
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      return NO_ROWS if @temp
       raise SQLError.new("cannot VACUUM from within a transaction") if @session.in_transaction?
-      raise SQLError.new("attempt to write a readonly database", Session::READONLY_CODE) if @session.query_only?
+      @session.begin_write_check
       NO_ROWS
     end
   end
