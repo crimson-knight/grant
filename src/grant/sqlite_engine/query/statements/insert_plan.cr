@@ -96,7 +96,7 @@ module Grant::SQLiteEngine::Query
         SQL::TriggerEvent::Insert, nil, @override)
     end
 
-    protected def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
       multi_write = @table.has_triggers_for?(@session, SQL::TriggerEvent::Insert) ||
                     StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
                       !(@source.nil? || single_values_row?))[0]

@@ -195,7 +195,7 @@ module Grant::SQLiteEngine::Query
         SQL::TriggerEvent::Update, @list_of_changed_names, @override)
     end
 
-    protected def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
       preparation.update(@table, @assignments.list_of_positions, @codes_replace)
     end
 
@@ -336,7 +336,7 @@ module Grant::SQLiteEngine::Query
         SQL::TriggerEvent::Delete, nil, ConflictAction::Default)
     end
 
-    protected def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
       preparation.delete(@table)
     end
 

@@ -139,3 +139,105 @@ describe Grant::SQLiteEngine::Query::StatementPlan do
     end
   end
 end
+
+describe Grant::SQLiteEngine::Query::InsertPlan do
+  describe "#prepare_foreign_keys_with" do
+    it "records nothing for a single-row INSERT into the parent" do
+      session = PlanForeignKeyPreparationFixture.session
+      plan = PlanForeignKeyPreparationFixture.insert(session, "INSERT INTO p VALUES (1, 2, 3)")
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      plan.prepare_foreign_keys_with(preparation)
+      preparation.list_of_messages.should eq([] of String)
+    end
+
+    context "at the boundary: an upsert DO UPDATE on the rowid, of a column no key names" do
+      it "records nothing" do
+        session = PlanForeignKeyPreparationFixture.session
+        plan = PlanForeignKeyPreparationFixture.insert(session, "INSERT INTO p VALUES (1, 2, 3) ON CONFLICT(a) DO UPDATE SET d = 5")
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        plan.prepare_foreign_keys_with(preparation)
+        preparation.list_of_messages.should eq([] of String)
+      end
+    end
+
+    context "just past the boundary: the same INSERT inside a trigger body, where no single-row INSERT skips its parent side" do
+      it "records the mismatch" do
+        session = PlanForeignKeyPreparationFixture.session
+        plan = PlanForeignKeyPreparationFixture.insert(session, "INSERT INTO p VALUES (1, 2, 3)")
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, true)
+        plan.prepare_foreign_keys_with(preparation)
+        preparation.list_of_messages.should_not eq([] of String)
+        preparation.list_of_messages.should eq([PlanForeignKeyPreparationFixture::MISMATCH])
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::UpdatePlan do
+  describe "#prepare_foreign_keys_with" do
+    it "records nothing for an UPDATE of a column no key names" do
+      session = PlanForeignKeyPreparationFixture.session
+      plan = PlanForeignKeyPreparationFixture.update(session, "UPDATE p SET d = 1 WHERE 0")
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      plan.prepare_foreign_keys_with(preparation)
+      preparation.list_of_messages.should eq([] of String)
+    end
+
+    context "at the boundary: a child's key column, whose parent key exists" do
+      it "records nothing" do
+        session = PlanForeignKeyPreparationFixture.session
+        plan = PlanForeignKeyPreparationFixture.update(session, "UPDATE k SET y = 1 WHERE 0")
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        plan.prepare_foreign_keys_with(preparation)
+        preparation.list_of_messages.should eq([] of String)
+      end
+    end
+
+    context "just past the boundary: built with foreign keys off, then prepared with c's key naming the assigned column" do
+      it "records the mismatch" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("PRAGMA foreign_keys = OFF").step
+        plan = PlanForeignKeyPreparationFixture.update(session, "UPDATE p SET b = 2 WHERE 0")
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        plan.prepare_foreign_keys_with(preparation)
+        preparation.list_of_messages.should_not be_empty
+        preparation.list_of_messages.last.should eq(PlanForeignKeyPreparationFixture::MISMATCH)
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::DeletePlan do
+  describe "#prepare_foreign_keys_with" do
+    it "records nothing for a DELETE from a child whose key has a parent key" do
+      session = PlanForeignKeyPreparationFixture.session
+      plan = PlanForeignKeyPreparationFixture.delete(session, "DELETE FROM k WHERE 0")
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      plan.prepare_foreign_keys_with(preparation)
+      preparation.list_of_messages.should eq([] of String)
+    end
+
+    context "at the boundary: a DELETE from the child whose key has no parent key" do
+      it "records the child-side mismatch once" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("PRAGMA foreign_keys = OFF").step
+        plan = PlanForeignKeyPreparationFixture.delete(session, "DELETE FROM c WHERE 0")
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        plan.prepare_foreign_keys_with(preparation)
+        preparation.list_of_messages.should eq([PlanForeignKeyPreparationFixture::MISMATCH])
+      end
+    end
+
+    context "just past the boundary: a DELETE from the parent, with the old-row mask and the check" do
+      it "records the mismatch twice" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("PRAGMA foreign_keys = OFF").step
+        plan = PlanForeignKeyPreparationFixture.delete(session, "DELETE FROM p WHERE 0")
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        plan.prepare_foreign_keys_with(preparation)
+        preparation.list_of_messages.should_not eq([PlanForeignKeyPreparationFixture::MISMATCH])
+        preparation.list_of_messages.should eq([PlanForeignKeyPreparationFixture::MISMATCH, PlanForeignKeyPreparationFixture::MISMATCH])
+      end
+    end
+  end
+end

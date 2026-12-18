@@ -50,7 +50,7 @@ module Grant::SQLiteEngine::Query
 
     # The plan's foreign key work, as C codes it; a plan that writes no
     # table records none.
-    protected def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
     end
 
     protected def journal_choices(foreign_keys : Bool, & : -> Tuple(Bool, Bool, Bool)) : Tuple(Bool, Bool, Bool)
