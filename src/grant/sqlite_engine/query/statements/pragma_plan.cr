@@ -331,8 +331,10 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # PRAGMA integrity_check: every table and index b-tree is read, and each
-  # row's entry in every index of its table is present, as are no others.
+  # PRAGMA integrity_check: every table and index b-tree is read, each
+  # row's whole entry (key and rowid) in every index of its table is
+  # present, and an index without a WHERE holds no others (C counts the
+  # entries of a partial index nowhere).
   class IntegrityCheck
     def initialize(@session : Session)
     end
@@ -353,13 +355,13 @@ module Grant::SQLiteEngine::Query
               next unless run.index_includes?(table, index, row, rowid)
               counts[index.entry.object_name] += 1
               entry_values = run.index_entry(table, index, database.stored_values(table.definition, row), rowid)
-              matched = database.index_entry_matching(index, entry_values)
-              if matched.nil? && entry_values[0, index.key_count].none?(Nil)
+              unless database.index_holds?(index, entry_values)
                 problems << "row #{rowid} missing from index #{index.entry.object_name}"
               end
             end
           end
           table.list_of_index_layouts.each do |index|
+            next if index.partial?
             entries = 0_i64
             database.each_index_entry(index.entry) { entries += 1 }
             if entries != counts[index.entry.object_name]

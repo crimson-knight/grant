@@ -59,6 +59,14 @@ module Grant::SQLiteEngine
       existing
     end
 
+    # Whether the index holds exactly *entry*: its key and the rowid or
+    # primary key after it, as integrity_check's OP_Found compares the
+    # whole record (NULL keys included).
+    def index_holds?(index : IndexLayout, entry : Array(Value)) : Bool
+      existing = btree_writer.index_first_at_least(index.entry.root_page, entry, entry.size, index.comparator)
+      !existing.nil? && index.comparator.compare(existing, entry, entry.size) == 0
+    end
+
     # The rowid C would give a new row (OP_NewRowid): one past the largest,
     # or past the largest ever used for AUTOINCREMENT, with *floor* (the
     # largest rowid this statement inserted) taken into account.
@@ -287,15 +295,49 @@ module Grant::SQLiteEngine
       # Expression terms resolve against the table now, as
       # sqlite3ResolveSelfReference does, even when it holds no rows.
       run.check_index_expressions(write_table, rule) if rule
+      insert_index_entries(writer, root, layout, unique_message(layout, rule, run), index_entries_of(table, write_table, layout, rule, run))
+    end
+
+    # REINDEX of the index *entry* (sqlite3RefillIndex): its entries are
+    # computed from the table's rows first, under the connection's
+    # settings now (case_sensitive_like changes what a LIKE in its WHERE
+    # or expressions gives), then the b-tree is emptied and refilled.
+    def rebuild_index(entry : SchemaEntry, run : Query::WriteRun) : Nil
+      table_entry = find_entry(entry.table_name) || raise SchemaError.new("no such table: #{entry.table_name}")
+      table = schema.table_definition(table_entry)
+      write_table = run.table(table_entry.object_name, run.session.schema_name_of(self))
+      rule = write_table.list_of_indexes.find { |candidate| candidate.layout.entry.object_name == entry.object_name }
+      layout = rule ? rule.layout : IndexLayout.build(entry, table, text_encoding)
+      list_of_entries = index_entries_of(table, write_table, layout, rule, run)
+      clear_tree(entry.root_page, table: false)
+      insert_index_entries(btree_writer, entry.root_page, layout, unique_message(layout, rule, run), list_of_entries)
+    end
+
+    # The entry of each row of the table that *layout* holds (a partial
+    # index only the rows its WHERE accepts).
+    private def index_entries_of(table : TableDefinition, write_table : Query::WriteTable, layout : IndexLayout,
+                                 rule : Query::IndexRule?, run : Query::WriteRun) : Array(Array(Value))
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(write_table) { |rowid, row| rows << {rowid, row} }
+      list_of_entries = [] of Array(Value)
       rows.each do |rowid, row|
         values = stored_row(table, row)
         next if rule && !run.index_includes?(write_table, rule.layout, values, rowid)
-        entry = rule ? run.index_entry(write_table, rule.layout, values, rowid) : layout.entry_for(values, rowid)
-        if layout.unique? && index_entry_matching(layout, entry)
-          raise Query::ConstraintError.new(rule ? run.unique_message(rule) : "UNIQUE constraint failed: #{name}")
-        end
+        list_of_entries << (rule ? run.index_entry(write_table, rule.layout, values, rowid) : layout.entry_for(values, rowid))
+      end
+      list_of_entries
+    end
+
+    private def unique_message(layout : IndexLayout, rule : Query::IndexRule?, run : Query::WriteRun) : String
+      rule ? run.unique_message(rule) : "UNIQUE constraint failed: #{layout.entry.object_name}"
+    end
+
+    # Inserts *list_of_entries* into the index b-tree at *root*; a UNIQUE
+    # index given two equal keys fails with *unique_message*.
+    private def insert_index_entries(writer : BTreeWriter, root : UInt32, layout : IndexLayout, unique_message : String,
+                                     list_of_entries : Array(Array(Value))) : Nil
+      list_of_entries.each do |entry|
+        raise Query::ConstraintError.new(unique_message) if layout.unique? && index_entry_matching(layout, entry)
         writer.index_insert(root, entry, layout.comparator)
       end
     end

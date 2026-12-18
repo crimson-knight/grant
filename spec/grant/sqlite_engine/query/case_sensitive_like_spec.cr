@@ -384,3 +384,94 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     end
   end
 end
+
+# Indexes built while LIKE folded case go stale once case_sensitive_like is
+# on: h1's key and h2's WHERE call LIKE. REINDEX rebuilds the indexes it
+# names (sqlite3RefillIndex), and integrity_check reports what is stale.
+private module LikeReindex
+  SETUP = [
+    "CREATE TABLE h (a TEXT)",
+    "CREATE INDEX h1 ON h (a LIKE 'x%')",
+    "CREATE INDEX h2 ON h (a) WHERE a LIKE 'x%'",
+    "INSERT INTO h (a) VALUES ('xy'), ('Xy')",
+    "PRAGMA case_sensitive_like = 1",
+    "INSERT INTO h (a) VALUES ('xz'), ('Xz')",
+  ]
+
+  AFTER = [
+    "PRAGMA integrity_check",
+    "SELECT a FROM h INDEXED BY h2 WHERE a LIKE 'x%' ORDER BY a",
+    "SELECT changes()",
+    "PRAGMA schema_version",
+  ]
+
+  # Grant's outcomes and C's of *statements* and AFTER, after SETUP.
+  def self.outcomes(statements : Array(String)) : {Array(String), Array(String)}
+    grant, c = LikeDifferential.both(SETUP + statements + AFTER)
+    {grant.last(statements.size + AFTER.size), c.last(statements.size + AFTER.size)}
+  end
+
+  def self.integrity(outcomes : Array(String)) : String
+    outcomes.find!(&.starts_with?("PRAGMA integrity_check"))
+  end
+end
+
+describe Grant::SQLiteEngine::Query::ReindexPlan do
+  describe "#run" do
+    it "rebuilds every index for a bare REINDEX, so integrity_check is ok, as in C" do
+      grant, c = LikeReindex.outcomes(["REINDEX"])
+      grant.should eq(c)
+      LikeReindex.integrity(grant).should end_with(%(["ok"]))
+    end
+
+    context "at the boundary: REINDEX by table, by index and by collation" do
+      it "rebuilds the set C's sqlite3Reindex resolves" do
+        ["REINDEX h", "REINDEX main.h2", "REINDEX h1", "REINDEX BINARY"].each do |reindex|
+          grant, c = LikeReindex.outcomes([reindex])
+          grant.should eq(c)
+        end
+        # collationMatch reads only table columns: h1's key is an expression.
+        grant, _ = LikeReindex.outcomes(["REINDEX BINARY"])
+        LikeReindex.integrity(grant).should end_with(%(["row 2 missing from index h1"]))
+      end
+    end
+
+    context "just past the boundary: a collation no index uses, and REINDEX under query_only" do
+      it "rebuilds nothing, as C does" do
+        grant, c = LikeReindex.outcomes(["REINDEX NOCASE"])
+        grant.should eq(c)
+        LikeReindex.integrity(grant).should_not end_with(%(["ok"]))
+        grant, c = LikeReindex.outcomes(["PRAGMA query_only = 1", "REINDEX", "PRAGMA query_only = 0"])
+        grant.should eq(c)
+        grant[1].should eq("REINDEX => 8 attempt to write a readonly database []")
+        LikeReindex.integrity(grant).should_not end_with(%(["ok"]))
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::IntegrityCheck do
+  describe "#rows" do
+    it "finds a row whose expression-index entry is stale, comparing the rowid too, as C does" do
+      grant, c = LikeReindex.outcomes([] of String)
+      grant.should eq(c)
+      LikeReindex.integrity(grant).should end_with(%(["row 2 missing from index h1"]))
+    end
+
+    context "at the boundary: after REINDEX h1" do
+      it "reports ok, as C does, though h2 keeps a stale entry" do
+        grant, c = LikeReindex.outcomes(["REINDEX h1"])
+        grant.should eq(c)
+        LikeReindex.integrity(grant).should end_with(%(["ok"]))
+      end
+    end
+
+    context "just past the boundary: a partial index holding an entry its WHERE now refuses" do
+      it "does not count a partial index's entries, as C does not" do
+        grant, c = LikeReindex.outcomes(["DROP INDEX h1"])
+        grant.should eq(c)
+        LikeReindex.integrity(grant).should_not contain("wrong # of entries")
+      end
+    end
+  end
+end

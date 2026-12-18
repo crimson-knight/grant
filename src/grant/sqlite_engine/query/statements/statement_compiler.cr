@@ -36,33 +36,48 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # REINDEX (sqlite3Reindex): the engine's indexes are always in order, so
-  # there is nothing to rebuild and no rows. The name resolves as C
-  # resolves it when the statement is prepared: a collation (when
-  # unqualified), then a table or view, then an index; an unknown schema
-  # or name is refused. C codes a write only for an index it rebuilds, so
-  # PRAGMA query_only refuses REINDEX only then.
+  # REINDEX (sqlite3Reindex): each index the name selects is emptied and
+  # refilled from its table's rows (sqlite3RefillIndex), so an index whose
+  # WHERE or expressions call LIKE follows PRAGMA case_sensitive_like. The
+  # name resolves as C resolves it when the statement is prepared: a
+  # collation (when unqualified), then a table or view, then an index; an
+  # unknown schema or name is refused. C codes a write only for an index
+  # it rebuilds, so PRAGMA query_only refuses REINDEX only then.
   class ReindexPlan < StatementPlan
     COLLATIONS = {"BINARY" => SQLiteEngine::Collation::Binary, "NOCASE" => SQLiteEngine::Collation::NoCase, "RTRIM" => SQLiteEngine::Collation::RTrim}
 
+    # One index C rebuilds: its table, and its schema row (nil for a
+    # WITHOUT ROWID table's primary key, which holds the rows themselves
+    # and comes back from the rebuild as it was).
+    alias Rebuild = {TableInfo, SchemaEntry?}
+
     def initialize(@session : Session, @statement : SQL::Reindex)
-      rebuilds_an_index?
+      list_of_rebuilds
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      @session.begin_write_check if rebuilds_an_index?
+      list = list_of_rebuilds
+      return [] of Array(Value) if list.empty?
+      @session.begin_write_check
+      @session.run_write(list_of_parameters, counts_changes: false) do |run|
+        list.each do |(table, entry)|
+          table.database.rebuild_index(entry, run) if entry
+        end
+      rescue error : SchemaError
+        raise SQLError.new(error.message || "schema error")
+      end
       [] of Array(Value)
     end
 
-    # Whether C would rebuild at least one index; raises C's error for a
+    # The indexes C would rebuild, in its order; raises C's error for a
     # name it cannot resolve.
-    private def rebuilds_an_index? : Bool
+    private def list_of_rebuilds : Array(Rebuild)
       name = @statement.name
-      return any_table? { |table| !collations_of_indexes(table).empty? } unless name
+      return rebuilds_everywhere { true } unless name
       schema = @statement.schema
       if schema.nil? && (collation = COLLATIONS[name.value.upcase]?)
         # reindexDatabases with a collation: collationMatch.
-        return any_table? { |table| collations_of_indexes(table).any?(&.includes?(collation)) }
+        return rebuilds_everywhere(&.includes?(collation))
       end
       list_of_databases = if schema
                             raise SQLError.new("unknown database #{schema.value}") unless @session.schema?(schema.value)
@@ -75,13 +90,16 @@ module Grant::SQLiteEngine::Query
         entry = database.schema.list_of_entries.find { |candidate| (candidate.table? || candidate.object_type == "view") && same_name?(candidate.object_name, name.value) }
         next unless entry
         # reindexTable: every index of the table; a view has none.
-        return false unless entry.table?
+        return [] of Rebuild unless entry.table?
         table = @session.table(entry.object_name, @session.schema_name_of(database))
-        return table ? !collations_of_indexes(table).empty? : false
+        return table ? rebuilds_of(table) { true } : [] of Rebuild
       end
       list_of_databases.each do |database|
         next if database.page_count == 0
-        return true if database.schema.list_of_indexes.any? { |entry| same_name?(entry.object_name, name.value) }
+        index = database.schema.list_of_indexes.find { |entry| same_name?(entry.object_name, name.value) }
+        next unless index
+        table = @session.table(index.table_name, @session.schema_name_of(database))
+        return table ? [{table, index.as(SchemaEntry?)}] : [] of Rebuild
       end
       raise SQLError.new("unable to identify the object to be reindexed")
     end
@@ -90,16 +108,30 @@ module Grant::SQLiteEngine::Query
       left.compare(right, case_insensitive: true) == 0
     end
 
-    # Whether the block accepts a table of any database of the connection.
-    private def any_table?(& : TableInfo -> Bool) : Bool
-      @session.list_of_databases.any? do |database|
-        next false if database.page_count == 0
-        database.schema.list_of_tables.any? do |entry|
-          next false if entry.object_name.downcase.starts_with?("sqlite_")
+    # reindexDatabases: the indexes of every table of every database of the
+    # connection whose column collations the block accepts.
+    private def rebuilds_everywhere(& : Array(SQLiteEngine::Collation) -> Bool) : Array(Rebuild)
+      list = [] of Rebuild
+      @session.list_of_databases.each do |database|
+        next if database.page_count == 0
+        database.schema.list_of_tables.each do |entry|
+          next if entry.object_name.downcase.starts_with?("sqlite_")
           table = @session.table(entry.object_name, @session.schema_name_of(database))
-          table ? yield table : false
+          list.concat(rebuilds_of(table) { |collations| yield collations }) if table
         end
       end
+      list
+    end
+
+    # reindexTable: the indexes of *table* whose column collations the
+    # block accepts.
+    private def rebuilds_of(table : TableInfo, & : Array(SQLiteEngine::Collation) -> Bool) : Array(Rebuild)
+      list = [] of Rebuild
+      collations_of_indexes(table).each_with_index do |collations, position|
+        next unless yield collations
+        list << {table, table.list_of_indexes[position]?.try(&.entry)}
+      end
+      list
     end
 
     # The indexes C keeps on *table* (pTab->pIndex), each as the collations
