@@ -15,7 +15,9 @@ module ParentLookupFixture
     "CREATE TABLE n(k TEXT COLLATE NOCASE PRIMARY KEY) WITHOUT ROWID",
     "CREATE TABLE nc(x REFERENCES n(k))",
     "CREATE TABLE m(k TEXT, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+    "INSERT INTO m VALUES ('a')",
     "CREATE TABLE mc(x REFERENCES m(k))",
+    "CREATE TABLE mi(x REFERENCES m)",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -58,7 +60,7 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
     it "keeps the parent positions it is given, in the key's order" do
       session = ParentLookupFixture.session
       ParentLookupFixture.with_rule(session, "c") do |run, rule, parent|
-        Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [1, 0], nil, without_rowid_key: true).list_of_parent_positions.should eq([1, 0])
+        Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [1, 0], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey).list_of_parent_positions.should eq([1, 0])
       end
     end
 
@@ -66,7 +68,7 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       it "finds the parent row by the primary key" do
         session = ParentLookupFixture.session
         ParentLookupFixture.with_rule(session, "t") do |run, rule, parent|
-          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], nil, without_rowid_key: true)
+          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
           lookup.parent_exists?(ParentLookupFixture.values(1_i64)).should be_true
         end
       end
@@ -76,7 +78,7 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       it "finds no parent row" do
         session = ParentLookupFixture.session
         ParentLookupFixture.with_rule(session, "t") do |run, rule, parent|
-          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], nil, without_rowid_key: true)
+          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
           lookup.parent_exists?(ParentLookupFixture.values(2_i64)).should_not be_true
         end
       end
@@ -94,7 +96,16 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       end
     end
 
-    context "just past the boundary: a PRIMARY KEY with another collation than its column" do
+    context "at the boundary: a key that names no columns, on a PRIMARY KEY with another collation than its column" do
+      it "takes the PRIMARY KEY as it is, as C does" do
+        ParentLookupFixture.with_lookup("mi") do |lookup|
+          lookup.key.should eq(Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
+          lookup.parent_exists?(ParentLookupFixture.values("A")).should be_true
+        end
+      end
+    end
+
+    context "just past the boundary: the same PRIMARY KEY with its column named" do
       it "raises C's foreign key mismatch" do
         expect_raises(Grant::SQLiteEngine::SQLError, %(foreign key mismatch - "mc" referencing "m")) do
           ParentLookupFixture.with_lookup("mc") { }
@@ -126,9 +137,15 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64)).should(be_true))
     end
 
-    context "at the boundary: the key value as text, compared after the parent column's affinity" do
-      it "is still its own parent" do
-        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, "5"), ParentLookupFixture.values("5")).should(be_true))
+    context "at the boundary: a REAL child value equal to the INTEGER key" do
+      it "is its own parent, as C's OP_Ne compares numbers by value" do
+        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, 5.0), ParentLookupFixture.values(5.0)).should(be_true))
+      end
+    end
+
+    context "just past the boundary: the key value stored as text" do
+      it "is not its own parent, as C compares the stored values with no affinity" do
+        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, "5"), ParentLookupFixture.values("5")).should_not(be_true))
       end
     end
 

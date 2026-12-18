@@ -1176,17 +1176,10 @@ module Grant::SQLiteEngine::Query
       Index
     end
 
-    @key : Key
+    getter key : Key
 
     def initialize(@run : WriteRun, @rule : ForeignKeyRule, @parent : WriteTable, @list_of_parent_positions : Array(Int32),
-                   @index : IndexLayout?, without_rowid_key : Bool = false)
-      @key = if @index
-               Key::Index
-             elsif without_rowid_key
-               Key::PrimaryKey
-             else
-               Key::Rowid
-             end
+                   @key : Key, @index : IndexLayout? = nil)
     end
 
     def self.locate(run : WriteRun, rule : ForeignKeyRule, parent : WriteTable) : ParentLookup
@@ -1196,16 +1189,21 @@ module Grant::SQLiteEngine::Query
       if names.nil?
         if alias_index = info.rowid_alias
           raise mismatch unless rule.list_of_child_positions.size == 1
-          return new(run, rule, parent, [alias_index], nil)
+          return new(run, rule, parent, [alias_index], Key::Rowid)
         end
         key = info.definition.list_of_primary_key_columns
         raise mismatch if key.empty? || key.size != rule.list_of_child_positions.size
+        # With no parent columns named, C takes the primary key index as it
+        # is, whatever its collations (sqlite3FkLocateIndex with zKey 0).
+        if parent.without_rowid?
+          return new(run, rule, parent, key.map { |name| info.column_index(name) || raise mismatch }, Key::PrimaryKey)
+        end
         names = key
       end
       raise mismatch unless names.size == rule.list_of_child_positions.size
       positions = names.map { |name| info.column_index(name) || raise mismatch }
       if positions.size == 1 && positions[0] == info.rowid_alias
-        return new(run, rule, parent, positions, nil)
+        return new(run, rule, parent, positions, Key::Rowid)
       end
       # A WITHOUT ROWID table's PRIMARY KEY is an index of its own in C
       # (pPk), found like any UNIQUE index: the same columns, each with its
@@ -1214,7 +1212,7 @@ module Grant::SQLiteEngine::Query
         key_positions = parent.layout.list_of_primary_key_positions
         if key_positions.size == positions.size && positions.all? { |position| key_positions.includes?(position) } &&
            key_positions.each_with_index.all? { |position, offset| comparator.list_of_key_columns[offset].collation == info.list_of_collations[position] }
-          return new(run, rule, parent, positions, nil, without_rowid_key: true)
+          return new(run, rule, parent, positions, Key::PrimaryKey)
         end
       end
       index = info.list_of_indexes.find do |candidate|
@@ -1229,22 +1227,27 @@ module Grant::SQLiteEngine::Query
       # In the key's own order, so each parent position pairs with the
       # child column at the same offset (fkScanChildren's aiCol), whatever
       # order the index lists them in.
-      new(run, rule, parent, positions, index)
+      new(run, rule, parent, positions, Key::Index, index)
     end
 
     # Child values (in the rule's order) mapped to the parent key order.
     private def key_values(values : Array(Value)) : Array(Value)
       info = @parent.table_info
-      declared = @rule.list_of_parent_columns
       @list_of_parent_positions.map do |position|
-        offset = if declared
-                   declared.index { |name| info.column_index(name) == position } || 0
-                 elsif !@key.rowid?
-                   info.definition.list_of_primary_key_columns.index { |name| info.column_index(name) == position } || 0
-                 else
-                   0
-                 end
-        ValueSemantics.apply_record_affinity(values[offset], info.list_of_affinities[position])
+        ValueSemantics.apply_record_affinity(values[rule_offset(position)], info.list_of_affinities[position])
+      end
+    end
+
+    # The offset in the foreign key of the child column that pairs with
+    # the parent column at `position`.
+    private def rule_offset(position : Int32) : Int32
+      info = @parent.table_info
+      if declared = @rule.list_of_parent_columns
+        declared.index { |name| info.column_index(name) == position } || 0
+      elsif !@key.rowid?
+        info.definition.list_of_primary_key_columns.index { |name| info.column_index(name) == position } || 0
+      else
+        0
       end
     end
 
@@ -1271,6 +1274,15 @@ module Grant::SQLiteEngine::Query
     # fkLookupParent's self-reference rule: a row that is its own parent.
     def self_reference?(row : Array(Value), values : Array(Value)) : Bool
       return false unless @rule.parent_table.compare(@rule.child_table, case_insensitive: true) == 0
+      if @key.primary_key?
+        # C's OP_Ne on the stored values: no affinity, BINARY, and a NULL
+        # on either side is not a match.
+        return @list_of_parent_positions.all? do |position|
+          child = row[@rule.list_of_child_positions[rule_offset(position)]]
+          parent = row[position]
+          !child.nil? && !parent.nil? && ValueSemantics.compare(child, parent) == 0
+        end
+      end
       key = key_values(values)
       @list_of_parent_positions.each_with_index.all? do |position, offset|
         ValueSemantics.compare(row[position], key[offset]) == 0

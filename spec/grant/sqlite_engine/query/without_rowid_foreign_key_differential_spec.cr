@@ -102,6 +102,44 @@ module WithoutRowidForeignKeyFixture
         "UPDATE q SET a = 1 WHERE 0",
         "INSERT INTO c VALUES ('a')",
       ] + FINISH)
+    list << TriggerScenario.new("at the boundary: a key that names no columns takes a PRIMARY KEY with another collation than its column",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(k TEXT NOT NULL, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+        "CREATE TABLE c(x REFERENCES p)",
+        "INSERT INTO p VALUES ('a')",
+        "INSERT INTO c VALUES ('A')",
+        "INSERT INTO c VALUES ('b')",
+        "DELETE FROM p",
+        "SELECT * FROM c ORDER BY rowid",
+      ] + FINISH)
+    list << TriggerScenario.new("a self-reference through a NOCASE PRIMARY KEY compares the row's own values with BINARY",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(k TEXT NOT NULL, parent TEXT REFERENCES t, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+        "INSERT INTO t VALUES ('a', 'a')",
+        "INSERT INTO t VALUES ('b', 'B')",
+        "INSERT INTO t VALUES ('c', 'A')",
+        "SELECT * FROM t ORDER BY k",
+      ] + FINISH)
+    list << TriggerScenario.new("a self-reference compares the stored values: an INTEGER child column converts '5', a TEXT one keeps 6 as text",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent INTEGER REFERENCES t(id)) WITHOUT ROWID",
+        "INSERT INTO t VALUES (5, '5')",
+        "INSERT INTO t VALUES (6, 6.0)",
+        "INSERT INTO t VALUES (7, '07')",
+        "CREATE TABLE s(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES s(id)) WITHOUT ROWID",
+        "INSERT INTO s VALUES (5, '5')",
+        "INSERT INTO s VALUES (6, 6)",
+        "INSERT INTO s VALUES (7, '07')",
+        "CREATE TABLE u(id INTEGER NOT NULL PRIMARY KEY, parent REFERENCES u(id)) WITHOUT ROWID",
+        "INSERT INTO u VALUES (5, '5')",
+        "INSERT INTO u VALUES (6, 6.0)",
+        "SELECT * FROM t ORDER BY id",
+        "SELECT * FROM s ORDER BY id",
+        "SELECT id, parent, typeof(parent) FROM u ORDER BY id",
+      ] + FINISH)
     list << TriggerScenario.new("just past the boundary: a key naming part of a two-column PRIMARY KEY is no parent key, C's mismatch",
       [
         "PRAGMA foreign_keys = ON",
