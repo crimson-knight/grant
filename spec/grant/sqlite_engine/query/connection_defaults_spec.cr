@@ -96,6 +96,17 @@ private module ConnectionDefaults
     engine_lines
   end
 
+  def self.page_size_statements(page_size : Int32) : Array(String)
+    ["PRAGMA page_size=#{page_size}", "CREATE TABLE t (x)", "PRAGMA page_size", "PRAGMA cache_spill", "PRAGMA cache_size"]
+  end
+
+  # What C 3.51.0 answers to `page_size_statements(requested)` when the
+  # file takes *page_size* and the default cache holds *pages* pages.
+  def self.page_size_lines(requested : Int32, page_size : Int32, pages : String) : Array(String)
+    ["PRAGMA page_size=#{requested} => ", "CREATE TABLE t (x) => ", "PRAGMA page_size => #{page_size}",
+     "PRAGMA cache_spill => #{pages}", "PRAGMA cache_size => -2000"]
+  end
+
   READS = ["PRAGMA cache_size", "PRAGMA cache_spill", "PRAGMA secure_delete", "PRAGMA checkpoint_fullfsync", "PRAGMA fullfsync"]
 
   # What C 3.51.0 reads for READS on a new connection.
@@ -106,6 +117,13 @@ private module ConnectionDefaults
 end
 
 describe "Grant::SQLiteEngine a new connection's defaults" do
+  # Every example below states C 3.51.0's answers and, with the pinned build
+  # linked, also compares with it; this one says when that comparison is off.
+  it "compares every example with the pinned C 3.51.0 build" do
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("Comparing each example with C")) unless SQLiteEngineReferenceLibrary.linked?
+    SQLiteEngineReferenceLibrary.source_id.should eq(SQLiteEngineReferenceLibrary::SOURCE_ID)
+  end
+
   it "reads upstream C 3.51.0's defaults on every platform" do
     ConnectionDefaults.engine_lines(ConnectionDefaults::READS).should eq(ConnectionDefaults::DEFAULT_LINES)
   end
@@ -178,6 +196,25 @@ describe "Grant::SQLiteEngine a new connection's defaults" do
       it "turns spills off for 2147483648, which C reads as the boolean 0" do
         lines = ConnectionDefaults.engine_lines(["PRAGMA cache_spill=2147483648", "PRAGMA cache_spill"])
         lines.should eq(["PRAGMA cache_spill=2147483648 => ", "PRAGMA cache_spill => 0"])
+      end
+    end
+  end
+
+  describe "PRAGMA page_size of a new file" do
+    it "reads the default page cache in pages of the smallest page size, 512, and the largest, 65536, as C does" do
+      {512 => "3160", 65536 => "31"}.each do |page_size, pages|
+        lines = ConnectionDefaults.engine_lines(ConnectionDefaults.page_size_statements(page_size))
+        lines.should eq(ConnectionDefaults.page_size_lines(page_size, page_size, pages))
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps 4096 and its default page cache for 256, 511 and 131072, which C ignores" do
+        {256, 511, 131072}.each do |page_size|
+          lines = ConnectionDefaults.engine_lines(ConnectionDefaults.page_size_statements(page_size))
+          lines[2].should_not eq("PRAGMA page_size => #{page_size}")
+          lines.should eq(ConnectionDefaults.page_size_lines(page_size, 4096, "483"))
+        end
       end
     end
   end
