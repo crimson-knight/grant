@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- #244: Grant's SQLite engine now enforces `PRAGMA max_page_count`, as C
+  SQLite does. A write that needs a page past the limit fails with
+  `database or disk is full` (code 13). That rolls back the statement when
+  C would give it a statement journal, and otherwise the whole transaction,
+  as in C. A limit below the current page count becomes the page count. The
+  value is read as C reads it (decimal or `0x` hex; anything else only
+  reads the limit), and a schema-qualified PRAGMA sets that database's
+  limit, `temp` included before its first table.
+
 - #232: on macOS, Grant's SQLite engine now starts each connection with
   `PRAGMA checkpoint_fullfsync` on, as Apple's libsqlite3 does
   (`DEFAULT_CKPTFULLFSYNC`). A checkpoint then flushes the database file

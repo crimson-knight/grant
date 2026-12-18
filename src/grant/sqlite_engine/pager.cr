@@ -141,6 +141,8 @@ module Grant::SQLiteEngine
     @file_system : FileSystem? = nil
     @path = ""
     @new_page_size = Limits::DEFAULT_PAGE_SIZE
+    # mxPgno: the most pages a write may grow the database to.
+    @max_page_count : UInt32 = Limits::MAX_PAGE_NUMBER
     # BTS_PAGESIZE_FIXED: set when this connection writes the first page of
     # a new database (newDatabase), and never cleared by a rollback.
     @page_size_fixed = false
@@ -1295,6 +1297,17 @@ module Grant::SQLiteEngine
       buffer
     end
 
+    # PRAGMA max_page_count (OP_MaxPgcnt, sqlite3PagerMaxPageCount): a
+    # *requested* limit above 0 takes effect, raised to the database's page
+    # count when that is larger; 0 only reads it. The limit also rises to
+    # the page count of a file grown past it (pagerPagecount), so the file
+    # stays readable, and a rollback leaves it as it is.
+    def max_page_count(requested : UInt32 = 0_u32) : UInt32
+      @max_page_count = Math.max(requested, @page_count) if requested > 0
+      @max_page_count = @page_count if @page_count > @max_page_count
+      @max_page_count
+    end
+
     # A page for new content (allocateBtreePage): a leaf of the freelist's
     # first trunk, the trunk itself when it lists none, or a new page at the
     # end of the file (past the lock-byte page). The leaf taken is the first
@@ -1330,9 +1343,8 @@ module Grant::SQLiteEngine
       end
       page_number = @page_count + 1
       page_number += 1 if page_number == lock_byte_page
-      if page_number > Limits::MAX_PAGE_NUMBER
-        raise LimitExceeded.new("SQLITE_MAX_PAGE_COUNT", "the database would pass #{Limits::MAX_PAGE_NUMBER} pages")
-      end
+      # sqlite3PagerGet of a page past the end: SQLITE_FULL past mxPgno.
+      raise DatabaseFull.new if page_number > max_page_count
       spill_when_full
       start_journal if @wal_log.nil? && @journal_writer.journal.nil?
       @page_count = page_number
