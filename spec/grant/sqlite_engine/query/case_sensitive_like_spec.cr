@@ -480,3 +480,93 @@ describe Grant::SQLiteEngine::Query::IntegrityCheck do
     end
   end
 end
+
+# Keys of `a LIKE 'x%'`: over q ('xy', 'Xy') 1 and 1 while LIKE folds
+# case; over r ('Xy', 'zz') 1 and 0 while it folds, 0 and 0 while
+# case_sensitive_like is on; over s ('xy', 'zz') 1 and 0 either way.
+private module LikeUniqueIndex
+  SETUP = [
+    "CREATE TABLE q (a TEXT)", "INSERT INTO q (a) VALUES ('xy'), ('Xy')",
+    "CREATE TABLE r (a TEXT)", "INSERT INTO r (a) VALUES ('Xy'), ('zz')",
+    "CREATE TABLE s (a TEXT)", "INSERT INTO s (a) VALUES ('xy'), ('zz')",
+  ]
+
+  def self.outcomes(statements : Array(String)) : {Array(String), Array(String)}
+    grant, c = LikeDifferential.both(SETUP + statements + ["PRAGMA integrity_check"])
+    {grant.last(statements.size + 1), c.last(statements.size + 1)}
+  end
+end
+
+describe Grant::SQLiteEngine::Database do
+  describe "#create_index_from" do
+    it "fills a UNIQUE expression index from the table's rows, as C does" do
+      grant, c = LikeUniqueIndex.outcomes(["CREATE UNIQUE INDEX u ON r (a LIKE 'x%')"])
+      grant.should eq(c)
+      grant.last.should end_with(%(["ok"]))
+    end
+
+    context "at the boundary: a partial index whose WHERE calls LIKE" do
+      it "holds the rows its WHERE accepts, as C does" do
+        grant, c = LikeUniqueIndex.outcomes(["CREATE INDEX p ON r (a) WHERE a LIKE 'x%'", "SELECT a FROM r INDEXED BY p WHERE a LIKE 'x%' ORDER BY a"])
+        grant.should eq(c)
+        grant[1].should end_with(%(["Xy"]))
+      end
+    end
+
+    context "just past the boundary: two rows whose keys LIKE folds together" do
+      it "refuses the UNIQUE index with C's message" do
+        grant, c = LikeUniqueIndex.outcomes(["CREATE UNIQUE INDEX u ON q (a LIKE 'x%')"])
+        grant.should eq(c)
+        grant.first.should_not start_with("CREATE UNIQUE INDEX u ON q (a LIKE 'x%') => 101")
+      end
+    end
+  end
+
+  describe "#rebuild_index" do
+    it "rebuilds an expression index under the current PRAGMA, as C's REINDEX does" do
+      grant, c = LikeReindex.outcomes(["DROP INDEX h2", "REINDEX h1"])
+      grant.should eq(c)
+      LikeReindex.integrity(grant).should end_with(%(["ok"]))
+    end
+
+    context "at the boundary: a UNIQUE index whose keys stay distinct" do
+      it "rebuilds it, as C does" do
+        grant, c = LikeUniqueIndex.outcomes(["CREATE UNIQUE INDEX u ON s (a LIKE 'x%')", "PRAGMA case_sensitive_like = 1", "REINDEX u"])
+        grant.should eq(c)
+        grant[2].should eq("REINDEX u => 101  []")
+      end
+    end
+
+    context "just past the boundary: a UNIQUE index whose keys the PRAGMA makes equal" do
+      it "fails with C's message and keeps the index as it was" do
+        grant, c = LikeUniqueIndex.outcomes(["CREATE UNIQUE INDEX u ON r (a LIKE 'x%')", "PRAGMA case_sensitive_like = 1", "REINDEX u"])
+        grant.should eq(c)
+        grant[2].should_not eq("REINDEX u => 101  []")
+      end
+    end
+  end
+
+  describe "#index_holds?" do
+    it "finds every row's entry in a fresh index, as C's integrity_check does" do
+      grant, c = LikeUniqueIndex.outcomes(["CREATE INDEX v ON q (a)"])
+      grant.should eq(c)
+      grant.last.should end_with(%(["ok"]))
+    end
+
+    context "at the boundary: NULL keys" do
+      it "finds the entries of rows whose key is NULL, as C does" do
+        grant, c = LikeUniqueIndex.outcomes(["INSERT INTO q (a) VALUES (NULL), (NULL)", "CREATE INDEX v ON q (a)", "CREATE INDEX w ON q (a LIKE 'x%', a)"])
+        grant.should eq(c)
+        grant.last.should end_with(%(["ok"]))
+      end
+    end
+
+    context "just past the boundary: an entry whose key matches another row's but not its own rowid" do
+      it "reports the row missing, as C does" do
+        grant, c = LikeUniqueIndex.outcomes(["CREATE INDEX v ON q (a LIKE 'x%')", "PRAGMA case_sensitive_like = 1", "INSERT INTO q (a) VALUES ('Xz')"])
+        grant.should eq(c)
+        grant.last.should_not end_with(%(["ok"]))
+      end
+    end
+  end
+end
