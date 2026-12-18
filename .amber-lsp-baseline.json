@@ -1123,7 +1123,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/database_row_access.cr": {
-      "library/public-method-has-spec": 19
+      "library/public-method-has-spec": 18
     },
     "src/grant/sqlite_engine/database_writer.cr": {
       "library/public-method-has-spec": 2
