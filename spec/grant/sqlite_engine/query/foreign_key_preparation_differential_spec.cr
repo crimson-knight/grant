@@ -47,6 +47,23 @@ module ForeignKeyPreparationFixture
         "DELETE FROM c WHERE 0",
         "UPDATE c SET x = 1 WHERE 0",
       ] + FINISH)
+    list << TriggerScenario.new("only children in the parent's own schema count: temp and attached children of main's table do not",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a, b)",
+        "CREATE TEMP TABLE c(x REFERENCES p(a))",
+        "DELETE FROM p WHERE 0",
+        "ATTACH ':memory:' AS aux",
+        "CREATE TABLE aux.d(y REFERENCES p(a))",
+        "DELETE FROM main.p WHERE 0",
+        # Each child does reference the table of its own schema.
+        "CREATE TEMP TABLE p(a, b)",
+        "DELETE FROM temp.p WHERE 0",
+        "CREATE TABLE aux.p(a, b)",
+        "DELETE FROM aux.p WHERE 0",
+        "CREATE TABLE e(z REFERENCES p(a))",
+        "DELETE FROM main.p WHERE 0",
+      ] + FINISH)
     list << TriggerScenario.new("a refused statement leaves changes() at the count of the statement before it",
       MISMATCH + [
         "CREATE TABLE q(a)",

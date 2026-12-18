@@ -171,11 +171,14 @@ module Grant::SQLiteEngine::Query
     end
 
     # The foreign keys naming *table*, with their child tables, in C's
-    # order (sqlite3FkReferences: the newest first).
+    # order (sqlite3FkReferences: the newest first). Like C, which reads
+    # the parent's own schema, only children in *table*'s schema count: a
+    # temp or attached child does not reference main's table.
     private def referencing(table : WriteTable) : Array({WriteTable, ForeignKeyRule})
       list = [] of {WriteTable, ForeignKeyRule}
+      schema = @session.schema_name_of(table.table_info.database)
       @session.list_of_child_tables(table.name).each do |child_name|
-        child = @session.write_table(child_name)
+        child = @session.write_table(child_name, schema)
         next unless child
         child.list_of_foreign_keys.each do |rule|
           list << {child, rule} if same_name?(rule.parent_table, table.name)
