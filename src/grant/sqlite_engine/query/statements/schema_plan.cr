@@ -129,16 +129,24 @@ module Grant::SQLiteEngine::Query
         return false unless statement.if_not_exists
         return false unless present?(statement.schema)
         table = @session.table(statement.table.value, statement.schema.try(&.value))
-        table ? found_in?(table.database, statement.name.value, &.index?) : false
+        return false unless table
+        # C refuses an index on a system table before it looks at the name.
+        return false if table.entry.object_name.downcase.starts_with?("sqlite_")
+        found_in?(table.database, statement.name.value, &.index?)
       when SQL::CreateTrigger
         # sqlite3BeginTrigger: the table or view first, then a trigger of
         # that name.
         return false unless statement.if_not_exists
         return false unless present?(statement.table_schema)
         table_schema = statement.table_schema.try(&.value)
-        subject = @session.table(statement.table.value, table_schema) || @session.view(statement.table.value)
-        return false unless subject
-        found_in?(creation_database(statement.schema, statement.temporary), statement.name.value) { |entry| entry.object_type == "trigger" }
+        table = @session.table(statement.table.value, table_schema)
+        return false unless table || @session.view(statement.table.value)
+        database = creation_database(statement.schema, statement.temporary)
+        # An unqualified trigger on a temp table goes to temp, as C places
+        # it.
+        temp_database = @session.existing_database_named("temp")
+        database = temp_database if statement.schema.nil? && table && temp_database && table.database.same?(temp_database)
+        found_in?(database, statement.name.value) { |entry| entry.object_type == "trigger" }
       when SQL::Drop
         return false unless statement.if_exists
         name = statement.name.value

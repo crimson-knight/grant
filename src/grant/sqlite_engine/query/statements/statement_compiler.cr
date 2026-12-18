@@ -58,10 +58,11 @@ module Grant::SQLiteEngine::Query
     # name it cannot resolve.
     private def rebuilds_an_index? : Bool
       name = @statement.name
-      return any_index? { true } unless name
+      return any_table? { |table| !collations_of_indexes(table).empty? } unless name
       schema = @statement.schema
       if schema.nil? && (collation = COLLATIONS[name.value.upcase]?)
-        return any_index? { |database, entry| uses?(database, entry, collation) }
+        # reindexDatabases with a collation: collationMatch.
+        return any_table? { |table| collations_of_indexes(table).any?(&.includes?(collation)) }
       end
       list_of_databases = if schema
                             raise SQLError.new("unknown database #{schema.value}") unless @session.schema?(schema.value)
@@ -71,10 +72,12 @@ module Grant::SQLiteEngine::Query
                           end
       list_of_databases.each do |database|
         next if database.page_count == 0
-        entries = database.schema.list_of_entries
-        if entries.any? { |entry| (entry.table? || entry.object_type == "view") && same_name?(entry.object_name, name.value) }
-          return entries.any? { |entry| entry.index? && same_name?(entry.table_name, name.value) }
-        end
+        entry = database.schema.list_of_entries.find { |candidate| (candidate.table? || candidate.object_type == "view") && same_name?(candidate.object_name, name.value) }
+        next unless entry
+        # reindexTable: every index of the table; a view has none.
+        return false unless entry.table?
+        table = @session.table(entry.object_name, @session.schema_name_of(database))
+        return table ? !collations_of_indexes(table).empty? : false
       end
       list_of_databases.each do |database|
         next if database.page_count == 0
@@ -87,23 +90,39 @@ module Grant::SQLiteEngine::Query
       left.compare(right, case_insensitive: true) == 0
     end
 
-    # Whether the block accepts an index of any database of the
-    # connection.
-    private def any_index?(& : Database, SchemaEntry -> Bool) : Bool
+    # Whether the block accepts a table of any database of the connection.
+    private def any_table?(& : TableInfo -> Bool) : Bool
       @session.list_of_databases.any? do |database|
-        database.page_count > 0 && database.schema.list_of_indexes.any? { |entry| yield database, entry }
+        next false if database.page_count == 0
+        database.schema.list_of_tables.any? do |entry|
+          next false if entry.object_name.downcase.starts_with?("sqlite_")
+          table = @session.table(entry.object_name, @session.schema_name_of(database))
+          table ? yield table : false
+        end
       end
     end
 
-    # collationMatch: whether a column of the index *entry* sorts by
-    # *collation*. A rowid table's index ends in the BINARY rowid.
-    private def uses?(database : Database, entry : SchemaEntry, collation : SQLiteEngine::Collation) : Bool
-      table = @session.table(entry.table_name, @session.schema_name_of(database))
-      return false unless table
-      return true if collation.binary? && !table.without_rowid?
-      layout = table.list_of_indexes.find { |candidate| same_name?(candidate.entry.object_name, entry.object_name) }
-      return false unless layout
-      layout.comparator.list_of_key_columns.any? { |key| key.collation == collation }
+    # The indexes C keeps on *table* (pTab->pIndex), each as the collations
+    # of its columns that are table columns, as collationMatch reads them
+    # (aiColumn >= 0): the rowid and expression columns are left out. A
+    # WITHOUT ROWID table's primary key is one of them, though it has no
+    # sqlite_schema row.
+    private def collations_of_indexes(table : TableInfo) : Array(Array(SQLiteEngine::Collation))
+      list = table.list_of_indexes.map do |layout|
+        keys = layout.comparator.list_of_key_columns
+        collations = [] of SQLiteEngine::Collation
+        layout.list_of_key_positions.each_with_index do |position, index|
+          collations << keys[index].collation if position >= 0
+        end
+        layout.list_of_tail_positions.each_with_index do |position, index|
+          collations << (keys[layout.key_count + index]?.try(&.collation) || SQLiteEngine::Collation::Binary) if position >= 0
+        end
+        collations
+      end
+      if table.without_rowid?
+        list << IndexLayout.primary_key_columns(table.definition).map { |(_, key)| key.collation }
+      end
+      list
     end
   end
 

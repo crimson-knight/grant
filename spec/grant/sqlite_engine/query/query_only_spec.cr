@@ -137,6 +137,59 @@ private module QueryOnlyDifferential
                       "REINDEX main.nocase", "BEGIN", "REINDEX t", "COMMIT"],
     "reindex on"         => ["PRAGMA query_only = 1", "REINDEX nocase", "REINDEX missing", "REINDEX sv", "REINDEX main.t", "REINDEX nowhere.t"],
     "schema_version off" => ["PRAGMA incremental_vacuum", "PRAGMA incremental_vacuum(3)"],
+    # The round-3 review (probe_rr3_spec.cr), the same way.
+    "reindex collations" => ["DROP INDEX t_idx", "CREATE INDEX ni ON t (a COLLATE NOCASE)", "PRAGMA query_only = 1", "REINDEX binary", "REINDEX nocase", "REINDEX rtrim", "REINDEX t", "REINDEX ni"],
+    "reindex expr"       => ["DROP INDEX t_idx", "CREATE INDEX ei ON t (a + 1)", "PRAGMA query_only = 1", "REINDEX binary", "REINDEX nocase", "REINDEX t", "REINDEX"],
+    "reindex wr"         => ["DROP INDEX t_idx", "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID", "CREATE TABLE w2 (k TEXT COLLATE NOCASE PRIMARY KEY, v) WITHOUT ROWID", "PRAGMA query_only = 1",
+                     "REINDEX binary", "REINDEX nocase", "REINDEX rtrim", "REINDEX w", "REINDEX w2"],
+    "reindex autoindex" => ["DROP INDEX t_idx", "CREATE TABLE u (x UNIQUE)", "CREATE TABLE ip (id INTEGER PRIMARY KEY)", "PRAGMA query_only = 1", "REINDEX ip", "REINDEX u", "REINDEX", "REINDEX binary"],
+    "reindex shadow"    => ["CREATE TEMP TABLE t (z)", "PRAGMA query_only = 1", "REINDEX t", "REINDEX main.t", "REINDEX temp.t"],
+    "reindex shadow2"   => ["DROP INDEX t_idx", "CREATE TEMP TABLE t (z)", "CREATE INDEX temp.tz ON t (z)", "PRAGMA query_only = 1", "REINDEX t", "REINDEX main.t", "REINDEX temp.t", "REINDEX tz", "REINDEX temp.tz"],
+    "reindex attached"  => ["DROP INDEX t_idx", "ATTACH 'DIR/aux.db' AS aux", "CREATE TABLE aux.a (x)", "CREATE INDEX aux.a_i ON a (x)", "PRAGMA query_only = 1",
+                           "REINDEX a", "REINDEX aux.a", "REINDEX a_i", "REINDEX aux.a_i", "REINDEX", "REINDEX binary", "REINDEX aux", "REINDEX aux.nocase"],
+    "reindex txn" => ["PRAGMA query_only = 1", "BEGIN", "REINDEX t", "REINDEX gone", "COMMIT"],
+    "alter"       => ["CREATE TABLE w (a, b)", "PRAGMA query_only = 1", "ALTER TABLE w RENAME TO w2", "ALTER TABLE w ADD COLUMN c", "ALTER TABLE w RENAME COLUMN a TO z",
+                "ALTER TABLE w DROP COLUMN b", "SELECT sql FROM sqlite_schema WHERE name = 'w'"],
+    "alter temp attached" => ["CREATE TEMP TABLE tt (a, b)", "ATTACH 'DIR/aux.db' AS aux", "CREATE TABLE aux.a (x, y)", "PRAGMA query_only = 1",
+                              "ALTER TABLE tt ADD COLUMN c", "ALTER TABLE temp.tt RENAME TO tt2", "ALTER TABLE aux.a DROP COLUMN y", "ALTER TABLE aux.a RENAME TO a2"],
+    "dml" => ["PRAGMA query_only = 1", "REPLACE INTO t VALUES (1)", "INSERT INTO t DEFAULT VALUES", "DELETE FROM t", "DELETE FROM gone", "UPDATE gone SET b = 1",
+              "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", "INSERT INTO t VALUES (2) RETURNING a", "CREATE TABLE ct AS SELECT 1",
+              "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c", "UPDATE t SET a = 1 FROM (SELECT 1) AS s", "DELETE FROM t RETURNING a",
+              "INSERT INTO gone SELECT b FROM gone", "SELECT count(*) FROM t"],
+    "fk" => ["PRAGMA foreign_keys = 1", "CREATE TABLE p (id INTEGER PRIMARY KEY)", "CREATE TABLE ch (pid REFERENCES p ON DELETE CASCADE)",
+             "INSERT INTO p VALUES (1)", "INSERT INTO ch VALUES (1)", "PRAGMA query_only = 1", "DELETE FROM p", "UPDATE p SET id = 2", "DROP TABLE p", "SELECT count(*) FROM ch"],
+    "temp trigger" => ["CREATE TABLE log (m)", "CREATE TEMP TABLE tt (x)", "CREATE TEMP TRIGGER tg AFTER INSERT ON tt BEGIN INSERT INTO log VALUES (new.x); END",
+                       "PRAGMA query_only = 1", "INSERT INTO tt VALUES (1)", "SELECT count(*) FROM log", "CREATE TRIGGER IF NOT EXISTS tg AFTER INSERT ON tt BEGIN SELECT 1; END",
+                       "CREATE TEMP TRIGGER IF NOT EXISTS tg AFTER INSERT ON tt BEGIN SELECT 1; END"],
+    "temp trigger off" => ["CREATE TEMP TABLE tt (x)", "CREATE TRIGGER tg AFTER INSERT ON tt BEGIN SELECT 1; END",
+                           "CREATE TRIGGER IF NOT EXISTS tg AFTER INSERT ON tt BEGIN SELECT 1; END", "SELECT name FROM temp.sqlite_schema WHERE type = 'trigger'",
+                           "SELECT name FROM main.sqlite_schema WHERE type = 'trigger'"],
+    "pragmas" => ["PRAGMA query_only = 1", "PRAGMA user_version = 1", "PRAGMA temp.user_version = 2", "PRAGMA application_id = 0", "PRAGMA auto_vacuum = 0", "PRAGMA auto_vacuum = 1",
+                  "PRAGMA auto_vacuum = 2", "PRAGMA page_size = 1024", "PRAGMA journal_mode = delete", "PRAGMA journal_mode = memory", "PRAGMA journal_mode = delete",
+                  "PRAGMA cache_size = 10", "PRAGMA foreign_keys = 1", "PRAGMA secure_delete = 1", "PRAGMA optimize(0x10002)", "PRAGMA analysis_limit = 10",
+                  "PRAGMA incremental_vacuum(0)", "PRAGMA schema_version", "PRAGMA user_version", "PRAGMA synchronous = 0",
+                  "PRAGMA recursive_triggers = 1", "PRAGMA case_sensitive_like = 1", "PRAGMA temp_store = 2", "PRAGMA writable_schema = 1", "PRAGMA writable_schema = 0"],
+    "pragmas empty db" => ["DROP TRIGGER st", "DROP VIEW sv", "DROP TABLE t", "DROP TABLE gone", "PRAGMA query_only = 1", "PRAGMA user_version = 1", "PRAGMA page_size = 1024", "PRAGMA auto_vacuum = 1",
+                           "PRAGMA incremental_vacuum", "PRAGMA schema_version = 3", "VACUUM", "ANALYZE", "REINDEX"],
+    "analyze" => ["PRAGMA query_only = 1", "ANALYZE", "ANALYZE main", "ANALYZE temp", "ANALYZE t", "ANALYZE t_idx", "ANALYZE gone", "ANALYZE sv", "ANALYZE missing", "ANALYZE nowhere.t",
+                  "ANALYZE sqlite_schema"],
+    "transactions" => ["PRAGMA query_only = 1", "BEGIN IMMEDIATE", "BEGIN", "SAVEPOINT a", "SELECT 1", "ROLLBACK TO a", "RELEASE a", "COMMIT", "SAVEPOINT x", "RELEASE x", "END",
+                       "BEGIN EXCLUSIVE", "BEGIN TRANSACTION", "INSERT INTO t VALUES (9)", "ROLLBACK", "SAVEPOINT y", "INSERT INTO t VALUES (9)", "ROLLBACK TO y", "RELEASE y"],
+    "ddl" => ["PRAGMA query_only = 1", "CREATE TABLE n (a)", "CREATE INDEX n_i ON t (a)", "CREATE VIEW nv AS SELECT 1", "CREATE TRIGGER nt AFTER INSERT ON t BEGIN SELECT 1; END",
+              "DROP TABLE t", "DROP INDEX t_idx", "DROP VIEW sv", "DROP TRIGGER st", "CREATE TEMP TABLE n (a)", "CREATE TEMP TRIGGER nt2 AFTER INSERT ON t BEGIN SELECT 1; END",
+              "DROP TABLE IF EXISTS gone", "CREATE UNIQUE INDEX IF NOT EXISTS t_idx ON t (a)", "CREATE TABLE IF NOT EXISTS t AS SELECT * FROM missing"],
+    "if exists off" => ["CREATE TABLE IF NOT EXISTS sv (a)", "CREATE VIEW IF NOT EXISTS t AS SELECT 1", "DROP INDEX IF EXISTS t", "DROP TRIGGER IF EXISTS t",
+                        "DROP TABLE IF EXISTS t_idx", "DROP TABLE IF EXISTS st", "DROP VIEW IF EXISTS st", "DROP INDEX IF EXISTS sv",
+                        "CREATE TABLE IF NOT EXISTS t AS SELECT * FROM missing", "CREATE INDEX IF NOT EXISTS t_idx ON t (nocol)",
+                        "CREATE TEMP TABLE IF NOT EXISTS main.t (a)",
+                        "CREATE TABLE au (id INTEGER PRIMARY KEY AUTOINCREMENT)", "CREATE TABLE IF NOT EXISTS sqlite_sequence (a)",
+                        "CREATE TRIGGER IF NOT EXISTS st AFTER INSERT ON sv BEGIN SELECT 1; END", "CREATE TRIGGER IF NOT EXISTS st AFTER INSERT ON sqlite_sequence BEGIN SELECT 1; END",
+                        "SELECT name FROM sqlite_schema ORDER BY name"],
+    "if exists on" => ["CREATE TABLE au (id INTEGER PRIMARY KEY AUTOINCREMENT)", "PRAGMA query_only = 1", "CREATE TEMP TABLE IF NOT EXISTS main.t (a)",
+                       "CREATE TABLE IF NOT EXISTS sqlite_sequence (a)", "CREATE TRIGGER IF NOT EXISTS st AFTER INSERT ON sv BEGIN SELECT 1; END",
+                       "CREATE TABLE IF NOT EXISTS t AS SELECT * FROM missing"],
+    "vacuum" => ["PRAGMA query_only = 1", "VACUUM", "VACUUM main", "VACUUM temp", "VACUUM TEMP", "BEGIN", "VACUUM temp", "VACUUM main", "COMMIT", "VACUUM temp INTO 5",
+                 "PRAGMA query_only = 0", "VACUUM temp INTO 'DIR/q.db'", "VACUUM main INTO nocol"],
   }
 
   # Scenarios Apple's June 2025 snapshot answers otherwise (VACUUM of an
@@ -403,6 +456,14 @@ describe Grant::SQLiteEngine::Query::SchemaPlan do
       grant, c = QueryOnlyDifferential.both(list)
       grant.should eq(c)
       QueryOnlyDifferential::NO_OPS.each { |sql| grant.should contain("#{sql} => 101  []") }
+    end
+
+    it "refuses CREATE INDEX IF NOT EXISTS on sqlite_sequence with C's message, before the name is looked at" do
+      grant, c = QueryOnlyDifferential.last_both(["CREATE TABLE au (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+                                                  "CREATE INDEX IF NOT EXISTS t_idx ON sqlite_sequence (name)"])
+      # C reports it when preparing, the engine when running (#271).
+      grant.should end_with("1 table sqlite_sequence may not be indexed []")
+      c.should end_with("1 table sqlite_sequence may not be indexed")
     end
 
     context "at the boundary: IF NOT EXISTS naming an object that is missing" do
