@@ -74,19 +74,24 @@ module SQLiteEngineReferenceLibrary
   def self.shell : String?
     return @@shell if @@shell_searched
     @@shell_searched = true
-    @@shell = find_shell
+    @@shell = shell_in(ENV["CRYSTAL_LIBRARY_PATH"]? || "")
   end
 
   @@shell : String? = nil
   @@shell_searched = false
 
-  private def self.find_shell : String?
-    separator = {% if flag?(:windows) %} ';' {% else %} ':' {% end %}
+  # The first directory of *library_path* (a CRYSTAL_LIBRARY_PATH value)
+  # holding a `sqlite3` file (`sqlite3.exe` on Windows) that runs and
+  # reports the pinned release and source id; nil when none does. A
+  # directory named `sqlite3`, or a file that is not executable, is passed
+  # over.
+  def self.shell_in(library_path : String) : String?
     name = {% if flag?(:windows) %} "sqlite3.exe" {% else %} "sqlite3" {% end %}
     wanted = "3.51.0 #{SOURCE_ID}"
-    (ENV["CRYSTAL_LIBRARY_PATH"]? || "").split(separator).each do |directory|
+    library_path.split(Process::PATH_DELIMITER).each do |directory|
+      next if directory.empty?
       candidate = File.join(directory, name)
-      next unless File.executable?(candidate)
+      next unless File.file?(candidate) && File::Info.executable?(candidate)
       output = IO::Memory.new
       Process.run(candidate, ["-version"], output: output, error: Process::Redirect::Close)
       return candidate if output.to_s.starts_with?(wanted)
