@@ -310,6 +310,19 @@ module SameTableReadsDifferentialFixture
       keyless + ["INSERT INTO p VALUES (3, 30, 1, 9, 8) ON CONFLICT(k) DO UPDATE SET k = excluded.k ON CONFLICT(id) DO UPDATE SET parent = 77"] + finish)
     list << TriggerScenario.new("WITHOUT ROWID: the second clause's primary key upsert with a REPLACE index conflicting too: C checks and writes nothing",
       keyless + ["INSERT INTO p VALUES (3, 30, 1, 9, 2) ON CONFLICT(k) DO UPDATE SET k = excluded.k ON CONFLICT(id) DO UPDATE SET parent = 77"] + finish)
+    # C ignores a second clause naming a key an earlier clause named
+    # (bUsed in sqlite3GenerateConstraintChecks): the first clause's
+    # DO UPDATE is the one coded and run.
+    list << TriggerScenario.new("a duplicate ON CONFLICT target on an index: C runs the first clause's DO UPDATE",
+      plain + ["INSERT INTO p VALUES (5, 1, 2) ON CONFLICT(u) DO UPDATE SET parent = 1 ON CONFLICT(u) DO UPDATE SET parent = 77"] + finish)
+    list << TriggerScenario.new("a duplicate ON CONFLICT target on the rowid: C runs the first clause's DO UPDATE",
+      plain + ["INSERT INTO p VALUES (2, 1, 9) ON CONFLICT(id) DO UPDATE SET parent = 77 ON CONFLICT(id) DO UPDATE SET parent = 1"] + finish)
+    list << TriggerScenario.new("WITHOUT ROWID: the primary key named by two clauses after another index: C checks the first DO UPDATE",
+      keyless + ["INSERT INTO p VALUES (3, 30, 1, 9, 8) ON CONFLICT(k) DO UPDATE SET k = excluded.k ON CONFLICT(id) DO UPDATE SET parent = 77 " \
+                 "ON CONFLICT(id) DO UPDATE SET parent = 1"] + finish)
+    list << TriggerScenario.new("WITHOUT ROWID: a duplicate index target before the primary key: C checks the primary key's DO UPDATE",
+      keyless + ["INSERT INTO p VALUES (3, 30, 1, 9, 8) ON CONFLICT(k) DO UPDATE SET k = excluded.k ON CONFLICT(k) DO NOTHING " \
+                 "ON CONFLICT(id) DO UPDATE SET parent = 77"] + finish)
     list << TriggerScenario.new("an upsert's DO UPDATE coded after the REPLACE delete: its own check follows the action's UPDATE trigger",
       plain + [
         "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{deletes}; END",
