@@ -117,6 +117,26 @@ module Grant::SQLiteEngine::Query
       @list_of_clauses.find(&.targets_rowid?) || @list_of_clauses.find(&.untargeted?)
     end
 
+    # The order sqlite3GenerateConstraintChecks checks *table*'s unique
+    # keys in with this upsert (its IndexListTerm iterator): each key a
+    # clause targets, in clause order, once, up to the first clause without
+    # a target, then the rest in the table's order. nil stands for a WITHOUT
+    # ROWID table's PRIMARY KEY, an index like any other there; a rowid
+    # table's INTEGER PRIMARY KEY is checked before every index instead.
+    def list_of_rules_in_check_order(table : WriteTable) : Array(IndexRule?)
+      targeted = [] of IndexRule?
+      @list_of_clauses.each do |clause|
+        break if clause.untargeted?
+        if clause.targets_rowid?
+          next unless table.without_rowid?
+          targeted << nil unless targeted.includes?(nil)
+        elsif rule = clause.index_rule
+          targeted << rule unless targeted.includes?(rule)
+        end
+      end
+      targeted + table.list_of_rules_in_check_order.reject { |rule| targeted.includes?(rule) }
+    end
+
     # sqlite3UpsertOfIndex for an index.
     def clause_for(rule : IndexRule) : UpsertClause?
       @list_of_clauses.find(&.index_rule.same?(rule)) || @list_of_clauses.find(&.untargeted?)

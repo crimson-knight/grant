@@ -200,6 +200,7 @@ module Grant::SQLiteEngine::Query
         journal, _, in_rowid_order = update_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
+        run.top_plan = self
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
@@ -210,6 +211,10 @@ module Grant::SQLiteEngine::Query
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
       write_returning_rows(run, list_of_parameters, update_choices[2])
+    end
+
+    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
+      run.code_update_order(site, @table, @override, @assignments.list_of_positions, @list_of_changed_names, @codes_replace)
     end
 
     # The statement journal and whether rows go in rowid order.
@@ -263,7 +268,7 @@ module Grant::SQLiteEngine::Query
       # One frame for the run: an uncorrelated subquery of the SET list is
       # computed once, as C's OP_Once does.
       frame = program.try(&.frame_for_run(list_of_parameters))
-      unchecked = @codes_replace ? run.unchecked_after_replace(@table) : nil
+      unchecked = run.unchecked_new_parent(@table)
       targets.each do |rowid, snapshot, values|
         old = rowid ? @table.database.row_at(@table.layout, rowid, scratch.old_row) : @table.database.row_with_key_of(@table.layout, snapshot)
         next unless old
@@ -330,6 +335,7 @@ module Grant::SQLiteEngine::Query
         journal, _, in_rowid_order = delete_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
+        run.top_plan = self
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
@@ -340,6 +346,10 @@ module Grant::SQLiteEngine::Query
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
       write_returning_rows(run, list_of_parameters, delete_choices[2])
+    end
+
+    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
+      run.code_delete_order(@table)
     end
 
     # The statement journal and whether rows go in rowid order.

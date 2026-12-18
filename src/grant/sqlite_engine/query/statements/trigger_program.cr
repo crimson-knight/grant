@@ -209,9 +209,12 @@ module Grant::SQLiteEngine::Query
     getter? running = false
     getter new_row : TriggerRow
     getter old_row : TriggerRow
+    # The conflict policy the program was compiled for.
+    getter override : ConflictAction = ConflictAction::Default
+    # The body's statements, in order.
+    getter list_of_steps = [] of StatementPlan
 
     @when : RowProgram? = nil
-    @list_of_steps = [] of StatementPlan
 
     # No parameters reach a trigger body ("trigger cannot use variables").
     NO_PARAMETERS = [] of Value
@@ -224,6 +227,7 @@ module Grant::SQLiteEngine::Query
     # The body's ON CONFLICT: the firing statement's when it gave one,
     # else each step's own (codeTriggerProgram's eOrconf).
     def compile(session : Session, override : ConflictAction) : Nil
+      @override = override
       event = @trigger.event
       scope = TriggerScope.new(event.delete? ? nil : @new_row, event.insert? ? nil : @old_row)
       session.with_trigger_scope(scope) do
@@ -290,8 +294,10 @@ module Grant::SQLiteEngine::Query
           value = condition.evaluate(NO_PARAMETERS).try(&.[0]?)
           return unless ValueSemantics.truth(value) == true
         end
-        @list_of_steps.each do |step|
-          step.write_rows(run, NO_PARAMETERS)
+        @list_of_steps.each_with_index do |step, index|
+          run.with_check_site(WriteRun.trigger_site(@trigger, @override, index.to_u32)) do
+            step.write_rows(run, NO_PARAMETERS)
+          end
           run.finish_trigger_step unless step.is_a?(SelectStepPlan)
         end
       ensure
