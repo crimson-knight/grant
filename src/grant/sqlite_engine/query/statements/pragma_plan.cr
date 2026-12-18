@@ -22,7 +22,6 @@ module Grant::SQLiteEngine::Query
       "query_only"                => {0_i64, "query_only"},
       "reverse_unordered_selects" => {0_i64, "reverse_unordered_selects"},
       "trusted_schema"            => {1_i64, "trusted_schema"},
-      "max_page_count"            => {4294967294_i64, "max_page_count"},
       "threads"                   => {0_i64, "threads"},
       "writable_schema"           => {0_i64, "writable_schema"},
     }
@@ -32,7 +31,7 @@ module Grant::SQLiteEngine::Query
       page_size page_count freelist_count encoding]
 
     # PRAGMAs whose setting returns the new value as a row.
-    SETTING_RETURNS_ROW = %w[busy_timeout wal_autocheckpoint mmap_size max_page_count threads]
+    SETTING_RETURNS_ROW = %w[busy_timeout wal_autocheckpoint mmap_size threads]
 
     def initialize(@session : Session, @statement : SQL::Pragma)
       if schema = @statement.schema
@@ -46,6 +45,7 @@ module Grant::SQLiteEngine::Query
                                 Catalog.function_columns("pragma_#{name}")
                               when "database_list"                  then %w[seq name file]
                               when "secure_delete"                  then %w[secure_delete]
+                              when "max_page_count"                 then %w[max_page_count]
                               when "table_list"                     then Catalog.function_columns("pragma_table_list")
                               when "integrity_check", "quick_check" then [name]
                               when "busy_timeout"                   then %w[timeout]
@@ -92,6 +92,8 @@ module Grant::SQLiteEngine::Query
         [[@session.busy_timeout.to_i64] of Value]
       when "secure_delete"
         secure_delete(value)
+      when "max_page_count"
+        max_page_count(value)
       when "cache_spill"
         cache_spill(value)
       when "journal_mode"
@@ -170,6 +172,36 @@ module Grant::SQLiteEngine::Query
     def self.secure_delete_mode(text : String) : SecureDelete
       return SecureDelete::Fast if text.compare("fast", case_insensitive: true) == 0
       PragmaValue.boolean(text, false) ? SecureDelete::On : SecureDelete::Off
+    end
+
+    # PRAGMA max_page_count (PragTyp_PAGE_COUNT): a value
+    # sqlite3DecOrHexToI64 reads whole, clamped to 0 through 4294967294,
+    # sets the limit of the named database's pager; anything else reads
+    # it. Either way the row is the limit in force. Naming `temp` opens the
+    # temp database first, as C's sqlite3CodeVerifySchema does, so a limit
+    # set before the first temp table holds.
+    private def max_page_count(value : String?) : Array(Array(Value))
+      requested = value ? PragmaPlan.page_limit(value) : 0_u32
+      schema = @statement.schema
+      database = schema ? @session.database_named(schema.value) : @session.database
+      return [] of Array(Value) unless database
+      [[database.pager.max_page_count(requested).to_i64] of Value]
+    end
+
+    # sqlite3DecOrHexToI64 of *text* for PRAGMA max_page_count: decimal with
+    # an optional sign and surrounding spaces, or 0x and up to 16 hex digits
+    # after any leading zeros (which may wrap negative), clamped to 0
+    # through 4294967294; 0 when the text is not wholly such a number.
+    def self.page_limit(text : String) : UInt32
+      number = if text.size > 2 && text[0] == '0' && text[1].in?('x', 'X')
+                 digits = text[2..].lstrip('0')
+                 hex = digits.size <= 16 && digits.each_char.all?(&.hex?)
+                 hex && !digits.empty? ? digits.to_u64(16).to_i64! : 0_i64
+               else
+                 text.to_i64?(whitespace: true) || 0_i64
+               end
+      return 0_u32 if number <= 0
+      Math.min(number, Limits::MAX_PAGE_NUMBER.to_i64).to_u32
     end
 
     # PRAGMA cache_spill (pragma.c, PragTyp_CACHE_SPILL): read, the spill

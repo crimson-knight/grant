@@ -104,6 +104,14 @@ module Grant::SQLiteEngine
     end
   end
 
+  # Raised when a write needs a page past the database's PRAGMA
+  # max_page_count (SQLITE_FULL from sqlite3PagerGet).
+  class DatabaseFull < Error
+    def initialize(message : String = "database or disk is full")
+      super(message)
+    end
+  end
+
   # Raised by `create_table` and `create_index` when the name is taken, and
   # by schema writes that name reserved or missing objects.
   class SchemaError < Error
