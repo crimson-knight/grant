@@ -106,7 +106,8 @@ module Grant::SQLiteEngine::Query
     # of its columns that are table columns, as collationMatch reads them
     # (aiColumn >= 0): the rowid and expression columns are left out. A
     # WITHOUT ROWID table's primary key is one of them, though it has no
-    # sqlite_schema row.
+    # sqlite_schema row: its key columns, then the table's other stored
+    # columns as BINARY.
     private def collations_of_indexes(table : TableInfo) : Array(Array(SQLiteEngine::Collation))
       list = table.list_of_indexes.map do |layout|
         keys = layout.comparator.list_of_key_columns
@@ -120,7 +121,15 @@ module Grant::SQLiteEngine::Query
         collations
       end
       if table.without_rowid?
-        list << IndexLayout.primary_key_columns(table.definition).map { |(_, key)| key.collation }
+        # convertToWithoutRowidTable: the key columns, then every other
+        # column that is not VIRTUAL, as BINARY.
+        definition = table.definition
+        key = IndexLayout.primary_key_columns(definition)
+        collations = key.map { |(_, column)| column.collation }
+        definition.stored_column_order.each do |index|
+          collations << SQLiteEngine::Collation::Binary unless key.any? { |(position, _)| position == index }
+        end
+        list << collations
       end
       list
     end
