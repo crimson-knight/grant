@@ -9,25 +9,6 @@ module Grant::SQLiteEngine::Query
   # last one recorded is the one reported. A failure inside a program C
   # codes for an ON DELETE or ON UPDATE action counts only when nothing
   # failed before it (transferParseError).
-  # One program sqlite3GenerateConstraintChecks codes for an INSERT's
-  # constraint: an upsert DO UPDATE assigning *list_of_changed*, or the
-  # REPLACE delete of the conflicting row.
-  record ConflictProgram, kind : ConflictProgram::Kind, list_of_changed : Array(Int32) do
-    enum Kind : UInt8
-      UpsertUpdate
-      ReplaceDelete
-    end
-
-    # The REPLACE delete, which assigns no column.
-    def self.replace_delete : ConflictProgram
-      new(Kind::ReplaceDelete, [] of Int32)
-    end
-
-    def self.upsert_update(list_of_changed : Array(Int32)) : ConflictProgram
-      new(Kind::UpsertUpdate, list_of_changed)
-    end
-  end
-
   class ForeignKeyPreparation
     # A statement's own foreign key work, as `check` gives it to its block.
     getter list_of_messages = [] of String

@@ -70,6 +70,17 @@ module ForeignKeyPreparationFixture
         "REPLACE INTO p(b) VALUES (9)",
         "SELECT * FROM p",
       ] + FINISH)
+    list << TriggerScenario.new("an upsert DO UPDATE's program is prepared: its ON UPDATE CASCADE codes the child's UPDATE, which locates the grandchild's key",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a INTEGER PRIMARY KEY, b UNIQUE)",
+        "CREATE TABLE c(x REFERENCES p(b) ON UPDATE CASCADE)",
+        "CREATE TABLE gc(w REFERENCES c(x))",
+        "INSERT INTO p VALUES (1, 1)",
+        "INSERT INTO p VALUES (2, 2) ON CONFLICT(a) DO UPDATE SET b = 5",
+        "INSERT INTO p VALUES (3, 3) ON CONFLICT(a) DO NOTHING",
+        "SELECT * FROM p ORDER BY a",
+      ] + FINISH)
     list << TriggerScenario.new("a trigger body's single-row INSERT into the parent is refused with the statement that fires it",
       MISMATCH + [
         "CREATE TABLE t(v)",
