@@ -98,6 +98,8 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new(error.message || "database disk image is malformed", 11)
       rescue ReadOnlyDatabase
         raise SQLError.new("attempt to write a readonly database", 8)
+      rescue DatabaseFull
+        raise SQLError.new("database or disk is full", 13)
       rescue error : Error
         raise SQLError.new(error.message || "SQL logic error")
       end

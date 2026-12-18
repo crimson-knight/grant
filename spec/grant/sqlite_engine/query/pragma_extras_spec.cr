@@ -5,6 +5,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../../support/sqlite_engine/reference_library"
 
 # Runs PRAGMAs through Grant's engine and libsqlite3 on the same schema
 # and rows, and compares result code, column names and rows.
@@ -114,8 +115,16 @@ describe "Grant::SQLiteEngine PRAGMAs of milestone G6" do
 
   it "reads the single-value PRAGMAs as tables" do
     # secure_delete's default is a build option (SQLITE_SECURE_DELETE): the
-    # pinned 3.51.0 reference reads 0, Debian and Ubuntu builds read 1.
-    list_of_names = PragmaExtrasNames.list_of_table_valued.reject { |name| name == "pragma_secure_delete" }
+    # pinned 3.51.0 reference reads 0, Debian and Ubuntu builds read 1. The
+    # engine takes cache_size's and checkpoint_fullfsync's defaults from the
+    # library its platform ships (cache_spill_pragma_spec.cr and
+    # durability_pragmas_spec.cr check them).
+    list_of_platform_defaults = {"pragma_secure_delete", "pragma_cache_size", "pragma_checkpoint_fullfsync"}
+    # legacy_alter_table and max_page_count are build options too (macOS's
+    # build reads 1 and 1073741823); the engine reads what the reference
+    # build reads.
+    list_of_build_options = SQLiteEngineReferenceLibrary.linked? ? [] of String : ["pragma_legacy_alter_table", "pragma_max_page_count"]
+    list_of_names = PragmaExtrasNames.list_of_table_valued.reject { |name| list_of_platform_defaults.includes?(name) || list_of_build_options.includes?(name) }
     list_of_queries = list_of_names.map { |name| "SELECT * FROM #{name}" }
     list_of_queries << "SELECT user_version, page_size FROM pragma_user_version, pragma_page_size()"
     list_of_queries << "SELECT * FROM pragma_foreign_key_check('posts')"

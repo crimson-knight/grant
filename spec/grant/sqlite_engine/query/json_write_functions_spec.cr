@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/query_oracle"
 
 # The JSON functions that build and edit JSON, compared with C SQLite
@@ -152,9 +153,8 @@ describe "Grant::SQLiteEngine::Query JSON functions that build and edit JSON" do
   # plain values, so json_array((SELECT json('[1]'))) holds a string.
   pending "carries the JSON subtype out of a scalar subquery"
 
-  library_version = SQLiteSQLOracle.version.split(" ").first
-  if library_version.split(".").map(&.to_i) < [3, 51, 0]
-    pending "matches C SQLite 3.51.0 on every statement (the linked libsqlite3 is #{library_version})"
+  unless SQLiteEngineReferenceLibrary.linked?
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on every statement")
     next
   end
 

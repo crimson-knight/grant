@@ -16,7 +16,10 @@ module Grant::SQLiteEngine
     getter usable_size : Int32
     getter header_offset : Int32
 
-    def initialize(@data : Bytes, @number : UInt32, @usable_size : Int32)
+    # *fast_secure* is BTS_FAST_SECURE (PRAGMA secure_delete 1 or FAST):
+    # the bytes of a removed cell, and the body of a page emptied by
+    # `#zero_page`, are zeroed.
+    def initialize(@data : Bytes, @number : UInt32, @usable_size : Int32, @fast_secure : Bool = false)
       @header_offset = @number == 1 ? DatabaseHeader::SIZE : 0
     end
 
@@ -194,16 +197,17 @@ module Grant::SQLiteEngine
       space = Math.max(MIN_CELL_SPACE, PageEditor.cell_content_size(@data, offset, page_type, @usable_size, @number))
       count = cell_count
       pointers = pointer_array_offset
+      # dropCell: the cell's space goes back to the page first (and is
+      # zeroed under secure_delete), even when it is the last cell.
+      free_space_at(offset, space)
       (@data + pointers + index * 2).move_from((@data + pointers + index * 2 + 2).to_unsafe, (count - index - 1) * 2) if index < count - 1
       put_u16(@header_offset + 3, count - 1)
       if count == 1
-        # dropCell: an emptied page starts over with one free gap.
+        # An emptied page starts over with one free gap.
         put_u16(@header_offset + 1, 0)
         @data[@header_offset + 7] = 0_u8
         set_content_start(@usable_size)
-        return
       end
-      free_space_at(offset, space)
     end
 
     # defragmentPage: packs every cell at the end of the page in cell
@@ -305,8 +309,9 @@ module Grant::SQLiteEngine
 
     # zeroPage: an empty page of *page_type*. Only the header fields
     # change; the rest of the page keeps its bytes, as C leaves them when
-    # secure_delete is off.
+    # secure_delete is off, and is zeroed from the header on when it is on.
     def zero_page(page_type : PageType) : Nil
+      (@data + @header_offset).to_unsafe.clear(@usable_size - @header_offset) if @fast_secure
       @data[@header_offset] = page_type.value
       (@data + @header_offset + 1).to_unsafe.clear(4)
       @data[@header_offset + 7] = 0_u8
@@ -549,6 +554,9 @@ module Grant::SQLiteEngine
         end
       end
       @data[@header_offset + 7] = (@data[@header_offset + 7].to_i32 - fragments).clamp(0, 255).to_u8
+      # secure_delete: the whole merged span is zeroed before its freeblock
+      # header is written.
+      (@data + start).to_unsafe.clear(finish - start) if @fast_secure
       # Compared with the raw field, as freeSpace does (0 on a 65,536-byte
       # page, where the span always becomes a freeblock).
       if start <= u16(@header_offset + 5)

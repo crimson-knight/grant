@@ -21,6 +21,9 @@ class SQLiteEngineCountingFileSystem < Grant::SQLiteEngine::FileSystem
   # The offset of every read of the database file (not the journal or
   # WAL).
   getter list_of_database_read_offsets = [] of Int64
+  # The offset of every write to the database file (not the journal or
+  # WAL).
+  getter list_of_database_write_offsets = [] of Int64
   # The label the next syncs are recorded under.
   property phase = "open"
 
@@ -71,6 +74,7 @@ class SQLiteEngineCountingFileSystem < Grant::SQLiteEngine::FileSystem
     end
 
     def write_at(offset : Int64, bytes_to_write : Bytes) : Nil
+      @file_system.list_of_database_write_offsets << offset if @kind.database?
       @file.write_at(offset, bytes_to_write)
     end
 

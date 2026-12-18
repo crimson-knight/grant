@@ -104,6 +104,62 @@ describe "joins scope in ON and automatic aliasing" do
   end
 
   describe "association scope in the ON clause" do
+    it "keeps the actual scoped join used by an include filter on the same table" do
+      eager = W6jAuthor.eager_load(:published_posts)
+      relation = W6jAuthor.includes(:posts).merge(eager).where("w6j_posts.title", :eq, "ann live")
+      control = W6jAuthor.left_joins(:published_posts).distinct.where("w6j_posts.title", :eq, "ann live")
+      relation.join_clauses.should eq(control.join_clauses)
+      relation.select.map(&.name).should eq(["ann"])
+      relation.join_clauses.should eq(control.join_clauses)
+      restored = relation.unscope(:eager_load)
+      restored.to_sql.should eq(control.to_sql)
+      restored.count.should eq(1_i64)
+      rows = restored.select
+      rows.map(&.name).should eq(["ann"])
+      rows.first.association_loaded?(:posts).should be_true
+      rows.first.posts.map(&.title).should eq(["ann live"])
+      eager.unscope(:eager_load).join_clauses.should be_empty
+    end
+
+    it "keeps the earlier through hop a filtered include's join depends on" do
+      eager = W6jAuthor.eager_load(:approved_post_comments)
+      relation = W6jAuthor.includes(:comments).merge(eager).where("w6j_comments.body", :eq, "on live, approved")
+      control = W6jAuthor.left_joins(:approved_post_comments).distinct.where("w6j_comments.body", :eq, "on live, approved")
+      relation.join_clauses.should eq(control.join_clauses)
+      relation.join_clauses.size.should eq(2)
+      relation.select.map(&.name).should eq(["ann"])
+      relation.join_clauses.should eq(control.join_clauses)
+      restored = relation.unscope(:eager_load)
+      restored.join_clauses.should eq(control.join_clauses)
+      restored.to_sql.should eq(control.to_sql)
+      restored.count.should eq(1_i64)
+      restored.select.map(&.name).should eq(["ann"])
+      control.select.map(&.name).should eq(["ann"])
+      missing = W6jAuthor.includes(:comments).merge(eager).where("w6j_comments.body", :eq, "no such body")
+      missing.select.should be_empty
+      missing.unscope(:eager_load).count.should eq(0_i64)
+      eager.unscope(:eager_load).join_clauses.should be_empty
+      eager.join_clauses.size.should eq(2)
+    end
+
+    it "reuses both through joins in either request and merge order" do
+      explicit = W6jPost.left_joins(:tags)
+      eager = W6jPost.eager_load(:tags)
+      control = explicit.where("w6j_tags.label", :eq, "ruby").order(:id)
+      list_of_relations = [eager.left_joins(:tags), explicit.eager_load(:tags),
+                           eager.merge(explicit), explicit.merge(eager),
+                           W6jPost.all.merge(eager).left_joins(:tags)]
+      list_of_relations.each do |relation|
+        relation.join_clauses.should eq(explicit.join_clauses)
+        relation.join_clauses.size.should eq(2)
+        restored = relation.where("w6j_tags.label", :eq, "ruby").order(:id).unscope(:eager_load)
+        restored.to_sql.should eq(control.to_sql)
+        restored.select.map(&.title).should eq(["ann live", "ann draft"])
+      end
+      eager.unscope(:eager_load).join_clauses.should be_empty
+      control.select.map(&.title).should eq(["ann live", "ann draft"])
+    end
+
     it "keeps only rows that match the scope with an inner join" do
       names(W6jAuthor.joins(:published_posts)).should eq(["ann"])
       names(W6jAuthor.joins(:posts)).should eq(["ann", "ann", "bob"])

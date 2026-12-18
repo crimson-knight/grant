@@ -127,6 +127,8 @@ module Grant::SQLiteEngine::Query
                    end
                  end
       DurabilityPragmas.share_with(self, database.pager)
+      # attachFunc gives the new database main's secure_delete mode.
+      database.pager.secure_delete = @database.pager.secure_delete
       join_one_write(database) if @database.pager.in_write_transaction?
       @list_of_attached << {name, database}
       reset_schema

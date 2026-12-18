@@ -10,6 +10,37 @@
   the PRAGMA reads back 1 or 0. Plain `VACUUM` inside a transaction is now
   refused with `cannot VACUUM from within a transaction`, as in C.
 
+- #241: Grant's SQLite engine now enforces `PRAGMA secure_delete`, as C
+  SQLite does, byte for byte:
+  - `1` zeroes the bytes of every removed cell, the body of every emptied
+    page, and every page put on the freelist.
+  - `FAST` zeroes removed cells and emptied pages only.
+  - `0` zeroes none of them.
+  - Setting it without a schema reaches every attached database, a
+    database attached later takes main's mode, and each setting returns
+    C's row.
+  - Its value is read as C's sqlite3GetBoolean reads it: `'0x10'`, `1.5`
+    and `'1abc'` turn it on, and `'full'` and `-1` leave it off.
+  - The engine's default stays 0, as in upstream SQLite.
+  - The last cell of a page now goes back to the page's free space as C
+    does it.
+
+- #244: Grant's SQLite engine now enforces `PRAGMA max_page_count`, as C
+  SQLite does. A write that needs a page past the limit fails with
+  `database or disk is full` (code 13). That rolls back the statement when
+  C would give it a statement journal, and otherwise the whole transaction,
+  as in C. A limit below the current page count becomes the page count. The
+  value is read as C reads it (decimal or `0x` hex; anything else only
+  reads the limit), and a schema-qualified PRAGMA sets that database's
+  limit, `temp` included before its first table.
+
+- #232: on macOS, Grant's SQLite engine now starts each connection with
+  `PRAGMA checkpoint_fullfsync` on, as Apple's libsqlite3 does
+  (`DEFAULT_CKPTFULLFSYNC`). A checkpoint then flushes the database file
+  with `F_FULLFSYNC` before the WAL starts over. Elsewhere the default stays
+  off, as in upstream SQLite. To keep the old behavior on macOS, run
+  `PRAGMA checkpoint_fullfsync = OFF`.
+
 - #212 covers each chunked IN caller at the adapter's bind ceiling and one
   past it. `delete_all` over a text, UUID or other non-integer key list
   larger than the ceiling deletes again, one statement per partition, as it
