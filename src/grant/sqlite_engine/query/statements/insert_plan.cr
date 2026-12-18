@@ -104,10 +104,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # The programs sqlite3GenerateConstraintChecks codes for the
-    # constraints, in its order (`WriteRun#code_insert_order`): an upsert
-    # DO UPDATE's assigned positions, or nil for a REPLACE delete.
-    private def list_of_conflict_programs : Array(Array(Int32)?)
-      list = [] of Array(Int32)?
+    # constraints, in its order (`WriteRun#code_insert_order`).
+    private def list_of_conflict_programs : Array(ConflictProgram)
+      list = [] of ConflictProgram
       upsert = @upsert
       if gives_rowid? && !@table.without_rowid?
         add_conflict_program(list, @table.rowid_conflict, upsert.try(&.clause_for_rowid))
@@ -124,11 +123,11 @@ module Grant::SQLiteEngine::Query
       list
     end
 
-    private def add_conflict_program(list : Array(Array(Int32)?), conflict : ConflictAction, clause : UpsertClause?) : Nil
+    private def add_conflict_program(list : Array(ConflictProgram), conflict : ConflictAction, clause : UpsertClause?) : Nil
       if clause
-        list << clause.list_of_positions if clause.do_update?
+        list << ConflictProgram.upsert_update(clause.list_of_positions) if clause.do_update?
       elsif (@override.default? ? conflict : @override).replace?
-        list << nil
+        list << ConflictProgram.replace_delete
       end
     end
 

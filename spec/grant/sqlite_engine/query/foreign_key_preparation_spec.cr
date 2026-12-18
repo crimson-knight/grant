@@ -83,14 +83,14 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
   describe "#insert" do
     it "skips the parent side of an immediate key for a single-row INSERT" do
       ForeignKeyPreparationSpecFixture.messages do |preparation, session|
-        preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [] of Array(Int32)?)
+        preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [] of Grant::SQLiteEngine::Query::ConflictProgram)
       end.should eq([] of String)
     end
 
     context "at the boundary: an upsert DO UPDATE of a column no key names" do
       it "records nothing" do
         ForeignKeyPreparationSpecFixture.messages do |preparation, session|
-          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [[2]] of Array(Int32)?)
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [Grant::SQLiteEngine::Query::ConflictProgram.upsert_update([2])])
         end.should eq([] of String)
       end
     end
@@ -98,7 +98,7 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
     context "just past the boundary: a multi-row INSERT" do
       it "records the mismatch" do
         ForeignKeyPreparationSpecFixture.messages do |preparation, session|
-          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), true, [] of Array(Int32)?)
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), true, [] of Grant::SQLiteEngine::Query::ConflictProgram)
         end.should eq([ForeignKeyPreparationSpecFixture::MISMATCH])
       end
 
@@ -118,8 +118,8 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
       end.should eq([ForeignKeyPreparationSpecFixture::MISMATCH, ForeignKeyPreparationSpecFixture::MISMATCH, ForeignKeyPreparationSpecFixture::MISMATCH])
     end
 
-    context "at the boundary: the SET list assigns the rowid alias only" do
-      it "locates only the keys naming it" do
+    context "at the boundary: the SET list assigns the rowid alias only, which k's key names" do
+      it "locates every key naming the table (sqlite3FkOldmask), so c's mismatch is recorded once" do
         ForeignKeyPreparationSpecFixture.messages do |preparation, session|
           preparation.update(ForeignKeyPreparationSpecFixture.table(session, "p"), [0], false)
         end.should eq([ForeignKeyPreparationSpecFixture::MISMATCH])

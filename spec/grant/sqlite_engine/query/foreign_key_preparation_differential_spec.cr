@@ -28,9 +28,14 @@ module ForeignKeyPreparationFixture
         "UPDATE p SET d = 4 WHERE a = 30",
         "SELECT * FROM p",
       ] + FINISH)
-    list << TriggerScenario.new("just past the boundary: a two-row INSERT into the parent is refused",
+    list << TriggerScenario.new("just past the boundary: a two-row INSERT into the parent is refused while it is prepared",
       MISMATCH + [
+        # changes() is 2 before the refused INSERTs: C refuses each while
+        # preparing it, so the count stays.
+        "CREATE TABLE q(a)",
+        "INSERT INTO q VALUES (1), (2)",
         "INSERT INTO p VALUES (1, 2, 3), (2, 3, 4)",
+        "SELECT changes()",
         "INSERT INTO p SELECT 5, 6, 7",
         "SELECT * FROM p",
       ] + FINISH)
@@ -80,9 +85,14 @@ module ForeignKeyPreparationFixture
         "DELETE FROM c0 WHERE 0",
         "UPDATE c0 SET x = 1 WHERE 0",
       ] + FINISH)
-    list << TriggerScenario.new("the newest of two keys is located first, and the older one's mismatch is reported",
+    list << TriggerScenario.new("the newest of two keys without a parent key is located first, and its mismatch is reported",
       [
         "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a, b)",
+        "CREATE TABLE q(a, b)",
+        "CREATE TABLE c(x REFERENCES p(a), y REFERENCES q(b))",
+        "INSERT INTO c VALUES (1, 1)",
+        "DELETE FROM c WHERE 0",
         "CREATE TABLE p2(k, l, PRIMARY KEY(k))",
         "CREATE TABLE c5(w, FOREIGN KEY(w) REFERENCES p2(l), FOREIGN KEY(w) REFERENCES p2(k))",
         "INSERT INTO c5 VALUES (1)",

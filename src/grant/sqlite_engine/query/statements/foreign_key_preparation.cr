@@ -9,6 +9,25 @@ module Grant::SQLiteEngine::Query
   # last one recorded is the one reported. A failure inside a program C
   # codes for an ON DELETE or ON UPDATE action counts only when nothing
   # failed before it (transferParseError).
+  # One program sqlite3GenerateConstraintChecks codes for an INSERT's
+  # constraint: an upsert DO UPDATE assigning *list_of_changed*, or the
+  # REPLACE delete of the conflicting row.
+  record ConflictProgram, kind : ConflictProgram::Kind, list_of_changed : Array(Int32) do
+    enum Kind : UInt8
+      UpsertUpdate
+      ReplaceDelete
+    end
+
+    # The REPLACE delete, which assigns no column.
+    def self.replace_delete : ConflictProgram
+      new(Kind::ReplaceDelete, [] of Int32)
+    end
+
+    def self.upsert_update(list_of_changed : Array(Int32)) : ConflictProgram
+      new(Kind::UpsertUpdate, list_of_changed)
+    end
+  end
+
   class ForeignKeyPreparation
     # A statement's own foreign key work, as `check` gives it to its block.
     getter list_of_messages = [] of String
@@ -18,8 +37,8 @@ module Grant::SQLiteEngine::Query
     @coded : Set({String, String, Array(Int32), Bool})
 
     # Raises C's error for the foreign key work the block records, when
-    # PRAGMA foreign_keys is on; *in_trigger* tells a statement of a
-    # trigger body, where no single-row INSERT skips its parent side.
+    # PRAGMA foreign_keys is on. The preparation is a trigger body's when
+    # the session is compiling a trigger program (`Session#trigger_compilation`).
     def self.check(session : Session, & : ForeignKeyPreparation ->) : Nil
       return unless session.foreign_keys?
       preparation = new(session, !session.trigger_compilation.nil?)
@@ -28,22 +47,23 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new(message) if message
     end
 
+    # *in_trigger* tells a statement of a trigger body, where no single-row
+    # INSERT skips its parent side; *coded* is shared with the programs an
+    # action codes.
     def initialize(@session : Session, @in_trigger : Bool,
                    @coded = Set({String, String, Array(Int32), Bool}).new)
       @run = WriteRun.new(@session, [] of Value)
     end
 
     # sqlite3Insert: the programs of the constraint checks, in their order
-    # (*list_of_conflict_programs*: an upsert DO UPDATE's assigned
-    # positions, or nil for a REPLACE delete), then the row's own check. A
-    # single-row INSERT (not isMultiWrite) at the top level skips the
-    # parent side of an immediate key.
-    def insert(table : WriteTable, multi_write : Bool, list_of_conflict_programs : Array(Array(Int32)?)) : Nil
-      list_of_conflict_programs.each do |list_of_changed|
-        if list_of_changed
-          update(table, list_of_changed, codes_replace: false)
-        else
-          delete(table)
+    # (*list_of_conflict_programs*), then the row's own check. A single-row
+    # INSERT (not isMultiWrite) at the top level skips the parent side of
+    # an immediate key.
+    def insert(table : WriteTable, multi_write : Bool, list_of_conflict_programs : Array(ConflictProgram)) : Nil
+      list_of_conflict_programs.each do |program|
+        case program.kind
+        in .upsert_update?  then update(table, program.list_of_changed, codes_replace: false)
+        in .replace_delete? then delete(table)
         end
       end
       record(check_row(table, nil, single_row_insert: !multi_write && !@in_trigger))
