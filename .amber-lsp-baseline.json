@@ -1330,7 +1330,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/statements/update_plan.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 4,
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/statements/vacuum_into_plan.cr": {

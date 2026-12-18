@@ -189,12 +189,18 @@ module Grant::SQLiteEngine::Query
       # A loop among the generated columns fails the statement when it is
       # prepared, whatever rows it would write.
       @table.list_of_generated_in_order(@session)
+      @codes_replace = StatementJournal.update_codes_replace?(@session, @table, statement, @override, @assignments.list_of_positions)
+      prepare_foreign_keys(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Update, @list_of_changed_names, @override)
-      @codes_replace = StatementJournal.update_codes_replace?(@session, @table, statement, @override, @assignments.list_of_positions)
+    end
+
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+      preparation.update(@table, @assignments.list_of_positions, @codes_replace)
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
       @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = update_choices
@@ -325,11 +331,17 @@ module Grant::SQLiteEngine::Query
         @returning = program
         @list_of_column_names = program.list_of_column_names
       end
+      prepare_foreign_keys(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Delete, nil, ConflictAction::Default)
     end
 
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+      preparation.delete(@table)
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
       @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = delete_choices

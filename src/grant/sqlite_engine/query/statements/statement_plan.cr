@@ -32,6 +32,27 @@ module Grant::SQLiteEngine::Query
     @journal_choices : Tuple(Bool, Bool, Bool)? = nil
     @journal_choices_foreign_keys = false
 
+    # The PRAGMA foreign_keys and defer_foreign_keys settings the plan's
+    # foreign key preparation last passed for. C expires a statement when
+    # either changes and prepares it again before it runs, so `run`
+    # repeats the preparation for new settings.
+    @foreign_key_settings : Tuple(Bool, Bool)? = nil
+
+    # Runs the plan's foreign key preparation (`ForeignKeyPreparation`)
+    # unless it passed already for the session's settings; raises C's
+    # "foreign key mismatch" or "no such table" error.
+    def prepare_foreign_keys(session : Session) : Nil
+      settings = {session.foreign_keys?, session.defer_foreign_keys?}
+      return if settings == @foreign_key_settings
+      ForeignKeyPreparation.check(session) { |preparation| prepare_foreign_keys_with(preparation) }
+      @foreign_key_settings = settings
+    end
+
+    # The plan's foreign key work, as C codes it; a plan that writes no
+    # table records none.
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+    end
+
     protected def journal_choices(foreign_keys : Bool, & : -> Tuple(Bool, Bool, Bool)) : Tuple(Bool, Bool, Bool)
       choices = @journal_choices
       return choices if choices && @journal_choices_foreign_keys == foreign_keys
