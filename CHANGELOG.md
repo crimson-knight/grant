@@ -5,7 +5,11 @@
 - #243: Grant's SQLite engine now enforces `PRAGMA case_sensitive_like`, as
   C SQLite does. While it is on, LIKE and `like()` compare ASCII letters by
   case, including the indexed prefix scan; GLOB is unchanged. Reading the
-  PRAGMA now returns no rows, as in C (it is set-only).
+  PRAGMA now returns no rows, as in C (it is set-only). Its value is read
+  as C's sqlite3GetBoolean reads it. Once it has been set to any value,
+  LIKE and `like()` count as non-deterministic for the rest of the
+  connection, so generated columns, index expressions and partial-index
+  WHERE clauses that use them are refused with C's messages.
 
 - #242: Grant's SQLite engine now enforces `PRAGMA query_only`, as C SQLite
   does. While it is on, a statement C codes as a write fails with
