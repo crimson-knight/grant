@@ -139,7 +139,7 @@ module Grant::SQLiteEngine::Query
       when "encoding"
         [["UTF-8"] of Value]
       when "integrity_check", "quick_check"
-        IntegrityCheck.new(@session).rows
+        IntegrityCheck.new(@session, quick: name == "quick_check").rows
       when "foreign_key_check"
         ForeignKeyCheck.new(@session, value).rows
       else
@@ -334,9 +334,10 @@ module Grant::SQLiteEngine::Query
   # PRAGMA integrity_check: every table and index b-tree is read, each
   # row's whole entry (key and rowid) in every index of its table is
   # present, and an index without a WHERE holds no others (C counts the
-  # entries of a partial index nowhere).
+  # entries of a partial index nowhere). PRAGMA quick_check (*quick*,
+  # C's isQuick) skips the per-row lookup and keeps the entry count.
   class IntegrityCheck
-    def initialize(@session : Session)
+    def initialize(@session : Session, @quick : Bool = false)
     end
 
     def rows : Array(Array(Value))
@@ -354,6 +355,7 @@ module Grant::SQLiteEngine::Query
             table.list_of_index_layouts.each do |index|
               next unless run.index_includes?(table, index, row, rowid)
               counts[index.entry.object_name] += 1
+              next if @quick
               entry_values = run.index_entry(table, index, database.stored_values(table.definition, row), rowid)
               unless database.index_holds?(index, entry_values)
                 problems << "row #{rowid} missing from index #{index.entry.object_name}"

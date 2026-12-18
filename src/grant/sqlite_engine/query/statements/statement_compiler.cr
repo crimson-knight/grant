@@ -69,8 +69,9 @@ module Grant::SQLiteEngine::Query
       [] of Array(Value)
     end
 
-    # The indexes C would rebuild, in its order; raises C's error for a
-    # name it cannot resolve.
+    # The indexes C would rebuild, each table's newest first as C walks
+    # pTab->pIndex (so of two UNIQUE indexes that now collide, the newer
+    # one fails); raises C's error for a name it cannot resolve.
     private def list_of_rebuilds : Array(Rebuild)
       name = @statement.name
       return rebuilds_everywhere { true } unless name
@@ -124,12 +125,17 @@ module Grant::SQLiteEngine::Query
     end
 
     # reindexTable: the indexes of *table* whose column collations the
-    # block accepts.
+    # block accepts, newest first (sqlite3CreateIndex puts each new index
+    # at the head of pTab->pIndex), then a WITHOUT ROWID primary key.
     private def rebuilds_of(table : TableInfo, & : Array(SQLiteEngine::Collation) -> Bool) : Array(Rebuild)
       list = [] of Rebuild
-      collations_of_indexes(table).each_with_index do |collations, position|
-        next unless yield collations
-        list << {table, table.list_of_indexes[position]?.try(&.entry)}
+      list_of_collations = collations_of_indexes(table)
+      index_count = table.list_of_indexes.size
+      (index_count - 1).downto(0) do |position|
+        list << {table, table.list_of_indexes[position].entry.as(SchemaEntry?)} if yield list_of_collations[position]
+      end
+      list_of_collations[index_count..].each do |collations|
+        list << {table, nil.as(SchemaEntry?)} if yield collations
       end
       list
     end

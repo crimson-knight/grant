@@ -437,6 +437,16 @@ describe Grant::SQLiteEngine::Query::ReindexPlan do
         grant, _ = LikeReindex.outcomes(["REINDEX BINARY"])
         LikeReindex.integrity(grant).should end_with(%(["row 2 missing from index h1"]))
       end
+
+      it "rebuilds a table's newest index first, so of two UNIQUE indexes that now collide the newer one fails, as in C" do
+        setup = ["CREATE TABLE pair (a TEXT, b TEXT)", "INSERT INTO pair (a, b) VALUES ('Xy', 'Xy'), ('zz', 'zz')",
+                 "CREATE UNIQUE INDEX pair_older ON pair (a LIKE 'x%')", "CREATE UNIQUE INDEX pair_newer ON pair (b LIKE 'x%')",
+                 "PRAGMA case_sensitive_like = 1"]
+        grant, c = LikeDifferential.both(setup + ["REINDEX", "REINDEX pair"])
+        grant.should eq(c)
+        grant.last(2).should eq(["REINDEX => 19 UNIQUE constraint failed: index 'pair_newer' []",
+                                 "REINDEX pair => 19 UNIQUE constraint failed: index 'pair_newer' []"])
+      end
     end
 
     context "just past the boundary: a collation no index uses, and REINDEX under query_only" do
@@ -566,6 +576,79 @@ describe Grant::SQLiteEngine::Database do
         grant, c = LikeUniqueIndex.outcomes(["CREATE INDEX v ON q (a LIKE 'x%')", "PRAGMA case_sensitive_like = 1", "INSERT INTO q (a) VALUES ('Xz')"])
         grant.should eq(c)
         grant.last.should_not end_with(%(["ok"]))
+      end
+    end
+  end
+end
+
+# PRAGMA quick_check (C's isQuick) counts each index's entries and skips the
+# per-row lookup that integrity_check makes. A file C built and then
+# rewrote through writable_schema is checked by both engines.
+# Apple's library refuses the rewrite (defensive mode) and 3.45's
+# quick_check counts differently, so those rows run only against the
+# pinned build.
+private module QuickCheck
+  alias Engine = Grant::SQLite3::Engine
+
+  # Grant's outcomes and C's of *checks* on copies of one file C built
+  # with *setup*.
+  def self.on_file_built_by_c(setup : Array(String), checks : Array(String)) : {Array(String), Array(String)}
+    directory = File.tempname("quick-check")
+    Dir.mkdir_p(directory)
+    begin
+      built = File.join(directory, "built.db")
+      LikeDifferential.outcomes(Engine::LibSQLite3Engine.new, built, setup)
+      copy = File.join(directory, "copy.db")
+      FileUtils.cp(built, copy)
+      {LikeDifferential.outcomes(Engine::GrantEngine.new, built, checks), LikeDifferential.outcomes(Engine::LibSQLite3Engine.new, copy, checks)}
+    ensure
+      FileUtils.rm_rf(directory)
+    end
+  end
+
+  # An index on t (a) whose schema row C rewrote to name *rewritten*.
+  def self.rewritten(rows : String, index : String, rewritten : String) : Array(String)
+    ["CREATE TABLE t (a, b)", "INSERT INTO t VALUES #{rows}", index,
+     "PRAGMA writable_schema = 1", "UPDATE sqlite_schema SET sql = '#{rewritten}' WHERE name = 'i'"]
+  end
+
+  CHECKS = ["PRAGMA quick_check", "PRAGMA quick_check(t)", "PRAGMA integrity_check"]
+end
+
+describe Grant::SQLiteEngine::Query::IntegrityCheck do
+  describe ".new" do
+    it "runs quick_check without the per-row lookup, so an index built before the PRAGMA passes it, as in C" do
+      grant, c = LikeDifferential.both(["CREATE TABLE h (a TEXT)", "CREATE INDEX h1 ON h (a LIKE 'x%')", "INSERT INTO h VALUES ('xy'), ('Xy')",
+                                        "PRAGMA case_sensitive_like = 1", "PRAGMA quick_check", "INSERT INTO h VALUES ('Xz')",
+                                        "PRAGMA quick_check", "PRAGMA integrity_check"])
+      grant.should eq(c)
+      grant[4].should end_with(%(["ok"]))
+      grant[-2].should end_with(%(["ok"]))
+      grant.last.should end_with(%(["row 2 missing from index h1"]))
+    end
+
+    context "at the boundary: index keys that match another row's (keys swapped, and NULL keys swapped)" do
+      it "passes quick_check, which integrity_check fails, as in C" do
+        pending!(SQLiteEngineReferenceLibrary.pending_reason("a file C rewrote through writable_schema")) unless SQLiteEngineReferenceLibrary.linked?
+        [{"('x', 'y'), ('y', 'x')", "row 1 missing from index i"}, {"(NULL, 5), (5, NULL)", "row 1 missing from index i"}].each do |(rows, problem)|
+          grant, c = QuickCheck.on_file_built_by_c(QuickCheck.rewritten(rows, "CREATE INDEX i ON t (a)", "CREATE INDEX i ON t (b)"), QuickCheck::CHECKS)
+          grant.should eq(c)
+          grant[0].should end_with(%(["ok"]))
+          grant[1].should end_with(%(["ok"]))
+          grant[2].should contain(problem)
+        end
+      end
+    end
+
+    context "just past the boundary: an index holding fewer entries than its table has rows" do
+      it "fails quick_check with C's entry count message" do
+        pending!(SQLiteEngineReferenceLibrary.pending_reason("a file C rewrote through writable_schema")) unless SQLiteEngineReferenceLibrary.linked?
+        grant, c = QuickCheck.on_file_built_by_c(QuickCheck.rewritten("('x', 'y'), ('y', 'x')", "CREATE INDEX i ON t (a) WHERE a = 'x'", "CREATE INDEX i ON t (a)"),
+          QuickCheck::CHECKS)
+        # integrity_check lists the same problems in another order (#285).
+        grant.first(2).should eq(c.first(2))
+        grant[0].should_not end_with(%(["ok"]))
+        grant[0].should contain("wrong # of entries in index i")
       end
     end
   end
