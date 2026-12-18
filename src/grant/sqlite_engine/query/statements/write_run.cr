@@ -887,9 +887,20 @@ module Grant::SQLiteEngine::Query
       positions.any? { |position| list_of_changed.includes?(position) || (position == table.rowid_alias && list_of_changed.includes?(-1)) }
     end
 
+    # sqlite3FkRequired for an UPDATE: C checks a row's foreign keys (and
+    # deletes the old row before it checks the new one) only when the SET
+    # list assigns a child column of the table's own keys, or a parent
+    # column of a key naming the table. Otherwise not even a key of the
+    # table naming itself is checked.
+    private def update_checks_foreign_keys?(table : WriteTable, list_of_changed : Array(Int32)) : Bool
+      table.list_of_foreign_keys.any? { |rule| touches?(rule.list_of_child_positions, list_of_changed, table) } ||
+        referencing(table).any? { |_, _, parent_positions| touches?(parent_positions, list_of_changed, table) }
+    end
+
     # A child row was added: a missing parent is a violation.
     private def child_added(table : WriteTable, row : Array(Value), old_row : Array(Value)? = nil,
                             list_of_changed : Array(Int32)? = nil, unchecked : ForeignKeyRule? = nil) : Nil
+      return if list_of_changed && !update_checks_foreign_keys?(table, list_of_changed)
       table.list_of_foreign_keys.each do |rule|
         next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
         next if unchecked && WriteRun.same_rule?(rule, unchecked)
@@ -898,7 +909,9 @@ module Grant::SQLiteEngine::Query
         values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
         next if values.any?(Nil)
         next if lookup.self_reference?(row, values)
-        next if lookup.parent_exists?(values)
+        # sqlite3Update deletes the old row before it checks the new one, so
+        # the row being updated is never its own parent through the lookup.
+        next if lookup.parent_exists?(values) && !(old_row && lookup.names_updated_row?(values, old_row, row))
         if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && old_row.nil?
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
@@ -909,6 +922,7 @@ module Grant::SQLiteEngine::Query
     # A child row was removed: if it had no parent, a violation ends.
     private def child_removed(table : WriteTable, row : Array(Value), new_row : Array(Value)? = nil,
                               list_of_changed : Array(Int32)? = nil) : Nil
+      return if list_of_changed && !update_checks_foreign_keys?(table, list_of_changed)
       table.list_of_foreign_keys.each do |rule|
         next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
         lookup = parent_lookup(rule)
@@ -1268,6 +1282,24 @@ module Grant::SQLiteEngine::Query
         value = ValueSemantics.apply_affinity(values[0], ExpressionAffinity::Integer)
         return false unless value.is_a?(Int64)
         database.row_exists?(@parent.layout, value)
+      end
+    end
+
+    # Whether *values* address the row an UPDATE of the parent table itself
+    # is replacing (*old_row*, written as *new_row*), by a WITHOUT ROWID
+    # table's PRIMARY KEY. C deletes that row before it checks the new
+    # row's foreign keys, so its lookup does not find it there.
+    def names_updated_row?(values : Array(Value), old_row : Array(Value), new_row : Array(Value)) : Bool
+      return false unless @key.primary_key? && @rule.parent_table.compare(@rule.child_table, case_insensitive: true) == 0
+      comparator = @parent.layout.comparator
+      return false unless comparator
+      key = key_values(values)
+      probe = Array(Value).new(@parent.list_of_columns.size, nil)
+      @list_of_parent_positions.each_with_index { |position, offset| probe[position] = key[offset] }
+      list_of_key_positions = @parent.layout.list_of_primary_key_positions
+      wanted = list_of_key_positions.map { |position| probe[position] }
+      {old_row, new_row}.any? do |candidate|
+        comparator.compare(wanted, list_of_key_positions.map { |position| candidate[position] }, list_of_key_positions.size) == 0
       end
     end
 

@@ -140,6 +140,41 @@ module WithoutRowidForeignKeyFixture
         "SELECT * FROM s ORDER BY id",
         "SELECT id, parent, typeof(parent) FROM u ORDER BY id",
       ] + FINISH)
+    list << TriggerScenario.new("an UPDATE pointing a row at its own key through another type: C deletes the old row before the check",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), v) WITHOUT ROWID",
+        "INSERT INTO t VALUES (1, NULL, 0), (2, NULL, 0)",
+        "UPDATE t SET parent = '1' WHERE id = 1",
+        "UPDATE t SET parent = 1 WHERE id = 1",
+        "UPDATE t SET parent = '1' WHERE id = 2",
+        "UPDATE t SET id = 3, parent = 3 WHERE id = 1",
+        "CREATE TABLE u(id INTEGER NOT NULL PRIMARY KEY, parent INTEGER REFERENCES u(id)) WITHOUT ROWID",
+        "INSERT INTO u VALUES (1, NULL)",
+        "UPDATE u SET parent = '1' WHERE id = 1",
+        "SELECT * FROM t ORDER BY id",
+        "SELECT id, parent, typeof(parent) FROM u ORDER BY id",
+      ] + FINISH)
+    list << TriggerScenario.new("an UPDATE pointing a row at its own NOCASE DESC key in another case is refused; another row's key is found",
+      [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE n(k TEXT NOT NULL, p TEXT REFERENCES n, PRIMARY KEY(k COLLATE NOCASE DESC)) WITHOUT ROWID",
+        "INSERT INTO n VALUES ('d', 'd'), ('e', NULL)",
+        "UPDATE n SET p = 'D' WHERE k = 'd'",
+        "UPDATE n SET p = 'D' WHERE k = 'e'",
+        "UPDATE n SET p = 'd' WHERE k = 'd'",
+        "SELECT * FROM n ORDER BY k",
+      ] + FINISH)
+    list << TriggerScenario.new("an UPDATE that assigns no key column checks no key, not even the table's own (sqlite3FkRequired)",
+      [
+        "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), v) WITHOUT ROWID",
+        "INSERT INTO t VALUES (5, '5', 0), (6, '99', 0)",
+        "PRAGMA foreign_keys = ON",
+        "UPDATE t SET v = 1 WHERE id = 5",
+        "UPDATE t SET v = 1 WHERE id = 6",
+        "UPDATE t SET parent = parent WHERE id = 6",
+        "SELECT * FROM t ORDER BY id",
+      ] + FINISH)
     list << TriggerScenario.new("just past the boundary: a key naming part of a two-column PRIMARY KEY is no parent key, C's mismatch",
       [
         "PRAGMA foreign_keys = ON",

@@ -132,6 +132,24 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
     end
   end
 
+  describe "#names_updated_row?" do
+    it "tells the row an UPDATE replaces, which C deleted before the check" do
+      ParentLookupFixture.with_lookup("t", &.names_updated_row?(ParentLookupFixture.values(5_i64), ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64, 5_i64)).should(be_true))
+    end
+
+    context "at the boundary: the key the UPDATE gives the row" do
+      it "is the updated row too, not yet written in C" do
+        ParentLookupFixture.with_lookup("t", &.names_updated_row?(ParentLookupFixture.values(6_i64), ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(6_i64, 5_i64)).should(be_true))
+      end
+    end
+
+    context "just past the boundary: the key of another row" do
+      it "is not the updated row" do
+        ParentLookupFixture.with_lookup("t", &.names_updated_row?(ParentLookupFixture.values(1_i64), ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64, 1_i64)).should_not(be_true))
+      end
+    end
+  end
+
   describe "#self_reference?" do
     it "tells a row that is its own parent" do
       ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, 5_i64), ParentLookupFixture.values(5_i64)).should(be_true))
