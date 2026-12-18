@@ -100,11 +100,36 @@ module Grant::SQLiteEngine::Query
       multi_write = @table.has_triggers_for?(@session, SQL::TriggerEvent::Insert) ||
                     StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
                       !(@source.nil? || single_values_row?))[0]
-      list_of_upsert_changes = [] of Array(Int32)
-      @upsert.try &.list_of_clauses.each do |clause|
-        clause.assignments.try { |assignments| list_of_upsert_changes << assignments.list_of_positions }
+      preparation.insert(@table, multi_write, list_of_conflict_programs)
+    end
+
+    # The programs sqlite3GenerateConstraintChecks codes for the
+    # constraints, in its order (`WriteRun#code_insert_order`): an upsert
+    # DO UPDATE's assigned positions, or nil for a REPLACE delete.
+    private def list_of_conflict_programs : Array(Array(Int32)?)
+      list = [] of Array(Int32)?
+      upsert = @upsert
+      if gives_rowid? && !@table.without_rowid?
+        add_conflict_program(list, @table.rowid_conflict, upsert.try(&.clause_for_rowid))
       end
-      preparation.insert(@table, multi_write, @codes_replace, list_of_upsert_changes)
+      ordered = upsert ? upsert.list_of_rules_in_check_order(@table) : @table.list_of_rules_in_check_order
+      ordered.each do |rule|
+        if rule
+          next unless rule.unique?
+          add_conflict_program(list, rule.conflict, upsert.try(&.clause_for(rule)))
+        else
+          add_conflict_program(list, @table.primary_key_conflict, upsert.try(&.clause_for_rowid))
+        end
+      end
+      list
+    end
+
+    private def add_conflict_program(list : Array(Array(Int32)?), conflict : ConflictAction, clause : UpsertClause?) : Nil
+      if clause
+        list << clause.list_of_positions if clause.do_update?
+      elsif (@override.default? ? conflict : @override).replace?
+        list << nil
+      end
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))

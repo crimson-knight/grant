@@ -83,14 +83,14 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
   describe "#insert" do
     it "skips the parent side of an immediate key for a single-row INSERT" do
       ForeignKeyPreparationSpecFixture.messages do |preparation, session|
-        preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, false, [] of Array(Int32))
+        preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [] of Array(Int32)?)
       end.should eq([] of String)
     end
 
     context "at the boundary: an upsert DO UPDATE of a column no key names" do
       it "records nothing" do
         ForeignKeyPreparationSpecFixture.messages do |preparation, session|
-          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, false, [[2]])
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), false, [[2]] of Array(Int32)?)
         end.should eq([] of String)
       end
     end
@@ -98,7 +98,7 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
     context "just past the boundary: a multi-row INSERT" do
       it "records the mismatch" do
         ForeignKeyPreparationSpecFixture.messages do |preparation, session|
-          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), true, false, [] of Array(Int32))
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "p"), true, [] of Array(Int32)?)
         end.should eq([ForeignKeyPreparationSpecFixture::MISMATCH])
       end
 

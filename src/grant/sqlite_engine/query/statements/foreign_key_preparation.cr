@@ -33,27 +33,39 @@ module Grant::SQLiteEngine::Query
       @run = WriteRun.new(@session, [] of Value)
     end
 
-    # sqlite3Insert: the REPLACE delete and the upsert DO UPDATEs in the
-    # constraint checks, then the row's own check. A single-row INSERT
-    # (not isMultiWrite) at the top level skips the parent side of an
-    # immediate key.
-    def insert(table : WriteTable, multi_write : Bool, codes_replace : Bool,
-               list_of_upsert_changes : Array(Array(Int32))) : Nil
-      delete(table) if codes_replace
-      list_of_upsert_changes.each { |list_of_changed| update(table, list_of_changed, codes_replace: false) }
+    # sqlite3Insert: the programs of the constraint checks, in their order
+    # (*list_of_conflict_programs*: an upsert DO UPDATE's assigned
+    # positions, or nil for a REPLACE delete), then the row's own check. A
+    # single-row INSERT (not isMultiWrite) at the top level skips the
+    # parent side of an immediate key.
+    def insert(table : WriteTable, multi_write : Bool, list_of_conflict_programs : Array(Array(Int32)?)) : Nil
+      list_of_conflict_programs.each do |list_of_changed|
+        if list_of_changed
+          update(table, list_of_changed, codes_replace: false)
+        else
+          delete(table)
+        end
+      end
       record(check_row(table, nil, single_row_insert: !multi_write && !@in_trigger))
     end
 
-    # sqlite3Update: the old-row column mask when a foreign key needs the
-    # statement (sqlite3FkRequired), the check of the old row, the REPLACE
-    # delete, the check of the new row, then the ON UPDATE actions.
+    # sqlite3Update: when a foreign key needs the statement
+    # (sqlite3FkRequired), the old-row column mask and the check of the old
+    # row; the REPLACE delete; the check of the new row (again only when
+    # required); then the ON UPDATE actions.
     # *list_of_changed* holds the positions the SET list assigns (-1: the
     # rowid).
     def update(table : WriteTable, list_of_changed : Array(Int32), codes_replace : Bool) : Nil
-      old_row_mask(table) if update_needs_foreign_keys?(table, list_of_changed)
-      record(check_row(table, list_of_changed))
+      # update.c counts a generated column that reads an assigned column
+      # as assigned before sqlite3FkRequired.
+      list_of_changed = table.list_of_changed_with_generated(@session, list_of_changed)
+      # sqlite3FkRequired 0: no old-row mask and no check, not even of a
+      # key naming the table itself.
+      required = update_needs_foreign_keys?(table, list_of_changed)
+      old_row_mask(table) if required
+      record(check_row(table, list_of_changed)) if required
       delete(table) if codes_replace
-      record(check_row(table, list_of_changed))
+      record(check_row(table, list_of_changed)) if required
       actions(table, list_of_changed)
     end
 

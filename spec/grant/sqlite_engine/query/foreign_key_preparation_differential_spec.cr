@@ -125,6 +125,39 @@ module ForeignKeyPreparationFixture
         "PRAGMA defer_foreign_keys = OFF",
         "DELETE FROM k WHERE 0",
       ] + FINISH)
+    list << TriggerScenario.new("an UPDATE that needs no foreign key locates no key; one that needs any locates every key naming the table (sqlite3FkOldmask)",
+      [
+        "CREATE TABLE o(x INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "CREATE TABLE p(a INTEGER PRIMARY KEY, b, v)",
+        "CREATE TABLE c(x REFERENCES p(b))",
+        "INSERT INTO p VALUES (1, 10, 0)",
+        "CREATE TABLE p2(a INTEGER PRIMARY KEY, b, fk REFERENCES o(x))",
+        "CREATE TABLE c2(x REFERENCES p2(b))",
+        "INSERT INTO p2 VALUES (1, 10, 1)",
+        "PRAGMA foreign_keys = ON",
+        "UPDATE p SET v = 1 WHERE 0",
+        "UPDATE p SET v = 1 WHERE a = 1",
+        "UPDATE p SET b = 20 WHERE 0",
+        "UPDATE p2 SET fk = 2 WHERE a = 1",
+        "SELECT * FROM p",
+        "SELECT * FROM p2",
+      ] + FINISH)
+    list << TriggerScenario.new("an UPDATE of parent columns that are not a key is refused while it is prepared; another column's UPDATE runs",
+      [
+        "CREATE TABLE k(a, v)",
+        "CREATE TABLE kc(x REFERENCES k(a))",
+        "INSERT INTO k VALUES (1, 0)",
+        "CREATE TABLE m(a, b REFERENCES m(a), v)",
+        "INSERT INTO m(a, v) VALUES (1, 0)",
+        "PRAGMA foreign_keys = ON",
+        "UPDATE k SET v = 1",
+        "UPDATE k SET a = 2",
+        "UPDATE m SET a = 2",
+        "UPDATE m SET v = 3",
+        "SELECT * FROM k",
+        "SELECT * FROM m",
+      ] + FINISH)
     list
   end
 end

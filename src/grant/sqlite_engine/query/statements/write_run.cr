@@ -893,7 +893,7 @@ module Grant::SQLiteEngine::Query
     # table naming itself is checked.
     private def update_checks_foreign_keys?(table : WriteTable, list_of_changed : Array(Int32)) : Bool
       table.list_of_foreign_keys.any? { |rule| touches?(rule.list_of_child_positions, list_of_changed, table) } ||
-        referencing(table).any? { |_, _, parent_positions| touches?(parent_positions, list_of_changed, table) }
+        referencing(table, list_of_changed).any? { |_, _, parent_positions| touches?(parent_positions, list_of_changed, table) }
     end
 
     # update.c deletes the old row before it checks the new row's foreign
