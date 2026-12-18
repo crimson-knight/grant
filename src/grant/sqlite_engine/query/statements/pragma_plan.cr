@@ -150,6 +150,10 @@ module Grant::SQLiteEngine::Query
                        # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
                        # whether it is on is kept, as C's db->flags bit.
                        PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
+                     elsif name == "cache_size"
+                       # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
+                       # the 32-bit range, or no number, is 0.
+                       PragmaValue.atoi(value).to_i64
                      else
                        PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
                      end
