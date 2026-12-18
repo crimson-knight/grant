@@ -16,6 +16,22 @@ module Grant::SQLiteEngine::Query
     # The values the PRAGMAs the engine accepts without acting on report.
     getter pragma_values = {} of String => Value
 
+    # SQLITE_READONLY.
+    READONLY_CODE = 8
+
+    # PRAGMA query_only: every write is refused while it is on.
+    def query_only? : Bool
+      (@pragma_values["query_only"]? || 0_i64) != 0_i64
+    end
+
+    # OP_Transaction with a write flag: the one place C refuses a write
+    # under PRAGMA query_only, with SQLITE_READONLY, before anything
+    # changes. A statement calls it when C would code a write transaction
+    # for it; one that compiles to no write never does, and succeeds.
+    def begin_write_check : Nil
+      raise SQLError.new("attempt to write a readonly database", READONLY_CODE) if query_only?
+    end
+
     # PRAGMA writable_schema is on: C then lets statements write
     # sqlite_schema rows, which the engine does not do.
     def writable_schema? : Bool
@@ -184,6 +200,9 @@ module Grant::SQLiteEngine::Query
     # *exclusive* is BEGIN EXCLUSIVE: with a rollback journal the
     # transaction also takes the EXCLUSIVE lock.
     def begin_write_transaction(exclusive : Bool = false) : Nil
+      # A write while PRAGMA query_only is on fails before it changes
+      # anything, inside a transaction too.
+      begin_write_check
       pager = @database.pager
       if pager.in_write_transaction?
         join_secondary_writes
