@@ -19,6 +19,10 @@ module UpdateForeignKeyChangesFixture
     "CREATE TABLE k(k TEXT PRIMARY KEY, u INTEGER UNIQUE, parent TEXT REFERENCES k(u), v)",
     "CREATE TABLE kc(x REFERENCES k ON UPDATE CASCADE)",
     "CREATE TABLE w(a INTEGER NOT NULL, b, v, PRIMARY KEY(a)) WITHOUT ROWID",
+    # A UNIQUE column with REPLACE beside a PRIMARY KEY an implied ON
+    # UPDATE CASCADE key names.
+    "CREATE TABLE q(k TEXT PRIMARY KEY, r UNIQUE ON CONFLICT REPLACE, v)",
+    "CREATE TABLE qc(x REFERENCES q ON UPDATE CASCADE)",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -34,6 +38,14 @@ module UpdateForeignKeyChangesFixture
 
   def self.table(session : Grant::SQLiteEngine::Query::Session, name : String) : Grant::SQLiteEngine::Query::WriteTable
     session.write_table(name) || raise "no table #{name}"
+  end
+
+  # Whether C codes a REPLACE delete for *sql*, an UPDATE of q.
+  def self.codes_replace?(sql : String, list_of_assigned : Array(Int32)) : Bool
+    session = self.session
+    statement = Grant::SQLiteEngine::SQL::Parser.parse(sql).as(Grant::SQLiteEngine::SQL::Update)
+    Grant::SQLiteEngine::Query::StatementJournal.update_codes_replace?(session, table(session, "q"), statement,
+      Grant::SQLiteEngine::Query::ConflictAction::Default, list_of_assigned)
   end
 end
 
@@ -224,6 +236,26 @@ describe Grant::SQLiteEngine::Query::UpdateChanges do
         session = UpdateForeignKeyChangesFixture.session
         changes = Grant::SQLiteEngine::Query::UpdateChanges.new(session, UpdateForeignKeyChangesFixture.table(session, "k"), [1])
         changes.deletes_old_row_first?(Grant::SQLiteEngine::Query::ForeignKeyRequirement::Check).should_not be_true
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::StatementJournal do
+  describe ".update_codes_replace?" do
+    it "is true when the SET list assigns the REPLACE index's column" do
+      UpdateForeignKeyChangesFixture.codes_replace?("UPDATE q SET r = 1", [1]).should be_true
+    end
+
+    context "at the boundary: the PRIMARY KEY an implied ON UPDATE CASCADE key names (sqlite3FkRequired 2)" do
+      it "is true: update.c visits every index" do
+        UpdateForeignKeyChangesFixture.codes_replace?("UPDATE q SET k = 'b'", [0]).should be_true
+      end
+    end
+
+    context "just past the boundary: a column no index and no key names" do
+      it "is false" do
+        UpdateForeignKeyChangesFixture.codes_replace?("UPDATE q SET v = 1", [2]).should_not be_true
       end
     end
   end
