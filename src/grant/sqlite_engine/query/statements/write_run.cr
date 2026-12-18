@@ -1241,11 +1241,11 @@ module Grant::SQLiteEngine::Query
     # The offset in the foreign key of the child column that pairs with
     # the parent column at `position`.
     private def rule_offset(position : Int32) : Int32
-      info = @parent.table_info
+      parent_info = @parent.table_info
       if declared = @rule.list_of_parent_columns
-        declared.index { |name| info.column_index(name) == position } || 0
+        declared.index { |name| parent_info.column_index(name) == position } || 0
       elsif !@key.rowid?
-        info.definition.list_of_primary_key_columns.index { |name| info.column_index(name) == position } || 0
+        parent_info.definition.list_of_primary_key_columns.index { |name| parent_info.column_index(name) == position } || 0
       else
         0
       end
