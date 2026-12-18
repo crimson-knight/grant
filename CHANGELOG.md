@@ -9,7 +9,12 @@
   as C's sqlite3GetBoolean reads it. Once it has been set to any value,
   LIKE and `like()` count as non-deterministic for the rest of the
   connection, so generated columns, index expressions and partial-index
-  WHERE clauses that use them are refused with C's messages.
+  WHERE clauses that use them are refused with C's messages. Indexes built
+  under the other setting are rebuilt by REINDEX, which now refills every
+  index it names as C does, and `PRAGMA integrity_check` checks each
+  index entry with its rowid and no longer counts partial-index entries,
+  as C 3.51 does. Unlike C, the engine still loads an existing schema
+  that uses LIKE in those places after the PRAGMA is set (#276).
 
 - #242: Grant's SQLite engine now enforces `PRAGMA query_only`, as C SQLite
   does. While it is on, a statement C codes as a write fails with
