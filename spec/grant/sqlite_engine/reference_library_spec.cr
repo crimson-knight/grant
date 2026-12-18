@@ -10,8 +10,12 @@ module ReferenceShellFixture
   # The 3.51.0 macOS ships: the same release, Apple's own source id.
   APPLE = "3.51.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)"
 
-  # Yields a new directory, removed afterwards.
+  # Yields a new directory, removed afterwards. The stubs are POSIX shell
+  # scripts, so the example is pending on Windows.
   def self.with_directory(& : String ->) : Nil
+    {% if flag?(:windows) %}
+      pending!("the stub shells are POSIX shell scripts")
+    {% end %}
     directory = File.tempname("reference-shell")
     Dir.mkdir_p(directory)
     begin
@@ -38,36 +42,32 @@ end
 
 describe SQLiteEngineReferenceLibrary do
   describe ".shell_in" do
-    {% if flag?(:windows) %}
-      pending "finds the pinned shell (the stubs are POSIX shell scripts)"
-    {% else %}
-      it "finds the pinned shell listed after one that reports another source id" do
+    it "finds the pinned shell listed after one that reports another source id" do
+      ReferenceShellFixture.with_directory do |root|
+        apple = ReferenceShellFixture.stub(root, "apple", ReferenceShellFixture::APPLE)
+        pinned = ReferenceShellFixture.stub(root, "pinned", ReferenceShellFixture::PINNED)
+        SQLiteEngineReferenceLibrary.shell_in(ReferenceShellFixture.path(apple, pinned)).should eq(File.join(pinned, "sqlite3"))
+      end
+    end
+
+    context "at the boundary: a directory named sqlite3 before the pinned shell" do
+      it "passes over it and finds the pinned shell" do
+        ReferenceShellFixture.with_directory do |root|
+          Dir.mkdir_p(File.join(root, "holder", "sqlite3"))
+          pinned = ReferenceShellFixture.stub(root, "pinned", ReferenceShellFixture::PINNED)
+          SQLiteEngineReferenceLibrary.shell_in(ReferenceShellFixture.path(File.join(root, "holder"), pinned)).should eq(File.join(pinned, "sqlite3"))
+        end
+      end
+    end
+
+    context "just past the boundary: only a shell of the same release with another source id, and an empty entry" do
+      it "is nil" do
         ReferenceShellFixture.with_directory do |root|
           apple = ReferenceShellFixture.stub(root, "apple", ReferenceShellFixture::APPLE)
-          pinned = ReferenceShellFixture.stub(root, "pinned", ReferenceShellFixture::PINNED)
-          SQLiteEngineReferenceLibrary.shell_in(ReferenceShellFixture.path(apple, pinned)).should eq(File.join(pinned, "sqlite3"))
+          SQLiteEngineReferenceLibrary.shell_in(ReferenceShellFixture.path("", apple, File.join(root, "missing"))).should be_nil
+          SQLiteEngineReferenceLibrary.shell_in("").should_not be_a(String)
         end
       end
-
-      context "at the boundary: a directory named sqlite3 before the pinned shell" do
-        it "passes over it and finds the pinned shell" do
-          ReferenceShellFixture.with_directory do |root|
-            Dir.mkdir_p(File.join(root, "holder", "sqlite3"))
-            pinned = ReferenceShellFixture.stub(root, "pinned", ReferenceShellFixture::PINNED)
-            SQLiteEngineReferenceLibrary.shell_in(ReferenceShellFixture.path(File.join(root, "holder"), pinned)).should eq(File.join(pinned, "sqlite3"))
-          end
-        end
-      end
-
-      context "just past the boundary: only a shell of the same release with another source id, and an empty entry" do
-        it "is nil" do
-          ReferenceShellFixture.with_directory do |root|
-            apple = ReferenceShellFixture.stub(root, "apple", ReferenceShellFixture::APPLE)
-            SQLiteEngineReferenceLibrary.shell_in(ReferenceShellFixture.path("", apple, File.join(root, "missing"))).should be_nil
-            SQLiteEngineReferenceLibrary.shell_in("").should_not be_a(String)
-          end
-        end
-      end
-    {% end %}
+    end
   end
 end
