@@ -131,7 +131,7 @@ end
 describe Grant::SQLiteEngine::Query::PragmaPlan do
   describe ".page_limit" do
     it "reads decimal and hex as sqlite3DecOrHexToI64 does" do
-      {"10" => 10_u32, " 7 " => 7_u32, "+5" => 5_u32, "0x10" => 16_u32}.each do |text, limit|
+      {"10" => 10_u32, " 7 " => 7_u32, "+5" => 5_u32, "0x10" => 16_u32, "0x00000000000000000005" => 5_u32}.each do |text, limit|
         Grant::SQLiteEngine::Query::PragmaPlan.page_limit(text).should eq(limit)
       end
     end
@@ -145,7 +145,7 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
 
     context "just past the boundary: text that is not wholly a number, or below 1" do
       it "is 0, which only reads the limit" do
-        {"1e3", "12abc", "-5", "0", "", "0xfffffffffffffffff", "0xffffffffffffffff"}.each do |text|
+        {"1e3", "12abc", "-5", "0", "", "0xfffffffffffffffff", "0xffffffffffffffff", "0x00010000000000000000", "0x000"}.each do |text|
           Grant::SQLiteEngine::Query::PragmaPlan.page_limit(text).should eq(0_u32)
         end
         Grant::SQLiteEngine::Query::PragmaPlan.page_limit("1e3").should_not eq(1000_u32)
@@ -154,6 +154,21 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
   end
 
   describe "#run" do
+    it "caps the temp database when set before the temp database exists, as C does" do
+      list = ["PRAGMA temp.max_page_count = 2", "CREATE TEMP TABLE tt (x)", "INSERT INTO tt VALUES (zeroblob(30000))",
+              "PRAGMA temp.max_page_count", "SELECT count(*) FROM tt"]
+      grant, c = MaxPageCountDifferential.both(list)
+      grant.should eq(c)
+      grant[2].should end_with(MaxPageCountDifferential::FULL)
+    end
+
+    it "reads a hex limit with leading zeros past 16 digits as its value, as C does" do
+      list = MaxPageCountDifferential::SETUP + ["PRAGMA max_page_count = '0x00000000000000000005'", "PRAGMA max_page_count"]
+      grant, c = MaxPageCountDifferential.both(list)
+      grant.should eq(c)
+      grant.last.should end_with(%(["5"]))
+    end
+
     it "answers each spelling of PRAGMA max_page_count as C does" do
       list = MaxPageCountDifferential::SETUP + ["PRAGMA max_page_count = 10", "PRAGMA max_page_count = 0x20", "PRAGMA max_page_count = 1e3",
                                                 "PRAGMA max_page_count = -5", "PRAGMA max_page_count = 0", "PRAGMA main.max_page_count = 50", "SELECT * FROM pragma_max_page_count",

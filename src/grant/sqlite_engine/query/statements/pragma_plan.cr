@@ -142,23 +142,26 @@ module Grant::SQLiteEngine::Query
     # PRAGMA max_page_count (PragTyp_PAGE_COUNT): a value
     # sqlite3DecOrHexToI64 reads whole, clamped to 0 through 4294967294,
     # sets the limit of the named database's pager; anything else reads
-    # it. Either way the row is the limit in force.
+    # it. Either way the row is the limit in force. Naming `temp` opens the
+    # temp database first, as C's sqlite3CodeVerifySchema does, so a limit
+    # set before the first temp table holds.
     private def max_page_count(value : String?) : Array(Array(Value))
       requested = value ? PragmaPlan.page_limit(value) : 0_u32
       schema = @statement.schema
-      database = schema ? @session.existing_database_named(schema.value) : @session.database
+      database = schema ? @session.database_named(schema.value) : @session.database
       return [] of Array(Value) unless database
       [[database.pager.max_page_count(requested).to_i64] of Value]
     end
 
     # sqlite3DecOrHexToI64 of *text* for PRAGMA max_page_count: decimal with
     # an optional sign and surrounding spaces, or 0x and up to 16 hex digits
-    # (which may wrap negative), clamped to 0 through 4294967294; 0 when the
-    # text is not wholly such a number.
+    # after any leading zeros (which may wrap negative), clamped to 0
+    # through 4294967294; 0 when the text is not wholly such a number.
     def self.page_limit(text : String) : UInt32
       number = if text.size > 2 && text[0] == '0' && text[1].in?('x', 'X')
-                 digits = text[2..]
-                 digits.size <= 16 && digits.each_char.all?(&.hex?) ? digits.to_u64(16).to_i64! : 0_i64
+                 digits = text[2..].lstrip('0')
+                 hex = digits.size <= 16 && digits.each_char.all?(&.hex?)
+                 hex && !digits.empty? ? digits.to_u64(16).to_i64! : 0_i64
                else
                  text.to_i64?(whitespace: true) || 0_i64
                end
