@@ -5,6 +5,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../../support/sqlite_engine/reference_library"
 
 # Copies databases with `Engine::Database#backup_to` and `VACUUM INTO`
 # through Grant's engine and libsqlite3, in every pairing of the two, and
@@ -440,6 +441,11 @@ describe "VACUUM INTO" do
   end
 
   it "reports the same code and message as C for each refusal" do
+    # macOS's build refuses any file that exists, an empty or one-byte one
+    # too, as "output file already exists"; the reference reads the file
+    # first (a two-byte one is "file is not a database") and writes over an
+    # empty one.
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("matching C's VACUUM INTO refusals")) unless SQLiteEngineReferenceLibrary.linked?
     list_of_outcomes = BackupDifferential::ENGINES.map do |_label, engine|
       results = [] of String
       BackupDifferential.in_directory("vacuum-into-spec") do |directory|

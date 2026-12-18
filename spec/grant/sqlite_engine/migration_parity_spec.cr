@@ -1,4 +1,5 @@
 require "spec"
+require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/migration_differential"
 
 # What common migrations (Amber V2's generators, Grant's migrator, Rails,
@@ -201,8 +202,7 @@ describe "Grant::SQLiteEngine common migrations" do
 
   # The corpus compared with C: SQLite 3.51.0 only, since error messages
   # and PRAGMA answers differ between releases.
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+  if SQLiteEngineReferenceLibrary.linked?
     it "matches C SQLite 3.51.0 on the migration corpus, apart from the listed remaining differences" do
       report = MigrationDifferential.run(MigrationDifferential::CORPUS, File.join(Dir.tempdir, "grant-migration-corpus-#{Process.pid}"))
       report.counts["migrations"].should be > 20
@@ -210,6 +210,6 @@ describe "Grant::SQLiteEngine common migrations" do
       report.list_of_unused_rules.map(&.needle).should eq([] of String)
     end
   else
-    pending "matches C SQLite 3.51.0 on the migration corpus (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on the migration corpus")
   end
 end
