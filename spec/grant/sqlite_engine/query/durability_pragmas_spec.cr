@@ -204,6 +204,7 @@ describe Grant::SQLiteEngine::Query::DurabilityPragmas do
       it "reads the session's own setting once it sets checkpoint_fullfsync" do
         session = durability_session
         Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, "1")
+        Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, nil).should_not eq([[upstream_default]])
         Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, nil).should eq([[1_i64]])
       end
     end
@@ -233,6 +234,7 @@ describe Grant::SQLiteEngine::Query::DurabilityPragmas do
         session = durability_session
         Grant::SQLiteEngine::Query::DurabilityPragmas.rows(session, name, "on")
         Grant::SQLiteEngine::Query::DurabilityPragmas.share_with(session, session.database.pager)
+        session.database.pager.checkpoint_fullfsync?.should_not eq(Grant::SQLiteEngine::Pager::DEFAULT_CHECKPOINT_FULLFSYNC)
         session.database.pager.checkpoint_fullfsync?.should be_true
       end
     end
