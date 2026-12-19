@@ -256,8 +256,8 @@ total value count, and chunk size.
 - The global chunk size is checked when a positive IN predicate needs it.
   Zero or a negative size raises `ArgumentError`. The per-query size uses
   `UInt32` from 1 through 2,147,483,647. A signed `Int32` input is
-  validated before conversion. A negative limit or offset
-  raises `ArgumentError` at the chunked read.
+  validated before conversion. Grant checks [limit and offset](querying.md#limit)
+  when you set them, including on chunked reads.
 - Use column orders for independent reads. Grant rejects raw ORDER expressions
   it cannot merge. Numeric keys retain their native precision. NULL placement
   follows the adapter default unless the query specifies `nulls:`.

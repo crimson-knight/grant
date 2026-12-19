@@ -217,18 +217,12 @@ class Grant::Query::Builder(Model)
   end
 
   private def chunk_page : ChunkPage
-    ChunkPage.new(chunk_order, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
+    ChunkPage.new(chunk_order, db_type.pg?, @offset || 0_u64, @limit)
   end
 
   # The database owns collation, duplicate elimination and grouping. Keep
   # those operations above all the IN partitions in a single statement.
-  private def validate_chunk_window : Nil
-    raise ArgumentError.new("chunked IN limit must be nonnegative") if (@limit || 0_i64) < 0
-    raise ArgumentError.new("chunked IN offset must be nonnegative") if (@offset || 0_i64) < 0
-  end
-
   private def database_chunk_read? : Bool
-    validate_chunk_window
     return true if distinct? || !group_fields.empty? || !having_clauses.empty?
     return true if database_predicates?
     if fields = select_columns
@@ -281,7 +275,6 @@ class Grant::Query::Builder(Model)
     end
     copy = chain_copy
     copy.own_where_fields[index] = {join: @where_fields[index][:join], stmt: parts.first, values: parameters}
-    copy.limit!(Int64::MAX) if @offset && !@limit
     check = copy.assembler
     check.select
     check_chunk_binds(check.numbered_parameters.size.to_u32 + reserved_binds, maximum)
@@ -333,7 +326,7 @@ class Grant::Query::Builder(Model)
   protected def chunked_count : Int64
     return database_chunk_query.count_single if database_chunk_read?
     return 0_i64 if @limit == 0
-    page = ChunkPage.new([] of Grant::Query::OrderSupport::Term, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
+    page = ChunkPage.new([] of Grant::Query::OrderSupport::Term, db_type.pg?, @offset || 0_u64, @limit)
     total = 0_u64
     each_in_chunk do |chunk|
       total += chunk.limit!(nil).offset!(nil).count_single.to_u64

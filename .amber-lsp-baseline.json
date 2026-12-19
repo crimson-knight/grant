@@ -379,7 +379,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/associations/collection_finders.cr": {
-      "library/public-method-has-spec": 20,
+      "library/public-method-has-spec": 18,
       "library/unchecked-cast": 1
     },
     "src/grant/associations/collection_relation.cr": {
@@ -758,7 +758,7 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/query/builder.cr": {
-      "library/public-method-has-spec": 50,
+      "library/public-method-has-spec": 46,
       "library/public-return-type": 1,
       "library/typed-raise": 1,
       "library/unchecked-cast": 15
@@ -997,7 +997,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/scoping.cr": {
-      "library/public-method-has-spec": 15,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 13
     },
     "src/grant/secure_password.cr": {
@@ -1364,10 +1364,10 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/record_encoder.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/rollback_journal.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/schema.cr": {
       "library/public-method-has-spec": 4
