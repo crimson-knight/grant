@@ -161,6 +161,7 @@
       # winShmLock, shared branch. A slot this connection holds exclusively
       # is refused, as the POSIX wal-index refuses it.
       def lock_shared(slot : Int32) : Bool
+        check_slots(slot, 1)
         mask = 1 << slot
         return true if @shared_mask & mask != 0
         return false if @exclusive_mask & mask != 0
@@ -173,6 +174,7 @@
       # any later unlock of any of them matches the range Windows locked;
       # when one is refused, the ones this call took are released again.
       def lock_exclusive(slot : Int32, count : Int32 = 1) : Bool
+        check_slots(slot, count)
         taken = [] of Int32
         slot.upto(slot + count - 1) do |index|
           mask = 1 << index
@@ -189,6 +191,7 @@
 
       # winShmLock, unlock branch.
       def unlock(slot : Int32, count : Int32 = 1) : Nil
+        check_slots(slot, count)
         slot.upto(slot + count - 1) do |index|
           mask = 1 << index
           next if (@shared_mask | @exclusive_mask) & mask == 0

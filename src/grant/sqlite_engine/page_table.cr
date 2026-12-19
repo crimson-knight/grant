@@ -38,6 +38,8 @@ module Grant::SQLiteEngine
     end
 
     def []?(page_number : UInt32) : Bytes?
+      # An empty slot's key is 0, so page 0 would find one.
+      return if page_number == 0
       mask = @capacity - 1
       slot = slot_of(page_number)
       loop do

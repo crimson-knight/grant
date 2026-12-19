@@ -113,13 +113,21 @@ describe Grant::SQLiteEngine::Pager do
       end
     end
 
-    context "just past the boundary: the page count + 1 and UInt32::MAX" do
+    context "just past the boundary: the page count + 1 and UInt32::MAX, and page 0" do
       it "raises CorruptDatabase for each" do
         pager = three_page_pager
         {4_u32, UInt32::MAX}.each do |page_number|
           expect_raises(Grant::SQLiteEngine::CorruptDatabase, /page #{page_number}: page number #{page_number} is outside 1\.\.3/) do
             pager.read_page(page_number)
           end
+        end
+      end
+
+      it "raises CorruptDatabase for page 0, with pages already cached" do
+        pager = three_page_pager
+        pager.read_page(2_u32)
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, /page 0: page number 0 is outside 1\.\.3/) do
+          pager.read_page(0_u32)
         end
       end
     end
@@ -276,6 +284,38 @@ describe Grant::SQLiteEngine::PageTable do
             table[kept]?.should eq(Bytes[kept_index.to_u8])
           end
         end
+      end
+    end
+  end
+
+  describe "#[]?" do
+    it "finds a typical entry for page 5" do
+      table = Grant::SQLiteEngine::PageTable.new
+      table[5_u32] = Bytes[5]
+      table[5_u32]?.should eq(Bytes[5])
+      table.has_key?(5_u32).should be_true
+    end
+
+    context "at the boundary: page numbers 1 and UInt32::MAX" do
+      it "finds each" do
+        table = Grant::SQLiteEngine::PageTable.new
+        table[1_u32] = Bytes[1]
+        table[UInt32::MAX] = Bytes[2]
+        table[1_u32]?.should eq(Bytes[1])
+        table[UInt32::MAX]?.should eq(Bytes[2])
+      end
+    end
+
+    context "just past the boundary: page 0, in an empty table or a full one" do
+      it "finds no entry" do
+        table = Grant::SQLiteEngine::PageTable.new
+        table[0_u32]?.should be_nil
+        table.has_key?(0_u32).should be_false
+        (1_u32..12_u32).each { |page_number| table[page_number] = Bytes[1] }
+        table[0_u32]?.should be_nil
+        table.has_key?(0_u32).should be_false
+        table[1_u32]?.should eq(Bytes[1])
+        table[UInt32::MAX]?.should be_nil
       end
     end
   end
