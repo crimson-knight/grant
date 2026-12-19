@@ -189,6 +189,201 @@ describe SQL::Parser do
   end
 end
 
+# A compound SELECT of *count* terms, the last one *last*.
+private def compound_of(count : UInt16, last : String = "SELECT 1") : String
+  (["SELECT 1"] * (count - 1) + [last]).join(" UNION ALL ")
+end
+
+# A SELECT naming *count* distinct named parameters.
+private def named_parameters(count : UInt16) : String
+  "SELECT " + (1_u16..count).join(", ") { |number| ":p#{number}" }
+end
+
+# A call of max() with *count* arguments.
+private def call_with_arguments(count : UInt16) : String
+  "SELECT max(" + (["1"] * count).join(", ") + ")"
+end
+
+# The parameter count `sqlite3_prepare_v2` reports for *sql*. The API
+# declares it Int32.
+private def parameter_count_of(sql : String) : Int32
+  prepared = SQL::Parser.parse_prepared(sql)
+  raise "no statement in #{sql[0, 200].inspect}" unless prepared
+  prepared.parameter_count
+end
+
+# A CREATE TABLE of *count* columns.
+private def table_of_columns(count : UInt16) : String
+  "CREATE TABLE t (" + (1_u16..count).join(", ") { |number| "c#{number}" } + ")"
+end
+
+# The parameter in the first result column of *sql*.
+private def first_parameter(sql : String) : SQL::Parameter
+  expression = first_expression(sql)
+  raise "no parameter first in #{sql[0, 200].inspect}" unless expression.is_a?(SQL::Parameter)
+  expression
+end
+
+# The function call in the first result column of *sql*.
+private def first_call(sql : String) : SQL::FunctionCall
+  expression = first_expression(sql)
+  raise "no function call first in #{sql[0, 200].inspect}" unless expression.is_a?(SQL::FunctionCall)
+  expression
+end
+
+# The CREATE TABLE statement *sql* holds.
+private def create_table_of(sql : String) : SQL::CreateTable
+  statement = parse(sql)
+  raise "no CREATE TABLE in #{sql[0, 200].inspect}" unless statement.is_a?(SQL::CreateTable)
+  statement
+end
+
+describe SQL::Parser do
+  describe ".parse" do
+    it "parses a typical SELECT with a parameter, a call and a compound term" do
+      statement = select_of("SELECT max(a, ?1) FROM t UNION ALL SELECT 2")
+      statement.cores.size.should eq(2)
+      first_expression("SELECT max(a, ?1) FROM t").should be_a(SQL::FunctionCall)
+    end
+
+    context "at the boundary: statement length (0 and MAX_SQL_LENGTH, 1,000,000 bytes)" do
+      it "finds no statement in empty text" do
+        SQL::Parser.parse("").should be_nil
+      end
+
+      it "accepts text of exactly the limit" do
+        sql = "SELECT 1" + " " * (SQL::Limits::MAX_SQL_LENGTH - 8)
+        sql.bytesize.should eq(1_000_000)
+        parse(sql).should be_a(SQL::SelectStatement)
+      end
+    end
+
+    context "just past the boundary: statement length (1,000,001 bytes)" do
+      it "refuses text one byte longer with SQLite's message" do
+        sql = "SELECT 1" + " " * (SQL::Limits::MAX_SQL_LENGTH - 7)
+        sql.bytesize.should eq(1_000_001)
+        expect_raises(SQL::ParseError, /\Astring or blob too big\z/) { SQL::Parser.parse(sql) }
+      end
+    end
+
+    context "at the boundary: parser nesting (0 and 998 levels, MAX_PARSER_NESTING 1,000 frames)" do
+      it "accepts a lone literal, an expression of height 1 with no nesting" do
+        first_expression("SELECT 1").should be_a(SQL::Literal)
+      end
+
+      it "accepts 998 nested parentheses and 998 prefix operators, the statement taking two frames" do
+        parse("SELECT " + "(" * 998 + "1" + ")" * 998).should be_a(SQL::SelectStatement)
+        parse("SELECT " + "- " * 998 + "1").should be_a(SQL::SelectStatement)
+      end
+    end
+
+    context "just past the boundary: parser nesting (999 levels)" do
+      it "refuses one level more with the expression depth message" do
+        expect_raises(SQL::ParseError, /\AExpression tree is too large \(maximum depth 1000\)\z/) do
+          SQL::Parser.parse("SELECT " + "(" * 999 + "1" + ")" * 999)
+        end
+        expect_raises(SQL::ParseError, /\AExpression tree is too large \(maximum depth 1000\)\z/) do
+          SQL::Parser.parse("SELECT " + "- " * 999 + "1")
+        end
+      end
+    end
+
+    context "at the boundary: compound SELECT (1 and MAX_COMPOUND_SELECT, 500 terms)" do
+      it "accepts one term and 500 terms, and any number when the last term is VALUES" do
+        select_of(compound_of(1_u16)).cores.size.should eq(1)
+        select_of(compound_of(500_u16)).cores.size.should eq(500)
+        select_of(compound_of(501_u16, "VALUES (1)")).cores.size.should eq(501)
+      end
+    end
+
+    context "just past the boundary: compound SELECT (501 terms)" do
+      it "refuses 501 terms with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many terms in compound SELECT\z/) { SQL::Parser.parse(compound_of(501_u16)) }
+      end
+    end
+
+    context "at the boundary: numbered parameter (?1 and ?32766)" do
+      it "accepts ?1 and ?32766" do
+        first_parameter("SELECT ?1").number.should eq(1)
+        first_parameter("SELECT ?32766").number.should eq(SQL::Limits::MAX_VARIABLE_NUMBER)
+      end
+    end
+
+    context "just past the boundary: numbered parameter (?0 and ?32767)" do
+      it "refuses ?0 and ?32767 with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Avariable number must be between \?1 and \?32766\z/) { SQL::Parser.parse("SELECT ?0") }
+        expect_raises(SQL::ParseError, /\Avariable number must be between \?1 and \?32766\z/) { SQL::Parser.parse("SELECT ?32767") }
+      end
+    end
+
+    context "at the boundary: parameter count (0 and 32,766 named parameters)" do
+      it "counts no parameter in a statement that names none" do
+        parameter_count_of("SELECT 1").should eq(0)
+      end
+
+      it "accepts 32,766 named parameters" do
+        parameter_count_of(named_parameters(32_766_u16)).should eq(32_766)
+      end
+    end
+
+    context "just past the boundary: parameter count (32,767 named parameters)" do
+      it "refuses a 32,767th named parameter with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many SQL variables\z/) { SQL::Parser.parse(named_parameters(32_767_u16)) }
+      end
+    end
+
+    context "at the boundary: function arguments (0 and MAX_FUNCTION_ARGUMENTS, 1,000)" do
+      it "accepts a call with no argument and one with 1,000" do
+        first_call(call_with_arguments(0_u16)).arguments.size.should eq(0)
+        first_call(call_with_arguments(1_000_u16)).arguments.size.should eq(1_000)
+      end
+    end
+
+    context "just past the boundary: function arguments (1,001)" do
+      it "refuses 1,001 arguments with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many arguments on function max\z/) { SQL::Parser.parse(call_with_arguments(1_001_u16)) }
+      end
+    end
+
+    context "at the boundary: table columns (1 and MAX_COLUMNS, 2,000)" do
+      it "accepts one column and 2,000 columns" do
+        create_table_of(table_of_columns(1_u16)).columns.size.should eq(1)
+        create_table_of(table_of_columns(2_000_u16)).columns.size.should eq(2_000)
+      end
+    end
+
+    context "just past the boundary: table columns (2,001)" do
+      it "refuses a 2,001st column with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many columns on t\z/) { SQL::Parser.parse(table_of_columns(2_001_u16)) }
+      end
+    end
+  end
+end
+
+describe SQL::Keywords do
+  describe ".lookup" do
+    it "finds a typical keyword inside a longer text" do
+      SQL::Keywords.lookup("x SELECT y".to_slice, 2, 6).should eq(SQL::TokenKind::Select)
+    end
+
+    context "at the boundary: keyword length (2 and MAX_KEYWORD_SIZE, 17 bytes)" do
+      it "finds the shortest and the longest keyword in any case" do
+        SQL::Keywords.lookup("as".to_slice, 0, 2).should eq(SQL::TokenKind::As)
+        text = "current_timestamp".to_slice
+        text.size.should eq(SQL::Keywords::MAX_KEYWORD_SIZE)
+        SQL::Keywords.lookup(text, 0, 17).should eq(SQL::TokenKind::CurrentTimeKeyword)
+      end
+    end
+
+    context "just past the boundary: keyword length (1 and 18 bytes)" do
+      it "returns nil for one byte and for 18 bytes" do
+        SQL::Keywords.lookup("a".to_slice, 0, 1).should be_nil
+        SQL::Keywords.lookup("CURRENT_TIMESTAMPS".to_slice, 0, 18).should be_nil
+      end
+    end
+  end
+end
+
 describe "Grant::SQLiteEngine::SQL over Grant's statement corpus" do
   corpus = Path[__DIR__] / ".." / "corpus" / "grant_sql_corpus.txt"
 
