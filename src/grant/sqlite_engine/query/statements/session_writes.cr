@@ -132,12 +132,12 @@ module Grant::SQLiteEngine::Query
 
     @secondary_marks = {} of Database => Hash(Int32, Int32)
 
-    private def join_secondary_writes : Nil
-      each_secondary_database { |database| join_one_write(database) }
+    private def join_secondary_writes(initialize_empty : Bool = false) : Nil
+      each_secondary_database { |database| join_one_write(database, initialize_empty) }
     end
 
-    private def join_one_write(database : Database) : Nil
-      database.pager.begin_write unless database.pager.in_write_transaction?
+    private def join_one_write(database : Database, initialize_empty : Bool = false) : Nil
+      database.pager.begin_write(initialize_empty: initialize_empty) unless database.pager.in_write_transaction?
     end
 
     private def forget_secondary_marks(database : Database) : Nil
@@ -180,7 +180,7 @@ module Grant::SQLiteEngine::Query
         else
           database.pager.rollback
           @secondary_marks.delete(database)
-          database.pager.begin_write
+          database.pager.begin_write(initialize_empty: false)
         end
       end
     end
@@ -221,7 +221,7 @@ module Grant::SQLiteEngine::Query
     #
     # *exclusive* is BEGIN EXCLUSIVE: with a rollback journal the
     # transaction also takes the EXCLUSIVE lock.
-    def begin_write_transaction(exclusive : Bool = false) : Nil
+    def begin_write_transaction(exclusive : Bool = false, *, initialize_empty : Bool = true) : Nil
       # A write while PRAGMA query_only is on fails before it changes
       # anything, inside a transaction too.
       begin_write_check
@@ -232,7 +232,7 @@ module Grant::SQLiteEngine::Query
       end
       if @transaction_snapshot_pinned || @open_statement_reads > 1
         begin
-          pager.begin_write(refresh_snapshot: false, exclusive: exclusive)
+          pager.begin_write(refresh_snapshot: false, exclusive: exclusive, initialize_empty: initialize_empty)
         rescue error : Busy
           raise SQLError.new("database is locked", 5, error.extended_result_code)
         end
@@ -242,7 +242,9 @@ module Grant::SQLiteEngine::Query
         begin
           # On the statement's busy handler, which its SHARED wait drew
           # from already: one budget per step, as C's nBusy (#216).
-          wait_while_busy(yielding_reads: true, handler: pager.busy_handler) { pager.begin_write(exclusive: exclusive) }
+          wait_while_busy(yielding_reads: true, handler: pager.busy_handler) do
+            pager.begin_write(exclusive: exclusive, initialize_empty: initialize_empty)
+          end
         rescue error : SQLError
           forget_unpinned_transaction_read
           raise error
@@ -253,7 +255,7 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("database schema has changed", 17)
         end
       end
-      join_secondary_writes
+      join_secondary_writes(initialize_empty)
       refresh_after_other_connections
       @list_of_savepoints.each_with_index do |mark, position|
         next unless mark.depth < 0
@@ -438,7 +440,7 @@ module Grant::SQLiteEngine::Query
     def run_write(list_of_parameters : Array(Value), counts_changes : Bool = true, returning : Bool = false, & : WriteRun -> T) : T forall T
       finish_pending_commit
       autocommit = !@in_transaction
-      begin_write_transaction
+      begin_write_transaction(initialize_empty: false)
       pager = @database.pager
       depth = open_savepoint_everywhere
       # OP_Transaction opens a statement journal only inside a transaction

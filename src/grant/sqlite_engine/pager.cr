@@ -362,6 +362,7 @@ module Grant::SQLiteEngine
     # *encoding* when its first table or view is created. Without them C
     # reads the file as format 1 and ignores DESC in its indexes.
     def set_unset_schema_format(encoding : TextEncoding) : Nil
+      create_first_page if @in_write_transaction && @page_count == 0
       return if @page_count == 0
       return unless header_field(SCHEMA_FORMAT_OFFSET) == 0
       set_header_field(SCHEMA_FORMAT_OFFSET, 4_u32)
@@ -866,7 +867,9 @@ module Grant::SQLiteEngine
     # *exclusive* (BEGIN EXCLUSIVE) also takes the EXCLUSIVE lock of a
     # rollback-journal database, so no other connection reads until the
     # transaction ends; in WAL mode it changes nothing, as in C.
-    def begin_write(refresh_snapshot : Bool = true, exclusive : Bool = false) : Nil
+    # A session can reserve several pagers for one statement. A reservation
+    # alone must leave an empty file untouched until its first actual write.
+    def begin_write(refresh_snapshot : Bool = true, exclusive : Bool = false, *, initialize_empty : Bool = true) : Nil
       file = @file
       raise ReadOnlyDatabase.new unless file
       raise Error.new("a write transaction is already open") if @in_write_transaction
@@ -881,7 +884,7 @@ module Grant::SQLiteEngine
         check_writable_header { log.end_write; end_read(file) if @read_depth == 0 }
         @in_write_transaction = true
         @original_page_count = @page_count
-        create_first_page if @page_count == 0
+        create_first_page if initialize_empty && @page_count == 0
         return
       end
       unless file.lock(LockLevel::Reserved)
@@ -897,7 +900,7 @@ module Grant::SQLiteEngine
       # the commit's `FileSystem#create_journal` cuts it to nothing.
       @in_write_transaction = true
       @original_page_count = @page_count
-      create_first_page if @page_count == 0
+      create_first_page if initialize_empty && @page_count == 0
     end
 
     # Yields (to release the locks just taken) and raises for a header the
@@ -1261,7 +1264,10 @@ module Grant::SQLiteEngine
             end
           end
         end
-        @page_count = level.page_count
+        # C opens the b-tree before its statement savepoints. Once a
+        # database has joined the write, ROLLBACK TO keeps its empty root.
+        # A full ROLLBACK still restores @original_page_count, including 0.
+        @page_count = level.page_count == 0 && @page_count > 0 ? 1_u32 : level.page_count
       end
       @list_of_savepoint_levels << SavepointLevel.new(@page_count)
       if @page_count > 0
@@ -1274,6 +1280,7 @@ module Grant::SQLiteEngine
     # it.
     def page_for_write(page_number : UInt32) : Bytes
       raise Error.new("no write transaction is open") unless @in_write_transaction
+      create_first_page if @page_count == 0 && page_number == 1_u32
       @change_count &+= 1
       # Changed again, a page freed earlier is written after all.
       @dont_write.delete(page_number) unless @dont_write.empty?
@@ -1603,9 +1610,8 @@ module Grant::SQLiteEngine
       start_journal if @wal_log.nil? && @journal_writer.journal.nil?
       page = Bytes.new(@page_size)
       @dirty[1_u32] = page
-      if level = @list_of_savepoint_levels.last?
-        level.images[1_u32] = nil
-      end
+      # The first edit of this root saves the initialized image for
+      # ROLLBACK TO, just like any other page already in the cache.
       page.copy_from(DatabaseHeader::MAGIC.to_unsafe, DatabaseHeader::MAGIC.size)
       page[16] = (@page_size == Limits::MAX_PAGE_SIZE ? 0 : @page_size >> 8).to_u8
       page[17] = (@page_size == Limits::MAX_PAGE_SIZE ? 1 : @page_size & 0xff).to_u8
