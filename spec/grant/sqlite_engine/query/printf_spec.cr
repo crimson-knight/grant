@@ -282,7 +282,11 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
       Grant::SQLiteEngine::Query::PrintfFunction.format_arguments([] of PrintfSpecFixture::V, "format").should be_nil
     end
 
-    context "at the boundary of the float precision cap (100,000,000 digits)" do
+    context "at the boundary of the float precision cap (0 and 100,000,000 digits)" do
+      it "writes no fraction digit at precision 0" do
+        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%.0f", 1.5] of PrintfSpecFixture::V, "printf").should eq("2")
+      end
+
       it "writes every digit" do
         text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%.100000000f", 1.5] of PrintfSpecFixture::V, "printf").to_s
         text.bytesize.should eq(100_000_002)
@@ -299,6 +303,30 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
         expect_raises(Grant::SQLiteEngine::UnsupportedSQL, "unsupported SQL: printf() conversion %n") do
           Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%d%n", 1_i64] of PrintfSpecFixture::V, "printf")
         end
+      end
+    end
+
+    context "at the boundary: a lowered length limit (0 bytes, and 1,003 and 1,000 bytes)" do
+      it "builds empty text under a lowered limit" do
+        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%s", ""] of PrintfSpecFixture::V, "printf", 1003_u32).should eq("")
+      end
+
+      it "builds text of exactly the limit when the limit is not a multiple of 8" do
+        text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1003d", 1_i64] of PrintfSpecFixture::V, "printf", 1003_u32)
+        text.should eq(" " * 1002 + "1")
+      end
+
+      it "builds text one byte under a limit that is a multiple of 8, and gives NULL at it, as C's 8-byte rounding does" do
+        text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%999d", 1_i64] of PrintfSpecFixture::V, "printf", 1000_u32)
+        text.should eq(" " * 998 + "1")
+        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1000d", 1_i64] of PrintfSpecFixture::V, "printf", 1000_u32).should be_nil
+      end
+    end
+
+    context "just past the boundary: a lowered length limit (one byte more)" do
+      it "gives NULL for one byte more" do
+        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1004d", 1_i64] of PrintfSpecFixture::V, "printf", 1003_u32).should be_nil
+        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1001d", 1_i64] of PrintfSpecFixture::V, "printf", 1000_u32).should be_nil
       end
     end
 
@@ -485,6 +513,23 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       query.bind(1, Float64::NAN)
       query.step.should be_true
       query.row.should eq(["null", "0.000000"] of PrintfSpecFixture::V)
+    end
+
+    context "at the boundary: the first parameter" do
+      it "binds it" do
+        query = session.prepare("SELECT ?1 + ?2")
+        query.bind(1, 1.5)
+        query.step.should be_true
+        query.row.should eq([nil] of PrintfSpecFixture::V)
+      end
+    end
+
+    context "just past the boundary: parameter 0" do
+      it "raises SQLITE_RANGE's error" do
+        query = session.prepare("SELECT ?1 + ?2")
+        error = expect_raises(Grant::SQLiteEngine::SQLError, /\Acolumn index out of range\z/) { query.bind(0, 1.5) }
+        error.result_code.should eq(Grant::SQLiteEngine::SQLError::RANGE)
+      end
     end
 
     context "at the boundary: the last parameter" do

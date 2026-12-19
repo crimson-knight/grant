@@ -150,6 +150,13 @@ module Grant::SQLiteEngine::Query
                        # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
                        # whether it is on is kept, as C's db->flags bit.
                        PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
+                     elsif name == "synchronous"
+                       PragmaPlan.synchronous_level(value).to_i64
+                     elsif name == "wal_autocheckpoint"
+                       # sqlite3_wal_autocheckpoint of sqlite3Atoi: 0 or
+                       # less turns checkpoints off, and the size in force
+                       # is then 0.
+                       Math.max(PragmaValue.atoi(value), 0).to_i64
                      elsif name == "cache_size"
                        # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
                        # the 32-bit range, or no number, is 0.
@@ -282,16 +289,17 @@ module Grant::SQLiteEngine::Query
       [[result.busy ? 1_i64 : 0_i64, result.log_frames.to_i64, result.checkpointed_frames.to_i64] of Value]
     end
 
-    # synchronous and wal_autocheckpoint act on the pager as well.
+    # synchronous, cache_size and wal_autocheckpoint act on the pager as well.
     private def apply_to_pager(name : String, number : Int64) : Nil
       pager = @session.database.pager
       case name
       when "synchronous"
-        pager.synchronous = Synchronous.from_value(number.clamp(0_i64, 3_i64).to_i32)
+        # sqlite3PagerSetFlags: a level past EXTRA syncs as FULL does.
+        pager.synchronous = number <= 3_i64 ? Synchronous.from_value(number.to_i32) : Synchronous::Full
       when "cache_size"
         pager.cache_size = number
       when "wal_autocheckpoint"
-        pager.wal_autocheckpoint = number.clamp(Int32::MIN.to_i64, Int32::MAX.to_i64).to_i32
+        pager.wal_autocheckpoint = number.to_i32
       end
     end
 
@@ -321,12 +329,28 @@ module Grant::SQLiteEngine::Query
       text.strip.to_i64?
     end
 
-    # The keyword levels of synchronous and temp_store.
+    # PRAGMA synchronous (PragTyp_SYNCHRONOUS): getSafetyLevel's value plus
+    # one, cut to three bits (PAGER_SYNCHRONOUS_MASK), 0 taken as 1, is the
+    # level C stores; the level it reports, returned here, is that less
+    # one, 0 through 6.
+    #
+    # ```
+    # PragmaPlan.synchronous_level("2")     # => 2
+    # PragmaPlan.synchronous_level("8")     # => 0
+    # PragmaPlan.synchronous_level("extra") # => 3
+    # ```
+    def self.synchronous_level(text : String) : UInt8
+      stored = (PragmaValue.safety_level(text, false, 1_u8) &+ 1_u8) & 0x07_u8
+      stored = 1_u8 if stored == 0_u8
+      stored - 1_u8
+    end
+
+    # The keyword level of temp_store, or for any other name whether *text*
+    # reads as true. PRAGMA synchronous reads its words through
+    # `synchronous_level`.
     def self.named_level(name : String, text : String) : Int64
       word = text.downcase
       case name
-      when "synchronous"
-        {"off" => 0_i64, "normal" => 1_i64, "full" => 2_i64, "extra" => 3_i64}[word]? || 1_i64
       when "temp_store"
         {"default" => 0_i64, "file" => 1_i64, "memory" => 2_i64}[word]? || 0_i64
       else
