@@ -36,6 +36,13 @@ describe Engine::Query::Compiler do
       end
     end
 
+    context "at the upper edge of a hexadecimal literal with leading zeros (#294)" do
+      it "counts only the significant digits" do
+        rows_of("SELECT 0x00000000000000001, 0x0000000000000000000FFFFFFFFFFFFFFFF, 0x000").should eq([[1_i64, -1_i64, 0_i64] of Engine::Value])
+        expect_raises(Engine::SQLError, /\Ahex literal too big: 0x00010000000000000000\z/) { rows_of("SELECT 0x00010000000000000000") }
+      end
+    end
+
     context "just past the upper edge of a hexadecimal literal" do
       it "refuses seventeen significant digits with SQLite's message" do
         expect_raises(Engine::SQLError, /\Ahex literal too big: 0x10000000000000000\z/) { rows_of("SELECT 0x10000000000000000") }
