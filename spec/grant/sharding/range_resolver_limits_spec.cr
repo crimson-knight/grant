@@ -16,6 +16,10 @@ private def text_resolver : Grant::Sharding::RangeResolver
   ])
 end
 
+private def bounded_resolver : Grant::Sharding::RangeResolver
+  Grant::Sharding::RangeResolver.new([:id], [{min: 1_i64, max: 10_i64, shard: :only}])
+end
+
 private alias RangeBounds = NamedTuple(min: String | Int64, max: String | Int64, shard: Symbol)
 
 describe Grant::Sharding::RangeResolver do
@@ -40,6 +44,18 @@ describe Grant::Sharding::RangeResolver do
         text_resolver.resolve_for_values(["2024_01"]).should eq(:shard_2024_h1)
         text_resolver.resolve_for_values(["2024_06_99"]).should eq(:shard_2024_h1)
         text_resolver.resolve_for_values(["2024_07"]).should eq(:shard_2024_h2)
+        text_resolver.resolve_for_values(["2024_12_99"]).should eq(:shard_2024_h2)
+      end
+
+      it "includes both ends of a bounded Int64 range" do
+        bounded_resolver.resolve_for_values([1_i64]).should eq(:only)
+        bounded_resolver.resolve_for_values([10_i64]).should eq(:only)
+      end
+
+      it "reads only the first value when given more than one" do
+        numeric_resolver.resolve_for_values([5000_i64, 999999_i64]).should eq(:shard_mid)
+        numeric_resolver.resolve_for_values([5000_i64, nil]).should eq(:shard_mid)
+        text_resolver.resolve_for_values(["2024_03", "outside"]).should eq(:shard_2024_h1)
       end
     end
 
@@ -56,6 +72,42 @@ describe Grant::Sharding::RangeResolver do
         {"2024_00", "2024_06_990", ""}.each do |key|
           expect_raises(Grant::Sharding::ShardNotFoundError, /\AValue #{key} not in any defined range\z/) do
             text_resolver.resolve_for_values([key])
+          end
+        end
+      end
+
+      it "refuses text one byte past the last range, and a NUL, an upper-case letter or a multi-byte letter outside a range" do
+        {"2024_12_99\0", "2024_12_990", "2024_06_99\0"}.each do |key|
+          expect_raises(Grant::Sharding::ShardNotFoundError, /\AValue #{Regex.escape(key)} not in any defined range\z/) do
+            text_resolver.resolve_for_values([key])
+          end
+        end
+        letters = Grant::Sharding::RangeResolver.new([:id], [{min: "a", max: "z", shard: :letters}])
+        letters.resolve_for_values(["a"]).should eq(:letters)
+        {"Z", "{", "é"}.each do |key|
+          expect_raises(Grant::Sharding::ShardNotFoundError, /\AValue #{key} not in any defined range\z/) do
+            letters.resolve_for_values([key])
+          end
+        end
+      end
+
+      it "refuses an Int64 key one below and one past a bounded range" do
+        {0_i64, 11_i64}.each do |key|
+          expect_raises(Grant::Sharding::ShardNotFoundError, /\AValue #{key} not in any defined range\z/) do
+            bounded_resolver.resolve_for_values([key])
+          end
+        end
+      end
+
+      it "refuses a key of the other type: an Int64 against text ranges and text against Int64 ranges (#328)" do
+        {1_i64, 2024_i64, Int64::MIN, Int64::MAX}.each do |key|
+          expect_raises(Grant::Sharding::ShardNotFoundError, /\AValue #{key} not in any defined range\z/) do
+            text_resolver.resolve_for_values([key])
+          end
+        end
+        {"5", "1000", "-1"}.each do |key|
+          expect_raises(Grant::Sharding::ShardNotFoundError, /\AValue #{key} not in any defined range\z/) do
+            numeric_resolver.resolve_for_values([key])
           end
         end
       end
@@ -101,8 +153,38 @@ describe Grant::Sharding::RangeResolver do
       end
 
       it "accepts one range from Int64::MIN to Int64::MAX" do
-        Grant::Sharding::RangeResolver.new([:id], [{min: Int64::MIN, max: Int64::MAX, shard: :all}])
-          .resolve_for_values([0_i64]).should eq(:all)
+        resolver = Grant::Sharding::RangeResolver.new([:id], [{min: Int64::MIN, max: Int64::MAX, shard: :all}])
+        {Int64::MIN, 0_i64, Int64::MAX}.each { |key| resolver.resolve_for_values([key]).should eq(:all) }
+      end
+
+      it "accepts a single text range of one key, and text ranges that meet one byte apart" do
+        Grant::Sharding::RangeResolver.new([:id], [{min: "2024_01", max: "2024_01", shard: :only}])
+          .resolve_for_values(["2024_01"]).should eq(:only)
+        resolver = Grant::Sharding::RangeResolver.new([:id], [
+          {min: "2024_01", max: "2024_06", shard: :a},
+          {min: "2024_06\0", max: "2024_12", shard: :b},
+        ])
+        resolver.resolve_for_values(["2024_06"]).should eq(:a)
+        resolver.resolve_for_values(["2024_06\0"]).should eq(:b)
+      end
+
+      it "builds a resolver with no key columns, which refuses to resolve" do
+        resolver = Grant::Sharding::RangeResolver.new([] of Symbol, [{min: 1_i64, max: 10_i64, shard: :a}])
+        expect_raises(Grant::Sharding::ShardKeyMissingError, /\ARange sharding needs a shard key value, got none\z/) do
+          resolver.resolve_for_keys
+        end
+      end
+    end
+
+    context "no upper bound: any number of ranges" do
+      it "accepts 1,000 adjacent ranges and routes a key to the last" do
+        ranges = Array(RangeBounds).new(1000) do |index|
+          {min: (index * 10).to_i64, max: (index * 10 + 9).to_i64, shard: Grant::Sharding::HashResolver::SHARD_NAMES[index % 256]}
+        end
+        resolver = Grant::Sharding::RangeResolver.new([:id], ranges)
+        resolver.all_shards.size.should eq(256)
+        resolver.resolve_for_values([0_i64]).should eq(:shard_0)
+        resolver.resolve_for_values([9999_i64]).should eq(:shard_231)
       end
     end
 
@@ -125,12 +207,41 @@ describe Grant::Sharding::RangeResolver do
         end
       end
 
+      it "refuses an inverted range in any place, and a NUL above empty text" do
+        expect_raises(ArgumentError, /\ARange for b must not start after it ends: 30 > 20\z/) do
+          Grant::Sharding::RangeResolver.new([:id], [
+            {min: 1_i64, max: 10_i64, shard: :a},
+            {min: 30_i64, max: 20_i64, shard: :b},
+          ])
+        end
+        expect_raises(ArgumentError, /\ARange for a must not start after it ends: \0 > \z/) do
+          Grant::Sharding::RangeResolver.new([:id], [{min: "\0", max: "", shard: :a}])
+        end
+      end
+
       it "refuses two ranges that share a key" do
         expect_raises(ArgumentError, /\AOverlapping ranges: 1-10 and 10-20\z/) do
           Grant::Sharding::RangeResolver.new([:id], [
             {min: 1_i64, max: 10_i64, shard: :a},
             {min: 10_i64, max: 20_i64, shard: :b},
           ])
+        end
+        expect_raises(ArgumentError, /\AOverlapping ranges: 2024_01-2024_06 and 2024_06-2024_12\z/) do
+          Grant::Sharding::RangeResolver.new([:id], [
+            {min: "2024_01", max: "2024_06", shard: :a},
+            {min: "2024_06", max: "2024_12", shard: :b},
+          ])
+        end
+      end
+
+      it "refuses a single range whose bounds have different types" do
+        [
+          [{min: 1_i64, max: "z", shard: :a}] of RangeBounds,
+          [{min: "a", max: 10_i64, shard: :a}] of RangeBounds,
+        ].each do |ranges|
+          expect_raises(ArgumentError, /\ARange bounds must use the same type\z/) do
+            Grant::Sharding::RangeResolver.new([:id], ranges)
+          end
         end
       end
 
