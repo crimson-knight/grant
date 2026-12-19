@@ -56,14 +56,23 @@ module Grant
       # The crystal-db parameter names of the pool settings given explicitly.
       @given_pool_parameters = Set(String).new
 
-      def pool_size=(@pool_size : Int32) : Int32
+      # Sets the most connections the pool opens, 1 or more. crystal-db reads
+      # a `max_pool_size` of 0 as no cap and a negative one as a pool that
+      # never connects, so both raise `ArgumentError` and keep the size set
+      # before.
+      def pool_size=(pool_size : Int32) : Int32
+        raise ArgumentError.new("pool_size must be at least 1 (got #{pool_size})") if pool_size < 1
         @given_pool_parameters << "max_pool_size"
-        @pool_size
+        @pool_size = pool_size
       end
 
-      def initial_pool_size=(@initial_pool_size : Int32) : Int32
+      # Sets the connections the pool opens up front, 0 or more (`build_pool_url`
+      # writes at most `pool_size`). A negative count raises `ArgumentError` and
+      # keeps the count set before.
+      def initial_pool_size=(initial_pool_size : Int32) : Int32
+        raise ArgumentError.new("initial_pool_size must not be negative (got #{initial_pool_size})") if initial_pool_size < 0
         @given_pool_parameters << "initial_pool_size"
-        @initial_pool_size
+        @initial_pool_size = initial_pool_size
       end
 
       def checkout_timeout=(@checkout_timeout : Time::Span) : Time::Span
