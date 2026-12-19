@@ -116,7 +116,16 @@ module Grant
       # transaction mode (SQLite always prepares). `statement_limit` bounds
       # the prepared statements cached per connection; 0 turns the cache off.
       property prepared_statements : Bool = true
-      property statement_limit : Int32 = 1000
+      getter statement_limit : Int32 = 1000
+
+      # Sets the most prepared statements cached per connection: 0 turns the
+      # cache off, 1 and up bound it. A negative limit would leave the cache
+      # on and unbounded, so it raises `ArgumentError` and keeps the limit set
+      # before.
+      def statement_limit=(statement_limit : Int32) : Int32
+        raise ArgumentError.new("statement_limit must not be negative (got #{statement_limit})") if statement_limit < 0
+        @statement_limit = statement_limit
+      end
 
       # Which read replica of a database/shard this connection is, and how many
       # reads a weighted strategy sends it. Only used by the `:reading` role.
@@ -134,10 +143,11 @@ module Grant
                      @health_check_timeout = 5.seconds, *,
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
-                     @prepared_statements = true, @statement_limit = 1000,
+                     @prepared_statements = true, statement_limit : Int32 = 1000,
                      @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
         @url = url
         @url_provider = nil
+        self.statement_limit = statement_limit
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
       end
 
@@ -150,10 +160,11 @@ module Grant
                      @health_check_timeout = 5.seconds,
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
-                     @prepared_statements = true, @statement_limit = 1000,
+                     @prepared_statements = true, statement_limit : Int32 = 1000,
                      @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
         @url = nil
         @url_provider = url_provider
+        self.statement_limit = statement_limit
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
       end
 
