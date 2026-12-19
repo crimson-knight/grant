@@ -257,18 +257,12 @@ module Grant::SQLiteEngine
       @schema = nil
     end
 
-    # Empties the b-tree at *root*, keeping the root page (OP_Clear).
-    def clear_tree(root : UInt32, table : Bool) : Nil
-      writer = btree_writer
-      writer.free_tree(root)
-      fresh = writer.create_tree(table: table)
-      return if fresh == root
-      # free_tree released the root too; the new tree took a page from the
-      # freelist. Move its (empty) content back to the original root.
-      buffer = @pager.page_for_write(root)
-      buffer.fill(0_u8)
-      PageEditor.new(buffer, root, @pager.usable_size).initialize_page(table ? PageType::LeafTable : PageType::LeafIndex)
-      @pager.free_page(fresh)
+    # Empties *root* in place (OP_Clear). The root retains its table or
+    # index type. The existing *table* keyword remains accepted, but the
+    # stored page type decides the leaf flags, as in clearDatabasePage.
+    # Returns the number of entries removed.
+    def clear_tree(root : UInt32, table : Bool) : UInt64
+      btree_writer.clear_tree(root)
     end
 
     # Writes header field *offset* (user_version, application_id).

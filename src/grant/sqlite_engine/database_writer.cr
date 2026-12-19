@@ -250,25 +250,30 @@ module Grant::SQLiteEngine
         writer = btree_writer
         if entry.table?
           raise SchemaError.new("table #{entry.object_name} may not be dropped") if entry.object_name.downcase.starts_with?("sqlite_") && !entry.object_name.downcase.starts_with?("sqlite_stat")
-          dependents = schema.list_of_entries.select do |other|
-            (other.index? || other.object_type == "trigger") && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
-          end
-          dependents.each do |dependent|
-            writer.free_tree(dependent.root_page) if dependent.has_a_btree?
-            delete_schema_row(writer, dependent)
-          end
-          writer.free_tree(entry.root_page) if entry.has_a_btree?
-          delete_schema_row(writer, entry)
-          delete_sequence_row(writer, entry.object_name)
+          destroy_table(writer, entry)
         elsif entry.index?
           raise SchemaError.new("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped") if entry.sql.nil?
-          writer.free_tree(entry.root_page)
           delete_schema_row(writer, entry)
+          writer.free_tree(entry.root_page)
         else
           raise UnsupportedSQL.new("dropping a #{entry.object_type}")
         end
         schema_changed
       end
+    end
+
+    private def destroy_table(writer : BTreeWriter, entry : SchemaEntry) : Nil
+      delete_sequence_row(writer, entry.object_name)
+      # The schema DELETE precedes OP_Destroy. Its rowid order can
+      # differ from the descending root order used by destroyTable.
+      list_of_roots = [] of UInt32
+      schema.list_of_entries.each do |other|
+        next unless other.table? || other.index? || other.object_type == "trigger"
+        next unless other.table_name.compare(entry.object_name, case_insensitive: true) == 0
+        list_of_roots << other.root_page if other.has_a_btree?
+        delete_schema_row(writer, other)
+      end
+      list_of_roots.sort!.reverse_each { |root| writer.free_tree(root) }
     end
 
     # --- Rows -------------------------------------------------------------

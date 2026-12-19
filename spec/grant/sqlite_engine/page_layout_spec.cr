@@ -227,6 +227,79 @@ describe "SQLite page layout" do
                                    "REPLACE INTO t VALUES ('b', 20)"], 4096_u32).should be_nil
       end
     end
+
+    describe Grant::SQLiteEngine::Database do
+      describe "#drop" do
+        it "destroys multiple indexes in descending root order" do
+          seed = "CREATE TABLE t(a,b); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b); INSERT INTO t VALUES(zeroblob(700), zeroblob(800))"
+          PageLayout.difference(seed, ["DROP TABLE t"]).should be_nil
+        end
+
+        context "at the boundary of the last index" do
+          it "frees the only index before its table" do
+            PageLayout.difference("CREATE TABLE t(a); CREATE INDEX ta ON t(a)", ["DROP TABLE t"]).should be_nil
+          end
+        end
+
+        context "just past the boundary of an existing table" do
+          it "refuses a missing table and keeps the schema unchanged" do
+            PageLayout.difference("CREATE TABLE u(x)", ["DROP TABLE t"], code: 1_u8, message: "no such table: t").should be_nil
+          end
+        end
+      end
+    end
+
+    describe "#clear_tree" do
+      context "at the boundary of a single leaf" do
+        it "keeps the root of a one-row table" do
+          PageLayout.difference("CREATE TABLE t(x); INSERT INTO t VALUES(1)", ["DELETE FROM t"]).should be_nil
+        end
+      end
+
+      context "just past the boundary of a single leaf" do
+        it "releases the overflow pages while retaining the root" do
+          PageLayout.difference("CREATE TABLE t(x); INSERT INTO t VALUES(zeroblob(1300))", ["DELETE FROM t"]).should be_nil
+        end
+      end
+
+      [0_u16, 10_u16, 11_u16, 60_u16, 300_u16].each do |count|
+        seed = "CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB); " \
+               "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<#{count}) " \
+               "INSERT INTO t SELECT i, zeroblob(40) FROM n WHERE i<=#{count}"
+        it "clears #{count} rows and retains the root for reuse" do
+          PageLayout.difference(seed, ["DELETE FROM t", "INSERT INTO t VALUES (1, zeroblob(800))"]).should be_nil
+        end
+        it "drops #{count} rows and reuses the freed pages" do
+          PageLayout.difference(seed, ["DROP TABLE t", "CREATE TABLE other (x)"]).should be_nil
+        end
+      end
+
+      it "clears an indexed WITHOUT ROWID table and counts promoted keys" do
+        seed = "CREATE TABLE t(id TEXT PRIMARY KEY, body BLOB) WITHOUT ROWID; CREATE INDEX ti ON t(body); " \
+               "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60) INSERT INTO t SELECT i, zeroblob(40) FROM n; " \
+               "CREATE TABLE counts(n)"
+        PageLayout.difference(seed, ["DELETE FROM t", "INSERT INTO counts VALUES(changes())", "DELETE FROM t", "INSERT INTO counts VALUES(changes())"]).should be_nil
+      end
+
+      it "retains row-by-row effects with a DELETE trigger" do
+        seed = "CREATE TABLE t(x); INSERT INTO t VALUES(1),(2); CREATE TABLE seen(x); " \
+               "CREATE TRIGGER td AFTER DELETE ON t BEGIN INSERT INTO seen VALUES(old.x); END"
+        PageLayout.difference(seed, ["DELETE FROM t"]).should be_nil
+      end
+
+      it "preserves the original root and its contents across rollback" do
+        seed = "CREATE TABLE t(x); INSERT INTO t VALUES(zeroblob(1300)),(42)"
+        PageLayout.difference(seed, ["BEGIN; DELETE FROM t; ROLLBACK", "INSERT INTO t VALUES (3)"]).should be_nil
+      end
+
+      ["DELETE FROM t", "DROP TABLE t"].each do |sql|
+        it "releases child and overflow pages in C's order for #{sql}" do
+          seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB); CREATE INDEX ti ON t(body); CREATE INDEX tj ON t(body,id); " \
+                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60) INSERT INTO t SELECT i, zeroblob(700+i) FROM n"
+          PageLayout.difference(seed, [sql]).should be_nil
+        end
+      end
+    end
   else
     pending SQLiteEngineReferenceLibrary.pending_reason("whole-file page layout")
   end

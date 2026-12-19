@@ -115,24 +115,41 @@ module Grant::SQLiteEngine
     # Releases every page of the b-tree rooted at *root*, its overflow
     # chains, and the root itself, to the freelist.
     def free_tree(root : UInt32) : Nil
-      borrowing_scratch { free_tree_pages(root) }
+      borrowing_scratch do
+        clear_tree(root)
+        @pager.free_page(root)
+      end
     end
 
-    private def free_tree_pages(root : UInt32) : Nil
-      stack = [{root, 0}]
-      seen = Set(UInt32).new
-      while entry = stack.pop?
-        page_number, depth = entry
-        raise CorruptDatabase.new("b-tree is deeper than #{Limits::MAX_BTREE_DEPTH} pages", root) if depth >= Limits::MAX_BTREE_DEPTH
-        raise CorruptDatabase.new("b-tree reaches the page twice", page_number) unless seen.add?(page_number)
-        @pager.check_page_number(page_number)
+    # Empties *root* in place and returns its row count. Only index
+    # trees store records on interior pages (WITHOUT ROWID included).
+    def clear_tree(root : UInt32) : UInt64
+      @pager.rightmost_path_hint = nil
+      clear_database_page(root, root, 0_u8, Set(UInt32).new)
+    end
+
+    # clearDatabasePage visits each child before its divider's overflow,
+    # then the right child, and frees the page last. Release each subtree's
+    # scratch on return, while its parent still holds its own cell list.
+    private def clear_database_page(root : UInt32, page_number : UInt32, depth : UInt8, seen : Set(UInt32)) : UInt64
+      raise CorruptDatabase.new("b-tree is deeper than #{Limits::MAX_BTREE_DEPTH} pages", root) if depth >= Limits::MAX_BTREE_DEPTH
+      raise CorruptDatabase.new("b-tree reaches the page twice", page_number) unless seen.add?(page_number)
+      @pager.check_page_number(page_number)
+      borrowing_scratch do
         node = load_node(page_number)
+        type = node.page_type
+        rows = type.interior_table? ? 0_u64 : node.list_of_cells.size.to_u64
         node.list_of_cells.each do |cell|
-          free_overflow(cell, node.page_type) unless node.page_type.interior_table?
-          stack << {get_u32(cell, 0), depth + 1} if node.page_type.interior?
+          rows += clear_database_page(root, get_u32(cell, 0), depth + 1_u8, seen) if type.interior?
+          free_overflow(cell, type) unless type.interior_table?
         end
-        stack << {node.right_child, depth + 1} if node.page_type.interior?
-        @pager.free_page(page_number)
+        rows += clear_database_page(root, node.right_child, depth + 1_u8, seen) if type.interior?
+        if page_number == root
+          open_page(root).editor.zero_page(type.table? ? PageType::LeafTable : PageType::LeafIndex)
+        else
+          @pager.free_page(page_number)
+        end
+        rows
       end
     end
 
