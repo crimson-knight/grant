@@ -487,6 +487,23 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       query.row.should eq(["null", "0.000000"] of PrintfSpecFixture::V)
     end
 
+    context "at the lower edge: the first parameter" do
+      it "binds it" do
+        query = session.prepare("SELECT ?1 + ?2")
+        query.bind(1, 1.5)
+        query.step.should be_true
+        query.row.should eq([nil] of PrintfSpecFixture::V)
+      end
+    end
+
+    context "just past the lower edge: parameter 0" do
+      it "raises SQLITE_RANGE's error" do
+        query = session.prepare("SELECT ?1 + ?2")
+        error = expect_raises(Grant::SQLiteEngine::SQLError, /\Acolumn index out of range\z/) { query.bind(0, 1.5) }
+        error.result_code.should eq(Grant::SQLiteEngine::SQLError::RANGE)
+      end
+    end
+
     context "at the boundary: the last parameter" do
       it "binds it" do
         query = session.prepare("SELECT ?1 + ?2")
