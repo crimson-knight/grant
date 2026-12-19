@@ -310,6 +310,7 @@ module Grant::SQLiteEngine::Query
     @high : Value = nil
     @has_high = false
     getter pattern : PatternRange?
+    property consumed_equality : ComparisonExpr?
     property? reverse_pattern = false
     @second_pass = false
     @descending_range = false

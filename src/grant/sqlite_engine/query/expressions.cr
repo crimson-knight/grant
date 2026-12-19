@@ -225,10 +225,12 @@ module Grant::SQLiteEngine::Query
   end
 
   class ParameterExpr < Expr
-    getter index : Int32
+    # SQL parameters are numbered from 1 through 32766. A numbered
+    # placeholder keeps its spelling in the same way as a named one.
+    getter index : UInt16
     getter? named : Bool
 
-    def initialize(@index : Int32, @named : Bool)
+    def initialize(@index : UInt16, @named : Bool)
     end
 
     def evaluate(frame : Frame) : Value

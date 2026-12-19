@@ -1,6 +1,8 @@
 module Grant::SQLiteEngine::Query
   # Virtual GE/LT terms from whereexpr.c. They travel together: the
   # executor needs both endpoints again, as blobs, on the second pass.
+  # complete means a single trailing wildcard consumes the rest. named
+  # identifies the parameter whose name C retains with OP_Variable.
   record PatternRange, lower : String, upper : String, complete : Bool, named : Bool, no_case : Bool
 
   module PatternMatch
@@ -70,7 +72,7 @@ module Grant::SQLiteEngine::Query
     # parameter is rebound, as sqlite3VdbeSetVarmask requests.
     getter? pattern_sensitive = false
 
-    private def pattern_range(terms : Array(Expr), entry : FromEntry, position : Int32, key : KeyColumn,
+    private def pattern_range(terms : Array(Expr), entry : FromEntry, position : UInt16, key : KeyColumn,
                               table : TableInfo) : PatternRange?
       terms.each do |term|
         if term.is_a?(LikeExpr)

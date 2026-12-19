@@ -57,7 +57,7 @@ private module PrefixCases
     PatternComparison.compare(setup, ["DELETE FROM matches", "SELECT k FROM visits"]).last
   end
 
-  def self.rebind(engine : Engine, sql : String) : Array(String)
+  def self.rebind(engine : Engine, sql : String, number : UInt16 = 1_u16) : Array(String)
     PatternComparison.connect(engine, ":memory:") do |database|
       database.exec(SENSITIVE).should eq(Engine::OK_CODE)
       code, statement = database.prepare(sql)
@@ -66,11 +66,11 @@ private module PrefixCases
         results = [PatternComparison.read(database, statement)]
         ["App%", "%p%", "Ap%", "A_p%", "App%"].each do |pattern|
           statement.reset.should eq(Engine::OK_CODE)
-          statement.bind_text(1, pattern).should eq(Engine::OK_CODE)
+          statement.bind_text(number.to_i, pattern).should eq(Engine::OK_CODE)
           results << PatternComparison.read(database, statement)
         end
         statement.reset.should eq(Engine::OK_CODE)
-        statement.bind_blob(1, "App%".to_slice).should eq(Engine::OK_CODE)
+        statement.bind_blob(number.to_i, "App%".to_slice).should eq(Engine::OK_CODE)
         results << PatternComparison.read(database, statement)
         statement.reset.should eq(Engine::OK_CODE)
         statement.clear_bindings.should eq(Engine::OK_CODE)
@@ -212,6 +212,16 @@ if SQLiteEngineReferenceLibrary.linked?
         PrefixCases.check(setup, ["SELECT id FROM t WHERE w LIKE 'App%' ORDER BY w DESC",
                                   "SELECT id FROM t WHERE w LIKE 'App03%' ORDER BY w DESC"])
         PrefixCases.switch_modes(Grant::SQLite3::Engine::GrantEngine.new).should eq(PrefixCases.switch_modes(Grant::SQLite3::Engine::LibSQLite3Engine.new))
+      end
+
+      it "replans the largest parameter number and refuses both adjacent invalid numbers" do
+        sql = "SELECT id FROM t WHERE w LIKE ?32766"
+        grant = PrefixCases.rebind(Grant::SQLite3::Engine::GrantEngine.new, sql, 32_766_u16)
+        grant.should eq(PrefixCases.rebind(Grant::SQLite3::Engine::LibSQLite3Engine.new, sql, 32_766_u16))
+        grant[1].should end_with(%(["3", "1", "6"]))
+        ["?0", "?32767"].each do |number|
+          PrefixCases.one("SELECT id FROM t WHERE w LIKE #{number}").should contain("1 variable number must be between ?1 and ?32766")
+        end
       end
 
       it "replans a bound pattern after reset, blob binding and clear to NULL" do

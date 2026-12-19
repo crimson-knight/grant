@@ -191,6 +191,9 @@ module Grant::SQLiteEngine::Query
           access = choose_access(step, step_terms, available, context).source
         end
         filter_terms = seeks_first(step_terms, step.entry, available, context)
+        if (lookup = access.as?(IndexLookupSource)) && (consumed = lookup.consumed_equality)
+          filter_terms = filter_terms.reject(&.same?(consumed))
+        end
         scan = access.as?(TableScanSource)
         if scan && !filter_terms.empty? && (table = step.entry.table) && !table.without_rowid?
           slot = step.entry.slot
@@ -405,10 +408,15 @@ module Grant::SQLiteEngine::Query
       best_score = 0
       best_weight = 0
       table.list_of_indexes.reverse_each do |layout|
-        next if layout.has_expressions?
         next if layout.partial? && !PartialIndexUse.usable?(layout, entry, terms)
         if hint = entry.indexed_by
           next unless layout.entry.object_name.compare(hint, case_insensitive: true) == 0
+        end
+        if layout.has_expressions?
+          if entry.indexed_by && (lookup = like_expression_lookup(entry, table, layout, terms, available, context))
+            return lookup
+          end
+          next
         end
         key_columns = layout.comparator.list_of_key_columns
         equal = [] of {Expr, ExpressionAffinity}
@@ -422,7 +430,7 @@ module Grant::SQLiteEngine::Query
             equal << {found[0], found[1]}
             next
           end
-          pattern = pattern_range(terms, entry, position, key, table)
+          pattern = pattern_range(terms, entry, position.to_u16, key, table) if position >= 0
           unless pattern || key.descending
             range_low = find_index_term(terms, entry, position, key, table, available, context, equality: false, lower: true)
             range_high = find_index_term(terms, entry, position, key, table, available, context, equality: false, lower: false)
@@ -449,6 +457,50 @@ module Grant::SQLiteEngine::Query
         end
       end
       best
+    end
+
+    # An equality on an indexed LIKE expression reads the stored key.
+    # Recomputing the equality would silently change a stale key when
+    # PRAGMA case_sensitive_like changes, before REINDEX refreshes it.
+    private def like_expression_lookup(entry : FromEntry, table : TableInfo, layout : IndexLayout, terms : Array(Expr),
+                                       available : Set(Int32), context : QueryContext) : AccessChoice?
+      expression = indexed_like(layout)
+      return unless expression
+      terms.each do |term|
+        next unless term.is_a?(ComparisonExpr) && term.operator.equal?
+        operand, value = term.left, term.right
+        operand, value = value, operand unless operand.is_a?(LikeExpr)
+        next unless operand.is_a?(LikeExpr) && same_like?(operand, expression, entry, table)
+        next unless available?(value, entry.slot, available, context)
+        equal = [{value, ExpressionAffinity::None}]
+        choice = index_choice(entry, table, layout, equal, nil, nil)
+        if lookup = choice.source.as?(IndexLookupSource)
+          lookup.consumed_equality = term
+        end
+        return choice
+      end
+      nil
+    end
+
+    private def indexed_like(layout : IndexLayout) : SQL::LikeOperation?
+      return unless layout.list_of_key_positions.first? == IndexLayout::EXPRESSION
+      sql = layout.entry.sql
+      return unless sql
+      index = SQL::Parser.parse_schema(sql)
+      return unless index.is_a?(SQL::CreateIndex)
+      expression = index.columns.first.expression
+      expression if expression.is_a?(SQL::LikeOperation) && expression.operator == "LIKE"
+    end
+
+    private def same_like?(operand : LikeExpr, expression : SQL::LikeOperation, entry : FromEntry, table : TableInfo) : Bool
+      return false if operand.glob? || operand.negated? != expression.negated
+      return false unless PartialIndexUse.same?(operand.operand, expression.operand, entry, table)
+      return false unless PartialIndexUse.same?(operand.pattern, expression.pattern, entry, table)
+      escape = operand.escape
+      literal = expression.escape
+      return escape.nil? unless literal
+      return false unless escape
+      PartialIndexUse.same?(escape, literal, entry, table)
     end
 
     # A term comparing the key column at table column *position* with a

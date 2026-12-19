@@ -164,7 +164,7 @@ module Grant::SQLiteEngine::Query
     private def compile_expression_node(expression : SQL::Expression, context : QueryContext) : Expr
       case expression
       when SQL::Literal         then compile_literal(expression, negative: false)
-      when SQL::Parameter       then ParameterExpr.new(expression.number, expression.text != "?")
+      when SQL::Parameter       then ParameterExpr.new(expression.number.to_u16, expression.text != "?")
       when SQL::ColumnReference then resolve_column(expression, context)
       when SQL::UnaryOperation  then compile_unary(expression, context)
       when SQL::BinaryOperation then compile_binary(expression, context)

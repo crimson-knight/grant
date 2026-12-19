@@ -55,6 +55,9 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("table #{entry.object_name} may not be altered")
       end
       action = @statement.action
+      if action.is_a?(SQL::RenameTable) || action.is_a?(SQL::RenameColumn)
+        @session.check_like_schema(database, renaming: true)
+      end
       if action.is_a?(SQL::DropColumn)
         refuse_column_change_under_triggers(entry.object_name, action.column_name.value)
       elsif action.is_a?(SQL::RenameColumn)

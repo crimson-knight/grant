@@ -291,7 +291,16 @@ module Grant::SQLiteEngine::Query
       if @session.view(table_name)
         raise SQLError.new("views may not be indexed")
       end
-      info = @session.table(table_name, statement.schema.try(&.value)) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
+      # sqlite3FixSrcList leaves a TEMP object's table unqualified.
+      # sqlite3CreateIndex then checks the schema of the resolved table.
+      if schema_name == "temp"
+        target_table = @session.table(table_name) || raise SQLError.new("no such table: #{table_name}")
+        unless target_table.database.same?(database)
+          raise SQLError.new(%(cannot create a TEMP index on non-TEMP table "#{target_table.name}"))
+        end
+      else
+        target_table = @session.table(table_name, statement.schema.try(&.value)) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
+      end
       if table_name.downcase.starts_with?("sqlite_")
         raise SQLError.new("table #{table_name} may not be indexed")
       end
@@ -300,8 +309,8 @@ module Grant::SQLiteEngine::Query
         while expression.is_a?(SQL::Collate)
           expression = expression.operand
         end
-        if expression.is_a?(SQL::ColumnReference) && expression.table.nil? && info.column_index(expression.column.value).nil?
-          unless RowidName.rowid?(info, expression.column.value)
+        if expression.is_a?(SQL::ColumnReference) && expression.table.nil? && target_table.column_index(expression.column.value).nil?
+          unless RowidName.rowid?(target_table, expression.column.value)
             # A double-quoted name that is no column reads as a string
             # (DQS in DDL), which makes an expression index.
             next if expression.column.text.starts_with?('"')

@@ -67,6 +67,7 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("not an error: empty statement") unless prepared
       statement = prepared.statement
+      @session.load_schema_for(statement)
       select_statement = statement.as?(SQL::SelectStatement)
       unless select_statement
         # Every other statement runs through its plan (G4b), when the
