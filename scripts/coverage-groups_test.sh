@@ -4,8 +4,8 @@
 # directory at the group size and one file over it, the smaller groups of
 # spec/grant/associations, and the SPEC_GROUP_MAX_FILES override. Then checks
 # that the groups of this repository list every spec file exactly once and
-# that none starts with a spec that cannot be built first (sizes 12, the CI
-# default, and 5, the VM measurement's). The coverage job runs it before each
+# that in none a spec loads Grant before a later one loads spec/spec_helper.cr
+# (sizes 12, the CI default, and 5, the VM measurement's). The coverage job runs it before each
 # measurement.
 #
 #   scripts/coverage-groups_test.sh
@@ -89,8 +89,9 @@ fi
 # A spec that requires only a local spec_helper (spec/grant/query/spec_helper.cr)
 # loads Grant without BigDecimal support, and spec/spec_helper.cr then refuses
 # to compile in the same program. Such a spec builds beside one that loads
-# spec/spec_helper.cr only when that one comes first, so no group may start
-# with it and hold one of those.
+# spec/spec_helper.cr only when that one comes first, so in no group may the
+# first spec that loads Grant be one of them while a later one loads
+# spec/spec_helper.cr (specs that load neither are passed over).
 repository="$(cd "$scripts_folder/.." && pwd)"
 
 # Prints the files FILE requires by relative path (wildcards left out),
@@ -126,18 +127,24 @@ how_grant_is_loaded() {
 
 for size in 12 5; do
   list_of_bad_groups=()
-  while read -r first_file other_files; do
-    [ -n "$other_files" ] || continue
-    [ "$(how_grant_is_loaded "$first_file")" = own ] || continue
-    for other_file in $other_files; do
-      if [ "$(how_grant_is_loaded "$other_file")" = main ]; then list_of_bad_groups+=("$first_file"); break; fi
+  while read -r -a list_of_group_files; do
+    # The first spec that loads Grant settles BigDecimal support for the group.
+    own_file=""
+    for spec_file in "${list_of_group_files[@]}"; do
+      case "$(how_grant_is_loaded "$spec_file")" in
+        own) [ -n "$own_file" ] || own_file="$spec_file" ;;
+        main)
+          if [ -n "$own_file" ]; then list_of_bad_groups+=("$own_file"); fi
+          break
+          ;;
+      esac
     done
   done < <(SPEC_GROUP_MAX_FILES="$size" "$scripts_folder/coverage-groups.sh")
   if [ "${#list_of_bad_groups[@]}" -eq 0 ]; then
     passed=$((passed + 1))
   else
     failed=$((failed + 1))
-    echo "coverage-groups_test failed: with SPEC_GROUP_MAX_FILES=$size these groups start with a spec that loads Grant before another spec loads spec/spec_helper.cr: ${list_of_bad_groups[*]}" >&2
+    echo "coverage-groups_test failed: with SPEC_GROUP_MAX_FILES=$size these specs load Grant before a later spec of their group loads spec/spec_helper.cr: ${list_of_bad_groups[*]}" >&2
   fi
 done
 
