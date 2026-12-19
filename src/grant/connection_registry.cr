@@ -257,14 +257,16 @@ module Grant
         uri.to_s
       end
 
-      # The given setting, else a whole number the URL already carries, else
-      # Grant's default.
+      # The given setting, else a whole number from 0 to `Int32::MAX` the URL
+      # already carries, else Grant's default. A negative count in the URL
+      # would give crystal-db a pool that never connects, so it falls back too
+      # (#327).
       private def chosen_count(params : URI::Params, name : String, value : Int32) : Int32
         return value if @given_pool_parameters.includes?(name)
 
         if written = params[name]?
           if count = written.to_i?
-            return count
+            return count if count >= 0
           end
         end
         value
