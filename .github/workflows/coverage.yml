@@ -27,8 +27,8 @@ jobs:
   coverage:
     name: Line coverage (kcov, Linux)
     runs-on: ubuntu-24.04
-    # The measured run took 116 minutes (97 groups); this is about 1.5 times that.
-    timeout-minutes: 180
+    # The measured job took about 105 minutes (97 groups); this is about 1.5 times that.
+    timeout-minutes: 160
     env:
       CRYSTAL_VERSION: 1.21.0
       # The tarball crystal-lang/install-crystal installs for spec.yml (not the
