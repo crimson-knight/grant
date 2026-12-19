@@ -346,18 +346,19 @@ module Grant::SQLiteEngine
     # --- Index b-trees ----------------------------------------------------
 
     # Adds the entry *key* (already in stored form) to the index b-tree.
-    def index_insert(root : UInt32, key : Array(Value), comparator : KeyComparator) : Nil
-      borrowing_scratch { index_insert_borrowing(root, key, comparator) }
+    # *bulk* follows SQLite's bulk cursor when refilling a sorted index.
+    def index_insert(root : UInt32, key : Array(Value), comparator : KeyComparator, *, bulk : Bool = false) : Nil
+      borrowing_scratch { index_insert_borrowing(root, key, comparator, bulk) }
     end
 
-    private def index_insert_borrowing(root : UInt32, key : Array(Value), comparator : KeyComparator) : Nil
+    private def index_insert_borrowing(root : UInt32, key : Array(Value), comparator : KeyComparator, bulk : Bool) : Nil
       path, page_number, index, found, _leaf = seek_key(root, key, comparator)
       raise CorruptDatabase.new("index b-tree already holds the entry", page_number) if found
       record = RecordEncoder.encode(key.size, @encoding, @schema_format, @scratch.record_buffer) { |position| key.unsafe_fetch(position) }
       cell = build_cell(PageType::LeafIndex, record, scratch: true)
       page = open_page(page_number)
       insert_into(page, index.to_u16, cell)
-      balance(path, page) unless page.list_of_waiting_cells.empty?
+      balance(path, page, bulk: bulk) unless page.list_of_waiting_cells.empty?
     end
 
     # Writes the record of *row* over the entry whose key columns (the
@@ -687,7 +688,7 @@ module Grant::SQLiteEngine
     # the path already open with waiting cells (an index entry moved up
     # from its leaf). Stops at the first page that needs nothing; *path*
     # then leads to that page.
-    private def balance(path : Array(PathEntry), page : BalancePage, held : BalancePage? = nil) : Nil
+    private def balance(path : Array(PathEntry), page : BalancePage, held : BalancePage? = nil, *, bulk : Bool = false) : Nil
       loop do
         waiting = page.list_of_waiting_cells
         return if waiting.empty? && !underfull?(page.editor)
@@ -704,7 +705,7 @@ module Grant::SQLiteEngine
            parent_number != 1 && parent.editor.cell_count == child_index
           balance_quick(parent, page)
         else
-          balance_nonroot(parent, child_index, page, path.empty?)
+          balance_nonroot(parent, child_index, page, path.empty?, bulk)
         end
         waiting.clear
         page = parent
@@ -761,6 +762,16 @@ module Grant::SQLiteEngine
       copy
     end
 
+    # SQLite's sorted refill takes at most one divider, ordinary writes
+    # take two. The last child uses the dividers immediately to its left.
+    private def sibling_dividers(child : UInt16, available : UInt16, bulk : Bool) : {UInt16, UInt8}
+      return {0_u16, available.to_u8} if available < 2
+      count = bulk ? 1_u8 : 2_u8
+      return {0_u16, count} if child == 0
+      first = child == available ? available - count : child - 1_u16
+      {first, count}
+    end
+
     # balance_nonroot, step for step: the child at *parent_index* of
     # *parent* (*page*, perhaps holding waiting cells) and up to two
     # neighbors give up their cells and the dividers between them; the
@@ -772,22 +783,13 @@ module Grant::SQLiteEngine
     # join it move) or rebuilt when that fails. Under a *root* parent left
     # without cells, the one remaining child's content moves up into the
     # root.
-    private def balance_nonroot(parent : BalancePage, parent_index : Int32, page : BalancePage, root : Bool) : Nil
+    private def balance_nonroot(parent : BalancePage, parent_index : Int32, page : BalancePage, root : Bool, bulk : Bool) : Nil
       parent_editor = parent.editor
       parent_waiting = parent.list_of_waiting_cells
       waiting_count = parent_waiting.size
-      sibling_count = waiting_count + parent_editor.cell_count
-      first_divider = 0
-      if sibling_count >= 2
-        first_divider = if parent_index == 0
-                          0
-                        elsif parent_index == sibling_count
-                          sibling_count - 2
-                        else
-                          parent_index - 1
-                        end
-        sibling_count = 2
-      end
+      first, count = sibling_dividers(parent_index.to_u16, (waiting_count + parent_editor.cell_count).to_u16, bulk)
+      first_divider = first.to_i32
+      sibling_count = count.to_i32
       old_count = sibling_count + 1
       right_index = sibling_count + first_divider - waiting_count
       right_offset = right_index == parent_editor.cell_count ? nil : parent_editor.cell_offset(right_index)
@@ -836,7 +838,7 @@ module Grant::SQLiteEngine
         waiting.each { |_index, cell| run.add(padded(cell), -1_i8, 0_u16) }
         limit.upto(count - 1) { |index| add_page_cell(run, snapshot, editor, index.to_u16, type, slot.to_u8) }
         list_of_old_counts[slot] = run.size
-        next unless slot < old_count - 1 && !leaf_data
+        next if leaf_data || slot >= old_count - 1
         divider = list_of_dividers[slot]
         cell_size = Math.max(divider.size - leaf_correction, PageEditor::MIN_CELL_SPACE)
         cell = @scratch.page(cell_size)
@@ -859,39 +861,39 @@ module Grant::SQLiteEngine
         list_of_new_counts[slot] = list_of_old_counts[slot]
       end
       new_count = old_count
-      slot = 0
-      while slot < new_count
-        while list_of_sizes[slot] > usable_space
-          if slot + 1 >= new_count
-            new_count = slot + 2
+      filling = 0
+      while filling < new_count
+        while list_of_sizes[filling] > usable_space
+          if filling + 1 >= new_count
+            new_count = filling + 2
             raise CorruptDatabase.new("balancing needs more than five pages", parent.number) if new_count > 5
             list_of_sizes[new_count - 1] = 0
             list_of_new_counts[new_count - 1] = total
           end
-          size = 2 + run.list_of_cells[list_of_new_counts[slot] - 1].size
-          list_of_sizes[slot] -= size
+          size = 2 + run.list_of_cells[list_of_new_counts[filling] - 1].size
+          list_of_sizes[filling] -= size
           unless leaf_data
-            size = list_of_new_counts[slot] < total ? 2 + run.list_of_cells[list_of_new_counts[slot]].size : 0
+            size = list_of_new_counts[filling] < total ? 2 + run.list_of_cells[list_of_new_counts[filling]].size : 0
           end
-          list_of_sizes[slot + 1] += size
-          list_of_new_counts[slot] -= 1
+          list_of_sizes[filling + 1] += size
+          list_of_new_counts[filling] -= 1
         end
-        while list_of_new_counts[slot] < total
-          size = 2 + run.list_of_cells[list_of_new_counts[slot]].size
-          break if list_of_sizes[slot] + size > usable_space
-          list_of_sizes[slot] += size
-          list_of_new_counts[slot] += 1
+        while list_of_new_counts[filling] < total
+          size = 2 + run.list_of_cells[list_of_new_counts[filling]].size
+          break if list_of_sizes[filling] + size > usable_space
+          list_of_sizes[filling] += size
+          list_of_new_counts[filling] += 1
           unless leaf_data
-            size = list_of_new_counts[slot] < total ? 2 + run.list_of_cells[list_of_new_counts[slot]].size : 0
+            size = list_of_new_counts[filling] < total ? 2 + run.list_of_cells[list_of_new_counts[filling]].size : 0
           end
-          list_of_sizes[slot + 1] -= size
+          list_of_sizes[filling + 1] -= size
         end
-        if list_of_new_counts[slot] >= total
-          new_count = slot + 1
-        elsif list_of_new_counts[slot] <= (slot > 0 ? list_of_new_counts[slot - 1] : 0)
+        if list_of_new_counts[filling] >= total
+          new_count = filling + 1
+        elsif list_of_new_counts[filling] <= (filling > 0 ? list_of_new_counts[filling - 1] : 0)
           raise CorruptDatabase.new("a balanced page would hold no cells", parent.number)
         end
-        slot += 1
+        filling += 1
       end
       (new_count - 1).downto(1) do |right|
         size_right = list_of_sizes[right]
@@ -901,7 +903,9 @@ module Grant::SQLiteEngine
         loop do
           size_last = run.list_of_cells[last_left].size
           size_first = run.list_of_cells[first_right].size
-          break if size_right != 0 && size_right + size_first + 2 > size_left - (size_last + (right == new_count - 1 ? 0 : 2))
+          # A bulk cursor leaves the left page packed as soon as the
+          # right sibling has a cell of its own.
+          break if size_right != 0 && (bulk || size_right + size_first + 2 > size_left - (size_last + (right == new_count - 1 ? 0 : 2)))
           size_right += size_first + 2
           size_left -= size_last + 2
           list_of_new_counts[right - 1] = last_left
@@ -928,7 +932,7 @@ module Grant::SQLiteEngine
           @pager.page_for_write(number)
           list_of_buffers[slot] = scratch_copy(list_of_snapshots[slot])
         else
-          number = @pager.allocate_page(nearby)
+          number = @pager.allocate_page(bulk ? 1_u32 : nearby)
           nearby = number
           buffer = scratch_copy(@pager.page_for_write(number))
           PageEditor.new(buffer, number, usable, @pager.fast_secure?).zero_page(type)

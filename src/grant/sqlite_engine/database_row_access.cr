@@ -336,9 +336,12 @@ module Grant::SQLiteEngine
     # index given two equal keys fails with *unique_message*.
     private def insert_index_entries(writer : BTreeWriter, root : UInt32, layout : IndexLayout, unique_message : String,
                                      list_of_entries : Array(Array(Value))) : Nil
+      # sqlite3RefillIndex feeds the bulk cursor in key order, including
+      # the rowid or primary-key suffix that breaks ties.
+      list_of_entries.sort! { |left, right| layout.comparator.compare(left, right) }
       list_of_entries.each do |entry|
         raise Query::ConstraintError.new(unique_message) if layout.unique? && index_entry_matching(layout, entry)
-        writer.index_insert(root, entry, layout.comparator)
+        writer.index_insert(root, entry, layout.comparator, bulk: true)
       end
     end
   end
