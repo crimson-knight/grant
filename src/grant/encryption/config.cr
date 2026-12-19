@@ -31,17 +31,22 @@ module Grant::Encryption
     # first: `primary_keys = [new_key, old_key]`. New writes use the first key;
     # data written under any of them stays readable, so a rotation needs no
     # maintenance window.
+    #
+    # Every key is decoded before any is stored, so a refused list (empty, or
+    # with a key that is not 32 bytes of base64) leaves the keys as they were.
     def self.primary_keys=(keys : Array(String)) : Nil
       raise KeyProvider::KeyError.new("primary_keys cannot be empty") if keys.empty?
-      KeyProvider.previous_primary_keys = keys[1..].map { |key| KeyProvider.decode_key(key) }
-      KeyProvider.primary_key = keys.first
+      decoded = keys.map { |key| KeyProvider.decode_key(key) }
+      KeyProvider.previous_primary_keys = decoded[1..]
+      KeyProvider.primary_key = decoded.first
     end
 
     # Deterministic counterpart of `primary_keys=`.
     def self.deterministic_keys=(keys : Array(String)) : Nil
       raise KeyProvider::KeyError.new("deterministic_keys cannot be empty") if keys.empty?
-      KeyProvider.previous_deterministic_keys = keys[1..].map { |key| KeyProvider.decode_key(key) }
-      KeyProvider.deterministic_key = keys.first
+      decoded = keys.map { |key| KeyProvider.decode_key(key) }
+      KeyProvider.previous_deterministic_keys = decoded[1..]
+      KeyProvider.deterministic_key = decoded.first
     end
 
     # Generate a new random key (for setup)
