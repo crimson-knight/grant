@@ -178,7 +178,10 @@ module Grant::TestFixtures
       unless values.has_key?(registration.primary_key)
         values[registration.primary_key] = registration.uuid_key ? identify_uuid(label) : identify(label)
       end
-      id = values[registration.primary_key].as(Int64 | UUID)
+      id = values[registration.primary_key]
+      unless id.is_a?(Int64) || id.is_a?(UUID)
+        raise Error.new("#{path}: fixture #{label} has the id #{id.inspect}, which is not an Int64 or a UUID")
+      end
       if other = seen_ids[id]?
         raise Error.new("#{path}: fixtures #{other} and #{label} hash to the same id #{id}")
       end
