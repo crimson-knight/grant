@@ -47,8 +47,8 @@ module Grant
       DEFAULT_RETRY_ATTEMPTS    = 1
       DEFAULT_RETRY_DELAY       = 0.2.seconds
 
-      property pool_size : Int32 = DEFAULT_POOL_SIZE
-      property initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
+      getter pool_size : Int32 = DEFAULT_POOL_SIZE
+      getter initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
       property checkout_timeout : Time::Span = DEFAULT_CHECKOUT_TIMEOUT
       property retry_attempts : Int32 = DEFAULT_RETRY_ATTEMPTS
       property retry_delay : Time::Span = DEFAULT_RETRY_DELAY
@@ -257,14 +257,16 @@ module Grant
         uri.to_s
       end
 
-      # The given setting, else a whole number the URL already carries, else
-      # Grant's default.
+      # The given setting, else a whole number from 0 to `Int32::MAX` the URL
+      # already carries, else Grant's default. A negative count in the URL
+      # would give crystal-db a pool that never connects, so it falls back too
+      # (#327).
       private def chosen_count(params : URI::Params, name : String, value : Int32) : Int32
         return value if @given_pool_parameters.includes?(name)
 
         if written = params[name]?
           if count = written.to_i?
-            return count
+            return count if count >= 0
           end
         end
         value

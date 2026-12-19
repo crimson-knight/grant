@@ -47,21 +47,27 @@ describe Grant::Schema::MigrationContext do
     M03Fixture.column?("m03_users", "age").should be_true
   end
 
-  describe "#rollback and #forward step" do
-    it "moves one migration forward and back for 1" do
+  describe "#rollback, #forward and #redo step" do
+    it "moves one migration forward and back for 1, and for the default step" do
       context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
       context.forward(1).should eq [20240101000001_i64]
       context.rollback(1).should eq [20240101000001_i64]
+      context.forward.should eq [20240101000001_i64]
+      context.rollback.should eq [20240101000001_i64]
       M03Fixture.versions.should be_empty
     end
 
-    context "at the boundary: 0, the migration count and Int32::MAX" do
-      it "does nothing for 0 and stops at the last migration for one more step than there are" do
+    context "at the boundary: 0, the migration count and Int32::MAX (step is an Int32, so no larger step exists)" do
+      it "does nothing for 0, runs exactly the migration count, and stops at the last migration for one more step" do
         context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
         context.forward(0).should be_empty
-        context.forward(3).should eq [20240101000001_i64, 20240101000002_i64]
+        M03Fixture.versions.should be_empty
+        context.forward(2).should eq [20240101000001_i64, 20240101000002_i64]
         context.rollback(0).should be_empty
         M03Fixture.versions.size.should eq 2
+        context.rollback(2).should eq [20240101000002_i64, 20240101000001_i64]
+        M03Fixture.versions.should be_empty
+        context.forward(3).should eq [20240101000001_i64, 20240101000002_i64]
         context.rollback(3).should eq [20240101000002_i64, 20240101000001_i64]
         M03Fixture.versions.should be_empty
       end
@@ -69,7 +75,28 @@ describe Grant::Schema::MigrationContext do
       it "runs every migration for Int32::MAX" do
         context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
         context.forward(Int32::MAX).should eq [20240101000001_i64, 20240101000002_i64]
+        M03Fixture.versions.size.should eq 2
         context.rollback(Int32::MAX).should eq [20240101000002_i64, 20240101000001_i64]
+        M03Fixture.versions.should be_empty
+      end
+
+      it "redoes nothing for 0 and every migration for Int32::MAX" do
+        context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
+        context.migrate
+        context.redo(0).should be_empty
+        context.redo(Int32::MAX).should eq [20240101000002_i64, 20240101000001_i64, 20240101000001_i64, 20240101000002_i64]
+        M03Fixture.versions.size.should eq 2
+      end
+
+      it "runs nothing for 0, 1 and Int32::MAX when nothing is pending, applied or registered" do
+        applied = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, verbose: false)
+        {0, 1, Int32::MAX}.each { |step| applied.rollback(step).should be_empty }
+        applied.migrate
+        {0, 1, Int32::MAX}.each { |step| applied.forward(step).should be_empty }
+        M03Fixture.versions.should eq [20240101000001_i64]
+        empty = Grant::Schema::MigrationContext.new(M03Fixture.adapter, [] of Grant::Schema::MigrationEntry, verbose: false)
+        {0, 1, Int32::MAX}.each { |step| empty.forward(step).should be_empty }
+        M03Fixture.versions.should eq [20240101000001_i64]
       end
     end
 
@@ -83,6 +110,23 @@ describe Grant::Schema::MigrationContext do
         context.migrate
         {-1, Int32::MIN}.each do |step|
           expect_raises(ArgumentError, /\ANegative count: #{step}\z/) { context.rollback(step) }
+          expect_raises(ArgumentError, /\ANegative count: #{step}\z/) { context.redo(step) }
+        end
+        M03Fixture.versions.should eq [20240101000001_i64]
+      end
+
+      it "refuses each when nothing is pending, applied or registered" do
+        context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, verbose: false)
+        {-1, Int32::MIN}.each do |step|
+          expect_raises(ArgumentError, /\ANegative count: #{step}\z/) { context.rollback(step) }
+        end
+        context.migrate
+        {-1, Int32::MIN}.each do |step|
+          expect_raises(ArgumentError, /\ANegative count: #{step}\z/) { context.forward(step) }
+        end
+        empty = Grant::Schema::MigrationContext.new(M03Fixture.adapter, [] of Grant::Schema::MigrationEntry, verbose: false)
+        {-1, Int32::MIN}.each do |step|
+          expect_raises(ArgumentError, /\ANegative count: #{step}\z/) { empty.forward(step) }
         end
         M03Fixture.versions.should eq [20240101000001_i64]
       end
