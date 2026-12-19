@@ -123,6 +123,51 @@ describe Grant::Encryption::MigrationHelpers do
     end
   end
 
+  describe "batch_size" do
+    it "encrypts five rows in batches of 2" do
+      5.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }
+
+      helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: 2, progress: false).should eq(5)
+      MigEncTransparent.order(id: :asc).select.compact_map(&.ssn).size.should eq(5)
+    end
+
+    context "at the boundary: 1 and Int32::MAX" do
+      it "encrypts every row one batch of 1 at a time" do
+        2.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }
+
+        helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: 1, progress: false).should eq(2)
+        mig_enc_raw("mig_enc_transparents", "ssn").compact.each(&.should_not(start_with("000-00-")))
+      end
+
+      it "reads every row in one batch with Int32::MAX" do
+        3.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }
+
+        helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: Int32::MAX, progress: false).should eq(3)
+        MigEncTransparent.order(id: :asc).select.compact_map(&.ssn).should eq(["000-00-1000", "000-00-1001", "000-00-1002"])
+      end
+    end
+
+    context "just past the boundary: 0, -1 and Int32::MIN" do
+      it "refuses each before reading any row, for each helper, and leaves the rows as they were" do
+        mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n', '000-00-1000')")
+        old_keys = {primary: Base64.strict_encode("old_primary_key_32_bytes_long!!!".to_slice), deterministic: nil}
+
+        {0, -1, Int32::MIN}.each do |size|
+          expect_raises(ArgumentError, /\Abatch_size must be positive\z/) do
+            helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: size, progress: false)
+          end
+          expect_raises(ArgumentError, /\Abatch_size must be positive\z/) do
+            helpers.decrypt_column(MigEncTransparent, :ssn, batch_size: size, progress: false)
+          end
+          expect_raises(ArgumentError, /\Abatch_size must be positive\z/) do
+            helpers.rotate_encryption(MigEncTransparent, :ssn, old_keys: old_keys, batch_size: size, progress: false)
+          end
+        end
+        mig_enc_raw("mig_enc_transparents", "ssn").should eq(["000-00-1000"])
+      end
+    end
+  end
+
   describe ".rotate_encryption" do
     it "re-encrypts a transparent attribute written under other keys" do
       old_primary = Base64.strict_encode("old_primary_key_32_bytes_long!!!".to_slice)

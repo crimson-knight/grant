@@ -32,6 +32,16 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | `Cipher.decrypt?`: size of an authenticated version 1 payload before its HMAC | 17 bytes (header and IV); its empty ciphertext then fails to decrypt | unbounded | 16 bytes | `DecryptionError`, `/\AEncrypted data too short for IV\z/` (17 bytes: `/\ADecryption failed/`) | `src/grant/encryption/cipher.cr:192` | `spec/grant/encryption/cipher_limits_spec.cr:120, :144` |
 | `KeyProvider.decode_key`: decoded key size | 32 bytes (`KEY_SIZE`) | 32 bytes | 31, 33, 0 and 1,048,576 bytes; text that is not base64 | `KeyProvider::KeyError`, `/\AInvalid key size: expected 32 bytes, got N\z/`; `/\AInvalid base64-encoded key/` | `src/grant/encryption/key_provider.cr:11`, `src/grant/encryption/key_provider.cr:227-231` | `spec/grant/encryption/cipher_limits_spec.cr:155, :161, :169, :177` |
 | `Config.primary_keys=` / `deterministic_keys=`: keys in the list | 1 | unbounded: every key after the first stays readable | 0 keys; a list whose first key is 31 or 33 bytes | `KeyProvider::KeyError`, `/\Aprimary_keys cannot be empty\z/` (or `deterministic_keys`), or the key size error; the keys set before are kept (#310) | `src/grant/encryption/config.cr:37-41`, `src/grant/encryption/config.cr:45-49` | `spec/grant/encryption/cipher_limits_spec.cr:197, :207, :218, :241, :251, :261` |
+| `MigrationHelpers.encrypt_column` / `decrypt_column` / `rotate_encryption`: `batch_size` (`Int32`) | 1 | `Int32::MAX` (every row in one batch) | 0, -1, `Int32::MIN` | `ArgumentError`, `/\Abatch_size must be positive\z/`, before any row is read; the rows stay as they were | `src/grant/encryption/migration_helpers.cr:249` | `spec/grant/encryption/migration_helpers_spec.cr:135, :142, :151` |
+
+### Secure password
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `SecurePassword.digest`: password size | 1 byte | 72 bytes (`MAX_PASSWORD_BYTES`), counted in bytes (36 × `é`) | 0, 73 and 1,048,576 bytes | `ArgumentError`, `/\Apassword must be 1 to 72 bytes\z/` | `src/grant/secure_password.cr:38`, `src/grant/secure_password.cr:74-76` | `spec/grant/secure_password_spec.cr:203, :207, :215` |
+| `SecurePassword.matches?`: password size and digest | 1 byte | 72 bytes | 0 bytes; 73 bytes, even against the digest of their first 72; a `nil`, empty or malformed digest | `false` | `src/grant/secure_password.cr:56-60` | `spec/grant/secure_password_spec.cr:231, :238, :242, :247` |
+| `Grant.settings.secure_password_cost=` (`Int32`) | 4 | 31 (`Crypto::Bcrypt::COST_RANGE`) | 3, 32, 0, `Int32::MIN`, `Int32::MAX` | `ArgumentError`, `/\Asecure_password_cost must be within 4\.\.31 \(got N\)\z/`; the previous cost is kept | `src/grant/secure_password.cr:100-104` | `spec/grant/secure_password_spec.cr:264, :275` |
+| `has_secure_password` length validation: password size | 1 byte | 72 bytes | 73 bytes; an empty string | Validation error `:too_long`, `is too long (maximum is 72 bytes)`, and the digest is cleared; an empty string is ignored and keeps the digest (documented) | `src/grant/secure_password.cr:159`, `src/grant/secure_password.cr:228-231` | `spec/grant/secure_password_spec.cr:298, :305, :314, :323` |
 
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
