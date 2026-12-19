@@ -5,6 +5,35 @@ with the spec that proves it. Each limit is accepted at its edges, refused one s
 refused with the expected error (or the documented fallback). New limits add a row here in the same
 pull request as their boundary spec.
 
+## ORM: models, queries, connections, encryption and sharding
+
+Every public input limit of Grant outside the SQLite engine (`src/grant`, without
+`sqlite_engine/`, and `src/adapter`): errors, encryption, passwords, the query builder,
+batches, common table expressions, connections, migrations, sharding, validations, settings
+and test fixtures. Specs run with the SQLite adapter unless a row says otherwise. Each
+`Spec` cite is the `it` that proves the edge; source lines are those of this branch.
+
+### Error taxonomy
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `StatementInvalid.describe_binds`: number of binds kept on `#binds` | 0 (no binds, or an empty list), redacted or captured | 20 (`MAX_BINDS`), each `[FILTERED]` or captured | 21 binds; 500 binds | Clamp: only the first 20 are kept | `src/grant/error_taxonomy.cr:51`, `src/grant/error_taxonomy.cr:71` | `spec/grant/errors/statement_invalid_spec.cr:75, :90, :111, :52` |
+| `StatementInvalid.describe_binds`: length of one captured bind value | 0 characters (kept as an empty entry) | 64 characters (`MAX_BIND_LENGTH`), counted in characters (128 bytes of `é`) | 65 characters; 1,000,000 characters; 65 bytes of invalid UTF-8; 65 NUL characters | Clamp: the first 64 characters plus `...` (invalid bytes count one each), never an error | `src/grant/error_taxonomy.cr:52`, `src/grant/error_taxonomy.cr:78` | `spec/grant/errors/statement_invalid_spec.cr:84, :99, :122, :130, :44` |
+
+### Encryption
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `Cipher.encrypted_payload?`: size of a version 2 payload | 42 bytes (`MIN_PAYLOAD_SIZE`, what `encrypt` writes for a one-byte value), with or without the deterministic flag | unbounded: a payload carries a value of any size, and Grant sets no cap; a 1 MiB value is accepted | 41 bytes, with or without the flag; a lone header byte; empty bytes | `false` | `src/grant/encryption/cipher.cr:56`, `src/grant/encryption/cipher.cr:126`, `src/grant/encryption/cipher.cr:130` | `spec/grant/encryption/cipher_limits_spec.cr:77, :98, :105, :113, :120, :125` |
+| `Cipher.encrypted_payload?`: size of a version 1 payload | 65 bytes (`MIN_VERSION_1_PAYLOAD_SIZE`, what `encrypt_in_version_1` writes for a one-byte value), with or without the flag | unbounded, as above; a 1 MiB value is accepted | 64 bytes, with or without the flag; a lone header byte; empty bytes | `false` | `src/grant/encryption/cipher.cr:59`, `src/grant/encryption/cipher.cr:126`, `src/grant/encryption/cipher.cr:132` | `spec/grant/encryption/cipher_limits_spec.cr:85, :98, :105, :113, :120, :125` |
+| `Cipher.encrypted_payload?`: header version (low seven bits) | 1 (0x01, or 0x81 with the deterministic flag) | 2 (0x02, or 0x82) | 0 and 3 (0x00, 0x03, 0x80, 0x83); 127 (0x7f, 0xff); empty bytes | `false` | `src/grant/encryption/cipher.cr:125-136` | `spec/grant/encryption/cipher_limits_spec.cr:93, :98, :125` |
+| `Cipher.decrypt` / `decrypt?`: size of a version 2 payload | 41 bytes (header, nonce and tag), with or without the flag, read as a value whose tag does not match; 42 bytes, what `encrypt` writes for a one-byte value, reads back; empty bytes read as the empty value | unbounded; a 1 MiB value reads back | 40 bytes, with or without the flag; a lone header byte | `DecryptionError`, `/\AEncrypted data too short\z/` (a tag mismatch: `decrypt?` returns `nil`, `decrypt` raises `/\AHMAC verification failed - data may have been tampered with\z/`) | `src/grant/encryption/cipher.cr:150`, `src/grant/encryption/cipher.cr:159`, `src/grant/encryption/cipher.cr:170` | `spec/grant/encryption/cipher_limits_spec.cr:142, :147, :157, :197, :207` |
+| `Cipher.decrypt` / `decrypt?`: size of a version 1 payload | 33 bytes (header and HMAC), with or without the flag, read as a value whose HMAC does not match; 65 bytes, what `encrypt_in_version_1` writes for a one-byte value, reads back | unbounded; a 1 MiB value reads back | 32 bytes, with or without the flag; a lone header byte | `DecryptionError`, `/\AEncrypted data too short\z/` (an HMAC mismatch: `decrypt?` returns `nil`, `decrypt` raises `/\AHMAC verification failed - data may have been tampered with\z/`) | `src/grant/encryption/cipher.cr:150`, `src/grant/encryption/cipher.cr:183` | `spec/grant/encryption/cipher_limits_spec.cr:166, :182, :197, :218` |
+| `Cipher.decrypt?`: size of an authenticated version 1 payload before its HMAC | 17 bytes (header and IV), whose empty ciphertext then fails to decrypt; 33 bytes (one cipher block) read back | unbounded; a 1 MiB value reads back | 16 bytes; 1 byte; 32 bytes (a ciphertext that is not a whole block) | `DecryptionError`, `/\AEncrypted data too short for IV\z/`; 17 and 32 bytes: `/\ADecryption failed: the padding of the value is invalid\z/` | `src/grant/encryption/cipher.cr:192-200` | `spec/grant/encryption/cipher_limits_spec.cr:176, :182, :189, :197, :229` |
+| `Cipher.decrypt` / `decrypt?`: header version of an authenticated payload (low seven bits) | 1 (0x01 or 0x81) | 1; version 2 (0x02, 0x82) takes the version 2 path | 0 (0x00, 0x80), 3 (0x03, 0x83), 127 (0x7f, 0xff) | `DecryptionError`, `/\AUnsupported encryption version: N\z/` with N the low seven bits | `src/grant/encryption/cipher.cr:162-166`, `src/grant/encryption/cipher.cr:191` | `spec/grant/encryption/cipher_limits_spec.cr:182, :237` |
+| `KeyProvider.decode_key`: decoded key size | 32 bytes (`KEY_SIZE`) | 32 bytes | 31, 33, 0 and 1,048,576 bytes; text that is not base64 | `KeyProvider::KeyError`, `/\AInvalid key size: expected 32 bytes, got N\z/`; `/\AInvalid base64-encoded key: Unexpected byte 0x2a at 3\z/` for `not*base64` | `src/grant/encryption/key_provider.cr:11`, `src/grant/encryption/key_provider.cr:227-232` | `spec/grant/encryption/cipher_limits_spec.cr:254, :260, :268, :276` |
+| `Config.primary_keys=` / `deterministic_keys=`: keys in the list | 1 | unbounded: every key after the first is kept, in order, as an older key for reading (100 keys proven) | 0 keys; a 31- or 33-byte key, text that is not base64, or an empty key, first or last in the list | `KeyProvider::KeyError`, `/\Aprimary_keys cannot be empty\z/` (or `deterministic_keys`), or the key's size or base64 error; the keys, older keys, key sets and `KeyProvider.generation` set before are kept (#310) | `src/grant/encryption/config.cr:37-41`, `src/grant/encryption/config.cr:45-49` | `spec/grant/encryption/cipher_limits_spec.cr:295, :310, :320, :332, :346, :380, :395, :405, :417, :431` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
