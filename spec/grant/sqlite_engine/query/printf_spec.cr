@@ -305,12 +305,12 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
     context "at the upper edge of a lowered length limit" do
       it "builds text of exactly the limit when the limit is not a multiple of 8" do
         text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1003d", 1_i64] of PrintfSpecFixture::V, "printf", 1003_u32)
-        text.as(String).bytesize.should eq(1003)
+        text.should eq(" " * 1002 + "1")
       end
 
       it "builds text one byte under a limit that is a multiple of 8, and gives NULL at it, as C's 8-byte rounding does" do
         text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%999d", 1_i64] of PrintfSpecFixture::V, "printf", 1000_u32)
-        text.as(String).bytesize.should eq(999)
+        text.should eq(" " * 998 + "1")
         Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1000d", 1_i64] of PrintfSpecFixture::V, "printf", 1000_u32).should be_nil
       end
     end

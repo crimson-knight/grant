@@ -245,8 +245,8 @@ describe SQL::Parser do
 
     context "at the upper edge of a compound SELECT (MAX_COMPOUND_SELECT, 500 terms)" do
       it "accepts 500 terms, and any number when the last term is VALUES" do
-        parse(compound_of(500)).as(SQL::SelectStatement).cores.size.should eq(500)
-        parse(compound_of(501, "VALUES (1)")).as(SQL::SelectStatement).cores.size.should eq(501)
+        select_of(compound_of(500)).cores.size.should eq(500)
+        select_of(compound_of(501, "VALUES (1)")).cores.size.should eq(501)
       end
     end
 
