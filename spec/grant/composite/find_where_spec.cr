@@ -148,11 +148,8 @@ describe "composite key finders and tuple conditions" do
       CkFindItem.where_tuples([:shop_id], [{1_i64}, {2_i64}]).count.should eq 6
     end
 
-    it "raises for a tuple of the wrong size or an unknown column" do
-      expect_raises(ArgumentError, /values for 2 columns/) do
-        CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64}])
-      end
-      expect_raises(ArgumentError, /Unknown query field/) do
+    it "raises for an unknown column" do
+      expect_raises(ArgumentError, /\AUnknown query field "nope" for CkFindItem\z/) do
         CkFindItem.where_tuples([:shop_id, :nope], [{1_i64, 2_i64}]).select
       end
     end
@@ -163,19 +160,24 @@ describe "composite key finders and tuple conditions" do
       end
 
       context "at the boundary: 0 and in_clause_limit tuples, one column" do
-        it "matches nothing for no tuples and every tuple at in_clause_limit" do
+        it "matches nothing for no tuples, everything for no negated tuples, and every tuple at in_clause_limit" do
           with_in_clause_limit(2) do
             CkFindItem.where_tuples([:shop_id, :order_id], [] of Tuple(Int64, Int64)).count.should eq 0
+            CkFindItem.where_not_tuples([:shop_id, :order_id], [] of Tuple(Int64, Int64)).count.should eq 9
             CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}, {1_i64, 2_i64}]).count.should eq 2
           end
         end
 
-        it "accepts one column" do
+        it "accepts one column, with no tuples, and past in_clause_limit, where it reads as a chunked IN" do
           CkFindItem.where_tuples(["shop_id"], [[1_i64] of Grant::Columns::Type]).count.should eq 3
+          CkFindItem.where_tuples(["shop_id"], [] of Array(Grant::Columns::Type)).count.should eq 0
+          with_in_clause_limit(2) do
+            CkFindItem.where_tuples([:shop_id], [{1_i64}, {2_i64}, {3_i64}]).count.should eq 9
+          end
         end
       end
 
-      context "just past the boundary: in_clause_limit + 1 tuples, no columns" do
+      context "just past the boundary: in_clause_limit + 1 tuples, a non-positive in_clause_limit, no columns" do
         it "refuses one tuple more than in_clause_limit with its message, leaving the relation it was called on usable" do
           with_in_clause_limit(2) do
             base = CkFindItem.where(shop_id: 1_i64)
@@ -186,23 +188,56 @@ describe "composite key finders and tuple conditions" do
           end
         end
 
-        it "refuses no columns" do
+        it "refuses any tuple list while in_clause_limit is 0 or below (#332)" do
+          {0, -1, Int32::MIN}.each do |limit|
+            with_in_clause_limit(limit) do
+              base = CkFindItem.where(shop_id: 1_i64)
+              [[] of Tuple(Int64, Int64), [{1_i64, 1_i64}, {1_i64, 2_i64}]].each do |tuples|
+                expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) do
+                  base.where_tuples([:shop_id, :order_id], tuples)
+                end
+              end
+              base.count.should eq 3
+            end
+          end
+        end
+
+        it "refuses no columns, with or without tuples" do
           expect_raises(ArgumentError, /\Awhere_tuples needs at least one column\z/) do
             CkFindItem.where_tuples([] of String, [] of Array(Grant::Columns::Type))
+          end
+          expect_raises(ArgumentError, /\Awhere_tuples needs at least one column\z/) do
+            CkFindItem.where_tuples([] of String, [[1_i64] of Grant::Columns::Type])
           end
         end
       end
     end
 
-    it "refuses more tuples than in_clause_limit in one predicate" do
-      original = Grant.settings.in_clause_limit
-      begin
-        Grant.settings.in_clause_limit = 2
-        expect_raises(ArgumentError, /in_clause_limit/) do
-          CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}, {1_i64, 2_i64}, {1_i64, 3_i64}])
+    context "values in each tuple" do
+      context "at the boundary: one value per column" do
+        it "matches a tuple of exactly two values over two columns" do
+          CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}]).count.should eq 1
         end
-      ensure
-        Grant.settings.in_clause_limit = original
+      end
+
+      context "just past the boundary: one value too few or too many, an empty tuple, and an unsupported value type" do
+        it "refuses each with its message, leaving the relation it was called on usable" do
+          base = CkFindItem.where(shop_id: 1_i64)
+          {
+            [1_i64] of Grant::Columns::Type               => /\AKey tuple \[1\] has 1 values for 2 columns \(shop_id, order_id\)\z/,
+            [1_i64, 2_i64, 3_i64] of Grant::Columns::Type => /\AKey tuple \[1, 2, 3\] has 3 values for 2 columns \(shop_id, order_id\)\z/,
+            [] of Grant::Columns::Type                    => /\AKey tuple \[\] has 0 values for 2 columns \(shop_id, order_id\)\z/,
+          }.each do |tuple, message|
+            expect_raises(ArgumentError, message) { base.where_tuples(["shop_id", "order_id"], [tuple]) }
+          end
+          expect_raises(ArgumentError, /\AKey tuple \[1, 2\] has 2 values for 1 columns \(shop_id\)\z/) do
+            base.where_tuples(["shop_id"], [[1_i64, 2_i64] of Grant::Columns::Type])
+          end
+          expect_raises(ArgumentError, /\ACannot build a key list from Bool values\z/) do
+            base.where_tuples(["shop_id"], [[true] of Grant::Columns::Type])
+          end
+          base.count.should eq 3
+        end
       end
     end
   end
@@ -228,18 +263,39 @@ describe "composite key finders and tuple conditions" do
       rows.map(&.label.to_s).sort!.should eq ["s1o1", "s2o1", "s2o2", "s2o3"]
     end
 
-    it "is capped so the statement cannot balloon" do
-      tuples = (1..(Grant::Query::TupleConditions::OR_EXPANSION_LIMIT + 1)).map { |index| {1_i64, index.to_i64} }
-      original = Grant.settings.in_clause_limit
-      begin
-        Grant.settings.in_clause_limit = 10_000
-        expect_raises(ArgumentError, /OR expansion limit/) do
-          CkFindItem.where_tuples([:shop_id, :order_id], tuples, :or_expansion)
+    context "at the boundary: OR_EXPANSION_LIMIT (200) tuples" do
+      it "accepts 200 tuples on request and when a tuple holds NULL" do
+        limit = Grant::Query::TupleConditions::OR_EXPANSION_LIMIT
+        limit.should eq 200
+        with_in_clause_limit(10_000) do
+          tuples = (1..limit).map { |index| {1_i64, index.to_i64} }
+          CkFindItem.where_tuples([:shop_id, :order_id], tuples, :or_expansion).count.should eq 3
+          with_null = (1...limit).map { |index| {1_i64, index.to_s.as(String?)} } + [{2_i64, nil.as(String?)}]
+          CkFindItem.where_tuples([:shop_id, :note], with_null).count.should eq 3
         end
-        # The row-value form has no such cap.
-        CkFindItem.where_tuples([:shop_id, :order_id], tuples, :row_value).select.size.should eq 3
-      ensure
-        Grant.settings.in_clause_limit = original
+      end
+    end
+
+    context "just past the boundary: 201 tuples" do
+      it "refuses 201 tuples on request and when a tuple holds NULL, leaving the relation usable; the row-value form has no such cap" do
+        with_in_clause_limit(10_000) do
+          base = CkFindItem.where(shop_id: 1_i64)
+          message = /\A201 key tuples exceed the OR expansion limit \(200\); use the row-value strategy or chunk the list\z/
+          tuples = (1..201).map { |index| {1_i64, index.to_i64} }
+          expect_raises(ArgumentError, message) { base.where_tuples([:shop_id, :order_id], tuples, :or_expansion) }
+          with_null = (1..200).map { |index| {1_i64, index.to_s.as(String?)} } + [{2_i64, nil.as(String?)}]
+          expect_raises(ArgumentError, message) { base.where_tuples([:shop_id, :note], with_null) }
+          base.count.should eq 3
+          CkFindItem.where_tuples([:shop_id, :order_id], tuples, :row_value).select.size.should eq 3
+        end
+      end
+
+      it "takes the smaller of in_clause_limit and OR_EXPANSION_LIMIT" do
+        with_in_clause_limit(2) do
+          expect_raises(ArgumentError, /\A3 key tuples exceed in_clause_limit \(2\); query them in chunks\z/) do
+            CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}, {1_i64, 2_i64}, {1_i64, 3_i64}], :or_expansion)
+          end
+        end
       end
     end
   end
