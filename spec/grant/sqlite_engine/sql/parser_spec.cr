@@ -217,6 +217,27 @@ private def table_of_columns(count : UInt16) : String
   "CREATE TABLE t (" + (1_u16..count).join(", ") { |number| "c#{number}" } + ")"
 end
 
+# The parameter in the first result column of *sql*.
+private def first_parameter(sql : String) : SQL::Parameter
+  expression = first_expression(sql)
+  raise "no parameter first in #{sql[0, 200].inspect}" unless expression.is_a?(SQL::Parameter)
+  expression
+end
+
+# The function call in the first result column of *sql*.
+private def first_call(sql : String) : SQL::FunctionCall
+  expression = first_expression(sql)
+  raise "no function call first in #{sql[0, 200].inspect}" unless expression.is_a?(SQL::FunctionCall)
+  expression
+end
+
+# The CREATE TABLE statement *sql* holds.
+private def create_table_of(sql : String) : SQL::CreateTable
+  statement = parse(sql)
+  raise "no CREATE TABLE in #{sql[0, 200].inspect}" unless statement.is_a?(SQL::CreateTable)
+  statement
+end
+
 describe SQL::Parser do
   describe ".parse" do
     it "parses a typical SELECT with a parameter, a call and a compound term" do
@@ -283,8 +304,8 @@ describe SQL::Parser do
 
     context "at the boundary: numbered parameter (?1 and ?32766)" do
       it "accepts ?1 and ?32766" do
-        first_expression("SELECT ?1").as(SQL::Parameter).number.should eq(1)
-        first_expression("SELECT ?32766").as(SQL::Parameter).number.should eq(SQL::Limits::MAX_VARIABLE_NUMBER)
+        first_parameter("SELECT ?1").number.should eq(1)
+        first_parameter("SELECT ?32766").number.should eq(SQL::Limits::MAX_VARIABLE_NUMBER)
       end
     end
 
@@ -313,8 +334,8 @@ describe SQL::Parser do
 
     context "at the boundary: function arguments (0 and MAX_FUNCTION_ARGUMENTS, 1,000)" do
       it "accepts a call with no argument and one with 1,000" do
-        first_expression(call_with_arguments(0_u16)).as(SQL::FunctionCall).arguments.size.should eq(0)
-        first_expression(call_with_arguments(1_000_u16)).as(SQL::FunctionCall).arguments.size.should eq(1_000)
+        first_call(call_with_arguments(0_u16)).arguments.size.should eq(0)
+        first_call(call_with_arguments(1_000_u16)).arguments.size.should eq(1_000)
       end
     end
 
@@ -326,8 +347,8 @@ describe SQL::Parser do
 
     context "at the boundary: table columns (1 and MAX_COLUMNS, 2,000)" do
       it "accepts one column and 2,000 columns" do
-        parse(table_of_columns(1_u16)).as(SQL::CreateTable).columns.size.should eq(1)
-        parse(table_of_columns(2_000_u16)).as(SQL::CreateTable).columns.size.should eq(2_000)
+        create_table_of(table_of_columns(1_u16)).columns.size.should eq(1)
+        create_table_of(table_of_columns(2_000_u16)).columns.size.should eq(2_000)
       end
     end
 
