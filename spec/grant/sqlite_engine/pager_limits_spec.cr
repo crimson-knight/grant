@@ -103,6 +103,16 @@ describe Grant::SQLiteEngine::Pager do
         pager.read_page(4_u32)
       end
     end
+
+    context "one step below the lower edge: page 0, with pages already cached" do
+      it "raises CorruptDatabase" do
+        pager = Grant::SQLiteEngine::Pager.new(Grant::SQLiteEngine::MemoryByteSource.new(database_image(3)))
+        pager.read_page(2_u32)
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, /page 0: page number 0 is outside 1\.\.3/) do
+          pager.read_page(0_u32)
+        end
+      end
+    end
   end
 
   describe "#check_page_number" do
@@ -165,6 +175,19 @@ describe Grant::SQLiteEngine::PageTable do
       table[UInt32::MAX]?.should eq(Bytes[2])
       expect_raises(ArgumentError, /page number 0 names no page/) { table[0_u32] = Bytes[3] }
       table.size.should eq(2)
+    end
+  end
+
+  describe "#[]?" do
+    it "finds no entry for page 0, in an empty table or a full one" do
+      table = Grant::SQLiteEngine::PageTable.new
+      table[0_u32]?.should be_nil
+      table.has_key?(0_u32).should be_false
+      (1_u32..12_u32).each { |page_number| table[page_number] = Bytes[1] }
+      table[0_u32]?.should be_nil
+      table.has_key?(0_u32).should be_false
+      table[1_u32]?.should eq(Bytes[1])
+      table[UInt32::MAX]?.should be_nil
     end
 
     it "keeps every entry before, at and after the insert that grows the table past three quarters full" do
