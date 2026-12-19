@@ -110,7 +110,7 @@ end
 Spec.after_suite do
   FileUtils.rm_rf(Path[Dir.tempdir] / "grant-sqlite-engine-runs-#{Process.pid}")
   commit = Path[Dir.tempdir] / "grant-sqlite-engine-runs-#{Process.pid}-commit.db"
-  ["", "-journal", "-wal", "-shm"].each { |suffix| FileUtils.rm_rf("#{commit}#{suffix}") }
+  ["", "-journal", "-wal", "-shm"].each { |suffix| File.delete?("#{commit}#{suffix}") }
 end
 
 describe "the SQLite engine's database file writes" do

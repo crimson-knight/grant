@@ -48,14 +48,14 @@
 #                           (about 190 MB of disk per group)
 #   SPEC_GROUP_CACHE_DIR    root of those caches (default: .crystal-cache/spec-groups-cache)
 #   SPEC_GROUP_LEFTOVER_LINES  temp-folder entries to list when a group leaves some (default: 20)
+#   SPEC_GROUP_LINK_FLAGS   passed as --link-flags (default on Linux: -Wl,--no-export-dynamic,
+#                           so GNU ld does not overflow the symbol version table; see below)
 #
 # Every group runs with TMPDIR set to a fresh, empty folder, so Dir.tempdir in a
 # spec points there. A group that leaves anything in it fails with the names of
 # what it left, and the folder is removed (Seth's rule of 2026-12-10: Grant's
 # tests delete everything they create). Remove scratch with
 # Spec.after_suite { FileUtils.rm_rf(folder) } in the file that makes it.
-#   SPEC_GROUP_LINK_FLAGS   passed as --link-flags (default on Linux: -Wl,--no-export-dynamic,
-#                           so GNU ld does not overflow the symbol version table; see below)
 #
 # Incremental compilation keeps only the last program it compiled, so a cache
 # shared by every group mostly saves parse and macro work (measured on

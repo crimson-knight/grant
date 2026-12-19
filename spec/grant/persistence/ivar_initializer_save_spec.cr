@@ -26,7 +26,7 @@ describe "saving a model first built in an instance variable initializer" do
     ensure
       # The probe, its database and the files SQLite keeps beside it in WAL mode.
       [probe, database, "#{database}-wal", "#{database}-shm", "#{database}-journal"].each do |path|
-        File.delete(path) if File.exists?(path)
+        File.delete?(path)
       end
     end
   end

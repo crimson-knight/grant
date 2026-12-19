@@ -51,7 +51,10 @@ module SQLiteEngineDifferential
     Dir.mkdir_p(directory)
     output = IO::Memory.new
     status = Process.run(RUBY, [GENERATOR.to_s, mode, directory.to_s] + arguments, output: output, error: output)
-    raise "fixture generator failed:\n#{output}" unless status.success?
+    unless status.success?
+      FileUtils.rm_rf(directory)
+      raise "fixture generator failed:\n#{output}"
+    end
     manifest = Manifest.from_json(File.read(directory / "manifest.json"))
     @@generated[key] = {directory, manifest}
   end
