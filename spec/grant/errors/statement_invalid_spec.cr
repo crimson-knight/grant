@@ -64,6 +64,70 @@ describe Grant::StatementInvalid do
     end
   end
 
+  describe ".describe_binds" do
+    it "keeps three captured binds as text, in order" do
+      with_bind_capture(true) do
+        Grant::StatementInvalid.describe_binds(["a", 2, nil]).should eq(["a", "2", ""])
+      end
+    end
+
+    context "at the boundary: 0 and 20 binds, 0 and 64 characters" do
+      it "keeps no entries for no binds and for an empty bind list, captured or not" do
+        Grant::StatementInvalid.describe_binds(nil).should be_empty
+        Grant::StatementInvalid.describe_binds([] of Int32).should be_empty
+        with_bind_capture(true) do
+          Grant::StatementInvalid.describe_binds([] of Int32).should be_empty
+        end
+      end
+
+      it "keeps an empty captured value as an empty entry" do
+        with_bind_capture(true) do
+          Grant::StatementInvalid.describe_binds([""]).should eq([""])
+        end
+      end
+
+      it "keeps exactly MAX_BINDS (20) binds, redacted or captured" do
+        Grant::StatementInvalid::MAX_BINDS.should eq(20)
+        at_edge = Array.new(Grant::StatementInvalid::MAX_BINDS) { |index| index }
+        Grant::StatementInvalid.describe_binds(at_edge).size.should eq(20)
+        with_bind_capture(true) do
+          Grant::StatementInvalid.describe_binds(at_edge).should eq(at_edge.map(&.to_s))
+        end
+      end
+
+      it "keeps a value of exactly MAX_BIND_LENGTH (64) characters whole, counting characters rather than bytes" do
+        Grant::StatementInvalid::MAX_BIND_LENGTH.should eq(64)
+        ascii = "x" * Grant::StatementInvalid::MAX_BIND_LENGTH
+        accented = "é" * Grant::StatementInvalid::MAX_BIND_LENGTH
+        accented.bytesize.should eq(128)
+        with_bind_capture(true) do
+          Grant::StatementInvalid.describe_binds([ascii, accented]).should eq([ascii, accented])
+        end
+      end
+    end
+
+    context "just past the boundary: 21 binds and 65 characters" do
+      it "drops the 21st bind, redacted or captured" do
+        one_past = Array.new(Grant::StatementInvalid::MAX_BINDS + 1) { |index| index }
+        Grant::StatementInvalid.describe_binds(one_past).size.should eq(20)
+        with_bind_capture(true) do
+          kept = Grant::StatementInvalid.describe_binds(one_past)
+          kept.size.should eq(20)
+          kept.last.should eq("19")
+          kept.should_not contain("20")
+        end
+      end
+
+      it "cuts a 65-character value to its first 64 characters and an ellipsis, counting characters" do
+        with_bind_capture(true) do
+          kept = Grant::StatementInvalid.describe_binds(["x" * 65, "é" * 65])
+          kept.should eq(["#{"x" * 64}...", "#{"é" * 64}..."])
+          kept.should_not contain("x" * 65)
+        end
+      end
+    end
+  end
+
   describe "raised by an adapter" do
     it "reports the failing sql and redacted binds" do
       adapter = Parent.adapter

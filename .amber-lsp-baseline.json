@@ -590,28 +590,28 @@
       "library/public-return-type": 4
     },
     "src/grant/encryption.cr": {
-      "library/public-method-has-spec": 9,
+      "library/public-method-has-spec": 8,
       "library/public-return-type": 1,
       "library/swallowed-rescue": 1,
       "library/typed-raise": 1
     },
     "src/grant/encryption/cipher.cr": {
-      "library/public-method-has-spec": 7
+      "library/public-method-has-spec": 5
     },
     "src/grant/encryption/config.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 3,
       "library/public-return-type": 3
     },
     "src/grant/encryption/context.cr": {
       "library/public-method-has-spec": 2
     },
     "src/grant/encryption/encrypted_attribute.cr": {
-      "library/public-method-has-spec": 14,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 2,
       "library/typed-raise": 1
     },
     "src/grant/encryption/key_provider.cr": {
-      "library/public-method-has-spec": 11,
+      "library/public-method-has-spec": 10,
       "library/public-return-type": 8
     },
     "src/grant/encryption/log_filter.cr": {
@@ -635,9 +635,6 @@
       "library/public-method-has-spec": 16,
       "library/public-return-type": 5,
       "library/unchecked-cast": 1
-    },
-    "src/grant/error_taxonomy.cr": {
-      "library/public-method-has-spec": 1
     },
     "src/grant/errors.cr": {
       "library/public-method-has-spec": 14,
