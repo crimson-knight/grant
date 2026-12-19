@@ -210,7 +210,7 @@ module Grant::SQLiteEngine::Query
       return true if override.replace? || table.rowid_conflict.replace? || table.list_of_indexes.any?(&.conflict.replace?)
       if session.foreign_keys?
         child = table.list_of_foreign_keys.any? { |rule| rule.list_of_child_positions.any? { |position| list_of_changed.includes?(position) } }
-        return true if child || !session.list_of_child_tables(table.name).empty?
+        return true if child || !session.list_of_child_tables(table).empty?
       end
       where = statement.where
       return true if where && TextScan.contains_word?(where.to_sql, "SELECT")
@@ -235,9 +235,7 @@ module Grant::SQLiteEngine::Query
     # neither CASCADE nor SET NULL (*list_of_changed* nil: any parent key).
     private def self.parent_may_abort?(session : Session, table : WriteTable, list_of_changed : Array(Int32)?,
                                        & : ForeignKeyRule -> String) : Bool
-      session.list_of_child_tables(table.name).any? do |child_name|
-        child = session.write_table(child_name)
-        next false unless child
+      session.list_of_child_tables(table).any? do |child|
         child.list_of_foreign_keys.any? do |rule|
           next false unless rule.parent_table.compare(table.name, case_insensitive: true) == 0
           next false if rule.deferred?
@@ -255,7 +253,7 @@ module Grant::SQLiteEngine::Query
     # key actions or checks, so a REPLACE of its rowid deletes the old row
     # as a separate write.
     private def self.foreign_keys_required?(session : Session, table : WriteTable) : Bool
-      session.foreign_keys? && (!table.list_of_foreign_keys.empty? || !session.list_of_child_tables(table.name).empty?)
+      session.foreign_keys? && (!table.list_of_foreign_keys.empty? || !session.list_of_child_tables(table).empty?)
     end
 
     # sqlite3FkRequired(pTab, aChange, chngRowid) for an UPDATE of
@@ -264,9 +262,7 @@ module Grant::SQLiteEngine::Query
       rowid_changed = list_of_changed.includes?(-1) || table.rowid_alias.try { |position| list_of_changed.includes?(position) } || false
       child = table.list_of_foreign_keys.any? { |rule| rule.list_of_child_positions.any? { |position| list_of_changed.includes?(position) } }
       return true if child
-      session.list_of_child_tables(table.name).any? do |child_name|
-        child_table = session.write_table(child_name)
-        next false unless child_table
+      session.list_of_child_tables(table).any? do |child_table|
         child_table.list_of_foreign_keys.any? do |rule|
           next false unless rule.parent_table.compare(table.name, case_insensitive: true) == 0
           names = rule.list_of_parent_columns

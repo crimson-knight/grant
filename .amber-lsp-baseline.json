@@ -1309,13 +1309,13 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/statements/session_writes.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/statements/statement_compiler.cr": {
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/statement_journal.cr": {
-      "library/public-method-has-spec": 7
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/statements/statement_plan.cr": {
       "library/public-method-has-spec": 6
@@ -1348,7 +1348,7 @@
       "library/unchecked-cast": 6
     },
     "src/grant/sqlite_engine/query/statements/write_table.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 4,
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/query/subquery_expressions.cr": {

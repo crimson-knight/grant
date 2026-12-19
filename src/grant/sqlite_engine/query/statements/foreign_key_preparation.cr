@@ -120,12 +120,7 @@ module Grant::SQLiteEngine::Query
       table.list_of_foreign_keys.reverse_each do |rule|
         next if list_of_changed && !same_name?(table.name, rule.parent_table) &&
                 !ForeignKeyPreparation.child_modified?(rule, table, list_of_changed)
-        unless @session.table(rule.parent_table)
-          return "no such table: main.#{rule.parent_table}"
-        end
-        parent = @session.write_table(rule.parent_table)
-        return mismatch(rule, rule.parent_table) unless parent
-        message = locate(rule, parent)
+        message = locate_parent(rule, table)
         return message if message
       end
       referencing(table).each do |_, rule|
@@ -170,10 +165,7 @@ module Grant::SQLiteEngine::Query
     # temp or attached child does not reference main's table.
     private def referencing(table : WriteTable) : Array({WriteTable, ForeignKeyRule})
       list = [] of {WriteTable, ForeignKeyRule}
-      schema = @session.schema_name_of(table.table_info.database)
-      @session.list_of_child_tables(table.name).each do |child_name|
-        child = @session.write_table(child_name, schema)
-        next unless child
+      @session.list_of_child_tables(table).each do |child|
         child.list_of_foreign_keys.each do |rule|
           list << {child, rule} if same_name?(rule.parent_table, table.name)
         end
@@ -190,8 +182,11 @@ module Grant::SQLiteEngine::Query
       error.message
     end
 
-    private def mismatch(rule : ForeignKeyRule, parent_name : String) : String
-      %(foreign key mismatch - "#{rule.child_table}" referencing "#{parent_name}")
+    private def locate_parent(rule : ForeignKeyRule, child : WriteTable) : String?
+      @run.parent_lookup(rule, child)
+      nil
+    rescue error : SQLError
+      error.message
     end
 
     private def same_name?(left : String, right : String) : Bool

@@ -908,7 +908,7 @@ module Grant::SQLiteEngine::Query
       table.list_of_foreign_keys.each do |rule|
         next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
         next if unchecked && WriteRun.same_rule?(rule, unchecked)
-        lookup = parent_lookup(rule)
+        lookup = parent_lookup(rule, table)
         next unless lookup
         values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
         next if values.any?(Nil)
@@ -925,7 +925,7 @@ module Grant::SQLiteEngine::Query
     private def child_removed(table : WriteTable, row : Array(Value), list_of_changed : Array(Int32)? = nil) : Nil
       table.list_of_foreign_keys.each do |rule|
         next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
-        lookup = parent_lookup(rule)
+        lookup = parent_lookup(rule, table)
         next unless lookup
         values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
         next if values.any?(Nil)
@@ -1089,18 +1089,17 @@ module Grant::SQLiteEngine::Query
     # only the statements whose preparation refused it already (#255).
     private def referencing(table : WriteTable, list_of_changed : Array(Int32)? = nil,
                             single_row_insert : Bool = false) : Array({WriteTable, ForeignKeyRule, Array(Int32)})
-      list_of_children = @session.list_of_child_tables(table.name)
+      list_of_children = @session.list_of_child_tables(table)
       # Callers only read the list, so a table no foreign key names shares
       # one empty list instead of a new one for every row written.
       return NO_REFERENCES if list_of_children.empty?
       list = [] of {WriteTable, ForeignKeyRule, Array(Int32)}
-      list_of_children.each do |child_name|
-        child = table(child_name)
+      list_of_children.each do |child|
         child.list_of_foreign_keys.each do |rule|
           next unless same_table?(rule.parent_table, table.name)
           next unless ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
           next if single_row_insert && !rule.deferred? && !@session.defer_foreign_keys?
-          lookup = parent_lookup(rule)
+          lookup = parent_lookup(rule, child)
           next unless lookup
           list << {child, rule, lookup.list_of_parent_positions}
         end
@@ -1163,13 +1162,20 @@ module Grant::SQLiteEngine::Query
 
     # How to find a foreign key's parent row; raises C's errors for a
     # missing parent table and for parent columns without a UNIQUE index.
-    private def parent_lookup(rule : ForeignKeyRule) : ParentLookup?
+    def parent_lookup(rule : ForeignKeyRule, child : WriteTable) : ParentLookup?
       lookups = @parent_lookups ||= {} of ForeignKeyRule => ParentLookup?
       return lookups[rule] if lookups.has_key?(rule)
-      parent_info = @session.table(rule.parent_table)
-      raise SQLError.new("no such table: main.#{rule.parent_table}") unless parent_info
-      parent = table(rule.parent_table)
-      lookups[rule] = ParentLookup.locate(self, rule, parent)
+      lookup = ParentLookup.for_child(self, rule, child)
+      raise SQLError.new("no such table: #{@session.schema_name_of(child.database)}.#{rule.parent_table}") unless lookup
+      lookups[rule] = lookup
+    end
+  end
+
+  # sqlite3FkLocateIndex reports the spelling from REFERENCES (zTo).
+  class ForeignKeyMismatch < SQLError
+    # Quotes the declared names in *rule* as SQLite's %w does.
+    def initialize(rule : ForeignKeyRule)
+      super(%(foreign key mismatch - "#{rule.child_table.gsub('"', %(""))}" referencing "#{rule.parent_table.gsub('"', %(""))}"))
     end
   end
 
@@ -1196,9 +1202,20 @@ module Grant::SQLiteEngine::Query
                    @key : Key, @index : IndexLayout? = nil)
     end
 
+    # Resolves *rule* in the child's schema. A missing table is an orphan
+    # for foreign_key_check, but a view exists and lacks a parent key.
+    def self.for_child(run : WriteRun, rule : ForeignKeyRule, child : WriteTable) : ParentLookup?
+      schema = run.session.schema_name_of(child.database)
+      if parent = run.session.write_table(rule.parent_table, schema)
+        return locate(run, rule, parent)
+      end
+      raise ForeignKeyMismatch.new(rule) if run.session.view_in_schema?(rule.parent_table, child.database)
+      nil
+    end
+
     def self.locate(run : WriteRun, rule : ForeignKeyRule, parent : WriteTable) : ParentLookup
       info = parent.table_info
-      mismatch = SQLError.new(%(foreign key mismatch - "#{rule.child_table}" referencing "#{info.name}"))
+      mismatch = ForeignKeyMismatch.new(rule)
       names = rule.list_of_parent_columns
       if names.nil?
         if alias_index = info.rowid_alias

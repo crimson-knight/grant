@@ -124,54 +124,68 @@ module Grant::SQLiteEngine::Query
   # is NULL for a WITHOUT ROWID table, and fkid is the key's id in
   # `PRAGMA foreign_key_list`.
   class ForeignKeyCheck
-    def initialize(@session : Session, @table_name : String?)
-    end
+    @list_of_checks = [] of {WriteTable, Array({ForeignKeyRule, ParentLookup?})}
 
-    # The column names; a named table that does not exist is refused when
-    # the statement is prepared, as in C.
-    def self.columns(session : Session, table_name : String?) : Array(String)
-      if table_name && session.table(table_name).nil?
-        raise SQLError.new("no such table: #{table_name}")
+    # pragma.c locates the keys during preparation. Without a schema,
+    # a named check searches temp first, but a whole-schema check walks main.
+    def initialize(@session : Session, table_name : String?, schema : String? = nil)
+      @run = WriteRun.new(@session, [] of Value)
+      if table_name
+        prepare_named_table(table_name, schema)
+      else
+        schema ||= "main"
+        database = @session.database_named(schema)
+        return unless database && database.page_count > 0
+        SchemaHashOrder.new(database.schema).list_of_table_names.each do |name|
+          if table = @session.write_table(name, schema)
+            prepare_table(table)
+          end
+        end
       end
-      %w[table rowid parent fkid]
     end
 
     def rows : Array(Array(Value))
       rows = [] of Array(Value)
-      run = WriteRun.new(@session, [] of Value)
-      list_of_table_names.each do |name|
-        table = @session.write_table(name)
-        next unless table
-        next if table.list_of_foreign_keys.empty?
-        check_table(run, table, rows)
+      @list_of_checks.each do |table, checks|
+        @run.cursor_rows(table) do |rowid, row|
+          checks.each_with_index do |(rule, lookup), fkid|
+            values = rule.list_of_child_positions.map { |position| row[position] }
+            next if values.any?(Nil)
+            next if lookup && lookup.parent_exists?(values)
+            rows << [table.table_info.name, rowid, rule.parent_table, fkid.to_i64] of Value
+          end
+        end
       end
       rows
     end
 
-    private def list_of_table_names : Array(String)
-      if name = @table_name
-        raise SQLError.new("no such table: #{name}") unless @session.table(name)
-        return [name]
+    private def prepare_named_table(name : String, schema : String?) : Nil
+      if schema
+        database = @session.database_named(schema) || raise SQLError.new("unknown database #{schema}")
+        return if prepare_if_present(name, database)
+        raise SQLError.new("no such table: #{@session.schema_name_of(database)}.#{name}")
       end
-      SchemaHashOrder.new(@session.database.schema).list_of_table_names
+      @session.each_database_in_search_order do |database|
+        return if prepare_if_present(name, database)
+      end
+      raise SQLError.new("no such table: #{name}")
     end
 
-    private def check_table(run : WriteRun, table : WriteTable, rows : Array(Array(Value))) : Nil
+    private def prepare_if_present(name : String, database : Database) : Bool
+      if table = @session.write_table(name, @session.schema_name_of(database))
+        prepare_table(table)
+        return true
+      end
+      @session.view_in_schema?(name, database)
+    end
+
+    private def prepare_table(table : WriteTable) : Nil
+      return if table.list_of_foreign_keys.empty?
       # C numbers a table's keys from the last one declared.
-      list_of_rules = table.list_of_foreign_keys.reverse
-      list_of_lookups = list_of_rules.map do |rule|
-        parent = @session.write_table(rule.parent_table)
-        parent ? ParentLookup.locate(run, rule, parent) : nil
+      checks = table.list_of_foreign_keys.reverse.map do |rule|
+        {rule, ParentLookup.for_child(@run, rule, table)}
       end
-      run.cursor_rows(table) do |rowid, row|
-        list_of_rules.each_with_index do |rule, fkid|
-          values = rule.list_of_child_positions.map { |position| row[position] }
-          next if values.any?(Nil)
-          lookup = list_of_lookups[fkid]
-          next if lookup && lookup.parent_exists?(values)
-          rows << [table.table_info.name, rowid, rule.parent_table, fkid.to_i64] of Value
-        end
-      end
+      @list_of_checks << {table, checks}
     end
   end
 

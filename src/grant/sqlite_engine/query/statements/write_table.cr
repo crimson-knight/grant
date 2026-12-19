@@ -188,9 +188,7 @@ module Grant::SQLiteEngine::Query
     # self-reference). Read from the schema, whatever PRAGMA foreign_keys
     # says when the statement runs.
     def has_writing_foreign_key_actions?(session : Session) : Bool
-      session.list_of_child_tables(@table_info.name).any? do |child_name|
-        child = session.write_table(child_name)
-        next false unless child
+      session.list_of_child_tables(self).any? do |child|
         child.list_of_foreign_keys.any? do |rule|
           rule.parent_table.compare(@table_info.name, case_insensitive: true) == 0 &&
             (WRITING_ACTIONS.includes?(rule.on_update) || WRITING_ACTIONS.includes?(rule.on_delete))
