@@ -228,7 +228,7 @@
       "library/spec-without-assertion": 1
     },
     "spec/grant/sharding/scatter_page_merge_spec.cr": {
-      "library/collared-spec": 8
+      "library/collared-spec": 2
     },
     "spec/grant/spec_support/assert_queries_spec.cr": {
       "library/collared-spec": 8
@@ -482,7 +482,7 @@
       "library/unchecked-cast": 3
     },
     "src/grant/connection.cr": {
-      "library/public-method-has-spec": 12,
+      "library/public-method-has-spec": 11,
       "library/public-return-type": 2
     },
     "src/grant/connection_handling.cr": {
@@ -921,14 +921,14 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/alter_table.cr": {
-      "library/public-method-has-spec": 77,
+      "library/public-method-has-spec": 76,
       "library/public-return-type": 12
     },
     "src/grant/schema/column_info.cr": {
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/command_recorder.cr": {
-      "library/public-method-has-spec": 104,
+      "library/public-method-has-spec": 103,
       "library/public-return-type": 66
     },
     "src/grant/schema/constraint_catalog.cr": {
@@ -962,7 +962,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/schema/migration.cr": {
-      "library/public-method-has-spec": 19,
+      "library/public-method-has-spec": 18,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
@@ -980,7 +980,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/schema/schema_statements.cr": {
-      "library/public-method-has-spec": 25,
+      "library/public-method-has-spec": 22,
       "library/public-return-type": 1,
       "library/unchecked-cast": 1
     },
@@ -1071,7 +1071,7 @@
       "library/public-method-has-spec": 9
     },
     "src/grant/sharding/scatter_gather.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/unchecked-cast": 1
     },
     "src/grant/sharding/shard_manager.cr": {

@@ -10,9 +10,10 @@ module Grant::Query::InChunks
   end
 end
 
-# Sorts positions instead of model instances so the comparator is shared by
-# record reads, scalar projections and typed tuples.
-private class ChunkPage
+# :nodoc:
+# Merges sorted records or projections from IN chunks and database shards.
+# Positions break complete ties in input order.
+class Grant::Query::MergedPage
   # Compares non-null values in their native precision for both ORDER and extrema.
   def self.compare(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
     if left.is_a?(Grant::Decimal128) && right.is_a?(Grant::Decimal128)
@@ -34,14 +35,12 @@ private class ChunkPage
   getter list_of_columns : Array(String)
   getter prefix : UInt64?
 
-  # Checks mergeability before executing the first statement.
+  # Computes the largest useful prefix for each input.
+  # collar: none, ScatterGatherExecution#execute and #count exercise this internal type through scatter_page_merge_spec.cr and real_shard_routing_spec.cr.
   def initialize(@order : Array(Term), @postgres : Bool, @offset : UInt64, @limit : UInt64?)
-    if @order.any?(&.[:direction].raw?)
-      raise ArgumentError.new("Raw ORDER BY expressions cannot be merged across chunked IN queries")
-    end
     @list_of_columns = @order.map(&.[:field])
     # Each input is at most Int64::MAX. Their sum fits UInt64, while the
-    # database LIMIT and the legacy builder writer require a signed value.
+    # SQL LIMIT is bounded by the positive signed range.
     if limit = @limit
       @prefix = Math.min(@offset + limit, Int64::MAX.to_u64)
     end
@@ -72,6 +71,7 @@ private class ChunkPage
     left <=> right
   end
 
+  # collar: none, ScatterGatherExecution#execute and #pluck_rows cover key placement in scatter_page_merge_spec.cr across all adapters.
   private def compare_key(left : Value, right : Value, direction : Grant::Query::Builder::Sort) : Int32
     if left.nil? || right.nil?
       return 0 if left.nil? && right.nil?
@@ -79,7 +79,7 @@ private class ChunkPage
       first = placement ? placement == :first : @postgres == direction.sorts_descending?
       return left.nil? == first ? -1 : 1
     end
-    comparison = ChunkPage.compare(left, right)
+    comparison = Grant::Query::MergedPage.compare(left, right)
     direction.sorts_descending? ? -comparison : comparison
   end
 end
@@ -216,8 +216,12 @@ class Grant::Query::Builder(Model)
     fields
   end
 
-  private def chunk_page : ChunkPage
-    ChunkPage.new(chunk_order, db_type.pg?, @offset || 0_u64, @limit)
+  private def chunk_page : Grant::Query::MergedPage
+    order = chunk_order
+    if order.any?(&.[:direction].raw?)
+      raise ArgumentError.new("Raw ORDER BY expressions cannot be merged across chunked IN queries")
+    end
+    Grant::Query::MergedPage.new(order, db_type.pg?, @offset || 0_u64, @limit)
   end
 
   # The database owns collation, duplicate elimination and grouping. Keep
@@ -289,7 +293,7 @@ class Grant::Query::Builder(Model)
 
   # Apply the offset once. A sorted partition can contribute
   # any of the first offset + limit rows. An unordered read can stop early.
-  private def each_read_chunk(page : ChunkPage, & : Grant::Query::Builder(Model) -> UInt32) : Nil
+  private def each_read_chunk(page : Grant::Query::MergedPage, & : Grant::Query::Builder(Model) -> UInt32) : Nil
     return if @limit == 0
     prefix = page.prefix
     each_in_chunk do |chunk|
@@ -313,7 +317,7 @@ class Grant::Query::Builder(Model)
 
   # Keep hidden sort keys outside the column plan. A projected record keeps
   # the same attributes, callbacks and computed fields as an ordinary SELECT.
-  private def read_chunk_records(chunk : Grant::Query::Builder(Model), page : ChunkPage) : Array(Model)
+  private def read_chunk_records(chunk : Grant::Query::Builder(Model), page : Grant::Query::MergedPage) : Array(Model)
     fields = page.list_of_columns
     return chunk.select_single if fields.empty?
     # Capture order values before after_find can mutate the public record.
@@ -326,7 +330,7 @@ class Grant::Query::Builder(Model)
   protected def chunked_count : Int64
     return database_chunk_query.count_single if database_chunk_read?
     return 0_i64 if @limit == 0
-    page = ChunkPage.new([] of Grant::Query::OrderSupport::Term, db_type.pg?, @offset || 0_u64, @limit)
+    page = Grant::Query::MergedPage.new([] of Grant::Query::OrderSupport::Term, db_type.pg?, @offset || 0_u64, @limit)
     total = 0_u64
     each_in_chunk do |chunk|
       total += chunk.limit!(nil).offset!(nil).count_single.to_u64
@@ -357,7 +361,7 @@ class Grant::Query::Builder(Model)
   end
 
   private def compare_values(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
-    ChunkPage.compare(left, right)
+    Grant::Query::MergedPage.compare(left, right)
   end
 
   # ---- Chunked write terminals -----------------------------------------------
