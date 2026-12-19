@@ -143,3 +143,76 @@ describe "Grant::SQLiteEngine::Query JSON functions" do
     failures.first(60).should eq([] of String)
   end
 end
+
+# The one row *sql* gives on a new database held in memory.
+private def json_row(sql : String) : Array(JsonSpecFixture::V)
+  database = Grant::SQLiteEngine::Database.open(":memory:", read_write: true, file_system: Grant::SQLiteEngine::MemoryFileSystem.new)
+  query = Grant::SQLiteEngine::Query::Session.new(database).prepare(sql)
+  raise "no row for #{sql[0, 80]}" unless query.step
+  query.row.dup
+end
+
+# A JSON text of *depth* nested arrays.
+private def nested_arrays(depth : Int32) : String
+  "[" * depth + "]" * depth
+end
+
+describe Grant::SQLiteEngine::Query::JsonFunctions do
+  describe ".valid" do
+    context "at the edges of the FLAGS argument (1 through 15)" do
+      it "checks the text with flags 1 and 15" do
+        json_row("SELECT json_valid('[1]', 1), json_valid('[1]', 15), json_valid('[1', 1)").should eq([1_i64, 1_i64, 0_i64] of JsonSpecFixture::V)
+      end
+    end
+
+    context "just past the edges of the FLAGS argument" do
+      it "refuses 0 and 16 with SQLite's message" do
+        [0, 16].each do |flags|
+          expect_raises(Grant::SQLiteEngine::SQLError, /\AFLAGS parameter to json_valid\(\) must be between 1 and 15\z/) do
+            json_row("SELECT json_valid('[1]', #{flags})")
+          end
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Json::Parser do
+  describe "#convert" do
+    context "at the upper edge of the nesting depth (MAX_DEPTH, 1,000)" do
+      it "reads 1,000 nested arrays" do
+        Grant::SQLiteEngine::Query::Json::MAX_DEPTH.should eq(1_000)
+        json_row("SELECT json_valid('#{nested_arrays(1_000)}'), length(json('#{nested_arrays(1_000)}'))").should eq([1_i64, 2_000_i64] of JsonSpecFixture::V)
+      end
+    end
+
+    context "just past the upper edge of the nesting depth" do
+      it "finds 1,001 nested arrays invalid, and json() refuses them as malformed" do
+        json_row("SELECT json_valid('#{nested_arrays(1_001)}')").should eq([0_i64] of JsonSpecFixture::V)
+        expect_raises(Grant::SQLiteEngine::SQLError, /\Amalformed JSON\z/) { json_row("SELECT json('#{nested_arrays(1_001)}')") }
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Json::Cache do
+  describe "#insert" do
+    context "at the upper edge of the cache (SIZE, 4 entries)" do
+      it "keeps all four texts" do
+        cache = Grant::SQLiteEngine::Query::Json::Cache.new
+        list_of_documents = (1..4).map { |number| Grant::SQLiteEngine::Query::Json::Document.new(Bytes.new(1), false, "[#{number}]") }
+        list_of_documents.each_with_index { |document, index| cache.insert("[#{index + 1}]", document) }
+        list_of_documents.each_with_index { |document, index| cache.search("[#{index + 1}]").should be(document) }
+      end
+    end
+
+    context "just past the upper edge of the cache" do
+      it "drops the oldest entry for a fifth text" do
+        cache = Grant::SQLiteEngine::Query::Json::Cache.new
+        (1..5).each { |number| cache.insert("[#{number}]", Grant::SQLiteEngine::Query::Json::Document.new(Bytes.new(1), false, "[#{number}]")) }
+        cache.search("[1]").should be_nil
+        (2..5).each { |number| cache.search("[#{number}]").should_not be_nil }
+      end
+    end
+  end
+end
