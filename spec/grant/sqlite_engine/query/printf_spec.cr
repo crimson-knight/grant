@@ -302,7 +302,11 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
       end
     end
 
-    context "at the upper edge of a lowered length limit" do
+    context "at the boundary: a lowered length limit (0 bytes, and 1,003 and 1,000 bytes)" do
+      it "builds empty text under a lowered limit" do
+        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%s", ""] of PrintfSpecFixture::V, "printf", 1003_u32).should eq("")
+      end
+
       it "builds text of exactly the limit when the limit is not a multiple of 8" do
         text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1003d", 1_i64] of PrintfSpecFixture::V, "printf", 1003_u32)
         text.should eq(" " * 1002 + "1")
@@ -315,7 +319,7 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
       end
     end
 
-    context "just past the upper edge of a lowered length limit" do
+    context "just past the boundary: a lowered length limit (one byte more)" do
       it "gives NULL for one byte more" do
         Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1004d", 1_i64] of PrintfSpecFixture::V, "printf", 1003_u32).should be_nil
         Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%1001d", 1_i64] of PrintfSpecFixture::V, "printf", 1000_u32).should be_nil
@@ -507,7 +511,7 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       query.row.should eq(["null", "0.000000"] of PrintfSpecFixture::V)
     end
 
-    context "at the lower edge: the first parameter" do
+    context "at the boundary: the first parameter" do
       it "binds it" do
         query = session.prepare("SELECT ?1 + ?2")
         query.bind(1, 1.5)
@@ -516,7 +520,7 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       end
     end
 
-    context "just past the lower edge: parameter 0" do
+    context "just past the boundary: parameter 0" do
       it "raises SQLITE_RANGE's error" do
         query = session.prepare("SELECT ?1 + ?2")
         error = expect_raises(Grant::SQLiteEngine::SQLError, /\Acolumn index out of range\z/) { query.bind(0, 1.5) }
