@@ -322,6 +322,28 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | Signed id expiry arguments | 0 | 1 | Both or empty signed id | `ArgumentError` for both, `Grant::InvalidSignedId` for empty token, nil for expired token | `src/grant/signed_id.cr:196-199`, `src/grant/signed_id.cr:235-246` | `spec/grant/encryption/attribute_limits_spec.cr:90, :104, :113` |
 | Expiry in whole seconds | Before deadline | Equal to deadline | 1 second after | Expired only after deadline | `src/grant/signed_id.cr:85-90` | `spec/grant/encryption/attribute_limits_spec.cr:104` |
 
+### Error messages, validator operands and shard moves
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Error message callback base | 1 record | 1 record | Nil | `ArgumentError` requiring a record. Literal message needs none | `src/grant/error.cr:294-301` | `spec/grant/validation_and_dispatch_limits_spec.cr:17, :22, :46` |
+| `I18n.store` translator | Default | Default | External translator | `ArgumentError` directing the caller to its translator | `src/grant/i18n.cr:159-165` | `spec/grant/validation_and_dispatch_limits_spec.cr:22, :36` |
+| Numeric operand | Finite Float64 minimum | Finite Float64 maximum | Both infinities, NaN, nil, empty text | `ArgumentError` naming option and rejected value | `src/grant/validators/numericality.cr:20-41` | `spec/grant/validation_and_dispatch_limits_spec.cr:55, :60, :69` |
+| Shard move source and destination | `:one` | `:two` | Unknown source, target, wrong destination for key | `ArgumentError` naming unknown shard or mismatched key. Omitted source inferred | `src/grant/sharding.cr:243-256` | `spec/grant/validation_and_dispatch_limits_spec.cr:102, :108, :119` |
+
+### Raw counts, batch filters, timestamp and regexp arguments
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `count_by_sql` integer text | `Int64::MIN` | `Int64::MAX` | NULL, empty text or one nonnumeric character | Zero for NULL or `ArgumentError` for nonnumeric input | `src/grant/result.cr:35-55` | `spec/grant/query/remaining_input_limits_spec.cr:12, :17, :25` |
+| Legacy batch filter | Empty | WHERE only | ORDER BY, LIMIT or OFFSET | `ArgumentError` directing the caller to relation methods | `src/grant/querying.cr:584-594` | `spec/grant/query/remaining_input_limits_spec.cr:33, :38, :45` |
+| `touch` time columns | 1 | Declared time columns | No update timestamp and no explicit name | `ArgumentError` naming missing timestamps | `src/grant/transactions.cr:1196` | `spec/grant/query/remaining_input_limits_spec.cr:55, :60, :68` |
+| SQLite regexp arguments | 2 | 2 | 0, 1, 3 or either NULL | `ArgumentError` states count or NULL for a missing operand | `src/grant/regex/sqlite_regexp_function.cr:19-25` | `spec/grant/query/remaining_input_limits_spec.cr:77, :82, :91` |
+| SQLite regexp UTF-8 | Empty | Unbounded valid input | 0xff on either side | `ArgumentError` for invalid UTF-8 | `src/grant/regex/sqlite_regexp_function.cr:30-43`, RFC 3629 §4 | `spec/grant/query/remaining_input_limits_spec.cr:77, :82, :97` |
+| SQLite backend selector | `:libsqlite3` | `:grant` | Unknown symbol | `ArgumentError` with both accepted options | `src/grant/drivers/sqlite3/sqlite3/engine.cr:63-78` | `spec/grant/query/remaining_input_limits_spec.cr:107, :112, :118` |
+| JSON document | Empty container | Unbounded by Grant | Blank or truncated JSON | `ArgumentError` with parser diagnostic | `src/grant/type.cr:204-212`, RFC 8259 §2 | `spec/grant/query/remaining_input_limits_spec.cr:127, :132, :139` |
+| JSON condition leaf | One scalar | Any supported scalar | Char | `ArgumentError` identifying type | `src/grant/query/typed_predicates.cr:165-170` | `spec/grant/query/remaining_input_limits_spec.cr:127, :144` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
