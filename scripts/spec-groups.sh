@@ -189,7 +189,7 @@ if [ -n "$shard" ]; then
 fi
 
 if $list_files; then
-  for group in "${groups[@]}"; do
+  for group in ${groups[@]+"${groups[@]}"}; do
     group_files "$group" | tr '\n' ' ' | sed 's/ $//'
     echo
   done

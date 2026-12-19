@@ -1,3 +1,6 @@
+require "file_utils"
+require "json"
+
 # Reads the coverage.json that kcov writes, prints the line coverage of src/
 # and its lowest-covered files, and fails when the coverage is below the floor
 # committed in .coverage-floor.
@@ -12,9 +15,6 @@
 #
 # Exit status: 0 at or above the floor, 1 below it, 2 for unusable input.
 # On GitHub Actions the report is also added to the job summary.
-require "file_utils"
-require "json"
-
 module CoverageReport
   FLOOR_FORMAT        = /\A(?:100\.0|[1-9]?[0-9]\.[0-9])\n?\z/
   LOWEST_FILES_SHOWN  = 10_u8
@@ -58,6 +58,7 @@ module CoverageReport
     @[JSON::Field(converter: CoverageReport::LineCountConverter)]
     getter total_lines : UInt32 = 0_u32
 
+    # Makes a file entry and raises InputError when its counts are impossible.
     def initialize(@file : String, @covered_lines : UInt32, @total_lines : UInt32)
       check_counts
     end
@@ -93,6 +94,7 @@ module CoverageReport
     @[JSON::Field(key: "files")]
     getter list_of_files : Array(CoveredFile) = [] of CoveredFile
 
+    # Makes a report from these files.
     def initialize(@list_of_files : Array(CoveredFile))
     end
 
@@ -182,6 +184,7 @@ module CoverageReport
     getter within : String?
     getter outside : String?
 
+    # Holds parsed arguments; `parse` is the way to make one from a command line.
     def initialize(@coverage_path : String, @floor_path : String?, @within : String?, @outside : String?)
     end
 
@@ -247,7 +250,7 @@ module CoverageReport
       end
       EXIT_AT_OR_ABOVE
     else
-      errors.puts "Line coverage #{summary.percent_covered.round(2)}% of #{parsed.scope} is below the floor of #{floor}% in #{floor_path}. Add specs for the lines this change left uncovered."
+      errors.puts "Line coverage #{(summary.percent_covered * 100).floor / 100}% (#{summary.covered_lines} of #{summary.total_lines} lines) of #{parsed.scope} is below the floor of #{floor}% in #{floor_path}. Add specs for the lines this change left uncovered."
       EXIT_BELOW_FLOOR
     end
   rescue error : InputError | JSON::ParseException | File::Error | OverflowError | ArgumentError

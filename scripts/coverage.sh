@@ -9,7 +9,8 @@
 #
 # Settings, all optional:
 #   CRYSTAL                       the compiler (default: crystal)
-#   COVERAGE_DIR                  the spec binaries and kcov's output (default: coverage)
+#   COVERAGE_DIR                  the spec binaries and kcov's output, a folder inside
+#                                 this one that is emptied first (default: coverage)
 #   COVERAGE_PART="PREFIX FILE"   gives the files under PREFIX a floor of their own in
 #                                 FILE (amber_cli keeps src/amber_lsp/ in
 #                                 .coverage-floor-amber-lsp); .coverage-floor then
@@ -30,6 +31,10 @@ crystal="${CRYSTAL:-crystal}"
 out="${COVERAGE_DIR:-coverage}"
 
 # The settings are checked before any build.
+[[ "$out" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$ && "$out" != *..* ]] \
+  || { echo "coverage: COVERAGE_DIR must be a folder inside this one, such as coverage (it is emptied first)" >&2; exit 64; }
+command -v kcov >/dev/null || { echo "coverage: kcov is not on PATH" >&2; exit 64; }
+command -v "$crystal" >/dev/null || { echo "coverage: $crystal is not on PATH" >&2; exit 64; }
 list_of_build_flags=()
 if [ -n "${COVERAGE_BUILD_FLAGS:-}" ]; then read -r -a list_of_build_flags <<<"$COVERAGE_BUILD_FLAGS"; fi
 part_prefix="" part_floor="" part_extra=""
@@ -65,6 +70,10 @@ fi
 
 rm -rf "$out"
 mkdir -p "$out"
+# An absolute path: kcov preloads a library from its output folder into every
+# child process, and children that start in another folder (a spec that runs
+# the CLI from a temporary folder) only find it by an absolute path.
+out="$(cd "$out" && pwd -P)"
 "$crystal" run scripts/coverage_report.cr -- --self-test
 
 # Each group is built with debug information and run under kcov into its own

@@ -133,6 +133,9 @@ echo "60.0" > "$project/.coverage-floor"
 expect "two floors both met pass" 0 "STUB_GROUP_JSON_1=$two_folders" "COVERAGE_PART=src/lsp/ .coverage-floor-lsp"
 expect_output "the part's own scope is reported" "Line coverage of src/lsp/"
 expect_output "the rest of src/ is reported" "Line coverage of src/ outside src/lsp/"
+echo "60.1" > "$project/.coverage-floor"
+expect "the main floor missed while the part's floor is met fails" 1 "STUB_GROUP_JSON_1=$two_folders" "COVERAGE_PART=src/lsp/ .coverage-floor-lsp"
+echo "60.0" > "$project/.coverage-floor"
 echo "30.1" > "$project/.coverage-floor-lsp"
 expect "the part's floor missed fails" 1 "STUB_GROUP_JSON_1=$two_folders" "COVERAGE_PART=src/lsp/ .coverage-floor-lsp"
 expect "a one-word COVERAGE_PART fails" 64 "STUB_GROUP_JSON_1=$two_folders" "COVERAGE_PART=src/lsp/"
@@ -140,6 +143,18 @@ expect "a three-word COVERAGE_PART fails" 64 "STUB_GROUP_JSON_1=$two_folders" "C
 expect_no_build "a malformed COVERAGE_PART builds nothing"
 rm "$project/.coverage-floor-lsp"
 expect "a missing part floor file fails" 64 "STUB_GROUP_JSON_1=$two_folders" "COVERAGE_PART=src/lsp/ .coverage-floor-lsp"
+
+echo "54.3" > "$project/.coverage-floor"
+for unsafe in . .. /tmp ../x a/../b ""; do
+  if [ -z "$unsafe" ]; then continue; fi
+  expect "COVERAGE_DIR=$unsafe is refused" 64 "STUB_GROUP_JSON_1=$half" "COVERAGE_DIR=$unsafe"
+done
+expect "COVERAGE_DIR=out/cov is used" 0 "STUB_GROUP_JSON_1=$half" "COVERAGE_DIR=out/cov"
+if [ -d "$project/out/cov" ]; then passes=$((passes + 1)); else list_of_failures+=("COVERAGE_DIR=out/cov holds the output"); fi
+mkdir -p "$scratch/bin-without-kcov"
+ln -sf "$scratch/bin/crystal" "$scratch/bin-without-kcov/crystal"
+expect "a missing kcov fails before any build" 64 "STUB_GROUP_JSON_1=$half" "PATH=$scratch/bin-without-kcov:/usr/bin:/bin"
+expect_no_build "a missing kcov builds nothing"
 
 rm "$project/spec/a/one_spec.cr" "$project/spec/two_spec.cr"
 expect "no spec files fails" 64

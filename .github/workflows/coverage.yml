@@ -27,11 +27,15 @@ jobs:
   coverage:
     name: Line coverage (kcov, Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 340
+    # The measured run took 116 minutes (97 groups); this is about 1.5 times that.
+    timeout-minutes: 180
     env:
       CRYSTAL_VERSION: 1.21.0
-      CRYSTAL_TARBALL: crystal-1.21.0-1-linux-x86_64-bundled.tar.gz
-      CRYSTAL_SHA256: cc407bd071915cc7b5d9348281e669a911d20a1f4b9fac52a62088660eb22208
+      # The tarball crystal-lang/install-crystal installs for spec.yml (not the
+      # -bundled one): it links the system's PCRE2, as the spec jobs do, so the
+      # PCRE2-dependent specs in spec/grant/text behave as they do there.
+      CRYSTAL_TARBALL: crystal-1.21.0-1-linux-x86_64.tar.gz
+      CRYSTAL_SHA256: 744561ee3cee1b06d106cf9ae99b8064b4e017518ac414d6dd23cfafe36560c9
       KCOV_VERSION: "44"
       KCOV_SHA256: b3842b5d918699e2ce428be4c8e8232dc4083e2b28a16bf3ecb1d226e25fdb85
     steps:
@@ -53,11 +57,13 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          # kcov's build dependencies, then the libraries the specs link
-          # (the ones crystal-lang/install-crystal installs, plus SQLite).
+          # kcov's build dependencies, then the libraries the specs link (the
+          # ones crystal-lang/install-crystal installs, plus SQLite), without
+          # upgrading what the runner image already has, as that action does.
           sudo apt-get install -y -qq --no-install-recommends cmake binutils-dev libdw-dev \
-            libelf-dev libcurl4-openssl-dev zlib1g-dev libiberty-dev \
-            libssl-dev libxml2-dev libyaml-dev libgmp-dev libpcre2-dev libsqlite3-dev
+            libelf-dev libcurl4-openssl-dev zlib1g-dev libiberty-dev
+          sudo apt-get install -y -qq --no-install-recommends --no-upgrade libevent-dev \
+            libgmp-dev libpcre3-dev libssl-dev libxml2-dev libyaml-dev libpcre2-dev libsqlite3-dev
           archive="$RUNNER_TEMP/kcov.tar.gz"
           curl -fsSL --retry 3 -o "$archive" \
             "https://github.com/SimonKagstrom/kcov/archive/refs/tags/v$KCOV_VERSION.tar.gz"
@@ -76,6 +82,9 @@ jobs:
 
       - name: Test the coverage scripts
         run: scripts/coverage_test.sh
+
+      - name: Test the coverage groups
+        run: scripts/coverage-groups_test.sh
 
       - name: Measure line coverage and check the floor
         run: scripts/coverage.sh
