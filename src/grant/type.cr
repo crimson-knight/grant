@@ -36,24 +36,24 @@ module Grant::Type
   }
 
   {% for type, method in PRIMITIVES %}
-    # Converts a `DB::ResultSet` to `{{type}}`.
-    def from_rs(result : DB::ResultSet, t : {{type}}.class) : {{type}}
-      result{{method.id}} {{type}}
+    # Converts a `DB::ResultSet` to `{{ type }}`.
+    def from_rs(result : DB::ResultSet, t : {{ type }}.class) : {{ type }}
+      result{{ method.id }} {{ type }}
     end
 
-    # Converts a `DB::ResultSet` to `{{type}}?`.
-    def from_rs(result : DB::ResultSet, t : {{type}}?.class) : {{type}}?
-      result{{method.id}} {{type}}?
+    # Converts a `DB::ResultSet` to `{{ type }}?`.
+    def from_rs(result : DB::ResultSet, t : {{ type }}?.class) : {{ type }}?
+      result{{ method.id }} {{ type }}?
     end
 
-    # Converts an `DB::ResultSet` to `Array({{type}})`.
-    def from_rs(result : DB::ResultSet, t : Array({{type}}).class) : Array({{type}})
-      result{{method.id}} Array({{type}})
+    # Converts an `DB::ResultSet` to `Array({{ type }})`.
+    def from_rs(result : DB::ResultSet, t : Array({{ type }}).class) : Array({{ type }})
+      result{{ method.id }} Array({{ type }})
     end
 
-    # Converts an `DB::ResultSet` to `Array({{type}})?`.
-    def from_rs(result : DB::ResultSet, t : Array({{type}})?.class) : Array({{type}})?
-      result{{method.id}} Array({{type}})?
+    # Converts an `DB::ResultSet` to `Array({{ type }})?`.
+    def from_rs(result : DB::ResultSet, t : Array({{ type }})?.class) : Array({{ type }})?
+      result{{ method.id }} Array({{ type }})?
     end
   {% end %}
 
@@ -148,36 +148,31 @@ module Grant::Type
   end
 
   {% for type, method in NUMERIC_TYPES %}
-    # Converts a `String` to `{{type}}`.
-    def convert_type(value : String, t : {{type.id}}.class) : {{type.id}}
-      value{{method.id}}
+    # Converts a `String` to `{{ type }}`.
+    def convert_type(value : String, t : {{ type.id }}.class) : {{ type.id }}
+      value{{ method.id }}
     end
 
-    # Converts a `String` to `{{type}}?`.
-    def convert_type(value : String, t : {{type.id}}?.class) : {{type.id}}?
-      value{{method.id}}
+    # Converts a `String` to `{{ type }}?`.
+    def convert_type(value : String, t : {{ type.id }}?.class) : {{ type.id }}?
+      value{{ method.id }}
     end
   {% end %}
 
-  # Converts Rails-style enum symbols in mass-assignment payloads to the
-  # corresponding native Crystal enum member.
+  # Resolves a symbolic enum member for required and optional columns.
+  # A separate T?.class overload also accepts T.class, losing the requested
+  # nullability in the diagnostic.
   def convert_type(value : Symbol, type : T.class) : T forall T
-    {% if T < Enum %}
-      T.values.find { |candidate| candidate.to_s.underscore == value.to_s } ||
-        raise ArgumentError.new("Unknown #{T} value #{value.inspect}")
+    {% begin %}
+    {% target = T.nilable? && T.union_types.size == 2 ? T.union_types.reject { |member| member == Nil }.first : T %}
+    {% if target < Enum %}
+      {{ target }}.values.find { |candidate| candidate.to_s.underscore == value.to_s } ||
+        raise ArgumentError.new("Unknown {{ target }} value #{value.inspect}")
+    {% elsif T.nilable? %}
+      raise ArgumentError.new("Cannot convert #{value.inspect} to {{ target }}?")
     {% else %}
-      raise ArgumentError.new("Cannot convert #{value.inspect} to #{T}")
+      raise ArgumentError.new("Cannot convert #{value.inspect} to {{ target }}")
     {% end %}
-  end
-
-  # Nilable enum columns accept the same symbolic member names as non-nilable
-  # enum columns.
-  def convert_type(value : Symbol, type : T?.class) : T? forall T
-    {% if T < Enum %}
-      T.values.find { |candidate| candidate.to_s.underscore == value.to_s } ||
-        raise ArgumentError.new("Unknown #{T} value #{value.inspect}")
-    {% else %}
-      raise ArgumentError.new("Cannot convert #{value.inspect} to #{T}?")
     {% end %}
   end
 

@@ -217,6 +217,21 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | Loaded snapshot mutation context | Owner and foreign key | Both required | Records only | `ArgumentError` for missing owner on append and missing key on delete | `src/grant/loaded_association_collection.cr:9-22`, `src/grant/loaded_association_collection.cr:241-246` | `spec/grant/associations/loader_limits_spec.cr:112, :140` |
 | Composite foreign key width | 1 per referenced column | Exact match | 0 or 2 for 1, unknown referenced columns or nil parent | `ArgumentError` names mismatched counts or missing metadata. Nil clears keys | `src/grant/associations/composite_association.cr:124-153` | `spec/grant/associations/loader_limits_spec.cr:152, :160, :171` |
 
+### Nested attributes, normalization, dirty tracking and enums
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Nested collection size (`limit: 2`) | 0 | 2 submitted rows | 3 including one blank, 10,000 | `ArgumentError` states maximum and count before filtering. Prior list survives | `src/grant/nested_attributes.cr:166-179` | `spec/grant/attributes/model_input_limits_spec.cr:62, :94` |
+| Nested input shape | Single Hash or NamedTuple | Array up to limit | Nil, scalar or mixed list | `ArgumentError` for unsupported outer shape, non-record elements skipped | `src/grant/nested_attributes.cr:167-184` | `spec/grant/attributes/model_input_limits_spec.cr:52, :62, :107` |
+| `reject_if: :all_blank` | 1 nonempty value | Unbounded by Grant | Empty string | Row omitted | `src/grant/nested_attributes.cr:505-523` | `spec/grant/attributes/model_input_limits_spec.cr:72` |
+| Nested integer `_destroy` with `allow_destroy` | 1 | 1 | 0, 2 or absent | Only 1 destroys the owned row | `src/grant/nested_attributes.cr:525-532` | `spec/grant/attributes/model_input_limits_spec.cr:52, :79` |
+| Nested existing id | One owned id | All submitted ids owned | One other owner’s child | `Grant::RecordNotFound` naming both ids | `src/grant/nested_attributes.cr:225-258` | `spec/grant/attributes/model_input_limits_spec.cr:79, :116` |
+| Normalization input | Empty matching string | Unbounded matching string | Nil, wrong type or missing field | Unmatched value passes through. Assignment applies the declared nil policy | `src/grant/normalization.cr:53-66`, `src/grant/normalization.cr:152-165` | `spec/grant/attributes/model_input_limits_spec.cr:130, :137, :149` |
+| Dirty attribute filters | Explicit nil | Exact from and to pair | Mismatched from, unknown name or reverted change | False predicate or nil change. Omission leaves the filter open | `src/grant/dirty.cr:194-198`, `src/grant/dirty.cr:230-234`, `src/grant/dirty.cr:341-354` | `spec/grant/attributes/model_input_limits_spec.cr:158, :184` |
+| Names passed to `clear_attribute_changes` | 0 | All pending names | Omitted | Empty clears none, omitted clears all while keeping current values | `src/grant/dirty.cr:282-290` | `spec/grant/attributes/model_input_limits_spec.cr:168` |
+| Enum assignment | Draft | Filed | Empty or unknown name, optional nil | `Grant::UnknownEnumValueError` or deferred validation failure until replacement. Optional nil accepted | `src/grant/enum_attributes.cr:251-269` | `spec/grant/attributes/model_input_limits_spec.cr:196, :205, :215` |
+| Symbol conversion | `:draft` | `:filed` | Unknown member or non-enum target, required or optional | `ArgumentError` naming value and target | `src/grant/type.cr:165-177` | `spec/grant/attributes/model_input_limits_spec.cr:205, :225` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
