@@ -733,6 +733,8 @@ CRYSTAL_CACHE_DIR=$PWD/.crystal-cache CURRENT_ADAPTER=mysql MYSQL_DATABASE_URL=m
 
 `make mysql-spec` starts MySQL 8 and runs the same full suite.
 
+Line coverage of `src/` is measured with kcov on Linux in CI (`scripts/coverage.sh`), running the suite on the SQLite adapter in the groups `scripts/coverage-groups.sh` prints. `.coverage-floor` holds the floor: a pull request that drops coverage below it fails, and one that raises coverage may raise the floor.
+
 ### On PostgreSQL and MySQL servers that other work shares
 
 `scripts/shared_server_specs.rb` runs the specs against servers that are already running and used by other work too (the Mac Studio's, for one). Each run gets its own login and database, named `grant_spec_<job>_<start time>_<random>` (32 characters, MySQL's user name limit): `<job>` is the first 6 hex digits of the SHA-256 of the cluster-pool job id, whose full text is stored as the comment on the run's login (and, on PostgreSQL, its database; MySQL has no database comments); the start time is in seconds, base 36; and 6 random base-36 characters keep two runs started in the same second apart. The harness supplies that name with a trailing underscore as `GRANT_SPEC_DATABASE_PREFIX`. When the run ends, passed, failed, or stopped by INT, TERM or HUP, the script drops the run's databases and login. The spec command runs in the script's own process group, so cluster-pool's TERM and KILL reach it; a command still running 15 s after a stop signal is killed, so the drop finishes before the pool's KILL. A run stopped by KILL is dropped by the next run's sweep of runs older than `GRANT_SHARED_DB_MAX_AGE` (default 12h), or at once with `scripts/shared_server_specs.rb cleanup <name>`. Cleanup and sweep identify a run by its exact login.
