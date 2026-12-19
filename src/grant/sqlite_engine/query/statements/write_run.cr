@@ -556,7 +556,7 @@ module Grant::SQLiteEngine::Query
     # otherwise the entries of both rows are built and compared.
     private def moved_index_entries(table : WriteTable, old_row : Array(Value), new_row : Array(Value),
                                     rowid : Int64?, list_of_changed : Array(Int32)) : {Array({IndexLayout, Array(Value)}), Array({IndexLayout, Array(Value)})}
-      if table.list_of_index_layouts.all? { |index| !index.needs_evaluation? && !names_a_set_column?(index, list_of_changed) && same_columns?(index, old_row, new_row) }
+      if table.list_of_index_layouts.all? { |index| !index.needs_evaluation? && !names_a_set_column?(table, index, list_of_changed) && same_columns?(index, old_row, new_row) }
         return {NO_INDEX_ENTRIES, NO_INDEX_ENTRIES}
       end
       old_entries = index_entries(table, old_row, rowid)
@@ -565,20 +565,36 @@ module Grant::SQLiteEngine::Query
       # column the SET list names, even when its value is the same
       # (indexColumnIsBeingUpdated), and leaves the other indexes alone.
       removed = old_entries.select do |(index, key)|
-        names_a_set_column?(index, list_of_changed) || !new_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
+        names_a_set_column?(table, index, list_of_changed) || !new_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
       end
       added = new_entries.select do |(index, key)|
-        names_a_set_column?(index, list_of_changed) || !old_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
+        names_a_set_column?(table, index, list_of_changed) || !old_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
       end
       {removed, added}
     end
 
-    # Whether the SET list names a column *index* holds (an index on
-    # expressions, or a partial index, is moved by what its entries hold).
-    private def names_a_set_column?(index : IndexLayout, list_of_changed : Array(Int32)) : Bool
-      return false if index.needs_evaluation?
-      index.list_of_key_positions.any? { |position| list_of_changed.includes?(position) } ||
-        index.list_of_tail_positions.any? { |position| list_of_changed.includes?(position) }
+    # Cache the resolved column positions for this statement, including
+    # the WHERE of a partial index. An unchanged key can still be rewritten
+    # when the SET list names one of these columns (indexWhereClauseMightChange).
+    private getter index_dependencies : Hash(IndexLayout, Set(Int32)) { {} of IndexLayout => Set(Int32) }
+
+    private def names_a_set_column?(table : WriteTable, index : IndexLayout, list_of_changed : Array(Int32)) : Bool
+      return true if index.list_of_key_positions.any? { |position| list_of_changed.includes?(position) }
+      return true if index.list_of_tail_positions.any? { |position| list_of_changed.includes?(position) }
+      return false unless index.needs_evaluation?
+      positions = index_dependencies[index] ||= begin
+        rule = table.list_of_indexes.find(&.layout.same?(index)) ||
+               raise Error.new("index #{index.entry.object_name} is not an index of #{table.name}")
+        columns = Set(Int32).new
+        rule.list_of_key_expressions.each do |expression|
+          columns.concat(index_compiler.columns_read_by(table.table_info, expression))
+        end
+        if predicate = rule.where
+          columns.concat(index_compiler.columns_read_by(table.table_info, predicate))
+        end
+        columns
+      end
+      list_of_changed.any? { |position| positions.includes?(position) }
     end
 
     # Whether the UPDATE keeps the row's key: a rowid table's SET list
@@ -814,7 +830,7 @@ module Grant::SQLiteEngine::Query
         new_entries = index_entries(table, new_row, rowid)
         table.database.remove_row(table.layout, old_rowid, stored_row, index_entries(table, stored_row, old_rowid))
       else
-        removed, added = moved_index_entries(table, stored_row, new_row, rowid, list_of_changed)
+        removed, added = moved_index_entries(table, stored_row, new_row, rowid, changes.list_of_changed)
         table.database.remove_index_entries(table.layout, removed)
       end
       if checked

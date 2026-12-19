@@ -198,6 +198,42 @@ Spec.after_suite { FileUtils.rm_rf(OverwriteParity.scratch) }
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#update_row" do
     if SQLiteEngineReferenceLibrary.linked?
+      it "rewrites the table and its index when every row gets the same fields" do
+        OverwriteParity.outcome(["UPDATE t SET n = 15, s = 'row5', b = x'0102'"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "deletes and reinserts the row when the SET list assigns the same rowid" do
+        OverwriteParity.outcome(["UPDATE t SET id = 5, n = 15, s = 'row5', b = x'0102' WHERE id = 5"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "allocates the new overflow chain before freeing the old one" do
+        OverwriteParity.outcome(["UPDATE t SET b = zeroblob(2000) WHERE id = 30"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      ["CREATE INDEX expr ON u(lower(s))", "CREATE INDEX part ON u(n) WHERE s IS NOT NULL"].each do |schema|
+        it "rewrites an unchanged entry when SET names a column read by #{schema}" do
+          OverwriteParity.outcome(["UPDATE u SET s = s WHERE id = 7"], [schema]).should eq(OverwriteParity::WRITTEN)
+        end
+      end
+
+      it "leaves an expression index alone when the SET column is absent from it" do
+        OverwriteParity.outcome(["UPDATE u SET n = n WHERE id = 7"], ["CREATE INDEX expr ON u(lower(s))"]).should eq(OverwriteParity::CLEAN)
+      end
+
+      it "rewrites a partial index when SET names its key and the predicate still accepts the row" do
+        OverwriteParity.outcome(["UPDATE u SET n = n WHERE id = 7"], ["CREATE INDEX part ON u(n) WHERE s IS NOT NULL"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "rewrites the unrelated index when a self-reference requires deletion of the old row" do
+        schema = ["PRAGMA foreign_keys = ON", "CREATE TABLE f(id INTEGER PRIMARY KEY, parent REFERENCES f(id), body)",
+                  "CREATE INDEX f_body ON f(body)", "INSERT INTO f VALUES(1, NULL, 9), (2, 1, 10)"]
+        OverwriteParity.outcome(["UPDATE f SET parent = parent WHERE id = 2"], schema).should eq(OverwriteParity::WRITTEN)
+      end
+    else
+      pending SQLiteEngineReferenceLibrary.pending_reason("index updates")
+    end
+
+    if SQLiteEngineReferenceLibrary.linked?
       context "when a WITHOUT ROWID table and its index grow together" do
         it "grows distinct columns in the primary and secondary records" do
           schema = ["CREATE TABLE x(k TEXT PRIMARY KEY, v BLOB, s TEXT) WITHOUT ROWID",
