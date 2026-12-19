@@ -42,13 +42,14 @@ describe Grant::SQLiteEngine::Query::ExpressionCompiler do
 
     context "at the boundary: hexadecimal literal digits past leading zeros (#294)" do
       it "counts only the significant digits" do
-        rows_of("SELECT 0x00000000000000001, 0x0000000000000000000FFFFFFFFFFFFFFFF, 0x000").should eq([[1_i64, -1_i64, 0_i64] of Engine::Value])
+        rows_of("SELECT 0x00000000000000001, 0x0000000000000000000FFFFFFFFFFFFFFFF, 0x000, 0x00000000000000000").should eq([[1_i64, -1_i64, 0_i64, 0_i64] of Engine::Value])
       end
     end
 
     context "just past the boundary: hexadecimal literal digits (17 significant digits)" do
       it "refuses seventeen significant digits, with or without leading zeros or a minus sign, with SQLite's message" do
         expect_raises(Engine::SQLError, /\Ahex literal too big: 0x00010000000000000000\z/) { rows_of("SELECT 0x00010000000000000000") }
+        expect_raises(Engine::SQLError, /\Ahex literal too big: -0x00010000000000000000\z/) { rows_of("SELECT -0x00010000000000000000") }
         expect_raises(Engine::SQLError, /\Ahex literal too big: 0x10000000000000000\z/) { rows_of("SELECT 0x10000000000000000") }
         expect_raises(Engine::SQLError, /\Ahex literal too big: -0x10000000000000000\z/) { rows_of("SELECT -0x10000000000000000") }
       end
@@ -83,6 +84,11 @@ describe Grant::SQLiteEngine::Query::Compiler do
     it "orders a typical three-row result by its second column" do
       rows_of("SELECT 'b', 2 UNION ALL SELECT 'a', 3 UNION ALL SELECT 'c', 1 ORDER BY 2").should eq(
         [["c", 1_i64] of Engine::Value, ["b", 2_i64] of Engine::Value, ["a", 3_i64] of Engine::Value])
+    end
+
+    it "reads a hexadecimal literal with leading zeros as an ORDER BY term and as a LIMIT (#294)" do
+      rows_of("SELECT 2 UNION ALL SELECT 1 ORDER BY 0x00000000000000001").should eq([[1_i64] of Engine::Value, [2_i64] of Engine::Value])
+      rows_of("SELECT 2 UNION ALL SELECT 1 LIMIT 0x00000000000000001").should eq([[2_i64] of Engine::Value])
     end
 
     context "at the boundary: ORDER BY or GROUP BY column number (1 and the result width)" do
