@@ -189,6 +189,145 @@ describe SQL::Parser do
   end
 end
 
+# A compound SELECT of *count* terms, the last one *last*.
+private def compound_of(count : Int32, last : String = "SELECT 1") : String
+  (["SELECT 1"] * (count - 1) + [last]).join(" UNION ALL ")
+end
+
+# A SELECT naming *count* distinct named parameters.
+private def named_parameters(count : Int32) : String
+  "SELECT " + (1..count).join(", ") { |number| ":p#{number}" }
+end
+
+# A call of max() with *count* arguments.
+private def call_with_arguments(count : Int32) : String
+  "SELECT max(" + (["1"] * count).join(", ") + ")"
+end
+
+# A CREATE TABLE of *count* columns.
+private def table_of_columns(count : Int32) : String
+  "CREATE TABLE t (" + (1..count).join(", ") { |number| "c#{number}" } + ")"
+end
+
+describe SQL::Parser do
+  describe ".parse" do
+    context "at the upper edge of the statement length (MAX_SQL_LENGTH, 1,000,000 bytes)" do
+      it "accepts text of exactly the limit" do
+        sql = "SELECT 1" + " " * (SQL::Limits::MAX_SQL_LENGTH - 8)
+        sql.bytesize.should eq(1_000_000)
+        parse(sql).should be_a(SQL::SelectStatement)
+      end
+    end
+
+    context "just past the upper edge of the statement length" do
+      it "refuses text one byte longer with SQLite's message" do
+        sql = "SELECT 1" + " " * (SQL::Limits::MAX_SQL_LENGTH - 7)
+        sql.bytesize.should eq(1_000_001)
+        expect_raises(SQL::ParseError, /\Astring or blob too big\z/) { SQL::Parser.parse(sql) }
+      end
+    end
+
+    context "at the edges of the parser nesting (MAX_PARSER_NESTING, 1,000 frames)" do
+      it "accepts 998 nested parentheses and 998 prefix operators, the statement taking two frames" do
+        parse("SELECT " + "(" * 998 + "1" + ")" * 998).should be_a(SQL::SelectStatement)
+        parse("SELECT " + "- " * 998 + "1").should be_a(SQL::SelectStatement)
+      end
+
+      it "refuses one level more with the expression depth message" do
+        expect_raises(SQL::ParseError, /\AExpression tree is too large \(maximum depth 1000\)\z/) do
+          SQL::Parser.parse("SELECT " + "(" * 999 + "1" + ")" * 999)
+        end
+        expect_raises(SQL::ParseError, /\AExpression tree is too large \(maximum depth 1000\)\z/) do
+          SQL::Parser.parse("SELECT " + "- " * 999 + "1")
+        end
+      end
+    end
+
+    context "at the upper edge of a compound SELECT (MAX_COMPOUND_SELECT, 500 terms)" do
+      it "accepts 500 terms, and any number when the last term is VALUES" do
+        parse(compound_of(500)).as(SQL::SelectStatement).cores.size.should eq(500)
+        parse(compound_of(501, "VALUES (1)")).as(SQL::SelectStatement).cores.size.should eq(501)
+      end
+    end
+
+    context "just past the upper edge of a compound SELECT" do
+      it "refuses 501 terms with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many terms in compound SELECT\z/) { SQL::Parser.parse(compound_of(501)) }
+      end
+    end
+
+    context "at the edges of a numbered parameter (?1 through ?32766)" do
+      it "accepts ?1 and ?32766" do
+        first_expression("SELECT ?1").as(SQL::Parameter).number.should eq(1)
+        first_expression("SELECT ?32766").as(SQL::Parameter).number.should eq(SQL::Limits::MAX_VARIABLE_NUMBER)
+      end
+
+      it "refuses ?0 and ?32767 with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Avariable number must be between \?1 and \?32766\z/) { SQL::Parser.parse("SELECT ?0") }
+        expect_raises(SQL::ParseError, /\Avariable number must be between \?1 and \?32766\z/) { SQL::Parser.parse("SELECT ?32767") }
+      end
+    end
+
+    context "at the upper edge of the parameter count (32,766 named parameters)" do
+      it "accepts 32,766 named parameters" do
+        query = select_of(named_parameters(32_766))
+        last = query.cores.first.as(SQL::SelectClause).columns.last.as(SQL::ExpressionColumn).expression
+        last.as(SQL::Parameter).number.should eq(32_766)
+      end
+    end
+
+    context "just past the upper edge of the parameter count" do
+      it "refuses a 32,767th named parameter with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many SQL variables\z/) { SQL::Parser.parse(named_parameters(32_767)) }
+      end
+    end
+
+    context "at the upper edge of a function's arguments (MAX_FUNCTION_ARGUMENTS, 1,000)" do
+      it "accepts 1,000 arguments" do
+        first_expression(call_with_arguments(1_000)).should be_a(SQL::FunctionCall)
+      end
+    end
+
+    context "just past the upper edge of a function's arguments" do
+      it "refuses 1,001 arguments with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many arguments on function max\z/) { SQL::Parser.parse(call_with_arguments(1_001)) }
+      end
+    end
+
+    context "at the upper edge of a table's columns (MAX_COLUMNS, 2,000)" do
+      it "accepts 2,000 columns" do
+        parse(table_of_columns(2_000)).as(SQL::CreateTable).columns.size.should eq(2_000)
+      end
+    end
+
+    context "just past the upper edge of a table's columns" do
+      it "refuses a 2,001st column with SQLite's message" do
+        expect_raises(SQL::ParseError, /\Atoo many columns on t\z/) { SQL::Parser.parse(table_of_columns(2_001)) }
+      end
+    end
+  end
+end
+
+describe SQL::Keywords do
+  describe ".lookup" do
+    context "at the edges of a keyword's length (2 through MAX_KEYWORD_SIZE, 17 bytes)" do
+      it "finds the shortest and the longest keyword in any case" do
+        SQL::Keywords.lookup("as".to_slice, 0, 2).should eq(SQL::TokenKind::As)
+        text = "current_timestamp".to_slice
+        text.size.should eq(SQL::Keywords::MAX_KEYWORD_SIZE)
+        SQL::Keywords.lookup(text, 0, 17).should eq(SQL::TokenKind::CurrentTimeKeyword)
+      end
+    end
+
+    context "just past the edges of a keyword's length" do
+      it "returns nil for one byte and for 18 bytes" do
+        SQL::Keywords.lookup("a".to_slice, 0, 1).should be_nil
+        SQL::Keywords.lookup("CURRENT_TIMESTAMPS".to_slice, 0, 18).should be_nil
+      end
+    end
+  end
+end
+
 describe "Grant::SQLiteEngine::SQL over Grant's statement corpus" do
   corpus = Path[__DIR__] / ".." / "corpus" / "grant_sql_corpus.txt"
 
