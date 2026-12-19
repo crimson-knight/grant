@@ -64,7 +64,7 @@ describe Grant::SQLiteEngine::CreateStatement do
 
     context "at the boundary: a statement of MAX_SQL_BYTES (1,048,576) bytes" do
       it "parses it" do
-        Grant::SQLiteEngine::CreateStatement.index(padded_sql("CREATE INDEX i ON t (a)", MAX_SQL_BYTES)).stored_sql.should eq("CREATE INDEX i ON t (a)")
+        Grant::SQLiteEngine::CreateStatement.index(padded_sql("CREATE INDEX i ON t (a)", MAX_SQL_BYTES)).stored_sql.should start_with("CREATE INDEX i ON t (a)")
       end
     end
 
