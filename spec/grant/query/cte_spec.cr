@@ -118,6 +118,29 @@ describe "common table expressions" do
     it "rejects a name that is not an identifier" do
       expect_raises(ArgumentError, /not a valid identifier/) { CteNode.with("x; DROP TABLE y", CteNode.all) }
     end
+
+    describe "name" do
+      it "accepts a typical name" do
+        cte_labels(CteNode.with(:root_rows, CteNode.where(label: "root")).from(:root_rows)).should eq(["root"])
+      end
+
+      context "at the boundary: one character, and a leading underscore" do
+        it "accepts a one-character name and a name that starts with an underscore" do
+          cte_labels(CteNode.with(:a, CteNode.where(label: "root")).from(:a)).should eq(["root"])
+          cte_labels(CteNode.with("_x9", CteNode.where(label: "root")).from("_x9")).should eq(["root"])
+        end
+      end
+
+      context "just past the boundary: an empty name, a leading digit, a hyphen and a space" do
+        it "refuses each with the name in the message" do
+          {"", "9x", "a-b", "a b"}.each do |name|
+            expect_raises(ArgumentError, /\Awith: #{Regex.escape(name.inspect)} is not a valid identifier\z/) do
+              CteNode.with(name, CteNode.all)
+            end
+          end
+        end
+      end
+    end
   end
 
   describe "with_recursive" do
@@ -159,6 +182,39 @@ describe "common table expressions" do
       # anchor is depth 1; four levels in all, alternating b, a, b.
       relation.select.map(&.label).should eq(["cycle_a", "cycle_b", "cycle_a", "cycle_b"])
       relation.to_sql.should contain("grant_depth < 4")
+    end
+
+    describe "max_depth" do
+      it "stops after two levels for 2" do
+        relation = CteNode.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: 2).from(:cte_tree)
+        cte_labels(relation).should eq(["root", "left", "right"])
+      end
+
+      context "at the boundary: 1 and Int32::MAX" do
+        it "returns only the anchor rows for 1" do
+          relation = CteNode.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: 1).from(:cte_tree)
+          cte_labels(relation).should eq(["root"])
+          relation.to_sql.should contain("grant_depth < 1")
+        end
+
+        it "walks the whole tree with Int32::MAX" do
+          relation = CteNode.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: Int32::MAX).from(:cte_tree)
+          cte_labels(relation).should eq(["root", "left", "leaf", "right"])
+          relation.to_sql.should contain("grant_depth < #{Int32::MAX}")
+        end
+      end
+
+      context "just past the boundary: 0, -1 and Int32::MIN" do
+        it "refuses each before building the relation, leaving the source relation without a CTE" do
+          base = CteNode.where(label: "root")
+          {0, -1, Int32::MIN}.each do |depth|
+            expect_raises(ArgumentError, /\Awith_recursive: max_depth must be positive\z/) do
+              base.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: depth)
+            end
+          end
+          base.common_tables.should be_empty
+        end
+      end
     end
 
     it "applies a default depth guard" do
