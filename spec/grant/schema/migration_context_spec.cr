@@ -47,6 +47,48 @@ describe Grant::Schema::MigrationContext do
     M03Fixture.column?("m03_users", "age").should be_true
   end
 
+  describe "#rollback and #forward step" do
+    it "moves one migration forward and back for 1" do
+      context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
+      context.forward(1).should eq [20240101000001_i64]
+      context.rollback(1).should eq [20240101000001_i64]
+      M03Fixture.versions.should be_empty
+    end
+
+    context "at the boundary: 0, the migration count and Int32::MAX" do
+      it "does nothing for 0 and stops at the last migration for one more step than there are" do
+        context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
+        context.forward(0).should be_empty
+        context.forward(3).should eq [20240101000001_i64, 20240101000002_i64]
+        context.rollback(0).should be_empty
+        M03Fixture.versions.size.should eq 2
+        context.rollback(3).should eq [20240101000002_i64, 20240101000001_i64]
+        M03Fixture.versions.should be_empty
+      end
+
+      it "runs every migration for Int32::MAX" do
+        context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
+        context.forward(Int32::MAX).should eq [20240101000001_i64, 20240101000002_i64]
+        context.rollback(Int32::MAX).should eq [20240101000002_i64, 20240101000001_i64]
+      end
+    end
+
+    context "just past the boundary: -1 and Int32::MIN" do
+      it "refuses each with ArgumentError and runs nothing" do
+        context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, verbose: false)
+        {-1, Int32::MIN}.each do |step|
+          expect_raises(ArgumentError, /\ANegative count: #{step}\z/) { context.forward(step) }
+        end
+        M03Fixture.versions.should be_empty
+        context.migrate
+        {-1, Int32::MIN}.each do |step|
+          expect_raises(ArgumentError, /\ANegative count: #{step}\z/) { context.rollback(step) }
+        end
+        M03Fixture.versions.should eq [20240101000001_i64]
+      end
+    end
+  end
+
   it "runs and reverses one version with up and down, skipping what already happened" do
     context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03CreateUsers, M03AddAgeToUsers, verbose: false)
     context.up(20240101000002_i64).should eq [20240101000002_i64] if context.up(20240101000001_i64) == [20240101000001_i64]

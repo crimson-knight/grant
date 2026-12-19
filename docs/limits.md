@@ -78,6 +78,13 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | `replica_weight:` (`ReplicaEntry` weight, `Int32`) | 1 | `Int32::MAX` | 0, -5, `Int32::MIN` | Clamp: raised to 1 | `src/grant/replica_load_balancer.cr:13` | `spec/grant/multi_database_unit_spec.cr:215, :223` |
 | `WeightedStrategy#pick`: healthy replicas and their summed weights | one replica of weight 1 | two replicas of `Int32::MAX`, summed in `Int64` (#299) | no replicas; a replica of weight 0 | `nil` for no replicas; weight 0 gets the reads of weight 1 | `src/grant/replica_load_balancer.cr:156-169` | `spec/grant/multi_database_unit_spec.cr:330, :336, :350, :354` |
 
+### Migrator
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `step` of `MigrationContext#forward` / `#rollback` (`Int32`) | 0 (does nothing) | `Int32::MAX`; any step past the last migration stops there | -1, `Int32::MIN` | `ArgumentError`, `/\ANegative count: N\z/` (from `Array#first`); nothing runs | `src/grant/schema/migration_context.cr:289`, `src/grant/schema/migration_context.cr:300` | `spec/grant/schema/migration_context_spec.cr:59, :69, :77` |
+| `parallelism:` of `MultiDatabaseMigrator#migrate` / `#rollback` (`Int32`) | 1 | `Int32::MAX` | 0, -1, `Int32::MIN` | `ArgumentError`, `/\Aparallelism must be at least 1\z/`, before any target is touched | `src/grant/schema/multi_database_migrator.cr:142` | `spec/grant/schema/multi_db_migration_spec.cr:173, :185, :198` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine

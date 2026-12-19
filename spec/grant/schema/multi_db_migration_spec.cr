@@ -155,4 +155,60 @@ describe "multi database migrations" do
       end
     end
   end
+
+  describe "parallelism" do
+    it "migrates both targets with a parallelism of 2" do
+      M03Fixture.with_second_adapter do |second|
+        migrator = Grant::Schema::MultiDatabaseMigrator.new({
+          "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+          "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+        })
+        migrator.migrate(parallelism: 2).succeeded?.should be_true
+        M03Fixture.versions.should eq [20240601000001_i64]
+        M03Fixture.versions(second).should eq [20240601000001_i64]
+      end
+    end
+
+    context "at the boundary: 1 and Int32::MAX" do
+      it "migrates every target one at a time for 1" do
+        M03Fixture.with_second_adapter do |second|
+          migrator = Grant::Schema::MultiDatabaseMigrator.new({
+            "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+            "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+          })
+          migrator.migrate(parallelism: 1).succeeded?.should be_true
+          M03Fixture.versions.should eq [20240601000001_i64]
+          M03Fixture.versions(second).should eq [20240601000001_i64]
+        end
+      end
+
+      it "runs every target at once for Int32::MAX" do
+        M03Fixture.with_second_adapter do |second|
+          migrator = Grant::Schema::MultiDatabaseMigrator.new({
+            "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+            "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+          })
+          migrator.migrate(parallelism: Int32::MAX).succeeded?.should be_true
+          M03Fixture.versions(second).should eq [20240601000001_i64]
+        end
+      end
+    end
+
+    context "just past the boundary: 0, -1 and Int32::MIN" do
+      it "refuses each before touching any target" do
+        M03Fixture.with_second_adapter do |second|
+          migrator = Grant::Schema::MultiDatabaseMigrator.new({
+            "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+            "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+          })
+          {0, -1, Int32::MIN}.each do |parallelism|
+            expect_raises(ArgumentError, /\Aparallelism must be at least 1\z/) { migrator.migrate(parallelism: parallelism) }
+            expect_raises(ArgumentError, /\Aparallelism must be at least 1\z/) { migrator.rollback(parallelism: parallelism) }
+          end
+          M03Fixture.versions.should be_empty
+          M03Fixture.versions(second).should be_empty
+        end
+      end
+    end
+  end
 end
