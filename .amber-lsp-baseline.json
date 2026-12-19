@@ -1120,7 +1120,7 @@
       "library/public-method-has-spec": 6
     },
     "src/grant/sqlite_engine/database_header.cr": {
-      "library/public-method-has-spec": 2
+      "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/database_row_access.cr": {
       "library/public-method-has-spec": 18
@@ -1153,7 +1153,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/pager.cr": {
-      "library/public-method-has-spec": 12
+      "library/public-method-has-spec": 11
     },
     "src/grant/sqlite_engine/pager_copy.cr": {
       "library/public-method-has-spec": 1
@@ -1367,7 +1367,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/record_encoder.cr": {
-      "library/public-method-has-spec": 11
+      "library/public-method-has-spec": 8
     },
     "src/grant/sqlite_engine/rollback_journal.cr": {
       "library/public-method-has-spec": 8
