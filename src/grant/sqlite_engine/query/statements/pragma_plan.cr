@@ -152,6 +152,11 @@ module Grant::SQLiteEngine::Query
                        PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
                      elsif name == "synchronous"
                        PragmaPlan.synchronous_level(value)
+                     elsif name == "wal_autocheckpoint"
+                       # sqlite3_wal_autocheckpoint of sqlite3Atoi: 0 or
+                       # less turns checkpoints off, and the size in force
+                       # is then 0.
+                       Math.max(PragmaValue.atoi(value), 0).to_i64
                      elsif name == "cache_size"
                        # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
                        # the 32-bit range, or no number, is 0.
@@ -294,7 +299,7 @@ module Grant::SQLiteEngine::Query
       when "cache_size"
         pager.cache_size = number
       when "wal_autocheckpoint"
-        pager.wal_autocheckpoint = number.clamp(Int32::MIN.to_i64, Int32::MAX.to_i64).to_i32
+        pager.wal_autocheckpoint = number.to_i32
       end
     end
 

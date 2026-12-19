@@ -107,5 +107,17 @@ describe Engine::Query::PragmaPlan do
         session.database.pager.wal_autocheckpoint.should eq(0)
       end
     end
+
+    context "just past the edges of PRAGMA wal_autocheckpoint (#297)" do
+      it "returns 0 and turns checkpoints off for a negative number, a number past 32 bits and a word" do
+        session = empty_session
+        ["-1", "2147483648", "on"].each do |value|
+          rows_on(session, "PRAGMA wal_autocheckpoint = 1000")
+          rows_on(session, "PRAGMA wal_autocheckpoint = #{value}").should eq([[0_i64] of Engine::Value])
+          rows_on(session, "PRAGMA wal_autocheckpoint").should eq([[0_i64] of Engine::Value])
+          session.database.pager.wal_autocheckpoint.should eq(0)
+        end
+      end
+    end
   end
 end
