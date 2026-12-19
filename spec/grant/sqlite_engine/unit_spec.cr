@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../../src/grant/sqlite_engine"
 
 private def varint_bytes(*bytes : Int32) : Bytes
@@ -213,10 +214,21 @@ describe Grant::SQLiteEngine::Query::BTreeCount do
   end
 end
 
+# The databases `session_with_users_and_posts` made; their sessions stay open
+# until the run ends, so they are removed then.
+private SHARED_LISTS_DATABASES = [] of String
+
+Spec.after_suite do
+  SHARED_LISTS_DATABASES.each do |path|
+    ["", "-journal", "-wal", "-shm"].each { |suffix| FileUtils.rm_rf("#{path}#{suffix}") }
+  end
+end
+
 # A session on a fresh database holding tables `u` (rowid alias `id`) and
 # `p` (rows of `u` by `u_id`) with a few rows.
 private def session_with_users_and_posts : Grant::SQLiteEngine::Query::Session
   path = File.tempname("shared_lists", ".db")
+  SHARED_LISTS_DATABASES << path
   database = Grant::SQLiteEngine::Database.open(path, read_write: true)
   session = Grant::SQLiteEngine::Query::Session.new(database)
   ["CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)",

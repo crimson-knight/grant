@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../../src/grant/sqlite_engine"
 
 # walformat.html §1's checksum, word by word, as the reference the engine's
@@ -103,6 +104,13 @@ describe "the SQLite engine's commit path" do
       end
     end
   end
+end
+
+# This file's scratch: the write-run folder and the commit database with its journal.
+Spec.after_suite do
+  FileUtils.rm_rf(Path[Dir.tempdir] / "grant-sqlite-engine-runs-#{Process.pid}")
+  commit = Path[Dir.tempdir] / "grant-sqlite-engine-runs-#{Process.pid}-commit.db"
+  ["", "-journal", "-wal", "-shm"].each { |suffix| FileUtils.rm_rf("#{commit}#{suffix}") }
 end
 
 describe "the SQLite engine's database file writes" do

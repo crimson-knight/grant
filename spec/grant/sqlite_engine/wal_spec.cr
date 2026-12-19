@@ -9,6 +9,9 @@ private def values(*list) : Array(Engine::Value)
   list.to_a.map(&.as(Engine::Value))
 end
 
+# The folder of this file's databases, removed when the run ends.
+Spec.after_suite { FileUtils.rm_rf(Path[Dir.tempdir] / "grant-sqlite-engine-wal-#{Process.pid}") }
+
 # A fresh database path in a directory of this spec run.
 private def wal_database(name : String) : String
   directory = Path[Dir.tempdir] / "grant-sqlite-engine-wal-#{Process.pid}"

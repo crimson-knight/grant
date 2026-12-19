@@ -16,9 +16,18 @@ module M04Tasks
     end
   end
 
+  # The prefix of every scratch database name.
+  SCRATCH_PREFIX = "grant_w5_m04_t_"
+
   # A unique scratch database name.
   def self.unique_name : String
-    "grant_w5_m04_t_#{Random::Secure.hex(4)}"
+    "#{SCRATCH_PREFIX}#{Random::Secure.hex(4)}"
+  end
+
+  # Deletes what SQLite scratch databases left in the temp folder: a database a spec
+  # did not drop, its WAL files, and the lock files Grant::AdvisoryLock keeps beside it.
+  def self.remove_sqlite_scratch : Nil
+    Dir.glob(File.join(Dir.tempdir, "#{SCRATCH_PREFIX}*")).each { |path| FileUtils.rm_rf(path) }
   end
 
   def self.tasks(name : String, environment : String = "development", **options) : Grant::Tasks::Database
@@ -94,3 +103,5 @@ Grant::Seeds.define("db_m04/seeds.cr") do
 end
 
 M04_TASK_MIGRATIONS = [M04TaskCreateWidgets.entry, M04TaskCreateGadgets.entry, M04TaskAddColorToGadgets.entry]
+
+Spec.after_suite { M04Tasks.remove_sqlite_scratch if CURRENT_ADAPTER == "sqlite" }
