@@ -847,7 +847,11 @@ module Grant::Columns
           error =  Grant::ConversionError.new({{column.name.stringify}}, ex.message)
         end
 
-        if !val.is_a? {{setter_type}}
+        if error
+          # Nothing to assign. `val` is shared by every column of this method,
+          # so after a failed conversion it still holds the previous column's
+          # value.
+        elsif !val.is_a? {{setter_type}}
           error = Grant::ConversionError.new({{column.name.stringify}}, "Expected {{column.id}} to be {{setter_type}} but got #{typeof(val)}.")
         else
           begin
@@ -914,7 +918,11 @@ module Grant::Columns
                 error = Grant::ConversionError.new({{column.name.stringify}}, ex.message)
               end
 
-              if !val.is_a? {{setter_type}}
+              if error
+                # Nothing to assign. `val` is shared by every column of this
+                # method, so after a failed conversion it still holds the
+                # previous column's value.
+              elsif !val.is_a? {{setter_type}}
                 error = Grant::ConversionError.new({{column.name.stringify}}, "Expected {{column.id}} to be {{setter_type}} but got #{typeof(val)}.")
               else
                 begin
