@@ -150,6 +150,8 @@ module Grant::SQLiteEngine::Query
                        # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
                        # whether it is on is kept, as C's db->flags bit.
                        PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
+                     elsif name == "synchronous"
+                       PragmaPlan.synchronous_level(value)
                      elsif name == "cache_size"
                        # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
                        # the 32-bit range, or no number, is 0.
@@ -287,7 +289,8 @@ module Grant::SQLiteEngine::Query
       pager = @session.database.pager
       case name
       when "synchronous"
-        pager.synchronous = Synchronous.from_value(number.clamp(0_i64, 3_i64).to_i32)
+        # sqlite3PagerSetFlags: a level past EXTRA syncs as FULL does.
+        pager.synchronous = number <= 3_i64 ? Synchronous.from_value(number.to_i32) : Synchronous::Full
       when "cache_size"
         pager.cache_size = number
       when "wal_autocheckpoint"
@@ -319,6 +322,16 @@ module Grant::SQLiteEngine::Query
 
     def self.integer(text : String) : Int64?
       text.strip.to_i64?
+    end
+
+    # PRAGMA synchronous (PragTyp_SYNCHRONOUS): getSafetyLevel's value plus
+    # one, cut to three bits (PAGER_SYNCHRONOUS_MASK), 0 taken as 1, is the
+    # level C stores; the level it reports, returned here, is that less
+    # one, 0 through 6.
+    def self.synchronous_level(text : String) : Int64
+      stored = (PragmaValue.safety_level(text, false, 1_u8).to_i64 + 1) & 0x07
+      stored = 1_i64 if stored == 0
+      stored - 1
     end
 
     # The keyword levels of synchronous and temp_store.

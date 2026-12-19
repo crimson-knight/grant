@@ -69,6 +69,27 @@ describe Engine::Query::PragmaPlan do
       end
     end
 
+    context "just past the edges of PRAGMA synchronous (#296)" do
+      it "reads -1 as NORMAL, 4 through 6 as levels that sync as FULL, and 7 and 8 as OFF, as C does" do
+        session = empty_session
+        {"-1" => {1_i64, Engine::Synchronous::Normal}, "4" => {4_i64, Engine::Synchronous::Full},
+         "6" => {6_i64, Engine::Synchronous::Full}, "7" => {0_i64, Engine::Synchronous::Off},
+         "8" => {0_i64, Engine::Synchronous::Off}}.each do |value, (level, synchronous)|
+          rows_on(session, "PRAGMA synchronous = #{value}")
+          rows_on(session, "PRAGMA synchronous").should eq([[level] of Engine::Value])
+          session.database.pager.synchronous.should eq(synchronous)
+        end
+      end
+
+      it "reads the words and the leading digits getSafetyLevel reads" do
+        session = empty_session
+        {"no" => 0_i64, "false" => 0_i64, "yes" => 1_i64, "normal" => 1_i64, "full" => 2_i64, "extra" => 3_i64, "'4abc'" => 4_i64}.each do |value, level|
+          rows_on(session, "PRAGMA synchronous = #{value}")
+          rows_on(session, "PRAGMA synchronous").should eq([[level] of Engine::Value])
+        end
+      end
+    end
+
     context "at the edges of PRAGMA wal_autocheckpoint (1 through 2,147,483,647 frames)" do
       it "sets the pager and returns the value" do
         session = empty_session
