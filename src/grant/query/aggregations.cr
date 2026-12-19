@@ -72,7 +72,7 @@ class Grant::Query::Builder(Model)
     return empty_aggregate_count if is_none?
 
     if should_chunk_in?
-      if distinct || group_fields.any? || @limit || @offset
+      if incompatible_chunk_aggregate?(distinct)
         raise ArgumentError.new("count(column) with a chunked IN list cannot preserve distinct, group, limit or offset")
       end
       total = 0_i64
@@ -317,7 +317,7 @@ class Grant::Query::Builder(Model)
       {% ann = ivar.annotation(Grant::Column) %}
       {% if ann && !ann[:converter] %}
         {% column_type = ann[:setter_type].resolve %}
-    when {{ivar.name.stringify}}
+    when {{ ivar.name.stringify }}
         {% if column_type <= Int %}
       :integer
         {% elsif column_type <= Float %}
@@ -345,8 +345,8 @@ class Grant::Query::Builder(Model)
   {% for ivar in Model.instance_vars %}
     {% ann = ivar.annotation(Grant::Column) %}
     {% if ann && ann[:exact_decimal] %}
-  when {{ivar.name.stringify}}
-    { {{ann[:precision]}}, {{ann[:scale]}} }
+  when {{ ivar.name.stringify }}
+    { {{ ann[:precision] }}, {{ ann[:scale] }} }
     {% end %}
   {% end %}
   else
@@ -380,7 +380,7 @@ class Grant::Query::Builder(Model)
     end
 
     if should_chunk_in?
-      raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct") if group_fields.any? || @limit || @offset || distinct?
+      raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct") if incompatible_chunk_aggregate?(distinct?)
       total = zero
       each_in_chunk do |chunk_query|
         text = chunk_query.aggregate_rows("SUM", column, :text, false).first?.try(&.[1])
@@ -447,7 +447,7 @@ class Grant::Query::Builder(Model)
       {% if Grant::BIG_DECIMAL_SUPPORT %}
         text.to_i64? || begin
           decimal = BigDecimal.new(text)
-          raise ArgumentError.new("#{text} does not fit Int64 exactly") unless decimal == decimal.trunc && decimal.abs <= Int64::MAX
+          raise ArgumentError.new("#{text} does not fit Int64 exactly") unless decimal == decimal.trunc && decimal >= Int64::MIN && decimal <= Int64::MAX
           decimal.to_i64
         end
       {% else %}
@@ -515,7 +515,7 @@ class Grant::Query::Builder(Model)
 
   @[TypeOnce]
   private def chunked_decimal_total(column : String) : ChunkTotal
-    if group_fields.any? || @limit || @offset || distinct?
+    if incompatible_chunk_aggregate?(distinct?)
       raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct")
     end
     total = empty_chunk_total
@@ -538,7 +538,7 @@ class Grant::Query::Builder(Model)
 
   @[TypeOnce]
   private def chunked_average(column : String) : Float64?
-    if group_fields.any? || @limit || @offset || distinct?
+    if incompatible_chunk_aggregate?(distinct?)
       raise ArgumentError.new("avg with a chunked IN list cannot preserve group, limit, offset or distinct")
     end
     total = empty_chunk_total
@@ -549,5 +549,10 @@ class Grant::Query::Builder(Model)
       counted += count_of_rows(chunk_query.aggregate_rows("COUNT", column, :none, false))
     end
     counted.zero? ? nil : total.to_f64 / counted
+  end
+
+  # Combining per-chunk scalars loses the global grouping, window or uniqueness.
+  private def incompatible_chunk_aggregate?(distinct : Bool) : Bool
+    distinct || !group_fields.empty? || !@limit.nil? || !@offset.nil?
   end
 end

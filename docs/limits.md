@@ -154,6 +154,20 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | `update_counters` touch columns | Omitted | Declared columns | One unknown name in a list | `ArgumentError` naming the missing column before any write | `src/grant/counters.cr:106-121` | `spec/grant/persistence/counter_limits_spec.cr:42, :51, :87` |
 | `reset_counters` association | Direct cached collection, zero children | Unbounded child count | Unknown, singular, through or uncached collection | `Grant::AssociationNotFoundError` for missing, `ArgumentError` naming the ineligible association otherwise | `src/grant/counter_cache.cr:123-143` | `spec/grant/persistence/counter_limits_spec.cr:132, :141, :149, :154` |
 
+### Aggregations and split queries
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `calculate` operation | `:count` | `:maximum` (`:max`) | `:median` | `ArgumentError` listing the available calculations | `src/grant/query/aggregations.cr:18-26` | `spec/grant/query/aggregate_limits_spec.cr:25, :35, :52` |
+| Aggregate target | No column for count | One column or expression | Missing non-count target, blank expression, unknown qualifier | `ArgumentError` identifying the operation, blank input or table | `src/grant/query/aggregations.cr:217-222`, `src/grant/aggregations.cr:192-206` | `spec/grant/query/aggregate_limits_spec.cr:35, :56, :64` |
+| Distinct count | One specified column | One column | `:all`, `*` | `ArgumentError` requiring a column | `src/grant/query/aggregations.cr:63-71` | `spec/grant/query/aggregate_limits_spec.cr:35, :64` |
+| Matching aggregate rows | 0 | Unbounded by Grant | No matching rows | Count and sum return zero, extrema and average return nil | `src/grant/query/aggregations.cr:78-83`, `src/grant/query/aggregations.cr:119-124`, `src/grant/query/aggregations.cr:168-172`, `src/grant/query/aggregations.cr:258-261` | `spec/grant/query/aggregate_limits_spec.cr:41, :73` |
+| `sum(as: Int64)` | −9,223,372,036,854,775,808 | 9,223,372,036,854,775,807 | Each adjacent integer, 1.5 and no rows | `ArgumentError` with the inexact value, zero when empty | `src/grant/query/aggregations.cr:142-150`, `src/grant/query/aggregations.cr:446-453` | `spec/grant/query/aggregate_limits_spec.cr:85, :101` |
+| Model sum, average and extrema, typed sum | 0 grouping keys | 0 | 1 key | `ArgumentError` directing the caller to the relation, which returns a hash | `src/grant/aggregations.cr:10-53`, `src/grant/query/aggregations.cr:135` | `spec/grant/query/aggregate_limits_spec.cr:73, :91, :107` |
+| Async scalar sum, average and extrema | 0 grouping keys | 0 | 1 on model scope or relation | `ArgumentError` on wait naming the grouped scope or relation | `src/grant/async.cr:31-64`, `src/grant/async.cr:268-298` | `spec/grant/query/aggregate_limits_spec.cr:73, :118, :135` |
+| Distinct, grouped or windowed column count, sum and average | 1 statement | 1 | 2 keys at chunk size 1 | `ArgumentError` naming the incompatible options | `src/grant/query/aggregations.cr:74-77`, `src/grant/query/aggregations.cr:519`, `src/grant/query/aggregations.cr:542` | `spec/grant/query/aggregate_limits_spec.cr:135, :144, :153` |
+| Grouped minimum and maximum | 1 statement | 1 | 2 keys at chunk size 1 | `ArgumentError` naming the grouped extremum | `src/grant/query/aggregations.cr:247` | `spec/grant/query/aggregate_limits_spec.cr:91, :135, :161` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
