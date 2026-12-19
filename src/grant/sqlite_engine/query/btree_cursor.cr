@@ -366,6 +366,52 @@ module Grant::SQLiteEngine::Query
       settle_leaf
     end
 
+    # The entry immediately before a lower bound (or at the key when
+    # inclusive). The descent saves each child index, just as seek does.
+    def seek_before(probe : Array(Value), inclusive : Bool) : Bool
+      @integer_target = nil
+      @built_generation = pager.generation
+      @stack.clear
+      number = @root_page
+      pager.check_page_number(number)
+      loop do
+        page = open_page(number, table: false)
+        index = bound(page, probe, inclusive)
+        @stack.push(page, index)
+        break if page.page_type.leaf?
+        number = child_of(page, index)
+      end
+      settle_previous
+    end
+
+    # Moves to the preceding index entry, including interior cells.
+    def previous : Bool
+      return false unless @valid
+      top = @stack.top
+      unless top.page.page_type.leaf?
+        number = child_of(top.page, top.index)
+        loop do
+          page = open_page(number, table: false)
+          @stack.push(page, page.cell_count)
+          break if page.page_type.leaf?
+          number = page.right_child
+        end
+      end
+      settle_previous
+    end
+
+    private def settle_previous : Bool
+      while top = @stack.top?
+        if top.index > 0
+          top.index -= 1
+          @valid = true
+          return true
+        end
+        @stack.pop
+      end
+      @valid = false
+    end
+
     def record : Array(Value)
       top = @stack.top
       Record.decode(entry_payload(top.page, top.index), @database.text_encoding, top.page.number)

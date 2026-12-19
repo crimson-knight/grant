@@ -185,6 +185,7 @@ module Grant::SQLiteEngine::Query
           # A LIMIT stops a join only through its first entry's rows.
           choice, ordered = choose_ordered_access(step, step_terms, available, context, ordering,
             steps.size == 1 ? limit_rows : nil)
+          explain_access(step.entry, choice, step_terms) if @explanation && steps.size == 1
           access = choice.source
         else
           access = choose_access(step, step_terms, available, context).source
@@ -328,11 +329,38 @@ module Grant::SQLiteEngine::Query
           3.0 * rows + seek_cost, rows, rows_order, NO_FIXED_COLUMNS)
       end
       unless entry.not_indexed?
+        if terms.any? { |term| pattern_term?(term) } && (scan = covering_pattern_scan(entry, table))
+          return scan
+        end
         if partial = partial_index_scan(entry, table, terms)
           return partial
         end
       end
       AccessChoice.new(step.base_source, 3.0 * DEFAULT_TABLE_ROWS, DEFAULT_TABLE_ROWS, rows_order, NO_FIXED_COLUMNS)
+    end
+
+    private def pattern_term?(term : Expr) : Bool
+      term.is_a?(LikeExpr) || (term.is_a?(FunctionExpr) && (term.function_name == "like" || term.function_name == "glob"))
+    end
+
+    # A wildcard or mismatched collation may still leave a cheaper
+    # covering scan (whereLoopAddBtree, szIdxRow < szTabRow).
+    private def covering_pattern_scan(entry : FromEntry, table : TableInfo) : AccessChoice?
+      best = nil
+      weight = 15
+      table.list_of_indexes.reverse_each do |layout|
+        next if layout.needs_evaluation?
+        if hint = entry.indexed_by
+          next unless layout.entry.object_name.compare(hint, case_insensitive: true) == 0
+          return index_choice(entry, table, layout, [] of {Expr, ExpressionAffinity}, nil, nil)
+        end
+        next unless covering?(entry, table, layout)
+        candidate = RowWidth.index_scan_weight(table, layout)
+        next unless candidate < weight
+        best = layout
+        weight = candidate
+      end
+      index_choice(entry, table, best, [] of {Expr, ExpressionAffinity}, nil, nil) if best
     end
 
     # A full scan of a partial index the WHERE implies, which costs less
@@ -386,6 +414,7 @@ module Grant::SQLiteEngine::Query
         equal = [] of {Expr, ExpressionAffinity}
         range_low = nil
         range_high = nil
+        pattern = nil
         layout.list_of_key_positions.each_with_index do |position, key_index|
           key = key_columns[key_index]
           found = find_index_term(terms, entry, position, key, table, available, context, equality: true)
@@ -393,19 +422,20 @@ module Grant::SQLiteEngine::Query
             equal << {found[0], found[1]}
             next
           end
-          unless key.descending
+          pattern = pattern_range(terms, entry, position, key, table)
+          unless pattern || key.descending
             range_low = find_index_term(terms, entry, position, key, table, available, context, equality: false, lower: true)
             range_high = find_index_term(terms, entry, position, key, table, available, context, equality: false, lower: false)
           end
           break
         end
-        @session.note_statistics_use(table, layout, equal.size, !(range_low || range_high).nil?)
-        score = equal.size * 4 + (range_low ? 1 : 0) + (range_high ? 1 : 0)
+        @session.note_statistics_use(table, layout, equal.size, !(pattern || range_low || range_high).nil?)
+        score = equal.size * 4 + (pattern || range_low ? 1 : 0) + (pattern || range_high ? 1 : 0)
         score += 2 if layout.unique? && equal.size == layout.key_count
         next if score == 0
         # On equal scores the estimate decides (whereLoopAddBtreeIndex
         # costs): a partial index holds half the rows (sqlite3DefaultRowEst).
-        candidate = index_choice(entry, table, layout, equal, range_low, range_high)
+        candidate = index_choice(entry, table, layout, equal, range_low, range_high, pattern)
         weight = RowWidth.index_scan_weight(table, layout)
         better = score > best_score
         if best && score == best_score

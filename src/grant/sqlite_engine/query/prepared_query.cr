@@ -14,6 +14,9 @@ module Grant::SQLiteEngine::Query
 
     @compiled : CompiledSelect
     @parameters : Array(Value)
+    @pattern_statement : SQL::SelectStatement?
+    @pattern_changed = false
+    @pattern_case_sensitive = false
 
     # False for a statement that only moves the transaction state (BEGIN
     # DEFERRED, COMMIT, ROLLBACK of the whole transaction, SAVEPOINT,
@@ -86,7 +89,12 @@ module Grant::SQLiteEngine::Query
       if @parameter_count > SQL::Limits::MAX_VARIABLE_NUMBER
         raise SQLError.new("too many SQL variables")
       end
-      @compiled = Compiler.new(@session).compile(select_statement)
+      compiler = Compiler.new(@session)
+      @compiled = compiler.compile(select_statement)
+      if compiler.pattern_sensitive?
+        @pattern_statement = select_statement
+        @pattern_case_sensitive = @session.case_sensitive_like?
+      end
       # Callers read `row` before the next step, so the producer may reuse
       # one array for every row.
       @compiled.producer.lend_rows
@@ -117,10 +125,12 @@ module Grant::SQLiteEngine::Query
       # sqlite3_bind_double stores a NaN as NULL (sqlite3VdbeMemSetDouble).
       value = nil if value.is_a?(Float64) && value.nan?
       @parameters[index - 1] = value
+      @pattern_changed = true if @pattern_statement
     end
 
     def clear_bindings : Nil
       @parameters.fill(nil)
+      @pattern_changed = true if @pattern_statement
     end
 
     # Moves to the next row: true with `row` holding it, false when the
@@ -150,6 +160,13 @@ module Grant::SQLiteEngine::Query
 
     private def advance : Bool
       frame = @frame ||= begin
+        if (statement = @pattern_statement) && (@pattern_changed || @pattern_case_sensitive != @session.case_sensitive_like?)
+          @compiled = Compiler.new(@session, @parameters).compile(statement)
+          @compiled.producer.lend_rows
+          @select_frame = nil
+          @pattern_changed = false
+          @pattern_case_sensitive = @session.case_sensitive_like?
+        end
         @session.json_cache.clear
         new_frame = frame_for_run
         @compiled.producer.open(new_frame)

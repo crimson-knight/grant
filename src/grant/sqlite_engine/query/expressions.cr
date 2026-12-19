@@ -225,7 +225,10 @@ module Grant::SQLiteEngine::Query
   end
 
   class ParameterExpr < Expr
-    def initialize(@index : Int32)
+    getter index : Int32
+    getter? named : Bool
+
+    def initialize(@index : Int32, @named : Bool)
     end
 
     def evaluate(frame : Frame) : Value
@@ -1124,6 +1127,9 @@ module Grant::SQLiteEngine::Query
 
     getter operand : Expr
     getter pattern : Expr
+    getter escape : Expr?
+    getter? glob : Bool
+    getter? negated : Bool
 
     # The result for a text *subject* given as its UTF-8 bytes, when the
     # pattern is a literal prefix (as `evaluate` decides it); nil when
