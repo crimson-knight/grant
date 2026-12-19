@@ -220,6 +220,16 @@ describe Grant::SecurePassword do
         end
       end
     end
+
+    context "bytes as they are: NUL characters and invalid UTF-8" do
+      it "hashes a password with a NUL inside it whole, and invalid UTF-8 without an encoding error" do
+        with_nul = "a\0b"
+        Grant::SecurePassword.matches?(Grant::SecurePassword.digest(with_nul), with_nul).should be_true
+        Grant::SecurePassword.matches?(Grant::SecurePassword.digest(with_nul), "a").should be_false
+        invalid = String.new(Bytes[0xff_u8, 0xfe_u8])
+        Grant::SecurePassword.matches?(Grant::SecurePassword.digest(invalid), invalid).should be_true
+      end
+    end
   end
 
   describe ".matches?" do
@@ -227,10 +237,21 @@ describe Grant::SecurePassword do
       Grant::SecurePassword.matches?(Grant::SecurePassword.digest("s3cret"), "s3cret").should be_true
     end
 
-    context "at the boundary: 1 and 72 bytes" do
+    context "at the boundary: 1 and 72 bytes, a 59-byte and a 60-byte digest" do
       it "matches a one-byte password and a 72-byte one" do
         Grant::SecurePassword.matches?(Grant::SecurePassword.digest("a"), "a").should be_true
         Grant::SecurePassword.matches?(Grant::SecurePassword.digest("b" * 72), "b" * 72).should be_true
+      end
+
+      it "matches a 59-byte $2$ digest and 60-byte $2a$, $2b$ and $2y$ digests of the same password" do
+        good = Grant::SecurePassword.digest("s3cret")
+        good.bytesize.should eq(60)
+        body = good[4..]
+        shortest = "$2$" + body
+        shortest.bytesize.should eq(59)
+        {shortest, good, "$2b$" + body, "$2y$" + body}.each do |digest|
+          Grant::SecurePassword.matches?(digest, "s3cret").should be_true
+        end
       end
     end
 
@@ -248,6 +269,37 @@ describe Grant::SecurePassword do
         {nil, "", "not a digest"}.each do |digest|
           Grant::SecurePassword.matches?(digest, "s3cret").should be_false
         end
+      end
+
+      it "never matches 1 MiB, or 73 bytes of two-byte characters" do
+        digest = Grant::SecurePassword.digest("s3cret")
+        Grant::SecurePassword.matches?(digest, "p" * 1_048_576).should be_false
+        one_past = "é" * 36 + "a"
+        one_past.bytesize.should eq(73)
+        Grant::SecurePassword.matches?(Grant::SecurePassword.digest("é" * 36), one_past).should be_false
+      end
+
+      it "never matches a digest of 58 bytes, a $2a$ digest cut to 59 bytes or grown to 61" do
+        good = Grant::SecurePassword.digest("s3cret")
+        {("$2$" + good[4..])[0, 58], good[0, 59], good + "a"}.each do |digest|
+          Grant::SecurePassword.matches?(digest, "s3cret").should be_false
+        end
+      end
+
+      it "never matches a well-shaped digest with cost 00, 03, 32 or 99, or version $2x$" do
+        good = Grant::SecurePassword.digest("s3cret")
+        bad = ["00", "03", "32", "99"].map { |cost| "$2a$#{cost}$" + good[7..] }
+        bad << "$2x$" + good[4..]
+        bad.each do |digest|
+          digest.bytesize.should eq(60)
+          Grant::TextMatching.bcrypt_digest?(digest).should be_true
+          Grant::SecurePassword.matches?(digest, "s3cret").should be_false
+        end
+      end
+
+      it "never matches a 1 MiB digest or a 60-character digest that is not ASCII" do
+        Grant::SecurePassword.matches?("$" * 1_048_576, "s3cret").should be_false
+        Grant::SecurePassword.matches?("$2a$04$" + "é" * 53, "s3cret").should be_false
       end
     end
   end
@@ -310,14 +362,47 @@ describe Grant::SecurePassword do
       end
     end
 
-    context "just past the boundary: 73 bytes, and an empty string" do
-      it "refuses 73 bytes with :too_long and clears the digest" do
+    context "just past the boundary: 73 bytes, 1 MiB, nil and an empty string" do
+      it "refuses 73 bytes with :too_long and clears the digest set before" do
         account = SecurePasswordAccount.new
+        earlier = "s3cret"
+        account.password = earlier
+        account.password_digest.should_not be_nil
         account.password = "é" * 36 + "a"
+        account.password_digest.should be_nil
         account.valid?.should be_false
         account.errors[:password].should eq(["is too long (maximum is 72 bytes)"])
         account.errors.map(&.type).should contain(:too_long)
+      end
+
+      it "refuses 1 MiB with :too_long alone, without hashing it, and clears the digest set before" do
+        account = SecurePasswordAccount.new
+        earlier = "s3cret"
+        account.password = earlier
+        account.password = "p" * 1_048_576
         account.password_digest.should be_nil
+        account.valid?.should be_false
+        account.errors[:password].should eq(["is too long (maximum is 72 bytes)"])
+        account.errors.map(&.type).should_not contain(:blank)
+      end
+
+      it "clears the digest set before on nil, and refuses the record with :blank" do
+        account = SecurePasswordAccount.new
+        earlier = "s3cret"
+        account.password = earlier
+        account.password = nil
+        account.password_digest.should be_nil
+        account.valid?.should be_false
+        account.errors[:password].should eq(["can't be blank"])
+        account.errors.map(&.type).should contain(:blank)
+      end
+
+      it "refuses an empty string on a new record with :blank" do
+        account = SecurePasswordAccount.new
+        account.password = ""
+        account.password_digest.should be_nil
+        account.valid?.should be_false
+        account.errors[:password].should eq(["can't be blank"])
       end
 
       it "ignores an empty string, keeping the digest set before" do
@@ -328,6 +413,7 @@ describe Grant::SecurePassword do
         account.password = ""
         account.password_digest.should eq(digest)
         account.password_digest.should_not be_nil
+        account.valid?.should be_true
       end
     end
   end

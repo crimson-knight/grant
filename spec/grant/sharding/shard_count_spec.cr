@@ -44,6 +44,76 @@ describe Grant::Sharding::HashResolver do
   end
 end
 
+# 257 distinct shard names, one more than MAX_SHARD_COUNT.
+private TWO_HUNDRED_FIFTY_SEVEN_NAMES = {% begin %}
+  [
+    {% for index in 0...257 %}
+      {{ ("named_" + index.stringify).id.symbolize }},
+    {% end %}
+  ] of Symbol
+{% end %}
+
+describe "HashResolver.new boundaries" do
+  describe "shard_count" do
+    it "builds ten shards for 10" do
+      Grant::Sharding::HashResolver.new([:id], 10).all_shards.size.should eq(10)
+    end
+
+    context "at the boundary: 1 and MAX_SHARD_COUNT (256)" do
+      it "builds one shard for 1 and 256 for 256" do
+        Grant::Sharding::HashResolver::MAX_SHARD_COUNT.should eq(256)
+        Grant::Sharding::HashResolver.new([:id], 1).all_shards.should eq([:shard_0])
+        Grant::Sharding::HashResolver.new([:id], 256).all_shards.last.should eq(:shard_255)
+      end
+    end
+
+    context "just past the boundary: 0, -1, 257, Int32::MIN and Int32::MAX" do
+      it "refuses each, naming the count and the supported range" do
+        {0, -1, 257, Int32::MIN, Int32::MAX}.each do |count|
+          expect_raises(Grant::Sharding::UnsupportedShardCountError,
+            /\AUnsupported shard count: #{count}\. Supported counts are 1 through 256, or pass explicit shards\z/) do
+            Grant::Sharding::HashResolver.new([:id], count)
+          end
+        end
+      end
+    end
+  end
+
+  describe "explicit shards" do
+    it "hashes across two named shards" do
+      Grant::Sharding::HashResolver.new([:id], [:alpha, :beta]).shard_count.should eq(2)
+    end
+
+    context "at the boundary: one name" do
+      it "routes every key to the only shard" do
+        resolver = Grant::Sharding::HashResolver.new([:id], [:alpha])
+        resolver.shard_count.should eq(1)
+        {1_i64, 42_i64, Int64::MAX}.each { |key| resolver.resolve_for_values([key]).should eq(:alpha) }
+      end
+    end
+
+    context "no upper bound: more names than MAX_SHARD_COUNT" do
+      it "accepts 257 distinct names" do
+        names = TWO_HUNDRED_FIFTY_SEVEN_NAMES
+        resolver = Grant::Sharding::HashResolver.new([:id], names)
+        resolver.shard_count.should eq(257)
+        resolver.all_shards.should eq(names)
+      end
+    end
+
+    context "just past the boundary: no names, and a repeated name" do
+      it "refuses each with its message" do
+        expect_raises(Grant::Sharding::UnsupportedShardCountError, /\AAt least one shard is required\z/) do
+          Grant::Sharding::HashResolver.new([:id], [] of Symbol)
+        end
+        expect_raises(Grant::Sharding::UnsupportedShardCountError, /\ADuplicate shard names: \[:a, :a\]\z/) do
+          Grant::Sharding::HashResolver.new([:id], [:a, :a])
+        end
+      end
+    end
+  end
+end
+
 class ShardCountModel < Grant::Base
   connection "test"
   table shard_count_models

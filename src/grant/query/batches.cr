@@ -126,9 +126,11 @@ module Grant::Query::Batches(Model)
   # end
   # ```
   def find_in_batches(batch_size : Int32 = DEFAULT_BATCH_SIZE, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, & : Array(Model) ->) : Nil
+    # The arguments are checked first, so a none relation refuses the same
+    # ones as the iterator form (#326); batch_plan runs no statement.
+    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     return if is_none?
 
-    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     position = Grant::Query::BatchPosition.new(plan)
     while batch = next_batch_records(plan, position)
       yield batch
@@ -179,9 +181,11 @@ module Grant::Query::Batches(Model)
   # end
   # ```
   def in_batches(of batch_size : Int32 = DEFAULT_BATCH_SIZE, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, load : Bool = false, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, & : Grant::Query::Builder(Model) ->) : Nil
+    # The arguments are checked first, so a none relation refuses the same
+    # ones as the iterator form (#326); batch_plan runs no statement.
+    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     return if is_none?
 
-    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     position = Grant::Query::BatchPosition.new(plan)
     while batch = next_batch_relation(plan, position, load)
       yield batch
@@ -328,7 +332,11 @@ module Grant::Query::Batches(Model)
         raise Grant::BatchOptionIgnoredError.new("cursor: overrides the ORDER BY of this #{Model.name} relation")
       end
       requested.each do |column|
-        fields << column.to_s
+        name = column.to_s
+        # Checked here, before any SQL is sent, as where and order check theirs (#331).
+        raise ArgumentError.new("Invalid query field #{name.inspect}") unless Grant::TextMatching.simple_identifier?(name)
+        raise ArgumentError.new("Unknown query field #{name.inspect} for #{Model.name}") unless Model.fields.includes?(name)
+        fields << name
         ascending << !descending
       end
     elsif !order_fields.empty?
