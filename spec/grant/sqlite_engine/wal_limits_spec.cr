@@ -49,29 +49,51 @@ end
 
 describe Grant::SQLiteEngine::WalReader do
   describe ".read?" do
-    it "reads a WAL with its whole commit frame and ignores one a byte short, or shorter than the 32-byte header" do
-      wal = wal_bytes
-      reader = read_wal(wal)
-      reader.should_not be_nil
-      reader.try(&.committed_frame_count).should eq(1)
-      read_wal(wal[0, wal.size - 1]).should be_nil
-      read_wal(wal[0, 32]).should be_nil
-      read_wal(wal[0, 31]).should be_nil
+    it "reads a typical WAL of 4,096-byte pages with one commit frame" do
+      read_wal(wal_bytes(4_096_u32)).try(&.committed_frame_count).should eq(1)
     end
 
-    it "takes page sizes 512 and 65,536 and ignores a WAL naming 256, 513 or 131,072" do
-      read_wal(wal_bytes(512_u32)).try(&.page_size).should eq(512)
-      read_wal(wal_bytes(65_536_u32)).try(&.page_size).should eq(65_536)
-      {256_u32, 513_u32, 131_072_u32}.each do |page_size|
-        read_wal(wal_bytes(page_size)).should be_nil
+    context "at the boundary: the header and one whole commit frame, page sizes 512 and 65,536, and format version 3,007,000" do
+      it "reads a WAL of exactly the header and one whole commit frame" do
+        reader = read_wal(wal_bytes)
+        reader.should_not be_nil
+        reader.try(&.committed_frame_count).should eq(1)
+      end
+
+      it "reads page sizes 512 and 65,536" do
+        read_wal(wal_bytes(512_u32)).try(&.page_size).should eq(512)
+        read_wal(wal_bytes(65_536_u32)).try(&.page_size).should eq(65_536)
+      end
+
+      it "reads format version 3,007,000" do
+        read_wal(wal_bytes(format_version: 3_007_000_u32)).should_not be_nil
       end
     end
 
-    it "takes format version 3,007,000 alone and refuses one step either side" do
-      read_wal(wal_bytes(format_version: 3_007_000_u32)).should_not be_nil
-      {3_006_999_u32, 3_007_001_u32}.each do |version|
-        expect_raises(Grant::SQLiteEngine::CorruptDatabase, /WAL format version #{version} is not 3007000/) do
-          read_wal(wal_bytes(format_version: version))
+    context "just past the boundary: a source too short, a page size out of range, and a format version one step either side" do
+      it "ignores a commit frame one byte short, the header alone, 31 bytes and an empty source" do
+        wal = wal_bytes
+        {wal.size - 1, 32, 31, 0}.each do |size|
+          read_wal(wal[0, size]).should be_nil
+        end
+      end
+
+      it "ignores a WAL naming page size 256, 511, 513, 65,537, 131,072, 0 or 0xffffffff" do
+        {256_u32, 511_u32, 513_u32, 65_537_u32, 131_072_u32, 0_u32, UInt32::MAX}.each do |page_size|
+          wal = wal_bytes
+          IO::ByteFormat::BigEndian.encode(page_size, wal[8, 4])
+          header_sums = serial_checksum(wal[0, 24], {0_u32, 0_u32})
+          IO::ByteFormat::BigEndian.encode(header_sums[0], wal[24, 4])
+          IO::ByteFormat::BigEndian.encode(header_sums[1], wal[28, 4])
+          read_wal(wal).should be_nil
+        end
+      end
+
+      it "raises CorruptDatabase for format versions 3,006,999, 3,007,001, 0 and 0xffffffff" do
+        {3_006_999_u32, 3_007_001_u32, 0_u32, UInt32::MAX}.each do |version|
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, /WAL format version #{version} is not 3007000/) do
+            read_wal(wal_bytes(format_version: version))
+          end
         end
       end
     end
@@ -80,13 +102,46 @@ end
 
 describe Grant::SQLiteEngine::WriteAheadLog do
   describe ".checksum" do
-    it "gives the serial checksum one pair below, at and past the four-lane threshold of 64 pairs" do
-      minimum = Grant::SQLiteEngine::WriteAheadLog::LANE_MINIMUM_PAIRS
-      random = Random.new(42)
-      {minimum - 1, minimum, minimum + 1, minimum + 3, 8_192}.each do |pairs|
-        words = Bytes.new(pairs * 8) { random.rand(UInt8) }
-        seed = {random.rand(UInt32), random.rand(UInt32)}
-        Grant::SQLiteEngine::WriteAheadLog.checksum(words, seed).should eq(serial_checksum(words, seed))
+    it "gives the serial checksum of a typical 4,096-byte page (512 pairs)" do
+      random = Random.new(7)
+      words = Bytes.new(4_096) { random.rand(UInt8) }
+      Grant::SQLiteEngine::WriteAheadLog.checksum(words, {1_u32, 2_u32}).should eq(serial_checksum(words, {1_u32, 2_u32}))
+    end
+
+    context "at the boundary: no data, and one pair below and at the four-lane threshold of 64 pairs" do
+      it "gives back the seed for no data" do
+        Grant::SQLiteEngine::WriteAheadLog.checksum(Bytes.empty, {3_u32, 4_u32}).should eq({3_u32, 4_u32})
+      end
+
+      it "gives the serial checksum at 63 and 64 pairs" do
+        minimum = Grant::SQLiteEngine::WriteAheadLog::LANE_MINIMUM_PAIRS
+        random = Random.new(42)
+        {minimum - 1, minimum}.each do |pairs|
+          words = Bytes.new(pairs * 8) { random.rand(UInt8) }
+          seed = {random.rand(UInt32), random.rand(UInt32)}
+          Grant::SQLiteEngine::WriteAheadLog.checksum(words, seed).should eq(serial_checksum(words, seed))
+        end
+      end
+    end
+
+    context "just past the boundary: 65, 67 and 8,192 pairs, and 4 bytes past the last whole pair" do
+      it "gives the serial checksum for each count of pairs" do
+        minimum = Grant::SQLiteEngine::WriteAheadLog::LANE_MINIMUM_PAIRS
+        random = Random.new(43)
+        {minimum + 1, minimum + 3, 8_192}.each do |pairs|
+          words = Bytes.new(pairs * 8) { random.rand(UInt8) }
+          seed = {random.rand(UInt32), random.rand(UInt32)}
+          Grant::SQLiteEngine::WriteAheadLog.checksum(words, seed).should eq(serial_checksum(words, seed))
+        end
+      end
+
+      it "leaves out the 4 bytes past the last whole pair" do
+        words = Bytes.new(68) { |index| (index + 1).to_u8 }
+        sums = Grant::SQLiteEngine::WriteAheadLog.checksum(words, {0_u32, 0_u32})
+        sums.should eq(serial_checksum(words[0, 64], {0_u32, 0_u32}))
+        padded = Bytes.new(72)
+        words.copy_to(padded)
+        sums.should_not eq(serial_checksum(padded, {0_u32, 0_u32}))
       end
     end
   end
@@ -112,15 +167,33 @@ private def first_table_in_wal(wal_autocheckpoint : Int32) : {UInt32, Int64}
   end
 end
 
+# `Pager#wal_autocheckpoint=` and `Database.open` declare
+# `wal_autocheckpoint : Int32`, so the specs pass Int32 values.
 describe Grant::SQLiteEngine::Pager do
   describe "#wal_autocheckpoint=" do
-    it "checkpoints once the WAL holds the set number of frames, and not one frame short or at 0 or below" do
+    it "leaves a typical first table in the WAL under the default of 1,000 frames" do
       frames, unchecked_size = first_table_in_wal(0)
+      first_table_in_wal(Grant::SQLiteEngine::Pager::DEFAULT_WAL_AUTOCHECKPOINT)[1].should eq(unchecked_size)
       frames.should be > 1
-      first_table_in_wal(-1)[1].should eq(unchecked_size)
-      first_table_in_wal(frames.to_i32 + 1)[1].should eq(unchecked_size)
-      first_table_in_wal(frames.to_i32)[1].should be > unchecked_size
-      first_table_in_wal(1)[1].should be > unchecked_size
+    end
+
+    context "at the boundary: 1 frame, and exactly the frames the commit leaves" do
+      it "checkpoints at each" do
+        frames, unchecked_size = first_table_in_wal(0)
+        first_table_in_wal(1)[1].should be > unchecked_size
+        first_table_in_wal(frames.to_i32)[1].should be > unchecked_size
+      end
+    end
+
+    context "just past the boundary: one frame more than the commit leaves, Int32::MAX, and 0, -1 and Int32::MIN, which turn it off" do
+      it "leaves the frames in the WAL for each" do
+        frames, unchecked_size = first_table_in_wal(0)
+        {frames.to_i32 + 1, Int32::MAX, -1, Int32::MIN}.each do |setting|
+          size = first_table_in_wal(setting)[1]
+          (size > unchecked_size).should be_false
+          size.should eq(unchecked_size)
+        end
+      end
     end
   end
 end
@@ -165,16 +238,22 @@ end
 
 describe Grant::SQLiteEngine::WriteAheadLog do
   describe "#begin_read" do
-    context "at the edge: a WAL of format version 3,007,000 left by a crash" do
+    it "recovers a typical crashed WAL database's committed table" do
+      with_crashed_copy(3_007_000_u32) { |database| database.schema.entry("u").table?.should be_true }
+    end
+
+    context "at the boundary: a WAL of format version 3,007,000 left by a crash" do
       it "recovers the committed table" do
         with_crashed_copy(3_007_000_u32) { |database| database.rows("u").should be_empty }
       end
     end
 
-    context "one step outside: format version 3,007,001" do
+    context "just past the boundary: format versions 3,006,999 and 3,007,001, 0 and 0xffffffff" do
       it "raises Error naming the version" do
-        expect_raises(Grant::SQLiteEngine::Error, /unable to open database file \(WAL format version 3007001\)/) do
-          with_crashed_copy(3_007_001_u32) { |database| database.rows("u") }
+        {3_006_999_u32, 3_007_001_u32, 0_u32, UInt32::MAX}.each do |version|
+          expect_raises(Grant::SQLiteEngine::Error, /unable to open database file \(WAL format version #{version}\)/) do
+            with_crashed_copy(version) { |database| database.rows("u") }
+          end
         end
       end
     end
