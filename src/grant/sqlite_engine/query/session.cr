@@ -79,6 +79,7 @@ module Grant::SQLiteEngine::Query
     # changes with the main file's.
     def temp_database! : Database
       database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
+      database.pager.cache_spill_allowed = @database.pager.cache_spill_allowed?
       join_secondary_writes if @database.pager.in_write_transaction?
       database
     end
@@ -129,6 +130,7 @@ module Grant::SQLiteEngine::Query
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
+      database.pager.cache_spill_allowed = @database.pager.cache_spill_allowed?
       join_one_write(database) if @database.pager.in_write_transaction?
       @list_of_attached << {name, database}
       reset_schema

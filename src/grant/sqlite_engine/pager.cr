@@ -171,6 +171,7 @@ module Grant::SQLiteEngine
     # rollback-journal transaction it sets when changed pages spill to the
     # database file (`#spill_threshold`).
     getter cache_size : Int64 = DEFAULT_CACHE_SIZE
+    getter? has_explicit_cache_size = false
     # PRAGMA cache_spill: pcache's szSpill, the pages the cache may hold
     # before a fetch spills (`#cache_spill_size=`), and whether spills happen
     # at all (SQLITE_CacheSpill, PAGER_CACHESPILL).
@@ -290,6 +291,7 @@ module Grant::SQLiteEngine
 
     # PRAGMA cache_size N.
     def cache_size=(@cache_size : Int64) : Int64
+      @has_explicit_cache_size = true
       @cache_size
     end
 

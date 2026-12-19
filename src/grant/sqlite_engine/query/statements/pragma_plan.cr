@@ -10,7 +10,6 @@ module Grant::SQLiteEngine::Query
     # with C's default and the column name of the row they return.
     REMEMBERED = {
       "synchronous"               => {2_i64, "synchronous"},
-      "cache_size"                => {Pager::DEFAULT_CACHE_SIZE, "cache_size"},
       "wal_autocheckpoint"        => {1000_i64, "wal_autocheckpoint"},
       "temp_store"                => {0_i64, "temp_store"},
       "recursive_triggers"        => {0_i64, "recursive_triggers"},
@@ -49,7 +48,7 @@ module Grant::SQLiteEngine::Query
                               when "table_list"                     then Catalog.function_columns("pragma_table_list")
                               when "integrity_check", "quick_check" then [name]
                               when "busy_timeout"                   then %w[timeout]
-                              when "cache_spill"                    then @statement.value ? [] of String : %w[cache_spill]
+                              when "cache_size", "cache_spill"      then @statement.value ? [] of String : [name]
                               when "wal_checkpoint"                 then %w[busy log checkpointed]
                               when "foreign_key_check"              then ForeignKeyCheck.columns(@session, @statement.value.try { |text| PragmaPlan.unquote(text) })
                               else
@@ -105,6 +104,8 @@ module Grant::SQLiteEngine::Query
         secure_delete(value)
       when "max_page_count"
         max_page_count(value)
+      when "cache_size"
+        cache_size(value)
       when "cache_spill"
         cache_spill(value)
       when "journal_mode"
@@ -150,10 +151,6 @@ module Grant::SQLiteEngine::Query
                        # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
                        # whether it is on is kept, as C's db->flags bit.
                        PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
-                     elsif name == "cache_size"
-                       # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
-                       # the 32-bit range, or no number, is 0.
-                       PragmaValue.atoi(value).to_i64
                      else
                        PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
                      end
@@ -225,17 +222,39 @@ module Grant::SQLiteEngine::Query
       Math.min(number, Limits::MAX_PAGE_NUMBER.to_i64).to_u32
     end
 
+    # PragTyp_CACHE_SIZE belongs to the named schema. A fresh temp schema
+    # reports zero even though its pager uses the default spill floor until
+    # the first explicit assignment (including an assignment of zero).
+    private def cache_size(value : String?) : Array(Array(Value))
+      database = pragma_database
+      pager = database.pager
+      if value
+        pager.cache_size = PragmaValue.atoi(value).to_i64
+        return [] of Array(Value)
+      end
+      return [[0_i64] of Value] if database.same?(@session.temp_database) && !pager.has_explicit_cache_size?
+      [[pager.cache_size] of Value]
+    end
+
+    private def pragma_database : Database
+      schema = @statement.schema
+      return @session.database unless schema
+      @session.database_named(schema.value) || raise SQLError.new("unknown database #{schema.text}")
+    end
+
     # PRAGMA cache_spill (pragma.c, PragTyp_CACHE_SPILL): read, the spill
     # size in pages, or 0 while spills are off. Set, a value that reads as
     # a 32-bit integer (sqlite3GetInt32) sets the size, and the value as a
     # boolean (sqlite3GetBoolean, defaulting to whether that integer, else
     # 1, is nonzero) turns spills on or off.
     private def cache_spill(value : String?) : Array(Array(Value))
-      pager = @session.database.pager
+      pager = pragma_database.pager
       return [[pager.cache_spill_report] of Value] unless value
       size = PragmaValue.int32(value)
       pager.cache_spill_size = size.to_i64 if size
-      pager.cache_spill_allowed = PragmaValue.boolean(value, (size || 1) != 0)
+      # SQLite_CacheSpill is connection-wide, unlike the numeric threshold.
+      allowed = PragmaValue.boolean(value, (size || 1) != 0)
+      @session.each_database_in_search_order(&.pager.cache_spill_allowed=(allowed))
       [] of Array(Value)
     end
 
@@ -288,8 +307,6 @@ module Grant::SQLiteEngine::Query
       case name
       when "synchronous"
         pager.synchronous = Synchronous.from_value(number.clamp(0_i64, 3_i64).to_i32)
-      when "cache_size"
-        pager.cache_size = number
       when "wal_autocheckpoint"
         pager.wal_autocheckpoint = number.clamp(Int32::MIN.to_i64, Int32::MAX.to_i64).to_i32
       end
