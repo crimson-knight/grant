@@ -300,13 +300,10 @@ module Grant::SQLiteEngine::Query
       @session.database.pager.header_field(offset)
     end
 
+    # Dequotes a PRAGMA token just once, using the same delimiter and
+    # doubled-quote rules as identifiers in a table definition.
     def self.unquote(text : String) : String
-      return text if text.empty?
-      first = text[0]
-      if (first == '\'' || first == '"') && text.size >= 2 && text[-1] == first
-        return text[1...-1].gsub("#{first}#{first}", first.to_s)
-      end
-      text
+      WriteTable.dequoted(text)
     end
 
     # sqlite3GetBoolean.
