@@ -316,11 +316,18 @@ module Grant::SQLiteEngine
     # (numberOfCachePages).
     C_PAGE_EXTRA = 136
 
+    # The most pages a negative cache size turns into.
+    MAX_CACHE_PAGES = 1_000_000_000_i64
+
     # numberOfCachePages: *size* pages when positive, else -*size* KiB of
-    # pages of *page_size* bytes plus C's per-page extra, at most 10^9.
+    # pages of *page_size* bytes plus C's per-page extra, at most
+    # `MAX_CACHE_PAGES`.
     def self.cache_page_count(size : Int64, page_size : UInt32) : Int64
       return size if size >= 0
-      Math.min(-1024_i64 * size // (page_size + C_PAGE_EXTRA), 1_000_000_000_i64)
+      # -1024 * size would overflow Int64 here, and the pages are past the
+      # cap at every page size.
+      return MAX_CACHE_PAGES if size < -(Int64::MAX // 1024)
+      Math.min(-1024_i64 * size // (page_size + C_PAGE_EXTRA), MAX_CACHE_PAGES)
     end
 
     # pcache1's nMax: the pages the cache keeps at the current cache_size.

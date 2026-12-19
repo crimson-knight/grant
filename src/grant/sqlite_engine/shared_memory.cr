@@ -69,6 +69,7 @@ module Grant::SQLiteEngine
 
     # Raises `ArgumentError` unless slots *slot* to *slot* + *count* - 1 are
     # a run of one or more of the `SLOT_COUNT` lock slots.
+    # collar: none, its callers are the subclasses' #lock_shared, #lock_exclusive and #unlock, collared in spec/grant/sqlite_engine/shared_memory_limits_spec.cr
     private def check_slots(slot : Int32, count : Int32) : Nil
       return if 0 <= slot && 0 < count && count <= SLOT_COUNT - slot
       raise ArgumentError.new("lock slots #{slot}..#{slot.to_i64 + count - 1} are outside 0..#{SLOT_COUNT - 1}")

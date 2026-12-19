@@ -269,9 +269,12 @@ module Grant::SQLiteEngine
         nonce = get_u32(header, 12)
         if offset == 0
           sector_size = get_u32(header, 20).to_i64
-          page_size = get_u32(header, 24).to_i32
-          return unless power_of_two_between?(page_size.to_i64, Limits::MIN_PAGE_SIZE.to_i64, Limits::MAX_PAGE_SIZE.to_i64) &&
+          # Checked as read, before it narrows: a field of 2^31 or more does
+          # not fit an Int32.
+          page_size_field = get_u32(header, 24).to_i64
+          return unless power_of_two_between?(page_size_field, Limits::MIN_PAGE_SIZE.to_i64, Limits::MAX_PAGE_SIZE.to_i64) &&
                         power_of_two_between?(sector_size, 32_i64, 65_536_i64)
+          page_size = page_size_field.to_i32
           header_size = sector_size
           initial_page_count = get_u32(header, 16)
           lock_byte_page = (Pager::PENDING_BYTE_OFFSET // page_size + 1).to_u32
