@@ -51,7 +51,7 @@ module Grant::SQLiteEngine::Query
                               when "busy_timeout"                   then %w[timeout]
                               when "cache_spill"                    then @statement.value ? [] of String : [name]
                               when "wal_checkpoint"                 then %w[busy log checkpointed]
-                              when "foreign_key_check"              then ForeignKeyCheck.columns(@session, @statement.value.try { |text| PragmaPlan.unquote(text) })
+                              when "foreign_key_check"              then ForeignKeyCheck.columns(@session, @statement.value.try { |text| PragmaPlan.unquote(text) }, @statement.schema.try(&.value))
                               else
                                 if extra_columns = PragmaExtras.columns(name, @statement.value)
                                   extra_columns
@@ -74,7 +74,7 @@ module Grant::SQLiteEngine::Query
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
         return [] of Array(Value) unless value
-        Catalog.rows("pragma_#{name}", value, @session)
+        Catalog.rows("pragma_#{name}", value, @session, @statement.schema.try(&.value))
       when "database_list"
         @session.database_list_rows
       when "table_list"
@@ -128,22 +128,26 @@ module Grant::SQLiteEngine::Query
         if value
           # sqlite3Atoi: leading digits, so 1024.0 and 0x400 are 1,024.
           size = PragmaValue.int32(value)
-          @session.database.pager.request_page_size(size.to_u32) if size && size > 0
+          pragma_database.pager.request_page_size(size.to_u32) if size && size > 0
           return [] of Array(Value)
         end
-        [[@session.database.pager.current_page_size.to_i64] of Value]
+        [[pragma_database.pager.current_page_size.to_i64] of Value]
       when "page_count"
-        [[@session.database.page_count.to_i64] of Value]
+        [[pragma_database.page_count.to_i64] of Value]
       when "freelist_count"
         [[header_field(36).to_i64] of Value]
       when "encoding"
         [["UTF-8"] of Value]
       when "integrity_check", "quick_check"
-        IntegrityCheck.new(@session, quick: name == "quick_check").rows
+        integrity_check(name, value)
       when "foreign_key_check"
-        ForeignKeyCheck.new(@session, value).rows
+        ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value)).rows
       else
         return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
+        if name == "synchronous" && !value && (schema = @statement.schema)
+          return [[0_i64] of Value] if schema.same?("temp")
+          return [[pragma_database.pager.synchronous.value.to_i64] of Value] unless schema.same?("main")
+        end
         if remembered = REMEMBERED[name]?
           if value
             number = if name == "query_only"
@@ -167,6 +171,21 @@ module Grant::SQLiteEngine::Query
         end
         [] of Array(Value)
       end
+    end
+
+    # pragmaVtabFilter quotes the value, so even an integer supplied to a
+    # table-valued check names a table. An unquoted integer limits errors.
+    private def integrity_check(name : String, value : String?) : Array(Array(Value))
+      schema = @statement.schema.try(&.value)
+      if value && !PragmaValue.int32(@statement.value || "")
+        table = @session.table(value, schema)
+        unless table
+          qualified = schema ? "#{schema}.#{value}" : value
+          raise SQLError.new("no such table: #{qualified}")
+        end
+        return IntegrityCheck.new(@session, name == "quick_check", table.database, value).rows
+      end
+      IntegrityCheck.new(@session, name == "quick_check", pragma_database).rows
     end
 
     # PRAGMA [schema.]secure_delete [= value] (PragTyp_SECURE_DELETE):
@@ -267,10 +286,15 @@ module Grant::SQLiteEngine::Query
     # and leaving WAL needs every other connection closed. An in-memory
     # database reports "memory".
     private def journal_mode(value : String?) : Array(Array(Value))
-      if @session.database.file_name.empty?
-        return [["memory"] of Value]
+      database = pragma_database
+      if database.file_name.empty?
+        mode = database.same?(@session.temp_database) ? "delete" : "memory"
+        return [[mode] of Value]
       end
-      pager = @session.database.pager
+      pager = database.pager
+      if value.nil? && !database.same?(@session.database)
+        return [[pager.wal_mode? ? "wal" : "delete"] of Value]
+      end
       current = pager.wal_mode? ? "wal" : (@session.pragma_values["journal_mode"]?.as?(String) || "delete")
       mode = value.try(&.downcase)
       return [[current] of Value] unless mode && JOURNAL_MODES.includes?(mode)
@@ -363,17 +387,21 @@ module Grant::SQLiteEngine::Query
   # entries of a partial index nowhere). PRAGMA quick_check (*quick*,
   # C's isQuick) skips the per-row lookup and keeps the entry count.
   class IntegrityCheck
-    def initialize(@session : Session, @quick : Bool = false)
+    # Checks the selected database, optionally restricting the scan to one table.
+    def initialize(@session : Session, @quick : Bool, @database : Database, @table_name : String? = nil)
     end
 
     def rows : Array(Array(Value))
       problems = [] of String
-      database = @session.database
+      database = @database
       return [["ok"] of Value] if database.page_count == 0
       begin
         database.schema.list_of_tables.each do |entry|
           next unless entry.has_a_btree?
-          table = @session.write_table(entry.object_name)
+          if target = @table_name
+            next unless entry.object_name.compare(target, case_insensitive: true) == 0
+          end
+          table = @session.write_table(entry.object_name, @session.schema_name_of(database))
           next unless table
           counts = Hash(String, Int64).new(0_i64)
           run = WriteRun.new(@session, [] of Value)

@@ -30,23 +30,19 @@ module Grant::SQLiteEngine::Query
       CatalogProducer.new(name, arguments, session)
     end
 
-    # The rows of one function for one argument.
-    def self.rows(name : String, argument : String, session : Session) : Array(Array(Value))
+    # Resolves an object in the schema selected by the PRAGMA.
+    def self.rows(name : String, argument : String, session : Session, schema : String? = nil) : Array(Array(Value))
       case name
       when "pragma_table_info", "pragma_table_xinfo"
-        table_info(argument, session, extended: name == "pragma_table_xinfo")
+        table_info(argument, session, schema, extended: name == "pragma_table_xinfo")
       when "pragma_index_list"
-        index_list(argument, session)
+        index_list(argument, session, schema)
       when "pragma_index_info", "pragma_index_xinfo"
-        index_info(argument, session, extended: name == "pragma_index_xinfo")
+        index_info(argument, session, schema, extended: name == "pragma_index_xinfo")
       when "pragma_foreign_key_list"
-        foreign_key_list(argument, session)
-      when "pragma_database_list"
-        session.database_list_rows
-      when "pragma_table_list"
-        table_list(argument.empty? ? nil : argument, session)
+        foreign_key_list(argument, session, schema)
       else
-        PragmaExtras.table_valued_rows(name, argument, session)
+        [] of Array(Value)
       end
     end
 
@@ -56,8 +52,8 @@ module Grant::SQLiteEngine::Query
       SQL::Parser.parse_schema(sql).as?(SQL::CreateTable)
     end
 
-    private def self.table_info(name : String, session : Session, extended : Bool) : Array(Array(Value))
-      table = session.table(name)
+    private def self.table_info(name : String, session : Session, schema : String?, extended : Bool) : Array(Array(Value))
+      table = session.table(name, schema)
       return [] of Array(Value) unless table
       syntax = create_table(table)
       return [] of Array(Value) unless syntax
@@ -187,8 +183,8 @@ module Grant::SQLiteEngine::Query
     # (autoindexes as CREATE TABLE makes them, then each CREATE INDEX),
     # REPLACE indexes moved to the end. A WITHOUT ROWID table's PRIMARY
     # KEY index, which has no sqlite_schema row, is listed too.
-    private def self.index_list(name : String, session : Session) : Array(Array(Value))
-      table = session.table(name)
+    private def self.index_list(name : String, session : Session, schema : String?) : Array(Array(Value))
+      table = session.table(name, schema)
       return [] of Array(Value) unless table
       rules = session.write_table(table.name, session.schema_name_of(table.database))
       replacing = Set(String).new
@@ -235,10 +231,10 @@ module Grant::SQLiteEngine::Query
       items.insert(position || items.size, key)
     end
 
-    private def self.index_info(name : String, session : Session, extended : Bool) : Array(Array(Value))
-      layout = session.index_layout(name)
+    private def self.index_info(name : String, session : Session, schema : String?, extended : Bool) : Array(Array(Value))
+      layout = session.index_layout(name, schema)
       return [] of Array(Value) unless layout
-      table = session.table(layout.entry.table_name)
+      table = session.table(layout.entry.table_name, schema)
       return [] of Array(Value) unless table
       rows = [] of Array(Value)
       key_columns = layout.comparator.list_of_key_columns
@@ -267,8 +263,8 @@ module Grant::SQLiteEngine::Query
       rows
     end
 
-    private def self.foreign_key_list(name : String, session : Session) : Array(Array(Value))
-      table = session.table(name)
+    private def self.foreign_key_list(name : String, session : Session, schema : String?) : Array(Array(Value))
+      table = session.table(name, schema)
       return [] of Array(Value) unless table
       syntax = create_table(table)
       return [] of Array(Value) unless syntax
@@ -311,20 +307,49 @@ module Grant::SQLiteEngine::Query
   class CatalogProducer < Producer
     @rows = [] of Array(Value)
     @position = 0
+    @takes_value : Bool
+    @takes_schema : Bool
 
+    # pragmaVtabConnect in SQLite 3.51.0 gives Result1 an arg column
+    # and SchemaOpt or SchemaReq a schema column, always in that order.
+    # The three lists have fixed bounds of nine, eight and two names.
+    VALUE_AND_SCHEMA = %w[pragma_table_info pragma_table_xinfo pragma_index_info pragma_index_xinfo
+      pragma_index_list pragma_foreign_key_list pragma_foreign_key_check pragma_integrity_check pragma_quick_check]
+    SCHEMA_ONLY = %w[pragma_auto_vacuum pragma_cache_size pragma_cache_spill pragma_journal_mode
+      pragma_max_page_count pragma_page_count pragma_page_size pragma_synchronous]
+    VALUE_ONLY = %w[pragma_table_list pragma_optimize]
+
+    # Checks the maximum arity at preparation. All slots are optional.
     def initialize(@name : String, @list_of_arguments : Array(Expr), @session : Session)
+      both = VALUE_AND_SCHEMA.includes?(@name)
+      @takes_value = both || VALUE_ONLY.includes?(@name)
+      @takes_schema = both || SCHEMA_ONLY.includes?(@name)
+      maximum = (@takes_value ? 1_u8 : 0_u8) + (@takes_schema ? 1_u8 : 0_u8)
+      if @list_of_arguments.size > maximum
+        raise SQLError.new("too many arguments on #{@name}() - max #{maximum}")
+      end
     end
 
+    # pragmaVtabFilter binds new values on every scan, including a
+    # correlated join. NULL omits a slot, while an empty string names it.
     def open(frame : Frame) : Nil
-      first = @list_of_arguments.first?
-      argument = first ? ValueSemantics.text(first.evaluate(frame)) : nil
-      # pragma_database_list takes no argument and pragma_table_list lists
-      # every table without one; the others yield no rows without one.
-      argument = "" if @name == "pragma_database_list"
-      argument ||= "" if @name == "pragma_table_list"
-      argument ||= "" if PragmaExtras::TABLE_VALUED.has_key?(@name)
-      @rows = argument ? Catalog.rows(@name, argument, @session) : [] of Array(Value)
+      value = argument(0_u8, frame) if @takes_value
+      schema = argument(@takes_value ? 1_u8 : 0_u8, frame) if @takes_schema
+      qualifier = SQL::Name.new(schema, quoted(schema)) if schema
+      name = SQL::Name.bare(@name.lchop("pragma_"))
+      form = value ? SQL::PragmaForm::Assignment : SQL::PragmaForm::Bare
+      statement = SQL::Pragma.new(qualifier, name, form, value ? quoted(value) : nil)
+      @rows = PragmaPlan.new(@session, statement).run([] of Value)
       @position = 0
+    end
+
+    private def argument(index : UInt8, frame : Frame) : String?
+      expression = @list_of_arguments[index]?
+      ValueSemantics.text(expression.evaluate(frame)) if expression
+    end
+
+    private def quoted(value : String) : String
+      "'#{value.gsub("'", "''")}'"
     end
 
     def next_row(frame : Frame) : Array(Value)?
