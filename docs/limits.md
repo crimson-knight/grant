@@ -232,6 +232,24 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | Enum assignment | Draft | Filed | Empty or unknown name, optional nil | `Grant::UnknownEnumValueError` or deferred validation failure until replacement. Optional nil accepted | `src/grant/enum_attributes.cr:251-269` | `spec/grant/attributes/model_input_limits_spec.cr:196, :205, :215` |
 | Symbol conversion | `:draft` | `:filed` | Unknown member or non-enum target, required or optional | `ArgumentError` naming value and target | `src/grant/type.cr:165-177` | `spec/grant/attributes/model_input_limits_spec.cr:205, :225` |
 
+### Locking
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Optimistic retry budget | 0 retries | `Int32::MAX` | −1, `Int32::MIN`, omitted or first conflict at zero | Nonpositive budgets rethrow `Grant::Locking::Optimistic::StaleObjectError` on the first conflict. One retry reloads the row | `src/grant/locking/optimistic.cr:125`, `src/grant/locking/optimistic.cr:143-160` | `spec/grant/locking/lock_limits_spec.cr:35, :41, :63` |
+| Optimistic version before increment | `Int32::MIN` | `Int32::MAX - 1` | `Int32::MAX`, no smaller Int32 exists | Touch raises `OverflowError` for arithmetic overflow. Save returns false, stored row unchanged | `src/grant/locking/optimistic.cr:62`, `src/grant/locking/optimistic.cr:216-237`, `src/grant/locking/optimistic.cr:254-262`, `src/grant/transactions.cr:618-635` | `spec/grant/locking/lock_limits_spec.cr:41, :51, :69` |
+| Lock clause | 1 ASCII letter | Unbounded letters, digits, spaces, underscores, dots and commas | Empty, leading underscore or final separator | `ArgumentError` describing allowed characters | `src/grant/locking/clause.cr:21-26`, `src/grant/text/text_matching.cr:70-78` | `spec/grant/locking/lock_limits_spec.cr:83, :88, :97` |
+| SQLite advisory lock timeout | 0 for one attempt | No Grant cap | −1 ns, busy key at zero, omitted timeout | Free key succeeds immediately, busy key raises `Grant::AdvisoryLockTimeout` naming key and duration | `src/grant/advisory_lock.cr:72-77`, `src/grant/advisory_lock.cr:178-179` | `spec/grant/locking/lock_limits_spec.cr:108, :115, :127` |
+| MySQL advisory name helper (offline) | 0 key bytes | 58 plus 6 prefix bytes | 59 ASCII or UTF-8 bytes | Prefix and 32 hexadecimal characters | `src/grant/advisory_lock.cr:87-91` | `spec/grant/locking/lock_limits_spec.cr:120, :150` |
+
+### Query cache admission and eviction
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Query cache identity | 1 statement | Configured entry count, tested at 2 | Third distinct key after rereading first | Evicts the least recently used key. Bind differences produce misses | `src/grant/query_cache.cr:194-208`, `src/grant/query_cache.cr:218-226` | `spec/grant/query/cache_entry_limits_spec.cr:9, :20` |
+| Cacheable statements | 1 plain read | Read without row locks | Empty text, write, locking read or uncached block | Bypass storage and restore enclosing cache | `src/grant/query_cache.cr:139-149`, `src/grant/query_cache.cr:183-190` | `spec/grant/query/cache_entry_limits_spec.cr:9, :44, :54` |
+| Writes during a cached read | 0 | 0 | One invalidation | Discard in-flight result and invalidate older entries before reuse | `src/grant/query_cache.cr:191-199`, `src/grant/query_cache.cr:212-215` | `spec/grant/query/cache_entry_limits_spec.cr:9, :65` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
