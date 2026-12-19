@@ -78,3 +78,21 @@ Source lines are those of the commit that adds the row.
 | Rollback journal | record page number, at playback | 1 to the original page count | original count + 1 → skipped, later records played | rollback_journal.cr:290 | rollback_journal_limits_spec.cr `.play_back` "restores it" / "skips it and plays the records after it"; also hot_journal_segments_spec.cr "skips a record past the original page count before checking its checksum" |
 | Rollback journal | record page number 0 or the lock-byte page | — | → playback stops, nothing after it played | rollback_journal.cr:289 | rollback_journal_limits_spec.cr `.play_back` "stops at a record for page 0 or the lock-byte page, playing nothing after it" |
 | Rollback journal | record count field | 0 to 0xfffffffe records; 0 → the next header follows | 0xffffffff → the record count comes from the file size | rollback_journal.cr:21, 282 | already proven: hot_journal_segments_spec.cr "reads on past a segment that holds no records" / "takes a last segment's record count from the file size when its nRec is 0xffffffff" |
+| File system | `PositionedIO.write_run_at` buffers per pwritev(2) (`MAX_WRITE_VECTORS`) | up to 1,024 in one call | 1,025 → two calls; every byte lands where one write per buffer puts it (1,023, 1,024 and 1,025 buffers) | file_system.cr:224-249 | file_system_limits_spec.cr `PositionedIO .write_run_at` "writes MAX_WRITE_VECTORS buffers in one call and one buffer more in two, each byte where one write per buffer puts it" |
+| File system | `MemoryByteSource#read_at` offset | 0 to size - 1 | size → 0 bytes read | byte_source.cr:53-58 | file_system_limits_spec.cr `MemoryByteSource #read_at` "reads the last byte at offset size - 1 and nothing at offset size" |
+| Shared memory | `FileSharedMemory#map_region` index (`REGION_SIZE` 32 KiB regions) | regions the file holds whole | one past the end → false, unless *grow*, which extends the file to (index + 1) × 32 KiB | shared_memory.cr:343-351 | file_system_limits_spec.cr `FileSharedMemory #map_region` "maps a region the file holds whole and refuses one past it unless asked to grow" |
+| Limits | `CreateStatement.table` / `.index` SQL length (`Limits::MAX_SQL_BYTES`) | up to 1,048,576 bytes | 1,048,577 → `LimitExceeded` /SQL statement length exceeded: 1048577 bytes is more than 1048576/ | create_statement.cr:33-35 | limits_spec.cr `CreateStatement .table` "parses it" / "raises LimitExceeded naming the statement length" |
+| Limits | `Database#create_table` columns (`Limits::MAX_COLUMNS`) | up to 2,000 | 2,001 → `LimitExceeded` /SQLITE_MAX_COLUMN exceeded: table wide has 2001 columns, more than 2000/ | database_writer.cr:420-422 | limits_spec.cr `Database #create_table` "creates the table" / "raises LimitExceeded naming SQLITE_MAX_COLUMN" |
+| Limits | `MIN_PAGE_SIZE`, `MAX_PAGE_SIZE`, `MIN_USABLE_SIZE`, `MAX_BTREE_DEPTH`, `MAX_VARINT_BYTES`, `MAX_RECORD_BYTES`, `MAX_PAGE_NUMBER` | — | — | limits.cr | proven by the rows above that use each |
+| Limits | `MAX_VALUE_BYTES` (largest text or blob value) | — | — | limits.cr:23 | used only under `query/` (zeroblob, printf), outside this slice |
+
+### Needs a platform lane
+
+These rows hold on Windows only. The code compiles only with `flag?(:win32)`,
+so no spec here can run them on the Mac Studio.
+
+| Area | Input | Accepted range | Outside edge → result | Source (file:line) | Spec |
+|---|---|---|---|---|---|
+| File system (Windows) | retries of a sharing-violation open (`RETRY_LIMIT`) | up to 10 tries | the 10th failure → `File::Error` | windows_file_system.cr:22, 43, 59 | needs a Windows lane |
+| Shared memory (Windows) | lock slots of `WindowsSharedMemory` | 0 to 7 | -1, 8 → `ArgumentError` (after the #292 fix) | windows_shared_memory.cr:162-197 | needs a Windows lane; the same check is proven on the POSIX and file-backed wal-index by shared_memory_limits_spec.cr |
+| File system | `PosixFileSystem#open` on Windows | — | → `UnsupportedPlatform` | file_system.cr:100-103 | needs a Windows lane |
