@@ -22,6 +22,18 @@ class CkFindPlain < Grant::Base
   column name : String?
 end
 
+# Runs the block with `in_clause_limit` set to *limit*, then puts the previous
+# value back.
+private def with_in_clause_limit(limit : Int32, &) : Nil
+  original = Grant.settings.in_clause_limit
+  Grant.settings.in_clause_limit = limit
+  begin
+    yield
+  ensure
+    Grant.settings.in_clause_limit = original
+  end
+end
+
 describe "composite key finders and tuple conditions" do
   before_all do
     CkFindItem.migrator.drop_and_create
@@ -142,6 +154,43 @@ describe "composite key finders and tuple conditions" do
       end
       expect_raises(ArgumentError, /Unknown query field/) do
         CkFindItem.where_tuples([:shop_id, :nope], [{1_i64, 2_i64}]).select
+      end
+    end
+
+    context "tuple and column counts" do
+      it "matches two tuples over two columns" do
+        CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}, {2_i64, 3_i64}]).count.should eq 2
+      end
+
+      context "at the boundary: 0 and in_clause_limit tuples, one column" do
+        it "matches nothing for no tuples and every tuple at in_clause_limit" do
+          with_in_clause_limit(2) do
+            CkFindItem.where_tuples([:shop_id, :order_id], [] of Tuple(Int64, Int64)).count.should eq 0
+            CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}, {1_i64, 2_i64}]).count.should eq 2
+          end
+        end
+
+        it "accepts one column" do
+          CkFindItem.where_tuples(["shop_id"], [[1_i64] of Grant::Columns::Type]).count.should eq 3
+        end
+      end
+
+      context "just past the boundary: in_clause_limit + 1 tuples, no columns" do
+        it "refuses one tuple more than in_clause_limit with its message, leaving the relation it was called on usable" do
+          with_in_clause_limit(2) do
+            base = CkFindItem.where(shop_id: 1_i64)
+            expect_raises(ArgumentError, /\A3 key tuples exceed in_clause_limit \(2\); query them in chunks\z/) do
+              base.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}, {1_i64, 2_i64}, {1_i64, 3_i64}])
+            end
+            base.count.should eq 3
+          end
+        end
+
+        it "refuses no columns" do
+          expect_raises(ArgumentError, /\Awhere_tuples needs at least one column\z/) do
+            CkFindItem.where_tuples([] of String, [] of Array(Grant::Columns::Type))
+          end
+        end
       end
     end
 

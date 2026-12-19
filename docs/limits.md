@@ -125,6 +125,23 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | `Grant.settings.in_clause_limit` when a query chunks (`Int32`) | 1 | `Int32::MAX` | 0, -1 | `ArgumentError`, `in_clause_limit must be positive`, at query time (the setter itself is unchecked) | `src/grant/scale/in_chunking.cr:135` | existing: `spec/grant/scale/chunked_read_spec.cr:398` |
 | `in_chunks(of:)` (`Int32` or `UInt32`) | 1 | `Int32::MAX` | 0, -1; `2_147_483_648_u32` | `ArgumentError`, `/in_chunks size must be positive/`; `/in_chunks size exceeds 2147483647/` | `src/grant/scale/in_chunking.cr:108-118` | existing: `spec/grant/scale/chunked_read_spec.cr:227` |
 
+### Test fixtures
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Id `TestFixtures.identify` derives from a label (`Int64`, the id column type) | 0 (the empty label) | `MAX_ID - 1` (1,073,741,822, label `edge_5cqq8h`) | checksums at or above `MAX_ID` (`edge_l328k`: 2 × `MAX_ID`; `author_0`) | None: every checksum wraps below `MAX_ID`, so `MAX_ID` itself is never returned | `src/grant/test_fixtures.cr:65`, `src/grant/test_fixtures.cr:120-122` | `spec/grant/test_fixtures_spec.cr:89, :93, :100, :106` |
+| Labels of one fixture file | labels whose ids differ | labels whose ids differ | two labels with the same id | `TestFixtures::Error`, `/: fixtures A and B hash to the same id N\z/` | `src/grant/test_fixtures.cr:183` | `spec/grant/test_fixtures_spec.cr:172` |
+
+### Query builder: argument sizes and allowed values
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Tuples given to `where_tuples` with two or more columns | 0 (matches nothing) | `Grant.settings.in_clause_limit` | one more than the limit | `ArgumentError`, `/\AN key tuples exceed in_clause_limit \(L\); query them in chunks\z/`; the relation it was called on is unchanged (one column degrades to a chunked `IN`) | `src/grant/query/tuple_conditions.cr:55-56` | `spec/grant/composite/find_where_spec.cr:166, :179` |
+| Columns given to `where_tuples` | 1 | unbounded: any number of the model's columns | none; a tuple of another size | `ArgumentError`, `/\Awhere_tuples needs at least one column\z/`; `/has N values for M columns/` | `src/grant/query/tuple_conditions.cr:44-47` | `spec/grant/composite/find_where_spec.cr:173, :189, :151` |
+| Path given to `where.json_path` | one key (`theme`, `%w[theme]`) | unbounded: any number of non-empty keys | `""`, `ui..lang`, `ui.`, `.ui`, `[] of String`, `[""]` | `ArgumentError`, `/\Ajson_path needs at least one path segment\z/` | `src/grant/query/typed_predicates.cr:218` | `spec/grant/types/jsonb_spec.cr:74, :81` |
+| `order(field, direction, nulls:)` | direction `:asc`; nulls `nil` | direction `:desc`; nulls `:first`, `:last` | any other symbol | `ArgumentError`, `/order direction must be :asc or :desc/`, `/nulls must be :first or :last/` | `src/grant/query/ordering.cr:44`, `src/grant/query/ordering.cr:115` | existing: `spec/grant/query/select_order_expressions_spec.cr:202` |
+| Component names given to `only` / `except` | one of the relation's component names | every component name | any other name | `ArgumentError`, `/only: unknown component/` | `src/grant/query/builder.cr:1380` | existing: `spec/grant/query/relation_components_spec.cr:47` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine

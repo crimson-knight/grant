@@ -65,6 +65,29 @@ describe "JSON document columns" do
       jsonb_titles(JsonbTypeDoc.where.json_contains(:settings, {theme: "missing"})).should be_empty
     end
 
+    context "json_path segments" do
+      it "compares the value two keys deep" do
+        jsonb_titles(JsonbTypeDoc.where.json_path(:settings, %w[ui lang], "de")).should eq ["light"]
+      end
+
+      context "at the boundary: one key, as an array or a string" do
+        it "accepts a one-key path" do
+          jsonb_titles(JsonbTypeDoc.where.json_path(:settings, %w[theme], "dark")).should eq ["dark"]
+          jsonb_titles(JsonbTypeDoc.where.json_path(:settings, "theme", "dark")).should eq ["dark"]
+        end
+      end
+
+      context "just past the boundary: no keys, or an empty key" do
+        it "refuses an empty path, an empty array and an empty key with its message" do
+          {"", "ui..lang", "ui.", ".ui", [] of String, [""]}.each do |path|
+            expect_raises(ArgumentError, /\Ajson_path needs at least one path segment\z/) do
+              JsonbTypeDoc.where.json_path(:settings, path, "dark")
+            end
+          end
+        end
+      end
+    end
+
     it "json_path compares the value at a path" do
       jsonb_titles(JsonbTypeDoc.where.json_path(:settings, "theme", "dark")).should eq ["dark"]
       jsonb_titles(JsonbTypeDoc.where.json_path(:settings, %w[ui lang], "de")).should eq ["light"]

@@ -85,6 +85,31 @@ describe Grant::TestFixtures do
       Grant::TestFixtures.identify("anything at all").should be < Grant::TestFixtures::MAX_ID
     end
 
+    context "at the boundary: 0 and MAX_ID - 1" do
+      it "returns 0, the smallest id, for the empty label" do
+        Grant::TestFixtures.identify("").should eq(0_i64)
+      end
+
+      it "returns MAX_ID - 1, the largest id, for a label whose checksum is 3 * MAX_ID - 1" do
+        Digest::CRC32.checksum("edge_5cqq8h").should eq(3_221_225_468_u32)
+        Grant::TestFixtures.identify("edge_5cqq8h").should eq(Grant::TestFixtures::MAX_ID - 1)
+      end
+    end
+
+    context "just past the boundary: checksums at and above MAX_ID" do
+      it "wraps a checksum of exactly 2 * MAX_ID to 0, so MAX_ID itself is never returned" do
+        Digest::CRC32.checksum("edge_l328k").should eq(2_147_483_646_u32)
+        Grant::TestFixtures.identify("edge_l328k").should eq(0_i64)
+        Grant::TestFixtures.identify("edge_l328k").should_not eq(Grant::TestFixtures::MAX_ID)
+      end
+
+      it "wraps a checksum above MAX_ID back below it" do
+        Digest::CRC32.checksum("author_0").should eq(3_507_018_183_u32)
+        Grant::TestFixtures.identify("author_0").should eq(3_507_018_183_i64 - 3_i64 * Grant::TestFixtures::MAX_ID)
+        Grant::TestFixtures.identify("author_0").should be < Grant::TestFixtures::MAX_ID
+      end
+    end
+
     it "derives a stable v5 UUID" do
       Grant::TestFixtures.identify_uuid(:alice).should eq(Grant::TestFixtures.identify_uuid("alice"))
       Grant::TestFixtures.identify_uuid(:alice).version.should eq(UUID::Version::V5)
@@ -142,6 +167,26 @@ describe Grant::TestFixtures do
 
       FxAuthor.count.should eq(3)
       FxPost.count.should eq(0)
+    end
+
+    it "raises Error when two labels hash to the same id" do
+      directory = File.join(FIXTURE_DIR, "colliding")
+      Dir.mkdir_p(directory)
+      # CRC32 of both labels is 940852129 modulo MAX_ID.
+      File.write(File.join(directory, "fx_authors.yml"), <<-YAML)
+        fx4f96708e2d2e:
+          email: first@example.com
+        fxec31e708be71:
+          email: second@example.com
+        YAML
+      begin
+        Grant::TestFixtures.identify("fx4f96708e2d2e").should eq(Grant::TestFixtures.identify("fxec31e708be71"))
+        expect_raises(Grant::TestFixtures::Error, /: fixtures fx4f96708e2d2e and fxec31e708be71 hash to the same id 940852129\z/) do
+          Grant::TestFixtures.load(directory, only: ["fx_authors"])
+        end
+      ensure
+        FileUtils.rm_rf(directory)
+      end
     end
 
     it "raises Error for a set without a file" do
