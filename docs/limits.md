@@ -250,6 +250,29 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | Cacheable statements | 1 plain read | Read without row locks | Empty text, write, locking read or uncached block | Bypass storage and restore enclosing cache | `src/grant/query_cache.cr:139-149`, `src/grant/query_cache.cr:183-190` | `spec/grant/query/cache_entry_limits_spec.cr:9, :44, :54` |
 | Writes during a cached read | 0 | 0 | One invalidation | Discard in-flight result and invalidate older entries before reuse | `src/grant/query_cache.cr:191-199`, `src/grant/query_cache.cr:212-215` | `spec/grant/query/cache_entry_limits_spec.cr:9, :65` |
 
+### Polymorphic and delegated types
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Delegated target name | Review | Student | Book outside list, empty text, absent name | `Grant::DelegatedType::UnknownTypeError` on unknown reader, nil when unset, `TypeNotSetError` on untyped build | `src/grant/delegated_type.cr:85-108`, `src/grant/delegated_type.cr:122-129` | `spec/grant/associations/delegated_key_limits_spec.cr:18, :23, :33` |
+| Polymorphic numeric key | `Int64::MIN` | `Int64::MAX` | Text or nil for required Int64 | `ArgumentError` naming source and destination types. String target accepts empty text and integers | `src/grant/polymorphic.cr:260-268` | `spec/grant/associations/delegated_key_limits_spec.cr:44, :50, :59` |
+| Polymorphic lookup | One type and id | One pair | Either half absent or missing type | Optional read nil, `Grant::Querying::NotFound` for required lookup | `src/grant/polymorphic.cr:221`, `src/grant/polymorphic.cr:297-315` | `spec/grant/associations/delegated_key_limits_spec.cr:67, :72, :82` |
+| Reflection owner and target | 1 registered owner | 1 fixed target for `klass` | Unknown owner or polymorphic target | `ArgumentError` naming the model or association | `src/grant/reflection.cr:76-83` | `spec/grant/associations/delegated_key_limits_spec.cr:95, :102, :109` |
+
+### Bulk and relation writes
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Bulk rows | 0 | Unbounded matching key sets | One key missing or added | No write on empty list. `ArgumentError` requiring identical keys | `src/grant/bulk_operations.cr:187-204` | `spec/grant/bulk/write_limits_spec.cr:16, :22, :39` |
+| Bulk column names and values | 1 declared column | All declared, convertible columns | Unknown column or Char | `ArgumentError` naming column or required converter | `src/grant/bulk_operations.cr:150-152`, `src/grant/bulk_operations.cr:194-196` | `spec/grant/bulk/write_limits_spec.cr:16, :22, :45` |
+| Conflict target | Default key | Declared columns or named unique index | Unknown name or column | `ArgumentError` naming index or column | `src/grant/bulk_operations.cr:271-280` | `spec/grant/bulk/write_limits_spec.cr:16, :29, :50` |
+| Upsert override | Neither | One of `update_only` and `on_duplicate` | Both, or one update column absent from rows | `ArgumentError` for conflicting options or missing column | `src/grant/bulk_operations.cr:183-185`, `src/grant/bulk_operations.cr:289-293` | `spec/grant/bulk/write_limits_spec.cr:16, :29, :50` |
+| Returning columns | 0 | Declared columns on supporting adapters | Unknown column or unavailable RETURNING | `ArgumentError` identifying column or adapter | `src/grant/bulk_operations.cr:309-323` | `spec/grant/bulk/write_limits_spec.cr:22, :58` |
+| Relation update targets | 0 ids and 0 sets | One attribute set per id | 0 and 2 sets for 1 id | `ArgumentError` reporting both counts before writing | `src/grant/query/update_forms.cr:81-86` | `spec/grant/bulk/write_limits_spec.cr:72, :78, :93` |
+| Symbolic update scope | `:all` | `:all` | `:some` on both forms | `ArgumentError` requiring all or a primary key | `src/grant/query/update_forms.cr:67-76` | `spec/grant/bulk/write_limits_spec.cr:78, :99` |
+| `update_columns` fields | 1 | Declared fields | Empty map | `ArgumentError` for no columns | `src/grant/transactions.cr:838-844` | `spec/grant/bulk/write_limits_spec.cr:99` |
+| Window options on chunked writes | 0 | 0 | One limit or offset on raw update, bound update or deletion | `ArgumentError` for unpreservable window, no writes | `src/grant/query_extensions.cr:19`, `src/grant/query_extensions.cr:85`, `src/grant/query/builder.cr:2178` | `spec/grant/bulk/write_limits_spec.cr:84, :107` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
