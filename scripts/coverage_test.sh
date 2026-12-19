@@ -10,7 +10,7 @@ set -euo pipefail
 
 real_crystal="$(command -v "${CRYSTAL:-crystal}")"
 repository="$(cd "$(dirname "$0")/.." && pwd)"
-scratch="$(mktemp -d)"
+scratch="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$scratch"' EXIT
 
 mkdir -p "$scratch/bin"
@@ -19,8 +19,12 @@ mkdir -p "$scratch/bin"
 cat > "$scratch/bin/crystal" <<'STUB'
 #!/usr/bin/env bash
 if [ "$1" = build ]; then
+  echo "build $*" >> "$STUB_LOG"
+  for argument in "$@"; do
+    case "$argument" in *.cr) sed 's/^/entry: /' "$argument" >> "$STUB_LOG" ;; esac
+  done
   while [ "$#" -gt 0 ]; do
-    if [ "$1" = -o ]; then : > "$2"; echo "build $*" >> "$STUB_LOG"; exit 0; fi
+    if [ "$1" = -o ]; then : > "$2"; exit 0; fi
     shift
   done
   exit 1
@@ -68,14 +72,20 @@ json_for() { # FILE COVERED TOTAL
 
 list_of_failures=()
 passes=0
-# expect NAME STATUS ENV... : runs coverage.sh in the project with ENV and
-# checks its exit status; the output stays in $scratch/out.
+# expect NAME STATUS ENV... [-- SPEC_FILE...] : runs coverage.sh in the project
+# with ENV (and SPEC_FILE arguments) and checks its exit status; the output
+# stays in $scratch/out.
 expect() {
   local name="$1" wanted="$2"
   shift 2
   : > "$STUB_LOG"
   local status=0
-  (cd "$project" && env "$@" scripts/coverage.sh > "$scratch/out" 2>&1) || status=$?
+  local list_of_settings=() list_of_arguments=()
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = -- ]; then shift; list_of_arguments=("$@"); break; fi
+    list_of_settings+=("$1"); shift
+  done
+  (cd "$project" && env ${list_of_settings[@]+"${list_of_settings[@]}"} scripts/coverage.sh ${list_of_arguments[@]+"${list_of_arguments[@]}"} > "$scratch/out" 2>&1) || status=$?
   if [ "$status" = "$wanted" ]; then
     passes=$((passes + 1))
   else
@@ -100,6 +110,20 @@ expect "a run with a job summary passes" 0 "STUB_GROUP_JSON_1=$half" "GITHUB_STE
 if [ "$(grep -c '^## Line coverage' "$scratch/summary")" = 1 ]; then passes=$((passes + 1)); else list_of_failures+=("the job summary holds exactly one report (the self-test writes none)"); fi
 expect_output "one group builds every spec file in one program" "(2 spec files)"
 expect_output "one group reads its own report" "543 of 1000 lines"
+expect_output "the build gets one entry file that requires each spec from the output folder, in order" "entry: require \"../spec/a/one_spec.cr\""
+if grep -n '^entry: ' "$STUB_LOG" | tail -1 | grep -qF "require \"../spec/two_spec.cr\""; then passes=$((passes + 1)); else list_of_failures+=("the entry file requires spec/two_spec.cr last"); fi
+if grep '^build ' "$STUB_LOG" | grep -q '_spec\.cr'; then list_of_failures+=("no spec file is passed to the build as an argument"); else passes=$((passes + 1)); fi
+
+expect "named spec files are the only ones measured" 0 "STUB_GROUP_JSON_1=$half" -- spec/two_spec.cr
+expect_output "a named spec file is required" "entry: require \"../spec/two_spec.cr\""
+if grep -qF "one_spec.cr" "$STUB_LOG"; then list_of_failures+=("an unnamed spec file stays out"); else passes=$((passes + 1)); fi
+expect "a named spec file that does not exist fails" 64 "STUB_GROUP_JSON_1=$half" -- spec/none_spec.cr
+expect "a named spec file written ./spec/... is accepted" 0 "STUB_GROUP_JSON_1=$half" -- ./spec/two_spec.cr
+expect "a named spec file outside this folder is refused" 64 "STUB_GROUP_JSON_1=$half" -- "$project/spec/two_spec.cr"
+expect "COVERAGE_BUILD_FLAGS reach the build" 0 "STUB_GROUP_JSON_1=$half" "COVERAGE_BUILD_FLAGS=-Dalpha --link-flags=-s"
+expect_output "both build flags are passed" "build build --debug -Dalpha --link-flags=-s -o"
+expect "a missing compiler fails before any build" 64 "STUB_GROUP_JSON_1=$half" CRYSTAL=no-such-crystal
+expect_no_build "a missing compiler builds nothing"
 
 echo "54.4" > "$project/.coverage-floor"
 expect "one tenth below the floor fails" 1 "STUB_GROUP_JSON_1=$half"
@@ -145,15 +169,17 @@ rm "$project/.coverage-floor-lsp"
 expect "a missing part floor file fails" 64 "STUB_GROUP_JSON_1=$two_folders" "COVERAGE_PART=src/lsp/ .coverage-floor-lsp"
 
 echo "54.3" > "$project/.coverage-floor"
-for unsafe in . .. /tmp ../x a/../b ""; do
-  if [ -z "$unsafe" ]; then continue; fi
+for unsafe in . .. /tmp ../x a/../b; do
   expect "COVERAGE_DIR=$unsafe is refused" 64 "STUB_GROUP_JSON_1=$half" "COVERAGE_DIR=$unsafe"
+  expect_no_build "COVERAGE_DIR=$unsafe builds nothing"
 done
 expect "COVERAGE_DIR=out/cov is used" 0 "STUB_GROUP_JSON_1=$half" "COVERAGE_DIR=out/cov"
 if [ -d "$project/out/cov" ]; then passes=$((passes + 1)); else list_of_failures+=("COVERAGE_DIR=out/cov holds the output"); fi
+expect_output "a deeper COVERAGE_DIR requires back to the project" "entry: require \"../../spec/a/one_spec.cr\""
 mkdir -p "$scratch/bin-without-kcov"
 ln -sf "$scratch/bin/crystal" "$scratch/bin-without-kcov/crystal"
-expect "a missing kcov fails before any build" 64 "STUB_GROUP_JSON_1=$half" "PATH=$scratch/bin-without-kcov:/usr/bin:/bin"
+ln -sf "$(command -v bash)" "$scratch/bin-without-kcov/bash"
+expect "a missing kcov fails before any build" 64 "STUB_GROUP_JSON_1=$half" "PATH=$scratch/bin-without-kcov"
 expect_no_build "a missing kcov builds nothing"
 
 rm "$project/spec/a/one_spec.cr" "$project/spec/two_spec.cr"

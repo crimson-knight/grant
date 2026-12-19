@@ -33,6 +33,12 @@ out="${COVERAGE_DIR:-coverage}"
 # The settings are checked before any build.
 [[ "$out" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$ && "$out" != *..* ]] \
   || { echo "coverage: COVERAGE_DIR must be a folder inside this one, such as coverage (it is emptied first)" >&2; exit 64; }
+# The entry files live in $out and require each spec relative to it (Crystal
+# resolves `require "./x"` and `require "../x"` from the requiring file and
+# takes no absolute path), so one "../" per level of $out leads back here.
+slashes_in_out="${out//[^\/]/}"
+back_to_project="../"
+for ((level = 0; level < ${#slashes_in_out}; level++)); do back_to_project+="../"; done
 command -v kcov >/dev/null || { echo "coverage: kcov is not on PATH" >&2; exit 64; }
 command -v "$crystal" >/dev/null || { echo "coverage: $crystal is not on PATH" >&2; exit 64; }
 list_of_build_flags=()
@@ -85,8 +91,19 @@ for group in "${list_of_groups[@]}"; do
   group_number=$((${#list_of_kcov_folders[@]} + 1))
   read -r -a list_of_spec_files <<<"$group"
   binary="$out/specs-$group_number"
+  # One entry file of `require` lines, as `crystal spec` builds, so a spec
+  # that requires another spec file loads it where it asks for it.
+  entry="$binary.cr"
+  : > "$entry"
+  for spec_file in "${list_of_spec_files[@]}"; do
+    [ -f "$spec_file" ] || { echo "coverage: no spec file $spec_file" >&2; exit 64; }
+    spec_file="${spec_file#./}"
+    [[ "$spec_file" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*\.cr$ && "$spec_file" != *..* ]] \
+      || { echo "coverage: refused spec file $spec_file (a path inside this folder: letters, digits, _ . / -)" >&2; exit 64; }
+    printf 'require "%s%s"\n' "$back_to_project" "$spec_file" >> "$entry"
+  done
   echo "coverage: group $group_number of ${#list_of_groups[@]} (${#list_of_spec_files[@]} spec files)"
-  "$crystal" build --debug ${list_of_build_flags[@]+"${list_of_build_flags[@]}"} -o "$binary" "${list_of_spec_files[@]}"
+  "$crystal" build --debug ${list_of_build_flags[@]+"${list_of_build_flags[@]}"} -o "$binary" "$entry"
   group_status=0
   kcov --include-path="$PWD/src" "$out/kcov-$group_number" "$binary" --no-color || group_status=$?
   if [ "$group_status" -ne 0 ] && [ "$spec_status" -eq 0 ]; then spec_status="$group_status"; fi
