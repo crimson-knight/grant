@@ -322,13 +322,16 @@ describe "find_each and find_in_batches" do
         end
       end
 
-      it "refuses an unknown column and a name that is not an identifier" do
+      it "refuses an unknown column and a name that is not an identifier before any SQL runs, on every batch method (#331)" do
         seed_items(1)
-        expect_raises(ArgumentError, /\AUnknown query field "no_such_column" for FindEachItem\z/) do
-          FindEachItem.all.find_each(cursor: [:no_such_column]) { |_item| }
-        end
-        expect_raises(ArgumentError, /\AInvalid query field "id; DROP TABLE find_each_items"\z/) do
-          FindEachItem.all.find_each(cursor: [:"id; DROP TABLE find_each_items"]) { |_item| }
+        {
+          [:no_such_column]                   => /\AUnknown query field "no_such_column" for FindEachItem\z/,
+          [:"id; DROP TABLE find_each_items"] => /\AInvalid query field "id; DROP TABLE find_each_items"\z/,
+        }.each do |cursor, message|
+          expect_raises(ArgumentError, message) { FindEachItem.all.find_each(cursor: cursor) { |_item| } }
+          expect_raises(ArgumentError, message) { FindEachItem.all.find_in_batches(cursor: cursor) { |_batch| } }
+          expect_raises(ArgumentError, message) { FindEachItem.all.in_batches(cursor: cursor) { |_relation| } }
+          expect_raises(ArgumentError, message) { FindEachItem.all.find_each(cursor: cursor) }
         end
         FindEachItem.count.should eq(1)
       end
