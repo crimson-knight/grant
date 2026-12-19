@@ -51,9 +51,6 @@
     "spec/grant/connection_registry_handle_release_spec.cr": {
       "library/collared-spec": 4
     },
-    "spec/grant/connection_registry_reregister_spec.cr": {
-      "library/collared-spec": 2
-    },
     "spec/grant/connection_registry_spec.cr": {
       "library/collared-spec": 10
     },
@@ -648,7 +645,7 @@
     },
     "src/grant/health_monitor.cr": {
       "library/public-method-has-spec": 3,
-      "library/public-return-type": 5,
+      "library/public-return-type": 3,
       "library/swallowed-rescue": 1
     },
     "src/grant/i18n.cr": {
