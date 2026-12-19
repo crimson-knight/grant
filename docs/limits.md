@@ -286,6 +286,31 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | SQLite Decimal128 result | Exact integer | Exact text | Float64 or NULL | `ArgumentError` for lost storage form, nil for NULL | `src/grant/converters/decimal128_column.cr:38-49` | `spec/grant/converters/value_limits_spec.cr:120, :126, :141` |
 | SQLite JSON result | JSON text or bytes | Unbounded by Grant | Integer cell | `ArgumentError` naming type | `src/grant/serializers/jsonb.cr:32-41` | `spec/grant/converters/value_limits_spec.cr:141` |
 
+### Composite keys, recursive clauses and JSON conditions
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `where_key` tuple width for a two-part primary key | 2 | 2 | 1 and 3 positional or named parts, wrong second name | `ArgumentError` reports expected columns, count or missing name | `src/grant/query/tuple_conditions.cr:104-130` | `spec/grant/query/key_and_clause_limits_spec.cr:22, :28, :43, :48` |
+| Composite tuple condition field | `:id` | `:id` | Scalar label for one tuple or a list | `ArgumentError` identifies the composite primary key restriction | `src/grant/query/tuple_conditions.cr:204-214` | `spec/grant/query/key_and_clause_limits_spec.cr:28, :54` |
+| Single column tuple key type | One supported key | Homogeneous key list | One Float64 | `ArgumentError` identifying the type | `src/grant/query/tuple_conditions.cr:222-231` | `spec/grant/query/key_and_clause_limits_spec.cr:28, :54` |
+| Composite `update_columns` | 1 field | Declared fields | Empty map | `ArgumentError` requiring columns | `src/grant/composite_primary_key/transactions.cr:217` | `spec/grant/query/key_and_clause_limits_spec.cr:35, :60` |
+| Recursive step | One outer FROM | No forbidden top-level words | Missing FROM, each forbidden outer clause, implicit unguarded request | `ArgumentError` names required form, keyword or opt-out | `src/grant/query/from_and_with.cr:22`, `src/grant/query/from_and_with.cr:69-77`, `src/grant/query/from_and_with.cr:318` | `spec/grant/query/key_and_clause_limits_spec.cr:69, :74, :81, :86` |
+| JSON condition field | 1 column | 2 identifier parts | Blank, missing column or unknown qualifier | `ArgumentError` for invalid field, unknown field or unknown table | `src/grant/query/builder.cr:647-671` | `spec/grant/query/key_and_clause_limits_spec.cr:97, :102, :108` |
+| SQLite JSON member name | Empty | Unbounded without a double quote | One embedded quote | `ArgumentError` identifying the key | `src/grant/query/typed_predicates.cr:367` | `spec/grant/query/key_and_clause_limits_spec.cr:97, :102, :115` |
+| PostgreSQL array predicates on SQLite | No array support | No array support | One length comparison | `Grant::Schema::UnsupportedOperation` precedes operator checking | `src/grant/query/typed_predicates.cr:60-61`, `src/grant/query/typed_predicates.cr:297-301` | `spec/grant/query/key_and_clause_limits_spec.cr:119` |
+
+### Connection options and role selection
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Implicit database role | 1 | 1 | 0, 2 or one unlisted explicit role | `ArgumentError` reports choices or absent role | `src/grant/connection_management.cr:708-722` | `spec/grant/connection/role_input_limits_spec.cr:11, :18, :27` |
+| `connected_to?` selectors | 1 | 2 | Neither role nor shard | `ArgumentError` requiring a role or shard | `src/grant/connection_management.cr:763-764` | `spec/grant/connection/role_input_limits_spec.cr:18, :33` |
+| Connection config names | One of four options | All four | Unknown option | `ArgumentError` names unknown option | `src/grant/connection_management.cr:611-624` | `spec/grant/connection/role_input_limits_spec.cr:40, :47, :64` |
+| Lag and health intervals | Time::Span, including zero | Type bound only | Nil and bare integer | `ArgumentError` names option and Time::Span | `src/grant/connection_management.cr:615`, `src/grant/connection_management.cr:619` | `spec/grant/connection/role_input_limits_spec.cr:40, :47, :64` |
+| Retry attempts and switch wait | `Int32::MIN` | `Int32::MAX` | Int64 values one outside | `ArgumentError` names option and Int32 | `src/grant/connection_management.cr:617`, `src/grant/connection_management.cr:621` | `spec/grant/connection/role_input_limits_spec.cr:47, :64` |
+| PG connection pair syntax (offline) | Empty defaults | Unbounded key=value pairs | Missing equals | `ArgumentError` identifies the malformed parameter | `src/grant/drivers/pg/pq/conninfo.cr:67-85` | `spec/grant/connection/role_input_limits_spec.cr:77, :82, :91` |
+| PG sslmode parser (offline) | `disable` | `verify-full` | Omitted or unknown value | Locality-based default or `ArgumentError` naming unsupported mode | `src/grant/drivers/pg/pq/conninfo.cr:167-184` | `spec/grant/connection/role_input_limits_spec.cr:82, :91` |
+
 ### Encrypted attribute and signed id inputs
 
 | Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
