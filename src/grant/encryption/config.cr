@@ -32,7 +32,7 @@ module Grant::Encryption
     # data written under any of them stays readable, so a rotation needs no
     # maintenance window.
     #
-    # Every key is decoded before any is stored, so a refused list (empty, or
+    # Decodes every key before storing any, so a refused list (empty, or
     # with a key that is not 32 bytes of base64) leaves the keys as they were.
     def self.primary_keys=(keys : Array(String)) : Nil
       raise KeyProvider::KeyError.new("primary_keys cannot be empty") if keys.empty?
