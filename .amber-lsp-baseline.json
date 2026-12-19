@@ -279,7 +279,7 @@
       "library/collared-spec": 4
     },
     "spec/grant/test_fixtures_spec.cr": {
-      "library/collared-spec": 4
+      "library/collared-spec": 2
     },
     "spec/grant/transaction_spec.cr": {
       "library/collared-spec": 2

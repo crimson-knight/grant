@@ -52,8 +52,11 @@ class Grant::Query::Builder(Model)
       return and_single_column_in(columns.first, tuples.map(&.first), negated)
     end
 
-    if tuples.size > Grant.settings.in_clause_limit
-      raise ArgumentError.new("#{tuples.size} key tuples exceed in_clause_limit (#{Grant.settings.in_clause_limit}); query them in chunks")
+    limit = Grant.settings.in_clause_limit
+    # The same refusal chunked reads give (#332).
+    raise ArgumentError.new("in_clause_limit must be positive") if limit <= 0
+    if tuples.size > limit
+      raise ArgumentError.new("#{tuples.size} key tuples exceed in_clause_limit (#{limit}); query them in chunks")
     end
 
     if tuples.empty?
