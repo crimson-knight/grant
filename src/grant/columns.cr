@@ -847,7 +847,11 @@ module Grant::Columns
           error =  Grant::ConversionError.new({{column.name.stringify}}, ex.message)
         end
 
-        if !val.is_a? {{setter_type}}
+        if error
+          # Nothing to assign. `val` is shared by every column of this method,
+          # so after a failed conversion it still holds the previous column's
+          # value.
+        elsif !val.is_a? {{setter_type}}
           error = Grant::ConversionError.new({{column.name.stringify}}, "Expected {{column.id}} to be {{setter_type}} but got #{typeof(val)}.")
         else
           begin
@@ -886,6 +890,7 @@ module Grant::Columns
   # Hash path.
   #
   # :nodoc:
+  # collar: none, both forms of Base.new (with and without a block) reach this keyword path; #assign_attributes takes the Hash path in #set_attributes; its boundary specs are the "an Int32 column given text" describe in w6_numericality_raw_value_spec.cr.
   def __set_named_attributes(args : T) : Nil forall T
     {% begin %}
       {% assignable = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && (!ann[:primary] || (ann[:primary] && ann[:auto] == false)) } %}
@@ -914,7 +919,11 @@ module Grant::Columns
                 error = Grant::ConversionError.new({{column.name.stringify}}, ex.message)
               end
 
-              if !val.is_a? {{setter_type}}
+              if error
+                # Nothing to assign. `val` is shared by every column of this
+                # method, so after a failed conversion it still holds the
+                # previous column's value.
+              elsif !val.is_a? {{setter_type}}
                 error = Grant::ConversionError.new({{column.name.stringify}}, "Expected {{column.id}} to be {{setter_type}} but got #{typeof(val)}.")
               else
                 begin

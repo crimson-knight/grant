@@ -460,7 +460,7 @@
       "library/public-return-type": 1
     },
     "src/grant/columns.cr": {
-      "library/public-method-has-spec": 9,
+      "library/public-method-has-spec": 8,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
