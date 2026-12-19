@@ -344,6 +344,21 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | JSON document | Empty container | Unbounded by Grant | Blank or truncated JSON | `ArgumentError` with parser diagnostic | `src/grant/type.cr:204-212`, RFC 8259 §2 | `spec/grant/query/remaining_input_limits_spec.cr:127, :132, :139` |
 | JSON condition leaf | One scalar | Any supported scalar | Char | `ArgumentError` identifying type | `src/grant/query/typed_predicates.cr:165-170` | `spec/grant/query/remaining_input_limits_spec.cr:127, :144` |
 
+### Chunked reads, grouped operators and join paths
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Partitioned numeric ordering | One column | Any mergeable terms | Raw expression on two slices | `ArgumentError` for raw ORDER BY when merging | `src/grant/scale/in_chunking.cr:38-41`, `src/grant/scale/in_chunking.cr:219-221` | `spec/grant/query/path_limits_spec.cr:58, :63, :75` |
+| Binds in one SQLite chunked statement | 0 | 32,766 including other predicates | 32,767 keys or one added predicate at cap | `ArgumentError` naming maximum. Empty list matches nothing | `src/grant/scale/in_chunking.cr:266-293`, `src/adapter/sqlite/adapter.cr:403-405`, SQLite Limits §9 | `spec/grant/query/path_limits_spec.cr:67, :81` |
+| Grouped operator | `:eq` | `:nlike` in the enumerated set | Unknown under OR or NOT | `ArgumentError` naming operator and connector | `src/grant/query/builder.cr:2131-2144` | `spec/grant/query/path_limits_spec.cr:90, :95, :102` |
+| Array length comparator (offline PostgreSQL rendering) | `:eq` | `:gte` in six choices | `:like` | `ArgumentError` listing operators | `src/grant/query/typed_predicates.cr:59-62`, `src/grant/query/typed_predicates.cr:266` | `spec/grant/query/path_limits_spec.cr:110, :115, :128` |
+| Array rewrite partitions (offline PostgreSQL guard) | Empty relation | One statement | Two ids at chunk size 1 | No-op for empty, `ArgumentError` for split append or remove | `src/grant/query/typed_predicates.cr:269-274` | `spec/grant/query/path_limits_spec.cr:121, :132` |
+| Join key width | 1 column | Exact foreign and referenced count | 1 versus 2 in both directions | `ArgumentError` naming the mismatched association | `src/grant/query/association_exists.cr:63-76` | `spec/grant/query/path_limits_spec.cr:143, :148, :162` |
+| Association scope renderers | 0 for unscoped | 1 for scoped | Marked scope without renderer | `ArgumentError` naming the missing registration | `src/grant/query/association_exists.cr:102-106` | `spec/grant/query/path_limits_spec.cr:148, :167` |
+| Through metadata | One intermediate and one source | Two resolved steps for a single through declaration | Missing or unknown source, unknown intermediate | `ArgumentError` identifying missing metadata or step | `src/grant/association_collection.cr:1087-1092`, `src/grant/query/association_exists.cr:42-46` | `spec/grant/query/path_limits_spec.cr:153, :167, :180` |
+| Polymorphic through path | One fixed intermediate | One explicit source type | Polymorphic intermediate or omitted source type | `ArgumentError` naming the ambiguous hop | `src/grant/query/association_exists.cr:35-52` | `spec/grant/query/path_limits_spec.cr:153, :173` |
+| Batch order field | Column | Raw expression with declared cursor | Raw without cursor | `ArgumentError` requiring column names | `src/grant/query/batches.cr:323`, `src/grant/query/batches.cr:341-348` | `spec/grant/query/path_limits_spec.cr:197, :203, :209` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
