@@ -153,19 +153,28 @@ private def json_row(sql : String) : Array(JsonSpecFixture::V)
 end
 
 # A JSON text of *depth* nested arrays.
-private def nested_arrays(depth : Int32) : String
+private def nested_arrays(depth : UInt16) : String
   "[" * depth + "]" * depth
+end
+
+# A parsed document for the JSON text *text*, as the cache holds one.
+private def cached_document(text : String) : Grant::SQLiteEngine::Query::Json::Document
+  Grant::SQLiteEngine::Query::Json::Document.new(Bytes.new(1), false, text)
 end
 
 describe Grant::SQLiteEngine::Query::JsonFunctions do
   describe ".valid" do
-    context "at the edges of the FLAGS argument (1 through 15)" do
+    it "checks a typical document with the default flags" do
+      json_row("SELECT json_valid('{\"a\": [1, 2]}'), json_valid('{\"a\": ')").should eq([1_i64, 0_i64] of JsonSpecFixture::V)
+    end
+
+    context "at the boundary: FLAGS argument (1 and 15)" do
       it "checks the text with flags 1 and 15" do
         json_row("SELECT json_valid('[1]', 1), json_valid('[1]', 15), json_valid('[1', 1)").should eq([1_i64, 1_i64, 0_i64] of JsonSpecFixture::V)
       end
     end
 
-    context "just past the edges of the FLAGS argument" do
+    context "just past the boundary: FLAGS argument (0 and 16)" do
       it "refuses 0 and 16 with SQLite's message" do
         [0, 16].each do |flags|
           expect_raises(Grant::SQLiteEngine::SQLError, /\AFLAGS parameter to json_valid\(\) must be between 1 and 15\z/) do
@@ -179,17 +188,27 @@ end
 
 describe Grant::SQLiteEngine::Query::Json::Parser do
   describe "#convert" do
-    context "at the upper edge of the nesting depth (MAX_DEPTH, 1,000)" do
+    it "reads a typical nested document" do
+      json_row("SELECT json('{\"a\": [1, {\"b\": 2}]}')").should eq(["{\"a\":[1,{\"b\":2}]}"] of JsonSpecFixture::V)
+    end
+
+    context "at the boundary: nesting depth (0 and MAX_DEPTH, 1,000)" do
+      it "reads a lone value with no nesting" do
+        json_row("SELECT json_valid('1'), json('1')").should eq([1_i64, "1"] of JsonSpecFixture::V)
+      end
+
       it "reads 1,000 nested arrays" do
         Grant::SQLiteEngine::Query::Json::MAX_DEPTH.should eq(1_000)
-        json_row("SELECT json_valid('#{nested_arrays(1_000)}'), length(json('#{nested_arrays(1_000)}'))").should eq([1_i64, 2_000_i64] of JsonSpecFixture::V)
+        deep = nested_arrays(1_000_u16)
+        json_row("SELECT json_valid('#{deep}'), length(json('#{deep}'))").should eq([1_i64, 2_000_i64] of JsonSpecFixture::V)
       end
     end
 
-    context "just past the upper edge of the nesting depth" do
+    context "just past the boundary: nesting depth (1,001)" do
       it "finds 1,001 nested arrays invalid, and json() refuses them as malformed" do
-        json_row("SELECT json_valid('#{nested_arrays(1_001)}')").should eq([0_i64] of JsonSpecFixture::V)
-        expect_raises(Grant::SQLiteEngine::SQLError, /\Amalformed JSON\z/) { json_row("SELECT json('#{nested_arrays(1_001)}')") }
+        too_deep = nested_arrays(1_001_u16)
+        json_row("SELECT json_valid('#{too_deep}')").should eq([0_i64] of JsonSpecFixture::V)
+        expect_raises(Grant::SQLiteEngine::SQLError, /\Amalformed JSON\z/) { json_row("SELECT json('#{too_deep}')") }
       end
     end
   end
@@ -197,19 +216,30 @@ end
 
 describe Grant::SQLiteEngine::Query::Json::Cache do
   describe "#insert" do
-    context "at the upper edge of the cache (SIZE, 4 entries)" do
+    it "finds a typical text it holds" do
+      cache = Grant::SQLiteEngine::Query::Json::Cache.new
+      document = cached_document("[1]")
+      cache.insert("[1]", document)
+      cache.search("[1]").should be(document)
+    end
+
+    context "at the boundary: cache entries (0 and SIZE, 4)" do
+      it "finds nothing in an empty cache" do
+        Grant::SQLiteEngine::Query::Json::Cache.new.search("[1]").should be_nil
+      end
+
       it "keeps all four texts" do
         cache = Grant::SQLiteEngine::Query::Json::Cache.new
-        list_of_documents = (1..4).map { |number| Grant::SQLiteEngine::Query::Json::Document.new(Bytes.new(1), false, "[#{number}]") }
+        list_of_documents = (1..4).map { |number| cached_document("[#{number}]") }
         list_of_documents.each_with_index { |document, index| cache.insert("[#{index + 1}]", document) }
         list_of_documents.each_with_index { |document, index| cache.search("[#{index + 1}]").should be(document) }
       end
     end
 
-    context "just past the upper edge of the cache" do
+    context "just past the boundary: cache entries (a fifth text)" do
       it "drops the oldest entry for a fifth text" do
         cache = Grant::SQLiteEngine::Query::Json::Cache.new
-        (1..5).each { |number| cache.insert("[#{number}]", Grant::SQLiteEngine::Query::Json::Document.new(Bytes.new(1), false, "[#{number}]")) }
+        (1..5).each { |number| cache.insert("[#{number}]", cached_document("[#{number}]")) }
         cache.search("[1]").should be_nil
         (2..5).each { |number| cache.search("[#{number}]").should_not be_nil }
       end

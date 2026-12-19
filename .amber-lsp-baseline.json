@@ -357,7 +357,7 @@
       "library/unchecked-cast": 6
     },
     "src/grant/adapter/schema.cr": {
-      "library/public-method-has-spec": 12
+      "library/public-method-has-spec": 11
     },
     "src/grant/advisory_lock.cr": {
       "library/public-method-has-spec": 7
@@ -606,7 +606,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/encryption/encrypted_attribute.cr": {
-      "library/public-method-has-spec": 15,
+      "library/public-method-has-spec": 14,
       "library/public-return-type": 2,
       "library/typed-raise": 1
     },
@@ -1188,7 +1188,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/date_time.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 14
     },
     "src/grant/sqlite_engine/query/date_time_functions.cr": {
       "library/public-method-has-spec": 10,
@@ -1199,7 +1199,7 @@
       "library/unchecked-cast": 3
     },
     "src/grant/sqlite_engine/query/expression_compiler.cr": {
-      "library/public-method-has-spec": 7,
+      "library/public-method-has-spec": 6,
       "library/unchecked-cast": 4
     },
     "src/grant/sqlite_engine/query/expression_data_type.cr": {
@@ -1214,7 +1214,7 @@
       "library/unchecked-cast": 8
     },
     "src/grant/sqlite_engine/query/json.cr": {
-      "library/public-method-has-spec": 42,
+      "library/public-method-has-spec": 41,
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/query/json_aggregates.cr": {
@@ -1227,7 +1227,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/json_functions.cr": {
-      "library/public-method-has-spec": 8,
+      "library/public-method-has-spec": 7,
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/query/json_write_functions.cr": {
@@ -1265,7 +1265,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/scalar_functions.cr": {
-      "library/public-method-has-spec": 19
+      "library/public-method-has-spec": 17
     },
     "src/grant/sqlite_engine/query/scan_tests.cr": {
       "library/public-method-has-spec": 4
@@ -1385,7 +1385,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/sql/keywords.cr": {
-      "library/public-method-has-spec": 2
+      "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/sql/parser.cr": {
       "library/public-method-has-spec": 3
