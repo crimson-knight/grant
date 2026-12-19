@@ -47,8 +47,8 @@ module Grant
       DEFAULT_RETRY_ATTEMPTS    = 1
       DEFAULT_RETRY_DELAY       = 0.2.seconds
 
-      property pool_size : Int32 = DEFAULT_POOL_SIZE
-      property initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
+      getter pool_size : Int32 = DEFAULT_POOL_SIZE
+      getter initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
       property checkout_timeout : Time::Span = DEFAULT_CHECKOUT_TIMEOUT
       property retry_attempts : Int32 = DEFAULT_RETRY_ATTEMPTS
       property retry_delay : Time::Span = DEFAULT_RETRY_DELAY
