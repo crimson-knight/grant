@@ -288,7 +288,7 @@ describe Grant::SecurePassword do
 
       it "never matches a well-shaped digest with cost 00, 03, 32 or 99, or version $2x$" do
         good = Grant::SecurePassword.digest("s3cret")
-        bad = {"00", "03", "32", "99"}.map { |cost| "$2a$#{cost}$" + good[7..] }
+        bad = ["00", "03", "32", "99"].map { |cost| "$2a$#{cost}$" + good[7..] }
         bad << "$2x$" + good[4..]
         bad.each do |digest|
           digest.bytesize.should eq(60)
