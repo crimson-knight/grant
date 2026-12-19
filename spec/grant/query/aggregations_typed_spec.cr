@@ -16,6 +16,12 @@ require "../../spec_helper"
 
 BEYOND_FLOAT_PRECISION = 9_007_199_254_740_993_i64 # 2**53 + 1: not a Float64
 
+private def chunked_cents(first : Int64, second : Int64) : Int64
+  left = AtLedger.create!(kind: "left", cents: first, ratio: 0.0)
+  right = AtLedger.create!(kind: "right", cents: second, ratio: 0.0)
+  AtLedger.where(id: [left.id!, right.id!]).in_chunks(of: 1).sum(:cents, as: Int64)
+end
+
 describe "typed aggregations" do
   before_all { AtLedger.migrator.drop_and_create }
 
@@ -68,6 +74,17 @@ describe "typed aggregations" do
   end
 
   describe "sum" do
+    it "accepts both exact Int64 endpoints across single-row chunks" do
+      chunked_cents(Int64::MIN + 1_i64, -1_i64).should eq(Int64::MIN)
+      chunked_cents(Int64::MAX - 1_i64, 1_i64).should eq(Int64::MAX)
+      AtLedger.where(kind: "missing").sum(:cents, as: Int64).should eq(0_i64)
+    end
+
+    it "refuses a total one unit beyond either Int64 endpoint" do
+      expect_raises(ArgumentError, /does not fit Int64 exactly\z/) { chunked_cents(Int64::MIN, -1_i64) }
+      expect_raises(ArgumentError, /does not fit Int64 exactly\z/) { chunked_cents(Int64::MAX, 1_i64) }
+    end
+
     it "sums an integer column exactly as Int64" do
       result = AtLedger.sum(:cents)
       result.should be_a(Int64)
