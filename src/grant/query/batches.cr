@@ -126,9 +126,11 @@ module Grant::Query::Batches(Model)
   # end
   # ```
   def find_in_batches(batch_size : Int32 = DEFAULT_BATCH_SIZE, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, & : Array(Model) ->) : Nil
+    # The arguments are checked first, so a none relation refuses the same
+    # ones as the iterator form (#326); batch_plan runs no statement.
+    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     return if is_none?
 
-    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     position = Grant::Query::BatchPosition.new(plan)
     while batch = next_batch_records(plan, position)
       yield batch
@@ -179,9 +181,11 @@ module Grant::Query::Batches(Model)
   # end
   # ```
   def in_batches(of batch_size : Int32 = DEFAULT_BATCH_SIZE, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, load : Bool = false, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, & : Grant::Query::Builder(Model) ->) : Nil
+    # The arguments are checked first, so a none relation refuses the same
+    # ones as the iterator form (#326); batch_plan runs no statement.
+    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     return if is_none?
 
-    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     position = Grant::Query::BatchPosition.new(plan)
     while batch = next_batch_relation(plan, position, load)
       yield batch
