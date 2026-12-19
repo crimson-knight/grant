@@ -282,7 +282,11 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
       Grant::SQLiteEngine::Query::PrintfFunction.format_arguments([] of PrintfSpecFixture::V, "format").should be_nil
     end
 
-    context "at the boundary of the float precision cap (100,000,000 digits)" do
+    context "at the boundary of the float precision cap (0 and 100,000,000 digits)" do
+      it "writes no fraction digit at precision 0" do
+        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%.0f", 1.5] of PrintfSpecFixture::V, "printf").should eq("2")
+      end
+
       it "writes every digit" do
         text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%.100000000f", 1.5] of PrintfSpecFixture::V, "printf").to_s
         text.bytesize.should eq(100_000_002)
