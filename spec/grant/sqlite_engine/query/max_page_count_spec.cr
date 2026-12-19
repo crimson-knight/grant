@@ -136,7 +136,11 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
       end
     end
 
-    context "at the boundary: 4294967294 and above" do
+    context "at the boundary: 1, 4294967294 and above" do
+      it "reads 1 page" do
+        Grant::SQLiteEngine::Query::PragmaPlan.page_limit("1").should eq(1_u32)
+      end
+
       it "clamps to 4294967294" do
         Grant::SQLiteEngine::Query::PragmaPlan.page_limit("4294967294").should eq(4_294_967_294_u32)
         Grant::SQLiteEngine::Query::PragmaPlan.page_limit("99999999999").should eq(4_294_967_294_u32)
