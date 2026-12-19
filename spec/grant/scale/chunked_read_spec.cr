@@ -216,22 +216,37 @@ describe Grant::Query::Builder do
         query.should_chunk_in?.should be_true
         capture_sql { query.limit(2).select }.size.should eq(1)
         capture_sql { query.limit(3).select }.size.should eq(2)
+      end
+
+      it "reads every row at the smallest and largest slice of both overloads" do
+        expected = ordered_items.ids
+        expected.size.should eq(5)
         ordered_items.in_chunks(of: 1).should_chunk_in?.should be_true
-        ordered_items.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
         ordered_items.in_chunks(of: 1_u32).should_chunk_in?.should be_true
+        ordered_items.in_chunks(of: Int32::MAX).should_chunk_in?.should be_false
         ordered_items.in_chunks(of: 2_147_483_647_u32).should_chunk_in?.should be_false
+        ordered_items.in_chunks(of: 1).ids.should eq(expected)
+        ordered_items.in_chunks(of: 1_u32).ids.should eq(expected)
+        ordered_items.in_chunks(of: Int32::MAX).ids.should eq(expected)
+        ordered_items.in_chunks(of: 2_147_483_647_u32).ids.should eq(expected)
       end
     end
 
     context "just past the boundary of a legal slice" do
-      it "rejects zero, negative and oversized inputs before copying a loaded page" do
+      it "rejects zero, negative and oversized inputs before copying a loaded page or running SQL" do
         query = ordered_items.load
         retained = query.records
-        expect_raises(ArgumentError, /positive/) { query.in_chunks(of: 0_u32) }
-        expect_raises(ArgumentError, /exceeds 2147483647/) { query.in_chunks(of: 2_147_483_648_u32) }
-        query.records.should be(retained)
-        expect_raises(ArgumentError, /positive/) { query.in_chunks(of: 0) }
-        expect_raises(ArgumentError, /positive/) { query.in_chunks(of: -1) }
+        capture_sql do
+          {0_u32}.each do |size|
+            expect_raises(ArgumentError, /\Ain_chunks size must be positive\z/) { query.in_chunks(of: size) }
+          end
+          {2_147_483_648_u32, UInt32::MAX}.each do |size|
+            expect_raises(ArgumentError, /\Ain_chunks size exceeds 2147483647\z/) { query.in_chunks(of: size) }
+          end
+          {0, -1, Int32::MIN}.each do |size|
+            expect_raises(ArgumentError, /\Ain_chunks size must be positive\z/) { query.in_chunks(of: size) }
+          end
+        end.should be_empty
         query.records.should be(retained)
       end
     end
@@ -395,23 +410,61 @@ describe Grant::Query::Builder do
   end
 
   describe "global IN limits" do
-    it "validates only positive IN lists, with a local override taking precedence" do
+    it "chunks a list one value longer than the limit, with a local override taking precedence" do
       original = Grant.settings.in_clause_limit
       begin
-        plain = ChunkedReadItem.where(id: 1_i64)
-        Grant.settings.in_clause_limit = 1
+        Grant.settings.in_clause_limit = 2
         ordered_items.should_chunk_in?.should be_true
-        Grant.settings.in_clause_limit = Int32::MAX
-        ordered_items.should_chunk_in?.should be_false
-        [0, -1].each do |invalid|
-          Grant.settings.in_clause_limit = invalid
-          plain.should_chunk_in?.should be_false
-          plain.ids.should eq([1_i64])
-          expect_raises(ArgumentError, "in_clause_limit must be positive") { ordered_items.ids }
-          ordered_items.in_chunks(of: 2).ids.should eq([5_i64, 4_i64, 3_i64, 2_i64, 1_i64])
-        end
+        ordered_items.in_chunks(of: 5).should_chunk_in?.should be_false
       ensure
         Grant.settings.in_clause_limit = original
+      end
+    end
+
+    context "at the boundary: 1, a limit equal to the list size, and Int32::MAX" do
+      it "reads every row, chunking only below the list size" do
+        original = Grant.settings.in_clause_limit
+        begin
+          expected = ordered_items.ids
+          {1 => true, 5 => false, Int32::MAX => false}.each do |limit, chunked|
+            Grant.settings.in_clause_limit = limit
+            ordered_items.should_chunk_in?.should eq(chunked)
+            ordered_items.ids.should eq(expected)
+          end
+        ensure
+          Grant.settings.in_clause_limit = original
+        end
+      end
+    end
+
+    context "just past the boundary: one value past the limit, 0, -1 and Int32::MIN" do
+      it "chunks a list of 5 under a limit of 4" do
+        original = Grant.settings.in_clause_limit
+        begin
+          Grant.settings.in_clause_limit = 4
+          ordered_items.should_chunk_in?.should be_true
+          ordered_items.ids.should eq([5_i64, 4_i64, 3_i64, 2_i64, 1_i64])
+        ensure
+          Grant.settings.in_clause_limit = original
+        end
+      end
+
+      it "refuses an IN list before any SQL runs, while a single value and a local override still read" do
+        original = Grant.settings.in_clause_limit
+        begin
+          plain = ChunkedReadItem.where(id: 1_i64)
+          [0, -1, Int32::MIN].each do |invalid|
+            Grant.settings.in_clause_limit = invalid
+            plain.should_chunk_in?.should be_false
+            plain.ids.should eq([1_i64])
+            capture_sql do
+              expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { ordered_items.ids }
+            end.should be_empty
+            ordered_items.in_chunks(of: 2).ids.should eq([5_i64, 4_i64, 3_i64, 2_i64, 1_i64])
+          end
+        ensure
+          Grant.settings.in_clause_limit = original
+        end
       end
     end
   end
