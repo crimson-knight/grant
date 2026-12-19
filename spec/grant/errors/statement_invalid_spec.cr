@@ -76,6 +76,7 @@ describe Grant::StatementInvalid do
         Grant::StatementInvalid.describe_binds(nil).should be_empty
         Grant::StatementInvalid.describe_binds([] of Int32).should be_empty
         with_bind_capture(true) do
+          Grant::StatementInvalid.describe_binds(nil).should be_empty
           Grant::StatementInvalid.describe_binds([] of Int32).should be_empty
         end
       end
@@ -89,7 +90,7 @@ describe Grant::StatementInvalid do
       it "keeps exactly MAX_BINDS (20) binds, redacted or captured" do
         Grant::StatementInvalid::MAX_BINDS.should eq(20)
         at_edge = Array.new(Grant::StatementInvalid::MAX_BINDS) { |index| index }
-        Grant::StatementInvalid.describe_binds(at_edge).size.should eq(20)
+        Grant::StatementInvalid.describe_binds(at_edge).should eq(Array.new(20, "[FILTERED]"))
         with_bind_capture(true) do
           Grant::StatementInvalid.describe_binds(at_edge).should eq(at_edge.map(&.to_s))
         end
@@ -109,7 +110,7 @@ describe Grant::StatementInvalid do
     context "just past the boundary: 21 binds and 65 characters" do
       it "drops the 21st bind, redacted or captured" do
         one_past = Array.new(Grant::StatementInvalid::MAX_BINDS + 1) { |index| index }
-        Grant::StatementInvalid.describe_binds(one_past).size.should eq(20)
+        Grant::StatementInvalid.describe_binds(one_past).should eq(Array.new(20, "[FILTERED]"))
         with_bind_capture(true) do
           kept = Grant::StatementInvalid.describe_binds(one_past)
           kept.size.should eq(20)
@@ -123,6 +124,20 @@ describe Grant::StatementInvalid do
           kept = Grant::StatementInvalid.describe_binds(["x" * 65, "é" * 65])
           kept.should eq(["#{"x" * 64}...", "#{"é" * 64}..."])
           kept.should_not contain("x" * 65)
+        end
+      end
+
+      it "cuts 65 bytes of invalid UTF-8 and 65 NUL characters the same way, without raising" do
+        invalid = String.new(Bytes.new(65, 0xff_u8))
+        invalid.valid_encoding?.should be_false
+        nul = "\0" * 65
+        with_bind_capture(true) do
+          kept = Grant::StatementInvalid.describe_binds([invalid, nul])
+          kept.size.should eq(2)
+          kept[0].bytesize.should eq(67)
+          kept[0].to_slice[0, 64].should eq(Bytes.new(64, 0xff_u8))
+          kept[0].ends_with?("...").should be_true
+          kept[1].should eq("#{"\0" * 64}...")
         end
       end
     end
