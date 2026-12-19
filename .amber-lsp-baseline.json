@@ -435,9 +435,6 @@
     "src/grant/attribute_api.cr": {
       "library/public-method-has-spec": 6
     },
-    "src/grant/attribute_filter.cr": {
-      "library/public-method-has-spec": 1
-    },
     "src/grant/attributes.cr": {
       "library/public-method-has-spec": 15,
       "library/public-return-type": 2
@@ -887,7 +884,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/regex/regex_attribute_name_pattern.cr": {
-      "library/public-method-has-spec": 2,
+      "library/public-method-has-spec": 1,
       "library/unchecked-cast": 2
     },
     "src/grant/regex/sqlite_regexp_function.cr": {
@@ -949,7 +946,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/schema/index_definition.cr": {
-      "library/public-method-has-spec": 14
+      "library/public-method-has-spec": 13
     },
     "src/grant/schema/internal_metadata.cr": {
       "library/public-method-has-spec": 2,
@@ -1001,7 +998,7 @@
       "library/public-return-type": 13
     },
     "src/grant/secure_password.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 2
     },
     "src/grant/secure_token.cr": {
       "library/public-method-has-spec": 1,
@@ -1042,7 +1039,7 @@
       "library/typed-raise": 2
     },
     "src/grant/sharding/geo_resolver.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/public-return-type": 2,
       "library/typed-raise": 1,
       "library/unsynchronized-class-variable": 1
@@ -1199,7 +1196,7 @@
       "library/unchecked-cast": 8
     },
     "src/grant/sqlite_engine/query/json.cr": {
-      "library/public-method-has-spec": 41,
+      "library/public-method-has-spec": 40,
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/query/json_aggregates.cr": {
@@ -1303,7 +1300,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/query/statements/statement_plan.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/statements/trigger_catalog.cr": {
       "library/public-method-has-spec": 4
