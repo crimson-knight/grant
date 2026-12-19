@@ -273,6 +273,30 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | `update_columns` fields | 1 | Declared fields | Empty map | `ArgumentError` for no columns | `src/grant/transactions.cr:838-844` | `spec/grant/bulk/write_limits_spec.cr:99` |
 | Window options on chunked writes | 0 | 0 | One limit or offset on raw update, bound update or deletion | `ArgumentError` for unpreservable window, no writes | `src/grant/query_extensions.cr:19`, `src/grant/query_extensions.cr:85`, `src/grant/query/builder.cr:2178` | `spec/grant/bulk/write_limits_spec.cr:84, :107` |
 
+### Decimal, money and narrow value conversion
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Exact decimal text | −(10^38 − 1) | 10^38 − 1 | ±10^38, empty text, NaN and ±infinity | `ArgumentError` identifying invalid decimal text | `src/grant/converters/decimal128_column.cr:149-180`, `src/grant/columns.cr:269` | `spec/grant/converters/value_limits_spec.cr:32, :38, :57, :62` |
+| BigDecimal text | One digit | Unbounded by Grant | Malformed text | `ArgumentError` identifying invalid decimal | `src/grant/big_decimal/decimal_converter.cr:45-48` | `spec/grant/converters/value_limits_spec.cr:32, :62` |
+| SQLite grouped decimal sum precision | 1 | 18 digits | 19 digits stored as TEXT | `ArgumentError` requiring per-group sums. Ungrouped sum remains exact | `src/grant/query/aggregations.cr:371-383`, `src/grant/converters/decimal128_column.cr:18-21` | `spec/grant/converters/value_limits_spec.cr:44` |
+| Money text with dynamic currency | Amount plus existing code | One amount and one recognized code | Empty or missing code, malformed amount, unknown code | Recorded conversion error naming the input | `src/grant/columns.cr:479-499`, ISO 4217 currency codes | `spec/grant/converters/value_limits_spec.cr:73, :82, :93` |
+| Money with precision 3, scale 2 | −9.99 USD | 9.99 USD | −10.00 USD, 10.00 USD | `Grant::ConversionError` naming the precision and scale. Amount remains nil | `src/grant/columns.cr:454-462`, `src/grant/columns.cr:496-499`, `src/grant/converters/decimal128_column.cr:79-87` | `spec/grant/converters/value_limits_spec.cr:82, :104` |
+| SQLite narrow integer read | −128 | 127 | −129, 128, text and NULL | `OverflowError` for adjacent integers, `ArgumentError` on text, nil for NULL | `src/grant/converters/small_integer.cr:22-29` | `spec/grant/converters/value_limits_spec.cr:120, :126, :135` |
+| SQLite Decimal128 result | Exact integer | Exact text | Float64 or NULL | `ArgumentError` for lost storage form, nil for NULL | `src/grant/converters/decimal128_column.cr:38-49` | `spec/grant/converters/value_limits_spec.cr:120, :126, :141` |
+| SQLite JSON result | JSON text or bytes | Unbounded by Grant | Integer cell | `ArgumentError` naming type | `src/grant/serializers/jsonb.cr:32-41` | `spec/grant/converters/value_limits_spec.cr:141` |
+
+### Encrypted attribute and signed id inputs
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Encrypted attribute lookup | One declared name | One declared name | Ordinary, empty or missing name | `ArgumentError` identifies model and attribute | `src/grant/encryption.cr:264-265`, `src/grant/encryption.cr:293-295`, `src/grant/encryption/migration_helpers.cr:225-227` | `spec/grant/encryption/attribute_limits_spec.cr:18, :23, :35` |
+| Encrypted column rewrite | Persisted row | One row per call | New record | `ArgumentError` for unsaved record | `src/grant/encryption.cr:298-299` | `spec/grant/encryption/attribute_limits_spec.cr:41` |
+| Sealed plaintext prefix | Nil or empty | Any text short of the full reserved prefix | Exact prefix or prefix with suffix | `ArgumentError` for reserved prefix | `src/grant/encryption/sealed.cr:12`, `src/grant/encryption/sealed.cr:29-31` | `spec/grant/encryption/attribute_limits_spec.cr:27, :46` |
+| Encrypted comparison | Deterministic equality | Equality, inequality and inclusion | Range, LIKE, or a non-deterministic field | `ArgumentError` naming field and forbidden operator or encryption mode | `src/grant/query/assembler/predicate_renderer.cr:141-150`, `src/grant/encryption/query_extensions.cr:22`, `src/grant/encryption/query_extensions.cr:52`, `src/grant/encryption/encrypted_attribute.cr:203` | `spec/grant/encryption/attribute_limits_spec.cr:55, :60, :69, :74` |
+| Signed id expiry arguments | 0 | 1 | Both or empty signed id | `ArgumentError` for both, `Grant::InvalidSignedId` for empty token, nil for expired token | `src/grant/signed_id.cr:196-199`, `src/grant/signed_id.cr:235-246` | `spec/grant/encryption/attribute_limits_spec.cr:90, :104, :113` |
+| Expiry in whole seconds | Before deadline | Equal to deadline | 1 second after | Expired only after deadline | `src/grant/signed_id.cr:85-90` | `spec/grant/encryption/attribute_limits_spec.cr:104` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
