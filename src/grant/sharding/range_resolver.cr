@@ -114,6 +114,14 @@ module Grant::Sharding
     end
 
     private def validate_ranges!
+      @ranges.each do |range|
+        min = range.min
+        max = range.max
+        inverted = (min.is_a?(Int64) && max.is_a?(Int64) && min > max) ||
+                   (min.is_a?(String) && max.is_a?(String) && min > max)
+        raise ArgumentError.new("Range for #{range.shard} must not start after it ends: #{min} > #{max}") if inverted
+      end
+
       @ranges.each_with_index do |left, left_index|
         @ranges[(left_index + 1)..].each do |right|
           overlapping = case {left.min, left.max, right.min, right.max}
