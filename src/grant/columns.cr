@@ -890,6 +890,7 @@ module Grant::Columns
   # Hash path.
   #
   # :nodoc:
+  # collar: none, Base.new and #assign_attributes reach this keyword path; its boundary specs are the "an Int32 column given text" describe in w6_numericality_raw_value_spec.cr.
   def __set_named_attributes(args : T) : Nil forall T
     {% begin %}
       {% assignable = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && (!ann[:primary] || (ann[:primary] && ann[:auto] == false)) } %}

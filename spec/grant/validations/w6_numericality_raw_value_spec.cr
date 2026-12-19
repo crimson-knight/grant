@@ -78,6 +78,69 @@ describe "validates_numericality_of with the raw value" do
     order.errors[:quantity].should eq(["is out of range"])
   end
 
+  describe "an Int32 column given text" do
+    it "stores a typical number given as text" do
+      order = W6NrOrder.new(quantity: 1, discount: "15")
+      order.valid?.should be_true
+      order.discount.should eq(15)
+    end
+
+    context "at the boundary: Int32::MAX and Int32::MIN" do
+      it "stores both" do
+        {"2147483647" => Int32::MAX, "-2147483648" => Int32::MIN}.each do |text, stored|
+          order = W6NrOrder.new(quantity: 1, discount: text)
+          order.valid?.should be_true
+          order.discount.should eq(stored)
+        end
+      end
+    end
+
+    context "just past the boundary: one step past either end" do
+      it "reports :out_of_range and stores nothing" do
+        {"2147483648", "-2147483649"}.each do |one_past|
+          order = W6NrOrder.new(quantity: 1, discount: one_past)
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+          order.errors[:discount].should eq(["is out of range"])
+          order.discount.should be_nil
+        end
+      end
+    end
+  end
+
+  describe "#set_attributes" do
+    it "converts a typical Int32 given as text" do
+      order = W6NrOrder.new
+      order.set_attributes({"quantity" => "3", "discount" => "15"} of String | Symbol => String)
+      order.quantity.should eq(3)
+      order.discount.should eq(15)
+    end
+
+    context "at the boundary: Int32::MAX and Int32::MIN given as text" do
+      it "stores both" do
+        {"2147483647" => Int32::MAX, "-2147483648" => Int32::MIN}.each do |text, stored|
+          order = W6NrOrder.new
+          order.set_attributes({"quantity" => "1", "discount" => text} of String | Symbol => String)
+          order.discount.should eq(stored)
+          order.valid?.should be_true
+        end
+      end
+    end
+
+    context "just past the boundary: one step past either end, after a column that converted" do
+      it "leaves the column unassigned and reports :out_of_range (#315)" do
+        {"2147483648", "-2147483649"}.each do |one_past|
+          order = W6NrOrder.new
+          order.set_attributes({"quantity" => "1", "discount" => one_past} of String | Symbol => String)
+          order.quantity.should eq(1)
+          order.discount.should be_nil
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+        end
+      end
+    end
+  end
+
   it "adds the error to a nilable column too, and save returns false without raising" do
     order = W6NrOrder.new(quantity: 1, price: "free")
     order.save.should be_false
