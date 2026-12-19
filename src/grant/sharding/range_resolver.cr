@@ -9,14 +9,16 @@ module Grant::Sharding
       def initialize(@min, @max, @shard)
       end
 
+      # Whether *value* is inside this range. A key of the other type is in no
+      # range (#328): text is compared with text bounds byte by byte, and an
+      # Int64 with Int64 bounds.
       def includes?(value : String | Int64) : Bool
-        case value
-        when String
-          value >= @min.to_s && value <= @max.to_s
-        when Int64
-          min_val : Int64 = @min.is_a?(Int64) ? @min.as(Int64) : (@min.as(String).to_i64? || Int64::MIN)
-          max_val : Int64 = @max.is_a?(Int64) ? @max.as(Int64) : (@max.as(String).to_i64? || Int64::MAX)
-          value >= min_val && value <= max_val
+        minimum = @min
+        maximum = @max
+        if value.is_a?(String) && minimum.is_a?(String) && maximum.is_a?(String)
+          value >= minimum && value <= maximum
+        elsif value.is_a?(Int64) && minimum.is_a?(Int64) && maximum.is_a?(Int64)
+          value >= minimum && value <= maximum
         else
           false
         end
@@ -117,14 +119,19 @@ module Grant::Sharding
       end
     end
 
-    private def validate_ranges!
+    private def validate_ranges! : Nil
       raise ArgumentError.new("RangeResolver needs at least one range") if @ranges.empty?
 
       @ranges.each do |range|
         min = range.min
         max = range.max
-        inverted = (min.is_a?(Int64) && max.is_a?(Int64) && min > max) ||
-                   (min.is_a?(String) && max.is_a?(String) && min > max)
+        inverted = if min.is_a?(Int64) && max.is_a?(Int64)
+                     min > max
+                   elsif min.is_a?(String) && max.is_a?(String)
+                     min > max
+                   else
+                     raise ArgumentError.new("Range bounds must use the same type")
+                   end
         raise ArgumentError.new("Range for #{range.shard} must not start after it ends: #{min} > #{max}") if inverted
       end
 
