@@ -202,21 +202,20 @@ describe "validates_numericality_of constraints" do
       end
 
       context "empty, missing and operation-breaking input" do
-        it "reports nil and non-numeric text as :not_a_number" do
+        it "reports nil as :not_a_number" do
           {"score", "level"}.each do |field|
             order = field == "score" ? v02n_order(:score, score: nil) : v02n_order(:level, level: nil)
             order.errors.details[field].should eq([{:error => :not_a_number, :value => nil}])
             order.errors[field].should eq(["is not a number"])
           end
-          order = v02n_order(:score, score: "abc")
-          order.errors.details["score"].should eq([{:error => :not_a_number, :value => "abc"}])
-          order.errors[:score].should eq(["is not a number"])
         end
 
-        it "refuses empty text on a nilable column through the conversion error, as :invalid" do
-          order = v02n_order(:score, score: "")
-          order.valid?.should be_false
-          order.errors.details["score"].should eq([{:error => :invalid}])
+        it "refuses empty and non-numeric text through the conversion error, as :invalid, under a conditional validator" do
+          {"", "abc"}.each do |text|
+            order = v02n_order(:score, score: text)
+            order.valid?.should be_false
+            order.errors.details["score"].should eq([{:error => :invalid}])
+          end
         end
 
         it "reports NaN and both infinities as :not_a_number" do
