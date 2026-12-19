@@ -168,6 +168,41 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | Distinct, grouped or windowed column count, sum and average | 1 statement | 1 | 2 keys at chunk size 1 | `ArgumentError` naming the incompatible options | `src/grant/query/aggregations.cr:74-77`, `src/grant/query/aggregations.cr:519`, `src/grant/query/aggregations.cr:542` | `spec/grant/query/aggregate_limits_spec.cr:135, :144, :153` |
 | Grouped minimum and maximum | 1 statement | 1 | 2 keys at chunk size 1 | `ArgumentError` naming the grouped extremum | `src/grant/query/aggregations.cr:247` | `spec/grant/query/aggregate_limits_spec.cr:91, :135, :161` |
 
+### Predicate rendering
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Positional `?` binds | 0 for constant SQL | Exactly one per unquoted slot | 0 or 2 values for 1 | `ArgumentError` for placeholder count mismatch | `src/grant/query/assembler/predicate_renderer.cr:205-209`, `src/grant/query/assembler/predicate_renderer.cr:237-238` | `spec/grant/query/predicate_limits_spec.cr:16, :21, :30` |
+| Numbered bind index | 1 | Number of binds | 0, 2 for 1, skipped first index, 2,147,483,648 | `ArgumentError` for mismatched counts or invalid Int32 | `src/grant/query/assembler/predicate_renderer.cr:210-224`, `src/grant/query/assembler/predicate_renderer.cr:233-235` | `spec/grant/query/predicate_limits_spec.cr:21, :35, :41` |
+| Bind styles per clause | 0 | 1 | Both orders of two styles | `ArgumentError` forbidding mixing | `src/grant/query/assembler/predicate_renderer.cr:206`, `src/grant/query/assembler/predicate_renderer.cr:211` | `spec/grant/query/predicate_limits_spec.cr:16, :21, :45` |
+| Nil operator | `:eq` | `:neq` and `:ltgt` | `:gt`, `:like` | `ArgumentError` naming the operator. Accepted comparisons use IS NULL or IS NOT NULL | `src/grant/query/assembler/predicate_renderer.cr:68-76` | `spec/grant/query/predicate_limits_spec.cr:53, :58, :72` |
+| IN and NOT IN list | 1 | Unbounded before chunking | Empty | Always false for IN, true for NOT IN | `src/grant/query/assembler/predicate_renderer.cr:78-85` | `spec/grant/query/predicate_limits_spec.cr:64` |
+| Structured field | 1 declared column | 2 parts with known qualifier | Empty, 3 parts, trailing dot, missing column or table | `ArgumentError` naming the invalid or unknown field | `src/grant/query/assembler/predicate_renderer.cr:95-124` | `spec/grant/query/predicate_limits_spec.cr:80, :85, :91, :97` |
+
+### Joins, association predicates and ordering
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Association join path | 1 registered hop | Unbounded valid path | Unknown first or nested hop | `ArgumentError` identifying the missing association and owner | `src/grant/query/joins.cr:50-66`, `src/grant/query/joins.cr:110-115` | `spec/grant/query/join_and_order_limits_spec.cr:16, :23, :42` |
+| Join alias | One ASCII letter or underscore | Unbounded identifier on a direct join | Empty, leading digit, dot, newline or through alias | `ArgumentError` for invalid identifier or through alias | `src/grant/query/joins.cr:64`, `src/grant/query/joins.cr:231-235`, `src/grant/text/text_matching.cr:52-55` | `spec/grant/query/join_and_order_limits_spec.cr:16, :23, :35, :42` |
+| Raw JOIN values | 0 with no placeholders | Exactly one column value per slot | Char, 0 and 2 values for 1 | `ArgumentError` on type or `Grant::Sanitization::WrongNumberOfArguments` on count | `src/grant/query/joins.cr:308-317`, `src/grant/sanitization.cr:135-140` | `spec/grant/query/join_and_order_limits_spec.cr:28, :48` |
+| Join, EXISTS and eager target tables per hop | 1 | 1 | Polymorphic belongs_to without one target | `ArgumentError` naming the polymorphic association | `src/grant/query/joins.cr:53`, `src/grant/query/association_exists.cr:30`, `src/grant/query/builder.cr:913` | `spec/grant/query/join_and_order_limits_spec.cr:16, :23, :54` |
+| Association predicate value | Nil or empty record list | Unbounded record list | Bare polymorphic key, record or record list on a column, unknown nested table | Empty list matches nothing. `ArgumentError` names the offending input | `src/grant/query/where_composition.cr:113`, `src/grant/query/where_composition.cr:154`, `src/grant/query/where_composition.cr:254`, `src/grant/query/where_composition.cr:282-316` | `spec/grant/query/join_and_order_limits_spec.cr:63, :69, :81, :86` |
+| Structural differences for `and` or `or` | 0 | 0 | One limit or offset differs | `ArgumentError` lists differing components | `src/grant/query/where_composition.cr:515-536` | `spec/grant/query/join_and_order_limits_spec.cr:74, :91` |
+| `in_order_of` values | 1 | 1,000 | 0 and 1,001 | Empty relation or `ArgumentError` naming 1,000 and actual count | `src/grant/query/ordering.cr:151-160` | `spec/grant/query/join_and_order_limits_spec.cr:99, :104, :112` |
+| `in_order_of` column and literal | 1 column, supported scalar | Qualified column | Blank column, BigDecimal literal | `ArgumentError` names the column or literal type | `src/grant/query/ordering.cr:153-154`, `src/grant/query/ordering.cr:208-231` | `spec/grant/query/join_and_order_limits_spec.cr:99, :104, :117` |
+| ORDER BY expression | Column | Qualified column or function of columns | Unjoined table, arithmetic or expression with explicit null ordering | `ArgumentError` identifying table or term | `src/grant/query/ordering.cr:93-96`, `src/grant/query/ordering.cr:119`, `src/grant/query/assemblers/base.cr:282` | `spec/grant/query/join_and_order_limits_spec.cr:122` |
+
+### SQL expressions and literal binds
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Expression text | 1 nonblank character | Unbounded balanced expression | Empty or whitespace | `ArgumentError` for a blank expression | `src/grant/query/sql_expression.cr:16-18` | `spec/grant/query/expression_limits_spec.cr:5, :10, :17` |
+| Unquoted separators and comment markers | 0 | 0 | One semicolon, `--`, `/*` or `*/` | `ArgumentError` identifying separator or comment | `src/grant/query/sql_expression.cr:27-41` | `spec/grant/query/expression_limits_spec.cr:5, :17, :29` |
+| Parenthesis balance and open quotes at end | 0 | 0 | −1, +1 or one open quote | `ArgumentError` for unbalanced parentheses or unterminated quote | `src/grant/query/sql_expression.cr:42-52` | `spec/grant/query/expression_limits_spec.cr:5, :10, :23` |
+| SQL array | Statement alone | Statement with every named slot supplied | No statement, missing name | `ArgumentError` identifying the empty array or missing bind | `src/grant/sanitization.cr:123-140`, `src/grant/sanitization.cr:223` | `spec/grant/query/expression_limits_spec.cr:40, :45, :53` |
+| Quoted value | Nil | One supported scalar | Array in place of scalar | NULL for nil, `ArgumentError` naming the unsupported type | `src/grant/sanitization.cr:59-79` | `spec/grant/query/expression_limits_spec.cr:40, :45, :58` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
