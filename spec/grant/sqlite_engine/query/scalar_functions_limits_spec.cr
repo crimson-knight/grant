@@ -97,5 +97,18 @@ describe Engine::Query::ScalarFunctions do
         row_of("SELECT length(randomblob(0)), length(randomblob(-3))").should eq([1_i64, 1_i64] of Engine::Value)
       end
     end
+
+    context "at the upper edge of the size (1,000,000,000 bytes, #295)" do
+      it "gives a blob of the limit" do
+        row_of("SELECT length(randomblob(1000000000))").should eq([1_000_000_000_i64] of Engine::Value)
+      end
+    end
+
+    context "just past the upper edge of the size (#295)" do
+      it "refuses 1,000,000,001 bytes with SQLITE_TOOBIG" do
+        error = expect_raises(Engine::SQLError, /\Astring or blob too big\z/) { row_of("SELECT randomblob(1000000001)") }
+        error.result_code.should eq(Engine::SQLError::TOO_BIG)
+      end
+    end
   end
 end
