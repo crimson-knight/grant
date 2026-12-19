@@ -206,6 +206,27 @@ describe "SQLite page layout" do
         end
       end
     end
+
+    describe "sqlite_schema reservation" do
+      [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, label TEXT)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, label TEXT UNIQUE)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, label TEXT UNIQUE, value UNIQUE)",
+        "CREATE TABLE u (id TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID",
+        "CREATE TABLE u (id TEXT PRIMARY KEY, label TEXT UNIQUE) WITHOUT ROWID",
+        "CREATE TABLE u (id TEXT, label TEXT UNIQUE, PRIMARY KEY(id)) WITHOUT ROWID",
+      ].each do |sql|
+        it "stores C's schema cells for #{sql}" do
+          PageLayout.difference("", [sql]).should be_nil
+        end
+      end
+
+      it "keeps the placeholder freeblock across INSERT and REPLACE" do
+        PageLayout.difference("", ["CREATE TABLE t (k TEXT PRIMARY KEY, v)",
+                                   "INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3)",
+                                   "REPLACE INTO t VALUES ('b', 20)"], 4096_u32).should be_nil
+      end
+    end
   else
     pending SQLiteEngineReferenceLibrary.pending_reason("whole-file page layout")
   end

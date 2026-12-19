@@ -164,13 +164,19 @@ module Grant::SQLiteEngine
         @pager.set_unset_schema_format(text_encoding)
         writer = btree_writer
         root = writer.create_tree(table: !definition.without_rowid?)
-        insert_schema_row(writer, "table", name, name, root, statement.stored_sql)
+        # sqlite3StartTable reserves the schema row before automatic
+        # indexes get their rows. Replacing the five-NULL record later
+        # can leave an eight-byte freeblock at the top of page 1.
+        table_rowid = (writer.table_max_rowid(1_u32) || 0_i64) + 1
+        writer.table_insert(1_u32, table_rowid, Bytes[6, 0, 0, 0, 0, 0])
         primary_key = definition.list_of_primary_key_columns.map(&.downcase)
         definition.list_of_unique_constraints.each_with_index do |columns, position|
           next if definition.without_rowid? && columns.map(&.downcase) == primary_key
           index_root = writer.create_tree(table: false)
           insert_schema_row(writer, "index", "sqlite_autoindex_#{name}_#{position + 1}", name, index_root, nil)
         end
+        values = ["table", name, name, root.to_i64, statement.stored_sql] of Value
+        writer.table_insert(1_u32, table_rowid, RecordEncoder.encode(values, text_encoding))
         if definition.autoincrement? && find_entry(SEQUENCE_TABLE).nil?
           sequence_root = writer.create_tree(table: true)
           insert_schema_row(writer, "table", SEQUENCE_TABLE, SEQUENCE_TABLE, sequence_root, SEQUENCE_TABLE_SQL)
