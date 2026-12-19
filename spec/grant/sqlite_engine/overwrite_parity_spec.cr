@@ -5,6 +5,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 require "file_utils"
+require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/counting_file_system"
 
 # An UPDATE that keeps a row's key writes the new record over the old one,
@@ -16,8 +17,8 @@ require "../../support/sqlite_engine/counting_file_system"
 # even with the same value; the other indexes are left alone
 # (indexColumnIsBeingUpdated). Each case runs the same UPDATE in its own
 # transaction on Grant's engine and on C SQLite, each on a copy of one
-# database C built, and compares the two files byte for byte (but the
-# version fields, header bytes 92 to 99), the file change counter included,
+# database C built, and compares the two files byte for byte (masking
+# header bytes 92 to 99 only on other builds), the file change counter included,
 # and the pages each one wrote: C's are the pages its kept (PERSIST)
 # journal holds and the pages it added past the old end; the engine's are
 # its writes to the database file, recorded by a file system in memory. A
@@ -156,13 +157,18 @@ module OverwriteParity
     end
   end
 
-  # Nil when the two files are equal but for header bytes 92 to 99;
-  # otherwise the pages (1-based) that differ.
+  # Returns the differing pages (1-based) or nil for equal files.
+  # Include the writer fields when linked to the pinned C build.
   def self.differing_pages(engine_file : Bytes, c_file : Bytes, page_size : UInt32) : Array(Int32)?
     return [-1] unless engine_file.size == c_file.size
     engine_copy = engine_file.dup
     c_copy = c_file.dup
-    (92..99).each { |offset| engine_copy[offset] = 0_u8; c_copy[offset] = 0_u8 }
+    unless SQLiteEngineReferenceLibrary.linked?
+      (92..99).each do |offset|
+        engine_copy[offset] = 0_u8
+        c_copy[offset] = 0_u8
+      end
+    end
     return if engine_copy == c_copy
     size = page_size.to_i32
     (0...c_copy.size // size).select { |page| engine_copy[page * size, size] != c_copy[page * size, size] }.map { |page| page + 1 }
@@ -191,6 +197,33 @@ Spec.after_suite { FileUtils.rm_rf(OverwriteParity.scratch) }
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#update_row" do
+    if SQLiteEngineReferenceLibrary.linked?
+      context "when a WITHOUT ROWID table and its index grow together" do
+        it "grows distinct columns in the primary and secondary records" do
+          schema = ["CREATE TABLE x(k TEXT PRIMARY KEY, v BLOB, s TEXT) WITHOUT ROWID",
+                    "CREATE INDEX xs ON x(s)",
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<30) " \
+                    "INSERT INTO x SELECT 'k'||i, x'0102', 's'||i FROM n"]
+          sql = "UPDATE x SET v = zeroblob(3000), s = hex(zeroblob(1500)) WHERE k = 'k5'"
+          OverwriteParity.outcome([sql], schema).should eq(OverwriteParity::WRITTEN)
+        end
+
+        # With a two-byte key, a four-byte header and a 230-byte local
+        # limit on 1,024-byte pages, the first spill is at 225 blob bytes.
+        [224_u16, 225_u16, 3000_u16].each do |size|
+          it "writes both entries in C's order at #{size} bytes" do
+            OverwriteParity.outcome(["UPDATE w SET v = zeroblob(#{size}) WHERE k = 'k9'"], ["CREATE INDEX w_v ON w(v)"]).should eq(OverwriteParity::WRITTEN)
+          end
+        end
+
+        it "leaves both trees unchanged for a missing key" do
+          OverwriteParity.outcome(["UPDATE w SET v = zeroblob(225) WHERE k = 'missing'"], ["CREATE INDEX w_v ON w(v)"]).should eq(OverwriteParity::CLEAN)
+        end
+      end
+    else
+      pending SQLiteEngineReferenceLibrary.pending_reason("WITHOUT ROWID overflow updates")
+    end
+
     it "writes no page when every column is set to the value it holds" do
       OverwriteParity.outcome(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"]).should eq(OverwriteParity::CLEAN)
     end

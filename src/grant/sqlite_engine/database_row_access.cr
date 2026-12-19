@@ -145,11 +145,12 @@ module Grant::SQLiteEngine
     # key), and adds *list_of_entries* to their indexes, as an UPDATE that
     # keeps the row's key does, in `#write_row`'s order (C's
     # sqlite3CompleteInsertion: a rowid table's index entries before its
-    # record, a WITHOUT ROWID table's primary key entry first). A record of the old size is written over
+    # record, a WITHOUT ROWID table's primary key at *primary_slot*).
+    # A record of the old size is written over
     # the old one and leaves every page whose bytes do not change clean
     # (`BTreeWriter#table_overwrite`, `BTreeWriter#index_overwrite`).
     def overwrite_row(layout : TableLayout, rowid : Int64?, old_row : Array(Value), row : Array(Value),
-                      list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+                      list_of_entries : Array({IndexLayout, Array(Value)}), *, primary_slot : UInt32 = 0_u32) : Nil
       writer = btree_writer
       if rowid
         list_of_entries.each do |index, entry|
@@ -166,17 +167,16 @@ module Grant::SQLiteEngine
         end
       else
         comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
-        key = layout.list_of_stored_positions.map { |position| row[position] }
-        unless writer.index_overwrite(layout.entry.root_page, key, comparator)
-          # A record of another size replaces the entry.
-          old_key = layout.list_of_stored_positions.map { |position| old_row[position] }
-          unless writer.index_delete(layout.entry.root_page, old_key, comparator)
-            raise CorruptDatabase.new("table #{layout.table_name} has no row to update", layout.entry.root_page)
+        write_in_index_order(writer, list_of_entries, primary_slot) do
+          key = layout.list_of_stored_positions.map { |position| row[position] }
+          unless writer.index_overwrite(layout.entry.root_page, key, comparator)
+            # A record of another size replaces the entry.
+            old_key = layout.list_of_stored_positions.map { |position| old_row[position] }
+            unless writer.index_delete(layout.entry.root_page, old_key, comparator)
+              raise CorruptDatabase.new("table #{layout.table_name} has no row to update", layout.entry.root_page)
+            end
+            writer.index_insert(layout.entry.root_page, key, comparator)
           end
-          writer.index_insert(layout.entry.root_page, key, comparator)
-        end
-        list_of_entries.each do |index, entry|
-          writer.index_insert(index.entry.root_page, entry, index.comparator)
         end
       end
     end
