@@ -1101,7 +1101,7 @@
       "library/swallowed-rescue": 2
     },
     "src/grant/sqlite_engine/btree_page.cr": {
-      "library/public-method-has-spec": 9
+      "library/public-method-has-spec": 6
     },
     "src/grant/sqlite_engine/btree_scratch.cr": {
       "library/public-method-has-spec": 2
@@ -1147,7 +1147,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/page_editor.cr": {
-      "library/public-method-has-spec": 10
+      "library/public-method-has-spec": 9
     },
     "src/grant/sqlite_engine/page_table.cr": {
       "library/public-method-has-spec": 5
