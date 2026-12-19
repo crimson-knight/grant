@@ -526,7 +526,10 @@ module Grant::SQLiteEngine::Query
         define("quote", 1, 1) { |arguments, _| quote(arguments[0]) },
         define("random", 0, 0) { |_, _| Random::Secure.rand(Int64::MIN..Int64::MAX) },
         define("randomblob", 1, 1) do |arguments, _|
-          size = ValueSemantics.integer_value(arguments[0]).clamp(1_i64, Limits::MAX_VALUE_BYTES.to_i64)
+          # randomBlob takes a size below 1 as 1; contextMalloc refuses one
+          # past SQLITE_LIMIT_LENGTH.
+          size = Math.max(ValueSemantics.integer_value(arguments[0]), 1_i64)
+          raise SQLError.new("string or blob too big", SQLError::TOO_BIG) if size > Limits::MAX_VALUE_BYTES
           Random::Secure.random_bytes(size.to_i32)
         end,
         define("replace", 3, 3) { |arguments, _| replace(arguments[0], arguments[1], arguments[2]) },
