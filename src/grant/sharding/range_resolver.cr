@@ -97,8 +97,12 @@ module Grant::Sharding
       shards.uniq
     end
 
+    # Returns the shard whose range holds the first of *values* (range
+    # sharding reads one key column). Raises `ShardKeyMissingError` for no
+    # values and `ShardNotFoundError` for a key of another type or outside
+    # every range.
     def resolve_for_values(values : Array) : Symbol
-      # For range sharding, typically use first key column only
+      raise ShardKeyMissingError.new("Range sharding needs a shard key value, got none") if values.empty?
       value = values.first
 
       unless value.is_a?(String) || value.is_a?(Int64)
@@ -114,6 +118,8 @@ module Grant::Sharding
     end
 
     private def validate_ranges!
+      raise ArgumentError.new("RangeResolver needs at least one range") if @ranges.empty?
+
       @ranges.each do |range|
         min = range.min
         max = range.max
