@@ -332,7 +332,11 @@ module Grant::Query::Batches(Model)
         raise Grant::BatchOptionIgnoredError.new("cursor: overrides the ORDER BY of this #{Model.name} relation")
       end
       requested.each do |column|
-        fields << column.to_s
+        name = column.to_s
+        # Checked here, before any SQL is sent, as where and order check theirs (#331).
+        raise ArgumentError.new("Invalid query field #{name.inspect}") unless Grant::TextMatching.simple_identifier?(name)
+        raise ArgumentError.new("Unknown query field #{name.inspect} for #{Model.name}") unless Model.fields.includes?(name)
+        fields << name
         ascending << !descending
       end
     elsif !order_fields.empty?
