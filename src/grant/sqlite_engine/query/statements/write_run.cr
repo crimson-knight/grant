@@ -1165,7 +1165,14 @@ module Grant::SQLiteEngine::Query
     def parent_lookup(rule : ForeignKeyRule, child : WriteTable) : ParentLookup?
       lookups = @parent_lookups ||= {} of ForeignKeyRule => ParentLookup?
       return lookups[rule] if lookups.has_key?(rule)
-      lookup = ParentLookup.for_child(self, rule, child)
+      lookup = begin
+        ParentLookup.for_child(self, rule, child)
+      rescue error : ForeignKeyMismatch
+        # sqlite3FkDropTable disables triggers for its implicit DELETE.
+        # sqlite3FkCheck skips this key and still enforces its siblings.
+        raise error unless triggers_disabled?
+        return lookups[rule] = nil
+      end
       raise SQLError.new("no such table: #{@session.schema_name_of(child.database)}.#{rule.parent_table}") unless lookup
       lookups[rule] = lookup
     end
