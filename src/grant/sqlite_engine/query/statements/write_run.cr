@@ -1001,7 +1001,7 @@ module Grant::SQLiteEngine::Query
       referencing(table, list_of_changed).each do |child_table, rule, parent_positions|
         next unless touches?(parent_positions, list_of_changed, table)
         action = new_row ? rule.on_update : rule.on_delete
-        next if action == "NO ACTION"
+        next unless action_program?(action)
         key = parent_positions.map { |position| old_row[position].as(Value) }
         next if key.any?(Nil)
         # fkActionTrigger's `WHEN NOT(old.k IS new.k)`: an ON UPDATE action
