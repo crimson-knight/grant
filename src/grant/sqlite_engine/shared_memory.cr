@@ -51,19 +51,28 @@ module Grant::SQLiteEngine
     end
 
     # Takes slot *slot* shared. Returns false when another connection holds
-    # it exclusively.
+    # it exclusively. Raises `ArgumentError` for a slot outside 0 to 7.
     abstract def lock_shared(slot : Int32) : Bool
 
     # Takes slots *slot* to *slot* + *count* - 1 exclusively. Returns false,
     # holding none of them, when another connection holds any of them.
+    # Raises `ArgumentError` for a run that is empty or leaves 0 to 7.
     abstract def lock_exclusive(slot : Int32, count : Int32 = 1) : Bool
 
     # Releases this connection's locks on slots *slot* to *slot* + *count* - 1.
+    # Raises `ArgumentError` for a run that is empty or leaves 0 to 7.
     abstract def unlock(slot : Int32, count : Int32 = 1) : Nil
 
     # Releases every lock and the file. With *delete*, the file is removed
     # when this was the last connection of the process to use it.
     abstract def close(delete : Bool) : Nil
+
+    # Raises `ArgumentError` unless slots *slot* to *slot* + *count* - 1 are
+    # a run of one or more of the `SLOT_COUNT` lock slots.
+    private def check_slots(slot : Int32, count : Int32) : Nil
+      return if 0 <= slot && 0 < count && count <= SLOT_COUNT - slot
+      raise ArgumentError.new("lock slots #{slot}..#{slot.to_i64 + count - 1} are outside 0..#{SLOT_COUNT - 1}")
+    end
   end
 
   # The reads and writes of a wal-index whose regions are mapped into this
@@ -227,6 +236,7 @@ module Grant::SQLiteEngine
 
       # unixShmLock, shared branch.
       def lock_shared(slot : Int32) : Bool
+        check_slots(slot, 1)
         mask = 1 << slot
         return true if @shared_mask & mask != 0
         node = @node
@@ -244,6 +254,7 @@ module Grant::SQLiteEngine
 
       # unixShmLock, exclusive branch.
       def lock_exclusive(slot : Int32, count : Int32 = 1) : Bool
+        check_slots(slot, count)
         node = @node
         node.mutex.synchronize do
           counts = node.slot_counts
@@ -262,6 +273,7 @@ module Grant::SQLiteEngine
       # unixShmLock, unlock branch: the process lock goes only when no other
       # connection of the process still holds the slot shared.
       def unlock(slot : Int32, count : Int32 = 1) : Nil
+        check_slots(slot, count)
         mask = ((1 << (slot + count)) - (1 << slot))
         return if (@shared_mask | @exclusive_mask) & mask == 0
         node = @node
@@ -387,14 +399,17 @@ module Grant::SQLiteEngine
     end
 
     def lock_shared(slot : Int32) : Bool
+      check_slots(slot, 1)
       true
     end
 
     def lock_exclusive(slot : Int32, count : Int32 = 1) : Bool
+      check_slots(slot, count)
       true
     end
 
     def unlock(slot : Int32, count : Int32 = 1) : Nil
+      check_slots(slot, count)
     end
 
     def close(delete : Bool) : Nil

@@ -96,3 +96,11 @@ so no spec here can run them on the Mac Studio.
 | File system (Windows) | retries of a sharing-violation open (`RETRY_LIMIT`) | up to 10 tries | the 10th failure → `File::Error` | windows_file_system.cr:22, 43, 59 | needs a Windows lane |
 | Shared memory (Windows) | lock slots of `WindowsSharedMemory` | 0 to 7 | -1, 8 → `ArgumentError` (after the #292 fix) | windows_shared_memory.cr:162-197 | needs a Windows lane; the same check is proven on the POSIX and file-backed wal-index by shared_memory_limits_spec.cr |
 | File system | `PosixFileSystem#open` on Windows | — | → `UnsupportedPlatform` | file_system.cr:100-103 | needs a Windows lane |
+
+### Rows whose spec found a defect
+
+| Area | Input | Accepted range | Outside edge → result | Source (file:line) | Spec (file + `describe`/`it` name) |
+|---|---|---|---|---|---|
+| Shared memory | `SharedMemory#lock_shared` slot (`SLOT_COUNT`), #292 | 0 to 7 | -1, 8 → `ArgumentError` /lock slots N..N are outside 0..7/ | shared_memory.cr:72-75 | shared_memory_limits_spec.cr `#lock_shared` "takes slots 0 and 7 and refuses -1 and 8 with ArgumentError" |
+| Shared memory | `SharedMemory#lock_exclusive` slot run, #292 | 1 to 8 slots inside 0 to 7 | a run starting at -1, ending at 8, or of 0 slots → `ArgumentError` /lock slots A..B are outside 0..7/, nothing held | shared_memory.cr:72-75 | shared_memory_limits_spec.cr `#lock_exclusive` "takes the run of all 8 slots and refuses a run that starts at -1, ends at 8 or is empty" |
+| Shared memory | `SharedMemory#unlock` slot run, #292 | 1 to 8 slots inside 0 to 7 | 8, -1 → `ArgumentError` | shared_memory.cr:72-75 | shared_memory_limits_spec.cr `#unlock` "takes the run of all 8 slots and refuses a slot past either end" |
