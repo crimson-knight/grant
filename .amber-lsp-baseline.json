@@ -1029,7 +1029,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/settings.cr": {
-      "library/public-method-has-spec": 7,
+      "library/public-method-has-spec": 3,
       "library/public-return-type": 8
     },
     "src/grant/sharding.cr": {

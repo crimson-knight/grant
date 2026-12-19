@@ -112,6 +112,19 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | `validates_numericality_of in:` | the range start | the range end; one below an excluded end | one step outside either end | `:greater_than_or_equal_to`; `:less_than_or_equal_to` (`:less_than` for an excluded end) | `src/grant/validators/numericality.cr:190` | existing: `spec/grant/validations/numericality_constraints_spec.cr:135, :145` |
 | Text assigned to an `Int32` column with a numericality validator | `Int32::MIN` (`"-2147483648"`) | `Int32::MAX` (`"2147483647"`) | `"2147483648"`, `"-2147483649"` | Validation error `:out_of_range` (`is out of range`); the column is not assigned, on the keyword and the `Hash` path (#315) | `src/grant/validators/numericality.cr:60-62`, `src/grant/columns.cr:850`, `src/grant/columns.cr:922` | `spec/grant/validations/w6_numericality_raw_value_spec.cr:89, :99, :120, :131` |
 
+### Settings
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `Grant.settings.async_pool_size=` (`Int32`) | 1 | `Int32::MAX` | 0, -1, `Int32::MIN` | `ArgumentError`, `/\Aasync_pool_size must be at least 1 \(got N\)\z/`; the previous value is kept | `src/grant/settings.cr:81-84` | `spec/grant/settings_limits_spec.cr:34, :45` |
+| `Grant.settings.query_cache_max_entries=` (`Int32`) | 0 (cache off) | `Int32::MAX` | -1, `Int32::MIN` | `ArgumentError`, `/\Aquery_cache_max_entries must not be negative \(got N\)\z/`; the previous value is kept | `src/grant/settings.cr:90-93` | `spec/grant/settings_limits_spec.cr:66, :77` |
+| Statements one `Grant.cache` block keeps | 0 (stores nothing) | `query_cache_max_entries` | one statement more than the size | The least recently used statement is evicted | `src/grant/query_cache.cr:218-226` | `spec/grant/query/query_cache_spec.cr:196, :202, :214, :183` |
+| `Grant.settings.index_hint_mode=` | `:warn` | `:strict`, `:ignore` (the only three values) | `:loud`, `:WARN` | `ArgumentError`, `/\Aindex_hint_mode must be :warn, :strict, or :ignore \(got :X\)\z/`; the previous mode is kept | `src/grant/settings.cr:166-171` | `spec/grant/settings_limits_spec.cr:100, :111` |
+| `Grant.settings.sqlite_engine=` | `:libsqlite3` | `:grant` (the only two values, each when compiled in) | `:sqlite4`, `:Grant` | `ArgumentError`, `/\Asqlite_engine must be :libsqlite3 or :grant \(got :X\)\z/`; the previous engine is kept | `src/grant/settings.cr:121-133` | `spec/grant/settings_limits_spec.cr:134, :145` |
+| `Grant.settings.writing_role=` / `reading_role=` | any symbol but the other role | any symbol but the other role | the other role | `ArgumentError`, `/\Awriting_role must differ from reading_role \(got :R\)\z/` (and the reverse); both roles are kept | `src/grant/settings.cr:47-50`, `src/grant/settings.cr:52-55` | `spec/grant/settings_limits_spec.cr:170, :184` |
+| `Grant.settings.in_clause_limit` when a query chunks (`Int32`) | 1 | `Int32::MAX` | 0, -1 | `ArgumentError`, `in_clause_limit must be positive`, at query time (the setter itself is unchecked) | `src/grant/scale/in_chunking.cr:135` | existing: `spec/grant/scale/chunked_read_spec.cr:398` |
+| `in_chunks(of:)` (`Int32` or `UInt32`) | 1 | `Int32::MAX` | 0, -1; `2_147_483_648_u32` | `ArgumentError`, `/in_chunks size must be positive/`; `/in_chunks size exceeds 2147483647/` | `src/grant/scale/in_chunking.cr:108-118` | existing: `spec/grant/scale/chunked_read_spec.cr:227` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine

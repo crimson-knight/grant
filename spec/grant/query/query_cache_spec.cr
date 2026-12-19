@@ -16,6 +16,27 @@ private def selects_on_notes(&) : Int32
   statements.count { |sql| sql.lstrip.upcase.starts_with?("SELECT") && sql.includes?("query_cache_q05_notes") }
 end
 
+# Statements the innermost `Grant.cache` block holds; 0 outside one.
+private def cached_statement_count : Int32
+  if state = Grant::QueryCache.current?
+    state.size
+  else
+    0
+  end
+end
+
+# Runs the block with `query_cache_max_entries` set to *size*, then puts the
+# previous value back.
+private def with_query_cache_size(size : Int32, &) : Nil
+  previous = Grant.settings.query_cache_max_entries
+  Grant.settings.query_cache_max_entries = size
+  begin
+    yield
+  ensure
+    Grant.settings.query_cache_max_entries = previous
+  end
+end
+
 describe "query cache" do
   before_each do
     QueryCacheQ05Note.migrator.drop_and_create
@@ -158,29 +179,49 @@ describe "query cache" do
     end.should eq 1
   end
 
-  it "keeps at most query_cache_max_entries and evicts the least recently used" do
-    previous = Grant.settings.query_cache_max_entries
-    Grant.settings.query_cache_max_entries = 3
-    begin
-      Grant.cache do
-        (1..6).each { |rank| QueryCacheQ05Note.where(rank: rank).to_a }
-        Grant::QueryCache.current?.not_nil!.size.should eq 3
-        selects_on_notes { QueryCacheQ05Note.where(rank: 6).to_a }.should eq 0
-        selects_on_notes { QueryCacheQ05Note.where(rank: 1).to_a }.should eq 1
-        Grant::QueryCache.current?.not_nil!.size.should eq 3
+  describe "query_cache_max_entries" do
+    it "keeps at most 3 statements and evicts the least recently used" do
+      with_query_cache_size(3) do
+        Grant.cache do
+          (1..6).each { |rank| QueryCacheQ05Note.where(rank: rank).to_a }
+          cached_statement_count.should eq 3
+          selects_on_notes { QueryCacheQ05Note.where(rank: 6).to_a }.should eq 0
+          selects_on_notes { QueryCacheQ05Note.where(rank: 1).to_a }.should eq 1
+          cached_statement_count.should eq 3
+        end
       end
-    ensure
-      Grant.settings.query_cache_max_entries = previous
     end
-  end
 
-  it "stores nothing when the size is zero" do
-    previous = Grant.settings.query_cache_max_entries
-    Grant.settings.query_cache_max_entries = 0
-    begin
-      selects_on_notes { Grant.cache { 2.times { QueryCacheQ05Note.count } } }.should eq 2
-    ensure
-      Grant.settings.query_cache_max_entries = previous
+    context "at the boundary: 0 and 1" do
+      it "stores nothing when the size is 0" do
+        with_query_cache_size(0) do
+          selects_on_notes { Grant.cache { 2.times { QueryCacheQ05Note.count } } }.should eq 2
+        end
+      end
+
+      it "keeps exactly one statement when the size is 1" do
+        with_query_cache_size(1) do
+          Grant.cache do
+            QueryCacheQ05Note.where(rank: 1).to_a
+            selects_on_notes { QueryCacheQ05Note.where(rank: 1).to_a }.should eq 0
+            cached_statement_count.should eq 1
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: one statement more than the size" do
+      it "evicts the oldest statement when a second one arrives at a size of 1" do
+        with_query_cache_size(1) do
+          Grant.cache do
+            QueryCacheQ05Note.where(rank: 1).to_a
+            QueryCacheQ05Note.where(rank: 2).to_a
+            cached_statement_count.should eq 1
+            cached_statement_count.should_not eq 2
+            selects_on_notes { QueryCacheQ05Note.where(rank: 1).to_a }.should eq 1
+          end
+        end
+      end
     end
   end
 
