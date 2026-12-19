@@ -95,11 +95,11 @@ module Grant::SQLiteEngine
     # Every default follows upstream C SQLite 3.51.0 on every platform,
     # macOS included; Apple's libsqlite3 build options are not the reference (#270).
     # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h: 2,000 KiB of pages.
-    DEFAULT_CACHE_SIZE = -2_000_i64
+    DEFAULT_CACHE_SIZE = -2_000
     # sqlite3PcacheOpen in upstream pcache.c sets szSpill = 1, so the cache
     # spills as soon as pcache1 refuses a page; PRAGMA cache_spill then
     # reads the cache size in pages (483 at 4,096-byte pages).
-    DEFAULT_CACHE_SPILL_PAGES = 1_i64
+    DEFAULT_CACHE_SPILL_PAGES = 1
     # SQLITE_DEFAULT_CKPTFULLFSYNC is not set in upstream's build.
     DEFAULT_CHECKPOINT_FULLFSYNC = false
 
@@ -170,12 +170,12 @@ module Grant::SQLiteEngine
     # PRAGMA cache_size: pages when positive, KiB when negative. In a
     # rollback-journal transaction it sets when changed pages spill to the
     # database file (`#spill_threshold`).
-    getter cache_size : Int64 = DEFAULT_CACHE_SIZE
+    getter cache_size : Int32 = DEFAULT_CACHE_SIZE
     getter? has_explicit_cache_size = false
     # PRAGMA cache_spill: pcache's szSpill, the pages the cache may hold
     # before a fetch spills (`#cache_spill_size=`), and whether spills happen
     # at all (SQLITE_CacheSpill, PAGER_CACHESPILL).
-    getter cache_spill_pages : Int64 = DEFAULT_CACHE_SPILL_PAGES
+    getter cache_spill_pages : Int32 = DEFAULT_CACHE_SPILL_PAGES
     property? cache_spill_allowed = true
     # The busy handler of the statement running now (C keeps one per
     # connection, its count reset as each statement starts): a cache spill
@@ -282,15 +282,16 @@ module Grant::SQLiteEngine
       end
     end
 
+    # collar: none, Pager.open_read_write calls this instance method on the newly opened pager. Its cache_pages cases are in cache_width_spec.cr and its page size cases in database_header_limits_spec.cr.
     protected def attach_writer(@file_system : FileSystem, @path : String, @file : DatabaseFile, @new_page_size : Int32,
                                 @new_text_encoding : TextEncoding, cache_pages : Int32?) : Nil
       page_size = @page_size > 0 ? @page_size : @new_page_size
       @cache_pages = cache_pages || Math.max(16, Limits::DEFAULT_CACHE_KIBIBYTES * 1024 // page_size)
-      @cache_size = cache_pages.to_i64 if cache_pages
+      self.cache_size = cache_pages if cache_pages
     end
 
     # PRAGMA cache_size N.
-    def cache_size=(@cache_size : Int64) : Int64
+    def cache_size=(@cache_size : Int32) : Int32
       @has_explicit_cache_size = true
       @cache_size
     end
@@ -298,7 +299,7 @@ module Grant::SQLiteEngine
     # PRAGMA cache_spill N (sqlite3PcacheSetSpillsize): N pages, or with a
     # negative N that many KiB of pages at the current page size; 0 keeps
     # the size there is.
-    def cache_spill_size=(size : Int64) : Int64
+    def cache_spill_size=(size : Int32) : Int32
       unless size == 0
         @cache_spill_pages = size < 0 ? Pager.cache_page_count(size, current_page_size) : size
       end
@@ -308,8 +309,8 @@ module Grant::SQLiteEngine
     # PRAGMA cache_spill as C reads it (sqlite3BtreeSetSpillSize(pBt, 0)):
     # the larger of the cache size and szSpill in pages, or 0 while spills
     # are off.
-    def cache_spill_report : Int64
-      return 0_i64 unless @cache_spill_allowed
+    def cache_spill_report : Int32
+      return 0 unless @cache_spill_allowed
       Math.max(cache_page_limit, @cache_spill_pages)
     end
 
@@ -325,8 +326,16 @@ module Grant::SQLiteEngine
       Math.min(-1024_i64 * size // (page_size + C_PAGE_EXTRA), 1_000_000_000_i64)
     end
 
+    # Converts a signed PRAGMA setting to pages. Only the negative KiB
+    # product needs the wide arithmetic above. The billion-page cap fits
+    # in the same C int as a positive page count.
+    def self.cache_page_count(size : Int32, page_size : UInt32) : Int32
+      return size if size >= 0
+      cache_page_count(size.to_i64, page_size).to_i32
+    end
+
     # pcache1's nMax: the pages the cache keeps at the current cache_size.
-    private def cache_page_limit : Int64
+    private def cache_page_limit : Int32
       Pager.cache_page_count(@cache_size, current_page_size)
     end
 
@@ -363,8 +372,10 @@ module Grant::SQLiteEngine
     # pcache1's n90pct: once this many pages are pinned (changed and not
     # yet written, or held by a cursor), the next page C fetches into its
     # cache asks for a spill (sqlite3PcacheFetch, pcache1FetchStage2).
-    def spill_threshold : Int64
-      cache_page_limit * 9 // 10
+    def spill_threshold : UInt32
+      # Subtract the rounded-up tenth to avoid overflowing at Int32::MAX.
+      pages = cache_page_limit.to_u32
+      pages - pages // 10 - (pages % 10 == 0 ? 0_u32 : 1_u32)
     end
 
     # Starts the busy handler of a new statement with the current
