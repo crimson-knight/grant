@@ -1271,7 +1271,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/session.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 14
     },
     "src/grant/sqlite_engine/query/statements/analyze_plan.cr": {
       "library/public-method-has-spec": 1
@@ -1324,7 +1324,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/statements/trigger_program.cr": {
-      "library/public-method-has-spec": 18
+      "library/public-method-has-spec": 17
     },
     "src/grant/sqlite_engine/query/statements/trigger_schema.cr": {
       "library/public-method-has-spec": 3
