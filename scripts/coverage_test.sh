@@ -43,6 +43,7 @@ if [ "$1" = --merge ]; then
   echo "merge $*" >> "$STUB_LOG"
   exit 0
 fi
+echo "include $1" >> "$STUB_LOG"
 shift
 out="$1" binary="$2"
 name="$(basename "$binary")"
@@ -117,6 +118,18 @@ expect_output "the build gets one entry file that requires each spec from the ou
 if grep -n '^entry: ' "$STUB_LOG" | tail -1 | grep -qF "require \"../spec/two_spec.cr\""; then passes=$((passes + 1)); else list_of_failures+=("the entry file requires spec/two_spec.cr last"); fi
 if grep '^build ' "$STUB_LOG" | grep -q '_spec\.cr'; then list_of_failures+=("no spec file is passed to the build as an argument"); else passes=$((passes + 1)); fi
 
+expect_output "kcov counts the canonical src folder" "include --include-path=$project/src"
+ln -s "$project" "$scratch/project-link"
+: > "$STUB_LOG"
+if (cd "$scratch/project-link" && env "STUB_GROUP_JSON_1=$half" scripts/coverage.sh > "$scratch/out" 2>&1) \
+  && grep -qxF "include --include-path=$project/src" "$STUB_LOG"; then
+  passes=$((passes + 1))
+else
+  list_of_failures+=("a checkout reached through a symlink counts its canonical src folder")
+fi
+rm "$scratch/project-link"
+expect "an empty spec file argument fails" 64 "STUB_GROUP_JSON_1=$half" -- ""
+expect_no_build "an empty spec file argument builds nothing"
 expect "named spec files are the only ones measured" 0 "STUB_GROUP_JSON_1=$half" -- spec/two_spec.cr
 expect_output "a named spec file is required" "entry: require \"../spec/two_spec.cr\""
 if grep -qF "one_spec.cr" "$STUB_LOG"; then list_of_failures+=("an unnamed spec file stays out"); else passes=$((passes + 1)); fi

@@ -291,6 +291,8 @@ module CoverageReport
       check.call("a floor of 100.0 is missed by 99.99", !CoverageReport.meets_floor?(99.99, 100.0))
       check.call("the supported floor cuts down, never up", CoverageReport.floor_for(54.38) == 54.3)
       check.call("printed percentages cut down, never up", CoverageReport.hundredths(94.299) == 94.29)
+      check.call("no coverage prints as 0.0", CoverageReport.hundredths(0.0) == 0.0)
+      check.call("full coverage prints as 100.0", CoverageReport.hundredths(100.0) == 100.0)
 
       # The floor file.
       check.call("the smallest floor 0.0 is read", CoverageReport.read_floor("0.0\n") == 0.0)
