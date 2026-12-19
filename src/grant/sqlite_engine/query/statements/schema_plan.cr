@@ -31,6 +31,7 @@ module Grant::SQLiteEngine::Query
           return if statement.if_exists
           raise SQLError.new("no such #{statement.kind.to_s.downcase}: #{schema.value}.#{statement.name.value}")
         end
+        prepare_foreign_keys(@session)
       when SQL::AlterTable
         if (schema = statement.schema) && !@session.schema?(schema.value)
           raise SQLError.new("no such table: #{schema.value}.#{statement.table.value}")
@@ -81,6 +82,15 @@ module Grant::SQLiteEngine::Query
     # DROP ... IF EXISTS naming a schema the connection lacks.
     @drops_nothing = false
 
+    # Prepares the implicit DELETE's actions even when the table is empty.
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+      statement = @statement
+      return unless statement.is_a?(SQL::Drop) && statement.kind.table?
+      if table = @session.write_table(statement.name.value, statement.schema.try(&.value))
+        preparation.delete(table, dropping: true)
+      end
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       return [] of Array(Value) if @drops_nothing
       return [] of Array(Value) if changes_nothing?
@@ -88,6 +98,7 @@ module Grant::SQLiteEngine::Query
       # sqlite3FkDropTable codes a DELETE first, which sets changes().
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
+      prepare_foreign_keys(@session) if counts
       @session.run_write(list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement

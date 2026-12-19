@@ -1271,6 +1271,25 @@ module Grant::SQLiteEngine::Query
       new(run, rule, parent, positions, Key::Index, index)
     end
 
+    # Returns the first generated child column in fkActionTrigger's SET
+    # order. The parent index can put the referenced columns in a different
+    # order than the REFERENCES clause.
+    def generated_target(child : WriteTable) : String?
+      return unless child.has_generated_columns?
+      positions = if index = @index
+                    index.list_of_key_positions
+                  elsif @key.primary_key?
+                    @parent.layout.list_of_primary_key_positions
+                  else
+                    @list_of_parent_positions
+                  end
+      positions.each do |position|
+        column = child.list_of_columns[@rule.list_of_child_positions[rule_offset(position)]]
+        return column.column_name if column.generated?
+      end
+      nil
+    end
+
     # Child values (in the rule's order) mapped to the parent key order.
     private def key_values(values : Array(Value)) : Array(Value)
       info = @parent.table_info

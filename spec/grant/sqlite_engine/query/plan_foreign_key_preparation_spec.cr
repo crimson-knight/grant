@@ -98,6 +98,80 @@ describe Grant::SQLiteEngine::Query::ForeignKeyCheck do
   end
 end
 
+describe Grant::SQLiteEngine::Query::SchemaPlan do
+  describe ".new" do
+    it "prepares the implicit delete for an ordinary child" do
+      session = PlanForeignKeyPreparationFixture.session
+      session.prepare("CREATE TABLE pp(a PRIMARY KEY)").step
+      session.prepare("CREATE TABLE cc(x REFERENCES pp ON DELETE SET NULL)").step
+      session.prepare("DROP TABLE pp").should_not be_nil
+    end
+
+    context "at the boundary: DELETE CASCADE on a generated key" do
+      it "prepares a child deletion" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("CREATE TABLE pp(a PRIMARY KEY)").step
+        session.prepare("CREATE TABLE cc(x, g AS (x) REFERENCES pp ON DELETE CASCADE)").step
+        session.prepare("DROP TABLE pp").should_not be_nil
+      end
+    end
+
+    context "just past the boundary: SET NULL on a generated key" do
+      it "rejects the child assignment" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("CREATE TABLE pp(a PRIMARY KEY)").step
+        session.prepare("CREATE TABLE cc(x, g AS (x) REFERENCES pp ON DELETE SET NULL)").step
+        expect_raises(Grant::SQLiteEngine::SQLError, %(cannot UPDATE generated column "g")) do
+          session.prepare("DROP TABLE pp")
+        end
+      end
+    end
+  end
+
+  describe "#prepare_foreign_keys_with" do
+    it "records the generated target on a plan compiled with enforcement off" do
+      session = PlanForeignKeyPreparationFixture.session
+      session.prepare("CREATE TABLE pp(a PRIMARY KEY)").step
+      session.prepare("CREATE TABLE cc(x, g AS (x) REFERENCES pp ON DELETE SET NULL)").step
+      session.prepare("PRAGMA foreign_keys = OFF").step
+      sql = "DROP TABLE pp"
+      statement = Grant::SQLiteEngine::SQL::Parser.parse(sql)
+      raise "expected DROP" unless statement.is_a?(Grant::SQLiteEngine::SQL::Drop)
+      plan = Grant::SQLiteEngine::Query::SchemaPlan.new(session, statement, sql)
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      plan.prepare_foreign_keys_with(preparation)
+      preparation.list_of_messages.should eq([%(cannot UPDATE generated column "g")])
+    end
+
+    context "at the boundary: a DROP with a malformed key" do
+      it "skips an unusable action" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("CREATE TABLE pp(a PRIMARY KEY)").step
+        session.prepare("CREATE TABLE cc(x, g AS (x) REFERENCES pp(missing) ON DELETE SET NULL)").step
+        sql = "DROP TABLE pp"
+        statement = Grant::SQLiteEngine::SQL::Parser.parse(sql)
+        raise "expected DROP" unless statement.is_a?(Grant::SQLiteEngine::SQL::Drop)
+        plan = Grant::SQLiteEngine::Query::SchemaPlan.new(session, statement, sql)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        plan.prepare_foreign_keys_with(preparation)
+        preparation.list_of_messages.should be_empty
+      end
+    end
+
+    context "just past the boundary: the same action with a usable parent key" do
+      it "rechecks a statement when enforcement turns on" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("CREATE TABLE pp(a PRIMARY KEY)").step
+        session.prepare("CREATE TABLE cc(x, g AS (x) REFERENCES pp ON DELETE SET NULL)").step
+        session.prepare("PRAGMA foreign_keys = OFF").step
+        query = session.prepare("DROP TABLE pp")
+        session.prepare("PRAGMA foreign_keys = ON").step
+        expect_raises(Grant::SQLiteEngine::SQLError, %(cannot UPDATE generated column "g")) { query.step }
+      end
+    end
+  end
+end
+
 describe Grant::SQLiteEngine::Query::Session do
   describe "#list_of_child_tables" do
     context "at the boundary: one local child" do
@@ -163,6 +237,20 @@ describe Grant::SQLiteEngine::Query::Session do
   end
 
   describe "#prepare" do
+    it "rejects assignment to an empty child's generated column while preparing the parent statement" do
+      session = PlanForeignKeyPreparationFixture.session
+      session.prepare("CREATE TABLE source(k PRIMARY KEY, other)").step
+      session.prepare("CREATE TABLE target(a, g AS (a) REFERENCES source(k) ON DELETE SET NULL ON UPDATE CASCADE)").step
+      session.prepare("UPDATE source SET other = 1").should_not be_nil
+      ["UPDATE source SET k = 2 WHERE 0", "DELETE FROM source WHERE 0", "DROP TABLE source"].each do |sql|
+        expect_raises(Grant::SQLiteEngine::SQLError, %(cannot UPDATE generated column "g")) do
+          session.prepare(sql)
+        end
+      end
+      session.prepare("PRAGMA foreign_keys = OFF").step
+      session.prepare("DELETE FROM source WHERE 0").should_not be_nil
+    end
+
     it "resolves foreign keys in the child's schema before stepping a statement or a check" do
       session = PlanForeignKeyPreparationFixture.session
       session.prepare("CREATE TEMP TABLE t(x REFERENCES p(a))").step
@@ -200,6 +288,44 @@ describe Grant::SQLiteEngine::Query::Session do
 end
 
 describe Grant::SQLiteEngine::Query::ParentLookup do
+  describe "#generated_target" do
+    context "at the boundary: the second target is generated" do
+      it "reports the declared name" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("CREATE TABLE pp(a, b, UNIQUE(a, b))").step
+        session.prepare("CREATE TABLE cc(x, y, Gen AS (y), FOREIGN KEY(x, Gen) REFERENCES pp(a, b))").step
+        child = session.write_table("cc") || raise "missing cc"
+        run = Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)
+        lookup = run.parent_lookup(child.list_of_foreign_keys.first, child) || raise "missing pp"
+        lookup.generated_target(child).should eq("Gen")
+      end
+    end
+
+    context "just past the boundary: a generated column beside the key" do
+      it "returns nil for an ordinary target" do
+        session = PlanForeignKeyPreparationFixture.session
+        session.prepare("CREATE TABLE t(a REFERENCES p, g AS (a))").step
+        child = session.write_table("t") || raise "missing t"
+        run = Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)
+        lookup = run.parent_lookup(child.list_of_foreign_keys.first, child) || raise "missing p"
+        lookup.generated_target(child).should be_nil
+      end
+    end
+
+    it "finds the generated assignment in index order and skips a writable column" do
+      session = PlanForeignKeyPreparationFixture.session
+      session.prepare("CREATE TABLE parent(a, b, PRIMARY KEY(b, a)) WITHOUT ROWID").step
+      session.prepare("CREATE TABLE child(x, y, ga AS (x), gb AS (y), FOREIGN KEY(ga, gb) REFERENCES parent(a, b))").step
+      child = session.write_table("child") || raise "missing child"
+      run = Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)
+      lookup = run.parent_lookup(child.list_of_foreign_keys.first, child) || raise "missing parent"
+      lookup.generated_target(child).should eq("gb")
+      ordinary = session.write_table("k") || raise "missing k"
+      writable = run.parent_lookup(ordinary.list_of_foreign_keys.first, ordinary) || raise "missing p"
+      writable.generated_target(ordinary).should be_nil
+    end
+  end
+
   describe ".for_child" do
     context "at the boundary: a declared local key" do
       it "finds the main parent" do

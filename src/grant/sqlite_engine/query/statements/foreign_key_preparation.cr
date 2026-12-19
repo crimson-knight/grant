@@ -15,7 +15,7 @@ module Grant::SQLiteEngine::Query
 
     # The action programs already coded for this statement: C codes each
     # once (getRowTrigger), so a cycle of CASCADE keys ends.
-    @coded : Set({String, String, Array(Int32), Bool})
+    @coded : Set({ForeignKeyRule, Bool})
 
     # Raises C's error for the foreign key work the block records, when
     # PRAGMA foreign_keys is on. The preparation is a trigger body's when
@@ -32,7 +32,7 @@ module Grant::SQLiteEngine::Query
     # INSERT skips its parent side; *coded* is shared with the programs an
     # action codes.
     def initialize(@session : Session, @in_trigger : Bool,
-                   @coded = Set({String, String, Array(Int32), Bool}).new)
+                   @coded : Set({ForeignKeyRule, Bool}) = Set({ForeignKeyRule, Bool}).new)
       @run = WriteRun.new(@session, [] of Value)
     end
 
@@ -73,10 +73,13 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3GenerateRowDelete: the old-row column mask, the check of the
     # old row, then the ON DELETE actions.
-    def delete(table : WriteTable) : Nil
-      old_row_mask(table) unless table.list_of_foreign_keys.empty? && referencing(table).empty?
-      record(check_row(table, nil))
-      actions(table, nil)
+    # The implicit DELETE of a DROP still prepares actions for usable keys.
+    def delete(table : WriteTable, dropping : Bool = false) : Nil
+      unless dropping
+        old_row_mask(table) unless table.list_of_foreign_keys.empty? && referencing(table).empty?
+        record(check_row(table, nil))
+      end
+      actions(table, nil, dropping)
     end
 
     # fkParentIsModified: whether *list_of_changed* assigns a column the
@@ -135,28 +138,40 @@ module Grant::SQLiteEngine::Query
     # sqlite3FkActions: every key naming *table* whose action codes a
     # program (fkActionTrigger) locates its parent key; the program's own
     # UPDATE or DELETE of the child is then prepared like a trigger step.
-    private def actions(table : WriteTable, list_of_changed : Array(Int32)?) : Nil
+    private def actions(table : WriteTable, list_of_changed : Array(Int32)?, dropping : Bool = false) : Nil
       referencing(table).each do |child, rule|
         next unless ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
         action = list_of_changed ? rule.on_update : rule.on_delete
         next if action == "NO ACTION" || (action == "RESTRICT" && @session.defer_foreign_keys?)
-        if message = locate(rule, table)
-          record(message)
+        lookup = begin
+          ParentLookup.locate(@run, rule, table)
+        rescue error : ForeignKeyMismatch
+          record(error.message) unless dropping
           next
         end
         next if action == "RESTRICT"
-        key = {rule.child_table.downcase, rule.parent_table.downcase, rule.list_of_child_positions, !list_of_changed.nil?}
-        next if @coded.includes?(key)
-        @coded << key
-        program = ForeignKeyPreparation.new(@session, true, @coded)
-        if list_of_changed.nil? && action == "CASCADE"
-          program.delete(child)
-        else
-          program.update(child, rule.list_of_child_positions, codes_replace: false)
-        end
-        nested = program.list_of_messages.last?
-        record(nested) if @list_of_messages.empty?
+        prepare_action(child, rule, lookup, action, !list_of_changed.nil?)
       end
+    end
+
+    # fkActionTrigger codes a child DELETE for ON DELETE CASCADE. The
+    # other writing actions build a SET list, checked by sqlite3Update
+    # before any rows or further foreign keys are examined.
+    private def prepare_action(child : WriteTable, rule : ForeignKeyRule, lookup : ParentLookup,
+                               action : String, on_update : Bool) : Nil
+      # Two keys on the same columns can have different actions.
+      key = {rule, on_update}
+      return if @coded.includes?(key)
+      @coded << key
+      program = ForeignKeyPreparation.new(@session, true, @coded)
+      if !on_update && action == "CASCADE"
+        program.delete(child)
+      elsif column = lookup.generated_target(child)
+        program.list_of_messages << %(cannot UPDATE generated column "#{column}")
+      else
+        program.update(child, rule.list_of_child_positions, codes_replace: false)
+      end
+      record(program.list_of_messages.last?) if @list_of_messages.empty?
     end
 
     # The foreign keys naming *table*, with their child tables, in C's
