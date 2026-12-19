@@ -4,11 +4,24 @@ require "./pool_spec_support"
 # standing in for a database that goes down and comes back. While a gate is
 # set, every probe blocks until the example sends on it.
 class C02FlakyAdapter < Grant::Adapter::Sqlite
-  property? failing : Bool = false
+  @failing = Atomic(Bool).new(false)
   property probe_gate : Channel(Nil)? = nil
-  getter probes : Int32 = 0
+  @probes : Int32 = 0
   @probe_mutex = Mutex.new
   @probe_threads = [] of Thread
+
+  def failing? : Bool
+    @failing.get
+  end
+
+  def failing=(value : Bool) : Bool
+    @failing.set(value)
+    value
+  end
+
+  def probes : Int32
+    @probe_mutex.synchronize { @probes }
+  end
 
   def probe_threads : Array(Thread)
     @probe_mutex.synchronize { @probe_threads.dup }
@@ -218,6 +231,35 @@ describe Grant::HealthMonitor do
       adapter.probes.should be >= 12
       {% if flag?(:preview_mt) && !flag?(:execution_context) %}
         adapter.probe_threads.uniq.size.should eq 1
+      {% end %}
+    end
+
+    it "places background timer fibers on worker threads rather than the main thread under -Dpreview_mt" do
+      Grant::HealthMonitor.test_mode = false
+      main_thread = Thread.current
+      adapters = Array(C02FlakyAdapter).new(16) { |i| C02FlakyAdapter.new("c02_flaky_mt_#{i}:writing", "sqlite3::memory:") }
+      monitors = adapters.map { |adapter| Grant::HealthMonitor.new(adapter, flaky_spec(health_check_interval: 5.milliseconds)) }
+
+      begin
+        monitors.each(&.start)
+        wait_until(10.seconds) { adapters.all? { |adapter| adapter.probe_threads.size >= 2 } }
+      ensure
+        monitors.each(&.stop)
+        wait_until(10.seconds) { monitors.none?(&.monitoring?) }
+      end
+
+      adapters.each(&.probe_threads.size.should(be >= 2))
+      monitors.each(&.monitoring?.should(be_false))
+      {% if flag?(:preview_mt) && !flag?(:execution_context) %}
+        expected_workers = ENV["CRYSTAL_WORKERS"]?.presence.try(&.to_i?) || 4
+        adapters.each do |adapter|
+          threads = adapter.probe_threads.uniq
+          threads.size.should eq 1
+          threads.should_not contain(main_thread) if expected_workers > 1
+        end
+        if expected_workers > 2
+          adapters.flat_map(&.probe_threads).uniq.size.should be > 1
+        end
       {% end %}
     end
 
