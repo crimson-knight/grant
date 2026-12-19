@@ -1,5 +1,16 @@
 require "../spec_helper"
 
+# A connection spec for the SQLite file pool.db, with the given pool options.
+private def pool_spec(url : String = "sqlite3:./pool.db", **options) : Grant::ConnectionRegistry::ConnectionSpec
+  Grant::ConnectionRegistry::ConnectionSpec.new(
+    **options, database: "test", adapter_class: Grant::Adapter::Sqlite, role: :primary, url: url)
+end
+
+# An in-memory SQLite adapter named *name*, for a replica entry.
+private def replica_adapter(name : String) : Grant::Adapter::Sqlite
+  Grant::Adapter::Sqlite.new(name: name, url: "sqlite3::memory:")
+end
+
 # Test models outside of describe blocks to avoid compilation errors
 class TestMultiDbModel < Grant::Base
   connects_to database: "test"
@@ -195,6 +206,30 @@ describe "Multi-Database Unit Tests" do
       end
     end
 
+    describe "replica weight" do
+      it "keeps a typical weight of 3" do
+        Grant::ReplicaEntry.new(replica_adapter("replica_weight_three"), weight: 3).weight.should eq(3)
+      end
+
+      context "at the boundary: 1 and Int32::MAX" do
+        it "keeps both" do
+          {1, Int32::MAX}.each do |given|
+            Grant::ReplicaEntry.new(replica_adapter("replica_weight_edges"), weight: given).weight.should eq(given)
+          end
+        end
+      end
+
+      context "just past the boundary: 0, -5 and Int32::MIN, raised to 1" do
+        it "raises each to 1" do
+          {0, -5, Int32::MIN}.each do |given|
+            entry = Grant::ReplicaEntry.new(replica_adapter("replica_weight_low"), weight: given)
+            entry.weight.should_not eq(given)
+            entry.weight.should eq(1)
+          end
+        end
+      end
+    end
+
     it "least connections strategy tracks connections" do
       strategy = Grant::LeastConnectionsStrategy.new
 
@@ -276,6 +311,181 @@ describe "Multi-Database Unit Tests" do
       status[0][:database].should eq("health_test")
       status[0][:role].should eq(:primary)
       status[0][:healthy].should be_true
+    end
+  end
+end
+
+describe Grant::WeightedStrategy do
+  describe "#pick" do
+    it "sends two reads to a replica of weight 2 for each one to a replica of weight 1" do
+      light = Grant::ReplicaEntry.new(replica_adapter("pick_light"), weight: 1)
+      heavy = Grant::ReplicaEntry.new(replica_adapter("pick_heavy"), weight: 2)
+      strategy = Grant::WeightedStrategy.new
+      picks = Array.new(6) { strategy.pick([light, heavy]).try(&.key) }
+      picks.count("pick_light").should eq(2)
+      picks.count("pick_heavy").should eq(4)
+    end
+
+    context "at the boundary: one replica, and two replicas of weight Int32::MAX" do
+      it "always picks the only replica" do
+        only = Grant::ReplicaEntry.new(replica_adapter("pick_only"))
+        strategy = Grant::WeightedStrategy.new
+        Array.new(3) { strategy.pick([only]).try(&.key) }.should eq(["pick_only", "pick_only", "pick_only"])
+      end
+
+      it "chooses between two replicas of weight Int32::MAX without overflowing, at the slot where one ends" do
+        first = Grant::ReplicaEntry.new(replica_adapter("pick_max_a"), weight: Int32::MAX)
+        second = Grant::ReplicaEntry.new(replica_adapter("pick_max_b"), weight: Int32::MAX)
+        strategy = Grant::WeightedStrategy.new
+
+        strategy.pick([first, second]).try(&.key).should eq("pick_max_a")
+        # Slot Int32::MAX - 1 is the first replica's last; slot Int32::MAX is the second's first.
+        strategy.@cursor.set(Int32::MAX.to_i64 - 2)
+        strategy.pick([first, second]).try(&.key).should eq("pick_max_a")
+        strategy.pick([first, second]).try(&.key).should eq("pick_max_b")
+      end
+    end
+
+    context "just past the boundary: no replicas, and a replica of weight 0" do
+      it "picks nothing from an empty list" do
+        Grant::WeightedStrategy.new.pick([] of Grant::ReplicaEntry).should be_nil
+      end
+
+      it "sends a replica of weight 0 the reads of weight 1" do
+        light = Grant::ReplicaEntry.new(replica_adapter("pick_zero"), weight: 0)
+        heavy = Grant::ReplicaEntry.new(replica_adapter("pick_two"), weight: 2)
+        strategy = Grant::WeightedStrategy.new
+        picks = Array.new(6) { strategy.pick([light, heavy]).try(&.key) }
+        picks.count("pick_zero").should eq(2)
+        picks.count("pick_two").should eq(4)
+      end
+    end
+  end
+end
+
+describe Grant::ConnectionRegistry::ConnectionSpec do
+  describe "#pool_size=" do
+    it "writes a typical pool of 10 into the URL" do
+      URI.parse(pool_spec(pool_size: 10).build_pool_url).query_params["max_pool_size"].should eq("10")
+    end
+
+    context "at the boundary: 1 and Int32::MAX" do
+      it "writes both as given, from the constructor and from the setter" do
+        {1, Int32::MAX}.each do |size|
+          URI.parse(pool_spec(pool_size: size).build_pool_url).query_params["max_pool_size"].should eq(size.to_s)
+          spec = pool_spec
+          spec.pool_size = size
+          spec.pool_size.should eq(size)
+        end
+      end
+    end
+
+    context "just past the boundary: 0, -1 and Int32::MIN" do
+      it "refuses each with its value in the message" do
+        {0, -1, Int32::MIN}.each do |size|
+          expect_raises(ArgumentError, /\Apool_size must be at least 1 \(got #{size}\)\z/) { pool_spec(pool_size: size) }
+        end
+      end
+
+      it "keeps the pool size set before when an assignment is refused" do
+        spec = pool_spec(pool_size: 4)
+        expect_raises(ArgumentError, /\Apool_size must be at least 1 \(got 0\)\z/) { spec.pool_size = 0 }
+        spec.pool_size.should eq(4)
+        URI.parse(spec.build_pool_url).query_params["max_pool_size"].should eq("4")
+      end
+    end
+  end
+
+  describe "#initial_pool_size=" do
+    it "writes a typical 2 connections opened up front into the URL" do
+      URI.parse(pool_spec(pool_size: 10, initial_pool_size: 2).build_pool_url).query_params["initial_pool_size"].should eq("2")
+    end
+
+    context "at the boundary: 0 and the pool size" do
+      it "writes an initial pool of 0 and one equal to the pool size as given" do
+        URI.parse(pool_spec(pool_size: 3, initial_pool_size: 0).build_pool_url).query_params["initial_pool_size"].should eq("0")
+        URI.parse(pool_spec(pool_size: 3, initial_pool_size: 3).build_pool_url).query_params["initial_pool_size"].should eq("3")
+      end
+    end
+
+    context "just past the boundary: -1, Int32::MIN, and one above the pool size" do
+      it "refuses a negative initial pool with its value in the message, keeping the count set before" do
+        {-1, Int32::MIN}.each do |size|
+          expect_raises(ArgumentError, /\Ainitial_pool_size must not be negative \(got #{size}\)\z/) { pool_spec(initial_pool_size: size) }
+        end
+        spec = pool_spec(initial_pool_size: 2)
+        expect_raises(ArgumentError, /\Ainitial_pool_size must not be negative \(got -1\)\z/) { spec.initial_pool_size = -1 }
+        spec.initial_pool_size.should eq(2)
+      end
+
+      it "cuts an initial pool one above the pool size down to it in the URL, keeping the setting as given" do
+        one_past = pool_spec(pool_size: 3, initial_pool_size: 4)
+        written = URI.parse(one_past.build_pool_url).query_params["initial_pool_size"]
+        written.should_not eq("4")
+        written.should eq("3")
+        one_past.initial_pool_size.should eq(4)
+      end
+    end
+  end
+
+  describe "#statement_limit=" do
+    it "leaves the statement cache on for the default limit of 1000" do
+      pool_spec.statement_limit.should eq(1000)
+      URI.parse(pool_spec.build_pool_url).query_params["prepared_statements_cache"]?.should be_nil
+    end
+
+    context "at the boundary: 0, 1 and Int32::MAX" do
+      it "turns the statement cache off at 0 and leaves it on from 1" do
+        {0 => "false", 1 => nil, Int32::MAX => nil}.each do |limit, cache|
+          URI.parse(pool_spec(statement_limit: limit).build_pool_url).query_params["prepared_statements_cache"]?.should eq(cache)
+        end
+      end
+    end
+
+    context "just past the boundary: -1 and Int32::MIN" do
+      it "refuses each with its value in the message" do
+        {-1, Int32::MIN}.each do |limit|
+          expect_raises(ArgumentError, /\Astatement_limit must not be negative \(got #{limit}\)\z/) { pool_spec(statement_limit: limit) }
+        end
+      end
+
+      it "keeps the limit set before when an assignment is refused" do
+        spec = pool_spec(statement_limit: 0)
+        expect_raises(ArgumentError, /\Astatement_limit must not be negative \(got -1\)\z/) { spec.statement_limit = -1 }
+        spec.statement_limit.should eq(0)
+        URI.parse(spec.build_pool_url).query_params["prepared_statements_cache"]?.should eq("false")
+      end
+    end
+  end
+
+  describe "#build_pool_url" do
+    it "writes Grant's default pool of 25 when neither the caller nor the URL gives one" do
+      URI.parse(pool_spec.build_pool_url).query_params["max_pool_size"].should eq("25")
+    end
+
+    context "at the boundary: a URL size of 0 or 1, and an in-memory SQLite database" do
+      it "keeps a whole number the URL writes, 0 included, since the URL is crystal-db's own" do
+        {"0", "1"}.each do |written|
+          URI.parse(pool_spec(url: "sqlite3:./pool.db?max_pool_size=#{written}").build_pool_url).query_params["max_pool_size"].should eq(written)
+        end
+      end
+
+      it "gives an in-memory SQLite database a pool of exactly one connection" do
+        params = URI.parse(pool_spec(url: "sqlite3::memory:", pool_size: 10, initial_pool_size: 5, max_idle_pool_size: 5).build_pool_url).query_params
+        params["max_pool_size"].should eq("1")
+        params["initial_pool_size"].should eq("1")
+        params["max_idle_pool_size"].should eq("1")
+      end
+    end
+
+    context "just past the boundary: a URL size that is not a whole number" do
+      it "falls back to the default of 25 for abc, 2.5 and empty text" do
+        {"abc", "2.5", ""}.each do |written|
+          chosen = URI.parse(pool_spec(url: "sqlite3:./pool.db?max_pool_size=#{written}").build_pool_url).query_params["max_pool_size"]
+          chosen.should_not eq(written)
+          chosen.should eq("25")
+        end
+      end
     end
   end
 end

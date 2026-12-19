@@ -66,6 +66,18 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | `max_depth:` of `with_recursive` (`Int32`; default 1000) | 1 (anchor rows only) | `Int32::MAX` | 0, -1, `Int32::MIN` | `ArgumentError`, `/\Awith_recursive: max_depth must be positive\z/`; the relation it was called on keeps no CTE | `src/grant/query/from_and_with.cr:18`, `src/grant/query/from_and_with.cr:42` | `spec/grant/query/cte_spec.cr:194, :200, :208` |
 | CTE name given to `with` / `with_recursive` | one character (`a`); a leading underscore (`_x9`) | unbounded in Grant: the database's identifier limit applies (63 bytes on PostgreSQL) | `""`, `9x`, `a-b`, `a b` | `ArgumentError`, `/\Awith: "…" is not a valid identifier\z/` | `src/grant/query/from_and_with.cr:381-384`, `src/grant/text/text_matching.cr:52` | `spec/grant/query/cte_spec.cr:128, :135` |
 
+### Connection registry and pool
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| `pool_size:` of `establish_connection` / `ConnectionSpec` and `ConnectionSpec#pool_size=` (`Int32`) | 1 | `Int32::MAX`, written to the URL as given | 0, -1, `Int32::MIN` | `ArgumentError`, `/\Apool_size must be at least 1 \(got N\)\z/`; a refused assignment keeps the size set before (#311) | `src/grant/connection_registry.cr:63-67` | `spec/grant/multi_database_unit_spec.cr:373, :384, :390` |
+| `initial_pool_size:` and `ConnectionSpec#initial_pool_size=` (`Int32`) | 0 | the pool size, written as given | -1, `Int32::MIN`; the pool size + 1 | `ArgumentError`, `/\Ainitial_pool_size must not be negative \(got N\)\z/`, keeping the count set before (#311); the pool size + 1 is written as the pool size (clamp), and the setting keeps the given value | `src/grant/connection_registry.cr:72-76`, `src/grant/connection_registry.cr:242` | `spec/grant/multi_database_unit_spec.cr:405, :412, :421` |
+| `max_pool_size` written in the connection URL | `0` (crystal-db's "no cap"; the URL is crystal-db's own) | any whole number | `abc`, `2.5`, empty text | Grant's default pool of 25 | `src/grant/connection_registry.cr:262-271` | `spec/grant/multi_database_unit_spec.cr:467, :482` |
+| Pool of an in-memory SQLite URL (`sqlite3::memory:`) | 1 | 1 | any `pool_size`, `initial_pool_size` or `max_idle_pool_size` | Clamp: every one is written as 1 | `src/grant/connection_registry.cr:235-238` | `spec/grant/multi_database_unit_spec.cr:473` |
+| `statement_limit:` and `ConnectionSpec#statement_limit=` (`Int32`) | 0 (cache off); 1 caches one statement | `Int32::MAX` (default 1000) | -1, `Int32::MIN` | `ArgumentError`, `/\Astatement_limit must not be negative \(got N\)\z/`; nothing is registered and a refused assignment keeps the limit set before (#301) | `src/grant/connection_registry.cr:125-128`, `src/grant/connection_registry.cr:254`, `src/adapter/base.cr:175` | `spec/grant/multi_database_unit_spec.cr:438, :446, :452`, `spec/grant/connection/prepared_statements_spec.cr:52, :61` |
+| `replica_weight:` (`ReplicaEntry` weight, `Int32`) | 1 | `Int32::MAX` | 0, -5, `Int32::MIN` | Clamp: raised to 1 | `src/grant/replica_load_balancer.cr:13` | `spec/grant/multi_database_unit_spec.cr:215, :223` |
+| `WeightedStrategy#pick`: healthy replicas and their summed weights | one replica of weight 1 | two replicas of `Int32::MAX`, summed in `Int64` (#299) | no replicas; a replica of weight 0 | `nil` for no replicas; weight 0 gets the reads of weight 1 | `src/grant/replica_load_balancer.cr:156-169` | `spec/grant/multi_database_unit_spec.cr:330, :336, :350, :354` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine

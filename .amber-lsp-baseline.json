@@ -502,7 +502,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/connection_registry.cr": {
-      "library/public-method-has-spec": 18,
+      "library/public-method-has-spec": 16,
       "library/public-return-type": 7,
       "library/typed-raise": 1
     },
