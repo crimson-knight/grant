@@ -158,7 +158,7 @@ module Grant::CounterCache
 
     # Subtracts *by* (default `1`) from *column*; see `increment_counter`.
     def decrement_counter(column : Symbol | String, id : Grant::Querying::IdValue, by : Int32 = 1, touch : Bool | Symbol | Array(Symbol) = false) : Int64
-      update_counters(id, {column => -by}, touch)
+      update_counters(id, {column => -by.to_i64}, touch)
     end
 
     # The relation counter writes go through: the tenant's rows for a
@@ -211,46 +211,46 @@ module Grant::AssociationOptions
       {% end %}
 
       Grant::CounterCache.register(Grant::CounterCache::Entry.new(
-        {{model_class.id}}.name, {{@type.name.stringify}}, {{association_name.id.stringify}}, {{foreign_key}},
-        {% if counter_column_name %}{{counter_column_name}}{% else %}Grant::CounterCache.default_column({{@type.name.stringify}}){% end %},
-        {{active ? true : false}}))
+        {{ model_class.id }}.name, {{ @type.name.stringify }}, {{ association_name.id.stringify }}, {{ foreign_key }},
+        {% if counter_column_name %}{{ counter_column_name }}{% else %}Grant::CounterCache.default_column({{ @type.name.stringify }}){% end %},
+        {{ active ? true : false }}))
 
       {% if active %}
-        private def _{{association_name.id}}_counter_column : String
-          {% if counter_column_name %}{{counter_column_name}}{% else %}Grant::CounterCache.default_column({{@type.name.stringify}}){% end %}
+        private def _{{ association_name.id }}_counter_column : String
+          {% if counter_column_name %}{{ counter_column_name }}{% else %}Grant::CounterCache.default_column({{ @type.name.stringify }}){% end %}
         end
 
-        private def _{{association_name.id}}_adjust_counter(parent_key, delta : Int64) : Nil
+        private def _{{ association_name.id }}_adjust_counter(parent_key, delta : Int64) : Nil
           return if parent_key.nil?
-          column = _{{association_name.id}}_counter_column
-          {{model_class.id}}.__apply_counter_update(
-            {{model_class.id}}.__counter_write_scope.where({{model_class.id}}.primary_name, :eq, parent_key.as(Grant::Columns::Type)),
+          column = _{{ association_name.id }}_counter_column
+          {{ model_class.id }}.__apply_counter_update(
+            {{ model_class.id }}.__counter_write_scope.where({{ model_class.id }}.primary_name, :eq, parent_key.as(Grant::Columns::Type)),
             {column => delta})
-          if association_loaded?({{association_name.id.stringify}})
-            if parent = get_loaded_association({{association_name.id.stringify}}).as?({{model_class.id}})
-              parent.__counter_adjust_in_memory(column, delta) if parent.read_attribute({{model_class.id}}.primary_name) == parent_key
+          if association_loaded?({{ association_name.id.stringify }})
+            if parent = get_loaded_association({{ association_name.id.stringify }}).as?({{ model_class.id }})
+              parent.__counter_adjust_in_memory(column, delta) if parent.read_attribute({{ model_class.id }}.primary_name) == parent_key
             end
           end
         end
 
         after_create do
-          _{{association_name.id}}_adjust_counter(self.read_attribute({{foreign_key}}), 1_i64)
+          _{{ association_name.id }}_adjust_counter(self.read_attribute({{ foreign_key }}), 1_i64)
         end
 
         # A record destroyed by its parent's `dependent: :destroy` leaves the
         # parent's count alone: the parent is going away.
         after_destroy do
           by_parent = destroyed_by_association
-          unless by_parent && by_parent.foreign_key == {{foreign_key}}
-            _{{association_name.id}}_adjust_counter(self.read_attribute({{foreign_key}}), -1_i64)
+          unless by_parent && by_parent.foreign_key == {{ foreign_key }}
+            _{{ association_name.id }}_adjust_counter(self.read_attribute({{ foreign_key }}), -1_i64)
           end
         end
 
         before_update do
-          if attribute_changed?({{foreign_key}})
-            old_key = attribute_was({{foreign_key}})
-            _{{association_name.id}}_adjust_counter(old_key.as(Grant::Columns::Type), -1_i64) unless old_key.nil?
-            _{{association_name.id}}_adjust_counter(self.read_attribute({{foreign_key}}), 1_i64)
+          if attribute_changed?({{ foreign_key }})
+            old_key = attribute_was({{ foreign_key }})
+            _{{ association_name.id }}_adjust_counter(old_key.as(Grant::Columns::Type), -1_i64) unless old_key.nil?
+            _{{ association_name.id }}_adjust_counter(self.read_attribute({{ foreign_key }}), 1_i64)
           end
         end
       {% end %}
