@@ -103,8 +103,10 @@ module Grant::SQLiteEngine
     # *list_of_entries* pairs each index that holds the row with its entry.
     # The index entries go in before the row, as sqlite3CompleteInsertion
     # codes OP_IdxInsert ahead of OP_Insert, so pages a split needs come
-    # from the freelist (or the end of the file) in C's order.
-    def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+    # from the freelist (or the end of the file) in C's order. For WITHOUT ROWID,
+    # *primary_slot* counts the secondary entries preceding the primary key.
+    def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)}),
+                  *, primary_slot : UInt32 = 0_u32) : Nil
       writer = btree_writer
       if rowid
         list_of_entries.each do |index, entry|
@@ -121,11 +123,21 @@ module Grant::SQLiteEngine
         writer.table_insert(layout.entry.root_page, rowid, record)
       else
         comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
-        writer.index_insert(layout.entry.root_page, layout.list_of_stored_positions.map { |position| row[position] }, comparator)
-        list_of_entries.each do |index, entry|
-          writer.index_insert(index.entry.root_page, entry, index.comparator)
+        write_in_index_order(writer, list_of_entries, primary_slot) do
+          writer.index_insert(layout.entry.root_page, layout.list_of_stored_positions.map { |position| row[position] }, comparator)
         end
       end
+    end
+
+    # sqlite3CompleteInsertion emits one IdxInsert per participating
+    # index, including the table itself for WITHOUT ROWID.
+    private def write_in_index_order(writer : BTreeWriter, list_of_entries : Array({IndexLayout, Array(Value)}),
+                                     primary_slot : UInt32, & : ->) : Nil
+      list_of_entries.each_with_index do |(index, entry), slot|
+        yield if slot == primary_slot
+        writer.index_insert(index.entry.root_page, entry, index.comparator)
+      end
+      yield if primary_slot >= list_of_entries.size
     end
 
     # Writes *row* over *old_row*, the stored row of *layout*'s table with

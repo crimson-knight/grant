@@ -8,9 +8,10 @@ require "../../support/sqlite_engine/reference_library"
 private module PageLayout
   alias Engine = Grant::SQLite3::Engine
 
-  def self.run(database : Engine::Database, sql : String) : Nil
-    code = database.exec(sql)
-    raise "#{sql}: #{code} #{database.error_message}" unless code == Engine::OK_CODE
+  def self.run(database : Engine::Database, sql : String, code : UInt8 = 0_u8, message : String = "") : Nil
+    actual = database.exec(sql)
+    raise "#{sql}: #{actual} #{database.error_message}" unless actual == code
+    database.error_message.should eq(message) unless code == Engine::OK_CODE
   end
 
   def self.open(engine : Symbol, path : String) : Engine::Database
@@ -19,7 +20,8 @@ private module PageLayout
     database
   end
 
-  def self.difference(seed : String, list_of_statements : Array(String), page_size : UInt32 = 512_u32) : String?
+  def self.difference(seed : String, list_of_statements : Array(String), page_size : UInt32 = 512_u32,
+                      *, code : UInt8 = 0_u8, message : String = "") : String?
     directory = File.tempname("grant-page-layout")
     Dir.mkdir_p(directory)
     begin
@@ -41,8 +43,8 @@ private module PageLayout
         run(reference_db, settings)
         run(grant, settings)
         list_of_statements.each do |sql|
-          run(reference_db, sql)
-          run(grant, sql)
+          run(reference_db, sql, code, message)
+          run(grant, sql, code, message)
           expected = File.read(reference).to_slice
           actual = File.read(candidate).to_slice
           return "#{sql} file size: Grant #{actual.size}, C #{expected.size}" unless actual.size == expected.size
@@ -59,6 +61,9 @@ private module PageLayout
       FileUtils.rm_rf(directory)
     end
   end
+
+  SHUFFLE = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400) " \
+            "INSERT INTO t SELECT (i*7919)%400+1, 'a-' || ((i*104729)%9973), 'b-' || i FROM n"
 end
 
 describe "SQLite page layout" do
@@ -86,6 +91,118 @@ describe "SQLite page layout" do
           list_of_statements << "DELETE FROM u WHERE a > 0"
           list_of_statements << "DELETE FROM u WHERE a > 0"
           PageLayout.difference("", list_of_statements, 4096_u32).should be_nil
+        end
+      end
+    end
+
+    describe "index mutation order" do
+      [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT); CREATE INDEX ta ON t(a)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE ON CONFLICT REPLACE, b TEXT UNIQUE); CREATE INDEX tc ON t(a,b)",
+        "CREATE TABLE t(id TEXT PRIMARY KEY, a TEXT, b TEXT) WITHOUT ROWID; CREATE INDEX ta ON t(a) WHERE id % 2 = 0",
+        "CREATE TABLE t(id TEXT PRIMARY KEY, a TEXT, b TEXT) WITHOUT ROWID; CREATE INDEX ta ON t(a)",
+        "CREATE TABLE t(id TEXT, a TEXT UNIQUE, b TEXT, PRIMARY KEY(id)) WITHOUT ROWID; CREATE INDEX tb ON t(b)",
+      ].each do |schema|
+        it "matches inserts and deletes for #{schema}" do
+          PageLayout.difference(schema, [PageLayout::SHUFFLE, "DELETE FROM t WHERE id % 3 = 0", "DELETE FROM t WHERE id > 0"]).should be_nil
+        end
+      end
+    end
+
+    describe Grant::SQLiteEngine::Query::WriteRun do
+      describe "#insert_row" do
+        it "writes the secondary before the WITHOUT ROWID key for 400 shuffled rows" do
+          seed = "CREATE TABLE w (k TEXT PRIMARY KEY, a TEXT) WITHOUT ROWID; CREATE INDEX w_a ON w (a)"
+          sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400) " \
+                "INSERT INTO w SELECT 'k'||((i*7919)%400+1), 'label-'||((i*104729)%9973) FROM n"
+          PageLayout.difference(seed, [sql, "DELETE FROM w WHERE k < 'k2'"]).should be_nil
+        end
+
+        it "writes two indexes that split on the same insert in reverse creation order" do
+          schema = "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b)"
+          sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400) " \
+                "INSERT INTO t SELECT (i*7919)%400+1, 'a'||i, 'b'||i FROM n"
+          PageLayout.difference(schema, [sql, "DELETE FROM t WHERE id % 3 = 0"]).should be_nil
+        end
+
+        context "at the boundary of the REPLACE group" do
+          it "writes a newer REPLACE constraint after the ordinary UNIQUE constraint" do
+            schema = "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE ON CONFLICT REPLACE)"
+            PageLayout.difference(schema, [PageLayout::SHUFFLE, "DELETE FROM t WHERE id % 3 = 0"]).should be_nil
+          end
+        end
+
+        context "just past the boundary of uniqueness" do
+          it "refuses the duplicate and retains the original entries" do
+            seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE); INSERT INTO t VALUES(1, 2, 3)"
+            PageLayout.difference(seed, ["INSERT INTO t VALUES(2, 2, 4)"], code: 19_u8, message: "UNIQUE constraint failed: t.a").should be_nil
+          end
+        end
+      end
+
+      describe "#index_entries_into" do
+        it "orders the entries reused across shuffled inserts and deletes" do
+          schema = "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b); CREATE INDEX tc ON t(a,b)"
+          PageLayout.difference(schema, [PageLayout::SHUFFLE, "DELETE FROM t WHERE id % 3 = 0", "DELETE FROM t WHERE id > 0"]).should be_nil
+        end
+
+        context "at the boundary of a partial index" do
+          it "includes the last accepted row before the primary key" do
+            seed = "CREATE TABLE t(k TEXT PRIMARY KEY, v) WITHOUT ROWID; CREATE INDEX tv ON t(v) WHERE k <= 'b'"
+            PageLayout.difference(seed, ["INSERT INTO t VALUES('b', zeroblob(800))"]).should be_nil
+          end
+        end
+
+        context "just past the boundary of a partial index" do
+          it "omits the secondary slot when the next row does not qualify" do
+            seed = "CREATE TABLE t(k TEXT PRIMARY KEY, v) WITHOUT ROWID; CREATE INDEX tv ON t(v) WHERE k <= 'b'"
+            PageLayout.difference(seed, ["INSERT INTO t VALUES('b', zeroblob(800)), ('c', zeroblob(800))"]).should be_nil
+          end
+        end
+      end
+
+      describe "#index_entries" do
+        it "rebuilds the entries for a change of rowid" do
+          seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b); INSERT INTO t VALUES(1, 2, 3)"
+          PageLayout.difference(seed, ["UPDATE t SET id=2, a=zeroblob(700), b=zeroblob(800) WHERE id=1"]).should be_nil
+        end
+
+        context "at the boundary of one participating secondary" do
+          it "rewrites the only index" do
+            seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, a); CREATE INDEX ta ON t(a); INSERT INTO t VALUES(1, 2)"
+            PageLayout.difference(seed, ["UPDATE t SET id=2 WHERE id=1"]).should be_nil
+          end
+        end
+
+        context "just past the boundary with the last index absent" do
+          it "changes the table entry alone" do
+            PageLayout.difference("CREATE TABLE t(id INTEGER PRIMARY KEY, a); INSERT INTO t VALUES(1, 2)", ["UPDATE t SET id=2 WHERE id=1"]).should be_nil
+          end
+        end
+      end
+    end
+
+    describe Grant::SQLiteEngine::Query::WithoutRowidScan do
+      describe ".scan_layout" do
+        it "visits a primary key range in primary order despite a descending secondary" do
+          seed = "CREATE TABLE t(id TEXT PRIMARY KEY, a TEXT, b TEXT) WITHOUT ROWID; CREATE INDEX ta ON t(a DESC)"
+          PageLayout.difference(seed, [PageLayout::SHUFFLE, "DELETE FROM t WHERE id % 3 = 0", "DELETE FROM t WHERE id > 0"]).should be_nil
+        end
+
+        context "at the boundary of the primary key range" do
+          it "deletes the first qualifying key" do
+            seed = "CREATE TABLE t(id TEXT PRIMARY KEY, a TEXT, b TEXT) WITHOUT ROWID; CREATE INDEX ta ON t(a)"
+            PageLayout.difference(seed, [PageLayout::SHUFFLE, "DELETE FROM t WHERE id >= '1'"]).should be_nil
+          end
+        end
+
+        context "just past the boundary of the largest text key" do
+          it "deletes nothing" do
+            seed = "CREATE TABLE t(id TEXT PRIMARY KEY, a TEXT, b TEXT) WITHOUT ROWID; CREATE INDEX ta ON t(a)"
+            PageLayout.difference(seed, [PageLayout::SHUFFLE, "DELETE FROM t WHERE id > '99'"]).should be_nil
+          end
         end
       end
     end

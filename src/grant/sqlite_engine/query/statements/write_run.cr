@@ -139,7 +139,8 @@ module Grant::SQLiteEngine::Query
       end
       entry_list = @session.take_index_entry_list
       begin
-        table.database.write_row(table.layout, rowid, row, index_entries_into(entry_list, table, row, rowid))
+        entries = index_entries_into(entry_list, table, row, rowid)
+        table.database.write_row(table.layout, rowid, row, entries, primary_slot: primary_slot(table, entries))
       ensure
         @session.give_back_index_entry_list(entry_list)
       end
@@ -623,11 +624,26 @@ module Grant::SQLiteEngine::Query
       !(value.is_a?(Float64) && other.is_a?(Float64) && value.unsafe_as(UInt64) != other.unsafe_as(UInt64))
     end
 
+    # The primary key occupies its own slot in pIndex. A partial index
+    # that skips this row consumes no slot in the actual write sequence.
+    private def primary_slot(table : WriteTable, list_of_entries : Array({IndexLayout, Array(Value)})) : UInt32
+      return 0_u32 unless table.without_rowid?
+      position = table.primary_key_position
+      return position.to_u32 if table.list_of_indexes.size == list_of_entries.size
+      slot = 0_u32
+      table.list_of_indexes.each_with_index do |rule, ordinal|
+        break if ordinal == position || slot == list_of_entries.size
+        slot += 1 if list_of_entries[slot][0].same?(rule.layout)
+      end
+      slot
+    end
+
     # `index_entries`, built in *entry_list*: its arrays from the row before
     # are refilled, so a row written at once allocates no entries.
     def index_entries_into(entry_list : IndexEntryList, table : WriteTable, row : Array(Value), rowid : Int64?) : Array({IndexLayout, Array(Value)})
       entry_list.start
-      table.list_of_index_layouts.each do |index|
+      table.list_of_indexes.each do |rule|
+        index = rule.layout
         next unless index_includes?(table, index, row, rowid)
         entry_list.add(index, index_entry(table, index, row, rowid, entry_list.spare_key))
       end
@@ -636,7 +652,8 @@ module Grant::SQLiteEngine::Query
 
     # Each index of *table* that holds the row, with the row's entry.
     def index_entries(table : WriteTable, row : Array(Value), rowid : Int64?) : Array({IndexLayout, Array(Value)})
-      table.list_of_index_layouts.compact_map do |index|
+      table.list_of_indexes.compact_map do |rule|
+        index = rule.layout
         next unless index_includes?(table, index, row, rowid)
         {index, index_entry(table, index, row, rowid)}
       end
@@ -805,7 +822,7 @@ module Grant::SQLiteEngine::Query
         parent_added(table, rowid, new_row, changes.list_of_changed, updating: true)
       end
       if new_entries
-        table.database.write_row(table.layout, rowid, new_row, new_entries)
+        table.database.write_row(table.layout, rowid, new_row, new_entries, primary_slot: primary_slot(table, new_entries))
       else
         table.database.overwrite_row(table.layout, rowid, stored_row, new_row, added || NO_INDEX_ENTRIES)
       end
