@@ -203,6 +203,20 @@ and test fixtures. Specs run with the SQLite adapter unless a row says otherwise
 | SQL array | Statement alone | Statement with every named slot supplied | No statement, missing name | `ArgumentError` identifying the empty array or missing bind | `src/grant/sanitization.cr:123-140`, `src/grant/sanitization.cr:223` | `spec/grant/query/expression_limits_spec.cr:40, :45, :53` |
 | Quoted value | Nil | One supported scalar | Array in place of scalar | NULL for nil, `ArgumentError` naming the unsupported type | `src/grant/sanitization.cr:59-79` | `spec/grant/query/expression_limits_spec.cr:40, :45, :58` |
 
+### Association loading and collection mutations
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Preload lookup key | 1 key | Unbounded homogeneous list, chunked | Empty or first key nil | Matches nothing | `src/grant/association_loader.cr:255-269` | `spec/grant/associations/loader_limits_spec.cr:30, :38` |
+| Preload key type | Int16, Int32, Int64, String or UUID | One concrete type per list | Int8, NaN, both infinities or one different member | `ArgumentError` for unsupported key, `TypeCastError` identifying the mixed pair | `src/grant/association_loader.cr:269-287` | `spec/grant/associations/loader_limits_spec.cr:44, :54, :58` |
+| Loaded collection | 0 models | Unbounded array of Grant models | One non-model, explicit nil | `ArgumentError` leaves prior array intact. Nil marks the association loaded | `src/grant/eager_loading.cr:77-98` | `spec/grant/associations/loader_limits_spec.cr:68, :77, :87` |
+| `extract_associated(as:)` target | 0 mismatches | 0 | One different class | `ArgumentError` naming actual and expected models | `src/grant/query/extract_associated.cr:45-49` | `spec/grant/associations/loader_limits_spec.cr:77, :95` |
+| Association name | One registered reflection | One per lookup | Missing name | Batch dispatch returns false, proxy raises `Grant::AssociationNotFoundError` | `src/grant/association_loader.cr:52-57`, `src/grant/eager_loading.cr:194-196` | `spec/grant/associations/loader_limits_spec.cr:77, :95` |
+| Lazy reads with strict loading | 0 | 0 | First unloaded collection | `Grant::StrictLoadingViolationError` naming the association | `src/grant/eager_loading.cr:137-153` | `spec/grant/associations/loader_limits_spec.cr:77, :103` |
+| Collection `delete_all` strategy | `:nullify` (default) | `:delete_all` | `:destroy` | `ArgumentError` lists both strategies, preserving the row | `src/grant/association_collection.cr:594-610` | `spec/grant/associations/loader_limits_spec.cr:112, :120, :133` |
+| Loaded snapshot mutation context | Owner and foreign key | Both required | Records only | `ArgumentError` for missing owner on append and missing key on delete | `src/grant/loaded_association_collection.cr:9-22`, `src/grant/loaded_association_collection.cr:241-246` | `spec/grant/associations/loader_limits_spec.cr:112, :140` |
+| Composite foreign key width | 1 per referenced column | Exact match | 0 or 2 for 1, unknown referenced columns or nil parent | `ArgumentError` names mismatched counts or missing metadata. Nil clears keys | `src/grant/associations/composite_association.cr:124-153` | `spec/grant/associations/loader_limits_spec.cr:152, :160, :171` |
+
 ## SQLite engine: storage layer (header, records, pages, pager, WAL, journal, files)
 
 Every public input limit of the storage layer of Grant's SQLite engine
