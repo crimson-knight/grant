@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.32.1 (2026-12-20)
+
+Grant now pins Mica 0.10.6 so that an app can resolve Amber 2.0.0-beta.23,
+Grant 0.32.1 and asset_pipeline 0.44.2 together. Beryl stays at 0.2.10.
+
+Update Grant and asset_pipeline together with `minecart update grant asset_pipeline`.
+If your app pins Mica directly, set it to 0.10.6 first. See
+[Amber #2331](https://github.com/amberframework/amber/issues/2331).
+
+Minimum Crystal: 1.19.0
+
 ## 0.32.0 (2026-12-16)
 
 Grant 0.32.0 orders migration versions by the moment they name (#213), fixes

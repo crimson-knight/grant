@@ -42,7 +42,7 @@ crystal-alpha and Minecart), add Micrate to `shard.yml`:
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: 10e5c8157d77790ec0f3c87bbfb1fc305b233878 # v0.31.3
+    commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0
   micrate:
     github: amberframework/micrate
     commit: b8355cfe0cbc1d8f6a4fa705c44e4165efb618a5 # v0.15.1
@@ -50,37 +50,35 @@ dependencies:
   # Only for MySQL:
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
 ```
 
 Micrate 0.15.1, its latest release, asks for crystal-db 0.11 and lists
 crystal-pg, crystal-mysql and crystal-sqlite3 as its own dependencies, while
-Grant pins crystal-db 0.14.0, so the two do not install together. Until that
+Grant pins crystal-db 0.15.0, so the two do not install together. Until that
 is fixed, create this **temporary** `shard.override.yml` beside `shard.yml`. It
 makes Micrate use Grant's crystal-db, and points Micrate's three drivers at
 releases that work with it. Those drivers are installed only to satisfy
 Micrate's list; `db/micrate.cr` below never loads them.
 
-Delete the file once both of these are done: a Micrate release from its main
-branch, which asks for crystal-db 0.15 and keeps its drivers for development
-only ([amberframework/micrate#106](https://github.com/amberframework/micrate/issues/106)),
-and a Grant release that accepts crystal-db 0.15
-([crimson-knight/grant#196](https://github.com/crimson-knight/grant/issues/196)).
+Delete the file once Micrate releases its main branch, which asks for
+crystal-db 0.15 and keeps its drivers for development only
+([amberframework/micrate#106](https://github.com/amberframework/micrate/issues/106)).
 
 ```yaml
 dependencies:
   db:
     github: crystal-lang/crystal-db
-    version: 0.14.0
+    version: 0.15.0
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: a7f8bf8ca865783a8a8faa7c207ab5a13a2d09ee # v0.21.1
+    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
   pg:
     github: will/crystal-pg
-    commit: 1f4aefd82440cffd6e70ccb02b7d27bfbfc6d25d # v0.30.0
+    commit: 8b63363430edb5c09d5612f9776e6398efe48bce # v0.31.0
   sqlite3:
     github: crystal-lang/crystal-sqlite3
-    commit: 271a1314a6c64e6c3d98942a39bf1b3e8326b190 # v0.23.0
+    commit: 91f6c13d8f1df08f2659dfce7261ec9c40666302 # v0.24.0
 ```
 
 Install without Micrate's own build step, which does not read the override.
