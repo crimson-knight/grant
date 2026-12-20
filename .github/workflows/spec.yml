@@ -1,5 +1,6 @@
 name: spec
 on:
+  workflow_dispatch:
   # Branch pushes are checked through their pull request.
   push:
     branches: [main, master]
