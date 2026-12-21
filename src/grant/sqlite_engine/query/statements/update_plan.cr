@@ -299,13 +299,16 @@ module Grant::SQLiteEngine::Query
     # reading them again, unless an earlier row can change what they read:
     # through a trigger or a foreign key action, through a subquery or a
     # failing function of the SET list, or by moving to the key of a row
-    # that is still to be written. A subquery whose reading order in C is not
-    # worked out (`SetListReads`) keeps the scan's values.
+    # that is still to be written. The scan's values stay where C's order is
+    # not certain: of a subquery's reads (`SetListReads`), or of the rows
+    # themselves (`UpdateVisitingOrder`).
     private def computes_values_when_written? : Bool
       return false if @statement.from
       return true if !@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session)
       reads = SetListReads.of(@session, @table, @statement)
-      reads.live? || (reads.settled? && takes_a_later_key?)
+      return false if reads.unproven?
+      takes_a_later_key? ||
+        (reads.live? && UpdateVisitingOrder.certain?(@session, @table, @statement, @override, @assignments.list_of_positions))
     end
 
     # Whether a row can take the key of a later one: the key is assigned,
