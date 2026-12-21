@@ -519,6 +519,26 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
     ])
   end
 
+  # C's pinned cursor refuses a write only while it stands on a row, and the
+  # delete of the last row leaves it on none.
+  describe "a write by the DELETE trigger of the row UPDATE OR REPLACE found by an index" do
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      emptied = [
+        "PRAGMA foreign_keys = ON", "PRAGMA recursive_triggers = ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, p REFERENCES t(id) ON DELETE CASCADE)#{without_rowid}",
+        "CREATE TABLE log(x)",
+        "CREATE TRIGGER d AFTER DELETE ON t WHEN old.id = 3 BEGIN INSERT INTO t VALUES (8, 8, NULL); INSERT INTO t VALUES (9, 9, NULL); INSERT INTO log SELECT count(*) FROM t; END",
+      ]
+      update = "UPDATE OR REPLACE t SET id = 2, a = 3 WHERE id = 1"
+      ReplaceDifferential.check("is allowed when the delete emptied the table#{without_rowid}",
+        emptied + ["INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2), (3, 3, NULL)", update, "SELECT x FROM log"])
+      ReplaceDifferential.check("is refused when the delete left one row#{without_rowid}",
+        emptied + ["INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2), (3, 3, NULL), (4, 4, NULL)", update])
+      ReplaceDifferential.check("is refused before the delete of the last row#{without_rowid}",
+        emptied.map(&.sub("AFTER", "BEFORE")) + ["INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2), (3, 3, NULL)", update])
+    end
+  end
+
   describe "a BEFORE DELETE trigger that rewrites the row" do
     ["", " DEFERRABLE INITIALLY DEFERRED"].each do |deferrable|
       {"DELETE FROM c WHERE id = 1", "INSERT OR REPLACE INTO c VALUES (1, 1, 'new')"}.each do |statement|

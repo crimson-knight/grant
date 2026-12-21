@@ -551,7 +551,7 @@ module Grant::SQLiteEngine::Query
       foreign_keys? && (!table.list_of_foreign_keys.empty? || !@session.list_of_child_tables(table).empty?)
     end
 
-    # The tables OP_CursorLock holds, one entry for each lock.
+    # The tables OP_CursorLock holds, one entry for each lock, the newest last.
     @list_of_locked_tables : Array(WriteTable)? = nil
 
     # Deletes *victim*, the row a REPLACE conflicts with (sqlite3GenerateRowDelete).
@@ -564,12 +564,13 @@ module Grant::SQLiteEngine::Query
     private def replace_row(table : WriteTable, victim : {Int64?, Array(Value)}, locks_table : Bool) : Nil
       locks_table &&= @session.recursive_triggers? && triggers_for?(table, SQL::TriggerEvent::Delete)
       locked = locks_table ? (@list_of_locked_tables ||= [] of WriteTable) : nil
+      lock_count = locked.try(&.size) || 0
       locked.try(&.push(table))
       begin
         delete_row(table, victim[0], victim[1], replace: true, override: ConflictAction::Replace, holds_lock: locks_table)
       rescue TriggerIgnore
       ensure
-        locked.try(&.pop)
+        locked.try(&.truncate(0, lock_count))
       end
     end
 
@@ -581,6 +582,14 @@ module Grant::SQLiteEngine::Query
       return if locked.nil? || locked.empty?
       held = locked.count { |other| other.database.same?(table.database) && same_table?(other.name, table.name) }
       raise ConstraintError.new("constraint failed") if held > (holds_lock ? 1 : 0)
+    end
+
+    # Gives up the newest lock when its delete left *table* without a row: C's
+    # cursor then stands on none, and saveCursorsOnList refuses a write only
+    # for a cursor that does, whatever the triggers insert from here on.
+    private def give_up_lock_of_empty_table(table : WriteTable) : Nil
+      cursor_rows(table) { return }
+      @list_of_locked_tables.try(&.pop)
     end
 
     # Whether the statement checks the key of *rule* (nil: a WITHOUT ROWID
@@ -1088,6 +1097,7 @@ module Grant::SQLiteEngine::Query
       ensure
         @session.give_back_index_entry_list(entry_list)
       end
+      give_up_lock_of_empty_table(table) if holds_lock
       parent_actions(table, original_row, nil) if foreign_keys?
       unless replace
         count_change

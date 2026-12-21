@@ -32,7 +32,8 @@ module ReplaceDifferential
     # the same rows, or C met the damage itself ("database disk image is
     # malformed") and undid the statement.
     CDamagedAnIndex
-    # C stored two rows with one key; the engine refused the second (#382).
+    # C stored two rows with one key, because its recheck left the key out or
+    # took the other row for the UPDATE's own; the engine refused it (#382).
     CStoredADuplicate
     # C refused a valid UPDATE of a rowid table: its recheck compared the
     # register and not the row that holds the key (#382).
@@ -43,6 +44,11 @@ module ReplaceDifferential
     # An index expression failed after a REPLACE's delete, in a statement
     # without a statement journal: C lost the row, the engine kept it (#382).
     CLostAReplacedRow
+    # Both refused the statement and kept its rows. C met a constraint in a
+    # trigger of the replaced row first; the engine computes the keys before
+    # that delete, because it has no statement journal here where C has one:
+    # it leaves the functions of index expressions out of mayAbort (#351).
+    EngineComputedAKeyFirst
     # A FAIL outside a transaction left a deferred violation, which C undoes
     # and the engine commits (#381).
     EngineCommittedADeferredViolation
@@ -176,17 +182,21 @@ module ReplaceDifferential
     unique = "UNIQUE constraint failed: "
     if in_transaction && c_error && c_error == engine_error && !c_error.includes?("constraint")
       Named::CLostAReplacedRow if c_lost_a_row?(pair, rows_before) && engine_commits_a_sound_file?(pair)
+    elsif in_transaction && c_error.try(&.includes?("constraint failed")) && engine_error == "malformed JSON"
+      rows_kept = list_of_live_rows(pair) == rows_before && list_of_live_rows(pair, of_engine: true) == rows_before
+      Named::EngineComputedAKeyFirst if recheck_runs?(pair) && rows_kept
     elsif c_error == "database disk image is malformed"
       Named::CDamagedAnIndex if c_is_sound?(pair) && engine_commits_a_sound_file?(pair)
     elsif c_error == "FOREIGN KEY constraint failed" && engine_error.try(&.starts_with?(unique))
-      Named::CStoredADuplicate if live_difference(pair).nil? && c_would_store_a_duplicate?(pair, sql) && engine_commits_a_sound_file?(pair)
+      return unless live_difference(pair).nil? && (named = name_before_foreign_keys(pair, sql, engine_error))
+      named if engine_commits_a_sound_file?(pair)
     elsif c_error.nil? && engine_error.try(&.starts_with?(unique))
-      return Named::CSkippedARowItShouldRefuse if c_deleted_the_updated_row?(pair, sql) && engine_commits_a_sound_file?(pair)
-      return unless c_has_a_duplicate?(pair) && engine_commits_a_sound_file?(pair)
-      Named::CStoredADuplicate
-    elsif c_error.try(&.starts_with?(unique)) && engine_error == "FOREIGN KEY constraint failed" && sql.starts_with?("UPDATE")
-      # The engine goes on past the key C refuses and fails at the end.
-      Named::CRefusedAValidUpdate if !without_rowid?(pair) && engine_ends_without_foreign_keys?(pair, sql) && engine_commits_a_sound_file?(pair)
+      return Named::CSkippedARowItShouldRefuse if c_skipped_the_updated_row?(pair, sql) && engine_commits_a_sound_file?(pair)
+      Named::CStoredADuplicate if c_stored_the_refused_key?(pair, sql, engine_error) && engine_commits_a_sound_file?(pair)
+    elsif c_error.try(&.starts_with?(unique)) && engine_error && engine_error != c_error && engine_error.includes?("constraint failed") && sql.starts_with?("UPDATE")
+      # The engine goes on past the key C refuses and fails later.
+      Named::CRefusedAValidUpdate if !without_rowid?(pair) &&
+                                     (names_a_key_c_does_not_recheck?(pair, sql, engine_error) || engine_passes_the_checks?(pair, sql)) && engine_commits_a_sound_file?(pair)
     elsif engine_error.nil? && c_error.try(&.starts_with?(unique)) && sql.starts_with?("UPDATE")
       return unless !without_rowid?(pair) && engine_commits_a_sound_file?(pair)
       Named::CRefusedAValidUpdate
@@ -214,17 +224,29 @@ module ReplaceDifferential
     pair.session.write_table("t").try(&.without_rowid?) || false
   end
 
-  # Whether the row an UPDATE without a new id names (the last one, for
-  # `id <= N`) is gone from a sound file of C.
-  private def self.c_deleted_the_updated_row?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
-    return false if sql.includes?(" SET id") || !(row = sql.match(/^UPDATE .* id <?= (\d+)$/))
-    pair.c_connection.query("SELECT id FROM t NOT INDEXED WHERE id = #{row[1]}").list_of_rows.empty? && c_is_sound?(pair)
+  # Whether C, whose file is sound, changed no row in the UPDATE of one row
+  # that just ended (for `id <= N`: whether row N is gone).
+  private def self.c_skipped_the_updated_row?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
+    return false unless row = sql.match(/^UPDATE .* id (=|<=) (\d+)$/)
+    changes = pair.c_connection.query("SELECT changes()").list_of_rows
+    gone = !sql.includes?(" SET id") && pair.c_connection.query("SELECT id FROM t NOT INDEXED WHERE id = #{row[2]}").list_of_rows.empty?
+    (gone || (row[1] == "=" && changes == [[0_i64] of Value])) && c_is_sound?(pair)
   end
 
-  # Whether the engine ends *sql* when every foreign key is deferred.
-  private def self.engine_ends_without_foreign_keys?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
+  # Whether *engine_error* names a key C's recheck leaves out: the engine
+  # looks at it after every key C rechecks.
+  private def self.names_a_key_c_does_not_recheck?(pair : SQLiteWriteOracle::Pair, sql : String, engine_error : String) : Bool
+    engine_error.starts_with?("UNIQUE constraint failed: ") && c_leaves_out?(pair, sql, engine_error)
+  end
+
+  # Whether every row of *sql* passes the engine's checks: the statement ends
+  # with every foreign key deferred and without the triggers a row fires once
+  # it is written.
+  private def self.engine_passes_the_checks?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
     engine_step(pair, "SAVEPOINT probe")
     engine_step(pair, "PRAGMA defer_foreign_keys = ON")
+    after = "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND sql LIKE '% AFTER UPDATE ON t %'"
+    engine_step(pair, after).first.outcome.list_of_rows.each { |row| engine_step(pair, "DROP TRIGGER #{row[0]}") }
     engine_step(pair, sql).first.outcome.error.nil?
   ensure
     engine_step(pair, "ROLLBACK TO probe")
@@ -240,15 +262,15 @@ module ReplaceDifferential
     engine_rows == rows_before && rows_of_c.size < rows_before.size && (rows_of_c - rows_before).empty? && c_is_sound?(pair)
   end
 
-  # Whether C stores a duplicate in *sql* before its foreign keys refuse the
-  # statement: with every foreign key deferred, the statement ends and its
-  # rows can be read.
-  private def self.c_would_store_a_duplicate?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
+  # What C does in *sql* before its foreign keys refuse the statement: with
+  # every foreign key deferred, the statement ends and its rows can be read.
+  private def self.name_before_foreign_keys(pair : SQLiteWriteOracle::Pair, sql : String, engine_error : String?) : Named?
     connection = pair.c_connection
     connection.query("SAVEPOINT probe")
     connection.query("PRAGMA defer_foreign_keys = ON")
-    error = connection.query(sql).error
-    error.nil? && c_has_a_duplicate?(pair)
+    return if connection.query(sql).error
+    return Named::CSkippedARowItShouldRefuse if c_skipped_the_updated_row?(pair, sql)
+    Named::CStoredADuplicate if c_stored_the_refused_key?(pair, sql, engine_error)
   ensure
     if connection
       connection.query("ROLLBACK TO probe")
@@ -257,10 +279,44 @@ module ReplaceDifferential
     end
   end
 
-  # Whether C's rows break a UNIQUE key: rebuilding the indexes from them
-  # fails. The workload ends here, so the REINDEX changes nothing it reads.
-  private def self.c_has_a_duplicate?(pair : SQLiteWriteOracle::Pair) : Bool
-    pair.c_connection.query("REINDEX").error.try(&.starts_with?("UNIQUE constraint failed")) || false
+  # Whether C holds two rows with the key *engine_error* names, for a cause
+  # #382 lists: a REPLACE delete that ran a trigger or foreign key work, and
+  # then a recheck that leaves the key out or takes the other row for the
+  # UPDATE's own. The workload ends here, so the REINDEX, which fails on the
+  # first duplicate, changes nothing it reads.
+  private def self.c_stored_the_refused_key?(pair : SQLiteWriteOracle::Pair, sql : String, engine_error : String?) : Bool
+    return false unless c_takes_the_other_row_for_its_own?(pair, sql) || (engine_error && c_leaves_out?(pair, sql, engine_error))
+    recheck_runs?(pair) && pair.c_connection.query("REINDEX").error == engine_error
+  end
+
+  # Whether C's recheck can take another row for the UPDATE's own: for a rowid
+  # table it compares a register, and for a key of several columns it stops at
+  # the first that differs.
+  private def self.c_takes_the_other_row_for_its_own?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
+    sql.starts_with?("UPDATE") && (!without_rowid?(pair) || pair.session.write_table("t").try(&.layout.list_of_primary_key_positions.size.> 1) || false)
+  end
+
+  # Whether C's recheck leaves out the key *error* names: its action is not
+  # REPLACE, or the UPDATE's SET list does not name it.
+  private def self.c_leaves_out?(pair : SQLiteWriteOracle::Pair, sql : String, error : String) : Bool
+    table = pair.session.write_table("t") || return false
+    key = error.lchop("UNIQUE constraint failed: ")
+    rule = table.list_of_indexes.find do |candidate|
+      candidate.unique? && (candidate.columns_text == key || "index '#{candidate.layout.entry.object_name}'" == key)
+    end
+    return false unless rule
+    set_list = sql.match(/^UPDATE .*? SET (.*?)( WHERE |$)/).try(&.[1])
+    named = set_list.nil? || rule.layout.list_of_key_positions.any? do |position|
+      position < 0 || set_list.matches?(/\b#{table.list_of_columns[position].column_name} = /)
+    end
+    !named || !(sql.matches?(/^(REPLACE|INSERT OR REPLACE|UPDATE OR REPLACE) /) || rule.conflict.replace?)
+  end
+
+  # regTrigCnt: whether deleting a row of t can run a trigger or foreign key
+  # work.
+  private def self.recheck_runs?(pair : SQLiteWriteOracle::Pair) : Bool
+    triggers = "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND sql LIKE '% DELETE ON t %'"
+    pair.session.foreign_keys? || (pair.session.recursive_triggers? && !pair.c_connection.query(triggers).list_of_rows.empty?)
   end
 
   private def self.c_is_sound?(pair : SQLiteWriteOracle::Pair) : Bool
