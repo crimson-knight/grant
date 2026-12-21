@@ -412,7 +412,7 @@ module Grant::SQLiteEngine::Query
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
-      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.none?
+      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.nothing_counted?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true

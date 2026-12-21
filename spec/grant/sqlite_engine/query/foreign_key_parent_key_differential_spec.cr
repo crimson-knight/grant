@@ -264,3 +264,33 @@ describe "The layouts that decide a foreign key's parent key against C SQLite" d
     end
   end
 end
+
+# C leaves out the new-parent check of the one key whose SET NULL action
+# runs (isSetNullAction), and still checks a sibling on the same columns.
+describe "Two foreign keys on the same child columns against C SQLite" do
+  deferred = "DEFERRABLE INITIALLY DEFERRED"
+
+  # p's UNIQUE(a, a) pairs only y with the first key and only x with the
+  # second, so SET NULL on y leaves x without a parent.
+  ForeignKeyDifferential.check("counts the sibling key's orphan after a SET NULL action", [
+    "CREATE TABLE p(a, b, UNIQUE(a, a))",
+    "CREATE TABLE c(x, y, z, FOREIGN KEY(y, x) REFERENCES p(a, b) ON DELETE SET NULL #{deferred}, " \
+    "FOREIGN KEY(y, x) REFERENCES p(b, a) ON DELETE SET NULL #{deferred})",
+    "PRAGMA foreign_keys = ON",
+    "INSERT INTO p VALUES (1, 1)",
+  ] + ForeignKeyParentKeys.transaction(["INSERT INTO c VALUES (2, 1, 1)", "DELETE FROM p", "PRAGMA foreign_key_check"], ["p", "c"]))
+
+  {"another parent column" => "p(b)", "the same parent column" => "p(a) ON DELETE SET NULL"}.each do |kind, sibling|
+    ForeignKeyDifferential.check("refuses an orphan of a sibling key on #{kind} after a BEFORE INSERT trigger coded a SET NULL action", [
+      "CREATE TABLE p(a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(k, x REFERENCES p(a) ON DELETE SET NULL REFERENCES #{sibling})",
+      "CREATE TRIGGER t BEFORE INSERT ON c BEGIN DELETE FROM p WHERE a = 9; END",
+      "PRAGMA foreign_keys = ON",
+      "INSERT INTO p VALUES (1, 2)",
+      "INSERT INTO c VALUES (0, 2)",
+      "INSERT INTO c VALUES (1, 1)",
+      "INSERT INTO c VALUES (2, 7)",
+      "SELECT * FROM c ORDER BY k",
+    ])
+  end
+end

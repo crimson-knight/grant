@@ -16,7 +16,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # OP_FkIfZero for a deferred key: whether neither count holds anything.
-    def none? : Bool
+    def nothing_counted? : Bool
       @of_deferred_keys == 0 && @of_immediate_keys == 0
     end
   end

@@ -925,7 +925,7 @@ module Grant::SQLiteEngine::Query
     # the counter it would lower is zero. A deferred key looks at both of the
     # transaction's counts, an immediate one at the statement's and its own.
     private def no_violations_counted?(rule : ForeignKeyRule) : Bool
-      return @session.deferred_violations.none? if rule.deferred?
+      return @session.deferred_violations.nothing_counted? if rule.deferred?
       @immediate_violations == 0 && @session.deferred_violations.of_immediate_keys == 0
     end
 
@@ -1022,9 +1022,11 @@ module Grant::SQLiteEngine::Query
       action != "NO ACTION" && !(action == "RESTRICT" && @session.defer_foreign_keys?)
     end
 
-    # The same foreign key, read from two copies of its table's rules.
+    # The same foreign key, read from two copies of its table's rules. Two
+    # keys on the same columns are told apart by their place in the table.
     def self.same_rule?(rule : ForeignKeyRule, other : ForeignKeyRule) : Bool
-      rule.child_table.compare(other.child_table, case_insensitive: true) == 0 &&
+      rule.ordinal == other.ordinal &&
+        rule.child_table.compare(other.child_table, case_insensitive: true) == 0 &&
         rule.parent_table.compare(other.parent_table, case_insensitive: true) == 0 &&
         rule.list_of_child_positions == other.list_of_child_positions
     end
