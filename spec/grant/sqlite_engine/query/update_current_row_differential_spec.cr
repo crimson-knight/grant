@@ -89,7 +89,6 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
         "a WITH table used in WHERE and SET"       => "WITH s AS (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT s.total + t.id FROM s) WHERE id < (SELECT s.total FROM s)",
         "a WITH table AS MATERIALIZED"             => "WITH s AS MATERIALIZED (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT s.total + t.id FROM s)",
         "a NOT MATERIALIZED table named twice"     => "WITH s AS NOT MATERIALIZED (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT s.total + q.total + t.id FROM s, s AS q)",
-        "a join on a column without an index"      => "UPDATE t SET v = v + (SELECT sum(b.v) FROM t AS a JOIN t AS b ON b.v = a.v WHERE a.id <= t.id)",
       }.each do |source, update|
         Scenario.check("reads #{source} over #{kind}",
           [table, rows, "CREATE TABLE one (a)", "INSERT INTO one VALUES (1)", "CREATE VIEW a AS SELECT sum(v) AS total FROM t", update])
@@ -130,6 +129,25 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
       Scenario.check("reads them in a trigger on #{kind}",
         [table, "CREATE INDEX ti ON t (v)", rows, "CREATE TABLE go (a)", "CREATE TRIGGER r AFTER INSERT ON go BEGIN #{update}; END", "INSERT INTO go VALUES (1), (2)"])
     end
+  end
+
+  describe "a correlated subquery that reads the written table through an index" do
+    {"a rowid table" => "", "a WITHOUT ROWID table" => " WITHOUT ROWID"}.each do |kind, suffix|
+      {"ascending" => "v", "descending" => "v DESC", "covering" => "v, w"}.each do |order, columns|
+        setup = ["CREATE TABLE t (id INTEGER PRIMARY KEY, v, w)#{suffix}", "CREATE INDEX ti ON t (#{columns})",
+                 "INSERT INTO t VALUES (1, 1, 4), (2, 2, 3), (3, 3, 2), (4, 4, 1), (5, 5, 0)"]
+        Scenario.check("finds each row written before, #{order}, on #{kind}",
+          setup + ["UPDATE t SET v = id + 10, w = coalesce((SELECT o.w + 1 FROM t AS o WHERE o.v = t.id + 9), 50)"])
+        Scenario.check("finds the rows of a range, #{order}, on #{kind}",
+          setup + ["UPDATE t SET v = id + 10, w = (SELECT count(*) FROM t AS o WHERE o.v > t.id + 8)"])
+      end
+    end
+
+    # C builds an index on the join column once, before the first write.
+    Scenario.check("keeps the first pass's values where C joins through an index of its own",
+      ["CREATE TABLE t (id INTEGER PRIMARY KEY, v, w)", "INSERT INTO t VALUES (1, 1, 4), (2, 2, 3), (3, 3, 2), (4, 4, 1)",
+       "CREATE TABLE u (k, x)", "INSERT INTO u VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+       "UPDATE t SET w = coalesce((SELECT sum(b.w) FROM u AS a JOIN t AS b ON b.v = a.k WHERE a.k <= t.id), 0) + 10"])
   end
 
   describe "the order a WITHOUT ROWID table's rows are written in" do
