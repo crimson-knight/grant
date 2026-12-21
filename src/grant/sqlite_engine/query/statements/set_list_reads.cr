@@ -55,7 +55,7 @@ module Grant::SQLiteEngine::Query
       if from = core.from
         return false unless from.items.size == 1 && table_of(from.items[0].source)
       end
-      SetListReads.list_of_values(core, query).all? { |value| list_of_queries(value).all? { |inner, scalar| scalar ? reads_one_table?(inner) : reads_other_tables?(inner) } }
+      list_of_values(core, query).all? { |value| list_of_queries(value).all? { |inner, scalar| scalar ? reads_one_table?(inner) : reads_other_tables?(inner) } }
     end
 
     # Whether *query* reads plain tables only, none of them the written one.
@@ -67,7 +67,7 @@ module Grant::SQLiteEngine::Query
           next false unless core.windows.empty?
           tables = core.from.try(&.items.map { |source_item| table_of(source_item.source) }) || [] of TableInfo?
           next false if tables.any? { |table| table.nil? || written?(table) }
-          SetListReads.list_of_values(core, query).all? { |value| list_of_queries(value).all? { |inner, _| reads_other_tables?(inner) } }
+          list_of_values(core, query).all? { |value| list_of_queries(value).all? { |inner, _| reads_other_tables?(inner) } }
         when SQL::ValuesClause
           core.rows.all?(&.all? { |value| list_of_queries(value).all? { |inner, _| reads_other_tables?(inner) } })
         else false
@@ -86,7 +86,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # Every expression of *core* and of the clauses around it.
-    def self.list_of_values(core : SQL::SelectClause, query : SQL::SelectStatement) : Array(SQL::Expression)
+    private def list_of_values(core : SQL::SelectClause, query : SQL::SelectStatement) : Array(SQL::Expression)
       list = [] of SQL::Expression
       core.columns.each { |column| list << column.expression if column.is_a?(SQL::ExpressionColumn) }
       core.from.try(&.items.each { |source_item| source_item.on.try { |condition| list << condition } })

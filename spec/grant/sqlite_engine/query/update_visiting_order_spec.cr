@@ -80,15 +80,16 @@ describe Grant::SQLiteEngine::Query::UpdateVisitingOrder do
       Fixture.scan_certain?("UPDATE t NOT INDEXED SET v = 1 WHERE w IN (5, 1)", "w)").should be_true
     end
 
-    context "at the boundary: an index without one of the columns read" do
-      it "is certain, because C has to read the table" do
-        Fixture.scan_certain?("UPDATE t SET v = v + 1", "w, x)").should be_true
+    context "at the boundary: an index that holds every column read" do
+      it "is certain, because C reads the table for an UPDATE without WHERE" do
+        Fixture.scan_certain?("UPDATE t SET v = id + 1", "w, x)").should be_true
+        Fixture.scan_certain?("UPDATE t SET v = w + 1", "w, x)").should be_true
       end
     end
 
-    context "just past the boundary: an index that holds every column read, or a named one" do
+    context "just past the boundary: a partial index, or a named one" do
       it "is not certain" do
-        Fixture.scan_certain?("UPDATE t SET v = id + 1", "w, x)").should be_false
+        Fixture.scan_certain?("UPDATE t SET v = id + 1", "w) WHERE x > 2").should be_false
         Fixture.scan_certain?("UPDATE t INDEXED BY ti SET v = 1 WHERE w > 0", "w)").should be_false
       end
     end
