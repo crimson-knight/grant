@@ -1,5 +1,6 @@
 require "spec"
 require "json"
+require "file_utils"
 require "../../../src/grant/sqlite_engine"
 
 # Builds fixtures with the sqlite3 tool (fixtures/generate.rb) and compares
@@ -40,7 +41,7 @@ module SQLiteEngineDifferential
   @@generated = {} of String => {Path, Manifest}
 
   # Runs the generator once per mode and arguments, into a temporary
-  # directory that lives for the spec run.
+  # directory that lives for the spec run (removed by `.remove_generated`).
   def self.generate(mode : String, arguments : Array(String) = [] of String) : {Path, Manifest}
     key = ([mode] + arguments).join(' ')
     if cached = @@generated[key]?
@@ -50,7 +51,10 @@ module SQLiteEngineDifferential
     Dir.mkdir_p(directory)
     output = IO::Memory.new
     status = Process.run(RUBY, [GENERATOR.to_s, mode, directory.to_s] + arguments, output: output, error: output)
-    raise "fixture generator failed:\n#{output}" unless status.success?
+    unless status.success?
+      FileUtils.rm_rf(directory)
+      raise "fixture generator failed:\n#{output}"
+    end
     manifest = Manifest.from_json(File.read(directory / "manifest.json"))
     @@generated[key] = {directory, manifest}
   end
@@ -122,4 +126,12 @@ module SQLiteEngineDifferential
     raise "no sha256 tool for #{path}" unless status.success?
     output.to_s.split(' ').first
   end
+
+  # Deletes every fixture directory `.generate` made in this run.
+  def self.remove_generated : Nil
+    @@generated.each_value { |(directory, _manifest)| FileUtils.rm_rf(directory) }
+    @@generated.clear
+  end
 end
+
+Spec.after_suite { SQLiteEngineDifferential.remove_generated }
