@@ -54,6 +54,7 @@ module Grant::SQLiteEngine::Query
     # Puts *row* in *slot* as the row a restored cursor is on. A nil *row*
     # is one the write deleted: its columns read NULL (VdbeCursor.nullRow).
     # A slot without a table's row (a LEFT JOIN's NULL row) stays so.
+    # collar: none, only the subclasses' #restore_row calls it; paused_read_spec.cr covers it there
     protected def put_restored_row(frame : Frame, slot : Int32, rowid : Int64?, row : Array(Value)?) : Nil
       current = frame.list_of_rows[slot]
       return if current.same?(JoinSource::NULL_ROW) || current.same?(Frame::NO_ROW_YET)
@@ -63,6 +64,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # `put_restored_row` for a rowid table read through *cursor*.
+    # collar: none, only the subclasses' #restore_row calls it; paused_read_spec.cr covers it there
     protected def restore_table_row(frame : Frame, slot : Int32, cursor : TableCursor, table : TableInfo, use : ColumnUse,
                                     buffer : Array(Value)) : Nil
       return unless cursor.saved?
