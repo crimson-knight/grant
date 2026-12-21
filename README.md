@@ -166,8 +166,9 @@ database it writes can fail `PRAGMA integrity_check` because of
 It runs the SQL Grant, micrate and the Amber CLI emit, and aims to match SQLite
 3.51.0's results, messages and result codes. #351, #352 and
 [#353](https://github.com/crimson-knight/grant/issues/353) are known differences.
-A construct it leaves out (window functions, RIGHT and FULL joins, `CREATE TABLE ... AS SELECT`, virtual tables, `load_extension`) raises
-`Grant::SQLiteEngine::UnsupportedSQL` naming it.
+A construct it leaves out (window functions, RIGHT and FULL joins, `CREATE TABLE ... AS SELECT`, virtual tables) raises
+`Grant::SQLiteEngine::UnsupportedSQL` naming it. `load_extension()` fails with the
+SQL error `not authorized`.
 
 It runs triggers: `BEFORE` and `AFTER` triggers on tables, and `INSTEAD OF`
 triggers on views. One case is known to be wrong: when `DROP TABLE` deletes child rows through

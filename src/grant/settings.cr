@@ -105,8 +105,9 @@ module Grant
     #   runs SQL with no C library, reads and writes real SQLite files
     #   (rollback journal and WAL), and raises
     #   `Grant::SQLiteEngine::UnsupportedSQL` naming any construct it leaves
-    #   out (triggers, virtual tables, `load_extension`). The default in a
-    #   program that requires `grant/adapter/sqlite/grant_engine` instead,
+    #   out (virtual tables, window functions). It runs triggers, and refuses
+    #   `load_extension()` with the SQL error `not authorized`. The default in
+    #   a program that requires `grant/adapter/sqlite/grant_engine` instead,
     #   which links no C SQLite library.
     #
     # `:grant` is refused in a program that did not require
