@@ -2,6 +2,7 @@ require "spec"
 require "../../../src/grant/sqlite_engine"
 
 private alias TextScan = Grant::SQLiteEngine::TextScan
+private alias Query = Grant::SQLiteEngine::Query
 
 describe Grant::SQLiteEngine::TextScan do
   describe ".contains_word?" do

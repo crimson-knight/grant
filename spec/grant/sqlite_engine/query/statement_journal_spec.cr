@@ -42,6 +42,15 @@ private module StatementJournalFixture
     session.database.close if session
   end
 
+  # Whether the DELETE *sql* collects its rows in rowid order first.
+  def self.deletes_in_rowid_order?(sql : String, foreign_keys : Bool = true) : Bool
+    with_session(foreign_keys) do |session|
+      statement = SQL::Parser.parse(sql)
+      raise "expected DELETE: #{sql}" unless statement.is_a?(SQL::Delete)
+      Query::StatementJournal.delete_in_rowid_order?(session, table(session, statement.table), statement)
+    end
+  end
+
   # {isMultiWrite, usesStmtJournal} of *sql*, a write of a table or view.
   def self.flags(sql : String, foreign_keys : Bool = true) : {Bool, Bool}
     with_session(foreign_keys) do |session|
@@ -317,6 +326,25 @@ describe Grant::SQLiteEngine::Query::InsertPlan do
 end
 
 describe Grant::SQLiteEngine::Query::StatementJournal do
+  describe ".delete_in_rowid_order?" do
+    it "collects the rows of a parent first: their actions write" do
+      StatementJournalFixture.deletes_in_rowid_order?("DELETE FROM parent WHERE v = 1").should be_true
+    end
+
+    context "at the boundary: a subquery in WHERE" do
+      it "collects the rows first" do
+        StatementJournalFixture.deletes_in_rowid_order?("DELETE FROM plain WHERE a = (SELECT 1)").should be_true
+      end
+    end
+
+    context "just past the boundary: a plain WHERE and no foreign key work" do
+      it "deletes each row as the scan finds it" do
+        StatementJournalFixture.deletes_in_rowid_order?("DELETE FROM plain WHERE a = 1").should be_false
+        StatementJournalFixture.deletes_in_rowid_order?("DELETE FROM parent WHERE v = 1", foreign_keys: false).should be_false
+      end
+    end
+  end
+
   describe ".for_delete" do
     it "is the journal of the DELETE" do
       Fixture.with_session do |session|
@@ -433,7 +461,8 @@ end
 private def view_journal?(sql : String) : Bool
   Fixture.with_session do |session|
     view = session.view("seen") || raise "missing seen"
-    Fixture::Query::StatementJournal.for_view_write(session, view, Fixture::SQL::Parser.parse(sql), Fixture::Query::ConflictAction::Default)
+    statement = Fixture::SQL::Parser.parse(sql) || raise "expected a write: #{sql}"
+    Fixture::Query::StatementJournal.for_view_write(session, view, statement, Fixture::Query::ConflictAction::Default)
   end
 end
 
