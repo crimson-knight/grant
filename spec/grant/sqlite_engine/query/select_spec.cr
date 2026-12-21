@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/query_oracle"
 
@@ -265,6 +266,7 @@ end
 describe "Grant::SQLiteEngine::Query SELECT" do
   directory = Path[Dir.tempdir] / "grant-query-spec-#{Process.pid}"
   Dir.mkdir_p(directory)
+  Spec.after_suite { FileUtils.rm_rf(directory) }
   path = (directory / "fixture.db").to_s
   oracle = SQLiteQueryOracle::Connection.new(path)
   if message = oracle.exec(SelectSpecFixture::SETUP)
