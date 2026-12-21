@@ -89,6 +89,9 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
       previous = "o.id = t.id - 1"
       {
         "a WITH table named twice"          => "WITH s AS (SELECT id, v FROM t) UPDATE t SET v = v + coalesce((SELECT o.v FROM s AS o, s AS q WHERE #{previous} AND q.id = 1), 0)",
+        "a WITH aggregate named once"       => "WITH s AS (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT o.total + t.id FROM s AS o)",
+        "a WITH aggregate named twice"      => "WITH s AS (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT o.total + t.id FROM s AS o) + (SELECT q.total + t.id FROM s AS q)",
+        "a WITH aggregate NOT MATERIALIZED" => "WITH s AS NOT MATERIALIZED (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT o.total + t.id FROM s AS o) + (SELECT q.total + t.id FROM s AS q)",
         "a WITH table AS MATERIALIZED"      => "WITH s AS MATERIALIZED (SELECT id, v FROM t) UPDATE t SET v = v + coalesce((SELECT o.v FROM s AS o WHERE #{previous}), 0)",
         "a subquery in FROM"                => "UPDATE t SET v = v + coalesce((SELECT o.v FROM (SELECT id, v FROM t) AS o WHERE #{previous}), 0)",
         "an aggregate in FROM"              => "UPDATE t SET v = v + (SELECT o.total + t.id FROM (SELECT sum(v) AS total FROM t) AS o)",

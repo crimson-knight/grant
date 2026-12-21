@@ -65,6 +65,16 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # How C reads a subquery, view or WITH table of a FROM.
+  enum FromSubqueryReading : UInt8
+    # Once for the statement (OP_Once), its rows kept.
+    Kept
+    # As a co-routine, each time the SELECT around it runs.
+    Coroutine
+    # As part of the SELECT around it (flattenSubquery).
+    Merged
+  end
+
   # A WITH table visible to a query.
   class CteDefinition
     getter name : String
@@ -85,10 +95,12 @@ module Grant::SQLiteEngine::Query
       @use_count += 1
     end
 
-    # Whether C computes it once and keeps the rows: AS MATERIALIZED, or
-    # named more than once without NOT MATERIALIZED.
-    def kept_once? : Bool
-      @materialization.materialized? || (@use_count > 1 && !@materialization.not_materialized?)
+    # Whether C computes it once and keeps the rows where the query names it
+    # as *reading*: always AS MATERIALIZED, and in place of a co-routine
+    # when it is named more than once without NOT MATERIALIZED.
+    def kept_once?(reading : FromSubqueryReading) : Bool
+      return true if @materialization.materialized?
+      reading.coroutine? && @use_count > 1 && !@materialization.not_materialized?
     end
   end
 
