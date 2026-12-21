@@ -9,12 +9,19 @@ module EngineLockWaitSpec
   alias Engine = Grant::SQLite3::Engine
 
   LIST_OF_ENGINES = {:libsqlite3, :grant}
-  # The waiting connection's busy_timeout.
-  TIMEOUT = 300.milliseconds
-  # A statement that came back sooner than this did not wait; one that
-  # took at least WAITED did.
-  AT_ONCE = 150.milliseconds
-  WAITED  = 280.milliseconds
+  # The waiting connection's busy_timeout. A busy handler sleeps for the
+  # whole timeout before it gives up, so a statement that waited takes at
+  # least this long.
+  TIMEOUT = 1.second
+  # A statement that came back sooner than AT_ONCE did not wait; one that
+  # took at least WAITED waited out the timeout. The gap between them is
+  # wide enough for a runner slowed down by kcov, where a statement that
+  # does not wait has taken 175 ms (#347), and a partial wait still falls
+  # in it and fails.
+  AT_ONCE = TIMEOUT / 2
+  WAITED  = TIMEOUT * 0.95
+  # The busy_timeout PRAGMA argument for TIMEOUT, in milliseconds.
+  TIMEOUT_MS = TIMEOUT.total_milliseconds.to_i64
 
   record Outcome, code : Int32, waited : Bool, list_of_rows : Array(Array(Int64)) do
     def at_once? : Bool
@@ -63,7 +70,7 @@ module EngineLockWaitSpec
       begin
         run(holder, "PRAGMA journal_mode=#{journal_mode}")
         run(holder, "CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO entries (label) VALUES ('first')")
-        run(waiter, "PRAGMA busy_timeout=#{TIMEOUT.total_milliseconds.to_i}")
+        run(waiter, "PRAGMA busy_timeout=#{TIMEOUT_MS}")
         run(waiter, "SELECT count(*) FROM entries")
         yield holder, waiter, engine
       ensure
@@ -85,8 +92,9 @@ describe "Grant::SQLite3 engine lock waits" do
         # A connection whose busy_timeout is still 0 cannot wait for anything.
         newcomer = EngineLockWaitSpec.open(engine, holder_path(holder))
         begin
-          EngineLockWaitSpec.attempt(newcomer, "PRAGMA busy_timeout=300").should eq EngineLockWaitSpec::Outcome.new(0, false, [[300_i64]])
-          EngineLockWaitSpec.attempt(newcomer, "PRAGMA main.busy_timeout").should eq EngineLockWaitSpec::Outcome.new(0, false, [[300_i64]])
+          timeout = EngineLockWaitSpec::TIMEOUT_MS
+          EngineLockWaitSpec.attempt(newcomer, "PRAGMA busy_timeout=#{timeout}").should eq EngineLockWaitSpec::Outcome.new(0, false, [[timeout]])
+          EngineLockWaitSpec.attempt(newcomer, "PRAGMA main.busy_timeout").should eq EngineLockWaitSpec::Outcome.new(0, false, [[timeout]])
           EngineLockWaitSpec.attempt(newcomer, "PRAGMA foreign_keys=ON").code.should eq 0
           EngineLockWaitSpec.attempt(newcomer, "PRAGMA foreign_keys").should eq EngineLockWaitSpec::Outcome.new(0, false, [[1_i64]])
           # PragFlg_NeedSchema: compiling it reads the schema, and waits.

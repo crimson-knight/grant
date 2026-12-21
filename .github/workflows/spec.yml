@@ -34,6 +34,8 @@ jobs:
         run: scripts/crystal-floor.sh check-deps
       - name: Check formatting
         run: crystal tool format --check
+      - name: Check that the spec runner fails a group that leaves files in the temp folder
+        run: scripts/spec-groups_test.sh
 
   # amber-lsp is Grant's linter. Two checks, both required:
   # - the whole repository against .amber-lsp-baseline.json, today's blocking
