@@ -49,6 +49,12 @@ module Grant::SQLiteEngine::Query
       @definition.without_rowid?
     end
 
+    # How a WITHOUT ROWID table's b-tree orders its rows.
+    getter(primary_key_order : IndexOrder) do
+      list_of_key_columns = @database.write_layout(name).comparator.try(&.list_of_key_columns) || [] of KeyColumn
+      IndexOrder.new(list_of_key_columns.map(&.collation), list_of_key_columns.map(&.descending))
+    end
+
     def rowid_alias : Int32?
       @definition.rowid_alias_index
     end

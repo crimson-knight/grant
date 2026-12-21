@@ -407,9 +407,15 @@ module Grant::SQLiteEngine
 
     @btree_writer : BTreeWriter?
 
+    # Whether a statement wrote the schema cookie since the session last
+    # began a transaction, even a statement that then failed
+    # (DBFLAG_SchemaChange): rolling back ends the SELECTs still open.
+    property? schema_cookie_written : Bool = false
+
     private def schema_changed : Nil
       cookie = @pager.header_field(Pager::SCHEMA_COOKIE_OFFSET)
       @pager.set_header_field(Pager::SCHEMA_COOKIE_OFFSET, cookie &+ 1)
+      @schema_cookie_written = true
       @schema = nil
       @table_layouts.clear
     end
