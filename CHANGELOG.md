@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- #351: Grant's SQLite engine now gives a write statement a statement
+  journal exactly by C SQLite 3.51.0's rule, read over every trigger and
+  foreign key action the statement runs. Before, `ON DELETE SET NULL` on an
+  `INTEGER PRIMARY KEY` child failed with `datatype mismatch` as in C, but
+  the parent rows the statement had already deleted stayed deleted inside
+  an open transaction, and COMMIT made the loss permanent. The other way
+  round, a statement whose triggers cannot abort (`OR IGNORE`, `OR FAIL`)
+  now keeps the rows it wrote before such a failure, as C does.
+
 - #270: Grant's SQLite engine now starts every connection with upstream C
   SQLite 3.51.0's defaults on every platform, macOS included. On macOS a
   new connection read Apple's libsqlite3 defaults; it now reads

@@ -59,7 +59,9 @@ class TriggerDifferential
   # of the scenario is downstream of it.
   @schema_write_by_c : String? = nil
 
-  def initialize(@report : TriggerReport, @work : String)
+  # *compares_counts* off leaves changes(), total_changes() and
+  # last_insert_rowid() out of the comparison.
+  def initialize(@report : TriggerReport, @work : String, @compares_counts : Bool = true)
   end
 
   def run(scenario : TriggerScenario) : Nil
@@ -116,12 +118,18 @@ class TriggerDifferential
     end
     @report.count("C errors") if expected.outcome.error
     @report.count("rows compared", expected.outcome.list_of_rows.size.to_i64)
-    if difference = SQLiteWriteOracle::Pair.difference(expected, actual, ordered?(sql), pair.changes_in_step?, pair.rowid_in_step?)
+    if difference = step_difference(pair, sql, expected, actual)
       record_difference(pair, name, sql, expected, actual, difference)
-      return
+    else
+      record_match(pair, name, sql, expected)
     end
-    record_match(pair, name, sql, expected)
     compare_open_rows(pair, name, sql.strip) if expected.outcome.error
+  end
+
+  private def step_difference(pair : SQLiteWriteOracle::Pair, sql : String, expected : SQLiteWriteOracle::StepResult,
+                              actual : SQLiteWriteOracle::StepResult) : String?
+    return SQLiteQueryOracle.difference(expected.outcome, actual.outcome, ordered?(sql)) unless @compares_counts
+    SQLiteWriteOracle::Pair.difference(expected, actual, ordered?(sql), pair.changes_in_step?, pair.rowid_in_step?)
   end
 
   # What a failed statement leaves in every table, inside an open

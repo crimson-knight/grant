@@ -2,13 +2,6 @@ require "spec"
 require "../../../src/grant/sqlite_engine"
 
 private alias TextScan = Grant::SQLiteEngine::TextScan
-private alias Query = Grant::SQLiteEngine::Query
-
-private def function_names(text : String) : Array(String)
-  list_of_names = [] of String
-  TextScan.each_function_name(text) { |name| list_of_names << name }
-  list_of_names
-end
 
 describe Grant::SQLiteEngine::TextScan do
   describe ".contains_word?" do
@@ -57,55 +50,11 @@ describe Grant::SQLiteEngine::TextScan do
     end
   end
 
-  describe ".contains_any_word?" do
-    it "finds any of the words, ignoring case" do
-      operators = Query::StatementJournal::PATTERN_OPERATORS
-      TextScan.contains_any_word?("a like 'x%'", operators).should be_true
-      TextScan.contains_any_word?("a REGEXP b", operators).should be_true
-      TextScan.contains_any_word?("likely = 1", operators).should be_false
-    end
-  end
-
   describe ".contains_ignoring_case?" do
     it "finds the fragment anywhere" do
       TextScan.contains_ignoring_case?("FOREIGN KEY (a) REFERENCES p(b)", "references").should be_true
       TextScan.contains_ignoring_case?("no_refs_here", "references").should be_false
       TextScan.contains_ignoring_case?("ref", "references").should be_false
-    end
-  end
-
-  describe ".blank_quoted_strings" do
-    it "blanks each string, doubled quotes included" do
-      TextScan.blank_quoted_strings("a = 'x' AND b = 'it''s'").should eq("a = '' AND b = ''")
-      TextScan.blank_quoted_strings("'f(x)' || g('like')").should eq("'' || g('')")
-      TextScan.blank_quoted_strings("''").should eq("''")
-      TextScan.blank_quoted_strings("no strings").should eq("no strings")
-    end
-
-    it "ends a string left open at its last doubled quote, as the regex's backtracking does" do
-      TextScan.blank_quoted_strings("'a''b''c").should eq("'''c")
-      TextScan.blank_quoted_strings("x 'open").should eq("x 'open")
-      TextScan.blank_quoted_strings("'''").should eq("'''")
-      TextScan.blank_quoted_strings("'").should eq("'")
-    end
-  end
-
-  describe ".each_function_name" do
-    it "yields each name before a parenthesis" do
-      function_names("abs(x) + count (*) + t.f(y)").should eq(%w[abs count f])
-      function_names("a$b(1)").should eq(["a$b"])
-    end
-
-    it "starts a name at the first letter or underscore" do
-      function_names("9e(x)").should eq(["e"])
-      function_names("$x(1)").should eq(["x"])
-      function_names("éf(1)").should eq(["f"])
-    end
-
-    it "skips names with no parenthesis after them" do
-      function_names("a b (c)").should eq(["b"])
-      function_names("x IN (1)").should eq(["IN"])
-      function_names("plain").should be_empty
     end
   end
 

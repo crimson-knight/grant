@@ -30,16 +30,6 @@ end
 
 describe SQLiteWriteOracle::Pair do
   describe "#file_difference" do
-    it "is nil when both files hold the same rows" do
-      WriteOracleSpecFixture.file_difference([
-        "CREATE TABLE empty (a)",
-        "CREATE TABLE p (id INTEGER PRIMARY KEY AUTOINCREMENT, a, b)",
-        "INSERT INTO p (a, b) VALUES (1, 'x'), (2.5, x'00'), (NULL, '')",
-        "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID",
-        "INSERT INTO w VALUES ('a', 1), ('b', 2)",
-      ]).should be_nil
-    end
-
     it "names the first row whose value differs" do
       difference = WriteOracleSpecFixture.file_difference(
         ["CREATE TABLE p (a, b)", "INSERT INTO p VALUES (1, 'same')"],
@@ -64,12 +54,26 @@ describe SQLiteWriteOracle::Pair do
       difference.should_not be_nil
     end
 
-    it "reports equal values under different rowids" do
-      difference = WriteOracleSpecFixture.file_difference(
-        ["CREATE TABLE p (a)"],
-        c_only: ["INSERT INTO p (rowid, a) VALUES (1, 'x')"],
-        engine_only: ["INSERT INTO p (rowid, a) VALUES (2, 'x')"])
-      difference.should_not be_nil
+    context "at the boundary: one row differs in its rowid alone" do
+      it "reports equal values under different rowids" do
+        difference = WriteOracleSpecFixture.file_difference(
+          ["CREATE TABLE p (a)"],
+          c_only: ["INSERT INTO p (rowid, a) VALUES (1, 'x')"],
+          engine_only: ["INSERT INTO p (rowid, a) VALUES (2, 'x')"])
+        difference.should_not be_nil
+      end
+    end
+
+    context "just past the boundary: no row differs" do
+      it "is nil when both files hold the same rows" do
+        WriteOracleSpecFixture.file_difference([
+          "CREATE TABLE empty (a)",
+          "CREATE TABLE p (id INTEGER PRIMARY KEY AUTOINCREMENT, a, b)",
+          "INSERT INTO p (a, b) VALUES (1, 'x'), (2.5, x'00'), (NULL, '')",
+          "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+          "INSERT INTO w VALUES ('a', 1), ('b', 2)",
+        ]).should be_nil
+      end
     end
 
     it "reads a WITHOUT ROWID table with a composite key" do
