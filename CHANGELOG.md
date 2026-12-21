@@ -2,13 +2,19 @@
 
 ## Unreleased
 
+- #392: On Grant's SQLite engine, a subquery that finds rows through an
+  index now sees the rows its own statement wrote before. Before, an upsert,
+  or an UPDATE of a table with a trigger or a foreign key action, could miss
+  them, store a wrong value and report success.
+
 - #379: An UPDATE on Grant's SQLite engine now computes its SET list from
   the rows as they are when each row is written, as C SQLite does. Before, an
   UPDATE whose SET list reads its own table through a correlated subquery, or
   that moves rows onto each other's keys with REPLACE, stored values from
   before the statement and reported success. A WITHOUT ROWID table's rows are
   also written in primary key order when C writes them so, which shows when a
-  trigger logs them.
+  trigger logs them. Where the order in which C reads or writes the rows is
+  not certain, the values stay as they were before this change.
 
 - #351: Grant's SQLite engine now gives a write statement a statement
   journal exactly by C SQLite 3.51.0's rule, read over every trigger and
