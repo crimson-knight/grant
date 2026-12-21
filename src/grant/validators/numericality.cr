@@ -55,6 +55,7 @@ module Grant::Validators
   # could not hold is out of range, even past `Int64` or `Float64` (#330).
   #
   # :nodoc:
+  # collar: none, only the block validates_numericality_of generates calls it; its boundary specs are the "an Int32 column given text it cannot hold" describe in w6_numericality_raw_value_spec.cr.
   def self.integer_text?(value : Grant::Columns::Type) : Bool
     value.is_a?(String) && value.strip.matches?(/\A[+-]?\d+\z/)
   end

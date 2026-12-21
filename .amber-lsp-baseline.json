@@ -1055,14 +1055,14 @@
       "library/unchecked-cast": 4
     },
     "src/grant/sharding/range_resolver.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 5,
       "library/unchecked-cast": 20
     },
     "src/grant/sharding/resolvers/hash_resolver.cr": {
       "library/public-method-has-spec": 1
     },
     "src/grant/sharding/resolvers/time_range_resolver.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sharding/scatter_gather.cr": {
       "library/public-method-has-spec": 4,
@@ -1235,7 +1235,7 @@
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/record_columns.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/sqlite_engine/query/row_sources.cr": {
       "library/public-method-has-spec": 15

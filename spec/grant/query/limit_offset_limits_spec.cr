@@ -141,7 +141,7 @@ describe Grant::Query::Builder do
     end
   end
 
-  describe "#first(n)" do
+  describe "#first" do
     it "returns the first two rows in order for 2" do
       positions(ordered_items.first(2)).should eq([1_i64, 2_i64])
     end
