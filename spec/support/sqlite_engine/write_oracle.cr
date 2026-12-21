@@ -186,6 +186,26 @@ module SQLiteWriteOracle
       "dump of C's file: #{error.message}"
     end
 
+    # The first main table whose rows differ now, each side reading its own
+    # file through its own connection, so rows an open transaction holds are
+    # compared too; nil when every table is equal. After a statement that
+    # failed this is the rule of lang_conflict.html: what ABORT, FAIL,
+    # IGNORE and ROLLBACK leave behind is what C leaves (issue #351).
+    def open_row_difference : String?
+      tables = c_step("SELECT name, wr FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name <> 'sqlite_schema' ORDER BY name")
+      if error = tables.outcome.error
+        return "the tables of C's file: #{error}"
+      end
+      tables.outcome.list_of_rows.each do |row|
+        name = row[0].as(String)
+        table = %(main."#{name.gsub('"', "\"\"")}")
+        sql = row[1] == 0_i64 ? "SELECT rowid, * FROM #{table} ORDER BY rowid" : "SELECT * FROM #{table} ORDER BY 1"
+        found = SQLiteQueryOracle.difference(c_step(sql).outcome, engine_step(sql).outcome, true)
+        return "rows of #{name}: #{found}" if found
+      end
+      nil
+    end
+
     private def compare_dumps(expected : Array(String), actual : Array(String)) : String?
       return if expected == actual
       expected.each_with_index do |line, index|

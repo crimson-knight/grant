@@ -121,6 +121,17 @@ class TriggerDifferential
       return
     end
     record_match(pair, name, sql, expected)
+    compare_open_rows(pair, name, sql.strip) if expected.outcome.error
+  end
+
+  # What a failed statement leaves in every table, inside an open
+  # transaction too, is what C leaves.
+  private def compare_open_rows(pair : SQLiteWriteOracle::Pair, name : String, sql : String) : Nil
+    return if @schema_write_by_c || !@list_of_skipped_names.empty?
+    @report.count("row comparisons after a failed statement")
+    if difference = pair.open_row_difference
+      report_difference(name, "rows after the failed #{sql}", difference)
+    end
   end
 
   # A statement the engine cannot express: C's result becomes the state
@@ -165,7 +176,7 @@ class TriggerDifferential
       pair.changes_in_step = true if word.in?("INSERT", "REPLACE", "UPDATE", "DELETE", "WITH")
       pair.rowid_in_step = true if word.in?("INSERT", "REPLACE")
     end
-    compare_files(pair, name, sql.strip) if schema_change?(sql) && idle?(pair)
+    compare_files(pair, name, sql.strip) if (schema_change?(sql) || first_word(sql).in?("COMMIT", "END", "RELEASE")) && idle?(pair)
   end
 
   private def idle?(pair : SQLiteWriteOracle::Pair) : Bool

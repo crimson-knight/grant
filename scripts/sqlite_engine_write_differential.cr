@@ -144,6 +144,15 @@ module WriteStep
       pair.rowid_in_step = true if sql.matches?(/\A\s*(INSERT|REPLACE)\b/i)
     end
     report.count("statements matching C")
+    # What a failed statement leaves in every table, inside an open
+    # transaction too, is what C leaves.
+    if expected.outcome.error && !copy_pending? && list_of_skipped_names.empty?
+      report.count("row comparisons after a failed statement")
+      if difference = pair.open_row_difference
+        report.difference("#{context}\n  rows after the failed #{sql}\n  parameters #{parameters.inspect}\n  #{difference}")
+        return false
+      end
+    end
     true
   end
 
