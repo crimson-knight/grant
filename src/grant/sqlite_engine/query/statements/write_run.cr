@@ -1319,6 +1319,10 @@ module Grant::SQLiteEngine::Query
                   unchecked: unchecked)
               end
             end
+          rescue TriggerIgnore
+            # A RAISE(IGNORE) ends the row the action's own program is at
+            # (codeRowTrigger's ignoreJump): the action goes on with the next
+            # child, and the outer row with its own triggers.
           end
         ensure
           @nested -= 1
