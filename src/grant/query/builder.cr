@@ -2055,14 +2055,14 @@ class Grant::Query::Builder(Model)
     associations.each { |spec| specs.concat(Grant::AssociationLoader.normalize(spec)) }
     specs.concat(Grant::AssociationLoader.normalize(nested_associations)) unless nested_associations.empty?
     Grant::AssociationLoader.enable(Model)
-    stage_join_requests do |staged|
-      specs.each do |spec|
-        case spec
-        when Symbol then add_eager_load_join(spec, staged, eager: true)
-        when Hash   then spec.each_key { |name| add_eager_load_join(name, staged, eager: true) }
-        end
+    staged = chain_copy
+    specs.each do |spec|
+      case spec
+      when Symbol then add_eager_load_join(spec, staged, eager: true)
+      when Hash   then spec.each_key { |name| add_eager_load_join(name, staged, eager: true) }
       end
     end
+    publish_join_requests(staged)
     own_eager_load_associations.concat(specs)
     self
   end
