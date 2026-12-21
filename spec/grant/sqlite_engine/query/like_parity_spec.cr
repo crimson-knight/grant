@@ -14,6 +14,9 @@ private module LikeParitySpec
     INSERT INTO h(a) VALUES ('xy'), ('Xy');
     SQL
 
+  # macOS and Windows builds each have one pragma of their own.
+  PRAGMA_COUNT = {{ flag?(:darwin) || flag?(:win32) ? 67 : 66 }}
+
   # Three connections check the original schema, the state after the
   # operation, and what survived on disk. The file path stays off the wire.
   def self.reopen(engine : Engine, setup : String, statements : Array(String), attach : Bool) : Array(String)
@@ -140,13 +143,18 @@ if SQLiteEngineReferenceLibrary.linked?
 
       context "at the boundary" do
         it "lists exactly the pinned roster" do
-          PatternComparison.compare("", ["SELECT count(*) FROM pragma_pragma_list"]).first.should end_with(%(["67"]))
+          PatternComparison.compare("", ["SELECT count(*) FROM pragma_pragma_list"]).first.should end_with(%(["#{LikeParitySpec::PRAGMA_COUNT}"]))
+        end
+
+        it "lists lock_proxy_file on macOS and data_store_directory on Windows only" do
+          names = PatternComparison.compare("", ["SELECT name FROM pragma_pragma_list WHERE name IN ('lock_proxy_file', 'data_store_directory')"]).last
+          names.should end_with({{ flag?(:darwin) ? %(101  ["lock_proxy_file"]) : flag?(:win32) ? %(101  ["data_store_directory"]) : "101  []" }})
         end
       end
 
       context "just past the boundary" do
         it "returns no row for the next offset" do
-          rows = PatternComparison.compare("", ["SELECT name FROM pragma_pragma_list LIMIT 1 OFFSET 67"])
+          rows = PatternComparison.compare("", ["SELECT name FROM pragma_pragma_list LIMIT 1 OFFSET #{LikeParitySpec::PRAGMA_COUNT}"])
           rows.first.should end_with("101  []")
           rows.first.should_not contain("writable_schema")
         end
