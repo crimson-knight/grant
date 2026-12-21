@@ -587,7 +587,6 @@ module Grant::SQLiteEngine::Query
       when SQL::FunctionCall
         @may_abort = true if calls_function?(value)
         value.order_by.each { |term| expression(term.expression) }
-        value.over.try { |over| window(over) }
       when SQL::LikeOperation   then @may_abort = true
       when SQL::BinaryOperation then @may_abort = true if value.operator.extract? || value.operator.extract_text?
       when SQL::Literal
@@ -616,11 +615,6 @@ module Grant::SQLiteEngine::Query
     rescue SQLError
       # A wrong number of arguments fails when the statement is compiled.
       true
-    end
-
-    private def window(window : SQL::Window) : Nil
-      window.partition_by.each { |term| expression(term) }
-      window.order_by.each { |term| expression(term.expression) }
     end
 
     # Reading a virtual column computes it. NEW and OLD are rows already
@@ -675,7 +669,6 @@ module Grant::SQLiteEngine::Query
           when SQL::SelectClause
             core.from.try { |from| sources(from) }
             result_columns(core.columns) unless exists && statement.cores.size == 1 && !aggregates?(core)
-            core.windows.each { |definition| window(definition.window) }
             core.where.try { |where| expression(where) }
             core.group_by.each { |term| expression(term) }
             core.having.try { |having| expression(having) }

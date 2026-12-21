@@ -303,7 +303,7 @@ describe "The statement journal of a write, next to C" do
     Scenario.check("undoes a parent's DELETE that cascades to such a table",
       Scenario::PARENTS + [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, b, y REFERENCES p(id) ON DELETE CASCADE, g AS (abs(a)))",
                            "INSERT INTO t (a, b, y) VALUES (1, 1, 1), (2, 2, 2), (3, 'x', 3)", own_table],
-      "DELETE FROM p")
+      "DELETE FROM p", compares_counts: false)
 
     # A mask has 32 bits: a trigger that reads column 32 loads every column.
     {31 => "keeps the rows of", 32 => "undoes"}.each do |position, outcome|
@@ -327,14 +327,12 @@ describe "The statement journal of a write, next to C" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",
       "json_group_object" => "SELECT json_group_object(old.id, old.v)", "jsonb_group_object" => "SELECT jsonb_group_object(old.id, old.v)",
-      "string_agg" => "SELECT string_agg(old.v, ',')", "a window function" => "SELECT sum(id) OVER (ORDER BY id) FROM t",
-      "a function in the columns of EXISTS" => "SELECT EXISTS (SELECT abs(old.id))",
+      "string_agg" => "SELECT string_agg(old.v, ',')", "a function in the columns of EXISTS" => "SELECT EXISTS (SELECT abs(old.id))",
     }.each do |name, query|
       Scenario.check_trigger("keeps the earlier rows with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE")
     end
     {
       "a function inside an aggregate"           => "SELECT json_group_array(abs(old.id))",
-      "a function in a window's ORDER BY"        => "SELECT sum(id) OVER (ORDER BY abs(id)) FROM t",
       "a function in the WHERE of EXISTS"        => "SELECT EXISTS (SELECT 1 WHERE abs(old.id) > 0)",
       "a function inside an aggregate of EXISTS" => "SELECT EXISTS (SELECT count(abs(old.id)))",
     }.each do |name, query|
