@@ -1,0 +1,278 @@
+require "spec"
+require "../../../support/sqlite_engine/replace_differential"
+
+# REPLACE against C SQLite 3.51.0 (#352): the order of
+# sqlite3GenerateConstraintChecks, and the recheck after the deletes a REPLACE
+# makes ran DELETE triggers or foreign key actions.
+module ReplaceRecheckFixture
+  ROWS = "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)"
+
+  TABLES = {
+    "a rowid table"         => "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+    "a WITHOUT ROWID table" => "CREATE TABLE t(id PRIMARY KEY, a UNIQUE, b UNIQUE) WITHOUT ROWID",
+  }
+
+  # What a trigger puts back when the row (2, 2, 2) is replaced.
+  BODIES = {
+    "the same key"           => "INSERT INTO t VALUES (50, 2, 60)",
+    "a different key"        => "INSERT INTO t VALUES (50, 70, 70)",
+    "the key of a third row" => "INSERT INTO t VALUES (50, 3, 70)",
+    "no key"                 => "INSERT INTO log VALUES ('fired')",
+  }
+
+  STATEMENTS = {
+    "INSERT OR REPLACE" => "INSERT OR REPLACE INTO t VALUES (9, 2, 9)",
+    "REPLACE INTO"      => "REPLACE INTO t VALUES (2, 9, 9)",
+    "UPDATE OR REPLACE" => "UPDATE OR REPLACE t SET a = 2 WHERE id = 1",
+  }
+
+  WRAPPERS = {
+    "on its own"       => {[] of String, [] of String},
+    "in a SAVEPOINT"   => {["SAVEPOINT s", "INSERT INTO log VALUES ('before')"], ["INSERT INTO log VALUES ('after')", "RELEASE s"]},
+    "in a transaction" => {["BEGIN", "INSERT INTO log VALUES ('before')"], ["INSERT INTO log VALUES ('after')", "COMMIT"]},
+  }
+
+  # A DELETE trigger of the table itself, which fires with recursive_triggers.
+  def self.with_trigger(table : String, body : String, recursive : Bool, time : String = "AFTER") : Array(String)
+    ["PRAGMA recursive_triggers = #{recursive ? "ON" : "OFF"}", table, "CREATE TABLE log(x)", ROWS,
+     "CREATE TRIGGER d #{time} DELETE ON t WHEN old.id = 2 BEGIN #{body}; END"]
+  end
+
+  # A cascade that deletes a child row, whose DELETE trigger writes the table
+  # although recursive_triggers is off.
+  def self.with_cascade(table : String, body : String) : Array(String)
+    ["PRAGMA foreign_keys = ON", table, "CREATE TABLE log(x)", ROWS,
+     "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)", "INSERT INTO c VALUES (2)",
+     "CREATE TRIGGER d AFTER DELETE ON c BEGIN #{body}; END"]
+  end
+end
+
+describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
+  describe "the scripts of the issue" do
+    ReplaceDifferential.check("a delete trigger puts the key back with recursive_triggers", [
+      "CREATE TABLE p(a UNIQUE)",
+      "CREATE TRIGGER t AFTER DELETE ON p BEGIN INSERT INTO p VALUES (old.a); END",
+      "PRAGMA recursive_triggers = ON",
+      "INSERT INTO p VALUES (1)",
+      "INSERT OR REPLACE INTO p VALUES (1)",
+    ])
+    ReplaceDifferential.check("a cascade fires a trigger that takes the new row's rowid", [
+      "CREATE TABLE p(a UNIQUE)",
+      "CREATE TABLE c(x REFERENCES p(a) ON DELETE CASCADE)",
+      "CREATE TRIGGER t AFTER DELETE ON c BEGIN INSERT INTO p VALUES (9); END",
+      "PRAGMA foreign_keys = ON",
+      "INSERT INTO p VALUES (1), (2)",
+      "INSERT INTO c VALUES (1)",
+      "INSERT OR REPLACE INTO p VALUES (1)",
+    ])
+  end
+
+  ReplaceRecheckFixture::TABLES.each do |table_kind, table|
+    ReplaceRecheckFixture::STATEMENTS.each do |statement_kind, statement|
+      describe "#{statement_kind} on #{table_kind}" do
+        ReplaceRecheckFixture::BODIES.each do |body_kind, body|
+          ReplaceRecheckFixture::WRAPPERS.each do |wrapper_kind, wrapper|
+            before, after = wrapper
+            ReplaceDifferential.check("a trigger puts back #{body_kind}, #{wrapper_kind}",
+              ReplaceRecheckFixture.with_trigger(table, body, recursive: true) + before + [statement] + after)
+            # #376: the third row's key fails inside the cascade, whose rows
+            # the engine has counted in total_changes() by then.
+            ReplaceDifferential.check("a cascade's trigger puts back #{body_kind}, #{wrapper_kind}",
+              ReplaceRecheckFixture.with_cascade(table, body) + before + [statement] + after,
+              compares_total_changes: body_kind != "the key of a third row")
+          end
+          ReplaceDifferential.check("a BEFORE trigger puts back #{body_kind}",
+            ReplaceRecheckFixture.with_trigger(table, body, recursive: true, time: "BEFORE") + [statement])
+          ReplaceDifferential.check("a trigger that would put back #{body_kind} stays out with recursive_triggers off",
+            ReplaceRecheckFixture.with_trigger(table, body, recursive: false) + [statement])
+        end
+      end
+    end
+  end
+
+  describe "conflict clauses in the table" do
+    ReplaceDifferential.check("ON CONFLICT REPLACE of a UNIQUE column", [
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE)",
+      "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO t VALUES (50, old.a); END",
+      "INSERT INTO t VALUES (1, 1), (2, 2)",
+      "INSERT INTO t VALUES (3, 1)",
+      "INSERT INTO t SELECT 4, 2",
+    ])
+    ReplaceDifferential.check("ON CONFLICT REPLACE of the rowid waits for the ABORT index", [
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE)",
+      "CREATE TABLE log(x)",
+      "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.id); END",
+      "INSERT INTO t VALUES (1, 1), (2, 2)",
+      "INSERT INTO t VALUES (1, 2)",
+      "INSERT INTO t VALUES (1, 9)",
+      "INSERT OR IGNORE INTO t VALUES (1, 8)",
+    ])
+    ReplaceDifferential.check("ON CONFLICT REPLACE of a WITHOUT ROWID table's key", [
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TABLE t(k PRIMARY KEY ON CONFLICT REPLACE, a) WITHOUT ROWID",
+      "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO t VALUES (old.k, 'back'); END",
+      "INSERT INTO t VALUES (1, 1), (2, 2)",
+      "INSERT INTO t VALUES (1, 9)",
+      "UPDATE t SET k = 2 WHERE k = 1",
+    ])
+    ReplaceDifferential.check("an ABORT index is not checked again, so C stores the trigger's duplicate", [
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE ON CONFLICT REPLACE)",
+      "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO t VALUES (50, 7, 99); END",
+      "INSERT INTO t VALUES (1, 1, 1)",
+      "INSERT INTO t VALUES (2, 7, 1)",
+    ])
+  end
+
+  describe "partial and expression indexes" do
+    ["b > 1", "b > 5"].each do |where|
+      ReplaceDifferential.check("a partial index on rows WHERE #{where}", [
+        "PRAGMA recursive_triggers = ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)",
+        "CREATE UNIQUE INDEX i ON t(a) WHERE #{where}",
+        "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO t VALUES (50, old.a, old.b); END",
+        "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)",
+        "INSERT OR REPLACE INTO t VALUES (3, 2, 2)",
+        "INSERT OR REPLACE INTO t VALUES (2, 1, 9)",
+        "UPDATE OR REPLACE t SET a = 2, b = 9 WHERE id = 1",
+      ])
+    end
+    ReplaceDifferential.check("an index on an expression", [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)",
+      "CREATE UNIQUE INDEX i ON t(lower(a))",
+      "CREATE TABLE c(x REFERENCES t(id) ON DELETE CASCADE)",
+      "CREATE TRIGGER d AFTER DELETE ON c BEGIN INSERT INTO t VALUES (50, 'X'); END",
+      "INSERT INTO t VALUES (1, 'a'), (2, 'x')",
+      "INSERT INTO c VALUES (2)",
+      "INSERT OR REPLACE INTO t VALUES (3, 'X')",
+    ])
+  end
+
+  describe "the order of the checks" do
+    ReplaceDifferential.check("the rowid's REPLACE deletes before an index's", [
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE log(x)",
+      "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.id); END",
+      "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+      "INSERT OR REPLACE INTO t VALUES (1, 2, 3)",
+      "SELECT x FROM log ORDER BY rowid",
+    ])
+    ReplaceDifferential.check("the rowid waits for the index the first upsert clause targets", [
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE log(x)",
+      "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.id); END",
+      "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+      "INSERT OR REPLACE INTO t VALUES (1, 9, 2) ON CONFLICT(a) DO NOTHING",
+      "INSERT OR REPLACE INTO t VALUES (1, 3, 9) ON CONFLICT(a) DO UPDATE SET b = 30",
+      "INSERT OR REPLACE INTO t VALUES (1, 3, 2) ON CONFLICT(b) DO NOTHING ON CONFLICT(a) DO NOTHING",
+      "SELECT x FROM log ORDER BY rowid",
+    ])
+    ReplaceDifferential.check("NOT NULL's second pass goes in column order", [
+      "CREATE TABLE t(a NOT NULL DEFAULT NULL, b, c NOT NULL AS (b + 1), d NOT NULL DEFAULT 4)",
+      "INSERT OR REPLACE INTO t(a, b) VALUES (NULL, NULL)",
+      "INSERT OR REPLACE INTO t(a, b, d) VALUES (1, 2, NULL)",
+      "INSERT OR REPLACE INTO t(a, b, d) VALUES (1, NULL, NULL)",
+    ])
+    ReplaceDifferential.check("a STRICT table reports the rowid before a value of the wrong type", [
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT) STRICT",
+      "INSERT INTO t VALUES (1, 1)",
+      "INSERT INTO t VALUES (1, 'x')",
+      "INSERT OR IGNORE INTO t VALUES (1, 'x')",
+      "INSERT OR REPLACE INTO t VALUES (1, 'x')",
+      "INSERT INTO t VALUES (2, 'x')",
+      "CREATE TABLE k(id INTEGER PRIMARY KEY, a INT CHECK (a > 0)) STRICT",
+      "INSERT INTO k VALUES (1, 1)",
+      "INSERT INTO k VALUES (1, 'x')",
+    ])
+    ReplaceDifferential.check("an UPDATE passes a CHECK that reads none of its columns", [
+      "UPDATE t SET b = 2",
+      "UPDATE t SET a = a",
+      "UPDATE t SET id = -4",
+    ], [
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, CHECK (a > 0), CHECK (id > 0))",
+      "PRAGMA ignore_check_constraints = ON",
+      "INSERT INTO t VALUES (1, -1, 1)",
+      "PRAGMA ignore_check_constraints = OFF",
+    ])
+  end
+
+  describe "an UPDATE's own row" do
+    # C's copied check leaves out OP_IdxRowid, so it compares the rowid the
+    # first checks read last.
+    ReplaceDifferential.check("is refused when the first checks read another row last", [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)",
+      "UPDATE OR REPLACE t SET a = 2, b = 1 WHERE id = 1",
+      "UPDATE OR REPLACE t SET a = 1, b = 2 WHERE id = 1",
+    ])
+    ReplaceDifferential.check("hides a duplicate when the first checks read it last", [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)",
+      "CREATE TRIGGER d AFTER DELETE ON c BEGIN INSERT INTO t VALUES (9, 77, 2); END",
+      "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)",
+      "INSERT INTO c VALUES (2)",
+      "UPDATE OR REPLACE t SET a = 1, b = 2 WHERE id = 1",
+    ])
+    ReplaceDifferential.check("is compared under a WITHOUT ROWID key's collation", [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(k TEXT COLLATE NOCASE PRIMARY KEY, a UNIQUE) WITHOUT ROWID",
+      "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES ('a', 1), ('b', 2)",
+      "UPDATE OR REPLACE t SET k = 'A', a = 2 WHERE k = 'a'",
+    ])
+    ReplaceDifferential.check("is skipped when a cascade deleted it", [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, p REFERENCES t(a) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2)",
+      "UPDATE OR REPLACE t SET a = 2 WHERE id = 1",
+    ])
+    ReplaceDifferential.check("keeps the values the statement read when a cascade changed it", [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, p REFERENCES t(a) ON DELETE SET NULL)",
+      "INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2)",
+      "UPDATE OR REPLACE t SET a = 2 WHERE id = 1",
+    ])
+  end
+
+  describe "an index the SET list does not name" do
+    # The cascade sets p to NULL, the UPDATE writes back the p it read, and
+    # update.c leaves plain_p out of the indexes it moves.
+    if SQLiteEngineReferenceLibrary.linked?
+      it "stays right for the row a cascade changed, where C damages its own" do
+        result = ReplaceDifferential.run([
+          "PRAGMA foreign_keys = ON",
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, p REFERENCES t(a) ON DELETE SET NULL)",
+          "CREATE INDEX plain_p ON t(p)",
+          "INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2)",
+          "UPDATE OR REPLACE t SET a = 2 WHERE id = 1",
+        ])
+        result.difference.should be_nil
+        result.only_c_unsound.should be_true
+      end
+    else
+      pending SQLiteEngineReferenceLibrary.pending_reason("the index C damages")
+    end
+  end
+
+  describe "RAISE(IGNORE) in the replaced row's trigger" do
+    ["BEFORE", "AFTER"].each do |time|
+      ReplaceDifferential.check("ends a #{time} delete and leaves the checks to go on", [
+        "PRAGMA recursive_triggers = ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)",
+        "CREATE TRIGGER d #{time} DELETE ON t BEGIN SELECT RAISE(IGNORE); END",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+        "INSERT OR REPLACE INTO t VALUES (3, 2)",
+        "INSERT OR REPLACE INTO t VALUES (1, 9)",
+        "UPDATE OR REPLACE t SET a = 9 WHERE id = 3",
+      ])
+    end
+  end
+end

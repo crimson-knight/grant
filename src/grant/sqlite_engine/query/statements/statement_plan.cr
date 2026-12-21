@@ -158,6 +158,21 @@ module Grant::SQLiteEngine::Query
       targeted + table.list_of_rules_in_check_order.reject { |rule| targeted.includes?(rule) }
     end
 
+    # sqlite3UpsertNextIsIPK: whether the rowid, waiting for an index a
+    # clause targets, is checked after the index of *clause*: no clause
+    # follows it, or the next one that is no repeat has no target or takes
+    # the rowid.
+    def rowid_follows?(clause : UpsertClause) : Bool
+      position = @list_of_clauses.index(&.same?(clause)) || return true
+      seen = @list_of_clauses[0..position].compact_map(&.index_rule)
+      @list_of_clauses[position + 1..].each do |following|
+        rule = following.index_rule
+        return true unless rule
+        return false unless seen.any?(&.same?(rule))
+      end
+      true
+    end
+
     # sqlite3UpsertOfIndex for an index.
     def clause_for(rule : IndexRule) : UpsertClause?
       @list_of_clauses.find(&.index_rule.same?(rule)) || @list_of_clauses.find(&.untargeted?)
