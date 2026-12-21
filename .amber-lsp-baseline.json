@@ -1056,7 +1056,7 @@
     },
     "src/grant/sharding/range_resolver.cr": {
       "library/public-method-has-spec": 6,
-      "library/unchecked-cast": 24
+      "library/unchecked-cast": 20
     },
     "src/grant/sharding/resolvers/hash_resolver.cr": {
       "library/public-method-has-spec": 1
