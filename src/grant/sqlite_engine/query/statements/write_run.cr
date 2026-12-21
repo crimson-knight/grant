@@ -535,12 +535,12 @@ module Grant::SQLiteEngine::Query
 
     # saveAllCursors: a write of a table whose cursor OP_CursorLock holds is
     # SQLITE_CONSTRAINT_PINNED. The delete that took the lock writes with that
-    # cursor itself, so it passes *own_locks*.
-    private def refuse_write_under_lock(table : WriteTable, own_locks : Int32 = 0) : Nil
+    # cursor itself, so it passes *holds_lock*.
+    private def refuse_write_under_lock(table : WriteTable, holds_lock : Bool = false) : Nil
       locked = @list_of_locked_tables
       return if locked.nil? || locked.empty?
       held = locked.count { |other| other.database.same?(table.database) && same_table?(other.name, table.name) }
-      raise ConstraintError.new("constraint failed") if held > own_locks
+      raise ConstraintError.new("constraint failed") if held > (holds_lock ? 1 : 0)
     end
 
     # Whether the statement checks the key of *rule* (nil: a WITHOUT ROWID
@@ -1033,7 +1033,7 @@ module Grant::SQLiteEngine::Query
         child_removed(table, row)
         parent_removed(table, rowid, row)
       end
-      refuse_write_under_lock(table, holds_lock ? 1 : 0)
+      refuse_write_under_lock(table, holds_lock)
       # The entries are built in the session's reused list, as an insert's
       # are; remove_row reads them only while it runs.
       entry_list = @session.take_index_entry_list
