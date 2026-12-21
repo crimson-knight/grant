@@ -117,3 +117,68 @@ describe "The implicit DELETE of DROP TABLE against C SQLite (#274)" do
     "SELECT * FROM c",
   ])
 end
+
+# UNIQUE(a, a) pairs both of its terms with y, so x is no part of the key:
+# a NULL in x leaves the key enforced, on the child's side as on the parent's.
+describe "A child column no parent index term pairs with against C SQLite (#350)" do
+  parent = "CREATE TABLE p(a, b, UNIQUE(a, a))"
+  immediate_child = "CREATE TABLE c(x, y, FOREIGN KEY(y, x) REFERENCES p(a, b))"
+  deferred_child = "CREATE TABLE c(x, y, FOREIGN KEY(y, x) REFERENCES p(a, b) DEFERRABLE INITIALLY DEFERRED)"
+  list_of_first_rows = ["PRAGMA foreign_keys = ON", "INSERT INTO p VALUES (1, 9)", "INSERT INTO c VALUES (NULL, 1)"]
+
+  {
+    "commits after the parent and then its NULL child are deleted" => [
+      "DELETE FROM p", "DELETE FROM c", "COMMIT", "SELECT count(*) FROM c", "SELECT count(*) FROM p",
+    ],
+    "commits after the parent of a NULL child is deleted and restored" => [
+      "DELETE FROM p", "INSERT INTO p VALUES (1, 9)", "COMMIT", "SELECT * FROM c",
+    ],
+    "refuses COMMIT while a NULL child has lost its parent" => [
+      "DELETE FROM p", "COMMIT", "SELECT count(*) FROM p",
+    ],
+    "commits a NULL child whose parent arrives later" => [
+      "INSERT INTO c VALUES (NULL, 5)", "INSERT INTO p VALUES (5, 9)", "COMMIT", "SELECT * FROM c",
+    ],
+    "refuses COMMIT for a second orphan after a NULL child is repaired" => [
+      "INSERT INTO c VALUES (NULL, 5)", "INSERT INTO c VALUES (3, 6)", "INSERT INTO p VALUES (5, 9)", "COMMIT", "SELECT * FROM c",
+    ],
+    "commits a child with no NULL whose parent arrives later" => [
+      "INSERT INTO c VALUES (3, 6)", "INSERT INTO p VALUES (6, 9)", "COMMIT", "SELECT * FROM c",
+    ],
+    "refuses COMMIT after an UPDATE moves a NULL child to a missing parent" => [
+      "UPDATE c SET y = 5", "COMMIT", "UPDATE c SET y = 1", "COMMIT", "SELECT * FROM c",
+    ],
+    "commits an orphan whose paired column becomes NULL" => [
+      "INSERT INTO c VALUES (NULL, 5)", "UPDATE c SET y = NULL WHERE y = 5", "COMMIT", "SELECT * FROM c",
+    ],
+  }.each do |description, list_of_statements|
+    ForeignKeyDifferential.check(description, [parent, deferred_child] + list_of_first_rows + ["BEGIN"] + list_of_statements)
+  end
+
+  ForeignKeyDifferential.check("refuses to delete the parent of a NULL child under an immediate key",
+    [parent, immediate_child] + list_of_first_rows + ["DELETE FROM p", "SELECT count(*) FROM p"])
+
+  ForeignKeyDifferential.check("refuses an immediate INSERT of a NULL child with no parent", [
+    parent,
+    immediate_child,
+    "PRAGMA foreign_keys = ON",
+    "INSERT INTO c VALUES (5, NULL)",
+    "INSERT INTO c VALUES (NULL, 5)",
+    "SELECT changes(), total_changes()",
+    "SELECT * FROM c",
+  ])
+
+  ForeignKeyDifferential.check("reports a stored NULL child with no parent from foreign_key_check", [
+    parent,
+    immediate_child,
+    "INSERT INTO c VALUES (NULL, 5), (5, NULL)",
+    "PRAGMA foreign_key_check",
+    "PRAGMA foreign_key_check(c)",
+  ])
+
+  ForeignKeyDifferential.check("skips a NULL in any child column when foreign_key_check finds no parent table", [
+    "CREATE TABLE c(x, y, FOREIGN KEY(y, x) REFERENCES nosuch(a, b))",
+    "INSERT INTO c VALUES (NULL, 5), (5, NULL), (5, 5)",
+    "PRAGMA foreign_key_check",
+  ])
+end

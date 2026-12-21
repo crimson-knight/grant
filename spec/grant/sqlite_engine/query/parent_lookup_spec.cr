@@ -26,6 +26,9 @@ module ParentLookupFixture
     # A self-reference through a UNIQUE index, whose child column is TEXT
     # and whose parent column is INTEGER (#260).
     "CREATE TABLE u(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, parent TEXT REFERENCES u(u))",
+    # An index that repeats a column pairs both terms with y (#350).
+    "CREATE TABLE d(a, b, UNIQUE(a, a))",
+    "CREATE TABLE dc(x, y, FOREIGN KEY(y, x) REFERENCES d(a, b))",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -136,6 +139,29 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
         expect_raises(Grant::SQLiteEngine::SQLError, %(foreign key mismatch - "mc" referencing "m")) do
           ParentLookupFixture.with_lookup("mc") { }
         end
+      end
+    end
+  end
+
+  describe "#child_key_has_a_null?" do
+    it "finds no NULL in a key whose columns all hold a value" do
+      ParentLookupFixture.with_lookup("c", &.child_key_has_a_null?(ParentLookupFixture.values(2_i64, 1_i64)).should(be_false))
+    end
+
+    context "at the boundary: a NULL only in the column a repeated index term leaves unpaired" do
+      it "leaves the key enforced" do
+        ParentLookupFixture.with_lookup("dc") do |lookup|
+          lookup.list_of_child_positions.should eq([1, 1])
+          lookup.child_key_has_a_null?(ParentLookupFixture.values(nil, 5_i64)).should be_false
+        end
+      end
+    end
+
+    context "just past the boundary: a NULL in a paired column" do
+      it "finds the NULL" do
+        ParentLookupFixture.with_lookup("dc", &.child_key_has_a_null?(ParentLookupFixture.values(5_i64, nil)).should_not(be_false))
+        ParentLookupFixture.with_lookup("c", &.child_key_has_a_null?(ParentLookupFixture.values(nil, 1_i64)).should_not(be_false))
+        ParentLookupFixture.with_lookup("c", &.child_key_has_a_null?(ParentLookupFixture.values(2_i64, nil)).should_not(be_false))
       end
     end
   end

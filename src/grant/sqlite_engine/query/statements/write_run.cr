@@ -910,8 +910,8 @@ module Grant::SQLiteEngine::Query
         next if unchecked && WriteRun.same_rule?(rule, unchecked)
         lookup = parent_lookup(rule, table)
         next unless lookup
+        next if lookup.child_key_has_a_null?(row)
         values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
-        next if values.any?(Nil)
         next if lookup.self_reference?(row, values)
         next if lookup.parent_exists?(values)
         if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && !updating
@@ -927,8 +927,8 @@ module Grant::SQLiteEngine::Query
         next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
         lookup = parent_lookup(rule, table)
         next unless lookup
+        next if lookup.child_key_has_a_null?(row)
         values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
-        next if values.any?(Nil)
         next if no_violations_counted?(rule)
         count_violation(rule, -1) unless lookup.parent_exists?(values)
       end
@@ -1324,6 +1324,14 @@ module Grant::SQLiteEngine::Query
       else
         0
       end
+    end
+
+    # Whether a child row holds a NULL in its key, which then needs no
+    # parent row. Like fkLookupParent, it reads only the paired columns: a
+    # NULL in a column no index term pairs with leaves the key enforced
+    # (#350), so the child's side counts the rows `matching_children` finds.
+    def child_key_has_a_null?(row : Array(Value)) : Bool
+      @list_of_child_positions.any? { |position| row[position].nil? }
     end
 
     def parent_exists?(values : Array(Value)) : Bool

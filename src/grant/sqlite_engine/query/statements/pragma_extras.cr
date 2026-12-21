@@ -119,10 +119,10 @@ module Grant::SQLiteEngine::Query
 
   # PRAGMA foreign_key_check (pragma.c PragTyp_FOREIGN_KEY_CHECK): one row
   # (table, rowid, parent, fkid) for each row of a child table whose
-  # foreign key has no parent row. A row with a NULL in the key is never a
-  # violation; a missing parent table makes every other row one. The rowid
-  # is NULL for a WITHOUT ROWID table, and fkid is the key's id in
-  # `PRAGMA foreign_key_list`.
+  # foreign key has no parent row. A row with a NULL in a child column the
+  # parent key pairs with is never a violation; a missing parent table
+  # makes every other row one. The rowid is NULL for a WITHOUT ROWID table,
+  # and fkid is the key's id in `PRAGMA foreign_key_list`.
   class ForeignKeyCheck
     @list_of_checks = [] of {WriteTable, Array({ForeignKeyRule, ParentLookup?})}
 
@@ -150,8 +150,13 @@ module Grant::SQLiteEngine::Query
         @run.cursor_rows(table) do |rowid, row|
           checks.each_with_index do |(rule, lookup), fkid|
             values = rule.list_of_child_positions.map { |position| row[position] }
-            next if values.any?(Nil)
-            next if lookup && lookup.parent_exists?(values)
+            if lookup
+              next if lookup.child_key_has_a_null?(row) || lookup.parent_exists?(values)
+            elsif values.any?(Nil)
+              # With no parent table there are no pairs: C reads every
+              # child column of the key.
+              next
+            end
             rows << [table.table_info.name, rowid, rule.parent_table, fkid.to_i64] of Value
           end
         end
