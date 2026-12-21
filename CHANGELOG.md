@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #379: An UPDATE on Grant's SQLite engine now computes its SET list from
+  the rows as they are when each row is written, as C SQLite does. Before, an
+  UPDATE whose SET list reads its own table through a correlated subquery, or
+  that moves rows onto each other's keys with REPLACE, stored values from
+  before the statement and reported success. A WITHOUT ROWID table's rows are
+  also written in primary key order when C writes them so, which shows when a
+  trigger logs them.
+
 - #351: Grant's SQLite engine now gives a write statement a statement
   journal exactly by C SQLite 3.51.0's rule, read over every trigger and
   foreign key action the statement runs. Before, `ON DELETE SET NULL` on an
