@@ -291,6 +291,16 @@ describe Grant::SQLiteEngine::BTreeWriter do
       BTreePages.differing_pages("overflow_chain", script).should be_empty
     end
 
+    context "at the boundary: an empty payload" do
+      it "keeps it on the leaf as a cell of its size varint (0) and its rowid" do
+        BTreePages.memory_database do |database, _file_system|
+          writer = Grant::SQLiteEngine::BTreeWriter.new(database.pager, Grant::SQLiteEngine::TextEncoding::UTF8)
+          cell = writer.build_cell(Grant::SQLiteEngine::PageType::LeafTable, Bytes.empty, 1_i64)
+          cell.to_a.should eq([0_u8, 1_u8])
+        end
+      end
+    end
+
     context "at the boundary: a payload of exactly the largest local size" do
       it "keeps it on the leaf as C does" do
         script = BTreePages.succeeding(["CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)", "INSERT INTO t VALUES (1, zeroblob(473))"])

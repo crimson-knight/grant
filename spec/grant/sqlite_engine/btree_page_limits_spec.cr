@@ -279,6 +279,7 @@ describe Grant::SQLiteEngine::BTreePage do
       it "reads a payload of 0 bytes" do
         location = parse(leaf_with_cell(20_u16, varint_of(0_i64))).payload(0)
         location.total_size.should eq(0)
+        location.local_size.should eq(0)
         location.spills?.should be_false
       end
 
@@ -330,13 +331,13 @@ describe Grant::SQLiteEngine::BTreePage do
     context "just past the boundary of the local size: 478 bytes on a table leaf, 103 on an index leaf" do
       it "keeps the least local part (39 bytes) of 478 and spills the rest" do
         location = parse(leaf_with_cell(20_u16, varint_of(478_i64), local: 39_u16, overflow: 2_u32)).payload(0)
-        location.spills?.should_not be_false
+        location.spills?.should be_true
         location.local_size.should eq(39)
       end
 
       it "keeps the least local part (39 bytes) of 103 on an index leaf and spills the rest" do
         location = parse(index_leaf_with_cell(varint_of(103_i64), local: 39_u16, overflow: 2_u32)).payload(0)
-        location.spills?.should_not be_false
+        location.spills?.should be_true
         location.local_size.should eq(39)
       end
     end
@@ -349,12 +350,24 @@ describe Grant::SQLiteEngine::BTreePage do
       it "reads an empty payload whose rowid varint is the last usable byte" do
         parse(leaf_with_cell(510_u16, varint_of(0_i64))).payload(0).total_size.should eq(0)
       end
+
+      it "reads a spilling payload whose overflow pointer ends at the last usable byte" do
+        location = parse(leaf_with_cell(466_u16, varint_of(478_i64), local: 39_u16, overflow: 2_u32)).payload(0)
+        location.spills?.should be_true
+        location.first_overflow_page.should eq(2_u32)
+      end
     end
 
     context "just past the boundary of the cell's place: a local payload or a rowid varint one byte past the usable size" do
       it "raises CorruptDatabase for a 20-byte payload that ends one byte past the usable size" do
         expect_raises(Grant::SQLiteEngine::CorruptDatabase, /cell 0 payload runs past the usable size/) do
           parse(leaf_with_cell(491_u16, varint_of(20_i64))).payload(0)
+        end
+      end
+
+      it "raises CorruptDatabase for a spilling payload whose overflow pointer ends one byte past the usable size" do
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, /cell 0 payload runs past the usable size/) do
+          parse(leaf_with_cell(467_u16, varint_of(478_i64))).payload(0)
         end
       end
 
