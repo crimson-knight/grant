@@ -73,7 +73,7 @@ module W6C04
   def self.cleanup : Nil
     @@provisioned.each { |name| drop(name) }
     @@provisioned.clear
-    FileUtils.rm_rf(File.join(Dir.tempdir, "w6_c04_#{Process.pid}")) unless pg?
+    FileUtils.rm_rf(File.join(Dir.tempdir, "w6_c04_#{Process.pid}"))
   end
 
   # Runs *sql* with *args* straight against the database *name*.
