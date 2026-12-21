@@ -67,6 +67,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # `advance` for a cursor that is not on an entry of its own.
+    # collar: none, only the subclasses' #advance calls it; held_cursor_spec.cr covers it there
     protected def advance_held : Bool
       if saved?
         return advance if restore_position
@@ -259,6 +260,7 @@ module Grant::SQLiteEngine::Query
       @kept_rowid = rowid
     end
 
+    # collar: none, BTreeCursor#restore_position calls it; held_cursor_spec.cr covers it there
     protected def seek_kept_key : Bool
       seek(@kept_rowid) && rowid == @kept_rowid
     end
@@ -456,6 +458,7 @@ module Grant::SQLiteEngine::Query
       @kept_key = record.first(@order.collations.size + 1)
     end
 
+    # collar: none, BTreeCursor#restore_position calls it; held_cursor_spec.cr covers it there
     protected def seek_kept_key : Bool
       seek(@kept_key) && @order.compare(record, @kept_key) == 0
     end
