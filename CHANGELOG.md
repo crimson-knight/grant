@@ -9,7 +9,9 @@
   the parent rows the statement had already deleted stayed deleted inside
   an open transaction, and COMMIT made the loss permanent. The other way
   round, a statement whose triggers cannot abort (`OR IGNORE`, `OR FAIL`)
-  now keeps the rows it wrote before such a failure, as C does.
+  now keeps the rows it wrote before such a failure, as C does. A DELETE
+  counts the functions of the virtual columns C loads into the OLD row for
+  its triggers, foreign keys and RETURNING.
 
 - #270: Grant's SQLite engine now starts every connection with upstream C
   SQLite 3.51.0's defaults on every platform. Previously, new connections

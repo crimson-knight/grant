@@ -34,9 +34,22 @@ module Grant::SQLiteEngine::Query
     # C's mayAbort.
     getter? may_abort : Bool = false
 
-    # The programs coded: {kind, trigger or foreign key, conflict policy}. C
+    # A mask of every column (0xffffffff).
+    EVERY_COLUMN = UInt32::MAX
+
+    # The action programs coded: {kind, foreign key, conflict policy}. C
     # codes each once (getRowTrigger), which ends a cycle.
     @coded = Set({CheckSiteKind, UInt64, ConflictAction}).new
+    # The trigger programs coded, each with the mask of the OLD columns it
+    # reads (TriggerPrg.aColmask[0]): every column while it is being coded.
+    @old_masks = {} of {UInt64, ConflictAction} => UInt32
+    # The OLD columns the program being coded has read so far (Parse.oldmask).
+    @old_mask : UInt32 = 0_u32
+    # The table whose trigger is being coded: what NEW and OLD name. Nil
+    # outside a trigger and in a view's.
+    @trigger_table : WriteTable? = nil
+    # Whether a trigger's program is being coded, so NEW and OLD are rows.
+    @in_trigger : Bool = false
     # The foreign key whose SET NULL action is the newest program coded, or
     # nil when the newest is another program (isSetNullAction).
     @newest_set_null : ForeignKeyRule? = nil
@@ -106,7 +119,7 @@ module Grant::SQLiteEngine::Query
       # The truncate optimization: OP_Clear, no row deleted on its own.
       return if where.nil? && !complex
       @multi_write = true unless one_row?(table, statement.table, where, statement.indexed_by, statement.not_indexed)
-      delete_rows(table, ConflictAction::Default, with_triggers: true)
+      delete_rows(table, ConflictAction::Default, with_triggers: true, returning: !statement.returning.nil?)
     end
 
     # A write of *view*: its rows are read, and each runs the INSTEAD OF
@@ -154,7 +167,7 @@ module Grant::SQLiteEngine::Query
       @multi_write = true if !one_row || requires_foreign_keys || fires?(table, SQL::TriggerEvent::Update, names)
       with_readable(table, nil) { generated_columns(table) }
       # sqlite3TriggerColmask codes the triggers of both times first.
-      triggers(table, SQL::TriggerEvent::Update, names, override, before: nil)
+      trigger_mask(table, SQL::TriggerEvent::Update, names, override)
       constraint_checks(table, override, changes, changes.changes_key?, nil)
       return unless requires_foreign_keys
       old_parent_checks(table, changes.list_of_changed)
@@ -163,9 +176,12 @@ module Grant::SQLiteEngine::Query
     end
 
     # sqlite3GenerateRowDelete. A REPLACE delete codes the DELETE triggers
-    # only with recursive_triggers on.
-    private def delete_rows(table : WriteTable, override : ConflictAction, with_triggers : Bool) : Nil
-      triggers(table, SQL::TriggerEvent::Delete, nil, override, before: nil) if with_triggers
+    # only with recursive_triggers on. RETURNING is a trigger that reads
+    # every column.
+    private def delete_rows(table : WriteTable, override : ConflictAction, with_triggers : Bool, returning : Bool = false) : Nil
+      mask = returning ? EVERY_COLUMN : 0_u32
+      mask |= trigger_mask(table, SQL::TriggerEvent::Delete, nil, override) if with_triggers
+      old_columns(table, mask | foreign_key_mask(table))
       old_parent_checks(table, nil)
       index_deletes(table)
       actions(table, nil)
@@ -351,32 +367,82 @@ module Grant::SQLiteEngine::Query
       table.list_of_triggers(@session).any? { |trigger| trigger.event == event && trigger.fires_for?(list_of_names) }
     end
 
+    # COLUMN_MASK: the bit of the column at *position*. A mask has 32 bits,
+    # so a column past them stands for every column.
+    private def column_mask(position : Int32) : UInt32
+      position > 31 ? EVERY_COLUMN : 1_u32 << position
+    end
+
+    # sqlite3TriggerColmask: codes the triggers of *table* for *event* and
+    # returns the OLD columns they read.
+    private def trigger_mask(table : WriteTable, event : SQL::TriggerEvent, list_of_names : Array(String)?, override : ConflictAction) : UInt32
+      table.list_of_triggers(@session).reduce(0_u32) do |mask, trigger|
+        next mask unless trigger.event == event && trigger.fires_for?(list_of_names)
+        mask | trigger_program(trigger, table, override)
+      end
+    end
+
+    # sqlite3FkOldmask: the columns of *table* its own foreign keys hold,
+    # and those of the unique indexes that keys naming it look up.
+    private def foreign_key_mask(table : WriteTable) : UInt32
+      return 0_u32 unless @session.foreign_keys?
+      mask = 0_u32
+      table.list_of_foreign_keys.each { |rule| rule.list_of_child_positions.each { |position| mask |= column_mask(position) } }
+      run = @lookup_run ||= WriteRun.new(@session, [] of Value)
+      ForeignKeyPreparation.referencing(@session, table).each do |_, rule|
+        lookup = ParentLookup.locate(run, rule, table)
+        lookup.list_of_parent_positions.each { |position| mask |= column_mask(position) } unless lookup.key.rowid?
+      rescue SQLError
+        # The statement's foreign key preparation reports a key without a
+        # parent key before a row is written.
+      end
+      mask
+    end
+
+    # The OLD row a DELETE loads for its triggers and foreign keys: reading
+    # a virtual column of *mask* computes it.
+    private def old_columns(table : WriteTable, mask : UInt32) : Nil
+      return if mask == 0 || !table.has_virtual_columns?
+      with_readable(table, nil) do
+        table.list_of_columns.each do |column|
+          virtual_column(column) if mask == EVERY_COLUMN || (column.position < 32 && mask.bit(column.position) == 1)
+        end
+      end
+    end
+
     # sqlite3CodeRowTrigger: the triggers of *table* for *event* at the time
-    # *before* names (nil: both, in list order).
+    # *before* names.
     private def triggers(table : WriteTable, event : SQL::TriggerEvent, list_of_names : Array(String)?, override : ConflictAction,
-                         before : Bool?) : Nil
+                         before : Bool) : Nil
       table.list_of_triggers(@session).each do |trigger|
-        next unless trigger.event == event && (before.nil? || trigger.before? == before) && trigger.fires_for?(list_of_names)
+        next unless trigger.event == event && trigger.before? == before && trigger.fires_for?(list_of_names)
         trigger_program(trigger, table, override)
       end
     end
 
     # codeRowTrigger: the WHEN and the steps of *trigger*, coded once for
-    # each conflict policy.
-    private def trigger_program(trigger : TriggerDefinition, table : WriteTable?, override : ConflictAction) : Nil
-      return unless @coded.add?({CheckSiteKind::TriggerStep, trigger.object_id, override})
+    # each conflict policy. Returns the OLD columns the program reads, which
+    # is every column when it is reached again before it ends.
+    private def trigger_program(trigger : TriggerDefinition, table : WriteTable?, override : ConflictAction) : UInt32
+      key = {trigger.object_id, override}
+      if mask = @old_masks[key]?
+        return mask
+      end
+      @old_masks[key] = EVERY_COLUMN
       @newest_set_null = nil
       schema = trigger.database.same?(@session.temp_database) ? nil : @session.schema_name_of(trigger.database)
       saved_tables, saved_common_tables = @list_of_readable_tables, @list_of_common_tables
       @list_of_readable_tables = [] of WriteTable
       @list_of_common_tables = [] of SQL::CommonTableExpression
+      saved_mask, saved_trigger_table, saved_in_trigger = @old_mask, @trigger_table, @in_trigger
+      @old_mask, @trigger_table, @in_trigger = 0_u32, table, true
       begin
-        # OLD and NEW read the trigger's table.
-        @list_of_readable_tables << table if table && table.has_virtual_columns?
         trigger.statement.when_condition.try { |condition| expression(condition) }
         trigger.statement.body.each { |statement| trigger_step(TriggerProgram.in_schema(statement, schema), override) }
+        @old_masks[key] = @old_mask
       ensure
         @list_of_readable_tables, @list_of_common_tables = saved_tables, saved_common_tables
+        @old_mask, @trigger_table, @in_trigger = saved_mask, saved_trigger_table, saved_in_trigger
       end
     end
 
@@ -442,63 +508,59 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # ONEPASS_SINGLE: the WHERE names at most one row, by the rowid or by
-    # every column of a unique key (whereShortCut).
+    # ONEPASS_SINGLE: the WHERE names at most one row (WHERE_ONEROW), by the
+    # rowid or by every column of a unique key.
     private def one_row?(table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression?, indexed_by : SQL::Name?,
                          not_indexed : Bool) : Bool
       return false unless where
-      list_of_equal = [] of Int32
-      equal_columns(table, reference, where, list_of_equal)
-      return false if list_of_equal.empty?
-      alias_index = table.rowid_alias
-      return true if list_of_equal.includes?(-1) || (alias_index && list_of_equal.includes?(alias_index))
-      return false if indexed_by || not_indexed
-      if table.without_rowid? && (comparator = table.layout.comparator)
-        return true if one_row_key?(table, table.layout.list_of_primary_key_positions, comparator, list_of_equal)
+      list_of_terms = UniqueKeyTerm.list(@session, table, reference, where, @trigger_table)
+      return false if list_of_terms.empty?
+      names_rowid = list_of_terms.any? { |term| term.position < 0 }
+      if indexed_by
+        rule = table.list_of_indexes.find { |candidate| indexed_by.same?(candidate.layout.entry.name) }
+        return false unless rule
+        layout = rule.layout
+        # The rowid ends every index entry, so with it the index need not be unique.
+        return names_rowid && key_named?(table, layout.list_of_key_positions, layout.comparator, list_of_terms, takes_is: true) unless rule.unique?
+        return one_row_key?(table, layout.list_of_key_positions, layout.comparator, list_of_terms, short_cut: false) ||
+          (names_rowid && key_named?(table, layout.list_of_key_positions, layout.comparator, list_of_terms, takes_is: true))
+      end
+      return true if names_rowid
+      if table.without_rowid?
+        comparator = table.layout.comparator
+        return true if comparator && key_named?(table, table.layout.list_of_primary_key_positions, comparator, list_of_terms, takes_is: true)
+      elsif not_indexed
+        return false
       end
       table.list_of_indexes.any? do |rule|
-        rule.unique? && rule.where.nil? && one_row_key?(table, rule.layout.list_of_key_positions, rule.layout.comparator, list_of_equal)
+        rule.unique? && rule.where.nil? &&
+          one_row_key?(table, rule.layout.list_of_key_positions, rule.layout.comparator, list_of_terms, short_cut: !not_indexed)
       end
     end
 
+    # Whether *list_of_terms* limits a unique index to one entry. NULLs repeat
+    # in a unique index, so a key that can hold one takes `=` only, and past
+    # one column only where whereShortCut looks (*short_cut*).
     private def one_row_key?(table : WriteTable, list_of_key_positions : Array(Int32), comparator : KeyComparator,
-                             list_of_equal : Array(Int32)) : Bool
-      return false if list_of_key_positions.size > SHORT_CUT_KEY_LIMIT
+                             list_of_terms : Array(UniqueKeyTerm), short_cut : Bool) : Bool
+      # Index.uniqNotNull.
+      not_null = list_of_key_positions.all? do |position|
+        position >= 0 && (position == table.rowid_alias || !table.list_of_columns[position].not_null.nil?)
+      end
+      return false unless not_null || list_of_key_positions.size == 1 || (short_cut && list_of_key_positions.size <= SHORT_CUT_KEY_LIMIT)
+      key_named?(table, list_of_key_positions, comparator, list_of_terms, takes_is: not_null)
+    end
+
+    # Whether *list_of_terms* sets every column of the key equal to a value,
+    # each with the key's own collation and an affinity its order serves.
+    private def key_named?(table : WriteTable, list_of_key_positions : Array(Int32), comparator : KeyComparator,
+                           list_of_terms : Array(UniqueKeyTerm), takes_is : Bool) : Bool
       list_of_key_positions.each_with_index.all? do |position, offset|
-        position >= 0 && list_of_equal.includes?(position) &&
-          comparator.list_of_key_columns[offset].collation == table.table_info.list_of_collations[position]
+        next false if position < 0
+        named = position == table.rowid_alias ? -1 : position
+        collation = comparator.list_of_key_columns[offset].collation
+        list_of_terms.any? { |term| term.position == named && term.serves?(collation) && (takes_is || !term.is?) }
       end
-    end
-
-    # Adds the columns (-1: the rowid) the terms of *where* set equal to a
-    # value that no row of the table decides.
-    private def equal_columns(table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression, into : Array(Int32)) : Nil
-      return unless where.is_a?(SQL::BinaryOperation)
-      if where.operator.and?
-        equal_columns(table, reference, where.left, into)
-        equal_columns(table, reference, where.right, into)
-        return
-      end
-      return unless where.operator.equal? || where.operator.double_equal?
-      {({where.left, where.right}), ({where.right, where.left})}.each do |column, value|
-        next unless column.is_a?(SQL::ColumnReference) && (value.is_a?(SQL::Literal) || value.is_a?(SQL::Parameter) || trigger_row?(value))
-        qualifier = column.table
-        next if qualifier && !qualifier.same?(reference.alias_name.try(&.value) || table.name)
-        name = column.column.value
-        if position = table.table_info.column_index(name)
-          into << position
-        elsif !table.without_rowid? && RowidName.rowid?(table.table_info, name)
-          into << -1
-        end
-      end
-    end
-
-    # A column of NEW or OLD.
-    private def trigger_row?(value : SQL::Expression) : Bool
-      return false unless value.is_a?(SQL::ColumnReference)
-      qualifier = value.table
-      return false unless qualifier
-      qualifier.same?("new") || qualifier.same?("old")
     end
 
     # sqlite3ExprReferencesUpdatedColumn.
@@ -517,18 +579,22 @@ module Grant::SQLiteEngine::Query
     # sqlite3VdbeAddFunctionCall sets mayAbort for every function call: one
     # by name that is no aggregate, window or inline function, LIKE, GLOB,
     # REGEXP, MATCH, -> and ->>, and CURRENT_TIME and its kin. So does
-    # RAISE(ABORT).
+    # RAISE(ABORT). The step and final calls of an aggregate or a window
+    # function are other opcodes, which leave the flag alone.
     private def expression(value : SQL::Expression) : Nil
       return if @may_abort
       case value
-      when SQL::FunctionCall    then @may_abort = true if calls_function?(value)
+      when SQL::FunctionCall
+        @may_abort = true if calls_function?(value)
+        value.order_by.each { |term| expression(term.expression) }
+        value.over.try { |over| window(over) }
       when SQL::LikeOperation   then @may_abort = true
       when SQL::BinaryOperation then @may_abort = true if value.operator.extract? || value.operator.extract_text?
       when SQL::Literal
         @may_abort = true if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
       when SQL::Raise           then @may_abort = true if value.action.abort?
       when SQL::ColumnReference then column_read(value)
-      when SQL::Exists          then query(value.query)
+      when SQL::Exists          then query(value.query, exists: true)
       when SQL::ScalarSubquery  then query(value.query)
       when SQL::InSelect        then query(value.query)
       when SQL::InTable
@@ -542,14 +608,35 @@ module Grant::SQLiteEngine::Query
       return false if call.over || call.over_name
       name = call.name.value.downcase
       return false if INLINE_FUNCTIONS.includes?(name)
-      return true unless ExpressionCompiler::AGGREGATE_NAMES.includes?(name)
-      # min and max of several values are scalar.
-      name.in?("min", "max") && call.arguments.size != 1
+      !aggregate?(call)
     end
 
-    # Reading a virtual column computes it, wherever the row comes from.
+    private def aggregate?(call : SQL::FunctionCall) : Bool
+      !AggregateFunctions.kind_for(call.name.value, call.arguments.size, call.star).nil?
+    rescue SQLError
+      # A wrong number of arguments fails when the statement is compiled.
+      true
+    end
+
+    private def window(window : SQL::Window) : Nil
+      window.partition_by.each { |term| expression(term) }
+      window.order_by.each { |term| expression(term.expression) }
+    end
+
+    # Reading a virtual column computes it. NEW and OLD are rows already
+    # loaded: a column of OLD joins the mask of what the program's statement
+    # loads (lookupName).
     private def column_read(reference : SQL::ColumnReference) : Nil
       name = reference.column.value
+      qualifier = reference.table
+      if @in_trigger && qualifier && UniqueKeyTerm.trigger_row?(reference) &&
+         @list_of_readable_tables.none? { |readable| qualifier.same?(readable.name) }
+        return unless qualifier.same?("old")
+        table = @trigger_table
+        position = table.try(&.table_info.column_index(name))
+        @old_mask |= column_mask(position) if position && position != table.try(&.rowid_alias)
+        return
+      end
       @list_of_readable_tables.each do |table|
         position = table.table_info.column_index(name)
         virtual_column(table.list_of_columns[position]) if position
@@ -576,8 +663,10 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # sqlite3Select, as far as its expressions go.
-    private def query(statement : SQL::SelectStatement) : Nil
+    # sqlite3Select, as far as its expressions go. An EXISTS (SRT_Exists)
+    # leaves out the ORDER BY, and the result columns of a query that calls
+    # no aggregate. The queries of a compound EXISTS are read in full.
+    private def query(statement : SQL::SelectStatement, exists : Bool = false) : Nil
       return if @may_abort
       readable = @list_of_readable_tables.size
       with_clause_tables(statement.with_clause) do
@@ -585,7 +674,8 @@ module Grant::SQLiteEngine::Query
           case core
           when SQL::SelectClause
             core.from.try { |from| sources(from) }
-            result_columns(core.columns)
+            result_columns(core.columns) unless exists && statement.cores.size == 1 && !aggregates?(core)
+            core.windows.each { |definition| window(definition.window) }
             core.where.try { |where| expression(where) }
             core.group_by.each { |term| expression(term) }
             core.having.try { |having| expression(having) }
@@ -593,13 +683,24 @@ module Grant::SQLiteEngine::Query
             core.rows.each(&.each { |value| expression(value) })
           end
         end
-        statement.order_by.each { |term| expression(term.expression) }
+        statement.order_by.each { |term| expression(term.expression) } unless exists && statement.cores.size == 1
         statement.limit.try do |limit|
           expression(limit.count)
           limit.offset.try { |offset| expression(offset) }
         end
       end
       @list_of_readable_tables.truncate(0, readable)
+    end
+
+    # Whether the result columns of *core* call an aggregate or a window
+    # function, whose arguments are computed whatever is read of its result.
+    private def aggregates?(core : SQL::SelectClause) : Bool
+      core.columns.any? { |column| column.is_a?(SQL::ExpressionColumn) && aggregates?(column.expression) }
+    end
+
+    private def aggregates?(value : SQL::Expression) : Bool
+      return true if value.is_a?(SQL::FunctionCall) && (value.over || value.over_name || aggregate?(value))
+      ParameterScan::Walker.children(value).any? { |child| aggregates?(child) }
     end
 
     private def sources(from : SQL::From) : Nil
