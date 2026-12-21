@@ -150,12 +150,14 @@ class ReplaceWorkload
     when 0, 1, 2 then "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (#{row})"
     when 3       then "REPLACE INTO t(id, a, b, d) VALUES (#{row}), (#{key_value}, #{value}, #{value}, #{value})"
     when 4       then "INSERT INTO t(id, a, b, d) VALUES (#{row})"
-    when 5       then "REPLACE INTO t(id, a, b, d) SELECT a, id, d, b FROM t WHERE a > #{key_value} ORDER BY id"
-    when 6, 7    then "UPDATE OR REPLACE t SET #{assignments} WHERE id = #{key_value}"
-    when 8       then "UPDATE OR REPLACE t SET #{assignments}"
-    when 9       then "UPDATE t SET #{assignments} WHERE id = #{key_value}"
-    when 10      then "INSERT INTO c VALUES (#{value}, #{key_value})"
-    else              "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (#{row}) ON CONFLICT(a) DO #{["NOTHING", "UPDATE SET b = #{value}"].sample(@random)}"
+      # ORDER BY: without it C reads a WITHOUT ROWID table in the order of
+      # the index the WHERE searches, and the engine in key order (#369).
+    when 5    then "REPLACE INTO t(id, a, b, d) SELECT a, id, d, b FROM t WHERE a > #{key_value} ORDER BY id"
+    when 6, 7 then "UPDATE OR REPLACE t SET #{assignments} WHERE id = #{key_value}"
+    when 8    then "UPDATE OR REPLACE t SET #{assignments}"
+    when 9    then "UPDATE t SET #{assignments} WHERE id = #{key_value}"
+    when 10   then "INSERT INTO c VALUES (#{value}, #{key_value})"
+    else           "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (#{row}) ON CONFLICT(a) DO #{["NOTHING", "UPDATE SET b = #{value}"].sample(@random)}"
     end
   end
 
