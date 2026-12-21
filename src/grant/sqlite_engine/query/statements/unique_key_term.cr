@@ -21,10 +21,11 @@ module Grant::SQLiteEngine::Query
 
     # The terms of *where*, for a write of *table* under the name *reference*
     # gives it. In a trigger, NEW and OLD are rows of *trigger_table*; it is
-    # nil in a view's trigger and outside one.
+    # nil in a view's trigger and outside one. *with_clause* is the write's:
+    # its tables hide the schema's.
     def self.list(session : Session, table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression,
-                  trigger_table : WriteTable? = nil) : Array(UniqueKeyTerm)
-      reader = Reader.new(session, table, reference.alias_name.try(&.value) || table.name, trigger_table)
+                  trigger_table : WriteTable? = nil, with_clause : SQL::WithClause? = nil) : Array(UniqueKeyTerm)
+      reader = Reader.new(session, table, reference.alias_name.try(&.value) || table.name, trigger_table, with_clause)
       reader.condition(where)
       reader.list_of_terms
     end
@@ -43,7 +44,8 @@ module Grant::SQLiteEngine::Query
 
       getter list_of_terms = [] of UniqueKeyTerm
 
-      def initialize(@session : Session, @table : WriteTable, @table_name : String, @trigger_table : WriteTable?)
+      def initialize(@session : Session, @table : WriteTable, @table_name : String, @trigger_table : WriteTable?,
+                     @with_clause : SQL::WithClause?)
       end
 
       # sqlite3WhereSplit and exprAnalyze.
@@ -130,9 +132,10 @@ module Grant::SQLiteEngine::Query
       end
 
       private def inner?(value : SQL::ColumnReference, list_of_inner : Array(InnerTable)) : Bool
+        qualifier = value.table
+        name = value.column.value
         list_of_inner.any? do |inner|
-          next inner.name.compare(qualifier.value, case_insensitive: true) == 0 if qualifier = value.table
-          name = value.column.value
+          next qualifier.same?(inner.name) if qualifier
           !inner.table_info.column_index(name).nil? || (!inner.table_info.without_rowid? && RowidName.rowid?(inner.table_info, name))
         end
       end
@@ -164,6 +167,7 @@ module Grant::SQLiteEngine::Query
         from.try &.items.each do |item|
           source = item.source
           return unless source.is_a?(SQL::TableReference)
+          return if @with_clause.try(&.tables.any?(&.name.same?(source.name.value)))
           table_info = @session.table(source.name.value, source.schema.try(&.value))
           return unless table_info
           list << InnerTable.new(source.alias_name.try(&.value) || source.name.value, table_info)

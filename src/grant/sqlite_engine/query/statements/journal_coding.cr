@@ -102,7 +102,7 @@ module Grant::SQLiteEngine::Query
         statement.where.try { |where| expression(where) }
         result_columns(statement.returning)
       end
-      one_row = statement.from.nil? && one_row?(table, statement.table, statement.where, statement.indexed_by, statement.not_indexed)
+      one_row = statement.from.nil? && one_row?(table, statement.table, statement.where, statement.indexed_by, statement.not_indexed, statement.with_clause)
       list_of_names = statement.assignments.flat_map(&.columns).map(&.value)
       update_rows(table, override, list_of_positions, list_of_names, one_row)
     end
@@ -118,7 +118,7 @@ module Grant::SQLiteEngine::Query
       end
       # The truncate optimization: OP_Clear, no row deleted on its own.
       return if where.nil? && !complex
-      @multi_write = true unless one_row?(table, statement.table, where, statement.indexed_by, statement.not_indexed)
+      @multi_write = true unless one_row?(table, statement.table, where, statement.indexed_by, statement.not_indexed, statement.with_clause)
       delete_rows(table, ConflictAction::Default, with_triggers: true, returning: !statement.returning.nil?)
     end
 
@@ -511,9 +511,9 @@ module Grant::SQLiteEngine::Query
     # ONEPASS_SINGLE: the WHERE names at most one row (WHERE_ONEROW), by the
     # rowid or by every column of a unique key.
     private def one_row?(table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression?, indexed_by : SQL::Name?,
-                         not_indexed : Bool) : Bool
+                         not_indexed : Bool, with_clause : SQL::WithClause?) : Bool
       return false unless where
-      list_of_terms = UniqueKeyTerm.list(@session, table, reference, where, @trigger_table)
+      list_of_terms = UniqueKeyTerm.list(@session, table, reference, where, @trigger_table, with_clause)
       return false if list_of_terms.empty?
       names_rowid = list_of_terms.any? { |term| term.position < 0 }
       if indexed_by
