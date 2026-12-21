@@ -85,4 +85,35 @@ describe "The implicit DELETE of DROP TABLE against C SQLite (#274)" do
     "SELECT name FROM sqlite_schema ORDER BY name",
     "SELECT * FROM invalid",
   ])
+  # sqlite3FkLocateIndex pairs each term of UNIQUE(a, a) with the first
+  # REFERENCES column named a, so the action assigns y alone and x's own
+  # malformed key is never prepared. UNIQUE(a, b) makes x a target too.
+  [{"UNIQUE(a, a)", true}, {"UNIQUE(a, a)", false}, {"UNIQUE(a, b)", true}].each do |index, stored_child|
+    list_of_rows = stored_child ? ["INSERT INTO c VALUES (2, 1)"] : [] of String
+    ForeignKeyDifferential.check("prepares DROP's SET NULL from the terms of #{index} with #{list_of_rows.size} child rows", [
+      "CREATE TABLE p(a, b, #{index})",
+      "CREATE TABLE c(x REFERENCES p(b), y, FOREIGN KEY(y, x) REFERENCES p(a, b) ON DELETE SET NULL)",
+    ] + list_of_rows + [
+      "PRAGMA foreign_keys = ON",
+      "DELETE FROM p",
+      "DROP TABLE p",
+      "SELECT changes(), total_changes()",
+      "SELECT name FROM sqlite_schema ORDER BY name",
+      "SELECT * FROM c",
+    ])
+  end
+
+  ForeignKeyDifferential.check("matches and writes only the child column each repeated index term pairs with", [
+    "CREATE TABLE p(a, b, UNIQUE(a, a))",
+    "CREATE TABLE c(x, y, FOREIGN KEY(y, x) REFERENCES p(a, b) ON DELETE SET NULL ON UPDATE CASCADE)",
+    "INSERT INTO p VALUES (1, 9), (3, 9)",
+    "INSERT INTO c VALUES (2, 1), (4, 3)",
+    "PRAGMA foreign_keys = ON",
+    "UPDATE p SET a = 7 WHERE a = 3",
+    "SELECT changes(), total_changes()",
+    "DELETE FROM p WHERE a = 1",
+    "SELECT changes(), total_changes()",
+    "INSERT INTO c VALUES (5, 8)",
+    "SELECT * FROM c",
+  ])
 end

@@ -169,7 +169,9 @@ module Grant::SQLiteEngine::Query
       elsif column = lookup.generated_target(child)
         program.list_of_messages << %(cannot UPDATE generated column "#{column}")
       else
-        program.update(child, rule.list_of_child_positions, codes_replace: false)
+        # The SET list names the child column paired with each parent key
+        # term, which leaves out a column only a repeated term matched.
+        program.update(child, lookup.list_of_child_positions, codes_replace: false)
       end
       record(program.list_of_messages.last?) if @list_of_messages.empty?
     end
