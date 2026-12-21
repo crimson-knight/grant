@@ -218,7 +218,8 @@ module Grant::SQLiteEngine::Query
       run.code_update_order(site, @table, @override, @assignments.list_of_positions, @list_of_changed_names, @codes_replace)
     end
 
-    # The statement journal and whether rows go in rowid order.
+    # The statement journal and whether the rows go in the order of their
+    # rowids, or of a WITHOUT ROWID table's primary keys.
     private def update_choices : Tuple(Bool, Bool, Bool)
       positions = @assignments.list_of_positions
       journal_choices(@session) do
@@ -242,7 +243,9 @@ module Grant::SQLiteEngine::Query
       positions = @assignments.list_of_positions
       if !@table.without_rowid? && in_rowid_order && targets.size > 1
         targets = targets.sort_by { |target| target[0] || 0_i64 }
-      elsif @table.without_rowid? && !WithoutRowidScan.primary_key_changed?(@table, positions)
+      elsif @table.without_rowid? && (in_rowid_order || WithoutRowidScan.primary_key_changed?(@table, positions))
+        targets = WithoutRowidScan.sort_by_primary_key(@table, targets) if @targets.scan_index_root
+      elsif @table.without_rowid?
         read = @statement.assignments.map(&.value)
         layout = WithoutRowidScan.scan_layout(@table, @statement.where, read)
         if layout && !StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, positions, layout.entry.root_page)
@@ -407,7 +410,9 @@ module Grant::SQLiteEngine::Query
                                   targets : Array({Int64?, Array(Value), Array(Value)})) : Nil
       if !@table.without_rowid? && in_rowid_order && targets.size > 1
         targets = targets.sort_by { |target| target[0] || 0_i64 }
-      elsif @table.without_rowid? && !in_rowid_order
+      elsif @table.without_rowid? && in_rowid_order
+        targets = WithoutRowidScan.sort_by_primary_key(@table, targets) if @targets.scan_index_root
+      elsif @table.without_rowid?
         if layout = WithoutRowidScan.scan_layout(@table, @statement.where, [] of SQL::Expression)
           targets = WithoutRowidScan.sort(@table, targets, layout)
         end

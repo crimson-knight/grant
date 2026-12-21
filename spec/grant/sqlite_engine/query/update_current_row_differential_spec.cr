@@ -86,6 +86,17 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
          "UPDATE t SET v = coalesce((SELECT o.v FROM s AS o WHERE o.id = t.id - 1), 0) + v"])
       Scenario.check("reads them through a WITH table over #{kind}",
         [table, rows, "WITH s AS (SELECT id, v FROM t) UPDATE t SET v = coalesce((SELECT o.v FROM s AS o WHERE o.id = t.id - 1), 0) + v"])
+      previous = "o.id = t.id - 1"
+      {
+        "a WITH table named twice"          => "WITH s AS (SELECT id, v FROM t) UPDATE t SET v = v + coalesce((SELECT o.v FROM s AS o, s AS q WHERE #{previous} AND q.id = 1), 0)",
+        "a WITH table AS MATERIALIZED"      => "WITH s AS MATERIALIZED (SELECT id, v FROM t) UPDATE t SET v = v + coalesce((SELECT o.v FROM s AS o WHERE #{previous}), 0)",
+        "a subquery in FROM"                => "UPDATE t SET v = v + coalesce((SELECT o.v FROM (SELECT id, v FROM t) AS o WHERE #{previous}), 0)",
+        "an aggregate in FROM"              => "UPDATE t SET v = v + (SELECT o.total + t.id FROM (SELECT sum(v) AS total FROM t) AS o)",
+        "a joined subquery"                 => "UPDATE t SET v = v + coalesce((SELECT o.v FROM one, (SELECT id, v FROM t) AS o WHERE #{previous}), 0)",
+        "a joined aggregate, computed once" => "UPDATE t SET v = v + (SELECT o.total + t.id FROM one LEFT JOIN (SELECT sum(v) AS total FROM t) AS o ON true)",
+      }.each do |source, update|
+        Scenario.check("reads #{source} over #{kind}", [table, rows, "CREATE TABLE one (a)", "INSERT INTO one VALUES (1)", update])
+      end
       Scenario.check("tests them with EXISTS and IN over #{kind}",
         [table, rows, "UPDATE t SET v = CASE WHEN EXISTS (SELECT 1 FROM t AS o WHERE o.id < t.id AND o.v = 0) THEN 5 ELSE 0 END",
          "UPDATE t SET v = v + (t.id IN (SELECT o.v FROM t AS o WHERE o.id < t.id))"])
@@ -94,6 +105,17 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
       Scenario.check("resolves a schema-qualified name and an alias over #{kind}",
         [table, rows, "UPDATE main.t SET v = main.t.v + (SELECT count(*) FROM t AS o WHERE o.v > main.t.v)",
          "UPDATE t AS x SET v = x.v + (SELECT count(*) FROM t AS o WHERE o.v > x.v)"])
+    end
+  end
+
+  describe "the order a WITHOUT ROWID table's rows are written in" do
+    setup = ["CREATE TABLE t (id INTEGER PRIMARY KEY, v, w) WITHOUT ROWID", "CREATE INDEX tv ON t (v)",
+             "CREATE TABLE log (n INTEGER PRIMARY KEY, id)", "INSERT INTO t VALUES (3, 6, 3), (4, 1, 2), (5, NULL, 1)"]
+    {"an UPDATE" => {"UPDATE", "UPDATE t SET w = v"}, "a DELETE" => {"DELETE", "DELETE FROM t"}}.each do |kind, (event, statement)|
+      {"every row" => "", "rows found through an index" => " WHERE v > 0"}.each do |rows, where|
+        Scenario.check("is primary key order for #{kind} with a trigger over #{rows}",
+          setup + ["CREATE TRIGGER r AFTER #{event} ON t BEGIN INSERT INTO log (id) VALUES (old.id); END", statement + where, "SELECT * FROM log"])
+      end
     end
   end
 

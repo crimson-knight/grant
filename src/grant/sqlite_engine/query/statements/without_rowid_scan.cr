@@ -39,6 +39,18 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Sorts *targets*, read through an index, into primary key order: a
+    # two-pass write collects the keys in an ephemeral index first.
+    def self.sort_by_primary_key(table : WriteTable, targets : Array({Int64?, Array(Value), Array(Value)})) : Array({Int64?, Array(Value), Array(Value)})
+      return targets if targets.size < 2
+      comparator = table.layout.comparator
+      return targets unless comparator
+      positions = table.layout.list_of_primary_key_positions
+      keyed = targets.map { |target| {positions.map { |position| target[1][position] }, target} }
+      keyed.sort! { |left, right| comparator.compare(left[0], right[0]) }
+      keyed.map(&.[1])
+    end
+
     # Sorts *targets* into the order of *layout*'s entries, built from
     # each row as stored (a snapshot holds only the columns the statement
     # reads).

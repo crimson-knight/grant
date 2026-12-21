@@ -75,7 +75,20 @@ module Grant::SQLiteEngine::Query
     getter enclosing : CteScope?
 
     def initialize(@name : String, @list_of_column_names : Array(String)?, @query : SQL::SelectStatement, @recursive : Bool,
-                   @enclosing : CteScope?)
+                   @enclosing : CteScope?, @materialization : SQL::Materialization = SQL::Materialization::Default)
+    end
+
+    # How many times the statement names it (CteUse.nUse).
+    @use_count = 0_u32
+
+    def count_use : Nil
+      @use_count += 1
+    end
+
+    # Whether C computes it once and keeps the rows: AS MATERIALIZED, or
+    # named more than once without NOT MATERIALIZED.
+    def kept_once? : Bool
+      @materialization.materialized? || (@use_count > 1 && !@materialization.not_materialized?)
     end
   end
 

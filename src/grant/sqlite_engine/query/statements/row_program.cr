@@ -185,6 +185,7 @@ module Grant::SQLiteEngine::Query
 
     # `evaluate` in *frame*, from `frame_for_run`.
     def evaluate_in(frame : Frame) : Array(Value)?
+      frame.start_row
       producer = @compiled.producer
       context = @deterministic_context
       unless context
