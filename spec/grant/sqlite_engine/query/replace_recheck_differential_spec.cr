@@ -288,6 +288,27 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
     end
   end
 
+  # On a tree of several pages an entry the UPDATE writes in place can sit on
+  # an interior page, and the REPLACE delete before it can move entries. The
+  # row grows, shrinks and keeps its size.
+  describe "a table of several pages" do
+    ReplaceRecheckFixture::TABLES.each do |table_kind, table|
+      {"a trigger that writes another table" => "INSERT INTO log VALUES (old.id)",
+       "a trigger that puts the key back"    => "INSERT INTO t VALUES (old.id + 1000, old.a, old.b)"}.each do |body_kind, body|
+        ReplaceDifferential.check("UPDATE OR REPLACE over every tenth row of #{table_kind}, with #{body_kind}", [
+          "PRAGMA recursive_triggers = ON",
+          table,
+          "CREATE TABLE log(x)",
+          "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT i, i, printf('%0400d', i) FROM n",
+          "CREATE TRIGGER d AFTER DELETE ON t WHEN old.id < 1000 BEGIN #{body}; END",
+        ] + (1..19).flat_map do |tenth|
+          ["UPDATE OR REPLACE t SET a = #{tenth * 10 + 1}, b = printf('%0#{[400, 40, 900][tenth % 3]}d', #{tenth}) WHERE id = #{tenth * 10}",
+           "INSERT OR REPLACE INTO t VALUES (#{tenth * 10 + 2}, #{tenth * 10 + 3}, #{tenth})"]
+        end)
+      end
+    end
+  end
+
   describe "RAISE(IGNORE) in the replaced row's trigger" do
     ["BEFORE", "AFTER"].each do |time|
       ReplaceDifferential.check("ends a #{time} delete and leaves the checks to go on", [
