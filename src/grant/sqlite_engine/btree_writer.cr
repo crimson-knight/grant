@@ -202,24 +202,40 @@ module Grant::SQLiteEngine
       path, leaf, index, found = seek_rowid(root, rowid)
       return false if found ? placement.new? : placement.existing?
       cell = build_cell(PageType::LeafTable, record, rowid, scratch: true)
-      page = open_page(leaf)
-      editor = page.editor
       if found
-        old = editor.cell(index)
-        if old.size == cell.size && !spills?(old, PageType::LeafTable) && !spills?(cell, PageType::LeafTable)
-          # btreeOverwriteCell: a row of the same size is written over the
-          # old one in place.
-          old.copy_from(cell.to_unsafe, cell.size)
-          return true
-        end
-        free_overflow(old, PageType::LeafTable)
-        editor.remove_cell(index)
+        replace_cell(path, leaf, index.to_u16, PageType::LeafTable, cell)
+      else
+        insert_and_balance(path, open_page(leaf), index.to_u16, cell)
       end
-      # sqlite3BtreeInsert balances only a page left holding a waiting
-      # cell; a smaller row written over a larger one leaves the page as it is.
-      insert_into(page, index.to_u16, cell)
-      balance(path, page) unless page.list_of_waiting_cells.empty?
       true
+    end
+
+    # sqlite3BtreeInsert with the cursor on an existing entry: *cell*, whose
+    # overflow chain is already written, takes the place of cell *index* on
+    # the page that holds it. An entry on an interior index page keeps its
+    # page and its left child. An old cell kept whole on the page and as
+    # long as the new one is written over; any other gives its space back
+    # before the new cell looks for room.
+    private def replace_cell(path : Array(PathEntry), page_number : UInt32, index : UInt16, page_type : PageType, cell : Bytes) : Nil
+      page = open_page(page_number)
+      editor = page.editor
+      old = editor.cell(index.to_i32)
+      cell = with_child(get_u32(old, 0), cell) if page_type.interior_index?
+      if old.size == cell.size && !spills?(old, page_type)
+        old.copy_from(cell.to_unsafe, cell.size)
+        return
+      end
+      free_overflow(old, page_type)
+      editor.remove_cell(index.to_i32)
+      insert_and_balance(path, page, index, cell)
+    end
+
+    # Puts *cell* at *index* of *page*. sqlite3BtreeInsert balances only a
+    # page left holding a waiting cell; a smaller cell in place of a larger
+    # one leaves the page as it is.
+    private def insert_and_balance(path : Array(PathEntry), page : BalancePage, index : UInt16, cell : Bytes) : Nil
+      insert_into(page, index, cell)
+      balance(path, page) unless page.list_of_waiting_cells.empty?
     end
 
     # Deletes the row with *rowid*. Returns false when there is none.
@@ -383,26 +399,18 @@ module Grant::SQLiteEngine
     # sqlite3BtreeInsert does when the cursor is on an equal entry (a
     # WITHOUT ROWID row whose primary key the UPDATE leaves alone): a
     # record of the old size goes over the old bytes (btreeOverwriteCell),
-    # and on a leaf a record of another size replaces the cell there
-    # (dropCell, insertCell). Returns false, changing nothing, when there
-    # is no such entry, or when one of another size is on an interior page.
+    # and a record of another size replaces the cell where it is, on a leaf
+    # or an interior page (`#replace_cell`). Returns false, changing
+    # nothing, when there is no such entry.
     def index_overwrite(root : UInt32, row : Array(Value), comparator : KeyComparator) : Bool
       borrowing_scratch do
         key = row[0, Math.min(row.size, comparator.list_of_key_columns.size)]
         path, page_number, index, found, leaf = seek_key(root, key, comparator)
         next false unless found
         record = RecordEncoder.encode(row.size, @encoding, @schema_format, @scratch.record_buffer) { |position| row.unsafe_fetch(position) }
-        next true if overwrite_payload(page_number, leaf ? PageType::LeafIndex : PageType::InteriorIndex, index.to_u16, record)
-        next false unless leaf
-        cell = build_cell(PageType::LeafIndex, record, scratch: true)
-        page = open_page(page_number)
-        editor = page.editor
-        free_overflow(editor.cell(index), PageType::LeafIndex)
-        editor.remove_cell(index)
-        # sqlite3BtreeInsert balances only a page left holding a waiting
-        # cell, as table_insert_borrowing does.
-        insert_into(page, index.to_u16, cell)
-        balance(path, page) unless page.list_of_waiting_cells.empty?
+        page_type = leaf ? PageType::LeafIndex : PageType::InteriorIndex
+        next true if overwrite_payload(page_number, page_type, index.to_u16, record)
+        replace_cell(path, page_number, index.to_u16, page_type, build_cell(PageType::LeafIndex, record, scratch: true))
         true
       end
     end

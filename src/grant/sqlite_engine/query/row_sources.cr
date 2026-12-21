@@ -24,8 +24,58 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # A source that reads a table's b-trees through cursors, which a write by
+  # another statement can move while the query waits between two rows.
+  abstract class TableSource < RowSource
+    # The cursor on the table's rows and the one on an index (or on a
+    # WITHOUT ROWID table), once made.
+    protected abstract def rows_cursor : TableCursor?
+    protected abstract def entries_cursor : IndexCursor?
+
+    # Reads the current row again from the restored cursors.
+    abstract def restore_row(frame : Frame) : Nil
+
+    # Each cursor remembers its entry's key.
+    def save_position : Nil
+      rows_cursor.try &.save_position
+      entries_cursor.try &.save_position
+    end
+
+    def forget_position : Nil
+      rows_cursor.try &.forget_position
+      entries_cursor.try &.forget_position
+    end
+
+    def abort_position : Nil
+      rows_cursor.try &.abort_position
+      entries_cursor.try &.abort_position
+    end
+
+    # Puts *row* in *slot* as the row a restored cursor is on. A nil *row*
+    # is one the write deleted: its columns read NULL (VdbeCursor.nullRow).
+    # A slot without a table's row (a LEFT JOIN's NULL row) stays so.
+    protected def put_restored_row(frame : Frame, slot : Int32, rowid : Int64?, row : Array(Value)?) : Nil
+      current = frame.list_of_rows[slot]
+      return if current.same?(JoinSource::NULL_ROW) || current.same?(Frame::NO_ROW_YET)
+      frame.list_of_rows[slot] = row || JoinSource::NULL_ROW
+      frame.list_of_rowids[slot] = row ? rowid : nil
+      frame.list_of_pending[slot] = nil
+    end
+
+    # `put_restored_row` for a rowid table read through *cursor*.
+    protected def restore_table_row(frame : Frame, slot : Int32, cursor : TableCursor, table : TableInfo, use : ColumnUse,
+                                    buffer : Array(Value)) : Nil
+      return unless cursor.saved?
+      if cursor.restore_position
+        put_restored_row(frame, slot, cursor.row(table, use, buffer), buffer)
+      else
+        put_restored_row(frame, slot, nil, nil)
+      end
+    end
+  end
+
   # Every row of a table, in rowid (or primary key) order.
-  class TableScanSource < RowSource
+  class TableScanSource < TableSource
     @table_cursor : TableCursor? = nil
     @key_cursor : IndexCursor? = nil
     @started = false
@@ -38,12 +88,31 @@ module Grant::SQLiteEngine::Query
 
     def open(frame : Frame) : Nil
       @table.check_readable
-      if @table.without_rowid?
-        @key_cursor = IndexCursor.new(@database, @table.root_page, IndexOrder.new([] of Collation, [] of Bool))
-      else
-        @table_cursor ||= TableCursor.new(@database, @table.root_page)
+      unless @table_cursor || @key_cursor
+        if @table.without_rowid?
+          @key_cursor = IndexCursor.new(@database, @table.root_page, @table.primary_key_order)
+        else
+          @table_cursor = TableCursor.new(@database, @table.root_page)
+        end
+        frame.add_table_source(self)
       end
       @started = false
+    end
+
+    protected def rows_cursor : TableCursor?
+      @table_cursor
+    end
+
+    protected def entries_cursor : IndexCursor?
+      @key_cursor
+    end
+
+    def restore_row(frame : Frame) : Nil
+      if cursor = @table_cursor
+        restore_table_row(frame, @slot, cursor, @table, @use, @buffer)
+      elsif (cursor = @key_cursor) && cursor.saved?
+        put_restored_row(frame, @slot, nil, cursor.restore_position ? @table.row_from(nil, cursor.record) : nil)
+      end
     end
 
     # WHERE terms on this table's rows, tested as each row is read: each
@@ -191,7 +260,7 @@ module Grant::SQLiteEngine::Query
   # The rows of a rowid table whose rowid equals one of some values: `rowid
   # = x`, `rowid IN (...)` (OP_SeekRowid: a value that is not an integer
   # after NUMERIC affinity matches nothing).
-  class RowidLookupSource < RowSource
+  class RowidLookupSource < TableSource
     @keys = [] of Int64
     @position = 0
     @cursor : TableCursor? = nil
@@ -209,7 +278,7 @@ module Grant::SQLiteEngine::Query
         key = ValueSemantics.apply_affinity(@key_expressions[0].evaluate(frame), ExpressionAffinity::Numeric)
         @keys << key if key.is_a?(Int64)
         @position = 0
-        @cursor ||= TableCursor.new(@database, @table.root_page)
+        open_cursor(frame)
         return
       end
       keys = Set(Int64).new
@@ -219,7 +288,24 @@ module Grant::SQLiteEngine::Query
       end
       @keys = keys.to_a.sort!
       @position = 0
-      @cursor ||= TableCursor.new(@database, @table.root_page)
+      open_cursor(frame)
+    end
+
+    private def open_cursor(frame : Frame) : Nil
+      return if @cursor
+      @cursor = TableCursor.new(@database, @table.root_page)
+      frame.add_table_source(self)
+    end
+
+    protected def rows_cursor : TableCursor?
+      @cursor
+    end
+
+    protected def entries_cursor : IndexCursor?
+    end
+
+    def restore_row(frame : Frame) : Nil
+      @cursor.try { |cursor| restore_table_row(frame, @slot, cursor, @table, @use, @buffer) }
     end
 
     def advance(frame : Frame) : Bool
@@ -240,7 +326,7 @@ module Grant::SQLiteEngine::Query
 
   # The rows of a rowid table within rowid bounds. The bounds only narrow
   # the scan; the WHERE clause is still checked on every row.
-  class RowidRangeSource < RowSource
+  class RowidRangeSource < TableSource
     @cursor : TableCursor? = nil
     @started = false
     @high : Int64? = nil
@@ -253,7 +339,10 @@ module Grant::SQLiteEngine::Query
 
     def open(frame : Frame) : Nil
       @table.check_readable
-      @cursor ||= TableCursor.new(@database, @table.root_page)
+      unless @cursor
+        @cursor = TableCursor.new(@database, @table.root_page)
+        frame.add_table_source(self)
+      end
       @started = false
       @empty = false
       @start = Int64::MIN
@@ -277,6 +366,17 @@ module Grant::SQLiteEngine::Query
     end
 
     @start = Int64::MIN
+
+    protected def rows_cursor : TableCursor?
+      @cursor
+    end
+
+    protected def entries_cursor : IndexCursor?
+    end
+
+    def restore_row(frame : Frame) : Nil
+      @cursor.try { |cursor| restore_table_row(frame, @slot, cursor, @table, @use, @buffer) }
+    end
 
     def advance(frame : Frame) : Bool
       frame.session.tick
@@ -302,7 +402,7 @@ module Grant::SQLiteEngine::Query
   # first key columns, optionally bounded on the next. Values are converted
   # with the comparison's affinity before the seek, as SQLite does; the
   # WHERE clause is still checked on every row.
-  class IndexLookupSource < RowSource
+  class IndexLookupSource < TableSource
     @index_cursor : IndexCursor? = nil
     @table_cursor : TableCursor? = nil
     @buffer = [] of Value
@@ -377,7 +477,10 @@ module Grant::SQLiteEngine::Query
         @opened_for = frame
         @opened_run = frame.run_number
       end
-      @table_cursor ||= TableCursor.new(@database, @table.root_page)
+      unless @table_cursor
+        @table_cursor = TableCursor.new(@database, @table.root_page)
+        frame.add_table_source(self)
+      end
       # A join probes in ascending key order: the last lookup stopped on
       # the first entry past its key, so when this key is larger, every
       # entry before the cursor is below it and the cursor is where the
@@ -390,6 +493,32 @@ module Grant::SQLiteEngine::Query
       first_key = probe.first?
       @integer_probe = probe.size == 1 && first_key.is_a?(Int64) && @low.nil? && @high_bound.nil? &&
                        !@order.descending[0]? ? first_key : nil
+    end
+
+    protected def rows_cursor : TableCursor?
+      @table_cursor
+    end
+
+    protected def entries_cursor : IndexCursor?
+      @index_cursor
+    end
+
+    # A covering index gives the row from its entry, any other from the
+    # table; both cursors return to where they were.
+    def restore_row(frame : Frame) : Nil
+      index_cursor = @index_cursor
+      table_cursor = @table_cursor
+      return unless index_cursor && table_cursor
+      covering = @covering
+      unless covering && covering_holds?(covering)
+        index_cursor.restore_position
+        restore_table_row(frame, @slot, table_cursor, @table, @use, @buffer)
+        return
+      end
+      return unless index_cursor.saved?
+      entry = index_cursor.restore_position ? index_cursor.record(@entry) : nil
+      rowid = entry.try(&.last?).as?(Int64)
+      put_restored_row(frame, @slot, rowid, entry && rowid ? @table.row_from_index(rowid, entry, covering, @buffer) : nil)
     end
 
     @integer_probe : Int64? = nil

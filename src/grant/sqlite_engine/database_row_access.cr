@@ -151,16 +151,16 @@ module Grant::SQLiteEngine
       yield if primary_slot >= list_of_entries.size
     end
 
-    # Writes *row* over *old_row*, the stored row of *layout*'s table with
-    # the same *rowid* (nil: the WITHOUT ROWID row with the same primary
-    # key), and adds *list_of_entries* to their indexes, as an UPDATE that
+    # Writes *row* over the stored row of *layout*'s table with the same
+    # *rowid* (nil: the WITHOUT ROWID row with the same primary key), and
+    # adds *list_of_entries* to their indexes, as an UPDATE that
     # keeps the row's key does, in `#write_row`'s order (C's
     # sqlite3CompleteInsertion: a rowid table's index entries before its
     # record, a WITHOUT ROWID table's primary key at *primary_slot*).
     # A record of the old size is written over
     # the old one and leaves every page whose bytes do not change clean
     # (`BTreeWriter#table_overwrite`, `BTreeWriter#index_overwrite`).
-    def overwrite_row(layout : TableLayout, rowid : Int64?, old_row : Array(Value), row : Array(Value),
+    def overwrite_row(layout : TableLayout, rowid : Int64?, row : Array(Value),
                       list_of_entries : Array({IndexLayout, Array(Value)}), *, primary_slot : UInt32 = 0_u32) : Nil
       writer = btree_writer
       if rowid
@@ -181,12 +181,7 @@ module Grant::SQLiteEngine
         write_in_index_order(writer, list_of_entries, primary_slot) do
           key = layout.list_of_stored_positions.map { |position| row[position] }
           unless writer.index_overwrite(layout.entry.root_page, key, comparator)
-            # A record of another size replaces the entry.
-            old_key = layout.list_of_stored_positions.map { |position| old_row[position] }
-            unless writer.index_delete(layout.entry.root_page, old_key, comparator)
-              raise CorruptDatabase.new("table #{layout.table_name} has no row to update", layout.entry.root_page)
-            end
-            writer.index_insert(layout.entry.root_page, key, comparator)
+            raise CorruptDatabase.new("table #{layout.table_name} has no row to update", layout.entry.root_page)
           end
         end
       end

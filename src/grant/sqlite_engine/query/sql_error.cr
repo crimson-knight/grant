@@ -4,11 +4,15 @@ module Grant::SQLiteEngine
   # message text (`no such table: users`, `datatype mismatch`).
   class SQLError < Error
     ERROR      =  1
+    ABORT      =  4
+    LOCKED     =  6
     INTERRUPT  =  9
     TOO_BIG    = 18
     CONSTRAINT = 19
     MISMATCH   = 20
     RANGE      = 25
+    # SQLITE_ABORT_ROLLBACK, an extended code of ABORT.
+    ABORT_ROLLBACK = 516
 
     getter result_code : Int32
     # The extended result code (sqlite3_extended_errcode): *result_code* in

@@ -252,6 +252,22 @@ describe Grant::SQLiteEngine::Query::WriteRun do
           end
         end
 
+        # Every row of the table: those on its leaves and those on its
+        # interior page, which C replaces there (k57 and k158).
+        [20_u16, 224_u16, 225_u16, 3000_u16].each do |size|
+          it "replaces each of the 200 rows where it is at #{size} bytes" do
+            list_of_differing_keys = (1..200).map { |id| "k#{id}" }.reject do |key|
+              OverwriteParity.outcome(["UPDATE w SET v = zeroblob(#{size}) WHERE k = '#{key}'"], ["CREATE INDEX w_v ON w(v)"]) == OverwriteParity::WRITTEN
+            end
+            list_of_differing_keys.should be_empty
+          end
+        end
+
+        it "replaces rows on an interior page in one statement, growing and shrinking" do
+          list_of_sql = [225_u16, 3000_u16, 1_u16].map { |size| "UPDATE w SET v = zeroblob(#{size}) WHERE k IN ('k57', 'k158')" }
+          OverwriteParity.outcome(list_of_sql).should eq(OverwriteParity::WRITTEN)
+        end
+
         it "leaves both trees unchanged for a missing key" do
           OverwriteParity.outcome(["UPDATE w SET v = zeroblob(225) WHERE k = 'missing'"], ["CREATE INDEX w_v ON w(v)"]).should eq(OverwriteParity::CLEAN)
         end
