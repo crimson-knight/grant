@@ -8,7 +8,9 @@ module Grant::SQLiteEngine::Query
   # *of_immediate_keys*, which PRAGMA defer_foreign_keys put off, its
   # nDeferredImmCons. A row that ends more violations than were counted
   # leaves a count below zero.
-  record DeferredViolations, of_deferred_keys : Int64 = 0_i64, of_immediate_keys : Int64 = 0_i64 do
+  record DeferredViolations, of_deferred_keys : Int64 = 0_i64, of_immediate_keys : Int64 = 0_i64
+
+  struct DeferredViolations
     # sqlite3VdbeCheckFkDeferred: whether a COMMIT is refused, for a sum
     # below zero as for one above it.
     def refuse_commit? : Bool
