@@ -85,6 +85,71 @@ describe "SQLite writes in an attached database" do
     ]).should be_empty
   end
 
+  it "counts no schema rows in main, temp and an attached database without a page" do
+    PragmaComparison.differences([
+      {"ATTACH ':memory:' AS aux", ""},
+      {"SELECT count(*) FROM main.sqlite_schema", "0"},
+      {"SELECT count(*) FROM temp.sqlite_schema", "0"},
+      {"SELECT count(*) FROM aux.sqlite_schema", "0"},
+      {"BEGIN", ""},
+      {"CREATE TABLE aux.t (x)", ""},
+      {"SELECT count(*) FROM main.sqlite_schema", "0"},
+      {"SELECT name FROM main.sqlite_schema", ""},
+      {"PRAGMA main.page_count", "0"},
+      {"SELECT count(*) FROM aux.sqlite_schema", "1"},
+      {"COMMIT", ""},
+    ]).should be_empty
+  end
+
+  it "creates temp's first page when a trigger is its first write" do
+    PragmaComparison.differences([
+      {"CREATE TABLE m (a)", ""},
+      {"CREATE TABLE log (x)", ""},
+      {"PRAGMA temp.page_count", "0"},
+      {"CREATE TEMP TRIGGER t AFTER INSERT ON m BEGIN INSERT INTO log VALUES (NEW.a); END", ""},
+      {"PRAGMA temp.page_count", "1"},
+      {"INSERT INTO m VALUES (7)", ""},
+      {"SELECT x FROM log", "7"},
+      {"SELECT name FROM sqlite_temp_master", "t"},
+      {"DROP TRIGGER t", ""},
+      {"SELECT count(*) FROM sqlite_temp_master", "0"},
+      {"PRAGMA temp.page_count", "1"},
+    ]).should be_empty
+  end
+
+  it "undoes a trigger that was temp's first write, on ROLLBACK TO and on ROLLBACK" do
+    PragmaComparison.differences([
+      {"CREATE TABLE m (a)", ""},
+      {"BEGIN", ""},
+      {"SAVEPOINT before_trigger", ""},
+      {"CREATE TEMP TRIGGER t AFTER INSERT ON m BEGIN SELECT 1; END", ""},
+      {"SELECT count(*) FROM sqlite_temp_master", "1"},
+      {"ROLLBACK TO before_trigger", ""},
+      {"SELECT count(*) FROM sqlite_temp_master", "0"},
+      {"CREATE TEMP TRIGGER t AFTER INSERT ON m BEGIN SELECT 1; END", ""},
+      {"SELECT name FROM sqlite_temp_master", "t"},
+      {"ROLLBACK", ""},
+      {"SELECT count(*) FROM sqlite_temp_master", "0"},
+      {"CREATE TEMP TRIGGER t AFTER INSERT ON m BEGIN SELECT 1; END", ""},
+      {"SELECT name FROM sqlite_temp_master", "t"},
+    ]).should be_empty
+  end
+
+  it "alters and drops main's objects while temp is still empty" do
+    PragmaComparison.differences([
+      {"CREATE TABLE m (a, b)", ""},
+      {"PRAGMA temp.page_count", "0"},
+      {"ALTER TABLE m RENAME TO n", ""},
+      {"ALTER TABLE n RENAME COLUMN a TO c", ""},
+      {"ALTER TABLE n DROP COLUMN b", ""},
+      {"INSERT INTO n VALUES (5)", ""},
+      {"SELECT c FROM n", "5"},
+      {"ANALYZE", ""},
+      {"DROP TABLE n", ""},
+      {"PRAGMA integrity_check", "ok"},
+    ]).should be_empty
+  end
+
   it "still creates page one for an explicit immediate transaction" do
     PragmaComparison.differences([
       {"PRAGMA page_count", "0"},

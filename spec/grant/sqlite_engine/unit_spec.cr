@@ -211,6 +211,25 @@ describe Grant::SQLiteEngine::Query::BTreeCount do
         count_rows_of_t(database_with_chained_root(depth))
       end
     end
+
+    context "at the boundary of an empty file" do
+      it "counts no sqlite_schema rows in a database with zero pages" do
+        database = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:"))
+        database.page_count.should eq(0_u32)
+        session = Grant::SQLiteEngine::Query::Session.new(database)
+        Grant::SQLiteEngine::Query::BTreeCount.entries(database, 1_u32, session).should eq(0_i64)
+      end
+    end
+
+    context "just past the boundary of an empty file" do
+      it "refuses any root page other than sqlite_schema's in a database with zero pages" do
+        database = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:"))
+        session = Grant::SQLiteEngine::Query::Session.new(database)
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "page number 2 is outside 1..0") do
+          Grant::SQLiteEngine::Query::BTreeCount.entries(database, 2_u32, session)
+        end
+      end
+    end
   end
 end
 

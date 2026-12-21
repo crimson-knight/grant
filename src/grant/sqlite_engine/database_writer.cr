@@ -437,6 +437,10 @@ module Grant::SQLiteEngine
     end
 
     private def insert_schema_row(writer : BTreeWriter, type : String, name : String, table_name : String, root : UInt32, sql : String?) : Nil
+      # A session reserves an empty database without writing it. CREATE TEMP
+      # TRIGGER can be its first write, and unlike a table or view it sets no
+      # schema format (sqlite3FinishTrigger), so page 1 is created here.
+      @pager.page_for_write(1_u32) if @pager.page_count == 0
       rowid = (writer.table_max_rowid(1_u32) || 0_i64) + 1
       values = [type, name, table_name, root.to_i64, sql] of Value
       writer.table_insert(1_u32, rowid, RecordEncoder.encode(values, text_encoding))
