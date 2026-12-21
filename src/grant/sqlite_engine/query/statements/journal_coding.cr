@@ -517,7 +517,7 @@ module Grant::SQLiteEngine::Query
       return false if list_of_terms.empty?
       names_rowid = list_of_terms.any? { |term| term.position < 0 }
       if indexed_by
-        rule = table.list_of_indexes.find { |candidate| indexed_by.same?(candidate.layout.entry.name) }
+        rule = table.list_of_indexes.find { |candidate| indexed_by.same?(candidate.layout.entry.object_name) }
         return false unless rule
         layout = rule.layout
         # The rowid ends every index entry, so with it the index need not be unique.
