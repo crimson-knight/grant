@@ -23,6 +23,10 @@ module SQLiteWriteOracle
   # statement added to total_changes(), so one miscount is reported once.
   record StepResult, outcome : Outcome, changes : Int64, last_insert_rowid : Int64, total_changes : Int64
 
+  # A query that failed while a file was dumped, so its rows are unknown.
+  class DumpError < Exception
+  end
+
   # A C connection and an engine session, on two files in *directory*.
   class Pair
     # Both sides write in journal_mode=WAL. The engine's file is then read
@@ -64,13 +68,23 @@ module SQLiteWriteOracle
       Grant::SQLiteEngine::Query::Session.new(database)
     end
 
-    # integrity_check's rows, then the dump, of the file at *path*, as JSON.
+    # `checked_dump` of the file at *path*, as JSON.
     def self.child_dump(path : String) : String
+      checked_dump(path).to_json
+    end
+
+    # "ok" and then the dump of the engine's file at *path*, read by C, or
+    # only what is wrong with it: integrity_check's rows or a failed query.
+    def self.checked_dump(path : String) : Array(String)
       connection = SQLiteQueryOracle::Connection.new(path)
       begin
         integrity = connection.query("PRAGMA integrity_check")
-        status = integrity.error.nil? && integrity.list_of_rows == [["ok"] of Value] ? "ok" : "#{integrity.list_of_rows.first(5)} #{integrity.error}"
-        ([status] + dump(connection)).to_json
+        unless integrity.error.nil? && integrity.list_of_rows == [["ok"] of Value]
+          return ["integrity_check of the engine's file: #{integrity.list_of_rows.first(5)} #{integrity.error}"]
+        end
+        ["ok"] + dump(connection)
+      rescue error : DumpError
+        ["dump of the engine's file: #{error.message}"]
       ensure
         connection.close
       end
@@ -162,23 +176,14 @@ module SQLiteWriteOracle
 
     # The difference between the two files as C reads them (schema rows
     # without root pages, every table's rows by rowid, sqlite_sequence),
-    # or C's integrity_check failure on the engine's file; nil when equal.
+    # C's integrity_check failure on the engine's file, or the query that
+    # failed while either file was dumped; nil when equal.
     def file_difference : String?
-      if Pair.wal?
-        list = child_engine_dump
-        return "integrity_check of the engine's file: #{list.first}" unless list.first == "ok"
-        return compare_dumps(Pair.dump(@c_connection), list[1..])
-      end
-      engine_reader = SQLiteQueryOracle::Connection.new(@engine_path)
-      begin
-        integrity = engine_reader.query("PRAGMA integrity_check")
-        unless integrity.error.nil? && integrity.list_of_rows == [["ok"] of Value]
-          return "integrity_check of the engine's file: #{integrity.list_of_rows.first(5)} #{integrity.error}"
-        end
-        compare_dumps(Pair.dump(@c_connection), Pair.dump(engine_reader))
-      ensure
-        engine_reader.close
-      end
+      list = Pair.wal? ? child_engine_dump : Pair.checked_dump(@engine_path)
+      return list.first unless list.first == "ok"
+      compare_dumps(Pair.dump(@c_connection), list[1..])
+    rescue error : DumpError
+      "dump of C's file: #{error.message}"
     end
 
     private def compare_dumps(expected : Array(String), actual : Array(String)) : String?
@@ -191,28 +196,35 @@ module SQLiteWriteOracle
 
     # A logical dump through C: schema rows, then each table's rows, read
     # from main so a temp table of the same name (temp.sqlite_sequence after
-    # an AUTOINCREMENT temp table) does not hide them.
+    # an AUTOINCREMENT temp table) does not hide them. Raises DumpError when
+    # a query fails: two files that fail alike are not two equal files.
     def self.dump(connection : SQLiteQueryOracle::Connection) : Array(String)
       lines = [] of String
-      schema = connection.query("SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name")
-      schema.list_of_rows.each { |row| lines << "schema #{SQLiteQueryOracle.row_token(row)}" }
-      schema.list_of_rows.each do |row|
+      schema = dump_rows(connection, "SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name")
+      schema.each { |row| lines << "schema #{SQLiteQueryOracle.row_token(row)}" }
+      without_rowid = dump_rows(connection, "SELECT name FROM pragma_table_list WHERE schema = 'main' AND wr = 1").map(&.first)
+      schema.each do |row|
         next unless row[0] == "table"
         name = row[1].as(String)
-        sql = row[3].as?(String) || ""
-        quoted = %(main."#{name.gsub('"', "\"\"")}")
-        query = if sql.matches?(/without\s+rowid/i)
-                  "SELECT * FROM main.#{quoted} ORDER BY 1"
+        table = %(main."#{name.gsub('"', "\"\"")}")
+        query = if without_rowid.includes?(name)
+                  "SELECT * FROM #{table} ORDER BY 1"
                 else
-                  "SELECT rowid, * FROM main.#{quoted} ORDER BY rowid"
+                  "SELECT rowid, * FROM #{table} ORDER BY rowid"
                 end
-        result = connection.query(query, row_limit: 1_000_000)
-        lines << "rows of #{name}: #{result.error}" if result.error
-        result.list_of_rows.each { |values| lines << "#{name} #{SQLiteQueryOracle.row_token(values)}" }
+        dump_rows(connection, query).each { |values| lines << "#{name} #{SQLiteQueryOracle.row_token(values)}" }
       end
-      header = connection.query("PRAGMA main.user_version")
-      lines << "user_version #{SQLiteQueryOracle.row_token(header.list_of_rows.first? || [] of Value)}"
+      header = dump_rows(connection, "PRAGMA main.user_version")
+      lines << "user_version #{SQLiteQueryOracle.row_token(header.first)}"
       lines
+    end
+
+    private def self.dump_rows(connection : SQLiteQueryOracle::Connection, sql : String) : Array(Array(Value))
+      result = connection.query(sql, row_limit: 1_000_000)
+      if error = result.error
+        raise DumpError.new("#{sql}: #{error}")
+      end
+      result.list_of_rows
     end
   end
 end
