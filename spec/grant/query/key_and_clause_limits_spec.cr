@@ -48,7 +48,7 @@ describe Grant::Query::Builder do
       it "refuses short, long and misnamed key sets" do
         expect_raises(ArgumentError, /\ANumberedLine is keyed by page, position; got page\z/) { NumberedLine.where_key({page: 1_i64}) }
         expect_raises(ArgumentError, /\ANumberedLine is keyed by page, position; got page, position, extra\z/) { NumberedLine.where_key({page: 1_i64, position: 2_i64, extra: 3_i64}) }
-        expect_raises(ArgumentError, /\AMissing key column position\z/) { NumberedLine.where_key({page: 1_i64, other: 2_i64}) }
+        expect_raises(ArgumentError, /\AMissing key column position for NumberedLine\z/) { NumberedLine.where_key({page: 1_i64, other: 2_i64}) }
       end
 
       it "rejects key tuples on non-key fields and non-key list types" do
