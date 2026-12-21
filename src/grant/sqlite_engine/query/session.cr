@@ -126,6 +126,12 @@ module Grant::SQLiteEngine::Query
                      raise SQLError.new("unable to open database: #{file}")
                    end
                  end
+      begin
+        check_like_schema(database)
+      rescue error : Error
+        database.close
+        raise error
+      end
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete

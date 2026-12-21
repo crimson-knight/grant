@@ -6,6 +6,35 @@ module Grant::SQLiteEngine::Query
     AUTO_VACUUM_OFFSET        = 52
     INCREMENTAL_VACUUM_OFFSET = 64
 
+    # The one pragma upstream's default build has on some platforms only:
+    # lock_proxy_file where SQLITE_ENABLE_LOCKING_STYLE defaults to 1
+    # (Apple) and data_store_directory under SQLITE_OS_WIN.
+    LIST_OF_PLATFORM_PRAGMAS = {% if flag?(:darwin) %}
+                                 %w[lock_proxy_file]
+                               {% elsif flag?(:win32) %}
+                                 %w[data_store_directory]
+                               {% else %}
+                                 [] of String
+                               {% end %}
+
+    # pragma.h aPragmaName of the 3.51.0 amalgamation with its default
+    # build options, including the set-only pragmas. Sorted by name, as C
+    # keeps the table it searches by halves.
+    LIST_OF_PRAGMAS = (LIST_OF_PLATFORM_PRAGMAS + %w[
+      analysis_limit application_id auto_vacuum automatic_index busy_timeout cache_size
+      cache_spill case_sensitive_like cell_size_check checkpoint_fullfsync collation_list
+      compile_options count_changes data_version database_list default_cache_size
+      defer_foreign_keys empty_result_callbacks encoding foreign_key_check foreign_key_list
+      foreign_keys freelist_count full_column_names fullfsync function_list hard_heap_limit
+      ignore_check_constraints incremental_vacuum index_info index_list index_xinfo
+      integrity_check journal_mode journal_size_limit legacy_alter_table
+      locking_mode max_page_count mmap_size module_list optimize page_count page_size pragma_list
+      query_only quick_check read_uncommitted recursive_triggers reverse_unordered_selects
+      schema_version secure_delete short_column_names shrink_memory soft_heap_limit synchronous
+      table_info table_list table_xinfo temp_store temp_store_directory threads trusted_schema
+      user_version wal_autocheckpoint wal_checkpoint writable_schema
+    ]).sort
+
     # The table-valued PRAGMAs that take no argument, with the column each
     # returns (pragma.c aPragmaName, the entries flagged PragFlg_Result0).
     TABLE_VALUED = {
@@ -30,6 +59,7 @@ module Grant::SQLiteEngine::Query
       "pragma_optimize"                  => %w[optimize],
       "pragma_page_count"                => %w[page_count],
       "pragma_page_size"                 => %w[page_size],
+      "pragma_pragma_list"               => %w[name],
       "pragma_query_only"                => %w[query_only],
       "pragma_quick_check"               => %w[quick_check],
       "pragma_recursive_triggers"        => %w[recursive_triggers],
@@ -48,6 +78,7 @@ module Grant::SQLiteEngine::Query
     # optimize always names its column; incremental_vacuum has none.
     def self.columns(name : String, value : String?) : Array(String)?
       case name
+      when "pragma_list"        then %w[name]
       when "auto_vacuum"        then value ? [] of String : [name]
       when "optimize"           then [name]
       when "analysis_limit"     then [name]
@@ -58,6 +89,7 @@ module Grant::SQLiteEngine::Query
 
     def self.rows(session : Session, name : String, value : String?, schema : String? = nil) : Array(Array(Value))
       case name
+      when "pragma_list"    then LIST_OF_PRAGMAS.map { |pragma| [pragma] of Value }
       when "auto_vacuum"    then auto_vacuum(session, value)
       when "optimize"       then PragmaOptimize.new(session, schema, value).rows
       when "analysis_limit" then analysis_limit(session, value)

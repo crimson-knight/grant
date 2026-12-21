@@ -232,6 +232,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("subqueries prohibited in generated columns")
       end
       if (expression.is_a?(SQL::FunctionCall) && ExpressionWalk::NONDETERMINISTIC.includes?(expression.name.value.downcase)) ||
+         (expression.is_a?(SQL::LikeOperation) && expression.operator == "MATCH") ||
          @session.nondeterministic_like?(expression)
         raise SQLError.new("non-deterministic functions prohibited in generated columns")
       end

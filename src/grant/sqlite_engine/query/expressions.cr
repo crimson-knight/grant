@@ -225,7 +225,12 @@ module Grant::SQLiteEngine::Query
   end
 
   class ParameterExpr < Expr
-    def initialize(@index : Int32)
+    # SQL parameters are numbered from 1 through 32766. A numbered
+    # placeholder keeps its spelling in the same way as a named one.
+    getter index : UInt16
+    getter? named : Bool
+
+    def initialize(@index : UInt16, @named : Bool)
     end
 
     def evaluate(frame : Frame) : Value
@@ -1124,6 +1129,9 @@ module Grant::SQLiteEngine::Query
 
     getter operand : Expr
     getter pattern : Expr
+    getter escape : Expr?
+    getter? glob : Bool
+    getter? negated : Bool
 
     # The result for a text *subject* given as its UTF-8 bytes, when the
     # pattern is a literal prefix (as `evaluate` decides it); nil when

@@ -309,6 +309,11 @@ module Grant::SQLiteEngine::Query
     @probe = [] of Value
     @high : Value = nil
     @has_high = false
+    getter pattern : PatternRange?
+    property consumed_equality : ComparisonExpr?
+    property? reverse_pattern = false
+    @second_pass = false
+    @descending_range = false
     # A `>` or `<` bound: entries equal to it are skipped, as the WHERE
     # term (still checked) would reject them.
     @strict_low = false
@@ -321,7 +326,7 @@ module Grant::SQLiteEngine::Query
     def initialize(@database : Database, @table : TableInfo, @slot : Int32, @order : IndexOrder, @root_page : UInt32,
                    @equal : Array({Expr, ExpressionAffinity}), @low : {Expr, ExpressionAffinity, Bool}?,
                    @high_bound : {Expr, ExpressionAffinity, Bool}?, @use : ColumnUse = ColumnUse.new.tap(&.mark_all),
-                   @covering : Array(Int32)? = nil)
+                   @covering : Array(Int32)? = nil, @pattern : PatternRange? = nil)
     end
 
     def open(frame : Frame) : Nil
@@ -382,13 +387,18 @@ module Grant::SQLiteEngine::Query
       # the first entry past its key, so when this key is larger, every
       # entry before the cursor is below it and the cursor is where the
       # seek would start (OP_SeekGE on a cursor already in place).
-      @resume = @can_resume && !@empty && !probe.empty? && @low.nil? && @high_bound.nil? &&
+      @resume = @pattern.nil? && @can_resume && !@empty && !probe.empty? && @low.nil? && @high_bound.nil? &&
                 index_cursor.positioned? && probe_after_last?(probe)
       @can_resume = false
       # One integer key on an ascending column, no range: entries holding an
       # integer key and the rowid are read without building values.
       first_key = probe.first?
-      @integer_probe = probe.size == 1 && first_key.is_a?(Int64) && @low.nil? && @high_bound.nil? &&
+      if pattern = @pattern
+        @second_pass = false
+        @descending_range = @order.descending[probe.size] != @reverse_pattern
+        start_pattern_pass(pattern)
+      end
+      @integer_probe = @pattern.nil? && probe.size == 1 && first_key.is_a?(Int64) && @low.nil? && @high_bound.nil? &&
                        !@order.descending[0]? ? first_key : nil
     end
 
@@ -492,9 +502,37 @@ module Grant::SQLiteEngine::Query
       @covering_checked = holds
     end
 
+    # wherecode.c's iLikeRepCntr. Preserve the equality prefix and
+    # replace only its following range key. A descending read sees blobs
+    # first and seeks strictly below the upper endpoint.
+    private def start_pattern_pass(pattern : PatternRange) : Nil
+      @started = false
+      @has_high = true
+      @strict_low = @descending_range
+      @strict_high = !@descending_range
+      first = @descending_range ? pattern.upper : pattern.lower
+      last = @descending_range ? pattern.lower : pattern.upper
+      blobs = @descending_range != @second_pass
+      ValueBuffer.refill(@seek_key, @probe)
+      @seek_key << (blobs ? first.to_slice : first)
+      @high = blobs ? last.to_slice : last
+    end
+
     def advance(frame : Frame) : Bool
       frame.session.tick
       return false if @empty
+      return true if advance_range(frame)
+      if (pattern = @pattern) && !@second_pass
+        @second_pass = true
+        @empty = false
+        start_pattern_pass(pattern)
+        return true if advance_range(frame)
+      end
+      @empty = true
+      false
+    end
+
+    private def advance_range(frame : Frame) : Bool
       index_cursor = @index_cursor
       table_cursor = @table_cursor
       return false unless index_cursor && table_cursor
@@ -508,7 +546,11 @@ module Grant::SQLiteEngine::Query
             return false unless index_cursor.seek(@seek_key, @strict_low, current_below: true)
           end
         else
-          moved = @started ? index_cursor.advance : (@seek_key.empty? ? index_cursor.first : index_cursor.seek(@seek_key, @strict_low))
+          moved = if @reverse_pattern
+                    @started ? index_cursor.previous : index_cursor.seek_before(@seek_key, !@strict_low)
+                  else
+                    @started ? index_cursor.advance : (@seek_key.empty? ? index_cursor.first : index_cursor.seek(@seek_key, @strict_low))
+                  end
           @started = true
           return false unless moved
         end
@@ -540,7 +582,7 @@ module Grant::SQLiteEngine::Query
           position = @probe.size
           collation = @order.collations[position]? || Collation::Binary
           beyond = ValueSemantics.compare(entry[position]?, @high, collation)
-          if beyond > 0 || (@strict_high && beyond == 0)
+          if (@descending_range ? beyond < 0 : beyond > 0) || (@strict_high && beyond == 0)
             @empty = true
             return false
           end

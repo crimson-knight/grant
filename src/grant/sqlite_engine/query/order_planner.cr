@@ -41,6 +41,14 @@ module Grant::SQLiteEngine::Query
       return {filtering, false} if ordering.empty?
       best = filtering
       best_ordered = order_satisfied?(ordering, filtering, step.entry)
+      if !best_ordered && (lookup = filtering.source.as?(IndexLookupSource)) && lookup.pattern &&
+         order_satisfied?(ordering, filtering, step.entry, reverse: true)
+        lookup.reverse_pattern = true
+        best_ordered = true
+      end
+      # A LIMIT caps the sort, but does not lower the cost of a
+      # competing full scan below C's two-sided prefix search.
+      limit_rows = nil if filtering.source.as?(IndexLookupSource).try(&.pattern)
       # The share of rows the WHERE terms keep: what the best filtering
       # path expects to read, or a quarter per term, whichever is less.
       selectivity = Math.min(0.25 ** terms.size, filtering.rows / DEFAULT_TABLE_ROWS)
@@ -99,12 +107,12 @@ module Grant::SQLiteEngine::Query
     # on its first key columns and optional bounds on the next.
     private def index_choice(entry : FromEntry, table : TableInfo, layout : IndexLayout,
                              equal : Array({Expr, ExpressionAffinity}), low : {Expr, ExpressionAffinity, Bool}?,
-                             high : {Expr, ExpressionAffinity, Bool}?) : AccessChoice
+                             high : {Expr, ExpressionAffinity, Bool}?, pattern : PatternRange? = nil) : AccessChoice
       key_columns = layout.comparator.list_of_key_columns
       order = IndexOrder.new(key_columns.map(&.collation), key_columns.map(&.descending))
       covering = covering?(entry, table, layout)
       source = IndexLookupSource.new(table.database, table, entry.slot, order, layout.entry.root_page, equal,
-        low, high, entry.column_use, covering ? layout.list_of_key_positions : nil)
+        low, high, entry.column_use, covering ? layout.list_of_key_positions : nil, pattern)
       rows = if equal.empty?
                DEFAULT_TABLE_ROWS
              elsif layout.unique? && equal.size == layout.key_count
@@ -114,9 +122,9 @@ module Grant::SQLiteEngine::Query
              end
       # whereRangeScanEst without STAT4: each bound keeps a quarter, and a
       # second bound a quarter again.
-      rows /= 4.0 if low
-      rows /= 4.0 if high
-      rows /= 4.0 if low && high
+      rows /= 4.0 if low || pattern
+      rows /= 4.0 if high || pattern
+      rows /= 4.0 if (low && high) || pattern
       # sqlite3DefaultRowEst: a partial index holds half the table's rows.
       rows /= 2.0 if layout.partial?
       rows = Math.max(rows, 1.0)
@@ -148,7 +156,7 @@ module Grant::SQLiteEngine::Query
     # *ordering* follow the order *choice* delivers, skipping columns an
     # equality pins; once a unique column is matched, terms that read only
     # this entry (or nothing) are decided.
-    private def order_satisfied?(ordering : Array(OrderTerm), choice : AccessChoice, entry : FromEntry) : Bool
+    private def order_satisfied?(ordering : Array(OrderTerm), choice : AccessChoice, entry : FromEntry, reverse : Bool = false) : Bool
       slot = entry.slot
       position = 0
       decided = false
@@ -171,7 +179,7 @@ module Grant::SQLiteEngine::Query
         return false unless element && column
         return false unless element.column.nil? ? column[1] : element.column == column[0]
         return false unless element.column.nil? || element.collation == term.collation
-        return false unless element.descending == term.descending && term.nulls_first == !term.descending
+        return false unless (element.descending != reverse) == term.descending && term.nulls_first == !term.descending
         position += 1
         decided = element.unique
       end

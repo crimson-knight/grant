@@ -185,6 +185,11 @@ module Grant::SQLiteEngine::Query
       inner = @statement.statement
       names = [] of String
       if inner.is_a?(SQL::SelectStatement)
+        if inner.cores.size == 1
+          rows = [] of Array(Value)
+          Compiler.new(@session, list_of_parameters, rows).compile(inner)
+          return rows unless rows.empty?
+        end
         inner.cores.each do |core|
           next unless core.is_a?(SQL::SelectClause)
           core.from.try(&.items.each do |item|

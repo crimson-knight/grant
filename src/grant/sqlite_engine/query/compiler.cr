@@ -43,11 +43,18 @@ module Grant::SQLiteEngine::Query
     # NEW and OLD when the statement is a step of a trigger program.
     @trigger_scope : TriggerScope?
 
-    def initialize(@session : Session)
+    def initialize(@session : Session, @pattern_parameters : Array(Value)? = nil,
+                   @explanation : Array(Array(Value))? = nil)
       @trigger_scope = @session.trigger_scope
     end
 
+    @explain_start = 2_u32
+
     def compile(statement : SQL::SelectStatement) : CompiledSelect
+      if @explanation
+        @explain_start += 1 unless statement.order_by.empty?
+        @explain_start += 1 if statement.limit
+      end
       # A caller of `compile` reads only the result column names.
       @top_level_subquery_names = false
       plan = compile_query(statement, nil, nil)
@@ -680,6 +687,9 @@ module Grant::SQLiteEngine::Query
       # LIMIT keeps them all (no aggregate, no DISTINCT).
       stopping = aggregation.nil? && !core.distinct.distinct? ? limit_rows : nil
       source, where, ordered = plan_access(steps, where, context, ordering, stopping)
+      if @explanation && !ordered && !order_by.empty? && steps.size == 1 && !aggregation
+        explain_pattern_sort(steps.first.entry, expanded, ordering, !limit_rows.nil?)
+      end
       presorted = aggregation ? groups_give_order?(aggregation, sort_keys, extras, expanded.size) : ordered
       column_collations = expanded.map { |column| column.collation_sequence || Collation::Binary }
       producer = CoreProducer.new(source, where, expanded, extras, aggregation, core.distinct.distinct?, column_collations,
