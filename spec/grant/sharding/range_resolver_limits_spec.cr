@@ -256,3 +256,30 @@ describe Grant::Sharding::RangeResolver do
     end
   end
 end
+
+describe Grant::Sharding::RangeResolver::RangeDefinition do
+  describe "#includes?" do
+    it "holds a key between its bounds" do
+      Grant::Sharding::RangeResolver::RangeDefinition.new(1_i64, 10_i64, :only).includes?(5_i64).should be_true
+      Grant::Sharding::RangeResolver::RangeDefinition.new("a", "z", :only).includes?("m").should be_true
+    end
+
+    context "at the boundary: both bounds, Int64::MIN and Int64::MAX" do
+      it "holds both ends of an Int64 range and of a text range" do
+        whole = Grant::Sharding::RangeResolver::RangeDefinition.new(Int64::MIN, Int64::MAX, :only)
+        {Int64::MIN, Int64::MAX}.each { |key| whole.includes?(key).should be_true }
+        letters = Grant::Sharding::RangeResolver::RangeDefinition.new("a", "z", :only)
+        {"a", "z"}.each { |key| letters.includes?(key).should be_true }
+      end
+    end
+
+    context "just past the boundary: one below, one above, and a key of the other type (#328)" do
+      it "holds none of them" do
+        numbers = Grant::Sharding::RangeResolver::RangeDefinition.new(1_i64, 10_i64, :only)
+        {0_i64, 11_i64, "5"}.each { |key| numbers.includes?(key).should be_false }
+        letters = Grant::Sharding::RangeResolver::RangeDefinition.new("a", "z", :only)
+        {"`", "z\0", 5_i64}.each { |key| letters.includes?(key).should be_false }
+      end
+    end
+  end
+end
