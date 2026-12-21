@@ -6,8 +6,8 @@ module Grant::SQLiteEngine::Query
     AUTO_VACUUM_OFFSET        = 52
     INCREMENTAL_VACUUM_OFFSET = 64
 
-    # The table-valued PRAGMAs that take no argument, with the column each
-    # returns (pragma.c aPragmaName, the entries flagged PragFlg_Result0).
+    # The visible columns of each additional table-valued PRAGMA.
+    # CatalogProducer binds the hidden value and schema columns.
     TABLE_VALUED = {
       "pragma_analysis_limit"            => %w[analysis_limit],
       "pragma_application_id"            => %w[application_id],
@@ -15,6 +15,7 @@ module Grant::SQLiteEngine::Query
       "pragma_automatic_index"           => %w[automatic_index],
       "pragma_busy_timeout"              => %w[timeout],
       "pragma_cache_size"                => %w[cache_size],
+      "pragma_cache_spill"               => %w[cache_spill],
       "pragma_cell_size_check"           => %w[cell_size_check],
       "pragma_checkpoint_fullfsync"      => %w[checkpoint_fullfsync],
       "pragma_defer_foreign_keys"        => %w[defer_foreign_keys],
@@ -58,7 +59,7 @@ module Grant::SQLiteEngine::Query
 
     def self.rows(session : Session, name : String, value : String?, schema : String? = nil) : Array(Array(Value))
       case name
-      when "auto_vacuum"    then auto_vacuum(session, value)
+      when "auto_vacuum"    then auto_vacuum(session, value, schema)
       when "optimize"       then PragmaOptimize.new(session, schema, value).rows
       when "analysis_limit" then analysis_limit(session, value)
       when DurabilityPragmas::FULLFSYNC, DurabilityPragmas::CHECKPOINT_FULLFSYNC
@@ -68,18 +69,6 @@ module Grant::SQLiteEngine::Query
         # free pages to release in a database without auto_vacuum.
         [] of Array(Value)
       end
-    end
-
-    # The rows of `pragma_NAME` read as a table.
-    def self.table_valued_rows(name : String, argument : String, session : Session) : Array(Array(Value))
-      return [] of Array(Value) unless TABLE_VALUED.has_key?(name)
-      pragma_name = name.lchop("pragma_")
-      if pragma_name == "foreign_key_check"
-        return ForeignKeyCheck.new(session, argument.empty? ? nil : argument).rows
-      end
-      statement = SQL::Parser.parse_schema("PRAGMA #{pragma_name}").as?(SQL::Pragma)
-      return [] of Array(Value) unless statement
-      PragmaPlan.new(session, statement).run([] of Value)
     end
 
     # analysis_limit: a value of 0 or more becomes the limit; the limit is
@@ -97,8 +86,9 @@ module Grant::SQLiteEngine::Query
     # C changes the mode only while the database is still empty; the
     # engine writes databases without auto_vacuum, so asking for another
     # mode there is refused by name.
-    private def self.auto_vacuum(session : Session, value : String?) : Array(Array(Value))
-      database = session.database
+    private def self.auto_vacuum(session : Session, value : String?, schema : String?) : Array(Array(Value))
+      database = schema ? session.database_named(schema) : session.database
+      return [] of Array(Value) unless database
       if value
         wanted = PragmaPlan.integer(value) || {"none" => 0_i64, "full" => 1_i64, "incremental" => 2_i64}[value.downcase]? || 0_i64
         if wanted.in?(1_i64, 2_i64) && database.page_count == 0
@@ -124,14 +114,16 @@ module Grant::SQLiteEngine::Query
   # is NULL for a WITHOUT ROWID table, and fkid is the key's id in
   # `PRAGMA foreign_key_list`.
   class ForeignKeyCheck
-    def initialize(@session : Session, @table_name : String?)
+    # Restricts the check to the supplied table or schema when present.
+    def initialize(@session : Session, @table_name : String?, @schema : String? = nil)
     end
 
     # The column names; a named table that does not exist is refused when
     # the statement is prepared, as in C.
-    def self.columns(session : Session, table_name : String?) : Array(String)
-      if table_name && session.table(table_name).nil?
-        raise SQLError.new("no such table: #{table_name}")
+    def self.columns(session : Session, table_name : String?, schema : String? = nil) : Array(String)
+      if table_name && session.table(table_name, schema).nil?
+        qualified = schema ? "#{schema}.#{table_name}" : table_name
+        raise SQLError.new("no such table: #{qualified}")
       end
       %w[table rowid parent fkid]
     end
@@ -140,7 +132,7 @@ module Grant::SQLiteEngine::Query
       rows = [] of Array(Value)
       run = WriteRun.new(@session, [] of Value)
       list_of_table_names.each do |name|
-        table = @session.write_table(name)
+        table = @session.write_table(name, @schema)
         next unless table
         next if table.list_of_foreign_keys.empty?
         check_table(run, table, rows)
@@ -150,17 +142,18 @@ module Grant::SQLiteEngine::Query
 
     private def list_of_table_names : Array(String)
       if name = @table_name
-        raise SQLError.new("no such table: #{name}") unless @session.table(name)
         return [name]
       end
-      SchemaHashOrder.new(@session.database.schema).list_of_table_names
+      schema = @schema
+      database = schema ? @session.database_named(schema) : @session.database
+      database ? SchemaHashOrder.new(database.schema).list_of_table_names : [] of String
     end
 
     private def check_table(run : WriteRun, table : WriteTable, rows : Array(Array(Value))) : Nil
       # C numbers a table's keys from the last one declared.
       list_of_rules = table.list_of_foreign_keys.reverse
       list_of_lookups = list_of_rules.map do |rule|
-        parent = @session.write_table(rule.parent_table)
+        parent = @session.write_table(rule.parent_table, @schema)
         parent ? ParentLookup.locate(run, rule, parent) : nil
       end
       run.cursor_rows(table) do |rowid, row|

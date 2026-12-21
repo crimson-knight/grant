@@ -401,8 +401,8 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
     # for a 10-page cache: each pass changes every leaf again after it
     # spilled and left the clean cache.
     database = Grant::SQLiteEngine::Database.open("spill_reads.db", read_write: true, cache_pages: 20, file_system: file_system)
-    database.pager.cache_size = 10_i64
-    database.pager.cache_spill_size = 1_i64
+    database.pager.cache_size = 10
+    database.pager.cache_spill_size = 1
     file_system.list_of_database_read_offsets.clear
     database.transaction do |writer|
       3.times do |pass|

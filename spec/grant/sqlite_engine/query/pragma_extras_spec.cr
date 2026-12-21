@@ -123,7 +123,9 @@ describe "Grant::SQLiteEngine PRAGMAs of milestone G6" do
     # legacy_alter_table and max_page_count are build options too (macOS's
     # build reads 1 and 1073741823); the engine reads what the reference
     # build reads.
-    list_of_build_options = SQLiteEngineReferenceLibrary.linked? ? [] of String : ["pragma_legacy_alter_table", "pragma_max_page_count"]
+    # The newly registered cache_spill also varies with build defaults.
+    # Its fixed reference answers are checked in cache_spill_pragma_spec.cr.
+    list_of_build_options = SQLiteEngineReferenceLibrary.linked? ? [] of String : ["pragma_legacy_alter_table", "pragma_max_page_count", "pragma_cache_spill"]
     list_of_names = PragmaExtrasNames.list_of_table_valued.reject { |name| list_of_platform_defaults.includes?(name) || list_of_build_options.includes?(name) }
     list_of_queries = list_of_names.map { |name| "SELECT * FROM #{name}" }
     list_of_queries << "SELECT user_version, page_size FROM pragma_user_version, pragma_page_size()"

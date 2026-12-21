@@ -49,6 +49,8 @@ module Grant::SQLiteEngine::Query
     # that reads more pages than the file holds has reached one twice.
     def self.entries(database : Database, root_page : UInt32, session : Session) : Int64
       pager = database.pager
+      # A zero-length file is an empty database: sqlite_schema has no rows.
+      return 0_i64 if root_page == 1_u32 && pager.page_count == 0_u32
       pager.check_page_number(root_page)
       total = 0_i64
       pages_read = 0_u32
