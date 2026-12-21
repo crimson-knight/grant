@@ -207,7 +207,7 @@ describe "a SELECT paused while its connection writes" do
 
       context "just past the boundary of the last row" do
         it "stays ended when a row is added" do
-          PausedRead.compare(PausedRead::ROWS, ["INSERT INTO t VALUES(401, 'last', 1)"], before: 201_u8).list_of_rows.size.should eq(200)
+          PausedRead.compare(PausedRead::ROWS, ["INSERT INTO t VALUES(401, 'last', 1)"], before: 201_u8).list_of_rows[200]?.should be_nil
         end
       end
     end
@@ -243,7 +243,9 @@ describe "a SELECT paused while its connection writes" do
 
       context "just past the boundary with no source" do
         it "goes on through the rows of VALUES" do
-          PausedRead.compare("VALUES(1),(2),(3)", ["DELETE FROM t"], before: 1_u8).list_of_rows.should eq(["1", "2", "3"])
+          list_of_rows = PausedRead.compare("VALUES(1),(2),(3)", ["DELETE FROM t"], before: 1_u8).list_of_rows
+          list_of_rows.should eq(["1", "2", "3"])
+          list_of_rows[3]?.should be_nil
         end
       end
     end
@@ -290,7 +292,7 @@ describe "a SELECT paused while its connection writes" do
 
       context "just past the boundary of the last step" do
         it "stays ended after a write" do
-          PausedRead.compare("SELECT id, v FROM o", ["INSERT INTO o VALUES(9, 'nine')"], before: 4_u8).list_of_rows.size.should eq(3)
+          PausedRead.compare("SELECT id, v FROM o", ["INSERT INTO o VALUES(9, 'nine')"], before: 4_u8).list_of_rows[3]?.should be_nil
         end
       end
     end
@@ -308,7 +310,9 @@ describe "a SELECT paused while its connection writes" do
 
       context "just past the boundary, one step earlier" do
         it "refuses the DROP after the last row" do
-          PausedRead.compare("SELECT id, v FROM o", ["DROP TABLE t"], before: 3_u8).list_of_writes.should eq(["6 database table is locked"])
+          list_of_writes = PausedRead.compare("SELECT id, v FROM o", ["DROP TABLE t"], before: 3_u8).list_of_writes
+          list_of_writes.should eq(["6 database table is locked"])
+          list_of_writes.find(&.starts_with?("0")).should be_nil
         end
       end
     end
@@ -322,7 +326,9 @@ describe "a SELECT paused while its connection writes" do
 
       context "just past the boundary, with one other statement" do
         it "fails to drop a table no SELECT reads" do
-          PausedRead.compare("SELECT id, v FROM o", ["DROP TABLE t"], before: 1_u8).list_of_writes.should eq(["6 database table is locked"])
+          list_of_writes = PausedRead.compare("SELECT id, v FROM o", ["DROP TABLE t"], before: 1_u8).list_of_writes
+          list_of_writes.should eq(["6 database table is locked"])
+          list_of_writes.find(&.starts_with?("0")).should be_nil
         end
       end
 
