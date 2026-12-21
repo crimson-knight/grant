@@ -120,6 +120,42 @@ binaries.
 
 ## SQLite on Grant's own engine (no libsqlite3)
 
+> [!WARNING]
+> **Grant's own SQLite engine has two confirmed bugs that can lose or damage data.**
+> Releases v0.31.0, v0.32.0 and v0.32.1 are confirmed affected; other releases
+> that include the engine may be.
+>
+> - A `DELETE` that fails inside a transaction can still lose the row on `COMMIT` ([#351](https://github.com/crimson-knight/grant/issues/351)).
+> - `INSERT OR REPLACE` with a delete trigger or cascade can store duplicates in a `UNIQUE` column and damage its index ([#352](https://github.com/crimson-knight/grant/issues/352)).
+>
+> **Who has it:** apps that require `grant/adapter/sqlite/grant_engine`. New SQLite
+> apps made with amber_cli 2.0.19 to 2.0.28 do by default. The `amber database`
+> commands of those versions also run on the engine, even for an app that uses
+> the C library.
+>
+> **What to change:** use the C SQLite library. In an Amber app the line is in
+> `config/database.cr`:
+>
+> ```crystal
+> require "grant/adapter/sqlite" # was: require "grant/adapter/sqlite/grant_engine"
+> ```
+>
+> No shard is needed, but the C SQLite library (libsqlite3) must be installed
+> where the app is built and where it runs. Also remove
+> `Grant.settings.sqlite_engine = :grant` and the build flag
+> `-Dgrant_without_libsqlite3` if the app uses them. This changes the app only,
+> not the `amber database` commands.
+>
+> **Check your database:** stop the app, copy the database file together with any
+> `-wal` or `-journal` file beside it, and run both checks on the copy with the
+> standard `sqlite3` program:
+>
+> - `PRAGMA integrity_check;` prints `ok` when healthy. It finds the damage from #352.
+> - `PRAGMA foreign_key_check;` prints nothing when healthy. It finds the orphaned child row left by #351.
+>
+> A clean result does not prove that no row was lost. A fixed release is being
+> prepared.
+
 Grant includes a SQLite engine written in Crystal (`Grant::SQLiteEngine`). It
 reads and writes ordinary SQLite database files (rollback journal and WAL,
 with the C library's file format and locks), so a database it writes opens in
