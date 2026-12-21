@@ -310,7 +310,9 @@ describe Grant::SQLiteEngine::StoredValue do
       end
 
       it "keeps 2.5 as a REAL" do
-        Grant::SQLiteEngine::StoredValue.whole_number(2.5).should_not be_a(Int64)
+        stored = Grant::SQLiteEngine::StoredValue.whole_number(2.5)
+        stored.should_not be_a(Int64)
+        stored.should eq(2.5)
       end
     end
   end
