@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/query_oracle"
 
@@ -110,6 +111,7 @@ end
 describe "Grant::SQLiteEngine::Query JSON functions" do
   directory = Path[Dir.tempdir] / "grant-json-spec-#{Process.pid}"
   Dir.mkdir_p(directory)
+  Spec.after_suite { FileUtils.rm_rf(directory) }
   path = (directory / "fixture.db").to_s
   oracle = SQLiteQueryOracle::Connection.new(path)
   if message = oracle.exec("CREATE TABLE t (x)")
