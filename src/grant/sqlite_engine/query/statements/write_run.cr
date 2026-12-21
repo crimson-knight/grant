@@ -841,7 +841,7 @@ module Grant::SQLiteEngine::Query
         table.database.write_row(table.layout, rowid, new_row, new_entries, primary_slot: primary_slot(table, new_entries))
       else
         entries = added || NO_INDEX_ENTRIES
-        table.database.overwrite_row(table.layout, rowid, stored_row, new_row, entries, primary_slot: primary_slot(table, entries))
+        table.database.overwrite_row(table.layout, rowid, new_row, entries, primary_slot: primary_slot(table, entries))
       end
       parent_actions(table, original_old_row, new_row, changes.list_of_changed) if checked
     end
