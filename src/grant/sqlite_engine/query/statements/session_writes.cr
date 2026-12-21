@@ -69,7 +69,10 @@ module Grant::SQLiteEngine::Query
     @opened_by_savepoint = false
 
     @write_tables = {} of String => WriteTable?
-    @child_tables : Hash(String, Array(String))? = nil
+    # The children of one parent, in schema order, with one entry per table.
+    private alias ChildTables = Array(WriteTable)
+
+    @child_tables : Hash(Database, Hash(String, ChildTables))? = nil
 
     def reset_schema : Nil
       previous_def
@@ -91,35 +94,48 @@ module Grant::SQLiteEngine::Query
       @write_tables[key] = WriteTable.new(info, info.database.write_layout(info.name))
     end
 
-    # The tables whose foreign keys name *parent* (lower case names).
-    def list_of_child_tables(parent : String) : Array(String)
-      map = @child_tables ||= begin
-        found = {} of String => Array(String)
-        list_of_databases.each do |database|
-          next if database.page_count == 0
-          database.schema.list_of_tables.each do |entry|
-            next unless entry.has_a_btree?
-            sql = entry.sql
-            next unless sql && TextScan.contains_ignoring_case?(sql, "references")
-            rules = write_table(entry.object_name, schema_name_of(database))
-            next unless rules
-            rules.list_of_foreign_keys.each do |rule|
-              list = found[rule.parent_table.downcase] ||= [] of String
-              list << entry.object_name unless list.includes?(entry.object_name)
-            end
-          end
-        end
-        found
+    # Tests for a view in exactly *database*, including one whose name
+    # also belongs to a table in another schema.
+    def view_in_schema?(name : String, database : Database) : Bool
+      return false if database.page_count == 0
+      database.schema.list_of_entries.any? do |entry|
+        entry.object_type == "view" && entry.object_name.compare(name, case_insensitive: true) == 0
       end
+    end
+
+    # sqlite3FkReferences reads the parent schema's hash. Keep the resolved
+    # tables so a second lookup cannot substitute a same-named temp child.
+    def list_of_child_tables(parent : WriteTable) : ChildTables
+      database = parent.database
+      schemas = @child_tables ||= {} of Database => Hash(String, ChildTables)
+      map = schemas[database] ||= child_tables_in(database)
       # Keys are lower case: a lower-case name is looked up as it is. With
       # no foreign key in the schema, no name is lowered (a write asks for
       # every row it changes).
       return NO_CHILD_TABLES if map.empty?
-      map[parent]? || map[parent.downcase]? || NO_CHILD_TABLES
+      map[parent.name]? || map[parent.name.downcase]? || NO_CHILD_TABLES
+    end
+
+    private def child_tables_in(database : Database) : Hash(String, ChildTables)
+      found = {} of String => ChildTables
+      return found if database.page_count == 0
+      schema = schema_name_of(database)
+      database.schema.list_of_tables.each do |entry|
+        sql = entry.sql
+        next unless sql && TextScan.contains_ignoring_case?(sql, "references")
+        child = write_table(entry.object_name, schema)
+        next unless child
+        child.list_of_foreign_keys.each do |rule|
+          list = found[rule.parent_table.downcase] ||= [] of WriteTable
+          # All of this child's rules are consecutive in the schema walk.
+          list << child unless list.last? == child
+        end
+      end
+      found
     end
 
     # The child tables of a table no foreign key names; nothing changes it.
-    NO_CHILD_TABLES = [] of String
+    NO_CHILD_TABLES = [] of WriteTable
 
     # --- Transactions -------------------------------------------------------
     #
@@ -454,13 +470,15 @@ module Grant::SQLiteEngine::Query
         run.finish_autoincrement
         # RETURNING hands out one row per changed row.
         hold = autocommit && returning && run.changes > 0
-        if run.immediate_violations > 0 || (autocommit && !hold && @deferred_violations > 0)
+        # sqlite3VdbeCheckFkImmediate refuses any count but 0. An UPDATE that
+        # keeps the parent key can take off more children than it added.
+        if run.immediate_violations != 0 || (autocommit && !hold && @deferred_violations > 0)
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
       rescue error : ConstraintError
         # sqlite3VdbeCheckFk at OP_Halt: a FAIL that leaves immediate
         # foreign key violations becomes an ABORT of them.
-        if error.action.fail? && run.immediate_violations > 0
+        if error.action.fail? && run.immediate_violations != 0
           error = ConstraintError.new("FOREIGN KEY constraint failed")
         end
         if error.action.fail?

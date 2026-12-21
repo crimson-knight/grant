@@ -42,6 +42,16 @@ module Grant::SQLiteEngine::Query
     # run: a cache compares the frame and this number.
     getter run_number = 0
 
+    # Counts the rows a `RowProgram` was evaluated for in this run. The
+    # statement can write between two of them, so a FROM subquery that C
+    # reads in place is read again.
+    getter row_number = 0_u32
+
+    # Starts another row of the same run.
+    def start_row : Nil
+      @row_number &+= 1
+    end
+
     # Readies the frame for another run with *list_of_parameters*, as a new
     # frame starts: every slot empty (`NO_ROW_YET` again, in place of the
     # array a source put in the slot), no rowids, aggregates or pending

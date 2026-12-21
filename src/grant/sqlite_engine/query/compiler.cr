@@ -92,7 +92,7 @@ module Grant::SQLiteEngine::Query
             raise SQLError.new("duplicate WITH table name: #{name}")
           end
           columns = table.columns.try(&.map(&.value))
-          scope.list_of_definitions << CteDefinition.new(name, columns, table.query, with_clause.recursive, scope)
+          scope.list_of_definitions << CteDefinition.new(name, columns, table.query, with_clause.recursive, scope, table.materialization)
         end
       end
       @query_depth += 1

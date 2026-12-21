@@ -92,7 +92,8 @@ module Grant::SQLiteEngine::Query
         slot = allocate_slot
         name = source.alias_name.try(&.value) || "(subquery-#{slot})"
         entry = FromEntry.new(name, slot, subquery_columns(plan, nil), nil)
-        {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?).as(RowSource)}
+        reading = subquery_reading(source.query, context)
+        {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?, reading)}
       when SQL::TableFunction
         compile_table_function(source, context)
       else
@@ -117,6 +118,19 @@ module Grant::SQLiteEngine::Query
         step.on = existing ? LogicalExpr.new(true, existing, compiled) : compiled
       end
       reaches_right
+    end
+
+    # How C reads the subquery *query*, the next term of *context*'s FROM: a
+    # plain SELECT is merged into the SELECT around it (flattenSubquery),
+    # any other first term is a co-routine (fromClauseTermCanBeCoroutine),
+    # and the rows of a later one are kept.
+    private def subquery_reading(query : SQL::SelectStatement, context : QueryContext) : FromSubqueryReading
+      core = query.cores[0]
+      if query.cores.size == 1 && query.limit.nil? && core.is_a?(SQL::SelectClause) && core.from && !core.distinct.distinct? &&
+         !aggregate_core?(core)
+        return FromSubqueryReading::Merged
+      end
+      context.list_of_entries.empty? ? FromSubqueryReading::Coroutine : FromSubqueryReading::Kept
     end
 
     private def compile_from_subquery(query : SQL::SelectStatement, context : QueryContext) : QueryPlan
@@ -195,7 +209,9 @@ module Grant::SQLiteEngine::Query
           plan = compile_cte(definition, context)
           slot = allocate_slot
           entry = FromEntry.new(alias_name, slot, subquery_columns(plan, definition.list_of_column_names, cte_name: definition.name), nil)
-          return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?).as(RowSource)}
+          definition.count_use
+          reading = subquery_reading(definition.query, context)
+          return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?, reading, definition)}
         end
       end
       if schema && !@session.schema?(schema)
@@ -211,7 +227,7 @@ module Grant::SQLiteEngine::Query
         slot = allocate_slot
         entry = FromEntry.new(alias_name, slot, subquery_columns(plan, view.list_of_column_names, view_name: name), nil,
           database: @session.database)
-        return {entry, MaterializedSource.new(slot, plan.producer, false).as(RowSource)}
+        return {entry, MaterializedSource.new(slot, plan.producer, false, subquery_reading(view.query, context))}
       end
       table = @session.table(name, schema)
       # An eponymous table-valued function (pragma_database_list) named

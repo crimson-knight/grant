@@ -64,6 +64,18 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # One PRIMARY KEY or UNIQUE constraint of a CREATE TABLE: the position and
+  # collation of each term, which sqlite3CreateIndex compares to tell whether
+  # two constraints share an index, and its ON CONFLICT action.
+  struct KeyConstraint
+    getter list_of_terms : Array({Int32, Collation})
+    getter conflict : ConflictAction
+    getter? primary_key : Bool
+
+    def initialize(@list_of_terms : Array({Int32, Collation}), @conflict : ConflictAction, @primary_key : Bool)
+    end
+  end
+
   # A FOREIGN KEY of a child table.
   class ForeignKeyRule
     getter child_table : String
@@ -116,48 +128,53 @@ module Grant::SQLiteEngine::Query
     def initialize(@table_info : TableInfo, @layout : TableLayout)
       definition = @table_info.definition
       @list_of_columns = definition.list_of_columns.map_with_index { |column, index| ColumnRule.new(index, column.column_name) }
-      constraint_conflicts = [] of {Array(String), ConflictAction}
+      list_of_keys = [] of KeyConstraint
       sql = @table_info.entry.sql
       statement = sql ? SQL::Parser.parse_schema(sql) : nil
       if statement.is_a?(SQL::CreateTable)
-        read_constraints(statement, constraint_conflicts)
+        read_constraints(statement, list_of_keys)
         names = WriteTable.check_names(sql || "")
         @list_of_checks.map_with_index! do |check, index|
           CheckRule.new(names[index]? || check.constraint_name, check.expression)
         end
       end
-      read_primary_key(constraint_conflicts) if without_rowid?
+      read_primary_key(list_of_keys) if without_rowid?
       read_strict_primary_key if definition.strict? && !without_rowid?
       rules = @table_info.list_of_indexes.map do |index|
         where, expressions = index_syntax(index)
-        IndexRule.new(index, index_conflict(index, constraint_conflicts), where, columns_text(index), expressions)
+        IndexRule.new(index, index_conflict(index, list_of_keys), where, columns_text(index), expressions)
       end
       # sqlite3CreateIndex links each new index at the head of the table's
-      # list, then moves REPLACE indexes to the end.
-      rules.reverse!
-      @list_of_indexes = rules.reject(&.conflict.replace?) + rules.select(&.conflict.replace?)
-      @primary_key_position = primary_key_slot(rules) if without_rowid?
+      # list and keeps the REPLACE indexes at the end. An index moves there
+      # when a constraint makes it REPLACE, ahead of the ones already there.
+      replacing, others = rules.reverse.partition(&.conflict.replace?)
+      replacing.sort_by! { |rule| -(deciding_offset(list_of_keys, key_terms(rule.layout)) || 0) }
+      @list_of_indexes = others + replacing
+      @primary_key_position = primary_key_slot(others, replacing, list_of_keys) if without_rowid?
     end
 
-    # The PRIMARY KEY of a WITHOUT ROWID table is the automatic index whose
-    # number sqlite_master lacks (its b-tree is the table's). Indexes created
-    # after it (higher numbers, then CREATE INDEX) are checked before it;
-    # REPLACE indexes, and a REPLACE key, go last.
-    private def primary_key_slot(rules : Array(IndexRule)) : Int32
+    # Where the PRIMARY KEY of a WITHOUT ROWID table goes among the other
+    # indexes (*others*, then *replacing*). It is the automatic index whose
+    # number sqlite_master lacks (its b-tree is the table's), so the indexes
+    # created after it (higher numbers, then CREATE INDEX) are ahead of it.
+    # A REPLACE key is ahead of the indexes that became REPLACE before it.
+    private def primary_key_slot(others : Array(IndexRule), replacing : Array(IndexRule), list_of_keys : Array(KeyConstraint)) : Int32
+      if @primary_key_conflict.replace? && (key = list_of_keys.find(&.primary_key?))
+        decided = deciding_offset(list_of_keys, key.list_of_terms) || 0
+        newer = replacing.count { |rule| (deciding_offset(list_of_keys, key_terms(rule.layout)) || 0) > decided }
+        return others.size + newer
+      end
       prefix = "sqlite_autoindex_#{name}_"
-      numbers = rules.compact_map do |rule|
+      numbers = (others + replacing).compact_map do |rule|
         object_name = rule.layout.entry.object_name
         object_name.starts_with?(prefix) ? object_name[prefix.size..].to_i? : nil
       end.to_set
       key_number = (1..).find { |number| !numbers.includes?(number) } || 1
-      newer = ->(rule : IndexRule) do
+      others.count do |rule|
         object_name = rule.layout.entry.object_name
         number = object_name.starts_with?(prefix) ? object_name[prefix.size..].to_i? : nil
         number.nil? || number > key_number
       end
-      action = @primary_key_conflict
-      return @list_of_indexes.size if action.replace?
-      @list_of_indexes.count { |rule| !rule.conflict.replace? && newer.call(rule) }
     end
 
     def name : String
@@ -188,9 +205,7 @@ module Grant::SQLiteEngine::Query
     # self-reference). Read from the schema, whatever PRAGMA foreign_keys
     # says when the statement runs.
     def has_writing_foreign_key_actions?(session : Session) : Bool
-      session.list_of_child_tables(@table_info.name).any? do |child_name|
-        child = session.write_table(child_name)
-        next false unless child
+      session.list_of_child_tables(self).any? do |child|
         child.list_of_foreign_keys.any? do |rule|
           rule.parent_table.compare(@table_info.name, case_insensitive: true) == 0 &&
             (WRITING_ACTIONS.includes?(rule.on_update) || WRITING_ACTIONS.includes?(rule.on_delete))
@@ -211,15 +226,14 @@ module Grant::SQLiteEngine::Query
 
     # convertToWithoutRowidTable: every PRIMARY KEY column without a NOT
     # NULL of its own is NOT NULL (ABORT).
-    private def read_primary_key(constraint_conflicts : Array({Array(String), ConflictAction})) : Nil
+    private def read_primary_key(list_of_keys : Array(KeyConstraint)) : Nil
       key_names = definition.list_of_primary_key_columns.map(&.downcase)
       @list_of_columns.each do |rule|
         next unless key_names.includes?(rule.column_name.downcase)
         rule.not_null ||= ConflictAction::Abort
       end
-      if found = constraint_conflicts.find { |names, _| names.sort == key_names.sort }
-        @primary_key_conflict = found[1]
-      end
+      return unless key = list_of_keys.find(&.primary_key?)
+      @primary_key_conflict = shared_conflict(list_of_keys, key.list_of_terms)
     end
 
     # sqlite3EndTable: in a STRICT table every PRIMARY KEY column but the
@@ -233,7 +247,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def read_constraints(statement : SQL::CreateTable, constraint_conflicts : Array({Array(String), ConflictAction})) : Nil
+    private def read_constraints(statement : SQL::CreateTable, list_of_keys : Array(KeyConstraint)) : Nil
       statement.columns.each_with_index do |column_syntax, position|
         rule = @list_of_columns[position]? || next
         constraint_name = nil
@@ -255,10 +269,10 @@ module Grant::SQLiteEngine::Query
             if position == @table_info.rowid_alias
               @rowid_conflict = conflict
             else
-              constraint_conflicts << {[rule.column_name.downcase], conflict}
+              list_of_keys << KeyConstraint.new([column_term(position)], conflict, true)
             end
           when SQL::UniqueColumnConstraint
-            constraint_conflicts << {[rule.column_name.downcase], ConflictAction.from(constraint.conflict)}
+            list_of_keys << KeyConstraint.new([column_term(position)], ConflictAction.from(constraint.conflict), false)
           when SQL::ReferencesConstraint
             add_foreign_key([position], constraint.clause)
           when SQL::DeferrableConstraint
@@ -272,15 +286,15 @@ module Grant::SQLiteEngine::Query
       statement.constraints.each do |constraint|
         case constraint
         when SQL::PrimaryKeyTableConstraint
-          names = key_names(constraint.columns)
+          terms = constraint_terms(constraint.columns)
           conflict = ConflictAction.from(constraint.conflict)
-          if names.size == 1 && (alias_index = @table_info.rowid_alias) && names[0] == @list_of_columns[alias_index].column_name.downcase
+          if terms.size == 1 && terms[0][0] == @table_info.rowid_alias
             @rowid_conflict = conflict
           else
-            constraint_conflicts << {names, conflict}
+            list_of_keys << KeyConstraint.new(terms, conflict, true)
           end
         when SQL::UniqueTableConstraint
-          constraint_conflicts << {key_names(constraint.columns), ConflictAction.from(constraint.conflict)}
+          list_of_keys << KeyConstraint.new(constraint_terms(constraint.columns), ConflictAction.from(constraint.conflict), false)
         when SQL::CheckTableConstraint
           @list_of_checks << CheckRule.new("", constraint.expression)
         when SQL::ForeignKeyTableConstraint
@@ -290,16 +304,43 @@ module Grant::SQLiteEngine::Query
           add_foreign_key(positions, constraint.clause)
         end
       end
+      # convertToWithoutRowidTable makes the index of an INTEGER PRIMARY KEY
+      # after every UNIQUE constraint's.
+      if without_rowid? && definition.integer_primary_key_candidate
+        keys, others = list_of_keys.partition(&.primary_key?)
+        list_of_keys.replace(others + keys)
+      end
     end
 
-    private def key_names(terms : Array(SQL::OrderingTerm)) : Array(String)
+    # The column at *position* as a constraint term with no COLLATE.
+    private def column_term(position : Int32) : {Int32, Collation}
+      {position, @table_info.list_of_collations[position]}
+    end
+
+    # Each term's column and collation: the COLLATE written for the term, or
+    # its column's own. A quoted string names a column here (sqlite3StringToId).
+    private def constraint_terms(terms : Array(SQL::OrderingTerm)) : Array({Int32, Collation})
       terms.map do |term|
         expression = term.expression
+        collation = nil
         while expression.is_a?(SQL::Collate)
+          collation ||= Collation.named?(expression.collation.value)
           expression = expression.operand
         end
-        expression.is_a?(SQL::ColumnReference) ? expression.column.value.downcase : expression.to_sql.downcase
+        column_name = if expression.is_a?(SQL::ColumnReference)
+                        expression.column.value
+                      elsif expression.is_a?(SQL::Literal)
+                        SQL::Parser.dequote(expression.text)
+                      end
+        position = column_name ? @table_info.column_index(column_name) : nil
+        next {IndexLayout::EXPRESSION, Collation::Binary} unless position
+        {position, collation || @table_info.list_of_collations[position]}
       end
+    end
+
+    # The key terms of *index* as a constraint names them.
+    private def key_terms(index : IndexLayout) : Array({Int32, Collation})
+      index.list_of_key_positions.map_with_index { |position, offset| {position, index.comparator.list_of_key_columns[offset].collation} }
     end
 
     private def add_foreign_key(positions : Array(Int32), clause : SQL::ForeignKeyClause) : Nil
@@ -314,12 +355,23 @@ module Grant::SQLiteEngine::Query
       !deferrability.negated && deferrability.initially == "DEFERRED"
     end
 
-    private def index_conflict(index : IndexLayout, constraint_conflicts : Array({Array(String), ConflictAction})) : ConflictAction
-      return ConflictAction::Default unless index.unique?
-      return ConflictAction::Default unless index.entry.sql.nil?
-      names = index.list_of_key_positions.map { |position| @list_of_columns[position].column_name.downcase }
-      found = constraint_conflicts.find { |columns, _| columns == names }
-      found ? found[1] : ConflictAction::Default
+    private def index_conflict(index : IndexLayout, list_of_keys : Array(KeyConstraint)) : ConflictAction
+      return ConflictAction::Default unless index.unique? && index.entry.sql.nil?
+      shared_conflict(list_of_keys, key_terms(index))
+    end
+
+    # The offset in *list_of_keys* of the constraint that gives the index on
+    # *terms* its conflict action: constraints with the same terms share one
+    # index, which takes the first ON CONFLICT clause any of them writes. Nil
+    # when none writes one.
+    private def deciding_offset(list_of_keys : Array(KeyConstraint), terms : Array({Int32, Collation})) : Int32?
+      list_of_keys.index { |constraint| !constraint.conflict.default? && constraint.list_of_terms == terms }
+    end
+
+    # The conflict action of the index the constraints on *terms* share.
+    private def shared_conflict(list_of_keys : Array(KeyConstraint), terms : Array({Int32, Collation})) : ConflictAction
+      offset = deciding_offset(list_of_keys, terms)
+      offset ? list_of_keys[offset].conflict : ConflictAction::Default
     end
 
     # A CREATE INDEX's WHERE and the expressions of its expression terms

@@ -150,8 +150,8 @@ module Grant::SQLiteEngine::Query
     # The row arrays each target is read and rebuilt in, kept for the next run.
     @spare_scratch : RowScratch? = nil
     # The SET list, evaluated against each target as the second pass reads
-    # it again, when a trigger can change rows between the scan and the
-    # write (nil: the scan computes the values).
+    # it again, when `computes_values_when_written?` (nil: the scan computes
+    # the values).
     @current_values : RowProgram? = nil
     # Whether C codes a REPLACE delete for this UPDATE.
     @codes_replace = false
@@ -167,12 +167,7 @@ module Grant::SQLiteEngine::Query
       @override = override.default? ? ConflictAction.from(statement.conflict) : override
       @list_of_changed_names = statement.assignments.flat_map(&.columns).map(&.value)
       columns = RowProgram.columns(@assignments.list_of_expressions)
-      # C computes the SET list in the second pass, from the row as it is
-      # then (an UPDATE ... FROM, from the first pass's ephemeral table).
-      # A trigger, or a foreign key action, run for an earlier row can
-      # change a later one before it is written; any other table keeps
-      # computing the values in the scan.
-      if statement.from.nil? && (!@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session))
+      if computes_values_when_written?
         current = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info, outermost_only: true)
         @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause)
         columns = [] of SQL::ResultColumn
@@ -223,17 +218,15 @@ module Grant::SQLiteEngine::Query
       run.code_update_order(site, @table, @override, @assignments.list_of_positions, @list_of_changed_names, @codes_replace)
     end
 
-    # The statement journal and whether rows go in rowid order.
+    # The statement journal and whether the rows go in the order of their
+    # rowids, or of a WITHOUT ROWID table's primary keys.
     private def update_choices : Tuple(Bool, Bool, Bool)
       positions = @assignments.list_of_positions
-      journal_choices(@session.foreign_keys?) do
-        if @table.has_triggers_for?(@session, SQL::TriggerEvent::Update)
-          # A trigger makes the UPDATE a two-pass multi-write.
-          {true, false, true}
-        else
-          {StatementJournal.for_update(@session, @table, @statement, @override, positions), false,
-           StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, positions, @targets.scan_index_root)}
-        end
+      journal_choices(@session) do
+        # A trigger makes the UPDATE two-pass.
+        in_rowid_order = @table.has_triggers_for?(@session, SQL::TriggerEvent::Update) ||
+                         StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, positions, @targets.scan_index_root)
+        {StatementJournal.for_update(@session, @table, @statement, @override, positions), false, in_rowid_order}
       end
     end
 
@@ -250,7 +243,9 @@ module Grant::SQLiteEngine::Query
       positions = @assignments.list_of_positions
       if !@table.without_rowid? && in_rowid_order && targets.size > 1
         targets = targets.sort_by { |target| target[0] || 0_i64 }
-      elsif @table.without_rowid? && !WithoutRowidScan.primary_key_changed?(@table, positions)
+      elsif @table.without_rowid? && (in_rowid_order || WithoutRowidScan.primary_key_changed?(@table, positions))
+        targets = WithoutRowidScan.sort_by_primary_key(@table, targets) if @targets.scan_index_root
+      elsif @table.without_rowid?
         read = @statement.assignments.map(&.value)
         layout = WithoutRowidScan.scan_layout(@table, @statement.where, read)
         if layout && !StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, positions, layout.entry.root_page)
@@ -295,6 +290,36 @@ module Grant::SQLiteEngine::Query
         rescue TriggerIgnore
         end
       end
+    end
+
+    # sqlite3Update codes the SET list inside the update loop, so it reads
+    # the row, and any table a subquery names, as the rows written before
+    # left them; only an UPDATE ... FROM keeps values of the first pass (in
+    # its ephemeral table). The scan computes the same values, and saves
+    # reading them again, unless an earlier row can change what they read:
+    # through a trigger or a foreign key action, through a subquery or a
+    # failing function of the SET list, or by moving to the key of a row
+    # that is still to be written.
+    private def computes_values_when_written? : Bool
+      return false if @statement.from
+      !@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session) ||
+        @assignments.depends_on_earlier_writes? || takes_a_later_key?
+    end
+
+    # Whether a row can take the key of a later one: the key is assigned,
+    # and a REPLACE, of the key itself or of a UNIQUE index, deletes the row
+    # that holds it.
+    private def takes_a_later_key? : Bool
+      positions = @assignments.list_of_positions
+      if @table.without_rowid?
+        return false unless WithoutRowidScan.primary_key_changed?(@table, positions)
+        own = @table.primary_key_conflict
+      else
+        return false unless positions.includes?(-1) || @table.rowid_alias.try { |position| positions.includes?(position) }
+        own = @table.rowid_conflict
+      end
+      return true if StatementJournal.resolved(@override, own).replace?
+      @table.list_of_indexes.any? { |rule| rule.unique? && StatementJournal.resolved(@override, rule.conflict).replace? }
     end
 
     # The SET list's values for the row *old* at *rowid*, as it is now.
@@ -366,13 +391,10 @@ module Grant::SQLiteEngine::Query
 
     # The statement journal and whether rows go in rowid order.
     private def delete_choices : Tuple(Bool, Bool, Bool)
-      journal_choices(@session.foreign_keys?) do
-        if @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete)
-          {true, false, true}
-        else
-          {StatementJournal.for_delete(@session, @table, @statement), false,
-           StatementJournal.delete_in_rowid_order?(@session, @table, @statement)}
-        end
+      journal_choices(@session) do
+        in_rowid_order = @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete) ||
+                         StatementJournal.delete_in_rowid_order?(@session, @table, @statement)
+        {StatementJournal.for_delete(@session, @table, @statement), false, in_rowid_order}
       end
     end
 
@@ -388,7 +410,9 @@ module Grant::SQLiteEngine::Query
                                   targets : Array({Int64?, Array(Value), Array(Value)})) : Nil
       if !@table.without_rowid? && in_rowid_order && targets.size > 1
         targets = targets.sort_by { |target| target[0] || 0_i64 }
-      elsif @table.without_rowid? && !in_rowid_order
+      elsif @table.without_rowid? && in_rowid_order
+        targets = WithoutRowidScan.sort_by_primary_key(@table, targets) if @targets.scan_index_root
+      elsif @table.without_rowid?
         if layout = WithoutRowidScan.scan_layout(@table, @statement.where, [] of SQL::Expression)
           targets = WithoutRowidScan.sort(@table, targets, layout)
         end
