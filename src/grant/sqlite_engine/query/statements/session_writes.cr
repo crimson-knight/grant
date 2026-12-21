@@ -470,13 +470,15 @@ module Grant::SQLiteEngine::Query
         run.finish_autoincrement
         # RETURNING hands out one row per changed row.
         hold = autocommit && returning && run.changes > 0
-        if run.immediate_violations > 0 || (autocommit && !hold && @deferred_violations > 0)
+        # sqlite3VdbeCheckFkImmediate refuses any count but 0. An UPDATE that
+        # keeps the parent key can take off more children than it added.
+        if run.immediate_violations != 0 || (autocommit && !hold && @deferred_violations > 0)
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
       rescue error : ConstraintError
         # sqlite3VdbeCheckFk at OP_Halt: a FAIL that leaves immediate
         # foreign key violations becomes an ABORT of them.
-        if error.action.fail? && run.immediate_violations > 0
+        if error.action.fail? && run.immediate_violations != 0
           error = ConstraintError.new("FOREIGN KEY constraint failed")
         end
         if error.action.fail?

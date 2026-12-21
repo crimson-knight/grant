@@ -49,7 +49,18 @@ module Grant::SQLiteEngine
       stored_row!(layout.definition, layout.row_mapping.map(nil, found))
     end
 
+    # Whether a WITHOUT ROWID table holds a row whose primary key is *key*,
+    # one value for each key term. A key column holds no NULL, so a *key*
+    # with one matches nothing.
+    def primary_key_exists?(layout : TableLayout, key : Array(Value)) : Bool
+      comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
+      return false if key.any?(Nil)
+      found = btree_writer.index_first_at_least(layout.entry.root_page, key, key.size, comparator)
+      !found.nil? && comparator.compare(found, key, key.size) == 0
+    end
+
     # The existing entry of *index* whose key equals *entry*'s key, or nil.
+    # *entry* holds at least the key terms; what follows them is not read.
     # NULLs are distinct, so a key holding one matches nothing.
     def index_entry_matching(index : IndexLayout, entry : Array(Value)) : Array(Value)?
       key_count = index.key_count
