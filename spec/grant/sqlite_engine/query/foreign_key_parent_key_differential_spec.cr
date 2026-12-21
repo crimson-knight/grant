@@ -216,6 +216,27 @@ describe "The layouts that decide a foreign key's parent key against C SQLite" d
     end
   end
 
+  # fkParentIsModified reads the names in REFERENCES: an UPDATE of b looks
+  # for children although no term of UNIQUE(a, a) holds b. It then finds the
+  # row that is its own parent, which C counts only when the new key is added.
+  context "with an UPDATE of a named parent column the key has no term for" do
+    ForeignKeyDifferential.check("refuses it for a row that is its own parent under an immediate key", [
+      "CREATE TABLE s(a, b, x, y, UNIQUE(a, a), FOREIGN KEY(x, y) REFERENCES s(a, b))",
+      on,
+      "INSERT INTO s VALUES (1, 2, 1, 2), (3, 4, 1, 2)",
+      "UPDATE s SET b = 9 WHERE a = 3",
+      "UPDATE s SET b = 9 WHERE a = 1",
+      "SELECT changes(), total_changes()",
+      "SELECT * FROM s ORDER BY a",
+    ])
+
+    ForeignKeyDifferential.check("counts that row against another deferred orphan", [
+      "CREATE TABLE s(a, b, x, y, UNIQUE(a, a), FOREIGN KEY(x, y) REFERENCES s(a, b) DEFERRABLE INITIALLY DEFERRED)",
+      on,
+      "INSERT INTO s VALUES (5, 5, 5, 5)",
+    ] + ForeignKeyParentKeys.transaction(["INSERT INTO s VALUES (10, 10, 11, 11)", "UPDATE s SET b = 12 WHERE a = 5"], ["s"]))
+  end
+
   # convertToWithoutRowidTable drops a repeated term, so the key an implied
   # reference takes has one column here.
   context "with a WITHOUT ROWID PRIMARY KEY that repeats a column" do

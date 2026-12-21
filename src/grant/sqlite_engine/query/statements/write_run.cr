@@ -1316,8 +1316,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # Whether a parent row holds the key *values* (in the rule's order) name.
-    # Every term keeps its own value, so two terms on one column can ask for
-    # two values, which no row holds (OP_Found with one register per term).
+    # Every term keeps its own value (OP_Found with one register per term):
+    # a row holds two different values for two terms on one column only when
+    # the terms' collations make them equal.
     def parent_exists?(values : Array(Value)) : Bool
       database = @parent.database
       if index = @index
