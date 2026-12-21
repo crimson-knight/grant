@@ -263,4 +263,82 @@ describe "The statement journal of a write, next to C" do
       end
     end
   end
+
+  # The recheck after a REPLACE delete that fires triggers is ABORT, so even
+  # one row has a journal: the row the REPLACE deleted comes back.
+  describe "a one-row REPLACE whose delete trigger calls a function that fails" do
+    {"a rowid key" => "", "a WITHOUT ROWID key" => " WITHOUT ROWID"}.each do |kind, suffix|
+      {
+        "INSERT OR REPLACE"                          => {"", "INSERT OR REPLACE INTO t VALUES (1, 'new')"},
+        "UPDATE OR REPLACE"                          => {"", "UPDATE OR REPLACE t SET id = 1 WHERE id = 2"},
+        "INSERT with a declared ON CONFLICT REPLACE" => {" ON CONFLICT REPLACE", "INSERT INTO t VALUES (1, 'new')"},
+        "UPDATE with a declared ON CONFLICT REPLACE" => {" ON CONFLICT REPLACE", "UPDATE t SET id = 1 WHERE id = 2"},
+      }.each do |write, (clause, statement)|
+        {"ON" => "keeps the old row", "OFF" => "replaces it, firing nothing"}.each do |setting, outcome|
+          Scenario.check("#{outcome} for #{write} on #{kind}, recursive_triggers #{setting}",
+            ["PRAGMA recursive_triggers = #{setting}", "CREATE TABLE t (id INTEGER PRIMARY KEY#{clause}, v)#{suffix}",
+             "CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT abs(-9223372036854775808); END",
+             "INSERT INTO t VALUES (1, 'old'), (2, 'two')"], statement)
+        end
+      end
+    end
+  end
+
+  # sqlite3GenerateRowDelete loads the OLD columns its triggers and foreign
+  # keys read (sqlite3TriggerColmask, sqlite3FkOldmask). Loading a virtual
+  # column computes it, and a function in it can abort.
+  describe "the OLD columns a DELETE loads, with a function in a virtual column" do
+    table = "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)))"
+    rows = "INSERT INTO t (a, b) VALUES (1, 1), (2, 2), (3, 'x')"
+    trigger = "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT OR IGNORE INTO probe VALUES (old.b); END"
+    computed = [Scenario::PROBE, table, rows]
+
+    Scenario.check("undoes a DELETE with RETURNING, which loads every column", computed + [trigger], "DELETE FROM t RETURNING a")
+    Scenario.check("keeps the rows of a DELETE whose trigger reads another column", computed + [trigger], "DELETE FROM t")
+    Scenario.check("undoes a DELETE whose trigger reads the virtual column",
+      computed + ["CREATE TRIGGER d AFTER DELETE ON t WHEN old.g > 0 BEGIN INSERT OR IGNORE INTO probe VALUES (old.b); END"], "DELETE FROM t")
+
+    own_table = "CREATE TRIGGER d AFTER DELETE ON t BEGIN DELETE FROM t WHERE a = old.a + 100; INSERT OR IGNORE INTO probe VALUES (old.b); END"
+    Scenario.check("undoes a DELETE whose trigger deletes from its own table", computed + [own_table], "DELETE FROM t")
+    Scenario.check("undoes a parent's DELETE that cascades to such a table",
+      Scenario::PARENTS + [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, b, y REFERENCES p(id) ON DELETE CASCADE, g AS (abs(a)))",
+                           "INSERT INTO t (a, b, y) VALUES (1, 1, 1), (2, 2, 2), (3, 'x', 3)", own_table],
+      "DELETE FROM p")
+
+    # A mask has 32 bits: a trigger that reads column 32 loads every column.
+    {31 => "keeps the rows of", 32 => "undoes"}.each do |position, outcome|
+      filler = (2...position).map { |number| "c#{number}" }.join(", ")
+      Scenario.check("#{outcome} a DELETE whose trigger reads the column at position #{position}",
+        [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, g AS (abs(a)), #{filler}, b)", rows, trigger], "DELETE FROM t")
+    end
+
+    {"ON" => "undoes", "OFF" => "keeps the rows of"}.each do |setting, outcome|
+      Scenario.check("#{outcome} a DELETE when the virtual column is a child key, foreign_keys #{setting}",
+        ["CREATE TABLE p (id INTEGER PRIMARY KEY)", "INSERT INTO p VALUES (1), (2), (3)", Scenario::PROBE,
+         "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)) REFERENCES p)", rows, trigger],
+        "DELETE FROM t", foreign_keys: setting == "ON")
+    end
+    Scenario.check("undoes a DELETE whose unique parent key is past column 31",
+      [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)), #{(3...32).map { |number| "c#{number}" }.join(", ")}, k UNIQUE)", rows,
+       "CREATE TABLE c (y REFERENCES t(k) ON DELETE CASCADE)", trigger], "DELETE FROM t")
+  end
+
+  describe "a call C codes without mayAbort" do
+    {
+      "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",
+      "json_group_object" => "SELECT json_group_object(old.id, old.v)", "jsonb_group_object" => "SELECT jsonb_group_object(old.id, old.v)",
+      "string_agg" => "SELECT string_agg(old.v, ',')", "a window function" => "SELECT sum(id) OVER (ORDER BY id) FROM t",
+      "a function in the columns of EXISTS" => "SELECT EXISTS (SELECT abs(old.id))",
+    }.each do |name, query|
+      Scenario.check_trigger("keeps the earlier rows with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE")
+    end
+    {
+      "a function inside an aggregate"           => "SELECT json_group_array(abs(old.id))",
+      "a function in a window's ORDER BY"        => "SELECT sum(id) OVER (ORDER BY abs(id)) FROM t",
+      "a function in the WHERE of EXISTS"        => "SELECT EXISTS (SELECT 1 WHERE abs(old.id) > 0)",
+      "a function inside an aggregate of EXISTS" => "SELECT EXISTS (SELECT count(abs(old.id)))",
+    }.each do |name, query|
+      Scenario.check_trigger("undoes the statement with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE")
+    end
+  end
 end
