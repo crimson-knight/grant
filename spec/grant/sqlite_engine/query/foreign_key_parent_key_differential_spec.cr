@@ -117,14 +117,11 @@ describe "The parent key a foreign key uses against C SQLite (#274, #350)" do
       next unless without_rowid.empty? || key.starts_with?("PRIMARY")
       ["(a, b)", "(b, a)", ""].each do |reference|
         scripts = ForeignKeyParentKeys::MODES.map do |mode|
-          # The row (8, 1, 1, 8) makes this UPDATE count -1. C refuses the
-          # COMMIT of a deferred -1 and Grant accepts it until #355.
-          keeping_the_key = mode.empty? ? ForeignKeyParentKeys.transaction(["UPDATE s SET b = 9 WHERE a = 1"], ["s"]) : [] of String
           ["CREATE TABLE s(a, b, x, y, #{key}, FOREIGN KEY(x, y) REFERENCES s#{reference}#{mode})#{without_rowid}", ForeignKeyParentKeys::ON] +
             ["(1, 2, 1, 2)", "(3, 4, 3, 5)", "(5, 5, 5, 5)", "(6, 7, 6, NULL)", "(8, 1, 1, 8)"].flat_map do |row|
               ForeignKeyParentKeys.transaction(["INSERT INTO s VALUES #{row}"], ["s"])
             end +
-            keeping_the_key +
+            ForeignKeyParentKeys.transaction(["UPDATE s SET b = 9 WHERE a = 1"], ["s"]) +
             ForeignKeyParentKeys.transaction(["UPDATE s SET a = 9 WHERE a = 5"], ["s"]) +
             ForeignKeyParentKeys.transaction(["INSERT INTO s VALUES (10, 10, 11, 11)", "UPDATE s SET b = 12 WHERE a = 5"], ["s"]) +
             ForeignKeyParentKeys.transaction(["DELETE FROM s WHERE a = 5"], ["s"])

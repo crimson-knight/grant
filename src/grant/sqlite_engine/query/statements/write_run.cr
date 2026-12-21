@@ -877,21 +877,22 @@ module Grant::SQLiteEngine::Query
     # --- Foreign keys -------------------------------------------------------
 
     private def count_violation(rule : ForeignKeyRule, amount : Int64) : Nil
-      if rule.deferred? || @session.defer_foreign_keys?
-        @session.deferred_violations += amount
+      counted = @session.deferred_violations
+      if rule.deferred?
+        @session.deferred_violations = counted.copy_with(of_deferred_keys: counted.of_deferred_keys + amount)
+      elsif @session.defer_foreign_keys?
+        @session.deferred_violations = counted.copy_with(of_immediate_keys: counted.of_immediate_keys + amount)
       else
         @immediate_violations += amount
       end
     end
 
     # OP_FkIfZero: fkLookupParent and fkScanChildren skip a decrement while
-    # the counter it would lower is zero.
+    # the counter it would lower is zero. A deferred key looks at both of the
+    # transaction's counts, an immediate one at the statement's and its own.
     private def no_violations_counted?(rule : ForeignKeyRule) : Bool
-      if rule.deferred? || @session.defer_foreign_keys?
-        @session.deferred_violations == 0
-      else
-        @immediate_violations == 0
-      end
+      return @session.deferred_violations.none? if rule.deferred?
+      @immediate_violations == 0 && @session.deferred_violations.of_immediate_keys == 0
     end
 
     # fkChildIsModified / fkParentIsModified for an UPDATE.
