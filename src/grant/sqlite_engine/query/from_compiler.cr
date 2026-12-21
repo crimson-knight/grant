@@ -93,7 +93,7 @@ module Grant::SQLiteEngine::Query
         name = source.alias_name.try(&.value) || "(subquery-#{slot})"
         entry = FromEntry.new(name, slot, subquery_columns(plan, nil), nil)
         reading = subquery_reading(source.query, context)
-        {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?, reading).as(RowSource)}
+        {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?, reading)}
       when SQL::TableFunction
         compile_table_function(source, context)
       else
@@ -211,7 +211,7 @@ module Grant::SQLiteEngine::Query
           entry = FromEntry.new(alias_name, slot, subquery_columns(plan, definition.list_of_column_names, cte_name: definition.name), nil)
           definition.count_use
           reading = subquery_reading(definition.query, context)
-          return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?, reading, definition).as(RowSource)}
+          return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?, reading, definition)}
         end
       end
       if schema && !@session.schema?(schema)
@@ -227,7 +227,7 @@ module Grant::SQLiteEngine::Query
         slot = allocate_slot
         entry = FromEntry.new(alias_name, slot, subquery_columns(plan, view.list_of_column_names, view_name: name), nil,
           database: @session.database)
-        return {entry, MaterializedSource.new(slot, plan.producer, false, subquery_reading(view.query, context)).as(RowSource)}
+        return {entry, MaterializedSource.new(slot, plan.producer, false, subquery_reading(view.query, context))}
       end
       table = @session.table(name, schema)
       # An eponymous table-valued function (pragma_database_list) named

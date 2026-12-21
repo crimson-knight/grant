@@ -125,10 +125,10 @@ module Grant::SQLiteEngine::Query
     # subquery can read rows the statement wrote before, and a function call
     # can fail, which C notices only once it has written the rows before.
     def depends_on_earlier_writes? : Bool
-      @list_of_expressions.any? { |expression| AssignmentList.queries_or_calls?(expression) }
+      @list_of_expressions.any? { |expression| queries_or_calls?(expression) }
     end
 
-    protected def self.queries_or_calls?(expression : SQL::Expression) : Bool
+    private def queries_or_calls?(expression : SQL::Expression) : Bool
       case expression
       when SQL::ScalarSubquery, SQL::Exists, SQL::InSelect, SQL::InTable, SQL::FunctionCall, SQL::LikeOperation
         true
