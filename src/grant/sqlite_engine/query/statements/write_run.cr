@@ -363,6 +363,7 @@ module Grant::SQLiteEngine::Query
       if fired
         recheck_replaced_keys(table, rowid, row, old, unique_override, upsert, updated, ordered,
           last_conflicting_rowid, register_reused)
+        refuse_duplicate(table, rowid, row, old, ordered)
       end
       {InsertResult::Inserted, rowid, row, replaced}
     end
@@ -480,11 +481,7 @@ module Grant::SQLiteEngine::Query
     # "Recheck all uniqueness constraints after replace triggers have run":
     # the rowid, then each key that resolved to REPLACE, in the order of the
     # first checks. A row a trigger or an action put in the way is ABORT now.
-    #
-    # C ends here, and stores a duplicate in two cases: a key with another
-    # action is not checked again, and `recheck_passes?` can take another row
-    # for the UPDATE's own. The engine refuses both, after C's own checks so
-    # that C's error comes first (#382).
+    # As in C, a key with another action is not checked again.
     private def recheck_replaced_keys(table : WriteTable, rowid : Int64?, row : Array(Value), old : {Int64?, Array(Value)}?,
                                       unique_override : ConflictAction, upsert : UpsertPlan?, updated : UpdatedKeys?,
                                       ordered : Array(IndexRule?), last_conflicting_rowid : Int64?,
@@ -492,19 +489,30 @@ module Grant::SQLiteEngine::Query
       if rowid && !table.without_rowid? && !(old && old[0] == rowid) && table.database.row_exists?(table.layout, rowid)
         raise ConstraintError.new(rowid_message(table), ConflictAction::Abort)
       end
-      duplicate = nil.as(ConstraintError?)
       ordered.each do |rule|
         next unless checks_key?(table, rule, updated)
+        next unless key_action(table, rule, unique_override, clause_for(rule, upsert)).replace?
         existing_key = conflicting_key(table, rule, row, rowid)
-        next unless existing_key
-        if key_action(table, rule, unique_override, clause_for(rule, upsert)).replace? &&
-           !(old && recheck_passes?(table, existing_key, old, last_conflicting_rowid, register_reused))
-          raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
-        end
-        next if old && same_row?(table, existing_key, old)
-        duplicate ||= ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
+        next if existing_key.nil? || (old && recheck_passes?(table, existing_key, old, last_conflicting_rowid, register_reused))
+        raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
       end
-      raise duplicate if duplicate
+    end
+
+    # Refuses the duplicates C's recheck lets through and stores (#382): a key
+    # whose action is not REPLACE, a key `recheck_passes?` takes for the
+    # UPDATE's own, and a key the SET list does not name, whose value a trigger
+    # changed in the row and gave to another. C has no such check, so it comes
+    # after C's own, and lets an UPDATE pass whose row a trigger or an action
+    # deleted: that row is not written.
+    private def refuse_duplicate(table : WriteTable, rowid : Int64?, row : Array(Value), old : {Int64?, Array(Value)}?,
+                                 ordered : Array(IndexRule?)) : Nil
+      return if old && refreshed(table, old[0], old[1]).nil?
+      ordered.each do |rule|
+        next if rule && !rule.unique?
+        existing_key = conflicting_key(table, rule, row, rowid)
+        next if existing_key.nil? || (old && same_row?(table, existing_key, old))
+        raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
+      end
     end
 
     # Whether C's recheck takes the row at *existing_key*, which holds a key

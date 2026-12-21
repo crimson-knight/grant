@@ -185,8 +185,10 @@ module ReplaceDifferential
     pair.session.foreign_keys? || (!table.nil? && table.list_of_index_layouts.any?(&.needs_evaluation?))
   end
 
+  # Whether C's rows break a UNIQUE key: rebuilding the indexes from them
+  # fails. The workload ends here, so the REINDEX changes nothing it reads.
   private def self.c_has_a_duplicate?(pair : SQLiteWriteOracle::Pair) : Bool
-    pair.c_connection.query("PRAGMA integrity_check").list_of_rows.any? { |row| row[0].to_s.starts_with?("non-unique entry") }
+    pair.c_connection.query("REINDEX").error.try(&.starts_with?("UNIQUE constraint failed")) || false
   end
 
   private def self.c_is_sound?(pair : SQLiteWriteOracle::Pair) : Bool

@@ -350,6 +350,50 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
     end
   end
 
+  # C has no check of a key that is not REPLACE, or not in the SET list, after
+  # the triggers ran. The engine refuses the duplicates that leaves (#382),
+  # but an UPDATE whose own row is gone writes none, and passes as in C.
+  ["", " WITHOUT ROWID"].each do |without_rowid|
+    describe "an UPDATE whose row a REPLACE's cascade deletes#{without_rowid}" do
+      setup = [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, p REFERENCES t(a) ON DELETE CASCADE)#{without_rowid}",
+        "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE)",
+        "CREATE TRIGGER d AFTER DELETE ON c BEGIN INSERT INTO t VALUES (9, 90, 7, NULL); END",
+        "INSERT INTO t VALUES (2, 2, 2, NULL), (1, 1, 1, 2), (3, 3, 3, NULL)",
+        "INSERT INTO c VALUES (2)",
+      ]
+      ReplaceDifferential.check("skips the row, whose ABORT key a trigger took", setup + ["UPDATE t SET a = 2, b = 7 WHERE id = 1", "SELECT changes()"])
+      ReplaceDifferential.check("goes on with the rows after it", setup + ["UPDATE t SET a = 2, b = b + 6 WHERE id IN (1, 3)", "SELECT changes()"])
+      ReplaceDifferential.check("goes on to a later row that conflicts", setup + ["UPDATE t SET a = 2, b = 7", "SELECT changes()"])
+      ReplaceDifferential.check("skips it inside a transaction", setup + ["BEGIN", "UPDATE t SET a = 2, b = 7 WHERE id = 1", "SELECT changes()", "COMMIT"])
+    end
+
+    describe "a key the SET list leaves out#{without_rowid}" do
+      setup = ->(body : String) do
+        [
+          "PRAGMA foreign_keys = ON",
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)#{without_rowid}",
+          "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE)",
+          "CREATE TRIGGER d AFTER DELETE ON c BEGIN #{body}; END",
+          "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+          "INSERT INTO c VALUES (2)",
+          "UPDATE OR REPLACE t SET a = 2 WHERE id = 1",
+        ]
+      end
+      taken = setup.call("UPDATE t SET b = 50 WHERE id = 1; INSERT INTO t VALUES (9, 90, 1)")
+      ReplaceDifferential.check_named("is stored twice by C and refused by the engine when a trigger gives it to another row", :c_stored_a_duplicate, taken)
+      if SQLiteEngineReferenceLibrary.linked?
+        it "gives no error in C and UNIQUE from the engine" do
+          ReplaceDifferential.last_errors(taken).should eq({nil, "UNIQUE constraint failed: t.b"})
+        end
+      end
+      ReplaceDifferential.check_named("is written back when a trigger only changed it, where C damages its index", :c_damaged_an_index,
+        setup.call("UPDATE t SET b = 50 WHERE id = 1"))
+      ReplaceDifferential.check("passes when a trigger leaves the row's key alone", setup.call("INSERT INTO t VALUES (9, 90, 50)"))
+    end
+  end
+
   # #383: sqlite3GenerateRowDelete reads the old row before its BEFORE DELETE
   # triggers, and its foreign key checks and actions use those values.
   describe "a BEFORE DELETE trigger that rewrites the row" do
