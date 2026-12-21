@@ -204,6 +204,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def rollback_to_savepoint_everywhere(depth : Int32) : Nil
+      save_positions_of_open_reads
       @database.pager.rollback_to_savepoint(depth)
       each_secondary_in_write do |database|
         marks = @secondary_marks[database]?
@@ -232,6 +233,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def rollback_everywhere : Nil
+      save_positions_of_open_reads
       @database.pager.rollback
       each_secondary_in_write(&.pager.rollback)
       @secondary_marks.clear
@@ -325,6 +327,47 @@ module Grant::SQLiteEngine::Query
     # connection's own read transactions in C's terms.
     @open_statement_reads = 0
 
+    # The queries among them, whose cursors a write by another statement
+    # must leave able to go on (BtShared.pCursor).
+    @list_of_open_reads = [] of PreparedQuery
+
+    # *query* reads from its first step until `forget_open_read`.
+    def add_open_read(query : PreparedQuery) : Nil
+      @list_of_open_reads << query
+    end
+
+    def forget_open_read(query : PreparedQuery) : Nil
+      position = @list_of_open_reads.rindex(&.same?(query))
+      @list_of_open_reads.delete_at(position) if position
+    end
+
+    private def save_positions_of_open_reads : Nil
+      @list_of_open_reads.each(&.save_position)
+    end
+
+    # After a rollback of the open transaction or to one of its savepoints:
+    # the queries fail when a statement of the transaction wrote a schema
+    # cookie, undone or not.
+    private def abort_open_reads_after_schema_change : Nil
+      changed = @database.schema_cookie_written?
+      each_secondary_database { |database| changed ||= database.schema_cookie_written? }
+      @list_of_open_reads.each(&.abort_position) if changed
+    end
+
+    private def forget_schema_cookie_writes : Nil
+      @database.schema_cookie_written = false
+      each_secondary_database { |database| database.schema_cookie_written = false }
+    end
+
+    # OP_Destroy: a b-tree goes only while no other statement reads.
+    # *cookie_written_in* is the database whose schema cookie C's program
+    # wrote before it came to the b-tree.
+    def check_no_other_statement_reads(cookie_written_in : Database?) : Nil
+      return unless @open_statement_reads > 1
+      cookie_written_in.schema_cookie_written = true if cookie_written_in
+      raise SQLError.new("database table is locked", SQLError::LOCKED)
+    end
+
     @seen_generation = 0
     @holds_transaction_read_lock = false
 
@@ -377,6 +420,7 @@ module Grant::SQLiteEngine::Query
       begin_write_transaction(exclusive) if immediate
       @in_transaction = true
       @opened_by_savepoint = false
+      forget_schema_cookie_writes
       @deferred_violations = DeferredViolations.new
     end
 
@@ -399,6 +443,7 @@ module Grant::SQLiteEngine::Query
       list_of_pagers = [@database.pager] + list_of_secondary_databases.map(&.pager)
       list_of_generations = list_of_pagers.map(&.generation)
       rollback_everywhere
+      abort_open_reads_after_schema_change
       end_transaction
       reset_schema unless list_of_pagers.map(&.generation) == list_of_generations
     end
@@ -454,6 +499,7 @@ module Grant::SQLiteEngine::Query
       position = savepoint_position(name)
       mark = @list_of_savepoints[position]
       rollback_to_savepoint_everywhere(mark.depth) if mark.depth >= 0
+      abort_open_reads_after_schema_change
       @list_of_savepoints.truncate(0, position + 1)
       @deferred_violations = mark.deferred_violations
       reset_schema
@@ -472,6 +518,7 @@ module Grant::SQLiteEngine::Query
       finish_pending_commit
       autocommit = !@in_transaction
       begin_write_transaction
+      save_positions_of_open_reads
       pager = @database.pager
       depth = open_savepoint_everywhere
       # OP_Transaction opens a statement journal only inside a transaction
@@ -505,6 +552,7 @@ module Grant::SQLiteEngine::Query
           record_changes(run.changes) if counts_changes
         elsif error.action.rollback?
           rollback_everywhere
+          abort_open_reads_after_schema_change unless autocommit
           end_transaction
           reset_schema
           record_changes(0_i64) if counts_changes
@@ -520,6 +568,7 @@ module Grant::SQLiteEngine::Query
           undo_statement(depth, autocommit, saved_deferred)
         else
           rollback_everywhere
+          abort_open_reads_after_schema_change unless autocommit
           end_transaction
           reset_schema
         end

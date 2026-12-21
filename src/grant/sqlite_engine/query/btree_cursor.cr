@@ -8,6 +8,84 @@ module Grant::SQLiteEngine::Query
     @stack = CursorPath.new
     @valid = false
 
+    # Where a cursor whose tree a write may change stands (BtCursor.eState).
+    private enum Hold : UInt8
+      # On its entry, or on none.
+      None
+      # It remembers its entry's key, not its pages (CURSOR_REQUIRESEEK).
+      Saved
+      # Its entry is gone and it rests on the one after, which the next
+      # `advance` returns (CURSOR_SKIPNEXT).
+      OnNextEntry
+      # `Saved` while it was `OnNextEntry`.
+      SavedOnNextEntry
+      # A rollback of a schema change took the tree (CURSOR_FAULT).
+      Aborted
+    end
+
+    @hold = Hold::None
+
+    # Remembers the current entry's key and lets go of its pages, before
+    # another statement of the connection writes (saveCursorPosition).
+    def save_position : Nil
+      return unless @valid || @hold.on_next_entry?
+      keep_key
+      @hold = @hold.on_next_entry? ? Hold::SavedOnNextEntry : Hold::Saved
+      @valid = false
+    end
+
+    # Makes a saved cursor fail when it is used again, as
+    # sqlite3BtreeTripAllCursors does after a schema change is rolled back.
+    def abort_position : Nil
+      @hold = Hold::Aborted if saved?
+    end
+
+    # Forgets the position: the next seek starts from the root.
+    def forget_position : Nil
+      @valid = false
+      @hold = Hold::None
+    end
+
+    # Whether the cursor must seek its entry again before it is read.
+    def saved? : Bool
+      @hold.saved? || @hold.saved_on_next_entry? || @hold.aborted?
+    end
+
+    # Seeks the saved entry (btreeRestoreCursorPosition). True when the
+    # cursor is on it again; when it is gone, the next `advance` moves to
+    # the first entry after it.
+    def restore_position : Bool
+      raise SQLError.new("abort due to ROLLBACK", SQLError::ABORT, SQLError::ABORT_ROLLBACK) if @hold.aborted?
+      return @valid unless saved?
+      on_next_entry = @hold.saved_on_next_entry?
+      return true if seek_kept_key && !on_next_entry
+      if @valid
+        @hold = Hold::OnNextEntry
+        @valid = false
+      end
+      false
+    end
+
+    # `advance` for a cursor that is not on an entry of its own.
+    protected def advance_held : Bool
+      if saved?
+        return advance if restore_position
+      end
+      return false unless @hold.on_next_entry?
+      @hold = Hold::None
+      @valid = true
+    end
+
+    # Moves to the next entry; false when there is none.
+    abstract def advance : Bool
+
+    # Keeps the key of the entry the stack leads to.
+    protected abstract def keep_key : Nil
+
+    # Moves to the first entry at or after the kept key; true when it is
+    # the entry with that key.
+    protected abstract def seek_kept_key : Bool
+
     def initialize(@database : Database, @root_page : UInt32)
     end
 
@@ -156,6 +234,7 @@ module Grant::SQLiteEngine::Query
 
     # Moves to the first row whose rowid is at least *rowid*.
     def seek(rowid : Int64) : Bool
+      @hold = Hold::None
       @stack.clear
       number = @root_page
       # A zero-length file is an empty database: sqlite_schema has no rows.
@@ -174,9 +253,19 @@ module Grant::SQLiteEngine::Query
       settle
     end
 
+    @kept_rowid = 0_i64
+
+    protected def keep_key : Nil
+      @kept_rowid = rowid
+    end
+
+    protected def seek_kept_key : Bool
+      seek(@kept_rowid) && rowid == @kept_rowid
+    end
+
     # Moves to the next row.
     def advance : Bool
-      return false unless @valid
+      return advance_held unless @valid
       top = @stack.top
       index = top.index + 1
       top.index = index
@@ -300,6 +389,7 @@ module Grant::SQLiteEngine::Query
 
     def first : Bool
       @built_generation = pager.generation
+      @hold = Hold::None
       @stack.clear
       pager.check_page_number(@root_page)
       descend_leftmost(@root_page)
@@ -342,6 +432,7 @@ module Grant::SQLiteEngine::Query
         end
       end
       @built_generation = pager.generation
+      @hold = Hold::None
       @stack.clear
       number = @root_page
       pager.check_page_number(number)
@@ -355,8 +446,22 @@ module Grant::SQLiteEngine::Query
       settle_leaf
     end
 
+    @kept_key = [] of Value
+
+    # The key columns and the value after them, which is the rowid in an
+    # index of a rowid table. C compares one value past a unique key too
+    # (sqlite3VdbeAllocUnpackedRecord), so a WITHOUT ROWID row whose first
+    # other column grew counts as another row.
+    protected def keep_key : Nil
+      @kept_key = record.first(@order.collations.size + 1)
+    end
+
+    protected def seek_kept_key : Bool
+      seek(@kept_key) && @order.compare(record, @kept_key) == 0
+    end
+
     def advance : Bool
-      return false unless @valid
+      return advance_held unless @valid
       top = @stack.top
       index = top.index + 1
       top.index = index
@@ -432,10 +537,9 @@ module Grant::SQLiteEngine::Query
       @valid && @built_generation == pager.generation
     end
 
-    # Forgets the position, so the next seek starts from the root (a new
-    # execution may follow writes this connection made).
+    # A new execution may follow writes this connection made.
     def forget_position : Nil
-      @valid = false
+      super
       @built_generation = -1
     end
 
