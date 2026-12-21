@@ -126,7 +126,7 @@ binaries.
 > that include the engine may be.
 >
 > - A `DELETE` that fails inside a transaction can still lose the row on `COMMIT` ([#351](https://github.com/crimson-knight/grant/issues/351)).
-> - `INSERT OR REPLACE` with a delete trigger or cascade can store duplicates in a `UNIQUE` column and damage its index ([#352](https://github.com/crimson-knight/grant/issues/352)).
+> - `INSERT OR REPLACE` with a delete trigger or cascade can store duplicates in a `UNIQUE` column, or in the primary key of a `WITHOUT ROWID` table, and damage the index ([#352](https://github.com/crimson-knight/grant/issues/352)).
 >
 > **Who has it:** apps that require `grant/adapter/sqlite/grant_engine`. New SQLite
 > apps made with amber_cli 2.0.19 to 2.0.28 do by default. The `amber database`
@@ -146,11 +146,11 @@ binaries.
 > `-Dgrant_without_libsqlite3` if the app uses them. This changes the app only,
 > not the `amber database` commands.
 >
-> **Check your database:** stop the app, copy the database file together with any
-> `-wal` or `-journal` file beside it, and run both checks on the copy with the
-> standard `sqlite3` program:
+> **Check your database:** stop the app and copy the database file. The copy must
+> include any `-wal` and `-journal` files beside it. Run both checks on the copy
+> with the standard `sqlite3` program:
 >
-> - `PRAGMA integrity_check;` prints `ok` when healthy. It finds the damage from #352.
+> - `PRAGMA integrity_check;` prints `ok` when healthy. For #352 it prints `non-unique entry in index ...`, `wrong # of entries in index ...` or `row not in PRIMARY KEY order for ...`.
 > - `PRAGMA foreign_key_check;` prints nothing when healthy. It finds the orphaned child row left by #351.
 >
 > A clean result does not prove that no row was lost. A fixed release is being
@@ -159,11 +159,20 @@ binaries.
 Grant includes a SQLite engine written in Crystal (`Grant::SQLiteEngine`). It
 reads and writes ordinary SQLite database files (rollback journal and WAL,
 with the C library's file format and locks), so a database it writes opens in
-the `sqlite3` tool and passes `PRAGMA integrity_check`, and a database the C
-library wrote opens in Grant. It runs the SQL Grant, micrate and the Amber CLI
-emit, with SQLite 3.51.0's results, messages and result codes; a construct it
-leaves out (window functions, RIGHT and FULL joins, `CREATE TABLE ... AS SELECT`, triggers, virtual tables, `load_extension`) raises
+the `sqlite3` tool, and a database the C library wrote opens in Grant. A
+database it writes can fail `PRAGMA integrity_check` because of
+[#352](https://github.com/crimson-knight/grant/issues/352).
+
+It runs the SQL Grant, micrate and the Amber CLI emit, and aims to match SQLite
+3.51.0's results, messages and result codes. #351, #352 and
+[#353](https://github.com/crimson-knight/grant/issues/353) are known differences.
+A construct it leaves out (window functions, RIGHT and FULL joins, `CREATE TABLE ... AS SELECT`, virtual tables, `load_extension`) raises
 `Grant::SQLiteEngine::UnsupportedSQL` naming it.
+
+It runs triggers: `BEFORE` and `AFTER` triggers on tables, and `INSTEAD OF`
+triggers on views. One case is known to be wrong: when `DROP TABLE` deletes child rows through
+`ON DELETE CASCADE`, the child table's triggers do not fire, so a trigger that
+should refuse the `DROP` is ignored (#353).
 
 To run an app on the engine and link no C SQLite library, require the adapter
 this way:
