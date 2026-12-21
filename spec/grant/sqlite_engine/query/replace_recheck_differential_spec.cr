@@ -117,7 +117,7 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       "INSERT INTO t VALUES (1, 9)",
       "UPDATE t SET k = 2 WHERE k = 1",
     ])
-    ReplaceDifferential.check("an ABORT index is not checked again, so C stores the trigger's duplicate", [
+    ReplaceDifferential.check_named("an ABORT index is not checked again, so C stores the trigger's duplicate and the engine refuses it", :c_stored_a_duplicate, [
       "PRAGMA recursive_triggers = ON",
       "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE ON CONFLICT REPLACE)",
       "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO t VALUES (50, 7, 99); END",
@@ -238,7 +238,7 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       "UPDATE OR REPLACE t SET a = 2, b = 1 WHERE id = 1",
       "UPDATE OR REPLACE t SET a = 1, b = 2 WHERE id = 1",
     ])
-    ReplaceDifferential.check("hides a duplicate when the first checks read it last", [
+    ReplaceDifferential.check_named("hides a duplicate from C when the first checks read it last, and the engine refuses it", :c_stored_a_duplicate, [
       "PRAGMA foreign_keys = ON",
       "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
       "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)",
@@ -281,12 +281,22 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
           "UPDATE OR REPLACE t SET a = 2 WHERE id = 1",
         ])
         result.difference.should be_nil
-        result.only_c_unsound.should be_true
+        result.list_of_named.should eq([ReplaceDifferential::Named::CDamagedAnIndex])
       end
     else
       pending SQLiteEngineReferenceLibrary.pending_reason("the index C damages")
     end
   end
+
+  ReplaceDifferential.check_named("an index C damages inside a SAVEPOINT stays right in the engine", :c_damaged_an_index, [
+    "PRAGMA foreign_keys = ON",
+    "CREATE TABLE t(id UNIQUE, a UNIQUE, b UNIQUE ON CONFLICT FAIL, d REFERENCES t(id) ON DELETE SET NULL ON UPDATE NO ACTION)",
+    "CREATE INDEX plain_d ON t(d)",
+    "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, NULL)",
+    "UPDATE OR REPLACE t SET d = 3",
+    "SAVEPOINT s",
+    "UPDATE OR REPLACE t SET b = 6",
+  ])
 
   # On a tree of several pages an entry the UPDATE writes in place can sit on
   # an interior page, and the REPLACE delete before it can move entries. The
@@ -309,6 +319,68 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
     end
   end
 
+  # #382: the rowid's REPLACE waits for the indexes and its row delete reuses
+  # the register C's recheck reads, so C refuses the row's own key a.
+  describe "an UPDATE that moves a row to a rowid ON CONFLICT REPLACE frees" do
+    rows = [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT REPLACE, b)",
+      "INSERT INTO t VALUES (1, 1, 1), (4, 4, 4)",
+    ]
+    move = "UPDATE t SET id = 4 WHERE id = 1"
+    {
+      "a child row of the replaced row"        => ["CREATE TABLE c(x REFERENCES t(id) ON DELETE CASCADE)", "INSERT INTO c VALUES (4)"],
+      "a partial index and an empty child"     => ["CREATE TABLE c(x REFERENCES t(id))", "CREATE INDEX part ON t(b) WHERE b > 1"],
+      "an expression index and an empty child" => ["CREATE TABLE c(x REFERENCES t(id))", "CREATE INDEX plus ON t(b + 1)"],
+    }.each do |description, list_of_extras|
+      ReplaceDifferential.check_named("is valid and C refuses it, with #{description}", :c_refused_a_valid_update, rows + list_of_extras + [move])
+      if SQLiteEngineReferenceLibrary.linked?
+        it "gives C's error and none from the engine, with #{description}" do
+          ReplaceDifferential.last_errors(rows + list_of_extras + [move]).should eq({"UNIQUE constraint failed: t.a", nil})
+        end
+      end
+    end
+    {
+      "an empty child"                        => ["CREATE TABLE c(x REFERENCES t(id))"],
+      "a child found by its own rowid"        => ["CREATE TABLE c(x INTEGER PRIMARY KEY REFERENCES t(id) ON DELETE CASCADE)", "INSERT INTO c VALUES (4)"],
+      "a cascade that gives a to another row" => ["CREATE TABLE c(x REFERENCES t(id) ON DELETE CASCADE)", "INSERT INTO c VALUES (4)",
+                                                  "CREATE TRIGGER d AFTER DELETE ON c BEGIN UPDATE t SET a = 50 WHERE id = 1; INSERT INTO t VALUES (9, 1, 0); END"],
+    }.each do |description, list_of_extras|
+      ReplaceDifferential.check("ends as in C, with #{description}", rows + list_of_extras + [move])
+    end
+  end
+
+  # #383: sqlite3GenerateRowDelete reads the old row before its BEFORE DELETE
+  # triggers, and its foreign key checks and actions use those values.
+  describe "a BEFORE DELETE trigger that rewrites the row" do
+    ["", " DEFERRABLE INITIALLY DEFERRED"].each do |deferrable|
+      {"DELETE FROM c WHERE id = 1", "INSERT OR REPLACE INTO c VALUES (1, 1, 'new')"}.each do |statement|
+        {"5" => "a missing parent", "2" => "another parent", "NULL" => "NULL"}.each do |value, description|
+          ReplaceDifferential.check("of the child to #{description}: #{statement}#{deferrable}", [
+            "PRAGMA foreign_keys = ON", "PRAGMA recursive_triggers = ON",
+            "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE c(id INTEGER PRIMARY KEY, w REFERENCES p(id)#{deferrable}, v)",
+            "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1, 1, 'old')",
+            "CREATE TRIGGER r BEFORE DELETE ON c BEGIN UPDATE c SET w = #{value} WHERE id = old.id; END",
+            statement,
+          ])
+        end
+      end
+      {"DELETE FROM p WHERE id = 1", "INSERT OR REPLACE INTO p VALUES (1, 1)"}.each do |statement|
+        ["NO ACTION", "RESTRICT", "CASCADE", "SET NULL"].each do |action|
+          ReplaceDifferential.check("of the parent, ON DELETE #{action}: #{statement}#{deferrable}", [
+            "PRAGMA foreign_keys = ON", "PRAGMA recursive_triggers = ON",
+            "CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE)",
+            "CREATE TABLE c(w REFERENCES p(k) ON DELETE #{action}#{deferrable})",
+            "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1)",
+            "CREATE TRIGGER r BEFORE DELETE ON p BEGIN UPDATE p SET k = 7 WHERE id = old.id; END",
+            statement,
+          ])
+        end
+      end
+    end
+  end
+
   describe "RAISE(IGNORE) in the replaced row's trigger" do
     ["BEFORE", "AFTER"].each do |time|
       ReplaceDifferential.check("ends a #{time} delete and leaves the checks to go on", [
@@ -320,6 +392,34 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
         "INSERT OR REPLACE INTO t VALUES (1, 9)",
         "UPDATE OR REPLACE t SET a = 9 WHERE id = 3",
       ])
+    end
+
+    # The two scripts of #375's comments and their variants. Two or more
+    # children belong to #375 itself.
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      ["BEFORE", "AFTER"].each do |time|
+        {"INSERT OR REPLACE INTO t VALUES (3, 'new')", "UPDATE OR REPLACE t SET id = 3, v = 'new' WHERE id = 5"}.each do |statement|
+          ["ON", "OFF"].each do |recursive|
+            ReplaceDifferential.check("#{time} DELETE of the row, recursive_triggers #{recursive}#{without_rowid}: #{statement}", [
+              "PRAGMA recursive_triggers = #{recursive}",
+              "CREATE TABLE t(id INTEGER PRIMARY KEY, v)#{without_rowid}",
+              "CREATE TRIGGER r #{time} DELETE ON t BEGIN SELECT RAISE(IGNORE); END",
+              "INSERT INTO t VALUES (3, 'old'), (5, 'five')",
+              statement,
+            ])
+          end
+          ["CASCADE", "SET NULL"].each do |action|
+            ReplaceDifferential.check("#{time} trigger of the only child, #{action}#{without_rowid}: #{statement}", [
+              "PRAGMA foreign_keys = ON",
+              "CREATE TABLE t(id INTEGER PRIMARY KEY, v)#{without_rowid}",
+              "CREATE TABLE c(id INTEGER PRIMARY KEY, w REFERENCES t(id) ON DELETE #{action})",
+              "CREATE TRIGGER r #{time} #{action == "CASCADE" ? "DELETE" : "UPDATE"} ON c BEGIN SELECT RAISE(IGNORE); END",
+              "INSERT INTO t VALUES (3, 'old'), (5, 'five')", "INSERT INTO c VALUES (1, 3)",
+              statement,
+            ])
+          end
+        end
+      end
     end
   end
 end

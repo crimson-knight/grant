@@ -11,6 +11,15 @@
   REPLACE tables could store two rows with one key. As in C, a trigger or
   action that writes the table while `UPDATE OR REPLACE` deletes a
   conflicting row found by an index fails with `constraint failed`.
+  RAISE(IGNORE) in a trigger of that delete no longer loses the new row. In
+  the rare shapes listed in #382 the engine differs from C on purpose: it
+  refuses two duplicates C stores, and accepts a valid UPDATE C refuses.
+
+- #383: a DELETE whose BEFORE DELETE trigger rewrites the row now checks
+  foreign keys, and runs their actions, with the row as it was before the
+  trigger, as C does. Previously a violation the trigger added could be
+  counted out again, and the DELETE passed where C reports
+  `FOREIGN KEY constraint failed`.
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free

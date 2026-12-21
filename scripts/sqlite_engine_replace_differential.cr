@@ -8,8 +8,9 @@
 #
 # Workload number N runs on SEED + N, so `-- 1 SEED+N` repeats one. A workload
 # that differs is reduced to a short script and printed. Exits 1 when any
-# differs. A workload whose only difference is total_changes() after a statement
-# that failed inside a foreign key action (#376) is counted apart
+# differs. The differences known by name (`ReplaceDifferential::Named`) are
+# counted apart with their seeds, and so is a workload whose only difference is
+# total_changes() after a statement that failed inside a foreign key action (#376)
 # (`ReplaceDifferential.check`). Link the reference build of C SQLite
 # (scripts/build_reference_sqlite.sh).
 require "../spec/support/sqlite_engine/replace_workload"
@@ -27,7 +28,7 @@ puts "seed #{seed}, #{count} workloads, C SQLite #{SQLiteEngineReferenceLibrary.
 statement_count = 0_u64
 error_count = 0_u64
 unsound_count = 0_u64
-only_c_unsound_count = 0_u32
+seeds_by_name = {} of ReplaceDifferential::Named => Array(UInt64)
 miscount_count = 0_u32
 list_of_failures = [] of UInt64
 count.times do |number|
@@ -36,17 +37,19 @@ count.times do |number|
   statement_count += statements.size
   error_count += result.error_count
   unsound_count += result.unsound_count
-  only_c_unsound_count += 1 if result.only_c_unsound
-  next unless difference = result.difference
-  if difference.starts_with?("total_changes()") && ReplaceDifferential.run(statements, compares_total_changes: false).difference.nil?
-    miscount_count += 1
-    next
+  if result.difference.try(&.starts_with?("total_changes()"))
+    result = ReplaceDifferential.run(statements, compares_total_changes: false)
+    miscount_count += 1 unless result.difference
   end
+  result.list_of_named.uniq.each { |named| (seeds_by_name[named] ||= [] of UInt64) << seed + number }
+  next unless result.difference
   list_of_failures << seed + number
   next if list_of_failures.size > PRINTED
   puts "\nseed #{seed + number}: #{ReplaceDifferential.run(ReplaceWorkload.reduced(statements), compares_total_changes: false).difference}"
 end
 puts "\n#{count} workloads, #{statement_count} statements, #{error_count} failed in C, " \
-     "#{unsound_count} left both files refused by C's integrity_check, #{only_c_unsound_count} workloads ended with " \
-     "only C's file refused, #{miscount_count} differ only in total_changes(), #{list_of_failures.size} workloads differ"
+     "#{unsound_count} left both files refused by C's integrity_check, #{miscount_count} differ only in " \
+     "total_changes() (#376), #{list_of_failures.size} workloads differ with no name"
+seeds_by_name.each { |named, seeds| puts "#{named}: #{seeds.size} workloads, seeds #{seeds.join(", ")}" }
+puts "differ: seeds #{list_of_failures.join(", ")}" unless list_of_failures.empty?
 exit 1 unless list_of_failures.empty?

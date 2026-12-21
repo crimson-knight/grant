@@ -16,17 +16,19 @@ class ReplaceWorkload
     new(Random::PCG32.new(seed)).statements
   end
 
-  # The shortest list the reducer finds that still differs: it leaves out
-  # runs of statements, halving their length, until none can go. total_changes() is
-  # left out (`ReplaceDifferential.check`).
+  # The shortest list the reducer finds that still differs in the same way
+  # (`kind_of_difference`): it leaves out runs of statements, halving their
+  # length, until none can go. total_changes() is left out
+  # (`ReplaceDifferential.check`).
   def self.reduced(list_of_statements : Array(String)) : Array(String)
     kept = list_of_statements
+    kind = kind_of_difference(kept)
     length = kept.size // 2
     while length > 0
       start = 0
       while start < kept.size
         shorter = kept[0, start] + (kept[start + length..]? || [] of String)
-        if ReplaceDifferential.run(shorter, compares_total_changes: false).difference
+        if kind_of_difference(shorter) == kind
           kept = shorter
         else
           start += length
@@ -35,6 +37,12 @@ class ReplaceWorkload
       length //= 2
     end
     kept
+  end
+
+  # The first line of the difference, with both errors; a list that lost its
+  # CREATE TABLE fails with others. Nil when there is no difference.
+  private def self.kind_of_difference(list_of_statements : Array(String)) : String?
+    ReplaceDifferential.run(list_of_statements, compares_total_changes: false).difference.try(&.each_line.first)
   end
 
   @without_rowid : Bool

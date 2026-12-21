@@ -352,14 +352,17 @@ module Grant::SQLiteEngine::Query
           fired ||= conflict && replace_fires?(table)
         end
       end
+      register_reused = false
       if rowid_waits
         conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new)
         return conflict if conflict.is_a?(CheckResult)
         replaced ||= conflict
         fired ||= conflict && replace_fires?(table)
+        register_reused = conflict && has_foreign_key_work?(table)
       end
       if fired
-        recheck_replaced_keys(table, rowid, row, old, unique_override, upsert, updated, ordered, last_conflicting_rowid)
+        recheck_replaced_keys(table, rowid, row, old, unique_override, upsert, updated, ordered,
+          last_conflicting_rowid, register_reused)
       end
       {InsertResult::Inserted, rowid, row, replaced}
     end
@@ -477,37 +480,62 @@ module Grant::SQLiteEngine::Query
     # "Recheck all uniqueness constraints after replace triggers have run":
     # the rowid, then each key that resolved to REPLACE, in the order of the
     # first checks. A row a trigger or an action put in the way is ABORT now.
-    # As in C, a key with another action is not checked again.
     #
-    # An UPDATE lets a key pass that its own row holds. For a WITHOUT ROWID
-    # table C reads that row's key again; for a rowid table the copied check
-    # leaves out OP_IdxRowid, so it compares *last_conflicting_rowid*, the
-    # rowid the first checks read last, whichever row holds the key now.
+    # C ends here, and stores a duplicate in two cases: a key with another
+    # action is not checked again, and `recheck_passes?` can take another row
+    # for the UPDATE's own. The engine refuses both, after C's own checks so
+    # that C's error comes first (#382).
     private def recheck_replaced_keys(table : WriteTable, rowid : Int64?, row : Array(Value), old : {Int64?, Array(Value)}?,
                                       unique_override : ConflictAction, upsert : UpsertPlan?, updated : UpdatedKeys?,
-                                      ordered : Array(IndexRule?), last_conflicting_rowid : Int64?) : Nil
+                                      ordered : Array(IndexRule?), last_conflicting_rowid : Int64?,
+                                      register_reused : Bool) : Nil
       if rowid && !table.without_rowid? && !(old && old[0] == rowid) && table.database.row_exists?(table.layout, rowid)
         raise ConstraintError.new(rowid_message(table), ConflictAction::Abort)
       end
+      duplicate = nil.as(ConstraintError?)
       ordered.each do |rule|
         next unless checks_key?(table, rule, updated)
-        next unless key_action(table, rule, unique_override, clause_for(rule, upsert)).replace?
         existing_key = conflicting_key(table, rule, row, rowid)
         next unless existing_key
-        if old
-          existing_key = last_conflicting_rowid if existing_key.is_a?(Int64)
-          next if existing_key && same_row?(table, existing_key, old)
+        if key_action(table, rule, unique_override, clause_for(rule, upsert)).replace? &&
+           !(old && recheck_passes?(table, existing_key, old, last_conflicting_rowid, register_reused))
+          raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
         end
-        raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
+        next if old && same_row?(table, existing_key, old)
+        duplicate ||= ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
       end
+      raise duplicate if duplicate
+    end
+
+    # Whether C's recheck takes the row at *existing_key*, which holds a key
+    # of the new row, for the UPDATE's own row *old* and lets the key pass.
+    #
+    # For a WITHOUT ROWID table C reads that row's key again. For a rowid
+    # table the copied check leaves out OP_IdxRowid, so it compares the
+    # register the first checks left (regR in sqlite3GenerateConstraintChecks):
+    # *last_conflicting_rowid*, whichever row holds the key now.
+    #
+    # With *register_reused*, the foreign key work of the rowid's REPLACE ran
+    # after the first checks and can have written that register. What it holds
+    # then follows from the query plan of the scan, so the engine compares the
+    # row that holds the key (#382).
+    private def recheck_passes?(table : WriteTable, existing_key : Int64 | Array(Value), old : {Int64?, Array(Value)},
+                                last_conflicting_rowid : Int64?, register_reused : Bool) : Bool
+      return same_row?(table, existing_key, old) if register_reused || existing_key.is_a?(Array(Value))
+      last_conflicting_rowid == old[0]
     end
 
     # regTrigCnt: whether deleting a row of *table* for a REPLACE can run a
     # program that writes: a DELETE trigger, with recursive_triggers on, or
-    # foreign key work for a table that is the child or the parent of any key
-    # (sqlite3FkRequired).
+    # foreign key work.
     private def replace_fires?(table : WriteTable) : Bool
       return true if @session.recursive_triggers? && triggers_for?(table, SQL::TriggerEvent::Delete)
+      has_foreign_key_work?(table)
+    end
+
+    # sqlite3FkRequired for a delete: whether *table* is the child or the
+    # parent of any foreign key while they are enforced.
+    private def has_foreign_key_work?(table : WriteTable) : Bool
       foreign_keys? && (!table.list_of_foreign_keys.empty? || !@session.list_of_child_tables(table).empty?)
     end
 
@@ -1029,9 +1057,11 @@ module Grant::SQLiteEngine::Query
         fill_virtual_columns(table, current, rowid)
         row = current
       end
+      # The foreign key checks and actions read the row as it was before its
+      # BEFORE triggers (iOld), whatever they stored in its place.
       if foreign_keys?
-        child_removed(table, row)
-        parent_removed(table, rowid, row)
+        child_removed(table, original_row)
+        parent_removed(table, rowid, original_row)
       end
       refuse_write_under_lock(table, holds_lock)
       # The entries are built in the session's reused list, as an insert's
@@ -1042,7 +1072,7 @@ module Grant::SQLiteEngine::Query
       ensure
         @session.give_back_index_entry_list(entry_list)
       end
-      parent_actions(table, row, nil) if foreign_keys?
+      parent_actions(table, original_row, nil) if foreign_keys?
       unless replace
         count_change
         capture_returning(rowid, original_row)
