@@ -267,3 +267,117 @@ describe "Grant::SQLiteEngine::Query date and time functions" do
     end
   end
 end
+
+# The one row *sql* gives on a new database held in memory.
+private def date_time_row(sql : String) : Array(Grant::SQLiteEngine::Value)
+  database = Grant::SQLiteEngine::Database.open(":memory:", read_write: true, file_system: Grant::SQLiteEngine::MemoryFileSystem.new)
+  query = Grant::SQLiteEngine::Query::Session.new(database).prepare(sql)
+  raise "no row for #{sql[0, 80]}" unless query.step
+  query.row.dup
+end
+
+describe Grant::SQLiteEngine::Query::DateTime do
+  describe "#take_raw_number" do
+    it "reads a typical julian day number as a date" do
+      date_time_row("SELECT date(2461000.5)").should eq(["2025-11-21"] of Grant::SQLiteEngine::Value)
+    end
+
+    context "at the boundary: julian day number (0.0 and 5373484.499)" do
+      it "reads 0.0 and 5373484.499 as dates" do
+        date_time_row("SELECT date(0.0), date(5373484.499)").should eq(["-4713-11-24", "9999-12-31"] of Grant::SQLiteEngine::Value)
+      end
+    end
+
+    context "just past the boundary: julian day number (-0.0001 and 5373484.5)" do
+      it "gives NULL for -0.0001 and 5373484.5" do
+        row = date_time_row("SELECT date(-0.0001), date(5373484.5)")
+        row[0].should be_nil
+        row[1].should be_nil
+      end
+    end
+  end
+
+  describe "#compute_julian_day" do
+    it "keeps a typical moment" do
+      date_time_row("SELECT datetime('2026-12-19 08:30:00')").should eq(["2026-12-19 08:30:00"] of Grant::SQLiteEngine::Value)
+    end
+
+    context "at the boundary: calendar (-4713-11-24 12:00:00 and 9999-12-31 23:59:59)" do
+      it "keeps the first and the last moment" do
+        date_time_row("SELECT datetime('-4713-11-24 12:00:00'), datetime('9999-12-31 23:59:59')")
+          .should eq(["-4713-11-24 12:00:00", "9999-12-31 23:59:59"] of Grant::SQLiteEngine::Value)
+      end
+    end
+
+    context "just past the boundary: calendar (one second outside)" do
+      it "gives NULL one second before the first moment and one second after the last" do
+        row = date_time_row("SELECT datetime('-4713-11-24 12:00:00', '-1 second'), datetime('9999-12-31 23:59:59', '+1 second')")
+        row[0].should be_nil
+        row[1].should be_nil
+      end
+    end
+  end
+
+  describe "#parse_time" do
+    it "keeps a typical fraction of a second" do
+      date_time_row("SELECT strftime('%f', '00:00:12.345')").should eq(["12.345"] of Grant::SQLiteEngine::Value)
+    end
+
+    context "at the boundary: fraction of a second (.000 and .999)" do
+      it "keeps .000 and .999" do
+        date_time_row("SELECT strftime('%f', '00:00:59.000'), strftime('%f', '00:00:59.999')").should eq(["59.000", "59.999"] of Grant::SQLiteEngine::Value)
+      end
+    end
+
+    context "just past the boundary: fraction of a second (.9999 and .9995)" do
+      it "cuts .9999 and .9995 to .999 so rounding cannot reach the next minute" do
+        row = date_time_row("SELECT strftime('%f', '00:00:59.9999'), strftime('%f', '00:00:59.9995')")
+        row.should eq(["59.999", "59.999"] of Grant::SQLiteEngine::Value)
+        row[0].should_not eq("00.000")
+      end
+    end
+  end
+
+  describe "the unixepoch modifier" do
+    it "reads a typical unix time" do
+      date_time_row("SELECT datetime(1700000000, 'unixepoch')").should eq(["2023-11-14 22:13:20"] of Grant::SQLiteEngine::Value)
+    end
+
+    context "at the boundary: unix time (-210866760000 and 253402300799 seconds)" do
+      it "reads the first and the last second of the calendar" do
+        date_time_row("SELECT datetime(-210866760000, 'unixepoch'), datetime(253402300799, 'unixepoch')")
+          .should eq(["-4713-11-24 12:00:00", "9999-12-31 23:59:59"] of Grant::SQLiteEngine::Value)
+      end
+    end
+
+    context "just past the boundary: unix time (one second outside)" do
+      it "gives NULL one second outside" do
+        row = date_time_row("SELECT datetime(-210866760001, 'unixepoch'), datetime(253402300800, 'unixepoch')")
+        row[0].should be_nil
+        row[1].should be_nil
+      end
+    end
+  end
+
+  describe "the weekday modifier" do
+    it "moves a typical Tuesday to the next Wednesday" do
+      date_time_row("SELECT date('2026-11-24', 'weekday 3')").should eq(["2026-11-25"] of Grant::SQLiteEngine::Value)
+    end
+
+    context "at the boundary: weekday (0 and 6)" do
+      it "moves to the next Sunday and the next Saturday" do
+        date_time_row("SELECT date('2026-11-24', 'weekday 0'), date('2026-11-24', 'weekday 6')")
+          .should eq(["2026-11-29", "2026-11-28"] of Grant::SQLiteEngine::Value)
+      end
+    end
+
+    context "just past the boundary: weekday (7, -1 and 6.5)" do
+      it "gives NULL for 7, -1 and a fraction" do
+        row = date_time_row("SELECT date('2026-11-24', 'weekday 7'), date('2026-11-24', 'weekday -1'), date('2026-11-24', 'weekday 6.5')")
+        row[0].should be_nil
+        row[1].should be_nil
+        row[2].should be_nil
+      end
+    end
+  end
+end
