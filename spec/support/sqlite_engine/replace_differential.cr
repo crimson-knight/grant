@@ -8,9 +8,10 @@ require "./write_oracle"
 # transaction, both files as C reads them, with C's integrity_check and
 # foreign_key_check.
 #
-# The two checks are compared, not required to be clean: C SQLite 3.51.0
-# itself leaves a file its integrity_check refuses after some REPLACEs whose
-# triggers write the table.
+# The engine's file must pass integrity_check, unless C wrote rows it cannot
+# pass with first; foreign_key_check is compared. C SQLite 3.51.0 itself
+# leaves a file its integrity_check refuses after some REPLACEs whose
+# triggers write the table (`Named`).
 module ReplaceDifferential
   alias Value = Grant::SQLiteEngine::Value
   alias StepResult = SQLiteWriteOracle::StepResult
@@ -156,6 +157,7 @@ module ReplaceDifferential
           end
           unsound += 1 unless c_is_sound
           found ||= list_difference(expected_checks, actual_checks)
+          found ||= "both files fail integrity_check: #{actual_checks.first}" if actual_checks.first != SOUND && list_of_c_statements.empty?
         end
         return Result.new(nil, errors, unsound, list_of_named) if found.nil? && ends
         next unless found
