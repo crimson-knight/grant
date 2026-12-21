@@ -150,6 +150,23 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
        "UPDATE t SET w = coalesce((SELECT sum(b.w) FROM u AS a JOIN t AS b ON b.v = a.k WHERE a.k <= t.id), 0) + 10"])
   end
 
+  describe "a value that depends on the rows written before" do
+    rows = "INSERT INTO t VALUES (1,1,3,'b'), (2,2,1,'d'), (3,3,5,'a'), (4,4,2,'c'), (5,5,NULL,'e'), (6,6,1,'aa')"
+    running = "UPDATE t SET v = v + (SELECT max(o.v) FROM t AS o WHERE o.id <> t.id)"
+    ["w > 0", "w >= 2", "2 > w", "w = 1", "w BETWEEN 1 AND 3", "w > 1 AND w < 5", "id > 2"].each do |where|
+      Scenario.check("follows the index where #{where}",
+        ["CREATE TABLE t (id INTEGER PRIMARY KEY, v, w, x)", "CREATE INDEX ti ON t (w)", rows, "#{running} WHERE #{where}"])
+    end
+
+    # C goes through the descending index, so it reads only rows not written yet.
+    {"a WITHOUT ROWID table" => {" WITHOUT ROWID", ""}, "a rowid table" => {"", " WHERE id BETWEEN 2 AND 9"}}.each do |kind, (suffix, where)|
+      Scenario.check("keeps the first pass's values where C reads #{kind} backward",
+        ["CREATE TABLE t (id INTEGER PRIMARY KEY, b)#{suffix}", "CREATE INDEX i ON t (id DESC)",
+         "INSERT INTO t VALUES (1, 0), (3, 1), (5, 1), (6, 1), (9, 1)",
+         "UPDATE t SET b = EXISTS (SELECT 1 FROM t AS o WHERE o.id < t.id AND o.b = 0)#{where}"])
+    end
+  end
+
   describe "the order a WITHOUT ROWID table's rows are written in" do
     setup = ["CREATE TABLE t (id INTEGER PRIMARY KEY, v, w) WITHOUT ROWID", "CREATE INDEX tv ON t (v)",
              "CREATE TABLE log (n INTEGER PRIMARY KEY, id)", "INSERT INTO t VALUES (3, 6, 3), (4, 1, 2), (5, NULL, 1)"]
