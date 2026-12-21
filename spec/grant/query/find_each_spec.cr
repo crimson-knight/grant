@@ -396,4 +396,64 @@ describe "find_each and find_in_batches" do
       end
     end
   end
+
+  describe "#find_in_batches" do
+    it "yields three records as batches of 2 and 1" do
+      items = seed_items(3)
+      batches = [] of Array(Int64)
+      FindEachItem.all.find_in_batches(batch_size: 2) { |batch| batches << batch.map(&.id!) }
+      batches.should eq([items[0..1].map(&.id!), [items[2].id!]])
+    end
+
+    context "at the boundary: a none relation given a size of 1" do
+      it "yields nothing and runs no statement" do
+        seed_items(2)
+        capture_sql do
+          FindEachItem.none.find_in_batches(batch_size: 1) { |_batch| fail "a none relation yielded a batch" }
+        end.should be_empty
+      end
+    end
+
+    context "just past the boundary: a none relation given a size of 0 or an unknown cursor column" do
+      it "refuses both before any statement runs, as on a relation with rows (#326, #331)" do
+        seed_items(2)
+        capture_sql do
+          expect_raises(ArgumentError, /\Abatch_size must be >= 1\z/) { FindEachItem.none.find_in_batches(batch_size: 0) { |_batch| } }
+          expect_raises(ArgumentError, /\AUnknown query field "no_such_column" for FindEachItem\z/) do
+            FindEachItem.none.find_in_batches(cursor: [:no_such_column]) { |_batch| }
+          end
+        end.should be_empty
+      end
+    end
+  end
+
+  describe "#in_batches" do
+    it "yields three records as relations of 2 and 1" do
+      items = seed_items(3)
+      batches = [] of Array(Int64)
+      FindEachItem.all.in_batches(of: 2) { |relation| batches << relation.order(id: :asc).to_a.map(&.id!) }
+      batches.should eq([items[0..1].map(&.id!), [items[2].id!]])
+    end
+
+    context "at the boundary: a none relation given a size of 1" do
+      it "yields nothing and runs no statement" do
+        seed_items(2)
+        capture_sql do
+          FindEachItem.none.in_batches(of: 1) { |_batch| fail "a none relation yielded a batch" }
+        end.should be_empty
+      end
+    end
+
+    context "just past the boundary: a none relation given a size of 0 or an unknown cursor column" do
+      it "refuses both before any statement runs, as on a relation with rows (#326, #331)" do
+        seed_items(2)
+        capture_sql do
+          expect_raises(ArgumentError, /\Abatch_size must be >= 1\z/) { FindEachItem.none.in_batches(of: 0) { |_batch| } }
+          expect_raises(ArgumentError, /\AUnknown query field "no_such_column" for FindEachItem\z/) do
+            FindEachItem.none.in_batches(cursor: [:no_such_column]) { |_batch| }
+          end
+        end.should be_empty
+      end
+    end
+  end
 end
