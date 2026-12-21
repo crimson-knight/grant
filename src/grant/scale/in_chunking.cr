@@ -36,7 +36,7 @@ class Grant::Query::MergedPage
   getter prefix : UInt64?
 
   # Computes the largest useful prefix for each input.
-  # collar: none, ScatterGatherExecution#execute and #count exercise this internal type through scatter_page_merge_spec.cr and real_shard_routing_spec.cr.
+  # collar: none, ScatterGatherExecution#execute and #count exercise this internal type through sharded_page_parity_spec.cr, scatter_page_merge_spec.cr and real_shard_routing_spec.cr.
   def initialize(@order : Array(Term), @postgres : Bool, @offset : UInt64, @limit : UInt64?)
     @list_of_columns = @order.map(&.[:field])
     # Each input is at most Int64::MAX. Their sum fits UInt64, while the
@@ -71,7 +71,7 @@ class Grant::Query::MergedPage
     left <=> right
   end
 
-  # collar: none, ScatterGatherExecution#execute and #pluck_rows cover key placement in scatter_page_merge_spec.cr across all adapters.
+  # collar: none, ScatterGatherExecution#execute and #pluck_rows cover key placement in sharded_page_parity_spec.cr across all adapters.
   private def compare_key(left : Value, right : Value, direction : Grant::Query::Builder::Sort) : Int32
     if left.nil? || right.nil?
       return 0 if left.nil? && right.nil?
