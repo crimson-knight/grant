@@ -47,8 +47,15 @@
 #                           group its own, so a rerun of that group compiles warm
 #                           (about 190 MB of disk per group)
 #   SPEC_GROUP_CACHE_DIR    root of those caches (default: .crystal-cache/spec-groups-cache)
+#   SPEC_GROUP_LEFTOVER_LINES  temp-folder entries to list when a group leaves some (default: 20)
 #   SPEC_GROUP_LINK_FLAGS   passed as --link-flags (default on Linux: -Wl,--no-export-dynamic,
 #                           so GNU ld does not overflow the symbol version table; see below)
+#
+# Every group runs with TMPDIR set to a fresh, empty folder, so Dir.tempdir in a
+# spec points there. A group that leaves anything in it fails with the names of
+# what it left, and the folder is removed (Seth's rule of 2026-12-10: Grant's
+# tests delete everything they create). Remove scratch with
+# Spec.after_suite { FileUtils.rm_rf(folder) } in the file that makes it.
 #
 # Incremental compilation keeps only the last program it compiled, so a cache
 # shared by every group mostly saves parse and macro work (measured on
@@ -110,7 +117,7 @@ while [ $# -gt 0 ]; do
         echo "--shard takes k/n with 1 <= k <= n, not $shard" >&2; exit 2
       fi
       ;;
-    -h|--help) sed -n '2,56p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,63p' "$0"; exit 0 ;;
     *) adapters+=("$1") ;;
   esac
   shift
@@ -205,6 +212,10 @@ fi
 
 mkdir -p "$log_dir"
 
+# The parent of every group's own temp folder; removed when the script exits.
+temp_root="$(mktemp -d "${TMPDIR:-/tmp}/grant-spec-groups.XXXXXX")"
+trap 'rm -rf "$temp_root"' EXIT
+
 # Largest resident set (KB) of a process and all of its descendants.
 tree_rss_kb() {
   local pids=("$1") total=0 child pid rss
@@ -224,10 +235,11 @@ kill_tree() {
   kill "$1" 2>/dev/null
 }
 
-# Runs one group; sets $status, $summary, $peak_gb, $elapsed, $over_limit and $group_log.
+# Runs one group; sets $status, $summary, $peak_gb, $elapsed, $over_limit, $group_log
+# and $leftovers (what the group left in its temp folder, one entry per line).
 run_group() {
   local adapter="$1" label="$2" files="$3" log cache runner rss_kb peak_kb=0 started=$SECONDS
-  local slug
+  local slug group_temp
   slug="$(echo "$label" | tr '/#.' '___')"
   log="$log_dir/${adapter}_$slug.log"
   group_log="$log"
@@ -235,9 +247,11 @@ run_group() {
   [ "$cache_mode" = "per-group" ] && cache="$cache_root/$adapter/$slug"
   mkdir -p "$cache"
   over_limit=false
+  leftovers=""
+  group_temp="$(mktemp -d "$temp_root/group.XXXXXX")"
 
   # shellcheck disable=SC2086 # spec paths contain no spaces
-  CURRENT_ADAPTER="$adapter" CRYSTAL_CACHE_DIR="$cache" \
+  CURRENT_ADAPTER="$adapter" CRYSTAL_CACHE_DIR="$cache" TMPDIR="$group_temp" \
     "$crystal_bin" spec ${spec_flags[@]+"${spec_flags[@]}"} $files > "$log" 2>&1 &
   runner=$!
   while kill -0 "$runner" 2>/dev/null; do
@@ -252,6 +266,12 @@ run_group() {
   done
   wait "$runner" 2>/dev/null
   status=$?
+  # A group killed over the memory limit is retried or failed for that; what it
+  # left is not counted against it.
+  if ! $over_limit; then
+    leftovers="$(cd "$group_temp" && ls -A)"
+  fi
+  rm -rf "$group_temp"
 
   summary=$(grep -E '^[0-9]+ examples,' "$log" | tail -1)
   [ -z "$summary" ] && summary="no summary (see $log)"
@@ -287,13 +307,22 @@ for adapter in "${adapters[@]}"; do
       summary="killed: over ${SPEC_GROUP_MAX_RSS_GB:-10} GB"
       status=1
     fi
+    spec_status=$status
+    if [ -n "$leftovers" ]; then
+      status=1
+      summary="$summary; left $(printf '%s\n' "$leftovers" | wc -l | tr -d ' ') in the temp folder"
+    fi
     printf '%-7s %-40s %-52s %5sGB %4ss\n' "$adapter" "$label" "$summary" "$peak_gb" "$elapsed"
+    if [ -n "$leftovers" ]; then
+      echo "    left in the temp folder (remove it in Spec.after_suite):"
+      printf '%s\n' "$leftovers" | head -n "${SPEC_GROUP_LEFTOVER_LINES:-20}" | sed 's/^/      /'
+    fi
     if [ "$status" -ne 0 ]; then
       failed+=("$adapter $label")
       # Show why: the spec failures, or the end of the log when it never ran.
       if grep -q '^Failures:' "$group_log"; then
         sed -n '/^Failures:/,$p' "$group_log" | head -n "${SPEC_GROUP_FAILURE_LINES:-200}" | sed 's/^/    /'
-      else
+      elif [ "$spec_status" -ne 0 ]; then
         tail -n 40 "$group_log" | sed 's/^/    /'
       fi
     fi
