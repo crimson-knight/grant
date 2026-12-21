@@ -45,6 +45,10 @@ module Grant::SQLiteEngine::Query
     # from (UPDATE, DELETE): its slot is captured while compiling.
     property capture_name : String? = nil
     getter captured_slot : Int32? = nil
+    # Whether `x IN (SELECT column FROM table)` looks each value up in the
+    # table's index as it is then, where C does (`LiveInProbe`): the write
+    # changes the table between two evaluations.
+    property? probes_live_in = false
 
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
       if reference.schema.nil? && (tables = @pseudo_tables) && (pseudo = tables[reference.name.value.downcase]?) &&
@@ -146,9 +150,11 @@ module Grant::SQLiteEngine::Query
     # functions as OP_PureFunc. *with_clause* is the WITH of the statement
     # the expressions belong to. *returning* marks a RETURNING list, whose
     # subqueries over the table written run again for each row.
+    # *probes_live_in* is for expressions evaluated between the writes of
+    # one statement.
     def initialize(@session : Session, columns : Array(SQL::ResultColumn), @list_of_pseudo_tables : Array(PseudoTable),
                    where : SQL::Expression? = nil, @deterministic_context : String? = nil,
-                   with_clause : SQL::WithClause? = nil, returning : Bool = false)
+                   with_clause : SQL::WithClause? = nil, returning : Bool = false, probes_live_in : Bool = false)
       items = @list_of_pseudo_tables.map_with_index do |pseudo, index|
         join = index == 0 ? nil : SQL::JoinOperator.new(true, [] of String)
         SQL::FromItem.new(join, SQL::TableReference.new(nil, SQL::Name.bare(pseudo.name), nil, nil, false), nil, nil)
@@ -160,6 +166,7 @@ module Grant::SQLiteEngine::Query
         [] of SQL::OrderingTerm, nil)
       compiler = Compiler.new(@session)
       @list_of_pseudo_tables.each { |pseudo| compiler.pseudo_tables[pseudo.name.downcase] = pseudo }
+      compiler.probes_live_in = probes_live_in
       compiler.returning_table = @list_of_pseudo_tables.first?.try(&.table) if returning
       @compiled = compiler.compile(statement)
       @list_of_column_names = @compiled.list_of_column_names
@@ -185,7 +192,6 @@ module Grant::SQLiteEngine::Query
 
     # `evaluate` in *frame*, from `frame_for_run`.
     def evaluate_in(frame : Frame) : Array(Value)?
-      frame.start_row
       producer = @compiled.producer
       context = @deterministic_context
       unless context

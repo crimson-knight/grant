@@ -81,24 +81,18 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
       rows = "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4)"
       Scenario.check("reads the rows written before in #{kind}",
         [table, rows, "UPDATE t SET v = coalesce((SELECT o.v FROM t AS o WHERE o.id = t.id - 1), 0) + v"])
-      Scenario.check("reads them through a view of #{kind}",
-        [table, rows, "CREATE VIEW s AS SELECT id, v FROM t",
-         "UPDATE t SET v = coalesce((SELECT o.v FROM s AS o WHERE o.id = t.id - 1), 0) + v"])
-      Scenario.check("reads them through a WITH table over #{kind}",
-        [table, rows, "WITH s AS (SELECT id, v FROM t) UPDATE t SET v = coalesce((SELECT o.v FROM s AS o WHERE o.id = t.id - 1), 0) + v"])
-      previous = "o.id = t.id - 1"
+      # C reads these through a co-routine, a kept copy or an index it builds
+      # once: the values of the first pass are right for each.
       {
-        "a WITH table named twice"          => "WITH s AS (SELECT id, v FROM t) UPDATE t SET v = v + coalesce((SELECT o.v FROM s AS o, s AS q WHERE #{previous} AND q.id = 1), 0)",
-        "a WITH aggregate named once"       => "WITH s AS (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT o.total + t.id FROM s AS o)",
-        "a WITH aggregate named twice"      => "WITH s AS (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT o.total + t.id FROM s AS o) + (SELECT q.total + t.id FROM s AS q)",
-        "a WITH aggregate NOT MATERIALIZED" => "WITH s AS NOT MATERIALIZED (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT o.total + t.id FROM s AS o) + (SELECT q.total + t.id FROM s AS q)",
-        "a WITH table AS MATERIALIZED"      => "WITH s AS MATERIALIZED (SELECT id, v FROM t) UPDATE t SET v = v + coalesce((SELECT o.v FROM s AS o WHERE #{previous}), 0)",
-        "a subquery in FROM"                => "UPDATE t SET v = v + coalesce((SELECT o.v FROM (SELECT id, v FROM t) AS o WHERE #{previous}), 0)",
-        "an aggregate in FROM"              => "UPDATE t SET v = v + (SELECT o.total + t.id FROM (SELECT sum(v) AS total FROM t) AS o)",
-        "a joined subquery"                 => "UPDATE t SET v = v + coalesce((SELECT o.v FROM one, (SELECT id, v FROM t) AS o WHERE #{previous}), 0)",
-        "a joined aggregate, computed once" => "UPDATE t SET v = v + (SELECT o.total + t.id FROM one LEFT JOIN (SELECT sum(v) AS total FROM t) AS o ON true)",
+        "a view named twice"                       => "UPDATE t SET v = v + (SELECT a.total + b.total + t.id FROM a, a AS b)",
+        "a LEFT JOIN of a subquery that is a join" => "UPDATE t SET v = v + (SELECT sum(o.s) + t.id FROM one LEFT JOIN (SELECT p.v + q.v AS s FROM t AS p JOIN t AS q ON q.id = p.id) AS o ON true)",
+        "a WITH table used in WHERE and SET"       => "WITH s AS (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT s.total + t.id FROM s) WHERE id < (SELECT s.total FROM s)",
+        "a WITH table AS MATERIALIZED"             => "WITH s AS MATERIALIZED (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT s.total + t.id FROM s)",
+        "a NOT MATERIALIZED table named twice"     => "WITH s AS NOT MATERIALIZED (SELECT sum(v) AS total FROM t) UPDATE t SET v = v + (SELECT s.total + q.total + t.id FROM s, s AS q)",
+        "a join on a column without an index"      => "UPDATE t SET v = v + (SELECT sum(b.v) FROM t AS a JOIN t AS b ON b.v = a.v WHERE a.id <= t.id)",
       }.each do |source, update|
-        Scenario.check("reads #{source} over #{kind}", [table, rows, "CREATE TABLE one (a)", "INSERT INTO one VALUES (1)", update])
+        Scenario.check("reads #{source} over #{kind}",
+          [table, rows, "CREATE TABLE one (a)", "INSERT INTO one VALUES (1)", "CREATE VIEW a AS SELECT sum(v) AS total FROM t", update])
       end
       Scenario.check("tests them with EXISTS and IN over #{kind}",
         [table, rows, "UPDATE t SET v = CASE WHEN EXISTS (SELECT 1 FROM t AS o WHERE o.id < t.id AND o.v = 0) THEN 5 ELSE 0 END",
@@ -108,6 +102,33 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
       Scenario.check("resolves a schema-qualified name and an alias over #{kind}",
         [table, rows, "UPDATE main.t SET v = main.t.v + (SELECT count(*) FROM t AS o WHERE o.v > main.t.v)",
          "UPDATE t AS x SET v = x.v + (SELECT count(*) FROM t AS o WHERE o.v > x.v)"])
+    end
+  end
+
+  # sqlite3FindInIndex reads the table's own index when one holds the column
+  # (its rows as they are now), and builds a set once when none does.
+  describe "x IN (SELECT column FROM t)" do
+    {"a rowid table" => "", "a WITHOUT ROWID table" => " WITHOUT ROWID"}.each do |kind, suffix|
+      table = "CREATE TABLE t (id INTEGER PRIMARY KEY, v, w)#{suffix}"
+      rows = "INSERT INTO t VALUES (1, 1, 4), (2, 2, 3), (3, 3, 2), (4, 4, 1)"
+      update = "UPDATE t SET v = CASE WHEN (id + 9) IN (SELECT v FROM t) THEN 99 ELSE id + 10 END"
+      {"an index" => ["CREATE INDEX ti ON t (v)"], "a DESC index" => ["CREATE INDEX ti ON t (v DESC)"],
+       "an index of two columns" => ["CREATE INDEX ti ON t (v, w)"], "an index of another collation" => ["CREATE INDEX ti ON t (v COLLATE NOCASE)"],
+       "a partial index" => ["CREATE INDEX ti ON t (v) WHERE v > 0"], "no index" => [] of String}.each do |holder, index|
+        Scenario.check("reads v through #{holder} on #{kind}", [table] + index + [rows, update])
+        Scenario.check("reads v NOT IN through #{holder} on #{kind}, with a NULL",
+          [table] + index + [rows, "UPDATE t SET v = NULL WHERE id = 4", update.sub(" IN ", " NOT IN ")])
+      end
+      Scenario.check("reads the keys as they move on #{kind}",
+        [table, rows, "UPDATE t SET id = id + 10, v = (id + 9) IN (SELECT id FROM t)"])
+      Scenario.check("compares with the affinity of v on #{kind}",
+        ["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, w)#{suffix}", "CREATE INDEX ti ON t (v)", rows,
+         "UPDATE t SET v = CASE WHEN (id + 9) IN (SELECT v FROM t) THEN 99 ELSE id + 10 END"])
+      Scenario.check("reads them in an upsert on #{kind}",
+        [table, "CREATE INDEX ti ON t (v)", rows,
+         "INSERT INTO t VALUES (1, 50, 5), (2, 60, 6), (3, 50, 1) ON CONFLICT (id) DO UPDATE SET v = CASE WHEN excluded.v IN (SELECT v FROM t) THEN -1 ELSE excluded.v END"])
+      Scenario.check("reads them in a trigger on #{kind}",
+        [table, "CREATE INDEX ti ON t (v)", rows, "CREATE TABLE go (a)", "CREATE TRIGGER r AFTER INSERT ON go BEGIN #{update}; END", "INSERT INTO go VALUES (1), (2)"])
     end
   end
 

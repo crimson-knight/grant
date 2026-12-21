@@ -165,6 +165,7 @@ module Grant::SQLiteEngine::Query
       case expression
       when SQL::Literal         then compile_literal(expression, negative: false)
       when SQL::Parameter       then ParameterExpr.new(expression.number)
+      when SQL::HeldValue       then expression.held
       when SQL::ColumnReference then resolve_column(expression, context)
       when SQL::UnaryOperation  then compile_unary(expression, context)
       when SQL::BinaryOperation then compile_binary(expression, context)
@@ -631,7 +632,26 @@ module Grant::SQLiteEngine::Query
       end
       descending = operands.size == 1 && descending_index_for_in?(query, plan, operands[0], context)
       InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
-        nulls_from_first_entry_only: descending)
+        nulls_from_first_entry_only: descending, live_probe: live_in_probe(query, plan, operands, collations, context))
+    end
+
+    # The probe of the table b-tree or index sqlite3FindInIndex opens for
+    # `x IN (SELECT column FROM table)`, or nil when C builds a set.
+    private def live_in_probe(query : SQL::SelectStatement, plan : QueryPlan, operands : Array(Expr), collations : Array(Collation),
+                              context : QueryContext) : LiveInProbe?
+      return unless probes_live_in? && operands.size == 1 && (table = table_read_by_in(query, plan, context))
+      column = plan.list_of_first_core_columns[0]?
+      return unless column.is_a?(RowidExpr) || (column.is_a?(ColumnExpr) && index_order_for_in(table, column, operands[0]))
+      core = query.cores[0].as?(SQL::SelectClause)
+      return unless core && (result = core.columns[0]?).is_a?(SQL::ExpressionColumn)
+      held = HeldValueExpr.new(operands[0].affinity)
+      value = SQL::Collate.new(SQL::HeldValue.new(held), SQL::Name.bare(collations[0].to_s))
+      where = SQL::BinaryOperation.new(SQL::BinaryOperator::Equal, result.expression, value)
+      one = SQL::ExpressionColumn.new(SQL::Literal.new(SQL::LiteralKind::Integer, "1"), nil)
+      probe = SQL::SelectClause.new(SQL::DistinctMode::None, [one] of SQL::ResultColumn, core.from, where, [] of SQL::Expression, nil,
+        [] of SQL::WindowDefinition)
+      statement = SQL::SelectStatement.new(nil, [probe] of SQL::SelectCore, [] of SQL::CompoundOperator, [] of SQL::OrderingTerm, nil)
+      LiveInProbe.new(compile_query(statement, context, context.ctes).producer, held)
     end
 
     # sqlite3FindInIndex: `x IN (SELECT col FROM table)` (one table, no
@@ -643,34 +663,47 @@ module Grant::SQLiteEngine::Query
     # every value is NULL. True when SQLite would read such an index.
     private def descending_index_for_in?(query : SQL::SelectStatement, plan : QueryPlan, left : Expr,
                                          context : QueryContext) : Bool
-      return false unless query.with_clause.nil? && query.cores.size == 1 && query.limit.nil? && plan.outer_slots.empty?
-      core = query.cores[0]
-      return false unless core.is_a?(SQL::SelectClause)
-      return false if core.distinct.distinct? || core.where || !core.group_by.empty? || core.having
-      return false if core.columns.any? { |column| !column.is_a?(SQL::ExpressionColumn) || contains_aggregate?(column.expression) }
-      from = core.from
-      return false unless from && from.items.size == 1
-      source = from.items[0].source
-      return false unless source.is_a?(SQL::TableReference)
-      return false if context.ctes.try(&.find(source.name.value))
-      table = @session.table(source.name.value)
-      return false unless table
+      table = table_read_by_in(query, plan, context)
       column = plan.list_of_first_core_columns[0]?
-      return false unless column.is_a?(ColumnExpr)
+      return false unless table && column.is_a?(ColumnExpr)
+      return false if table.definition.list_of_columns[column.column]?.try(&.not_null?)
+      index_order_for_in(table, column, left).try(&.descending?) || false
+    end
+
+    # isCandidateForInOpt: the one table *query* reads as it is.
+    private def table_read_by_in(query : SQL::SelectStatement, plan : QueryPlan, context : QueryContext) : TableInfo?
+      return unless query.with_clause.nil? && query.cores.size == 1 && query.limit.nil? && plan.outer_slots.empty?
+      core = query.cores[0]
+      return unless core.is_a?(SQL::SelectClause)
+      return if core.distinct.distinct? || core.where || !core.group_by.empty? || core.having
+      return if core.columns.any? { |column| !column.is_a?(SQL::ExpressionColumn) || contains_aggregate?(column.expression) }
+      from = core.from
+      return unless from && from.items.size == 1
+      source = from.items[0].source
+      return unless source.is_a?(SQL::TableReference)
+      return if context.ctes.try(&.find(source.name.value))
+      @session.table(source.name.value, source.schema.try(&.value))
+    end
+
+    # The direction of the index sqlite3FindInIndex reads *column* through, or
+    # nil when no index holds it with the comparison's affinity and collation.
+    private def index_order_for_in(table : TableInfo, column : ColumnExpr, left : Expr) : InIndexOrder?
       position = column.column
-      return false if table.definition.list_of_columns[position]?.try(&.not_null?)
       index_affinity = table.list_of_affinities[position]
       comparison = ValueSemantics.comparison_affinity(left.affinity, index_affinity)
-      return false if comparison >= ExpressionAffinity::Numeric && !index_affinity.numeric?
+      return if comparison >= ExpressionAffinity::Numeric && !index_affinity.numeric?
       required = Query.binary_collation(left, column)
       table.list_of_indexes.reverse_each do |layout|
         next if layout.needs_evaluation?
         next unless layout.list_of_key_positions.first? == position
         key = layout.comparator.list_of_key_columns.first?
         next unless key && key.collation == required
-        return key.descending
+        return key.descending ? InIndexOrder::Descending : InIndexOrder::Ascending
       end
-      false
+      # The PRIMARY KEY of a WITHOUT ROWID table is the oldest index.
+      return unless table.without_rowid?
+      name = table.definition.list_of_primary_key_columns.first?
+      InIndexOrder::Ascending if name && table.column_index(name) == position && table.list_of_collations[position] == required
     end
 
     # Compiles a subquery inside an expression of *context*. Returns the

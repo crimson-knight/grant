@@ -169,7 +169,7 @@ module Grant::SQLiteEngine::Query
       columns = RowProgram.columns(@assignments.list_of_expressions)
       if computes_values_when_written?
         current = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info, outermost_only: true)
-        @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause)
+        @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause, probes_live_in: true)
         columns = [] of SQL::ResultColumn
       end
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,
@@ -299,11 +299,13 @@ module Grant::SQLiteEngine::Query
     # reading them again, unless an earlier row can change what they read:
     # through a trigger or a foreign key action, through a subquery or a
     # failing function of the SET list, or by moving to the key of a row
-    # that is still to be written.
+    # that is still to be written. A subquery whose reading order in C is not
+    # worked out (`SetListReads`) keeps the scan's values.
     private def computes_values_when_written? : Bool
       return false if @statement.from
-      !@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session) ||
-        @assignments.depends_on_earlier_writes? || takes_a_later_key?
+      return true if !@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session)
+      reads = SetListReads.of(@session, @table, @statement)
+      reads.live? || (reads.settled? && takes_a_later_key?)
     end
 
     # Whether a row can take the key of a later one: the key is assigned,

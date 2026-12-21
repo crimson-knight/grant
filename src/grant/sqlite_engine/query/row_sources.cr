@@ -574,30 +574,18 @@ module Grant::SQLiteEngine::Query
     @exhausted = false
     @computed_for : Frame? = nil
     @computed_run = 0
-    @computed_row = 0_u32
     @position = 0
 
-    # Unless *reading* is Kept, C reads the subquery's tables each time the
-    # query around it runs, so rows written since the last time count.
-    # *common_table* is the WITH table it reads, which C can still keep.
-    def initialize(@slot : Int32, @producer : Producer, @correlated : Bool,
-                   @reading : FromSubqueryReading = FromSubqueryReading::Kept, @common_table : CteDefinition? = nil)
-    end
-
-    private def stale?(frame : Frame) : Bool
-      return false if @reading.kept? || @computed_row == frame.row_number
-      common_table = @common_table
-      common_table.nil? || !common_table.kept_once?(@reading)
+    def initialize(@slot : Int32, @producer : Producer, @correlated : Bool)
     end
 
     def open(frame : Frame) : Nil
-      if @correlated || !frame.same_run?(@computed_for, @computed_run) || stale?(frame)
+      if @correlated || !frame.same_run?(@computed_for, @computed_run)
         @rows = [] of Array(Value)
         @exhausted = false
         @producer.open(frame)
         @computed_for = frame
         @computed_run = frame.run_number
-        @computed_row = frame.row_number
       end
       @position = 0
     end

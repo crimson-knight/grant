@@ -30,6 +30,14 @@ module Grant::SQLiteEngine::Query
       reader.list_of_terms
     end
 
+    # Whether *query*, in a write of *table* under *table_name*, names the
+    # row being written. A query over anything but plain tables counts as
+    # naming it.
+    def self.query_reads_row?(session : Session, table : WriteTable, table_name : String, query : SQL::SelectStatement,
+                              with_clause : SQL::WithClause?) : Bool
+      Reader.new(session, table, table_name, nil, with_clause).query_reads_row?(query)
+    end
+
     # Whether *value* is a column of NEW or OLD.
     def self.trigger_row?(value : SQL::ColumnReference) : Bool
       qualifier = value.table
@@ -40,7 +48,7 @@ module Grant::SQLiteEngine::Query
     # Reads the terms out of one WHERE.
     private class Reader
       # A table a subquery reads, under the name its columns go by there.
-      private record InnerTable, name : String, table_info : TableInfo
+      record InnerTable, name : String, table_info : TableInfo
 
       getter list_of_terms = [] of UniqueKeyTerm
 
@@ -142,7 +150,7 @@ module Grant::SQLiteEngine::Query
 
       # A subquery over anything but plain tables counts as reading the row,
       # which gives the write a journal it may do without.
-      private def query_reads_row?(query : SQL::SelectStatement, list_of_inner : Array(InnerTable)) : Bool
+      def query_reads_row?(query : SQL::SelectStatement, list_of_inner : Array(InnerTable) = [] of InnerTable) : Bool
         return true if query.with_clause
         query.cores.any? do |core|
           case core

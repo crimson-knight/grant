@@ -120,25 +120,6 @@ module Grant::SQLiteEngine::Query
       end
       new(positions, expressions)
     end
-
-    # Whether it matters when a value is computed, whatever the row holds: a
-    # subquery can read rows the statement wrote before, and a function call
-    # can fail, which C notices only once it has written the rows before.
-    def depends_on_earlier_writes? : Bool
-      @list_of_expressions.any? { |expression| queries_or_calls?(expression) }
-    end
-
-    private def queries_or_calls?(expression : SQL::Expression) : Bool
-      case expression
-      when SQL::ScalarSubquery, SQL::Exists, SQL::InSelect, SQL::InTable, SQL::FunctionCall, SQL::LikeOperation
-        true
-      when SQL::BinaryOperation
-        return true if expression.operator.extract? || expression.operator.extract_text?
-        queries_or_calls?(expression.left) || queries_or_calls?(expression.right)
-      else
-        ParameterScan::Walker.children(expression).any? { |child| queries_or_calls?(child) }
-      end
-    end
   end
 
   # The ON CONFLICT clauses of an INSERT, matched to the table's
@@ -287,7 +268,7 @@ module Grant::SQLiteEngine::Query
         excluded = PseudoTable.new("excluded", table.table_info, outermost_only: true)
         excluded.qualified_only = true
         run.session.with_trigger_scope(@trigger_scope) do
-          RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where)
+          RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where, probes_live_in: true)
         end
       end
     end

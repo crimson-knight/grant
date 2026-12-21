@@ -120,11 +120,48 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # The direction of the index an IN reads its values through.
+  enum InIndexOrder : UInt8
+    Ascending
+    Descending
+  end
+
+  # A value set before each run of the query that compares with it.
+  class HeldValueExpr < Expr
+    setter value : Value = nil
+
+    def initialize(@value_affinity : ExpressionAffinity)
+    end
+
+    def evaluate(frame : Frame) : Value
+      @value
+    end
+
+    def affinity : ExpressionAffinity
+      @value_affinity
+    end
+  end
+
+  # Looks one value up in the table or index an IN reads, as it is now
+  # (IN_INDEX_ROWID, IN_INDEX_INDEX_ASC and _DESC of sqlite3FindInIndex).
+  class LiveInProbe
+    def initialize(@producer : Producer, @held : HeldValueExpr)
+    end
+
+    def holds?(value : Value, frame : Frame) : Bool
+      @held.value = value
+      @producer.open(frame)
+      !@producer.next_row(frame).nil?
+    end
+  end
+
   # `x IN (SELECT ...)` and `(x, y) IN (SELECT ...)`. The subquery's rows
   # form a set, each column converted with the affinity
   # sqlite3CompareAffinity gives it against the left operand and compared
   # with sqlite3BinaryCompareCollSeq's collation; the left values get the
-  # same affinity.
+  # same affinity. With *live_probe* a value is looked up in the table's own
+  # index each time; whether the set holds a NULL is still read once
+  # (sqlite3SetHasNullFlag).
   class InSelectExpr < SubqueryExpr
     @keys = Set(Array(EqualityKey)).new
     @rows = [] of Array(Value)
@@ -133,7 +170,7 @@ module Grant::SQLiteEngine::Query
 
     def initialize(producer : Producer, outer_slots : Set(Int32), @list_of_operands : Array(Expr),
                    @list_of_affinities : Array(ExpressionAffinity), @list_of_collations : Array(Collation), @negated : Bool,
-                   @nulls_from_first_entry_only : Bool = false)
+                   @nulls_from_first_entry_only : Bool = false, @live_probe : LiveInProbe? = nil)
       super(producer, outer_slots)
       mark_collate_from(@list_of_operands)
     end
@@ -144,14 +181,18 @@ module Grant::SQLiteEngine::Query
       values = @list_of_operands.map_with_index do |operand, index|
         ValueSemantics.apply_record_affinity(operand.evaluate(frame), @list_of_affinities[index])
       end
-      found = values.size == 1 ? single(values[0]) : vector(values)
+      found = values.size == 1 ? single(values[0], frame) : vector(values)
       return if found.nil?
       found == @negated ? 0_i64 : 1_i64
     end
 
-    private def single(value : Value) : Bool?
+    private def single(value : Value, frame : Frame) : Bool?
       return if value.nil?
-      return true if @keys.includes?([ValueSemantics.equality_key(value, @list_of_collations[0])])
+      if probe = @live_probe
+        return true if probe.holds?(value, frame)
+      elsif @keys.includes?([ValueSemantics.equality_key(value, @list_of_collations[0])])
+        return true
+      end
       @has_null_row ? nil : false
     end
 
@@ -209,4 +250,9 @@ module Grant::SQLiteEngine::Query
       @list_of_operands
     end
   end
+end
+
+module Grant::SQLiteEngine::SQL
+  # A value the engine puts into a statement it builds for itself.
+  define_node HeldValue, Expression, held : Query::HeldValueExpr
 end
