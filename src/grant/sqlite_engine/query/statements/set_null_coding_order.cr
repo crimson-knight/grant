@@ -249,7 +249,6 @@ module Grant::SQLiteEngine::Query
       return unless order
       on_update = !list_of_changed.nil?
       referencing(table, list_of_changed).each do |child, rule, lookup|
-        next if list_of_changed && !touches?(lookup.list_of_parent_positions, list_of_changed, table)
         action = on_update ? rule.on_update : rule.on_delete
         next unless action_program?(action)
         site = WriteRun.action_site(rule, on_update)

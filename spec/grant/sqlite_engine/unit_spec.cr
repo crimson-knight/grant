@@ -107,6 +107,26 @@ describe Grant::SQLiteEngine::TableDefinition do
       end
     end
   end
+
+  describe "#integer_primary_key_candidate" do
+    it "finds the INTEGER PRIMARY KEY of a WITHOUT ROWID table, which has no rowid alias" do
+      Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(x, id INTEGER PRIMARY KEY) WITHOUT ROWID").integer_primary_key_candidate.should eq(1)
+    end
+
+    context "at the boundary: a table constraint with DESC" do
+      it "finds the column" do
+        Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(id INTEGER, x, PRIMARY KEY(id DESC)) WITHOUT ROWID").integer_primary_key_candidate.should eq(0)
+      end
+    end
+
+    context "just past the boundary: DESC on the column, another type, or a second key column" do
+      it "finds none" do
+        ["t(id INTEGER PRIMARY KEY DESC, x)", "t(id INT PRIMARY KEY, x)", "t(id INTEGER, x, PRIMARY KEY(id, x))"].each do |table|
+          Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE #{table} WITHOUT ROWID").integer_primary_key_candidate.should_not be_a(Int32)
+        end
+      end
+    end
+  end
 end
 
 describe Grant::SQLiteEngine::IndexDefinition do
