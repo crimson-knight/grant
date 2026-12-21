@@ -490,7 +490,7 @@ module Grant::SQLiteEngine::Query
           while inner.is_a?(CollateExpr) || inner.is_a?(PassThroughExpr)
             inner = inner.children.first
           end
-          name = inner.column_name? if inner.is_a?(ColumnExpr) || inner.is_a?(RowidExpr)
+          name = inner.column_name? if inner.is_a?(ColumnExpr) || inner.is_a?(RowidExpr) || inner.is_a?(ExcludedColumnExpr)
           name || @list_of_names[index]
         end
       end
@@ -816,13 +816,16 @@ module Grant::SQLiteEngine::Query
       result_columns << nil
     end
 
+    # collar: none, only the compiler's name resolution calls it; excluded_row_spec.cr covers it through #evaluate
     protected def column_expression(entry : FromEntry, index : Int32) : Expr
       column = entry.list_of_columns[index]
       entry.column_use.mark(index)
-      ColumnExpr.new(entry.slot, index, column.affinity, column.collation, column.name,
+      expression = ColumnExpr.new(entry.slot, index, column.affinity, column.collation, column.name,
         realify: column.realify && column.affinity.real?)
+      entry.excluded_row? ? ExcludedColumnExpr.new(expression, entry.slot) : expression
     end
 
+    # collar: none, only the compiler's name resolution calls it; excluded_row_spec.cr covers it through #evaluate
     protected def rowid_expression(entry : FromEntry) : Expr
       if rowid_column = entry.rowid_column
         return column_expression(entry, rowid_column)
@@ -832,7 +835,8 @@ module Grant::SQLiteEngine::Query
       if table && (alias_index = table.rowid_alias)
         name = table.list_of_column_names[alias_index]
       end
-      RowidExpr.new(entry.slot, name)
+      expression = RowidExpr.new(entry.slot, name)
+      entry.excluded_row? ? ExcludedColumnExpr.new(expression, entry.slot) : expression
     end
 
     # The shape countOfViewOptimization rewrites: `SELECT count(*) FROM

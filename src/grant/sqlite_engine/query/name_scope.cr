@@ -17,6 +17,9 @@ module Grant::SQLiteEngine::Query
     # Nil until a column is merged.
     @merged_columns : Set(Int32)? = nil
     property? right_of_left_join = false
+    # The row an upsert refused: only `excluded.x` names it, and its values
+    # carry no affinity or collation (`ExcludedColumnExpr`).
+    property? excluded_row = false
     # Index hint: the INDEXED BY name, or NOT INDEXED.
     property indexed_by : String? = nil
     property? not_indexed = false

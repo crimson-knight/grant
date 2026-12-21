@@ -276,8 +276,9 @@ module Grant::SQLiteEngine::Query
       @program ||= begin
         assignments = @assignments || raise Error.new("DO NOTHING has no assignments")
         existing = PseudoTable.new(@target_name, table.table_info, outermost_only: true)
-        excluded = PseudoTable.new("excluded", table.table_info, outermost_only: true)
-        excluded.qualified_only = true
+        # Its own name here, since the target can be named `excluded` too.
+        excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
+        excluded.excluded_row = true
         run.session.with_trigger_scope(@trigger_scope) do
           RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where)
         end

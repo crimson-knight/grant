@@ -351,7 +351,7 @@ module Grant::SQLiteEngine::Query
 
     private def mark_correlated(context : QueryContext, owner : QueryContext, found : Expr) : Nil
       return if context.same?(owner)
-      slot = found.as?(ColumnExpr).try(&.slot) || found.as?(RowidExpr).try(&.slot)
+      slot = found.slot if found.is_a?(ColumnExpr) || found.is_a?(RowidExpr) || found.is_a?(ExcludedColumnExpr)
       return unless slot
       current = context
       while current && !current.same?(owner)
@@ -384,6 +384,10 @@ module Grant::SQLiteEngine::Query
         next unless candidate_entry?(entry, table_name, schema_database)
         if index = entry.column_index(column_name)
           next if table_name.nil? && entry.merged_column?(index)
+          # A target that is itself named `excluded` hides the refused row's
+          # columns, but not its rowid: lookupName settles on a FROM entry's
+          # rowid only after it has tried `excluded`.
+          next if match && entry.excluded_row?
           table = entry.table
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
@@ -398,6 +402,7 @@ module Grant::SQLiteEngine::Query
         with_rowid = nil
         context.list_of_entries.each do |entry|
           next unless candidate_entry?(entry, table_name, schema_database) && entry.has_rowid?
+          return rowid_expression(entry) if entry.excluded_row?
           raise SQLError.new("ambiguous column name: #{column_name}") if with_rowid
           with_rowid = entry
         end
@@ -407,8 +412,10 @@ module Grant::SQLiteEngine::Query
     end
 
     # Whether *entry* is one *table_name* (and *schema_database*) can name:
-    # any entry when the column reference names no table.
+    # any entry when the column reference names no table. C finds `excluded`
+    # after the FROM entries, by that name alone.
     private def candidate_entry?(entry : FromEntry, table_name : String?, schema_database : Database?) : Bool
+      return false if entry.excluded_row? && (table_name.nil? || schema_database)
       return false if schema_database && !schema_database.same?(entry.database)
       table_name.nil? || entry.match_name.compare(table_name, case_insensitive: true) == 0
     end

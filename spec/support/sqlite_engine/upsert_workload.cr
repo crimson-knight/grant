@@ -1,0 +1,173 @@
+require "./replace_differential"
+
+# Generates workloads whose upserts read the refused row through `excluded`,
+# for `ReplaceDifferential.run`: a rowid, STRICT or WITHOUT ROWID table with
+# keys of one or two columns, column types, collations, DEFAULTs, CHECKs and
+# generated columns, and INSERTs of VALUES or a SELECT with up to three
+# ON CONFLICT clauses.
+#
+# Every key is drawn from a small range, so most rows conflict.
+#
+# Left out, because C and the engine differ there by design or in another
+# issue: `excluded.x IN (SELECT column)` and a VIRTUAL column beside a REAL
+# one (#390, both in upsert_excluded_differential_spec.cr), and the message of
+# a STRICT type error under a BEFORE INSERT trigger.
+class UpsertWorkload
+  # How the table holds its key.
+  enum Shape : UInt8
+    RowidAlias
+    HiddenRowid
+    WithoutRowid
+    TwoColumnKey
+  end
+
+  ROWID_NAMES = {"rowid", "_rowid_", "oid"}
+
+  # The workload of *seed*, the same on every machine.
+  def self.statements(seed : UInt64) : Array(String)
+    new(Random::PCG32.new(seed)).statements
+  end
+
+  @shape : Shape
+  @is_strict : Bool
+  @generated : String?
+
+  def initialize(@random : Random::PCG32)
+    @shape = Shape.values.sample(@random)
+    @is_strict = @random.rand(5) == 0
+    @generated = @random.rand(3) == 0 ? ["VIRTUAL", "STORED"].sample(@random) : nil
+  end
+
+  def statements : Array(String)
+    list = [table, "CREATE TABLE u(x INTEGER PRIMARY KEY, y TEXT COLLATE NOCASE)", "CREATE TABLE log(x, y)"]
+    list << "INSERT INTO u VALUES (1, 'a'), (2, 'B'), (5, '5'), (9, NULL)"
+    list << "INSERT OR IGNORE INTO t(id, a, b, d) VALUES (1, 1, 'a', 1), (2, 2, 'B', 2), (3, 3, '3', 3), (6, 4, NULL, NULL)"
+    list << "CREATE TRIGGER t_update AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (old.id, new.o); END" if @random.rand(4) == 0
+    list << "CREATE TRIGGER t_insert BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (new.a, new.b); END" if !@is_strict && @random.rand(4) == 0
+    (3 + @random.rand(6)).times { list << insert }
+    list
+  end
+
+  private def table : String
+    key = case @shape
+          in .rowid_alias?  then "id INTEGER PRIMARY KEY"
+          in .hidden_rowid? then "id #{type("INTEGER")} UNIQUE"
+          in .without_rowid?, .two_column_key?
+            "id #{type("INTEGER")}"
+          end
+    columns = [key, "a #{type("INTEGER")} UNIQUE", "b #{type("TEXT")}#{[" COLLATE NOCASE", ""].sample(@random)}#{["", " DEFAULT 7"].sample(@random)}",
+               "d #{type("REAL")}#{["", " DEFAULT 4"].sample(@random)}", "o#{@is_strict ? " ANY" : ""}"]
+    if generated = @generated
+      expression = ["id + 100", "b || 'g'", "d"].sample(@random)
+      columns.insert(@random.rand(1..columns.size), "g #{type("REAL")} AS (#{expression}) #{generated}")
+    end
+    columns << "CHECK (b IS NOT 'refused')" if @random.rand(4) == 0
+    columns << "PRIMARY KEY (id)" if @shape.without_rowid?
+    columns << "PRIMARY KEY (id, d)" if @shape.two_column_key?
+    options = [] of String
+    options << "WITHOUT ROWID" if @shape.without_rowid? || @shape.two_column_key?
+    options << "STRICT" if @is_strict
+    "CREATE TABLE t(#{columns.join(", ")}) #{options.join(", ")}".strip
+  end
+
+  # A STRICT table takes a value of any type only in an ANY column.
+  private def type(preferred : String) : String
+    list = @is_strict ? ["ANY", preferred] : [preferred, preferred, "TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB", ""]
+    chosen = list.sample(@random)
+    return chosen unless chosen == "REAL" && @generated == "VIRTUAL"
+    @is_strict ? "ANY" : "NUMERIC"
+  end
+
+  private def value : String
+    ["1", "2", "3", "5", "'5'", "'b'", "'A'", "2.0", "2.5", "NULL", "9", "x'41'"].sample(@random)
+  end
+
+  private def key_value : String
+    @random.rand(6) == 0 ? "NULL" : (1 + @random.rand(8)).to_s
+  end
+
+  private def insert : String
+    has_an_alias = @random.rand(4) == 0
+    name = has_an_alias ? ["x", "excluded"].sample(@random) : "t"
+    names_rowid = @shape.hidden_rowid? && @random.rand(2) == 0
+    columns = [names_rowid ? ROWID_NAMES.sample(@random) : "id", "a", "b", "d"]
+    columns.delete_at(@random.rand(columns.size)) if @random.rand(2) == 0
+    String.build do |sql|
+      sql << "INSERT INTO t" << (has_an_alias ? " AS #{name}" : "") << "(" << columns.join(", ") << ") " << source(columns)
+      sql << clauses(name)
+      sql << " RETURNING *" if @random.rand(3) == 0
+    end
+  end
+
+  private def source(columns : Array(String)) : String
+    if @random.rand(3) == 0
+      # The WHERE keeps the parser from reading ON as a join's.
+      expressions = columns.map { |column| column == "b" ? "y" : ["x", key_value].sample(@random) }
+      return "SELECT #{expressions.join(", ")} FROM u WHERE true ORDER BY x"
+    end
+    rows = Array.new(1 + @random.rand(3)) do
+      "(#{columns.map { |column| column == "b" || column == "d" ? value : key_value }.join(", ")})"
+    end
+    "VALUES #{rows.join(", ")}"
+  end
+
+  private def clauses(name : String) : String
+    key = @shape.two_column_key? ? "id, d" : "id"
+    targets = ["(#{key})", "(a)"].shuffle(@random)
+    kept = targets.first(@random.rand(3))
+    kept << "" if kept.empty? || @random.rand(3) == 0
+    kept.join { |target| " ON CONFLICT#{target} DO UPDATE SET #{assignments(name)}#{filter(name)}" }
+  end
+
+  private def assignments(name : String) : String
+    list = ["o = #{expression(name)}"]
+    list << "b = #{expression(name)}" if @random.rand(3) == 0
+    list << "id = #{excluded_key}" if @random.rand(6) == 0
+    list << "(a, d) = (excluded.a, #{excluded})" if @random.rand(6) == 0
+    list.join(", ")
+  end
+
+  private def filter(name : String) : String
+    return "" unless @random.rand(3) == 0
+    " WHERE #{condition(name)}"
+  end
+
+  private def excluded_key : String
+    has_rowid = @shape.rowid_alias? || @shape.hidden_rowid?
+    has_rowid && @random.rand(2) == 0 ? "excluded.#{ROWID_NAMES.sample(@random)}" : "excluded.id"
+  end
+
+  private def excluded : String
+    names = ["a", "b", "d", "o"]
+    names << "g" if @generated
+    @random.rand(2) == 0 ? excluded_key : "excluded.#{names.sample(@random)}"
+  end
+
+  private def condition(name : String) : String
+    case @random.rand(8)
+    when 0 then "#{excluded} = '5'"
+    when 1 then "#{excluded} = #{name}.b"
+    when 2 then "#{excluded} IN (SELECT +y FROM u)"
+    when 3 then "#{excluded} IS NOT #{excluded}"
+    when 4 then "#{excluded} BETWEEN 1 AND '5'"
+    when 5 then "EXISTS (SELECT 1 FROM u WHERE x = #{excluded})"
+    when 6 then "'A' = #{excluded}"
+    else        "#{excluded} < #{name}.d"
+    end
+  end
+
+  private def expression(name : String) : String
+    case @random.rand(11)
+    when 0, 1 then excluded
+    when 2    then "typeof(#{excluded}) || ':' || quote(#{excluded})"
+    when 3    then "#{excluded} + #{name}.id"
+    when 4    then "(SELECT #{excluded})"
+    when 5    then "(SELECT count(*) || quote(max(id)) FROM t WHERE id <= #{excluded})"
+    when 6    then "(SELECT group_concat(quote(v)) FROM (SELECT #{excluded} AS v UNION SELECT y FROM u))"
+    when 7    then "CASE #{excluded} WHEN '5' THEN 'five' WHEN #{name}.id THEN 'key' ELSE #{excluded} END"
+    when 8    then "coalesce(#{excluded}, id, 'none')"
+    when 9    then "(SELECT y FROM u WHERE y = #{excluded} OR x = #{excluded} ORDER BY x LIMIT 1)"
+    else           "(#{condition(name)})"
+    end
+  end
+end

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- #390: on Grant's SQLite engine, `excluded` in an upsert's DO UPDATE now
+  holds the whole row that was refused, as in C SQLite 3.51.0. Previously
+  `excluded.<key>`, `excluded.rowid`, `excluded._rowid_` and `excluded.oid`
+  read the existing row's key, so `SET b = excluded.id` stored a wrong value
+  and `SET id = excluded.id` did nothing, with no error. As in C, a value read
+  through `excluded` now compares without its column's affinity or collation
+  (`excluded.name = 'abc'` ignores a NOCASE column), and after a conflict on
+  the rowid it is the value as given, before the column's affinity. An
+  unqualified `rowid` in DO UPDATE names the existing row instead of failing
+  as ambiguous. Upgrade note: rows an earlier version upserted with one of
+  these reads can hold the wrong value; `excluded.id` written there equals the
+  row's own key at that time.
+
 - #352: Grant's SQLite engine now checks a row's constraints in the order of
   C SQLite 3.51.0's sqlite3GenerateConstraintChecks. When REPLACE deletes a
   row and DELETE triggers or foreign key actions can run, the rowid and

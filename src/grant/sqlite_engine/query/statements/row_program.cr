@@ -7,9 +7,8 @@ module Grant::SQLiteEngine::Query
     getter table : TableInfo
     property rowid : Int64? = nil
     property row : Array(Value) = [] of Value
-    # Reached only by a qualified name (`excluded.x`), as C's upsert
-    # pseudo-table is.
-    property? qualified_only = false
+    # The row an upsert refused, which only `excluded.x` names.
+    property? excluded_row = false
     # Reached only from the FROM of the outermost query, so a subquery that
     # names the same table reads the table itself.
     property? outermost_only : Bool
@@ -46,6 +45,7 @@ module Grant::SQLiteEngine::Query
     property capture_name : String? = nil
     getter captured_slot : Int32? = nil
 
+    # collar: none, only the compiler's FROM calls it; excluded_row_spec.cr covers it through UpsertClause#program
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
       if reference.schema.nil? && (tables = @pseudo_tables) && (pseudo = tables[reference.name.value.downcase]?) &&
          (!pseudo.outermost_only? || @query_depth == 1)
@@ -53,13 +53,14 @@ module Grant::SQLiteEngine::Query
         table = pseudo.table
         @returning_slot = slot if @query_depth == 1 && table.same?(@returning_table)
         columns = (0...table.list_of_column_names.size).map do |index|
-          SourceColumn.new(table.list_of_column_names[index], table.list_of_affinities[index], table.list_of_collations[index])
+          affinity = table.list_of_affinities[index]
+          affinity = ExpressionAffinity::Real if pseudo.excluded_row? && table.excluded_reads_as_real?(index)
+          SourceColumn.new(table.list_of_column_names[index], affinity, table.list_of_collations[index])
         end
-        entry = FromEntry.new(reference.alias_name.try(&.value) || pseudo.name, slot, columns, table)
+        match_name = pseudo.excluded_row? ? "excluded" : reference.alias_name.try(&.value) || pseudo.name
+        entry = FromEntry.new(match_name, slot, columns, table)
         entry.not_indexed = true
-        if pseudo.qualified_only?
-          columns.size.times { |index| entry.merged_columns << index }
-        end
+        entry.excluded_row = pseudo.excluded_row?
         return {entry, PseudoRowSource.new(slot, pseudo).as(RowSource)}
       end
       result = previous_def

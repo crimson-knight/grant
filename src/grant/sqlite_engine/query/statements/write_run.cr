@@ -271,10 +271,10 @@ module Grant::SQLiteEngine::Query
                           override : ConflictAction, upsert : UpsertPlan?,
                           rowid_is_new : Bool = false, updated : UpdatedKeys? = nil) : CheckResult
       return {InsertResult::Ignored, rowid, row, false} unless not_null_holds?(table, rowid, row, override, updated)
-      # sqlite3TableAffinity runs before the first CHECK or index, so a STRICT
-      # table without a CHECK reports a rowid conflict before a value of the
-      # wrong type.
-      types_checked_after_rowid = table.definition.strict? && table.list_of_checks.empty?
+      # sqlite3TableAffinity runs before the first CHECK or index, so without
+      # a CHECK a rowid conflict comes first: a STRICT table reports it before
+      # a value of the wrong type, and `excluded` holds the values as given.
+      types_checked_after_rowid = table.list_of_checks.empty?
       apply_column_types(table, rowid, row) unless types_checked_after_rowid
       return {InsertResult::Ignored, rowid, row, false} unless checks_hold?(table, rowid, row, override, updated)
       unique_override = override
@@ -332,7 +332,7 @@ module Grant::SQLiteEngine::Query
             when .ignore?
               return {InsertResult::Ignored, rowid, row, false}
             when .update?
-              return update_conflicting_row(table, rule, victim_key, row, clause)
+              return update_conflicting_row(table, rule, victim_key, rowid, row, clause)
             when .replace?
               if victim = existing_row(table, victim_key)
                 replace_row(table, victim, locks_table: !old.nil?)
@@ -467,7 +467,7 @@ module Grant::SQLiteEngine::Query
         {InsertResult::Ignored, rowid, row, false}
       when .update?
         target = table.database.row_at(table.layout, rowid) || return false
-        upsert_update(table, {rowid.as(Int64?), target}, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, nil))
+        upsert_update(table, {rowid.as(Int64?), target}, rowid, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, nil))
       when .replace?
         victim = table.database.row_at(table.layout, rowid) || return false
         replace_row(table, {rowid.as(Int64?), victim}, locks_table: false)
@@ -606,10 +606,10 @@ module Grant::SQLiteEngine::Query
     end
 
     # The DO UPDATE of *clause* for the row that holds the key of *rule*.
-    private def update_conflicting_row(table : WriteTable, rule : IndexRule?, key : Int64 | Array(Value), row : Array(Value),
-                                       clause : UpsertClause?) : CheckResult
+    private def update_conflicting_row(table : WriteTable, rule : IndexRule?, key : Int64 | Array(Value),
+                                       rowid : Int64?, row : Array(Value), clause : UpsertClause?) : CheckResult
       target = existing_row(table, key) || raise CorruptDatabase.new("a unique key of #{table.name} names a missing row")
-      upsert_update(table, target, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, rule))
+      upsert_update(table, target, rowid, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, rule))
     end
 
     # sqlite3RowidConstraint's message.
@@ -880,15 +880,16 @@ module Grant::SQLiteEngine::Query
     # --- Upsert -------------------------------------------------------------
 
     # sqlite3UpsertDoUpdate: the conflicting row *target* takes the DO
-    # UPDATE assignments, with `excluded` holding the row that was refused.
-    private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed : Array(Value),
+    # UPDATE assignments, with `excluded` holding the row that was refused,
+    # *proposed* at *proposed_rowid* (nil in a WITHOUT ROWID table).
+    private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed_rowid : Int64?, proposed : Array(Value),
                               clause : UpsertClause, constraint : UInt16) : CheckResult
       program = clause.program(self, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
       existing_pseudo.rowid = target[0]
       excluded_pseudo.row = proposed
-      excluded_pseudo.rowid = target[0]
+      excluded_pseudo.rowid = proposed_rowid
       values = program.evaluate_in(clause.run_frame(program, @list_of_parameters))
       return {InsertResult::Ignored, target[0], target[1], false} unless values
       new_row = target[1].dup
