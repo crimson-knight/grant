@@ -105,9 +105,13 @@ describe Grant::SQLiteEngine::DatabaseHeader do
       end
     end
 
-    context "at the boundary of the usable size: 480 bytes (512-byte pages, 32 reserved) and 255 reserved on a 65,536-byte page" do
+    context "at the boundary of the usable size: 480 bytes (512-byte pages, 32 reserved), 65,536 (none reserved) and 255 reserved on a 65,536-byte page" do
       it "decodes a usable size of 480" do
         Grant::SQLiteEngine::DatabaseHeader.parse(with_byte(20_u8, 32_u8, 512_u32)).usable_size.should eq(480)
+      end
+
+      it "decodes the largest usable size, 65,536, on a 65,536-byte page with no reserved bytes" do
+        Grant::SQLiteEngine::DatabaseHeader.parse(header_image(65_536_u32)).usable_size.should eq(65_536)
       end
 
       it "decodes 255 reserved bytes on a 65,536-byte page" do
