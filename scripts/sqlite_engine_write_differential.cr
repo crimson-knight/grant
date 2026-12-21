@@ -307,7 +307,7 @@ class RandomWrites
       without_rowid = false
       case key_kind
       when 0..5
-        definitions << "id INTEGER PRIMARY KEY#{@random.rand(3) == 0 ? " AUTOINCREMENT" : ""}"
+        definitions << "id INTEGER PRIMARY KEY#{["", "", " AUTOINCREMENT", " ON CONFLICT REPLACE"].sample(@random)}"
         columns << Column.new("id", "INTEGER", true, false)
         rowid_alias = true
       when 6
@@ -368,13 +368,25 @@ class RandomWrites
     end
   end
 
+  # The value of an assignment. It often reads another column, or an
+  # earlier row through a subquery: a constant hides a SET list computed
+  # from a row the statement has replaced since (#379).
   def expression(table : Table, column : String) : String
-    case @random.rand(6)
-    when 0 then "#{column} + 1"
-    when 1 then "#{column} || 'x'"
-    when 2 then "upper(#{column})"
-    else        value
+    other = table.list_of_columns.sample(@random).name
+    case @random.rand(9)
+    when 0    then "#{column} + 1"
+    when 1    then "#{column} || 'x'"
+    when 2    then "upper(#{column})"
+    when 3, 4 then other
+    when 5    then "#{other} + 1"
+    when 6    then "(SELECT max(o.#{other}) FROM #{table.name} AS o WHERE o.#{column} < #{table.name}.#{column})"
+    else           value
     end
+  end
+
+  def assignments(table : Table) : String
+    picked = table.list_of_columns.sample(@random.rand(3) == 0 ? 2 : 1, @random)
+    picked.join(", ") { |column| "#{column.name} = #{expression(table, column.name)}" }
   end
 
   def statement(tables : Array(Table), savepoints : Array(String)) : String
@@ -401,8 +413,7 @@ class RandomWrites
       width = Math.min(columns.size, other.list_of_columns.size)
       "INSERT #{CONFLICTS.sample(@random)}INTO #{table.name} (#{columns.first(width).map(&.name).join(", ")}) SELECT #{other.list_of_columns.first(width).map(&.name).join(", ")} FROM #{other.name} ORDER BY #{(1..width).join(", ")} LIMIT 3"
     when 8..10
-      column = columns.sample(@random).name
-      "UPDATE #{CONFLICTS.sample(@random)}#{table.name} SET #{column} = #{expression(table, column)} WHERE #{predicate(table)}#{returning}"
+      "UPDATE #{CONFLICTS.sample(@random)}#{table.name} SET #{assignments(table)} WHERE #{predicate(table)}#{returning}"
     when 11, 12
       "DELETE FROM #{table.name} WHERE #{predicate(table)}#{returning}"
     when 13
