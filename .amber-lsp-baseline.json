@@ -278,9 +278,6 @@
     "spec/grant/tasks/seeds_spec.cr": {
       "library/collared-spec": 4
     },
-    "spec/grant/test_fixtures_spec.cr": {
-      "library/collared-spec": 2
-    },
     "spec/grant/transaction_spec.cr": {
       "library/collared-spec": 2
     },
@@ -833,7 +830,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/query/tuple_conditions.cr": {
-      "library/public-method-has-spec": 16,
+      "library/public-method-has-spec": 15,
       "library/public-return-type": 5,
       "library/unchecked-cast": 4
     },

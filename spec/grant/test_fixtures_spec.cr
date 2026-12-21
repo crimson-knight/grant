@@ -183,87 +183,86 @@ describe Grant::TestFixtures do
       FxPost.count.should eq(0)
     end
 
-    describe "labels of one fixture file" do
-      it "loads three labels with distinct ids" do
-        Grant::TestFixtures.load(FIXTURE_DIR, only: ["fx_authors"])
-        FxAuthor.count.should eq(3)
+    # The labels of one fixture file.
+    it "loads three labels with distinct ids" do
+      Grant::TestFixtures.load(FIXTURE_DIR, only: ["fx_authors"])
+      FxAuthor.count.should eq(3)
+    end
+
+    context "at the boundary: an empty file, a DEFAULTS-only file and one label" do
+      it "loads no rows from an empty file or from DEFAULTS alone, replacing what the table held" do
+        {"", "DEFAULTS:\n  admin: false\n"}.each do |yaml|
+          FxAuthor.create!(email: "stale@example.com")
+          with_author_fixture(yaml) { |directory| Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
+          FxAuthor.count.should eq(0)
+        end
       end
 
-      context "at the boundary: an empty file, a DEFAULTS-only file and one label" do
-        it "loads no rows from an empty file or from DEFAULTS alone, replacing what the table held" do
-          {"", "DEFAULTS:\n  admin: false\n"}.each do |yaml|
-            FxAuthor.create!(email: "stale@example.com")
-            with_author_fixture(yaml) { |directory| Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
-            FxAuthor.count.should eq(0)
-          end
+      it "loads a single label" do
+        with_author_fixture("solo:\n  email: solo@example.com\n") do |directory|
+          Grant::TestFixtures.load(directory, only: ["fx_authors"])
         end
+        FxAuthor.find!(Grant::TestFixtures.identify(:solo)).email.should eq("solo@example.com")
+        FxAuthor.count.should eq(1)
+      end
+    end
 
-        it "loads a single label" do
-          with_author_fixture("solo:\n  email: solo@example.com\n") do |directory|
+    context "no upper bound: rows are inserted in bind-sized batches" do
+      it "loads 250 labels" do
+        yaml = String.build do |io|
+          250.times { |index| io << "author_" << index << ":\n  email: a" << index << "@example.com\n" }
+        end
+        with_author_fixture(yaml) { |directory| Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
+        FxAuthor.count.should eq(250)
+      end
+    end
+
+    context "just past the boundary: two rows with one id, and malformed files" do
+      it "refuses two labels that hash to the same id, keeping the rows already loaded" do
+        FxAuthor.create!(email: "kept@example.com")
+        # CRC32 of both labels is 940852129 modulo MAX_ID.
+        yaml = "fx4f96708e2d2e:\n  email: first@example.com\nfxec31e708be71:\n  email: second@example.com\n"
+        Grant::TestFixtures.identify("fx4f96708e2d2e").should eq(Grant::TestFixtures.identify("fxec31e708be71"))
+        with_author_fixture(yaml) do |directory|
+          expect_raises(Grant::TestFixtures::Error, /: fixtures fx4f96708e2d2e and fxec31e708be71 hash to the same id 940852129\z/) do
             Grant::TestFixtures.load(directory, only: ["fx_authors"])
           end
-          FxAuthor.find!(Grant::TestFixtures.identify(:solo)).email.should eq("solo@example.com")
-          FxAuthor.count.should eq(1)
         end
+        FxAuthor.pluck(:email).should eq(["kept@example.com"])
       end
 
-      context "no upper bound: rows are inserted in bind-sized batches" do
-        it "loads 250 labels" do
-          yaml = String.build do |io|
-            250.times { |index| io << "author_" << index << ":\n  email: a" << index << "@example.com\n" }
-          end
-          with_author_fixture(yaml) { |directory| Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
-          FxAuthor.count.should eq(250)
-        end
-      end
-
-      context "just past the boundary: two rows with one id, and malformed files" do
-        it "refuses two labels that hash to the same id, keeping the rows already loaded" do
-          FxAuthor.create!(email: "kept@example.com")
-          # CRC32 of both labels is 940852129 modulo MAX_ID.
-          yaml = "fx4f96708e2d2e:\n  email: first@example.com\nfxec31e708be71:\n  email: second@example.com\n"
-          Grant::TestFixtures.identify("fx4f96708e2d2e").should eq(Grant::TestFixtures.identify("fxec31e708be71"))
+      it "refuses two explicit ids that match, and an explicit id that matches another label's hash" do
+        solo = Grant::TestFixtures.identify(:solo)
+        {
+          "one:\n  id: 7\n  email: a@example.com\ntwo:\n  id: 7\n  email: b@example.com\n" => /: fixtures one and two hash to the same id 7\z/,
+          "solo:\n  email: a@example.com\ntwin:\n  id: #{solo}\n  email: b@example.com\n"  => /: fixtures solo and twin hash to the same id #{solo}\z/,
+        }.each do |yaml, message|
           with_author_fixture(yaml) do |directory|
-            expect_raises(Grant::TestFixtures::Error, /: fixtures fx4f96708e2d2e and fxec31e708be71 hash to the same id 940852129\z/) do
+            expect_raises(Grant::TestFixtures::Error, message) { Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
+          end
+        end
+      end
+
+      it "refuses an id that is not an Int64 or a UUID, keeping the rows already loaded (#333)" do
+        FxAuthor.create!(email: "kept@example.com")
+        {"abc" => %("abc"), "1.5" => "1.5", "true" => "true"}.each do |raw, shown|
+          with_author_fixture("odd:\n  id: #{raw}\n  email: odd@example.com\n") do |directory|
+            expect_raises(Grant::TestFixtures::Error, /: fixture odd has the id #{Regex.escape(shown)}, which is not an Int64 or a UUID\z/) do
               Grant::TestFixtures.load(directory, only: ["fx_authors"])
             end
           end
-          FxAuthor.pluck(:email).should eq(["kept@example.com"])
         end
+        FxAuthor.pluck(:email).should eq(["kept@example.com"])
+      end
 
-        it "refuses two explicit ids that match, and an explicit id that matches another label's hash" do
-          solo = Grant::TestFixtures.identify(:solo)
-          {
-            "one:\n  id: 7\n  email: a@example.com\ntwo:\n  id: 7\n  email: b@example.com\n" => /: fixtures one and two hash to the same id 7\z/,
-            "solo:\n  email: a@example.com\ntwin:\n  id: #{solo}\n  email: b@example.com\n"  => /: fixtures solo and twin hash to the same id #{solo}\z/,
-          }.each do |yaml, message|
-            with_author_fixture(yaml) do |directory|
-              expect_raises(Grant::TestFixtures::Error, message) { Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
-            end
-          end
-        end
-
-        it "refuses an id that is not an Int64 or a UUID, keeping the rows already loaded (#333)" do
-          FxAuthor.create!(email: "kept@example.com")
-          {"abc" => %("abc"), "1.5" => "1.5", "true" => "true"}.each do |raw, shown|
-            with_author_fixture("odd:\n  id: #{raw}\n  email: odd@example.com\n") do |directory|
-              expect_raises(Grant::TestFixtures::Error, /: fixture odd has the id #{Regex.escape(shown)}, which is not an Int64 or a UUID\z/) do
-                Grant::TestFixtures.load(directory, only: ["fx_authors"])
-              end
-            end
-          end
-          FxAuthor.pluck(:email).should eq(["kept@example.com"])
-        end
-
-        it "refuses invalid YAML, a list at the root and a row that is not a mapping" do
-          {
-            "a: [unclosed\n"     => /fx_authors\.yml is not valid YAML: /,
-            "- one\n- two\n"     => /fx_authors\.yml must map labels to rows\z/,
-            "plain: just text\n" => /fx_authors\.yml: fixture plain must be a mapping\z/,
-          }.each do |yaml, message|
-            with_author_fixture(yaml) do |directory|
-              expect_raises(Grant::TestFixtures::Error, message) { Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
-            end
+      it "refuses invalid YAML, a list at the root and a row that is not a mapping" do
+        {
+          "a: [unclosed\n"     => /fx_authors\.yml is not valid YAML: /,
+          "- one\n- two\n"     => /fx_authors\.yml must map labels to rows\z/,
+          "plain: just text\n" => /fx_authors\.yml: fixture plain must be a mapping\z/,
+        }.each do |yaml, message|
+          with_author_fixture(yaml) do |directory|
+            expect_raises(Grant::TestFixtures::Error, message) { Grant::TestFixtures.load(directory, only: ["fx_authors"]) }
           end
         end
       end

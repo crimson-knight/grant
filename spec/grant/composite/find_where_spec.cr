@@ -309,4 +309,39 @@ describe "composite key finders and tuple conditions" do
       CkFindPlain.where_tuples([:id], [{2_i64}]).select.map(&.name).should eq ["b"]
     end
   end
+
+  describe "#where_tuples!" do
+    it "adds the tuples to the relation itself and returns it" do
+      relation = CkFindItem.all
+      relation.where_tuples!(["shop_id", "order_id"], [[1_i64, 1_i64] of Grant::Columns::Type, [3_i64, 2_i64] of Grant::Columns::Type]).should be(relation)
+      relation.order(shop_id: :asc).to_a.map(&.label).should eq(["s1o1", "s3o2"])
+    end
+
+    context "at the boundary: exactly in_clause_limit tuples, 1" do
+      it "accepts one tuple" do
+        with_in_clause_limit(1) do
+          relation = CkFindItem.all.where_tuples!(["shop_id", "order_id"], [[2_i64, 3_i64] of Grant::Columns::Type])
+          relation.to_a.map(&.label).should eq(["s2o3"])
+        end
+      end
+    end
+
+    context "just past the boundary: one tuple more than in_clause_limit, and an in_clause_limit of 0" do
+      it "refuses both and adds nothing to the relation (#332)" do
+        relation = CkFindItem.all
+        tuples = [[1_i64, 1_i64] of Grant::Columns::Type, [3_i64, 2_i64] of Grant::Columns::Type]
+        with_in_clause_limit(1) do
+          expect_raises(ArgumentError, /\A2 key tuples exceed in_clause_limit \(1\); query them in chunks\z/) do
+            relation.where_tuples!(["shop_id", "order_id"], tuples)
+          end
+        end
+        with_in_clause_limit(0) do
+          expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) do
+            relation.where_tuples!(["shop_id", "order_id"], tuples)
+          end
+        end
+        relation.to_a.size.should eq(9)
+      end
+    end
+  end
 end
