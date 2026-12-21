@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/date_time_generator"
 require "../../../support/sqlite_engine/write_oracle"
@@ -63,6 +64,7 @@ end
 describe "Grant::SQLiteEngine::Query date and time functions" do
   directory = Path[Dir.tempdir] / "grant-date-time-spec-#{Process.pid}"
   Dir.mkdir_p(directory)
+  Spec.after_suite { FileUtils.rm_rf(directory) }
   path = (directory / "fixture.db").to_s
   oracle = SQLiteQueryOracle::Connection.new(path)
   setup = "CREATE TABLE authors(id INTEGER PRIMARY KEY, born_at TEXT);" \
