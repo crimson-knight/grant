@@ -1246,12 +1246,14 @@ module Grant::SQLiteEngine::Query
       if positions.size == 1 && positions[0] == info.rowid_alias
         return new(run, rule, parent, positions, Key::Rowid)
       end
+      # sqlite3FkLocateIndex checks each indexed column against REFERENCES.
+      # Checking the other way lets (b, b) match an index on (a, b).
       # A WITHOUT ROWID table's PRIMARY KEY is an index of its own in C
       # (pPk), found like any UNIQUE index: the same columns, each with its
       # column's default collation (#253).
       if parent.without_rowid? && (comparator = parent.layout.comparator)
         key_positions = parent.layout.list_of_primary_key_positions
-        if key_positions.size == positions.size && positions.all? { |position| key_positions.includes?(position) } &&
+        if key_positions.size == positions.size && key_positions.all? { |position| positions.includes?(position) } &&
            key_positions.each_with_index.all? { |position, offset| comparator.list_of_key_columns[offset].collation == info.list_of_collations[position] }
           return new(run, rule, parent, positions, Key::PrimaryKey)
         end
@@ -1259,7 +1261,7 @@ module Grant::SQLiteEngine::Query
       index = info.list_of_indexes.find do |candidate|
         candidate.unique? && candidate.entry.sql.try { |sql| SQL::Parser.parse_schema(sql).as?(SQL::CreateIndex).try(&.where) }.nil? &&
           candidate.list_of_key_positions.size == positions.size &&
-          positions.all? { |position| candidate.list_of_key_positions.includes?(position) } &&
+          candidate.list_of_key_positions.all? { |position| positions.includes?(position) } &&
           candidate.list_of_key_positions.each_with_index.all? do |position, offset|
             candidate.comparator.list_of_key_columns[offset].collation == info.list_of_collations[position]
           end

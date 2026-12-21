@@ -38,6 +38,35 @@ describe "The implicit DELETE of DROP TABLE against C SQLite (#274)" do
     ])
   end
 
+  ["CREATE TABLE p(a, b, UNIQUE(a, b))", "CREATE TABLE p(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID"].each do |parent|
+    ForeignKeyDifferential.check("skips SET NULL when REFERENCES repeats b and omits a for #{parent}", [
+      parent,
+      "CREATE TABLE c(x, g AS (x), FOREIGN KEY(g, x) REFERENCES p(b, b) ON DELETE SET NULL)",
+      "INSERT INTO p VALUES (1, 2)",
+      "PRAGMA foreign_keys = ON",
+      "DROP TABLE p",
+      "SELECT changes(), total_changes()",
+      "SELECT name FROM sqlite_schema ORDER BY name",
+      "SELECT * FROM c",
+    ])
+  end
+
+  ForeignKeyDifferential.check("rolls back DROP for a valid sibling of a repeated parent column", [
+    "CREATE TABLE p(a PRIMARY KEY, b, UNIQUE(a, b))",
+    "CREATE TABLE c(x, g AS (x), FOREIGN KEY(g, x) REFERENCES p(b, b) ON DELETE SET NULL)",
+    "CREATE TABLE d(x REFERENCES p(a))",
+    "INSERT INTO p VALUES (1, 2)",
+    "INSERT INTO d VALUES (1)",
+    "PRAGMA foreign_keys = ON",
+    "DROP TABLE p",
+    "SELECT changes(), total_changes()",
+    "SELECT name FROM sqlite_schema ORDER BY name",
+    "SELECT * FROM p",
+    "SELECT * FROM c",
+    "SELECT * FROM d",
+    "DELETE FROM p",
+  ])
+
   ForeignKeyDifferential.check("skips only the unusable key during DROP and enforces its valid sibling", [
     "CREATE TABLE p(a PRIMARY KEY, b)",
     "CREATE TABLE valid(x REFERENCES p(a))",

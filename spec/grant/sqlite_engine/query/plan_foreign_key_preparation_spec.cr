@@ -116,6 +116,21 @@ describe Grant::SQLiteEngine::Query::SchemaPlan do
       end
     end
 
+    it "prepares DROP despite a repeated parent column and enforces the valid sibling at step" do
+      session = PlanForeignKeyPreparationFixture.session
+      session.prepare("CREATE TABLE pp(a PRIMARY KEY, b, UNIQUE(a, b))").step
+      session.prepare("INSERT INTO pp VALUES (1, 2)").step
+      session.prepare("CREATE TABLE cc(x, g AS (x), FOREIGN KEY(g, x) REFERENCES pp(b, b) ON DELETE SET NULL)").step
+      session.prepare("CREATE TABLE dd(x REFERENCES pp(a))").step
+      session.prepare("INSERT INTO dd VALUES (1)").step
+
+      expect_raises(Grant::SQLiteEngine::SQLError, %(foreign key mismatch - "cc" referencing "pp")) do
+        session.prepare("DELETE FROM pp")
+      end
+      drop = session.prepare("DROP TABLE pp")
+      expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { drop.step }
+    end
+
     context "just past the boundary: SET NULL on a generated key" do
       it "rejects the child assignment" do
         session = PlanForeignKeyPreparationFixture.session
