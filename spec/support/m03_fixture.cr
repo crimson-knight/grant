@@ -83,6 +83,8 @@ module M03Fixture
         File.delete?(path)
         File.delete?("#{path}-wal")
         File.delete?("#{path}-shm")
+        # Grant::AdvisoryLock keeps its lock files beside the database file.
+        Dir.glob("#{path}.grant-lock-*").each { |lock_file| File.delete?(lock_file) }
       end
     else
       raise "M03 specs need a second database for #{CURRENT_ADAPTER}"
