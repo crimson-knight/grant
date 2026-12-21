@@ -172,67 +172,36 @@ module Grant::SQLiteEngine::Query
       trimmed[0...-9].rstrip
     end
 
-    private def self.indexes_of(table : TableInfo, session : Session) : Array(SchemaEntry)
-      table.database.schema.list_of_indexes.select do |entry|
-        entry.table_name.compare(table.name, case_insensitive: true) == 0
-      end
-    end
-
-    # One row of index_list before its position is known: name, unique,
-    # origin, partial, and whether its conflict action is REPLACE.
-    private record IndexListItem, index_name : String, unique : Int64, origin : String, partial : Int64, replace : Bool
-
-    # pragma.c PragTyp_INDEX_LIST walks the table's index list as
-    # sqlite3CreateIndex builds it: each new index linked at the head
-    # (autoindexes as CREATE TABLE makes them, then each CREATE INDEX),
-    # REPLACE indexes moved to the end. A WITHOUT ROWID table's PRIMARY
-    # KEY index, which has no sqlite_schema row, is listed too.
+    # pragma.c PragTyp_INDEX_LIST walks the table's index list, which
+    # `WriteTable#list_of_rules_in_check_order` holds: name, unique, origin
+    # and partial of each. A WITHOUT ROWID table's PRIMARY KEY index, which
+    # has no sqlite_schema row, is listed too.
     private def self.index_list(name : String, session : Session) : Array(Array(Value))
       table = session.table(name)
       return [] of Array(Value) unless table
       rules = session.write_table(table.name, session.schema_name_of(table.database))
-      replacing = Set(String).new
-      if rules
-        rules.list_of_indexes.each { |rule| replacing << rule.layout.entry.object_name if rule.conflict.replace? }
-      end
-      entries = indexes_of(table, session)
-      items = entries.map do |entry|
-        layout = table.list_of_indexes.find { |candidate| candidate.entry.object_name == entry.object_name }
-        origin = if entry.sql
+      return [] of Array(Value) unless rules
+      rules.list_of_rules_in_check_order.map_with_index do |rule, position|
+        next [position.to_i64, without_rowid_key_name(rules), 1_i64, "pk", 0_i64] of Value unless rule
+        layout = rule.layout
+        origin = if layout.entry.sql
                    "c"
-                 elsif layout && layout.primary_key?
+                 elsif layout.primary_key?
                    "pk"
                  else
                    "u"
                  end
-        unique = layout ? (layout.unique? ? 1_i64 : 0_i64) : 0_i64
-        partial = (sql = entry.sql) && IndexDefinition.parse(sql).partial? ? 1_i64 : 0_i64
-        IndexListItem.new(entry.object_name, unique, origin, partial, replacing.includes?(entry.object_name))
-      end
-      if table.without_rowid? && rules
-        add_without_rowid_key(items, table, rules.primary_key_conflict.replace?)
-      end
-      items.reverse!
-      ordered = items.reject(&.replace) + items.select(&.replace)
-      ordered.map_with_index do |item, position|
-        [position.to_i64, item.index_name, item.unique, item.origin, item.partial] of Value
+        [position.to_i64, layout.entry.object_name, layout.unique? ? 1_i64 : 0_i64, origin, layout.partial? ? 1_i64 : 0_i64] of Value
       end
     end
 
     # The PRIMARY KEY index of a WITHOUT ROWID table takes the autoindex
-    # number the stored autoindexes leave free, and its place among them.
-    private def self.add_without_rowid_key(items : Array(IndexListItem), table : TableInfo, replace : Bool) : Nil
+    # number the stored autoindexes leave free.
+    private def self.without_rowid_key_name(table : WriteTable) : String
       prefix = "sqlite_autoindex_#{table.name}_"
-      numbers = items.compact_map do |item|
-        item.index_name.starts_with?(prefix) ? item.index_name[prefix.size..].to_i? : nil
-      end
-      number = (1..numbers.size + 1).find { |candidate| !numbers.includes?(candidate) } || numbers.size + 1
-      key = IndexListItem.new("#{prefix}#{number}", 1_i64, "pk", 0_i64, replace)
-      position = items.index do |item|
-        later = item.index_name.starts_with?(prefix) && (item.index_name[prefix.size..].to_i? || 0) > number
-        later || item.origin == "c"
-      end
-      items.insert(position || items.size, key)
+      names = table.list_of_indexes.map(&.layout.entry.object_name)
+      number = (1..names.size + 1).find { |candidate| !names.includes?("#{prefix}#{candidate}") } || names.size + 1
+      "#{prefix}#{number}"
     end
 
     private def self.index_info(name : String, session : Session, extended : Bool) : Array(Array(Value))

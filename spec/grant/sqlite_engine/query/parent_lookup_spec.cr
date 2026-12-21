@@ -29,6 +29,23 @@ module ParentLookupFixture
     # An index that repeats a column pairs both terms with y (#350).
     "CREATE TABLE d(a, b, UNIQUE(a, a))",
     "CREATE TABLE dc(x, y, FOREIGN KEY(y, x) REFERENCES d(a, b))",
+    # Named, the same index pairs with one child column; as an implied
+    # PRIMARY KEY it pairs with both, by position (#340).
+    "CREATE TABLE e(a, b, PRIMARY KEY(a, a))",
+    "INSERT INTO e VALUES (1, 9), (2, 9)",
+    "CREATE TABLE ei(x, y, FOREIGN KEY(x, y) REFERENCES e)",
+    "CREATE TABLE en(x, y, FOREIGN KEY(x, y) REFERENCES e(a, nosuch))",
+    # C keeps two terms of a WITHOUT ROWID key on one column when their
+    # collations differ, and drops a term that repeats both.
+    "CREATE TABLE w(a, b, PRIMARY KEY(a, a COLLATE NOCASE)) WITHOUT ROWID",
+    "INSERT INTO w VALUES ('a', 9)",
+    "CREATE TABLE wi(x, y, FOREIGN KEY(x, y) REFERENCES w)",
+    "CREATE TABLE v(a, b, PRIMARY KEY(a, b, a)) WITHOUT ROWID",
+    "CREATE TABLE vi(x, y, FOREIGN KEY(x, y) REFERENCES v)",
+    # The newest usable index is the key.
+    "CREATE TABLE o(a, b, UNIQUE(a, a), UNIQUE(b, a))",
+    "CREATE UNIQUE INDEX op ON o(a, a) WHERE a > 0",
+    "CREATE TABLE oc(x, y, FOREIGN KEY(x, y) REFERENCES o(a, b))",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -71,7 +88,7 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
     it "keeps the parent positions it is given, in the key's order" do
       session = ParentLookupFixture.session
       ParentLookupFixture.with_rule(session, "c") do |run, rule, parent|
-        Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [1, 0], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey).list_of_parent_positions.should eq([1, 0])
+        Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [1, 0], [0_u16, 1_u16], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey).list_of_parent_positions.should eq([1, 0])
       end
     end
 
@@ -79,7 +96,7 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       it "finds the parent row by the primary key" do
         session = ParentLookupFixture.session
         ParentLookupFixture.with_rule(session, "t") do |run, rule, parent|
-          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
+          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], [0_u16], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
           lookup.parent_exists?(ParentLookupFixture.values(1_i64)).should be_true
         end
       end
@@ -89,7 +106,7 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       it "finds no parent row" do
         session = ParentLookupFixture.session
         ParentLookupFixture.with_rule(session, "t") do |run, rule, parent|
-          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
+          lookup = Grant::SQLiteEngine::Query::ParentLookup.new(run, rule, parent, [0], [0_u16], Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
           lookup.parent_exists?(ParentLookupFixture.values(2_i64)).should_not be_true
         end
       end
@@ -99,6 +116,37 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
   describe ".locate" do
     it "takes a WITHOUT ROWID table's INTEGER PRIMARY KEY as the parent key of its own foreign key" do
       ParentLookupFixture.with_lookup("t", &.list_of_parent_positions.should(eq([0])))
+    end
+
+    it "takes the newest usable index and pairs its terms in the index's order" do
+      ParentLookupFixture.with_lookup("oc") do |lookup|
+        lookup.list_of_parent_positions.should eq([1, 0])
+        lookup.list_of_child_positions.should eq([1, 0])
+      end
+    end
+
+    context "at the boundary: PRIMARY KEY(a, a) with no parent columns named" do
+      it "pairs its terms with the child columns by position" do
+        ParentLookupFixture.with_lookup("ei") do |lookup|
+          lookup.list_of_parent_positions.should eq([0, 0])
+          lookup.list_of_child_positions.should eq([0, 1])
+        end
+      end
+    end
+
+    context "at the boundary: a REFERENCES name no index term uses" do
+      it "pairs both terms with the first child column and never looks the name up" do
+        ParentLookupFixture.with_lookup("en", &.list_of_child_positions.should(eq([0, 0])))
+      end
+    end
+
+    context "at the boundary: a WITHOUT ROWID PRIMARY KEY that repeats a term" do
+      it "matches a key of the terms C keeps" do
+        ParentLookupFixture.with_lookup("vi") do |lookup|
+          lookup.key.should eq(Grant::SQLiteEngine::Query::ParentLookup::Key::PrimaryKey)
+          lookup.list_of_parent_positions.should eq([0, 1])
+        end
+      end
     end
 
     context "at the boundary: a PRIMARY KEY that keeps its column's NOCASE collation" do
@@ -182,6 +230,21 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
         ParentLookupFixture.with_lookup("c", &.parent_exists?(ParentLookupFixture.values(1_i64, 2_i64)).should_not(be_true))
       end
     end
+
+    context "at the boundary: a column in two key terms, both values held by one row" do
+      it "finds the parent row" do
+        ParentLookupFixture.with_lookup("ei", &.parent_exists?(ParentLookupFixture.values(2_i64, 2_i64)).should(be_true))
+        ParentLookupFixture.with_lookup("wi", &.parent_exists?(ParentLookupFixture.values("a", "A")).should(be_true))
+      end
+    end
+
+    context "just past the boundary: a column in two key terms, each value held by another row" do
+      it "finds no parent row in either order" do
+        ParentLookupFixture.with_lookup("ei", &.parent_exists?(ParentLookupFixture.values(1_i64, 2_i64)).should_not(be_true))
+        ParentLookupFixture.with_lookup("ei", &.parent_exists?(ParentLookupFixture.values(2_i64, 1_i64)).should_not(be_true))
+        ParentLookupFixture.with_lookup("wi", &.parent_exists?(ParentLookupFixture.values("A", "a")).should_not(be_true))
+      end
+    end
   end
 
   describe "#self_reference?" do
@@ -214,6 +277,33 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
     context "just past the boundary: a row whose key differs from the value by one" do
       it "is not its own parent" do
         ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, 6_i64), ParentLookupFixture.values(6_i64)).should_not(be_true))
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Database do
+  describe "#primary_key_exists?" do
+    it "finds the row whose whole primary key is given" do
+      ParentLookupFixture.with_rule(ParentLookupFixture.session, "c") do |_, _, parent|
+        parent.database.primary_key_exists?(parent.layout, ParentLookupFixture.values(1_i64, 2_i64)).should be_true
+      end
+    end
+
+    context "at the boundary: a different value for each term on one column" do
+      it "compares each term under its own collation" do
+        ParentLookupFixture.with_rule(ParentLookupFixture.session, "wi") do |_, _, parent|
+          parent.database.primary_key_exists?(parent.layout, ParentLookupFixture.values("a", "A")).should be_true
+        end
+      end
+    end
+
+    context "just past the boundary: a last term no row holds, or a NULL" do
+      it "finds no row" do
+        ParentLookupFixture.with_rule(ParentLookupFixture.session, "c") do |_, _, parent|
+          parent.database.primary_key_exists?(parent.layout, ParentLookupFixture.values(1_i64, 3_i64)).should_not be_true
+          parent.database.primary_key_exists?(parent.layout, ParentLookupFixture.values(1_i64, nil)).should_not be_true
+        end
       end
     end
   end

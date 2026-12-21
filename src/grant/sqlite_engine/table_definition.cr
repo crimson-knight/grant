@@ -456,7 +456,10 @@ module Grant::SQLiteEngine
       written.each { |columns, terms, _primary| add_automatic_index(columns, terms) }
     end
 
-    private def integer_primary_key_candidate : Int32?
+    # The position of the one column a PRIMARY KEY names when its declared
+    # type is INTEGER, or nil. It aliases the rowid, or in a WITHOUT ROWID
+    # table makes the key's index the last automatic one.
+    def integer_primary_key_candidate : Int32?
       return if @list_of_primary_key_columns.size != 1
       index = column_index(@list_of_primary_key_columns.first)
       return unless index

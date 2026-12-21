@@ -12,14 +12,15 @@
   now keeps the rows it wrote before such a failure, as C does.
 
 - #270: Grant's SQLite engine now starts every connection with upstream C
-  SQLite 3.51.0's defaults on every platform, macOS included. On macOS a
-  new connection read Apple's libsqlite3 defaults; it now reads
-  `PRAGMA cache_size` -2000 (was 2000), `PRAGMA cache_spill` 483 at
-  4,096-byte pages (was 20000), and `PRAGMA checkpoint_fullfsync` 0 (was
-  1, from #234). `PRAGMA secure_delete` reads 0 as before. Other platforms
-  are unchanged. `PRAGMA cache_size = N` now reads N as C's sqlite3Atoi
-  does: a value past the 32-bit range, or text that does not start with an
-  integer, sets 0, and `1.5` sets 1. Upgrade note: a macOS app that relied
+  SQLite 3.51.0's defaults on every platform. Previously, new connections
+  on macOS used Apple's libsqlite3 defaults. On macOS, `PRAGMA cache_size`
+  now reads -2000 (was 2000) and `PRAGMA cache_spill` reads 483 at
+  4,096-byte pages (was 20000). This supersedes the change in #234 for
+  #232. The default for `PRAGMA checkpoint_fullfsync` is 0 again.
+  `PRAGMA secure_delete` reads 0 as before. Defaults on other platforms
+  are unchanged. `PRAGMA cache_size = N` now follows C's sqlite3Atoi.
+  A value outside the 32-bit range or text without an initial integer
+  sets 0, and `1.5` sets 1. Upgrade note: a macOS app that relied
   on checkpoints syncing with `F_FULLFSYNC` runs
   `PRAGMA checkpoint_fullfsync = ON`; one that relied on the larger page
   cache runs `PRAGMA cache_size = 2000` and `PRAGMA cache_spill = 20000`.
@@ -82,13 +83,6 @@
   reads the limit), and a schema-qualified PRAGMA sets that database's
   limit, `temp` included before its first table.
 
-- #232: on macOS, Grant's SQLite engine now starts each connection with
-  `PRAGMA checkpoint_fullfsync` on, as Apple's libsqlite3 does
-  (`DEFAULT_CKPTFULLFSYNC`). A checkpoint then flushes the database file
-  with `F_FULLFSYNC` before the WAL starts over. Elsewhere the default stays
-  off, as in upstream SQLite. To keep the old behavior on macOS, run
-  `PRAGMA checkpoint_fullfsync = OFF`.
-
 - #212 covers each chunked IN caller at the adapter's bind ceiling and one
   past it. `delete_all` over a text, UUID or other non-integer key list
   larger than the ceiling deletes again, one statement per partition, as it
@@ -105,6 +99,17 @@
 - Since 0.32.0, `or!` and `not!` raise `ArgumentError` for an unsupported
   operator, where 0.31.3 raised a plain `Exception`. A `rescue ArgumentError`
   now catches it; a `rescue Exception` still does.
+
+## 0.32.1 (2026-12-20)
+
+Grant now pins Mica 0.10.6 so that an app can resolve Amber 2.0.0-beta.23,
+Grant 0.32.1 and asset_pipeline 0.44.2 together. Beryl stays at 0.2.10.
+
+Update Grant and asset_pipeline together with `minecart update grant asset_pipeline`.
+If your app pins Mica directly, set it to 0.10.6 first. See
+[Amber #2331](https://github.com/amberframework/amber/issues/2331).
+
+Minimum Crystal: 1.19.0
 
 ## 0.32.0 (2026-12-16)
 

@@ -85,11 +85,11 @@ module SetNullOrderFixture
   ]
 
   # A WITHOUT ROWID table whose PRIMARY KEY is ON CONFLICT REPLACE (C
-  # lists it after the other indexes), with unique k and REPLACE index u:
+  # lists it after k and the newer u), with unique k and REPLACE index u:
   # the table and its k and u rules.
   def self.keyless_table : {Grant::SQLiteEngine::Query::WriteTable, Grant::SQLiteEngine::Query::IndexRule, Grant::SQLiteEngine::Query::IndexRule}
     session = self.session
-    run(session, "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, k INTEGER UNIQUE, u INTEGER UNIQUE ON CONFLICT REPLACE) WITHOUT ROWID")
+    run(session, "CREATE TABLE p(id INT PRIMARY KEY ON CONFLICT REPLACE, k INTEGER UNIQUE, u INTEGER UNIQUE ON CONFLICT REPLACE) WITHOUT ROWID")
     table = session.write_table("p") || raise "no table p"
     rules = table.list_of_indexes
     k = rules.find { |rule| rule.layout.list_of_key_positions.first? == 1 } || raise "no index on k"
