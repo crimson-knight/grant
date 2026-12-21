@@ -120,6 +120,25 @@ module Grant::SQLiteEngine::Query
       end
       new(positions, expressions)
     end
+
+    # Whether it matters when a value is computed, whatever the row holds: a
+    # subquery can read rows the statement wrote before, and a function call
+    # can fail, which C notices only once it has written the rows before.
+    def depends_on_earlier_writes? : Bool
+      @list_of_expressions.any? { |expression| AssignmentList.queries_or_calls?(expression) }
+    end
+
+    protected def self.queries_or_calls?(expression : SQL::Expression) : Bool
+      case expression
+      when SQL::ScalarSubquery, SQL::Exists, SQL::InSelect, SQL::InTable, SQL::FunctionCall, SQL::LikeOperation
+        true
+      when SQL::BinaryOperation
+        return true if expression.operator.extract? || expression.operator.extract_text?
+        queries_or_calls?(expression.left) || queries_or_calls?(expression.right)
+      else
+        ParameterScan::Walker.children(expression).any? { |child| queries_or_calls?(child) }
+      end
+    end
   end
 
   # The ON CONFLICT clauses of an INSERT, matched to the table's

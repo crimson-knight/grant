@@ -150,8 +150,8 @@ module Grant::SQLiteEngine::Query
     # The row arrays each target is read and rebuilt in, kept for the next run.
     @spare_scratch : RowScratch? = nil
     # The SET list, evaluated against each target as the second pass reads
-    # it again, when a trigger can change rows between the scan and the
-    # write (nil: the scan computes the values).
+    # it again, when `computes_values_when_written?` (nil: the scan computes
+    # the values).
     @current_values : RowProgram? = nil
     # Whether C codes a REPLACE delete for this UPDATE.
     @codes_replace = false
@@ -167,12 +167,7 @@ module Grant::SQLiteEngine::Query
       @override = override.default? ? ConflictAction.from(statement.conflict) : override
       @list_of_changed_names = statement.assignments.flat_map(&.columns).map(&.value)
       columns = RowProgram.columns(@assignments.list_of_expressions)
-      # C computes the SET list in the second pass, from the row as it is
-      # then (an UPDATE ... FROM, from the first pass's ephemeral table).
-      # A trigger, or a foreign key action, run for an earlier row can
-      # change a later one before it is written; any other table keeps
-      # computing the values in the scan.
-      if statement.from.nil? && (!@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session))
+      if computes_values_when_written?
         current = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info, outermost_only: true)
         @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause)
         columns = [] of SQL::ResultColumn
@@ -292,6 +287,36 @@ module Grant::SQLiteEngine::Query
         rescue TriggerIgnore
         end
       end
+    end
+
+    # sqlite3Update codes the SET list inside the update loop, so it reads
+    # the row, and any table a subquery names, as the rows written before
+    # left them; only an UPDATE ... FROM keeps values of the first pass (in
+    # its ephemeral table). The scan computes the same values, and saves
+    # reading them again, unless an earlier row can change what they read:
+    # through a trigger or a foreign key action, through a subquery or a
+    # failing function of the SET list, or by moving to the key of a row
+    # that is still to be written.
+    private def computes_values_when_written? : Bool
+      return false if @statement.from
+      !@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session) ||
+        @assignments.depends_on_earlier_writes? || takes_a_later_key?
+    end
+
+    # Whether a row can take the key of a later one: the key is assigned,
+    # and a REPLACE, of the key itself or of a UNIQUE index, deletes the row
+    # that holds it.
+    private def takes_a_later_key? : Bool
+      positions = @assignments.list_of_positions
+      if @table.without_rowid?
+        return false unless WithoutRowidScan.primary_key_changed?(@table, positions)
+        own = @table.primary_key_conflict
+      else
+        return false unless positions.includes?(-1) || @table.rowid_alias.try { |position| positions.includes?(position) }
+        own = @table.rowid_conflict
+      end
+      return true if StatementJournal.resolved(@override, own).replace?
+      @table.list_of_indexes.any? { |rule| rule.unique? && StatementJournal.resolved(@override, rule.conflict).replace? }
     end
 
     # The SET list's values for the row *old* at *rowid*, as it is now.
