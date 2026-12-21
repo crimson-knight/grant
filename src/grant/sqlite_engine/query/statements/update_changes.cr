@@ -68,10 +68,7 @@ module Grant::SQLiteEngine::Query
         return ForeignKeyRequirement::DeleteFirst if same_table?(rule.parent_table)
         requirement = ForeignKeyRequirement::Check
       end
-      schema = session.schema_name_of(@table.table_info.database)
-      session.list_of_child_tables(@table.name).each do |child_name|
-        child = session.write_table(child_name, schema)
-        next unless child
+      session.list_of_child_tables(@table).each do |child|
         child.list_of_foreign_keys.each do |rule|
           next unless same_table?(rule.parent_table) && parent_modified?(rule)
           return ForeignKeyRequirement::DeleteFirst unless rule.on_update == "NO ACTION"
