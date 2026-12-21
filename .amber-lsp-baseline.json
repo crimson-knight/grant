@@ -1348,8 +1348,7 @@
       "library/unchecked-cast": 6
     },
     "src/grant/sqlite_engine/query/statements/write_table.cr": {
-      "library/public-method-has-spec": 4,
-      "library/public-return-type": 1
+      "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/subquery_expressions.cr": {
       "library/public-method-has-spec": 1
