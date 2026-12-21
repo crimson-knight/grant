@@ -161,6 +161,32 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       "INSERT OR REPLACE INTO t VALUES (1, 2, 3)",
       "SELECT x FROM log ORDER BY rowid",
     ])
+    # Constraints on the same columns share one index, and the later clause
+    # that makes it REPLACE decides its place among the REPLACE keys. The log
+    # shows which row each key deleted first.
+    {
+      "two REPLACE keys"                                => "a UNIQUE ON CONFLICT REPLACE, b UNIQUE ON CONFLICT REPLACE, id PRIMARY KEY",
+      "a key a later constraint makes REPLACE"          => "a UNIQUE, b UNIQUE ON CONFLICT REPLACE, id PRIMARY KEY, UNIQUE(a) ON CONFLICT REPLACE",
+      "a PRIMARY KEY older than the other REPLACE keys" => "id PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT REPLACE, b UNIQUE ON CONFLICT REPLACE",
+      "a PRIMARY KEY a later constraint makes REPLACE"  => "id PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, UNIQUE(id) ON CONFLICT REPLACE",
+      "an INTEGER PRIMARY KEY among REPLACE keys"       => "id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT REPLACE, b UNIQUE ON CONFLICT REPLACE",
+    }.each do |description, columns|
+      ["", " WITHOUT ROWID"].each do |without_rowid|
+        ReplaceDifferential.check("#{description}#{without_rowid}", [
+          "PRAGMA recursive_triggers = ON",
+          "CREATE TABLE t(#{columns})#{without_rowid}",
+          "CREATE TABLE log(id)",
+          "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.id); END",
+          "INSERT INTO t(id, a, b) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)",
+          "INSERT INTO t(id, a, b) VALUES (1, 2, 3)",
+          "SELECT rowid, id FROM log ORDER BY rowid",
+          "INSERT OR REPLACE INTO t(id, a, b) VALUES (4, 9, 1), (9, 4, 3)",
+          "SELECT rowid, id FROM log ORDER BY rowid",
+          "UPDATE t SET a = 20, b = 20",
+          "SELECT rowid, id FROM log ORDER BY rowid",
+        ])
+      end
+    end
     ReplaceDifferential.check("the rowid waits for the index the first upsert clause targets", [
       "PRAGMA recursive_triggers = ON",
       "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",

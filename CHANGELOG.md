@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- #352: Grant's SQLite engine now checks a row's constraints in the order of
+  C SQLite 3.51.0's sqlite3GenerateConstraintChecks. When REPLACE deletes a
+  row and DELETE triggers or foreign key actions can run, the rowid and
+  every key that resolved to REPLACE are checked again, and a key one of
+  them put back fails the statement with C's `UNIQUE constraint failed`.
+  Previously, `INSERT OR REPLACE`, `UPDATE OR REPLACE` and ON CONFLICT
+  REPLACE tables could store two rows with one key. As in C, a trigger or
+  action that writes the table while `UPDATE OR REPLACE` deletes a
+  conflicting row found by an index fails with `constraint failed`.
+
 - #270: Grant's SQLite engine now starts every connection with upstream C
   SQLite 3.51.0's defaults on every platform. Previously, new connections
   on macOS used Apple's libsqlite3 defaults. On macOS, `PRAGMA cache_size`
