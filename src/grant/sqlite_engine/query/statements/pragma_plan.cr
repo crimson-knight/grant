@@ -343,11 +343,8 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # PRAGMA integrity_check: every table and index b-tree is read, each
-  # row's whole entry (key and rowid) in every index of its table is
-  # present, and an index without a WHERE holds no others (C counts the
-  # entries of a partial index nowhere). PRAGMA quick_check (*quick*,
-  # C's isQuick) skips the per-row lookup and keeps the entry count.
+  # PRAGMA integrity_check and quick_check (*quick*): every table and index
+  # b-tree is read, and each row is checked (`IntegrityRowCheck`).
   class IntegrityCheck
     def initialize(@session : Session, @quick : Bool = false)
     end
@@ -361,27 +358,7 @@ module Grant::SQLiteEngine::Query
           next unless entry.has_a_btree?
           table = @session.write_table(entry.object_name)
           next unless table
-          counts = Hash(String, Int64).new(0_i64)
-          run = WriteRun.new(@session, [] of Value)
-          run.cursor_rows(table) do |rowid, row|
-            table.list_of_index_layouts.each do |index|
-              next unless run.index_includes?(table, index, row, rowid)
-              counts[index.entry.object_name] += 1
-              next if @quick
-              entry_values = run.index_entry(table, index, database.stored_values(table.definition, row), rowid)
-              unless database.index_holds?(index, entry_values)
-                problems << "row #{rowid} missing from index #{index.entry.object_name}"
-              end
-            end
-          end
-          table.list_of_index_layouts.each do |index|
-            next if index.partial?
-            entries = 0_i64
-            database.each_index_entry(index.entry) { entries += 1 }
-            if entries != counts[index.entry.object_name]
-              problems << "wrong # of entries in index #{index.entry.object_name}"
-            end
-          end
+          IntegrityRowCheck.new(@session, table, @quick, problems).check
         end
       rescue error : CorruptDatabase
         problems << (error.message || "database disk image is malformed")
