@@ -20,7 +20,13 @@ class ReplaceWorkload
   # updates. One row is the favorite of its UPDATEs, triggers and references,
   # so they meet: rows of t refer to each other, so a cascade can delete that row,
   # and the triggers move or take the keys of a row in two statements. Every
-  # key has its own conflict clause, and an UPDATE often names only one.
+  # key has its own conflict clause, and an UPDATE often names only one. Half of
+  # the WITHOUT ROWID tables have a PRIMARY KEY of two columns.
+  #
+  # In a third of them t has expressions that fail for the text `{bad`, in an
+  # index, a partial index's WHERE or a CHECK, and some writes of one row give
+  # it. A write of several rows does not: C undoes the rows before the failing
+  # one, and the engine's `StatementJournal` leaves index expressions out.
   def self.focused(seed : UInt64) : Array(String)
     new(Random::PCG32.new(seed)).focused
   end
@@ -57,6 +63,7 @@ class ReplaceWorkload
   @without_rowid : Bool
   @key : String
   @favorite : UInt8 = 1_u8
+  @has_failing_expressions = false
 
   def initialize(@random : Random::PCG32)
     @without_rowid = @random.rand(3) == 0
@@ -77,15 +84,46 @@ class ReplaceWorkload
   def focused : Array(String)
     @favorite = 1_u8 + @random.rand(4).to_u8
     list = ["PRAGMA recursive_triggers = #{switch(40)}", "PRAGMA foreign_keys = #{switch(90)}", "CREATE TABLE log(x)"]
-    list << "CREATE TABLE t(id INTEGER PRIMARY KEY#{focused_clause}, a UNIQUE#{focused_clause}, b UNIQUE#{focused_clause}, " \
-            "d REFERENCES t(#{["a", "a", "b"].sample(@random)}) ON DELETE #{focused_action})#{" WITHOUT ROWID" if @without_rowid}"
+    @has_failing_expressions = @random.rand(3) == 0
+    list << focused_table
     list << "CREATE TABLE c(x REFERENCES t(#{["a", "a", "b"].sample(@random)}) ON DELETE #{focused_action}, y)"
+    list.concat(focused_indexes) if @has_failing_expressions
     list << "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, NULL), (2, 2, 2, NULL), (3, 3, 3, NULL), (4, 4, 4, NULL)"
     list << "UPDATE t SET d = #{other_row} WHERE id = #{@favorite}" << "UPDATE t SET d = #{other_row} WHERE id = #{other_row}"
     list << "INSERT INTO c VALUES (1, 1), (2, 2), (3, 3), (4, 4)"
     (1 + @random.rand(2)).times { |number| list << focused_trigger(number) }
     (3 + @random.rand(5)).times { list.concat(@random.rand(4) == 0 ? ["BEGIN", focused_write, focused_write, "COMMIT"] : [focused_write]) }
     list
+  end
+
+  private def focused_table : String
+    has_key_of_two = @without_rowid && @random.rand(2) == 0
+    primary_key = "PRIMARY KEY#{"(id, #{["a", "b"].sample(@random)})" if has_key_of_two}#{focused_clause}"
+    columns = [
+      has_key_of_two ? "id INTEGER" : "id INTEGER #{primary_key}",
+      "a UNIQUE#{focused_clause}", "b UNIQUE#{focused_clause}",
+      "d REFERENCES t(#{["a", "a", "b"].sample(@random)}) ON DELETE #{focused_action}",
+    ]
+    if @has_failing_expressions
+      columns << "e DEFAULT '1'#{" CHECK (#{FAILING_EXPRESSION} IS NOT 9)" if @random.rand(4) == 0}"
+    end
+    columns << primary_key if has_key_of_two
+    "CREATE TABLE t(#{columns.join(", ")})#{" WITHOUT ROWID" if @without_rowid}"
+  end
+
+  # Fails with "malformed JSON" for a value of e that is no JSON.
+  FAILING_EXPRESSION = "json_extract(e, '$')"
+
+  # Indexes whose expressions can fail, and others, in any order: C checks
+  # the newest first.
+  private def focused_indexes : Array(String)
+    [
+      "CREATE INDEX plain_e ON t(#{FAILING_EXPRESSION})",
+      "CREATE INDEX partial_e ON t(d) WHERE #{FAILING_EXPRESSION} > 0",
+      "CREATE UNIQUE INDEX pair_e ON t(b, #{FAILING_EXPRESSION})",
+      "CREATE UNIQUE INDEX newer_a ON t(a)",
+      "CREATE UNIQUE INDEX newer_b ON t(b)",
+    ].sample(2 + @random.rand(2), @random)
   end
 
   private def focused_clause : String
@@ -139,11 +177,16 @@ class ReplaceWorkload
           when 4    then "b = #{other_row}"
           else           "id = #{other_row}"
           end
-    where = ["", " WHERE id = #{favorite_row}", " WHERE id = #{favorite_row}", " WHERE id IN (#{@favorite}, #{other_row})"].sample(@random)
+    fails = @has_failing_expressions && @random.rand(3) == 0
+    set += ", e = '{bad'" if fails
+    # C reads a WITHOUT ROWID table without a WHERE in the order of the index it
+    # scans, and the engine in key order (#369).
+    every_row = @without_rowid ? " WHERE id IN (1, 2, 3, 4)" : ""
+    where = fails ? " WHERE id = #{favorite_row}" : [every_row, " WHERE id = #{favorite_row}", " WHERE id = #{favorite_row}", " WHERE id IN (#{@favorite}, #{other_row})"].sample(@random)
     case @random.rand(8)
     when 0, 1, 2 then "UPDATE OR REPLACE t SET #{set}#{where}"
     when 3, 4, 5 then "UPDATE t SET #{set}#{where}"
-    when 6       then "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (#{favorite_row}, #{other_row}, #{favorite_row}, #{value})"
+    when 6       then "INSERT OR REPLACE INTO t(id, a, b, d#{", e" if fails}) VALUES (#{favorite_row}, #{other_row}, #{favorite_row}, #{value}#{", '{bad'" if fails})"
     else              "INSERT INTO c VALUES (#{favorite_row}, #{other_row})"
     end
   end

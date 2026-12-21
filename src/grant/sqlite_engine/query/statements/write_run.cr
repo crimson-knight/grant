@@ -257,9 +257,10 @@ module Grant::SQLiteEngine::Query
     # 1. NOT NULL, in two passes, and CHECK;
     # 2. the rowid, unless its REPLACE waits for the indexes (ipkTop) or an
     #    upsert's first clause targets an index (upsertIpkDelay);
-    # 3. each unique index, those declared ON CONFLICT REPLACE last. A
-    #    REPLACE deletes the conflicting row at once, with its triggers and
-    #    foreign key actions;
+    # 3. each index, those declared ON CONFLICT REPLACE last: its WHERE and
+    #    key expressions are computed, which can fail, then a unique key is
+    #    checked. A REPLACE deletes the conflicting row at once, with its
+    #    triggers and foreign key actions;
     # 4. the rowid, when it waited;
     # 5. when a REPLACE could run DELETE triggers or foreign key actions
     #    (regTrigCnt), the keys that resolved to REPLACE once more, now as
@@ -312,21 +313,17 @@ module Grant::SQLiteEngine::Query
       rowid_waits = rowid_waits_for_clause ||
                     (rowid_action.replace? && rowid_action != unique_override && !table.list_of_indexes.empty?)
       unless rowid_waits
-        conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new)
+        conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new, updated)
         return conflict if conflict.is_a?(CheckResult)
         replaced = conflict
         fired = conflict && replace_fires?(table)
       end
       apply_column_types(table, rowid, row) if types_checked_after_rowid
-      # The rowid an UPDATE's index check read last (regR), which the recheck
-      # reads again.
-      last_conflicting_rowid = nil.as(Int64?)
       # nil stands for a WITHOUT ROWID table's PRIMARY KEY.
       ordered = upsert ? upsert.list_of_rules_in_check_order(table) : table.list_of_rules_in_check_order
       ordered.each do |rule|
         clause = clause_for(rule, upsert) || clause_for_all
         if checks_key?(table, rule, updated) && (victim_key = conflicting_key(table, rule, row, rowid))
-          last_conflicting_rowid = victim_key if victim_key.is_a?(Int64)
           unless old && same_row?(table, victim_key, old)
             case action = key_action(table, rule, unique_override, clause)
             when .ignore?
@@ -335,6 +332,7 @@ module Grant::SQLiteEngine::Query
               return update_conflicting_row(table, rule, victim_key, row, clause)
             when .replace?
               if victim = existing_row(table, victim_key)
+                compute_keys_before_replace(table, rowid, row, updated)
                 replace_row(table, victim, locks_table: !old.nil?)
               end
               replaced = true
@@ -343,26 +341,25 @@ module Grant::SQLiteEngine::Query
               raise ConstraintError.new(key_message(table, rule), action)
             end
           end
+        elsif rule && !rule.unique?
+          compute_key(table, rule, rowid, row, updated)
         end
         if rowid_waits_for_clause && clause && upsert && upsert.rowid_follows?(clause)
           rowid_waits_for_clause = rowid_waits = false
-          conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new)
+          conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new, updated)
           return conflict if conflict.is_a?(CheckResult)
           replaced ||= conflict
           fired ||= conflict && replace_fires?(table)
         end
       end
-      register_reused = false
       if rowid_waits
-        conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new)
+        conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new, updated)
         return conflict if conflict.is_a?(CheckResult)
         replaced ||= conflict
         fired ||= conflict && replace_fires?(table)
-        register_reused = conflict && has_foreign_key_work?(table)
       end
       if fired
-        recheck_replaced_keys(table, rowid, row, old, unique_override, upsert, updated, ordered,
-          last_conflicting_rowid, register_reused)
+        recheck_replaced_keys(table, rowid, row, old, unique_override, upsert, updated, ordered)
         refuse_duplicate(table, rowid, row, old, ordered)
       end
       {InsertResult::Inserted, rowid, row, replaced}
@@ -459,7 +456,7 @@ module Grant::SQLiteEngine::Query
     # checks.
     private def check_rowid(table : WriteTable, rowid : Int64?, row : Array(Value), old : {Int64?, Array(Value)}?,
                             action : ConflictAction, clause : UpsertClause?,
-                            upsert : UpsertPlan?, rowid_is_new : Bool) : CheckResult | Bool
+                            upsert : UpsertPlan?, rowid_is_new : Bool, updated : UpdatedKeys?) : CheckResult | Bool
       return false if rowid.nil? || rowid_is_new || table.without_rowid?
       return false if old && old[0] == rowid
       return false unless table.database.row_exists?(table.layout, rowid)
@@ -471,6 +468,7 @@ module Grant::SQLiteEngine::Query
         upsert_update(table, {rowid.as(Int64?), target}, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, nil))
       when .replace?
         victim = table.database.row_at(table.layout, rowid) || return false
+        compute_keys_before_replace(table, rowid, row, updated)
         replace_row(table, {rowid.as(Int64?), victim}, locks_table: false)
         true
       else
@@ -478,59 +476,65 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Computes the WHERE and the key expressions of the index of *rule* for
+    # the new row where C does, among the checks of the other indexes, for the
+    # error they can raise. An index without expressions costs nothing here.
+    private def compute_key(table : WriteTable, rule : IndexRule, rowid : Int64?, row : Array(Value), updated : UpdatedKeys?) : Nil
+      index = rule.layout
+      return unless index.needs_evaluation? && writes_index?(table, rule, updated)
+      index_entry(table, index, row, rowid) if index_includes?(table, index, row, rowid) && index.has_expressions?
+    end
+
+    # Before a REPLACE deletes a row, computes every index expression of the
+    # new row when an error would leave that delete standing: in a transaction,
+    # for a statement without a statement journal. C computes the keys of the
+    # later indexes after the delete, and so loses the row in some of these
+    # statements (#382).
+    private def compute_keys_before_replace(table : WriteTable, rowid : Int64?, row : Array(Value), updated : UpdatedKeys?) : Nil
+      return if autocommit? || statement_journal?
+      table.list_of_indexes.each { |rule| compute_key(table, rule, rowid, row, updated) }
+    end
+
     # "Recheck all uniqueness constraints after replace triggers have run":
     # the rowid, then each key that resolved to REPLACE, in the order of the
     # first checks. A row a trigger or an action put in the way is ABORT now.
-    # As in C, a key with another action is not checked again.
+    #
+    # An UPDATE's own key always passes, and any other row's key is always
+    # refused. C means the same but compares other values (#382): for a rowid
+    # table the register the first checks left (regR, without OP_IdxRowid),
+    # and for a WITHOUT ROWID table with a key of several columns only until
+    # the first column that differs.
     private def recheck_replaced_keys(table : WriteTable, rowid : Int64?, row : Array(Value), old : {Int64?, Array(Value)}?,
                                       unique_override : ConflictAction, upsert : UpsertPlan?, updated : UpdatedKeys?,
-                                      ordered : Array(IndexRule?), last_conflicting_rowid : Int64?,
-                                      register_reused : Bool) : Nil
+                                      ordered : Array(IndexRule?)) : Nil
       if rowid && !table.without_rowid? && !(old && old[0] == rowid) && table.database.row_exists?(table.layout, rowid)
         raise ConstraintError.new(rowid_message(table), ConflictAction::Abort)
       end
       ordered.each do |rule|
         next unless checks_key?(table, rule, updated)
         next unless key_action(table, rule, unique_override, clause_for(rule, upsert)).replace?
-        existing_key = conflicting_key(table, rule, row, rowid)
-        next if existing_key.nil? || (old && recheck_passes?(table, existing_key, old, last_conflicting_rowid, register_reused))
-        raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
+        refuse_another_row(table, rule, rowid, row, old)
       end
     end
 
-    # Refuses the duplicates C's recheck lets through and stores (#382): a key
-    # whose action is not REPLACE, a key `recheck_passes?` takes for the
-    # UPDATE's own, and a key the SET list does not name, whose value a trigger
-    # changed in the row and gave to another. C has no such check, so it comes
-    # after C's own, and lets an UPDATE pass whose row a trigger or an action
-    # deleted: that row is not written.
+    # Refuses the duplicates C's recheck does not look for and stores (#382): a
+    # key whose action is not REPLACE, and a key the SET list does not name,
+    # whose value a trigger changed in the row and gave to another. It comes
+    # after C's own recheck, and lets an UPDATE pass whose row a trigger or an
+    # action deleted: C skips that row, so nothing is written.
     private def refuse_duplicate(table : WriteTable, rowid : Int64?, row : Array(Value), old : {Int64?, Array(Value)}?,
                                  ordered : Array(IndexRule?)) : Nil
       return if old && refreshed(table, old[0], old[1]).nil?
-      ordered.each do |rule|
-        next if rule && !rule.unique?
-        existing_key = conflicting_key(table, rule, row, rowid)
-        next if existing_key.nil? || (old && same_row?(table, existing_key, old))
-        raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
-      end
+      ordered.each { |rule| refuse_another_row(table, rule, rowid, row, old) if rule.nil? || rule.unique? }
     end
 
-    # Whether C's recheck takes the row at *existing_key*, which holds a key
-    # of the new row, for the UPDATE's own row *old* and lets the key pass.
-    #
-    # For a WITHOUT ROWID table C reads that row's key again. For a rowid
-    # table the copied check leaves out OP_IdxRowid, so it compares the
-    # register the first checks left (regR in sqlite3GenerateConstraintChecks):
-    # *last_conflicting_rowid*, whichever row holds the key now.
-    #
-    # With *register_reused*, the foreign key work of the rowid's REPLACE ran
-    # after the first checks and can have written that register. What it holds
-    # then follows from the query plan of the scan, so the engine compares the
-    # row that holds the key (#382).
-    private def recheck_passes?(table : WriteTable, existing_key : Int64 | Array(Value), old : {Int64?, Array(Value)},
-                                last_conflicting_rowid : Int64?, register_reused : Bool) : Bool
-      return same_row?(table, existing_key, old) if register_reused || existing_key.is_a?(Array(Value))
-      last_conflicting_rowid == old[0]
+    # Raises when a row other than the UPDATE's own (*old*) holds the key of
+    # *rule* the new row takes.
+    private def refuse_another_row(table : WriteTable, rule : IndexRule?, rowid : Int64?, row : Array(Value),
+                                   old : {Int64?, Array(Value)}?) : Nil
+      existing_key = conflicting_key(table, rule, row, rowid)
+      return if existing_key.nil? || (old && same_row?(table, existing_key, old))
+      raise ConstraintError.new(key_message(table, rule), ConflictAction::Abort)
     end
 
     # regTrigCnt: whether deleting a row of *table* for a REPLACE can run a
@@ -584,7 +588,11 @@ module Grant::SQLiteEngine::Query
     # PRIMARY KEY when it changes, and the indexes update.c visits (aRegIdx).
     private def checks_key?(table : WriteTable, rule : IndexRule?, updated : UpdatedKeys?) : Bool
       return updated.nil? || updated.changes.changes_key? unless rule
-      return false unless rule.unique?
+      rule.unique? && writes_index?(table, rule, updated)
+    end
+
+    # Whether the statement writes the index of *rule* (aRegIdx is not 0).
+    private def writes_index?(table : WriteTable, rule : IndexRule, updated : UpdatedKeys?) : Bool
       updated.nil? || updated.visits_every_index || names_a_set_column?(table, rule.layout, updated.changes.list_of_changed)
     end
 
