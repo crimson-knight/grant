@@ -364,12 +364,8 @@ module Grant::SQLiteEngine::Query
           return if statement.if_exists
           raise SQLError.new("no such view: #{name}")
         end
-        view_name = entry.object_name
-        database.delete_schema_rows do |record|
-          (record[0]? == "view" && record[1]? == view_name) ||
-            (record[0]? == "trigger" && record[2]?.as?(String).try(&.compare(view_name, case_insensitive: true)) == 0)
-        end
-        drop_temp_triggers_of(view_name)
+        database.drop(entry.object_name)
+        drop_temp_triggers_of(entry.object_name)
       when .index?
         unless entry && entry.index?
           return if statement.if_exists

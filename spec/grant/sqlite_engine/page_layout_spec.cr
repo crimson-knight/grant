@@ -4,7 +4,8 @@ require "../../support/sqlite_engine/hot_journal_differential"
 require "../../support/sqlite_engine/reference_library"
 
 # Each pair starts with identical bytes. Check the whole file after each
-# commit, including page 1 and unused parts of every freelist leaf.
+# commit, including page 1 and unused parts of every freelist leaf, and
+# have C's integrity_check read the file Grant leaves.
 private module PageLayout
   alias Engine = Grant::SQLite3::Engine
 
@@ -52,7 +53,8 @@ private module PageLayout
             return "#{sql} page #{offset // page_size + 1} offset #{offset % page_size}: Grant #{actual[offset]}, C #{expected[offset]}"
           end
         end
-        nil
+        verdict = integrity(candidate)
+        verdict == "ok" ? nil : "integrity_check: #{verdict}"
       ensure
         grant.close
         reference_db.close
@@ -61,6 +63,64 @@ private module PageLayout
       FileUtils.rm_rf(directory)
     end
   end
+
+  # What C's integrity_check says about the file at *path*.
+  def self.integrity(path : String) : String
+    database = open(:libsqlite3, path)
+    begin
+      first_value(database, "PRAGMA integrity_check")
+    ensure
+      database.close
+    end
+  end
+
+  def self.first_value(database : Engine::Database, sql : String) : String
+    code, statement = database.prepare(sql)
+    raise "#{sql}: #{code} #{database.error_message}" unless code == Engine::OK_CODE
+    begin
+      statement.step
+      statement.column_text(0)
+    ensure
+      statement.finalize_statement
+    end
+  end
+
+  # The pages from the root of the b-tree *object_name* to its leftmost leaf
+  # after C runs *seed*: the seed of a spec about several levels has them.
+  def self.levels(seed : String, object_name : String, page_size : UInt32 = 512_u32) : UInt8
+    path = File.tempname("grant-page-levels", ".db")
+    database = open(:libsqlite3, path)
+    begin
+      run(database, "PRAGMA page_size=#{page_size}; #{seed}")
+      page = first_value(database, "SELECT rootpage FROM sqlite_schema WHERE name = '#{object_name}'").to_u32
+      bytes = File.read(path).to_slice
+      depth = 1_u8
+      # Page types 2 and 5 are interior; the first cell starts with its child.
+      while bytes[(page - 1) * page_size].in?(2_u8, 5_u8)
+        start = (page - 1) * page_size
+        cell = IO::ByteFormat::BigEndian.decode(UInt16, bytes[start + 12, 2])
+        page = IO::ByteFormat::BigEndian.decode(UInt32, bytes[start + cell, 4])
+        depth += 1
+      end
+      depth
+    ensure
+      database.close
+      File.delete?(path)
+    end
+  end
+
+  # *count* rows whose *width*-byte text is out of order in the index `tb`.
+  def self.indexed_rows(count : UInt16, width : UInt16, unique : Bool = false) : String
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT, c); CREATE #{"UNIQUE " if unique}INDEX tb ON t(b); " \
+    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<#{count}) " \
+    "INSERT INTO t SELECT i, substr(printf('%05d', i*7919%#{count}) || hex(zeroblob(#{width})), 1, #{width}), i%5 FROM n"
+  end
+
+  # A table whose rows and entries fill every page of a small tree, so
+  # deleting and growing rows moves entries through interior pages.
+  RANGE_SEED = "CREATE TABLE t(id TEXT PRIMARY KEY, a TEXT, b DEFAULT 'x') WITHOUT ROWID; CREATE INDEX ta ON t(a); " \
+               "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) " \
+               "INSERT INTO t(id,a) SELECT (i*7919)%300, i*31%97 FROM n"
 
   SHUFFLE = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400) " \
             "INSERT INTO t SELECT (i*7919)%400+1, 'a-' || ((i*104729)%9973), 'b-' || i FROM n"
@@ -138,6 +198,44 @@ describe "SQLite page layout" do
           it "refuses the duplicate and retains the original entries" do
             seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE); INSERT INTO t VALUES(1, 2, 3)"
             PageLayout.difference(seed, ["INSERT INTO t VALUES(2, 2, 4)"], code: 19_u8, message: "UNIQUE constraint failed: t.a").should be_nil
+          end
+        end
+      end
+
+      describe "#update_row" do
+        # Every row that qualifies grows, those on interior pages included.
+        ["id > '2'", "id >= '0'", "id BETWEEN '15' AND '28'", "id = '150'"].each do |where|
+          it "replaces WITHOUT ROWID rows where they are for UPDATE WHERE #{where}" do
+            PageLayout.difference(PageLayout::RANGE_SEED, ["UPDATE t SET b=zeroblob(90) WHERE #{where}",
+                                                           "UPDATE t SET b=zeroblob(700) WHERE #{where}",
+                                                           "UPDATE t SET b='y' WHERE #{where}"]).should be_nil
+          end
+        end
+
+        it "writes a row of the same size over the old one" do
+          PageLayout.difference(PageLayout::RANGE_SEED, ["UPDATE t SET b='z' WHERE id >= '0'", "UPDATE t SET b='w' WHERE id = '150'"]).should be_nil
+        end
+
+        context "at the boundary of the smallest key" do
+          it "replaces the first row" do
+            PageLayout.difference(PageLayout::RANGE_SEED, ["UPDATE t SET b=zeroblob(700) WHERE id = (SELECT min(id) FROM t)"]).should be_nil
+          end
+        end
+
+        context "just past the boundary of the largest key" do
+          it "changes nothing" do
+            PageLayout.difference(PageLayout::RANGE_SEED, ["UPDATE t SET b=zeroblob(700) WHERE id > '99z'"]).should be_nil
+          end
+        end
+
+        # At 1,024 bytes a row of 973 blob bytes and a row that keeps 969
+        # local bytes and a 4-byte overflow pointer take the same space, so
+        # C writes the new cell over the old one.
+        [968_u16, 969_u16, 970_u16, 971_u16, 972_u16, 973_u16, 974_u16, 975_u16].each do |size|
+          it "writes a row that starts to spill over a kept row of #{size} bytes" do
+            seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, b); INSERT INTO t VALUES(1, 'a'), (2, zeroblob(#{size}))"
+            PageLayout.difference(seed, ["UPDATE t SET b=zeroblob(#{size.to_u32 + 1016}) WHERE id=2",
+                                         "UPDATE t SET b=zeroblob(#{size.to_u32 + 1020}) WHERE id=2"], 1024_u32).should be_nil
           end
         end
       end
@@ -221,6 +319,23 @@ describe "SQLite page layout" do
         end
       end
 
+      # Page 1 needs a free block the placeholder fits in before the
+      # reservation of a later row shows.
+      freeblock = "CREATE TABLE q(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT IGNORE, b, c DEFAULT 7)"
+      {
+        "the first AUTOINCREMENT table"               => [freeblock, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE, b UNIQUE)"],
+        "the first AUTOINCREMENT table, no index"     => [freeblock, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a)"],
+        "the first AUTOINCREMENT table in a new file" => ["CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE)"],
+        "the second AUTOINCREMENT table"              => [freeblock, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE)",
+                                             "CREATE TABLE u(id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE)", "INSERT INTO u(a) VALUES(1)"],
+        "a view"       => [freeblock, "CREATE VIEW v AS SELECT a FROM q", "CREATE VIEW w AS SELECT b FROM q"],
+        "sqlite_stat1" => [freeblock, "INSERT INTO q VALUES(1,2,3,4)", "ANALYZE"],
+      }.each do |name, list_of_statements|
+        it "reserves the row of #{name}" do
+          PageLayout.difference("", list_of_statements).should be_nil
+        end
+      end
+
       it "keeps the placeholder freeblock across INSERT and REPLACE" do
         PageLayout.difference("", ["CREATE TABLE t (k TEXT PRIMARY KEY, v)",
                                    "INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3)",
@@ -235,6 +350,39 @@ describe "SQLite page layout" do
           PageLayout.difference(seed, ["DROP TABLE t"]).should be_nil
         end
 
+        # C deletes the trigger rows before the table's other rows, the
+        # newest first. `o` keeps rows of its own among them.
+        table = "CREATE TABLE t(a,b)"
+        other = "CREATE TABLE o(x)"
+        first = "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 0; END"
+        second = "CREATE TRIGGER g2 BEFORE DELETE ON t BEGIN SELECT 2; END"
+        third = "CREATE TRIGGER g3 AFTER UPDATE ON t BEGIN SELECT 'three'; END"
+        index = "CREATE INDEX ta ON t(a)"
+        {
+          "one trigger"                                 => [table, first],
+          "one trigger and another table"               => [table, other, first],
+          "one trigger before an index"                 => [table, first, index, other],
+          "two triggers"                                => [table, first, second],
+          "two triggers around an index"                => [table, first, index, second, other],
+          "three triggers among other rows"             => [table, first, other, second, index, third],
+          "a trigger on another table"                  => [table, other, first, "CREATE TRIGGER og AFTER INSERT ON o BEGIN SELECT 1; END"],
+          "a trigger that writes sqlite_sequence later" => ["CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b UNIQUE)", first, other, second,
+                                                            "INSERT INTO t(b) VALUES(1),(2)"],
+        }.each do |name, list_of_statements|
+          [512_u32, 4096_u32].each do |page_size|
+            it "drops a table with #{name} on #{page_size}-byte pages" do
+              PageLayout.difference("", list_of_statements + ["DROP TABLE t", "CREATE TABLE n(z)"], page_size).should be_nil
+            end
+          end
+        end
+
+        it "drops a view's triggers before the view" do
+          PageLayout.difference("", [table, "CREATE VIEW v AS SELECT a FROM t", other,
+                                     "CREATE TRIGGER vg INSTEAD OF INSERT ON v BEGIN SELECT 0; END",
+                                     "CREATE TRIGGER vh INSTEAD OF DELETE ON v BEGIN SELECT 1; END",
+                                     "DROP VIEW v", "CREATE TABLE n(z)"]).should be_nil
+        end
+
         context "at the boundary of the last index" do
           it "frees the only index before its table" do
             PageLayout.difference("CREATE TABLE t(a); CREATE INDEX ta ON t(a)", ["DROP TABLE t"]).should be_nil
@@ -246,6 +394,63 @@ describe "SQLite page layout" do
             PageLayout.difference("CREATE TABLE u(x)", ["DROP TABLE t"], code: 1_u8, message: "no such table: t").should be_nil
           end
         end
+      end
+    end
+
+    describe "#rebuild_index" do
+      # A 512-byte index page holds seven 60-byte keys: the eighth makes a
+      # second level. Before 3d28dae0 Grant left the root on the freelist
+      # while it was in use, so REINDEX failed or wrote a damaged file.
+      {1_u16 => 1_u8, 7_u16 => 1_u8, 8_u16 => 2_u8, 10_u16 => 2_u8, 200_u16 => 3_u8, 2000_u16 => 5_u8}.each do |count, levels|
+        it "refills an index of #{count} entries on #{levels} level#{"s" if levels > 1}" do
+          seed = PageLayout.indexed_rows(count, 60_u16)
+          PageLayout.levels(seed, "tb").should eq(levels)
+          PageLayout.difference(seed, ["REINDEX tb", "REINDEX t", "REINDEX"]).should be_nil
+        end
+      end
+
+      context "at the boundary of one page" do
+        it "refills seven entries in the root" do
+          PageLayout.difference(PageLayout.indexed_rows(7_u16, 60_u16), ["REINDEX tb"]).should be_nil
+        end
+      end
+
+      context "just past the boundary of one page" do
+        it "refills eight entries under the same root" do
+          PageLayout.difference(PageLayout.indexed_rows(8_u16, 60_u16), ["REINDEX tb"]).should be_nil
+        end
+      end
+
+      [79_u16, 80_u16, 1500_u16].each do |count|
+        it "refills an index of #{count} entries on 4,096-byte pages" do
+          PageLayout.difference(PageLayout.indexed_rows(count, 60_u16), ["REINDEX"], 4096_u32).should be_nil
+        end
+      end
+
+      it "refills entries kept on overflow pages" do
+        seed = PageLayout.indexed_rows(60_u16, 900_u16)
+        PageLayout.levels(seed, "tb").should be >= 2
+        PageLayout.difference(seed, ["REINDEX tb", "REINDEX tb"]).should be_nil
+      end
+
+      it "refills several indexes of one table, one of them partial" do
+        seed = PageLayout.indexed_rows(400_u16, 40_u16, unique: true) + "; CREATE INDEX tc ON t(c, b); CREATE INDEX tp ON t(b) WHERE c = 2"
+        PageLayout.difference(seed, ["REINDEX t", "REINDEX"]).should be_nil
+      end
+
+      it "leaves a tree and a freelist that later writes use" do
+        PageLayout.difference(PageLayout.indexed_rows(500_u16, 50_u16), [
+          "REINDEX",
+          "DELETE FROM t WHERE id % 3 = 0",
+          "INSERT INTO t SELECT id + 1000, b || 'n', c FROM t",
+          "REINDEX tb",
+          "DELETE FROM t",
+          "REINDEX",
+        ]).should be_nil
+      end
+
+      it "puts the old tree back on rollback" do
+        PageLayout.difference(PageLayout.indexed_rows(200_u16, 60_u16), ["BEGIN; REINDEX; ROLLBACK", "INSERT INTO t VALUES(900, 'n', 1)"]).should be_nil
       end
     end
 
