@@ -263,4 +263,24 @@ describe "The statement journal of a write, next to C" do
       end
     end
   end
+
+  # The recheck after a REPLACE delete that fires triggers is ABORT, so even
+  # one row has a journal: the row the REPLACE deleted comes back.
+  describe "a one-row REPLACE whose delete trigger calls a function that fails" do
+    {"a rowid key" => "", "a WITHOUT ROWID key" => " WITHOUT ROWID"}.each do |kind, suffix|
+      {
+        "INSERT OR REPLACE"                          => {"", "INSERT OR REPLACE INTO t VALUES (1, 'new')"},
+        "UPDATE OR REPLACE"                          => {"", "UPDATE OR REPLACE t SET id = 1 WHERE id = 2"},
+        "INSERT with a declared ON CONFLICT REPLACE" => {" ON CONFLICT REPLACE", "INSERT INTO t VALUES (1, 'new')"},
+        "UPDATE with a declared ON CONFLICT REPLACE" => {" ON CONFLICT REPLACE", "UPDATE t SET id = 1 WHERE id = 2"},
+      }.each do |write, (clause, statement)|
+        {"ON" => "keeps the old row", "OFF" => "replaces it, firing nothing"}.each do |setting, outcome|
+          Scenario.check("#{outcome} for #{write} on #{kind}, recursive_triggers #{setting}",
+            ["PRAGMA recursive_triggers = #{setting}", "CREATE TABLE t (id INTEGER PRIMARY KEY#{clause}, v)#{suffix}",
+             "CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT abs(-9223372036854775808); END",
+             "INSERT INTO t VALUES (1, 'old'), (2, 'two')"], statement)
+        end
+      end
+    end
+  end
 end
