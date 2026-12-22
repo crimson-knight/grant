@@ -76,7 +76,8 @@ These can change what a working app does:
   even though such a trigger names a missing table; C refuses that too (#465).
   Before you drop a table, make sure that every table exists which the triggers of its child tables name.
 - **A table rebuilt by hand** in a transaction with `foreign_keys` on can be refused at COMMIT. Turn the keys
-  off first; "Known bugs" says how, and which migrations do it for you.
+  off first: see the rebuild entry under "Known bugs". With `ON DELETE CASCADE`, 0.32.2 could stop such a DROP with a
+  false "database disk image is malformed". Now it runs and deletes the copied rows too, as in C.
 - **Memory:** rows that wait for their parent until COMMIT now take memory. A million of them took about 60 MB more in our
   Linux test when inserted 1,000 at a time, and about 200 MB more in one statement or after a SAVEPOINT. Long keys
   take more. Load parents before their children to avoid it.
@@ -117,7 +118,8 @@ They are in this release and planned for a later one. Most are in 0.32.2 too, wh
   files, do not repeat it: see the next entry.**
 - **The end of a transaction over several files can store only some of them (#513).** If another program is reading an attached
   file, or a file cannot be written, the main file can be stored and the others not. The end is COMMIT, END, or RELEASE of
-  the savepoint that began the transaction. **After an error there, repeat neither the end nor the transaction:** a second
+  the savepoint that began the transaction; a single statement that changes several files through a TEMP trigger counts
+  too. **After an error there, repeat neither the end nor the transaction:** a second
   COMMIT can answer with success while the other files' changes are lost, and a second run changes the main file twice.
   Run ROLLBACK, compare every file you changed on new connections, and correct them by hand. Better, keep changes that
   belong together in one file.
@@ -149,7 +151,7 @@ They are in this release and planned for a later one. Most are in 0.32.2 too, wh
 - **A view or trigger in the main file that names an attached file makes C SQLite refuse the whole file (#548).** After
   `CREATE VIEW w AS SELECT x FROM aux.far`, the `sqlite3` program and other tools on the C library answer every query
   on the main file with `malformed database schema (w) - view w cannot reference objects in database aux`. A trigger
-  with a subquery on `aux.far` does the same. C refuses to create both; Grant accepts them and goes on using the file.
+  with a subquery on `aux.far` in its `WHEN` does the same. C refuses to create both; Grant accepts them and goes on using the file.
   No row is damaged. To repair the file, drop the view or the trigger with Grant: `DROP VIEW w`, `DROP TRIGGER g`. C
   then reads the file again. Run the view's SELECT yourself instead. This is in 0.32.2 too.
 - **PRAGMAs with the name of an attached file can answer for another file (#263, #357).** If two files have a table of the
@@ -347,7 +349,8 @@ They are in this release and planned for a later one. Most are in 0.32.2 too, wh
   NULL or deletes rows, copied ones too, and COMMIT succeeds when no row waits:
   turn the keys off before `BEGIN`. And `DROP TABLE` could fail with a false
   `database disk image is malformed` when the key has `ON DELETE CASCADE`; the
-  file was sound.
+  file was sound. Now it runs, and with the keys on it deletes the copied rows of
+  such a rebuild too, as in C.
 - #353, #465, #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of
   the rows its foreign key actions delete or update in other tables, as C SQLite
   does. It fired none. So a child table's trigger that raises, or that names a

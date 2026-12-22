@@ -63,7 +63,7 @@ for n,p in (('C',None),('0.32.2',P['v0.32.2']),('0.32.3',P['merged'])):
     show("functions",s.run("SELECT * FROM "+X("pragma_table_info('orders', 'aux')")),s.run("SELECT * FROM "+X("pragma_foreign_key_check('orders', 'aux')")),'user_version main, aux',s.run('PRAGMA main.user_version'),lib.look(q,'PRAGMA user_version'))
     show('#356',s.run(X('CREATE VIEW aux.v')+' AS SELECT 1'),s.run(X("SELECT name, sql FROM main.sqlite_schema WHERE type = 'view'")))
     show('#548',s.run(X('CREATE VIEW w AS SELECT x FROM aux.far')),'C reads:',lib.look(m,'SELECT * FROM orders'),s.run(X('DROP VIEW w')),'C reads:',lib.look(m,'SELECT * FROM orders'))
-    show('#548 trigger',s.run('CREATE TRIGGER g AFTER INSERT ON orders BEGIN SELECT (SELECT x FROM aux.far); END'),'C reads:',lib.look(m,'SELECT * FROM orders'),s.run(X('DROP TRIGGER g')),'C reads:',lib.look(m,'SELECT * FROM orders')); s.close()
+    show('#548 trigger',s.run('CREATE TRIGGER g AFTER INSERT ON orders WHEN (SELECT count(*) FROM aux.far) > 0 BEGIN SELECT 1; END'),'C reads:',lib.look(m,'SELECT * FROM orders'),s.run(X('DROP TRIGGER g')),'C reads:',lib.look(m,'SELECT * FROM orders')); s.close()
     s=lib.Side(db(),p); show('#484',s.run(X('SELECT count(*) FROM sqlite_schema'))); s.close()
     s=lib.Side(db('CREATE TABLE docs(doc)',"INSERT INTO docs VALUES ('{\"tags\":0}')",'CREATE TABLE tags(name)',"INSERT INTO tags VALUES ('x'), ('y')",'CREATE TABLE words(word, folded COLLATE NOCASE)',"INSERT INTO words VALUES ('Cat', 'Dog')"),p)
     show('#447',s.run("SELECT "+X("json_set(doc, '$.tags', json((SELECT json_group_array(name) FROM tags)))")+' FROM docs'),'without json():',s.run("SELECT json_set(doc, '$.tags', (SELECT json_group_array(name) FROM tags)) FROM docs"))

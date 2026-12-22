@@ -17,7 +17,7 @@ class Rebuild < Grant::Schema::Migration
 end
 
 def fresh(name, *sql)
-  {"", "-wal", "-shm", "-journal"}.each { |e| File.delete?("#{name}.db#{e}") }
+  name += Dir.glob("*.db").size.to_s unless name == "x"
   a = Grant::Adapter::Sqlite.new(name: name, url: "sqlite3:./#{name}.db?foreign_keys=1")
   sql.each { |q| a.open(&.exec(q)) }
   a
