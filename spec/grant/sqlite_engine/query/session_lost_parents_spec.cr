@@ -167,6 +167,50 @@ describe Grant::SQLiteEngine::Query::Session do
     end
   end
 
+  # A million waiting rows take tens of megabytes, so their sets must go, not
+  # only the rows in them.
+  describe "the memory for the rows" do
+    held = ->(session : Grant::SQLiteEngine::Query::Session) do
+      lost = session.lost_parents
+      {lost.@list_of_children.size, lost.@list_of_changes.size, session.@spare_write_run.try(&.@lost_parents)}
+    end
+    waiting = -> do
+      session = SessionLostParentsFixture.session
+      ["BEGIN", "SAVEPOINT v", new_orphan].each { |sql| SessionLostParentsFixture.run(session, sql) }
+      session
+    end
+
+    it "is held while a row waits, and given back by COMMIT, ROLLBACK and RELEASE" do
+      [["INSERT INTO s VALUES (99, NULL)", "COMMIT"], ["ROLLBACK"], ["DELETE FROM s WHERE a = 3", "COMMIT"]].each do |list_of_statements|
+        session = waiting.call
+        held.call(session).should eq({1, 1, nil})
+        list_of_statements.each { |sql| SessionLostParentsFixture.run(session, sql) }
+        held.call(session).should eq({0, 0, nil})
+      end
+      session = SessionLostParentsFixture.session
+      ["SAVEPOINT v", new_orphan, "DELETE FROM s WHERE a = 3", "RELEASE v"].each { |sql| SessionLostParentsFixture.run(session, sql) }
+      held.call(session).should eq({0, 0, nil})
+    end
+
+    context "at the boundary: an immediate key's rows, found again within one statement" do
+      it "is given back when that statement ends, inside a transaction and outside" do
+        [["BEGIN"], [] of String].each do |list_of_statements|
+          session = SessionLostParentsFixture.session
+          (list_of_statements + ["CREATE TABLE i(a UNIQUE, x REFERENCES i(a))", "INSERT INTO i VALUES (1, 2), (2, 1)"]).each { |sql| SessionLostParentsFixture.run(session, sql) }
+          held.call(session).should eq({0, 0, nil})
+        end
+      end
+    end
+
+    context "just past the boundary: COMMIT is refused" do
+      it "is still held, for the next COMMIT" do
+        session = waiting.call
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { SessionLostParentsFixture.run(session, "COMMIT") }
+        held.call(session).should eq({1, 1, nil})
+      end
+    end
+  end
+
   describe "#rollback_to" do
     it "goes back to the rows the savepoint opened with" do
       session = SessionLostParentsFixture.session
@@ -240,6 +284,35 @@ end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   new_orphan = "INSERT INTO s VALUES (3, 99)"
+
+  describe "#forget_lost_parents" do
+    it "leaves no row of the statement" do
+      session = SessionLostParentsFixture.session
+      table = session.write_table("s") || raise "no table s"
+      run = Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)
+      run.lost_parents.add(table, table.list_of_foreign_keys.first, 1_i64)
+      run.forget_lost_parents
+      run.leaves_an_orphan?.should be_false
+    end
+
+    context "at the boundary: the statement lost none" do
+      it "changes nothing" do
+        run = Grant::SQLiteEngine::Query::WriteRun.new(SessionLostParentsFixture.session, [] of Grant::SQLiteEngine::Value)
+        run.forget_lost_parents
+        run.lost_parents.empty?.should be_true
+      end
+    end
+
+    context "just past the boundary: the rows that wait for COMMIT" do
+      it "does not touch them" do
+        session = SessionLostParentsFixture.session
+        session.begin_transaction
+        SessionLostParentsFixture.run(session, new_orphan)
+        Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value).forget_lost_parents
+        session.lost_parents.empty?.should_not be_true
+      end
+    end
+  end
   # Rows 1 and 2 of s are old orphans, and row 9 is a parent.
   judge = ->(rowid : Int64, sql : String) do
     session = SessionLostParentsFixture.session

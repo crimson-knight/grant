@@ -599,6 +599,7 @@ module Grant::SQLiteEngine::Query
       end
       # Nothing holds the run once its statement finished; a run that
       # failed is not kept.
+      run.forget_lost_parents
       @spare_write_run = run
       result
     end

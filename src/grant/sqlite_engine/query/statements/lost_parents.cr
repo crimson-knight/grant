@@ -257,6 +257,11 @@ module Grant::SQLiteEngine::Query
     # `Session#lost_parents`.
     getter(lost_parents : LostParents) { LostParents.new }
 
+    # The statement is done: a kept run holds no memory for its rows.
+    def forget_lost_parents : Nil
+      @lost_parents = nil
+    end
+
     # Whether the statement leaves a row that is new without a parent.
     def leaves_an_orphan? : Bool
       lost = @lost_parents

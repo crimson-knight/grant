@@ -13,14 +13,15 @@
   its foreign key actions delete or update in other tables, as C SQLite does.
   It fired none. The triggers of the dropped table itself still do not fire for
   the rows `DROP TABLE` deletes.
-- #491, #413, #490: With `foreign_keys` on, Grant's SQLite engine no longer
+- #491, #413: With `foreign_keys` on, Grant's SQLite engine no longer
   stores a new row without its parent because an old one was repaired in the same
   statement or transaction. It used to keep a sum of violations, as C SQLite
   does, and each repaired row hid a new one. Now it remembers the rows
   themselves and looks up their parents when the statement or the transaction
-  ends. A DELETE that fails halfway through `ON DELETE CASCADE` inside a
-  transaction still keeps what it did, as in C, but COMMIT is refused while that
-  leaves a row without its parent.
+  ends. The same goes for a DELETE that fails halfway through its `ON DELETE
+  CASCADE` inside a transaction (#490, still open): after the error it still
+  keeps what it had done, as in C, but COMMIT is now refused while that leaves a
+  row without its parent.
   - **What can change for your app:** a COMMIT that only repaired old rows now
     succeeds, where 0.32.2 refused it. A DELETE or UPDATE of a parent finds its
     children by the same rule as an INSERT finds the parent. With a foreign key
