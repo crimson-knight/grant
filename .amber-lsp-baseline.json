@@ -655,9 +655,6 @@
       "library/public-return-type": 7,
       "library/unchecked-cast": 1
     },
-    "src/grant/locking.cr": {
-      "library/public-method-has-spec": 1
-    },
     "src/grant/locking/optimistic.cr": {
       "library/public-return-type": 2,
       "library/swallowed-rescue": 1,
@@ -943,7 +940,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/schema/index_definition.cr": {
-      "library/public-method-has-spec": 13
+      "library/public-method-has-spec": 12
     },
     "src/grant/schema/internal_metadata.cr": {
       "library/public-method-has-spec": 2,
@@ -979,7 +976,7 @@
       "library/unchecked-cast": 1
     },
     "src/grant/schema/table_definition.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/schema/table_definition_constraints.cr": {
       "library/public-method-has-spec": 7

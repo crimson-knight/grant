@@ -244,8 +244,13 @@ module Grant::Schema
           raise UnsupportedOperation.new("SQLite only has btree indexes (using: #{kind.inspect} on '#{name}')")
         end
       end
-      max = dialect.pg? ? 63 : 64
-      raise InvalidDefinition.new("Index name '#{name}' is longer than #{max} characters") if name.size > max
+      # PostgreSQL counts bytes and cuts a longer name short without an error;
+      # MySQL counts characters.
+      if dialect.pg?
+        raise InvalidDefinition.new("Index name '#{name}' is longer than 63 bytes") if name.bytesize > 63
+      elsif name.size > 64
+        raise InvalidDefinition.new("Index name '#{name}' is longer than 64 characters")
+      end
     end
   end
 end
