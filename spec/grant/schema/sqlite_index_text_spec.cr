@@ -174,6 +174,37 @@ if CURRENT_ADAPTER == "sqlite"
       SqliteIndexText.indexes(SqliteIndexText::TABLE).should eq(before)
     end
 
+    it "keeps a text in its condition that equals the renamed column or table" do
+      statements = SqliteIndexText.statements
+      statements.add_index(SqliteIndexText::TABLE, :email, unique: true, where: "city = 'email' OR city = '#{SqliteIndexText::TABLE}'")
+      statements.rename_column(SqliteIndexText::TABLE, :email, :mail)
+      statements.rename_table(SqliteIndexText::TABLE, SqliteIndexText::RENAMED)
+      SqliteIndexText.indexes(SqliteIndexText::RENAMED).map(&.first).should eq(["index_#{SqliteIndexText::RENAMED}_on_mail"])
+      ["email", SqliteIndexText::TABLE].each do |city|
+        SchemaFixture.exec "INSERT INTO #{SqliteIndexText::RENAMED}(mail, city) VALUES ('#{city}@x', '#{city}')"
+        expect_raises(Grant::StatementInvalid, "UNIQUE constraint failed") do
+          SchemaFixture.exec "INSERT INTO #{SqliteIndexText::RENAMED}(mail, city) VALUES ('#{city}@x', '#{city}')"
+        end
+      end
+    end
+
+    it "takes a new name with its schema" do
+      SqliteIndexText.create_index("email, city)", "ixt_name")
+      statements = SqliteIndexText.statements
+      statements.rename_index(SqliteIndexText::TABLE, "ixt_name", "main.ixt_other")
+      SqliteIndexText.indexes(SqliteIndexText::TABLE).map(&.first).should eq(["ixt_other"])
+      statements.remove_index(SqliteIndexText::TABLE, name: "main.ixt_other")
+      SqliteIndexText.indexes(SqliteIndexText::TABLE).should be_empty
+    end
+
+    it "is no reason to put a batch of the app's own in a savepoint" do
+      statements = SqliteIndexText.statements
+      insert = "INSERT INTO #{SqliteIndexText::TABLE}(city) VALUES ('x')"
+      statements.execute_batch([insert, "VACUUM"])
+      statements.execute_batch(["BEGIN IMMEDIATE", insert, "COMMIT"])
+      SqliteIndexText.adapter.open(&.scalar("SELECT count(*) FROM #{SqliteIndexText::TABLE}")).should eq(2)
+    end
+
     it "takes a name that differs only in case, and the name it has" do
       SqliteIndexText.create_index("email DESC, city)", "ixt_name")
       statements = SqliteIndexText.statements
@@ -191,6 +222,9 @@ if CURRENT_ADAPTER == "sqlite"
       statements.add_index(SqliteIndexText::TABLE, "order COLLATE NOCASE", name: "ixt_ci", unique: true, order: :desc)
       stored.call.should eq(%(CREATE UNIQUE INDEX "ixt_ci" ON "#{SqliteIndexText::TABLE}" ("order" COLLATE NOCASE DESC)))
       statements.remove_index(SqliteIndexText::TABLE, name: "ixt_ci")
+      expect_raises(Grant::StatementInvalid, "no such column: emial") do
+        statements.add_index(SqliteIndexText::TABLE, "emial COLLATE NOCASE", name: "ixt_ci", unique: true)
+      end
       ["(email COLLATE NOCASE)", %("email" COLLATE NOCASE)].each do |form|
         create.call(form)
         text = stored.call
@@ -200,7 +234,8 @@ if CURRENT_ADAPTER == "sqlite"
         # so only the load shows what that dump holds.
         SqliteIndexText.snapshot.to_crystal.should contain(%q(t.index ["\"email\" COLLATE NOCASE"], name: "ixt_ci", unique: true)) unless form.starts_with?('(')
         SqliteIndexText.reload
-        stored.call.should eq(%(CREATE UNIQUE INDEX "ixt_ci" ON "#{SqliteIndexText::TABLE}" ("email" COLLATE NOCASE)))
+        # Grant's own engine dumps the older form's name as it was written.
+        stored.call.should match(/\ACREATE UNIQUE INDEX "ixt_ci" ON "#{SqliteIndexText::TABLE}" \("?email"? COLLATE NOCASE\)\z/)
         SqliteIndexText.refuses_other_case?("email").should be_true
         SqliteIndexText.create
       end
@@ -221,6 +256,21 @@ if CURRENT_ADAPTER == "sqlite"
       SqliteIndexText.snapshot.to_crystal.should eq(text)
     end
 
+    it "may be given in quotes" do
+      [%("NOCASE"), "'NOCASE'", "[NOCASE]", "nocase"].each do |collation|
+        SqliteIndexText.reset
+        statements = SqliteIndexText.statements
+        statements.create_table(SqliteIndexText::TABLE) do |t|
+          t.string :email, collation: collation
+          t.string :city
+        end
+        statements.add_column(SqliteIndexText::TABLE, :nick, :string, collation: collation)
+        statements.change_column(SqliteIndexText::TABLE, :city, :text, collation: collation)
+        extras = SqliteIndexText.snapshot.to_crystal.scan(/collation: "(\w+)"/).map(&.[1].upcase)
+        extras.should eq(["NOCASE", "NOCASE", "NOCASE"])
+      end
+    end
+
     it "is kept for key columns, odd names and a type Grant has no kind for" do
       SqliteIndexText.reset
       SchemaFixture.exec <<-SQL
@@ -232,6 +282,26 @@ if CURRENT_ADAPTER == "sqlite"
       text.scan(/t\.\w+ "([^"\n]+)".* collation: "(\w+)"/).map { |match| {match[1], match[2]} }.should eq([{"code", "NOCASE"}, {"My Key", "rtrim"}])
       SqliteIndexText.reload
       SqliteIndexText.refuses_other_case?("code").should be_true
+    end
+  end
+end
+
+if CURRENT_ADAPTER == "sqlite"
+  describe Grant::Schema::AdapterStatements do
+    # collar: none, a list of statements has no bounds
+    describe "#execute_together" do
+      it "undoes every statement when one fails, and #execute_batch keeps those before it" do
+        SqliteIndexText.create
+        statements = SqliteIndexText.statements
+        batch = ["INSERT INTO #{SqliteIndexText::TABLE}(city) VALUES ('x')", "INSERT INTO nothing_here VALUES (1)"]
+        count = -> { SqliteIndexText.adapter.open(&.scalar("SELECT count(*) FROM #{SqliteIndexText::TABLE}")) }
+        expect_raises(Grant::StatementInvalid, "nothing_here") { statements.execute_together(batch) }
+        count.call.should eq(0)
+        expect_raises(Grant::StatementInvalid, "nothing_here") { statements.execute_batch(batch) }
+        count.call.should eq(1)
+      ensure
+        SqliteIndexText.reset
+      end
     end
   end
 end
@@ -258,6 +328,22 @@ describe Grant::Schema::SqliteStoredSql do
   end
 
   # collar: none, SQL text has no bounds
+  describe ".rename_index_column" do
+    it "changes the column in the entries and the condition, and nothing else" do
+      stored.rename_index_column(%(CREATE INDEX a ON a(A, lower("a"), 'a' COLLATE NOCASE, [a] COLLATE a DESC, a(b), a || 'a' /* a */, CAST(b AS a)) WHERE a.a <> 'a' AND b LIKE a), "a", "c d").should eq(
+        %(CREATE INDEX a ON a("c d", lower("c d"), "c d" COLLATE NOCASE, "c d" COLLATE a DESC, a(b), "c d" || 'a' /* a */, CAST(b AS a)) WHERE a."c d" <> 'a' AND b LIKE "c d"))
+      stored.rename_index_column("CREATE INDEX i ON t(b LIKE 'x')", "like", "c").should eq("CREATE INDEX i ON t(b LIKE 'x')")
+    end
+  end
+
+  # collar: none, SQL text has no bounds
+  describe ".rename_index_table" do
+    it "changes the table after ON and before a dot" do
+      stored.rename_index_table(%(CREATE INDEX t ON t(t, "t".t) WHERE T.b <> 't'), "t", "u").should eq(%(CREATE INDEX t ON "u"(t, "u".t) WHERE "u".b <> 't'))
+    end
+  end
+
+  # collar: none, SQL text has no bounds
   describe ".index_parts" do
     it "reads the entries without their order, and the condition" do
       parts = stored.index_parts(%{CREATE INDEX i ON t("a,b" DESC, f(a, ')') ASC, desc)where a > 0 -- c})
@@ -271,7 +357,8 @@ describe Grant::Schema::SqliteStoredSql do
   describe ".index_column" do
     it "quotes a name and its collation, and leaves other expressions" do
       {
-        "email COLLATE NOCASE"        => %("email" COLLATE NOCASE),
+        "email COLLATE NOCASE"        => "email COLLATE NOCASE",
+        "Order collate 'NOCASE'"      => %("Order" COLLATE NOCASE),
         %(("a""b"collate "my coll"))  => %("a""b" COLLATE "my coll"),
         "`odd name`"                  => %("odd name"),
         "lower(email) COLLATE NOCASE" => nil,

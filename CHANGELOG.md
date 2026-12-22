@@ -3,7 +3,8 @@
 ## Unreleased
 
 - #476: On SQLite, `rename_index`, `rename_table` and `rename_column` make the
-  index again from the text the database keeps, with only the name changed.
+  index again from the text the database keeps, with only the new name of the
+  index, table or column changed.
   Before, they put it together from parts: `DESC` and `COLLATE` were lost, and
   for a column whose name needs quotes the old index was dropped and the new
   one could not be made. The new index is now made before the old one is
@@ -14,11 +15,13 @@
   Before, a UNIQUE index on `email COLLATE NOCASE` came back as one on
   `email`, so it began to take values that differ only in case; a rename did
   the same. `add_index` with `"email COLLATE NOCASE"` now writes
-  `("email" COLLATE NOCASE)` where it wrote `((email COLLATE NOCASE))`. C
+  `(email COLLATE NOCASE)` where it wrote `((email COLLATE NOCASE))`. C
   SQLite reads the two alike; Grant's own engine sorts the older form by
   BINARY and the new one by NOCASE, as C does. The dump also keeps `DESC` on
   an expression, and can be loaded when a column's name needs quotes.
-  Upgrade note: compare each index in your schema dump, and each one a
+  Upgrade note: on Grant's own engine, `index_exists?(:users, :email)` is now
+  true for such an index, as it is with C SQLite, so a migration that asks
+  can skip a step. Compare each index in your schema dump, and each one a
   migration renamed, with the migration that made it. Loading a dump, or
   adding the index again, on Grant's engine makes it UNIQUE without regard to
   case, so rows that differ only in case then conflict.

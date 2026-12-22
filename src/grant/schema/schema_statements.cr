@@ -282,9 +282,8 @@ module Grant::Schema
 
     # Runs *statements* in order on one connection, then drops the cached
     # catalog. A failed SQLite table rebuild is rolled back and its
-    # `PRAGMA foreign_keys` restored. On SQLite several statements that are
-    # no rebuild run in one savepoint: when one fails, all are undone.
-    # collar: none, a list of statements has no bounds; sqlite_index_text_spec.cr covers a failure in it
+    # `PRAGMA foreign_keys` restored.
+    # collar: none, a list of statements has no bounds; sqlite_index_text_spec.cr covers a batch with its own transaction
     def execute_batch(statements : Array(::String)) : Nil
       return if statements.empty?
       if @in_transaction && statements.any? { |sql| sql.matches?(/\A\s*CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\b/i) || sql.matches?(/\A\s*DROP\s+INDEX\s+CONCURRENTLY\b/i) }
@@ -298,9 +297,6 @@ module Grant::Schema
         # (see `#transaction`), so the rebuild's own pragmas and transaction
         # are left out and it commits or rolls back with the rest.
         statements = statements.reject { |sql| sql == "BEGIN" || sql == "COMMIT" || sql.starts_with?("PRAGMA foreign_keys") }
-      end
-      if dialect.sqlite? && statements.size > 1 && statements.none? { |sql| sql == "BEGIN" || sql.starts_with?("PRAGMA ") }
-        return execute_in_savepoint(statements)
       end
       begin
         @adapter.open(statements.first) do |db|
@@ -325,7 +321,16 @@ module Grant::Schema
       end
     end
 
-    # collar: none, #execute_batch reaches it; sqlite_index_text_spec.cr covers a failure there
+    # On SQLite several statements that are no table rebuild run in one
+    # savepoint: when one fails, all are undone.
+    # collar: none, a list of statements has no bounds; sqlite_index_text_spec.cr covers a failure in it
+    def execute_together(statements : Array(::String)) : Nil
+      rebuild = statements.any? { |sql| sql == "BEGIN" || sql.starts_with?("PRAGMA ") }
+      return execute_batch(statements) if !dialect.sqlite? || statements.size < 2 || rebuild
+      execute_in_savepoint(statements)
+    end
+
+    # collar: none, #execute_together reaches it; sqlite_index_text_spec.cr covers a failure there
     private def execute_in_savepoint(statements : Array(::String)) : Nil
       @adapter.open(statements.first) do |db|
         db.exec "SAVEPOINT grant_schema_batch"

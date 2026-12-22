@@ -71,6 +71,76 @@ module Grant::Schema
       "#{create_sql.byte_slice(0, name.start)}#{quoted_name}#{create_sql.byte_slice(last.finish)}"
     end
 
+    # Words that SQLite takes as an operator or as the end of a CASE where a
+    # column of that name stands without quotes in an expression.
+    OPERATORS = %w[LIKE GLOB MATCH REGEXP END CAST]
+
+    # *create_sql*, a CREATE INDEX, as it reads once the column *old* of its
+    # table is named *new*. The name in a text, in a comment or as the name of
+    # something else stays.
+    # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
+    def self.rename_index_column(create_sql : ::String, old : ::String, new : ::String) : ::String
+      tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
+      open = tokens.index { |token| token.text == "(" } || return create_sql
+      found = column_words(tokens[(open + 1)..], old)
+      # A text that is a whole entry is the column's name to SQLite.
+      index_parts(create_sql).terms.each do |term|
+        words = unwrap(term.tokens)
+        words = unwrap(words[0...-2]) if words.size >= 3 && words[-2].keyword?("COLLATE")
+        found << words.first if words.size == 1 && words.first.text.starts_with?('\'') && same_name?(words.first, old)
+      end
+      replace(create_sql, found, quote_name(new))
+    end
+
+    # *create_sql*, a CREATE INDEX on the table *old*, as it reads once that
+    # table is named *new*.
+    # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
+    def self.rename_index_table(create_sql : ::String, old : ::String, new : ::String) : ::String
+      tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
+      open = tokens.index { |token| token.text == "(" } || return create_sql
+      found = [tokens[open - 1]]
+      tokens.each_with_index do |token, position|
+        found << token if position > open && tokens[position + 1]?.try(&.text.==(".")) && !token.text.starts_with?('\'') && same_name?(token, old)
+      end
+      replace(create_sql, found, quote_name(new))
+    end
+
+    # The tokens of an expression, or of a list of them, that name the column
+    # *name*.
+    # collar: none, .rename_index_column reaches it; sqlite_index_text_spec.cr covers it there
+    private def self.column_words(tokens : Array(Token), name : ::String) : Array(Token)
+      found = [] of Token
+      depth = 0
+      type_depth = nil.as(Int32?)
+      tokens.each_with_index do |token, position|
+        depth += 1 if token.text == "("
+        depth -= 1 if token.text == ")"
+        # The type of a CAST runs from AS to the parenthesis that closes it.
+        type_depth = nil if type_depth && depth < type_depth
+        type_depth = depth if token.keyword?("AS")
+        next if type_depth || token.text.starts_with?('\'') || !same_name?(token, name)
+        next if tokens[position + 1]?.try(&.text.in?("(", ".")) || OPERATORS.any? { |word| token.keyword?(word) }
+        next if position > 0 && tokens[position - 1].keyword?("COLLATE")
+        found << token
+      end
+      found
+    end
+
+    private def self.same_name?(token : Token, name : ::String) : Bool
+      unquote(token.text).compare(name, case_insensitive: true) == 0
+    end
+
+    private def self.replace(sql : ::String, tokens : Array(Token), text : ::String) : ::String
+      finish = 0
+      String.build do |io|
+        tokens.sort_by(&.start).each do |token|
+          io << sql.byte_slice(finish, token.start - finish) << text
+          finish = token.finish
+        end
+        io << sql.byte_slice(finish)
+      end
+    end
+
     # The COLLATE each column of a CREATE TABLE declares, by the column's
     # lowercase name. Columns that sort by BINARY, the default, are left out.
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
@@ -102,6 +172,13 @@ module Grant::Schema
       "#{quote_name(name)} COLLATE #{collation_name(collation)}"
     end
 
+    # Words that name a column only in quotes: SQLite's reserved words, and
+    # those it reads as a value.
+    RESERVED = %w[ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT CREATE CURRENT_DATE CURRENT_TIME
+      CURRENT_TIMESTAMP DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FALSE FOREIGN FROM GROUP HAVING IN INDEX
+      INSERT INTERSECT INTO IS ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY REFERENCES RETURNING SELECT SET TABLE
+      THEN TO TRANSACTION TRUE UNION UNIQUE UPDATE USING VALUES WHEN WHERE]
+
     # The SQL of an `add_index` column given as `email COLLATE NOCASE` or as
     # a quoted name, or nil when *text* is another expression.
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
@@ -111,12 +188,16 @@ module Grant::Schema
       return unless name && name?(name.text)
       return quote_name(unquote(name.text)) if words.size == 1
       return unless words.size == 3 && words[1].keyword?("COLLATE") && (name?(words[2].text) || words[2].text.starts_with?('\''))
-      collated_column(unquote(name.text), unquote(words[2].text))
+      # A misspelled name in double quotes would be a text to SQLite, so a
+      # plain word stays plain, and SQLite refuses it when no column has it.
+      return collated_column(unquote(name.text), unquote(words[2].text)) if name.text.starts_with?(/["`\[]/) || RESERVED.any? { |word| name.keyword?(word) }
+      "#{name.text} COLLATE #{collation_name(words[2].text)}"
     end
 
     # collar: none, .index_column reaches it; sqlite_index_text_spec.cr covers it there
     def self.collation_name(collation : ::String) : ::String
-      Naming.identifier?(collation) ? collation : quote_name(collation)
+      name = unquote(collation)
+      Naming.identifier?(name) ? name : quote_name(name)
     end
 
     # *name* quoted whole: a dot in it is part of the name.
@@ -146,12 +227,12 @@ module Grant::Schema
 
     # The position of the parenthesis that closes the first one.
     # collar: none, .index_parts reaches it; sqlite_index_text_spec.cr covers it there
-    private def self.closing(tokens : Array(Token)) : Int32?
+    private def self.closing(tokens : Array(Token)) : UInt32?
       depth = 0
       tokens.each_with_index do |token, position|
         depth += 1 if token.text == "("
         depth -= 1 if token.text == ")"
-        return position if depth == 0 && token.text == ")"
+        return position.to_u32 if depth == 0 && token.text == ")"
       end
     end
 
@@ -163,7 +244,7 @@ module Grant::Schema
       list_of_entries = [] of Array(Token)
       open = tokens.index { |token| token.text == "(" }
       return {list_of_entries, [] of Token} unless open
-      close = closing(tokens[open..]).try(&.+(open)) || tokens.size
+      close = closing(tokens[open..]).try { |place| open + place } || tokens.size
       depth = 0
       entry = [] of Token
       tokens[(open + 1)...close].each do |token|
