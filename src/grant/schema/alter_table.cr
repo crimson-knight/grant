@@ -1048,7 +1048,7 @@ module Grant::Schema
 
     # Creates the index anew from *sql*, its own text, with only the name
     # changed, and then drops the old one, so a CREATE that fails leaves it in
-    # place. A name that differs only in case is the same name to SQLite:
+    # place. A name that differs only in the case of A to Z is the same name to SQLite:
     # there the DROP comes first, and `AdapterStatements#execute_together`
     # undoes it when the CREATE fails.
     # collar: none, #rename_index_statements reaches it; sqlite_index_text_spec.cr runs its SQL
@@ -1059,7 +1059,7 @@ module Grant::Schema
       new_schema = (new_schema || attached).try { |database| "#{SqliteStoredSql.quote_name(database)}." }
       create = SqliteStoredSql.rename_index(sql, "#{new_schema}#{SqliteStoredSql.quote_name(name)}")
       drop = "DROP INDEX #{schema}#{SqliteStoredSql.quote_name(index.name)}"
-      index.name.compare(name, case_insensitive: true) == 0 ? [drop, create] : [create, drop]
+      Grant::SQLiteEngine::SQL::Name.same?(index.name, name) ? [drop, create] : [create, drop]
     end
 
     private def resolve_foreign_key_name(table : ::String, to_table : TableName?, column : ColumnNames?) : ::String

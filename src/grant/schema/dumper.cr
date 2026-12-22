@@ -561,12 +561,12 @@ module Grant::Schema
       infos.each do |info|
         next if info.name == skipped
         add_column(definition, info, single_key: primary_key.nil? && id == false && info.primary_key? && infos.count(&.primary_key?) == 1,
-          collation: extras.column_collations[name]?.try(&.[info.name.downcase]?))
+          collation: extras.column_collations[name]?.try(&.[Grant::SQLiteEngine::SQL::Name.key(info.name)]?))
       end
       table = DumpedTable.new(name, definition, extras.table_comments[name]?, id, primary_key)
       add_unique_constraints(table, extras.uniques[name]? || [] of CatalogExtras::Unique)
       (extras.exclusions[name]? || [] of CatalogExtras::Exclusion).each { |exclusion| add_exclusion(table, exclusion) }
-      add_indexes(table, indexes, extras)
+      add_indexes(table, indexes, infos.map(&.name), extras)
       (extras.checks[name]? || [] of CatalogExtras::Check).each do |check|
         definition.check_constraint(check.expression, check.name)
         if check_name = check.name
@@ -707,7 +707,7 @@ module Grant::Schema
     end
 
     # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
-    private def add_indexes(table : DumpedTable, indexes : Array(IndexInfo), extras : CatalogExtras) : Nil
+    private def add_indexes(table : DumpedTable, indexes : Array(IndexInfo), names : Array(::String), extras : CatalogExtras) : Nil
       backing = table.definition.unique_constraints.map(&.name).to_set
       table.definition.exclusion_constraints.each { |exclusion| backing << exclusion.name }
       indexes.each do |info|
@@ -720,7 +720,7 @@ module Grant::Schema
         classes = {} of ::String => ::String
         covering = [] of ::String
         if sql = info.create_sql
-          columns, orders = sqlite_index_columns(sql, info)
+          columns, orders = sqlite_index_columns(sql, names)
         elsif text
           using, orders, classes, covering = index_options(text.sql, info)
         elsif descending = extras.index_orders[{table.name, info.name}]?
@@ -741,13 +741,12 @@ module Grant::Schema
     # The entries of a SQLite index as `t.index` takes them, and which of
     # them sort DESC: a plain name, a column with its collation or a name
     # that needs quotes, or an expression, to which the DSL adds the
-    # parentheses.
+    # parentheses. *names* are the columns of the table.
     # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
-    private def sqlite_index_columns(create_sql : ::String, index : IndexInfo) : {Array(::String), Hash(::String, ::String)}
+    private def sqlite_index_columns(create_sql : ::String, names : Array(::String)) : {Array(::String), Hash(::String, ::String)}
       orders = {} of ::String => ::String
-      columns = SqliteStoredSql.index_parts(create_sql).terms.map_with_index do |term, position|
-        name = index.columns[position]?
-        column = if name && term.column?(name)
+      columns = SqliteStoredSql.index_parts(create_sql).terms.map do |term|
+        column = if name = names.find { |own| term.column?(own) }
                    if collation = term.collation
                      SqliteStoredSql.collated_column(name, collation)
                    else

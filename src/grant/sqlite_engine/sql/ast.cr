@@ -42,10 +42,22 @@ module Grant::SQLiteEngine::SQL
       new(value, value)
     end
 
-    # True when the name equals *other*, ignoring ASCII case, as SQLite
-    # compares identifiers.
+    # True when the name equals *other*, as SQLite compares identifiers.
     def same?(other : String) : Bool
-      @value.compare(other, case_insensitive: true) == 0
+      Name.same?(@value, other)
+    end
+
+    # True when SQLite takes *name* and *other* for one name: it ignores the
+    # case of A to Z alone, so `é` and `É` are two names.
+    # collar: none, a yes or no without bounds; name_spec.cr covers both
+    def self.same?(name : String, other : String) : Bool
+      name.compare(other, case_insensitive: true, options: Unicode::CaseOptions::ASCII) == 0
+    end
+
+    # *name* as a key: the same for every way to write one name.
+    # collar: none, a name has no bounds; name_spec.cr covers its forms
+    def self.key(name : String) : String
+      name.downcase(Unicode::CaseOptions::ASCII)
     end
   end
 

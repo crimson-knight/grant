@@ -1240,13 +1240,13 @@
       "library/public-method-has-spec": 12
     },
     "src/grant/sqlite_engine/query/partial_index_use.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/pattern_match.cr": {
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/planner_statistics.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/prepared_query.cr": {
       "library/public-method-has-spec": 5
@@ -1381,7 +1381,7 @@
       "library/public-method-has-spec": 33
     },
     "src/grant/sqlite_engine/sql/ast.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/sql/keywords.cr": {
       "library/public-method-has-spec": 2
