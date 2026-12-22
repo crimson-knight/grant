@@ -361,7 +361,7 @@ end
         with_directory do |directory|
           file_system = FailingFileSystem.new
           path = File.join(directory, "main.db")
-          database = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(file_system, path)))
+          database = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(file_system, path), path))
           prepare.call(database)
           answers = outcome.call(database, directory, ->(commit : Proc(String)) do
             file_system.fail_after(1_u32, 1_u32)
