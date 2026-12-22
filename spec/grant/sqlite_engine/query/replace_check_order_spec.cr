@@ -87,3 +87,42 @@ describe Grant::SQLiteEngine::Query::WriteTable do
     end
   end
 end
+
+# The clause that ran for a row that conflicts with keys two clauses take:
+# upsert5-1.1.203, 204 and 212 and upsert5-1.4.203, 204 and 212 of SQLite's
+# own tests (test/upsert5.test of 3.51.0, SHA3-256
+# 9953b180d02d1369cdbb6c73c900834e5fef8cb78e98e07511c8762ec21cc176; the archive
+# is named in replace_sqlite_suite_spec.cr), with the results the file gives.
+module UpsertClauseOrder
+  TABLES = {
+    "1" => "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE, d UNIQUE, e UNIQUE)",
+    "4" => "CREATE TABLE t(e UNIQUE, d UNIQUE, c UNIQUE, a INTEGER PRIMARY KEY, b)",
+  }
+
+  # The case, its new row and the order of its clauses.
+  CASES = [
+    {"203", "1, NULL, 93, 94, 5", "cade"},
+    {"204", "1, NULL, 93, 4, 95", "cade"},
+    {"212", "1, NULL, 93, 94, 5", "cdae"},
+  ]
+
+  def self.row_after(table : String, row : String, order : String) : Array(Grant::SQLiteEngine::Value)
+    session = session_with(table)
+    clauses = order.chars.map { |key| "ON CONFLICT(#{key}) DO UPDATE SET b = '#{key}'" }.join(' ')
+    session.prepare("INSERT INTO t(a, b, c, d, e) VALUES (1, 2, 3, 4, 5)").step
+    session.prepare("INSERT INTO t(a, b, c, d, e) VALUES (#{row}) #{clauses}").step
+    query = session.prepare("SELECT a, b, c, d, e FROM t")
+    query.step
+    query.row.dup
+  end
+end
+
+describe "An upsert whose row conflicts with keys of two clauses" do
+  UpsertClauseOrder::TABLES.each do |number, table|
+    UpsertClauseOrder::CASES.each do |name, row, order|
+      it "runs the clause C runs, the rowid's (upsert5-1.#{number}.#{name})" do
+        UpsertClauseOrder.row_after(table, row, order).should eq([1, "a", 3, 4, 5])
+      end
+    end
+  end
+end

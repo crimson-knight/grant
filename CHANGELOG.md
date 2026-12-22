@@ -21,6 +21,12 @@
   keeps the rows it would have replaced, as does an INSERT that another
   key's ON CONFLICT IGNORE skips.
 
+- #444: an upsert with several ON CONFLICT clauses now runs the clause C
+  SQLite runs when the new row conflicts with more than one key: an
+  `INTEGER PRIMARY KEY` is checked in its clause's place. Previously a later
+  clause could run instead, and the row was updated with that clause's
+  values.
+
 - #383: a DELETE whose BEFORE DELETE trigger rewrites the row now checks
   foreign keys, and runs their actions, with the row as it was before the
   trigger, as C does. Previously a violation the trigger added could be

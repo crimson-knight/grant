@@ -130,12 +130,14 @@ module ReplaceDifferential
         in_transaction = !pair.autocommit?
         rows_before = list_of_live_rows(pair)
         rows_of_engine_before = list_of_live_rows(pair, of_engine: true)
+        tables_before = replaces_before_a_later_key?(pair, sql) ? tables_of_engine(pair) : nil
         rows_one_by_one = in_split(sql) { |list| rows_after_one_by_one(pair, list) }
         expected, expected_code = c_step(pair, sql)
         actual, actual_code = engine_step(pair, sql)
         actual = actual.copy_with(total_changes: expected.total_changes) unless compares_total_changes
         errors += 1 if expected.outcome.error
         lost = vanished_rows(pair, sql, actual, rows_of_engine_before, in_transaction)
+        lost = nil if lost && fail_kept_the_same_in_c?(pair, sql, expected.outcome.error, actual.outcome.error)
         lost ||= rows_one_by_one if rows_one_by_one.is_a?(String)
         if rows_one_by_one.is_a?(Array(String)) && actual.outcome.error.nil? && (rows = list_of_live_rows(pair, of_engine: true)) != rows_one_by_one
           lost ||= "the rows of a statement differ from those of its rows one by one: #{(rows_one_by_one - rows).join("; ")} / #{(rows - rows_one_by_one).join("; ")}"
@@ -150,7 +152,9 @@ module ReplaceDifferential
         named = nil.as(Named?)
         if found
           named = named_difference(pair, sql, expected.outcome.error, actual.outcome.error, in_transaction, rows_before)
+          named ||= Named::CLostTheRowOfASkippedInsert if tables_before && c_skipped_it_too?(pair, sql, expected, actual) && tables_before == tables_of_engine(pair)
           named ||= name_in_the_first_row(list_of_statements[0...position], sql, list_of_c_statements)
+          named ||= name_in_the_first_inserted_row(list_of_statements[0...position], sql, list_of_c_statements) if tables_before
         end
         if named
           list_of_named << named
@@ -202,6 +206,15 @@ module ReplaceDifferential
     "rows vanished in an INSERT that changed nothing: #{vanished.join("; ")}" unless vanished.empty?
   end
 
+  # Whether rows are gone because a key's FAIL stopped a program the REPLACE ran,
+  # which keeps the changes made so far: both sides report the same error and
+  # hold the same rows. Never so for the one order in which the INSERT's own key
+  # can stop it after the delete, where C loses the row (#382).
+  private def self.fail_kept_the_same_in_c?(pair : SQLiteWriteOracle::Pair, sql : String, c_error : String?, engine_error : String?) : Bool
+    return false if engine_error.nil? || c_error != engine_error || replaces_before_a_later_key?(pair, sql)
+    schema_says?(pair, " ON CONFLICT FAIL") && live_difference(pair).nil?
+  end
+
   private def self.schema_says?(pair : SQLiteWriteOracle::Pair, text : String) : Bool
     !pair.c_connection.query("SELECT 1 FROM sqlite_schema WHERE sql LIKE '%#{text}%'").list_of_rows.empty?
   end
@@ -228,6 +241,7 @@ module ReplaceDifferential
       actual = engine_step(pair, sql).first
       return unless session.in_transaction?
       fault = vanished_rows(pair, sql, actual, before, in_transaction: true)
+      return if actual.outcome.error && !replaces_before_a_later_key?(pair, sql)
       return fault if fault || actual.outcome.error
     end
     list_of_live_rows(pair, of_engine: true)
@@ -293,6 +307,51 @@ module ReplaceDifferential
       return if result.difference
       named = result.list_of_named.last?
       return named if named && run(list_before, list_of_c_statements, compares_total_changes: false).list_of_named.size < result.list_of_named.size
+    end
+  end
+
+  # The name of the difference an INSERT of several VALUES rows makes in the
+  # first row that makes one: its rows are run again as INSERTs of their own.
+  # Only `CLostTheRowOfASkippedInsert` counts, for the row C loses can be one the
+  # same statement stored.
+  private def self.name_in_the_first_inserted_row(list_before : Array(String), sql : String, list_of_c_statements : Array(String)) : Named?
+    in_split(sql) do |list|
+      count = run(list_before, list_of_c_statements, compares_total_changes: false).list_of_named.size
+      list.each_index do |index|
+        result = run(list_before + list[0..index], list_of_c_statements, compares_total_changes: false)
+        return if result.difference
+        next if result.list_of_named.size == count
+        named = result.list_of_named[count]
+        return named.c_lost_the_row_of_a_skipped_insert? ? named : nil
+      end
+    end
+    nil
+  end
+
+  # Whether C skipped the INSERT *sql* that the engine skipped, or stopped it with
+  # the same error, and stored nothing for it. When C's foreign keys refuse the
+  # statement, because its REPLACE deleted a parent, C runs it once more with
+  # them deferred.
+  private def self.c_skipped_it_too?(pair : SQLiteWriteOracle::Pair, sql : String, expected : StepResult, actual : StepResult) : Bool
+    return expected.changes == 0 && actual.changes == 0 if expected.outcome.error == actual.outcome.error
+    return false unless actual.outcome.error.nil? && expected.outcome.error == "FOREIGN KEY constraint failed"
+    connection = pair.c_connection
+    connection.query("SAVEPOINT probe")
+    connection.query("PRAGMA defer_foreign_keys = ON")
+    connection.query(sql).error.nil? && connection.query("SELECT changes()").list_of_rows == [[0_i64] of Value]
+  ensure
+    if connection
+      connection.query("ROLLBACK TO probe")
+      connection.query("RELEASE probe")
+      connection.query("PRAGMA defer_foreign_keys = OFF")
+    end
+  end
+
+  # The rows of every table as the engine's connection sees them.
+  private def self.tables_of_engine(pair : SQLiteWriteOracle::Pair) : Array(Array(String))
+    names = engine_step(pair, "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").first.outcome.list_of_rows
+    names.map do |row|
+      engine_step(pair, %(SELECT * FROM "#{row[0]}" NOT INDEXED)).first.outcome.list_of_rows.map { |values| SQLiteQueryOracle.row_token(values) }
     end
   end
 
@@ -365,12 +424,18 @@ module ReplaceDifferential
   end
 
   # Whether the clauses of *sql* take indexes alone, t's rowid REPLACEs and
-  # another key IGNOREs or FAILs, and C is short of rows from before it that the
-  # engine keeps, or its file is damaged.
-  private def self.c_lost_the_row_of_a_skipped_insert?(pair : SQLiteWriteOracle::Pair, sql : String, rows_before : Array(String)) : Bool
+  # another key IGNOREs or FAILs: the one order in which a REPLACE deletes a row
+  # before a later key can stop the new one.
+  private def self.replaces_before_a_later_key?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
     return false if !sql.includes?(" ON CONFLICT(") || sql.includes?(" ON CONFLICT(id)") || without_rowid?(pair)
     table = pair.session.write_table("t") || return false
-    return false unless table.rowid_conflict.replace? && table.list_of_indexes.any? { |rule| rule.conflict.ignore? || rule.conflict.fail? }
+    table.rowid_conflict.replace? && table.list_of_indexes.any? { |rule| rule.conflict.ignore? || rule.conflict.fail? }
+  end
+
+  # Whether *sql* deletes before a later key, and C is short of rows from before
+  # it that the engine keeps, or its file is damaged.
+  private def self.c_lost_the_row_of_a_skipped_insert?(pair : SQLiteWriteOracle::Pair, sql : String, rows_before : Array(String)) : Bool
+    return false unless replaces_before_a_later_key?(pair, sql)
     rows_of_c = list_of_live_rows(pair)
     kept = list_of_live_rows(pair, of_engine: true) - rows_of_c
     return true unless c_is_sound?(pair)
