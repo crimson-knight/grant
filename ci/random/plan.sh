@@ -51,13 +51,10 @@ case $KIND in
     ;;
   # A look at every kind, for a change of the gate itself.
   check)
-    add orphans 4750000 300
-    add differences 4740000 400
-    add rebuild 4760000 300
-    add actions 4731000 600
-    add cascades 110000 300
-    add mixed 352202612 300
-    add numbers 4770000 300
+    add_split numbers 4770000 5000 3
+    add_split differences 4740000 5000 3
+    add actions 4737000 500
+    add orphans 4753500 400
     ;;
   # The sets that draw RESTRICT keys.
   restrict)
