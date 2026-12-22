@@ -555,7 +555,7 @@ module Grant::SQLiteEngine::Query
       end
       check_views("")
       put_texts_in_single_quotes(info)
-      before = CheckTableDefinition.new(@session, @session.table(entry.object_name, @schema_name) || info, after_alter: true)
+      stored = CheckTableDefinition.new(@session, @session.table(entry.object_name, @schema_name) || info, after_alter: true)
       table_name = entry.object_name
       new_sql = SchemaAlteration.without_column(database.schema.entry(table_name).sql || sql, position)
       rows = [] of {Int64?, Array(Value)}
@@ -565,8 +565,7 @@ module Grant::SQLiteEngine::Query
         [record[0]?, record[1]?, record[2]?, record[3]?, new_sql] of Value
       end
       @session.reset_schema
-      check_after_drop(info, position)
-      before = CheckTableDefinition.new(@session, @session.table(entry.object_name, @schema_name) || info, after_alter: true)
+      check_after_drop(info, position, stored)
       layout = database.write_layout(table_name)
       raise UnsupportedSQL.new("DROP COLUMN of a WITHOUT ROWID table") if layout.definition.without_rowid?
       rows.each do |rowid, row|
@@ -580,14 +579,13 @@ module Grant::SQLiteEngine::Query
     # the first index, CHECK, foreign key or view that names the dropped
     # column fails the statement.
     # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
-    private def check_after_drop(before : TableInfo, position : Int32) : Nil
+    private def check_after_drop(before : TableInfo, position : Int32, stored : CheckTableDefinition) : Nil
       table_name = before.name
       column_name = before.list_of_column_names[position]
-      before = CheckTableDefinition.new(@session, @session.table(entry.object_name, @schema_name) || info, after_alter: true)
       info = @session.table(table_name, @schema_name) || return
       database.schema.list_of_entries.each do |entry|
         if entry.table? && entry.object_name.compare(table_name, case_insensitive: true) == 0
-          check_table_after_drop(info, table_name, column_name, before)
+          check_table_after_drop(info, table_name, column_name, stored)
         elsif entry.index?
           sql = entry.sql
           next unless sql
