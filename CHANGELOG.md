@@ -8,6 +8,18 @@
   rows, store a wrong value and report success, and a subquery in RETURNING
   could give back wrong values.
 
+- #428: Grant's SQLite engine reads `CREATE INDEX i ON users('email')` as an
+  index on the column `email`, as C SQLite does. Before, every entry held the
+  word `email`: a UNIQUE index refused every row after the first, or let
+  duplicates into a file C made, a DELETE from such a file failed with
+  "database disk image is malformed", and `ON users('zz')` with no
+  such column made a file C cannot open; it is now refused with "no such
+  column: zz". `(email COLLATE NOCASE)` in parentheses is read as the column
+  with that collation too, and `ON t(rowid)` is refused, both as in C.
+  Upgrade note: run `REINDEX` on an index that Grant 0.27.0 through 0.32.1
+  wrote this way before the app uses the new version. Until then a SELECT by
+  that column can miss rows and an UPDATE or DELETE can fail.
+
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free
   list while the index still used it, so it usually failed with "database disk

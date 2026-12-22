@@ -135,6 +135,32 @@ describe Grant::SQLiteEngine::IndexDefinition do
       Grant::SQLiteEngine::IndexDefinition.parse(%(CREATE INDEX i ON t("a" COLLATE NOCASE DESC, lower(b), c) WHERE c > 0))
         .list_of_key_columns.should eq(["a", nil, "c"])
     end
+
+    # build.c, sqlite3StringToId (#428).
+    context "at the boundary: a string with no COLLATE and with one" do
+      it "reads the string as the column it names" do
+        terms = Grant::SQLiteEngine::IndexDefinition.parse(
+          "CREATE INDEX i ON t('a', (('b')) DESC, 'c' COLLATE NOCASE, (('d') COLLATE NOCASE) DESC)").list_of_key_terms
+        terms.map(&.column_name).should eq(["a", "b", "c", "d"])
+        terms.map(&.collation).should eq([nil, nil, "NOCASE", "NOCASE"])
+        terms.map(&.descending).should eq([false, true, false, true])
+      end
+    end
+
+    context "just past the boundary: a string with two COLLATEs, and a list left open" do
+      it "keeps the string an expression, unlike a bare name" do
+        terms = Grant::SQLiteEngine::IndexDefinition.parse(
+          "CREATE INDEX i ON t('a' COLLATE NOCASE COLLATE BINARY, (a COLLATE NOCASE) COLLATE BINARY, lower('a'))").list_of_key_terms
+        terms.map(&.column_name).should eq([nil, "a", nil])
+        terms.map(&.collation).should eq(["BINARY", "BINARY", nil])
+      end
+
+      it "refuses a list left open after a string" do
+        expect_raises(Grant::SQLiteEngine::SchemaTokenizer::Malformed, "CREATE INDEX column list is not closed") do
+          Grant::SQLiteEngine::IndexDefinition.parse("CREATE INDEX i ON t('a'")
+        end
+      end
+    end
   end
 end
 

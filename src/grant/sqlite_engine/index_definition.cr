@@ -54,35 +54,45 @@ module Grant::SQLiteEngine
       {terms, index}
     end
 
-    # A term is a column when, after dropping ASC/DESC and a COLLATE clause,
-    # one name is left.
+    # A term is a column when one name is left without its ASC/DESC, its
+    # COLLATE clauses and the parentheses round it (the parser drops the
+    # parentheses before sqlite3CreateIndex looks for TK_COLUMN). The name may
+    # be in single quotes: sqlite3StringToId reads `'a'` and `'a' COLLATE x`
+    # as the column a, and leaves a string under two COLLATEs a string.
     private def self.key_column(term : Array(SchemaTokenizer::Token)) : KeyTerm
-      words, collation, descending = strip_order_and_collation(term)
-      # A parenthesized column is still a column (the parser drops the
-      # parentheses before sqlite3CreateIndex looks for TK_COLUMN).
-      while words.size >= 3 && words.first.punctuation?('(') && words.last.punctuation?(')') && wrapped_once?(words)
-        words = words[1...-1]
+      words = term
+      last = words.last?
+      descending = !last.nil? && last.keyword?("DESC")
+      words = words[0...-1] if last && (descending || last.keyword?("ASC"))
+      name, list_of_collations = collated_name(words)
+      if name && !(name.kind.text? && list_of_collations.size > 1)
+        return KeyTerm.new(name.text, list_of_collations.last?, descending)
       end
-      only = words.first?
-      named = words.size == 1 && only && (only.kind.word? || only.kind.identifier?)
-      return KeyTerm.new(only.text, collation, descending) if named && only
+      collation = nil
+      if words.size >= 2 && words[-2].keyword?("COLLATE")
+        collation = words[-1].text
+        words = words[0...-2]
+      end
       mentioned = words.select { |word| word.kind.word? || word.kind.identifier? }.map(&.text)
       KeyTerm.new(nil, collation, descending, mentioned)
     end
 
-    # The term's words without a trailing ASC/DESC and COLLATE clause, with the
-    # collation name and whether the term sorts descending.
-    private def self.strip_order_and_collation(term : Array(SchemaTokenizer::Token)) : {Array(SchemaTokenizer::Token), String?, Bool}
-      words = term.dup
-      last = words.last?
-      descending = !last.nil? && last.keyword?("DESC")
-      words.pop if last && (last.keyword?("ASC") || last.keyword?("DESC"))
-      collation = nil
-      if words.size >= 2 && words[-2].keyword?("COLLATE")
-        collation = words[-1].text
-        words.pop(2)
+    # The one name *words* hold and the collations written for it, innermost
+    # first (the outermost applies); no name when *words* are an expression.
+    private def self.collated_name(words : Array(SchemaTokenizer::Token)) : {SchemaTokenizer::Token?, Array(String)}
+      list_of_collations = [] of String
+      loop do
+        if words.size == 1
+          return {words.first.name? ? words.first : nil, list_of_collations}
+        elsif words.size >= 3 && words.first.punctuation?('(') && words.last.punctuation?(')') && wrapped_once?(words)
+          words = words[1...-1]
+        elsif words.size >= 3 && words[-2].keyword?("COLLATE")
+          list_of_collations.unshift(words.last.text)
+          words = words[0...-2]
+        else
+          return {nil, list_of_collations}
+        end
       end
-      {words, collation, descending}
     end
 
     # Whether the first token's parenthesis closes at the last token.
