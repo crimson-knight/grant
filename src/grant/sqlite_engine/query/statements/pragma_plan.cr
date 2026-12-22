@@ -75,10 +75,10 @@ module Grant::SQLiteEngine::Query
     # locks the files itself.
     # collar: none, only PlanProducer and PragmaExtras call it; the PRAGMA specs cover it through SQL
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      @session.without_noting_files { rows }
+      @session.without_noting_files { rows(list_of_parameters) }
     end
 
-    private def rows : Array(Array(Value))
+    private def rows(list_of_parameters : Array(Value)) : Array(Array(Value))
       if check = @foreign_key_check
         return check.rows
       end
