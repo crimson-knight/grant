@@ -414,11 +414,9 @@ module Grant::SQLiteEngine::Query
         raise UnsupportedSQL.new("ORDER BY expression in a recursive CTE") unless position
         sort_key(term, position, columns[position].collation)
       end
-      limit = query.limit
-      limit_expression = limit.try { |clause| compile_expression(clause.count, recursive_context) }
-      offset_expression = limit.try(&.offset).try { |expression| compile_expression(expression, recursive_context) }
+      limit = query.limit.try { |clause| limit_expressions(clause, recursive_context) }
       producer = RecursiveProducer.new(initial_plan.producer, recursive_plan.producer, queue_row, operator.union_all?,
-        columns.map(&.collation), order_keys, limit_expression, offset_expression, RECURSIVE_ROW_BUDGET)
+        columns.map(&.collation), order_keys, limit.try(&.[0]), limit.try(&.[1]), RECURSIVE_ROW_BUDGET)
       outer = initial_plan.outer_slots | recursive_plan.outer_slots
       QueryPlan.new(producer, columns.map(&.name), initial_plan.list_of_first_core_columns, columns.map(&.collation),
         columns.map(&.affinity), outer, columns.map(&.affinity))

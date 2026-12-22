@@ -10,6 +10,10 @@
   aggregate over the row in a RETURNING subquery now counts the subquery's
   rows.
 
+- #412: Grant's SQLite engine now refuses a column of the outer query in a
+  subquery's ORDER BY, GROUP BY, LIMIT or OFFSET with "no such column", as C
+  SQLite 3.51.0 does. Such SQL never worked on the C library driver.
+
 - #402: on Grant's SQLite engine, a recursive CTE that reads a row of the query
   around it is now computed for each such row. Previously the first row's
   result was reused for every row, with no error: a SELECT returned wrong

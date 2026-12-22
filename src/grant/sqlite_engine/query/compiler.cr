@@ -179,13 +179,33 @@ module Grant::SQLiteEngine::Query
       compiled ? LimitProducer.new(producer, compiled[0], compiled[1]) : producer
     end
 
+    # The LIMIT count and OFFSET of *limit*.
+    # collar: none, only the compiler calls it; subquery_outer_names_differential_spec.cr covers it through SELECT and UPDATE
+    private def limit_expressions(limit : SQL::Limit, context : QueryContext) : {Expr, Expr?}
+      without_outer_names(context) do
+        {compile_expression(limit.count, context), limit.offset.try { |expression| compile_expression(expression, context) }}
+      end
+    end
+
+    # Runs the block with the queries around *context* hidden from names.
+    # collar: none, only the compiler calls it; subquery_outer_names_differential_spec.cr covers it through SELECT and UPDATE
+    private def without_outer_names(context : QueryContext, & : -> T) : T forall T
+      saved = context.hides_outer_names?
+      context.hides_outer_names = true
+      begin
+        yield
+      ensure
+        context.hides_outer_names = saved
+      end
+    end
+
     # The LIMIT count and OFFSET of *limit*, compiled.
+    # collar: none, only the compiler calls it; subquery_outer_names_differential_spec.cr covers it through SELECT and UPDATE
     private def compile_limit(limit : SQL::Limit?, context : QueryContext) : {Expr, Expr?}?
       return unless limit
       saved = context.aliases_visible?
       context.aliases_visible = false
-      count = compile_expression(limit.count, context)
-      offset = limit.offset.try { |expression| compile_expression(expression, context) }
+      count, offset = limit_expressions(limit, context)
       context.aliases_visible = saved
       # The parser stores `LIMIT a, b` as count b, offset a.
       {count, offset}
@@ -625,7 +645,7 @@ module Grant::SQLiteEngine::Query
         if position
           key_expression = expanded[position]
         else
-          key_expression = resolve_expression(expression, context)
+          key_expression = without_outer_names(context) { resolve_expression(expression, context) }
         end
         collation = explicit || key_expression.collation_sequence || Collation::Binary
         sort_unknowns << (explicit ? explicit_unknown : key_expression.unknown_collation)
@@ -646,7 +666,7 @@ module Grant::SQLiteEngine::Query
           end
           group_keys << (group_syntax ? resolve_expression(group_syntax, context) : expanded[position])
         else
-          group_keys << resolve_expression(term, context)
+          group_keys << without_outer_names(context) { resolve_expression(term, context) }
         end
       end
       context.aliases_visible = false

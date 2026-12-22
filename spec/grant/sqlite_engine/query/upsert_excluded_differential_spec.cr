@@ -108,6 +108,13 @@ describe "SQLite engine: excluded in DO UPDATE" do
     end
   end
 
+  describe "in a subquery's ORDER BY, GROUP BY or LIMIT" do
+    {"ORDER BY excluded.a, x LIMIT 1", "GROUP BY excluded.a", "LIMIT excluded.a", "LIMIT 1 OFFSET excluded.a - 7"}.each do |clause|
+      refusal "is refused: #{clause}", ROWID_TABLE + ["CREATE TABLE u(x)", "INSERT INTO u VALUES (5), (6)"],
+        "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT x FROM u #{clause})"
+    end
+  end
+
   describe "in an aggregate over a target that is itself named excluded" do
     refusal "is the target's column and refused", ROWID_TABLE + ["CREATE TABLE u(x)"],
       "INSERT INTO t AS excluded(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(excluded.a) FROM u)"

@@ -281,6 +281,7 @@ module Grant::SQLiteEngine::Query
 
     # ---------------------------------------------------------- names
 
+    # collar: none, only the compiler calls it; subquery_outer_names_differential_spec.cr covers it through SELECT and UPDATE
     private def resolve_column(reference : SQL::ColumnReference, context : QueryContext) : Expr
       column_name = reference.column.value
       table_name = reference.table.try(&.value)
@@ -314,17 +315,20 @@ module Grant::SQLiteEngine::Query
               raise SQLError.new("misuse of aliased aggregate #{alias_entry[0]}")
             end
             saved = current.aliases_visible?
+            saved_hiding = current.hides_outer_names?
             current.aliases_visible = false
+            current.hides_outer_names = false
             begin
               compiled = compile_expression(alias_entry[1], current)
             ensure
               current.aliases_visible = saved
+              current.hides_outer_names = saved_hiding
             end
             correlate_to_query(context, current) unless current.same?(context)
             return compiled
           end
         end
-        current = current.parent
+        current = current.hides_outer_names? ? nil : current.parent
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
         # SQLite's double-quoted string literal fallback (DQS).
