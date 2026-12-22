@@ -298,6 +298,19 @@ describe "The statement journal of a write, next to C" do
     Scenario.check("undoes a DELETE whose trigger reads the virtual column",
       computed + ["CREATE TRIGGER d AFTER DELETE ON t WHEN old.g > 0 BEGIN INSERT OR IGNORE INTO probe VALUES (old.b); END"], "DELETE FROM t")
 
+    # C resolves the names of an EXISTS before it leaves out its columns and
+    # its ORDER BY, so a column of OLD there is loaded all the same.
+    {
+      "in the columns of an EXISTS" => "SELECT old.g", "in the ORDER BY of an EXISTS" => "SELECT 1 ORDER BY old.g",
+      "in an EXISTS inside another" => "SELECT 1 WHERE EXISTS (SELECT old.g)",
+    }.each do |place, query|
+      ["", " WHERE a = 3"].each do |where|
+        Scenario.check("undoes a DELETE#{where} whose trigger names the virtual column #{place}",
+          computed + ["CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT EXISTS (#{query}); INSERT OR IGNORE INTO probe VALUES (old.b); END"],
+          "DELETE FROM t#{where}")
+      end
+    end
+
     own_table = "CREATE TRIGGER d AFTER DELETE ON t BEGIN DELETE FROM t WHERE a = old.a + 100; INSERT OR IGNORE INTO probe VALUES (old.b); END"
     Scenario.check("undoes a DELETE whose trigger deletes from its own table", computed + [own_table], "DELETE FROM t")
     Scenario.check("undoes a parent's DELETE that cascades to such a table",
@@ -323,11 +336,24 @@ describe "The statement journal of a write, next to C" do
        "CREATE TABLE c (y REFERENCES t(k) ON DELETE CASCADE)", trigger], "DELETE FROM t")
   end
 
+  describe "a virtual column with a function that a trigger's query reads" do
+    reads = ["CREATE TABLE s (a, v AS (abs(a)))", "INSERT INTO s (a) VALUES (1), (2)"]
+    {
+      "an EXISTS with GROUP BY"       => "SELECT EXISTS (SELECT v FROM s GROUP BY a)",
+      "an EXISTS of every column"     => "SELECT EXISTS (SELECT * FROM s GROUP BY a HAVING count(*) > 0)",
+      "a join with USING"             => "SELECT count(*) FROM s JOIN s AS z USING (v)",
+      "a NATURAL join"                => "SELECT count(*) FROM s NATURAL JOIN s AS z",
+      "an EXISTS with a NATURAL join" => "SELECT EXISTS (SELECT 1 FROM s NATURAL JOIN s AS z)",
+    }.each do |name, query|
+      Scenario.check_trigger("undoes the statement with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE", reads)
+    end
+  end
+
   describe "a call C codes without mayAbort" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",
       "json_group_object" => "SELECT json_group_object(old.id, old.v)", "jsonb_group_object" => "SELECT jsonb_group_object(old.id, old.v)",
-      "string_agg" => "SELECT string_agg(old.v, ',')", "a function in the columns of EXISTS" => "SELECT EXISTS (SELECT abs(old.id))",
+      "string_agg" => "SELECT string_agg(old.v, ',')",
     }.each do |name, query|
       Scenario.check_trigger("keeps the earlier rows with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE")
     end

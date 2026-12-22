@@ -26,7 +26,7 @@ module Grant::SQLiteEngine::Query
     def self.list(session : Session, table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression,
                   trigger_table : WriteTable? = nil, with_clause : SQL::WithClause? = nil) : Array(UniqueKeyTerm)
       reader = Reader.new(session, table, reference.alias_name.try(&.value) || table.name, trigger_table, with_clause)
-      reader.condition(where)
+      reader.condition(where) unless reader.always_false?(where)
       reader.list_of_terms
     end
 
@@ -67,6 +67,19 @@ module Grant::SQLiteEngine::Query
         end
       end
 
+      # Whether C may turn *where* into 0 (sqlite3ExprSimplifiedAndOr), which
+      # leaves no term to find a row by. Any constant but a true one counts:
+      # taking a WHERE for false gives the write a journal it may do without.
+      def always_false?(where : SQL::Expression) : Bool
+        if where.is_a?(SQL::BinaryOperation)
+          return always_false?(where.left) || always_false?(where.right) if where.operator.and?
+          return always_false?(where.left) && always_false?(where.right) if where.operator.or?
+        end
+        return false if where.is_a?(SQL::Literal) && where.kind.integer? && (where.to_sql.to_i64? || 0_i64) != 0
+        return false if where.is_a?(SQL::ColumnReference) && where.column.text.downcase == "true"
+        constant?(where)
+      end
+
       private def equality(left : SQL::Expression, right : SQL::Expression, is : Bool) : Nil
         if left.is_a?(SQL::RowValue) && right.is_a?(SQL::RowValue)
           left.elements.zip?(right.elements) { |one, other| equality(one, other, is) if other }
@@ -74,7 +87,10 @@ module Grant::SQLiteEngine::Query
         end
         collation = explicit_collation(left) || explicit_collation(right) || implicit_collation(left) || implicit_collation(right) || "BINARY"
         {({left, right}), ({right, left})}.each do |column, value|
-          column = without_hint(column)
+          # A key inside likely() is none C searches by.
+          while column.is_a?(SQL::Collate)
+            column = column.operand
+          end
           next unless column.is_a?(SQL::ColumnReference) && (position = own_position(column)) && !reads_row?(value, [] of InnerTable)
           @list_of_terms << UniqueKeyTerm.new(position, is, Collation.named?(collation), affinity_fits?(position, value))
         end

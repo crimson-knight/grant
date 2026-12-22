@@ -52,6 +52,9 @@ describe Grant::SQLiteEngine::Query::UniqueKeyTerm do
         Fixture.terms("a = new.b").should eq([{1, false}])
         Fixture.terms("id = (SELECT max(id) FROM t AS other)").should eq([{-1, false}])
         Fixture.terms("likely(id = 1)").should eq([{-1, false}])
+        Fixture.terms("id = 1 AND 1").should eq([{-1, false}])
+        Fixture.terms("id = 1 AND true").should eq([{-1, false}])
+        Fixture.terms("id = 1 AND (0 OR b > 2)").should eq([{-1, false}])
       end
     end
 
@@ -61,6 +64,13 @@ describe Grant::SQLiteEngine::Query::UniqueKeyTerm do
         Fixture.terms("id = (SELECT t.a FROM t AS other)").should be_empty
         Fixture.terms("id = 1 OR id = 1").should be_empty
         Fixture.terms("id > 1").should be_empty
+        Fixture.terms("likely(id) = 1").should be_empty
+      end
+
+      it "gives no term when C may turn the whole WHERE into 0" do
+        ["id = 1 AND 0", "0 AND id = 1", "id = 1 AND 0x0", "id = 1 AND false", "id = 1 AND (b = 2 AND 0)", "id = 1 AND ((b = 2 AND 0) OR 0)", "id = 1 AND NULL"].each do |where|
+          Fixture.terms(where).should be_empty, where
+        end
       end
     end
   end

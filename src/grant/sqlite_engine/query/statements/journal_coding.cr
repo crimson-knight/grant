@@ -593,7 +593,7 @@ module Grant::SQLiteEngine::Query
         @may_abort = true if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
       when SQL::Raise           then @may_abort = true if value.action.abort?
       when SQL::ColumnReference then column_read(value)
-      when SQL::Exists          then query(value.query, exists: true)
+      when SQL::Exists          then query(value.query)
       when SQL::ScalarSubquery  then query(value.query)
       when SQL::InSelect        then query(value.query)
       when SQL::InTable
@@ -657,10 +657,11 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # sqlite3Select, as far as its expressions go. An EXISTS (SRT_Exists)
-    # leaves out the ORDER BY, and the result columns of a query that calls
-    # no aggregate. The queries of a compound EXISTS are read in full.
-    private def query(statement : SQL::SelectStatement, exists : Bool = false) : Nil
+    # sqlite3Select, as far as its expressions go. An EXISTS is read in full,
+    # although C computes its result columns only for some queries and its
+    # ORDER BY for none: resolving their names adds columns of OLD to the
+    # mask all the same (lookupName), and a journal too many loses no row.
+    private def query(statement : SQL::SelectStatement) : Nil
       return if @may_abort
       readable = @list_of_readable_tables.size
       with_clause_tables(statement.with_clause) do
@@ -668,7 +669,7 @@ module Grant::SQLiteEngine::Query
           case core
           when SQL::SelectClause
             core.from.try { |from| sources(from) }
-            result_columns(core.columns) unless exists && statement.cores.size == 1 && !aggregates?(core)
+            result_columns(core.columns)
             core.where.try { |where| expression(where) }
             core.group_by.each { |term| expression(term) }
             core.having.try { |having| expression(having) }
@@ -676,7 +677,7 @@ module Grant::SQLiteEngine::Query
             core.rows.each(&.each { |value| expression(value) })
           end
         end
-        statement.order_by.each { |term| expression(term.expression) } unless exists && statement.cores.size == 1
+        statement.order_by.each { |term| expression(term.expression) }
         statement.limit.try do |limit|
           expression(limit.count)
           limit.offset.try { |offset| expression(offset) }
@@ -685,22 +686,20 @@ module Grant::SQLiteEngine::Query
       @list_of_readable_tables.truncate(0, readable)
     end
 
-    # Whether the result columns of *core* call an aggregate or a window
-    # function, whose arguments are computed whatever is read of its result.
-    private def aggregates?(core : SQL::SelectClause) : Bool
-      core.columns.any? { |column| column.is_a?(SQL::ExpressionColumn) && aggregates?(column.expression) }
-    end
-
-    private def aggregates?(value : SQL::Expression) : Bool
-      return true if value.is_a?(SQL::FunctionCall) && (value.over || value.over_name || aggregate?(value))
-      ParameterScan::Walker.children(value).any? { |child| aggregates?(child) }
-    end
-
     private def sources(from : SQL::From) : Nil
       from.items.each do |from_item|
         source(from_item.source)
+        joined_columns(from_item)
         from_item.on.try { |condition| expression(condition) }
       end
+    end
+
+    # The columns USING and NATURAL compare (sqlite3ProcessJoin). NATURAL
+    # counts every virtual column in reach, whether both sides have it or not.
+    private def joined_columns(from_item : SQL::FromItem) : Nil
+      from_item.using.try &.each { |name| column_read(SQL::ColumnReference.new(nil, nil, name)) }
+      return unless from_item.join.try(&.keywords.includes?("NATURAL"))
+      @list_of_readable_tables.each { |table| table.list_of_columns.each { |rule| virtual_column(rule) } }
     end
 
     private def source(source : SQL::TableSource) : Nil
