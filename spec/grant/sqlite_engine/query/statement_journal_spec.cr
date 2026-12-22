@@ -331,6 +331,39 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
 end
 
 describe Grant::SQLiteEngine::Query::TriggerProgramCache do
+  describe "#program_for" do
+    it "compiles the trigger's body for the conflict policy" do
+      with_gone_trigger([] of String) do |cache, session, trigger, target|
+        program = cache.program_for(session, trigger, target, Fixture::Query::ConflictAction::Ignore)
+        program.trigger.should be(trigger)
+        program.override.should eq(Fixture::Query::ConflictAction::Ignore)
+        program.list_of_steps.size.should eq(1)
+      end
+    end
+
+    context "at the boundary: a program asked for again" do
+      it "serves the one it has, and another for another policy" do
+        with_gone_trigger([] of String) do |cache, session, trigger, target|
+          program = cache.program_for(session, trigger, target, Fixture::Query::ConflictAction::Default)
+          cache.program_for(session, trigger, target, Fixture::Query::ConflictAction::Default).should be(program)
+          cache.program_for(session, trigger, target, Fixture::Query::ConflictAction::Ignore).should_not be(program)
+        end
+      end
+    end
+
+    context "just past the boundary: the body names a dropped table" do
+      it "fails every time, and keeps no half of the program" do
+        with_gone_trigger(["DROP TABLE gone"]) do |cache, session, trigger, target|
+          2.times do
+            expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") do
+              cache.program_for(session, trigger, target, Fixture::Query::ConflictAction::Default)
+            end
+          end
+        end
+      end
+    end
+  end
+
   describe "#compiles?" do
     it "is true for a program whose tables are there" do
       compiles_gone_trigger?([] of String).should eq([true, true])
@@ -546,16 +579,21 @@ private def rows_after_failures(settings : Array(String)) : Array(Int64)
   end
 end
 
-# What one cache answers, asked twice, about a trigger of `plain` that writes
-# `gone`, after *changes* to the schema.
-private def compiles_gone_trigger?(changes : Array(String)) : Array(Bool)
+# Yields a new cache, and a trigger of `plain` that writes `gone`, after
+# *changes* to the schema.
+private def with_gone_trigger(changes : Array(String), & : Fixture::Query::TriggerProgramCache, Fixture::Query::Session, Fixture::Query::TriggerDefinition, Fixture::Query::TriggerTarget -> T) : T forall T
   Fixture.with_session do |session|
     setup = ["CREATE TABLE gone (a)", "CREATE TRIGGER r AFTER DELETE ON plain BEGIN INSERT INTO gone VALUES (1); END"]
     (setup + changes).each { |statement| session.prepare(statement).step }
     table = session.write_table("plain") || raise "missing plain"
-    trigger = table.list_of_triggers(session).first
-    cache = Fixture::Query::TriggerProgramCache.new
-    Array.new(2) { cache.compiles?(session, trigger, table.trigger_target, Fixture::Query::ConflictAction::Default) }
+    yield Fixture::Query::TriggerProgramCache.new, session, table.list_of_triggers(session).first, table.trigger_target
+  end
+end
+
+# What one cache answers, asked twice, about that trigger.
+private def compiles_gone_trigger?(changes : Array(String)) : Array(Bool)
+  with_gone_trigger(changes) do |cache, session, trigger, target|
+    Array.new(2) { cache.compiles?(session, trigger, target, Fixture::Query::ConflictAction::Default) }
   end
 end
 
