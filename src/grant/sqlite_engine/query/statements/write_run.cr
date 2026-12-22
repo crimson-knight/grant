@@ -1048,10 +1048,19 @@ module Grant::SQLiteEngine::Query
                                   changes : UpdateChanges, requirement : ForeignKeyRequirement,
                                   replaced : Bool) : Nil
       acts = !requirement.none?
-      # An action of the REPLACE (*replaced*) may have changed any column of the
-      # stored row, and the UPDATE writes back the value it read before.
-      list_of_checked = replaced ? nil : changes.list_of_changed
-      checked = acts || (replaced && foreign_keys?)
+      checked = acts
+      list_of_checked = changes.list_of_changed
+      # An action or a trigger of the REPLACE (*replaced*) may have changed any
+      # column of the stored row, and the UPDATE writes back the value it read
+      # before. A key whose columns keep their values counts as before, so an
+      # orphan from a time with foreign_keys off stays as it is.
+      if replaced && foreign_keys?
+        list_of_written_back = list_of_differing(stored_row, new_row) - list_of_checked
+        if changes.foreign_key_reads?(@session, list_of_written_back)
+          checked = true
+          list_of_checked |= list_of_written_back
+        end
+      end
       if checked
         child_removed(table, stored_row, list_of_checked)
         parent_removed(table, old_rowid, stored_row, list_of_checked)
@@ -1074,6 +1083,11 @@ module Grant::SQLiteEngine::Query
         table.database.overwrite_row(table.layout, rowid, new_row, entries, primary_slot: primary_slot(table, entries))
       end
       parent_actions(table, stored_row, new_row, changes.list_of_changed) if acts
+    end
+
+    # The positions at which two rows of one table hold different values.
+    private def list_of_differing(row : Array(Value), other : Array(Value)) : Array(Int32)
+      (0...row.size).reject { |position| WriteRun.same_value?(row[position], other[position]) }
     end
 
     # The column names of the positions an UPDATE changes (-1: the rowid).
@@ -1636,6 +1650,45 @@ module Grant::SQLiteEngine::Query
         parent = row[position]
         !child.nil? && !parent.nil? && ValueSemantics.compare(child, parent, collations[position]) == 0
       end
+    end
+  end
+
+  # The parent of a foreign key whose parent columns are no key, so that
+  # `ParentLookup` finds no index for them (C's mismatch): every row of the parent
+  # table is read. Only the check at a COMMIT needs it, in a transaction that
+  # made the parent table again without its key.
+  class ParentRows
+    # The parent of *rule*, or nil when a view or a table without the named
+    # columns stands in its place, which holds no parent row.
+    def self.for_child(run : WriteRun, rule : ForeignKeyRule, child : WriteTable) : ParentRows?
+      parent = run.session.write_table(rule.parent_table, run.session.schema_name_of(child.database))
+      return unless parent
+      parent_info = parent.table_info
+      names = rule.list_of_parent_columns || parent_info.definition.list_of_primary_key_columns
+      positions = names.compact_map { |name| parent_info.column_index(name) }
+      return unless positions.size == rule.list_of_child_positions.size
+      new(run, rule, parent, positions)
+    end
+
+    # *list_of_parent_positions* holds the parent column of each child column.
+    def initialize(@run : WriteRun, @rule : ForeignKeyRule, @parent : WriteTable, @list_of_parent_positions : Array(Int32))
+    end
+
+    def child_key_has_a_null?(row : Array(Value)) : Bool
+      @rule.list_of_child_positions.any? { |position| row[position].nil? }
+    end
+
+    # Whether a parent row holds *values*, compared with the parent columns'
+    # affinity and collation.
+    def parent_exists?(values : Array(Value)) : Bool
+      parent_info = @parent.table_info
+      keys = values.map_with_index { |value, offset| ValueSemantics.apply_record_affinity(value, parent_info.list_of_affinities[@list_of_parent_positions[offset]]) }
+      @run.cursor_rows(@parent) do |_, row|
+        return true if @list_of_parent_positions.each_with_index.all? do |position, offset|
+                         !row[position].nil? && ValueSemantics.compare(keys[offset], row[position], parent_info.list_of_collations[position]) == 0
+                       end
+      end
+      false
     end
   end
 

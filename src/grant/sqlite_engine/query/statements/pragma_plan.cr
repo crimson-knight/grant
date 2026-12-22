@@ -94,9 +94,6 @@ module Grant::SQLiteEngine::Query
       when "defer_foreign_keys"
         return [[@session.defer_foreign_keys? ? 1_i64 : 0_i64] of Value] unless value
         @session.defer_foreign_keys = PragmaPlan.boolean(value)
-        # C forgets the violations counted so far when this turns it off
-        # (PragTyp_FLAG), so its COMMIT stores the orphans. They stay counted
-        # here, until a statement repairs them: a named difference (#382).
         [] of Array(Value)
       when "busy_timeout"
         if value

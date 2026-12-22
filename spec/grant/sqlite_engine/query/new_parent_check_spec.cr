@@ -25,6 +25,23 @@ private module NewParentFixture
     end
   end
 
+  # A session in which *list_of_statements* ran with foreign_keys ON.
+  def self.session_after(*list_of_statements : String) : Query::Session
+    session = self.session
+    run(session, ON)
+    list_of_statements.each { |sql| run(session, sql) }
+    session
+  end
+
+  def self.rows(session : Query::Session, sql : String) : Array(String)
+    query = session.prepare(sql)
+    rows = [] of String
+    while query.step
+      rows << query.row.join('|')
+    end
+    rows
+  end
+
   # Registers one example: the last of *list_of_statements* is refused for a
   # foreign key, or accepted; the rows left agree; and beside C any difference
   # is an orphan C kept or a valid statement C refused. Without *beside_c*, C's
@@ -143,6 +160,42 @@ describe Grant::SQLiteEngine::Query::WriteRun do
         [on, "CREATE TABLE t(a #{parent_type} UNIQUE, d #{child_type} REFERENCES t(a))", "INSERT INTO t VALUES (#{parent_value}, #{value})"])
     end
 
+    # The REPLACE deletes the child of key 2, and its trigger puts another row at
+    # id 6 with that key, which the UPDATE then changes. RESTRICT refuses while a
+    # child of 2 is there. C acts on key 5, which it read before, and refuses all.
+    {"RESTRICT" => {false, true}, "NO ACTION" => {false, true}, "CASCADE" => {false, false}}.each do |action, (refused_without, refused_with)|
+      {"" => refused_without, " INSERT INTO c VALUES (2, 9);" => refused_with}.each do |child, refused|
+        NewParentFixture.check("an UPDATE of a row its REPLACE's trigger put there, ON UPDATE #{action}#{child.empty? ? ", no child left" : ", a child left"}", refused,
+          [on, "PRAGMA recursive_triggers = ON", "CREATE TABLE log(x)",
+           "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, d REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE)",
+           "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE #{action}, y)",
+           "INSERT INTO t VALUES (2, 2, 2, 2), (4, 4, 4, NULL), (6, 5, NULL, 2)", "INSERT INTO c VALUES (2, 2)",
+           "CREATE TRIGGER r0 AFTER DELETE ON c WHEN (SELECT count(*) FROM log) < 1 BEGIN INSERT INTO log VALUES (1); INSERT OR REPLACE INTO t VALUES (6, old.x, 44, NULL);#{child} END",
+           "UPDATE OR REPLACE t SET id = 2, a = 4 WHERE id = 6"], beside_c: false)
+      end
+    end
+
+    # The forms of #421 and #422.
+    NewParentFixture.check("a trigger's INSERT after its own DELETE of the parent (#421)", true,
+      [on, "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, p_id REFERENCES p(id) ON DELETE SET NULL)", "CREATE TABLE q(x)",
+       "CREATE TRIGGER z AFTER INSERT ON q BEGIN DELETE FROM p WHERE id = new.x; INSERT INTO t VALUES (new.x, new.x); END",
+       "INSERT INTO p VALUES (5)", "INSERT INTO q VALUES (5)"])
+    NewParentFixture.check("an UPDATE that leaves a child of another table behind (#421, seed 354645)", true,
+      [on, "CREATE TABLE t(id UNIQUE, a UNIQUE, b, d REFERENCES t(id) ON DELETE SET NULL ON UPDATE CASCADE)", "CREATE TABLE c(x REFERENCES t(id))",
+       "INSERT INTO t VALUES (2, 2, 2, 2)", "INSERT INTO c VALUES (2)", "UPDATE OR REPLACE t SET id = 4"])
+    NewParentFixture.check("a cascade whose trigger moves the parent back before the child is written (#422)", true,
+      [on, "PRAGMA recursive_triggers = ON", "CREATE TABLE log(x)", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE)",
+       "CREATE TABLE c(x REFERENCES t(a) ON UPDATE CASCADE, y)", "INSERT INTO t VALUES (1, 1), (2, 2)", "INSERT INTO c VALUES (1, 1), (2, 2)",
+       "CREATE TRIGGER r BEFORE UPDATE ON c WHEN (SELECT count(*) FROM log) < 10 BEGIN INSERT INTO log VALUES (1); UPDATE t SET a = old.x WHERE id = 2; END",
+       "UPDATE t SET a = 1 WHERE id = 2"], beside_c: false)
+    # C damages an index here, and its foreign_key_check reads that index.
+    NewParentFixture.check("a cascade whose trigger moves the parent back after the child is written (#422)", true,
+      [on, "CREATE TABLE log(x)", "CREATE TABLE t(id UNIQUE ON CONFLICT IGNORE, a UNIQUE, b UNIQUE, p UNIQUE, e UNIQUE, g AS (b + 10) UNIQUE)",
+       "CREATE TABLE c(x DEFAULT 1 REFERENCES t(a) ON DELETE SET NULL ON UPDATE CASCADE, y)",
+       "INSERT INTO t(id, a, b, p, e) VALUES (1, 1, 1, 1, 1), (2, 2, 2, 2, 2)", "INSERT INTO c VALUES (1, 1), (2, 2)",
+       "CREATE TRIGGER r1 AFTER UPDATE ON c WHEN (SELECT count(*) FROM log) < 10 BEGIN INSERT INTO log VALUES ('r1'); UPDATE OR REPLACE t SET a = old.x WHERE id = 1; END",
+       "UPDATE OR REPLACE t SET b = 6, e = 2 WHERE id = 1"], beside_c: false)
+
     # #488: the trigger of the child the REPLACE deletes moves the row's key, and
     # the UPDATE then takes the child along from there. C loses it.
     NewParentFixture.check("an UPDATE whose key a cascade's trigger changed", false,
@@ -227,6 +280,30 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     end
   end
 
+  describe "#delete_row" do
+    tables = {"CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(x REFERENCES p(id) ON DELETE SET NULL)", "CREATE TABLE e(x REFERENCES p(id))",
+              "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1)"}
+    it "sets the reference of the deleted row's child to NULL" do
+      session = NewParentFixture.session_after(*tables, "DELETE FROM p WHERE id = 1")
+      NewParentFixture.rows(session, "SELECT x IS NULL FROM c").should eq(["1"])
+    end
+
+    context "at the boundary: a trigger of the delete gives a new row the parent that stays" do
+      it "accepts the row" do
+        session = NewParentFixture.session_after(*tables, "CREATE TRIGGER z AFTER DELETE ON p BEGIN INSERT INTO e VALUES (2); END", "DELETE FROM p WHERE id = 1")
+        NewParentFixture.rows(session, "SELECT x FROM e").should eq(["2"])
+      end
+    end
+
+    context "just past the boundary: the trigger names the row that is gone" do
+      it "refuses the DELETE" do
+        session = NewParentFixture.session_after(*tables, "CREATE TRIGGER z AFTER DELETE ON p BEGIN INSERT INTO e VALUES (old.id); END")
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, ForeignKeyTruth::REFUSED) { NewParentFixture.run(session, "DELETE FROM p WHERE id = 1") }
+        NewParentFixture.rows(session, "SELECT id FROM p ORDER BY id").should eq(["1", "2"])
+      end
+    end
+  end
+
   describe ".same_rule?" do
     it "finds one key in two copies of its table's rules" do
       first, second = NewParentFixture.sibling_rules, NewParentFixture.sibling_rules
@@ -260,6 +337,201 @@ describe Grant::SQLiteEngine::Query::TriggerProgram do
       program.compile(session, Grant::SQLiteEngine::Query::ConflictAction::Replace)
       program.override.should eq(Grant::SQLiteEngine::Query::ConflictAction::Replace)
       program.list_of_steps.size.should eq(1)
+    end
+
+    context "at the boundary: compiled for the default policy" do
+      it "keeps Default, so each step uses its own" do
+        session = NewParentFixture.session_after("CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN DELETE FROM p WHERE id = 1000; END")
+        table = session.write_table("p") || raise "no table p"
+        program = Grant::SQLiteEngine::Query::TriggerProgram.new(table.list_of_triggers(session).first, table.trigger_target)
+        program.compile(session, Grant::SQLiteEngine::Query::ConflictAction::Default)
+        program.override.should eq(Grant::SQLiteEngine::Query::ConflictAction::Default)
+      end
+    end
+
+    context "just past the boundary: a step that names no table" do
+      it "raises" do
+        session = NewParentFixture.session_after("CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN DELETE FROM gone; END")
+        table = session.write_table("p") || raise "no table p"
+        program = Grant::SQLiteEngine::Query::TriggerProgram.new(table.list_of_triggers(session).first, table.trigger_target)
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") { program.compile(session, Grant::SQLiteEngine::Query::ConflictAction::Default) }
+      end
+    end
+  end
+
+  describe "#fire" do
+    tables = {"CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(x REFERENCES p(id) ON DELETE SET NULL)", "CREATE TABLE q(x)", "INSERT INTO p VALUES (1), (2)",
+              "CREATE TRIGGER z AFTER INSERT ON q WHEN new.x > 0 BEGIN INSERT INTO c VALUES (2); DELETE FROM p WHERE id = 1; INSERT INTO c VALUES (new.x); END"}
+    it "runs every step for the row" do
+      session = NewParentFixture.session_after(*tables, "INSERT INTO q VALUES (2)")
+      NewParentFixture.rows(session, "SELECT x FROM c").should eq(["2", "2"])
+    end
+
+    context "at the boundary: WHEN is false" do
+      it "runs no step" do
+        session = NewParentFixture.session_after(*tables, "INSERT INTO q VALUES (0)")
+        NewParentFixture.rows(session, "SELECT id FROM p ORDER BY id").should eq(["1", "2"])
+      end
+    end
+
+    context "just past the boundary: a step names the parent the step before it deleted" do
+      it "refuses the statement and undoes every step" do
+        session = NewParentFixture.session_after(*tables)
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, ForeignKeyTruth::REFUSED) { NewParentFixture.run(session, "INSERT INTO q VALUES (1)") }
+        NewParentFixture.rows(session, "SELECT count(*) FROM c").should eq(["0"])
+      end
+    end
+  end
+end
+
+# A trigger's step runs `write_rows`, a statement of its own `run`.
+private module PlanFixture
+  TABLES = {"CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)", "CREATE TABLE q(x)",
+            "INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2)"}
+
+  # Runs *sql* as a statement, or as the step of a trigger.
+  def self.run(sql : String, in_trigger : Bool) : Array(String)
+    session = session_for(sql, in_trigger)
+    NewParentFixture.run(session, statement(sql, in_trigger))
+    NewParentFixture.rows(session, "SELECT id, a, d FROM t ORDER BY id")
+  end
+
+  def self.session_for(sql : String, in_trigger : Bool) : Grant::SQLiteEngine::Query::Session
+    session = NewParentFixture.session_after(*TABLES)
+    NewParentFixture.run(session, "CREATE TRIGGER z AFTER INSERT ON q BEGIN #{sql}; END") if in_trigger
+    session
+  end
+
+  def self.statement(sql : String, in_trigger : Bool) : String
+    in_trigger ? "INSERT INTO q VALUES (1)" : sql
+  end
+end
+
+describe Grant::SQLiteEngine::Query::InsertPlan do
+  describe "#write_rows" do
+    it "writes a trigger's rows, each after its parent" do
+      PlanFixture.run("INSERT INTO t VALUES (3, 3, 2), (4, 4, 3)", in_trigger: true).last(2).should eq(["3|3|2", "4|4|3"])
+    end
+
+    context "at the boundary: the row is its own parent" do
+      it "writes it" do
+        PlanFixture.run("INSERT OR REPLACE INTO t VALUES (3, 3, 3)", in_trigger: true).last.should eq("3|3|3")
+      end
+    end
+
+    context "just past the boundary: the REPLACE deletes the row's parent" do
+      it "refuses the row" do
+        session = PlanFixture.session_for("INSERT OR REPLACE INTO t VALUES (2, 5, 2)", in_trigger: true)
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, ForeignKeyTruth::REFUSED) { NewParentFixture.run(session, "INSERT INTO q VALUES (1)") }
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::UpdatePlan do
+  describe "#run" do
+    it "moves a row that keeps its parent" do
+      PlanFixture.run("UPDATE OR REPLACE t SET id = 3 WHERE id = 1", in_trigger: false).should eq(["2|2|", "3|1|2"])
+    end
+
+    context "at the boundary: the row replaces its parent and takes the parent's key" do
+      it "stores the row as its own parent" do
+        PlanFixture.run("UPDATE OR REPLACE t SET id = 2, a = 2 WHERE id = 1", in_trigger: false).should eq(["2|2|2"])
+      end
+    end
+
+    context "just past the boundary: the row replaces its parent and keeps its own key" do
+      it "refuses the UPDATE" do
+        session = PlanFixture.session_for("", in_trigger: false)
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, ForeignKeyTruth::REFUSED) { NewParentFixture.run(session, "UPDATE OR REPLACE t SET id = 2 WHERE id = 1") }
+      end
+    end
+  end
+
+  describe "#write_rows" do
+    it "moves a row that keeps its parent, in a trigger" do
+      PlanFixture.run("UPDATE OR REPLACE t SET id = 3 WHERE id = 1", in_trigger: true).should eq(["2|2|", "3|1|2"])
+    end
+
+    context "at the boundary: the row replaces its parent and takes the parent's key" do
+      it "stores the row as its own parent" do
+        PlanFixture.run("UPDATE OR REPLACE t SET id = 2, a = 2 WHERE id = 1", in_trigger: true).should eq(["2|2|2"])
+      end
+    end
+
+    context "just past the boundary: the row replaces its parent and keeps its own key" do
+      it "refuses the trigger's UPDATE" do
+        session = PlanFixture.session_for("UPDATE OR REPLACE t SET id = 2 WHERE id = 1", in_trigger: true)
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, ForeignKeyTruth::REFUSED) { NewParentFixture.run(session, "INSERT INTO q VALUES (1)") }
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::DeletePlan do
+  describe "#run" do
+    it "sets the reference of the parent's child to NULL" do
+      PlanFixture.run("DELETE FROM t WHERE id = 2", in_trigger: false).should eq(["1|1|"])
+    end
+
+    context "at the boundary: parent and child go in one statement" do
+      it "deletes both" do
+        PlanFixture.run("DELETE FROM t", in_trigger: false).should be_empty
+      end
+    end
+
+    context "just past the boundary: a child whose key has no action" do
+      it "refuses the DELETE" do
+        session = PlanFixture.session_for("", in_trigger: false)
+        ["CREATE TABLE e(x REFERENCES t(a))", "INSERT INTO e VALUES (2)"].each { |sql| NewParentFixture.run(session, sql) }
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, ForeignKeyTruth::REFUSED) { NewParentFixture.run(session, "DELETE FROM t WHERE id = 2") }
+      end
+    end
+  end
+
+  describe "#write_rows" do
+    it "sets the reference of the parent's child to NULL, in a trigger" do
+      PlanFixture.run("DELETE FROM t WHERE id = 2", in_trigger: true).should eq(["1|1|"])
+    end
+
+    context "at the boundary: parent and child go in one step" do
+      it "deletes both" do
+        PlanFixture.run("DELETE FROM t", in_trigger: true).should be_empty
+      end
+    end
+
+    context "just past the boundary: a child whose key has no action" do
+      it "refuses the trigger's DELETE" do
+        session = PlanFixture.session_for("DELETE FROM t WHERE id = 2", in_trigger: true)
+        ["CREATE TABLE e(x REFERENCES t(a))", "INSERT INTO e VALUES (2)"].each { |sql| NewParentFixture.run(session, sql) }
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, ForeignKeyTruth::REFUSED) { NewParentFixture.run(session, "INSERT INTO q VALUES (1)") }
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::UpdateChanges do
+  describe "#foreign_key_reads?" do
+    session = NewParentFixture.session_after("CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, d REFERENCES p(id))",
+      "CREATE TABLE c(x REFERENCES t(a))")
+    table = session.write_table("t") || raise "no table t"
+    changes = Grant::SQLiteEngine::Query::UpdateChanges.new(session, table, [2])
+
+    it "finds a column that names a parent" do
+      changes.foreign_key_reads?(session, [2, 3]).should be_true
+    end
+
+    context "at the boundary: a column a child of another table names" do
+      it "is read" do
+        changes.foreign_key_reads?(session, [1]).should be_true
+      end
+    end
+
+    context "just past the boundary: a column no foreign key names" do
+      it "is not read" do
+        changes.foreign_key_reads?(session, [2]).should_not be_true
+        changes.foreign_key_reads?(session, [] of Int32).should_not be_true
+      end
     end
   end
 end
