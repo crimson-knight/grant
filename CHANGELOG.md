@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An ORDER BY on Grant's SQLite engine no longer sorts when a unique key
+  leaves one row at most, as in C SQLite.
+
 ## 0.32.2 (2026-12-22)
 
 This release fixes faults in Grant's own SQLite engine that could lose rows, store duplicate rows

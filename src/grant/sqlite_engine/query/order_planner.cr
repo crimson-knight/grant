@@ -12,9 +12,10 @@ module Grant::SQLiteEngine::Query
   # A way to read one FROM entry, with the planner's estimate of its cost
   # (whereLoopAddBtree's rRun, in rows read, with SQLite's default row
   # estimates since no sqlite_stat1 is read) and the order its rows come
-  # in. *fixed* lists columns an equality pins to one value.
+  # in. *fixed* lists columns an equality pins to one value; *one_row*: an
+  # equality on a unique key leaves one row at most (WHERE_ONEROW).
   record AccessChoice, source : RowSource, cost : Float64, rows : Float64, order : Array(OrderElement),
-    fixed : Array(Int32)
+    fixed : Array(Int32), one_row : Bool = false
 
   class Compiler
     # The empty order and fixed-column lists access choices share: a
@@ -97,6 +98,7 @@ module Grant::SQLiteEngine::Query
 
     # The choice for reading *table* through *layout* with *equal* values
     # on its first key columns and optional bounds on the next.
+    # collar: none, Compiler#compile reaches it; one_row_order_differential_spec.cr covers it there
     private def index_choice(entry : FromEntry, table : TableInfo, layout : IndexLayout,
                              equal : Array({Expr, ExpressionAffinity}), low : {Expr, ExpressionAffinity, Bool}?,
                              high : {Expr, ExpressionAffinity, Bool}?) : AccessChoice
@@ -129,7 +131,9 @@ module Grant::SQLiteEngine::Query
       end
       elements << OrderElement.new(entry.slot, nil, Collation::Binary, false, true)
       fixed = positions[0, equal.size]
-      AccessChoice.new(source, rows * per_row + Math.log2(DEFAULT_TABLE_ROWS), rows, elements, fixed)
+      # A unique key can hold any number of NULLs, which IS and IS NULL find.
+      one_row = layout.unique? && equal.size == layout.key_count && equal.none? { |value, _| value.is_a?(IsKeyExpr) }
+      AccessChoice.new(source, rows * per_row + Math.log2(DEFAULT_TABLE_ROWS), rows, elements, fixed, one_row)
     end
 
     # True when every column the query reads from *entry* is a key column
@@ -148,10 +152,11 @@ module Grant::SQLiteEngine::Query
     # *ordering* follow the order *choice* delivers, skipping columns an
     # equality pins; once a unique column is matched, terms that read only
     # this entry (or nothing) are decided.
+    # collar: none, Compiler#compile reaches it; one_row_order_differential_spec.cr covers it there
     private def order_satisfied?(ordering : Array(OrderTerm), choice : AccessChoice, entry : FromEntry) : Bool
       slot = entry.slot
       position = 0
-      decided = false
+      decided = choice.one_row
       order = choice.order
       ordering.each do |term|
         expression = term.expression
