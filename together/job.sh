@@ -22,7 +22,8 @@ if [ "$1" = bytes ]; then
 elif [ "$1" = planb ]; then
   for v in v0.32.1 v0.32.2; do git worktree add -q --detach "$WORK/src-$v" $v && build $v "$WORK/src-$v"; done
   git worktree add -q --detach "$WORK/src-new" "$(cut -d' ' -f1 "$H/heads.txt" | head -1)" && build merged "$WORK/src-new"
-  python3 "$H/planb_checks.py" "${programs[@]}" 2>&1 | tee out/planb.txt
+  python3 "$H/planb_examples.py" "${programs[@]}" 2>&1 | tee out/examples.txt
+  cp "$H/notes_api.cr" "$WORK/src-new/"; (cd "$WORK/src-new" && "$CRYSTAL" build notes_api.cr -o "$WORK/api" >"$OLDPWD/out/api-build.txt" 2>&1 || { echo BUILD FAILED api; tail -40 "$OLDPWD/out/api-build.txt"; }; mkdir -p "$WORK/apirun"; cd "$WORK/apirun" && "$WORK/api" 2>&1)
 elif [ "$1" = restore ]; then
   git worktree add -q --detach "$WORK/src-now" v0.32.2; git worktree add -q --detach "$WORK/src-new" "$(cut -d' ' -f1 "$H/heads.txt" | head -1)"
   for v in now:Grant-0.32.2: new:Grant-new-head: now:C-library:-Dc_library; do
