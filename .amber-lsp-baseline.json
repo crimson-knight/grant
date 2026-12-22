@@ -261,7 +261,7 @@
       "library/collared-spec": 22
     },
     "spec/grant/sqlite_engine/unit_spec.cr": {
-      "library/collared-spec": 14
+      "library/collared-spec": 12
     },
     "spec/grant/sqlite_engine/wal_spec.cr": {
       "library/collared-spec": 2
