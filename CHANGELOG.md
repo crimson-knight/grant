@@ -3,9 +3,10 @@
 ## Unreleased
 
 - #392: On Grant's SQLite engine, a subquery that finds rows through an
-  index now sees the rows its own statement wrote before. Before, an upsert,
-  or an UPDATE of a table with a trigger or a foreign key action, could miss
-  them, store a wrong value and report success.
+  index now sees what its own statement wrote before. Before, an upsert, or
+  an UPDATE of a table with a trigger or a foreign key action, could miss
+  rows, store a wrong value and report success, and a subquery in RETURNING
+  could give back wrong values.
 
 - #379: An UPDATE on Grant's SQLite engine now computes its SET list from
   the rows as they are when each row is written, as C SQLite does. Before, an

@@ -474,9 +474,9 @@ module Grant::SQLiteEngine::Query
         end
       end
       index_cursor = @index_cursor ||= IndexCursor.new(@database, @root_page, @order)
-      # Not after a write either: a subquery of an UPDATE's SET list opens
-      # this source between the writes of two rows, which can add an entry
-      # behind the cursor.
+      # Not after a write either: a subquery of a SET list or RETURNING opens
+      # this source between the writes of two rows, which can put an entry
+      # behind the cursor (#392).
       change_count = @database.pager.change_count
       unless frame.same_run?(@opened_for, @opened_run) && @opened_at_change == change_count
         index_cursor.forget_position
