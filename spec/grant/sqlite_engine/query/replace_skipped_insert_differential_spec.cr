@@ -78,6 +78,22 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
     end
   end
 
+  # RESTRICT refuses the delete at the REPLACE itself, before b is looked at, and
+  # nothing of the statement stays. Without the clause b is checked first.
+  ReplaceSkippedInsertFixture::WRAPPERS.each do |place, wrapper|
+    {"IGNORE", "FAIL"}.each do |action|
+      {" ON CONFLICT(a) DO NOTHING", " ON CONFLICT(a) DO UPDATE SET b = 9", ""}.each do |clause|
+        {"(1, 5, 2)", "(7, 7, 7), (1, 5, 2)", "(3, 5, 2)"}.each do |values|
+          ReplaceDifferential.check("RESTRICT on the replaced row ends as in C, b #{action}, #{values}#{clause}, #{place}",
+            ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT #{action}") + [
+              "PRAGMA foreign_keys = ON", "CREATE TABLE c(x REFERENCES t(id) ON DELETE RESTRICT)", ReplaceSkippedInsertFixture::ROWS,
+              "INSERT INTO c VALUES (1)", wrapper, "INSERT INTO t VALUES #{values}#{clause}", "SELECT * FROM t", "SELECT * FROM c",
+            ].compact)
+        end
+      end
+    end
+  end
+
   describe "in the other orders, where every REPLACE comes last" do
     {"" => " ON CONFLICT REPLACE", " WITHOUT ROWID" => " ON CONFLICT REPLACE"}.each do |without_rowid, id|
       {"IGNORE", "FAIL", "ABORT", "ROLLBACK"}.each do |action|

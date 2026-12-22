@@ -1321,7 +1321,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/statements/trigger_program.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 13
     },
     "src/grant/sqlite_engine/query/statements/trigger_schema.cr": {
       "library/public-method-has-spec": 3
