@@ -1230,6 +1230,12 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # The values of the parent row *row* that *lookup* names, one for each key term.
+    private def parent_key(table : WriteTable, rowid : Int64?, row : Array(Value), lookup : ParentLookup) : Array(Value)
+      positions = lookup.list_of_parent_positions
+      Array(Value).new(positions.size) { |term| positions[term] == table.rowid_alias ? rowid : row[positions[term]] }
+    end
+
     # A parent row arrives. The end of the statement or the transaction finds
     # it, so this matters only to the children that lost their parent table before
     # a RENAME gave another its name: their parent is written now, after it.
@@ -1237,7 +1243,7 @@ module Grant::SQLiteEngine::Query
       lost = @session.lost_parents
       return unless lost.unrepaired?
       referencing(table, list_of_changed).each do |child_table, rule, lookup|
-        key = lookup.list_of_parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
+        key = parent_key(table, rowid, row, lookup)
         next if key.any?(Nil)
         matching_children(child_table, lookup, key).each { |child_rowid, child_row| lost.repair(child_table, rule, row_name(child_table, child_rowid, child_row)) }
       end
@@ -1248,7 +1254,7 @@ module Grant::SQLiteEngine::Query
     private def parent_removed(table : WriteTable, rowid : Int64?, row : Array(Value), list_of_changed : Array(Int32)? = nil) : Nil
       referencing(table, list_of_changed).each do |child_table, rule, lookup|
         parent_positions = lookup.list_of_parent_positions
-        key = parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
+        key = parent_key(table, rowid, row, lookup)
         next if key.any?(Nil)
         # fkScanChildren leaves out the row being changed itself when the
         # child table is the parent table.
