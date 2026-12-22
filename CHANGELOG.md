@@ -15,13 +15,15 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 
 ### What to do
 
-1. **Stop the app and copy each database file**, with any `-wal` and `-journal` file beside it. Keep
-   the original, and work on the copy.
+1. **Stop the app and copy each database file**, with any `-wal` and `-journal` file beside it. Copy
+   the files into an empty folder and keep their names, because `app.db-wal` belongs to `app.db` by its
+   name. Without its `-wal` file, a copy can lack your latest rows and still pass every check. Keep
+   the original, and do every later step on the copy in that folder.
 2. Move to Grant 0.32.2: pin it, run `minecart update grant` and build the app, but do not start it.
-3. Check the copy with the `sqlite3` program:
+3. Check the copy with the `sqlite3` program. Here the folder is `check`:
 
    ```sh
-   sqlite3 copy.db "PRAGMA integrity_check; PRAGMA foreign_key_check;"
+   sqlite3 check/app.db "PRAGMA integrity_check; PRAGMA foreign_key_check;"
    ```
 
    Use that program, because Grant's own `PRAGMA integrity_check` misses some of this damage until
@@ -37,8 +39,8 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
    - An old index on a column that does not exist, such as `ON users('zz')`, needs `DROP INDEX`. Until
      then `REINDEX` and every write to that table fail with "no such column: zz".
 6. For each file: move the original away together with its old `-wal`, `-shm` and `-journal` files, put the
-   checked copy in its place, and start the app. An old `-wal` file left there would be read into the
-   new file.
+   checked copy in its place, with any `-wal` file beside it, and start the app. An old `-wal` file
+   left there would be read into the new file.
 
 **An exception to step 3:** for an index made by `add_index :users, "email COLLATE NOCASE"`, the
 `sqlite3` program reports errors such as `row 1 missing from index idx_email`. Your rows are not
@@ -53,7 +55,7 @@ Check every file that Grant's engine wrote with 0.27.0, its first release, throu
 - **Lost rows (#351), in 0.27.0 through 0.32.1:** a DELETE inside a transaction that failed with
   `datatype mismatch`, because a child table has an `ON DELETE SET NULL` key on its
   `INTEGER PRIMARY KEY`, still deleted the parent row, and COMMIT kept the loss.
-- **Duplicate or overwritten rows (#352), in 0.29.0 through 0.32.1:** `INSERT OR REPLACE` or
+- **Duplicate or overwritten rows (#352), in 0.27.0 through 0.32.1:** `INSERT OR REPLACE` or
   `UPDATE OR REPLACE` stored two rows with one key, or wrote over another row, when a delete trigger
   or foreign key action set off by the replaced row wrote to the same table.
 
