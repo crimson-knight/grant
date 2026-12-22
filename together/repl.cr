@@ -7,7 +7,8 @@ DB.connect("sqlite3:#{ARGV[0]}") do |connection|
   STDOUT.flush
   while line = STDIN.gets
     begin
-      connection.query(line) do |result|
+      connection.query(line.lchop("@@names ")) do |result|
+        puts Array.new(result.column_count) { |i| result.column_name(i) }.join("|") if line.starts_with?("@@names ")
         result.each { puts Array.new(result.column_count) { result.read.to_s }.join("|") }
       end
     rescue error
