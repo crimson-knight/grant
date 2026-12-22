@@ -212,8 +212,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("no such table: #{schema}.#{name}")
       end
       schema = @session.schema_of_table(name, schema)
-      main_schema = schema.nil? || schema.compare("main", case_insensitive: true).zero?
-      if main_schema && (view = @session.view(name))
+      if view = @session.view_of_source(name, schema)
         # sqlite3IndexedByLookup finds no index on a view.
         if indexed_by = reference.indexed_by
           raise SQLError.new("no such index: #{indexed_by.value}")

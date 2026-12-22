@@ -149,6 +149,14 @@ module Grant::SQLiteEngine::Query
       own_schema = schema_name_of(own_file)
       own_schema if without_noting_files { table(table_name, own_schema) }
     end
+
+    # The view that a FROM names as *view_name*, with the schema that
+    # #schema_of_table gives, or nil. Views are in main, so any other file's
+    # schema names a table, which can share a view's name.
+    # collar: none, only the compiler and the journal rules call it; trigger_names_differential_spec.cr covers it through SQL
+    protected def view_of_source(view_name : String, schema : String?) : ViewInfo?
+      view(view_name) if schema.nil? || schema.compare("main", case_insensitive: true).zero?
+    end
   end
 
   # The trigger programs one top-level statement runs, by trigger and

@@ -846,8 +846,7 @@ module Grant::SQLiteEngine::Query
         if @session.table(name, schema).try(&.has_virtual_columns?)
           @session.write_table(name, schema).try { |table| @list_of_readable_tables << table }
         end
-        # An attached database's table can share a view's name.
-        @session.view(name).try { |view| view_query(view) }
+        @session.view_of_source(name, schema).try { |view| view_query(view) }
       end
     end
 

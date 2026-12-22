@@ -169,10 +169,11 @@ module Grant::SQLiteEngine::Query
         if source.schema.nil? && (definition = ctes.try(&.find(name)))
           return definition.list_of_column_names || result_names_of(definition.query, cte_scope(definition.query.with_clause, definition.enclosing), depth)
         end
-        if view = @session.view(name)
+        schema = @session.schema_of_table(name, source.schema.try(&.value))
+        if view = @session.view_of_source(name, schema)
           return view.list_of_column_names || result_names_of(view.query, cte_scope(view.query.with_clause, nil), depth)
         end
-        @session.table(name, @session.schema_of_table(name, source.schema.try(&.value))).try(&.list_of_column_names)
+        @session.table(name, schema).try(&.list_of_column_names)
       end
     end
 
@@ -363,7 +364,7 @@ module Grant::SQLiteEngine::Query
           fence = definition.materialized? || recursive_split(definition.query, definition.name)
           return {fence ? nil : definition.query, cte_scope(definition.query.with_clause, definition.enclosing)}
         end
-        query = @session.view(name).try(&.query)
+        query = @session.view_of_source(name, @session.schema_of_table(name, source.schema.try(&.value))).try(&.query)
         {query, cte_scope(query.try(&.with_clause), nil)}
       else
         {nil, nil}

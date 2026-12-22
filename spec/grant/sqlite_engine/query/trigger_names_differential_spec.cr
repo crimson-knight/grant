@@ -159,3 +159,52 @@ describe "SQLite engine: x IN () in a write, where x reads another file" do
     end
   end
 end
+
+# A view of main reads main.far, or a table only the attached file has, and has
+# the name of a table in FILE: aux.t or temp.t. log is the table written.
+private VIEWS_OF_A_NAME = {
+  "a view over main"              => "CREATE VIEW main.t AS SELECT a, c, d FROM far",
+  "a view over the attached file" => "CREATE VIEW main.t AS SELECT a, c, d FROM near",
+}
+private READS_BESIDE_A_VIEW = {
+  "IN (SELECT)"        => "DELETE FROM main.log WHERE n IN (SELECT a FROM FILE.t)",
+  "IN file.table"      => "DELETE FROM main.log WHERE n IN FILE.single",
+  "EXISTS"             => "DELETE FROM main.log WHERE EXISTS (SELECT 1 FROM FILE.t WHERE a = n)",
+  "a scalar subquery"  => "UPDATE main.log SET d = (SELECT max(a) FROM FILE.t) WHERE n = 1",
+  "a key's subquery"   => "DELETE FROM main.log WHERE n = (SELECT max(a) FROM FILE.t)",
+  "UPDATE FROM"        => "UPDATE main.log SET d = x.a + 10 FROM FILE.t AS x WHERE x.a = n",
+  "INSERT SELECT"      => "INSERT INTO main.log SELECT a + 10, a FROM FILE.t",
+  "a folded aggregate" => "UPDATE main.log SET d = (SELECT count(log.n) FROM (SELECT sum(d) AS k, c FROM FILE.t) GROUP BY c LIMIT 1)",
+  "a folded subquery"  => "UPDATE main.log SET d = (SELECT count(log.n) FROM (SELECT count(log.d) AS k, c FROM FILE.t) GROUP BY c LIMIT 1)",
+  "a plain SELECT"     => "SELECT count(*), max(a) FROM FILE.t",
+}
+
+describe "SQLite engine: a table of another file with the name of a view of main" do
+  setup = ["CREATE TABLE main.far(a INTEGER PRIMARY KEY, c, d)", "INSERT INTO main.far VALUES (5, 'far', 1)",
+           "CREATE TABLE aux.near(a INTEGER PRIMARY KEY, c, d)", "INSERT INTO aux.near VALUES (6, 'near', 1)",
+           "CREATE TABLE aux.t(a INTEGER PRIMARY KEY, c)", "INSERT INTO aux.t VALUES (1, 'x'), (2, 'y')",
+           "CREATE TEMP TABLE t(a INTEGER PRIMARY KEY, c)", "INSERT INTO temp.t VALUES (2, 'z')",
+           "CREATE TABLE aux.single(a)", "INSERT INTO aux.single VALUES (2)", "CREATE TEMP TABLE single(a)", "INSERT INTO temp.single VALUES (1)",
+           "CREATE VIEW main.single AS SELECT a FROM near", "CREATE TABLE main.log(n PRIMARY KEY, d)", "INSERT INTO main.log VALUES (1, 1), (2, 2), (6, 6)"]
+  VIEWS_OF_A_NAME.each do |view_name, view|
+    READS_BESIDE_A_VIEW.each do |name, sql|
+      {"aux", "temp", "main"}.each do |file|
+        read = sql.gsub("FILE", file)
+        JOURNAL_MODES.each do |mode, set_mode|
+          matches_c "#{mode}: #{view_name}, #{file} read by #{name}", setup + [view] + set_mode + [read, "SELECT * FROM main.log"]
+          matches_c "#{mode}: #{view_name}, #{file} read by #{name} while aux is locked", setup + [view] + set_mode + ["hold aux: BEGIN EXCLUSIVE", read, "free", "SELECT * FROM main.log"] if file == "temp"
+        end
+      end
+    end
+  end
+
+  # The names of the trigger mean its own file, so the view is not read.
+  FIRINGS.each do |firing, (event, table, list_of_lines)|
+    BODIES.each do |reads, body|
+      JOURNAL_MODES.each do |mode, set_mode|
+        lines = tables("aux") + ["DROP TABLE main.t", "CREATE TABLE main.far(a, c, d)", "CREATE VIEW main.t AS SELECT a, c, d FROM far", trigger("aux", false, event, table, body)]
+        matches_c "#{mode}: a trigger in aux fired by #{firing}, #{reads}, beside a view of main", lines + set_mode + list_of_lines.map(&.gsub("FILE", "aux")) + ["SELECT * FROM aux.seen", "SELECT * FROM aux.mark"]
+      end
+    end
+  end
+end
