@@ -181,6 +181,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, #compile reaches it; the query specs and alter_view_names_differential_spec.cr cover it there
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
       name = reference.name.value
       alias_name = reference.alias_name.try(&.value) || name
@@ -235,6 +236,7 @@ module Grant::SQLiteEngine::Query
       end
       slot = allocate_slot
       entry = FromEntry.new(alias_name, slot, table.list_of_source_columns, table)
+      name_uses.try(&.note_table(reference, table, slot))
       if indexed_by = reference.indexed_by
         unless table.list_of_indexes.any? { |index| index.entry.object_name.compare(indexed_by.value, case_insensitive: true) == 0 }
           raise SQLError.new("no such index: #{indexed_by.value}")

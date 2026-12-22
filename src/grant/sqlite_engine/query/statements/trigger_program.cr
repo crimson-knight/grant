@@ -33,7 +33,10 @@ module Grant::SQLiteEngine::Query
     getter new_row : TriggerRow?
     getter old_row : TriggerRow?
 
-    def initialize(@new_row : TriggerRow?, @old_row : TriggerRow?)
+    # What notes the names of the body, for ALTER TABLE.
+    getter name_uses : NameUses?
+
+    def initialize(@new_row : TriggerRow?, @old_row : TriggerRow?, @name_uses : NameUses? = nil)
     end
 
     # The expression `table_name.column_name` reads, or nil when the name
@@ -248,10 +251,12 @@ module Grant::SQLiteEngine::Query
 
     # The body's ON CONFLICT: the firing statement's when it gave one,
     # else each step's own (codeTriggerProgram's eOrconf).
-    def compile(session : Session, override : ConflictAction) : Nil
+    # *name_uses* gets the names, for ALTER TABLE.
+    # collar: none, a body has no bounds; the trigger specs and alter_view_names_differential_spec.cr cover it
+    def compile(session : Session, override : ConflictAction, name_uses : NameUses? = nil) : Nil
       @override = override
       event = @trigger.event
-      scope = TriggerScope.new(event.delete? ? nil : @new_row, event.insert? ? nil : @old_row)
+      scope = TriggerScope.new(event.delete? ? nil : @new_row, event.insert? ? nil : @old_row, name_uses)
       session.with_trigger_scope(scope) do
         if condition = @trigger.statement.when_condition
           @when = RowProgram.new(session, RowProgram.columns([condition] of SQL::Expression), [] of PseudoTable)

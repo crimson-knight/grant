@@ -83,6 +83,23 @@
   one still works: ADD COLUMN and DROP COLUMN pass over a fault that a CHECK or
   a generated column had before, and stop for one that the change causes.
 
+- #448: On Grant's SQLite engine, `ALTER TABLE ... RENAME` changes a view
+  where its names mean the renamed table or column, as C SQLite does. Before,
+  it changed every word that looked the same: an alias, a CTE, a subquery's
+  column or another table's column of that name. The view then failed, or read
+  something else. A rename that would leave a view with a name that no longer
+  resolves now fails with C's error, and nothing changes. RENAME COLUMN and
+  DROP COLUMN also put a text that a view, CHECK, index or trigger wrote in
+  double quotes, such as `"open"`, in single quotes. Before, a column renamed
+  to `open` took the text's place.
+
+- #474: On Grant's SQLite engine, RENAME and DROP COLUMN take a column named
+  like its table, an operator, a word of a type, or a join word (`left`,
+  `right`, `full`, `cross`, `inner`, `outer`, `natural`). Before, RENAME could
+  change the operator or the table's name too, or miss the column, and DROP
+  COLUMN could refuse a column that nothing used. DROP COLUMN of a column in a
+  table's `UNIQUE (a, b)` gives C's error.
+
 - #450: On Grant's SQLite engine, RENAME COLUMN (`rename_column`) leaves a
   text that equals the column's old name alone, as C SQLite does. Before,
   renaming `email` changed `CHECK(channel IN ('email', 'sms'))` to

@@ -514,6 +514,7 @@ module Grant::SQLiteEngine::SQL
       end
     end
 
+    # collar: none, .parse_schema and .parse reach it; alter_view_names_differential_spec.cr covers it there
     private def check_key_columns(table : TableUnderConstruction, columns : Array(OrderingTerm)) : Nil
       check_no_explicit_nulls(columns)
       columns.each do |term|
@@ -526,7 +527,9 @@ module Grant::SQLiteEngine::SQL
                end
         if name
           next if table.column_index(name) || name.compare("rowid", case_insensitive: true) == 0
-          action_error("no such column: #{name}")
+          # In double quotes, a name that is no column is a text.
+          quoted = expression.is_a?(ColumnReference) && expression.column.text.starts_with?('"')
+          action_error("no such column: #{name}") unless quoted
         end
         action_error("expressions prohibited in PRIMARY KEY and UNIQUE constraints")
       end

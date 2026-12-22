@@ -421,6 +421,7 @@ module Grant::SQLiteEngine::Query
 
     # A compound's ORDER BY term must name a result column: by number, by
     # alias, or by matching a result expression (resolveCompoundOrderBy).
+    # collar: none, #compile reaches it; the query specs and alter_view_names_differential_spec.cr cover it there
     private def compound_sort_key(term : SQL::OrderingTerm, index : Int32, plans : Array(CorePlan), contexts : Array(QueryContext),
                                   collations : Array(Collation)) : SortKey
       width = plans[0].list_of_columns.size
@@ -438,7 +439,7 @@ module Grant::SQLiteEngine::Query
       end
       position = integer_term(expression, width, "ORDER", index)
       unless position
-        plans.each do |plan|
+        plans.each_with_index do |plan, plan_index|
           break if position
           if expression.is_a?(SQL::ColumnReference) && expression.table.nil?
             position = CorePlan.alias_position(plan.list_of_result_columns, expression.column.value)
@@ -448,6 +449,8 @@ module Grant::SQLiteEngine::Query
             syntax = result_column.try(&.expression)
             if syntax && syntax == expression
               position = column
+              # The names of the term stand for those of this SELECT.
+              compile_expression(expression, contexts[plan_index]) if name_uses
               break
             end
           end
@@ -908,6 +911,7 @@ module Grant::SQLiteEngine::Query
       if table = column.table
         entry = entries.find { |candidate| candidate.match_name.compare(table.value, case_insensitive: true) == 0 }
         raise SQLError.new("no such table: #{table.value}") unless entry
+        name_uses.try(&.note_qualifier(table, entry))
         entry.visible_column_count.times { |index| append_column(entry, index, context, expanded, result_columns) }
         return
       end

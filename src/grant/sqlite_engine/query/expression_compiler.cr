@@ -256,7 +256,7 @@ module Grant::SQLiteEngine::Query
       end
       current = context
       while current
-        if found = resolve_in(current, column_name, table_name, schema_database)
+        if found = resolve_in(current, column_name, table_name, schema_database, reference)
           mark_correlated(context, current, found)
           return found
         end
@@ -291,7 +291,10 @@ module Grant::SQLiteEngine::Query
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
         # SQLite's double-quoted string literal fallback (DQS).
-        return ConstantExpr.new(column_name) if double_quoted_strings?
+        if double_quoted_strings?
+          text_uses.try(&.note_text(reference.column))
+          return ConstantExpr.new(column_name)
+        end
         raise SQLError.new(SchemaAlteration.no_such_column(reference.column.text))
       end
       if table_name.nil?
@@ -339,7 +342,7 @@ module Grant::SQLiteEngine::Query
 
     # lookupName within one query level.
     private def resolve_in(context : QueryContext, column_name : String, table_name : String?,
-                           schema_database : Database? = nil) : Expr?
+                           schema_database : Database? = nil, reference : SQL::ColumnReference? = nil) : Expr?
       # One pass over the FROM entries, with no list of candidates or
       # matches: every statement resolves each of its column names here.
       match = nil
@@ -356,6 +359,7 @@ module Grant::SQLiteEngine::Query
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
           match = found
+          name_uses.try(&.note_column(reference, entry, index)) if reference
         end
       end
       if ambiguous
@@ -370,7 +374,10 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("ambiguous column name: #{column_name}") if with_rowid
           with_rowid = entry
         end
-        return rowid_expression(with_rowid) if with_rowid
+        if with_rowid
+          name_uses.try(&.note_column(reference, with_rowid, nil)) if reference
+          return rowid_expression(with_rowid)
+        end
       end
       nil
     end
