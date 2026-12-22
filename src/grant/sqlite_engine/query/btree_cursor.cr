@@ -377,6 +377,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # Compares a record with a probe on the probe's columns.
+    # collar: none, the index sources call it; utf16_order_differential_spec.cr covers it through ranges and searches
     def compare(record : Array(Value), probe : Array(Value)) : Int32
       probe.each_with_index do |probe_value, position|
         stored = record[position]?

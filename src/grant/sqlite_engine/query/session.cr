@@ -77,6 +77,7 @@ module Grant::SQLiteEngine::Query
     # The temp database, created on first use. Inside an open write
     # transaction it joins that transaction, so ROLLBACK undoes its
     # changes with the main file's.
+    # collar: none, the compilers call it; utf16_order_differential_spec.cr covers it through CREATE TEMP TABLE
     def temp_database! : Database
       database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:", text_encoding: @database.text_encoding))
       join_secondary_writes if @database.pager.in_write_transaction?

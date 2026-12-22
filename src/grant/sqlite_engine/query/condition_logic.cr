@@ -51,6 +51,7 @@ module Grant::SQLiteEngine::Query
     # Two numbers compare without conversion (no comparison affinity
     # changes a number beside a number), so the truth comes straight from
     # sqlite3MemCompare; anything else takes `evaluate`'s path.
+    # collar: none, only the producers call it; utf16_order_differential_spec.cr covers it through WHERE
     def jump?(frame : Frame, if_true : Bool, jump_if_null : Bool) : Bool
       left = Expr.value_of(@left, frame)
       right = Expr.value_of(@right, frame)

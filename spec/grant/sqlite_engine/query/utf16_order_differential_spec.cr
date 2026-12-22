@@ -80,16 +80,28 @@ module UTF16Order
     FileUtils.rm_rf(directory) if directory
   end
 
-  def self.same(connection : SQLiteQueryOracle::Connection, session : Grant::SQLiteEngine::Query::Session, sql : String) : Nil
+  # What a statement gave: its error and its rows, as text.
+  alias Answer = {String?, String}
+  # A statement whose answers differ: C's answer, then the engine's.
+  alias Difference = {String, Answer, Answer}
+
+  # Runs *sql* on both and adds it to *differences* when the answers differ.
+  def self.same(differences : Array(Difference), connection : SQLiteQueryOracle::Connection, session : Grant::SQLiteEngine::Query::Session, sql : String) : Nil
     expected = connection.query(sql)
     actual = SQLiteQueryOracle.engine_query(session, sql)
-    {sql, actual.error, actual.list_of_rows}.should eq({sql, expected.error, expected.list_of_rows})
+    return if actual.error == expected.error && actual.list_of_rows == expected.list_of_rows
+    differences << {sql, {expected.error, expected.list_of_rows.inspect}, {actual.error, actual.list_of_rows.inspect}}
   end
 
-  # Registers an example, or a pending one without C.
-  def self.example(description : String, &block : ->) : Nil
+  # Registers an example that collects differences and expects none, or a
+  # pending one without C.
+  def self.example(description : String, &block : Array(Difference) ->) : Nil
     if SQLiteEngineReferenceLibrary.linked?
-      it(description) { block.call }
+      it description do
+        differences = [] of Difference
+        block.call(differences)
+        differences.should be_empty
+      end
     else
       pending SQLiteEngineReferenceLibrary.pending_reason(description)
     end
@@ -119,12 +131,12 @@ module UTF16Order
 
   # Two hundred random statements on one file: each gives the same error, and
   # the tables end with the same rows and in sound files.
-  def self.compare_random_file(seed : Int32) : Nil
+  def self.compare_random_file(differences : Array(Difference), seed : Int32) : Nil
     random = Random.new(seed)
     with_both(seed.even? ? "UTF-16le" : "UTF-16be", random_tables(random)) do |connection, session, directory|
       statements = ["PRAGMA foreign_keys = ON"] + Array.new(200) { random_statement(random) }
-      statements.each { |sql| same(connection, session, sql) }
-      ["SELECT * FROM p NOT INDEXED", "SELECT * FROM t NOT INDEXED", "SELECT * FROM w", "SELECT a FROM t ORDER BY a DESC", "PRAGMA integrity_check"].each { |sql| same(connection, session, sql) }
+      statements.each { |sql| same(differences, connection, session, sql) }
+      ["SELECT * FROM p NOT INDEXED", "SELECT * FROM t NOT INDEXED", "SELECT * FROM w", "SELECT a FROM t ORDER BY a DESC", "PRAGMA integrity_check"].each { |sql| same(differences, connection, session, sql) }
       reader = SQLiteQueryOracle::Connection.new(File.join(directory, "engine.db"))
       begin
         reader.query("PRAGMA integrity_check").list_of_rows.should eq([["ok"]])
@@ -141,21 +153,21 @@ describe "The order of text in a UTF-16 database, against C SQLite 3.51.0 (#469)
     UTF16Order::LIST_OF_KEYS.each do |place, list_of_keys|
       describe "#{encoding}, keys around #{place}" do
         UTF16Order.queries("A").each_key do |kind|
-          UTF16Order.example("orders #{kind}") do
+          UTF16Order.example("orders #{kind}") do |differences|
             UTF16Order.with_both(encoding, UTF16Order.setup(list_of_keys)) do |connection, session, _|
-              list_of_keys.each { |key| UTF16Order.queries(key)[kind].each { |sql| UTF16Order.same(connection, session, sql) } }
+              list_of_keys.each { |key| UTF16Order.queries(key)[kind].each { |sql| UTF16Order.same(differences, connection, session, sql) } }
             end
           end
         end
         UTF16Order::SORTS.each do |kind, list_of_queries|
-          UTF16Order.example("orders #{kind}") do
+          UTF16Order.example("orders #{kind}") do |differences|
             UTF16Order.with_both(encoding, UTF16Order.setup(list_of_keys)) do |connection, session, directory|
               {connection, session}.each_with_index do |side, index|
                 run = ->(sql : String) { side.is_a?(SQLiteQueryOracle::Connection) ? side.query(sql).error : SQLiteQueryOracle.engine_query(side, sql).error }
                 ["CREATE TEMP TABLE k(a TEXT UNIQUE)", "INSERT INTO k SELECT a FROM t", "ATTACH '#{File.join(directory, "new#{index}.db")}' AS x",
                  "CREATE TABLE x.n(a TEXT UNIQUE)", "INSERT INTO x.n SELECT a FROM t"].each { |sql| run.call(sql).should be_nil }
               end
-              list_of_queries.each { |sql| UTF16Order.same(connection, session, sql) }
+              list_of_queries.each { |sql| UTF16Order.same(differences, connection, session, sql) }
             end
           end
         end
@@ -165,19 +177,19 @@ describe "The order of text in a UTF-16 database, against C SQLite 3.51.0 (#469)
 
   describe "ATTACH" do
     UTF16Order::ENCODINGS.each_cartesian(UTF16Order::ENCODINGS) do |main, other|
-      UTF16Order.example("of a #{other} file to a #{main} one") do
+      UTF16Order.example("of a #{other} file to a #{main} one") do |differences|
         UTF16Order.with_both(other, ["CREATE TABLE n(a)", "INSERT INTO n VALUES ('x')"]) do |_, _, directory|
           UTF16Order.with_both(main, ["CREATE TABLE t(a)"]) do |connection, session, _|
-            ["ATTACH '#{File.join(directory, "engine.db")}' AS x", "SELECT * FROM x.n", "SELECT count(*) FROM t"].each { |sql| UTF16Order.same(connection, session, sql) }
+            ["ATTACH '#{File.join(directory, "engine.db")}' AS x", "SELECT * FROM x.n", "SELECT count(*) FROM t"].each { |sql| UTF16Order.same(differences, connection, session, sql) }
           end
         end
       end
     end
-    UTF16Order.example("of a UTF-16 file to a main file without a page") do
+    UTF16Order.example("of a UTF-16 file to a main file without a page") do |differences|
       UTF16Order.with_both("UTF-16le", ["CREATE TABLE n(a)"]) do |_, _, directory|
         connection = SQLiteQueryOracle::Connection.new(File.join(directory, "empty.db"))
         session = SQLiteWriteOracle::Pair.open_session(File.join(directory, "empty.db"))
-        UTF16Order.same(connection, session, "ATTACH '#{File.join(directory, "engine.db")}' AS x")
+        UTF16Order.same(differences, connection, session, "ATTACH '#{File.join(directory, "engine.db")}' AS x")
         session.database.close
         connection.close
       end
@@ -187,7 +199,7 @@ describe "The order of text in a UTF-16 database, against C SQLite 3.51.0 (#469)
   describe "random files" do
     count = ENV["GRANT_UTF16_FILES"]?.try(&.to_i) || 40
     (0...count).each_slice(20) do |seeds|
-      UTF16Order.example("#{seeds.first} to #{seeds.last} end with C's rows") { seeds.each { |seed| UTF16Order.compare_random_file(seed) } }
+      UTF16Order.example("#{seeds.first} to #{seeds.last} end with C's rows") { |differences| seeds.each { |seed| UTF16Order.compare_random_file(differences, seed) } }
     end
   end
 end

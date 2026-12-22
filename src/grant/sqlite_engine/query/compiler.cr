@@ -334,8 +334,8 @@ module Grant::SQLiteEngine::Query
       merge_keys = keys + (0...width).reject { |index| keys.any? { |key| key.position == index } }.map do |index|
         SortKey.new(index, collations[index], collations[index].ordered_in(@session.database.text_encoding), false, true)
       end
-      producer = CompoundProducer.new(plans.map(&.producer), statement.operators, collations.map(&.ordered_in(@session.database.text_encoding)),
-        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey).as(Producer)
+      producer : Producer = CompoundProducer.new(plans.map(&.producer), statement.operators, collations.map(&.ordered_in(@session.database.text_encoding)),
+        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey)
       if wrapped && column_affinities.any?(&.real?)
         producer = RealAffinityProducer.new(producer, column_affinities.map(&.real?))
       end
@@ -466,6 +466,7 @@ module Grant::SQLiteEngine::Query
       sort_key(term, position, explicit || collations[position])
     end
 
+    # collar: none, only the compiler calls it; utf16_order_differential_spec.cr covers it through ORDER BY
     private def sort_key(term : SQL::OrderingTerm, position : Int32, collation : Collation) : SortKey
       descending = term.order.desc?
       nulls_first = case term.nulls

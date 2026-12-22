@@ -1188,7 +1188,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/date_time.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/sqlite_engine/query/date_time_functions.cr": {
       "library/public-method-has-spec": 10,

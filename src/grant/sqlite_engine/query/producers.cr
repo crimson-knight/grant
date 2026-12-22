@@ -586,6 +586,7 @@ module Grant::SQLiteEngine::Query
       SortProducer.compare(@list_of_keys, left, right)
     end
 
+    # collar: none, only the producers call it; utf16_order_differential_spec.cr covers it through ORDER BY and compound SELECTs
     def self.compare(list_of_keys : Array(SortKey), left : Array(Value), right : Array(Value)) : Int32
       list_of_keys.each do |key|
         left_value = left[key.position]

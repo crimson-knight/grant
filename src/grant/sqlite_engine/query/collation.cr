@@ -22,6 +22,7 @@ module Grant::SQLiteEngine
       encoding.utf16_le? ? BinaryUTF16LE : BinaryUTF16BE
     end
 
+    # collar: none, ValueSemantics.compare calls it; utf16_order_differential_spec.cr covers it through .compare_utf16 and SQL
     def compare(left : String, right : String) : Int32
       case self
       when BinaryUTF16LE then Collation.compare_utf16(left, right, low_byte_first: true)

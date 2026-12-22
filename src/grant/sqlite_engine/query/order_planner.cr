@@ -97,6 +97,7 @@ module Grant::SQLiteEngine::Query
 
     # The choice for reading *table* through *layout* with *equal* values
     # on its first key columns and optional bounds on the next.
+    # collar: none, only the planner calls it; utf16_order_differential_spec.cr covers it through searches and ranges
     private def index_choice(entry : FromEntry, table : TableInfo, layout : IndexLayout,
                              equal : Array({Expr, ExpressionAffinity}), low : {Expr, ExpressionAffinity, Bool}?,
                              high : {Expr, ExpressionAffinity, Bool}?) : AccessChoice
