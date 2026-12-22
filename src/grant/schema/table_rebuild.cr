@@ -1,4 +1,5 @@
 require "./constraint_definition"
+require "./sqlite_column_use"
 
 module Grant::Schema
   # Rewrites a SQLite table, for the changes `ALTER TABLE` cannot make: adding
@@ -12,8 +13,11 @@ module Grant::Schema
   # table, copy the rows, drop the old table, rename the new one and recreate
   # the indexes.
   #
-  # Cost: the rewrite copies every row under a write lock, and dropping
-  # indexes that mention a removed column means they are not recreated.
+  # Cost: the rewrite copies every row under a write lock. What only
+  # served a removed column goes with it: a foreign key, an index or
+  # a UNIQUE constraint on no other column. A CHECK, a generated column, or one
+  # of the three that covers a column that stays as well, stops the removal, as in SQLite's own `DROP COLUMN`, so no rule on the rest of the
+  # table is lost without a word (#475).
   # Triggers and views on the table are not recreated.
   #
   # ```
@@ -64,18 +68,27 @@ module Grant::Schema
       @items.insert(position, item)
     end
 
+    # Removes the column *name*. A foreign key, a UNIQUE constraint or an
+    # index (partial or not) on removed columns alone goes with them. What
+    # covers a column that stays as well, such as an index on another column
+    # whose WHERE uses *name*, makes `#statements` raise `InvalidDefinition`,
+    # and so does a CHECK or a generated column that uses *name*.
+    # collar: none, a name has no bounds; sqlite_column_use_spec.cr covers what goes, stays and stops it
     def remove_column(name : ::String) : Nil
       item = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
       @items.delete(item)
       @removed_columns << name
-      @items.reject! do |other|
-        next false if other.kind == :column
-        next false unless Scanner.mentions?(other.text, name)
-        if other.kind == :primary_key
-          raise InvalidDefinition.new("Cannot remove '#{name}': it is part of the primary key of '#{@table}'")
-        end
-        true
-      end
+      return unless @items.any? { |other| other.kind == :primary_key && SqliteColumnUse.in_constraint?(other.text, name, bare_table, columns_with_removed) }
+      raise InvalidDefinition.new("Cannot remove '#{name}': it is part of the primary key of '#{@table}'")
+    end
+
+    # Leaves out the index *name*, which the same change removes. False when
+    # the table has no index of that name.
+    # collar: none, a name has no bounds; sqlite_column_use_spec.cr covers one that is there and one that is not
+    def remove_index(name : ::String) : Bool
+      before = @index_sqls.size
+      @index_sqls = @index_sqls.reject { |sql| SqliteColumnUse.index_name(sql).compare(name, case_insensitive: true) == 0 }
+      @index_sqls.size < before
     end
 
     # Replaces the definition of column *name*; *block* gets the old text and
@@ -140,16 +153,28 @@ module Grant::Schema
     end
 
     # The statements that rebuild the table, to run on one connection.
-    # The first and last are `PRAGMA foreign_keys` and must always run.
-    def statements : Array(::String)
+    # The first and last are `PRAGMA foreign_keys` and must always run. *after*
+    # runs once the table is rebuilt, in the same transaction, so when one of
+    # its statements fails the table is as it was.
+    # collar: none, it writes SQL text, without bounds; sqlite_column_use_spec.cr and alter_table_spec.cr run it
+    def statements(after : Array(::String) = [] of ::String) : Array(::String)
+      drop_what_served_removed_columns
+      refuse_lost_columns
       dialect = Dialect::Sqlite
       schema = Naming.schema_of(@table)
-      bare = @table.rpartition('.').last
+      bare = bare_table
       # The scratch table lives beside the original, in the same attached database.
       scratch = Naming.in_schema_of(@table, "__grant_rebuild_#{bare}")
       kept = column_names.map(&.downcase) & @original_columns
       quoted = kept.map { |column| dialect.quote(column_case(column)) }.join(", ")
-      body = @items.map(&.text).join(",\n  ")
+      # A CHECK with the table's name before a column holds only under that name.
+      body = @items.join(",\n  ") do |part|
+        case part.kind
+        when :column then SqliteColumnUse.without_table_name(part.text, bare)
+        when :check  then SqliteColumnUse.without_table_name(part.text, bare, column_names)
+        else              part.text
+        end
+      end
       create = "CREATE TABLE #{dialect.quote(scratch)} (\n  #{body}\n)"
       create += " #{@suffix}" unless @suffix.empty?
       result = [
@@ -161,12 +186,63 @@ module Grant::Schema
         "ALTER TABLE #{dialect.quote(scratch)} RENAME TO #{dialect.quote(bare)}",
       ]
       @index_sqls.each do |sql|
-        next if @removed_columns.any? { |column| Scanner.mentions?(sql, column) }
         result << (schema ? qualify_index(sql, schema) : sql)
       end
+      result.concat after
       result << "COMMIT"
       result << "PRAGMA foreign_keys = ON"
       result
+    end
+
+    # The columns the text of a constraint may still name.
+    private def columns_with_removed : Array(::String)
+      column_names + @removed_columns
+    end
+
+    private def bare_table : ::String
+      @table.rpartition('.').last
+    end
+
+    # The foreign keys, UNIQUE constraints and indexes on removed columns
+    # alone. An index's WHERE may use other columns.
+    # collar: none, #statements reaches it; sqlite_column_use_spec.cr covers it there
+    private def drop_what_served_removed_columns : Nil
+      removed = @removed_columns.reject { |column| find_column(column) }
+      return if removed.empty?
+      @items.reject! do |part|
+        next false unless part.kind.in?(:unique, :foreign_key)
+        serves_only?(removed) { |column| SqliteColumnUse.in_constraint_key?(part.text, column, bare_table, columns_with_removed) }
+      end
+      @index_sqls = @index_sqls.reject { |sql| serves_only?(removed) { |column| SqliteColumnUse.in_index_key?(sql, column) } }
+    end
+
+    # Whether what the block tells the columns of uses some of *removed* and
+    # none of the columns that stay.
+    # collar: none, #statements reaches it; sqlite_column_use_spec.cr covers it there
+    private def serves_only?(removed : Array(::String), & : ::String -> Bool) : Bool
+      removed.any? { |column| yield column } && column_names.none? { |column| yield column }
+    end
+
+    # Refuses to remove a column that something left in the table uses.
+    # collar: none, #statements reaches it; sqlite_column_use_spec.cr covers it there
+    private def refuse_lost_columns : Nil
+      @removed_columns.each do |column|
+        next if find_column(column)
+        @items.each do |part|
+          user = case part.kind
+                 when :column
+                   next unless SqliteColumnUse.in_column?(part.text, column, bare_table)
+                   "the definition of column '#{part.name}' uses it. Change that column first"
+                 else
+                   next unless SqliteColumnUse.in_constraint?(part.text, column, bare_table, columns_with_removed)
+                   "the constraint #{part.text} uses it. Remove the constraint first"
+                 end
+          raise InvalidDefinition.new("Cannot remove '#{column}' from '#{@table}': #{user}")
+        end
+        if sql = @index_sqls.find { |index_sql| SqliteColumnUse.in_index?(index_sql, column) }
+          raise InvalidDefinition.new("Cannot remove '#{column}' from '#{@table}': the index '#{SqliteColumnUse.index_name(sql)}' uses it. Remove the index first")
+        end
+      end
     end
 
     # `CREATE INDEX "name"` => `CREATE INDEX "schema"."name"`, so the index
@@ -265,15 +341,6 @@ module Grant::Schema
         last = body[start..].strip
         items << last unless last.empty?
         items
-      end
-
-      # True when *text* uses *name* as an identifier: no word character
-      # comes right before it or right after it. The pattern consumes those
-      # neighbors instead of looking around them, so every regex engine
-      # compiles it.
-      def self.mentions?(text : ::String, name : ::String) : Bool
-        escaped = Regex.escape(name)
-        text.matches?(/(?:^|[^\w])["`\[]?#{escaped}["`\]]?(?:$|[^\w])/i)
       end
 
       # Lowercase column names inside the first parenthesis pair of a

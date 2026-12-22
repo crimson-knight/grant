@@ -151,7 +151,9 @@ module Grant::Schema
       raise InvalidDefinition.new("Cannot read #{owner}, which may use '#{name}': #{error.message}")
     end
 
-    private def self.parsed_index(create_sql : ::String, name : ::String) : Grant::SQLiteEngine::SQL::CreateIndex?
+    # The parsed CREATE INDEX *create_sql*, as `.parsed` gives it for *name*.
+    # collar: none, SQL text has no bounds; sqlite_column_use_spec.cr covers it through .in_index?
+    def self.parsed_index(create_sql : ::String, name : ::String) : Grant::SQLiteEngine::SQL::CreateIndex?
       owner = "the index '#{Grant::SQLiteEngine::CreateStatement.index(create_sql).object_name}'"
       parsed(create_sql, name, create_sql.partition('(').last, owner).as?(Grant::SQLiteEngine::SQL::CreateIndex)
     end
@@ -181,7 +183,7 @@ module Grant::Schema
     # *sql* with another text at each of *places*: a start and an end in bytes,
     # and the text.
     # collar: none, .rename_index_column reaches it; sqlite_index_text_spec.cr covers it there
-    private def self.replace(sql : ::String, places : Array({UInt32, UInt32, ::String})) : ::String
+    def self.replace(sql : ::String, places : Array({UInt32, UInt32, ::String})) : ::String
       done = 0_u32
       String.build do |io|
         places.uniq.sort.each do |start, finish, text|

@@ -17,6 +17,9 @@ module Grant::Schema
     getter native = [] of ::String
     property edit : Proc(TableRebuild, Nil)? = nil
     property? rebuild : Bool = false
+    # The index that `post` drops. A SQLite rebuild leaves it out instead, so
+    # the same change may remove a column it covers.
+    property removed_index : ::String? = nil
   end
 
   # The block argument of `change_table`: collects changes to one table and
@@ -104,8 +107,12 @@ module Grant::Schema
       @steps << @source.step_statements(definition.statements(@source.dialect))
     end
 
+    # Removes the index *name*, or the one with the default name of *columns*.
+    # collar: none, a name has no bounds; sqlite_column_use_spec.cr covers one that is there and one that is not
     def remove_index(columns : ColumnNames? = nil, name : ::String | Symbol? = nil, if_exists : Bool = false) : Nil
-      @steps << @source.step_statements(@source.remove_index_statements(@table, columns, name, if_exists))
+      step = @source.step_statements(@source.remove_index_statements(@table, columns, name, if_exists))
+      step.removed_index = name.try(&.to_s) || columns.try { |list| Naming.index_name(@table, IndexDefinition.to_names(list)) }
+      @steps << step
     end
 
     def rename_index(old : ::String | Symbol, new : ::String | Symbol) : Nil
@@ -418,6 +425,12 @@ module Grant::Schema
     end
 
     # Returns the SQL that drops *name*. SQLite rebuilds the table.
+    #
+    # On SQLite an index, UNIQUE constraint or foreign key on the column alone
+    # goes with it. It raises `InvalidDefinition`, naming what is in the way,
+    # when a CHECK or a generated column uses the column, or when an index,
+    # UNIQUE constraint or foreign key covers a column that stays as well (also
+    # when only an index's WHERE uses the removed one).
     def remove_column_statements(table : TableName, name : ::String | Symbol, type : ColumnKind | Symbol | ::String? = nil,
                                  if_exists : Bool = false) : Array(::String)
       render_steps(table.to_s, [step_remove_column(table.to_s, name.to_s, if_exists)], false)
@@ -988,6 +1001,7 @@ module Grant::Schema
     # Turns *steps* into SQL for the dialect; see `AlterStep`.
     #
     # :nodoc:
+    # collar: none, a list of steps has no bounds; alter_table_spec.cr and sqlite_column_use_spec.cr run them
     def render_steps(table : ::String, steps : Array(AlterStep), bulk : Bool) : Array(::String)
       dialect = self.dialect
       result = [] of ::String
@@ -997,14 +1011,15 @@ module Grant::Schema
           create_sql, index_sqls = catalog_sqlite_table(table)
           rebuild = TableRebuild.new(table, create_sql, index_sqls)
           steps.each do |step|
-            if edit = step.edit
+            if (index = step.removed_index) && rebuild.remove_index(index.rpartition('.').last)
+              step.post.clear
+            elsif edit = step.edit
               edit.call(rebuild)
             elsif !step.native.empty?
               raise UnsupportedOperation.new("This change to '#{table}' cannot be combined with a table rebuild on SQLite; run it separately")
             end
           end
-          result.concat rebuild.statements
-          steps.each { |step| result.concat step.post }
+          result.concat rebuild.statements(after: steps.flat_map(&.post))
         else
           steps.each do |step|
             result.concat step.pre

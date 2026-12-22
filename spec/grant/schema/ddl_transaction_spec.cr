@@ -79,6 +79,45 @@ class M03RebuildsColumn < Grant::Schema::Migration
   end
 end
 
+class M03MakesUsersWithIndexes < Grant::Schema::Migration
+  migration_version 20240501000006
+
+  def up
+    create_table :m03_users do |t|
+      t.string :email
+      t.string :nick
+    end
+    add_index :m03_users, :email, name: "m03_one"
+    add_index :m03_users, [:nick, :email], name: "m03_two"
+  end
+end
+
+class M03RemovesIndexesThenColumn < Grant::Schema::Migration
+  migration_version 20240501000007
+  disable_ddl_transaction!
+
+  def up
+    change_table(:m03_users) do |t|
+      t.remove_index(name: "m03_one")
+      t.remove_index(name: "m03_two")
+      t.remove(:email)
+    end
+  end
+end
+
+class M03RemovesMissingIndexAndColumn < Grant::Schema::Migration
+  migration_version 20240501000008
+  disable_ddl_transaction!
+
+  def up
+    change_table(:m03_users) do |t|
+      t.remove_index(name: "m03_two")
+      t.remove_index(name: "m03_gone")
+      t.remove(:email)
+    end
+  end
+end
+
 describe "DDL transactions" do
   before_each { M03Fixture.reset! }
   after_all { M03Fixture.reset! }
@@ -135,5 +174,27 @@ describe "DDL transactions" do
     ok.migrate
     M03Fixture.column?("m03_users", "nick").should be_true
     M03Fixture.column?("m03_users", "age").should be_false
+  end
+
+  # #510: SQLite rebuilds the table for these.
+  it "removes indexes and then their column in one change_table without a migration's transaction" do
+    next unless M03Fixture.adapter.sqlite?
+    context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MakesUsersWithIndexes, M03RemovesIndexesThenColumn, verbose: false)
+    context.migrate
+    M03Fixture.column?("m03_users", "email").should be_false
+    M03Fixture.adapter.schema.indexes("m03_users").should be_empty
+    M03Fixture.versions.should eq([20240501000006, 20240501000007])
+  end
+
+  it "keeps the column when a change_table without a migration's transaction fails, and shows the cause each time it runs" do
+    next unless M03Fixture.adapter.sqlite?
+    context = Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MakesUsersWithIndexes, M03RemovesMissingIndexAndColumn, verbose: false)
+    2.times do
+      expect_raises(Exception, "no such index: m03_gone") { context.migrate }
+      M03Fixture.column?("m03_users", "email").should be_true
+      M03Fixture.adapter.schema.indexes("m03_users").map(&.name).sort!.should eq(["m03_one", "m03_two"])
+      M03Fixture.versions.should eq([20240501000006])
+      M03Fixture.adapter.open(&.scalar("PRAGMA foreign_keys")).as(Int).should eq(1)
+    end
   end
 end
