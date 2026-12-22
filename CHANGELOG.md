@@ -22,7 +22,9 @@ Minimum Crystal: 1.19.0
 - #353, #465, #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of
   the rows its foreign key actions delete or update in other tables, as C SQLite
   does. It fired none. So a child table's trigger that raises, or that names a
-  missing table, can now refuse the `DROP`, and then nothing is dropped. The
+  missing table, can now refuse the `DROP`, and then nothing is dropped. (If no
+  child row refers to the table, a trigger that names a missing table still does
+  not refuse it, where C does: #465 stays open for that.) The
   triggers of the dropped table itself still do not fire for the rows `DROP TABLE`
   deletes. A `Grant::Schema` migration runs with the keys off, so nothing changes
   there. The keys can be on in a migration with `disable_ddl_transaction!`, or in
@@ -38,9 +40,11 @@ Minimum Crystal: 1.19.0
   row without its parent.
   - **What can change for your app:** a COMMIT that only repaired old rows now
     succeeds, where 0.32.2 refused it. A DELETE or UPDATE of a parent finds its
-    children by the same rule as an INSERT finds the parent. With a foreign key
-    whose column has another type or collation than the parent's key, it can
-    therefore act on other children than C does. An `ON UPDATE` action compares
+    children by the same rule as an INSERT finds the parent. If the two columns
+    have different types, or the index of the parent's key has another collation
+    than its column, it can therefore act on other children than C does, also
+    when both columns are TEXT. If only the key's index ignores case, a row can
+    now name its own key in another case. An `ON UPDATE` action compares
     the old and the new key by the collation of the key's index as well. If only
     the parent's column ignores case, changing the case of a key now runs the
     action, where C stores a row without its parent.
@@ -59,20 +63,18 @@ Minimum Crystal: 1.19.0
     turn it on again after COMMIT, as Grant's own rebuilds do.
   - **Memory:** rows that wait for their parent until COMMIT (`DEFERRABLE
     INITIALLY DEFERRED`, or `PRAGMA defer_foreign_keys = ON`) now take memory,
-    once for each foreign key. A million of them, inserted 1,000 at a time, took
-    about 60 MB, and about 200 MB as one statement or after a SAVEPOINT. Load
-    parents before their children to use none.
-- Also true since 0.32.2, and only in its release notes so far:
-  - #504: Under a REAL parent key, Grant accepts an integer above 2^53 that only
-    rounds to the parent's value. C refuses it.
-  - Under `ON DELETE RESTRICT`, a REPLACE that removes a parent row together with
-    the row that refers to it can be refused, as in C; 0.32.1 accepted it in some
-    cases. With the default, `NO ACTION`, it is still accepted.
-  - Under `ON DELETE RESTRICT`, an INSERT with an upsert clause that conflicts with
-    one key declared `ON CONFLICT REPLACE` and another declared `ON CONFLICT
-    IGNORE` can be refused, as in C, where 0.32.1 skipped the row. With `PRAGMA
-    recursive_triggers = ON`, the same goes for a REPLACE when a `BEFORE DELETE`
-    trigger with `RAISE(IGNORE)` keeps another row that it would remove.
+    once for each foreign key. In our Linux test, a million of them took about
+    60 MB more, inserted 1,000 at a time, and about 200 MB more as one statement or
+    after a SAVEPOINT. Long keys take more. Load parents before their children to
+    avoid it.
+  - **Drops and COMMITs that now succeed or count differently:** with the checks put off (`PRAGMA
+    defer_foreign_keys = ON`, or keys that are `INITIALLY DEFERRED`), you can drop a parent table and then its child
+    table in one transaction. After a rebuild by hand, COMMIT succeeds if you write the missing parent key after the
+    RENAME, or if you delete, empty or change the reference that waits. After `PRAGMA defer_foreign_keys = OFF` in
+    the transaction, an old row without a parent no longer refuses the COMMIT. The RELEASE of a SAVEPOINT that
+    opened the transaction follows the same rules as COMMIT. `DROP TABLE` of a table with a deferred key counts its
+    rows in `changes()` while a new row waits for its parent, also if an old one was deleted before, where 0.32.2 and
+    C count 0 (#382, section 9.10).
 
 ## 0.32.2 (2026-12-22)
 
@@ -209,6 +211,13 @@ These can change what a working app does:
   The check in step 3 lists the rows that are already in your file. Give both columns the same type.
   That also avoids `ON DELETE` and `ON UPDATE` actions between such columns, which can still differ from
   C (#413).
+- Under `ON DELETE RESTRICT`, a REPLACE that removes a parent row together with the row that refers to it
+  can now be refused, as in C; 0.32.1 accepted it in some cases. With the default, `NO ACTION`, it is still
+  accepted.
+- Under `ON DELETE RESTRICT`, an INSERT with an upsert clause that conflicts with one key declared
+  `ON CONFLICT REPLACE` and another declared `ON CONFLICT IGNORE` can now be refused, as in C, where 0.32.1
+  skipped the row. With `PRAGMA recursive_triggers = ON`, the same goes for a REPLACE when a `BEFORE DELETE`
+  trigger with `RAISE(IGNORE)` keeps another row that it would remove.
 
 ### Known bugs, with a way around each
 
@@ -332,6 +341,8 @@ They are in this release and planned for a later one.
   aggregate" where C answers. Nothing is stored. #459 has an example under "Known differences".
 
 Dependencies and the minimum Crystal version are unchanged.
+- Under a REAL parent key, Grant accepts an integer above 2^53 that only rounds to the parent's value; C
+  refuses it. 0.32.1 does the same (#504).
 
 ### Every change
 
