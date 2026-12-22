@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.32.3 (2026-12-23)
+
+This release fixes faults in foreign keys on Grant's own SQLite engine. They could store a row without its
+parent, or change references when a table is dropped, without an error. Apps on the C SQLite library,
+PostgreSQL or MySQL are not affected. In this text, "C" is the original SQLite library, which is written
+in C. The release notes on GitHub list what to check before the upgrade, and the known bugs with a way
+around each.
+
+Minimum Crystal: 1.19.0
+
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
@@ -52,6 +62,17 @@
     once for each foreign key. A million of them, inserted 1,000 at a time, took
     about 60 MB, and about 200 MB as one statement or after a SAVEPOINT. Load
     parents before their children to use none.
+- Also true since 0.32.2, and only in its release notes so far:
+  - #504: Under a REAL parent key, Grant accepts an integer above 2^53 that only
+    rounds to the parent's value. C refuses it.
+  - Under `ON DELETE RESTRICT`, a REPLACE that removes a parent row together with
+    the row that refers to it can be refused, as in C; 0.32.1 accepted it in some
+    cases. With the default, `NO ACTION`, it is still accepted.
+  - Under `ON DELETE RESTRICT`, an INSERT with an upsert clause that conflicts with
+    one key declared `ON CONFLICT REPLACE` and another declared `ON CONFLICT
+    IGNORE` can be refused, as in C, where 0.32.1 skipped the row. With `PRAGMA
+    recursive_triggers = ON`, the same goes for a REPLACE when a `BEFORE DELETE`
+    trigger with `RAISE(IGNORE)` keeps another row that it would remove.
 
 ## 0.32.2 (2026-12-22)
 
