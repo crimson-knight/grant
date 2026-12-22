@@ -623,9 +623,10 @@ class Grant::Adapter::Sqlite < Grant::Adapter::Base
     end
   end
 
+  # collar: none, it reads what the catalog holds; quoted_index_column_spec.cr and introspection_spec.cr cover it
   def catalog_indexes(table : String? = nil, namespace : String? = nil) : Array(Grant::Schema::IndexInfo)
     sql = String.build do |io|
-      io << "SELECT m.name, il.name, il.\"unique\", il.partial, ii.name, im.sql "
+      io << "SELECT m.name, il.name, il.\"unique\", il.partial, ii.name, ii.coll, im.sql "
       io << "FROM sqlite_master m JOIN pragma_index_list(m.name) il "
       io << "JOIN pragma_index_xinfo(il.name) ii ON ii.key = 1 "
       io << "LEFT JOIN sqlite_master im ON im.type = 'index' AND im.name = il.name "
@@ -636,7 +637,7 @@ class Grant::Adapter::Sqlite < Grant::Adapter::Base
     args = table ? [table.as(DB::Any)] : [] of DB::Any
 
     indexes = [] of Grant::Schema::IndexInfo
-    current = nil.as({String, String, Bool, String?, Array(String?)}?)
+    current = nil.as({String, String, Bool, String?, Array({String?, String?})}?)
     flush = -> {
       if entry = current
         indexes << sqlite_index_info(*entry)
@@ -647,13 +648,13 @@ class Grant::Adapter::Sqlite < Grant::Adapter::Base
       index_name = rs.read(String)
       unique = rs.read(Int64) != 0
       rs.read(Int64) # partial: derived from the CREATE INDEX text below
-      column = rs.read(String?)
+      column = {rs.read(String?), rs.read(String?)}
       create_sql = rs.read(String?)
       if (entry = current) && entry[0] == table_name && entry[1] == index_name
         entry[4] << column
       else
         flush.call
-        current = {table_name, index_name, unique, create_sql, [column] of String?}
+        current = {table_name, index_name, unique, create_sql, [column]}
       end
     end
     flush.call
@@ -706,16 +707,23 @@ class Grant::Adapter::Sqlite < Grant::Adapter::Base
     named.each_with_index.map { |name, index| name || parent_key[index]? || "" }.to_a
   end
 
+  # *columns* pairs each key column's name, nil for an expression, with its
+  # collation. A COLLATE written in the CREATE INDEX stays with its column,
+  # as `email COLLATE NOCASE`: an index made without it sorts and compares
+  # otherwise (#457).
+  # collar: none, catalog_indexes reaches it; quoted_index_column_spec.cr covers it there
   private def sqlite_index_info(table_name : String, index_name : String, unique : Bool,
-                                create_sql : String?, columns : Array(String?)) : Grant::Schema::IndexInfo
-    expression = columns.any?(Nil)
-    names = columns
-    if expression
-      pieces = sqlite_index_pieces(create_sql)
-      names = columns.map_with_index { |column, index| column || pieces[index]? || "(expression)" }
+                                create_sql : String?, columns : Array({String?, String?})) : Grant::Schema::IndexInfo
+    expression = columns.any? { |name, _| name.nil? }
+    pieces = expression || create_sql.try(&.matches?(/\sCOLLATE\s/i)) ? sqlite_index_pieces(create_sql) : [] of String
+    names = columns.map_with_index do |(column, collation), index|
+      piece = pieces[index]?
+      next piece || "(expression)" unless column
+      next column unless collation && piece && piece.matches?(/\sCOLLATE\s/i)
+      "#{Grant::Schema::Naming.identifier?(column) ? column : quote(column)} COLLATE #{collation}"
     end
     where = create_sql.try { |text| Grant::SQLiteEngine::TextScan.partial_index_condition(text) }
-    Grant::Schema::IndexInfo.new(table_name, index_name, names.compact, unique, where, expression)
+    Grant::Schema::IndexInfo.new(table_name, index_name, names, unique, where, expression)
   end
 
   # The comma separated entries between the parentheses of a CREATE INDEX.

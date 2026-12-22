@@ -113,7 +113,8 @@ module Grant::Schema
     getter table_name : String
     getter name : String
     # Indexed columns in key order. Expression entries carry the expression
-    # text, and `expression?` is then true.
+    # text, and `expression?` is then true. On SQLite a column indexed with a
+    # collation of its own reads `email COLLATE NOCASE`.
     getter columns : Array(String)
     getter unique : Bool
     # The WHERE predicate of a partial index.

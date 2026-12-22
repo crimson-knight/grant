@@ -24,6 +24,13 @@
     index and gives the query that lists the rows; other statements work. The
     same goes for a read-only file and a full drive.
 
+- #457: On SQLite, the schema dump, `rename_index`, `rename_table` and
+  `rename_column` keep the collation of an index column. Before, an index on
+  `email COLLATE NOCASE` came back as one on `email`, so a UNIQUE index began
+  to take values that differ only in case. Upgrade note: compare each index
+  in your schema dump, and each one renamed by a migration, with the
+  migration that made it.
+
 - #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
   about 16 MB, in the temporary folder when an index is larger. Before, they
   held every row and entry in memory: 2.9 GB for 5 million rows, now 0.9 GB.
