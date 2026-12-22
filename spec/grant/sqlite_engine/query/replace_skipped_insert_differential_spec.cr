@@ -34,7 +34,7 @@ module ReplaceSkippedInsertFixture
       ReplaceDifferential.engine_step(pair, "COMMIT") if pair.session.in_transaction?
       connection = SQLiteQueryOracle::Connection.new(pair.engine_path)
       begin
-        rows = ["t", "c", "log"].flat_map { |name| connection.query("SELECT * FROM #{name}").list_of_rows.map { |row| "#{name} #{row.join("|")}" } }
+        rows = ["t", "c", "e", "log"].flat_map { |name| connection.query("SELECT * FROM #{name}").list_of_rows.map { |row| "#{name} #{row.join("|")}" } }
         {last.outcome.error, last.changes, rows, connection.query("PRAGMA integrity_check").list_of_rows.first.first.to_s}
       ensure
         connection.close
@@ -199,6 +199,31 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
           "BEGIN", "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING",
         ]
         ReplaceSkippedInsertFixture.engine_result(script).should eq({nil, 0_i64, ["t 1|1|1", "t 2|2|2", "t 3|3|3"], "ok"})
+      end
+    end
+  end
+
+  # #375 inside the undo point: a RAISE(IGNORE) in one child table's trigger ends
+  # that row's work, the other child table has its action, and the key that stops
+  # the INSERT takes all of it back.
+  ["BEFORE", "AFTER"].each do |time|
+    {"SET NULL" => "UPDATE", "CASCADE" => "DELETE"}.each do |action, event|
+      {"IGNORE" => nil, "FAIL" => "UNIQUE constraint failed: t.b"}.each do |stops, error|
+        script = ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT #{stops}") + [
+          "PRAGMA foreign_keys = ON", "CREATE TABLE c(x REFERENCES t(id) ON DELETE SET NULL)",
+          "CREATE TABLE e(q REFERENCES t(id) ON DELETE #{action} DEFERRABLE INITIALLY DEFERRED)", ReplaceSkippedInsertFixture::ROWS,
+          "INSERT INTO c VALUES (1), (1), (2)", "INSERT INTO e VALUES (1), (1), (3)",
+          "CREATE TRIGGER r #{time} #{event} ON e BEGIN INSERT INTO log VALUES (old.q); SELECT RAISE(IGNORE); END",
+          "BEGIN", "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING",
+        ]
+        description = "a #{time} trigger's RAISE(IGNORE) in ON DELETE #{action} before b #{stops} stops the row"
+        ReplaceDifferential.check_named("C loses the row: #{description}", :c_lost_the_row_of_a_skipped_insert, script)
+        if SQLiteEngineReferenceLibrary.linked?
+          it "takes back both child tables: #{description}" do
+            rows = ["t 1|1|1", "t 2|2|2", "t 3|3|3", "c 1", "c 1", "c 2", "e 1", "e 1", "e 3"]
+            ReplaceSkippedInsertFixture.engine_result(script).should eq({error, 0_i64, rows, "ok"})
+          end
+        end
       end
     end
   end

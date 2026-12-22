@@ -4,10 +4,10 @@
 # rows, the change counters, and C's integrity_check and foreign_key_check of
 # both files are compared.
 #
-#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [mixed|focused|upserts]
+#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [mixed|focused|upserts|cascades]
 #
-# The workloads are those of `ReplaceWorkload.statements` (mixed), `.focused` or
-# `.upserts`.
+# The workloads are those of `ReplaceWorkload.statements` (mixed), `.focused`,
+# `.upserts` or `.cascades`.
 #
 # Workload number N runs on SEED + N, so `-- 1 SEED+N` repeats one. A workload
 # that differs is reduced to a short script and printed. Exits 1 when any
@@ -20,8 +20,8 @@
 # What no kind of workload produces, so a clean run says nothing about it:
 # - INSERT ... SELECT with ON CONFLICT clauses; DO UPDATE with WHERE or
 #   `excluded`; a clause that takes a partial index by its WHERE;
-# - more than one child table, cascades over more than two tables, foreign keys of
-#   several columns; temp and attached tables;
+# - more than two child tables, cascades over more than two tables, foreign keys
+#   of several columns; temp and attached tables;
 # - WAL, tables of several pages, a SELECT that is open during the write;
 # - UPDATE that assigns from other columns, UPDATE FROM, SET with a subquery;
 # - DELETE as a statement of its own, RETURNING, views with INSTEAD OF

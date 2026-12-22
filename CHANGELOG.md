@@ -21,6 +21,12 @@
   keeps the rows it would have replaced, as does an INSERT that another
   key's ON CONFLICT IGNORE skips.
 
+- #375: RAISE(IGNORE) in a trigger that a foreign key action fires now ends
+  only that child row's work, as in C SQLite. Previously it ended the whole
+  action: the other children and child tables kept their old key, and a
+  valid DELETE or REPLACE failed with `FOREIGN KEY constraint failed` or
+  reported no changes.
+
 - #444: an upsert with several ON CONFLICT clauses now runs the clause C
   SQLite runs when the new row conflicts with more than one key: an
   `INTEGER PRIMARY KEY` is checked in its clause's place. Previously a later

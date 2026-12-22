@@ -37,13 +37,24 @@ class ReplaceWorkload
     new(Random::PCG32.new(seed)).upserts
   end
 
+  # A workload of *seed* like `statements` whose t has two child tables with keys
+  # of their own, created in either order, and whose triggers on them can end
+  # with RAISE(IGNORE): the rest of the row's work in one child table is then left
+  # out, and the other rows and the other table still have theirs to do (#375).
+  def self.cascades(seed : UInt64) : Array(String)
+    workload = new(Random::PCG32.new(seed))
+    workload.has_two_children = true
+    workload.statements
+  end
+
   # The kinds of workload by the name the script takes.
   def self.of_kind(kind : String, seed : UInt64) : Array(String)
     case kind
-    when "mixed"   then statements(seed)
-    when "focused" then focused(seed)
-    when "upserts" then upserts(seed)
-    else                raise ArgumentError.new("no workload is called #{kind}")
+    when "mixed"    then statements(seed)
+    when "focused"  then focused(seed)
+    when "upserts"  then upserts(seed)
+    when "cascades" then cascades(seed)
+    else                 raise ArgumentError.new("no workload is called #{kind}")
     end
   end
 
@@ -80,6 +91,8 @@ class ReplaceWorkload
   @key : String
   @favorite : UInt8 = 1_u8
   @has_failing_expressions = false
+  # Whether t has the child table e beside c, for `cascades`.
+  protected setter has_two_children = false
 
   def initialize(@random : Random::PCG32)
     @without_rowid = @random.rand(3) == 0
@@ -87,11 +100,13 @@ class ReplaceWorkload
   end
 
   def statements : Array(String)
-    list = ["PRAGMA recursive_triggers = #{switch(70)}", "PRAGMA foreign_keys = #{switch(65)}"]
-    list << "CREATE TABLE log(x)" << table << child
+    list = ["PRAGMA recursive_triggers = #{switch(70)}", "PRAGMA foreign_keys = #{switch(@has_two_children ? 95 : 65)}"]
+    list << "CREATE TABLE log(x)" << table
+    list.concat(@has_two_children ? [child, child("e")].shuffle(@random) : [child])
     list.concat(indexes)
     list << "INSERT OR IGNORE INTO t(id, a, b, d) VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, NULL)"
     list << "INSERT INTO c VALUES (1, 1), (2, 2), (3, 3)"
+    list << "INSERT INTO e VALUES (1, 1), (2, 2), (1, 3), (3, 4)" << "INSERT INTO c VALUES (1, 4), (2, 5)" if @has_two_children
     (1 + @random.rand(3)).times { |number| list << trigger(number) }
     (4 + @random.rand(8)).times { list.concat(step) }
     list
@@ -265,12 +280,14 @@ class ReplaceWorkload
     "CREATE TABLE t(#{primary}, #{a}, #{b}, #{d})#{" WITHOUT ROWID" if @without_rowid}"
   end
 
-  private def child : String
+  private def child(name : String = "c") : String
     deferred = @random.rand(4) == 0 ? " DEFERRABLE INITIALLY DEFERRED" : ""
-    "CREATE TABLE c(x REFERENCES t(#{@key}) ON DELETE #{action} ON UPDATE #{action}#{deferred}, y)"
+    default = " DEFAULT 2" if @has_two_children
+    "CREATE TABLE #{name}(x#{default} REFERENCES t(#{@key}) ON DELETE #{action} ON UPDATE #{action}#{deferred}, y)"
   end
 
   private def action : String
+    return ["CASCADE", "CASCADE", "SET NULL", "SET NULL", "SET DEFAULT", "NO ACTION"].sample(@random) if @has_two_children
     ["CASCADE", "CASCADE", "SET NULL", "SET NULL", "NO ACTION", "RESTRICT"].sample(@random)
   end
 
@@ -285,11 +302,13 @@ class ReplaceWorkload
 
   private def trigger(number : Int32) : String
     time = ["BEFORE", "AFTER", "AFTER"].sample(@random)
-    on_child = @random.rand(5) < 2
+    on_child = @random.rand(5) < (@has_two_children ? 4 : 2)
     event = on_child ? ["DELETE", "UPDATE"].sample(@random) : ["DELETE", "DELETE", "DELETE", "UPDATE", "INSERT"].sample(@random)
     row = event == "INSERT" ? "new" : "old"
     body = on_child ? child_body : table_body(row)
-    "CREATE TRIGGER r#{number} #{time} #{event} ON #{on_child ? "c" : "t"} " \
+    body = "#{body if @random.rand(3) == 0} SELECT RAISE(IGNORE)#{" WHERE old.y > #{@random.rand(4)}" if @random.rand(2) == 0};" if on_child && @has_two_children && @random.rand(3) > 0
+    written = @has_two_children ? ["c", "e"].sample(@random) : "c"
+    "CREATE TRIGGER r#{number} #{time} #{event} ON #{on_child ? written : "t"} " \
     "WHEN (SELECT count(*) FROM log) < #{LOG_LIMIT} BEGIN INSERT INTO log VALUES ('r#{number}'); #{body} END"
   end
 

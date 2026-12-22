@@ -50,9 +50,6 @@ module ReplaceDifferential
     # IGNORE or FAIL stops the new one. C is left without the row, or with its
     # index entries gone; the engine keeps the row (#382).
     CLostTheRowOfASkippedInsert
-    # RAISE(IGNORE) ended a foreign key action early in the engine (#375):
-    # t holds the same rows, and changes() or another table differs.
-    EngineEndedAnActionEarly
     # The engine refused a row whose missing parent C overlooks after ON
     # DELETE SET NULL work; C's own foreign_key_check reports it (#399).
     CKeptAnOrphan
@@ -269,8 +266,6 @@ module ReplaceDifferential
     unique = "UNIQUE constraint failed: "
     if c_error == engine_error && sql.starts_with?("INSERT") && c_lost_the_row_of_a_skipped_insert?(pair, sql, rows_before)
       Named::CLostTheRowOfASkippedInsert if engine_commits_a_sound_file?(pair)
-    elsif c_error.nil? && engine_error.nil?
-      Named::EngineEndedAnActionEarly if raises_ignore?(pair) && pair.session.foreign_keys? && list_of_live_rows(pair) == list_of_live_rows(pair, of_engine: true)
     elsif c_error.nil? && engine_error == "FOREIGN KEY constraint failed"
       Named::CKeptAnOrphan if !pair.c_connection.query("PRAGMA foreign_key_check").list_of_rows.empty? && engine_commits_a_sound_file?(pair)
     elsif in_transaction && c_error && c_error == engine_error && !c_error.includes?("constraint")
@@ -373,10 +368,6 @@ module ReplaceDifferential
     return true if sql.starts_with?("UPDATE") || sql.includes?(" DO UPDATE ")
     programs = "SELECT 1 FROM sqlite_schema WHERE sql LIKE '%BEGIN%UPDATE t %' OR sql LIKE 'CREATE TABLE t(%REFERENCES t(%'"
     !pair.c_connection.query(programs).list_of_rows.empty?
-  end
-
-  private def self.raises_ignore?(pair : SQLiteWriteOracle::Pair) : Bool
-    !pair.c_connection.query("SELECT 1 FROM sqlite_schema WHERE sql LIKE '%RAISE(IGNORE)%'").list_of_rows.empty?
   end
 
   # Whether the engine refuses a key it looks at after the one C refuses: a

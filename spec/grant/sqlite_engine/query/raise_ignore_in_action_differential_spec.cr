@@ -38,6 +38,15 @@ module RaiseIgnoreInActionFixture
     ]
   end
 
+  # Two child tables of t, in the order *names* gives. The trigger ignores rows of
+  # e; c has no trigger, so its action has to run whatever e's trigger does.
+  def self.two_children(names : Array(String), key_of_c : String, key_of_e : String) : Array(String)
+    keys = {"c" => key_of_c, "e" => key_of_e}
+    ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, v)", "CREATE TABLE log(a, b)"] +
+      names.map { |name| "CREATE TABLE #{name}(x DEFAULT 9 REFERENCES t(id) #{keys[name]}, y)" } +
+      ["INSERT INTO t VALUES (1, 'old'), (8, 'mover'), (9, 'other')", "INSERT INTO c VALUES (1, 1), (1, 2), (9, 3)", "INSERT INTO e VALUES (1, 1), (1, 2), (9, 3)"]
+  end
+
   # Registers one example that runs *list_of_statements* on both sides.
   def self.check(description : String, list_of_statements : Array(String)) : Nil
     unless SQLiteEngineReferenceLibrary.linked?
@@ -105,6 +114,32 @@ describe "RAISE(IGNORE) in a trigger a foreign key action fires, against C SQLit
         "DELETE FROM c WHERE y = 2",
         "COMMIT",
       ] + RaiseIgnoreInActionFixture::READS)
+  end
+
+  # #398's review: with the parent's key back in place after a REPLACE, no foreign
+  # key check shows that the other child table missed its action.
+  describe "with a second child table" do
+    {"DELETE" => "DELETE FROM t WHERE id = 1", "REPLACE" => "INSERT OR REPLACE INTO t VALUES (1, 'new')",
+     "UPDATE" => "UPDATE t SET id = 5 WHERE id = 1", "UPDATE OR REPLACE" => "UPDATE OR REPLACE t SET id = 1 WHERE id = 8"}.each do |verb, statement|
+      event = verb == "UPDATE" ? "ON UPDATE" : "ON DELETE"
+      ["SET NULL", "SET DEFAULT", "CASCADE"].each do |action|
+        ["", " DEFERRABLE INITIALLY DEFERRED"].each do |deferral|
+          ["BEFORE", "AFTER"].each do |time|
+            [["c", "e"], ["e", "c"]].each do |names|
+              [nil, "BEGIN"].each do |wrapper|
+                child_event = event == "ON DELETE" ? "DELETE" : "UPDATE"
+                description = "#{verb} runs #{event} #{action}#{deferral.downcase} past a #{time} trigger, #{names.join(" before ")}#{", in a transaction" if wrapper}"
+                RaiseIgnoreInActionFixture.check(description,
+                  RaiseIgnoreInActionFixture.two_children(names, "#{event} #{action}#{deferral}", "#{event} CASCADE#{deferral}") +
+                  ["CREATE TRIGGER r #{time} #{child_event} ON e BEGIN INSERT INTO log VALUES ('e', old.y); SELECT RAISE(IGNORE); END",
+                   wrapper, statement, "SELECT * FROM e ORDER BY y"].compact +
+                  RaiseIgnoreInActionFixture::READS + [wrapper && "COMMIT", "SELECT * FROM t"].compact)
+              end
+            end
+          end
+        end
+      end
+    end
   end
 
   describe "nested actions" do

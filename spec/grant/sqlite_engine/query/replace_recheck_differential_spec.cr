@@ -646,8 +646,8 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       ])
     end
 
-    # The two scripts of #375's comments and their variants. Two or more
-    # children belong to #375 itself.
+    # The two scripts of #375's comments and their variants; several children
+    # and child tables are in raise_ignore_in_action_differential_spec.cr.
     ["", " WITHOUT ROWID"].each do |without_rowid|
       ["BEFORE", "AFTER"].each do |time|
         {"INSERT OR REPLACE INTO t VALUES (3, 'new')", "UPDATE OR REPLACE t SET id = 3, v = 'new' WHERE id = 5"}.each do |statement|
