@@ -939,6 +939,7 @@ module Grant::SQLiteEngine
     # sqlite3PagerExclusiveLock: the lock that a commit needs, which raises
     # `Busy` while another connection reads. Nothing is written yet, so the
     # commit can be tried again unchanged. In WAL mode readers stop nothing.
+    # collar: none, only Session and #commit call it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
     def lock_for_commit : Nil
       file = writer_file
       raise Error.new("no write transaction is open") unless @in_write_transaction
@@ -949,6 +950,7 @@ module Grant::SQLiteEngine
     # changed pages are written and synced. Until the journal ends the
     # transaction can still roll back, here or after a crash. A WAL commits
     # with its last frame, so in WAL mode `#finish_commit` writes them all.
+    # collar: none, only Session and #commit call it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
     def write_for_commit : Nil
       file = writer_file
       return if @wal_log || (@dirty.empty? && @spilled.empty?)
@@ -998,6 +1000,7 @@ module Grant::SQLiteEngine
 
     # sqlite3PagerCommitPhaseTwo: the step that makes the transaction
     # permanent. The journal goes, or the WAL gets the changed pages.
+    # collar: none, only Session and #commit call it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
     def finish_commit : Nil
       file = writer_file
       if @dirty.empty? && @spilled.empty?
@@ -1059,6 +1062,7 @@ module Grant::SQLiteEngine
     # COMMIT failed partway puts back what it wrote. When that fails too, the
     # journal stays for the next connection that reads the file, this one
     # included, to roll back (pager_error).
+    # collar: none, the session calls it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
     def rollback : Nil
       undo_transaction
     rescue error : IO::Error

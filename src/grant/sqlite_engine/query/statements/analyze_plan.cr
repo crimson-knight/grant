@@ -80,6 +80,7 @@ module Grant::SQLiteEngine::Query
     # Analyzes *list_of_targets* in one write statement. changes(),
     # total_changes() and last_insert_rowid() stay as they were: C writes
     # the statistics rows without counting them.
+    # collar: none, only ANALYZE and PRAGMA optimize call it; write_locks_differential_spec.cr covers it through SQL
     def self.perform(session : Session, list_of_targets : Array(Target), limit : Int64,
                      list_of_parameters : Array(Value) = [] of Value) : Nil
       changes = session.changes

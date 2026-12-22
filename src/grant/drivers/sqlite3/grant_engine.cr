@@ -116,10 +116,9 @@ module Grant::SQLite3
         {Engine::OK_CODE, PreparedStatement.new(self, query).as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::SQLError
         {fail(error.result_code, error.message || "SQL error", error.extended_result_code), FailedStatement.new.as(Engine::PreparedStatement)}
-      rescue error : SQLiteEngine::Busy
-        {fail_with(error), FailedStatement.new.as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::Error
-        {fail(Engine::ERROR_CODE, error.message || "SQL error"), FailedStatement.new.as(Engine::PreparedStatement)}
+        code = error.is_a?(SQLiteEngine::Busy) ? fail_with(error) : fail(Engine::ERROR_CODE, error.message || "SQL error")
+        {code, FailedStatement.new.as(Engine::PreparedStatement)}
       ensure
         @session.database.pager.start_busy_handler
       end

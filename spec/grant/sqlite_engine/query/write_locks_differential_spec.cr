@@ -56,6 +56,18 @@ describe "SQLite engine: a write to a file its transaction read before another c
   end
 end
 
+# The snapshot of an open read is older than the other connection's schema.
+describe "SQLite engine: a write to a file whose schema another connection changed under an open read" do
+  changes = ["aux: CREATE UNIQUE INDEX i9 ON t(q)", "aux: CREATE TABLE more(b, c)", "aux: ALTER TABLE t ADD COLUMN c DEFAULT 5", "aux: PRAGMA user_version = 7"]
+  JOURNAL_MODES.each do |mode, set_mode|
+    {"INSERT INTO aux.t(q) VALUES (7)", "DELETE FROM aux.t WHERE id = 1", "INSERT INTO aux.t(q) VALUES (7) RETURNING *", "UPDATE main.t SET q = 7"}.each do |write|
+      after = ["SELECT * FROM aux.t", "aux: SELECT * FROM t"]
+      matches_c "#{mode}, read in the transaction: #{write}", SETUP + set_mode + ["BEGIN", "SELECT * FROM aux.t"] + changes + [write, "COMMIT", "ROLLBACK", write] + after
+      matches_c "#{mode}, read by a statement between two rows: #{write}", SETUP + set_mode + ["step: SELECT * FROM aux.t"] + changes + [write, "reset", write] + after
+    end
+  end
+end
+
 describe "SQLite engine: the files a write statement locks" do
   JOURNAL_MODES.each do |mode, set_mode|
     (WRITES.flat_map { |sql| [sql.gsub("FILE", "main"), sql.gsub("FILE", "aux")] } + WRITES_ELSEWHERE).each do |sql|
@@ -170,6 +182,16 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       "ANALYZE"                                                => ["main", "aux"],
     }.each do |sql, expected|
       it "is #{expected} for #{sql}" { list_of_files.call([] of String, sql).should eq(expected) }
+    end
+    context "at the boundary" do
+      it "is one file for a statement whose TEMP trigger stays in its table's file" do
+        list_of_files.call(["CREATE TEMP TRIGGER near AFTER INSERT ON main.t BEGIN INSERT INTO main.u VALUES (new.id); END"], "INSERT INTO t VALUES (1, 2)").should eq(["main"])
+      end
+    end
+    context "just past the boundary" do
+      it "is two files once the TEMP trigger names another one" do
+        list_of_files.call(["CREATE TEMP TRIGGER far AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.id); END"], "INSERT INTO t VALUES (1, 2)").should eq(["main", "aux"])
+      end
     end
     across = "CREATE TEMP TRIGGER across AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.id); END"
     {

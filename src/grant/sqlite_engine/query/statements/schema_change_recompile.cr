@@ -63,6 +63,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # The databases a run changes: none for a SELECT.
+    # collar: none, only Session and #lock_attached_files call it; write_locks_differential_spec.cr covers it
     def list_of_files_written : Array(Database)
       @compiled.producer.as?(PlanProducer).try(&.list_of_files_written) || NO_FILES
     end

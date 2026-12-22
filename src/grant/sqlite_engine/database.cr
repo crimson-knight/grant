@@ -59,6 +59,7 @@ module Grant::SQLiteEngine
 
     # The schema, read from `sqlite_schema` on first use (under the read
     # lock, so in WAL mode it comes from the current snapshot).
+    # collar: none, every statement reads through it; write_locks_differential_spec.cr covers it through SQL
     def schema : Schema
       @pager.with_read_lock do
         current = @schema

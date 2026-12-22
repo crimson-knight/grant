@@ -517,6 +517,7 @@ module Grant::SQLiteEngine::Query
       @holds_transaction_read_lock = true
     end
 
+    # collar: none, only the driver calls it; write_locks_differential_spec.cr covers it through SQL
     def end_statement_read(query : PreparedQuery? = nil) : Nil
       @open_statement_reads -= 1
       held = query.nil? || query.main_read.held?
@@ -624,6 +625,7 @@ module Grant::SQLiteEngine::Query
 
     # SAVEPOINT: a pager savepoint in each file the transaction writes. A file
     # it writes later opens its own then.
+    # collar: none, only the SAVEPOINT statement calls it; write_locks_differential_spec.cr covers it through SQL
     def savepoint(name : String) : Nil
       unless @in_transaction
         begin_transaction
@@ -640,6 +642,7 @@ module Grant::SQLiteEngine::Query
 
     # RELEASE: closes the savepoint and those inside it; releasing the
     # outermost savepoint of a transaction SAVEPOINT opened commits it.
+    # collar: none, only the RELEASE statement calls it; write_locks_differential_spec.cr covers it through SQL
     def release(name : String) : Nil
       position = savepoint_position(name)
       if position == 0 && @opened_by_savepoint

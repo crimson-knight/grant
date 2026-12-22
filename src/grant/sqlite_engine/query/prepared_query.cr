@@ -93,6 +93,7 @@ module Grant::SQLiteEngine::Query
       @parameters = Array(Value).new(@parameter_count, nil)
     end
 
+    # collar: none, only #initialize calls it; write_locks_differential_spec.cr covers it through SQL
     def self.transaction_control?(statement : SQL::Statement) : Bool
       return !(statement.mode.immediate? || statement.mode.exclusive?) if statement.is_a?(SQL::Begin)
       statement.is_a?(SQL::Commit) || statement.is_a?(SQL::Rollback) || statement.is_a?(SQL::Savepoint) || statement.is_a?(SQL::Release)
