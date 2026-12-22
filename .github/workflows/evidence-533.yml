@@ -1,55 +1,37 @@
 name: evidence 533
-# Temporary, for the review of #533: planted faults, and the listed seeds read by C.
+# Temporary, for the review of #533: all standing sets on 0.32.2, with the programs of run 51130808539.
 on:
   push:
     branches: [evidence/533-review]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
+  full:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: a639b67085fe8b031699b7e191ee26373f421898
-          path: work/grant
-          persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
-      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
-        with:
-          crystal: 1.21.0
-      - run: shards install --frozen --skip-postinstall --skip-executables
-        working-directory: work/grant
-      - name: Ask C about the refusals
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PART: ${{ matrix.part }}
         run: |
-          set -euo pipefail; export CRYSTAL=crystal
-          W=$PWD/work; mkdir -p "$W/bin" "$W/release/gate"
-          cp -R ci/random/gate "$W/gate"; cp ci/random/gate/released.cr "$W/release/gate/"; ln -s "$W/grant" "$W/release/released"
-          pinned=$(scripts/build_reference_sqlite.sh "$W/pinned"); patched=$(scripts/build_reference_sqlite.sh "$W/patched" --recheck-rule)
-          H=352594d76191f890dcf592d28a2576d2cd4bc3ee; V=$PWD/work-head; mkdir -p "$V"
-          git clone -q "$W/grant" "$V/grant"; cd "$V/grant"; git fetch -q https://github.com/crimson-knight/grant.git "$H"; git checkout -q "$H"; test "$(git rev-parse HEAD)" = "$H"
-          cp -R "$W/grant/lib" "$V/grant/" 2>/dev/null || true; cd "$W/.."
-          cp review/seeds.cr review/refusals.cr "$W/gate/"; cp -R "$W/gate" "$V/gate"
-          b(){ (cd "$1/grant"; CRYSTAL_CACHE_DIR=$W/cache-$4 CRYSTAL_LIBRARY_PATH=$2 crystal build $5 ../gate/$3 -o "$W/bin/$4"); }
-          b "$W" "$pinned" refusals.cr rf --release & b "$V" "$pinned" refusals.cr rh --release & wait
-          b "$W" "$patched" gate.cr gr --release & b "$W" "$pinned" seeds.cr se & b "$V" "$pinned" seeds.cr sh & wait
-          (cd "$W/grant"; CRYSTAL_LIBRARY_PATH=$pinned crystal build --release ../release/gate/released.cr -o ../bin/go)
-          cd "$W"; mkdir -p result; ulimit -n 65536; export TMPDIR=/dev/shm RELEASED=$W/bin/go PATCHED=$W/bin/gr
-          for x in se sh; do bin/$x < gate/known_faults.txt > result/seeds137-$x.txt 2>&1 || true; echo "$x"; grep "^VERDICT" result/seeds137-$x.txt | cut -f3- | sort | uniq -c; done
-          r(){ timeout 1500 bin/rf $1 $2 $3 > result/refusals-$1-$2.txt 2>&1 || echo "$1 $2 ended $?"; timeout 900 bin/rh check < result/refusals-$1-$2.txt > result/head-$1-$2.txt 2>&1 || echo "head $1 $2 ended $?"
-               timeout 1500 bin/rh $1 $2 $3 > result/own-head-$1-$2.txt 2>&1 || echo "own head $1 $2 ended $?"; }
-          t(){ cat result/$1-*.txt | grep "^$2" | cut -f7- | sort | uniq -c | sort -rn | head -40; }
-          r orphans 4750000 300 & r rebuild 4760000 300 & r differences 4740000 400 & r actions 4731000 600 & wait
-          echo "== the small sets: cause, C from Grant's rows, C in the workload, form, #535's head"; t head H
-          r orphans 4750300 4700 & r rebuild 4760300 4700 & r differences 4740400 4600 & r deferred 4720000 5000 & wait
-          echo "== all"; t head H; echo "== what #535's head refuses in the same sets"; t own-head R
+          gh run download 51130808539 -n programs -D run; chmod +x run/bin/*; ulimit -n 65536; export TMPDIR=/dev/shm
+          COMMIT=$GITHUB_SHA KIND=full RELEASED=db6cea351c9b2a7df5821911f035f8bbea3f7ffa GITHUB_OUTPUT=/dev/null bash ci/random/plan.sh | python3 -I -c "
+          import json,sys
+          for i,s in enumerate(json.load(sys.stdin)['set']):
+            if i%3==$PART: print(s['kind'],s['seed'],s['count'])" > sets; cat sets; mkdir -p result; cd run
+          xargs -P 4 -L 1 bash -c 'c=0; t=$(date +%s); RELEASED=bin/go bin/gp $2 $1 bin/gr $0 > ../result/$0-$1.txt 2>&1 || c=$?; echo "$0 $1 $2 exit $c $(($(date +%s)-t)) s $(grep -m1 ^result ../result/$0-$1.txt)"' < ../sets
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: refusals
-          path: work/result
+          name: full-${{ matrix.part }}
+          path: result
           retention-days: 7
