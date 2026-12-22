@@ -100,7 +100,6 @@ module Grant::SQLiteEngine::Query
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
       @session.run_write(list_of_parameters, counts_changes: counts) do |run|
-        @session.refresh_temp_trigger_tables
         choose_target(statement)
         case statement
         when SQL::CreateTable   then create_table(statement, run)
@@ -110,7 +109,6 @@ module Grant::SQLiteEngine::Query
         when SQL::Drop          then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
         when SQL::AlterTable    then SchemaAlteration.new(@session, run, statement, @text).perform
         end
-        @session.keep_temp_trigger_tables unless statement.is_a?(SQL::AlterTable)
       rescue error : SchemaError
         raise SQLError.new(error.message || "schema error")
       rescue error : ConstraintViolation

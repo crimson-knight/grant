@@ -14,7 +14,9 @@
   app whose table names are unique on its connection was not affected. A TEMP
   table now also hides a view of its name. A TEMP trigger stays with the
   table it was created on, also when a TEMP table of that name comes later,
-  and is dropped with that table only.
+  and is dropped with that table only. Renaming a table of main or an
+  attached database also renames it in the TEMP triggers that name it (part
+  of #430).
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free

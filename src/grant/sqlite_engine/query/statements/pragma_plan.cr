@@ -81,7 +81,7 @@ module Grant::SQLiteEngine::Query
       @session.begin_write_check if name == "incremental_vacuum" || (name == "schema_version" && value)
       # C reads the schema again after these.
       if value && (name == "schema_version" || (name == "writable_schema" && value.compare("reset", case_insensitive: true) == 0))
-        @session.look_up_temp_trigger_tables
+        @session.forget_temp_trigger_tables
       end
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"

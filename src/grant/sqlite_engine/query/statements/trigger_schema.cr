@@ -36,6 +36,11 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("trigger cannot use variables") if SchemaPlan.uses_variables?(@text)
       check_body_schemas(statement, database) unless temporary
+      # A trigger whose table C did not find is in the schema and not in C's
+      # list, so C meets its name when it reads the new row.
+      if temporary && @session.list_of_triggers.any? { |other| other.database.same?(database) && other.trigger_name.compare(trigger_name, case_insensitive: true) == 0 }
+        raise SQLError.new("malformed database schema (#{trigger_name}) - trigger #{statement.name.text} already exists", 11)
+      end
       database.add_schema_row("trigger", trigger_name, table_name, 0_u32, "CREATE TRIGGER #{SchemaPlan.trigger_text(@text)}")
       database.note_schema_change
       @session.bind_temp_trigger(trigger_name, table.try(&.database) || @session.database) if temporary

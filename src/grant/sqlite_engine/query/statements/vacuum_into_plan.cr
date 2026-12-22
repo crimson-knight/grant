@@ -98,7 +98,7 @@ module Grant::SQLiteEngine::Query
       return NO_ROWS if @temp
       raise SQLError.new("cannot VACUUM from within a transaction") if @session.in_transaction?
       @session.begin_write_check
-      @session.look_up_temp_trigger_tables
+      @session.forget_temp_trigger_tables
       NO_ROWS
     end
   end

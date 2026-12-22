@@ -6,7 +6,7 @@ module Grant::SQLiteEngine::Query
   # it exists), and the attached ones in attach order (nil with none
   # attached, so the common stamp allocates nothing). Statements and the
   # session's schema cache compare stamps to see a schema change.
-  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?
+  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?, temp_trigger_generation : UInt32
 
   # A connection to one database for running SQL: the schema as the
   # compiler sees it, the functions the application registered, and the
@@ -117,25 +117,42 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("too many attached databases - max #{MAX_ATTACHED}")
       end
       raise SQLError.new("database #{name} is already in use") if schema?(name)
-      database = if file.empty? || file == ":memory:"
-                   Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
-                 else
-                   begin
-                     Database.new(Pager.open_read_write(FileSystem.native, file), File.realpath(file))
-                   rescue Error | File::Error
-                     raise SQLError.new("unable to open database: #{file}")
-                   end
-                 end
+      database = open_attached(file)
+      @list_of_attached << {name, database}
+      reset_schema
+    end
+
+    # The database of *file*, ready to join the others. When it cannot be, C
+    # reads every schema again (attachFunc).
+    # collar: none, only #attach calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def open_attached(file : String) : Database
+      opened = nil.as(Database?)
+      opened = database = if file.empty? || file == ":memory:"
+                            Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
+                          else
+                            begin
+                              Database.new(Pager.open_read_write(FileSystem.native, file), File.realpath(file))
+                            rescue Error | File::Error
+                              raise SQLError.new("unable to open database: #{file}")
+                            end
+                          end
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
       join_one_write(database) if @database.pager.in_write_transaction?
-      @list_of_attached << {name, database}
-      note_attached_database(database)
-      reset_schema
+      note_schema_cookie(database)
+      database
+    rescue error
+      if opened
+        forget_secondary_marks(opened)
+        opened.close
+      end
+      forget_temp_trigger_tables
+      raise error
     end
 
     # DETACH: closes the database attached as *name* (detachFunc).
+    # collar: none, only the DETACH statement calls it; schema_bound_names_differential_spec.cr covers the change through SQL
     def detach(name : String) : Nil
       position = @list_of_attached.index { |(attached, _)| attached.compare(name, case_insensitive: true) == 0 }
       unless position
@@ -148,6 +165,7 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction?
       @list_of_attached.delete_at(position)
       forget_secondary_marks(database)
+      forget_schema_cookie(database)
       database.close
       reset_schema
     end
@@ -187,12 +205,14 @@ module Grant::SQLiteEngine::Query
     end
 
     # The schema cookie of every database, main first: a statement compiled
-    # under other cookies compiles again.
+    # under other cookies, or with a TEMP trigger on another table, compiles
+    # again.
+    # collar: none, PreparedQuery and the schema cache call it; schema_bound_names_differential_spec.cr covers the change through SQL
     def schema_stamp : SchemaStamp
       main = @database.header.try(&.schema_cookie)
       temp = @temp_database.try(&.header).try(&.schema_cookie)
-      return SchemaStamp.new(main, temp, nil) if @list_of_attached.empty?
-      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) })
+      return SchemaStamp.new(main, temp, nil, @temp_trigger_generation) if @list_of_attached.empty?
+      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) }, @temp_trigger_generation)
     end
 
     def initialize(@database : Database)

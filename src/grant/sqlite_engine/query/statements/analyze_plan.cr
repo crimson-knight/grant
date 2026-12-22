@@ -76,9 +76,7 @@ module Grant::SQLiteEngine::Query
       session.statistics
       begin
         session.run_write(list_of_parameters, counts_changes: false) do |run|
-          session.refresh_temp_trigger_tables
           list_of_targets.each { |target| GatherStatisticsForAnalyze.new(session, run, target, limit).perform }
-          session.keep_temp_trigger_tables
         end
       ensure
         session.changes = changes

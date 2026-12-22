@@ -3,8 +3,8 @@ module Grant::SQLiteEngine::Query
   # parsed from the sqlite_schema row, and the database that holds it.
   class TriggerDefinition
     getter trigger_name : String
-    # The table or view the trigger fires on, as the CREATE TRIGGER wrote
-    # it (sqlite_schema's tbl_name).
+    # The table or view the trigger fires on: sqlite_schema's tbl_name, or
+    # for a TEMP trigger the name in its SQL.
     getter table_name : String
     getter statement : SQL::CreateTrigger
     getter database : Database
@@ -105,9 +105,16 @@ module Grant::SQLiteEngine::Query
     # name up when the trigger is created and when it reads the schema again,
     # not when a later table takes the name.
     @temp_trigger_tables : Hash(String, Database?)? = nil
-    # The databases as of the last lookup or schema change of this
-    # connection's own, each with its schema cookie.
-    @list_of_known_cookies = [] of {Database, UInt32?}
+    # Whether C would read the schema again before its next use of a trigger.
+    @forgot_temp_trigger_tables = false
+    # A write statement runs: a cookie that moves now is its own change.
+    @holds_temp_trigger_tables = false
+    # The databases as of the last lookup or write statement of this
+    # connection, each with its schema cookie.
+    @list_of_known_cookies = [] of {Database, UInt32}
+    # How often the names were forgotten. No cookie tells a prepared
+    # statement of it.
+    @temp_trigger_generation = 0_u32
 
     # Notes that the TEMP trigger *name* fires on a table of *database*.
     # collar: none, only CREATE TRIGGER calls it; schema_bound_names_differential_spec.cr covers it through SQL
@@ -115,40 +122,66 @@ module Grant::SQLiteEngine::Query
       (@temp_trigger_tables ||= {} of String => Database?)[name.downcase] = database
     end
 
-    # Looks the names up again when a schema cookie moved for another reason
-    # than this connection's own change: another connection's change, or a
-    # ROLLBACK of one. C notices another connection's change when a statement
-    # uses that file; the engine compares every file, one statement earlier.
-    # collar: none, only the statements that change a schema and #table_database_of call it; schema_bound_names_differential_spec.cr covers it through SQL
-    def refresh_temp_trigger_tables : Nil
+    # Has the names looked up again before their next use. C reads the schema
+    # again after an ALTER TABLE, a VACUUM, the rollback of a schema change
+    # and an ATTACH that fails.
+    # collar: none, only the statements after which C reads the schema again call it; schema_bound_names_differential_spec.cr covers it through SQL
+    def forget_temp_trigger_tables : Nil
       return unless @temp_trigger_tables
-      moved = @list_of_known_cookies.any? do |known, cookie|
-        list_of_databases.any?(&.same?(known)) && cookie_of(known) != cookie
-      end
-      look_up_temp_trigger_tables if moved
+      @forgot_temp_trigger_tables = true
+      @temp_trigger_generation &+= 1
     end
 
-    # Notes the schema cookie of a *database* just attached, so that another
-    # connection's change to it is noticed. ATTACH moves no trigger.
-    # collar: none, only #attach calls it; schema_bound_names_differential_spec.cr covers it through SQL
-    protected def note_attached_database(database : Database) : Nil
+    # Looks the names up again when they were forgotten or another connection
+    # moved a schema cookie. C notices another connection's change when a
+    # statement uses that file; the engine compares every file, one statement
+    # earlier.
+    # collar: none, only the write statements and #table_database_of call it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def refresh_temp_trigger_tables : Nil
+      return if @temp_trigger_tables.nil? || @holds_temp_trigger_tables
+      return unless @forgot_temp_trigger_tables || @list_of_known_cookies.any? { |known, cookie| cookie_of(known) != cookie }
+      look_up_temp_trigger_tables
+    end
+
+    # Runs the block, a write statement under its locks, with the TEMP
+    # triggers on the tables they had before it.
+    # collar: none, only #run_write calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def hold_temp_trigger_tables(& : -> T) : T forall T
+      refresh_temp_trigger_tables
+      @holds_temp_trigger_tables = true
+      begin
+        yield
+      ensure
+        @holds_temp_trigger_tables = false
+      end
+    end
+
+    # Notes every schema cookie, so that a later move is another connection's.
+    # collar: none, only #run_write and the lookup call it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def note_schema_cookies : Nil
+      return unless @temp_trigger_tables
+      @list_of_known_cookies.clear
+      note_schema_cookie(@database)
+      each_secondary_database { |database| note_schema_cookie(database) }
+    end
+
+    # collar: none, only ATTACH and #note_schema_cookies call it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def note_schema_cookie(database : Database) : Nil
       @list_of_known_cookies << {database, cookie_of(database)} if @temp_trigger_tables
     end
 
-    # Keeps the TEMP triggers on their tables after this connection's own
-    # schema change.
-    # collar: none, only the statements that change a schema call it; schema_bound_names_differential_spec.cr covers it through SQL
-    def keep_temp_trigger_tables : Nil
-      return unless @temp_trigger_tables
-      @list_of_known_cookies = list_of_databases.map { |database| {database, cookie_of(database)} }
+    # collar: none, only DETACH and an ATTACH that fails call it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def forget_schema_cookie(database : Database) : Nil
+      @list_of_known_cookies.reject!(&.[0].same?(database))
     end
 
     # Looks the table of every TEMP trigger up, as C does when it reads the
     # schema again. It reads the TEMP schema in row order, so a TEMP table
     # hides another only from the triggers after it.
-    # collar: none, only the statements after which C reads the schema again call it; schema_bound_names_differential_spec.cr covers it through SQL
-    def look_up_temp_trigger_tables : Nil
+    # collar: none, only #refresh_temp_trigger_tables calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def look_up_temp_trigger_tables : Nil
       return unless tables = @temp_trigger_tables
+      @forgot_temp_trigger_tables = false
       tables.clear
       list_of_seen = [] of SchemaEntry
       if (temp_database = @temp_database) && temp_database.page_count > 0
@@ -162,7 +195,7 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
-      keep_temp_trigger_tables
+      note_schema_cookies
     end
 
     # The first database, in search order, with the table or view that
@@ -182,12 +215,18 @@ module Grant::SQLiteEngine::Query
       list_of_entries.any? { |entry| (entry.table? || entry.object_type == "view") && entry.object_name.compare(name, case_insensitive: true) == 0 }
     end
 
+    # The database that *name*, without a schema, leads to now.
+    # collar: none, only the rename of a table calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def database_led_to(name : String) : Database?
+      list_of_databases.find { |database| database.page_count > 0 && names_table?(database.schema.list_of_entries, name) }
+    end
+
     # The schema cookie as it is now, in an open transaction too, where
-    # `Database#header` still shows the committed one.
+    # `Database#header` still shows the committed one; 0 for an empty file.
     # collar: none, only the TEMP trigger lookup calls it; schema_bound_names_differential_spec.cr covers it through SQL
-    private def cookie_of(database : Database) : UInt32?
+    private def cookie_of(database : Database) : UInt32
       pager = database.pager
-      pager.with_read_lock { pager.header_field(Pager::SCHEMA_COOKIE_OFFSET) unless pager.page_count == 0 }
+      pager.with_read_lock { pager.page_count == 0 ? 0_u32 : pager.header_field(Pager::SCHEMA_COOKIE_OFFSET) }
     end
 
     private def read_triggers : Array(TriggerDefinition)
@@ -204,7 +243,10 @@ module Grant::SQLiteEngine::Query
             raise CorruptDatabase.new("malformed database schema (#{entry.object_name}) - #{error.message}")
           end
           next unless statement.is_a?(SQL::CreateTrigger)
-          list << TriggerDefinition.new(entry.object_name, entry.table_name, statement, database)
+          # C matches the name in the SQL. The two differ for a TEMP trigger
+          # once a namesake of its table was renamed under writable_schema.
+          table_name = database.same?(@temp_database) ? statement.table.value : entry.table_name
+          list << TriggerDefinition.new(entry.object_name, table_name, statement, database)
         end
       end
       list

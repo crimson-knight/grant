@@ -217,6 +217,16 @@ describe "SQLite engine: the table a TEMP trigger is on" do
     "ADD COLUMN on main"           => ["ALTER TABLE main.t ADD COLUMN n"],
     "DROP COLUMN"                  => ["ALTER TABLE x1 DROP COLUMN r"],
     "ATTACH and DETACH"            => ["ATTACH ':memory:' AS more", "DETACH more"],
+    "a table in a new file"        => ["ATTACH 'new.db' AS more", "CREATE TABLE more.zz(q)", "CREATE TABLE more.zy(q)"],
+    "a table in a memory database" => ["ATTACH ':memory:' AS more", "CREATE TABLE more.zz(q)"],
+    "a table in a temporary file"  => ["ATTACH '' AS more", "CREATE TABLE more.zz(q)"],
+    "ATTACH in a missing folder"   => ["ATTACH 'nofolder/x.db' AS more"],
+    "ATTACH under a used name"     => ["ATTACH 'p.db' AS aux"],
+    "DETACH of an unknown name"    => ["DETACH nosuch"],
+    "a CREATE TABLE that fails"    => ["CREATE TABLE f AS SELECT abs(-9223372036854775808)"],
+    "one that fails before COMMIT" => ["BEGIN", "CREATE TABLE f AS SELECT abs(-9223372036854775808)", "COMMIT"],
+    "a ROLLBACK TO after a CREATE" => ["BEGIN", "CREATE TABLE main.zz(q)", "SAVEPOINT s", "INSERT INTO x1 VALUES (1, 1)", "ROLLBACK TO s", "COMMIT"],
+    "INSERT OR ROLLBACK"           => ["CREATE TABLE u(a UNIQUE)", "INSERT INTO u VALUES (1)", "BEGIN", "CREATE TABLE main.zz(q)", "INSERT OR ROLLBACK INTO u VALUES (1)"],
     "DETACH"                       => ["DETACH aux"],
     "a rolled back CREATE TABLE"   => ["BEGIN", "CREATE TABLE main.zz(q)", "ROLLBACK"],
     "a rolled back TEMP table"     => ["BEGIN", "CREATE TEMP TABLE zz(q)", "ROLLBACK"],
@@ -247,10 +257,102 @@ describe "SQLite engine: the table a TEMP trigger is on" do
     end
   end
 
-  # A trigger that names main is left out: C rewrites its text (#430), and
-  # refuses the TEMP table's rename for it (#359).
-  {"a trigger before the TEMP table" => {"temp.t", "main.t"}, "a trigger after the TEMP table" => {"temp.t", "main.t"}}.each do |order, tables|
-    tables.each { |table| matches_c "#{order}: RENAME of #{table}", orders[order] + ["ALTER TABLE #{table} RENAME TO t9"] + tail + ["INSERT INTO t9(a) VALUES ('t9')", "SELECT * FROM log"] }
+  # A rename of the trigger's table in main or an attached file rewrites the
+  # trigger (#430), so that its name leads to the table afterwards too.
+  orders.each do |order, setup|
+    made = {"temp.t" => "CREATE TEMP TABLE t(a)", "main.t" => "CREATE TABLE main.t(a)", "aux.t" => "CREATE TABLE aux.t(a)"}
+    made.each do |table, create|
+      next unless setup.includes?(create) || (table == "main.t" && setup.includes?("CREATE TABLE t(a)"))
+      renamed = "#{table.partition('.').first}.t9"
+      rename = setup + ["ALTER TABLE #{table} RENAME TO t9", "SELECT name, tbl_name, sql FROM temp.sqlite_schema"]
+      matches_c "#{order}: RENAME of #{table}", rename + tail + ["INSERT INTO t9(a) VALUES ('t9')", "SELECT * FROM log"]
+      {
+        "DROP TRIGGER"         => ["DROP TRIGGER r"],
+        "the trigger again"    => [on.call(renamed), "DROP TRIGGER r"],
+        "DROP TABLE"           => ["DROP TABLE #{renamed}"],
+        "the old name again"   => ["CREATE TABLE #{table}(a)", "INSERT INTO #{table} VALUES ('again')"],
+        "the name back"        => ["ALTER TABLE #{renamed} RENAME TO t", "INSERT INTO #{table}(a) VALUES ('back')"],
+        "a second rename"      => ["ALTER TABLE #{renamed} RENAME TO t8", "DROP TRIGGER r"],
+        "the TEMP table's own" => ["ALTER TABLE temp.t RENAME TO t7"],
+      }.each do |event, statements|
+        # Needs a TEMP table still called t.
+        next if event == "the TEMP table's own" && (table == "temp.t" || !setup.includes?(made["temp.t"]))
+        # C refuses the first rename.
+        next if table == "temp.t" && order.includes?("names main")
+        matches_c "#{order}: RENAME of #{table}, then #{event}", rename + statements + ["SELECT name, tbl_name, sql FROM temp.sqlite_schema", "INSERT INTO #{renamed}(a) VALUES ('t9')", "SELECT * FROM log"]
+      end
+      matches_c "#{order}: RENAME of #{table} rolled back", setup + ["BEGIN", "ALTER TABLE #{table} RENAME TO t9", "ROLLBACK", "SELECT name, tbl_name, sql FROM temp.sqlite_schema"] + tail
+    end
+  end
+
+  describe "when a table that a TEMP trigger reads is renamed" do
+    {"main", "aux"}.each do |schema|
+      {[] of String, ["CREATE TEMP TABLE m(x, y)"]}.each do |hidden|
+        {
+          "TRIGGER r AFTER INSERT ON k BEGIN INSERT INTO log SELECT m.x FROM m; END", "TRIGGER r AFTER INSERT ON k BEGIN INSERT INTO log SELECT m.x FROM #{schema}.m; INSERT INTO log SELECT m.x FROM m; END",
+          "TRIGGER r AFTER INSERT ON k WHEN (SELECT count(*) FROM #{schema}.m) = 1 BEGIN UPDATE OR IGNORE m SET y = 1 WHERE m.x = 2; DELETE FROM m WHERE m.x = 7; INSERT INTO m VALUES (new.a, 0); END",
+        }.each do |object|
+          # C refuses this rename once the name is hidden (#430).
+          next if object.includes?("UPDATE OR") && !hidden.empty?
+          matches_c "#{schema}.m, #{hidden.empty? ? "seen" : "hidden"}, in #{object}", [ATTACH, "CREATE TABLE #{schema}.m(x, y)", "INSERT INTO m VALUES (2, 3)", "CREATE TABLE k(a)", "CREATE TABLE log(z)"] + hidden +
+                                                                                       ["CREATE TEMP #{object}", "ALTER TABLE #{schema}.m RENAME TO m2", "SELECT name, tbl_name, sql FROM temp.sqlite_schema", "INSERT INTO k VALUES (5)", "SELECT * FROM log", "SELECT * FROM m2"]
+        end
+      end
+    end
+  end
+
+  # C refuses the TEMP table's rename while the trigger is on a namesake, and
+  # not once that has another name.
+  describe "when a TEMP table with the name of the trigger's table is renamed" do
+    {"main", "aux"}.each do |schema|
+      names = [ATTACH, "CREATE TABLE #{schema}.t(a)", "CREATE TABLE log(z)", "CREATE TEMP TABLE t(a)", on.call("#{schema}.t")]
+      after = ["ALTER TABLE temp.t RENAME TO t2", "SELECT name, tbl_name, sql FROM temp.sqlite_schema"]
+      matches_c "with the trigger on #{schema}.t", names + after
+      matches_c "after #{schema}.t was renamed", names + ["ALTER TABLE #{schema}.t RENAME TO t9"] + after + ["INSERT INTO t9 VALUES ('t9')", "INSERT INTO t2 VALUES ('t2')", "SELECT * FROM log"]
+      it "is renamed under PRAGMA writable_schema, and the trigger stays on #{schema}.t" do
+        with_view(nil) do |session|
+          (names.map(&.sub("o.db", ":memory:")) + ["PRAGMA writable_schema = ON", after[0], "INSERT INTO #{schema}.t VALUES ('t')", "INSERT INTO t2 VALUES ('t2')"]).each { |sql| rows_of(session, sql) }
+          rows_of(session, "SELECT * FROM log").should eq([["t"] of Grant::SQLiteEngine::Value])
+        end
+      end
+    end
+  end
+
+  # C 3.51.0 moves the trigger from aux.t to main.t in each of these, except
+  # where nothing but the statement's own name was wrong.
+  describe "after an ATTACH that fails" do
+    moved = {"ATTACH '/nofolder/x.db' AS p" => "main", "ATTACH 'junk' AS p" => "main", "ATTACH ':memory:' AS aux" => "aux", "SELECT 1" => "aux"}
+    moved.each do |attach, expected|
+      it "is #{expected}.t for a statement prepared before #{attach}" do
+        junk = File.tempname("grant-junk", ".db")
+        File.write(junk, "not a database file " * 100)
+        with_view("CREATE TABLE log(z)", "ATTACH ':memory:' AS aux", "CREATE TABLE aux.t(a)", on.call("t"), "CREATE TABLE main.t(a)") do |session|
+          list = {"main", "aux"}.map { |schema| session.prepare("INSERT INTO #{schema}.t VALUES ('#{schema}')") }
+          sql = attach.sub("'junk'", "'#{junk}'")
+          attach.starts_with?("SELECT") ? rows_of(session, sql) : expect_raises(Grant::SQLiteEngine::Error) { rows_of(session, sql) }
+          list.each(&.step)
+          rows_of(session, "SELECT * FROM log").should eq([[expected] of Grant::SQLiteEngine::Value])
+        end
+      ensure
+        File.delete?(junk) if junk
+      end
+    end
+
+    it "leaves a locked file out, so that a retry attaches it" do
+      with_view("CREATE TABLE t(a)", "CREATE TABLE log(z)", on.call("t")) do |session|
+        file = File.tempname("grant-locked", ".db")
+        with_session(file) do |other|
+          {"CREATE TABLE x(q)", "BEGIN EXCLUSIVE"}.each { |sql| rows_of(other, sql) }
+          expect_raises(Grant::SQLiteEngine::Error, "database is locked") { rows_of(session, "ATTACH '#{file}' AS p") }
+          session.list_of_attached.should be_empty
+          rows_of(other, "ROLLBACK")
+          rows_of(session, "ATTACH '#{file}' AS p")
+          rows_of(session, "SELECT count(*) FROM p.x").should eq([[0_i64] of Grant::SQLiteEngine::Value])
+        end
+      ensure
+        File.delete?(file) if file
+      end
+    end
   end
 
   # The body and WHEN of a TEMP trigger on another database's table follow
@@ -313,6 +415,15 @@ describe "SQLite engine: the table a TEMP trigger is on" do
         ensure
           File.delete?(later) if later
         end
+      end
+    end
+
+    it "looks the name up after a rollback, whatever the other connection does to the cookie" do
+      with_view("CREATE TABLE log(z)", "ATTACH ':memory:' AS aux", "CREATE TABLE aux.t(a)", on.call("t"), "CREATE TABLE main.t(a)") do |session, path|
+        {"BEGIN", "CREATE TABLE zz(q)", "ROLLBACK"}.each { |sql| rows_of(session, sql) }
+        with_session(path) { |other| rows_of(other, "CREATE TABLE zy(q)") }
+        {"INSERT INTO main.t VALUES ('main')", "INSERT INTO aux.t VALUES ('aux')"}.each { |sql| rows_of(session, sql) }
+        rows_of(session, "SELECT * FROM log").should eq([["main"] of Grant::SQLiteEngine::Value])
       end
     end
 

@@ -69,11 +69,7 @@ module Grant::SQLiteEngine::Query
       end
       @session.reset_schema
       # C reads the schema again after each but this one.
-      if action.is_a?(SQL::AddColumn) && database.same?(@session.temp_database)
-        @session.keep_temp_trigger_tables
-      else
-        @session.look_up_temp_trigger_tables
-      end
+      @session.forget_temp_trigger_tables unless action.is_a?(SQL::AddColumn) && database.same?(@session.temp_database)
     end
 
     # renameColumnFunc and the DROP COLUMN schema test also rewrite and
@@ -134,6 +130,7 @@ module Grant::SQLiteEngine::Query
       check_views("")
       refuse_trigger_on_namesake(old_name)
       replacement = SchemaAlteration.quoted(target)
+      rename_in_temp_schema(old_name, target)
       database.rewrite_schema_rows do |record|
         type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
         next unless type.is_a?(String) && name.is_a?(String) && table_name.is_a?(String)
@@ -167,10 +164,44 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # The TEMP triggers that read the table *old_name* of this database, or
+    # fire on it, with the new name. A name without a schema
+    # means this table only where it leads to it.
+    # collar: none, only #rename_table calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def rename_in_temp_schema(old_name : String, target : String) : Nil
+      temp_database = @session.temp_database
+      return if temp_database.nil? || database.same?(temp_database) || temp_database.page_count == 0
+      @bare_name_leads_here = @session.database_led_to(old_name).same?(database)
+      temp_database.rewrite_schema_rows do |record|
+        type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
+        next unless type.is_a?(String) && sql.is_a?(String) && type == "trigger"
+        own = fires_on_this_table?(sql, old_name)
+        new_sql = rename_in(sql, type, old_name, SchemaAlteration.quoted(target), own)
+        [type, name, own ? target : table_name, root, new_sql] of Value unless new_sql == sql
+      end
+    ensure
+      @bare_name_leads_here = true
+    end
+
+    # Whether *old_name* without a schema means this database's table: always
+    # in its own schema, and in the TEMP schema unless another table hides it.
+    @bare_name_leads_here = true
+
+    # Whether the TEMP trigger *sql* is on the table *old_name* of this database.
+    # collar: none, only #rename_in_temp_schema calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def fires_on_this_table?(sql : String, old_name : String) : Bool
+      statement = SQL::Parser.parse_schema(sql).as?(SQL::CreateTrigger) || return false
+      return false unless statement.table.same?(old_name)
+      schema = statement.table_schema
+      schema ? @session.existing_database_named(schema.value).same?(database) : @bare_name_leads_here
+    end
+
     # C refuses to rename a TEMP table while a TEMP trigger is on the table
-    # of that name in another database, with no text after the colon.
+    # of that name in another database, with no text after the colon, unless
+    # PRAGMA writable_schema is on.
     # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def refuse_trigger_on_namesake(table_name : String) : Nil
+      return if @session.writable_schema?
       database.schema.list_of_entries.each do |entry|
         next unless entry.object_type == "trigger" && entry.table_name.compare(table_name, case_insensitive: true) == 0
         next unless (sql = entry.sql) && on_another_database?(sql)
@@ -201,14 +232,16 @@ module Grant::SQLiteEngine::Query
         previous_index = qualified ? index - 3 : index - 1
         previous = previous_index >= 0 ? tokens[previous_index] : nil
         following = tokens[index + 1]?
+        dotted = following.try(&.kind.dot?) || false
         named = case
-                when previous.nil?                then false
-                when previous.kind.table? && own  then type == "table"
-                when previous.kind.exists? && own then type == "table"
-                when previous.kind.references?    then true
-                when previous.kind.on? && own     then type == "index" || type == "trigger"
+                when previous.nil?                                   then false
+                when !(qualified || dotted || @bare_name_leads_here) then false
+                when previous.kind.table? && own                     then type == "table"
+                when previous.kind.exists? && own                    then type == "table"
+                when previous.kind.references?                       then true
+                when previous.kind.on? && own                        then type == "index" || type == "trigger"
                 when type == "trigger" || type == "view"
-                  if following.try(&.kind.dot?)
+                  if dotted
                     reads_table?(tokens, index, old_name)
                   else
                     source_name?(tokens, previous_index)
@@ -233,6 +266,8 @@ module Grant::SQLiteEngine::Query
     private def source_name?(tokens : Array(SourceToken), previous_index : Int32) : Bool
       return false if previous_index < 0
       kind = tokens[previous_index].kind
+      # UPDATE OR IGNORE name
+      return true if previous_index > 1 && tokens[previous_index - 1].kind.or? && tokens[previous_index - 2].kind.update?
       kind.into? || kind.update? || kind.from? || kind.join_keyword? || kind.join? || (kind.comma? && view_from_list?(tokens, previous_index + 1))
     end
 
@@ -245,7 +280,7 @@ module Grant::SQLiteEngine::Query
       (first...last).any? do |position|
         next false unless tokens[position].same_name?(old_name)
         qualified = position > first + 1 && tokens[position - 1].kind.dot?
-        next false if qualified && !names_this_database?(tokens[position - 2])
+        next false unless qualified ? names_this_database?(tokens[position - 2]) : @bare_name_leads_here
         source_name?(tokens, position - (qualified ? 3 : 1))
       end
     end

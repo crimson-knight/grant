@@ -349,11 +349,13 @@ module Grant::SQLiteEngine::Query
 
     # After a rollback of the open transaction or to one of its savepoints:
     # the queries fail when a statement of the transaction wrote a schema
-    # cookie, undone or not.
+    # cookie, undone or not, and C reads the schema again.
     private def abort_open_reads_after_schema_change : Nil
       changed = @database.schema_cookie_written?
       each_secondary_database { |database| changed ||= database.schema_cookie_written? }
-      @list_of_open_reads.each(&.abort_position) if changed
+      return unless changed
+      @list_of_open_reads.each(&.abort_position)
+      forget_temp_trigger_tables
     end
 
     private def forget_schema_cookie_writes : Nil
@@ -532,7 +534,7 @@ module Grant::SQLiteEngine::Query
       run.autocommit = autocommit
       hold = false
       begin
-        result = yield run
+        result = hold_temp_trigger_tables { yield run }
         run.finish_autoincrement
         # RETURNING hands out one row per changed row.
         hold = autocommit && returning && run.changes > 0
@@ -585,6 +587,7 @@ module Grant::SQLiteEngine::Query
         record_changes(0_i64) if counts_changes
         raise error
       end
+      note_schema_cookies
       release_savepoint_everywhere(depth)
       record_changes(run.changes) if counts_changes
       if autocommit
