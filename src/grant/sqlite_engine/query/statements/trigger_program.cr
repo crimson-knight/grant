@@ -166,6 +166,15 @@ module Grant::SQLiteEngine::Query
       compile(session, trigger, target, override)
     end
 
+    # Whether the program of *trigger* compiles: one that names a table or
+    # column the schema no longer has does not.
+    def compiles?(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : Bool
+      program_for(session, trigger, target, override)
+      true
+    rescue SQLError | UnsupportedSQL
+      false
+    end
+
     private def compile(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
       program = TriggerProgram.new(trigger, target)
       # In the list before its body compiles: a body that fires its own
@@ -175,6 +184,10 @@ module Grant::SQLiteEngine::Query
       session.trigger_compilation = self
       begin
         program.compile(session, override)
+      rescue error
+        # Half a program must not run for a later row.
+        @programs.delete({trigger, override})
+        raise error
       ensure
         session.trigger_compilation = saved
       end

@@ -65,6 +65,13 @@ module Grant::SQLiteEngine::Query
     # The views being walked, so a view that reads itself ends.
     @list_of_open_views = [] of String
 
+    # Whether the programs being coded are ones the statement's plan does
+    # not compile before it runs: those a foreign key action, a REPLACE
+    # delete or an upsert's UPDATE fires.
+    @fires_late : Bool = false
+    # Those programs, compiled to learn whether they can be.
+    @late_programs : TriggerProgramCache? = nil
+
     def initialize(@session : Session)
     end
 
@@ -243,7 +250,7 @@ module Grant::SQLiteEngine::Query
     private def replace_delete(table : WriteTable, rule : IndexRule?, fires_programs : Bool) : Nil
       if fires_programs
         @multi_write = true
-        delete_rows(table, ConflictAction::Replace, with_triggers: @session.recursive_triggers?)
+        with_late_programs { delete_rows(table, ConflictAction::Replace, with_triggers: @session.recursive_triggers?) }
         # The recheck, sqlite3UniqueConstraint or sqlite3RowidConstraint with OE_Abort.
         @may_abort = true
       elsif rule || table.without_rowid?
@@ -265,7 +272,7 @@ module Grant::SQLiteEngine::Query
         clause.assignments.try(&.list_of_expressions.each { |value| expression(value) })
         clause.where.try { |where| expression(where) }
       end
-      update_rows(table, ConflictAction::Abort, clause.list_of_positions, nil, one_row: true)
+      with_late_programs { update_rows(table, ConflictAction::Abort, clause.list_of_positions, nil, one_row: true) }
     end
 
     private def not_null_checks(table : WriteTable, override : ConflictAction, changes : UpdateChanges?) : Nil
@@ -330,7 +337,7 @@ module Grant::SQLiteEngine::Query
         kind = on_update ? CheckSiteKind::OnUpdateAction : CheckSiteKind::OnDeleteAction
         next unless @coded.add?({kind, rule.object_id, ConflictAction::Abort})
         @newest_set_null = action == "SET NULL" ? rule : nil
-        action_program(table, child, rule, action, on_update)
+        with_late_programs { action_program(table, child, rule, action, on_update) }
       end
     end
 
@@ -431,6 +438,21 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    private def with_late_programs(& : ->) : Nil
+      saved, @fires_late = @fires_late, true
+      yield
+      @fires_late = saved
+    end
+
+    # C compiles every program before the statement starts and refuses the
+    # statement when one names a table that is gone. Grant finds that out when
+    # a late program fires, and undoes the rows written until then.
+    private def check_late_program(trigger : TriggerDefinition, table : WriteTable, override : ConflictAction) : Nil
+      programs = @late_programs ||= @session.trigger_compilation || TriggerProgramCache.new
+      return if programs.compiles?(@session, trigger, table.trigger_target, override)
+      @multi_write = @may_abort = true
+    end
+
     # codeRowTrigger: the WHEN and the steps of *trigger*, coded once for
     # each conflict policy. Returns the OLD columns the program reads, which
     # is every column when it is reached again before it ends.
@@ -440,6 +462,7 @@ module Grant::SQLiteEngine::Query
         return mask
       end
       @old_masks[key] = EVERY_COLUMN
+      check_late_program(trigger, table, override) if table && @fires_late
       @newest_set_null = nil
       schema = trigger.database.same?(@session.temp_database) ? nil : @session.schema_name_of(trigger.database)
       saved_tables, saved_with_clauses = @list_of_readable_tables, @list_of_with_clauses

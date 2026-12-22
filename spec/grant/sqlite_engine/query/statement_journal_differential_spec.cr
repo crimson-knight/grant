@@ -365,6 +365,46 @@ describe "The statement journal of a write, next to C" do
       "WITH x AS (SELECT abs(1)), y AS (SELECT 1 AS v) UPDATE t SET v = v WHERE EXISTS (SELECT v FROM y)")
   end
 
+  # DROP TABLE leaves the triggers that name the table. C refuses the
+  # statement before it runs; Grant undoes what it wrote when one fires, so
+  # changes() is 0 there and the earlier statement's in C.
+  describe "a trigger that names a dropped table" do
+    gone = Scenario::PARENTS + ["CREATE TABLE c (x INTEGER PRIMARY KEY, y REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+                                "INSERT INTO c VALUES (1, 3)", "CREATE TABLE gone (a)"]
+    upsert = "INSERT INTO p VALUES (7, 1), (3, 2) ON CONFLICT (id) DO UPDATE SET v = 5"
+    {
+      "a DELETE whose CASCADE fires it"             => {"AFTER DELETE ON c", "DELETE FROM p"},
+      "an UPDATE whose CASCADE fires it"            => {"AFTER UPDATE ON c", "UPDATE p SET id = id + 10"},
+      "an INSERT OR REPLACE whose CASCADE fires it" => {"BEFORE DELETE ON c", "INSERT OR REPLACE INTO p VALUES (7, 1), (3, 2)"},
+      "an upsert whose UPDATE fires it"             => {"AFTER UPDATE ON p", upsert},
+      "an INSERT"                                   => {"AFTER INSERT ON p", "INSERT INTO p VALUES (7, 1), (8, 2)"},
+      "a DELETE"                                    => {"AFTER DELETE ON p", "DELETE FROM p WHERE id < 3"},
+      "an UPDATE"                                   => {"AFTER UPDATE ON p", "UPDATE p SET v = v + 1"},
+    }.each do |name, (event, statement)|
+      ["INSERT INTO gone VALUES (1);", "DELETE FROM gone;"].each do |step|
+        Scenario.check("keeps no row of #{name}, with #{step}",
+          gone + ["CREATE TRIGGER r #{event} BEGIN #{step} END", "DROP TABLE gone"], statement, compares_counts: false)
+      end
+    end
+    Scenario.check("runs once the table is back", gone + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (old.x); END",
+                                                          "DROP TABLE gone", "CREATE TABLE gone (a, b DEFAULT 1)", "DROP TABLE gone", "CREATE TABLE gone (z)"],
+      "DELETE FROM p")
+  end
+
+  # FAIL keeps the rows written before the failure, whether or not the
+  # statement has a journal. Each of these has one only in Grant.
+  describe "FAIL in a statement with an extra journal" do
+    extra = "SELECT EXISTS (SELECT abs(new.id));"
+    unique = ["CREATE TABLE u (a UNIQUE)", "INSERT INTO u VALUES ('x')"]
+    Scenario.check("keeps the rows of UPDATE OR FAIL",
+      Scenario::T_ROWS + ["CREATE UNIQUE INDEX t_v ON t (v)", "CREATE TRIGGER r AFTER UPDATE ON t BEGIN #{extra} END"],
+      "UPDATE OR FAIL t SET v = CASE id WHEN 3 THEN 11 ELSE v + 1 END")
+    Scenario.check_trigger("keeps the rows before RAISE(FAIL)", "#{extra} SELECT RAISE(FAIL, 'stop') WHERE new.id = 3;", "UPDATE t SET v = v")
+    Scenario.check("keeps the rows of INSERT OR FAIL",
+      Scenario::T_ROWS + unique + ["CREATE TRIGGER r AFTER INSERT ON u BEGIN #{extra.gsub("new.id", "new.a")} END"],
+      "INSERT OR FAIL INTO u SELECT v FROM t")
+  end
+
   describe "a call C codes without mayAbort" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",

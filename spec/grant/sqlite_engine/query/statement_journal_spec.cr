@@ -330,6 +330,29 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
   end
 end
 
+describe Grant::SQLiteEngine::Query::TriggerProgramCache do
+  describe "#compiles?" do
+    it "is true for a program whose tables are there" do
+      compiles_gone_trigger?([] of String).should eq([true, true])
+    end
+
+    context "at the boundary: the table is dropped and created again" do
+      it "is true" do
+        compiles_gone_trigger?(["DROP TABLE gone", "CREATE TABLE gone (z)"]).should eq([true, true])
+      end
+    end
+
+    context "just past the boundary: the table or its column is gone" do
+      it "is false, asked once or twice" do
+        dropped = compiles_gone_trigger?(["DROP TABLE gone"])
+        dropped.should eq([false, false])
+        dropped.first.should_not be_true
+        compiles_gone_trigger?(["DROP TABLE gone", "CREATE TABLE gone (z, y)"]).should eq([false, false])
+      end
+    end
+  end
+end
+
 describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
   describe ".referencing" do
     it "lists the child tables whose keys name the table, the newest first" do
@@ -520,6 +543,19 @@ private def rows_after_failures(settings : Array(String)) : Array(Int64)
       session.prepare("ROLLBACK").step
       count
     end
+  end
+end
+
+# What one cache answers, asked twice, about a trigger of `plain` that writes
+# `gone`, after *changes* to the schema.
+private def compiles_gone_trigger?(changes : Array(String)) : Array(Bool)
+  Fixture.with_session do |session|
+    setup = ["CREATE TABLE gone (a)", "CREATE TRIGGER r AFTER DELETE ON plain BEGIN INSERT INTO gone VALUES (1); END"]
+    (setup + changes).each { |statement| session.prepare(statement).step }
+    table = session.write_table("plain") || raise "missing plain"
+    trigger = table.list_of_triggers(session).first
+    cache = Fixture::Query::TriggerProgramCache.new
+    Array.new(2) { cache.compiles?(session, trigger, table.trigger_target, Fixture::Query::ConflictAction::Default) }
   end
 end
 
