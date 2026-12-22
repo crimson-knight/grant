@@ -9,8 +9,8 @@ require "./replace_differential"
 # Every key is drawn from a small range, so most rows conflict.
 #
 # Left out, because C and the engine differ there by design or in another
-# issue: `excluded.x IN (SELECT column)` and a VIRTUAL column beside a REAL
-# one (#390, both in upsert_excluded_differential_spec.cr), and the message of
+# issue: `excluded.x IN (SELECT column)`, a VIRTUAL column beside a REAL one
+# and a DEFAULT its column's affinity converts (#390, all in upsert_excluded_differential_spec.cr), and the message of
 # a STRICT type error under a BEFORE INSERT trigger.
 class UpsertWorkload
   # How the table holds its key.
@@ -55,8 +55,9 @@ class UpsertWorkload
           in .without_rowid?, .two_column_key?
             "id #{type("INTEGER")}"
           end
-    columns = [key, "a #{type("INTEGER")} UNIQUE", "b #{type("TEXT")}#{[" COLLATE NOCASE", ""].sample(@random)}#{["", " DEFAULT 7"].sample(@random)}",
-               "d #{type("REAL")}#{["", " DEFAULT 4"].sample(@random)}", "o#{@is_strict ? " ANY" : ""}"]
+    d_type = type("REAL")
+    columns = [key, "a #{type("INTEGER")} UNIQUE", "b #{type("TEXT")}#{[" COLLATE NOCASE", ""].sample(@random)}#{["", " DEFAULT 'q'"].sample(@random)}",
+               "d #{d_type}#{d_type == "TEXT" ? "" : ["", " DEFAULT 4.5"].sample(@random)}", "o#{@is_strict ? " ANY" : ""}"]
     if generated = @generated
       expression = ["id + 100", "b || 'g'", "d"].sample(@random)
       columns.insert(@random.rand(1..columns.size), "g #{type("REAL")} AS (#{expression}) #{generated}")

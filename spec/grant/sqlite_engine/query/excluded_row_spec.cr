@@ -137,3 +137,15 @@ describe Grant::SQLiteEngine::Query::Compiler::CorePlan do
     end
   end
 end
+
+describe "SQLite engine: a REPLACE of the rowid" do
+  it "computes index keys from converted values before it deletes the row" do
+    session = session_with("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)", "CREATE INDEX t_abs ON t(abs(b))",
+      "INSERT INTO t VALUES (1, 5)", "BEGIN")
+    expect_raises(Grant::SQLiteEngine::SQLError, "integer overflow") do
+      rows(session, "INSERT OR REPLACE INTO t VALUES (1, '-9223372036854775808')")
+    end
+    rows(session, "COMMIT")
+    rows(session, "SELECT * FROM t").should eq([[1_i64, 5_i64]])
+  end
+end

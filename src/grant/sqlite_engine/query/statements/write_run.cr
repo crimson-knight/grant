@@ -274,8 +274,10 @@ module Grant::SQLiteEngine::Query
       return {InsertResult::Ignored, rowid, row, false} unless not_null_holds?(table, rowid, row, override, updated)
       # sqlite3TableAffinity runs before the first CHECK or index, so without
       # a CHECK a rowid conflict comes first: a STRICT table reports it before
-      # a value of the wrong type, and `excluded` holds the values as given.
-      types_checked_after_rowid = table.list_of_checks.empty?
+      # a value of the wrong type, and the `excluded` of a DO UPDATE for the
+      # rowid holds the values as given.
+      types_checked_after_rowid = table.list_of_checks.empty? &&
+                                  (table.definition.strict? || (upsert.try(&.clause_for_rowid).try(&.do_update?) || false))
       apply_column_types(table, rowid, row) unless types_checked_after_rowid
       return {InsertResult::Ignored, rowid, row, false} unless checks_hold?(table, rowid, row, override, updated)
       unique_override = override

@@ -148,6 +148,13 @@ describe "SQLite engine: excluded in DO UPDATE" do
           "INSERT INTO t(a, r, c) VALUES (8, 7, 1) ON CONFLICT(c) DO UPDATE SET o = excluded.r",
         ], "SELECT typeof(o) FROM t").should eq({"integer", "real"})
       end
+
+      it "gives each row the DEFAULT as declared, where C keeps the one an earlier row converted" do
+        both_values([
+          "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT DEFAULT 7, c UNIQUE, o)", "INSERT INTO t(a, c) VALUES (3, 1)",
+          "INSERT INTO t(a, c) VALUES (8, 2), (3, 3) ON CONFLICT(a) DO UPDATE SET o = excluded.b",
+        ], "SELECT typeof(o) FROM t WHERE a = 3").should eq({"text", "integer"})
+      end
     end
 
     it "matches C on 300 generated workloads" do
