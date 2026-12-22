@@ -29,6 +29,16 @@ elif [ "$1" = restore ]; then
       while read -r line; do case "$line" in FILE*) c=$("$C_SHELL" "${line#FILE }" 'PRAGMA integrity_check' 2>&1 | tr '\n' ';'); [ "$c" = "ok;" ] || echo "   C says: $c";; *) echo "   $line";; esac; done < out/r.txt
     done
   done
+elif [ "$1" = releases ]; then
+  for v in v0.32.2 v0.32.1 v0.32.0 v0.31.3 v0.31.2 v0.31.1 v0.31.0 v0.30.0 v0.29.0 v0.28.2 v0.28.1 v0.28.0 v0.27.0; do
+    S=$WORK/src-$v; git worktree add -q --detach "$S" $v; for n in restore restore2 restore3; do cp "$H/$n.cr" "$S/$n.cr"; done
+    (cd "$S" && { $SHARDS install --frozen --skip-postinstall --skip-executables || $SHARDS install --skip-postinstall --skip-executables; }) >"out/build-$v.txt" 2>&1
+    for n in restore restore2 restore3; do
+      [ $n = restore3 ] && [ $v != v0.32.2 ] && continue
+      (cd "$S" && "$CRYSTAL" build $n.cr -o "$WORK/bin-$n-$v") >"out/build-$v-$n.txt" 2>&1 || { echo "BUILD FAILED $v $n"; tail -8 "out/build-$v-$n.txt"; continue; }
+      for mode in delete wal; do echo "=restore $v/$n $mode"; "$WORK/bin-$n-$v" x $mode 2>&1 | grep -v '^FILE' | cut -c1-230 | sed 's/^/   /'; done
+    done
+  done
 elif [ "$1" = old ]; then
   for v in v0.27.0 v0.28.0 v0.28.1 v0.28.2 v0.29.0 v0.30.0 v0.31.0 v0.31.1 v0.31.2 v0.31.3 v0.32.0 v0.32.1 v0.32.2; do git worktree add -q --detach "$WORK/src-$v" $v && build $v "$WORK/src-$v"; done
   python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt; python3 "$H/json538.py" "${programs[@]}" 2>&1 | tee out/json538.txt
