@@ -80,7 +80,7 @@ module LockWaitProcesses
 
   # Yields the paths of *count* new databases in *journal_mode*, each with 5,000
   # rows whose text has an index, then removes their files.
-  def self.with_indexed_text(journal_mode : String, count : Int32, & : Array(String) ->) : Nil
+  def self.with_indexed_text(journal_mode : String, count : UInt8, & : Array(String) ->) : Nil
     directory = File.tempname("grant_attached_checks")
     Dir.mkdir(directory)
     list_of_paths = Array.new(count) { |number| File.join(directory, "#{number}.db") }
@@ -168,7 +168,7 @@ describe "Grant::SQLiteEngine lock waits between processes" do
   # The check reads many pages of a file another process writes, so it needs one
   # state of the whole file: a lock or a snapshot from its first page to its last.
   {"DELETE", "WAL"}.each do |journal_mode|
-    {1 => ["PRAGMA integrity_check", "PRAGMA file0.integrity_check", "PRAGMA quick_check"], 2 => ["PRAGMA integrity_check", "PRAGMA file1.quick_check"]}.each do |files, list_of_checks|
+    {1_u8 => ["PRAGMA integrity_check", "PRAGMA file0.integrity_check", "PRAGMA quick_check"], 2_u8 => ["PRAGMA integrity_check", "PRAGMA file1.quick_check"]}.each do |files, list_of_checks|
       it "finds #{files} attached #{files == 1 ? "file" : "files"} sound while other processes write in #{journal_mode} mode, and lets them write afterward" do
         LockWaitProcesses::LIST_OF_ENGINES.each do |engine|
           LockWaitProcesses.with_indexed_text(journal_mode, files) do |list_of_paths|

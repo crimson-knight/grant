@@ -296,11 +296,11 @@ describe "PRAGMA integrity_check and quick_check against C SQLite 3.51.0 (#384)"
 
   # A number is the most faults to report; anything else names one table.
   describe "the argument" do
-    faults = ->(count : Int32) { [["NULL value in t.a"] * count] * 2 }
+    faults = ->(count : UInt8) { [["NULL value in t.a"] * count] * 2 }
     damaged = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a)", "CREATE TABLE u(a)", "CREATE VIEW v AS SELECT 1", "INSERT INTO t VALUES (1, NULL), (2, NULL), (3, NULL)", "INSERT INTO u VALUES (1)"] +
               IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(id INTEGER PRIMARY KEY, a NOT NULL)")
     ask = ->(argument : String) { ["PRAGMA integrity_check(#{argument})", "PRAGMA quick_check = #{argument}"] }
-    {"1" => 1, "2" => 2, "3" => 3, "4" => 3, "0" => 3, "-0" => 3, "-1" => 1, "-2" => 2, "+2" => 2, "1.5" => 1, "0x2" => 2, "2147483647" => 3, "t" => 3, "T" => 3, "'t'" => 3}.each do |argument, count|
+    {"1" => 1_u8, "2" => 2_u8, "3" => 3_u8, "4" => 3_u8, "0" => 3_u8, "-0" => 3_u8, "-1" => 1_u8, "-2" => 2_u8, "+2" => 2_u8, "1.5" => 1_u8, "0x2" => 2_u8, "2147483647" => 3_u8, "t" => 3_u8, "T" => 3_u8, "'t'" => 3_u8}.each do |argument, count|
       IntegrityCheckDifferential.check_connection("#{argument} gives #{count} of 3 faults", damaged, faults.call(count), queries: ask.call(argument))
     end
     {"u", "v", "sqlite_schema"}.each do |name|

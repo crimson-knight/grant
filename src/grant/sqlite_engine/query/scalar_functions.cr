@@ -401,6 +401,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only the function call char() reaches it; its bytes are as before
     def self.char(arguments : Array(Value)) : Value
       io = IO::Memory.new
       arguments.each do |argument|
@@ -413,6 +414,7 @@ module Grant::SQLiteEngine::Query
 
     # The UTF-8 bytes of *point*, as sqlite3AppendOneUtf8Character writes
     # them: a surrogate or a point past U+10FFFF gets its bytes too.
+    # collar: none, only .char and .unistr call it; unistr_spec.cr covers it through .unistr
     private def self.write_character(io : IO, point : UInt32) : Nil
       if point < 0x80
         io.write_byte(point.to_u8)
@@ -433,6 +435,7 @@ module Grant::SQLiteEngine::Query
 
     # unistr(X): the text with each escape (`\\XXXX`, `\\uXXXX`, `\\+XXXXXX`,
     # `\\UXXXXXXXX`, `\\\\`) replaced by its character (unistrFunc).
+    # collar: none, only the function call unistr() reaches it; unistr_spec.cr covers it, and integrity_check_differential_spec.cr beside C
     def self.unistr(argument : Value) : Value
       source = text(argument)
       return unless source
@@ -454,22 +457,23 @@ module Grant::SQLiteEngine::Query
           next
         end
         start, count = case kind
-                       when 'u' then {found + 2, 4}
-                       when '+' then {found + 2, 6}
-                       when 'U' then {found + 2, 8}
-                       else          {found + 1, 4}
+                       when 'u' then {found + 2, 4_u8}
+                       when '+' then {found + 2, 6_u8}
+                       when 'U' then {found + 2, 8_u8}
+                       else          {found + 1, 4_u8}
                        end
-        write_character(io, escaped_point(bytes, start, count))
+        write_character(io, escaped_point(bytes[Math.min(start, bytes.size)..], count))
         offset = start + count
       end
       String.new(io.to_slice)
     end
 
-    # The number *count* hexadecimal digits from *start* spell (isNHex).
-    private def self.escaped_point(bytes : Bytes, start : Int32, count : Int32) : UInt32
+    # The number the first *count* hexadecimal digits of *digits* spell (isNHex).
+    # collar: none, only .unistr calls it; unistr_spec.cr covers it through .unistr
+    private def self.escaped_point(digits : Bytes, count : UInt8) : UInt32
       point = 0_u32
       count.times do |index|
-        digit = bytes[start + index]?.try(&.unsafe_chr.to_i?(16))
+        digit = digits[index]?.try(&.unsafe_chr.to_i?(16))
         raise SQLError.new("invalid Unicode escape") unless digit
         point = (point << 4) | digit
       end
