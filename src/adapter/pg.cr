@@ -184,13 +184,6 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
     value ? "TRUE" : "FALSE"
   end
 
-  # The server accepts 65,535 parameters, but crystal-pg writes the Bind
-  # message's parameter count as a signed 16-bit integer and raises halfway
-  # through the message above 32,767, which leaves the connection unusable.
-  def bulk_bind_limit : Int32
-    32_767
-  end
-
   # Reads the key columns of a plain unique index. Partial and expression
   # indexes cannot be named by `ON CONFLICT (columns)`, so they raise.
   def unique_index_columns(table_name : String, index_name : String) : Array(String)?

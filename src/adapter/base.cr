@@ -728,7 +728,9 @@ abstract class Grant::Adapter::Base
   # ---------------------------------------------------------------------------
 
   # The most bind parameters one statement may carry. Bulk writes split their
-  # rows into chunks that stay under this cap.
+  # rows into chunks that stay under this cap. PostgreSQL's Bind message and
+  # MySQL's prepare response both count parameters in an unsigned 16-bit
+  # integer; SQLite's cap is lower.
   def bulk_bind_limit : Int32
     65_535
   end

@@ -12,8 +12,6 @@ describe "bulk chunking" do
     adapter.bulk_chunk_rows(2).should eq(adapter.bulk_bind_limit // 2)
     expected = if adapter.sqlite?
                  32_766
-               elsif adapter.postgres?
-                 32_767 # crystal-pg's signed 16-bit Bind count
                else
                  65_535
                end
