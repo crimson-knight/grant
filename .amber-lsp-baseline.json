@@ -1182,7 +1182,7 @@
     },
     "src/grant/sqlite_engine/query/compiler.cr": {
       "library/public-method-has-spec": 2,
-      "library/unchecked-cast": 2
+      "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/condition_logic.cr": {
       "library/public-method-has-spec": 5
