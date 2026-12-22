@@ -1165,7 +1165,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/access_planner.cr": {
-      "library/public-method-has-spec": 7,
+      "library/public-method-has-spec": 6,
       "library/unchecked-cast": 4
     },
     "src/grant/sqlite_engine/query/aggregate_functions.cr": {
@@ -1249,7 +1249,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/prepared_query.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/producers.cr": {
       "library/public-method-has-spec": 14,

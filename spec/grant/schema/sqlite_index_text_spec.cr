@@ -66,6 +66,23 @@ module SqliteIndexText
     name
   end
 
+  # Makes an index with Grant's default name on a table with the column *name*,
+  # renames that column and checks that the index is the same on the new name.
+  # Grant writes such an index again itself; one with another name is SQLite's
+  # to change. Returns its condition.
+  def self.renamed_condition(name : String, columns : Array(String), order : Hash(Symbol, Symbol), where : String?) : String?
+    reset
+    SchemaFixture.exec %(CREATE TABLE #{TABLE}(id INTEGER PRIMARY KEY, city TEXT, "#{name}" TEXT))
+    default_name = Grant::Schema::Naming.index_name(TABLE, columns.map(&.partition(' ').first))
+    statements.add_index(TABLE, columns, name: default_name, order: order, where: where)
+    before = indexes(TABLE).first
+    keys = before[3].map { |column| {column[0] == name ? "fresh" : column[0], column[1], column[2]} }
+    statements.rename_column(TABLE, name, "fresh")
+    indexes(TABLE).should eq([{Grant::Schema::Naming.index_name(TABLE, keys.compact_map(&.first)), before[1], before[2], keys}])
+    stored = adapter.open(&.scalar("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = '#{TABLE}'")).to_s
+    Grant::Schema::SqliteStoredSql.index_parts(stored).where
+  end
+
   # Every index of *table*: name, unique, partial, and the rows of
   # pragma_index_xinfo.
   def self.indexes(table : String) : Array({String, Int64, Int64, Array({String?, Int64, String?})})
@@ -205,6 +222,48 @@ if CURRENT_ADAPTER == "sqlite"
       SqliteIndexText.adapter.open(&.scalar("SELECT count(*) FROM #{SqliteIndexText::TABLE}")).should eq(2)
     end
 
+    it "renames a column named like a word its index uses" do
+      statements = SqliteIndexText.statements
+      # NULL is always the value. TRUE and FALSE are the column when the table
+      # has one of that name, as C's own RENAME COLUMN shows.
+      {
+        {"where", ["where"], {} of Symbol => Symbol, "city <> 'x'", "city <> 'x'"},
+        {"is", ["is"], {} of Symbol => Symbol, "city IS NOT NULL", "city IS NOT NULL"},
+        {"not", ["not", "city"], {} of Symbol => Symbol, "city IS NOT NULL", "city IS NOT NULL"},
+        {"null", ["null"], {} of Symbol => Symbol, "city IS NOT NULL", "city IS NOT NULL"},
+        {"null", ["null", "city"], {} of Symbol => Symbol, "city IS NULL OR city NOT IN ('x', NULL)", "city IS NULL OR city NOT IN ('x', NULL)"},
+        {"true", ["true"], {} of Symbol => Symbol, "city IS NOT TRUE", "city IS NOT \"fresh\""},
+        {"false", ["false"], {} of Symbol => Symbol, "city = false", "city = \"fresh\""},
+        {"current_date", ["current_date"], {} of Symbol => Symbol, "city <> 'current_date'", "city <> 'current_date'"},
+        {"and", ["and"], {} of Symbol => Symbol, "city > 'a' AND id > 0", "city > 'a' AND id > 0"},
+        {"or", ["or"], {} of Symbol => Symbol, "city > 'a' OR id > 0", "city > 'a' OR id > 0"},
+        {"between", ["between"], {} of Symbol => Symbol, "id BETWEEN 1 AND 9", "id BETWEEN 1 AND 9"},
+        {"when", ["when"], {} of Symbol => Symbol, "CASE WHEN id THEN 1 END", "CASE WHEN id THEN 1 END"},
+        {"collate", ["collate COLLATE NOCASE"], {} of Symbol => Symbol, nil, nil},
+      }.each do |name, columns, order, where, where_after|
+        SqliteIndexText.renamed_condition(name, columns, order, where).should eq(where_after)
+      end
+    ensure
+      SqliteIndexText.create
+    end
+
+    # On Grant's engine, ALTER TABLE ... RENAME COLUMN itself still changes the
+    # DESC and the collation in the index too, and fails (#450).
+    {
+      {"desc", ["city", "desc"], {:city => :desc}},
+      {"nocase", ["nocase COLLATE NOCASE", "city"], {} of Symbol => Symbol},
+    }.each do |name, columns, order|
+      if GRANT_SQLITE_ENGINE == :grant
+        pending "renames a column named #{name} beside that word"
+      else
+        it "renames a column named #{name} beside that word" do
+          SqliteIndexText.renamed_condition(name, columns, order, nil).should be_nil
+        ensure
+          SqliteIndexText.create
+        end
+      end
+    end
+
     it "takes a name that differs only in case, and the name it has" do
       SqliteIndexText.create_index("email DESC, city)", "ixt_name")
       statements = SqliteIndexText.statements
@@ -333,6 +392,70 @@ describe Grant::Schema::SqliteStoredSql do
       stored.rename_index_column(%(CREATE INDEX a ON a(A, lower("a"), 'a' COLLATE NOCASE, [a] COLLATE a DESC, a(b), a || 'a' /* a */, CAST(b AS a)) WHERE a.a <> 'a' AND b LIKE a), "a", "c d").should eq(
         %(CREATE INDEX a ON a("c d", lower("c d"), "c d" COLLATE NOCASE, "c d" COLLATE a DESC, a(b), "c d" || 'a' /* a */, CAST(b AS a)) WHERE a."c d" <> 'a' AND b LIKE "c d"))
       stored.rename_index_column("CREATE INDEX i ON t(b LIKE 'x')", "like", "c").should eq("CREATE INDEX i ON t(b LIKE 'x')")
+    end
+
+    # What C's own RENAME COLUMN changes in each.
+    it "tells a column named like a word of SQL from the word" do
+      [
+        {"desc", "(kind, desc DESC, desc)", "(kind, # DESC, #)"},
+        {"desc", "(kind DESC, desc COLLATE NOCASE DESC)", "(kind DESC, # COLLATE NOCASE DESC)"},
+        {"asc", "(asc, kind ASC) WHERE asc > 1", "(#, kind ASC) WHERE # > 1"},
+        {"where", %{("where") WHERE "where" > 0}, "(#) WHERE # > 0"},
+        {"is", %{("is") WHERE z IS NOT NULL}, "(#) WHERE z IS NOT NULL"},
+        {"not", %{("not") WHERE z IS NOT NULL AND NOT "not"}, "(#) WHERE z IS NOT NULL AND NOT #"},
+        {"null", %{("null") WHERE z IS NOT NULL}, "(#) WHERE z IS NOT NULL"},
+        {"collate", %{("collate" COLLATE NOCASE, z COLLATE NOCASE)}, "(# COLLATE NOCASE, z COLLATE NOCASE)"},
+        {"nocase", "(nocase COLLATE nocase, z COLLATE nocase)", "(# COLLATE nocase, z COLLATE nocase)"},
+        {"like", "(like LIKE 'like', z NOT LIKE like)", "(# LIKE 'like', z NOT LIKE #)"},
+        {"glob", "(glob GLOB glob)", "(# GLOB #)"},
+        {"end", "(CASE end WHEN 1 THEN end ELSE z END)", "(CASE # WHEN 1 THEN # ELSE z END)"},
+        {"case", %{(CASE "case" WHEN 1 THEN 2 END)}, "(CASE # WHEN 1 THEN 2 END)"},
+        {"lower", "(lower(lower), z) WHERE lower /* lower */ <> 'lower'", "(lower(#), z) WHERE # /* lower */ <> 'lower'"},
+        {"text", "(CAST(text AS text)) WHERE t.text > 0", "(CAST(# AS text)) WHERE t.# > 0"},
+        {"as", %{(CAST("as" AS integer), "as")}, "(CAST(# AS integer), #)"},
+        {"between", %{("between") WHERE "between" BETWEEN 1 AND "between"}, "(#) WHERE # BETWEEN 1 AND #"},
+        {"in", %{("in") WHERE "in" IN (1, 2) AND z ISNULL}, "(#) WHERE # IN (1, 2) AND z ISNULL"},
+        {"null", "(kind) WHERE kind IS NOT NULL AND kind NOT IN (1, NULL)", "(kind) WHERE kind IS NOT NULL AND kind NOT IN (1, NULL)"},
+        {"true", "(true) WHERE kind IS TRUE AND kind IN (true, 2)", "(#) WHERE kind IS # AND kind IN (#, 2)"},
+        {"false", "(kind) WHERE kind IS NOT false AND NOT false", "(kind) WHERE kind IS NOT # AND NOT #"},
+        {"current_date", %{(kind) WHERE kind <> "current_date"}, "(kind) WHERE kind <> #"},
+        {"and", %{("and") WHERE kind > 0 AND "and" > 1}, "(#) WHERE kind > 0 AND # > 1"},
+        {"or", %{("or") WHERE kind > 0 OR "or" > 1}, "(#) WHERE kind > 0 OR # > 1"},
+        {"when", %{(CASE WHEN kind THEN "when" END) WHERE kind}, "(CASE WHEN kind THEN # END) WHERE kind"},
+      ].each do |column, before, after|
+        stored.rename_index_column("CREATE INDEX i ON t#{before}", column, "n").should eq("CREATE INDEX i ON t#{after.gsub('#', "\"n\"")}")
+      end
+    end
+  end
+
+  # Grant's parser stops at a nesting that C's goes past, so a text may be
+  # one Grant cannot read.
+  describe ".rename_index_column of a text nested as deep as Grant reads" do
+    nested = ->(name : String, depth : Int32) { "CREATE INDEX i ON t(b) WHERE #{"(" * depth}#{name} > 0#{")" * depth}" }
+    # The condition itself and the 0 count as one level each.
+    deepest = Grant::SQLiteEngine::SQL::Limits::MAX_PARSER_NESTING - 2
+
+    it "changes the column inside a few parentheses" do
+      stored.rename_index_column(nested.call("a", 3), "a", "n").should eq(nested.call("\"n\"", 3))
+    end
+
+    context "at the boundary: the deepest nesting" do
+      it "changes the column" do
+        stored.rename_index_column(nested.call("a", deepest), "a", "n").should eq(nested.call("\"n\"", deepest))
+      end
+    end
+
+    context "just past the boundary: one deeper" do
+      it "leaves a text without the name as it is, and refuses one with it, quoted or not" do
+        text = nested.call("a", deepest + 1)
+        stored.rename_index_column(text, "c", "n").should eq(text)
+        stored.rename_index_table(text, "t", "u").should eq(text.sub("ON t(", "ON \"u\"("))
+        ["A", "\"a\"", "'a'"].each do |name|
+          expect_raises(Grant::Schema::InvalidDefinition, "Cannot read the index 'i', which may use 'a': Expression tree is too large") do
+            stored.rename_index_column(nested.call(name, deepest + 1), "a", "n")
+          end
+        end
+      end
     end
   end
 

@@ -1,6 +1,7 @@
-# The tokenizer of CREATE statements. It depends on nothing else of the
-# engine, so the C library path loads it without compiling Grant's engine.
+# The tokenizer of CREATE statements and the parser. They depend on nothing
+# else of the engine, so the C library path loads them without the engine.
 require "../sqlite_engine/create_statement"
+require "../sqlite_engine/sql"
 require "./index_definition"
 
 module Grant::Schema
@@ -71,23 +72,18 @@ module Grant::Schema
       "#{create_sql.byte_slice(0, name.start)}#{quoted_name}#{create_sql.byte_slice(last.finish)}"
     end
 
-    # Words that SQLite takes as an operator or as the end of a CASE where a
-    # column of that name stands without quotes in an expression.
-    OPERATORS = %w[LIKE GLOB MATCH REGEXP END CAST]
-
     # *create_sql*, a CREATE INDEX, as it reads once the column *old* of its
     # table is named *new*. The name in a text, in a comment or as the name of
     # something else stays.
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
     def self.rename_index_column(create_sql : ::String, old : ::String, new : ::String) : ::String
-      tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
-      open = tokens.index { |token| token.text == "(" } || return create_sql
-      found = column_words(tokens[(open + 1)..], old)
+      index = parsed_index(create_sql, old) || return create_sql
+      found = references(index).map(&.column).select(&.same?(old)).compact_map { |name| place(name) }
       # A text that is a whole entry is the column's name to SQLite.
       index_parts(create_sql).terms.each do |term|
         words = unwrap(term.tokens)
         words = unwrap(words[0...-2]) if words.size >= 3 && words[-2].keyword?("COLLATE")
-        found << words.first if words.size == 1 && words.first.text.starts_with?('\'') && same_name?(words.first, old)
+        found << {words.first.start, words.first.finish} if words.size == 1 && words.first.text.starts_with?('\'') && same_name?(words.first, old)
       end
       replace(create_sql, found, quote_name(new))
     end
@@ -98,46 +94,61 @@ module Grant::Schema
     def self.rename_index_table(create_sql : ::String, old : ::String, new : ::String) : ::String
       tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
       open = tokens.index { |token| token.text == "(" } || return create_sql
-      found = [tokens[open - 1]]
-      tokens.each_with_index do |token, position|
-        found << token if position > open && tokens[position + 1]?.try(&.text.==(".")) && !token.text.starts_with?('\'') && same_name?(token, old)
+      found = [{tokens[open - 1].start, tokens[open - 1].finish}]
+      if index = parsed_index(create_sql, old)
+        found.concat(references(index).compact_map(&.table).select(&.same?(old)).compact_map { |name| place(name) })
       end
       replace(create_sql, found, quote_name(new))
     end
 
-    # The tokens of an expression, or of a list of them, that name the column
-    # *name*.
+    # The parsed *create_sql* of *owner*, such as `the index 'i'`. Grant's
+    # parser may refuse text that the C library takes (parentheses nested over
+    # 1,000 deep). Then it is nil when *name* appears nowhere in *part*, so
+    # nothing there can mean it; otherwise it raises `InvalidDefinition`.
+    # collar: none, .rename_index_column reaches it; sqlite_index_text_spec.cr covers both there
+    def self.parsed(create_sql : ::String, name : ::String, part : ::String, owner : ::String) : Grant::SQLiteEngine::SQL::Statement?
+      Grant::SQLiteEngine::SQL::Parser.parse_schema(create_sql)
+    rescue error : Grant::SQLiteEngine::Error
+      return unless without_quotes(part).includes?(without_quotes(name))
+      raise InvalidDefinition.new("Cannot read #{owner}, which may use '#{name}': #{error.message}")
+    end
+
+    private def self.parsed_index(create_sql : ::String, name : ::String) : Grant::SQLiteEngine::SQL::CreateIndex?
+      owner = "the index '#{Grant::SQLiteEngine::CreateStatement.index(create_sql).object_name}'"
+      parsed(create_sql, name, create_sql.partition('(').last, owner).as?(Grant::SQLiteEngine::SQL::CreateIndex)
+    end
+
+    private def self.without_quotes(text : ::String) : ::String
+      text.delete("\"'`[]").downcase
+    end
+
+    # Every column the entries and the condition of *index* name.
     # collar: none, .rename_index_column reaches it; sqlite_index_text_spec.cr covers it there
-    private def self.column_words(tokens : Array(Token), name : ::String) : Array(Token)
-      found = [] of Token
-      depth = 0
-      type_depth = nil.as(Int32?)
-      tokens.each_with_index do |token, position|
-        depth += 1 if token.text == "("
-        depth -= 1 if token.text == ")"
-        # The type of a CAST runs from AS to the parenthesis that closes it.
-        type_depth = nil if type_depth && depth < type_depth
-        type_depth = depth if token.keyword?("AS")
-        next if type_depth || token.text.starts_with?('\'') || !same_name?(token, name)
-        next if tokens[position + 1]?.try(&.text.in?("(", ".")) || OPERATORS.any? { |word| token.keyword?(word) }
-        next if position > 0 && tokens[position - 1].keyword?("COLLATE")
-        found << token
-      end
+    private def self.references(index : Grant::SQLiteEngine::SQL::CreateIndex) : Array(Grant::SQLiteEngine::SQL::ColumnReference)
+      found = index.columns.flat_map(&.expression.column_references)
+      index.where.try { |where| found.concat(where.column_references) }
       found
+    end
+
+    # Where *name* starts and ends in the statement, in bytes.
+    private def self.place(name : Grant::SQLiteEngine::SQL::Name) : {Int32, Int32}?
+      name.start.try { |start| {start.to_i, start.to_i + name.text.bytesize} }
     end
 
     private def self.same_name?(token : Token, name : ::String) : Bool
       unquote(token.text).compare(name, case_insensitive: true) == 0
     end
 
-    private def self.replace(sql : ::String, tokens : Array(Token), text : ::String) : ::String
-      finish = 0
+    # *sql* with *text* at each of *places*, a start and an end in bytes.
+    # collar: none, .rename_index_column reaches it; sqlite_index_text_spec.cr covers it there
+    private def self.replace(sql : ::String, places : Array({Int32, Int32}), text : ::String) : ::String
+      done = 0
       String.build do |io|
-        tokens.sort_by(&.start).each do |token|
-          io << sql.byte_slice(finish, token.start - finish) << text
-          finish = token.finish
+        places.uniq.sort.each do |start, finish|
+          io << sql.byte_slice(done, start - done) << text
+          done = finish
         end
-        io << sql.byte_slice(finish)
+        io << sql.byte_slice(done)
       end
     end
 

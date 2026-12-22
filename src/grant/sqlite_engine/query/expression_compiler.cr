@@ -42,50 +42,8 @@ module Grant::SQLiteEngine::Query
 
     # The sub-expressions of an expression, not entering subqueries.
     def children_of(expression : SQL::Expression) : Array(SQL::Expression)
-      case expression
-      when SQL::UnaryOperation  then [expression.operand] of SQL::Expression
-      when SQL::BinaryOperation then [expression.left, expression.right] of SQL::Expression
-      when SQL::LikeOperation
-        list = [expression.operand, expression.pattern] of SQL::Expression
-        if escape = expression.escape
-          list << escape
-        end
-        list
-      when SQL::NullTest then [expression.operand] of SQL::Expression
-      when SQL::Between  then [expression.operand, expression.low, expression.high] of SQL::Expression
-      when SQL::InList   then [expression.operand] + expression.values
-      when SQL::InSelect then [expression.operand] of SQL::Expression
-      when SQL::InTable  then [expression.operand] of SQL::Expression
-      when SQL::Cast     then [expression.operand] of SQL::Expression
-      when SQL::Collate  then [expression.operand] of SQL::Expression
-      when SQL::RowValue then expression.elements
-      when SQL::FunctionCall
-        list = expression.arguments.dup
-        if filter = expression.filter
-          list << filter
-        end
-        list
-      when SQL::CaseExpression
-        list = [] of SQL::Expression
-        if operand = expression.operand
-          list << operand
-        end
-        expression.branches.each do |branch|
-          list << branch.condition
-          list << branch.result
-        end
-        if else_result = expression.else_result
-          list << else_result
-        end
-        list
-      else
-        NO_SUB_EXPRESSIONS
-      end
+      expression.children
     end
-
-    # The sub-expressions of a name, literal or parameter, shared: nothing
-    # adds to it.
-    NO_SUB_EXPRESSIONS = [] of SQL::Expression
 
     # An error resolveExprStep records and walks on past (it counts nNcErr):
     # sqlite3ErrorMsg keeps the last message, so of these the last one in

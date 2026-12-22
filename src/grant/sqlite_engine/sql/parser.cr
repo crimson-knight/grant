@@ -211,7 +211,7 @@ module Grant::SQLiteEngine::SQL
 
     private def name_of(token : Token) : Name
       raw = text(token)
-      Name.new(Parser.dequote(raw), raw)
+      Name.new(Parser.dequote(raw), raw, token.start.to_u32)
     end
 
     # sqlite3Dequote: removes the quotes around "x", `x`, [x] or 'x' and
