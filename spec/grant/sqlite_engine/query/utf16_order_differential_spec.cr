@@ -63,6 +63,46 @@ module UTF16Order
     "a write by a join" => ["UPDATE p SET n = -n WHERE EXISTS (SELECT 1 FROM t WHERE t.a = p.k)", "DELETE FROM t WHERE a IN (SELECT k FROM p WHERE n % 2 = 0)", "SELECT * FROM p", "SELECT id FROM t ORDER BY id"],
   }
 
+  # Every read of an attached file x that holds `joined_tables`, as main does:
+  # each must see the rows that are only in x's write-ahead log.
+  ATTACHED_READS = {
+    "the checks" => ["PRAGMA integrity_check", "PRAGMA x.integrity_check", "PRAGMA x.integrity_check(t)", "PRAGMA quick_check", "PRAGMA x.quick_check",
+                     "SELECT * FROM pragma_integrity_check", "SELECT * FROM pragma_integrity_check('u')", "SELECT * FROM pragma_quick_check", "PRAGMA x.foreign_key_check"],
+    "searches" => ["SELECT id FROM x.t WHERE a = '\u{100}'", "SELECT id FROM x.t WHERE a > '\u{FF}' ORDER BY id", "SELECT v FROM x.w WHERE a = '\u{1F600}'",
+                   "SELECT v FROM x.w WHERE a BETWEEN 'Z' AND '\u{FF21}'", "SELECT rowid FROM x.u WHERE k = '\u{E000}'"],
+    "joins" => ["SELECT p.n, t.id FROM x.p CROSS JOIN x.t ON t.a = p.k", "SELECT p.n, t.id FROM main.p CROSS JOIN x.t ON t.a = p.k", "SELECT p.n, t.id FROM x.p CROSS JOIN main.t ON t.a = p.k",
+                "SELECT p.n, w.v FROM main.p LEFT JOIN x.w ON w.a = p.k", "SELECT p.n, t.id FROM main.u CROSS JOIN x.p ON p.k = u.k CROSS JOIN x.t ON t.a = u.k"],
+    "EXISTS"   => ["SELECT n FROM main.p WHERE EXISTS (SELECT 1 FROM x.t WHERE t.a = p.k)", "SELECT n FROM x.p WHERE NOT EXISTS (SELECT 1 FROM x.w WHERE w.a = p.k)"],
+    "IN"       => ["SELECT n FROM main.p WHERE k IN (SELECT a FROM x.t)", "SELECT id FROM x.t WHERE a IN (SELECT k FROM main.p) ORDER BY id", "SELECT id FROM x.t WHERE a IN ('A', '\u{100}') ORDER BY id"],
+    "counts"   => ["SELECT count(*) FROM x.t", "SELECT count(*) FROM x.t WHERE a > 'Z'", "SELECT n, (SELECT count(*) FROM x.t WHERE t.a = p.k) FROM main.p", "SELECT count(DISTINCT k) FROM x.p"],
+    "ORDER BY" => ["SELECT id FROM x.t ORDER BY a", "SELECT n FROM x.p ORDER BY k DESC", "SELECT min(a), max(a) FROM x.t", "SELECT a FROM x.t UNION SELECT k FROM main.p", "SELECT k, count(*) FROM x.p GROUP BY k"],
+    "writes"   => ["CREATE INDEX x.j ON p(k, n)", "CREATE UNIQUE INDEX x.j ON t(a COLLATE NOCASE, id)", "REINDEX x.i", "ANALYZE x", "INSERT INTO x.u VALUES ('\u{17C}')", "INSERT OR IGNORE INTO x.u VALUES ('\u{100}')",
+                 "UPDATE x.t SET a = a || 'z' WHERE a > '\u{FF}'", "DELETE FROM x.w WHERE a IN (SELECT k FROM main.p)", "INSERT INTO main.p SELECT a, id FROM x.t"],
+  }
+
+  # Runs each of *list_of_statements* as the first one after ATTACH, on a new
+  # copy of a WAL file whose rows are still in its log and which no other
+  # connection has open, and then looks at what the statement left.
+  def self.compare_attached_reads(differences : Array(Difference), encoding : String, list_of_statements : Array(String)) : Nil
+    list_of_statements.each do |sql|
+      with_both(encoding, joined_tables) do |connection, session, directory|
+        writer = SQLiteQueryOracle::Connection.new(File.join(directory, "source.db"))
+        begin
+          (["PRAGMA encoding = '#{encoding}'", "PRAGMA journal_mode = WAL", "PRAGMA wal_autocheckpoint = 0"] + joined_tables).each { |setup| writer.query(setup).error.should be_nil }
+          File.size(File.join(directory, "source.db-wal")).should be > 0
+          ["for-c", "for-engine"].each { |name| ["", "-wal"].each { |suffix| FileUtils.cp(File.join(directory, "source.db#{suffix}"), File.join(directory, "#{name}.db#{suffix}")) } }
+        ensure
+          writer.close
+        end
+        connection.query("ATTACH '#{File.join(directory, "for-c.db")}' AS x").error.should be_nil
+        SQLiteQueryOracle.engine_query(session, "ATTACH '#{File.join(directory, "for-engine.db")}' AS x").error.should be_nil
+        [sql, "SELECT * FROM x.t NOT INDEXED", "SELECT a FROM x.t ORDER BY a", "SELECT k FROM x.u ORDER BY k", "SELECT * FROM x.w", "SELECT name, sql FROM x.sqlite_schema", "PRAGMA integrity_check"].each do |statement|
+          same(differences, connection, session, statement)
+        end
+      end
+    end
+  end
+
   # The keys of every place in t, and all of them and one stranger in p and u.
   def self.joined_tables : Array(String)
     list_of_keys = LIST_OF_KEYS.values.flatten.uniq!
@@ -203,6 +243,12 @@ describe "The order of text in a UTF-16 database, against C SQLite 3.51.0 (#469)
           list_of_queries.each { |sql| UTF16Order.same(differences, connection, session, sql) }
         end
       end
+    end
+  end
+
+  describe "an attached WAL file with its rows in the log" do
+    UTF16Order::ENCODINGS.each_cartesian(UTF16Order::ATTACHED_READS.to_a) do |encoding, (kind, list_of_statements)|
+      UTF16Order.example("gives C's answer to #{kind} in #{encoding}") { |differences| UTF16Order.compare_attached_reads(differences, encoding, list_of_statements) }
     end
   end
 
