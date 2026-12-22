@@ -8,7 +8,7 @@ name: random sets
 # (offered once this file is on main): one set, on any commit of this repository.
 on:
   push:
-    branches: [ci/352-random-sets]
+    branches: [evidence/497-rebuild]
   workflow_dispatch:
     inputs:
       commit:
@@ -43,11 +43,11 @@ concurrency:
 env:
   # What a push runs. The scripts of KeyForms: forms, first seed 0, 43848
   # workloads without an old orphan or 131544 in all, 6 jobs.
-  DEFAULT_COMMIT: e9f402f0cee6e03f755c3ddc101dc7b4915d0728
-  DEFAULT_SET: full
-  DEFAULT_FIRST_SEED: "0"
-  DEFAULT_WORKLOADS: "43848"
-  DEFAULT_PARALLEL_JOBS: "6"
+  DEFAULT_COMMIT: 85578c9e8ba4ad85065235a0e3cadbf58a676e9e
+  DEFAULT_SET: rebuild
+  DEFAULT_FIRST_SEED: "4760000"
+  DEFAULT_WORKLOADS: "5000"
+  DEFAULT_PARALLEL_JOBS: "3"
   CRYSTAL_VERSION: 1.21.0
   # v0.32.1, the last release: a row it refused must stay refused.
   RELEASED_COMMIT: e21c0f83aceda9734ce3b99479f42d94ca881454
