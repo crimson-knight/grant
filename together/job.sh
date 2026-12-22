@@ -22,7 +22,7 @@ if [ "$1" = bytes ]; then
 elif [ "$1" = restore ]; then
   git worktree add -q --detach "$WORK/src-now" v0.32.2; git worktree add -q --detach "$WORK/src-new" "$(cut -d' ' -f1 "$H/heads.txt" | head -1)"
   for v in now:Grant-0.32.2: new:Grant-new-head: now:C-library:-Dc_library; do
-    IFS=: read -r d n flag <<< "$v"; cp "$H/restore.cr" "$WORK/src-$d/restore.cr"
+    IFS=: read -r d n flag <<< "$v"; cp "$H/restore2.cr" "$WORK/src-$d/restore.cr"
     (cd "$WORK/src-$d" && { $SHARDS install --frozen --skip-postinstall --skip-executables || $SHARDS install --skip-postinstall --skip-executables; } && "$CRYSTAL" build $flag restore.cr -o "$WORK/bin-$n") >"out/build-$n.txt" 2>&1 || { echo "BUILD FAILED $n"; tail -25 "out/build-$n.txt"; continue; }
     for mode in delete wal; do
       echo "=restore $n $mode"; "$WORK/bin-$n" x $mode > out/r.txt 2>&1; echo "exit $?"
