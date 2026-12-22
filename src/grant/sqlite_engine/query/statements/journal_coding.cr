@@ -683,6 +683,9 @@ module Grant::SQLiteEngine::Query
       when SQL::InTable
         value.arguments.try(&.each { |argument| expression(argument) })
         source(SQL::TableReference.new(value.schema, value.table, nil, nil, false)) unless value.arguments
+      when SQL::InList
+        # `x IN ()` is a constant: nothing computes x.
+        return if value.values.empty?
       end
       ParameterScan::Walker.each_child(value) { |child| expression(child) }
     end

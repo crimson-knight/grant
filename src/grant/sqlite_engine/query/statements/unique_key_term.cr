@@ -143,6 +143,7 @@ module Grant::SQLiteEngine::Query
         when SQL::Exists          then return query_reads_row?(value.query, list_of_inner)
         when SQL::ScalarSubquery  then return query_reads_row?(value.query, list_of_inner)
         when SQL::InSelect        then return true if query_reads_row?(value.query, list_of_inner)
+        when SQL::InList          then return false if value.values.empty? # The parser drops x of `x IN ()`.
         end
         ParameterScan::Walker.children(value).any? { |child| reads_row?(child, list_of_inner) }
       end

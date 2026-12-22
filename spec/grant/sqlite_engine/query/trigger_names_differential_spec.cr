@@ -101,17 +101,60 @@ describe "SQLite engine: the file of a table name without a schema in a trigger"
     end
   end
 
-  # C refuses the statement: "no such table: aux.only". 0.32.2 ran it.
+  # C refuses the statement: "no such table: aux.only". 0.32.2 ran it, and it
+  # still runs where the trigger fires at once. Fired late, the file is not
+  # locked: the statement fails and changes nothing.
   FIRINGS.each do |firing, (event, table, list_of_lines)|
-    it "reads a table that only main has in a trigger of the attached file fired by #{firing}" do
+    it "#{firing == "an INSERT" ? "reads" : "refuses"} a table that only main has in a trigger of the attached file fired by #{firing}" do
       directory = File.tempname("trigger_names")
       begin
         create = trigger("aux", false, event, table, "INSERT INTO seen SELECT count(*) FROM only;")
         lines = tables("aux") + ["CREATE TABLE main.only(a)", "INSERT INTO main.only VALUES (1), (2), (3), (4)", create] + list_of_lines.map(&.gsub("FILE", "aux")) + ["SELECT * FROM aux.seen"]
         answers = TwoFileScenarios.outcome(TwoFileScenarios::Engine::GrantEngine.new, directory, lines).first(lines.size)
-        answers.last(2).map(&.partition(" -> ").last).should eq([%(101  []), %(101  ["4"])])
+        fired, seen = answers.last(2).map(&.partition(" -> ").last)
+        if firing == "an INSERT"
+          fired.should eq("101  []")
+          seen.should eq(%(101  ["4"]))
+        else
+          fired.should start_with("1 internal error: table only read in a file its statement has not locked")
+          seen.should eq("101  []")
+        end
       ensure
         FileUtils.rm_rf(directory)
+      end
+    end
+  end
+end
+
+# WRITTEN and READ are the schemas of two tables t. The parser replaces
+# `x IN ()` by a constant and drops x, so the file of READ is not used.
+private EMPTY_LISTS = {
+  "DELETE"               => ["DELETE FROM WRITTEN.t WHERE (SELECT a FROM READ.t) IN ()"],
+  "DELETE, NOT IN"       => ["DELETE FROM WRITTEN.t WHERE a = 1 AND (SELECT a FROM READ.t) NOT IN ()"],
+  "DELETE by its key"    => ["DELETE FROM WRITTEN.t WHERE a = ((SELECT a FROM READ.t) IN ())"],
+  "DELETE, an IN inside" => ["DELETE FROM WRITTEN.t WHERE (1 IN READ.t) IN ()", "DELETE FROM WRITTEN.t WHERE (1 IN (SELECT a FROM READ.t)) IN ()"],
+  "UPDATE, SET"          => ["UPDATE WRITTEN.t SET c = ((SELECT a FROM READ.t) IN ()) WHERE a = 1"],
+  "UPDATE, WHERE"        => ["UPDATE WRITTEN.t SET c = abs(1) WHERE a = ((SELECT a FROM READ.t) IN ())"],
+  "INSERT, VALUES"       => ["INSERT INTO WRITTEN.t(a, c) VALUES (9, (SELECT a FROM READ.t) IN ())"],
+  "INSERT, foreign keys" => ["PRAGMA foreign_keys = ON", "INSERT INTO WRITTEN.t(a, c) VALUES (9, (SELECT a FROM READ.t) IN ())"],
+  "INSERT, RETURNING"    => ["INSERT INTO WRITTEN.t(a, c) VALUES (9, 'x') RETURNING (SELECT a FROM READ.t) NOT IN ()"],
+  "INSERT, an upsert"    => ["INSERT INTO WRITTEN.t(a, c) VALUES (1, 'x') ON CONFLICT(a) DO UPDATE SET c = (SELECT a FROM READ.t) IN () WHERE (SELECT a FROM READ.t) NOT IN ()"],
+  "INSERT, a CHECK"      => ["CREATE TABLE WRITTEN.k(a CHECK ((SELECT a FROM READ.t) NOT IN ()))", "INSERT INTO WRITTEN.k VALUES (1)", "SELECT * FROM WRITTEN.k"],
+  "INSTEAD OF"           => ["CREATE TEMP VIEW v AS SELECT a FROM WRITTEN.t", "CREATE TEMP TRIGGER v_d INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = OLD.a; END", "DELETE FROM v WHERE (SELECT a FROM READ.t) IN ()"],
+  "just past, IN (NULL)" => ["DELETE FROM WRITTEN.t WHERE (SELECT a FROM READ.t) IN (NULL)"],
+  "just past, IN (1)"    => ["DELETE FROM WRITTEN.t WHERE (SELECT a FROM READ.t) IN (1)"],
+}
+
+describe "SQLite engine: x IN () in a write, where x reads another file" do
+  [{"aux", "main"}, {"main", "aux"}, {"temp", "main"}, {"temp", "aux"}, {"aux", "temp"}].each do |written, read|
+    EMPTY_LISTS.each do |name, list_of_lines|
+      write = list_of_lines.map(&.gsub("WRITTEN", written).gsub("READ", read))
+      rows = "SELECT * FROM #{written}.t"
+      temp = written == "temp" || read == "temp" ? TEMP_TABLE : [] of String
+      JOURNAL_MODES.each do |mode, set_mode|
+        matches_c "#{mode}: #{name}, #{written} written, #{read} named", SETUP + temp + set_mode + write + [rows]
+        next if read == "temp" || write.size > 2
+        matches_c "#{mode}: #{name}, #{written} written, #{read} locked", SETUP + temp + set_mode + ["hold #{read}: BEGIN EXCLUSIVE"] + write + ["free", rows]
       end
     end
   end
