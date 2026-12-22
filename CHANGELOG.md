@@ -44,7 +44,10 @@
   VACUUM and backups copy the entries as they are. If C or Grant 0.32.2 has
   added entries to an index that an earlier release wrote, it holds both
   orders: queries read the table instead, and a write that has to change the
-  index fails and names the `REINDEX` to run.
+  index fails and names the `REINDEX` to run. The same holds for an index that
+  0.32.2 wrote with both forms in it, such as `('email', (name COLLATE
+  NOCASE))`. Stop every process on an older Grant before you run REINDEX: it
+  would go on writing the earlier order.
 
 - #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
   about 16 MB, in the temporary folder when an index is larger. Before, they

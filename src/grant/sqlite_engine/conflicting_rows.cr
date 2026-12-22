@@ -12,7 +12,9 @@ module Grant::SQLiteEngine
       "(#{rows}an earlier Grant release let them in. List all with: #{query})"
     end
 
-    # The query that lists every group of rows with equal keys.
+    # The query that lists every group of rows with equal keys. The `+` keeps
+    # C from taking the groups from the index, which is in another order: on a
+    # WITHOUT ROWID table it ignores NOT INDEXED.
     # collar: none, it writes text; index_readings_spec.cr runs the query it gives
     def query : String
       statement = @layout.entry.sql.try { |sql| SQL::Parser.parse_schema(sql) }
@@ -32,7 +34,7 @@ module Grant::SQLiteEngine
         io << " GROUP BY "
         keys.each_with_index do |key, term|
           io << ", " if term > 0
-          io << key << " COLLATE " << @layout.comparator.list_of_key_columns[term].collation.to_s.upcase
+          io << '+' << key << " COLLATE " << @layout.comparator.list_of_key_columns[term].collation.to_s.upcase
         end
         io << " HAVING count(*) > 1"
       end

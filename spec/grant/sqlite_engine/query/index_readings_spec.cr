@@ -16,6 +16,11 @@ module EarlierIndexFile
   alias GrantDatabase = Grant::SQLite3::Engine::GrantEngine::Database
   alias Reading = Grant::SQLiteEngine::IndexReading
 
+  # The times an index was read whole to find its reading, and the entries
+  # that cursors on an index went past.
+  class_property full_reads = 0_u32
+  class_property entries_passed = 0_u32
+
   TABLE   = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, active INT)"
   VIRTUAL = "CREATE TABLE users(id INTEGER PRIMARY KEY, raw TEXT, email TEXT AS (raw) VIRTUAL)"
   NOCASE  = "CREATE UNIQUE INDEX idx_email ON users((email COLLATE NOCASE))"
@@ -115,6 +120,21 @@ module EarlierIndexFile
     connection.query("PRAGMA integrity_check").list_of_rows.join(",", &.join('|'))
   ensure
     connection.try(&.close)
+  end
+end
+
+# Counts what the checks of an index read.
+class Grant::SQLiteEngine::IndexReadings
+  private def examine(entry : SchemaEntry, table : TableDefinition) : {IndexReading, Proof?}
+    EarlierIndexFile.full_reads += 1
+    previous_def
+  end
+end
+
+class Grant::SQLiteEngine::Query::IndexCursor
+  def advance : Bool
+    EarlierIndexFile.entries_passed += 1
+    previous_def
   end
 end
 
@@ -319,6 +339,28 @@ describe "An index that an earlier Grant release wrote" do
         Old.reading(database).should eq(Old::Reading::Current)
         Old.run(database, "PRAGMA integrity_check").should eq(["ok"])
         Old.integrity_in_c(path).should eq("ok")
+      end
+    end
+  end
+
+  it "is read once in all while rows are deleted in its order, not once for each DELETE" do
+    # One place alone, between USER and user, shows the earlier order.
+    rows = "INSERT INTO users(email) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) " \
+           "SELECT CASE WHEN i % 4 = 0 THEN 'USER' ELSE 'user' END || printf('%05d', i * 7919 % 3001) FROM n"
+    {"(email COLLATE NOCASE)" => "(email COLLATE BINARY)", "'email'" => "'email' || ''"}.each do |term, filled|
+      ["email >= 'user' ORDER BY email", "email < 'user' ORDER BY email DESC", "1 ORDER BY id", "1 ORDER BY id DESC"].each do |order|
+        Old.with_connection([Old::TABLE, "CREATE INDEX idx_email ON users(#{filled})", rows], "CREATE INDEX idx_email ON users(#{term})") do |database, path|
+          ids = Old.run(database, "SELECT id FROM users NOT INDEXED WHERE #{order} LIMIT 40").as(Array(String))
+          Old.reading(database).should eq(Old::Reading::Earlier)
+          EarlierIndexFile.full_reads = 0_u32
+          EarlierIndexFile.entries_passed = 0_u32
+          ids.each { |id| Old.run_all(database, "DELETE FROM users WHERE id = #{id}") }
+          {term, order, EarlierIndexFile.full_reads}.should eq({term, order, 0_u32})
+          EarlierIndexFile.entries_passed.should be < 3000_u32
+          Old.reading(database).should eq(Old::Reading::Earlier)
+          Old.run_all(database, "REINDEX idx_email")
+          Old.integrity_in_c(path).should eq("ok")
+        end
       end
     end
   end
@@ -559,6 +601,41 @@ describe Grant::SQLiteEngine::Query::VirtualColumnsOfTable do
   end
 end
 
+describe Grant::SQLiteEngine::Query::IndexCursor do
+  describe "#last_before" do
+    last_before = ->(count : UInt32, email : String) do
+      database = Old.open(":memory:")
+      Old.run_all(database, Old::TABLE, "CREATE INDEX idx_email ON users(email)",
+        "INSERT INTO users(email) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < #{count}) SELECT printf('%05d', i) FROM n")
+      entry, table = database.engine_database.index_and_table("idx_email") || raise "no index"
+      columns = database.engine_database.index_layout(entry, table).comparator.list_of_key_columns
+      order = Grant::SQLiteEngine::Query::IndexOrder.new(columns.map(&.collation), columns.map(&.descending))
+      cursor = Grant::SQLiteEngine::Query::IndexCursor.new(database.engine_database, entry.root_page, order)
+      cursor.last_before([email] of Grant::SQLiteEngine::Value).try(&.last).as(Int64?)
+  ensure
+    database.try(&.close)
+    end
+
+    it "is the entry before, on every page of the index" do
+      (2..5000).step(137) { |number| last_before.call(5000_u32, "%05d" % number).should eq(number - 1) }
+    end
+
+    context "at the boundary: the second entry, and past the last" do
+      it "is the first, and the last" do
+        last_before.call(5000_u32, "00002").should eq(1)
+        last_before.call(5000_u32, "99999").should eq(5000)
+      end
+    end
+
+    context "just past the boundary: the first entry, and an empty index" do
+      it "is nil" do
+        last_before.call(5000_u32, "00001").should be_nil
+        last_before.call(0_u32, "00001").should be_nil
+      end
+    end
+  end
+end
+
 describe Grant::SQLiteEngine::IndexesKnownCurrent do
   key = {1_u32, 2_u32, "CREATE INDEX i ON t(a)", nil.as(String?)}
 
@@ -645,7 +722,7 @@ describe Grant::SQLiteEngine::ConflictingRows do
     it "groups by each key with its collation, among the rows a partial index holds" do
       layout.call("CREATE TABLE t(a TEXT, b TEXT)", "CREATE UNIQUE INDEX i ON t((a COLLATE NOCASE), lower(b)) WHERE b > 'x'").query.should eq(
         %(SELECT "a", lower(b), count(*), group_concat(rowid) FROM "t" NOT INDEXED WHERE "a" IS NOT NULL AND lower(b) IS NOT NULL AND (b > 'x') ) +
-        %(GROUP BY "a" COLLATE NOCASE, lower(b) COLLATE BINARY HAVING count(*) > 1))
+        %(GROUP BY +"a" COLLATE NOCASE, +lower(b) COLLATE BINARY HAVING count(*) > 1))
     end
   end
 

@@ -193,7 +193,13 @@ module Grant::SQLiteEngine
         proof = finding.proof
         next if proof && stands?(proof, entry, table)
         @nothing_written = nothing_written
-        find(entry, table)
+        # One of the two entries is gone, as with each DELETE of rows in
+        # order: another proof is usually beside it.
+        if proof && (another = another_proof(proof, entry, table))
+          record(entry, IndexReading::Earlier, another)
+        else
+          find(entry, table)
+        end
       end
     ensure
       @nothing_written = false
@@ -399,6 +405,54 @@ module Grant::SQLiteEngine
       row[position] != values[term]?
     end
 
+    # An entry or two that prove the earlier reading in place of *proof*, of
+    # which one is gone: beside the gap, then after it, then from the start.
+    # Rows deleted in the index's order so read each entry once in all, not
+    # once for each DELETE.
+    # collar: none, #verify reaches it; index_readings_spec.cr covers it through DELETEs in both orders
+    private def another_proof(proof : Proof, entry : SchemaEntry, table : TableDefinition) : Proof?
+      encoding = @database.text_encoding
+      current = IndexLayout.build(entry, table, encoding)
+      earlier = IndexLayout.build(entry, table, encoding, IndexReading::Earlier)
+      rows = TableLayout.new(@database.schema.entry(entry.table_name), table, [] of IndexLayout, encoding)
+      virtual_columns = Query::VirtualColumnsOfTable.new(rows, @database)
+      cursor = earlier_cursor(entry, earlier)
+      gap = proof.first
+      previous = nil.as(Array(Value)?)
+      if second = proof.second
+        if place_of(proof.first, entry, earlier)
+          gap = second
+          previous = proof.first
+        else
+          previous = cursor.last_before(proof.first)
+        end
+      end
+      [gap, nil].each do |start|
+        found = start ? cursor.seek(start) : cursor.first
+        while found
+          values = cursor.record
+          return Proof.new(values, nil, nil) if values.size != entry_size(current, table)
+          earlier.list_of_words.each_with_index do |word, term|
+            next if word.nil? || current.list_of_key_positions[term] == IndexLayout::EXPRESSION || values[term]? != word
+            return Proof.new(values, nil, term) if holds_another_value?(values, term, current, earlier, rows, virtual_columns)
+          end
+          unless IndexReadings.uncertain_text?(values, encoding)
+            return Proof.new(previous, values, nil) if previous && !follows?(current, previous, values)
+            previous = values
+          end
+          found = cursor.advance
+        end
+        previous = nil
+      end
+    rescue CorruptDatabase
+      nil
+    end
+
+    private def earlier_cursor(entry : SchemaEntry, layout : IndexLayout) : Query::IndexCursor
+      columns = layout.comparator.list_of_key_columns
+      Query::IndexCursor.new(@database, entry.root_page, Query::IndexOrder.new(columns.map(&.collation), columns.map(&.descending)))
+    end
+
     # Whether the index still holds what *proof* names, in that order.
     # collar: none, #verify reaches it; index_readings_spec.cr covers it there
     private def stands?(proof : Proof, entry : SchemaEntry, table : TableDefinition) : Bool
@@ -421,12 +475,10 @@ module Grant::SQLiteEngine
     # Where the entry *values* is, as the cell taken on each page from the
     # root, found by the earlier order; nil when it is not there.
     private def place_of(values : Array(Value), entry : SchemaEntry, layout : IndexLayout) : Array(Int32)?
-      columns = layout.comparator.list_of_key_columns
-      order = Query::IndexOrder.new(columns.map(&.collation), columns.map(&.descending))
-      cursor = Query::IndexCursor.new(@database, entry.root_page, order)
+      cursor = earlier_cursor(entry, layout)
       return unless cursor.seek(values)
       found = cursor.record
-      return unless found.size == values.size && order.compare(found, values) == 0
+      return unless found.size == values.size && layout.comparator.compare(found, values) == 0
       cursor.place
     end
 

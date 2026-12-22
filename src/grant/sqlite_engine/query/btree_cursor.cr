@@ -453,6 +453,22 @@ module Grant::SQLiteEngine::Query
       settle_leaf
     end
 
+    # The last entry before *values*, or nil when none is. The cursor stays
+    # where it was.
+    def last_before(values : Array(Value)) : Array(Value)?
+      last = nil.as(Array(Value)?)
+      number = @root_page
+      @integer_target = nil
+      loop do
+        page = open_page(number, table: false)
+        index = bound(page, values, strict: false)
+        # The entries of the subtree to its right come after this one.
+        last = Record.decode(entry_payload(page, index - 1), @database.text_encoding, page.number) if index > 0
+        return last if page.page_type.leaf?
+        number = child_of(page, index)
+      end
+    end
+
     # Where the current entry is: the cell taken on each page from the root.
     def place : Array(Int32)
       @stack.list_of_cells
