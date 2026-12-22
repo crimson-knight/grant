@@ -38,6 +38,11 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @session.database) { |coding| coding.view_write(@view, @statement, @override) }
+    end
+
     @target : TriggerTarget
     @list_of_triggers : Array(TriggerDefinition)
     @event : SQL::TriggerEvent

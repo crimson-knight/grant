@@ -49,6 +49,11 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      @session.in_schema_order(list_of_rebuilds.map(&.[0].database))
+    end
+
     COLLATIONS = {"BINARY" => SQLiteEngine::Collation::Binary, "NOCASE" => SQLiteEngine::Collation::NoCase, "RTRIM" => SQLiteEngine::Collation::RTrim}
 
     # One index C rebuilds: its table, and its schema row (nil for a
@@ -256,6 +261,11 @@ module Grant::SQLiteEngine::Query
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       @plan.writes_files?
+    end
+
+    # collar: none, only PreparedQuery calls it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      @plan.list_of_files_written
     end
   end
 end

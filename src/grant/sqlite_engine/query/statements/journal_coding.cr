@@ -84,7 +84,18 @@ module Grant::SQLiteEngine::Query
     # Those programs, compiled to learn whether they can be.
     @late_programs : TriggerProgramCache? = nil
 
+    # The databases of the tables and views that the statement and its
+    # programs write.
+    getter list_of_files_written = [] of Database
+
     def initialize(@session : Session)
+    end
+
+    # sqlite3BeginWriteOperation: C codes it for every statement that writes
+    # a table, whether or not it has a row to change.
+    # collar: none, only this class calls it; write_locks_differential_spec.cr covers it through SQL
+    private def writes_file(database : Database) : Nil
+      @list_of_files_written << database unless @list_of_files_written.any?(&.same?(database))
     end
 
     # usesStmtJournal.
@@ -97,6 +108,7 @@ module Grant::SQLiteEngine::Query
     # than one VALUES row.
     def insert(table : WriteTable, statement : SQL::Insert, override : ConflictAction, list_of_positions : Array(Int32),
                several_rows : Bool) : Nil
+      writes_file(table.database)
       @multi_write = true if several_rows || statement.returning || fires?(table, SQL::TriggerEvent::Insert, nil)
       with_readable(table, statement.with_clause) do
         statement.source.try { |source| query(source) }
@@ -119,6 +131,7 @@ module Grant::SQLiteEngine::Query
     # sqlite3Update. *list_of_positions* holds the positions the SET list
     # assigns (-1: the rowid).
     def update(table : WriteTable, statement : SQL::Update, override : ConflictAction, list_of_positions : Array(Int32)) : Nil
+      writes_file(table.database)
       @multi_write = true if statement.returning
       with_readable(table, statement.with_clause) do
         statement.from.try { |from| sources(from) }
@@ -133,6 +146,7 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3DeleteFrom.
     def delete(table : WriteTable, statement : SQL::Delete) : Nil
+      writes_file(table.database)
       where = statement.where
       complex = statement.returning || foreign_keys_required?(table) || fires?(table, SQL::TriggerEvent::Delete, nil)
       @multi_write = true if complex
@@ -149,6 +163,7 @@ module Grant::SQLiteEngine::Query
     # A write of *view*: its rows are read, and each runs the INSTEAD OF
     # triggers, coded as BEFORE triggers.
     def view_write(view : ViewInfo, statement : SQL::Statement, override : ConflictAction) : Nil
+      writes_file(@session.database)
       @multi_write = true
       case statement
       when SQL::Insert

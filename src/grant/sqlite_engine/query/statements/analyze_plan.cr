@@ -51,6 +51,11 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      AnalyzePlan.files_of(@session, list_of_targets)
+    end
+
     STATISTICS_TABLE     = "sqlite_stat1"
     STATISTICS_TABLE_SQL = "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
 
@@ -65,6 +70,11 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       AnalyzePlan.perform(@session, list_of_targets, @session.analysis_limit, list_of_parameters)
       [] of Array(Value)
+    end
+
+    # collar: none, only this class calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def self.files_of(session : Session, list_of_targets : Array(Target)) : Array(Database)
+      session.in_schema_order(list_of_targets.map(&.database))
     end
 
     # Analyzes *list_of_targets* in one write statement. changes(),

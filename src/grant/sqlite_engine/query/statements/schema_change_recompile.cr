@@ -46,6 +46,11 @@ module Grant::SQLiteEngine::Query
       raise error
     end
 
+    # The databases a run changes: none for a SELECT.
+    def list_of_files_written : Array(Database)
+      @compiled.producer.as?(PlanProducer).try(&.list_of_files_written) || NO_FILES
+    end
+
     # collar: none, the driver calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def reset : Nil
       previous_def
@@ -197,6 +202,37 @@ module Grant::SQLiteEngine::Query
         next unless schema.nil? || name.compare(schema, case_insensitive: true) == 0
         files << file if files.none?(&.same?(file))
       end
+    end
+
+    # Whether the connection has a TEMP trigger, the one kind that can write
+    # another database than its table's.
+    # collar: none, only StatementPlan calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def has_temp_triggers? : Bool
+      return false unless temp_database = @temp_database
+      list_of_triggers.any?(&.database.same?(temp_database))
+    end
+
+    # The list of one database that a write of it alone shares; nothing adds
+    # to it.
+    @lists_of_one_file = {} of Database => Array(Database)
+
+    # collar: none, only StatementPlan calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def only_file(database : Database) : Array(Database)
+      return only_main if database.same?(@database)
+      @lists_of_one_file[database] ||= [database]
+    end
+
+    # collar: none, only #only_file and the PRAGMA writes call it; write_locks_differential_spec.cr covers it through SQL
+    protected getter only_main : Array(Database) { [@database] }
+
+    # The databases of *list*, each once, as C numbers them: main, temp,
+    # then the attached ones. C starts its writes in that order.
+    # collar: none, only the plans call it; write_locks_differential_spec.cr covers it through SQL
+    protected def in_schema_order(list : Array(Database)) : Array(Database)
+      return only_file(list[0]) if list.size == 1
+      ordered = [@database]
+      each_secondary_database { |database| ordered << database }
+      ordered.select! { |database| list.any?(&.same?(database)) }
     end
 
     # collar: none, only PreparedQuery and #note_file_read call it; attached_schema_change_differential_spec.cr covers it through SQL

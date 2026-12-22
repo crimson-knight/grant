@@ -8,6 +8,13 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @table.database) do |coding|
+        coding.insert(@table, @statement, @override, @list_of_source_positions, StatementJournal.several_rows?(@statement))
+      end
+    end
+
     # Which columns the statement gives a value, for the row being built.
     @assigned = [] of Bool
     @table : WriteTable

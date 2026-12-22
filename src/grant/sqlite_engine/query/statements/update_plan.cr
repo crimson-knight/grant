@@ -147,6 +147,11 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @table.database) { |coding| coding.update(@table, @statement, @override, @assignments.list_of_positions) }
+    end
+
     @table : WriteTable
     @assignments : AssignmentList
     @targets : TargetRows
@@ -318,6 +323,11 @@ module Grant::SQLiteEngine::Query
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       true
+    end
+
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @table.database) { |coding| coding.delete(@table, @statement) }
     end
 
     @table : WriteTable

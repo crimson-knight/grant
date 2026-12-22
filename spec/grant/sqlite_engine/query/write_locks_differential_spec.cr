@@ -177,3 +177,62 @@ describe "SQLite engine: COMMIT of several files while another connection reads 
     end
   end
 end
+
+describe Grant::SQLiteEngine::Query::PreparedQuery do
+  describe "#list_of_files_written" do
+    setup = [
+      "ATTACH ':memory:' AS aux", "CREATE TABLE main.t(id INTEGER PRIMARY KEY, q)", "CREATE TABLE main.u(id)", "CREATE INDEX main.i ON t(q)",
+      "CREATE TABLE aux.t(id INTEGER PRIMARY KEY, q UNIQUE)", "CREATE TABLE aux.child(a REFERENCES t ON DELETE CASCADE)", "CREATE TABLE aux.log(a)", "CREATE TEMP TABLE scratch(a)",
+    ]
+    list_of_files = ->(more : Array(String), sql : String) do
+      session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(
+        Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")))
+      (setup + more).each { |line| session.prepare(line).step }
+      session.prepare(sql).list_of_files_written.map { |file| session.schema_name_of(file) }
+    end
+    {
+      "SELECT * FROM aux.t"                                    => [] of String,
+      "BEGIN IMMEDIATE"                                        => [] of String,
+      "PRAGMA foreign_keys = ON"                               => [] of String,
+      "INSERT INTO t VALUES (1, 2)"                            => ["main"],
+      "INSERT INTO aux.t SELECT * FROM main.t"                 => ["aux"],
+      "UPDATE aux.t SET q = 1 WHERE 0"                         => ["aux"],
+      "DELETE FROM scratch"                                    => ["temp"],
+      "CREATE TABLE aux.made(a)"                               => ["temp", "aux"],
+      "CREATE TEMP TABLE made(a)"                              => ["temp"],
+      "CREATE INDEX aux.j ON t(id)"                            => ["temp", "aux"],
+      "DROP TABLE log"                                         => ["temp", "aux"],
+      "DROP TABLE nosuch"                                      => ["temp"],
+      "ALTER TABLE log RENAME TO log2"                         => ["temp", "aux"],
+      "CREATE VIEW v AS SELECT 1"                              => ["main", "temp"],
+      "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END" => ["main", "temp"],
+      "REINDEX aux.t"                                          => ["aux"],
+      "REINDEX main.i"                                         => ["main"],
+      "REINDEX"                                                => ["main", "aux"],
+      "ANALYZE aux.t"                                          => ["aux"],
+      "ANALYZE"                                                => ["main", "aux"],
+    }.each do |sql, expected|
+      it "is #{expected} for #{sql}" { list_of_files.call([] of String, sql).should eq(expected) }
+    end
+    across = "CREATE TEMP TRIGGER across AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.id); END"
+    {
+      "INSERT INTO t VALUES (1, 2)" => ["main", "aux"], "UPDATE t SET q = 1" => ["main"], "DELETE FROM t" => ["main"], "INSERT INTO u VALUES (1)" => ["main"],
+    }.each do |sql, expected|
+      it "is #{expected} for #{sql} with a TEMP trigger that writes aux" { list_of_files.call([across], sql).should eq(expected) }
+    end
+    it "follows a trigger to the triggers of the tables it writes" do
+      more = [across, "CREATE TRIGGER main.first AFTER DELETE ON u BEGIN INSERT INTO t VALUES (old.id, 0); END"]
+      list_of_files.call(more, "DELETE FROM u").should eq(["main", "aux"])
+    end
+    it "follows a foreign key action only while they are enforced" do
+      more = ["CREATE TEMP TRIGGER gone AFTER DELETE ON aux.child BEGIN INSERT INTO u VALUES (old.a); END"]
+      list_of_files.call(more, "DELETE FROM aux.t").should eq(["aux"])
+      list_of_files.call(["PRAGMA foreign_keys = ON"] + more, "DELETE FROM aux.t").should eq(["main", "aux"])
+    end
+    it "follows an UPDATE OF trigger only for its columns" do
+      more = ["CREATE TEMP TRIGGER moved AFTER UPDATE OF q ON main.t BEGIN INSERT INTO log VALUES (new.id); END"]
+      list_of_files.call(more, "UPDATE t SET q = 1").should eq(["main", "aux"])
+      list_of_files.call(more, "UPDATE t SET id = 1").should eq(["main"])
+    end
+  end
+end

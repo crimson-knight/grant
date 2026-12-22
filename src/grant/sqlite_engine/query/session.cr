@@ -153,6 +153,7 @@ module Grant::SQLiteEngine::Query
       @list_of_attached.delete_at(position)
       @attach_count &+= 1
       forget_secondary_marks(database)
+      @lists_of_one_file.delete(database)
       database.close
       reset_schema
     end
