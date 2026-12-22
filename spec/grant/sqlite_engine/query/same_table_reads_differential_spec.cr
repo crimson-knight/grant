@@ -1,5 +1,6 @@
 require "spec"
 require "../../../support/sqlite_engine/reference_library"
+require "../../../support/sqlite_engine/replace_differential"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # Expressions a write statement evaluates per row that read the target
@@ -122,10 +123,10 @@ module SameTableReadsDifferentialFixture
     three = "UPDATE OR REPLACE p SET id = CASE id WHEN 2 THEN 1 ELSE id END, n = coalesce(parent, -1) WHERE id IN (2, 4, 5)"
     finish = ["SELECT changes(), total_changes()", "SELECT * FROM p ORDER BY id"]
     list = [] of TriggerScenario
-    list << TriggerScenario.new("UPDATE OR REPLACE of two rows of a self-reference with ON DELETE SET NULL",
+    list << TriggerScenario.new("UPDATE OR REPLACE of two rows of a self-reference with ON DELETE SET NULL: C skips the check",
       self_reference("DELETE", "SET NULL") + [two_rows] + finish)
     {"SET NULL", "CASCADE", "SET DEFAULT"}.each do |action|
-      list << TriggerScenario.new("UPDATE OR REPLACE of three rows of a self-reference with ON DELETE #{action}",
+      list << TriggerScenario.new("UPDATE OR REPLACE of three rows of a self-reference with ON DELETE #{action}#{": C skips the check" if action == "SET NULL"}",
         self_reference("DELETE", action)[0, 2] + [three_rows, three] + finish)
     end
     list << TriggerScenario.new("UPDATE OR REPLACE with ON DELETE SET NULL and an UPDATE trigger on the key: C checks the parent",
@@ -133,7 +134,7 @@ module SameTableReadsDifferentialFixture
         "CREATE TRIGGER p_parent AFTER UPDATE OF parent ON p BEGIN SELECT 1; END",
         two_rows,
       ] + finish)
-    list << TriggerScenario.new("UPDATE OR REPLACE with ON DELETE SET NULL and an unrelated UPDATE trigger",
+    list << TriggerScenario.new("UPDATE OR REPLACE with ON DELETE SET NULL and an unrelated UPDATE trigger: C skips the check",
       self_reference("DELETE", "SET NULL") + [
         "CREATE TRIGGER p_n AFTER UPDATE OF n ON p BEGIN SELECT 1; END",
         "PRAGMA recursive_triggers = ON",
@@ -142,7 +143,7 @@ module SameTableReadsDifferentialFixture
       ] + finish)
     list << TriggerScenario.new("UPDATE OR REPLACE that codes no REPLACE: C checks the parent",
       self_reference("DELETE", "SET NULL") + ["UPDATE OR REPLACE p SET parent = 9 WHERE id = 2"] + finish)
-    list << TriggerScenario.new("INSERT OR REPLACE into a self-reference with ON DELETE SET NULL", [
+    list << TriggerScenario.new("INSERT OR REPLACE into a self-reference with ON DELETE SET NULL: C skips the check", [
       "PRAGMA foreign_keys = ON",
       "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL, n INTEGER)",
       "INSERT INTO p VALUES (1, NULL, 0), (2, 1, 0)",
@@ -151,6 +152,13 @@ module SameTableReadsDifferentialFixture
       "INSERT INTO p VALUES (7, 99, 0)",
     ] + finish)
     list
+  end
+
+  # Whether C skips the parent check of a new row in *scenario*, as its name
+  # says, and stores the orphan. The engine refuses it: a named difference
+  # (#421, #382).
+  def self.c_skips_a_check?(scenario : TriggerScenario) : Bool
+    scenario.name.matches?(/C skips|skips the check|skipped as|skipped check/)
   end
 
   # #155: the same skip reached by any program coding order. Each body
@@ -230,7 +238,7 @@ module SameTableReadsDifferentialFixture
         "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN UPDATE p SET id = id + 100 WHERE id = 1000; END",
         "INSERT INTO p VALUES (5, 77, 0)",
       ] + finish)
-    list << TriggerScenario.new("recursive triggers: a REPLACE delete codes a DELETE trigger after the action",
+    list << TriggerScenario.new("recursive triggers: a REPLACE delete codes a DELETE trigger before the action: C skips the check",
       base + [
         "PRAGMA recursive_triggers = ON",
         "CREATE TRIGGER p_ad AFTER DELETE ON p BEGIN INSERT INTO log VALUES (old.id); END",
@@ -457,7 +465,15 @@ describe "Grant::SQLiteEngine::Query writes that read their own table against C 
            SameTableReadsDifferentialFixture.list_of_returning_order_scenarios +
            SameTableReadsDifferentialFixture.list_of_upsert_scenarios +
            SameTableReadsDifferentialFixture.list_of_foreign_key_scenarios
-    list.each do |scenario|
+    list_of_skips, list_of_matches = list.partition { |scenario| SameTableReadsDifferentialFixture.c_skips_a_check?(scenario) }
+    list_of_skips.each do |scenario|
+      it "refuses the orphan C stores: #{scenario.name}" do
+        result = ReplaceDifferential.run(scenario.list_of_statements.reject(&.includes?("total_changes()")))
+        result.difference.should be_nil
+        result.list_of_named.uniq.should eq([ReplaceDifferential::Named::CKeptAnOrphan])
+      end
+    end
+    list_of_matches.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
         work = File.join(Dir.tempdir, "grant-same-table-reads-#{Random::Secure.hex(6)}")

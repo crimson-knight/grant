@@ -1,4 +1,5 @@
 require "./replace_differential"
+require "./self_reference_workload"
 
 # Generates workloads that mix REPLACE with DELETE triggers and foreign key
 # actions, for `ReplaceDifferential.run`: a table with up to four unique keys
@@ -54,6 +55,7 @@ class ReplaceWorkload
     when "focused"  then focused(seed)
     when "upserts"  then upserts(seed)
     when "cascades" then cascades(seed)
+    when "selfrefs" then SelfReferenceWorkload.statements(seed)
     else                 raise ArgumentError.new("no workload is called #{kind}")
     end
   end
