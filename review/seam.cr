@@ -19,7 +19,7 @@ def attempt(c, sql) : String
 rescue e
   "ERROR #{e.message}"
 end
-def say(name, *l); puts "#{name}: #{l.join(" / ")}"; end
+def say(name, *l); puts "#{name}: #{l.join(" / ")}"; STDOUT.flush; end
 def file(n) : String; File.join(W, n + ".db"); end
 def run(name, &)
   yield
@@ -95,10 +95,12 @@ CHECKS = ["PRAGMA integrity_check", "PRAGMA quick_check", "SELECT * FROM pragma_
         l << "after rollback " + rows(c, "PRAGMA integrity_check")
         c.exec "BEGIN"; l << "read in a transaction " + rows(c, "PRAGMA integrity_check") + ", other writes: [" + sh(a, "UPDATE t SET b=3 WHERE id=1;") + "]"; c.exec "COMMIT"
         l << "then: [" + sh(a, "UPDATE t SET b=4 WHERE id=1;") + "]"
+        if mode == "delete" # WAL: probe.cr
         holder = Process.new(SH, [a], input: Process::Redirect::Pipe, output: Process::Redirect::Pipe, error: Process::Redirect::Close)
         holder.input.puts "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE t SET b=9 WHERE id=9; SELECT 'held';"; holder.input.flush; 2.times { holder.output.gets }
         l << "file held: " + rows(c, "PRAGMA integrity_check") + " | main alone " + rows(c, "PRAGMA main.integrity_check"); holder.input.close; holder.wait
         l << "free again: " + rows(c, "PRAGMA integrity_check")
+        end
         say "5 locks #{at}", l.join(" / ")
       end
     end
