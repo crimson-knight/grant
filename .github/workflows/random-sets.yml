@@ -19,7 +19,7 @@ on:
         description: Kind of workload; "all" runs the standing sets and ignores the next three
         required: true
         type: choice
-        options: [all, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, forms]
+        options: [all, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, forms]
       first_seed:
         description: First seed
         type: string
@@ -41,8 +41,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # What a push runs. All scripts of KeyForms: forms, 0, 43848 workloads, 6 jobs.
-  DEFAULT_COMMIT: e54fbc069fb267890d57ca4389e415eff12829e3
+  # What a push runs. The scripts of KeyForms: forms, first seed 0, 43848
+  # workloads without an old orphan or 131544 in all, 6 jobs.
+  DEFAULT_COMMIT: a9d3fcefe19e73e5a68d52ee3bc0cb5989ebd02d
   DEFAULT_SET: forms
   DEFAULT_FIRST_SEED: "0"
   DEFAULT_WORKLOADS: "400"

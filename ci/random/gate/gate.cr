@@ -4,7 +4,7 @@
 # (`OwnResult`) but those with an issue of their own that the last release has too, and with another code otherwise. The sets `selfrefs` and `deferred`
 # are judged without C's foreign key code (`SelfReferences`).
 #
-#   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|forms]
+#   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|forms]
 #
 # Build it twice: linked to the pinned library (the program to run) and to the
 # patched one (PATCHED_PROGRAM, which this program asks about each difference).
@@ -22,7 +22,7 @@ if ARGV[0]? == "answer"
 end
 
 abort "RELEASED names no program built from released.cr" unless ENV["RELEASED"]?.try { |path| File.exists?(path) }
-abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
+abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
 count, seed, program = ARGV[0].to_u32, ARGV[1].to_u64, ARGV[2]
 kind = ARGV[3]? || "mixed"
 seeds_by_cause = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
@@ -57,7 +57,7 @@ count.times do |number|
       causes, unexplained = causes_of(statements, pinned, program)
       # A difference the engine makes on purpose is taken out of the workload, and
       # the rest must be explained without it.
-      if unexplained && !(intended = OwnResult.intended_differences(statements)).empty?
+      if unexplained && !(intended = OwnResult.judging(statements) { OwnResult.intended_differences(statements) }).empty?
         rest = OwnResult.without(statements, intended)
         causes, unexplained = causes_of(rest, ReplaceGate.answer(rest), program)
         causes.concat(intended.values)
@@ -68,15 +68,15 @@ count.times do |number|
     causes.uniq.each { |cause| seeds_by_cause[cause] << current }
     list_of_faults << "seed #{current}: #{unexplained}" if unexplained
   end
-  OwnResult.faults(statements).each do |fault|
+  OwnResult.judging(statements) { OwnResult.faults(statements) }.each do |fault|
     # #381's difference is named above.
     is_381 = causes.includes?("#381") && fault.cause.in?(OwnResult::NOT_KNOWN, OwnResult::C_REFUSES) && fault.released != OwnResult::REFUSED
     name = is_381 ? "#381" : fault.cause
-    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::VALID_REFUSED, OwnResult::UNDECIDED) && fault.position >= 0
+    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK) && !fault.cause.starts_with?(OwnResult::VALID_REFUSED) && fault.position >= 0
     seeds_by_own_fault[name] << current
-    if fault.cause == OwnResult::VALID_REFUSED
+    if fault.cause.starts_with?(OwnResult::VALID_REFUSED)
       valid_refused += 1
-    elsif fault.position >= 0 && !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::UNDECIDED)
+    elsif fault.position >= 0 && !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK)
       orphans += 1
       regressions += 1 unless fault.stored_by_the_release?
     end

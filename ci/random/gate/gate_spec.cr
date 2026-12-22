@@ -49,20 +49,33 @@ end
 describe OwnResult do
   # The two that hold for a correct engine: with foreign_keys OFF any engine
   # writes the row.
-  written = ["PRAGMA foreign_keys = OFF", "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(x REFERENCES p(id))", "INSERT INTO c VALUES (7)"]
+  written = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a, d)", "CREATE TABLE c(x REFERENCES t(id))", "INSERT INTO c VALUES (7)"]
 
   it "finds a row without its parent after the statement that wrote it, whatever the engine refuses" do
-    fault = OwnResult.fault(written + ["INSERT INTO p VALUES (1)"], always: true)
-    fault.try { |found| {found.statement, found.text} }.should eq({written.last, "rows without a parent: c|1|p|0"})
-    OwnResult.fault(written[0..2] + ["INSERT INTO p VALUES (7)", written.last], always: true).should be_nil
+    fault = OwnResult.fault(written + ["INSERT INTO t(id) VALUES (1)"], always: true)
+    fault.try { |found| {found.statement, found.text} }.should eq({written.last, "rows without a parent: c|1|t|0"})
+    OwnResult.fault(written[0..2] + ["INSERT INTO t(id) VALUES (7)", written.last], always: true).should be_nil
+  end
+
+  it "tells an old row without a parent that moves from a new one" do
+    old = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "INSERT INTO t VALUES (1, 1, 7)", "PRAGMA foreign_keys = ON"]
+    OwnResult.check_by_value(old).should contain("SELECT 't', +d, 't' FROM t WHERE d IS NOT NULL")
+    OwnResult.judging(old) do
+      by_c = ->(sql : String) { OwnResult.again(old + [sql], 4, 4, by: OwnResult::Judge::C, defers: true) }
+      by_c.call("UPDATE t SET id = 2").should eq("")
+      by_c.call("UPDATE t SET id = 2, d = NULL").should eq("")
+      by_c.call("INSERT INTO t VALUES (3, 3, 7)").should eq("t|7|t")
+      by_c.call("UPDATE t SET d = 8").should eq("t|8|t")
+    end
+    OwnResult.check.should eq(OwnResult::CHECK)
   end
 
   it "finds a row without its parent at the end of a workload, whatever the engine refuses" do
     ReplaceDifferential.with_pair do |pair|
       written.each { |sql| ReplaceDifferential.engine_step(pair, sql) }
       reader = SQLiteQueryOracle::Connection.new(pair.engine_path)
-      OwnResult.orphan_at_the_end(reader, [] of String).try(&.text).should eq("rows without a parent: c|1|p|0")
-      OwnResult.orphan_at_the_end(reader, ["c|1|p|0"]).should be_nil
+      OwnResult.orphan_at_the_end(reader, [] of String).try(&.text).should eq("rows without a parent: c|1|t|0")
+      OwnResult.orphan_at_the_end(reader, ["c|1|t|0"]).should be_nil
       reader.close
     end
   end
@@ -197,7 +210,7 @@ describe OwnResult do
              "CREATE TRIGGER r0 BEFORE UPDATE ON t WHEN old.a = 10 BEGIN UPDATE t SET a = 11; END", "PRAGMA foreign_keys = ON", "UPDATE t SET a = 20"]
     follows = OwnResult.again(moved, 6, 6, by: OwnResult::Judge::Engine).empty?
     OwnResult.intended_differences(moved).should eq(follows ? {6 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
-    taken = moved[0, 3] + ["INSERT INTO c VALUES (11)"] + moved[4..]
+    taken = [moved[0], "CREATE TABLE c(x REFERENCES t(a))", moved[2], "INSERT INTO c VALUES (11)"] + moved[4..]
     refuses = OwnResult.again(taken, 6, 6, by: OwnResult::Judge::Engine) == OwnResult::REFUSED
     OwnResult.intended_differences(taken).should eq(refuses ? {6 => OwnResult::PARENT_TAKEN_BACK} : {} of Int32 => String)
     # Neither a plain missing parent nor a trigger on another column has a name.
@@ -310,7 +323,7 @@ describe ReplaceGate do
     ["UPDATE t SET b = 7 WHERE id = 2", "UPDATE t SET d = 9 WHERE id = 2", "INSERT INTO t VALUES (3, 3, 3, 3)"].each do |write|
       SelfReferences.fault(own_copy[0, 4] + [write]).should be_nil
     end
-    ["selfrefs", "deferred", "actions", "differences"].each { |kind| SelfReferences.of_kind(kind, 1_u64).should eq(SelfReferences.of_kind(kind, 1_u64)) }
+    ["selfrefs", "deferred", "actions", "differences", "orphans", "rebuild"].each { |kind| SelfReferences.of_kind(kind, 1_u64).should eq(SelfReferences.of_kind(kind, 1_u64)) }
   end
 
   it "names an index C damaged in both builds" do

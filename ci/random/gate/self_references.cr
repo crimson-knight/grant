@@ -18,7 +18,7 @@ class SelfReferences
   # The workload of *seed* of any set: this class's own, `KeyForms`' or `ReplaceWorkload`'s.
   def self.workload(kind : String, seed : UInt64) : Array(String)
     return KeyForms.statements(seed) if kind == "forms"
-    kind.in?("selfrefs", "deferred", "actions", "differences") ? of_kind(kind, seed) : ReplaceWorkload.of_kind(kind, seed)
+    kind.in?("selfrefs", "deferred", "actions", "differences", "orphans", "rebuild") ? of_kind(kind, seed) : ReplaceWorkload.of_kind(kind, seed)
   end
 
   # The workload of *seed*, the same on every machine.
@@ -28,6 +28,8 @@ class SelfReferences
     when "deferred"    then workload.deferred
     when "actions"     then workload.actions
     when "differences" then workload.differences
+    when "orphans"     then workload.orphans
+    when "rebuild"     then workload.rebuild
     else                    workload.statements
     end
   end
@@ -136,6 +138,46 @@ class SelfReferences
       list.concat(@random.rand(5) == 0 ? ["BEGIN", write, write, ["COMMIT", "ROLLBACK"].sample(@random)] : [write])
     end
     list
+  end
+
+  # Rows that had no parent before the workload, written with foreign_keys OFF.
+  # With them ON no statement may add another, and none is refused for one it
+  # does not touch.
+  def orphans : Array(String)
+    list = actions
+    list[0] = "PRAGMA foreign_keys = OFF"
+    start = list.index!(&.starts_with?("INSERT INTO t(id, a, b, d) VALUES (1, 1, 1,")) + 1
+    left = [["INSERT INTO t(id, a, b, d) VALUES (8, 8, 8, 77)"], ["DELETE FROM t WHERE id = 1"], ["INSERT INTO c VALUES (66, 7)", "UPDATE t SET d = 9 WHERE id = 2"], ["DELETE FROM t WHERE id = 2", "INSERT INTO c VALUES (2, 8)"]].sample(@random)
+    list.insert_all(start, left + ["PRAGMA foreign_keys = ON"])
+  end
+
+  # What a migration does: in one transaction with deferred keys t is made again
+  # (new table, copy, DROP, RENAME, or the other two orders), with writes around it.
+  def rebuild : Array(String)
+    parent = ["id", "a"].sample(@random)
+    action = ["", " ON DELETE CASCADE", " ON DELETE SET NULL", " ON DELETE CASCADE ON UPDATE CASCADE"].sample(@random)
+    waits = @random.rand(3) == 0 ? "" : " DEFERRABLE INITIALLY DEFERRED"
+    columns = "(id INTEGER PRIMARY KEY, a UNIQUE, b, d#{" REFERENCES t(#{parent})#{action}#{waits}" if @random.rand(3) > 0})"
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t#{columns}", "CREATE TABLE c(x REFERENCES t(#{parent})#{action}#{waits}, y)",
+            "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, NULL), (2, 2, 2, NULL), (3, 3, 3, 1)"]
+    list << "INSERT INTO c VALUES (#{number}, 0)" if @random.rand(4) > 0
+    list << "INSERT INTO c VALUES (1, 1), (2, 2)" if @random.rand(2) == 0
+    list << "BEGIN"
+    list << "PRAGMA defer_foreign_keys = ON" if waits.empty? || @random.rand(3) == 0
+    list << plain_write if @random.rand(3) == 0
+    copy = "SELECT id, a, b, d FROM %s#{["", "", " WHERE id <> 1", " WHERE id <> 3"].sample(@random)}"
+    case @random.rand(4)
+    when 0, 1 then list << "CREATE TABLE t_new#{columns}" << "INSERT INTO t_new(id, a, b, d) #{copy % "t"}" << "DROP TABLE t" << "ALTER TABLE t_new RENAME TO t"
+    when 2    then list << "CREATE TABLE t_copy(id, a, b, d)" << "INSERT INTO t_copy(id, a, b, d) #{copy % "t"}" << "DROP TABLE t" << "CREATE TABLE t#{columns}" << "INSERT INTO t(id, a, b, d) SELECT id, a, b, d FROM t_copy" << "DROP TABLE t_copy"
+    else           list << "PRAGMA legacy_alter_table = ON" << "ALTER TABLE t RENAME TO t_old" << "PRAGMA legacy_alter_table = OFF" << "CREATE TABLE t#{columns}" << "INSERT INTO t(id, a, b, d) #{copy % "t_old"}" << "DROP TABLE t_old"
+    end
+    list << plain_write if @random.rand(3) == 0
+    list << "COMMIT" << "ROLLBACK" << plain_write << plain_write
+  end
+
+  private def plain_write : String
+    ["UPDATE t SET a = #{number + 4} WHERE id = #{number}", "INSERT INTO c VALUES (#{value}, 5)", "DELETE FROM t WHERE id = #{number}", "INSERT INTO t(id, a, b, d) VALUES (#{number + 4}, #{number + 4}, 0, #{value})",
+     "UPDATE t SET d = #{value} WHERE id = #{number}", "DELETE FROM c WHERE x = #{number}"].sample(@random)
   end
 
   # What the engine does otherwise than C on purpose (#382): rows that are their

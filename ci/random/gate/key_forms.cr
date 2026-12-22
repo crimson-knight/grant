@@ -56,7 +56,15 @@ module KeyForms
     "upsert that moves the parent, then adds its child"  => "INSERT%R INTO t(id, a, d) VALUES (2, 2, NULL), (9, 9, 12) ON CONFLICT(id) DO UPDATE SET PARENT = 12",
   }
 
-  DIMENSIONS = [ACTIONS, PARENTS, TABLES, TIMES, CLAUSES, ROWS.keys, WRITES.keys]
+  # What foreign_keys OFF leaves before the statement runs with them ON. Last, so
+  # that the numbers of the scripts without an old orphan stay.
+  BEGINNINGS = {
+    "every row has its parent"     => nil,
+    "a row without a parent aside" => "INSERT INTO t(id, a, d) VALUES (5, 5, 77)",
+    "row 2, a parent, is deleted"  => "DELETE FROM t WHERE id = 2",
+  }
+
+  DIMENSIONS = [ACTIONS, PARENTS, TABLES, TIMES, CLAUSES, ROWS.keys, WRITES.keys, BEGINNINGS.keys]
   SIZE       = DIMENSIONS.product(&.size)
 
   # What script *number* combines, one name of each dimension.
@@ -70,16 +78,19 @@ module KeyForms
   end
 
   def self.statements(number : Int) : Array(String)
-    action, parent, table, time, clause, rows, write = form(number)
+    action, parent, table, time, clause, rows, write, beginning = form(number)
     other = parent == "a" ? "id" : "a"
     kind = table == "WITHOUT ROWID" ? "PRIMARY KEY" : table
     on_conflict = clause == "OR REPLACE" ? "" : " #{clause}"
     key = "REFERENCES t(#{parent})#{" #{action}" unless action == "NO ACTION"}#{" DEFERRABLE INITIALLY DEFERRED" if time == "deferred"}"
     sql = WRITES[write].sub("%R", clause == "OR REPLACE" ? " OR REPLACE" : "").gsub("OTHER", other).gsub("PARENT", parent)
     sql = sql.gsub(/(\d)\/(\d)/) { other == "id" ? "#{$1}, #{$2}" : "#{$2}, #{$1}" }
-    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id #{kind}#{on_conflict}, a UNIQUE#{on_conflict}, d #{key})#{" WITHOUT ROWID" if table == "WITHOUT ROWID"}"]
+    orphan = BEGINNINGS[beginning]
+    list = ["PRAGMA foreign_keys = #{orphan ? "OFF" : "ON"}", "CREATE TABLE t(id #{kind}#{on_conflict}, a UNIQUE#{on_conflict}, d #{key})#{" WITHOUT ROWID" if table == "WITHOUT ROWID"}"]
     list << "CREATE TABLE s(id, a, d)" << "INSERT INTO s VALUES (6, 6, NULL), (7, 7, 6), (8, 8, 7)" if sql.includes?("FROM s")
-    list << "INSERT INTO t(id, a, d) VALUES #{ROWS[rows]}" << sql
+    list << "INSERT INTO t(id, a, d) VALUES #{ROWS[rows]}"
+    list << orphan << "PRAGMA foreign_keys = ON" if orphan
+    list << sql
   end
 
   # For scripts with one result: how often each name of each dimension occurs,
