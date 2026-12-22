@@ -161,7 +161,7 @@ module ReplaceDifferential
         end
         if named
           list_of_named << named
-          return Result.new(nil, errors, unsound, list_of_named) if in_transaction || named.c_stored_a_duplicate? || !pair.autocommit?
+          return Result.new(nil, errors, unsound, list_of_named) if in_transaction || named.c_stored_a_duplicate? || !pair.autocommit? || !c_is_sound?(pair)
           continue_from_c(pair)
           next
         end
@@ -205,7 +205,10 @@ module ReplaceDifferential
     return unless actual.outcome.error.nil? || actual.outcome.error.try(&.starts_with?("UNIQUE constraint failed: "))
     events = sql.includes?(" DO UPDATE ") ? {"BEFORE INSERT ON t", "UPDATE ON t"} : {"BEFORE INSERT ON t"}
     return if events.any? { |event| schema_says?(pair, " #{event} ") }
-    vanished = rows_before - list_of_live_rows(pair, of_engine: true)
+    rows = list_of_live_rows(pair, of_engine: true)
+    list_of_ids = rows.map(&.partition('|').first)
+    # A row whose id another row holds was replaced, not lost.
+    vanished = (rows_before - rows).reject(&.partition('|').first.in?(list_of_ids))
     "rows vanished in an INSERT that changed nothing: #{vanished.join("; ")}" unless vanished.empty?
   end
 
