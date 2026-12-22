@@ -5,8 +5,10 @@ For apps that use SQLite through Grant's own engine:
 "C SQLite" on this page is the original library, and `sqlite3` is its command-line program.
 Apps on C SQLite (`require "grant/adapter/sqlite"`), PostgreSQL or MySQL have nothing to do.
 
-Grant 0.32.2 fixes several faults in that engine. It stops new damage, and it changes nothing
-that is already in your file. This page finds and repairs what an earlier version left there.
+Grant 0.32.2 fixes several faults in that engine. It changes nothing that is already in
+your file, and the known bugs in its [changelog](../../CHANGELOG.md), such as
+[#491](https://github.com/crimson-knight/grant/issues/491), are still there. This page finds and
+repairs what an earlier version left there.
 
 - [Before you start](#before-you-start)
 - [How every repair ends](#how-every-repair-ends)
@@ -356,6 +358,12 @@ In the repair, name that row by its PRIMARY KEY, here `k`, in both places:
 - Compare with a backup if a table has an `ON DELETE SET NULL` key on an `INTEGER PRIMARY KEY`
   column and the app logged `datatype mismatch` on a delete inside a transaction. That is the
   only trigger we have tested on released versions.
+
+**References lost by a table rebuild:**
+
+- If you rebuilt a table with your own SQL while `foreign_keys` was on, references to it may be NULL now
+  (`ON DELETE SET NULL`), or rows that referred to it may be gone (`ON DELETE CASCADE`). No check reports
+  that. Compare those tables with a backup from before the rebuild.
 
 ## 7. An index made as ON users('email')
 
