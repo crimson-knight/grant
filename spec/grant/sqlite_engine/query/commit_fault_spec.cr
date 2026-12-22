@@ -28,11 +28,14 @@ private class FailingFileSystem < Grant::SQLiteEngine::FileSystem
     @first_failure = nil
   end
 
+  # A new WAL gets its header synced before it gets a frame.
+  WAL_HEADER_SIZE = 32
+
   # A sync of the file at *path*.
   def sync(path : String) : Nil
     change
   rescue error : File::Error
-    @list_of_unsynced_logs << File.basename(path, ".db-wal") if path.ends_with?("-wal")
+    @list_of_unsynced_logs << File.basename(path, ".db-wal") if path.ends_with?("-wal") && File.size(path) > WAL_HEADER_SIZE
     raise error
   end
 
@@ -250,3 +253,125 @@ describe "SQLite engine: a COMMIT of two files with a fault at each of its write
     pending SQLiteEngineReferenceLibrary.pending_reason("a COMMIT with faults")
   end
 end
+
+{% unless flag?(:win32) %}
+  # C's VFS, to put a function of the spec in the place of its `write`.
+  private lib LibReferenceFiles
+    struct Vfs
+      version : Int32
+      size_of_file : Int32
+      maximum_path : Int32
+      next_vfs : Void*
+      name : UInt8*
+      data : Void*
+      list_of_methods : StaticArray(Void*, 13)
+      set_system_call : (Vfs*, UInt8*, Void*) -> Int32
+      get_system_call : Void*
+      next_system_call : Void*
+    end
+
+    fun vfs_find = sqlite3_vfs_find(name : UInt8*) : Vfs*
+    fun dup(descriptor : Int32) : Int32
+  end
+
+  # Makes the sync after C's write number *n* fail: that write goes to the
+  # file, and then its descriptor leads to a pipe, which cannot be synced.
+  private module FailingSync
+    class_property writes = 0_u32
+    class_property last_write : UInt32? = nil
+    class_property swapped : {Int32, Int32}? = nil
+
+    WRITE = ->(descriptor : Int32, data : UInt8*, size : LibC::SizeT) do
+      written = LibC.write(descriptor, data.as(Void*), size)
+      FailingSync.writes += 1
+      if FailingSync.writes == FailingSync.last_write
+        FailingSync.swapped = {descriptor, LibReferenceFiles.dup(descriptor)}
+        ends = uninitialized StaticArray(Int32, 2)
+        LibC.pipe(ends.to_unsafe)
+        LibC.dup2(ends[1], descriptor)
+        ends.each { |pipe_end| LibC.close(pipe_end) }
+      end
+      written
+    end
+
+    # The number of writes C makes in the block. The sync after write number
+    # *last_write* fails.
+    def self.after(last_write : UInt32?, & : ->) : UInt32
+      vfs = LibReferenceFiles.vfs_find(nil)
+      self.writes, self.last_write = 0_u32, last_write
+      vfs.value.set_system_call.call(vfs, "write".to_unsafe, WRITE.pointer).should eq(0)
+      begin
+        yield
+      ensure
+        vfs.value.set_system_call.call(vfs, "write".to_unsafe, Pointer(Void).null)
+        if swapped = self.swapped
+          LibC.dup2(swapped[1], swapped[0])
+          LibC.close(swapped[1])
+          self.swapped = nil
+        end
+      end
+      writes
+    end
+  end
+
+  # A COMMIT writes the frames to the WAL and syncs it. When only the sync
+  # fails, COMMIT fails and no connection reads the frames, but they are in
+  # the file. A crash at that moment leaves them for the next connection,
+  # which takes them for a commit. C does the same.
+  describe "SQLite engine: a COMMIT in WAL mode whose sync fails after its frames are written" do
+    # What COMMIT answers, what the connection then reads, and what is read
+    # from copies of the files, as after a crash.
+    outcome = ->(database : Grant::SQLite3::Engine::Database, directory : String, commit : Proc(Proc(String), String)) do
+      answer = commit.call(-> { TwoFileScenarios.run(database, "COMMIT") })
+      read = TwoFileScenarios.run(database, "SELECT q FROM t")
+      copies = File.join(directory, "copies")
+      FileUtils.mkdir_p(copies)
+      {"main.db", "main.db-wal"}.each { |name| FileUtils.cp(File.join(directory, name), copies) }
+      _, copy = Grant::SQLite3::Engine::LibSQLite3Engine.new.open(File.join(copies, "main.db"))
+      after_a_crash = TwoFileScenarios.run(copy, "SELECT q FROM t")
+      copy.close
+      {answer, read, after_a_crash}
+    end
+    prepare = ->(database : Grant::SQLite3::Engine::Database) do
+      ["PRAGMA journal_mode = WAL", "CREATE TABLE t(q)", "INSERT INTO t VALUES (10)", "BEGIN", "UPDATE t SET q = 11"].each { |sql| TwoFileScenarios.run(database, sql).should start_with("101") }
+    end
+
+    if SQLiteEngineReferenceLibrary.linked?
+      it "answers an error and can bring the rows back after a crash, as in C" do
+        with_directory do |directory|
+          count = 0_u32
+          2.times do |round|
+            folder = File.join(directory, round.to_s)
+            FileUtils.mkdir_p(folder)
+            _, database = Grant::SQLite3::Engine::LibSQLite3Engine.new.open(File.join(folder, "main.db"))
+            prepare.call(database)
+            answers = outcome.call(database, folder, ->(commit : Proc(String)) do
+              answer = ""
+              count = FailingSync.after(round == 0 ? nil : count) { answer = commit.call }
+              answer
+            end)
+            database.close
+            # The first round counts the writes of a COMMIT that succeeds.
+            answers.should eq(round == 0 ? {"101  []", %(101  ["11"]), %(101  ["11"])} : {"10 disk I/O error []", %(101  ["10"]), %(101  ["11"])})
+          end
+        end
+
+        with_directory do |directory|
+          file_system = FailingFileSystem.new
+          path = File.join(directory, "main.db")
+          database = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(file_system, path)))
+          prepare.call(database)
+          answers = outcome.call(database, directory, ->(commit : Proc(String)) do
+            file_system.fail_after(1_u32, 1_u32)
+            commit.call.tap { file_system.work_again }
+          end)
+          file_system.list_of_unsynced_logs.should eq(["main"])
+          answers.should eq({"10 disk I/O error []", %(101  ["10"]), %(101  ["11"])})
+          database.close
+        end
+      end
+    else
+      pending SQLiteEngineReferenceLibrary.pending_reason("a COMMIT whose sync fails")
+    end
+  end
+{% end %}
