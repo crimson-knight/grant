@@ -71,8 +71,14 @@ module Grant::SQLiteEngine::Query
       list_of_own_aggregates = own_aggregates_of(clause, context.ctes)
       FoldReader.new(clause, coded ? context.list_of_ordering_terms : NO_ORDERING_TERMS,
         aggregate: aggregate || !clause.group_by.empty? || !list_of_own_aggregates.empty?,
-        distinct: coded && clause.distinct.distinct?, limited: context.limited?,
+        distinct: computes_distinct?(clause, context), limited: context.limited?,
         keeps_order: list_of_own_aggregates.any? { |name| !name.in?("count", "min", "max") })
+    end
+
+    # Whether C computes the DISTINCT of *clause*, compiled in *context*.
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def computes_distinct?(clause : SQL::SelectClause, context : QueryContext) : Bool
+      context.codes_result? && !context.fills_set? && clause.distinct.distinct?
     end
 
     # The names of the aggregates in the result columns of *clause* that
@@ -290,7 +296,7 @@ module Grant::SQLiteEngine::Query
     private def keep_column_errors(context : QueryContext, column : Int32?, mark : Int32) : Nil
       return unless context.from_item? && (errors = @list_of_codegen_errors) && errors.size > mark
       kept = context.list_of_column_errors ||= [] of ColumnError
-      errors[mark..].each { |message| kept << ColumnError.new(column, message) }
+      errors[mark..].each { |error| kept << ColumnError.new(column, error) }
       errors.truncate(0, mark)
     end
 
@@ -298,7 +304,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def order_reads_column(context : QueryContext, column : Int32) : Nil
       return unless errors = context.list_of_column_errors
-      errors.concat(errors.compact_map { |error| ColumnError.new(nil, error.message) if error.column == column })
+      errors.concat(errors.compact_map { |kept| ColumnError.new(nil, kept.error) if kept.column == column })
     end
 
     # Hands the errors kept in *context* to the query that reads it; one
@@ -309,7 +315,7 @@ module Grant::SQLiteEngine::Query
       if folds
         @list_of_column_errors = (@list_of_column_errors || [] of ColumnError).concat(errors)
       else
-        errors.each { |error| record_codegen_error(error.message) }
+        errors.each { |kept| record_again(kept.error) }
       end
     end
 
@@ -317,10 +323,13 @@ module Grant::SQLiteEngine::Query
     # each column has one affinity (compoundHasDifferentAffinities).
     # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def hand_up_compound_errors(plans : Array(CorePlan), contexts : Array(QueryContext)) : Nil
-      return if contexts.all?(&.list_of_column_errors.nil?)
+      return if contexts.all?(&.list_of_column_errors.nil?) && @list_of_unused_joins.nil?
       list_of_affinities = plans.map { |plan| plan.list_of_columns.map(&.affinity) }
       folds = contexts.none?(&.aggregate_query?) && list_of_affinities.uniq.size == 1
       contexts.each { |context| hand_up_column_errors(context, folds) }
+      return if folds
+      @list_of_unused_joins.try &.each { |join| settle_apart(join) }
+      @list_of_unused_joins = nil
     end
 
     # Keeps the *errors* of a FROM subquery C folds into this query with
@@ -338,14 +347,13 @@ module Grant::SQLiteEngine::Query
         dropped = drops_order?(query, reader, joined) || (folded && !context.codes_result?)
       end
       kept = [] of ColumnError
-      errors.each do |error|
-        column = error.column
-        if column.nil?
-          record_codegen_error(error.message) unless dropped
-        elsif folded && !entry.column_use.includes?(column)
-          kept << error
+      errors.each do |found|
+        if found.column.nil?
+          record_again(found.error) unless dropped
+        elsif folded
+          kept << found
         else
-          record_codegen_error(error.message)
+          record_again(found.error)
         end
       end
       entry.list_of_column_errors = kept unless kept.empty?
@@ -371,17 +379,15 @@ module Grant::SQLiteEngine::Query
     end
 
     # Hands the aggregates folds moved to this query to *collector* when it
-    # is an aggregate query; C refuses them otherwise, if it codes them.
+    # is an aggregate query; C refuses them otherwise, where it codes them.
     # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
-    private def settle_folded_aggregates(collector : AggregateCollector, aggregate : Bool, coded : Bool = true) : Nil
+    private def settle_folded_aggregates(collector : AggregateCollector, aggregate : Bool) : Nil
       return unless list = collector.list_of_folded_calls
       collector.list_of_folded_calls = nil
-      list.each do |name, call|
-        if aggregate
-          collector.list_of_calls << call
-        elsif coded
-          record_codegen_error("misuse of aggregate: #{name}()")
-        end
+      return unless aggregate
+      list.each do |error, call|
+        collector.list_of_calls << call
+        error.dismiss
       end
     end
   end

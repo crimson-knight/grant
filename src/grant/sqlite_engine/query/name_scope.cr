@@ -4,9 +4,31 @@ module Grant::SQLiteEngine::Query
   # becomes a real when its affinity is REAL (OP_RealAffinity).
   record SourceColumn, name : String, affinity : ExpressionAffinity, collation : Collation, realify : Bool = true
 
+  # An error C raises while it generates code for an expression. C raises
+  # none for an expression it never codes, or for an aggregate a fold moves
+  # to an aggregate query, which may be known only later: the error is then
+  # dismissed, with every error raised again from it.
+  class CodegenError
+    getter message : String
+    @dismissed : Bool = false
+
+    def initialize(@message : String, @origin : CodegenError? = nil)
+    end
+
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    protected def dismiss : Nil
+      @dismissed = true
+    end
+
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    protected def dismissed? : Bool
+      @dismissed || @origin.try(&.dismissed?) || false
+    end
+  end
+
   # An error of generating code for a result column of a FROM subquery; the
   # *column* is nil for a term of the subquery's ORDER BY.
-  record ColumnError, column : Int32?, message : String
+  record ColumnError, column : Int32?, error : CodegenError
 
   # One FROM entry: what it is called, the slot its rows go in, its
   # columns, and whether it has a rowid (tables do; subqueries, views and
@@ -27,6 +49,9 @@ module Grant::SQLiteEngine::Query
     # The errors of a subquery's result columns that C raises only where the
     # column is read, as it folds the subquery away; nil for none.
     property list_of_column_errors : Array(ColumnError)? = nil
+    # The joins inside a subquery C folds away that it may leave out; nil
+    # for none.
+    property list_of_unused_joins : Array(UnusedJoin)? = nil
     # Index hint: the INDEXED BY name, or NOT INDEXED.
     property indexed_by : String? = nil
     property? not_indexed = false
@@ -112,9 +137,11 @@ module Grant::SQLiteEngine::Query
   end
 
   # What a query's rows are for: read by the statement or an IN, the first
-  # one a value, or only counted by an EXISTS.
+  # one a value, only counted by an EXISTS, or kept in a set of rows, as
+  # those of a UNION are.
   enum QueryUse : UInt8
     Rows
+    Set
     Value
     Exists
   end
@@ -163,6 +190,9 @@ module Grant::SQLiteEngine::Query
     # False in a SELECT of an EXISTS whose rows only count: C resolves its
     # result columns, DISTINCT and ORDER BY but codes none of them.
     property? codes_result = true
+    # True in a SELECT whose rows go into a set, which makes them distinct:
+    # C then drops its DISTINCT (IgnorableDistinct).
+    property? fills_set = false
     # Set when an expression of this query (or a query inside it) refers to
     # a row of an enclosing query.
     property? correlated = false
@@ -198,11 +228,12 @@ module Grant::SQLiteEngine::Query
   # The aggregate calls of one SELECT core.
   class AggregateCollector
     getter list_of_calls = [] of AggregateCall
-    # Errors of generating code for the arguments of these calls, kept
-    # where the result columns are not coded; nil for none.
-    property list_of_codegen_errors : Array(String)? = nil
+    # Errors of generating code for the arguments of these calls, which C
+    # computes also where it leaves out what they stand in; nil for none.
+    property list_of_codegen_errors : Array(CodegenError)? = nil
     # Aggregates of an outer query that folding a FROM subquery moves here
-    # (`query_of_folded_aggregate`), with their names; nil for none.
-    property list_of_folded_calls : Array({String, AggregateCall})? = nil
+    # (`query_of_folded_aggregate`), each with the
+    # error it is unless this is an aggregate query; nil for none.
+    property list_of_folded_calls : Array({CodegenError, AggregateCall})? = nil
   end
 end

@@ -425,6 +425,7 @@ module Grant::SQLiteEngine::Query
     # value available before this entry, usable with the index: same
     # collation, and an affinity indexAffinityOk accepts. Returns the value
     # and the affinity to convert it with before seeking.
+    # collar: none, only the planner calls it; unused_join_differential_spec.cr covers the change through writes
     private def find_index_term(terms : Array(Expr), entry : FromEntry, position : Int32, key : KeyColumn, table : TableInfo,
                                 available : Set(Int32), context : QueryContext, equality : Bool,
                                 lower : Bool = true) : {Expr, ExpressionAffinity, Bool}?
@@ -448,14 +449,7 @@ module Grant::SQLiteEngine::Query
         end
         next unless comparison.collation == key.collation
         affinity = comparison.comparison_affinity
-        usable = if affinity < ExpressionAffinity::Text
-                   true
-                 elsif affinity.text?
-                   column_affinity.text?
-                 else
-                   column_affinity.numeric?
-                 end
-        next unless usable
+        next unless index_affinity_ok?(affinity, column_affinity)
         conversion = affinity < ExpressionAffinity::Text ? ExpressionAffinity::None : column_affinity
         return {IsKeyExpr.new(other).as(Expr), conversion, false} if operator.is?
         return {other, conversion, operator.greater? || operator.less?}

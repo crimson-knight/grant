@@ -14,6 +14,10 @@
   and Grant now does so for every row.
   A result column of a folded subquery that holds such an aggregate is
   refused only when something reads it.
+  Nor is an aggregate refused that C never computes (#461): in the ON of a
+  LEFT JOIN that changes no result, under a DISTINCT that a UNION, EXCEPT or
+  INTERSECT makes needless, or in the ORDER BY of an aggregate without GROUP
+  BY.
 
 - #425: Grant's SQLite engine no longer computes what an EXISTS selects or
   orders by, as in C SQLite 3.51.0; the names there are still checked. An

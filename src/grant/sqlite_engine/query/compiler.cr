@@ -47,13 +47,14 @@ module Grant::SQLiteEngine::Query
       @trigger_scope = @session.trigger_scope
     end
 
+    # collar: none, Session#prepare calls it; unused_join_differential_spec.cr covers the change through SQL
     def compile(statement : SQL::SelectStatement) : CompiledSelect
       # A caller of `compile` reads only the result column names.
       @top_level_subquery_names = false
       plan = compile_query(statement, nil, nil)
       # sqlite3ErrorMsg keeps the last message.
-      if message = @list_of_codegen_errors.try(&.last?)
-        raise SQLError.new(message)
+      if error = @list_of_codegen_errors.try(&.reverse_each.find { |candidate| !candidate.dismissed? })
+        raise SQLError.new(error.message)
       end
       CompiledSelect.new(plan.producer, plan.list_of_column_names, @slot_count, @aggregate_count,
         !statement.order_by.empty?)
@@ -62,16 +63,32 @@ module Grant::SQLiteEngine::Query
     # Errors C SQLite raises while generating code, after every name of
     # the statement is resolved: the first is raised once compiling ends.
     # Nil until one is recorded.
-    @list_of_codegen_errors : Array(String)? = nil
+    @list_of_codegen_errors : Array(CodegenError)? = nil
 
-    protected def record_codegen_error(message : String) : Nil
-      (@list_of_codegen_errors ||= [] of String) << message
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    protected def record_codegen_error(message : String) : CodegenError
+      error = CodegenError.new(message)
+      (@list_of_codegen_errors ||= [] of CodegenError) << error
+      error
+    end
+
+    # Raises *error* once more where another expression reads its column.
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def record_again(error : CodegenError) : Nil
+      (@list_of_codegen_errors ||= [] of CodegenError) << CodegenError.new(error.message, error)
     end
 
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
     protected def count_of_codegen_errors : Int32
       errors = @list_of_codegen_errors
       errors ? errors.size : 0
+    end
+
+    # The errors recorded since *mark*; nil for none.
+    # collar: none, only the compiler calls it; unused_join_differential_spec.cr covers it through writes
+    private def codegen_errors_since(mark : Int32) : Array(CodegenError)?
+      errors = @list_of_codegen_errors
+      errors[mark..] if errors && errors.size > mark
     end
 
     # Whether C generates no code for what is being resolved.
@@ -191,6 +208,7 @@ module Grant::SQLiteEngine::Query
       exists = use.exists?
       context = QueryContext.new(parent, @slot_count, ctes, reader)
       context.codes_result = !exists
+      context.fills_set = use.set?
       context.limited = exists || use.value? || !statement.limit.nil?
       # resolveSelectStep resolves LIMIT and OFFSET before anything else.
       limit = compile_limit(statement.limit, context)
@@ -298,13 +316,25 @@ module Grant::SQLiteEngine::Query
       plans = [] of CorePlan
       contexts = [] of QueryContext
       list_of_errors = [] of SQLError?
+      # convertCompoundSelectToSubquery: a compound with an operator other
+      # than UNION ALL and a COLLATE in its ORDER BY runs as
+      # `SELECT * FROM (compound) ORDER BY ...`: the compound itself is
+      # unordered, its column names are made unique, and its REAL columns
+      # read back with REAL affinity.
+      ordering = exists ? NO_ORDERING_TERMS : statement.order_by
+      wrapped = !ordering.empty? && statement.operators.any? { |operator| !operator.union_all? } &&
+                ordering.any? { |term| contains_collate?(term.expression) }
+      ordered = !ordering.empty? && !wrapped
       # multiSelect hands an EXISTS on to each SELECT of a UNION ALL; the
-      # SELECTs up to the last other operator fill a set of rows.
-      last_set = exists ? statement.operators.rindex { |operator| !operator.union_all? } : nil
+      # SELECTs up to the last other operator fill a set of rows, unless
+      # an ORDER BY merges them in order (multiSelectOrderBy).
+      last_set = statement.operators.rindex { |operator| !operator.union_all? }
       statement.cores.each_with_index do |core, index|
         context = QueryContext.new(parent, @slot_count, ctes, reader)
         context.limited = true
-        context.codes_result = !exists || (!last_set.nil? && index <= last_set + 1)
+        in_set = !last_set.nil? && index <= last_set + 1
+        context.codes_result = !exists || in_set
+        context.fills_set = !ordered && (in_set || use.set?)
         begin
           plans << compile_core(core, context, [] of SQL::OrderingTerm)
           list_of_errors << nil
@@ -317,16 +347,7 @@ module Grant::SQLiteEngine::Query
       hand_up_compound_errors(plans, contexts) if reader
       width = plans[0].list_of_columns.size
       collations = (0...width).map { |index| compound_collation(plans, index) }
-      # convertCompoundSelectToSubquery: a compound with an operator other
-      # than UNION ALL and a COLLATE in its ORDER BY runs as
-      # `SELECT * FROM (compound) ORDER BY ...`: the compound itself is
-      # unordered, its column names are made unique, and its REAL columns
-      # read back with REAL affinity.
-      ordering = exists ? NO_ORDERING_TERMS : statement.order_by
-      wrapped = !ordering.empty? && statement.operators.any? { |operator| !operator.union_all? } &&
-                ordering.any? { |term| contains_collate?(term.expression) }
       column_affinities = compound_column_affinities(plans)
-      ordered = !ordering.empty? && !wrapped
       keys = codegen_errors_dropped(exists) do
         statement.order_by.map_with_index { |term, index| compound_sort_key(term, index, plans, contexts, wrapped ? leftmost_collations(plans) : collations) }
       end
@@ -605,7 +626,7 @@ module Grant::SQLiteEngine::Query
       # never coded: an aggregate there that belongs to an outer query
       # raises no "misuse of aggregate".
       if (codegen_errors = @list_of_codegen_errors) && count_of_view?(core, order_by)
-        kept = codegen_errors[codegen_mark..].reject(&.starts_with?("misuse of aggregate"))
+        kept = codegen_errors[codegen_mark..].reject(&.message.starts_with?("misuse of aggregate"))
         codegen_errors.truncate(0, codegen_mark)
         codegen_errors.concat(kept)
       end
@@ -658,12 +679,12 @@ module Grant::SQLiteEngine::Query
       unless codes_result
         result_uses = nil
         # The query's own aggregates are computed all the same.
-        collector.list_of_codegen_errors.try &.each { |message| record_codegen_error(message) }
+        collector.list_of_codegen_errors.try &.each { |error| record_again(error) }
       end
-      distinct = codes_result && core.distinct.distinct?
+      distinct = computes_distinct?(core, context)
       aggregate = !core.group_by.empty? || !collector.list_of_calls.empty?
       context.aggregate_query = aggregate
-      settle_folded_aggregates(collector, aggregate, codes_result)
+      settle_folded_aggregates(collector, aggregate)
       if core.having && !aggregate
         raise SQLError.new("HAVING clause on a non-aggregate query")
       end
@@ -692,6 +713,10 @@ module Grant::SQLiteEngine::Query
       # Without ORDER BY (or GROUP BY, below) the lists stay the shared
       # empty ones.
       count_of_calls = collector.list_of_calls.size
+      # One row needs no sorting: C leaves the ORDER BY of an aggregate
+      # without GROUP BY out, but computes the aggregates in it.
+      sorts_rows = codes_result && !(aggregate && core.group_by.empty?)
+      count_of_aggregate_errors = collector.list_of_codegen_errors.try(&.size) || 0
       sort_keys = order_by.empty? ? NO_SORT_KEYS : Array(SortKey).new(order_by.size)
       sort_unknowns = order_by.empty? ? NO_UNKNOWN_COLLATIONS : Array(String?).new(order_by.size)
       extras = order_by.empty? ? NO_EXPRESSIONS : Array(Expr).new(order_by.size)
@@ -715,7 +740,7 @@ module Grant::SQLiteEngine::Query
           order_reads_column(context, position)
         else
           mark = count_of_codegen_errors
-          key_expression = codegen_errors_dropped(!codes_result) do
+          key_expression = codegen_errors_dropped(!sorts_rows) do
             without_outer_names(context) { resolve_expression(expression, context) }
           end
           keep_column_errors(context, nil, mark)
@@ -725,7 +750,10 @@ module Grant::SQLiteEngine::Query
         extras << key_expression
         sort_keys << sort_key(term, expanded.size + extras.size - 1, collation)
       end
-      settle_folded_aggregates(collector, aggregate, codes_result)
+      if codes_result && !sorts_rows
+        collector.list_of_codegen_errors.try &.each(within: count_of_aggregate_errors..) { |error| record_again(error) }
+      end
+      settle_folded_aggregates(collector, aggregate)
       unless codes_result
         sort_keys, sort_unknowns, extras = NO_SORT_KEYS, NO_UNKNOWN_COLLATIONS, NO_EXPRESSIONS
         collector.list_of_calls.truncate(0, count_of_calls)
@@ -750,6 +778,8 @@ module Grant::SQLiteEngine::Query
       end
       context.resolves_group_by = false
       context.aliases_visible = false
+      settle_unused_joins(steps, where, expanded, extras, context,
+        omits: !aggregate && !(distinct && groups_distinct?(core, order_by, sort_keys, expanded, extras)), distinct: distinct)
       # selectCheckOnClauses runs once the whole SELECT has resolved.
       raise SQLError.new("ON clause references tables to its right") if on_reaches_right
       record_collation_error(group_keys, sort_unknowns, distinct ? expanded : nil,
@@ -929,7 +959,7 @@ module Grant::SQLiteEngine::Query
     protected def column_expression(entry : FromEntry, index : Int32) : Expr
       column = entry.list_of_columns[index]
       entry.column_use.mark(index)
-      entry.list_of_column_errors.try &.each { |error| record_codegen_error(error.message) if error.column == index }
+      entry.list_of_column_errors.try &.each { |kept| record_again(kept.error) if kept.column == index }
       expression = ColumnExpr.new(entry.slot, index, column.affinity, column.collation, column.name,
         realify: column.realify && column.affinity.real?)
       entry.excluded_row? ? ExcludedColumnExpr.new(expression, entry.slot) : expression

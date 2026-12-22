@@ -879,15 +879,15 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("aggregate functions are not allowed in the GROUP BY clause") if owner.resolves_group_by?
         # analyzeAggregate does not collect it in its own query. Unless a
         # fold moves it, SQLite fails while generating code for it.
-        if folded = query_of_folded_aggregate(context, owner).try(&.aggregates)
-          list = folded.list_of_folded_calls ||= [] of {String, AggregateCall}
-          list << {name, AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)}
-        else
-          record_codegen_error("misuse of aggregate: #{name}()")
+        folded = query_of_folded_aggregate(context, owner).try(&.aggregates)
+        error = record_codegen_error("misuse of aggregate: #{name}()")
+        if folded
+          list = folded.list_of_folded_calls ||= [] of {CodegenError, AggregateCall}
+          list << {error, AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)}
         end
       else
-        if !owner.codes_result? && (errors = @list_of_codegen_errors) && errors.size > codegen_mark
-          (collector.list_of_codegen_errors ||= [] of String).concat(errors[codegen_mark..])
+        if (errors = @list_of_codegen_errors) && errors.size > codegen_mark
+          (collector.list_of_codegen_errors ||= [] of CodegenError).concat(errors[codegen_mark..])
         end
         collector.list_of_calls << AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)
       end

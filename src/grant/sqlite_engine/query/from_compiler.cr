@@ -8,6 +8,8 @@ module Grant::SQLiteEngine::Query
       # The ON clause, compiled after WHERE (sqlite3ProcessJoin ANDs it onto
       # the end of WHERE before names are resolved).
       getter on_syntax : SQL::Expression?
+      # The errors of generating code for the ON or USING clause; nil for none.
+      property list_of_on_errors : Array(CodegenError)? = nil
 
       # *base_source* is nil for a table, whose full scan `base_source`
       # builds when first asked for.
@@ -38,8 +40,6 @@ module Grant::SQLiteEngine::Query
     private def compile_from(from : SQL::From?, context : QueryContext) : Array(JoinStep)
       steps = [] of JoinStep
       return steps unless from
-      # The FROM subqueries whose result columns C may never code.
-      list_of_refused = nil
       from.items.each do |item|
         left_join = false
         natural = false
@@ -56,10 +56,15 @@ module Grant::SQLiteEngine::Query
         entry, source = compile_source(item.source, context)
         if errors = @list_of_column_errors
           @list_of_column_errors = nil
-          (list_of_refused ||= [] of {FromEntry, SQL::FromItem, Array(ColumnError)}) << {entry, item, errors}
+          settle_column_errors(entry, item, errors, from, context)
+        end
+        if joins = @list_of_unused_joins
+          @list_of_unused_joins = nil
+          hand_over_unused_joins(joins, entry, item, from, context)
         end
         entry.right_of_left_join = left_join
         on = nil
+        mark = count_of_codegen_errors
         using = item.using
         if natural || using
           names = if using
@@ -84,9 +89,10 @@ module Grant::SQLiteEngine::Query
           on = conditions.reduce { |all, condition| LogicalExpr.new(true, all, condition).as(Expr) } unless conditions.empty?
         end
         context.list_of_entries << entry
-        steps << JoinStep.new(entry, source, left_join, on, item.on)
+        step = JoinStep.new(entry, source, left_join, on, item.on)
+        step.list_of_on_errors = codegen_errors_since(mark)
+        steps << step
       end
-      list_of_refused.try &.each { |(entry, item, errors)| settle_column_errors(entry, item, errors, from, context) }
       steps
     end
 
@@ -111,12 +117,15 @@ module Grant::SQLiteEngine::Query
     # Compiles each step's ON clause as the tail of WHERE: every FROM entry
     # is visible. True when a LEFT JOIN ON names a table to its right, an
     # error C reports after the whole SELECT resolves.
+    # collar: none, only the compiler calls it; unused_join_differential_spec.cr covers it through writes
     private def compile_join_conditions(steps : Array(JoinStep), context : QueryContext) : Bool
       reaches_right = false
       steps.each_with_index do |step, index|
         syntax = step.on_syntax
         next unless syntax
+        mark = count_of_codegen_errors
         compiled = resolve_expression(syntax, context)
+        step.list_of_on_errors = codegen_errors_since(mark)
         later = steps[(index + 1)..].map(&.entry.slot).to_set
         if step.left_join? && !(ExpressionWalk.slots(compiled) & later).empty?
           reaches_right = true
@@ -377,8 +386,9 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("multiple references to recursive table: #{name}") if references > 1
       end
       initial = SQL::SelectStatement.new(nil, query.cores[0, split], query.operators[0, split - 1], [] of SQL::OrderingTerm, nil)
+      use = operator.union_all? ? QueryUse::Rows : QueryUse::Set
       initial_plan = with_cte_error(definition, "circular reference") do
-        compile_query(initial, context.parent, definition.enclosing, reader: context)
+        compile_query(initial, context.parent, definition.enclosing, use, reader: context)
       end
       columns = subquery_columns(initial_plan, definition.list_of_column_names, cte_name: definition.name)
       queue_row = QueueRowSource.new(-1)
@@ -394,7 +404,7 @@ module Grant::SQLiteEngine::Query
       @recursive_depth = @query_depth + 1
       begin
         recursive_plan = with_cte_error(definition, "multiple recursive references") do
-          compile_query(recursive_query, context.parent, definition.enclosing, reader: context)
+          compile_query(recursive_query, context.parent, definition.enclosing, use, reader: context)
         end
       ensure
         @recursive_name = saved_name
