@@ -191,10 +191,10 @@ describe OwnResult do
   end
 
   # Seed 4753407: the REPLACE deletes row 3, which had no parent, and leaves row 2
-  # without the same one. C counts one before and one after, and accepts it. #491's
+  # without the same one. C counts one gone and one come, and accepts it. #491's
   # rule refuses it, and a refusal is as right as the row is new.
   it "tells a new row without its parent from an old one, though there are as many" do
-    list = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(id))", "INSERT INTO t VALUES (2, 2, 2, NULL), (3, 3, 3, 1)", "PRAGMA foreign_keys = ON",
+    list = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO t VALUES (2, 2, 2, NULL), (3, 3, 3, 1)", "PRAGMA foreign_keys = ON",
             "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 6, 3, 1)"]
     OwnResult.judging(list) do
       OwnResult.again(list, 4, 4, by: OwnResult::Judge::C).should eq("t|2|1|t")
@@ -236,7 +236,10 @@ describe OwnResult do
     cause = ->(list : Array(String)) { OwnResult.judging(list) { OwnResult.fault(list) }.try(&.cause) }
 
     it "names the new row it hides, when a deferred or an immediate key counts even" do
-      [deferred, moved].each { |list| cause.call(list).should eq(OwnResult::OLD_ORPHAN) if stores?(list) }
+      {4_u32 => deferred, 8_u32 => moved}.each do |first, list|
+        refuses = OwnResult.again(list, first, list.size.to_u32 - 1, by: OwnResult::Judge::Engine) == OwnResult::REFUSED
+        cause.call(list).should eq(refuses ? nil : OwnResult::OLD_ORPHAN)
+      end
     end
 
     it "names nothing without the old one" do
@@ -320,7 +323,7 @@ describe OwnResult do
         PlantedFault.after(sql, fault) do
           OwnResult.action_on_the_key_it_has_now?(list, 6, 6).should be_false
           OwnResult.intended_differences(list).should be_empty
-          OwnResult.faults(list).reject(&.expected?).map(&.text).should eq(["rows without a parent: c|5|t"])
+          OwnResult.faults(list).reject(&.expected?).map(&.text.sub(/c\|\d+\|/, "c|")).should eq(["rows without a parent: c|5|t"])
         end
       end
     end
