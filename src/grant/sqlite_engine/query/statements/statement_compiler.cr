@@ -44,6 +44,16 @@ module Grant::SQLiteEngine::Query
   # unknown schema or name is refused. C codes a write only for an index
   # it rebuilds, so PRAGMA query_only refuses REINDEX only then.
   class ReindexPlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      @session.in_schema_order(@rebuilds.map(&.[0].database))
+    end
+
     COLLATIONS = {"BINARY" => SQLiteEngine::Collation::Binary, "NOCASE" => SQLiteEngine::Collation::NoCase, "RTRIM" => SQLiteEngine::Collation::RTrim}
 
     # One index C rebuilds: its table, and its schema row (nil for a
@@ -52,14 +62,19 @@ module Grant::SQLiteEngine::Query
     alias Rebuild = {TableInfo, SchemaEntry?}
 
     def initialize(@session : Session, @statement : SQL::Reindex)
-      list_of_rebuilds
+      # C reads no table to find the indexes, only the schema it holds.
+      @rebuilds = @session.without_noting_files { list_of_rebuilds }
     end
 
+    # What C's program names when it is prepared. A schema that has changed
+    # since, in a file it writes, compiles the statement again.
+    @rebuilds : Array(Rebuild)
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      list = list_of_rebuilds
+      list = @rebuilds
       return [] of Array(Value) if list.empty?
       @session.begin_write_check
-      @session.run_write(list_of_parameters, counts_changes: false) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, counts_changes: false) do |run|
         list.each do |(table, entry)|
           table.database.rebuild_index(entry, run) if entry
         end
@@ -235,10 +250,14 @@ module Grant::SQLiteEngine::Query
     end
 
     # After the last row, an autocommit write that returned rows commits.
+    # collar: none, Statement#step calls it; integrity_check_differential_spec.cr covers the error after the rows
     def next_row(frame : Frame) : Array(Value)?
       if row = @rows[@position]?
         @position += 1
         return row
+      end
+      if error = @plan.error_after_rows
+        raise error
       end
       @session.finish_pending_commit
       nil
@@ -246,6 +265,16 @@ module Grant::SQLiteEngine::Query
 
     def list_of_column_names : Array(String)
       @plan.list_of_column_names
+    end
+
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      @plan.writes_files?
+    end
+
+    # collar: none, only PreparedQuery calls it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      @plan.list_of_files_written
     end
   end
 end

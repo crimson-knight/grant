@@ -361,7 +361,8 @@ module Grant::SQLiteEngine
     def lock(level : LockLevel) : Bool
       return true if level <= @lock_level
       @shared_locks.synchronize do
-          return false if @shared_locks.refuses?(self, level)
+        hold_pending_lock if level.exclusive? && @lock_level.reserved?
+        return false if @shared_locks.refuses?(self, level)
         held = @shared_locks.process_level
         if level > held
           unless process_lock(level, held)
@@ -375,6 +376,15 @@ module Grant::SQLiteEngine
         @shared_locks.set(self, level)
         true
       end
+    end
+
+    # unixLock on the way from RESERVED to EXCLUSIVE: the PENDING lock is kept
+    # when readers refuse the rest, so no new reader starts.
+    private def hold_pending_lock : Nil
+      return if @shared_locks.refuses?(self, LockLevel::Pending)
+      return unless process_lock(LockLevel::Pending, @shared_locks.process_level)
+      @lock_level = LockLevel::Pending
+      @shared_locks.set(self, LockLevel::Pending)
     end
 
     def unlock(level : LockLevel) : Nil

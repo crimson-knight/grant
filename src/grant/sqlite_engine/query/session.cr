@@ -4,9 +4,13 @@ module Grant::SQLiteEngine::Query
 
   # The schema cookies of a connection's databases: main, temp (nil until
   # it exists), and the attached ones in attach order (nil with none
-  # attached, so the common stamp allocates nothing). Statements and the
-  # session's schema cache compare stamps to see a schema change.
-  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?
+  # attached, so the common stamp allocates nothing). The cookies do not tell
+  # everything, so *change_count* counts what they leave out: ATTACH and DETACH
+  # (a file attached again has its old cookie and is another `Database`), and
+  # the connection's own schema changes, whose cookie is only read at COMMIT,
+  # with the rollbacks that undo them. Statements and the session's schema
+  # cache compare stamps to see a schema change.
+  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?, change_count : UInt32
 
   # A connection to one database for running SQL: the schema as the
   # compiler sees it, the functions the application registered, and the
@@ -62,6 +66,12 @@ module Grant::SQLiteEngine::Query
     @qualified_tables = {} of {String, String} => TableInfo?
     @views = {} of String => ViewInfo?
     @schema_stamp : SchemaStamp? = nil
+    @change_count = 0_u32
+
+    # collar: none, only SchemaPlan and a rollback call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def count_schema_change : Nil
+      @change_count &+= 1
+    end
 
     # The connection's TEMP database (schema "temp"), held in memory and
     # created when a statement first needs it, as C opens it lazily; it
@@ -74,13 +84,10 @@ module Grant::SQLiteEngine::Query
     # C's limit on attached databases (SQLITE_MAX_ATTACHED).
     MAX_ATTACHED = 10
 
-    # The temp database, created on first use. Inside an open write
-    # transaction it joins that transaction, so ROLLBACK undoes its
-    # changes with the main file's.
+    # The temp database, created on first use, in main's text encoding.
+    # collar: none, the compilers call it; utf16_order_differential_spec.cr covers it through CREATE TEMP TABLE
     def temp_database! : Database
-      database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
-      join_secondary_writes if @database.pager.in_write_transaction?
-      database
+      @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:", text_encoding: @database.text_encoding)).tap(&.written_by_session = true)
     end
 
     # The database a schema name means: "main", "temp", an attached name,
@@ -118,23 +125,44 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("database #{name} is already in use") if schema?(name)
       database = if file.empty? || file == ":memory:"
-                   Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
+                   Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:", text_encoding: @database.text_encoding))
                  else
                    begin
-                     Database.new(Pager.open_read_write(FileSystem.native, file), File.realpath(file))
+                     Database.new(Pager.open_read_write(FileSystem.native, file, text_encoding: @database.text_encoding), File.realpath(file))
                    rescue Error | File::Error
                      raise SQLError.new("unable to open database: #{file}")
                    end
                  end
+      database.written_by_session = true
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
-      join_one_write(database) if @database.pager.in_write_transaction?
+      read_schema_to_attach(database)
       @list_of_attached << {name, database}
+      @change_count &+= 1
       reset_schema
     end
 
+    # ATTACH reads the schema (attachFunc calls sqlite3Init), so statements
+    # that do not use the file run while another connection has it locked. A
+    # file locked now is waited for on the busy handler and then not attached.
+    # One encoding orders the text of the whole connection, so a file with
+    # another one than main's is not attached either. A new file takes main's.
+    # collar: none, only #attach calls it; write_locks_differential_spec.cr and utf16_order_differential_spec.cr cover it through SQL
+    private def read_schema_to_attach(database : Database) : Nil
+      wait_while_busy(handler: @database.pager.busy_handler) { database.pager.with_read_lock { database.schema if database.page_count > 0 } }
+      if database.text_encoding != @database.text_encoding
+        raise SQLError.new("attached databases must use the same text encoding as main database")
+      end
+    rescue error : SQLError
+      database.close
+      raise error
+    rescue Error | IO::Error
+      # The first statement that uses the file reports what is wrong with it.
+    end
+
     # DETACH: closes the database attached as *name* (detachFunc).
+    # collar: none, only the DETACH statement calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def detach(name : String) : Nil
       position = @list_of_attached.index { |(attached, _)| attached.compare(name, case_insensitive: true) == 0 }
       unless position
@@ -144,11 +172,27 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("no such database: #{name}")
       end
       database = @list_of_attached[position][1]
-      raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction?
+      raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction? || database.pager.reading?
       @list_of_attached.delete_at(position)
-      forget_secondary_marks(database)
+      @change_count &+= 1
+      @lists_of_one_file.delete(database)
       database.close
       reset_schema
+    end
+
+    # Closes every attached file and gives back its locks, for the close of
+    # the connection. An open transaction on them is rolled back. A file
+    # whose close fails keeps no other one open; its error is raised at the
+    # end.
+    # collar: none, only the driver's close calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def close_attached_files : Nil
+      attached = @list_of_attached.shift?
+      return unless attached
+      begin
+        attached[1].close
+      ensure
+        close_attached_files
+      end
     end
 
     # PRAGMA database_list: main, temp once it exists, then each attached
@@ -187,11 +231,12 @@ module Grant::SQLiteEngine::Query
 
     # The schema cookie of every database, main first: a statement compiled
     # under other cookies compiles again.
+    # collar: none, only PreparedQuery and the session's caches compare it; attached_schema_change_differential_spec.cr covers it through SQL
     def schema_stamp : SchemaStamp
       main = @database.header.try(&.schema_cookie)
       temp = @temp_database.try(&.header).try(&.schema_cookie)
-      return SchemaStamp.new(main, temp, nil) if @list_of_attached.empty?
-      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) })
+      return SchemaStamp.new(main, temp, nil, @change_count) if @list_of_attached.empty?
+      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) }, @change_count)
     end
 
     def initialize(@database : Database)
@@ -273,7 +318,16 @@ module Grant::SQLiteEngine::Query
           return spare.restart_as_savepoint(sql, name, compiled)
         end
       end
-      PreparedQuery.new(self, sql)
+      stamp = schema_stamp
+      begin
+        compile_when_free(sql)
+      rescue error : Error
+        # C checks the cookies after an error too, and compiles once more
+        # when its schema was an old one (sqlite3LockAndPrepare). Such an
+        # error can come from a table that is remembered and gone.
+        raise error if error.is_a?(Busy) || !attached_schema_moved?(stamp)
+        compile_when_free(sql)
+      end
     end
 
     # Finalized SAVEPOINT and RELEASE statements, kept for the next ones: an
@@ -293,6 +347,13 @@ module Grant::SQLiteEngine::Query
     # hides a main table of the same name (sqlite3LocateTable searches
     # temp first).
     def table(name : String, schema : String? = nil) : TableInfo?
+      info = look_up_table(name, schema)
+      note_file_read(info)
+      info
+    end
+
+    # collar: none, only #table calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def look_up_table(name : String, schema : String?) : TableInfo?
       check_schema
       if schema
         key = {schema, name}

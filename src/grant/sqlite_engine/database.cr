@@ -59,14 +59,31 @@ module Grant::SQLiteEngine
 
     # The schema, read from `sqlite_schema` on first use (under the read
     # lock, so in WAL mode it comes from the current snapshot).
+    # collar: none, every statement reads through it; write_locks_differential_spec.cr covers it through SQL
     def schema : Schema
       @pager.with_read_lock do
         current = @schema
         next current if current && @schema_generation == @pager.generation
         @schema_generation = @pager.generation
         @table_layouts.clear
-        @schema = read_schema
+        @schema = @last_schema = read_schema
       end
+    rescue error : Busy
+      # The file is locked: the schema read last stands, as C's does until a
+      # statement checks the schema cookie.
+      schema = @last_schema
+      raise error unless schema && holds_schema?
+      schema
+    end
+
+    # The schema as it was read last, kept when `#forget_layouts` lets go of
+    # what a rollback may have changed; nil once this connection changed it.
+    @last_schema : Schema? = nil
+
+    # Whether the schema was read from the snapshot the pager has now.
+    # collar: none, only #schema and the session call it; write_locks_differential_spec.cr covers it through SQL
+    protected def holds_schema? : Bool
+      !@last_schema.nil? && @schema_generation == @pager.generation
     end
 
     # Yields every row of *table_name*.
@@ -75,14 +92,15 @@ module Grant::SQLiteEngine
     end
 
     # Yields every row of the table *entry* names.
+    # collar: none, a read lock of its own is all that is new; wal_spec.cr covers it
     def each_row(entry : SchemaEntry, & : Row ->) : Nil
       raise UnknownSchemaObject.new(entry.object_name) unless entry.table? && entry.has_a_btree?
       definition = schema.table_definition(entry)
       mapping = RowMapping.new(entry.object_name, definition)
       if definition.without_rowid?
-        each_index_btree_record(entry.root_page) { |record| yield Row.new(nil, mapping.map(nil, record)) }
+        @pager.with_read_lock { each_index_btree_record(entry.root_page) { |record| yield Row.new(nil, mapping.map(nil, record)) } }
       else
-        each_table_btree_record(entry.root_page) { |rowid, record| yield Row.new(rowid, mapping.map(rowid, record)) }
+        @pager.with_read_lock { each_table_btree_record(entry.root_page) { |rowid, record| yield Row.new(rowid, mapping.map(rowid, record)) } }
       end
     end
 
@@ -101,15 +119,18 @@ module Grant::SQLiteEngine
     end
 
     # Yields every entry of the index *entry* names.
+    # collar: none, a read lock of its own is all that is new; wal_spec.cr covers it
     def each_index_entry(entry : SchemaEntry, & : Array(Value) ->) : Nil
       raise UnknownSchemaObject.new(entry.object_name) unless entry.index? && entry.has_a_btree?
       affinities = schema.index_record_affinities(entry)
-      each_index_btree_record(entry.root_page) do |record|
-        record.each_with_index do |value, position|
-          affinity = affinities[position]?
-          record[position] = value.to_f64 if value.is_a?(Int64) && affinity && affinity.real?
+      @pager.with_read_lock do
+        each_index_btree_record(entry.root_page) do |record|
+          record.each_with_index do |value, position|
+            affinity = affinities[position]?
+            record[position] = value.to_f64 if value.is_a?(Int64) && affinity && affinity.real?
+          end
+          yield record
         end
-        yield record
       end
     end
 
@@ -130,17 +151,19 @@ module Grant::SQLiteEngine
     end
 
     # The freelist, walked from the header.
+    # collar: none, a read lock of its own is all that is new; wal_spec.cr covers it
     def freelist : Freelist
       current_header = header
       return Freelist.new([] of UInt32, [] of UInt32) unless current_header
-      Freelist.read(@pager, current_header)
+      @pager.with_read_lock { Freelist.read(@pager, current_header) }
     end
 
     # The pointer-map entries of an auto-vacuum database.
+    # collar: none, a read lock of its own is all that is new; wal_spec.cr covers it
     def pointer_map_entries : Array(PointerMap::Entry)
       current_header = header
       return [] of PointerMap::Entry unless current_header
-      PointerMap.read(@pager, current_header)
+      @pager.with_read_lock { PointerMap.read(@pager, current_header) }
     end
 
     def close : Nil

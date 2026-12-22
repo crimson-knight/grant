@@ -14,8 +14,54 @@ module Grant::SQLiteEngine
       end
     end
 
+    # What decides which of two texts comes first in a database of this
+    # *encoding*: C compares BINARY text as it is stored, and converts text
+    # to UTF-8 for NOCASE and RTRIM.
+    def ordered_in(encoding : TextEncoding) : Collation
+      return self if encoding.utf8? || !binary?
+      encoding.utf16_le? ? BinaryUTF16LE : BinaryUTF16BE
+    end
+
+    # collar: none, ValueSemantics.compare calls it; utf16_order_differential_spec.cr covers it through .compare_utf16 and SQL
     def compare(left : String, right : String) : Int32
-      compare(left.to_slice, right.to_slice)
+      case self
+      when BinaryUTF16LE then Collation.compare_utf16(left, right, low_byte_first: true)
+      when BinaryUTF16BE then Collation.compare_utf16(left, right, low_byte_first: false)
+      else                    compare(left.to_slice, right.to_slice)
+      end
+    end
+
+    # Orders two texts by the bytes of their UTF-16 form, without building it:
+    # the first character that differs decides, and its first code unit that
+    # differs within it.
+    def self.compare_utf16(left : String, right : String, low_byte_first : Bool) : Int32
+      left_characters = Char::Reader.new(left)
+      right_characters = Char::Reader.new(right)
+      while left_characters.has_next? && right_characters.has_next?
+        left_character = left_characters.current_char
+        right_character = right_characters.current_char
+        if left_character != right_character
+          left_first, left_second = utf16_units(left_character)
+          right_first, right_second = utf16_units(right_character)
+          return compare_units(left_first, right_first, low_byte_first) if left_first != right_first
+          return compare_units(left_second, right_second, low_byte_first)
+        end
+        left_characters.next_char
+        right_characters.next_char
+      end
+      (left_characters.has_next? ? 1 : 0) - (right_characters.has_next? ? 1 : 0)
+    end
+
+    # The code units of *character*; the second is 0 outside a surrogate pair.
+    private def self.utf16_units(character : Char) : {UInt16, UInt16}
+      code = character.ord.to_u32
+      return {code.to_u16!, 0_u16} if code < 0x10000
+      code -= 0x10000
+      {(0xd800_u32 + (code >> 10)).to_u16!, (0xdc00_u32 + (code & 0x3ff)).to_u16!}
+    end
+
+    private def self.compare_units(left : UInt16, right : UInt16, low_byte_first : Bool) : Int32
+      low_byte_first ? left.byte_swap <=> right.byte_swap : left <=> right
     end
 
     def compare(left : Bytes, right : Bytes) : Int32

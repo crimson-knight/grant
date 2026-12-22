@@ -2,37 +2,421 @@ module Grant::SQLiteEngine::Query
   # A prepared statement compiled before the schema changed (its tables
   # dropped and created again, so their root pages moved) compiles again
   # from its text when it next starts, as sqlite3_step re-prepares on
-  # SQLITE_SCHEMA. The schema cookies of the main and temp databases tell.
+  # SQLITE_SCHEMA. The schema cookies of main, temp and the attached files
+  # tell. Those of an attached file are read under a SHARED lock that the
+  # statement keeps until it ends, as OP_Transaction takes one on each file
+  # the statement uses: another connection cannot change the schema between
+  # the check and the last row. Taking the lock also drops the pages another
+  # connection's commit changed.
+  # What a statement that runs holds of the main database.
+  enum MainRead : UInt8
+    # It does not run, or was started without `Session#begin_statement_read`.
+    None
+    # It does not use main.
+    Skipped
+    # A SHARED lock.
+    Held
+  end
+
   class PreparedQuery
     @sql = ""
     @compiled_schema_cookie : SchemaStamp? = nil
+    # The attached files the statement reads, its trigger programs included.
+    # collar: none, only Session#compile_query and #lock_attached_files call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected property list_of_attached_files : Array(Database) = NO_FILES
+    # The files whose SHARED lock this run holds.
+    @list_of_locked_files = NO_FILES
 
+    # Whether the statement reads or writes the main database.
+    # collar: none, the session reads it; write_locks_differential_spec.cr covers it through SQL
+    getter? uses_main = true
+    # collar: none, the session sets it; write_locks_differential_spec.cr covers it through SQL
+    protected property main_read = MainRead::None
+
+    # A statement on main alone shares this list; nothing adds to it.
+    NO_FILES = [] of Database
+
+    # The cookies are those from before the compilation: it can start with
+    # tables the session remembers and then read a file that another
+    # connection has changed. Such a plan is an old one, whatever the
+    # cookies are at its end.
     def initialize(@session : Session, sql : String)
+      stamp = @session.schema_stamp
       previous_def
       @sql = sql
-      @compiled_schema_cookie = @session.schema_stamp
+      @compiled_schema_cookie = stamp
     end
 
     # Both `#step` and the driver's step (which starts the busy handler
     # itself) come through here, so a statement stepped either way
     # compiles again after a schema change.
+    # collar: none, the driver and #step call it; attached_schema_change_differential_spec.cr covers it through SQL
     def step_on_started_busy_handler : Bool
       recompile_after_schema_change if @frame.nil? && !@done
+      more = @session.while_running(self) { previous_def }
+      unlock_attached_files unless more
+      more
+    rescue error
+      unlock_attached_files
+      raise error
+    end
+
+    # The databases a run changes: none for a SELECT.
+    # collar: none, only Session and #lock_attached_files call it; write_locks_differential_spec.cr covers it
+    def list_of_files_written : Array(Database)
+      @compiled.producer.as?(PlanProducer).try(&.list_of_files_written) || NO_FILES
+    end
+
+    # collar: none, the driver calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def reset : Nil
       previous_def
+      unlock_attached_files
     end
 
     # The busy handler goes on as the step started it: C finds the schema
     # changed in OP_Transaction after that step's lock waits, so its
-    # re-prepare (which starts nBusy over) comes after every wait.
+    # re-prepare (which starts nBusy over) comes after every wait. A new
+    # plan may read a file the old one did not, which is then checked too.
+    # collar: none, only #step_on_started_busy_handler calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def recompile_after_schema_change : Nil
-      cookie = @session.schema_stamp
-      return if cookie == @compiled_schema_cookie
-      fresh = @session.prepare(@sql)
-      @compiled = fresh.@compiled
-      # The kept frame has the old plan's slots.
-      @select_frame = nil
-      @list_of_column_names = fresh.list_of_column_names
-      @compiled_schema_cookie = fresh.@compiled_schema_cookie
+      loop do
+        lock_attached_files
+        cookie = @session.schema_stamp
+        return if cookie == @compiled_schema_cookie
+        fresh = @session.prepare(@sql)
+        @compiled = fresh.@compiled
+        # The kept frame has the old plan's slots.
+        @select_frame = nil
+        @list_of_column_names = fresh.list_of_column_names
+        @list_of_attached_files = fresh.list_of_attached_files
+        @compiled_schema_cookie = fresh.@compiled_schema_cookie
+        @uses_main = fresh.uses_main?
+        if @uses_main && @main_read.skipped?
+          @session.begin_main_read
+          @main_read = MainRead::Held
+        end
+      end
+    end
+
+    # collar: none, only #recompile_after_schema_change calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def lock_attached_files : Nil
+      return if @session.list_of_attached.empty?
+      if writes_files?
+        # The transaction keeps the locks of the files read as the writes
+        # start (`Session#begin_write_transaction`). The list itself comes from
+        # the schema: it is what the locks below are taken for.
+        @session.without_noting_files { list_of_files_written }.each { |file| lock_attached_file(file) }
+        @list_of_attached_files.each { |file| lock_attached_file(file) }
+      else
+        @list_of_attached_files.each do |file|
+          lock_attached_file(file)
+          @session.hold_read_lock(file)
+        end
+      end
+    end
+
+    # collar: none, only this class and Session call it; write_locks_differential_spec.cr covers it through SQL
+    protected def writes_files? : Bool
+      @compiled.producer.as?(PlanProducer).try(&.writes_files?) || false
+    end
+
+    # Whether the run holds a lock of its own on *file*, an attached one.
+    # collar: none, only Session#start_write and #check_lock_of_run call it; write_locks_differential_spec.cr covers it through SQL
+    protected def locks?(file : Database) : Bool
+      @list_of_locked_files.any?(&.same?(file))
+    end
+
+    # Notes what the compiled statement uses: *reads_main* and the attached
+    # files its compilation looked tables up in.
+    # collar: none, only Session#compile_query calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def note_files_used(reads_main : Bool, @list_of_attached_files : Array(Database)) : Nil
+      @uses_main = if writes_files?
+                     reads_main || list_of_files_written.any?(&.same?(@session.database))
+                   else
+                     reads_main || @runs_a_plan
+                   end
+    end
+
+    # collar: none, only #lock_attached_files calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def lock_attached_file(file : Database) : Nil
+      return if @list_of_locked_files.any?(&.same?(file)) || !@session.attached?(file)
+      @session.wait_for_read_lock(file)
+      @list_of_locked_files = [] of Database if @list_of_locked_files.same?(NO_FILES)
+      @list_of_locked_files << file
+    end
+
+    # collar: none, only #step_on_started_busy_handler and #reset call it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def unlock_attached_files : Nil
+      return if @list_of_locked_files.empty?
+      file = @list_of_locked_files.pop
+      begin
+        # A transaction that began while this SELECT ran keeps its lock.
+        @session.hold_read_lock(file) unless writes_files?
+      ensure
+        # A file that fails here leaves no other one locked.
+        file.pager.release_read_lock
+        unlock_attached_files
+      end
+    end
+  end
+
+  class Session
+    # The attached files whose tables the statement being compiled reads;
+    # nil while none is compiled, or none is attached.
+    @list_of_files_read : Array(Database)? = nil
+    # Whether the statement being compiled reads a table of main.
+    @main_noted = false
+
+    # Compiles *sql*. A schema that has to be read from a file another
+    # connection holds is waited for on the busy handler, as in C
+    # (sqlite3InitOne), and then refused with SQLITE_BUSY.
+    # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def compile_when_free(sql : String) : PreparedQuery
+      return compile_query(sql) if @list_of_attached.empty?
+      query : PreparedQuery? = nil
+      wait_while_busy(handler: @database.pager.busy_handler) { query = compile_query(sql) }
+      query || raise Error.new("no statement was compiled")
+    end
+
+    # The statement that steps now.
+    @running_query : PreparedQuery? = nil
+
+    # collar: none, only PreparedQuery calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def while_running(query : PreparedQuery, & : -> T) : T forall T
+      saved, @running_query = @running_query, query
+      begin
+        yield
+      ensure
+        @running_query = saved
+      end
+    end
+
+    # Compiles *sql* and notes the files whose tables it looked up, for a
+    # write those of the programs it fires too.
+    # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def compile_query(sql : String) : PreparedQuery
+      @main_noted = false
+      files = @list_of_attached.empty? ? PreparedQuery::NO_FILES : [] of Database
+      query = noting_files_in(files) do
+        compiled = PreparedQuery.new(self, sql)
+        compiled.list_of_files_written if compiled.writes_files? && (has_temp_triggers? || !@list_of_attached.empty?)
+        compiled
+      end
+      query.note_files_used(@main_noted, files)
+      query
+    end
+
+    # Whether tables are looked up for a statement being compiled, or for
+    # what reads no rows under the running one's locks.
+    @noting_files = false
+
+    # Adds the attached files whose tables the block looks up to *files*.
+    # collar: none, only #compile_query and #without_noting_files call it; write_locks_differential_spec.cr covers it through SQL
+    private def noting_files_in(files : Array(Database), & : -> T) : T forall T
+      saved, @list_of_files_read = @list_of_files_read, @list_of_attached.empty? ? nil : files
+      was_noting, @noting_files = @noting_files, true
+      begin
+        yield
+      ensure
+        @list_of_files_read = saved
+        @noting_files = was_noting
+      end
+    end
+
+    # Looks tables up that the statement does not read.
+    # collar: none, only the PRAGMAs and ReindexPlan call it; write_locks_differential_spec.cr covers it through SQL
+    protected def without_noting_files(& : -> T) : T forall T
+      main_noted = @main_noted
+      noting_files_in([] of Database) { yield }
+    ensure
+      @main_noted = main_noted || false
+    end
+
+    # collar: none, only #table calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def note_file_read(info : TableInfo?) : Nil
+      return unless info
+      return check_lock_of_run(info) unless @noting_files
+      if info.database.same?(@database)
+        @main_noted = true
+      elsif files = @list_of_files_read
+        files << info.database if attached?(info.database) && files.none?(&.same?(info.database))
+      end
+    end
+
+    # A run looks tables up only in the files that its own statement has locked
+    # or that are being written. Any other file was not noted when the
+    # statement was compiled, so its rows could be of two states.
+    # collar: none, only #note_file_read calls it; write_locks_differential_spec.cr covers it
+    private def check_lock_of_run(info : TableInfo) : Nil
+      file = info.database
+      return unless query = @running_query
+      return if file.same?(@temp_database) || file.pager.in_write_transaction?
+      return if file.same?(@database) ? !query.main_read.skipped? : (query.locks?(file) || !attached?(file))
+      raise Error.new("internal error: table #{info.name} read in a file its statement has not locked. #{Pager::REPORT_FAULT}")
+    end
+
+    # collar: none, only the compiler of FROM calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def note_main_read : Nil
+      @main_noted = true
+    end
+
+    # The attached files that the running statement, a write, reads.
+    # collar: none, only #begin_write_transaction calls it; write_locks_differential_spec.cr covers it through SQL
+    private def files_read_by_writer : Array(Database)
+      query = @running_query
+      query && query.writes_files? ? query.list_of_attached_files : PreparedQuery::NO_FILES
+    end
+
+    # Notes the attached files that PRAGMA *name* reads, where C starts a read
+    # of them: for a table, an index or a foreign key it finds, the file that
+    # holds it; for the whole schema, the file named *schema* or every file.
+    # collar: none, only PragmaPlan and the compiler of FROM call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def note_pragma_read(name : String, argument : String?, schema : String?) : Nil
+      return if @list_of_files_read.nil?
+      case name
+      when "table_info", "table_xinfo"
+        note_schema_read(schema) if argument
+      when "table_list", "integrity_check", "quick_check"
+        note_schema_read(schema)
+      when "optimize"
+        note_schema_read(schema) if argument.nil? || PragmaOptimize.runs?(argument)
+      when "index_list"
+        table(argument, schema) if argument
+      when "index_info", "index_xinfo"
+        note_index_read(argument, schema) if argument
+      when "foreign_key_list"
+        return unless argument
+        # C reads a table's file here only when the table has a foreign key,
+        # so it is noted after the look.
+        found = without_noting_files { write_table(argument, schema).as(WriteTable?) }
+        note_file_read(found.table_info) if found && !found.list_of_foreign_keys.empty?
+      end
+    end
+
+    # collar: none, only #note_pragma_read calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def note_index_read(name : String, schema : String?) : Nil
+      each_database_in_search_order do |database|
+        next if database.page_count == 0 || (schema && schema_name_of(database).compare(schema, case_insensitive: true) != 0)
+        next unless entry = database.schema.list_of_indexes.find { |index| index.object_name.compare(name, case_insensitive: true) == 0 }
+        table(entry.table_name, schema_name_of(database))
+        return
+      end
+    end
+
+    # sqlite3CodeVerifyNamedSchema for a PRAGMA: a read of the attached file
+    # named *schema*, or of every one without a name.
+    # collar: none, only #note_pragma_read calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def note_schema_read(schema : String?) : Nil
+      @main_noted = true if schema.nil?
+      files = @list_of_files_read
+      return unless files
+      @list_of_attached.each do |(name, file)|
+        next unless schema.nil? || name.compare(schema, case_insensitive: true) == 0
+        files << file if files.none?(&.same?(file))
+      end
+    end
+
+    # Whether the connection has a TEMP trigger, the one kind that can write
+    # another database than its table's.
+    # collar: none, only StatementPlan calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def has_temp_triggers? : Bool
+      return false unless temp_database = @temp_database
+      list_of_triggers.any?(&.database.same?(temp_database))
+    end
+
+    # The list of one database that a write of it alone shares; nothing adds
+    # to it.
+    @lists_of_one_file = {} of Database => Array(Database)
+
+    # collar: none, only StatementPlan calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def only_file(database : Database) : Array(Database)
+      return only_main if database.same?(@database)
+      @lists_of_one_file[database] ||= [database]
+    end
+
+    # collar: none, only #only_file and the PRAGMA writes call it; write_locks_differential_spec.cr covers it through SQL
+    protected getter only_main : Array(Database) { [@database] }
+
+    # The databases of *list*, each once, as C numbers them: main, temp,
+    # then the attached ones. C starts its writes in that order.
+    # collar: none, only the plans call it; write_locks_differential_spec.cr covers it through SQL
+    protected def in_schema_order(list : Array(Database)) : Array(Database)
+      return only_file(list[0]) if list.size == 1
+      ordered = [@database]
+      each_secondary_database { |database| ordered << database }
+      ordered.select! { |database| list.any?(&.same?(database)) }
+    end
+
+    # collar: none, only PreparedQuery and #note_file_read call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def attached?(database : Database) : Bool
+      @list_of_attached.any? { |(_, attached)| attached.same?(database) }
+    end
+
+    # The SHARED lock of an attached *file*, waited for on the busy handler
+    # of the step. It drops the pages another connection's commit changed.
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def wait_for_read_lock(file : Database) : Nil
+      wait_while_busy(handler: @database.pager.busy_handler) { file.pager.acquire_read_lock }
+    end
+
+    # The rows of `pragma_foreign_key_check(table)`. A column can name another
+    # table for each row of the statement, and C runs the PRAGMA for each. So
+    # the files are locked here, and by a transaction until it ends.
+    # collar: none, only PragmaExtras calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def rows_of_foreign_key_check(table_name : String?) : Array(Array(Value))
+      list_of_locked = [] of Database
+      begin
+        loop do
+          # Looking the table up can itself read a new schema, so the stamp
+          # comes first. A new schema can lead to a file not locked yet.
+          stamp = schema_stamp
+          # This lookup finds which files to lock; the rows are read below,
+          # under those locks and with the schema the lookup saw.
+          check = without_noting_files { ForeignKeyCheck.new(self, table_name) }
+          check.list_of_files_read.each do |file|
+            next if !attached?(file) || list_of_locked.any?(&.same?(file))
+            wait_for_read_lock(file)
+            list_of_locked << file
+            hold_read_lock(file)
+          end
+          return check.rows if schema_stamp == stamp
+          reset_schema
+        end
+      ensure
+        list_of_locked.each(&.pager.release_read_lock)
+      end
+    end
+
+    # The attached files a SELECT of the open transaction read. Their SHARED
+    # locks stay until it ends, as C's do.
+    @list_of_files_held = [] of Database
+
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def hold_read_lock(file : Database) : Nil
+      return if !@in_transaction || !attached?(file) || @list_of_files_held.any?(&.same?(file))
+      file.pager.acquire_read_lock
+      @list_of_files_held << file
+    rescue Busy
+      # Its SHARED lock was given up for a write that waited.
+      raise SQLError.new("database is locked", 5)
+    end
+
+    # collar: none, only the end of a transaction calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def release_held_files : Nil
+      @list_of_files_held.each(&.pager.release_read_lock)
+      @list_of_files_held.clear
+    end
+
+    # Whether another connection changed the schema of an attached file
+    # since *stamp* was taken. A file that is locked is left as it was.
+    # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def attached_schema_moved?(stamp : SchemaStamp) : Bool
+      return false if @list_of_attached.empty?
+      @list_of_attached.each do |(_, file)|
+        file.pager.with_read_lock { }
+      rescue Busy
+      end
+      schema_stamp != stamp
     end
   end
 end

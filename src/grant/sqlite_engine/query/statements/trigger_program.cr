@@ -365,7 +365,7 @@ module Grant::SQLiteEngine::Query
     def fire_table_triggers(table : WriteTable, event : SQL::TriggerEvent, before : Bool, old_rowid : Int64?,
                             old : Array(Value)?, new_rowid : Int64?, new : Array(Value)?, override : ConflictAction,
                             list_of_changed_names : Array(String)? = nil) : Nil
-      return if @silent || @triggers_disabled
+      return if @silent || own_triggers_off?
       list = table.list_of_triggers(@session)
       return if list.empty?
       fire_triggers(list, table.trigger_target, event, before, old_rowid, old, new_rowid, new, override, list_of_changed_names)
@@ -391,14 +391,21 @@ module Grant::SQLiteEngine::Query
     # (sqlite3FkDropTable sets disableTriggers).
     property? triggers_disabled = false
 
+    # Whether the row under way is one DROP TABLE deletes itself. The rows a
+    # foreign key action changes for it fire their triggers: C codes the action
+    # with a parser of its own (fkActionTrigger), where disableTriggers is 0.
+    private def own_triggers_off? : Bool
+      @triggers_disabled && @nested == 0 && @trigger_depth == 0
+    end
+
     # Whether *table* has a trigger for *event*, in a run that fires them.
     def triggers_for?(table : WriteTable, event : SQL::TriggerEvent) : Bool
-      !@silent && !@triggers_disabled && table.has_triggers_for?(@session, event)
+      !@silent && !own_triggers_off? && table.has_triggers_for?(@session, event)
     end
 
     # Whether a trigger fires for *event* at this time on *table*.
     def triggers_fire?(table : WriteTable, event : SQL::TriggerEvent, before : Bool) : Bool
-      return false if @silent || @triggers_disabled
+      return false if @silent || own_triggers_off?
       table.list_of_triggers(@session).any? { |trigger| trigger.event == event && trigger.before? == before }
     end
 

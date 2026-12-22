@@ -143,7 +143,7 @@ module ReplaceDifferential
         rows_before = list_of_live_rows(pair)
         rows_of_engine_before = list_of_live_rows(pair, of_engine: true)
         tables_before = replaces_before_a_later_key?(pair, sql) ? tables_of_engine(pair) : nil
-        engine_before = in_transaction && pair.session.foreign_keys? ? {tables_of_engine(pair), pair.session.deferred_violations.of_deferred_keys} : nil
+        engine_before = in_transaction && pair.session.foreign_keys? ? {tables_of_engine(pair), pair.session.lost_parents.size} : nil
         rows_one_by_one = in_split(sql) { |list| rows_after_one_by_one(pair, list) }
         expected, expected_code = c_step(pair, sql)
         actual, actual_code = engine_step(pair, sql)
@@ -400,15 +400,15 @@ module ReplaceDifferential
   # The rows of every table as the engine's connection sees them.
   # Whether both refused the statement for a foreign key and C alone kept a part:
   # its orphans are there, and the engine has none, counts no change, and holds
-  # the rows and the deferred violations of *engine_before*.
+  # the rows and as many remembered ones as in *engine_before*.
   private def self.c_kept_part_of_a_refused_statement?(pair : SQLiteWriteOracle::Pair, expected : StepResult, actual : StepResult,
-                                                       engine_before : {Array(Array(String)), Int64}) : Bool
+                                                       engine_before : {Array(Array(String)), UInt32}) : Bool
     refused = "FOREIGN KEY constraint failed"
     return false unless expected.outcome.error == refused && actual.outcome.error == refused && actual.changes == 0 && pair.session.in_transaction?
     return false if pair.c_connection.query("PRAGMA foreign_key_check").list_of_rows.empty?
     violations = engine_step(pair, "PRAGMA foreign_key_check").first.outcome
     return false unless violations.error.nil? && violations.list_of_rows.empty?
-    engine_before == {tables_of_engine(pair), pair.session.deferred_violations.of_deferred_keys} && engine_commits_a_sound_file?(pair)
+    engine_before == {tables_of_engine(pair), pair.session.lost_parents.size} && engine_commits_a_sound_file?(pair)
   end
 
   private def self.tables_of_engine(pair : SQLiteWriteOracle::Pair) : Array(Array(String))

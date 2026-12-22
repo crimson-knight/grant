@@ -535,10 +535,10 @@ module Grant::SQLiteEngine::Query
           raise UnsupportedSQL.new("row values nested more than one level")
         end
         flat_left.each_with_index { |element, index| note_collation_use(compared_unknown_collation(element, flat_right[index])) }
-        return VectorComparisonExpr.new(operator, flat_left, flat_right)
+        return VectorComparisonExpr.new(operator, flat_left, flat_right, @session.database.text_encoding)
       end
       note_collation_use(compared_unknown_collation(left, right))
-      ComparisonExpr.new(operator, left, right)
+      ComparisonExpr.new(operator, left, right, @session.database.text_encoding)
     end
 
     private def compile_like(expression : SQL::LikeOperation, context : QueryContext) : Expr
@@ -881,7 +881,7 @@ module Grant::SQLiteEngine::Query
         # fold moves it, SQLite fails while generating code for it.
         if folded = query_of_folded_aggregate(context, owner).try(&.aggregates)
           list = folded.list_of_folded_calls ||= [] of {String, AggregateCall}
-          list << {name, AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)}
+          list << {name, AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index, @session.database.text_encoding)}
         else
           record_codegen_error("misuse of aggregate: #{name}()")
         end
@@ -889,7 +889,7 @@ module Grant::SQLiteEngine::Query
         if !owner.codes_result? && (errors = @list_of_codegen_errors) && errors.size > codegen_mark
           (collector.list_of_codegen_errors ||= [] of String).concat(errors[codegen_mark..])
         end
-        collector.list_of_calls << AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)
+        collector.list_of_calls << AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index, @session.database.text_encoding)
       end
       kind.json? ? JsonAggregateResultExpr.new(index) : AggregateResultExpr.new(index)
     end

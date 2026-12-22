@@ -33,6 +33,16 @@ module Grant::SQLiteEngine::Query
   # as the statement makes it. The statement itself changes nothing, so
   # changes() stays 0.
   class ViewWritePlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @session.database) { |coding| coding.view_write(@view, @statement, @override) }
+    end
+
     @target : TriggerTarget
     @list_of_triggers : Array(TriggerDefinition)
     @event : SQL::TriggerEvent
@@ -114,13 +124,14 @@ module Grant::SQLiteEngine::Query
       TriggerTarget.new(names, affinities, collations, nil, false, false)
     end
 
+    # collar: none, only the constructor calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def compile_insert(view : ViewInfo, statement : SQL::Insert) : Nil
       raise SQLError.new("cannot UPSERT a view") unless statement.upserts.empty?
       raise UnsupportedSQL.new("RETURNING on a view") if statement.returning
       width = @target.list_of_column_names.size
       positions = if columns = statement.columns
                     columns.map do |column|
-                      @target.column_index(column.value) || raise SQLError.new("table #{view.name} has no column named #{column.value}")
+                      @target.column_index(column.value) || raise SQLError.new("table #{written_name_of(statement.table, @session)} has no column named #{column.value}")
                     end
                   else
                     (0...width).to_a
@@ -134,7 +145,7 @@ module Grant::SQLiteEngine::Query
       compiled = Compiler.new(@session).compile(query)
       supplied = compiled.list_of_column_names.size
       if statement.columns.nil? && supplied != positions.size
-        raise SQLError.new("table #{view.name} has #{positions.size} columns but #{supplied} values were supplied")
+        raise SQLError.new("table #{written_name_of(statement.table, @session)} has #{positions.size} columns but #{supplied} values were supplied")
       end
       if statement.columns && supplied != positions.size
         raise SQLError.new("#{supplied} values for #{positions.size} columns")
@@ -180,7 +191,7 @@ module Grant::SQLiteEngine::Query
       _, journal, _ = journal_choices(@session) do
         {true, StatementJournal.for_view_write(@session, @view, @statement, @override), false}
       end
-      @session.run_write(list_of_parameters) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters) do |run|
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
         write_rows(run, list_of_parameters)

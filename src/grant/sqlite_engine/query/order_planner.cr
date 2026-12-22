@@ -97,11 +97,12 @@ module Grant::SQLiteEngine::Query
 
     # The choice for reading *table* through *layout* with *equal* values
     # on its first key columns and optional bounds on the next.
+    # collar: none, only the planner calls it; utf16_order_differential_spec.cr covers it through searches and ranges
     private def index_choice(entry : FromEntry, table : TableInfo, layout : IndexLayout,
                              equal : Array({Expr, ExpressionAffinity}), low : {Expr, ExpressionAffinity, Bool}?,
                              high : {Expr, ExpressionAffinity, Bool}?) : AccessChoice
       key_columns = layout.comparator.list_of_key_columns
-      order = IndexOrder.new(key_columns.map(&.collation), key_columns.map(&.descending))
+      order = IndexOrder.of(key_columns, table.database.text_encoding)
       covering = covering?(entry, table, layout)
       source = IndexLookupSource.new(table.database, table, entry.slot, order, layout.entry.root_page, equal,
         low, high, entry.column_use, covering ? layout.list_of_key_positions : nil)
