@@ -785,11 +785,12 @@ module Grant::SQLiteEngine
       stored_row!(definition, layout.row_mapping.map(nil, found))
     end
 
+    # collar: none, #update and #delete reach it; index_readings_spec.cr covers it there
     private def delete_row(layout : TableLayout, row : Array(Value), rowid : Int64?) : Nil
       writer = btree_writer
       layout.list_of_indexes.each do |index|
         unless writer.index_delete(index.entry.root_page, index.entry_for(row, rowid), index.comparator)
-          raise CorruptDatabase.new("index #{index.entry.object_name} has no entry for a row of #{layout.table_name}", index.entry.root_page)
+          raise index.missing_entry(layout.table_name)
         end
       end
       if rowid

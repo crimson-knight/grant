@@ -21,7 +21,8 @@ module Grant::SQLiteEngine
 
     def initialize(@entry : SchemaEntry)
       super("index #{@entry.object_name} of #{@entry.table_name} may hold entries of an earlier Grant release beside others, " \
-            "so its order is not known: run REINDEX \"#{@entry.object_name.gsub('"', "\"\"")}\"")
+            "so its order is not known: run REINDEX \"#{@entry.object_name.gsub('"', "\"\"")}\". " \
+            "An index created again with the column outside parentheses and single quotes is never in doubt")
     end
   end
 

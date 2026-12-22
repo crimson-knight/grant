@@ -23,6 +23,16 @@ module Grant::SQLiteEngine
     getter? partial : Bool
     # The table columns the expression terms mention.
     getter list_of_expression_columns : Array(Int32)
+
+    # The error when the index has no entry for a row of *table_name*. In an
+    # index of an earlier Grant release another program's work is the likely
+    # cause, and REINDEX the remedy.
+    # collar: none, one of two errors; index_readings_spec.cr covers both through DELETE
+    def missing_entry(table_name : String) : Error
+      return Error.new(MixedIndexEntries.new(@entry).message) unless @reading.current?
+      CorruptDatabase.new("index #{@entry.object_name} has no entry for a row of #{table_name}", @entry.root_page)
+    end
+
     # How the entries are read: the key terms above follow it.
     getter reading : IndexReading
     # The word an earlier release put in every entry for a term in single

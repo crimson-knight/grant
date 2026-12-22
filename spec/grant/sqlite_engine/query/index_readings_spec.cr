@@ -480,7 +480,8 @@ describe "An index that an earlier Grant release wrote" do
       Old.run_all(database, "INSERT INTO users(email) VALUES ('B0')", "INSERT INTO users(email) VALUES ('zz')", "INSERT INTO users(email) VALUES ('Zy')")
       Old.change_sql(database, Old::NOCASE)
       Old.reading(database).should eq(Old::Reading::Mixed)
-      refusal = "index idx_email of users may hold entries of an earlier Grant release beside others, so its order is not known: run REINDEX \"idx_email\""
+      refusal = "index idx_email of users may hold entries of an earlier Grant release beside others, so its order is not known: run REINDEX \"idx_email\". " \
+                "An index created again with the column outside parentheses and single quotes is never in doubt"
       Old.run(database, "SELECT id FROM users WHERE email = 'a@x' COLLATE NOCASE").should eq(["2"])
       ["INSERT INTO users(email) VALUES ('n')", "DELETE FROM users WHERE id = 1", "UPDATE users SET email = 'n' WHERE id = 1", "UPDATE users SET id = 50 WHERE id = 1"].each do |sql|
         {sql, Old.run(database, sql)}.should eq({sql, refusal})
@@ -527,6 +528,28 @@ describe "An index that an earlier Grant release wrote" do
       Old.run_all(database, "REINDEX old.idx_email", "INSERT INTO old.users(email) VALUES ('Bc@x')")
       database.close
       Old.integrity_in_c(path).should eq("ok")
+    end
+  end
+
+  it "names the REINDEX when a row has no entry in it, and other indexes the damage" do
+    {Old::NOCASE                                     => /may hold entries of an earlier Grant release beside others.*run REINDEX "idx_email"/,
+     "CREATE UNIQUE INDEX idx_email ON users(email)" => /malformed: page \d+: index idx_email has no entry for a row of users/}.each do |index, message|
+      Old.with_file([Old::TABLE, Old::BINARY, Old::ROWS], index) do |path|
+        # A program that leaves the index out when it stores a row.
+        shell = SQLiteEngineShell.new(path, busy_timeout: 2000)
+        shell.run("PRAGMA writable_schema = ON; CREATE TABLE kept(sql); INSERT INTO kept SELECT sql FROM sqlite_schema WHERE name = 'idx_email'; " \
+                  "UPDATE sqlite_schema SET sql = sql || ' WHERE 0' WHERE name = 'idx_email';").should eq([] of String)
+        shell.close
+        shell = SQLiteEngineShell.new(path, busy_timeout: 2000)
+        shell.run("INSERT INTO users(id, email) VALUES (90, 'n@x'); PRAGMA writable_schema = ON; " \
+                  "UPDATE sqlite_schema SET sql = (SELECT sql FROM kept) WHERE name = 'idx_email';").should eq([] of String)
+        shell.close
+        database = Old.open(path)
+        Old.run(database, "DELETE FROM users WHERE id = 90").to_s.should match(message)
+        Old.run(database, "SELECT count(*) FROM users WHERE id = 90").should eq(["1"])
+        Old.run_all(database, "REINDEX", "DELETE FROM users WHERE id = 90")
+        database.close
+      end
     end
   end
 
@@ -726,6 +749,23 @@ describe Grant::SQLiteEngine::Database do
         engine.index_readings.record_current(entry)
         engine.index_layout(entry, table).reading.should eq(Old::Reading::Current)
       end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::IndexLayout do
+  # collar: none, one of two errors
+  describe "#missing_entry" do
+    it "names the REINDEX for an earlier release's index, and else the damaged page" do
+      table = Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(a TEXT)")
+      entry = Grant::SQLiteEngine::SchemaEntry.new("index", "i", "t", 3_u32, "CREATE INDEX i ON t((a COLLATE NOCASE))")
+      error = ->(reading : Grant::SQLiteEngine::IndexReading) do
+        Grant::SQLiteEngine::IndexLayout.build(entry, table, Grant::SQLiteEngine::TextEncoding::UTF8, reading).missing_entry("t")
+      end
+      error.call(Grant::SQLiteEngine::IndexReading::Earlier).message.to_s.should contain(%(run REINDEX "i"))
+      damage = error.call(Grant::SQLiteEngine::IndexReading::Current)
+      damage.should be_a(Grant::SQLiteEngine::CorruptDatabase)
+      damage.message.to_s.should contain("page 3: index i has no entry for a row of t")
     end
   end
 end

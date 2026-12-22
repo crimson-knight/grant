@@ -188,11 +188,12 @@ module Grant::SQLiteEngine
     end
 
     # Removes index entries of a row of *layout*'s table, leaving the row.
+    # collar: none, a list of entries has no bounds; index_readings_spec.cr covers it through UPDATE
     def remove_index_entries(layout : TableLayout, list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
       writer = btree_writer
       list_of_entries.each do |index, entry|
         unless writer.index_delete(index.entry.root_page, entry, index.comparator)
-          raise CorruptDatabase.new("index #{index.entry.object_name} has no entry for a row of #{layout.table_name}", index.entry.root_page)
+          raise index.missing_entry(layout.table_name)
         end
       end
     end

@@ -49,6 +49,12 @@
   NOCASE))`. Stop every process on an older Grant before you run REINDEX: it
   would go on writing the earlier order.
 
+  Each process reads an index of the first two forms once from end to end, to
+  see which order it has, also when it is right. An index created without the
+  parentheses, as `email COLLATE NOCASE`, is never read for that and means the
+  same, so for a large table `DROP INDEX` and `CREATE INDEX` in that form can
+  take the place of the `REINDEX`.
+
 - #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
   about 16 MB, in the temporary folder when an index is larger. Before, they
   held every row and entry in memory: 2.9 GB for 5 million rows, now 0.9 GB.
