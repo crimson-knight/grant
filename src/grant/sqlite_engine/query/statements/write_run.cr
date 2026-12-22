@@ -1305,10 +1305,10 @@ module Grant::SQLiteEngine::Query
         next unless action_program?(action)
         key = parent_positions.map { |position| old_row[position].as(Value) }
         next if key.any?(Nil)
-        # fkActionTrigger's `WHEN NOT(old.k IS new.k)`: an ON UPDATE action
-        # runs only when the key changes under each parent column's
-        # collation.
-        next if new_row && same_parent_key?(table, parent_positions, key, new_row)
+        # An ON UPDATE action runs only when the children lose their parent.
+        # C's fkActionTrigger (`WHEN NOT(old.k IS new.k)`) compares by the
+        # column's collation, which can differ from the key's (#413).
+        next if new_row && lookup.same_key?(new_row, key)
         children = matching_children(child_table, lookup, key)
         next if children.empty?
         if action == "RESTRICT"
@@ -1347,17 +1347,6 @@ module Grant::SQLiteEngine::Query
         ensure
           @nested -= 1
         end
-      end
-    end
-
-    # Whether *new_row* holds the parent key *key* (the old row's values at
-    # *parent_positions*): each value IS the old one under its column's
-    # collation.
-    private def same_parent_key?(table : WriteTable, parent_positions : Array(Int32), key : Array(Value),
-                                 new_row : Array(Value)) : Bool
-      collations = table.table_info.list_of_collations
-      parent_positions.each_with_index.all? do |position, offset|
-        ValueSemantics.compare(key[offset], new_row[position], collations[position]) == 0
       end
     end
 
@@ -1595,6 +1584,14 @@ module Grant::SQLiteEngine::Query
         value = row[position]
         next false if value.nil?
         ValueSemantics.compare(ValueSemantics.apply_record_affinity(value, affinities[@list_of_parent_positions[term]]), key[term], list_of_collations[term]) == 0
+      end
+    end
+
+    # Whether the parent row *row* has the key *key* (one value for each key
+    # term), so that the children of *key* are its children.
+    def same_key?(row : Array(Value), key : Array(Value)) : Bool
+      @list_of_parent_positions.each_with_index.all? do |position, term|
+        ValueSemantics.compare(row[position], key[term], list_of_collations[term]) == 0
       end
     end
 

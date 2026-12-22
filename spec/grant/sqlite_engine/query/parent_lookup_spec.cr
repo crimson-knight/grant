@@ -81,16 +81,26 @@ module ParentLookupFixture
   # Whether *child*, in a column without a type, is a child of the row whose key
   # is *parent* in a table declared with *column*.
   def self.child_of?(column : String, child : Grant::SQLiteEngine::Value, parent : Grant::SQLiteEngine::Value) : Bool
+    lookup_for(column, "(a)").child_of?(values(child), values(parent))
+  end
+
+  # Whether a parent row of the value *after* keeps the key *before*, in a table
+  # declared with *column*.
+  def self.same_key?(column : String, before : Grant::SQLiteEngine::Value, after : Grant::SQLiteEngine::Value) : Bool
+    lookup_for(column, "").same_key?(values(after), values(before))
+  end
+
+  # The look-up of a child whose column names of_type and *parent_columns*.
+  private def self.lookup_for(column : String, parent_columns : String) : Grant::SQLiteEngine::Query::ParentLookup
     session = self.session
-    {"CREATE TABLE of_type(#{column})", "CREATE TABLE of_child(x REFERENCES of_type(a))"}.each do |sql|
+    {"CREATE TABLE of_type(#{column})", "CREATE TABLE of_child(x REFERENCES of_type#{parent_columns})"}.each do |sql|
       query = session.prepare(sql)
       while query.step
       end
     end
     table = session.write_table("of_child") || raise "no table of_child"
     run = Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)
-    lookup = Grant::SQLiteEngine::Query::ParentLookup.for_child(run, table.list_of_foreign_keys.first, table) || raise "no parent"
-    lookup.child_of?(values(child), values(parent))
+    Grant::SQLiteEngine::Query::ParentLookup.for_child(run, table.list_of_foreign_keys.first, table) || raise "no parent"
   end
 
   def self.values(*list : Grant::SQLiteEngine::Value) : Array(Grant::SQLiteEngine::Value)
@@ -278,6 +288,26 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
         ParentLookupFixture.child_of?("a TEXT UNIQUE", 5.0, "5").should_not be_true
         ParentLookupFixture.child_of?("a UNIQUE", 2_i64, "2").should_not be_true
         ParentLookupFixture.child_of?("a UNIQUE", nil, "2").should_not be_true
+      end
+    end
+  end
+
+  describe "#same_key?" do
+    it "tells a row that kept its key" do
+      ParentLookupFixture.same_key?("a TEXT PRIMARY KEY", "A", "A").should be_true
+      ParentLookupFixture.same_key?("a INTEGER PRIMARY KEY", 5_i64, 5_i64).should be_true
+    end
+
+    context "at the boundary: another case, in an index that ignores it" do
+      it "is the same key, whatever the column's collation" do
+        ParentLookupFixture.same_key?("a TEXT, PRIMARY KEY(a COLLATE NOCASE)", "A", "a").should be_true
+      end
+    end
+
+    context "just past the boundary: another case, in an index that tells it apart" do
+      it "is another key, whatever the column's collation" do
+        ParentLookupFixture.same_key?("a TEXT COLLATE NOCASE, PRIMARY KEY(a COLLATE BINARY)", "A", "a").should_not be_true
+        ParentLookupFixture.same_key?("a INTEGER PRIMARY KEY", 5_i64, 6_i64).should_not be_true
       end
     end
   end

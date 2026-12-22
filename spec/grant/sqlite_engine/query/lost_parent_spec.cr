@@ -27,9 +27,10 @@ private module LostParentFixture
   # Registers one example. Every statement before the last is accepted, and the
   # last ends as *outcome* says, on C as *outcome_in_c* says. *list_of_orphans* is
   # nil where foreign_key_check itself reports a parent table without the key. Without
-  # *beside_c*, C's answer depends on the pair and is not stated.
+  # *beside_c*, C's answer depends on the pair and is not stated. *left* holds the
+  # references of table c afterward.
   def self.check(description : String, outcome : Outcome, list_of_statements : Array(String), list_of_orphans : Array(String)? = [] of String,
-                 outcome_in_c : Outcome = outcome, beside_c : Bool = true) : Nil
+                 outcome_in_c : Outcome = outcome, beside_c : Bool = true, left : Array(String)? = nil) : Nil
     it "#{outcome.to_s.downcase}: #{description}" do
       pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
       session = Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
@@ -37,6 +38,7 @@ private module LostParentFixture
       error = error_of(session, list_of_statements.last)
       orphans(session).should eq(list_of_orphans) if list_of_orphans
       error.should eq(message(outcome))
+      rows(session, "SELECT x FROM c ORDER BY x").should eq(left) if left
       if beside_c && SQLiteEngineReferenceLibrary.linked?
         ReplaceDifferential.last_errors(list_of_statements).first.should eq(message(outcome_in_c))
       end
@@ -57,10 +59,15 @@ private module LostParentFixture
 
   # The table and rowid of each row without a parent.
   private def self.orphans(session : Query::Session) : Array(String)
-    query = session.prepare("PRAGMA foreign_key_check")
+    rows(session, "PRAGMA foreign_key_check", columns: 2)
+  end
+
+  # The first *columns* values of each row *sql* returns.
+  private def self.rows(session : Query::Session, sql : String, columns : Int32 = 1) : Array(String)
+    query = session.prepare(sql)
     rows = [] of String
     while query.step
-      rows << query.row[0, 2].join('|')
+      rows << query.row[0, columns].join('|')
     end
     rows
   end
@@ -348,6 +355,27 @@ describe "a row that loses its parent beside one that never had any (#491)" do
     LostParentFixture.check("the column ignores case, and another parent comes", refused,
       ["CREATE TABLE p(a TEXT COLLATE NOCASE, PRIMARY KEY(a COLLATE BINARY))", "CREATE TABLE c(x TEXT REFERENCES p#{LostParentFixture::DEFERRED})", on,
        "INSERT INTO p VALUES ('a')", "INSERT INTO c VALUES ('a')", "BEGIN", "INSERT INTO c VALUES ('q')", "INSERT INTO p VALUES ('A')", "COMMIT"], ["c|2"], outcome_in_c: accepted)
+
+    # An ON UPDATE action compares the old key with the new one. C does it by the
+    # column's collation: it refuses the change where the child keeps its parent,
+    # and stores a row without its parent where the child loses it.
+    {"" => "", " WITHOUT ROWID" => " NOT NULL"}.each do |layout, not_null|
+      {"SET NULL", "SET DEFAULT", "CASCADE", "RESTRICT", "NO ACTION"}.each do |action|
+        LostParentFixture.check("the index ignores case, and the parent's case changes#{layout}, ON UPDATE #{action}", accepted,
+          ["CREATE TABLE p(a TEXT#{not_null}, PRIMARY KEY(a COLLATE NOCASE))#{layout}", "CREATE TABLE c(x REFERENCES p ON UPDATE #{action})", on,
+           "INSERT INTO p VALUES ('A')", "INSERT INTO c VALUES ('A')", "UPDATE p SET a = 'a'"], outcome_in_c: refused, left: ["A"])
+      end
+      {"SET NULL" => [""], "SET DEFAULT" => ["B"], "CASCADE" => ["a"]}.each do |action, left|
+        LostParentFixture.check("the column ignores case, and the parent's case changes#{layout}, ON UPDATE #{action}", accepted,
+          ["CREATE TABLE p(a TEXT COLLATE NOCASE#{not_null}, PRIMARY KEY(a COLLATE BINARY))#{layout}", "CREATE TABLE c(x DEFAULT 'B' REFERENCES p ON UPDATE #{action})", on,
+           "INSERT INTO p VALUES ('A'), ('B')", "INSERT INTO c VALUES ('A')", "UPDATE p SET a = 'a' WHERE a = 'A' COLLATE BINARY"], left: left)
+      end
+      {"RESTRICT", "NO ACTION"}.each do |action|
+        LostParentFixture.check("the column ignores case, and the parent's case changes#{layout}, ON UPDATE #{action}", refused,
+          ["CREATE TABLE p(a TEXT COLLATE NOCASE#{not_null}, PRIMARY KEY(a COLLATE BINARY))#{layout}", "CREATE TABLE c(x REFERENCES p ON UPDATE #{action})", on,
+           "INSERT INTO p VALUES ('A')", "INSERT INTO c VALUES ('A')", "UPDATE p SET a = 'a'"], outcome_in_c: accepted, left: ["A"])
+      end
+    end
   end
 
   describe "when '2' and 2 are in one key column without a type" do

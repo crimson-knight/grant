@@ -26,7 +26,22 @@
     succeeds, where 0.32.2 refused it. A DELETE or UPDATE of a parent finds its
     children by the same rule as an INSERT finds the parent. With a foreign key
     whose column has another type or collation than the parent's key, it can
-    therefore act on other children than C does.
+    therefore act on other children than C does. An `ON UPDATE` action compares
+    the old and the new key by the collation of the key's index as well. If only
+    the parent's column ignores case, changing the case of a key now runs the
+    action, where C stores a row without its parent.
+  - **If your file already holds rows without a parent**, four changes to them
+    are now refused, by the statement or by COMMIT, where 0.32.2 could accept
+    them beside another row that waits or was repaired: to insert the missing
+    parent and delete it again; to delete such a row and insert it again; the
+    same through `INSERT OR REPLACE`; and to give it another missing reference.
+    An UPDATE that writes back the same missing reference is accepted now, where
+    0.32.2 refused it. `PRAGMA foreign_key_check` lists these rows.
+  - **If you rebuild a table by hand in a transaction with `foreign_keys` on** (new
+    table, copy, `DROP`, rename) while its child rows wait for COMMIT, COMMIT can
+    now be refused where 0.32.2 accepted it: the RENAME by itself gives the
+    waiting rows no parent. Run `PRAGMA foreign_keys = OFF` before `BEGIN` and
+    turn it on again after COMMIT, as Grant's own rebuilds do.
   - **Memory:** rows that wait for their parent until COMMIT (`DEFERRABLE
     INITIALLY DEFERRED`, or `PRAGMA defer_foreign_keys = ON`) now take memory,
     once for each foreign key. A million of them, inserted 1,000 at a time, took
