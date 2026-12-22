@@ -228,7 +228,14 @@ describe Grant::SQLiteEngine::BTreePage do
       parse(page).left_child(0).should eq(2_u32)
     end
 
-    context "at the boundary: a child pointer that ends at the usable size, and children 1 and the page count" do
+    context "at the boundary: a child pointer right after the pointer array (14) and one that ends at the usable size (508), and children 1 and the page count" do
+      it "reads a child pointer right after the pointer array" do
+        page = tree_page(PageType::InteriorTable, 1_u16)
+        IO::ByteFormat::BigEndian.encode(14_u16, page[12, 2])
+        IO::ByteFormat::BigEndian.encode(2_u32, page[14, 4])
+        parse(page).left_child(0).should eq(2_u32)
+      end
+
       it "reads a child pointer that ends at the usable size" do
         page = tree_page(PageType::InteriorTable, 1_u16)
         IO::ByteFormat::BigEndian.encode(508_u16, page[12, 2])
@@ -246,7 +253,15 @@ describe Grant::SQLiteEngine::BTreePage do
       end
     end
 
-    context "just past the boundary: a child pointer one byte past the usable size, and children 0, 3 and UInt32::MAX" do
+    context "just past the boundary: a child pointer inside the pointer array (13) and one byte past the usable size (509), and children 0, 3 and UInt32::MAX" do
+      it "raises CorruptDatabase for a child pointer inside the pointer array" do
+        page = tree_page(PageType::InteriorTable, 1_u16)
+        IO::ByteFormat::BigEndian.encode(13_u16, page[12, 2])
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, /cell 0 pointer 13 is outside 14\.\.\.512/) do
+          parse(page).left_child(0)
+        end
+      end
+
       it "raises CorruptDatabase for a child pointer that ends one byte past the usable size" do
         page = tree_page(PageType::InteriorTable, 1_u16)
         IO::ByteFormat::BigEndian.encode(509_u16, page[12, 2])
