@@ -155,13 +155,16 @@ describe Grant::SQLiteEngine::IndexDefinition do
         terms.map(&.collation).should eq(["BINARY", nil])
       end
 
-      # C reads the first as the column a. Existing files hold entries made
-      # this way, so it changes only with an upgrade path (#455).
-      it "keeps a bare name with COLLATE in parentheses an expression" do
-        terms = Grant::SQLiteEngine::IndexDefinition.parse(
-          "CREATE INDEX i ON t((a COLLATE NOCASE), (a COLLATE NOCASE) DESC, a COLLATE NOCASE)").list_of_key_terms
-        terms.map(&.column_name).should eq([nil, nil, "a"])
-        terms.map(&.collation).should eq([nil, nil, "NOCASE"])
+      it "reads a name with COLLATE in parentheses as the column, and as an expression for an earlier release's entries" do
+        sql = "CREATE INDEX i ON t((a COLLATE NOCASE), (a COLLATE NOCASE) DESC, a COLLATE NOCASE, 'a')"
+        terms = Grant::SQLiteEngine::IndexDefinition.parse(sql).list_of_key_terms
+        terms.map(&.column_name).should eq(["a", "a", "a", "a"])
+        terms.map(&.collation).should eq(["NOCASE", "NOCASE", "NOCASE", nil])
+        terms.map(&.word).should eq([nil, nil, nil, nil])
+        earlier = Grant::SQLiteEngine::IndexDefinition.parse(sql, Grant::SQLiteEngine::IndexReading::Earlier).list_of_key_terms
+        earlier.map(&.column_name).should eq([nil, nil, "a", nil])
+        earlier.map(&.collation).should eq([nil, nil, "NOCASE", nil])
+        earlier.map(&.word).should eq([nil, nil, nil, "a"])
       end
 
       it "refuses a list left open after a string" do

@@ -20,6 +20,32 @@
   statement prepared while another connection holds the file waits for the
   busy timeout and then fails with `database is locked` (code 5, not 1).
 
+- #455: Grant's SQLite engine reads `CREATE INDEX i ON users((email COLLATE
+  NOCASE))` as an index on the column `email` sorted by NOCASE, as C SQLite
+  does. Before, it sorted the index by BINARY, so a UNIQUE one took values
+  that differ only in case, and C could miss rows through it.
+
+  An index that an earlier Grant release wrote keeps that release's order
+  until you run `REINDEX` on it. Until then queries, writes and UNIQUE work
+  as they did, and nothing is refused or rewritten.
+
+  | `CREATE INDEX` holds | Grant 0.27.0 through 0.32.1 wrote | Until `REINDEX` | New indexes, and after `REINDEX` |
+  | --- | --- | --- | --- |
+  | `(email COLLATE NOCASE)` (0.32.2 as well) | `email` sorted by BINARY | UNIQUE takes `a@x` beside `A@x` | sorted by NOCASE |
+  | `'email'` | the word `email` in every entry | a UNIQUE index takes one row | the column `email` |
+  | `email`, `"email"`, `"email" COLLATE NOCASE` | what C writes | no change | no change |
+
+  Upgrade note: the log names each such index once, and `PRAGMA
+  integrity_check` lists it. Run `REINDEX "name"` when it suits you. When
+  rows conflict under a UNIQUE index, REINDEX changes nothing, names two of
+  them and gives the query that lists all. Anything that makes an index anew
+  does the same: a change that rebuilds the table, `rename_index`, a schema
+  load, and `RENAME COLUMN` of a column that an index holds as `'email'`.
+  VACUUM and backups copy the entries as they are. If C or Grant 0.32.2 has
+  added entries to an index that an earlier release wrote, it holds both
+  orders: queries read the table instead, and a write that has to change the
+  index fails and names the `REINDEX` to run.
+
 - #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
   about 16 MB, in the temporary folder when an index is larger. Before, they
   held every row and entry in memory: 2.9 GB for 5 million rows, now 0.9 GB.

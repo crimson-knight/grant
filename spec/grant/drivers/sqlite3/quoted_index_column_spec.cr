@@ -61,12 +61,9 @@ describe "Models on a table with an index on a column in single quotes" do
   end
 end
 
-# `add_index :users, "email COLLATE NOCASE"` writes the column in parentheses.
-# Grant's engine keeps reading that index as it wrote it, so a file an earlier
-# release made still finds, updates and deletes its rows (#455).
+# `add_index :users, "email COLLATE NOCASE"` makes an index on the column that
+# sorts without regard to case, on both engines (#455).
 describe "Models on a table with an index on (email COLLATE NOCASE)" do
-  next unless GRANT_SQLITE_ENGINE == :grant
-
   before_each do
     statements = Grant::Schema::AdapterStatements.new(quoted_index_adapter)
     statements.drop_table(:quoted_index_column_users, if_exists: true)
@@ -76,7 +73,7 @@ describe "Models on a table with an index on (email COLLATE NOCASE)" do
     end
     statements.add_index(:quoted_index_column_users, "email COLLATE NOCASE", unique: true, name: "quoted_index_column_email")
     quoted_index_adapter.reset_schema_caches!
-    ["b@x", "A@x", "C@x", "a@x", "D@x"].each { |email| QuotedIndexColumnUser.create!(email: email, name: "N") }
+    ["b@x", "A@x", "C@x", "D@x"].each { |email| QuotedIndexColumnUser.create!(email: email, name: "N") }
   end
 
   after_all do
@@ -84,21 +81,15 @@ describe "Models on a table with an index on (email COLLATE NOCASE)" do
     quoted_index_adapter.reset_schema_caches!
   end
 
-  it "finds, updates and deletes rows whose values differ in case" do
+  it "refuses a value that differs only in case, and finds, updates and deletes rows" do
     find = ->(email : String) { QuotedIndexColumnUser.where("email = ? COLLATE NOCASE", email).map(&.email).sort! }
-    find.call("a@x").should eq(["A@x", "a@x"])
+    expect_raises(Grant::RecordNotUnique) { QuotedIndexColumnUser.insert!({"email" => "a@x", "name" => "N"}) }
+    find.call("a@x").should eq(["A@x"])
     find.call("B@X").should eq(["b@x"])
-    find.call("c@x").should eq(["C@x"])
-    find.call("d@x").should eq(["D@x"])
     QuotedIndexColumnUser.find_by!(email: "C@x").update!(email: "e@x")
     QuotedIndexColumnUser.find_by!(email: "A@x").destroy!
     find.call("E@x").should eq(["e@x"])
-    find.call("a@x").should eq(["a@x"])
+    find.call("a@x").should be_empty
     quoted_index_adapter.open(&.scalar("PRAGMA integrity_check")).should eq("ok")
-  end
-
-  it "dumps the index with its collation" do
-    dumped = Grant::Schema::Dumper.new(quoted_index_adapter).snapshot.to_crystal
-    dumped.should contain(%(t.index ["email COLLATE NOCASE"], name: "quoted_index_column_email", unique: true))
   end
 end

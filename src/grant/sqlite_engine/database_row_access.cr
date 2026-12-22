@@ -317,16 +317,28 @@ module Grant::SQLiteEngine
     # computed from the table's rows first, under the connection's
     # settings now (case_sensitive_like changes what a LIKE in its WHERE
     # or expressions gives), then the b-tree is emptied and refilled.
-    # collar: none, REINDEX reaches it; entry_sorter_spec.cr covers it there
-    def rebuild_index(entry : SchemaEntry, run : Query::WriteRun) : Nil
+    #
+    # An index of an earlier Grant release (`IndexReadings`), or one with
+    # *renamed_column* (its entries can hold the old name), becomes one as C
+    # writes it. Its reading changes for every connection, so the schema
+    # version goes up.
+    # collar: none, REINDEX reaches it; entry_sorter_spec.cr and index_readings_spec.cr cover it there
+    def rebuild_index(entry : SchemaEntry, run : Query::WriteRun, renamed_column : Bool = false) : Nil
       table_entry = find_entry(entry.table_name) || raise SchemaError.new("no such table: #{entry.table_name}")
       table = schema.table_definition(table_entry)
+      converts = renamed_column || !index_readings.reading_of(entry, table).current?
+      if converts
+        schema_changed
+        index_readings.record_current(entry)
+        run.session.reset_schema
+      end
       write_table = run.table(table_entry.object_name, run.session.schema_name_of(self))
       rule = write_table.list_of_indexes.find { |candidate| candidate.layout.entry.object_name == entry.object_name }
       layout = rule ? rule.layout : IndexLayout.build(entry, table, text_encoding)
       with_sorted_entries(table, write_table, layout, rule, run) do |sorter|
         clear_tree(entry.root_page, table: false)
-        insert_index_entries(btree_writer, entry.root_page, layout, unique_message(layout, rule, run), sorter)
+        message = unique_message(layout, rule, run)
+        insert_index_entries(btree_writer, entry.root_page, layout, message, sorter, converts ? ConflictingRows.new(table, layout) : nil)
       end
     end
 
@@ -358,11 +370,13 @@ module Grant::SQLiteEngine
     # equal keys fails with *unique_message*.
     # collar: none, CREATE INDEX and REINDEX reach it; entry_sorter_spec.cr covers it there
     private def insert_index_entries(writer : BTreeWriter, root : UInt32, layout : IndexLayout, unique_message : String,
-                                     sorter : EntrySorter) : Nil
+                                     sorter : EntrySorter, conflicting_rows : ConflictingRows? = nil) : Nil
       previous = nil.as(Array(Value)?)
       sorter.each_in_key_order do |entry|
         if layout.unique?
-          raise Query::ConstraintError.new(unique_message) if previous && layout.same_index_key?(previous, entry)
+          if previous && layout.same_index_key?(previous, entry)
+            raise Query::ConstraintError.new(conflicting_rows ? "#{unique_message} #{conflicting_rows.describe(previous, entry)}" : unique_message)
+          end
           previous = entry
         end
         writer.index_insert(root, entry, layout.comparator, bulk: true)

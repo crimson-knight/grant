@@ -217,6 +217,11 @@ module Grant::SQLiteEngine::Query
       @size > 0 ? top : nil
     end
 
+    # The cell taken on each page, from the root down.
+    def list_of_cells : Array(Int32)
+      Array(Int32).new(@size) { |depth| @list_of_levels.unsafe_fetch(depth).index }
+    end
+
     # True when a level of the path is page *number*.
     def reaches?(number : UInt32) : Bool
       @size.times { |depth| return true if @list_of_levels.unsafe_fetch(depth).page.number == number }
@@ -446,6 +451,11 @@ module Grant::SQLiteEngine::Query
         number = child_of(page, index)
       end
       settle_leaf
+    end
+
+    # Where the current entry is: the cell taken on each page from the root.
+    def place : Array(Int32)
+      @stack.list_of_cells
     end
 
     @kept_key = [] of Value

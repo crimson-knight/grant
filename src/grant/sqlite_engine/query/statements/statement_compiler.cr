@@ -153,6 +153,8 @@ module Grant::SQLiteEngine::Query
     # columns as BINARY.
     private def collations_of_indexes(table : TableInfo) : Array(Array(SQLiteEngine::Collation))
       list = table.list_of_indexes.map do |layout|
+        # The rebuild makes the index as C reads it.
+        layout = IndexLayout.build(layout.entry, table.definition, table.database.text_encoding) unless layout.reading.current?
         keys = layout.comparator.list_of_key_columns
         collations = [] of SQLiteEngine::Collation
         layout.list_of_key_positions.each_with_index do |position, index|
@@ -221,7 +223,7 @@ module Grant::SQLiteEngine::Query
       @position = 0
       @session.finish_pending_commit
       @rows = begin
-        @plan.run(frame.list_of_parameters)
+        run_plan(frame)
       rescue error : SQLError | UnsupportedSQL
         raise error
       rescue error : ConstraintViolation
@@ -236,6 +238,20 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new(error.message || "database or disk is full", 13)
       rescue error : Error
         raise SQLError.new(error.message || "SQL logic error")
+      end
+    end
+
+    # Runs the plan, compiled again when an index it writes is no longer read
+    # as it was compiled for; nothing of the statement is written then.
+    # collar: none, it repeats while an index changes; index_readings_spec.cr covers it
+    private def run_plan(frame : Frame) : Array(Array(Value))
+      loop do
+        return @plan.run(frame.list_of_parameters)
+      rescue IndexReadingChanged
+        @plan = StatementCompiler.compile(@session, @statement, @text)
+      rescue error : MixedIndexEntries
+        raise SQLError.new(error.message || "SQL logic error") unless @session.settled?(error)
+        @plan = StatementCompiler.compile(@session, @statement, @text)
       end
     end
 

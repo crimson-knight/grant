@@ -106,14 +106,15 @@ describe Grant::SQLiteEngine::EntrySorter do
 
   # collar: none, it has one path
   describe "#remove_file" do
-    it "removes the temporary file" do
+    it "leaves no temporary file, which has no name outside Windows from the start" do
       directory = File.tempname("entry-sorter")
       Dir.mkdir(directory)
       before = ENV["TMPDIR"]?
       ENV["TMPDIR"] = directory
       sorter = sorter_of.call(1_u32)
       sorter.add_entry(entry_of.call("a", 1))
-      Dir.children(directory).size.should eq(1)
+      Dir.children(directory).size.should eq({{ flag?(:win32) ? 1 : 0 }})
+      sorter.batch_count.should eq(1)
       sorter.remove_file
       Dir.children(directory).should be_empty
     ensure

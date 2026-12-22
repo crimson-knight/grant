@@ -78,6 +78,17 @@ module Grant::SQLiteEngine
       File.delete?(file.path)
     end
 
+    # The temporary file loses its name at once where the system allows that,
+    # as C's has none, so a killed process leaves nothing behind.
+    # collar: none, it opens one file; entry_sorter_spec.cr covers it through the entries that come back
+    private def open_file : File
+      file = File.tempfile("grant-index-sort")
+      {% unless flag?(:win32) %}
+        File.delete(file.path)
+      {% end %}
+      file
+    end
+
     # About what *entry* takes in memory: its array and each value.
     # collar: none, a sum without bounds; entry_sorter_spec.cr covers it
     def self.memory_size(entry : Array(Value)) : UInt64
@@ -97,7 +108,7 @@ module Grant::SQLiteEngine
     # Writes the entries in memory, sorted, each as its size and its record.
     private def write_batch : Nil
       sort_entries
-      file = @file ||= File.tempfile("grant-index-sort")
+      file = @file ||= open_file
       start = @file_size
       @entries.each do |entry|
         record = RecordEncoder.encode(entry, @encoding)

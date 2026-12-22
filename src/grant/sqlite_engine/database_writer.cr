@@ -504,8 +504,29 @@ module Grant::SQLiteEngine
       raise UnknownSchemaObject.new(table_name) unless entry.table? && entry.has_a_btree?
       definition = current_schema.table_definition(entry)
       indexes = current_schema.list_of_indexes.select { |index| index.table_name.compare(entry.object_name, case_insensitive: true) == 0 }
-      layouts = indexes.map { |index| IndexLayout.build(index, definition, text_encoding) }
+      layouts = indexes.map { |index| index_layout(index, definition) }
       @table_layouts[key] = TableLayout.new(entry, definition, layouts, text_encoding)
+    end
+
+    # The layout of the index *entry* of *table* as its entries are now.
+    # collar: none, it picks one of three readings; index_readings_spec.cr covers them
+    def index_layout(entry : SchemaEntry, table : TableDefinition) : IndexLayout
+      IndexLayout.build(entry, table, text_encoding, index_readings.reading_of(entry, table))
+    end
+
+    # The index *name* and its table's definition, or nil.
+    # collar: none, a lookup without bounds; index_readings_spec.cr covers a name it has and one it lacks
+    def index_and_table(name : String) : {SchemaEntry, TableDefinition}?
+      entry = schema.list_of_indexes.find { |index| index.object_name == name }
+      return unless entry
+      table = find_entry(entry.table_name)
+      table ? {entry, schema.table_definition(table)} : nil
+    end
+
+    # The CREATE TABLE of *table_name*, or nil.
+    # collar: none, a lookup without bounds; index_readings_spec.cr covers both answers
+    def create_table_sql(table_name : String) : String?
+      find_entry(table_name).try(&.sql)
     end
 
     # `stored_row` in *values* itself, for an array the caller owns (a row
