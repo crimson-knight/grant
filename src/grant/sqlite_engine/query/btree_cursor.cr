@@ -367,13 +367,20 @@ module Grant::SQLiteEngine::Query
   end
 
   # How an index orders its records: the collation and direction of each
-  # key column.
-  record IndexOrder, collations : Array(Collation), descending : Array(Bool) do
+  # key column, and the collation of the columns after them.
+  record IndexOrder, collations : Array(Collation), descending : Array(Bool), tail : Collation = Collation::Binary do
+    # The order of an index with these key columns in a database of this
+    # *encoding*.
+    def self.of(list_of_key_columns : Array(KeyColumn), encoding : TextEncoding) : IndexOrder
+      new(list_of_key_columns.map(&.collation.ordered_in(encoding)), list_of_key_columns.map(&.descending),
+        Collation::Binary.ordered_in(encoding))
+    end
+
     # Compares a record with a probe on the probe's columns.
     def compare(record : Array(Value), probe : Array(Value)) : Int32
       probe.each_with_index do |probe_value, position|
         stored = record[position]?
-        comparison = ValueSemantics.compare(stored, probe_value, @collations[position]? || Collation::Binary)
+        comparison = ValueSemantics.compare(stored, probe_value, @collations[position]? || @tail)
         if comparison != 0
           return descending[position]? ? -comparison : comparison
         end

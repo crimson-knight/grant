@@ -516,8 +516,8 @@ module Grant::SQLiteEngine::Query
         define("like", 2, 3) { |arguments, context| like(arguments, glob: false, case_sensitive: context.session.case_sensitive_like?) },
         define("lower", 1, 1) { |arguments, _| case_mapped(arguments[0], upper: false) },
         define("ltrim", 1, 2) { |arguments, _| trim(arguments, TrimSide::Left) },
-        define("max", 2, -1, needs_collation: true) { |arguments, context| min_max(arguments, context.collation, maximum: true) },
-        define("min", 2, -1, needs_collation: true) { |arguments, context| min_max(arguments, context.collation, maximum: false) },
+        define("max", 2, -1, needs_collation: true) { |arguments, context| min_max(arguments, context.collation.ordered_in(context.session.database.text_encoding), maximum: true) },
+        define("min", 2, -1, needs_collation: true) { |arguments, context| min_max(arguments, context.collation.ordered_in(context.session.database.text_encoding), maximum: false) },
         define("nullif", 2, 2, needs_collation: true) do |arguments, context|
           ValueSemantics.compare(arguments[0], arguments[1], context.collation) != 0 ? arguments[0] : nil
         end,

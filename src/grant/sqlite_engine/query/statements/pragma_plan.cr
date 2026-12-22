@@ -71,6 +71,15 @@ module Grant::SQLiteEngine::Query
                               end
     end
 
+    # The name PRAGMA encoding gives an encoding (encnames).
+    def self.encoding_name(encoding : TextEncoding) : String
+      case encoding
+      in .utf8?     then "UTF-8"
+      in .utf16_le? then "UTF-16le"
+      in .utf16_be? then "UTF-16be"
+      end
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       if check = @foreign_key_check
         return check.rows
@@ -148,7 +157,7 @@ module Grant::SQLiteEngine::Query
       when "freelist_count"
         [[header_field(36).to_i64] of Value]
       when "encoding"
-        [["UTF-8"] of Value]
+        [[PragmaPlan.encoding_name(@session.database.text_encoding)] of Value]
       when "integrity_check", "quick_check"
         check = IntegrityCheck.new(@session, quick: name == "quick_check", schema: @statement.schema.try(&.value))
         rows = check.rows

@@ -275,14 +275,7 @@ module Grant::SQLiteEngine::Query
           stored = value(payload, body, serial_type, size.to_i32, encoding)
           body += size.to_i32
         end
-        collation = collations[index]? || Collation::Binary
-        # An index of a UTF-16 database holds BINARY text in the order of its
-        # UTF-16 bytes; NOCASE and RTRIM compare UTF-8 in every database.
-        comparison = if !encoding.utf8? && collation.binary? && stored.is_a?(String) && probe_value.is_a?(String)
-                       Collation.compare_binary(RecordEncoder.text_bytes(stored, encoding), RecordEncoder.text_bytes(probe_value, encoding))
-                     else
-                       ValueSemantics.compare(stored, probe_value, collation)
-                     end
+        comparison = ValueSemantics.compare(stored, probe_value, collations[index]? || order.tail)
         return descending[index]? ? -comparison : comparison if comparison != 0
       end
       0

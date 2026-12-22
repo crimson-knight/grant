@@ -4,6 +4,10 @@ module Grant::SQLiteEngine
     Binary
     NoCase
     RTrim
+    # BINARY as a comparison in a UTF-16 database orders text (`#ordered_in`).
+    # No schema names these, and the planner sees BINARY.
+    BinaryUTF16LE
+    BinaryUTF16BE
 
     # The collation named *name* (case-insensitive). Raises `UnsupportedSQL`
     # for an application-defined collation.

@@ -332,9 +332,9 @@ module Grant::SQLiteEngine::Query
       end
       keys = NO_SORT_KEYS if exists
       merge_keys = keys + (0...width).reject { |index| keys.any? { |key| key.position == index } }.map do |index|
-        SortKey.new(index, collations[index], false, true)
+        SortKey.new(index, collations[index], collations[index].ordered_in(@session.database.text_encoding), false, true)
       end
-      producer = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
+      producer = CompoundProducer.new(plans.map(&.producer), statement.operators, collations.map(&.ordered_in(@session.database.text_encoding)),
         ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey).as(Producer)
       if wrapped && column_affinities.any?(&.real?)
         producer = RealAffinityProducer.new(producer, column_affinities.map(&.real?))
@@ -473,7 +473,7 @@ module Grant::SQLiteEngine::Query
                     in .last?  then false
                     in .none?  then !descending
                     end
-      SortKey.new(position, collation, descending, nulls_first)
+      SortKey.new(position, collation, collation.ordered_in(@session.database.text_encoding), descending, nulls_first)
     end
 
     # The 0-based column a constant integer term names, or nil when the term

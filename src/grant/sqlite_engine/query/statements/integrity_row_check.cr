@@ -15,8 +15,7 @@ module Grant::SQLiteEngine::Query
       @run = WriteRun.new(@session, [] of Value)
       @list_of_layouts = @table.list_of_index_layouts
       @list_of_cursors = @list_of_layouts.map do |index|
-        columns = index.comparator.list_of_key_columns
-        IndexCursor.new(@table.database, index.entry.root_page, IndexOrder.new(columns.map(&.collation), columns.map(&.descending)))
+        IndexCursor.new(@table.database, index.entry.root_page, IndexOrder.of(index.comparator.list_of_key_columns, @table.database.text_encoding))
       end
       @list_of_counts = Array(UInt64).new(@list_of_layouts.size, 0_u64)
       # C counts the rows it reads (reg[7]) and names a row by that number.

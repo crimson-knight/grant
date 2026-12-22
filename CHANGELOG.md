@@ -20,8 +20,14 @@
   accepted and did nothing.
 - #384: in a database whose text is stored as UTF-16, a search for one text
   key through an index now finds its row. Previously it could miss it, so a
-  `SELECT`, `UPDATE` or `DELETE` skipped the row. Ranges and sorting of such
-  text still differ from C (#469).
+  `SELECT`, `UPDATE` or `DELETE` skipped the row.
+- #469: in a database whose text is stored as UTF-16, `<`, `BETWEEN`,
+  `ORDER BY`, `GROUP BY`, `min`, `max` and compound SELECTs now order text as C
+  SQLite does, by the stored bytes. Previously they used the UTF-8 order, so a
+  range could give other rows, and a write by a range could change them.
+  `PRAGMA encoding` names the file's encoding; it always answered `UTF-8`.
+  `ATTACH` of a file with another encoding than `main` is now refused, with C's
+  message. UTF-8 databases behave as before.
 
 ## 0.32.2 (2026-12-22)
 

@@ -57,7 +57,7 @@ module Grant::SQLiteEngine::Query
       if (left.is_a?(Int64) || left.is_a?(Float64)) && (right.is_a?(Int64) || right.is_a?(Float64))
         return @operator.holds?(ValueSemantics.compare(left, right)) == if_true
       end
-      truth = ValueSemantics.truth(ComparisonExpr.compare_values(@operator, left, right, @comparison_affinity, @collation))
+      truth = ValueSemantics.truth(ComparisonExpr.compare_values(@operator, left, right, @comparison_affinity, @ordering))
       return jump_if_null if truth.nil?
       truth == if_true
     end

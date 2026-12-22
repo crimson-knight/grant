@@ -78,7 +78,7 @@ module Grant::SQLiteEngine::Query
     # transaction it joins that transaction, so ROLLBACK undoes its
     # changes with the main file's.
     def temp_database! : Database
-      database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
+      database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:", text_encoding: @database.text_encoding))
       join_secondary_writes if @database.pager.in_write_transaction?
       database
     end
@@ -118,14 +118,20 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("database #{name} is already in use") if schema?(name)
       database = if file.empty? || file == ":memory:"
-                   Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
+                   Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:", text_encoding: @database.text_encoding))
                  else
                    begin
-                     Database.new(Pager.open_read_write(FileSystem.native, file), File.realpath(file))
+                     Database.new(Pager.open_read_write(FileSystem.native, file, text_encoding: @database.text_encoding), File.realpath(file))
                    rescue Error | File::Error
                      raise SQLError.new("unable to open database: #{file}")
                    end
                  end
+      # One encoding orders the text of the whole connection. A new file
+      # takes main's.
+      if database.text_encoding != @database.text_encoding
+        database.close
+        raise SQLError.new("attached databases must use the same text encoding as main database")
+      end
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
