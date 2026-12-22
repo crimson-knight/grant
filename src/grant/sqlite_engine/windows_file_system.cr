@@ -273,6 +273,12 @@
       def lock(level : LockLevel) : Bool
         return true if level <= @lock_level
         @shared_locks.synchronize do
+          # The PENDING lock is kept when readers refuse the rest, so no new
+          # reader starts.
+          if level.exclusive? && @lock_level.reserved? && !@shared_locks.refuses?(self, LockLevel::Pending) && take_locks(LockLevel::Pending)
+            @lock_level = LockLevel::Pending
+            @shared_locks.set(self, LockLevel::Pending)
+          end
           return false if @shared_locks.refuses?(self, level)
           return false unless take_locks(level)
           @lock_level = level

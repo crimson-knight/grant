@@ -27,6 +27,9 @@ module Grant::SQLiteEngine::Query
     @database : Database
     @schema_name : String
 
+    # The column DROP COLUMN takes out.
+    @dropped_position : Int32? = nil
+
     def initialize(@session : Session, @run : WriteRun, @statement : SQL::AlterTable, @text : String)
       schema = @statement.schema.try(&.value)
       @database = if schema
@@ -60,6 +63,7 @@ module Grant::SQLiteEngine::Query
       elsif action.is_a?(SQL::RenameColumn)
         refuse_column_change_under_triggers(entry.object_name, action.old_name.value)
       end
+      list_of_old_keys = @session.lost_parents.empty? ? nil : @run.table(entry.object_name, @schema_name).list_of_foreign_keys
       case action
       when SQL::RenameTable  then rename_table(entry, action.new_name)
       when SQL::RenameColumn then rename_column(entry, action.old_name, action.new_name)
@@ -67,6 +71,29 @@ module Grant::SQLiteEngine::Query
       when SQL::DropColumn   then drop_column(entry, action.column_name)
       end
       @session.reset_schema
+      renumber_lost_parents(entry.object_name, action, list_of_old_keys) if list_of_old_keys
+    end
+
+    # ADD COLUMN puts the foreign key of its column before those the table
+    # declares by themselves, and DROP COLUMN takes one out. The rows that wait
+    # for COMMIT follow their key to its new place.
+    private def renumber_lost_parents(table_name : String, action : SQL::AlterAction, list_of_old_keys : Array(ForeignKeyRule)) : Nil
+      case action
+      when SQL::AddColumn
+        table = @run.table(table_name, @schema_name)
+        added = table.list_of_columns.size - 1
+        list_of_ordinals = table.list_of_foreign_keys.reject(&.list_of_child_positions.includes?(added)).map(&.ordinal.as(UInt32?))
+      when SQL::DropColumn
+        next_ordinal = 0_u32
+        list_of_ordinals = list_of_old_keys.map do |rule|
+          next if rule.list_of_child_positions.includes?(@dropped_position)
+          next_ordinal += 1
+          next_ordinal - 1
+        end
+      else
+        return
+      end
+      @session.lost_parents.renumber(database, table_name, list_of_ordinals)
     end
 
     # renameColumnFunc and the DROP COLUMN schema test also rewrite and
@@ -124,6 +151,8 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("object name reserved for internal use: #{target}") if target.downcase.starts_with?("sqlite_")
       check_views("")
+      leave_lost_parents_unrepaired(target)
+      @session.lost_parents.rename_table(database, old_name, target)
       replacement = SchemaAlteration.quoted(target)
       database.rewrite_schema_rows do |record|
         type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
@@ -156,6 +185,19 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
+    end
+
+    # The rows that wait for a parent in the dropped table *name*, which another
+    # table is about to be called, go on waiting (C counts no repair).
+    private def leave_lost_parents_unrepaired(name : String) : Nil
+      list_of_keys = [] of {WriteTable, ForeignKeyRule}
+      @session.lost_parents.each_key do |child_database, table_name, ordinal, _|
+        next unless child_database.same?(database)
+        table = @run.table(table_name, @schema_name)
+        rule = table.list_of_foreign_keys[ordinal]?
+        list_of_keys << {table, rule} if rule && rule.parent_table.compare(name, case_insensitive: true) == 0
+      end
+      list_of_keys.each { |table, rule| @session.lost_parents.leave_unrepaired(table, rule) }
     end
 
     # The stored statement with references to the table *old_name* renamed.
@@ -454,6 +496,7 @@ module Grant::SQLiteEngine::Query
       info = table.table_info
       position = info.column_index(column_name)
       raise SQLError.new(%(no such column: "#{column_syntax.text}")) unless position
+      @dropped_position = position
       actual = info.list_of_column_names[position]
       definition = info.definition
       if definition.list_of_primary_key_columns.any? { |key| key.compare(actual, case_insensitive: true) == 0 }

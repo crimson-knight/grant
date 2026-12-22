@@ -829,16 +829,21 @@ module Grant::SQLiteEngine
     # sqlite3WalClose: when *exclusive* (no other connection has the
     # database open), checkpoints everything and removes the `-wal` and
     # `-shm` files.
+    # collar: none, only Pager#close calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def close(database : DatabaseFile, exclusive : Bool) : Nil
       end_write
       end_read
       delete = false
-      if exclusive
-        result = checkpoint(CheckpointMode::Passive, database, nil)
-        delete = !result.busy && backfilled_frames_after_close_check
+      begin
+        if exclusive
+          result = checkpoint(CheckpointMode::Passive, database, nil)
+          delete = !result.busy && backfilled_frames_after_close_check
+        end
+      ensure
+        # A checkpoint that failed leaves the WAL for the next connection.
+        @index.close(delete)
+        @log.close
       end
-      @index.close(delete)
-      @log.close
       @file_system.delete(@log_path) if delete
     end
 

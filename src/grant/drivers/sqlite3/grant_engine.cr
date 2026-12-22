@@ -93,7 +93,7 @@ module Grant::SQLite3
         !SQLiteEngine::Query::PragmaFileAccess.compile_reads_schema?(pragma_name)
       end
 
-      # Compiles *sql*. Its schema read waits on the connection's busy
+      # Compiles *sql*. A schema not read yet waits on the connection's busy
       # handler as the last step left it (a PRAGMA starts it over first, as
       # C's SQLITE_FCNTL_PRAGMA call does), and the handler starts over at
       # the end, as sqlite3_prepare sets nBusy to 0.
@@ -104,11 +104,11 @@ module Grant::SQLite3
                   @session.database.pager.start_busy_handler if SQLiteEngine::Query::PragmaFileAccess.name_in(sql)
                   # Compiling reads the schema only; it leaves the open
                   # transaction's snapshot unpinned, as C does.
-                  @session.begin_statement_read(for_transaction: false)
+                  reading = @session.begin_schema_read
                   begin
                     @session.prepare(sql)
                   ensure
-                    @session.end_statement_read
+                    @session.end_statement_read if reading
                   end
                 end
         succeed
@@ -117,7 +117,9 @@ module Grant::SQLite3
       rescue error : SQLiteEngine::SQLError
         {fail(error.result_code, error.message || "SQL error", error.extended_result_code), FailedStatement.new.as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::Error
-        {fail(Engine::ERROR_CODE, error.message || "SQL error"), FailedStatement.new.as(Engine::PreparedStatement)}
+        code = error.is_a?(SQLiteEngine::Busy) ? fail_with(error) : fail(Engine::ERROR_CODE, error.message || "SQL error")
+        failed : Engine::PreparedStatement = FailedStatement.new
+        {code, failed}
       ensure
         @session.database.pager.start_busy_handler
       end
@@ -214,11 +216,16 @@ module Grant::SQLite3
       end
 
       # sqlite3_close: refused while a statement is unfinalized.
+      # collar: none, attached_schema_change_differential_spec.cr covers the change through both engines
       def close : Int32
         if @open_statement_count > 0
           return fail(5, "unable to close due to unfinalized statements or unfinished backups")
         end
-        @engine_database.close
+        begin
+          @session.close_attached_files
+        ensure
+          @engine_database.close
+        end
         Engine::OK_CODE
       end
 
@@ -284,7 +291,7 @@ module Grant::SQLite3
         session = @database.session
         session.database.pager.start_busy_handler
         if !@reading && @query.reads_database?
-          session.begin_statement_read
+          session.begin_statement_read(@query)
           session.add_open_read(@query)
           @reading = true
         end
@@ -304,7 +311,7 @@ module Grant::SQLite3
         return unless @reading
         @reading = false
         @database.session.forget_open_read(@query)
-        @database.session.end_statement_read
+        @database.session.end_statement_read(@query)
       end
 
       def column_count : Int32

@@ -3,6 +3,18 @@ module Grant::SQLiteEngine::Query
   # DEFAULT VALUES, mapped to the table's columns, written with C's
   # constraint order, conflict resolution, upsert and RETURNING.
   class InsertPlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @table.database) do |coding|
+        coding.insert(@table, @statement, @override, @list_of_source_positions, StatementJournal.several_rows?(@statement))
+      end
+    end
+
     # Which columns the statement gives a value, for the row being built.
     @assigned = [] of Bool
     @table : WriteTable
@@ -43,7 +55,7 @@ module Grant::SQLiteEngine::Query
                       position = info.column_index(column.value)
                       if position.nil?
                         if !RowidName.rowid?(info, column.value) || info.without_rowid?
-                          raise SQLError.new("table #{info.name} has no column named #{column.value}")
+                          raise SQLError.new("table #{written_name_of(@statement.table)} has no column named #{column.value}")
                         end
                         position = info.rowid_alias || -1
                       end
@@ -64,7 +76,7 @@ module Grant::SQLiteEngine::Query
         compiled = Compiler.new(@session).compile(query)
         width = compiled.list_of_column_names.size
         if @statement.columns.nil? && width != positions.size
-          raise SQLError.new("table #{info.name} has #{positions.size} columns but #{width} values were supplied")
+          raise SQLError.new("table #{written_name_of(@statement.table)} has #{positions.size} columns but #{width} values were supplied")
         end
         if @statement.columns && width != positions.size
           raise SQLError.new("#{width} values for #{positions.size} columns")
@@ -133,7 +145,7 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
-      @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, returning: !@returning.nil?) do |run|
         # A single-row INSERT (no SELECT, one VALUES row, no RETURNING
         # trigger, no REPLACE that deletes rows) raises an immediate foreign
         # key at once (fkLookupParent's !isMultiWrite case).

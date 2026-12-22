@@ -38,20 +38,32 @@ module Grant::SQLiteEngine::Query
       "#{schema_name.downcase}\0#{name.downcase}"
     end
 
+    # collar: none, only ANALYZE and PRAGMA optimize use it; attached_schema_change_differential_spec.cr covers it through SQL
     def self.load(session : Session, carried : Hash(String, Int16)? = nil) : PlannerStatistics
       statistics = new
       statistics.table_estimates.merge!(carried) if carried
-      session.list_of_databases.each do |database|
-        next if database.page_count == 0
-        schema_name = session.schema_name_of(database)
-        table = session.write_table(AnalyzePlan::STATISTICS_TABLE, schema_name)
-        next unless table && table.list_of_columns.size == 3
-        WriteRun.new(session, [] of Value).cursor_rows(table) do |_rowid, row|
-          statistics.add(session, schema_name, row[0], row[1], row[2])
-        end
-        statistics.apply_defaults(session, database, schema_name)
+      session.without_noting_files do
+        session.list_of_databases.each { |database| statistics.load_file(session, database) }
       end
       statistics
+    end
+
+    # C loads the statistics with the schema, under a read lock of its own
+    # (sqlite3InitOne): the statement compiled now does not read the file by
+    # that. A file another connection has locked goes without statistics.
+    # collar: none, only .load calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def load_file(session : Session, database : Database) : Nil
+      database.pager.with_read_lock do
+        return if database.page_count == 0
+        schema_name = session.schema_name_of(database)
+        table = session.write_table(AnalyzePlan::STATISTICS_TABLE, schema_name)
+        return unless table && table.list_of_columns.size == 3
+        WriteRun.new(session, [] of Value).cursor_rows(table) do |_rowid, row|
+          add(session, schema_name, row[0], row[1], row[2])
+        end
+        apply_defaults(session, database, schema_name)
+      end
+    rescue Busy
     end
 
     # The row estimate sqlite_stat1 gives *table_name*, or the default.
@@ -65,7 +77,8 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3DefaultRowEst: a table with an index that has no statistics
     # counts as a thousand rows at least.
-    protected def apply_defaults(session : Session, database : Database, schema_name : String) : Nil
+    # collar: none, only ANALYZE and PRAGMA optimize use it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def apply_defaults(session : Session, database : Database, schema_name : String) : Nil
       database.schema.list_of_tables.each do |entry|
         table = session.table(entry.object_name, schema_name)
         next unless table
@@ -79,7 +92,8 @@ module Grant::SQLiteEngine::Query
     # its estimates (and the table its row count unless the index is
     # partial); a row with a NULL or unknown index gives the table's row
     # count. A row named after a WITHOUT ROWID table is its PRIMARY KEY.
-    protected def add(session : Session, schema_name : String, table_value : Value, index_value : Value, stat_value : Value) : Nil
+    # collar: none, only ANALYZE and PRAGMA optimize use it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def add(session : Session, schema_name : String, table_value : Value, index_value : Value, stat_value : Value) : Nil
       return if table_value.nil? || stat_value.nil?
       table_name = text_of(table_value)
       table = session.table(table_name, schema_name)

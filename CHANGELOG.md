@@ -2,6 +2,90 @@
 
 ## Unreleased
 
+- #489, #498, #361, #505: On Grant's SQLite engine, a prepared statement on a table of an
+  attached file is prepared again when another connection has changed that
+  file's schema. Before, it ran its old plan once: it could write or empty
+  another table, or leave a new index without the row, with no error. The
+  same holds for a statement prepared before the file was detached and
+  attached again.
+  A SELECT on an attached file could also keep returning the rows from
+  before another connection's write. In WAL mode, a write after such a SELECT
+  could then lose rows and damage an index, with no schema change at all. The
+  SELECT now reads the current rows. It keeps
+  its read lock on the file until its last row or its reset, and in a
+  transaction until that ends, as in C. Closing a connection now closes its
+  attached files at once and gives back their locks, also when one of them
+  cannot be closed cleanly. `PRAGMA table_info`, `integrity_check` and the
+  others that read a schema lock the attached files they read, as in C, and a
+  statement prepared while another connection holds the file waits for the
+  busy timeout and then fails with `database is locked` (code 5, not 1).
+- #506, #512, #516: On Grant's SQLite engine, a statement takes the write lock of
+  the files it changes and of no other. Before, a write took the lock of every
+  attached file and moved each to its newest state. So a transaction that had
+  read an attached file in WAL mode could then overwrite what another connection
+  had stored in it since, with no error. That write is now refused with
+  "database is locked", as in C: roll the transaction back and start it again. A
+  statement that uses only an attached file no longer locks the main one, and a
+  file another connection has locked no longer stops statements that do not use
+  it.
+- #513: A COMMIT over several files stores all of them or none when one cannot be
+  written because of a full disk, an I/O error or a reader that does not finish.
+  Before, the main file could be stored without the attached one. With two or
+  more files in WAL mode, a full disk can still stop COMMIT after the first; the
+  error then says which files are stored. (A crash in that moment is #515.) A
+  failed write now reports "disk I/O error" or "database or disk is full" and
+  ends the transaction, where a `File::Error` reached the app before.
+- #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
+  again before it deletes it, as C SQLite does. Previously a table rebuilt by
+  hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
+  could commit with its references set to NULL, or with a row without its parent
+  that was open before the rebuild; C refuses both. And `DROP TABLE` could fail
+  with a false `database disk image is malformed` when the key has
+  `ON DELETE CASCADE`; the file was sound.
+- #353, #465, #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of
+  the rows its foreign key actions delete or update in other tables, as C SQLite
+  does. It fired none. So a child table's trigger that raises, or that names a
+  missing table, can now refuse the `DROP`, and then nothing is dropped. The
+  triggers of the dropped table itself still do not fire for the rows `DROP TABLE`
+  deletes. A `Grant::Schema` migration runs with the keys off, so nothing changes
+  there. The keys can be on in a migration with `disable_ddl_transaction!`, or in
+  one that `bin/micrate` runs with `foreign_keys` in its `DATABASE_URL`.
+- #491, #413: With `foreign_keys` on, Grant's SQLite engine no longer
+  stores a new row without its parent because an old one was repaired in the same
+  statement or transaction. It used to keep a sum of violations, as C SQLite
+  does, and each repaired row hid a new one. Now it remembers the rows
+  themselves and looks up their parents when the statement or the transaction
+  ends. The same goes for a DELETE that fails halfway through its `ON DELETE
+  CASCADE` inside a transaction (#490, still open): after the error it still
+  keeps what it had done, as in C, but COMMIT is now refused while that leaves a
+  row without its parent.
+  - **What can change for your app:** a COMMIT that only repaired old rows now
+    succeeds, where 0.32.2 refused it. A DELETE or UPDATE of a parent finds its
+    children by the same rule as an INSERT finds the parent. With a foreign key
+    whose column has another type or collation than the parent's key, it can
+    therefore act on other children than C does. An `ON UPDATE` action compares
+    the old and the new key by the collation of the key's index as well. If only
+    the parent's column ignores case, changing the case of a key now runs the
+    action, where C stores a row without its parent.
+  - **If your file already holds rows without a parent**, four changes to them
+    are now refused, by the statement or by COMMIT, where 0.32.2 could accept
+    them beside another row that waits or was repaired: to insert the missing
+    parent and delete it again; to delete such a row and insert it again; the
+    same through `INSERT OR REPLACE`, or through an `UPDATE OR REPLACE` of
+    another row that takes its place; and to give it another missing reference.
+    An UPDATE that writes back the same missing reference is accepted now, where
+    0.32.2 refused it. `PRAGMA foreign_key_check` lists these rows.
+  - **If you rebuild a table by hand in a transaction with `foreign_keys` on** (new
+    table, copy, `DROP`, rename) while its child rows wait for COMMIT, COMMIT can
+    now be refused where 0.32.2 accepted it: the RENAME by itself gives the
+    waiting rows no parent. Run `PRAGMA foreign_keys = OFF` before `BEGIN` and
+    turn it on again after COMMIT, as Grant's own rebuilds do.
+  - **Memory:** rows that wait for their parent until COMMIT (`DEFERRABLE
+    INITIALLY DEFERRED`, or `PRAGMA defer_foreign_keys = ON`) now take memory,
+    once for each foreign key. A million of them, inserted 1,000 at a time, took
+    about 60 MB, and about 200 MB as one statement or after a SAVEPOINT. Load
+    parents before their children to use none.
+
 ## 0.32.2 (2026-12-22)
 
 This release fixes faults in Grant's own SQLite engine that could lose rows, store duplicate rows

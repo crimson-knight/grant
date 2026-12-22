@@ -13,6 +13,30 @@ module Grant::SQLiteEngine::Query
   # lang_droptable.html, lang_altertable.html). Each runs as a write
   # statement and leaves the session's schema cache empty.
   class SchemaPlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      choose_target(@statement)
+      # The TEMP schema holds triggers on every other database's tables,
+      # which a RENAME or a DROP changes.
+      @session.in_schema_order([@target, @session.temp_database].compact | files_of_dropped_rows)
+    end
+
+    # The files that the triggers of the foreign key actions of a DROP TABLE
+    # write: sqlite3FkDropTable codes them with the DELETE of the table's rows.
+    # collar: none, only #list_of_files_written calls it; write_locks_differential_spec.cr covers it through SQL
+    private def files_of_dropped_rows : Array(Database)
+      statement = @statement
+      return PreparedQuery::NO_FILES unless statement.is_a?(SQL::Drop) && statement.kind.table? && @session.foreign_keys?
+      table = @session.write_table(statement.name.value, schema_name)
+      return PreparedQuery::NO_FILES unless table
+      files_written_with(@session, table.database, &.drop(table))
+    end
+
     def initialize(@session : Session, @statement : SQL::Statement, @text : String)
       statement = @statement
       case statement
@@ -51,12 +75,13 @@ module Grant::SQLiteEngine::Query
 
     # The database the statement changes: the one it names; for CREATE
     # TABLE, temp when it says TEMP; for CREATE INDEX the database of its
-    # table; for DROP the first database holding the object, temp first.
+    # table; for DROP the first database holding the object, temp first;
+    # nil when none has it. A view goes to main.
     @target : Database? = nil
 
     private def choose_target(statement : SQL::Statement) : Nil
       schema = case statement
-               when SQL::CreateTable, SQL::CreateIndex, SQL::Drop then statement.schema.try(&.value)
+               when SQL::CreateTable, SQL::CreateIndex, SQL::Drop, SQL::AlterTable then statement.schema.try(&.value)
                end
       if schema
         @target = @session.database_named(schema)
@@ -67,10 +92,15 @@ module Grant::SQLiteEngine::Query
         @target = statement.temporary ? @session.temp_database! : @session.database
       when SQL::CreateIndex
         @target = @session.table(statement.table.value).try(&.database)
+      when SQL::CreateView    then @target = @session.database
+      when SQL::CreateTrigger then @target = trigger_database(statement)
+      when SQL::AlterTable    then @target = @session.table(statement.table.value).try(&.database)
       when SQL::Drop
         name = statement.name.value
         @target = @session.list_of_databases.find do |candidate|
-          candidate.page_count > 0 && candidate.schema.list_of_entries.any? { |entry| entry.object_name.compare(name, case_insensitive: true) == 0 }
+          candidate.page_count > 0 && candidate.schema.list_of_entries.any? do |entry|
+            entry.object_name.compare(name, case_insensitive: true) == 0 && (entry.object_type == "trigger") == statement.kind.trigger?
+          end
         end
       end
     end
@@ -99,7 +129,7 @@ module Grant::SQLiteEngine::Query
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
-      @session.run_write(list_of_parameters, counts_changes: counts) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
         when SQL::CreateTable   then create_table(statement, run)
@@ -115,6 +145,8 @@ module Grant::SQLiteEngine::Query
         raise ConstraintError.new(error.message || "constraint failed")
       end
       @session.reset_schema
+      # C's schema changes in memory with the file (OP_ParseSchema).
+      @session.load_schemas
       [] of Array(Value)
     end
 
@@ -374,6 +406,9 @@ module Grant::SQLiteEngine::Query
         @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
         database.drop(entry.object_name)
         drop_temp_triggers_of(entry.object_name)
+        @session.lost_parents.drop_table(database, entry.object_name)
+        # The rows still remembered are judged by the schema without the table.
+        @session.reset_schema unless @session.lost_parents.empty?
       when .view?
         unless entry && entry.object_type == "view"
           if entry && entry.table?
@@ -410,21 +445,23 @@ module Grant::SQLiteEngine::Query
 
     # The DELETE of sqlite3FkDropTable: deleting a parent's rows runs the
     # children's actions, and a child row left without its parent fails
-    # the DROP.
+    # the DROP. A table that is no parent has its rows deleted, and counted by
+    # changes(), only while a row of any table waits for its parent. C asks its
+    # sum of violations for that, the engine the rows, as for a COMMIT (#491).
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
-      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.nothing_counted?
+      return if @session.list_of_child_tables(table).empty? && !@session.commit_refused?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
       begin
-        rows.each { |rowid, row| run.delete_row(table, rowid, row) }
+        rows.each { |rowid, row| run.delete_stored_row(table, rowid, row) }
       ensure
         run.triggers_disabled = false
       end
       unless @session.defer_foreign_keys?
-        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations != 0
+        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.leaves_an_orphan?
       end
     end
   end

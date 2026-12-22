@@ -15,6 +15,51 @@ module Grant::SQLiteEngine::Query
 
     abstract def run(list_of_parameters : Array(Value)) : Array(Array(Value))
 
+    # Whether a run of the statement writes.
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      false
+    end
+
+    # A table as C's errors name it (printf's %S): the alias, or the name and
+    # its schema as they are written.
+    # collar: none, only the plans of INSERT call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def written_name_of(table : SQL::QualifiedTable) : String
+      if alias_name = table.alias_name
+        return alias_name.value
+      end
+      [table.schema.try(&.value), table.name.value].compact.join('.')
+    end
+
+    # The databases a run changes, on which C starts a write before the
+    # first row (sqlite3BeginWriteOperation), rows to change or not.
+    # collar: none, only Session#run_write's callers and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      PreparedQuery::NO_FILES
+    end
+
+    # The files of a write of *database* and the PRAGMA foreign_keys
+    # setting they were worked out for: the programs the statement fires
+    # follow from both.
+    @files_written : Tuple(Bool, Array(Database))? = nil
+
+    # *database* and the files that the statement's triggers and actions
+    # change, which the block walks. Only a TEMP trigger leaves the database
+    # of its table, so without one nothing is walked.
+    # collar: none, only the plans of INSERT, UPDATE, DELETE and DROP call it; write_locks_differential_spec.cr covers it through SQL
+    protected def files_written_with(session : Session, database : Database, & : JournalCoding ->) : Array(Database)
+      return session.only_file(database) unless session.has_temp_triggers?
+      foreign_keys = session.foreign_keys?
+      if (known = @files_written) && known[0] == foreign_keys
+        return known[1]
+      end
+      coding = JournalCoding.new(session)
+      yield coding
+      list = session.in_schema_order(coding.list_of_files_written)
+      @files_written = {foreign_keys, list}
+      list
+    end
+
     # Writes the statement's rows inside *run*, as one step of a trigger
     # body: no statement journal, savepoint or RETURNING of its own.
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil

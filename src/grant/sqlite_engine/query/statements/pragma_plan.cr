@@ -41,6 +41,7 @@ module Grant::SQLiteEngine::Query
         end
       end
       name = @statement.name.value.downcase
+      @session.note_pragma_read(name, @statement.value.try { |text| PragmaPlan.unquote(text) }, @statement.schema.try(&.value))
       @list_of_column_names = case name
                               when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
                                 Catalog.function_columns("pragma_#{name}")
@@ -55,7 +56,7 @@ module Grant::SQLiteEngine::Query
                               when "wal_checkpoint"                 then %w[busy log checkpointed]
                               when "foreign_key_check"
                                 value = @statement.value.try { |text| PragmaPlan.unquote(text) }
-                                @foreign_key_check = ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value))
+                                @foreign_key_check = ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value)).note_files_read
                                 %w[table rowid parent fkid]
                               else
                                 if extra_columns = PragmaExtras.columns(name, @statement.value)
@@ -123,7 +124,7 @@ module Grant::SQLiteEngine::Query
         offset = name == "user_version" ? USER_VERSION_OFFSET : APPLICATION_ID_OFFSET
         if value
           number = (PragmaPlan.integer(value) || 0_i64).to_i32!
-          @session.run_write(list_of_parameters, counts_changes: false) do
+          @session.run_write(@session.only_main, list_of_parameters, counts_changes: false) do
             @session.database.write_header_field(offset, number.to_u32!)
           end
           return [] of Array(Value)

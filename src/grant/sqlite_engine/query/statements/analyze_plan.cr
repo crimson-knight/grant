@@ -46,6 +46,16 @@ module Grant::SQLiteEngine::Query
   # when the schema lacks it, the rows of the analyzed objects are replaced
   # and the new rows are appended in the order C writes them.
   class AnalyzePlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      AnalyzePlan.files_of(@session, list_of_targets)
+    end
+
     STATISTICS_TABLE     = "sqlite_stat1"
     STATISTICS_TABLE_SQL = "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
 
@@ -62,9 +72,15 @@ module Grant::SQLiteEngine::Query
       [] of Array(Value)
     end
 
+    # collar: none, only this class calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def self.files_of(session : Session, list_of_targets : Array(Target)) : Array(Database)
+      session.in_schema_order(list_of_targets.map(&.database))
+    end
+
     # Analyzes *list_of_targets* in one write statement. changes(),
     # total_changes() and last_insert_rowid() stay as they were: C writes
     # the statistics rows without counting them.
+    # collar: none, only ANALYZE and PRAGMA optimize call it; write_locks_differential_spec.cr covers it through SQL
     def self.perform(session : Session, list_of_targets : Array(Target), limit : Int64,
                      list_of_parameters : Array(Value) = [] of Value) : Nil
       changes = session.changes
@@ -74,7 +90,7 @@ module Grant::SQLiteEngine::Query
       # leaves without rows.
       session.statistics
       begin
-        session.run_write(list_of_parameters, counts_changes: false) do |run|
+        session.run_write(files_of(session, list_of_targets), list_of_parameters, counts_changes: false) do |run|
           list_of_targets.each { |target| GatherStatisticsForAnalyze.new(session, run, target, limit).perform }
         end
       ensure

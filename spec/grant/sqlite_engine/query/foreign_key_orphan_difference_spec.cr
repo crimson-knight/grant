@@ -47,14 +47,13 @@ describe "a statement after which C SQLite 3.51.0 keeps an orphan (#382)" do
       of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, [] of String, ["2|2"], 1))
     end
 
-    it "refuses UPDATE OR REPLACE of a WITHOUT ROWID row whose parent is missing (#399)" do
+    it "stores UPDATE OR REPLACE of a WITHOUT ROWID row that never had a parent, as C does (#399)" do
       of_c, of_engine = ForeignKeyOrphanFixture.outcomes([
         "CREATE TABLE t(id INT PRIMARY KEY, d REFERENCES t(id) ON DELETE SET NULL) WITHOUT ROWID",
         "CREATE TABLE c(x)", "INSERT INTO t VALUES (2, 6)",
         "PRAGMA foreign_keys = ON", "BEGIN", "UPDATE OR REPLACE t SET id = 5",
       ])
-      of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|6"], [] of String, 1))
-      of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, ["5|6"], [] of String, 1))
+      {of_c, of_engine}.each(&.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, ["5|6"], [] of String, 1)))
     end
 
     # C runs its checks and actions for the key the row had before the trigger;
