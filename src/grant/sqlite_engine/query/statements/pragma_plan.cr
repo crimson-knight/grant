@@ -379,7 +379,7 @@ module Grant::SQLiteEngine::Query
               # A damaged page raises here.
               database.each_index_entry(index.entry) { }
               name = index.entry.object_name
-              holds = index.reading.earlier? ? "is in the order of Grant 0.32.2 or earlier" : "holds entries of an earlier Grant release beside others"
+              holds = index.reading.earlier? ? "is in the order of Grant 0.32.2 or earlier" : "may hold entries of an earlier Grant release beside others"
               problems << %(index #{name} #{holds}: run REINDEX "#{name.gsub('"', "\"\"")}")
               next
             end

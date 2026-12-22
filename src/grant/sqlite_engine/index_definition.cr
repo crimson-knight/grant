@@ -101,7 +101,8 @@ module Grant::SQLiteEngine
 
     # How Grant 0.27.0 through 0.32.1 read a term (`IndexReading::Earlier`): it
     # is a column when, after dropping ASC/DESC and a COLLATE clause,
-    # one name is left.
+    # one name is left. A term that C reads as a column in single quotes is
+    # that word, wherever its COLLATE and its parentheses stand.
     # collar: none, .parse reaches it; index_readings_spec.cr covers it there
     private def self.earlier_key_column(term : Array(SchemaTokenizer::Token)) : KeyTerm
       words, collation, descending = strip_order_and_collation(term)
@@ -113,7 +114,9 @@ module Grant::SQLiteEngine
       only = words.first?
       named = words.size == 1 && only && (only.kind.word? || only.kind.identifier?)
       return KeyTerm.new(only.text, collation, descending) if named && only
-      word = only.text if words.size == 1 && only && only.kind.text?
+      quoted, list_of_collations = collated_name(words)
+      written = list_of_collations.size + (collation ? 1 : 0)
+      word = quoted.text if quoted && quoted.kind.text? && written <= 1
       mentioned = words.select { |token| token.kind.word? || token.kind.identifier? }.map(&.text)
       KeyTerm.new(nil, collation, descending, mentioned, word)
     end

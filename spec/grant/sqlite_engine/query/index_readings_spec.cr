@@ -15,13 +15,14 @@ module EarlierIndexFile
   alias GrantDatabase = Grant::SQLite3::Engine::GrantEngine::Database
   alias Reading = Grant::SQLiteEngine::IndexReading
 
-  TABLE  = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, active INT)"
-  NOCASE = "CREATE UNIQUE INDEX idx_email ON users((email COLLATE NOCASE))"
-  BINARY = "CREATE UNIQUE INDEX idx_email ON users((email COLLATE BINARY))"
-  WORD   = "CREATE INDEX idx_email ON users('email')"
-  FILLED = "CREATE INDEX idx_email ON users('email' || '')"
-  ROWS   = "INSERT INTO users(email) VALUES ('b@x'), ('A@x'), ('C@x'), ('d@x'), (NULL), (NULL)"
-  PAIR   = "INSERT INTO users(email) VALUES ('b@x'), ('A@x'), ('C@x'), ('a@x')"
+  TABLE   = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, active INT)"
+  VIRTUAL = "CREATE TABLE users(id INTEGER PRIMARY KEY, raw TEXT, email TEXT AS (raw) VIRTUAL)"
+  NOCASE  = "CREATE UNIQUE INDEX idx_email ON users((email COLLATE NOCASE))"
+  BINARY  = "CREATE UNIQUE INDEX idx_email ON users((email COLLATE BINARY))"
+  WORD    = "CREATE INDEX idx_email ON users('email')"
+  FILLED  = "CREATE INDEX idx_email ON users('email' || '')"
+  ROWS    = "INSERT INTO users(email) VALUES ('b@x'), ('A@x'), ('C@x'), ('d@x'), (NULL), (NULL)"
+  PAIR    = "INSERT INTO users(email) VALUES ('b@x'), ('A@x'), ('C@x'), ('a@x')"
 
   def self.open(path : String) : GrantDatabase
     code, database = Grant::SQLite3::Engine::GrantEngine.new.open(path)
@@ -124,13 +125,14 @@ describe Grant::SQLiteEngine::IndexReadings do
     table = Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(a TEXT, b TEXT)")
 
     it "is true for the forms an earlier release called an expression" do
-      ["(a COLLATE NOCASE)", "((a COLLATE NOCASE)) DESC", "'a'", "'a' COLLATE NOCASE", "b, 'a'"].each do |terms|
+      ["(a COLLATE NOCASE)", "((a COLLATE NOCASE)) DESC", "'a'", "'a' COLLATE NOCASE", "b, 'a'",
+       "('a' COLLATE NOCASE)", "('a' COLLATE BINARY)", "(('a') COLLATE NOCASE)", "('a' COLLATE NOCASE) DESC", "('a' COLLATE NOCASE), b"].each do |terms|
         {terms, Grant::SQLiteEngine::IndexReadings.read_otherwise_before?("CREATE INDEX i ON t(#{terms})", table)}.should eq({terms, true})
       end
     end
 
     it "is false for the forms every release reads as C does" do
-      ["a", "a COLLATE NOCASE", "(a) COLLATE NOCASE", %("a" COLLATE NOCASE DESC), "lower(a)", "a || 'b'", "'c'", "a) WHERE b <> 'a'"].each do |terms|
+      ["a", "a COLLATE NOCASE", "(a) COLLATE NOCASE", %("a" COLLATE NOCASE DESC), "lower(a)", "a || 'b'", "'c'", "('a' COLLATE NOCASE) COLLATE BINARY", "a) WHERE b <> 'a'"].each do |terms|
         terms += ")" unless terms.includes?("WHERE")
         {terms, Grant::SQLiteEngine::IndexReadings.read_otherwise_before?("CREATE INDEX i ON t(#{terms}", table)}.should eq({terms, false})
       end
@@ -223,8 +225,18 @@ describe Grant::SQLiteEngine::IndexReadings do
         {[Old::TABLE, "CREATE INDEX idx_email ON users(email)", Old::ROWS], Old::WORD, Old::Reading::Current},
         # The word of before a RENAME COLUMN.
         {[Old::TABLE, "CREATE INDEX idx_email ON users('mail' || '')", Old::ROWS], Old::WORD, Old::Reading::Mixed},
-        {["CREATE TABLE users(id INTEGER PRIMARY KEY, raw TEXT, email TEXT AS (raw) VIRTUAL)", Old::FILLED, "INSERT INTO users(raw) VALUES ('x')"],
+        {[Old::VIRTUAL, Old::FILLED, "INSERT INTO users(raw) VALUES ('x')"],
          Old::WORD, Old::Reading::Earlier},
+        # The row's own value tells a healthy index on a VIRTUAL column from
+        # an earlier release's, also when each entry holds the column's name.
+        {[Old::VIRTUAL, "CREATE INDEX idx_email ON users(email)", "INSERT INTO users(raw) VALUES ('email'), ('email')"], Old::WORD, Old::Reading::Current},
+        {[Old::VIRTUAL, Old::FILLED, "INSERT INTO users(raw) VALUES ('email'), ('x')"], Old::WORD, Old::Reading::Earlier},
+        {[Old::VIRTUAL, Old::FILLED, "INSERT INTO users(raw) VALUES ('email')"], Old::WORD, Old::Reading::Current},
+        {[Old::VIRTUAL, "CREATE INDEX idx_email ON users('mail' || '')", "INSERT INTO users(raw) VALUES ('x')"], Old::WORD, Old::Reading::Mixed},
+        {["CREATE TABLE users(id TEXT PRIMARY KEY, raw TEXT, email TEXT AS (raw) VIRTUAL) WITHOUT ROWID", Old::FILLED, "INSERT INTO users VALUES ('q', 'b')"],
+         Old::WORD, Old::Reading::Earlier},
+        {["CREATE TABLE users(id TEXT PRIMARY KEY, raw TEXT, email TEXT AS (raw) VIRTUAL) WITHOUT ROWID", "CREATE INDEX idx_email ON users(email)", "INSERT INTO users VALUES ('q', 'email')"],
+         Old::WORD, Old::Reading::Current},
         {["CREATE TABLE users(id TEXT PRIMARY KEY, email TEXT) WITHOUT ROWID", Old::BINARY, "INSERT INTO users VALUES ('q', 'b'), ('p', 'C')"],
          Old::NOCASE, Old::Reading::Earlier},
         {["CREATE TABLE users(id TEXT PRIMARY KEY, email TEXT) WITHOUT ROWID", Old::FILLED, "INSERT INTO users VALUES ('q', 'b')"],
@@ -284,6 +296,57 @@ describe "An index that an earlier Grant release wrote" do
       Old.run_all(database, "REINDEX users")
       Old.keys(database).should eq([nil, nil, "C@x", "d@x", "y", "z"])
       Old.integrity_in_c(path).should eq("ok")
+    end
+  end
+
+  it "keeps the word wherever the term's COLLATE, parentheses and DESC stand" do
+    [
+      {"'email' || ''", "('email' COLLATE NOCASE)"},
+      {"'email' || ''", "('email' COLLATE BINARY)"},
+      {"'email' || ''", "(('email') COLLATE NOCASE)"},
+      {"('email' || '') DESC", "('email' COLLATE NOCASE) DESC"},
+      {"('email' || '') DESC", "(('email') COLLATE BINARY) DESC"},
+      {"'email' || '', active", "('email' COLLATE NOCASE), active"},
+      {"active, 'email' || ''", "active, (('email' COLLATE BINARY))"},
+    ].each do |filled, terms|
+      Old.with_connection([Old::TABLE, "CREATE INDEX idx_email ON users(#{filled})", Old::ROWS], "CREATE INDEX idx_email ON users(#{terms})") do |database, path|
+        {terms, Old.reading(database)}.should eq({terms, Old::Reading::Earlier})
+        Old.run_all(database, "DELETE FROM users WHERE id = 2", "UPDATE users SET email = 'y' WHERE id = 1", "INSERT INTO users(email) VALUES ('z')")
+        {terms, Old.reading(database)}.should eq({terms, Old::Reading::Earlier})
+        Old.run(database, "SELECT id FROM users WHERE email = 'y'").should eq(["1"])
+        Old.run_all(database, "REINDEX idx_email", "DELETE FROM users WHERE id = 3")
+        Old.reading(database).should eq(Old::Reading::Current)
+        Old.run(database, "PRAGMA integrity_check").should eq(["ok"])
+        Old.integrity_in_c(path).should eq("ok")
+      end
+    end
+  end
+
+  it "is told from a healthy index on a VIRTUAL column whose values are all the column's name" do
+    Old.with_connection([Old::VIRTUAL, "CREATE INDEX idx_email ON users(email)", "INSERT INTO users(raw) VALUES ('email'), ('email')"], Old::WORD) do |database, path|
+      Old.run_all(database, "INSERT INTO users(raw) VALUES ('a')", "DELETE FROM users WHERE id = 1")
+      Old.keys(database).should eq(["a", "email"])
+      Old.run(database, "PRAGMA integrity_check").should eq(["ok"])
+      Old.integrity_in_c(path).should eq("ok")
+    end
+  end
+
+  it "is not written while the values of a VIRTUAL column, which would tell, cannot be computed" do
+    table = "CREATE TABLE users(id INTEGER PRIMARY KEY, raw TEXT, email TEXT AS (app_word(raw)) VIRTUAL, active INT)"
+    Old.with_file([Old::TABLE], Old::WORD) do |path|
+      database = Old.open("#{path}.function")
+      database.create_function("app_word", 1) { |arguments| arguments.first }
+      Old.run_all(database, table, "CREATE INDEX idx_email ON users(email)", "INSERT INTO users(raw) VALUES ('email')")
+      Old.change_sql(database, Old::WORD)
+      Old.reading(database).should eq(Old::Reading::Mixed)
+      Old.run(database, "INSERT INTO users(raw) VALUES ('a')").to_s.should contain(%(run REINDEX "idx_email"))
+      Old.run_all(database, "UPDATE users SET active = 1", "REINDEX idx_email", "INSERT INTO users(raw) VALUES ('a')")
+      Old.keys(database).should eq(["a", "email"])
+      database.close
+      # Two values are no earlier release's work.
+      database = Old.open("#{path}.function")
+      Old.reading(database).should eq(Old::Reading::Current)
+      database.close
     end
   end
 
@@ -362,7 +425,7 @@ describe "An index that an earlier Grant release wrote" do
       Old.run_all(database, "INSERT INTO users(email) VALUES ('B0')", "INSERT INTO users(email) VALUES ('zz')", "INSERT INTO users(email) VALUES ('Zy')")
       Old.change_sql(database, Old::NOCASE)
       Old.reading(database).should eq(Old::Reading::Mixed)
-      refusal = "index idx_email of users holds entries of an earlier Grant release beside others, so its order is not known: run REINDEX \"idx_email\""
+      refusal = "index idx_email of users may hold entries of an earlier Grant release beside others, so its order is not known: run REINDEX \"idx_email\""
       Old.run(database, "SELECT id FROM users WHERE email = 'a@x' COLLATE NOCASE").should eq(["2"])
       ["INSERT INTO users(email) VALUES ('n')", "DELETE FROM users WHERE id = 1", "UPDATE users SET email = 'n' WHERE id = 1", "UPDATE users SET id = 50 WHERE id = 1"].each do |sql|
         {sql, Old.run(database, sql)}.should eq({sql, refusal})

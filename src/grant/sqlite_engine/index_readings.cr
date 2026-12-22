@@ -10,7 +10,8 @@ module Grant::SQLiteEngine
     # word in every entry.
     Earlier
     # The entries fit neither, for example after C or Grant 0.32.2 added to an
-    # index of an earlier release. Nothing reads such an index or changes it.
+    # index of an earlier release; or they fit both, and what would tell them
+    # apart cannot be computed. Nothing reads such an index or changes it.
     Mixed
   end
 
@@ -19,7 +20,7 @@ module Grant::SQLiteEngine
     getter entry : SchemaEntry
 
     def initialize(@entry : SchemaEntry)
-      super("index #{@entry.object_name} of #{@entry.table_name} holds entries of an earlier Grant release beside others, " \
+      super("index #{@entry.object_name} of #{@entry.table_name} may hold entries of an earlier Grant release beside others, " \
             "so its order is not known: run REINDEX \"#{@entry.object_name.gsub('"', "\"\"")}\"")
     end
   end
@@ -299,34 +300,38 @@ module Grant::SQLiteEngine
       current = IndexLayout.build(entry, table, encoding)
       earlier = IndexLayout.build(entry, table, encoding, IndexReading::Earlier)
       rows = TableLayout.new(@database.schema.entry(entry.table_name), table, [] of IndexLayout, encoding)
+      virtual_columns = Query::VirtualColumnsOfTable.new(rows, @database)
       size = entry_size(current, table)
       earlier_size = entry_size(earlier, table)
       proof = nil.as(Proof?)
       fits_earlier = true
-      only_words = nil.as(Array(Value)?)
-      other_value = false
       first_values = nil.as(Array(Value)?)
+      # The terms whose row value could not be computed, and those that hold
+      # more than one value, which is no earlier release's work.
+      undecided = Set(Int32).new
+      varied = Set(Int32).new
+      first_entry = nil.as(Array(Value)?)
       previous = nil.as(Array(Value)?)
       @database.each_index_entry(entry) do |values|
         fits_earlier = false if values.size != earlier_size
         proof ||= Proof.new(values, nil, nil) if values.size != size
+        first_entry ||= values
         earlier.list_of_words.each_with_index do |word, term|
-          next unless word
+          # C refuses a word that is no column.
+          next if word.nil? || current.list_of_key_positions[term] == IndexLayout::EXPRESSION
           value = values[term]?
+          varied << term if value != first_entry[term]?
           if value != word
             fits_earlier = false
-            other_value = true
-            # One value in every entry can be the word from before a RENAME
+            # One text in every entry can be the word from before a RENAME
             # COLUMN; an index of the column soon holds another value.
             first_values ||= values
-            next unless proof.nil? && value == first_values[term]? && !table.list_of_columns[current.list_of_key_positions[term]].generated.virtual?
-            proof = Proof.new(values, nil, term) if holds_another_value?(values, term, current, earlier, rows)
-          elsif table.list_of_columns[current.list_of_key_positions[term]].generated.virtual?
-            # The column's value is not in the row: the word in every entry
-            # is the proof.
-            only_words ||= values
-          else
-            proof ||= Proof.new(values, nil, term) if proof.nil? && holds_another_value?(values, term, current, earlier, rows)
+            next unless value.is_a?(String) && value == first_values[term]?
+          end
+          next if proof
+          case holds_another_value?(values, term, current, earlier, rows, virtual_columns)
+          when true then proof = Proof.new(values, nil, term)
+          when nil  then undecided << term
           end
         end
         next if IndexReadings.uncertain_text?(values, encoding)
@@ -336,10 +341,7 @@ module Grant::SQLiteEngine
         end
         previous = values
       end
-      if proof.nil? && only_words && !other_value
-        proof = Proof.new(only_words, nil, earlier.list_of_words.index { |word| !word.nil? })
-      end
-      return {IndexReading::Current, nil} unless proof
+      return {undecided.subset_of?(varied) ? IndexReading::Current : IndexReading::Mixed, nil} unless proof
       {fits_earlier ? IndexReading::Earlier : IndexReading::Mixed, proof}
     end
 
@@ -363,10 +365,11 @@ module Grant::SQLiteEngine
     end
 
     # Whether the row of the entry *values* holds something else in the
-    # column that the term at *term* names.
+    # column that the term at *term* names; nil when that is a VIRTUAL column
+    # whose value cannot be computed.
     # collar: none, #examine reaches it; index_readings_spec.cr covers it there
     private def holds_another_value?(values : Array(Value), term : Int32, current : IndexLayout, earlier : IndexLayout,
-                                     rows : TableLayout) : Bool
+                                     rows : TableLayout, virtual_columns : Query::VirtualColumnsOfTable) : Bool?
       row = if rows.definition.without_rowid?
               key = Array(Value).new(rows.definition.list_of_columns.size, nil)
               earlier.list_of_key_positions.each_with_index { |position, index| key[position] = values[index]? if position >= 0 }
@@ -376,7 +379,12 @@ module Grant::SQLiteEngine
               rowid = values.last?
               rowid.is_a?(Int64) ? @database.row_at(rows, rowid) : nil
             end
-      !row.nil? && row[current.list_of_key_positions[term]] != values[term]?
+      return false unless row
+      position = current.list_of_key_positions[term]
+      if rows.definition.list_of_columns[position].generated.virtual?
+        return unless virtual_columns.fill(row, rows.definition.without_rowid? ? nil : values.last?.as?(Int64))
+      end
+      row[position] != values[term]?
     end
 
     # Whether the index still holds what *proof* names, in that order.
@@ -392,9 +400,8 @@ module Grant::SQLiteEngine
       term = proof.word_term || return true
       return false unless earlier.list_of_words[term]?
       current = IndexLayout.build(entry, table, encoding)
-      return true if table.list_of_columns[current.list_of_key_positions[term]].generated.virtual?
       rows = TableLayout.new(@database.schema.entry(entry.table_name), table, [] of IndexLayout, encoding)
-      holds_another_value?(proof.first, term, current, earlier, rows)
+      holds_another_value?(proof.first, term, current, earlier, rows, Query::VirtualColumnsOfTable.new(rows, @database)) || false
     rescue CorruptDatabase
       false
     end

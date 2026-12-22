@@ -145,6 +145,31 @@ module Grant::SQLiteEngine::Query
 end
 
 module Grant::SQLiteEngine::Query
+  # Computes the VIRTUAL columns of rows read from one table, outside any
+  # statement: `IndexReadings` compares them with the entries of an index.
+  class VirtualColumnsOfTable
+    def initialize(@layout : TableLayout, @database : Database)
+    end
+
+    # Fills the VIRTUAL columns of *row*. False when one cannot be computed,
+    # for example with a function that only the application registers.
+    # collar: none, a yes or no without bounds; index_readings_spec.cr covers both
+    def fill(row : Array(Value), rowid : Int64?) : Bool
+      run.fill_virtual_columns(table, row, rowid)
+      true
+    rescue error : CorruptDatabase
+      raise error
+    rescue Error
+      false
+    end
+
+    private getter table : WriteTable do
+      WriteTable.new(TableInfo.new(@layout.entry, @layout.definition, [] of IndexLayout, @database), @layout)
+    end
+
+    private getter run : WriteRun { WriteRun.new(Session.new(@database), [] of Value) }
+  end
+
   # What C reports for the generated columns of a table as its CREATE TABLE
   # is read: an expression that names no column, holds a subquery or calls
   # a function whose value changes; a table of generated columns only; and
