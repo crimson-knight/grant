@@ -50,10 +50,13 @@
   would go on writing the earlier order.
 
   Each process reads an index of the first two forms once from end to end, to
-  see which order it has, also when it is right. An index created without the
-  parentheses, as `email COLLATE NOCASE`, is never read for that and means the
-  same, so for a large table `DROP INDEX` and `CREATE INDEX` in that form can
-  take the place of the `REINDEX`.
+  see which order it has, also when it is right. For a million rows on a
+  hosted Linux runner that took 0.15 s with the file in memory, and 1.3 s from
+  disk when the index had grown by scattered inserts (C reads the same index
+  in 0.06 s and 1.2 s). An index created without the parentheses, as `email
+  COLLATE NOCASE`, is never read for that and means the same, so for a large
+  table `DROP INDEX` and `CREATE INDEX` in that form can take the place of the
+  `REINDEX`.
 
 - #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
   about 16 MB, in the temporary folder when an index is larger. Before, they

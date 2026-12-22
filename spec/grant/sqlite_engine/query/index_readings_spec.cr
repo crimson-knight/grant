@@ -537,10 +537,12 @@ describe "An index that an earlier Grant release wrote" do
       Old.with_file([Old::TABLE, Old::BINARY, Old::ROWS], index) do |path|
         # A program that leaves the index out when it stores a row.
         shell = SQLiteEngineShell.new(path, busy_timeout: 2000)
+        shell.run(".dbconfig defensive off")
         shell.run("PRAGMA writable_schema = ON; CREATE TABLE kept(sql); INSERT INTO kept SELECT sql FROM sqlite_schema WHERE name = 'idx_email'; " \
                   "UPDATE sqlite_schema SET sql = sql || ' WHERE 0' WHERE name = 'idx_email';").should eq([] of String)
         shell.close
         shell = SQLiteEngineShell.new(path, busy_timeout: 2000)
+        shell.run(".dbconfig defensive off")
         shell.run("INSERT INTO users(id, email) VALUES (90, 'n@x'); PRAGMA writable_schema = ON; " \
                   "UPDATE sqlite_schema SET sql = (SELECT sql FROM kept) WHERE name = 'idx_email';").should eq([] of String)
         shell.close
