@@ -1,0 +1,49 @@
+name: planted faults
+# A side branch only, never merged: the reviewer's planted faults of #533, with a
+# clean last release and with the fault in the last release too.
+on:
+  push:
+    branches: [ci/352-random-sets-try3]
+permissions:
+  contents: read
+jobs:
+  planted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: work/grant
+      - run: sudo apt-get update
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+        working-directory: work/grant
+      - name: Build with the faults planted, and run
+        run: |
+          set -euo pipefail; export CRYSTAL=crystal; G=$PWD/work/grant; W=$PWD/work
+          mkdir -p "$W/bin" "$W/release/gate"
+          cp -R "$G/ci/random/gate" "$W/gate"; cp "$W/gate/released.cr" "$W/release/gate/"; ln -s "$G" "$W/release/released"
+          pinned=$("$G/scripts/build_reference_sqlite.sh" "$W/pinned"); patched=$("$G/scripts/build_reference_sqlite.sh" "$W/patched" --recheck-rule)
+          python3 "$G/planted/plant.py" "$G" "$W/gate"
+          cd "$G"
+          CRYSTAL_CACHE_DIR=$W/c1 CRYSTAL_LIBRARY_PATH=$pinned crystal build --release ../gate/gate.cr -o ../bin/gp &
+          CRYSTAL_CACHE_DIR=$W/c2 CRYSTAL_LIBRARY_PATH=$patched crystal build --release ../gate/gate.cr -o ../bin/gr
+          wait $!
+          CRYSTAL_LIBRARY_PATH=$pinned crystal build --release ../release/gate/released.cr -o ../bin/go
+          cd "$W"; export TMPDIR=/dev/shm NOLIST=1; mkdir result
+          printf '#!/bin/bash\nunset MUTANT\nexec %s/bin/go "$@"\n' "$W" > bin/go-clean; chmod +x bin/*
+          one() { RELEASED=$2 bin/gp "$5" "$4" bin/gr "$3" > "result/$1-$3.txt" 2>&1 || true; }
+          check() { one "$1" "$2" orphans 4750000 300 & one "$1" "$2" differences 4740000 400 & one "$1" "$2" actions 4731000 600 & wait
+            one "$1" "$2" rebuild 4760000 300 & one "$1" "$2" cascades 110000 300 & one "$1" "$2" mixed 352202612 300 & wait
+            echo "$1: $(for k in orphans differences actions rebuild cascades mixed; do echo -n "$k $(grep -oE '^NOT EXPLAINED seed [0-9]+' "result/$1-$k.txt" | sort -u | wc -l) "; done)"; }
+          check none "$W/bin/go-clean"
+          for m in v1 o1 o2 o3 k2 v2; do export MUTANT=$m; check "$m-clean" "$W/bin/go-clean"; check "$m-both" "$W/bin/go"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: planted
+          path: work/result
+          retention-days: 7

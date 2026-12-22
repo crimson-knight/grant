@@ -9,36 +9,8 @@ name: random sets
 # Every Sunday all standing sets run on main. A pull request that changes the
 # gate runs a small part of each kind. By hand: any set on any commit.
 on:
-  schedule:
-    - cron: "0 7 * * 0"
-  pull_request:
-    branches: [main]
-    paths:
-      - ci/random/**
-      - scripts/build_reference_sqlite.sh
-      - .github/workflows/random-sets.yml
-  workflow_dispatch:
-    inputs:
-      commit:
-        description: Commit to test, all 40 digits; empty for the branch chosen above
-        type: string
-      set:
-        description: Kind of workload; "full", "keys", "restrict" and "check" run their standing sets and ignore the next three
-        required: true
-        type: choice
-        options: [full, keys, restrict, check, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, numbers, forms]
-      first_seed:
-        description: First seed
-        type: string
-        default: "110000"
-      workloads:
-        description: Number of workloads, one per seed
-        type: string
-        default: "2000"
-      parallel_jobs:
-        description: Number of jobs the workloads are split over (6 run at once)
-        type: string
-        default: "1"
+  push:
+    branches: [ci/352-random-sets-try3]
 
 permissions:
   contents: read
@@ -67,7 +39,7 @@ jobs:
         id: plan
         env:
           COMMIT: ${{ inputs.commit || github.sha }}
-          KIND: ${{ inputs.set || (github.event_name == 'schedule' && 'full' || 'check') }}
+          KIND: ${{ inputs.set || (github.event_name == 'schedule' && 'full' || 'full') }}
           FIRST_SEED: ${{ inputs.first_seed }}
           WORKLOADS: ${{ inputs.workloads }}
           PARALLEL_JOBS: ${{ inputs.parallel_jobs }}
@@ -114,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       # Pull request checks share the account's runners and go first.
-      max-parallel: 6
+      max-parallel: 4
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
       - name: Get the programs
