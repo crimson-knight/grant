@@ -43,11 +43,11 @@ concurrency:
 env:
   # What a push runs. The scripts of KeyForms: forms, first seed 0, 43848
   # workloads without an old orphan or 131544 in all, 6 jobs.
-  DEFAULT_COMMIT: a9d3fcefe19e73e5a68d52ee3bc0cb5989ebd02d
-  DEFAULT_SET: forms
+  DEFAULT_COMMIT: 3d603cb1b09bdab0391c770162b3ad3b4a879d0a
+  DEFAULT_SET: all
   DEFAULT_FIRST_SEED: "0"
-  DEFAULT_WORKLOADS: "400"
-  DEFAULT_PARALLEL_JOBS: "1"
+  DEFAULT_WORKLOADS: "43848"
+  DEFAULT_PARALLEL_JOBS: "6"
   CRYSTAL_VERSION: 1.21.0
   # v0.32.1, the last release: a row it refused must stay refused.
   RELEASED_COMMIT: e21c0f83aceda9734ce3b99479f42d94ca881454
