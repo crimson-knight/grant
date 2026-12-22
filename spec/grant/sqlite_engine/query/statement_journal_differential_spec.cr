@@ -458,6 +458,47 @@ describe "The statement journal of a write, next to C" do
     end
   end
 
+  # The rule walks a column and a view once. Each script reads one in two
+  # places, of which only one computes it, or both, in either order.
+  describe "a virtual column or view read in two places" do
+    unread = "SELECT count(*) FROM s WHERE EXISTS (SELECT 1 FROM s AS u WHERE u.a = 9);"
+    column, seen = "SELECT max(v) FROM s;", "SELECT max(v) FROM sv;"
+    last = "INSERT OR IGNORE INTO probe VALUES (new.v);"
+    reads = ["CREATE TABLE s (a, v AS (abs(a)), CHECK (v >= 0))", "INSERT INTO s (a) VALUES (1), (2)", "CREATE VIEW sv AS SELECT v, a FROM s"]
+    {
+      "nowhere, then a trigger"      => {"#{unread} #{column} #{last}", "UPDATE t SET v = v"},
+      "a trigger, then nowhere"      => {"#{column} #{unread} #{last}", "UPDATE t SET v = v"},
+      "a view, then the table"       => {"SELECT max(a) FROM sv; #{column} #{last}", "UPDATE t SET v = v"},
+      "the table, then a view"       => {"#{unread} #{seen} #{last}", "UPDATE t SET v = v"},
+      "a CHECK, then the statement"  => {"INSERT INTO s (a) VALUES (5); #{last}", "UPDATE t SET v = v WHERE id IN (SELECT id FROM t, s WHERE s.v > 0)"},
+      "the statement, then a view"   => {"#{seen} #{last}", "UPDATE t SET v = v WHERE EXISTS (SELECT 1 FROM s WHERE v > 0)"},
+      "a hidden view, then the view" => {"SELECT (WITH sv AS (SELECT 1 AS v) SELECT v FROM sv); #{seen} #{last}", "UPDATE t SET v = v"},
+      "the view, then a hidden view" => {"#{seen} SELECT (WITH sv AS (SELECT 1 AS v) SELECT v FROM sv); #{last}", "UPDATE t SET v = v"},
+    }.each do |places, (body, statement)|
+      Scenario.check_trigger("undoes the statement that reads #{places}", body, statement, setup: reads)
+    end
+
+    computed = [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)))", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 'x')"]
+    fails = "INSERT OR IGNORE INTO probe VALUES (old.b);"
+    {
+      "the WHERE, then OLD"            => {["CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT old.g; #{fails} END"], "DELETE FROM t WHERE g > 0"},
+      "OLD in the second trigger only" => {["CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT old.g; END", "CREATE TRIGGER e BEFORE DELETE ON t BEGIN #{fails} END"], "DELETE FROM t"},
+      "OLD in the first trigger only"  => {["CREATE TRIGGER d AFTER DELETE ON t BEGIN #{fails} END", "CREATE TRIGGER e BEFORE DELETE ON t BEGIN SELECT old.g; END"], "DELETE FROM t"},
+    }.each do |places, (triggers, statement)|
+      Scenario.check("undoes the DELETE that reads #{places}", computed + triggers, statement)
+    end
+  end
+
+  # A TEMP trigger finds its table in the temp schema first.
+  describe "a TEMP trigger whose TEMP table is missing for a while" do
+    ForeignKeyDifferential.check("works once the table is created",
+      ["PRAGMA foreign_keys = ON"] + Scenario::PARENTS +
+      ["CREATE TABLE c (x INTEGER PRIMARY KEY, y REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO c VALUES (1, 1), (2, 2)",
+       "CREATE TEMP TABLE gone (a)", "CREATE TEMP TRIGGER r AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (old.x); END", "DROP TABLE gone",
+       "DELETE FROM p WHERE id = 1", "CREATE TEMP TABLE gone (a)", "DELETE FROM p WHERE id = 1", "SELECT a FROM gone", "DROP TABLE gone",
+       "DELETE FROM p WHERE id = 2", "CREATE TABLE gone (a)", "DELETE FROM p WHERE id = 2", "SELECT a FROM gone"], compares_counts: false)
+  end
+
   describe "a call C codes without mayAbort" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",

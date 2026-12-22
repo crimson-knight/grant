@@ -454,7 +454,7 @@ module Grant::SQLiteEngine::Query
     # statement when one names a table that is gone. Grant finds that out when
     # a late program fires, and undoes the rows written until then.
     private def check_late_program(trigger : TriggerDefinition, table : WriteTable, override : ConflictAction) : Nil
-      programs = @late_programs ||= @session.trigger_compilation || TriggerProgramCache.new
+      programs = @late_programs ||= @session.trigger_compilation || TriggerProgramCache.new(remembers_failures: true)
       return if programs.compiles?(@session, trigger, table.trigger_target, override)
       @multi_write = @may_abort = true
     end

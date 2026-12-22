@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../../../src/grant/sqlite_engine"
 
 # C's two flags for one statement, read from sqlite3.c 3.51.0. A journal
@@ -108,6 +109,36 @@ private module StatementJournalFixture
       found = flags_in(session, sql)
       {found, Time.instant - started}
     end
+  end
+
+  # A child of `parent` whose DELETE trigger writes `gone`, which is missing,
+  # and a row for the trigger to fire on.
+  def self.set_up_missing_table(session : Query::Session) : Nil
+    ["CREATE TABLE fired (id INTEGER PRIMARY KEY, x REFERENCES parent(id) ON DELETE CASCADE)",
+     "CREATE TRIGGER write_gone AFTER DELETE ON fired BEGIN INSERT INTO gone VALUES (old.id); END",
+     "INSERT INTO parent VALUES (1, 1)", "INSERT INTO fired VALUES (1, 1)"].each { |statement| run(session, statement) }
+  end
+
+  # Runs *query* again, as the driver does, and gives the error's message.
+  def self.error_of(session : Query::Session, query : Query::PreparedQuery) : String?
+    query.reset
+    reading(session) { query.step }
+    nil
+  rescue error : Grant::SQLiteEngine::SQLError
+    error.message
+  end
+
+  # Prepares and runs *statement* once.
+  def self.run(session : Query::Session, statement : String) : Nil
+    reading(session) { session.prepare(statement).step }
+  end
+
+  # Runs the block under the read lock a statement holds.
+  def self.reading(session : Query::Session, & : ->) : Nil
+    session.begin_statement_read
+    yield
+  ensure
+    session.end_statement_read
   end
 
   def self.journal?(sql : String, foreign_keys : Bool = true) : Bool
@@ -372,6 +403,54 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
         found, time = Fixture.timed_flags(setup, "DELETE FROM parent WHERE id = 1")
         found.should eq({true, true})
         time.should be < limit
+      end
+    end
+  end
+
+  # The analysis remembers the triggers it could not compile, and forgets
+  # them when it ends: one prepared DELETE follows the schema.
+  describe "a trigger whose table is missing for a while" do
+    {
+      "is created"                         => {["CREATE TABLE gone (a)"], [] of String},
+      "is created in a rolled back change" => {["BEGIN", "CREATE TABLE gone (a)"], ["ROLLBACK"]},
+    }.each do |change, (list_of_creations, list_of_removals)|
+      it "works once the table #{change}" do
+        Fixture.with_session do |session|
+          Fixture.set_up_missing_table(session)
+          delete = session.prepare("DELETE FROM parent WHERE id = 1")
+          Fixture.error_of(session, delete).should eq("no such table: main.gone")
+          list_of_creations.each { |statement| Fixture.run(session, statement) }
+          Fixture.error_of(session, delete).should be_nil
+          Fixture.run(session, "INSERT INTO parent VALUES (1, 1)")
+          Fixture.run(session, "INSERT INTO fired VALUES (1, 1)")
+          next if list_of_removals.empty?
+          list_of_removals.each { |statement| Fixture.run(session, statement) }
+          Fixture.error_of(session, delete).should eq("no such table: main.gone")
+          Fixture.run(session, "CREATE TABLE gone (a)")
+          Fixture.error_of(session, delete).should be_nil
+        end
+      end
+    end
+
+    it "works once another connection creates the table" do
+      directory = File.tempname("grant_missing_table")
+      Dir.mkdir_p(directory)
+      path = File.join(directory, "shared.db")
+      list_of_sessions = Array.new(2) do
+        Fixture::Query::Session.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path), path))
+      end
+      begin
+        first, second = list_of_sessions
+        first.foreign_keys = true
+        Fixture.run(first, "CREATE TABLE parent (id INTEGER PRIMARY KEY, v)")
+        Fixture.set_up_missing_table(first)
+        delete = first.prepare("DELETE FROM parent WHERE id = 1")
+        Fixture.error_of(first, delete).should eq("no such table: main.gone")
+        Fixture.run(second, "CREATE TABLE gone (a)")
+        Fixture.error_of(first, delete).should be_nil
+      ensure
+        list_of_sessions.each(&.database.close)
+        FileUtils.rm_rf(directory)
       end
     end
   end
