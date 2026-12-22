@@ -20,7 +20,7 @@ dependency they need. Create a project (`crystal-alpha init app my_app`, then
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1
+    commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2
 ```
 
 Add the MySQL driver only if you target MySQL:
@@ -29,7 +29,7 @@ Add the MySQL driver only if you target MySQL:
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1
+    commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2
   mysql:
     github: crimson-knight/crystal-mysql
     commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0

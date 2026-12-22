@@ -56,7 +56,7 @@ version: 0.1.0
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1
+    commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2
   # Each build pulls in only the adapter it requires; the PostgreSQL and SQLite
   # drivers ship inside Grant.
 
