@@ -36,6 +36,20 @@ module MigrationParitySpec
     outcomes(statements).last
   end
 
+  # What `MigrationDifferential.undisturbed` reports, and after how many
+  # replays, when each replay finds the timestamp difference *differs* tells
+  # and the clock ticked in each as *ticked* tells.
+  def self.replays(differs : Array(Bool), ticked : Array(Bool)) : {Int32, Int32}
+    count = 0
+    report = MigrationDifferential.undisturbed do
+      own = MigrationDifferential::Report.new
+      own.difference("a.sql", "created_at: C 01:18:47, engine 01:18:48") if differs[count]
+      count += 1
+      {own, ticked[count - 1]}
+    end
+    {report.list_of_unexplained.size, count}
+  end
+
   def self.rows(statements : Array(String)) : Array(Array(Value))
     outcome = last(statements)
     raise "#{statements.last}: #{outcome.error}" if outcome.error
@@ -198,6 +212,31 @@ describe "Grant::SQLiteEngine common migrations" do
     MigrationParitySpec.error(["CREATE TABLE \"ns\".\"t\" (a)"]).should eq("unknown database \"ns\"")
     MigrationParitySpec.error(["CREATE TABLE ns.t (a)"]).should eq("unknown database ns")
     MigrationParitySpec.error(["PRAGMA \"ns\".user_version"]).should eq("unknown database \"ns\"")
+  end
+
+  describe "the clock ticking between C and the engine (#377)" do
+    it "replays the migration, whose timestamps then agree" do
+      MigrationParitySpec.replays(differs: [true, false], ticked: [true, false]).should eq({0, 2})
+    end
+
+    it "still reports a timestamp that is wrong for another reason" do
+      MigrationParitySpec.replays(differs: [true], ticked: [false]).should eq({1, 1})
+      MigrationParitySpec.replays(differs: [true, true], ticked: [true, false]).should eq({1, 2})
+    end
+
+    context "at the boundary: every replay the limit allows" do
+      it "takes the last one" do
+        MigrationParitySpec.replays(differs: [true] * 5 + [false], ticked: [true] * 6).should eq({0, 6})
+      end
+    end
+
+    context "just past the boundary: the clock ticks in all of them" do
+      it "reports the difference" do
+        reported, count = MigrationParitySpec.replays(differs: [true] * 6, ticked: [true] * 6)
+        reported.should_not eq(0)
+        count.should eq(6)
+      end
+    end
   end
 
   # The corpus compared with C: SQLite 3.51.0 only, since error messages

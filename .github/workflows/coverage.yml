@@ -93,6 +93,9 @@ jobs:
           # GNU ld overflows the symbol version table on Grant's larger spec
           # programs unless their symbols stay unexported (scripts/spec-groups.sh).
           COVERAGE_BUILD_FLAGS: --link-flags=-Wl,--no-export-dynamic
+          # The examples that measure lock waits on the clock stay pending
+          # here; the other CI jobs run them (busy_budget_spec.cr, #429).
+          GRANT_SPECS_UNDER_KCOV: "1"
           CURRENT_ADAPTER: sqlite
           SQLITE_DATABASE_URL: sqlite3:./grant.db
           SQLITE_REPLICA_URL: sqlite3:./grant_replica.db

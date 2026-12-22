@@ -64,13 +64,45 @@
   in a transaction lose the row it was replacing. In the rare shapes listed
   in #382 the engine differs from C on purpose: an UPDATE's own key always
   passes, any other row's key is always refused, and a statement that fails
-  keeps the rows it would have replaced.
+  keeps the rows it would have replaced, as does an INSERT that another
+  key's ON CONFLICT IGNORE skips.
+
+- #375: RAISE(IGNORE) in a trigger that a foreign key action fires now ends
+  only that child row's work, as in C SQLite. Previously it ended the whole
+  action: the other children and child tables kept their old key, and a
+  valid DELETE or REPLACE failed with `FOREIGN KEY constraint failed` or
+  reported no changes.
+
+- #444: an upsert with several ON CONFLICT clauses now runs the clause C
+  SQLite runs when the new row conflicts with more than one key: an
+  `INTEGER PRIMARY KEY` is checked in its clause's place. Previously a later
+  clause could run instead, and the row was updated with that clause's
+  values.
 
 - #383: a DELETE whose BEFORE DELETE trigger rewrites the row now checks
   foreign keys, and runs their actions, with the row as it was before the
   trigger, as C does. Previously a violation the trigger added could be
   counted out again, and the DELETE passed where C reports
   `FOREIGN KEY constraint failed`.
+
+- #351: Grant's SQLite engine now gives a write statement a statement
+  journal by C SQLite 3.51.0's rule, read over every trigger and
+  foreign key action the statement runs. Before, `ON DELETE SET NULL` on an
+  `INTEGER PRIMARY KEY` child failed with `datatype mismatch` as in C, but
+  the parent rows the statement had already deleted stayed deleted inside
+  an open transaction, and COMMIT made the loss permanent. The other way
+  round, a statement whose triggers cannot abort (`OR IGNORE`, `OR FAIL`)
+  now keeps the rows it wrote before such a failure, as C does. A DELETE
+  counts the functions of the virtual columns C loads into the OLD row for
+  its triggers, foreign keys and RETURNING. A statement whose trigger names
+  a dropped table, which fails when that trigger fires, now leaves none of
+  its rows behind either.
+
+- #392: On Grant's SQLite engine, a subquery that finds rows through an
+  index now sees what its own statement wrote before. Before, an upsert, or
+  an UPDATE of a table with a trigger or a foreign key action, could miss
+  rows, store a wrong value and report success, and a subquery in RETURNING
+  could give back wrong values.
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free

@@ -24,11 +24,38 @@ class ReplaceWorkload
   # the WITHOUT ROWID tables have a PRIMARY KEY of two columns.
   #
   # In a third of them t has expressions that fail for the text `{bad`, in an
-  # index, a partial index's WHERE or a CHECK, and some writes of one row give
-  # it. A write of several rows does not: C undoes the rows before the failing
-  # one, and the engine's `StatementJournal` leaves index expressions out.
+  # index, a partial index's WHERE or a CHECK, and some writes give it.
   def self.focused(seed : UInt64) : Array(String)
     new(Random::PCG32.new(seed)).focused
+  end
+
+  # A workload of *seed* of INSERTs with ON CONFLICT clauses into a table whose
+  # keys each have a conflict clause of their own, with and without DELETE
+  # triggers and foreign key actions: a REPLACE can then delete a row before
+  # another key skips or fails the new one.
+  def self.upserts(seed : UInt64) : Array(String)
+    new(Random::PCG32.new(seed)).upserts
+  end
+
+  # A workload of *seed* like `statements` whose t has two child tables with keys
+  # of their own, created in either order, and whose triggers on them can end
+  # with RAISE(IGNORE): the rest of the row's work in one child table is then left
+  # out, and the other rows and the other table still have theirs to do (#375).
+  def self.cascades(seed : UInt64) : Array(String)
+    workload = new(Random::PCG32.new(seed))
+    workload.has_two_children = true
+    workload.statements
+  end
+
+  # The kinds of workload by the name the script takes.
+  def self.of_kind(kind : String, seed : UInt64) : Array(String)
+    case kind
+    when "mixed"    then statements(seed)
+    when "focused"  then focused(seed)
+    when "upserts"  then upserts(seed)
+    when "cascades" then cascades(seed)
+    else                 raise ArgumentError.new("no workload is called #{kind}")
+    end
   end
 
   # The shortest list the reducer finds that still differs in the same way
@@ -64,6 +91,8 @@ class ReplaceWorkload
   @key : String
   @favorite : UInt8 = 1_u8
   @has_failing_expressions = false
+  # Whether t has the child table e beside c, for `cascades`.
+  protected setter has_two_children = false
 
   def initialize(@random : Random::PCG32)
     @without_rowid = @random.rand(3) == 0
@@ -71,11 +100,13 @@ class ReplaceWorkload
   end
 
   def statements : Array(String)
-    list = ["PRAGMA recursive_triggers = #{switch(70)}", "PRAGMA foreign_keys = #{switch(65)}"]
-    list << "CREATE TABLE log(x)" << table << child
+    list = ["PRAGMA recursive_triggers = #{switch(70)}", "PRAGMA foreign_keys = #{switch(@has_two_children ? 95 : 65)}"]
+    list << "CREATE TABLE log(x)" << table
+    list.concat(@has_two_children ? [child, child("e")].shuffle(@random) : [child])
     list.concat(indexes)
     list << "INSERT OR IGNORE INTO t(id, a, b, d) VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, NULL)"
     list << "INSERT INTO c VALUES (1, 1), (2, 2), (3, 3)"
+    list << "INSERT INTO e VALUES (1, 1), (2, 2), (1, 3), (3, 4)" << "INSERT INTO c VALUES (1, 4), (2, 5)" if @has_two_children
     (1 + @random.rand(3)).times { |number| list << trigger(number) }
     (4 + @random.rand(8)).times { list.concat(step) }
     list
@@ -94,6 +125,38 @@ class ReplaceWorkload
     (1 + @random.rand(2)).times { |number| list << focused_trigger(number) }
     (3 + @random.rand(5)).times { list.concat(@random.rand(4) == 0 ? ["BEGIN", focused_write, focused_write, "COMMIT"] : [focused_write]) }
     list
+  end
+
+  def upserts : Array(String)
+    fires = @random.rand(2) == 0
+    list = ["PRAGMA recursive_triggers = #{fires ? switch(70) : "OFF"}", "PRAGMA foreign_keys = #{fires ? switch(60) : "OFF"}", "CREATE TABLE log(x)"]
+    # Mostly a rowid that REPLACEs, for its order among the other keys.
+    primary = @random.rand(4) > 0 ? " ON CONFLICT REPLACE" : upsert_action
+    list << "CREATE TABLE t(id INTEGER PRIMARY KEY#{primary}, a UNIQUE#{upsert_action}, b UNIQUE#{upsert_action}, d UNIQUE#{upsert_action})#{" WITHOUT ROWID" if @without_rowid}"
+    list << "CREATE TABLE c(x REFERENCES t(#{@key}) ON DELETE #{action}, y)"
+    list << "CREATE UNIQUE INDEX partial_b ON t(b) WHERE d > 2" if @random.rand(6) == 0
+    list << "CREATE INDEX plain_d ON t(d)" if @random.rand(6) == 0
+    list << "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, NULL)" << "INSERT INTO c VALUES (1, 1), (2, 2)"
+    list << trigger(0) if fires
+    (3 + @random.rand(5)).times do
+      list.concat(@random.rand(3) == 0 ? ["BEGIN", upsert, upsert, ["COMMIT", "COMMIT", "ROLLBACK"].sample(@random)] : [upsert])
+    end
+    list
+  end
+
+  private def upsert_action : String
+    ["", " ON CONFLICT IGNORE", " ON CONFLICT IGNORE", " ON CONFLICT FAIL", " ON CONFLICT ABORT", " ON CONFLICT ROLLBACK", " ON CONFLICT REPLACE"].sample(@random)
+  end
+
+  # An INSERT of one to three rows whose keys are others' keys or new ones,
+  # with up to three ON CONFLICT clauses.
+  private def upsert : String
+    rows = Array.new([1, 1, 2, 3].sample(@random)) { "(#{Array.new(4) { @random.rand(3) == 0 ? value : (10 + @random.rand(20)).to_s }.join(", ")})" }
+    targets = ["(id)", "(a)", "(a)", "(b)", "(d)"].sample(@random.rand(3), @random)
+    targets << "" if @random.rand(6) == 0
+    clauses = targets.map { |target| " ON CONFLICT#{target} DO #{@random.rand(4) == 0 ? "UPDATE SET #{["a", "b", "d"].sample(@random)} = #{value}" : "NOTHING"}" }
+    override = ["", "", "", "", "OR REPLACE ", "OR IGNORE ", "OR FAIL "].sample(@random)
+    "INSERT #{override}INTO t(id, a, b, d) VALUES #{rows.join(", ")}#{clauses.join}"
   end
 
   private def focused_table : String
@@ -182,7 +245,7 @@ class ReplaceWorkload
     # C reads a WITHOUT ROWID table without a WHERE in the order of the index it
     # scans, and the engine in key order (#369).
     every_row = @without_rowid ? " WHERE id IN (1, 2, 3, 4)" : ""
-    where = fails ? " WHERE id = #{favorite_row}" : [every_row, " WHERE id = #{favorite_row}", " WHERE id = #{favorite_row}", " WHERE id IN (#{@favorite}, #{other_row})"].sample(@random)
+    where = [every_row, " WHERE id = #{favorite_row}", " WHERE id = #{favorite_row}", " WHERE id IN (#{@favorite}, #{other_row})"].sample(@random)
     case @random.rand(8)
     when 0, 1, 2 then "UPDATE OR REPLACE t SET #{set}#{where}"
     when 3, 4, 5 then "UPDATE t SET #{set}#{where}"
@@ -217,12 +280,14 @@ class ReplaceWorkload
     "CREATE TABLE t(#{primary}, #{a}, #{b}, #{d})#{" WITHOUT ROWID" if @without_rowid}"
   end
 
-  private def child : String
+  private def child(name : String = "c") : String
     deferred = @random.rand(4) == 0 ? " DEFERRABLE INITIALLY DEFERRED" : ""
-    "CREATE TABLE c(x REFERENCES t(#{@key}) ON DELETE #{action} ON UPDATE #{action}#{deferred}, y)"
+    default = " DEFAULT 2" if @has_two_children
+    "CREATE TABLE #{name}(x#{default} REFERENCES t(#{@key}) ON DELETE #{action} ON UPDATE #{action}#{deferred}, y)"
   end
 
   private def action : String
+    return ["CASCADE", "CASCADE", "SET NULL", "SET NULL", "SET DEFAULT", "NO ACTION"].sample(@random) if @has_two_children
     ["CASCADE", "CASCADE", "SET NULL", "SET NULL", "NO ACTION", "RESTRICT"].sample(@random)
   end
 
@@ -237,11 +302,13 @@ class ReplaceWorkload
 
   private def trigger(number : Int32) : String
     time = ["BEFORE", "AFTER", "AFTER"].sample(@random)
-    on_child = @random.rand(5) < 2
+    on_child = @random.rand(5) < (@has_two_children ? 4 : 2)
     event = on_child ? ["DELETE", "UPDATE"].sample(@random) : ["DELETE", "DELETE", "DELETE", "UPDATE", "INSERT"].sample(@random)
     row = event == "INSERT" ? "new" : "old"
     body = on_child ? child_body : table_body(row)
-    "CREATE TRIGGER r#{number} #{time} #{event} ON #{on_child ? "c" : "t"} " \
+    body = "#{body if @random.rand(3) == 0} SELECT RAISE(IGNORE)#{" WHERE old.y > #{@random.rand(4)}" if @random.rand(2) == 0};" if on_child && @has_two_children && @random.rand(3) > 0
+    written = @has_two_children ? ["c", "e"].sample(@random) : "c"
+    "CREATE TRIGGER r#{number} #{time} #{event} ON #{on_child ? written : "t"} " \
     "WHEN (SELECT count(*) FROM log) < #{LOG_LIMIT} BEGIN INSERT INTO log VALUES ('r#{number}'); #{body} END"
   end
 

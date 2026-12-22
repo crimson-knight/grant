@@ -270,6 +270,30 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
         ReplaceDifferential.last_errors(moved).should eq({"UNIQUE constraint failed: t.b", nil})
       end
     end
+    # The engine runs a statement C does not, which stands for a fault: it replaces
+    # where C's first check refuses. The name asks for a recheck in C, so for a
+    # delete that can run something, and for a key that REPLACEs.
+    if SQLiteEngineReferenceLibrary.linked?
+      {
+        {"UPDATE OR REPLACE t SET b = 2 WHERE id = 1", "ON"}  => ReplaceDifferential::Named::CRefusedAValidUpdate,
+        {"UPDATE OR REPLACE t SET b = 2 WHERE id = 1", "OFF"} => nil,
+        {"UPDATE t SET b = 2 WHERE id = 1", "ON"}             => nil,
+        {"UPDATE t SET b = 2 WHERE id = 1", "OFF"}            => nil,
+      }.each do |(sql, foreign_keys), named|
+        it "#{named ? "gives" : "gives no"} name to a key C refuses in #{sql}, foreign_keys #{foreign_keys}" do
+          ReplaceDifferential.with_pair do |pair|
+            ["PRAGMA foreign_keys = #{foreign_keys}", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)", "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)"].each do |setup|
+              {pair.c_step(setup), pair.engine_step(setup)}.each(&.outcome.error.should be_nil)
+            end
+            refused = pair.c_step("UPDATE t SET b = 2 WHERE id = 1").outcome.error
+            refused.should eq("UNIQUE constraint failed: t.b")
+            pair.engine_step("UPDATE OR REPLACE t SET b = 2 WHERE id = 1").outcome.error.should be_nil
+            ReplaceDifferential.named_difference(pair, sql, refused, nil, false, [] of String).should eq(named)
+          end
+        end
+      end
+    end
+
     # C's OP_Ne for the first key column jumps to "recheck passed", so it
     # refuses the other row only when every column before the last is the same.
     describe "in a WITHOUT ROWID table with a key of two columns" do
@@ -507,6 +531,28 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
         end
       end
     end
+    # With several rows C has a statement journal, for the functions of the
+    # index expressions too, and undoes the rows before the failing one (#351).
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      {
+        "INSERT OR REPLACE INTO t(id, a, b) VALUES (4, 1, '7'), (5, 2, '{bad')",
+        "INSERT OR REPLACE INTO t(id, a, b) SELECT id + 5, a, CASE id WHEN 3 THEN '{bad' ELSE '7' END FROM t",
+        "INSERT INTO t(id, a, b) VALUES (4, 4, '7'), (5, 5, '{bad')",
+        "INSERT OR IGNORE INTO t(id, a, b) VALUES (4, 4, '7'), (5, 5, '{bad')",
+        "UPDATE OR REPLACE t SET a = a + 1, b = CASE id WHEN 3 THEN '{bad' ELSE '7' END WHERE id IN (1, 3)",
+        "UPDATE OR REPLACE t SET b = CASE id WHEN 3 THEN '{bad' ELSE '7' END WHERE id IN (1, 2, 3)",
+        "UPDATE OR IGNORE t SET b = CASE id WHEN 3 THEN '{bad' ELSE '7' END WHERE id IN (1, 2, 3)",
+      }.each do |statement|
+        {"an index"        => "CREATE INDEX je ON t(#{failing})",
+         "a partial index" => "CREATE INDEX je ON t(a) WHERE #{failing} > 0"}.each do |description, index|
+          ReplaceDifferential.check("in #{description}#{without_rowid} undoes the rows before it: #{statement}", [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b)#{without_rowid}", index,
+            "INSERT INTO t VALUES (1, 1, '1'), (2, 2, '2'), (3, 3, '3')",
+            "BEGIN", statement, "SELECT * FROM t", "COMMIT",
+          ])
+        end
+      end
+    end
     ReplaceDifferential.check("keeps the committed row of an INSERT OR REPLACE without a rowid", [
       "CREATE TABLE t(a UNIQUE, b)", "CREATE INDEX je ON t(b->'$')", "INSERT INTO t VALUES (1, '1')",
       "BEGIN", "INSERT OR REPLACE INTO t VALUES (1, '{bad')", "COMMIT",
@@ -517,6 +563,49 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       "CREATE INDEX je ON t(b->'$')",
       "BEGIN", "UPDATE OR REPLACE t SET a = 1 WHERE id = 2", "COMMIT",
     ])
+  end
+
+  # The rows the statement keeps when the replaced row's trigger fails follow
+  # from its statement journal (#351), whose rule counts this recheck's ABORT.
+  describe "a function that fails in the replaced row's DELETE trigger, in a transaction" do
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      {"INSERT OR REPLACE INTO t VALUES (1, 9)", "INSERT OR REPLACE INTO t VALUES (9, 1)", "UPDATE OR REPLACE t SET a = 1 WHERE id = 2", "UPDATE OR REPLACE t SET id = 1 WHERE id = 2"}.each do |statement|
+        ReplaceDifferential.check("keeps the row#{without_rowid}: #{statement}", [
+          "PRAGMA recursive_triggers = ON",
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)#{without_rowid}",
+          "CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT abs(-9223372036854775808); END",
+          "INSERT INTO t VALUES (1, 1), (2, 2)",
+          "BEGIN", statement, "SELECT * FROM t", "COMMIT",
+        ])
+      end
+    end
+  end
+
+  # The trigger's own write fails, after the REPLACE's delete.
+  describe "a write by the replaced row's DELETE trigger that fails, in a transaction" do
+    failing = "json_extract(v, '$')"
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      {
+        "an index"              => {"v", "CREATE INDEX iv ON u(#{failing})"},
+        "a partial index"       => {"v", "CREATE INDEX iv ON u(k) WHERE #{failing} > 0"},
+        "a CHECK"               => {"v CHECK (#{failing} IS NOT 9)", nil},
+        "a STORED column"       => {"v, g AS (#{failing}) STORED", nil},
+        "an indexed generation" => {"v, g AS (#{failing}) VIRTUAL", "CREATE INDEX iv ON u(g)"},
+      }.each do |description, (columns, index)|
+        {"INSERT INTO u(k, v) VALUES (9, '{bad')", "UPDATE u SET v = '{bad' WHERE k = 1", "DELETE FROM u WHERE k = json_extract('{bad', '$')"}.each do |write|
+          {"INSERT OR REPLACE INTO t VALUES (9, 1)", "UPDATE OR REPLACE t SET a = 1 WHERE id = 2"}.each do |statement|
+            ReplaceDifferential.check("in #{description}#{without_rowid} keeps the rows: #{write}; #{statement}", [
+              "PRAGMA recursive_triggers = ON",
+              "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)#{without_rowid}",
+              "CREATE TABLE u(k INTEGER PRIMARY KEY, #{columns})#{without_rowid}", index,
+              "INSERT INTO t VALUES (1, 1), (2, 2)", "INSERT INTO u(k, v) VALUES (1, '1'), (2, '2')",
+              "CREATE TRIGGER d AFTER DELETE ON t BEGIN #{write}; END",
+              "BEGIN", statement, "SELECT * FROM t", "SELECT k, v FROM u", "COMMIT",
+            ].compact)
+          end
+        end
+      end
+    end
   end
 
   # C's pinned cursor refuses a write only while it stands on a row, and the
@@ -581,8 +670,8 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       ])
     end
 
-    # The two scripts of #375's comments and their variants. Two or more
-    # children belong to #375 itself.
+    # The two scripts of #375's comments and their variants; several children
+    # and child tables are in raise_ignore_in_action_differential_spec.cr.
     ["", " WITHOUT ROWID"].each do |without_rowid|
       ["BEFORE", "AFTER"].each do |time|
         {"INSERT OR REPLACE INTO t VALUES (3, 'new')", "UPDATE OR REPLACE t SET id = 3, v = 'new' WHERE id = 5"}.each do |statement|

@@ -58,12 +58,6 @@ module Grant::SQLiteEngine
       end
     end
 
-    # Whether *text* contains any of *words* as a whole word, ignoring
-    # ASCII case (`/\b(LIKE|GLOB)\b/i`).
-    def self.contains_any_word?(text : String, words : Enumerable(String)) : Bool
-      words.any? { |word| contains_word?(text, word) }
-    end
-
     # Whether *text* contains *fragment* anywhere, ignoring ASCII case
     # (`/fragment/i`).
     def self.contains_ignoring_case?(text : String, fragment : String) : Bool
@@ -71,66 +65,6 @@ module Grant::SQLiteEngine
       pattern = fragment.to_slice
       return false if pattern.size > bytes.size
       (0..bytes.size - pattern.size).any? { |start| same_bytes?(bytes, start, pattern, true) }
-    end
-
-    # *text* with every single-quoted SQL string, doubled quotes included,
-    # replaced by `''` (`text.gsub(/'(?:[^']|'')*'/, "''")`).
-    #
-    # A string left open at the end of *text* ends, as the regex's
-    # backtracking ends it, at the first quote of its last doubled pair,
-    # and stays as it is when it has no doubled pair.
-    def self.blank_quoted_strings(text : String) : String
-      bytes = text.to_slice
-      String.build(bytes.size) do |io|
-        position = 0
-        copied = 0
-        while position < bytes.size
-          unless bytes[position] === '\''
-            position += 1
-            next
-          end
-          if finish = quoted_string_end(bytes, position)
-            io.write(bytes[copied, position - copied])
-            io << "''"
-            position = copied = finish
-          else
-            position += 1
-          end
-        end
-        io.write(bytes[copied, bytes.size - copied])
-      end
-    end
-
-    # Yields each name written before an opening parenthesis, left to
-    # right, as `text.scan(/([A-Za-z_][A-Za-z0-9_$]*)\s*\(/)` captures them:
-    # `count (x)` yields `count`, `t1.f(x)` yields `f`, and `9e(x)` yields
-    # `e` (a name starts at the first letter or underscore).
-    def self.each_function_name(text : String, & : String ->) : Nil
-      bytes = text.to_slice
-      position = 0
-      while position < bytes.size
-        byte = bytes[position]
-        unless byte.unsafe_chr.ascii_letter? || byte === '_'
-          position += 1
-          next
-        end
-        name_end = position + 1
-        while name_end < bytes.size && word_byte?(bytes[name_end], WordBytes::AsciiIdentifier)
-          name_end += 1
-        end
-        after = name_end
-        while after < bytes.size && whitespace_byte?(bytes[after])
-          after += 1
-        end
-        if after < bytes.size && bytes[after] === '('
-          yield String.new(bytes[position, name_end - position])
-          position = after + 1
-        else
-          # A later start inside the same name ends where this one did and
-          # fails the same way.
-          position = name_end
-        end
-      end
     end
 
     # The index just past the decimal mantissa that starts at *start*
@@ -198,24 +132,6 @@ module Grant::SQLiteEngine
       start = (0...bytes.size).find { |index| digit_byte?(bytes[index]) }
       return unless start
       String.new(bytes[start, digits_end(bytes, start) - start])
-    end
-
-    # The index just past the closing quote of the SQL string whose
-    # opening quote is at *start*, or nil when the regex finds no string
-    # there (see `blank_quoted_strings`).
-    private def self.quoted_string_end(bytes : Bytes, start : Int32) : Int32?
-      position = start + 1
-      last_pair = nil
-      while position < bytes.size
-        if bytes[position] === '\''
-          return position + 1 unless position + 1 < bytes.size && bytes[position + 1] === '\''
-          last_pair = position
-          position += 2
-        else
-          position += 1
-        end
-      end
-      last_pair.try &.+(1)
     end
 
     private def self.same_bytes?(bytes : Bytes, start : Int32, pattern : Bytes, case_insensitive : Bool) : Bool

@@ -26,11 +26,12 @@ module Grant::SQLiteEngine::Query
     property schema_generation = 0
 
     # What the plan learned about its statement journal and row order for
-    # one setting of PRAGMA foreign_keys, the only input to those choices
-    # that changes without the schema (whose change compiles the plan
-    # again): worked out on the first run, not on every run.
+    # one setting of the pragmas foreign_keys, defer_foreign_keys and
+    # recursive_triggers, the inputs to those choices that change without
+    # the schema (whose change compiles the plan again): worked out on the
+    # first run, not on every run.
     @journal_choices : Tuple(Bool, Bool, Bool)? = nil
-    @journal_choices_foreign_keys = false
+    @journal_settings = {false, false, false}
 
     # The PRAGMA foreign_keys and defer_foreign_keys settings the plan's
     # foreign key preparation last passed for. C expires a statement when
@@ -53,10 +54,27 @@ module Grant::SQLiteEngine::Query
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
     end
 
-    protected def journal_choices(foreign_keys : Bool, & : -> Tuple(Bool, Bool, Bool)) : Tuple(Bool, Bool, Bool)
+    # Whether the plan's rows go in rowid order, by the same settings. A
+    # trigger's step asks for this alone: the journal is the choice of the
+    # statement that fired it.
+    @row_order : Bool? = nil
+    @row_order_settings = {false, false, false}
+
+    # collar: none, the plans' #run and #write_rows call it. .delete_in_rowid_order? in statement_journal_spec.cr covers the rule.
+    protected def row_order(session : Session, & : -> Bool) : Bool
+      settings = {session.foreign_keys?, session.defer_foreign_keys?, session.recursive_triggers?}
+      order = @row_order
+      return order unless order.nil? || @row_order_settings != settings
+      @row_order_settings = settings
+      @row_order = yield
+    end
+
+    # collar: none, the plans' #run call it. InsertPlan#run in statement_journal_spec.cr changes a pragma between two runs.
+    protected def journal_choices(session : Session, & : -> Tuple(Bool, Bool, Bool)) : Tuple(Bool, Bool, Bool)
       choices = @journal_choices
-      return choices if choices && @journal_choices_foreign_keys == foreign_keys
-      @journal_choices_foreign_keys = foreign_keys
+      settings = {session.foreign_keys?, session.defer_foreign_keys?, session.recursive_triggers?}
+      return choices if choices && @journal_settings == settings
+      @journal_settings = settings
       @journal_choices = yield
     end
   end
@@ -243,6 +261,7 @@ module Grant::SQLiteEngine::Query
     getter? targets_rowid : Bool
     getter index_rule : IndexRule?
     getter assignments : AssignmentList?
+    getter where : SQL::Expression?
 
     @program : RowProgram? = nil
     # NEW and OLD when the INSERT is a trigger step: the program compiles

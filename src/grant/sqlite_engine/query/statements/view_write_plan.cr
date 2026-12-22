@@ -61,8 +61,15 @@ module Grant::SQLiteEngine::Query
       list.any? { |trigger| trigger.event == event && trigger.fires_for?(list_of_changed_names) } ? view : nil
     end
 
+    # The view and the statement writing it, for its journal rule.
+    @view : ViewInfo
+    @statement : SQL::Statement
+
+    # collar: none, the statement it keeps only decides #run's journal. See the view cases in statement_journal_differential_spec.cr.
     def initialize(@session : Session, view : ViewInfo, statement : SQL::Insert | SQL::Update | SQL::Delete,
                    override : ConflictAction)
+      @view = view
+      @statement = statement
       @list_of_triggers = @session.list_of_triggers_on(view.name, @session.database)
       @target = ViewWritePlan.target_of(@session, view)
       case statement
@@ -170,7 +177,11 @@ module Grant::SQLiteEngine::Query
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      _, journal, _ = journal_choices(@session) do
+        {true, StatementJournal.for_view_write(@session, @view, @statement, @override), false}
+      end
       @session.run_write(list_of_parameters) do |run|
+        run.statement_journal = journal
         run.trigger_programs = @trigger_programs
         run.top_plan = self
         write_rows(run, list_of_parameters)
