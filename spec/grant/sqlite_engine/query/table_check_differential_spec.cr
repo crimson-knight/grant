@@ -302,7 +302,8 @@ describe Grant::SQLiteEngine::Query::CheckTableDefinition do
     it "leaves out what was wrong before, and reports what the change brings" do
       check.call("a, g AS (t.a + 1), h AS (t.a + 1)").allow_errors_of(check.call("a, g AS (t.a + 1)")).error.should eq(%(the "." operator prohibited in generated columns))
       check.call("a, g AS (t.a + b)").allow_errors_of(check.call("a, b, g AS (t.a + b)")).error.should eq("no such column: b")
-      check.call("a, n, g AS (t.n + 1)").allow_errors_of(check.call("n, g AS (t.n + 1)")).error.should be_nil
+      check.call("n, g AS (t.n + 1)").allow_errors_of(check.call("a, n, g AS (t.n + 1)")).error.should be_nil
+      check.call("n, g AS (t.n + 1), a").allow_errors_of(check.call("n, g AS (t.n + 1)")).error.should be_nil
       check.call("a, CHECK (c)").allow_errors_of(check.call("a, b, CHECK (c)")).error.should be_nil
       check.call("a, CHECK (c), CHECK (d)").allow_errors_of(check.call("a, d, CHECK (c), CHECK (d)")).error.should eq("no such column: d")
     end

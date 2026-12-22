@@ -114,7 +114,7 @@ describe Grant::Schema::SqliteColumnUse do
         "CHECK (t.current_date > t.'a' OR t.rowid > t.true)"            => "CHECK (\"current_date\" > \"a\" OR rowid > \"true\")",
         "UNIQUE (t)"                                                    => "UNIQUE (t)",
         "CHECK (t.a >"                                                  => "CHECK (t.a >",
-      }.each { |text, after| Use.without_table_name(text, "t", ["a", "t", "b c", "é"]).should eq(after) }
+      }.each { |text, after| Use.without_table_name(text, "t", ["a", "t", "b c", "é", "current_date", "true"]).should eq(after) }
       Use.without_table_name("a INT DEFAULT 't.a' CHECK (t.a > 0) REFERENCES t(a)", "t", ["a"], column: true).should eq("a INT DEFAULT 't.a' CHECK (\"a\" > 0) REFERENCES t(a)")
       Use.without_table_name("g AS (t.a + 1)", "t", ["a", "g"], column: true).should eq("g AS (\"a\" + 1)")
       # With or without a column of that name.
