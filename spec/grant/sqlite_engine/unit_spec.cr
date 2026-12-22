@@ -107,6 +107,26 @@ describe Grant::SQLiteEngine::TableDefinition do
       end
     end
   end
+
+  describe "#integer_primary_key_candidate" do
+    it "finds the INTEGER PRIMARY KEY of a WITHOUT ROWID table, which has no rowid alias" do
+      Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(x, id INTEGER PRIMARY KEY) WITHOUT ROWID").integer_primary_key_candidate.should eq(1)
+    end
+
+    context "at the boundary: a table constraint with DESC" do
+      it "finds the column" do
+        Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(id INTEGER, x, PRIMARY KEY(id DESC)) WITHOUT ROWID").integer_primary_key_candidate.should eq(0)
+      end
+    end
+
+    context "just past the boundary: DESC on the column, another type, or a second key column" do
+      it "finds none" do
+        ["t(id INTEGER PRIMARY KEY DESC, x)", "t(id INT PRIMARY KEY, x)", "t(id INTEGER, x, PRIMARY KEY(id, x))"].each do |table|
+          Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE #{table} WITHOUT ROWID").integer_primary_key_candidate.should_not be_a(Int32)
+        end
+      end
+    end
+  end
 end
 
 describe Grant::SQLiteEngine::IndexDefinition do
@@ -114,6 +134,41 @@ describe Grant::SQLiteEngine::IndexDefinition do
     it "names key columns and leaves expressions nil" do
       Grant::SQLiteEngine::IndexDefinition.parse(%(CREATE INDEX i ON t("a" COLLATE NOCASE DESC, lower(b), c) WHERE c > 0))
         .list_of_key_columns.should eq(["a", nil, "c"])
+    end
+
+    # build.c, sqlite3StringToId (#428).
+    context "at the boundary: a string with no COLLATE and with one" do
+      it "reads the string as the column it names" do
+        terms = Grant::SQLiteEngine::IndexDefinition.parse(
+          "CREATE INDEX i ON t('a', (('b')) DESC, 'c' COLLATE NOCASE, (('d') COLLATE NOCASE) DESC)").list_of_key_terms
+        terms.map(&.column_name).should eq(["a", "b", "c", "d"])
+        terms.map(&.collation).should eq([nil, nil, "NOCASE", "NOCASE"])
+        terms.map(&.descending).should eq([false, true, false, true])
+      end
+    end
+
+    context "just past the boundary: a string with two COLLATEs, and a list left open" do
+      it "keeps the string an expression" do
+        terms = Grant::SQLiteEngine::IndexDefinition.parse(
+          "CREATE INDEX i ON t('a' COLLATE NOCASE COLLATE BINARY, lower('a'))").list_of_key_terms
+        terms.map(&.column_name).should eq([nil, nil])
+        terms.map(&.collation).should eq(["BINARY", nil])
+      end
+
+      # C reads the first as the column a. Existing files hold entries made
+      # this way, so it changes only with an upgrade path (#455).
+      it "keeps a bare name with COLLATE in parentheses an expression" do
+        terms = Grant::SQLiteEngine::IndexDefinition.parse(
+          "CREATE INDEX i ON t((a COLLATE NOCASE), (a COLLATE NOCASE) DESC, a COLLATE NOCASE)").list_of_key_terms
+        terms.map(&.column_name).should eq([nil, nil, "a"])
+        terms.map(&.collation).should eq([nil, nil, "NOCASE"])
+      end
+
+      it "refuses a list left open after a string" do
+        expect_raises(Grant::SQLiteEngine::SchemaTokenizer::Malformed, "CREATE INDEX column list is not closed") do
+          Grant::SQLiteEngine::IndexDefinition.parse("CREATE INDEX i ON t('a'")
+        end
+      end
     end
   end
 end

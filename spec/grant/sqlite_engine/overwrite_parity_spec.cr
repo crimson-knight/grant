@@ -5,6 +5,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 require "file_utils"
+require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/counting_file_system"
 
 # An UPDATE that keeps a row's key writes the new record over the old one,
@@ -16,8 +17,8 @@ require "../../support/sqlite_engine/counting_file_system"
 # even with the same value; the other indexes are left alone
 # (indexColumnIsBeingUpdated). Each case runs the same UPDATE in its own
 # transaction on Grant's engine and on C SQLite, each on a copy of one
-# database C built, and compares the two files byte for byte (but the
-# version fields, header bytes 92 to 99), the file change counter included,
+# database C built, and compares the two files byte for byte (masking
+# header bytes 92 to 99 only on other builds), the file change counter included,
 # and the pages each one wrote: C's are the pages its kept (PERSIST)
 # journal holds and the pages it added past the old end; the engine's are
 # its writes to the database file, recorded by a file system in memory. A
@@ -156,13 +157,18 @@ module OverwriteParity
     end
   end
 
-  # Nil when the two files are equal but for header bytes 92 to 99;
-  # otherwise the pages (1-based) that differ.
+  # Returns the differing pages (1-based) or nil for equal files.
+  # Include the writer fields when linked to the pinned C build.
   def self.differing_pages(engine_file : Bytes, c_file : Bytes, page_size : UInt32) : Array(Int32)?
     return [-1] unless engine_file.size == c_file.size
     engine_copy = engine_file.dup
     c_copy = c_file.dup
-    (92..99).each { |offset| engine_copy[offset] = 0_u8; c_copy[offset] = 0_u8 }
+    unless SQLiteEngineReferenceLibrary.linked?
+      (92..99).each do |offset|
+        engine_copy[offset] = 0_u8
+        c_copy[offset] = 0_u8
+      end
+    end
     return if engine_copy == c_copy
     size = page_size.to_i32
     (0...c_copy.size // size).select { |page| engine_copy[page * size, size] != c_copy[page * size, size] }.map { |page| page + 1 }
@@ -191,6 +197,85 @@ Spec.after_suite { FileUtils.rm_rf(OverwriteParity.scratch) }
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#update_row" do
+    if SQLiteEngineReferenceLibrary.linked?
+      it "rewrites the table and its index when every row gets the same fields" do
+        OverwriteParity.outcome(["UPDATE t SET n = 15, s = 'row5', b = x'0102'"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "deletes and reinserts the row when the SET list assigns the same rowid" do
+        OverwriteParity.outcome(["UPDATE t SET id = 5, n = 15, s = 'row5', b = x'0102' WHERE id = 5"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "allocates the new overflow chain before freeing the old one" do
+        OverwriteParity.outcome(["UPDATE t SET b = zeroblob(2000) WHERE id = 30"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      ["CREATE INDEX expr ON u(lower(s))", "CREATE INDEX part ON u(n) WHERE s IS NOT NULL"].each do |schema|
+        it "rewrites an unchanged entry when SET names a column read by #{schema}" do
+          OverwriteParity.outcome(["UPDATE u SET s = s WHERE id = 7"], [schema]).should eq(OverwriteParity::WRITTEN)
+        end
+      end
+
+      it "leaves an expression index alone when the SET column is absent from it" do
+        OverwriteParity.outcome(["UPDATE u SET n = n WHERE id = 7"], ["CREATE INDEX expr ON u(lower(s))"]).should eq(OverwriteParity::CLEAN)
+      end
+
+      it "rewrites a partial index when SET names its key and the predicate still accepts the row" do
+        OverwriteParity.outcome(["UPDATE u SET n = n WHERE id = 7"], ["CREATE INDEX part ON u(n) WHERE s IS NOT NULL"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      it "rewrites the unrelated index when a self-reference requires deletion of the old row" do
+        schema = ["PRAGMA foreign_keys = ON", "CREATE TABLE f(id INTEGER PRIMARY KEY, parent REFERENCES f(id), body)",
+                  "CREATE INDEX f_body ON f(body)", "INSERT INTO f VALUES(1, NULL, 9), (2, 1, 10)"]
+        OverwriteParity.outcome(["UPDATE f SET parent = parent WHERE id = 2"], schema).should eq(OverwriteParity::WRITTEN)
+      end
+    else
+      pending SQLiteEngineReferenceLibrary.pending_reason("index updates")
+    end
+
+    if SQLiteEngineReferenceLibrary.linked?
+      context "when a WITHOUT ROWID table and its index grow together" do
+        it "grows distinct columns in the primary and secondary records" do
+          schema = ["CREATE TABLE x(k TEXT PRIMARY KEY, v BLOB, s TEXT) WITHOUT ROWID",
+                    "CREATE INDEX xs ON x(s)",
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<30) " \
+                    "INSERT INTO x SELECT 'k'||i, x'0102', 's'||i FROM n"]
+          sql = "UPDATE x SET v = zeroblob(3000), s = hex(zeroblob(1500)) WHERE k = 'k5'"
+          OverwriteParity.outcome([sql], schema).should eq(OverwriteParity::WRITTEN)
+        end
+
+        # With a two-byte key, a four-byte header and a 230-byte local
+        # limit on 1,024-byte pages, the first spill is at 225 blob bytes.
+        [224_u16, 225_u16, 3000_u16].each do |size|
+          it "writes both entries in C's order at #{size} bytes" do
+            OverwriteParity.outcome(["UPDATE w SET v = zeroblob(#{size}) WHERE k = 'k9'"], ["CREATE INDEX w_v ON w(v)"]).should eq(OverwriteParity::WRITTEN)
+          end
+        end
+
+        # Every row of the table: those on its leaves and those on its
+        # interior page, which C replaces there (k57 and k158).
+        [20_u16, 224_u16, 225_u16, 3000_u16].each do |size|
+          it "replaces each of the 200 rows where it is at #{size} bytes" do
+            list_of_differing_keys = (1..200).map { |id| "k#{id}" }.reject do |key|
+              OverwriteParity.outcome(["UPDATE w SET v = zeroblob(#{size}) WHERE k = '#{key}'"], ["CREATE INDEX w_v ON w(v)"]) == OverwriteParity::WRITTEN
+            end
+            list_of_differing_keys.should be_empty
+          end
+        end
+
+        it "replaces rows on an interior page in one statement, growing and shrinking" do
+          list_of_sql = [225_u16, 3000_u16, 1_u16].map { |size| "UPDATE w SET v = zeroblob(#{size}) WHERE k IN ('k57', 'k158')" }
+          OverwriteParity.outcome(list_of_sql).should eq(OverwriteParity::WRITTEN)
+        end
+
+        it "leaves both trees unchanged for a missing key" do
+          OverwriteParity.outcome(["UPDATE w SET v = zeroblob(225) WHERE k = 'missing'"], ["CREATE INDEX w_v ON w(v)"]).should eq(OverwriteParity::CLEAN)
+        end
+      end
+    else
+      pending SQLiteEngineReferenceLibrary.pending_reason("WITHOUT ROWID overflow updates")
+    end
+
     it "writes no page when every column is set to the value it holds" do
       OverwriteParity.outcome(["UPDATE u SET n = 15, s = 'row5' WHERE id = 5"]).should eq(OverwriteParity::CLEAN)
     end

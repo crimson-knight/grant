@@ -14,6 +14,7 @@ module Grant::SQLiteEngine::Query
     # The index the rows are read through (nil: the table, in rowid order).
     getter scan_index_root : UInt32?
 
+    # collar: none, only UpdatePlan and DeletePlan build it; write_list_aggregates_differential_spec.cr covers it through UPDATE and DELETE
     def initialize(@session : Session, table : TableInfo, reference : SQL::QualifiedTable, indexed_by : SQL::Name?,
                    not_indexed : Bool, columns : Array(SQL::ResultColumn), from : SQL::From?, where : SQL::Expression?,
                    with_clause : SQL::WithClause?)
@@ -32,6 +33,9 @@ module Grant::SQLiteEngine::Query
         [] of SQL::OrderingTerm, nil)
       compiler = Compiler.new(@session)
       compiler.capture_name = reference.name.value
+      # C computes the SET list of an UPDATE ... FROM as the result columns of
+      # a SELECT (updateFromSelect), which may aggregate.
+      compiler.refuses_aggregates = from.nil?
       @compiled = compiler.compile(statement)
       @slot = compiler.captured_slot || raise Error.new("the target table of a write was not compiled")
       @scan_index_root = compiler.captured_index_root
@@ -174,7 +178,7 @@ module Grant::SQLiteEngine::Query
       # computing the values in the scan.
       if statement.from.nil? && (!@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session))
         current = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info, outermost_only: true)
-        @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause)
+        @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause, refuses_aggregates: true)
         columns = [] of SQL::ResultColumn
       end
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,
@@ -206,7 +210,6 @@ module Grant::SQLiteEngine::Query
         journal, _, in_rowid_order = update_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
-        run.top_plan = self
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
@@ -216,24 +219,22 @@ module Grant::SQLiteEngine::Query
     end
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
-      write_returning_rows(run, list_of_parameters, update_choices[2])
-    end
-
-    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
-      run.code_update_order(site, @table, @override, @assignments.list_of_positions, @list_of_changed_names, @codes_replace)
+      write_returning_rows(run, list_of_parameters, rows_in_rowid_order?)
     end
 
     # The statement journal and whether rows go in rowid order.
     private def update_choices : Tuple(Bool, Bool, Bool)
       positions = @assignments.list_of_positions
-      journal_choices(@session.foreign_keys?) do
-        if @table.has_triggers_for?(@session, SQL::TriggerEvent::Update)
-          # A trigger makes the UPDATE a two-pass multi-write.
-          {true, false, true}
-        else
-          {StatementJournal.for_update(@session, @table, @statement, @override, positions), false,
-           StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, positions, @targets.scan_index_root)}
-        end
+      journal_choices(@session) do
+        {StatementJournal.for_update(@session, @table, @statement, @override, positions), false, rows_in_rowid_order?}
+      end
+    end
+
+    private def rows_in_rowid_order? : Bool
+      row_order(@session) do
+        # A trigger makes the UPDATE two-pass.
+        @table.has_triggers_for?(@session, SQL::TriggerEvent::Update) ||
+          StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, @assignments.list_of_positions, @targets.scan_index_root)
       end
     end
 
@@ -274,7 +275,6 @@ module Grant::SQLiteEngine::Query
       # One frame for the run: an uncorrelated subquery of the SET list is
       # computed once, as C's OP_Once does.
       frame = program.try(&.frame_for_run(list_of_parameters))
-      unchecked = run.unchecked_new_parent(@table)
       targets.each do |rowid, snapshot, values|
         old = rowid ? @table.database.row_at(@table.layout, rowid, scratch.old_row) : @table.database.row_with_key_of(@table.layout, snapshot)
         next unless old
@@ -291,7 +291,7 @@ module Grant::SQLiteEngine::Query
           end
         end
         begin
-          run.update_row(@table, rowid, old, new_row, explicit_rowid, @override, positions, @list_of_changed_names, unchecked)
+          run.update_row(@table, rowid, old, new_row, explicit_rowid, @override, positions, @list_of_changed_names)
         rescue TriggerIgnore
         end
       end
@@ -347,32 +347,59 @@ module Grant::SQLiteEngine::Query
         journal, _, in_rowid_order = delete_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
-        run.top_plan = self
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
-        write_returning_rows(run, list_of_parameters, in_rowid_order)
+        if can_clear?
+          run.changes = clear_trees.to_i64
+        else
+          write_returning_rows(run, list_of_parameters, in_rowid_order)
+        end
       end
       returned
     end
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
-      write_returning_rows(run, list_of_parameters, delete_choices[2])
+      write_returning_rows(run, list_of_parameters, rows_in_rowid_order?)
     end
 
-    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
-      run.code_delete_order(@table)
+    # sqlite3DeleteFrom uses OP_Clear only when no row-level work is
+    # required. RETURNING, triggers and foreign keys still see each row.
+    private def can_clear? : Bool
+      return false if @statement.where || @returning
+      return false if @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete)
+      return true unless @session.foreign_keys?
+      @table.list_of_foreign_keys.empty? && @session.list_of_child_tables(@table).empty?
+    end
+
+    # A rowid table is cleared first. A WITHOUT ROWID primary key is
+    # cleared at its slot in the index list. Only the table contributes
+    # to changes(), including its promoted WITHOUT ROWID entries.
+    private def clear_trees : UInt64
+      database = @table.database
+      root = @table.layout.entry.root_page
+      rows = @table.without_rowid? ? 0_u64 : database.clear_tree(root, table: true)
+      @table.list_of_rules_in_check_order.each do |rule|
+        if rule
+          database.clear_tree(rule.layout.entry.root_page, table: false)
+        else
+          rows = database.clear_tree(root, table: false)
+        end
+      end
+      rows
     end
 
     # The statement journal and whether rows go in rowid order.
     private def delete_choices : Tuple(Bool, Bool, Bool)
-      journal_choices(@session.foreign_keys?) do
-        if @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete)
-          {true, false, true}
-        else
-          {StatementJournal.for_delete(@session, @table, @statement), false,
-           StatementJournal.delete_in_rowid_order?(@session, @table, @statement)}
-        end
+      journal_choices(@session) do
+        {StatementJournal.for_delete(@session, @table, @statement), false, rows_in_rowid_order?}
+      end
+    end
+
+    private def rows_in_rowid_order? : Bool
+      row_order(@session) do
+        @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete) ||
+          StatementJournal.delete_in_rowid_order?(@session, @table, @statement)
       end
     end
 

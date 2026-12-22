@@ -7,9 +7,8 @@ module Grant::SQLiteEngine::Query
     getter table : TableInfo
     property rowid : Int64? = nil
     property row : Array(Value) = [] of Value
-    # Reached only by a qualified name (`excluded.x`), as C's upsert
-    # pseudo-table is.
-    property? qualified_only = false
+    # The row an upsert refused, which only `excluded.x` names.
+    property? excluded_row = false
     # Reached only from the FROM of the outermost query, so a subquery that
     # names the same table reads the table itself.
     property? outermost_only : Bool
@@ -45,21 +44,29 @@ module Grant::SQLiteEngine::Query
     # from (UPDATE, DELETE): its slot is captured while compiling.
     property capture_name : String? = nil
     getter captured_slot : Int32? = nil
+    # Whether an aggregate of the outermost query is misuse, as where C
+    # resolves expressions without NC_AllowAgg.
+    property? refuses_aggregates = false
+    # The slot of the row an upsert refused.
+    @excluded_slot : Int32? = nil
 
+    # collar: none, only the compiler's FROM calls it; excluded_row_spec.cr covers it through UpsertClause#program
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
       if reference.schema.nil? && (tables = @pseudo_tables) && (pseudo = tables[reference.name.value.downcase]?) &&
          (!pseudo.outermost_only? || @query_depth == 1)
         slot = allocate_slot
         table = pseudo.table
         @returning_slot = slot if @query_depth == 1 && table.same?(@returning_table)
+        @excluded_slot = slot if pseudo.excluded_row?
         columns = (0...table.list_of_column_names.size).map do |index|
-          SourceColumn.new(table.list_of_column_names[index], table.list_of_affinities[index], table.list_of_collations[index])
+          affinity = table.list_of_affinities[index]
+          affinity = ExpressionAffinity::Real if pseudo.excluded_row? && table.excluded_reads_as_real?(index)
+          SourceColumn.new(table.list_of_column_names[index], affinity, table.list_of_collations[index])
         end
-        entry = FromEntry.new(reference.alias_name.try(&.value) || pseudo.name, slot, columns, table)
+        match_name = pseudo.excluded_row? ? "excluded" : reference.alias_name.try(&.value) || pseudo.name
+        entry = FromEntry.new(match_name, slot, columns, table)
         entry.not_indexed = true
-        if pseudo.qualified_only?
-          columns.size.times { |index| entry.merged_columns << index }
-        end
+        entry.excluded_row = pseudo.excluded_row?
         return {entry, PseudoRowSource.new(slot, pseudo).as(RowSource)}
       end
       result = previous_def
@@ -84,7 +91,8 @@ module Grant::SQLiteEngine::Query
     property returning_table : TableInfo? = nil
     @returning_slot : Int32? = nil
 
-    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext) : QueryPlan
+    # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through RETURNING
+    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, use : QueryUse = QueryUse::Rows) : QueryPlan
       plan = super
       slot = @returning_slot
       table = @returning_table
@@ -146,9 +154,12 @@ module Grant::SQLiteEngine::Query
     # functions as OP_PureFunc. *with_clause* is the WITH of the statement
     # the expressions belong to. *returning* marks a RETURNING list, whose
     # subqueries over the table written run again for each row.
+    # *refuses_aggregates* marks a SET or RETURNING list, where an aggregate
+    # belongs in a subquery.
     def initialize(@session : Session, columns : Array(SQL::ResultColumn), @list_of_pseudo_tables : Array(PseudoTable),
                    where : SQL::Expression? = nil, @deterministic_context : String? = nil,
-                   with_clause : SQL::WithClause? = nil, returning : Bool = false)
+                   with_clause : SQL::WithClause? = nil, returning : Bool = false,
+                   refuses_aggregates : Bool = false)
       items = @list_of_pseudo_tables.map_with_index do |pseudo, index|
         join = index == 0 ? nil : SQL::JoinOperator.new(true, [] of String)
         SQL::FromItem.new(join, SQL::TableReference.new(nil, SQL::Name.bare(pseudo.name), nil, nil, false), nil, nil)
@@ -161,6 +172,7 @@ module Grant::SQLiteEngine::Query
       compiler = Compiler.new(@session)
       @list_of_pseudo_tables.each { |pseudo| compiler.pseudo_tables[pseudo.name.downcase] = pseudo }
       compiler.returning_table = @list_of_pseudo_tables.first?.try(&.table) if returning
+      compiler.refuses_aggregates = refuses_aggregates || returning
       @compiled = compiler.compile(statement)
       @list_of_column_names = @compiled.list_of_column_names
     end
