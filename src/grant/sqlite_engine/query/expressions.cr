@@ -553,7 +553,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def evaluate(frame : Frame) : Value
-      truth = ValueSemantics.truth(@operand.evaluate(frame))
+      truth = ValueSemantics.truth(@operand.evaluate(frame), frame.session.database.text_encoding)
       matches = truth.nil? ? false : truth == @against_true
       matches != @negated ? 1_i64 : 0_i64
     end
@@ -569,7 +569,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def evaluate(frame : Frame) : Value
-      truth = ValueSemantics.truth(@operand.evaluate(frame))
+      truth = ValueSemantics.truth(@operand.evaluate(frame), frame.session.database.text_encoding)
       truth.nil? ? nil : (truth ? 0_i64 : 1_i64)
     end
 
@@ -600,18 +600,18 @@ module Grant::SQLiteEngine::Query
     def evaluate(frame : Frame) : Value
       alternative = simplified
       unless alternative.same?(self)
-        truth = ValueSemantics.truth(alternative.evaluate(frame))
+        truth = ValueSemantics.truth(alternative.evaluate(frame), frame.session.database.text_encoding)
         return truth.nil? ? nil : (truth ? 1_i64 : 0_i64)
       end
       settled = @conjunction ? false : true
       if right_first?
-        right = ValueSemantics.truth(@right.evaluate(frame))
+        right = ValueSemantics.truth(@right.evaluate(frame), frame.session.database.text_encoding)
         return (settled ? 1_i64 : 0_i64) if right == settled
-        left = ValueSemantics.truth(@left.evaluate(frame))
+        left = ValueSemantics.truth(@left.evaluate(frame), frame.session.database.text_encoding)
       else
-        left = ValueSemantics.truth(@left.evaluate(frame))
+        left = ValueSemantics.truth(@left.evaluate(frame), frame.session.database.text_encoding)
         return (settled ? 1_i64 : 0_i64) if left == settled && @right.has_subquery?
-        right = ValueSemantics.truth(@right.evaluate(frame))
+        right = ValueSemantics.truth(@right.evaluate(frame), frame.session.database.text_encoding)
       end
       combine(left, right)
     end

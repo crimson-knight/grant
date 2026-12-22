@@ -475,7 +475,7 @@ module Grant::SQLiteEngine::Query
         program.list_of_pseudo_tables[0].row = row
         program.list_of_pseudo_tables[0].rowid = rowid
         value = program.evaluate(@list_of_parameters).try(&.[0]?)
-        next if value.nil? || ValueSemantics.truth(value) != false
+        next if value.nil? || ValueSemantics.truth(value, @session.database.text_encoding) != false
         next if updated && !table.reads_a_changed_column?(@session, check.expression, updated.changes)
         action = resolved(override, ConflictAction::Default)
         return false if action.ignore?
@@ -916,7 +916,7 @@ module Grant::SQLiteEngine::Query
       pseudo = program.list_of_pseudo_tables[0]
       pseudo.row = row
       pseudo.rowid = rowid
-      ValueSemantics.truth(program.evaluate(@list_of_parameters).try(&.[0]?)) == true
+      ValueSemantics.truth(program.evaluate(@list_of_parameters).try(&.[0]?), @session.database.text_encoding) == true
     end
 
     private def check_programs(table : WriteTable) : Array(RowProgram)

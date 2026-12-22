@@ -167,7 +167,7 @@ module Grant::SQLiteEngine::Query
         pseudo.row = row
         pseudo.rowid = rowid
         value = program.evaluate(@list_of_parameters).try(&.[0]?)
-        return true if !value.nil? && ValueSemantics.truth(value) == false
+        return true if !value.nil? && ValueSemantics.truth(value, @session.database.text_encoding) == false
       end
       false
     end

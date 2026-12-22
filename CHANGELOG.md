@@ -28,6 +28,12 @@
   `PRAGMA encoding` names the file's encoding; it always answered `UTF-8`.
   `ATTACH` of a file with another encoding than `main` is now refused, with C's
   message. UTF-8 databases behave as before.
+- #521: in a database whose text is stored as UTF-16, a blob read as text or
+  as a number now gives what C SQLite reads: the bytes in the file's encoding.
+  `||`, `CAST`, `hex`, `octet_length`, `LIKE`, text functions, arithmetic and
+  aggregates are covered. Previously the bytes were read as UTF-8, so an index
+  over such an expression got other keys than in C, and C's `integrity_check`
+  reported the file. UTF-8 databases behave as before.
 
 ## 0.32.2 (2026-12-22)
 

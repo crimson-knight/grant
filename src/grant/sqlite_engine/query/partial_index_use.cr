@@ -102,7 +102,7 @@ module Grant::SQLiteEngine::Query
         implies_not_null?(children[1], operand, entry, table, true) || implies_not_null?(children[0], operand, entry, table, true)
       when NotExpr, BitNotExpr
         implies_not_null?(term.children.first, operand, entry, table, true)
-      when CollateExpr, UnaryPlusExpr, NegateExpr
+      when CollateExpr, UnaryPlusExpr, NegateExpr, BlobAsTextExpr
         implies_not_null?(term.children.first, operand, entry, table, seen_not)
       else
         false

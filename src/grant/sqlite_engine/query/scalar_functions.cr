@@ -194,18 +194,22 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    def self.instr(haystack : Value, needle : Value) : Value
+    def self.instr(haystack : Value, needle : Value, encoding : TextEncoding = TextEncoding::UTF8) : Value
       return if haystack.nil? || needle.nil?
       if haystack.is_a?(Bytes) && needle.is_a?(Bytes)
         hay = haystack
         pin = needle
         is_text = false
       else
-        hay = (text(haystack) || "").to_slice
-        pin = (text(needle) || "").to_slice
+        hay = (haystack.is_a?(Bytes) ? Record.decode_text(haystack, encoding) : text(haystack) || "").to_slice
+        pin = (needle.is_a?(Bytes) ? Record.decode_text(needle, encoding) : text(needle) || "").to_slice
         is_text = true
       end
-      return 1_i64 if pin.empty?
+      if pin.empty?
+        # A blob whose bytes make no character is found at the end (instrFunc
+        # reads its size before it converts it).
+        return needle.is_a?(Bytes) && !needle.empty? ? character_count(hay).to_i64 + 1 : 1_i64
+      end
       position = 1_i64
       offset = 0
       remaining = hay.size
@@ -510,7 +514,7 @@ module Grant::SQLiteEngine::Query
         # The extension loader is off for SQL (SQLITE_LoadExtFunc is unset),
         # so loadExt reports sqlite3_load_extension's refusal.
         define("load_extension", 1, 2) { |_, _| raise SQLError.new("not authorized") },
-        define("instr", 2, 2) { |arguments, _| instr(arguments[0], arguments[1]) },
+        define("instr", 2, 2) { |arguments, context| instr(arguments[0], arguments[1], context.session.database.text_encoding) },
         define("last_insert_rowid", 0, 0) { |_, context| context.session.last_insert_rowid },
         define("length", 1, 1) { |arguments, _| length(arguments[0]) },
         define("like", 2, 3) { |arguments, context| like(arguments, glob: false, case_sensitive: context.session.case_sensitive_like?) },

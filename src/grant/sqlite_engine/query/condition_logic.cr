@@ -9,7 +9,7 @@ module Grant::SQLiteEngine::Query
     # Whether the branch is taken: with *if_true*, when the condition is
     # true; otherwise when it is false; NULL takes it when *jump_if_null*.
     def jump?(frame : Frame, if_true : Bool, jump_if_null : Bool) : Bool
-      truth = ValueSemantics.truth(evaluate(frame))
+      truth = ValueSemantics.truth(evaluate(frame), frame.session.database.text_encoding)
       return jump_if_null if truth.nil?
       truth == if_true
     end

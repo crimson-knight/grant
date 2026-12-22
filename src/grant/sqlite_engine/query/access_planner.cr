@@ -86,7 +86,7 @@ module Grant::SQLiteEngine::Query
         walk_non_null(expression.left, slot) || walk_non_null(expression.right, slot)
       when InListExpr
         !expression.list.empty? && walk_non_null(expression.operand, slot)
-      when NotExpr, ArithmeticExpr, BitwiseExpr, ConcatExpr, NegateExpr, BitNotExpr, CollateExpr, UnaryPlusExpr, CastExpr
+      when NotExpr, ArithmeticExpr, BitwiseExpr, ConcatExpr, NegateExpr, BitNotExpr, CollateExpr, UnaryPlusExpr, CastExpr, BlobAsTextExpr, TextAsBlobExpr
         expression.each_child { |child| return true if walk_non_null(child, slot) }
         false
       else

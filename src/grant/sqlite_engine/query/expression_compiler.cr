@@ -209,7 +209,7 @@ module Grant::SQLiteEngine::Query
       when SQL::Cast
         type_text = expression.type_name.try { |type_name| type_name_text(type_name) } || ""
         target = ValueSemantics::CastTarget.for_type(type_text)
-        CastExpr.new(compile_expression(expression.operand, context), target,
+        CastExpr.new(operand_of_cast(compile_expression(expression.operand, context), target), target,
           ExpressionAffinity.from(Affinity.from_declared_type(type_text)))
       when SQL::Collate
         collated = compile_expression(expression.operand, context)
@@ -433,10 +433,10 @@ module Grant::SQLiteEngine::Query
         if operand.is_a?(SQL::Literal) && (operand.kind.integer? || operand.kind.float?)
           return compile_literal(operand, negative: true)
         end
-        NegateExpr.new(compile_expression(operand, context))
+        NegateExpr.new(read_as_text(compile_expression(operand, context)))
       in .plus?    then UnaryPlusExpr.new(compile_expression(operand, context))
       in .not?     then NotExpr.new(compile_expression(operand, context))
-      in .bit_not? then BitNotExpr.new(compile_expression(operand, context))
+      in .bit_not? then BitNotExpr.new(read_as_text(compile_expression(operand, context)))
       end
     end
 
@@ -464,16 +464,16 @@ module Grant::SQLiteEngine::Query
       case operator
       when .or?          then LogicalExpr.new(false, left, right)
       when .and?         then LogicalExpr.new(true, left, right)
-      when .add?         then ArithmeticExpr.new(ValueSemantics::Arithmetic::Add, left, right)
-      when .subtract?    then ArithmeticExpr.new(ValueSemantics::Arithmetic::Subtract, left, right)
-      when .multiply?    then ArithmeticExpr.new(ValueSemantics::Arithmetic::Multiply, left, right)
-      when .divide?      then ArithmeticExpr.new(ValueSemantics::Arithmetic::Divide, left, right)
-      when .remainder?   then ArithmeticExpr.new(ValueSemantics::Arithmetic::Remainder, left, right)
-      when .concat?      then ConcatExpr.new(left, right)
-      when .bit_and?     then BitwiseExpr.new(ValueSemantics::Bitwise::And, left, right)
-      when .bit_or?      then BitwiseExpr.new(ValueSemantics::Bitwise::Or, left, right)
-      when .shift_left?  then BitwiseExpr.new(ValueSemantics::Bitwise::ShiftLeft, left, right)
-      when .shift_right? then BitwiseExpr.new(ValueSemantics::Bitwise::ShiftRight, left, right)
+      when .add?         then ArithmeticExpr.new(ValueSemantics::Arithmetic::Add, read_as_text(left), read_as_text(right))
+      when .subtract?    then ArithmeticExpr.new(ValueSemantics::Arithmetic::Subtract, read_as_text(left), read_as_text(right))
+      when .multiply?    then ArithmeticExpr.new(ValueSemantics::Arithmetic::Multiply, read_as_text(left), read_as_text(right))
+      when .divide?      then ArithmeticExpr.new(ValueSemantics::Arithmetic::Divide, read_as_text(left), read_as_text(right))
+      when .remainder?   then ArithmeticExpr.new(ValueSemantics::Arithmetic::Remainder, read_as_text(left), read_as_text(right))
+      when .concat?      then compile_concat(left, right)
+      when .bit_and?     then BitwiseExpr.new(ValueSemantics::Bitwise::And, read_as_text(left), read_as_text(right))
+      when .bit_or?      then BitwiseExpr.new(ValueSemantics::Bitwise::Or, read_as_text(left), read_as_text(right))
+      when .shift_left?  then BitwiseExpr.new(ValueSemantics::Bitwise::ShiftLeft, read_as_text(left), read_as_text(right))
+      when .shift_right? then BitwiseExpr.new(ValueSemantics::Bitwise::ShiftRight, read_as_text(left), read_as_text(right))
       else
         comparison = case operator
                      when .equal?, .double_equal?      then ComparisonOperator::Equal
@@ -568,8 +568,8 @@ module Grant::SQLiteEngine::Query
       operand = compile_expression(expression.operand, context)
       escape = expression.escape.try { |escape_expression| compile_expression(escape_expression, context) }
       case expression.operator
-      when "LIKE" then LikeExpr.new(operand, pattern, escape, glob: false, negated: expression.negated)
-      when "GLOB" then LikeExpr.new(operand, pattern, escape, glob: true, negated: expression.negated)
+      when "LIKE" then LikeExpr.new(read_as_text(operand), read_as_text(pattern), escape, glob: false, negated: expression.negated)
+      when "GLOB" then LikeExpr.new(read_as_text(operand), read_as_text(pattern), escape, glob: true, negated: expression.negated)
       when "REGEXP"
         function = regexp || raise SQLError.new("no such function: REGEXP")
         call = UserFunctionExpr.new("regexp", function, [pattern, operand] of Expr)
@@ -837,10 +837,41 @@ module Grant::SQLiteEngine::Query
         raise UnsupportedSQL.new("JSON function #{name}() (milestone G6)")
       end
       definition = ScalarFunctions.lookup(lower, count) || raise SQLError.new("no such function: #{name}")
-      arguments = call.arguments.map { |argument| compile_expression(argument, context) }
+      arguments = call.arguments.map_with_index { |argument, position| argument_of(lower, position, compile_expression(argument, context)) }
       function = definition.reads_subtypes ? SubtypeReadingFunctionExpr.new(definition, arguments) : FunctionExpr.new(definition, arguments)
       note_collation_use(function.needed_unknown_collation)
       function
+    end
+
+    # The functions that read a text argument's bytes, or read a blob as a blob.
+    # Every other built-in function reads a blob as text.
+    READS_BYTES   = {"hex", "octet_length"}
+    READS_A_VALUE = {"typeof", "length", "quote", "nullif", "min", "max", "likely", "sign", "ceil", "ceiling", "floor", "trunc"}
+
+    # *argument* number *position* of the function *name*, as it reads a blob in
+    # a UTF-16 database.
+    private def argument_of(name : String, position : Int32, argument : Expr) : Expr
+      return argument if @session.database.text_encoding.utf8? || name.in?(READS_A_VALUE) || ExpressionCompiler.json_function_name?(name)
+      return TextAsBlobExpr.new(argument, @session.database.text_encoding, numbers: name == "octet_length") if name.in?(READS_BYTES)
+      return argument if name.in?("substr", "substring") && position == 0
+      name == "instr" ? argument : read_as_text(argument)
+    end
+
+    # *operand* of an operator or function that reads a blob as text.
+    private def read_as_text(operand : Expr, real : Bool = false) : Expr
+      encoding = @session.database.text_encoding
+      encoding.utf8? ? operand : BlobAsTextExpr.new(operand, encoding, real)
+    end
+
+    private def operand_of_cast(operand : Expr, target : ValueSemantics::CastTarget) : Expr
+      encoding = @session.database.text_encoding
+      return operand if encoding.utf8?
+      target.blob? ? TextAsBlobExpr.new(operand, encoding, numbers: true) : BlobAsTextExpr.new(operand, encoding)
+    end
+
+    private def compile_concat(left : Expr, right : Expr) : Expr
+      encoding = @session.database.text_encoding
+      encoding.utf8? ? ConcatExpr.new(left, right) : ByteConcatExpr.new(left, right, encoding)
     end
 
     private def compile_aggregate(call : SQL::FunctionCall, kind : AggregateFunctions::Kind, context : QueryContext) : Expr
@@ -858,6 +889,11 @@ module Grant::SQLiteEngine::Query
       begin
         arguments = call.arguments.map { |argument| compile_expression(argument, context) }
         filter = call.filter.try { |expression| compile_expression(expression, context) }
+        if kind.sum? || kind.average? || kind.total?
+          arguments.map! { |argument| read_as_text(argument, real: true) }
+        elsif kind.group_concat?
+          arguments.map! { |argument| read_as_text(argument) }
+        end
       ensure
         context.aliases_visible = saved_aliases
         context.inside_aggregate_call = false

@@ -1,6 +1,5 @@
 require "spec"
-require "../../../support/sqlite_engine/reference_library"
-require "../../../support/sqlite_engine/write_oracle"
+require "../../../support/sqlite_engine/encoded_pair"
 
 # Statements whose answer depends on which of two texts comes first, in a
 # UTF-16 database, against C SQLite 3.51.0 (#469). C compares BINARY text as
@@ -59,53 +58,7 @@ module UTF16Order
      "CREATE TABLE q(a TEXT CHECK (a > 'Z'))"]
   end
 
-  # A database of *encoding* that C built from *list_of_statements*, on C and
-  # on the engine, each on its own copy.
-  def self.with_both(encoding : String, list_of_statements : Array(String),
-                     & : SQLiteQueryOracle::Connection, Grant::SQLiteEngine::Query::Session, String ->) : Nil
-    directory = File.join(Dir.tempdir, "grant-utf16-#{Random::Secure.hex(6)}")
-    FileUtils.mkdir_p(directory)
-    path = File.join(directory, "c.db")
-    connection = SQLiteQueryOracle::Connection.new(path)
-    (["PRAGMA encoding = '#{encoding}'"] + list_of_statements).each do |sql|
-      error = connection.query(sql).error
-      raise "C refused #{sql}: #{error}" if error
-    end
-    FileUtils.cp(path, File.join(directory, "engine.db"))
-    session = SQLiteWriteOracle::Pair.open_session(File.join(directory, "engine.db"))
-    yield connection, session, directory
-  ensure
-    session.try &.database.close
-    connection.try &.close
-    FileUtils.rm_rf(directory) if directory
-  end
-
-  # What a statement gave: its error and its rows, as text.
-  alias Answer = {String?, String}
-  # A statement whose answers differ: C's answer, then the engine's.
-  alias Difference = {String, Answer, Answer}
-
-  # Runs *sql* on both and adds it to *differences* when the answers differ.
-  def self.same(differences : Array(Difference), connection : SQLiteQueryOracle::Connection, session : Grant::SQLiteEngine::Query::Session, sql : String) : Nil
-    expected = connection.query(sql)
-    actual = SQLiteQueryOracle.engine_query(session, sql)
-    return if actual.error == expected.error && actual.list_of_rows == expected.list_of_rows
-    differences << {sql, {expected.error, expected.list_of_rows.inspect}, {actual.error, actual.list_of_rows.inspect}}
-  end
-
-  # Registers an example that collects differences and expects none, or a
-  # pending one without C.
-  def self.example(description : String, &block : Array(Difference) ->) : Nil
-    if SQLiteEngineReferenceLibrary.linked?
-      it description do
-        differences = [] of Difference
-        block.call(differences)
-        differences.should be_empty
-      end
-    else
-      pending SQLiteEngineReferenceLibrary.pending_reason(description)
-    end
-  end
+  extend EncodedPair
 
   ALPHABET = ["A", "Z", "\u{E9}", "\u{141}", "\u{17C}", "\u{3A9}", "\u{44F}", "\u{4E2D}", "\u{E000}", "\u{FF21}", "\u{FFFD}", "\u{1F600}", "\u{10000}", "z", "0"]
 
@@ -131,7 +84,7 @@ module UTF16Order
 
   # Two hundred random statements on one file: each gives the same error, and
   # the tables end with the same rows and in sound files.
-  def self.compare_random_file(differences : Array(Difference), seed : Int32) : Nil
+  def self.compare_random_file(differences : Array(EncodedPair::Difference), seed : Int32) : Nil
     random = Random.new(seed)
     with_both(seed.even? ? "UTF-16le" : "UTF-16be", random_tables(random)) do |connection, session, directory|
       statements = ["PRAGMA foreign_keys = ON"] + Array.new(200) { random_statement(random) }

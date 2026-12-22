@@ -314,7 +314,7 @@ module Grant::SQLiteEngine::Query
       begin
         if condition = @when
           value = condition.evaluate(NO_PARAMETERS).try(&.[0]?)
-          return unless ValueSemantics.truth(value) == true
+          return unless ValueSemantics.truth(value, run.session.database.text_encoding) == true
         end
         @list_of_steps.each do |step|
           step.write_rows(run, NO_PARAMETERS)

@@ -239,11 +239,13 @@ module Grant::SQLiteEngine::Query
       real.nan? ? nil : real
     end
 
-    # sqlite3VdbeBooleanValue: nil for NULL.
-    def self.truth(value : Value) : Bool?
+    # sqlite3VdbeBooleanValue: nil for NULL. A blob is read as text in the
+    # database's *encoding*.
+    def self.truth(value : Value, encoding : TextEncoding = TextEncoding::UTF8) : Bool?
       case value
       when Nil   then nil
       when Int64 then value != 0
+      when Bytes then real_value(Record.decode_text(value, encoding)) != 0.0
       else            real_value(value) != 0.0
       end
     end
