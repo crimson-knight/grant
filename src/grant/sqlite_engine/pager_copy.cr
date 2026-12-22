@@ -7,11 +7,17 @@ module Grant::SQLiteEngine
     # travel with page 1, and pages past the source's last are dropped. An
     # empty source leaves a new, empty database (sqlite3BtreeNewDb).
     #
+    # With *counts_on* the change counter and the schema cookie do not travel:
+    # each becomes the one this database had plus 1, as in C
+    # (pager_write_changecounter and the end of sqlite3_backup_step). Every
+    # connection to this file, in any process, tells by them that its pages and
+    # its statements are old, and the source's can be the ones it knows.
+    #
     # The copy is one transaction on this database. Raises `Busy` when
     # another connection holds a lock it needs or *source* has a write
     # transaction open (sqlite3_backup_step's rule), and `ReadOnlyDatabase` for a
     # WAL-mode database whose page size differs from the source's, as C does.
-    def replace_contents_with(source : Pager) : Nil
+    def replace_contents_with(source : Pager, *, counts_on : Bool = false) : Nil
       raise Error.new("source and destination must be distinct") if same?(source)
       raise Error.new("destination database is in use") if @in_write_transaction
       raise Busy.new if source.in_write_transaction?
@@ -21,19 +27,19 @@ module Grant::SQLiteEngine
           blank = Pager.open_read_write(MemoryFileSystem.new, ":memory:", page_size: own_page_size)
           blank.begin_write
           blank.commit
-          copy_pages_of(blank)
+          copy_pages_of(blank, counts_on)
         else
-          copy_pages_of(source)
+          copy_pages_of(source, counts_on)
         end
       end
     end
 
-    private def copy_pages_of(source : Pager) : Nil
+    private def copy_pages_of(source : Pager, counts_on : Bool) : Nil
       if @page_count > 0 && @page_size != source.page_size
         raise ReadOnlyDatabase.new if wal_mode?
-        rewrite_with_pages_of(source)
+        rewrite_with_pages_of(source, counts_on)
       else
-        write_pages_of(source)
+        write_pages_of(source, counts_on)
       end
       follow_copied_journal_mode
     end
@@ -41,11 +47,12 @@ module Grant::SQLiteEngine
     # The copy between databases of one page size (or into an empty one,
     # which takes the source's): an ordinary write transaction that changes
     # every page, so the rollback journal or the WAL makes it atomic.
-    private def write_pages_of(source : Pager) : Nil
+    private def write_pages_of(source : Pager, counts_on : Bool) : Nil
       page_size_for_new_database = @new_page_size
       @new_page_size = source.page_size if @page_count == 0
       begin_write
       begin
+        change_counter, schema_cookie = counters_for_copy(source, counts_on)
         last_page = source.page_count
         skipped_page = lock_byte_page
         (1_u32..last_page).each do |page_number|
@@ -53,7 +60,11 @@ module Grant::SQLiteEngine
           page_for_write(page_number).copy_from(source.read_page(page_number))
         end
         @page_count = last_page
-        mark_file_format(page_for_write(1_u32))
+        page_one = page_for_write(1_u32)
+        # The commit adds 1 to it.
+        put_u32(page_one, CHANGE_COUNTER_OFFSET, change_counter)
+        put_u32(page_one, SCHEMA_COOKIE_OFFSET, schema_cookie)
+        mark_file_format(page_one)
         commit
       rescue error
         rollback
@@ -65,6 +76,13 @@ module Grant::SQLiteEngine
       @rightmost_path_hint = nil
       @generation += 1
       drop_pages_past_the_end
+    end
+
+    # The change counter that the copy's commit raises by 1, and the schema
+    # cookie of the copy. Called under the write lock, before page 1 changes.
+    private def counters_for_copy(source : Pager, counts_on : Bool) : {UInt32, UInt32}
+      return {header_field(CHANGE_COUNTER_OFFSET), header_field(SCHEMA_COOKIE_OFFSET) &+ 1} if counts_on
+      {source.header_field(CHANGE_COUNTER_OFFSET), source.header_field(SCHEMA_COOKIE_OFFSET)}
     end
 
     # sqlite3_backup_step ends with sqlite3BtreeSetVersion(pDest, 2) for a
@@ -110,7 +128,7 @@ module Grant::SQLiteEngine
     # synced, then the file is rewritten at the source's page size and the
     # journal deleted, which is the moment the copy commits. A crash before
     # that leaves a hot journal that restores the original database.
-    private def rewrite_with_pages_of(source : Pager) : Nil
+    private def rewrite_with_pages_of(source : Pager, counts_on : Bool) : Nil
       file = writer_file
       file_system = writer_file_system
       begin_write
@@ -118,6 +136,7 @@ module Grant::SQLiteEngine
       journal_written = false # ameba:disable Lint/UselessAssign (read in the ensure below)
       begin
         raise Busy.new unless file.lock(LockLevel::Exclusive)
+        change_counter, schema_cookie = counters_for_copy(source, counts_on)
         skipped_page = lock_byte_page
         list_of_images = [] of {UInt32, Bytes}
         (1_u32..@page_count).each do |page_number|
@@ -138,9 +157,10 @@ module Grant::SQLiteEngine
           page = source.read_page(page_number)
           if page_number == 1_u32
             page = page.dup
-            counter = get_u32(page, CHANGE_COUNTER_OFFSET) &+ 1
+            counter = change_counter &+ 1
             put_u32(page, CHANGE_COUNTER_OFFSET, counter)
             put_u32(page, PAGE_COUNT_OFFSET, last_page)
+            put_u32(page, SCHEMA_COOKIE_OFFSET, schema_cookie)
             put_u32(page, VERSION_VALID_FOR_OFFSET, counter)
             put_u32(page, VERSION_NUMBER_OFFSET, WRITER_VERSION_NUMBER)
           end
