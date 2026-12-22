@@ -305,6 +305,21 @@ describe "SQLite engine: a statement that reads a table of another file than it 
   end
 end
 
+describe "SQLite engine: the table an INSERT names when its columns are wrong" do
+  tables = SETUP + ["main", "aux"].flat_map { |schema| ["CREATE TABLE #{schema}.c(a, b)", "CREATE TABLE #{schema}.fires(k)"] } + ["CREATE VIEW main.shown AS SELECT a, b FROM c", "CREATE TRIGGER main.instead INSTEAD OF INSERT ON shown BEGIN SELECT 1; END"]
+  {"too few values" => " VALUES (1)", "a column it lacks" => "(nope) VALUES (1)"}.each do |fault, rest|
+    ["c", "main.c", "aux.c", "shown", "main.shown"].each do |table|
+      matches_c "#{fault}, outside a trigger: #{table}", tables + ["INSERT INTO #{table}#{rest}"]
+    end
+    {"CREATE TRIGGER main.g AFTER INSERT ON fires" => {"main.fires", ["c", "shown"]}, "CREATE TRIGGER aux.g AFTER INSERT ON fires" => {"aux.fires", ["c"]},
+     "CREATE TEMP TRIGGER g AFTER INSERT ON main.fires" => {"main.fires", ["c", "shown"]}, "CREATE TEMP TRIGGER g AFTER INSERT ON aux.fires" => {"aux.fires", ["c"]}}.each do |trigger, (fires, list_of_tables)|
+      list_of_tables.each do |table|
+        matches_c "#{fault}, in a trigger: #{trigger} BEGIN INSERT INTO #{table}", tables + ["#{trigger} BEGIN INSERT INTO #{table}#{rest}; END", "INSERT INTO #{fires} VALUES (1)", "SELECT * FROM #{fires}"]
+      end
+    end
+  end
+end
+
 # What a statement fires follows from two settings, which can change between
 # its preparation and its run.
 describe "SQLite engine: a setting changed after the statement was prepared" do

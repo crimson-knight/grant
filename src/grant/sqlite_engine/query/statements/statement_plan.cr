@@ -22,9 +22,11 @@ module Grant::SQLiteEngine::Query
     end
 
     # A table as C's errors name it (printf's %S): the alias, or the name and
-    # its schema as they are written.
+    # its schema as they are written. In a trigger, where the schema is added to
+    # the statement and nobody wrote it, the name alone.
     # collar: none, only the plans of INSERT call it; attached_schema_change_differential_spec.cr covers it through SQL
-    protected def written_name_of(table : SQL::QualifiedTable) : String
+    protected def written_name_of(table : SQL::QualifiedTable, session : Session) : String
+      return table.name.value if session.trigger_compilation
       if alias_name = table.alias_name
         return alias_name.value
       end
