@@ -15,7 +15,7 @@ that is already in your file. This page finds and repairs what an earlier versio
 - [3. Duplicates in a UNIQUE column](#3-duplicates-in-a-unique-column)
 - [4. Duplicate keys in a WITHOUT ROWID table](#4-duplicate-keys-in-a-without-rowid-table)
 - [5. An overwritten row](#5-an-overwritten-row)
-- [6. Rows lost by a failed DELETE](#6-rows-lost-by-a-failed-delete)
+- [6. A row without its parent](#6-a-row-without-its-parent)
 - [7. An index made as ON users('email')](#7-an-index-made-as-on-usersemail)
 - [8. An index made as "email COLLATE NOCASE"](#8-an-index-made-as-email-collate-nocase)
 - [9. Values an upsert stored through excluded](#9-values-an-upsert-stored-through-excluded)
@@ -100,7 +100,7 @@ the whole list, because harmless lines can stand in front of that one.
 | `non-unique entry in index ...` | Duplicate values in a UNIQUE column ([#352](https://github.com/crimson-knight/grant/issues/352)) | Section 3 |
 | `row not in PRIMARY KEY order for ...` | Duplicate keys in a WITHOUT ROWID table (#352) | Section 4 |
 | `wrong # of entries in index ...` | A row may have been overwritten (#352) | Section 5 |
-| A line such as `settings\|20\|teams\|0` | Row 20 of `settings` points to a `teams` row that is gone ([#351](https://github.com/crimson-knight/grant/issues/351)) | Section 6 |
+| A line such as `settings\|20\|teams\|0` | Row 20 of `settings` points to a `teams` row that is not there: it was lost ([#351](https://github.com/crimson-knight/grant/issues/351)), or a REPLACE stored row 20 without its parent ([#421](https://github.com/crimson-knight/grant/issues/421), [#422](https://github.com/crimson-knight/grant/issues/422)) | Section 6 |
 | `row 1 missing from index ...`, for an index section 1 found | The index was written the wrong way | Section 7 or 8 |
 | `malformed database schema (idx_zz) - no such column: zz` | An index names a column that does not exist | Section 7 |
 
@@ -312,12 +312,46 @@ says `UNIQUE constraint failed`, the table holds duplicates as well: roll back a
 The table is then sound, but the row is still missing. Only its indexed value can be recovered. Child
 rows that the cascade deleted are gone as well.
 
-## 6. Rows lost by a failed DELETE
+## 6. A row without its parent
 
-- No SQL command brings these rows back. Restore them from a backup.
-- The child row's foreign key column holds the missing parent's key. Create the parent again by
-  hand with that key, or remove the child row. Type `BEGIN IMMEDIATE;` first, run
-  `PRAGMA foreign_key_check;` after your change, and end as every repair does.
+- **The child row itself is good, so keep it if you can.** If its parent was lost, create the parent
+  again by hand with the key the child row holds, or restore it from a backup. If a REPLACE stored the
+  row without a parent, nothing was lost: give the row the key of the right parent, or NULL if the
+  column allows it.
+- Both faults leave the same line. A backup that holds the parent shows that it was lost.
+
+For the line `settings|20|teams|0`, where the column `team_id` holds the parent's key:
+
+```
+.dbconfig enable_trigger off
+BEGIN IMMEDIATE;
+SELECT rowid, * FROM settings WHERE rowid = 20;
+UPDATE settings SET team_id = NULL WHERE rowid = 20;
+SELECT 'rows changed', changes();
+PRAGMA integrity_check(settings);
+PRAGMA foreign_key_check;
+```
+
+To keep a reference, write the right parent's key in place of `NULL`. To create the parent again, put
+your `INSERT INTO teams ...` in place of the `UPDATE`, and check `teams` in place of `settings`.
+
+Type `COMMIT;` only if no error appeared, "rows changed" is 1, the check says `ok` and the line for this
+row is gone. Otherwise type `ROLLBACK;`, and the row is as it was. Lines about other rows stay until you
+repair those too.
+
+A line without a number, such as `w||teams|0`, is about a WITHOUT ROWID table. This finds the row:
+
+```sql
+SELECT * FROM w AS c WHERE team_id IS NOT NULL
+AND NOT EXISTS (SELECT 1 FROM teams WHERE id = c.team_id);
+```
+
+In the repair, name that row by its PRIMARY KEY, here `k`, in both places:
+`SELECT * FROM w WHERE k = 'a';` and `UPDATE w SET team_id = NULL WHERE k = 'a';`.
+
+**Rows lost by a failed DELETE (#351):**
+
+- No SQL command brings lost rows back. Restore them from a backup.
 - Some losses leave no such child row, so a clean check does not prove that no row was lost.
 - Compare with a backup if a table has an `ON DELETE SET NULL` key on an `INTEGER PRIMARY KEY`
   column and the app logged `datatype mismatch` on a delete inside a transaction. That is the
@@ -505,11 +539,12 @@ end
 ## Which versions
 
 Each fault was measured with the old releases themselves, from 0.27.0, the first with this engine,
-through 0.32.1:
+through 0.32.1, except where the table says otherwise:
 
 | Fault | Releases |
 |---|---|
 | Rows lost by a failed DELETE (#351), section 6 | 0.27.0 through 0.32.1 |
+| A row stored without its parent (#421, #422), section 6 | 0.32.1; earlier releases were not tested |
 | Duplicate or overwritten rows (#352), sections 3 to 5 | 0.27.0 through 0.32.1 |
 | An index on a column in single quotes (#428), section 7 | 0.27.0 through 0.32.1 |
 | A wrong value through `excluded` (#390), section 9 | 0.27.0 through 0.32.1 |

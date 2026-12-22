@@ -83,6 +83,10 @@ Check every file that Grant's engine wrote with 0.27.0, its first release, throu
 
 ### Fixed as well
 
+- **Rows without a parent (#421, #422), in 0.32.1:** with `foreign_keys` on, a REPLACE, also one
+  declared in the table as `ON CONFLICT REPLACE`, could store a row whose parent does not exist. It is
+  now refused. The check in step 3 lists such rows that are already in your file, and the repair steps
+  show how to keep them.
 - **Foreign keys:** #375 (`RAISE(IGNORE)` in a child's trigger ended the whole action), #383 (a DELETE
   whose trigger rewrites the row passed the check), #381 (a statement that ended with FAIL could
   commit violations), and #155, #253, #255, #259, #260, #264 to #268, #273, #274, #275 and #350.
@@ -102,8 +106,9 @@ These can change what a working app does:
 - A REPLACE whose trigger or foreign key action puts a conflicting row back now fails with
   `UNIQUE constraint failed`, where it used to store the duplicate.
 - `excluded.name = 'abc'` in an upsert no longer uses the column's NOCASE collation, as in C.
-- More statements that break a foreign key are refused with `FOREIGN KEY constraint failed`, as in
-  C. A foreign key without a matching parent key fails when the statement is prepared.
+- More statements that break a foreign key are refused with `FOREIGN KEY constraint failed`. Most of
+  them C refuses too; "Differences from C SQLite" below names examples of the others. A foreign key
+  without a matching parent key fails when the statement is prepared.
 - A statement waits for a lock for one `busy_timeout` per step, where it could wait about three (#216).
 - DROP TABLE and DROP INDEX are refused with "database table is locked" while the same connection
   still has a SELECT open. Read or close the result set first.
