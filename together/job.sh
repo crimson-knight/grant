@@ -16,7 +16,7 @@ build() { # name, folder
 git fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
 if [ "$1" = old ]; then
   for v in v0.27.0 v0.28.0 v0.28.2 v0.29.0 v0.30.0 v0.31.0 v0.31.3 v0.32.0 v0.32.1 v0.32.2; do git worktree add -q --detach "$WORK/src-$v" $v && build $v "$WORK/src-$v"; done
-  python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt
+  python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt; python3 "$H/json538.py" "${programs[@]}" 2>&1 | tee out/json538.txt
 else
   git worktree add -q --detach "$WORK/src-now" v0.32.2 && build v0.32.2 "$WORK/src-now"
   git worktree add -q --detach "$WORK/merged" "$(sed -n 1p "$H/heads.txt" | cut -d' ' -f1)"; ok=yes
@@ -24,7 +24,7 @@ else
     git -C "$WORK/merged" -c user.name=check -c user.email=check@localhost merge -q --no-edit "$sha" >out/merge.txt 2>&1 && echo "merged $sha $what" || { echo "CLASH at $sha $what"; git -C "$WORK/merged" diff --name-only --diff-filter=U; git -C "$WORK/merged" diff | head -200; ok=no; break; }
   done < <(sed 1d "$H/heads.txt")
   [ $ok = yes ] && { git -C "$WORK/merged" rev-parse 'HEAD^{tree}'; build merged "$WORK/merged"; }
-  python3 "$H/single.py" "${programs[@]}" 2>&1 | tee out/single.txt; python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt
+  python3 "$H/single.py" "${programs[@]}" 2>&1 | tee out/single.txt; python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt; python3 "$H/json538.py" "${programs[@]}" 2>&1 | tee out/json538.txt
 fi
 for w in "$WORK"/src-* "$WORK"/merged; do [ -d "$w" ] && git worktree remove --force "$w"; done
 exit 0
