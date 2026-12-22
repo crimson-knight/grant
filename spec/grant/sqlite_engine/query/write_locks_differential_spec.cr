@@ -185,7 +185,7 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
     end
     context "at the boundary" do
       it "is one file for a statement whose TEMP trigger stays in its table's file" do
-        list_of_files.call(["CREATE TEMP TRIGGER near AFTER INSERT ON main.t BEGIN INSERT INTO main.u VALUES (new.id); END"], "INSERT INTO t VALUES (1, 2)").should eq(["main"])
+        list_of_files.call(["CREATE TEMP TRIGGER near AFTER INSERT ON main.t BEGIN INSERT INTO u VALUES (new.id); END"], "INSERT INTO t VALUES (1, 2)").should eq(["main"])
       end
     end
     context "just past the boundary" do

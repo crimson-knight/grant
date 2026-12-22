@@ -1,5 +1,6 @@
 require "spec"
 require "file_utils"
+require "json"
 require "../../../../src/grant/sqlite_engine"
 require "../../../../src/grant/sqlite_engine/query"
 require "../../../support/sqlite_engine/reference_library"
@@ -13,6 +14,8 @@ private class FailingFileSystem < Grant::SQLiteEngine::FileSystem
   getter changes = 0_u32
   @first_failure : UInt32? = nil
   @failures_left = 0_u32
+  # The `-wal` files whose sync failed after their frames were written.
+  getter list_of_unsynced_logs = [] of String
 
   # Lets *changes* succeed, then fails the next *failures*.
   def fail_after(changes : UInt32, failures : UInt32) : Nil
@@ -25,6 +28,14 @@ private class FailingFileSystem < Grant::SQLiteEngine::FileSystem
     @first_failure = nil
   end
 
+  # A sync of the file at *path*.
+  def sync(path : String) : Nil
+    change
+  rescue error : File::Error
+    @list_of_unsynced_logs << File.basename(path, ".db-wal") if path.ends_with?("-wal")
+    raise error
+  end
+
   def change : Nil
     first = @first_failure || return
     if @changes >= first && @failures_left > 0
@@ -35,12 +46,12 @@ private class FailingFileSystem < Grant::SQLiteEngine::FileSystem
   end
 
   def open(path : String) : Grant::SQLiteEngine::DatabaseFile
-    FailingFile.new(self, @files.open(path))
+    FailingFile.new(self, @files.open(path), path)
   end
 
   def create_journal(path : String) : Grant::SQLiteEngine::DatabaseFile
     change
-    FailingFile.new(self, @files.create_journal(path))
+    FailingFile.new(self, @files.create_journal(path), path)
   end
 
   def exists?(path : String) : Bool
@@ -58,7 +69,7 @@ private class FailingFileSystem < Grant::SQLiteEngine::FileSystem
 end
 
 private class FailingFile < Grant::SQLiteEngine::DatabaseFile
-  def initialize(@file_system : FailingFileSystem, @file : Grant::SQLiteEngine::DatabaseFile)
+  def initialize(@file_system : FailingFileSystem, @file : Grant::SQLiteEngine::DatabaseFile, @path : String)
   end
 
   def size : Int64
@@ -100,12 +111,12 @@ private class FailingFile < Grant::SQLiteEngine::DatabaseFile
   end
 
   def sync : Nil
-    @file_system.change
+    @file_system.sync(@path)
     @file.sync
   end
 
   def sync(mode : Grant::SQLiteEngine::SyncMode) : Nil
-    @file_system.change
+    @file_system.sync(@path)
     @file.sync(mode)
   end
 end
@@ -116,7 +127,7 @@ private NEW = {"main" => "11", "aux" => "12"}
 # WAL mode or not, with an open transaction that changed both.
 private class TwoFiles
   getter file_system = FailingFileSystem.new
-  getter session : Grant::SQLiteEngine::Query::Session
+  getter database : Grant::SQLite3::Engine::GrantEngine::Database
 
   def initialize(@directory : String, list_in_wal_mode : Array(String), first : String)
     engine = Grant::SQLite3::Engine::GrantEngine.new
@@ -127,9 +138,9 @@ private class TwoFiles
       TwoFileScenarios.run(database, "INSERT INTO t VALUES (10, zeroblob(9000))")
       database.close
     end
-    @session = Grant::SQLiteEngine::Query::Session.new(open("main"))
-    @session.list_of_attached << {"aux", open("aux")}
-    @session.reset_schema
+    @database = Grant::SQLite3::Engine::GrantEngine::Database.new(open("main"))
+    @database.session.list_of_attached << {"aux", open("aux")}
+    @database.session.reset_schema
     run("BEGIN")
     [first, first == "main" ? "aux" : "main"].each { |name| run("UPDATE #{name}.t SET q = #{NEW[name]}, filler = zeroblob(30000)") }
   end
@@ -143,12 +154,9 @@ private class TwoFiles
   end
 
   def run(sql : String) : Array(String)
-    query = @session.prepare(sql)
-    rows = [] of String
-    while query.step
-      rows << query.row.join('|')
-    end
-    rows
+    answer = TwoFileScenarios.run(@database, sql)
+    answer.should start_with("101  ")
+    Array(String).from_json(answer.lchop("101  "))
   end
 
   # What a program that opens copies of the files finds in each, as after a
@@ -167,8 +175,7 @@ private class TwoFiles
   end
 
   def close : Nil
-    @session.close_attached_files
-    @session.database.close
+    @database.close.should eq(0)
   end
 end
 
@@ -202,23 +209,24 @@ describe "SQLite engine: a COMMIT of two files with a fault at each of its write
               with_directory do |directory|
                 files = TwoFiles.new(directory, list_in_wal_mode, first)
                 files.file_system.fail_after(count, failures)
-                message = begin
-                  files.run("COMMIT")
-                  nil
-                rescue error : Grant::SQLiteEngine::SQLError
-                  error.result_code.should eq(10)
-                  error.message.to_s
-                end
+                _, commit = files.database.prepare("COMMIT")
+                code = commit.step
+                message = code == Grant::SQLite3::Engine::DONE_CODE ? nil : files.database.error_message
+                commit.finalize_statement
+                code.should eq(10) if message
                 files.file_system.work_again
                 expected = NEW.to_h do |name, value|
                   kept = message.nil? || message.matches?(/stored the changes to [^)]*\b#{name}\b[^)]* and rolled/)
                   {name, kept ? value : "10"}
                 end
                 where = "after #{count} changes: #{message.inspect}"
-                {where, files.stored}.should eq({where, expected.transform_values { |value| stored_row(value) }})
+                # Frames whose sync failed are in the WAL. No connection reads
+                # them, but a crash at that moment can bring them back, as in C.
+                after_a_crash = expected.map { |name, value| {name, stored_row(files.file_system.list_of_unsynced_logs.includes?(name) ? NEW[name] : value)} }.to_h
+                {where, files.stored}.should eq({where, after_a_crash})
                 if message
                   partial += 1 if message.includes?("stored")
-                  expect_raises(Grant::SQLiteEngine::SQLError, "cannot commit - no transaction is active") { files.run("COMMIT") }
+                  TwoFileScenarios.run(files.database, "COMMIT").should eq("1 cannot commit - no transaction is active []")
                 end
                 {where, NEW.keys.map { |name| files.run("SELECT q FROM #{name}.t") }}.should eq({where, NEW.keys.map { |name| [expected[name]] }})
                 files.run("BEGIN")
