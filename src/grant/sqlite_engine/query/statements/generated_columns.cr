@@ -143,41 +143,105 @@ module Grant::SQLiteEngine::Query
 end
 
 module Grant::SQLiteEngine::Query
-  # What C reports for the generated columns of a table as its CREATE TABLE
-  # is read: an expression that names no column, holds a subquery or calls
-  # a function whose value changes; a table of generated columns only; and
-  # VIRTUAL columns that read each other in a loop.
-  class CheckGeneratedColumnsOfTable
+  # What C reports for the CHECKs and the generated columns of a table as its
+  # CREATE TABLE is read (sqlite3EndTable): an expression that names no
+  # column, holds a subquery or, in a generated column, calls a function
+  # whose value changes; a table of generated columns only; and VIRTUAL
+  # columns that read each other in a loop.
+  class CheckTableDefinition
     ROWID_NAMES = %w[rowid oid _rowid_]
 
-    def initialize(@session : Session, @table : TableInfo)
+    # *after_alter*: the table is read again after ALTER TABLE changed its
+    # text (renameTestSchema). C then takes no name in double quotes for a
+    # string, and no function for an unknown one.
+    def initialize(@session : Session, @table : TableInfo, @after_alter : Bool = false)
       @list_of_expressions = @table.list_of_generated_expressions
     end
 
     # For the table *sql* (a CREATE TABLE) is about to create in *database*.
-    def self.for_new_table(session : Session, sql : String, database : Database) : CheckGeneratedColumnsOfTable
+    # collar: none, a constructor; table_check_differential_spec.cr covers it through CREATE TABLE
+    def self.for_new_table(session : Session, sql : String, database : Database) : CheckTableDefinition
       definition = TableDefinition.parse(sql)
       entry = SchemaEntry.new("table", definition.table_name, definition.table_name, 0_u32, sql)
       new(session, TableInfo.new(entry, definition, [] of IndexLayout, database))
     end
 
     # Raises the error CREATE TABLE ends with, if any.
+    # collar: none, it has no bounds; table_check_differential_spec.cr covers it through CREATE TABLE
     def perform : Nil
-      message = parse_error || loop_error
+      message = error || loop_error
       raise SQLError.new(message) if message
     end
 
-    # sqlite3EndTable: each generated column's expression is resolved
-    # against the table, and sqlite3ErrorMsg keeps the last message.
-    def parse_error : String?
-      return if @list_of_expressions.none?
-      message = nil
+    # The error of the CHECKs and the generated columns, or nil.
+    # collar: none, it has no bounds; table_check_differential_spec.cr covers it through ALTER TABLE
+    def error : String?
+      generated_error(check_error)
+    end
+
+    # The error of the first CHECK, of a column or of the table, that C
+    # refuses, or nil.
+    # collar: none, it has no bounds; table_check_differential_spec.cr covers it through CREATE TABLE
+    def check_error : String?
+      statement = SQL::Parser.parse_schema(@table.entry.sql || return)
+      return unless statement.is_a?(SQL::CreateTable)
+      CheckTableDefinition.checks_of(statement).each do |expression|
+        if message = error_of_check(expression)
+          return message
+        end
+      end
+    end
+
+    # The error of a CHECK over the table with *expression*, or nil.
+    # collar: none, it has no bounds; table_check_differential_spec.cr covers it through ALTER TABLE
+    def error_of_check(expression : SQL::Expression) : String?
+      expression_error(expression, "CHECK constraints")
+    end
+
+    # The expressions of the CHECKs of *statement*, in the order written.
+    # collar: none, it has no bounds; table_check_differential_spec.cr covers it through CREATE TABLE
+    def self.checks_of(statement : SQL::CreateTable) : Array(SQL::Expression)
+      checks = [] of SQL::Expression
+      statement.columns.each { |column| checks.concat(checks_of(column)) }
+      statement.constraints.each do |constraint|
+        checks << constraint.expression if constraint.is_a?(SQL::CheckTableConstraint)
+      end
+      checks
+    end
+
+    # :ditto:
+    # collar: none, it has no bounds; table_check_differential_spec.cr covers it through ALTER TABLE
+    def self.checks_of(column : SQL::ColumnDefinition) : Array(SQL::Expression)
+      column.constraints.compact_map(&.as?(SQL::CheckColumnConstraint)).map(&.expression)
+    end
+
+    # Each generated column's expression is resolved against the table after
+    # the CHECKs, whose error is *message*. sqlite3ErrorMsg keeps the last
+    # message, but once there is one, resolveExprStep stops after the node an
+    # expression starts with.
+    # collar: none, it has no bounds; generated_columns_spec.cr covers it through CREATE TABLE
+    def generated_error(message : String? = nil) : String?
+      return message if @list_of_expressions.none?
       @list_of_expressions.each do |expression|
         next unless expression
-        message = expression_error(expression) || message
+        next if message && !error_at_first_node?(expression)
+        message = expression_error(expression, "generated columns") || message
       end
       return "must have at least one non-generated column" if @list_of_expressions.all?
       message
+    end
+
+    # Whether the first node of *expression* can report an error by itself. C
+    # puts a unary plus before a column's name that stands alone.
+    # collar: none, a yes or no without bounds; table_check_differential_spec.cr covers both
+    private def error_at_first_node?(expression : SQL::Expression) : Bool
+      case expression
+      when SQL::ColumnReference then !expression.table.nil?
+      when SQL::FunctionCall, SQL::Parameter, SQL::ScalarSubquery, SQL::Exists, SQL::InSelect
+        true
+      else
+        false
+      end
     end
 
     # The `SELECT * FROM table` C runs once the table exists: a VIRTUAL
@@ -215,9 +279,14 @@ module Grant::SQLiteEngine::Query
 
     private getter compiler : Compiler { Compiler.new(@session) }
 
-    private def expression_error(expression : SQL::Expression) : String?
-      refuse_prohibited(expression)
-      Compiler.new(@session).columns_read_by(@table, expression)
+    # collar: none, #error_of_check reaches it; table_check_differential_spec.cr covers it there
+    private def expression_error(expression : SQL::Expression, context : String) : String?
+      refuse_prohibited(expression, context)
+      if @after_alter
+        resolve_names(expression)
+      else
+        Compiler.new(@session).columns_read_by(@table, expression)
+      end
       nil
     rescue error : SQLError
       message = error.message
@@ -226,22 +295,46 @@ module Grant::SQLiteEngine::Query
       message
     end
 
-    # resolveExprStep under NC_GenCol, node before operands.
-    private def refuse_prohibited(expression : SQL::Expression) : Nil
+    # The column names of *expression* alone, one by one, so a function only
+    # another connection has does not stop the check.
+    # collar: none, #expression_error reaches it; table_check_differential_spec.cr covers it there
+    private def resolve_names(expression : SQL::Expression) : Nil
+      if expression.is_a?(SQL::ColumnReference)
+        resolver = Compiler.new(@session)
+        resolver.double_quoted_strings = false
+        resolver.columns_read_by(@table, expression)
+      end
+      compiler.children_of(expression).each { |child| resolve_names(child) }
+    end
+
+    # resolveExprStep under NC_IsCheck or NC_GenCol, node before operands. A
+    # CHECK may call a function whose value changes, and read the rowid.
+    # collar: none, #expression_error reaches it; table_check_differential_spec.cr covers it there
+    private def refuse_prohibited(expression : SQL::Expression, context : String) : Nil
       if expression.is_a?(SQL::ScalarSubquery) || expression.is_a?(SQL::Exists) || expression.is_a?(SQL::InSelect)
-        raise SQLError.new("subqueries prohibited in generated columns")
+        raise SQLError.new("subqueries prohibited in #{context}")
+      end
+      raise SQLError.new("parameters prohibited in #{context}") if expression.is_a?(SQL::Parameter)
+      if context == "CHECK constraints"
+        compiler.children_of(expression).each { |child| refuse_prohibited(child, context) }
+        return
       end
       if (expression.is_a?(SQL::FunctionCall) && ExpressionWalk::NONDETERMINISTIC.includes?(expression.name.value.downcase)) ||
          @session.nondeterministic_like?(expression)
         raise SQLError.new("non-deterministic functions prohibited in generated columns")
       end
-      if expression.is_a?(SQL::ColumnReference) && expression.table.nil?
+      if expression.is_a?(SQL::ColumnReference)
+        if expression.table
+          # A name that is no column is reported after this, in its place.
+          Compiler.new(@session).columns_read_by(@table, expression)
+          raise SQLError.new(%(the "." operator prohibited in generated columns))
+        end
         name = expression.column.value
         if ROWID_NAMES.includes?(name.downcase) && @table.column_index(name).nil?
           raise SQLError.new("no such column: #{name}")
         end
       end
-      compiler.children_of(expression).each { |child| refuse_prohibited(child) }
+      compiler.children_of(expression).each { |child| refuse_prohibited(child, context) }
     end
   end
 end

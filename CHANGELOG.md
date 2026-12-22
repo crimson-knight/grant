@@ -30,6 +30,15 @@
   `t.text "email", collation: "NOCASE"`. Before, it was left out, so a table
   made from the dump compared the column by BINARY, and a UNIQUE index on it
   took values that differ only in case. Upgrade note: dump the schema again.
+- #473: On Grant's SQLite engine, CREATE TABLE, `ALTER TABLE ADD COLUMN` and
+  `ALTER TABLE DROP COLUMN` refuse a CHECK that names a column the table does
+  not have, with C SQLite's error. Before, DROP COLUMN could leave a table
+  that C SQLite refuses to open. A file that already holds such a CHECK still
+  opens in Grant, and `ALTER TABLE ADD COLUMN` with the missing name repairs it.
+  As in C, DROP COLUMN first puts a text written in double quotes, such as
+  `CHECK (kind <> "none")`, in single quotes in every table and index.
+  Upgrade note: a migration whose CHECK names a missing column now stops at
+  its CREATE TABLE instead of at the first INSERT.
 
 - #392: On Grant's SQLite engine, a subquery that finds rows through an
   index now sees what its own statement wrote before. Before, an upsert, or
