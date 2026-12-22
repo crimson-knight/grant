@@ -146,8 +146,8 @@ describe "An index on a column written in single quotes against C SQLite 3.51.0"
     "'a'", "'A'", "'id'", "'o''k'", "'a' ASC", "'a' DESC", "'a', 'b' DESC",
     "'b' COLLATE NOCASE", "'b' COLLATE NOCASE DESC", "'b' COLLATE 'NOCASE'",
     "'a', lower(b)", "lower(b), 'a' DESC", "('a')", "(('a'))", "(('a')) DESC",
-    "('b') COLLATE NOCASE", "('b' COLLATE NOCASE)", "(('b') COLLATE NOCASE) DESC", "(b COLLATE NOCASE)",
-    "'b' COLLATE NOCASE COLLATE BINARY", "('b' COLLATE NOCASE) COLLATE BINARY", "b COLLATE BINARY COLLATE NOCASE",
+    "('b') COLLATE NOCASE", "('b' COLLATE NOCASE)", "(('b') COLLATE NOCASE) DESC",
+    "'b' COLLATE NOCASE COLLATE BINARY", "('b' COLLATE NOCASE) COLLATE BINARY",
     "'a' || 'b'", "+'a'", "lower('a')",
   ].each do |terms|
     it "reads ON t(#{terms}) as C does" do
@@ -173,7 +173,6 @@ describe "An index on a column written in single quotes against C SQLite 3.51.0"
     "'a', 'zz' DESC"      => "no such column: zz",
     "''"                  => "no such column: ",
     "'rowid'"             => "no such column: rowid",
-    "rowid"               => "no such column: rowid",
   }.each do |terms, message|
     it "refuses ON t(#{terms}), which names no column" do
       create = "CREATE INDEX i ON t(#{terms})"

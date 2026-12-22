@@ -8,20 +8,18 @@
   rows, store a wrong value and report success, and a subquery in RETURNING
   could give back wrong values.
 
-- #428: Grant's SQLite engine reads `CREATE INDEX i ON users('email')` as an
-  index on the column `email`, as C SQLite does. Before, every entry held the
-  word `email`: a UNIQUE index refused every row after the first, or let
-  duplicates into a file C made, a DELETE from such a file failed with
-  "database disk image is malformed", and `ON users('zz')` with no
-  such column made a file C cannot open; it is now refused with "no such
-  column: zz". `(email COLLATE NOCASE)` in parentheses is read as the column
-  with that collation too, and `ON t(rowid)` is refused, both as in C.
-  Upgrade note: Grant 0.27.0 through 0.32.1 wrote wrong entries for these
-  two forms, `('email')` and `((email COLLATE NOCASE))`, which
-  `add_index :users, "email COLLATE NOCASE"` makes. Run `REINDEX` on such an
-  index before the app uses the new version. Until then a SELECT by that
-  column can miss rows and an UPDATE or DELETE can fail. An index on
-  `email` or `"email"`, as `add_index :users, :email` makes, is right.
+- #428: Grant's SQLite engine reads `CREATE INDEX i ON users('email')`, a
+  column in single quotes, as an index on the column `email`, as C SQLite
+  does. Before, every entry held the word `email`: a UNIQUE index refused
+  every row after the first, or let duplicates into a file C made, and a
+  DELETE from such a file failed with "database disk image is malformed".
+  `ON users('zz')` with no such column made a file C cannot open; it is now
+  refused with "no such column: zz". Upgrade note: run `REINDEX` on an index
+  that Grant 0.27.0 through 0.32.1 wrote with a column in single quotes
+  before the app uses the new version. Until then a SELECT by that column
+  can miss rows and an UPDATE or DELETE can fail. `add_index :users, :email`
+  writes `"email"`, which was always right. Known issue: an index made by
+  `add_index :users, "email COLLATE NOCASE"` still sorts by case (#455).
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free
