@@ -1,0 +1,342 @@
+require "../../../support/sqlite_engine/foreign_key_differential"
+
+# What a statement that fails part way leaves in an open transaction, next
+# to C SQLite (issue #351). A "datatype mismatch" is no constraint, so C
+# undoes the statement's earlier rows only when the statement has a
+# statement journal (isMultiWrite and mayAbort), and keeps them otherwise.
+# Every row of every table is compared after each failed statement, inside
+# the transaction, and the files are compared after COMMIT.
+#
+# `probe` fails without giving the statement a way to abort: its rowid takes
+# integers only, and OR IGNORE keeps the constraint check from being ABORT.
+module StatementJournalScenario
+  PROBE = "CREATE TABLE probe (id INTEGER PRIMARY KEY)"
+  # t's last row makes a trigger that copies v to probe fail.
+  T_ROWS    = ["CREATE TABLE t (id INTEGER PRIMARY KEY, v)", "INSERT INTO t VALUES (1, 10), (2, 20), (3, 'x')"]
+  PARENTS   = ["CREATE TABLE p (id INTEGER PRIMARY KEY, v)", "INSERT INTO p VALUES (1, 10), (2, 20), (3, 30)"]
+  SET_NULL  = "CREATE TABLE c (x INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE SET NULL)"
+  CHILD_ROW = "INSERT INTO c VALUES (3)"
+
+  # Runs *setup*, then *statement* inside a transaction that already holds
+  # a row, then COMMIT.
+  def self.check(description : String, setup : Array(String), statement : String, foreign_keys : Bool = true, compares_counts : Bool = true) : Nil
+    ForeignKeyDifferential.check(description,
+      ["PRAGMA foreign_keys = #{foreign_keys ? "ON" : "OFF"}", "CREATE TABLE kept (a)"] + setup +
+      ["BEGIN", "INSERT INTO kept VALUES (1)", statement, "INSERT INTO kept VALUES (2)", "COMMIT"], compares_counts)
+  end
+
+  # An action or trigger fails on the last of several rows: *body* is the
+  # trigger's program.
+  def self.check_trigger(description : String, body : String, statement : String, event : String = "AFTER UPDATE", setup : Array(String) = [] of String) : Nil
+    check(description, T_ROWS + [PROBE] + setup + ["CREATE TRIGGER r #{event} ON t BEGIN #{body} END"], statement)
+  end
+end
+
+private alias Scenario = StatementJournalScenario
+
+describe "The statement journal of a write, next to C" do
+  describe "ON DELETE SET NULL on an INTEGER PRIMARY KEY child (#351)" do
+    parents = Scenario::PARENTS + [Scenario::SET_NULL, Scenario::CHILD_ROW]
+
+    Scenario.check("undoes a DELETE of every parent", parents, "DELETE FROM p")
+    Scenario.check("undoes a DELETE with a WHERE", parents, "DELETE FROM p WHERE id > 1")
+    Scenario.check("undoes a DELETE of one parent by its key", parents, "DELETE FROM p WHERE id = 3")
+    Scenario.check("undoes a DELETE with RETURNING", parents, "DELETE FROM p RETURNING id")
+
+    ForeignKeyDifferential.check "undoes the DELETE inside a savepoint",
+      ["PRAGMA foreign_keys = ON"] + parents +
+      ["SAVEPOINT s", "UPDATE p SET v = v + 1", "DELETE FROM p", "RELEASE s"]
+    ForeignKeyDifferential.check "undoes the DELETE outside a transaction",
+      ["PRAGMA foreign_keys = ON"] + parents + ["DELETE FROM p", "SELECT count(*) FROM p"]
+
+    Scenario.check("undoes the DELETE when the key is deferred",
+      Scenario::PARENTS + ["CREATE TABLE c (x INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED)", Scenario::CHILD_ROW],
+      "DELETE FROM p")
+    ForeignKeyDifferential.check "undoes the DELETE under PRAGMA defer_foreign_keys",
+      ["PRAGMA foreign_keys = ON"] + parents + ["BEGIN", "PRAGMA defer_foreign_keys = ON", "DELETE FROM p", "COMMIT"]
+
+    Scenario.check("undoes the rows a CASCADE sibling deleted",
+      parents + ["CREATE TABLE d (y REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO d VALUES (1), (2), (3)"], "DELETE FROM p")
+    Scenario.check("undoes the DELETE when the action is two levels down",
+      Scenario::PARENTS + ["CREATE TABLE m (k INTEGER PRIMARY KEY, y REFERENCES p(id) ON DELETE CASCADE)",
+                           "CREATE TABLE c (x INTEGER PRIMARY KEY REFERENCES m(k) ON DELETE SET NULL)",
+                           "INSERT INTO m VALUES (7, 1), (8, 2), (9, 3)", "INSERT INTO c VALUES (9)"],
+      "DELETE FROM p")
+    Scenario.check("undoes an UPDATE through ON UPDATE SET NULL",
+      Scenario::PARENTS + ["CREATE TABLE c (x INTEGER PRIMARY KEY REFERENCES p(id) ON UPDATE SET NULL)", Scenario::CHILD_ROW],
+      "UPDATE p SET id = id + 10")
+    Scenario.check("undoes a DELETE through ON DELETE SET DEFAULT",
+      Scenario::PARENTS + ["CREATE TABLE c (x INTEGER DEFAULT 'none' PRIMARY KEY REFERENCES p(id) ON DELETE SET DEFAULT)", Scenario::CHILD_ROW],
+      "DELETE FROM p")
+    Scenario.check("undoes an UPDATE OR IGNORE of the parent key",
+      Scenario::PARENTS + ["CREATE TABLE c (x INTEGER PRIMARY KEY REFERENCES p(id) ON UPDATE SET NULL)", Scenario::CHILD_ROW],
+      "UPDATE OR IGNORE p SET id = id + 10")
+    Scenario.check("undoes a REPLACE whose delete runs the action",
+      parents, "INSERT OR REPLACE INTO p SELECT id + 1, v FROM p WHERE id < 3 ORDER BY id")
+    Scenario.check("undoes a DELETE whose child is a WITHOUT ROWID table",
+      Scenario::PARENTS + ["CREATE TABLE c (x INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE SET NULL) WITHOUT ROWID", Scenario::CHILD_ROW],
+      "DELETE FROM p")
+  end
+
+  describe "an action whose program cannot abort" do
+    # The rows and errors, without changes() and total_changes(): the engine
+    # counts an action's row before the action's step ends (issue #376).
+    cascade = Scenario::PARENTS + [Scenario::PROBE, "CREATE TABLE c (y REFERENCES p(id) ON DELETE CASCADE, v)",
+                                   "INSERT INTO c VALUES (1, 1), (2, 2), (3, 'x')"]
+
+    Scenario.check("keeps the earlier rows of a cascade that fires an OR IGNORE trigger",
+      cascade + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT OR IGNORE INTO probe VALUES (old.v); END"], "DELETE FROM p", compares_counts: false)
+    Scenario.check("undoes a cascade that fires a trigger with an ABORT check",
+      cascade + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT INTO probe VALUES (old.v); END"], "DELETE FROM p", compares_counts: false)
+    {"ABORT", "FAIL", "ROLLBACK"}.each do |action|
+      Scenario.check("follows C when the cascade's trigger names RAISE(#{action})",
+        cascade + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN SELECT RAISE(#{action}, 'never') WHERE old.y = 99; INSERT OR IGNORE INTO probe VALUES (old.v); END"],
+        "DELETE FROM p", compares_counts: false)
+      Scenario.check("follows C when the cascade's trigger raises #{action}",
+        cascade + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN SELECT RAISE(#{action}, 'stop') WHERE old.y = 2; END"], "DELETE FROM p", compares_counts: false)
+    end
+    Scenario.check("follows C when the cascade's trigger raises IGNORE",
+      cascade + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN SELECT RAISE(IGNORE) WHERE old.y = 2; INSERT OR IGNORE INTO probe VALUES (old.v); END"],
+      "DELETE FROM p", compares_counts: false)
+    Scenario.check("undoes a SET NULL that fires a trigger, coded with ABORT whatever its step says",
+      Scenario::PARENTS + [Scenario::PROBE, "CREATE TABLE c (y REFERENCES p(id) ON DELETE SET NULL, v)", "INSERT INTO c VALUES (1, 1), (3, 'x')",
+                           "CREATE TRIGGER r AFTER UPDATE ON c BEGIN INSERT OR IGNORE INTO probe VALUES (old.v); END"],
+      "DELETE FROM p", compares_counts: false)
+    Scenario.check("undoes a DELETE with ON DELETE RESTRICT on another key",
+      cascade + ["CREATE TABLE e (y REFERENCES p(id) ON DELETE RESTRICT)",
+                 "CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT OR IGNORE INTO probe VALUES (old.v); END"],
+      "DELETE FROM p", compares_counts: false)
+    ForeignKeyDifferential.check "follows C when a deferred RESTRICT codes no program",
+      ["PRAGMA foreign_keys = ON"] + cascade +
+      ["CREATE TABLE e (y REFERENCES p(id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
+       "CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT OR IGNORE INTO probe VALUES (old.v); END",
+       "BEGIN", "DELETE FROM p", "PRAGMA defer_foreign_keys = ON", "DELETE FROM p", "COMMIT"],
+      compares_counts: false
+  end
+
+  describe "a trigger" do
+    Scenario.check_trigger("keeps earlier rows when no program can abort", "INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE t SET v = v")
+    Scenario.check_trigger("undoes them when a step's check is ABORT", "INSERT INTO probe VALUES (new.v);", "UPDATE t SET v = v")
+    {"ABORT", "FAIL", "IGNORE", "ROLLBACK", "REPLACE"}.each do |policy|
+      Scenario.check_trigger("gives its steps the statement's OR #{policy}", "INSERT INTO probe VALUES (new.v);", "UPDATE OR #{policy} t SET v = v")
+      Scenario.check_trigger("gives its OR IGNORE step the statement's OR #{policy}", "INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE OR #{policy} t SET v = v")
+      Scenario.check_trigger("gives an INSERT's trigger the statement's OR #{policy}", "INSERT OR IGNORE INTO probe VALUES (new.v);",
+        "INSERT OR #{policy} INTO t (v) SELECT v FROM t ORDER BY id", event: "AFTER INSERT")
+    end
+    Scenario.check_trigger("follows C for a DELETE, whose trigger keeps its step's policy", "INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", event: "BEFORE DELETE")
+    {"ABORT", "FAIL", "ROLLBACK"}.each do |action|
+      Scenario.check_trigger("follows C when it names RAISE(#{action})",
+        "SELECT RAISE(#{action}, 'never') WHERE new.id = 99; INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE t SET v = v")
+      Scenario.check_trigger("follows C when it raises #{action}",
+        "INSERT OR IGNORE INTO probe VALUES (new.id); SELECT RAISE(#{action}, 'stop') WHERE new.id = 2;", "UPDATE t SET v = v")
+    end
+    Scenario.check_trigger("follows C when it raises IGNORE",
+      "SELECT RAISE(IGNORE) WHERE new.id = 2; INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE t SET v = v")
+
+    nested = ["CREATE TABLE u (v)"]
+    Scenario.check_trigger("keeps earlier rows when a nested trigger cannot abort", "INSERT INTO u VALUES (new.v);", "UPDATE t SET v = v",
+      setup: nested + ["CREATE TRIGGER n AFTER INSERT ON u BEGIN INSERT OR IGNORE INTO probe VALUES (new.v); END"])
+    Scenario.check_trigger("undoes them when only a nested trigger can abort", "INSERT INTO u VALUES (new.v);", "UPDATE t SET v = v",
+      setup: nested + ["CREATE TRIGGER n AFTER INSERT ON u BEGIN INSERT INTO probe VALUES (new.v); END"])
+    Scenario.check_trigger("gives a nested trigger the policy its step gives", "INSERT OR IGNORE INTO u VALUES (new.v);", "UPDATE t SET v = v",
+      setup: nested + ["CREATE TRIGGER n AFTER INSERT ON u BEGIN INSERT INTO probe VALUES (new.v); END"])
+    Scenario.check_trigger("undoes them when a nested trigger names RAISE(ABORT)", "INSERT INTO u VALUES (new.v);", "UPDATE t SET v = v",
+      setup: nested + ["CREATE TRIGGER n AFTER INSERT ON u BEGIN SELECT RAISE(ABORT, 'never') WHERE new.v = 99; INSERT OR IGNORE INTO probe VALUES (new.v); END"])
+    Scenario.check_trigger("reaches a foreign key action from its step", "DELETE FROM p WHERE id = new.id;", "UPDATE t SET v = v",
+      setup: Scenario::PARENTS + [Scenario::SET_NULL, Scenario::CHILD_ROW])
+
+    Scenario.check_trigger("ignores a trigger of another column", "SELECT 1;", "UPDATE t SET id = id",
+      setup: ["CREATE TRIGGER other AFTER UPDATE OF v ON t BEGIN SELECT RAISE(ABORT, 'x') WHERE 0; END",
+              "CREATE TRIGGER fails AFTER UPDATE OF id ON t BEGIN INSERT OR IGNORE INTO probe VALUES (new.v); END"])
+    ForeignKeyDifferential.check "stops at the trigger depth limit as C does",
+      ["PRAGMA recursive_triggers = ON", "CREATE TABLE t (v)", "CREATE TABLE s (v)", "INSERT INTO s VALUES (2000), (1), (1)",
+       "CREATE TRIGGER r AFTER INSERT ON t WHEN new.v < 1500 BEGIN INSERT INTO t VALUES (new.v + 1); END",
+       "BEGIN", "INSERT INTO t SELECT v FROM s ORDER BY rowid", "SELECT count(*) FROM t", "COMMIT"]
+  end
+
+  describe "a function call" do
+    {"count of rows"        => "(SELECT count(*) FROM u)",
+     "a scalar function"    => "abs(1)",
+     "min of two values"    => "min(1, 2)",
+     "min of one value"     => "(SELECT min(v) FROM u)",
+     "an inline function"   => "coalesce(NULL, 1)",
+     "iif"                  => "iif(1, 2, 3)",
+     "a function in iif"    => "iif(1, abs(2), 3)",
+     "LIKE"                 => "'a' LIKE 'b'",
+     "CURRENT_TIMESTAMP"    => "CURRENT_TIMESTAMP IS NULL",
+     "a word in a string"   => "'abs(1)'",
+     "a view's function"    => "(SELECT a FROM w)",
+     "a view without one"   => "(SELECT a FROM w0)",
+     "a WITH table's"       => "(WITH q AS (SELECT abs(1) AS a) SELECT a FROM q)",
+     "a virtual column's"   => "(SELECT g FROM g)",
+     "a plain column there" => "(SELECT a FROM g)",
+    }.each do |name, value|
+      Scenario.check_trigger("follows C for #{name}", "UPDATE u SET v = #{value}; INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE t SET v = v",
+        setup: ["CREATE TABLE u (v)", "INSERT INTO u VALUES (1)", "CREATE VIEW w AS SELECT abs(1) AS a", "CREATE VIEW w0 AS SELECT 1 AS a",
+                "CREATE TABLE g (a, g AS (abs(a)))", "INSERT INTO g VALUES (1)"])
+    end
+    Scenario.check_trigger("counts one in WHEN", "INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE t SET v = v",
+      setup: ["CREATE TRIGGER w AFTER UPDATE ON t WHEN abs(new.id) = 99 BEGIN SELECT 1; END"])
+    {"CREATE INDEX i ON u (abs(v))"                                => "an index expression",
+     "CREATE INDEX i ON u (v) WHERE abs(v) > 0"                    => "a partial index",
+     "CREATE INDEX i ON u (v) WHERE v > 0"                         => "a partial index without one",
+     "CREATE TABLE u2 (v, CHECK (v IS NOT 99))"                    => "a CHECK on another table",
+     "CREATE TRIGGER o AFTER DELETE ON u BEGIN SELECT abs(1); END" => "a trigger of another event",
+    }.each do |object, name|
+      Scenario.check_trigger("follows C for #{name}", "INSERT OR IGNORE INTO u VALUES (new.id); INSERT OR IGNORE INTO probe VALUES (new.v);",
+        "UPDATE t SET v = v", setup: ["CREATE TABLE u (v)", object])
+    end
+  end
+
+  describe "a constraint of the statement's own table" do
+    {"NOT NULL ON CONFLICT IGNORE"  => "v NOT NULL ON CONFLICT IGNORE",
+     "NOT NULL ON CONFLICT FAIL"    => "v NOT NULL ON CONFLICT FAIL",
+     "NOT NULL"                     => "v NOT NULL",
+     "NOT NULL ON CONFLICT REPLACE" => "v NOT NULL ON CONFLICT REPLACE DEFAULT 5",
+     "CHECK"                        => "v CHECK (v IS NOT 99)",
+     "UNIQUE"                       => "v UNIQUE",
+     "UNIQUE ON CONFLICT IGNORE"    => "v UNIQUE ON CONFLICT IGNORE",
+     "UNIQUE ON CONFLICT REPLACE"   => "v UNIQUE ON CONFLICT REPLACE",
+     "no constraint"                => "v",
+    }.each do |name, column|
+      setup = [Scenario::PROBE, "CREATE TABLE t (id INTEGER PRIMARY KEY, #{column}, w)", "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 'x', 3)"]
+      Scenario.check("follows C for an UPDATE of a column with #{name}",
+        setup + ["CREATE TRIGGER r AFTER UPDATE ON t BEGIN INSERT OR IGNORE INTO probe VALUES (new.v); END"], "UPDATE t SET v = v")
+      Scenario.check("follows C for an UPDATE beside a column with #{name}",
+        setup + ["CREATE TRIGGER r AFTER UPDATE ON t BEGIN INSERT OR IGNORE INTO probe VALUES (new.v); END"], "UPDATE t SET w = w")
+      Scenario.check("follows C for an INSERT into a table with #{name}",
+        setup + ["CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT OR IGNORE INTO probe VALUES (new.w); END"],
+        "INSERT INTO t (v, w) VALUES (100, 100), (200, 200), (300, 'x')")
+    end
+    {"DO NOTHING"                    => "ON CONFLICT DO NOTHING",
+     "a targeted DO NOTHING"         => "ON CONFLICT (id) DO NOTHING",
+     "DO UPDATE"                     => "ON CONFLICT (id) DO UPDATE SET w = excluded.w",
+     "DO UPDATE of a checked column" => "ON CONFLICT (id) DO UPDATE SET k = excluded.w",
+     "DO UPDATE with a function"     => "ON CONFLICT (id) DO UPDATE SET w = abs(1)",
+    }.each do |name, clause|
+      Scenario.check("follows C for an upsert with #{name}",
+        [Scenario::PROBE, "CREATE TABLE t (id INTEGER PRIMARY KEY, w, k NOT NULL ON CONFLICT IGNORE DEFAULT 0)", "INSERT INTO t VALUES (1, 1, 1)",
+         "CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT OR IGNORE INTO probe VALUES (new.w); END"],
+        "INSERT INTO t (id, w) VALUES (1, 5), (2, 6), (3, 'x') #{clause}")
+    end
+    Scenario.check("undoes an upsert on a WITHOUT ROWID table's second key",
+      [Scenario::PROBE, "CREATE TABLE t (id PRIMARY KEY ON CONFLICT IGNORE, w UNIQUE, k) WITHOUT ROWID",
+       "CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT OR IGNORE INTO probe VALUES (new.k); END"],
+      "INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 3, 'x') ON CONFLICT (w) DO UPDATE SET k = 0")
+  end
+
+  describe "a REPLACE" do
+    # C keeps no row with the DELETE trigger and recursive_triggers on, and
+    # one row without either: the REPLACE's delete makes the statement a
+    # multi-write and its recheck an ABORT.
+    trigger = ["CREATE TABLE log (old_id)", "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.id); END"]
+    {true, false}.each do |recursive|
+      {true, false}.each do |with_trigger|
+        {"CREATE TABLE t (id INTEGER PRIMARY KEY, a)", "CREATE TABLE t (id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE)",
+         "CREATE TABLE t (id INTEGER PRIMARY KEY, a, b)"}.each do |table|
+          name = "recursive_triggers #{recursive ? "on" : "off"}, #{with_trigger ? "a" : "no"} DELETE trigger, #{table[13..]}"
+          columns = table.ends_with?("b)") ? ", 0" : ""
+          setup = ["PRAGMA recursive_triggers = #{recursive ? "ON" : "OFF"}", table] + (with_trigger ? trigger : [] of String)
+          Scenario.check("follows C for INSERT OR REPLACE: #{name}", setup,
+            "INSERT OR REPLACE INTO t SELECT 1, 1#{columns} UNION ALL SELECT 'x', 2#{columns}")
+          Scenario.check("follows C for UPDATE OR REPLACE: #{name}",
+            setup + ["INSERT INTO t VALUES (1, 1#{columns}), (2, 'x'#{columns})"], "UPDATE OR REPLACE t SET id = a")
+        end
+      end
+    end
+    Scenario.check("undoes a REPLACE into a table a key references", Scenario::PARENTS + ["CREATE TABLE c (y REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO c VALUES (1)"],
+      "INSERT OR REPLACE INTO p SELECT 1, 1 UNION ALL SELECT 'x', 2")
+    Scenario.check("follows C with foreign keys off", Scenario::PARENTS + ["CREATE TABLE c (y REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO c VALUES (1)"],
+      "INSERT OR REPLACE INTO p SELECT 1, 1 UNION ALL SELECT 'x', 2", foreign_keys: false)
+  end
+
+  describe "a view" do
+    view = Scenario::T_ROWS + [Scenario::PROBE, "CREATE VIEW w AS SELECT id, v FROM t"]
+    {"INSERT INTO w SELECT id, v FROM t ORDER BY id" => {"INSERT", "new"},
+     "UPDATE w SET v = v"                            => {"UPDATE", "new"},
+     "UPDATE OR ABORT w SET v = v"                   => {"UPDATE", "new"},
+     "DELETE FROM w"                                 => {"DELETE", "old"},
+    }.each do |statement, (event, row)|
+      {"OR IGNORE ", ""}.each do |policy|
+        Scenario.check("follows C for #{statement} through INSERT #{policy}INTO",
+          view + ["CREATE TRIGGER r INSTEAD OF #{event} ON w BEGIN INSERT #{policy}INTO probe VALUES (#{row}.v); END"], statement)
+      end
+    end
+  end
+
+  # The recheck after a REPLACE delete that fires triggers is ABORT, so even
+  # one row has a journal: the row the REPLACE deleted comes back.
+  describe "a one-row REPLACE whose delete trigger calls a function that fails" do
+    {"a rowid key" => "", "a WITHOUT ROWID key" => " WITHOUT ROWID"}.each do |kind, suffix|
+      {
+        "INSERT OR REPLACE"                          => {"", "INSERT OR REPLACE INTO t VALUES (1, 'new')"},
+        "UPDATE OR REPLACE"                          => {"", "UPDATE OR REPLACE t SET id = 1 WHERE id = 2"},
+        "INSERT with a declared ON CONFLICT REPLACE" => {" ON CONFLICT REPLACE", "INSERT INTO t VALUES (1, 'new')"},
+        "UPDATE with a declared ON CONFLICT REPLACE" => {" ON CONFLICT REPLACE", "UPDATE t SET id = 1 WHERE id = 2"},
+      }.each do |write, (clause, statement)|
+        {"ON" => "keeps the old row", "OFF" => "replaces it, firing nothing"}.each do |setting, outcome|
+          Scenario.check("#{outcome} for #{write} on #{kind}, recursive_triggers #{setting}",
+            ["PRAGMA recursive_triggers = #{setting}", "CREATE TABLE t (id INTEGER PRIMARY KEY#{clause}, v)#{suffix}",
+             "CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT abs(-9223372036854775808); END",
+             "INSERT INTO t VALUES (1, 'old'), (2, 'two')"], statement)
+        end
+      end
+    end
+  end
+
+  # sqlite3GenerateRowDelete loads the OLD columns its triggers and foreign
+  # keys read (sqlite3TriggerColmask, sqlite3FkOldmask). Loading a virtual
+  # column computes it, and a function in it can abort.
+  describe "the OLD columns a DELETE loads, with a function in a virtual column" do
+    table = "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)))"
+    rows = "INSERT INTO t (a, b) VALUES (1, 1), (2, 2), (3, 'x')"
+    trigger = "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT OR IGNORE INTO probe VALUES (old.b); END"
+    computed = [Scenario::PROBE, table, rows]
+
+    Scenario.check("undoes a DELETE with RETURNING, which loads every column", computed + [trigger], "DELETE FROM t RETURNING a")
+    Scenario.check("keeps the rows of a DELETE whose trigger reads another column", computed + [trigger], "DELETE FROM t")
+    Scenario.check("undoes a DELETE whose trigger reads the virtual column",
+      computed + ["CREATE TRIGGER d AFTER DELETE ON t WHEN old.g > 0 BEGIN INSERT OR IGNORE INTO probe VALUES (old.b); END"], "DELETE FROM t")
+
+    own_table = "CREATE TRIGGER d AFTER DELETE ON t BEGIN DELETE FROM t WHERE a = old.a + 100; INSERT OR IGNORE INTO probe VALUES (old.b); END"
+    Scenario.check("undoes a DELETE whose trigger deletes from its own table", computed + [own_table], "DELETE FROM t")
+    Scenario.check("undoes a parent's DELETE that cascades to such a table",
+      Scenario::PARENTS + [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, b, y REFERENCES p(id) ON DELETE CASCADE, g AS (abs(a)))",
+                           "INSERT INTO t (a, b, y) VALUES (1, 1, 1), (2, 2, 2), (3, 'x', 3)", own_table],
+      "DELETE FROM p", compares_counts: false)
+
+    # A mask has 32 bits: a trigger that reads column 32 loads every column.
+    {31 => "keeps the rows of", 32 => "undoes"}.each do |position, outcome|
+      filler = (2...position).map { |number| "c#{number}" }.join(", ")
+      Scenario.check("#{outcome} a DELETE whose trigger reads the column at position #{position}",
+        [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, g AS (abs(a)), #{filler}, b)", rows, trigger], "DELETE FROM t")
+    end
+
+    {"ON" => "undoes", "OFF" => "keeps the rows of"}.each do |setting, outcome|
+      Scenario.check("#{outcome} a DELETE when the virtual column is a child key, foreign_keys #{setting}",
+        ["CREATE TABLE p (id INTEGER PRIMARY KEY)", "INSERT INTO p VALUES (1), (2), (3)", Scenario::PROBE,
+         "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)) REFERENCES p)", rows, trigger],
+        "DELETE FROM t", foreign_keys: setting == "ON")
+    end
+    Scenario.check("undoes a DELETE whose unique parent key is past column 31",
+      [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)), #{(3...32).map { |number| "c#{number}" }.join(", ")}, k UNIQUE)", rows,
+       "CREATE TABLE c (y REFERENCES t(k) ON DELETE CASCADE)", trigger], "DELETE FROM t")
+  end
+
+  describe "a call C codes without mayAbort" do
+    {
+      "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",
+      "json_group_object" => "SELECT json_group_object(old.id, old.v)", "jsonb_group_object" => "SELECT jsonb_group_object(old.id, old.v)",
+      "string_agg" => "SELECT string_agg(old.v, ',')", "a function in the columns of EXISTS" => "SELECT EXISTS (SELECT abs(old.id))",
+    }.each do |name, query|
+      Scenario.check_trigger("keeps the earlier rows with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE")
+    end
+    {
+      "a function inside an aggregate"           => "SELECT json_group_array(abs(old.id))",
+      "a function in the WHERE of EXISTS"        => "SELECT EXISTS (SELECT 1 WHERE abs(old.id) > 0)",
+      "a function inside an aggregate of EXISTS" => "SELECT EXISTS (SELECT count(abs(old.id)))",
+    }.each do |name, query|
+      Scenario.check_trigger("undoes the statement with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE")
+    end
+  end
+end

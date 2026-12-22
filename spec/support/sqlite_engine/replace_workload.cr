@@ -24,9 +24,7 @@ class ReplaceWorkload
   # the WITHOUT ROWID tables have a PRIMARY KEY of two columns.
   #
   # In a third of them t has expressions that fail for the text `{bad`, in an
-  # index, a partial index's WHERE or a CHECK, and some writes of one row give
-  # it. A write of several rows does not: C undoes the rows before the failing
-  # one, and the engine's `StatementJournal` leaves index expressions out.
+  # index, a partial index's WHERE or a CHECK, and some writes give it.
   def self.focused(seed : UInt64) : Array(String)
     new(Random::PCG32.new(seed)).focused
   end
@@ -182,7 +180,7 @@ class ReplaceWorkload
     # C reads a WITHOUT ROWID table without a WHERE in the order of the index it
     # scans, and the engine in key order (#369).
     every_row = @without_rowid ? " WHERE id IN (1, 2, 3, 4)" : ""
-    where = fails ? " WHERE id = #{favorite_row}" : [every_row, " WHERE id = #{favorite_row}", " WHERE id = #{favorite_row}", " WHERE id IN (#{@favorite}, #{other_row})"].sample(@random)
+    where = [every_row, " WHERE id = #{favorite_row}", " WHERE id = #{favorite_row}", " WHERE id IN (#{@favorite}, #{other_row})"].sample(@random)
     case @random.rand(8)
     when 0, 1, 2 then "UPDATE OR REPLACE t SET #{set}#{where}"
     when 3, 4, 5 then "UPDATE t SET #{set}#{where}"

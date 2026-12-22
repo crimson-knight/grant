@@ -72,7 +72,7 @@ module Grant::SQLiteEngine::Query
         @source = compiled
         # One VALUES row is copied into the table row before anything is
         # written, so its values can be evaluated into one reused array.
-        compiled.producer.lend_rows if single_values_row?
+        compiled.producer.lend_rows unless StatementJournal.several_rows?(@statement)
       end
       @upsert = UpsertPlan.compile(@table, @statement.upserts, @target_name)
       if (upsert = @upsert) && (scope = @session.trigger_scope)
@@ -97,9 +97,8 @@ module Grant::SQLiteEngine::Query
     end
 
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
-      multi_write = @table.has_triggers_for?(@session, SQL::TriggerEvent::Insert) ||
-                    StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
-                      !(@source.nil? || single_values_row?))[0]
+      # A trigger's statement never counts as the single row C checks at once.
+      multi_write = !@session.trigger_compilation.nil? || insert_choices[0]
       preparation.insert(@table, multi_write, list_of_conflict_programs)
     end
 
@@ -138,16 +137,7 @@ module Grant::SQLiteEngine::Query
         # A single-row INSERT (no SELECT, one VALUES row, no RETURNING
         # trigger, no REPLACE that deletes rows) raises an immediate foreign
         # key at once (fkLookupParent's !isMultiWrite case).
-        multi, journal, _ = journal_choices(@session.foreign_keys?) do
-          if @table.has_triggers_for?(@session, SQL::TriggerEvent::Insert)
-            # A trigger makes the INSERT a multi-write whose program may abort.
-            {true, true, false}
-          else
-            several = StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
-              !(@source.nil? || single_values_row?))
-            {several[0], several[1], false}
-          end
-        end
+        multi, journal, _ = insert_choices
         run.single_row = !multi
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
@@ -158,6 +148,15 @@ module Grant::SQLiteEngine::Query
         write_returning_rows(run, list_of_parameters)
       end
       returned
+    end
+
+    # Whether the INSERT is a multi-write, and its statement journal.
+    private def insert_choices : Tuple(Bool, Bool, Bool)
+      journal_choices(@session) do
+        multi, journal = StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
+          StatementJournal.several_rows?(@statement))
+        {multi, journal, false}
+      end
     end
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
@@ -227,15 +226,6 @@ module Grant::SQLiteEngine::Query
 
     private def give_back_row_buffer(row : Array(Value)) : Nil
       @row_buffer = row
-    end
-
-    # A one-row VALUES without a compound: C inserts it without a
-    # statement journal (no isMultiWrite).
-    private def single_values_row? : Bool
-      source = @statement.source
-      return false unless source
-      source.cores.size == 1 && (core = source.cores[0]).is_a?(SQL::ValuesClause) && core.rows.size == 1 &&
-        @statement.with_clause.nil? && source.with_clause.nil?
     end
 
     # The source rows, read in full before the first write so a SELECT

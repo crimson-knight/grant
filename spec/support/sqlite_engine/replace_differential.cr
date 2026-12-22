@@ -45,11 +45,12 @@ module ReplaceDifferential
     # An index expression failed after a REPLACE's delete, in a statement
     # without a statement journal: C lost the row, the engine kept it (#382).
     CLostAReplacedRow
-    # Both refused the statement and kept its rows. C met a constraint in a
-    # trigger of the replaced row first; the engine computes the keys before
-    # that delete, because it has no statement journal here where C has one:
-    # it leaves the functions of index expressions out of mayAbort (#351).
-    EngineComputedAKeyFirst
+    # RAISE(IGNORE) ended a foreign key action early in the engine (#375):
+    # t holds the same rows, and changes() or another table differs.
+    EngineEndedAnActionEarly
+    # The engine refused a row whose missing parent C overlooks after ON
+    # DELETE SET NULL work; C's own foreign_key_check reports it.
+    CKeptAnOrphan
     # A FAIL outside a transaction left a deferred violation, which C undoes
     # and the engine commits (#381).
     EngineCommittedADeferredViolation
@@ -182,11 +183,12 @@ module ReplaceDifferential
   private def self.named_difference(pair : SQLiteWriteOracle::Pair, sql : String, c_error : String?, engine_error : String?,
                                     in_transaction : Bool, rows_before : Array(String)) : Named?
     unique = "UNIQUE constraint failed: "
-    if in_transaction && c_error && c_error == engine_error && !c_error.includes?("constraint")
+    if c_error.nil? && engine_error.nil?
+      Named::EngineEndedAnActionEarly if raises_ignore?(pair) && pair.session.foreign_keys? && list_of_live_rows(pair) == list_of_live_rows(pair, of_engine: true)
+    elsif c_error.nil? && engine_error == "FOREIGN KEY constraint failed"
+      Named::CKeptAnOrphan if !pair.c_connection.query("PRAGMA foreign_key_check").list_of_rows.empty? && engine_commits_a_sound_file?(pair)
+    elsif in_transaction && c_error && c_error == engine_error && !c_error.includes?("constraint")
       Named::CLostAReplacedRow if c_lost_a_row?(pair, rows_before) && engine_commits_a_sound_file?(pair)
-    elsif in_transaction && c_error.try(&.includes?("constraint failed")) && engine_error == "malformed JSON"
-      rows_kept = list_of_live_rows(pair) == rows_before && list_of_live_rows(pair, of_engine: true) == rows_before
-      Named::EngineComputedAKeyFirst if recheck_runs?(pair) && rows_kept
     elsif c_error == "database disk image is malformed"
       Named::CDamagedAnIndex if c_is_sound?(pair) && engine_commits_a_sound_file?(pair)
     elsif c_error == "FOREIGN KEY constraint failed" && engine_error.try(&.starts_with?(unique))
@@ -195,11 +197,11 @@ module ReplaceDifferential
     elsif c_error.nil? && engine_error.try(&.starts_with?(unique))
       return Named::CSkippedARowItShouldRefuse if c_skipped_the_updated_row?(pair, sql) && engine_commits_a_sound_file?(pair)
       Named::CStoredADuplicate if c_stored_the_refused_key?(pair, sql, engine_error) && engine_commits_a_sound_file?(pair)
-    elsif c_error.try(&.starts_with?(unique)) && engine_error && engine_error != c_error && engine_error.includes?("constraint failed") && sql.starts_with?("UPDATE")
+    elsif c_error && c_error.starts_with?(unique) && engine_error && engine_error != c_error && engine_error.includes?("constraint failed") && updates_t?(pair, sql)
       # The engine goes on past the key C refuses and fails later.
       Named::CRefusedAValidUpdate if !without_rowid?(pair) &&
-                                     (names_a_key_c_does_not_recheck?(pair, sql, engine_error) || engine_passes_the_checks?(pair, sql)) && engine_commits_a_sound_file?(pair)
-    elsif engine_error.nil? && c_error.try(&.starts_with?(unique)) && sql.starts_with?("UPDATE")
+                                     (engine_refuses_a_later_key?(pair, sql, c_error, engine_error) || engine_passes_the_checks?(pair, sql)) && engine_commits_a_sound_file?(pair)
+    elsif engine_error.nil? && c_error.try(&.starts_with?(unique)) && updates_t?(pair, sql)
       return unless !without_rowid?(pair) && engine_commits_a_sound_file?(pair)
       Named::CRefusedAValidUpdate
     elsif !in_transaction && c_error == "FOREIGN KEY constraint failed" && engine_error && engine_error != c_error
@@ -235,10 +237,36 @@ module ReplaceDifferential
     (gone || (row[1] == "=" && changes == [[0_i64] of Value])) && c_is_sound?(pair)
   end
 
-  # Whether *engine_error* names a key C's recheck leaves out: the engine
-  # looks at it after every key C rechecks.
-  private def self.names_a_key_c_does_not_recheck?(pair : SQLiteWriteOracle::Pair, sql : String, engine_error : String) : Bool
-    engine_error.starts_with?("UNIQUE constraint failed: ") && c_leaves_out?(pair, sql, engine_error)
+  # Whether *sql*, or a program it runs, can be an UPDATE of t.
+  private def self.updates_t?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
+    return true if sql.starts_with?("UPDATE") || sql.includes?(" DO UPDATE ")
+    programs = "SELECT 1 FROM sqlite_schema WHERE sql LIKE '%BEGIN%UPDATE t %' OR sql LIKE 'CREATE TABLE t(%REFERENCES t(%'"
+    !pair.c_connection.query(programs).list_of_rows.empty?
+  end
+
+  private def self.raises_ignore?(pair : SQLiteWriteOracle::Pair) : Bool
+    !pair.c_connection.query("SELECT 1 FROM sqlite_schema WHERE sql LIKE '%RAISE(IGNORE)%'").list_of_rows.empty?
+  end
+
+  # Whether the engine refuses a key it looks at after the one C refuses: a
+  # later one of the recheck's order, or one C's recheck leaves out. C's key
+  # resolves to REPLACE, so only its recheck can refuse it, and the engine
+  # passed it.
+  private def self.engine_refuses_a_later_key?(pair : SQLiteWriteOracle::Pair, sql : String, c_error : String, engine_error : String) : Bool
+    return false unless engine_error.starts_with?("UNIQUE constraint failed: ") && !c_leaves_out?(pair, sql, c_error)
+    return true if c_leaves_out?(pair, sql, engine_error)
+    c_position = position_in_check_order(pair, c_error)
+    engine_position = position_in_check_order(pair, engine_error)
+    !c_position.nil? && !engine_position.nil? && engine_position > c_position
+  end
+
+  private def self.position_in_check_order(pair : SQLiteWriteOracle::Pair, error : String) : Int32?
+    pair.session.write_table("t").try(&.list_of_rules_in_check_order.index { |rule| !rule.nil? && names_key_of?(error, rule) })
+  end
+
+  private def self.names_key_of?(error : String, rule : Grant::SQLiteEngine::Query::IndexRule) : Bool
+    key = error.lchop("UNIQUE constraint failed: ")
+    rule.unique? && (rule.columns_text == key || "index '#{rule.layout.entry.object_name}'" == key)
   end
 
   # Whether every row of *sql* passes the engine's checks: the statement ends
@@ -302,10 +330,7 @@ module ReplaceDifferential
   # REPLACE, or the UPDATE's SET list does not name it.
   private def self.c_leaves_out?(pair : SQLiteWriteOracle::Pair, sql : String, error : String) : Bool
     table = pair.session.write_table("t") || return false
-    key = error.lchop("UNIQUE constraint failed: ")
-    rule = table.list_of_indexes.find do |candidate|
-      candidate.unique? && (candidate.columns_text == key || "index '#{candidate.layout.entry.object_name}'" == key)
-    end
+    rule = table.list_of_indexes.find { |candidate| names_key_of?(error, candidate) }
     return false unless rule
     set_list = sql.match(/^UPDATE .*? SET (.*?)( WHERE |$)/).try(&.[1])
     named = set_list.nil? || rule.layout.list_of_key_positions.any? do |position|
@@ -326,9 +351,12 @@ module ReplaceDifferential
   end
 
   # Whether C finds no fault in the engine's file, after a COMMIT when the
-  # engine is in a transaction.
+  # engine is in a transaction. A deferred violation refuses that COMMIT, and
+  # then REINDEX looks for the duplicates.
   private def self.engine_commits_a_sound_file?(pair : SQLiteWriteOracle::Pair) : Bool
-    return false if pair.session.in_transaction? && engine_step(pair, "COMMIT").first.outcome.error
+    if pair.session.in_transaction? && (error = engine_step(pair, "COMMIT").first.outcome.error)
+      return error == "FOREIGN KEY constraint failed" && engine_step(pair, "REINDEX").first.outcome.error.nil?
+    end
     c_reads(pair.engine_path).first.first == SOUND
   end
 

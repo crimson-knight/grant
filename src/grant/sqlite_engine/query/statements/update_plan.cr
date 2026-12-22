@@ -226,14 +226,11 @@ module Grant::SQLiteEngine::Query
     # The statement journal and whether rows go in rowid order.
     private def update_choices : Tuple(Bool, Bool, Bool)
       positions = @assignments.list_of_positions
-      journal_choices(@session.foreign_keys?) do
-        if @table.has_triggers_for?(@session, SQL::TriggerEvent::Update)
-          # A trigger makes the UPDATE a two-pass multi-write.
-          {true, false, true}
-        else
-          {StatementJournal.for_update(@session, @table, @statement, @override, positions), false,
-           StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, positions, @targets.scan_index_root)}
-        end
+      journal_choices(@session) do
+        # A trigger makes the UPDATE two-pass.
+        in_rowid_order = @table.has_triggers_for?(@session, SQL::TriggerEvent::Update) ||
+                         StatementJournal.update_in_rowid_order?(@session, @table, @statement, @override, positions, @targets.scan_index_root)
+        {StatementJournal.for_update(@session, @table, @statement, @override, positions), false, in_rowid_order}
       end
     end
 
@@ -396,13 +393,10 @@ module Grant::SQLiteEngine::Query
 
     # The statement journal and whether rows go in rowid order.
     private def delete_choices : Tuple(Bool, Bool, Bool)
-      journal_choices(@session.foreign_keys?) do
-        if @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete)
-          {true, false, true}
-        else
-          {StatementJournal.for_delete(@session, @table, @statement), false,
-           StatementJournal.delete_in_rowid_order?(@session, @table, @statement)}
-        end
+      journal_choices(@session) do
+        in_rowid_order = @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete) ||
+                         StatementJournal.delete_in_rowid_order?(@session, @table, @statement)
+        {StatementJournal.for_delete(@session, @table, @statement), false, in_rowid_order}
       end
     end
 

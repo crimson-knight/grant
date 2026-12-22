@@ -59,7 +59,9 @@ class TriggerDifferential
   # of the scenario is downstream of it.
   @schema_write_by_c : String? = nil
 
-  def initialize(@report : TriggerReport, @work : String)
+  # *compares_counts* off leaves changes(), total_changes() and
+  # last_insert_rowid() out of the comparison.
+  def initialize(@report : TriggerReport, @work : String, @compares_counts : Bool = true)
   end
 
   def run(scenario : TriggerScenario) : Nil
@@ -116,11 +118,28 @@ class TriggerDifferential
     end
     @report.count("C errors") if expected.outcome.error
     @report.count("rows compared", expected.outcome.list_of_rows.size.to_i64)
-    if difference = SQLiteWriteOracle::Pair.difference(expected, actual, ordered?(sql), pair.changes_in_step?, pair.rowid_in_step?)
+    if difference = step_difference(pair, sql, expected, actual)
       record_difference(pair, name, sql, expected, actual, difference)
-      return
+    else
+      record_match(pair, name, sql, expected)
     end
-    record_match(pair, name, sql, expected)
+    compare_open_rows(pair, name, sql.strip) if expected.outcome.error
+  end
+
+  private def step_difference(pair : SQLiteWriteOracle::Pair, sql : String, expected : SQLiteWriteOracle::StepResult,
+                              actual : SQLiteWriteOracle::StepResult) : String?
+    return SQLiteQueryOracle.difference(expected.outcome, actual.outcome, ordered?(sql)) unless @compares_counts
+    SQLiteWriteOracle::Pair.difference(expected, actual, ordered?(sql), pair.changes_in_step?, pair.rowid_in_step?)
+  end
+
+  # What a failed statement leaves in every table, inside an open
+  # transaction too, is what C leaves.
+  private def compare_open_rows(pair : SQLiteWriteOracle::Pair, name : String, sql : String) : Nil
+    return if @schema_write_by_c || !@list_of_skipped_names.empty?
+    @report.count("row comparisons after a failed statement")
+    if difference = pair.open_row_difference
+      report_difference(name, "rows after the failed #{sql}", difference)
+    end
   end
 
   # A statement the engine cannot express: C's result becomes the state
@@ -165,7 +184,7 @@ class TriggerDifferential
       pair.changes_in_step = true if word.in?("INSERT", "REPLACE", "UPDATE", "DELETE", "WITH")
       pair.rowid_in_step = true if word.in?("INSERT", "REPLACE")
     end
-    compare_files(pair, name, sql.strip) if schema_change?(sql) && idle?(pair)
+    compare_files(pair, name, sql.strip) if (schema_change?(sql) || first_word(sql).in?("COMMIT", "END", "RELEASE")) && idle?(pair)
   end
 
   private def idle?(pair : SQLiteWriteOracle::Pair) : Bool

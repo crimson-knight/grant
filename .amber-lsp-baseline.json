@@ -258,7 +258,7 @@
       "library/collared-spec": 6
     },
     "spec/grant/sqlite_engine/text_scan_spec.cr": {
-      "library/collared-spec": 28
+      "library/collared-spec": 22
     },
     "spec/grant/sqlite_engine/unit_spec.cr": {
       "library/collared-spec": 14
@@ -1302,7 +1302,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/schema_alteration.cr": {
-      "library/public-method-has-spec": 7,
+      "library/public-method-has-spec": 6,
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/statements/schema_plan.cr": {
@@ -1315,7 +1315,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/statement_journal.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/statement_plan.cr": {
       "library/public-method-has-spec": 6

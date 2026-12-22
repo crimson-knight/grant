@@ -507,6 +507,28 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
         end
       end
     end
+    # With several rows C has a statement journal, for the functions of the
+    # index expressions too, and undoes the rows before the failing one (#351).
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      {
+        "INSERT OR REPLACE INTO t(id, a, b) VALUES (4, 1, '7'), (5, 2, '{bad')",
+        "INSERT OR REPLACE INTO t(id, a, b) SELECT id + 5, a, CASE id WHEN 3 THEN '{bad' ELSE '7' END FROM t",
+        "INSERT INTO t(id, a, b) VALUES (4, 4, '7'), (5, 5, '{bad')",
+        "INSERT OR IGNORE INTO t(id, a, b) VALUES (4, 4, '7'), (5, 5, '{bad')",
+        "UPDATE OR REPLACE t SET a = a + 1, b = CASE id WHEN 3 THEN '{bad' ELSE '7' END WHERE id IN (1, 3)",
+        "UPDATE OR REPLACE t SET b = CASE id WHEN 3 THEN '{bad' ELSE '7' END WHERE id IN (1, 2, 3)",
+        "UPDATE OR IGNORE t SET b = CASE id WHEN 3 THEN '{bad' ELSE '7' END WHERE id IN (1, 2, 3)",
+      }.each do |statement|
+        {"an index"        => "CREATE INDEX je ON t(#{failing})",
+         "a partial index" => "CREATE INDEX je ON t(a) WHERE #{failing} > 0"}.each do |description, index|
+          ReplaceDifferential.check("in #{description}#{without_rowid} undoes the rows before it: #{statement}", [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b)#{without_rowid}", index,
+            "INSERT INTO t VALUES (1, 1, '1'), (2, 2, '2'), (3, 3, '3')",
+            "BEGIN", statement, "SELECT * FROM t", "COMMIT",
+          ])
+        end
+      end
+    end
     ReplaceDifferential.check("keeps the committed row of an INSERT OR REPLACE without a rowid", [
       "CREATE TABLE t(a UNIQUE, b)", "CREATE INDEX je ON t(b->'$')", "INSERT INTO t VALUES (1, '1')",
       "BEGIN", "INSERT OR REPLACE INTO t VALUES (1, '{bad')", "COMMIT",
@@ -517,6 +539,22 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       "CREATE INDEX je ON t(b->'$')",
       "BEGIN", "UPDATE OR REPLACE t SET a = 1 WHERE id = 2", "COMMIT",
     ])
+  end
+
+  # The rows the statement keeps when the replaced row's trigger fails follow
+  # from its statement journal (#351), whose rule counts this recheck's ABORT.
+  describe "a function that fails in the replaced row's DELETE trigger, in a transaction" do
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      {"INSERT OR REPLACE INTO t VALUES (1, 9)", "INSERT OR REPLACE INTO t VALUES (9, 1)", "UPDATE OR REPLACE t SET a = 1 WHERE id = 2", "UPDATE OR REPLACE t SET id = 1 WHERE id = 2"}.each do |statement|
+        ReplaceDifferential.check("keeps the row#{without_rowid}: #{statement}", [
+          "PRAGMA recursive_triggers = ON",
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)#{without_rowid}",
+          "CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT abs(-9223372036854775808); END",
+          "INSERT INTO t VALUES (1, 1), (2, 2)",
+          "BEGIN", statement, "SELECT * FROM t", "COMMIT",
+        ])
+      end
+    end
   end
 
   # C's pinned cursor refuses a write only while it stands on a row, and the
