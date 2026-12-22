@@ -43,7 +43,7 @@ concurrency:
 env:
   # What a push runs. The scripts of KeyForms: forms, first seed 0, 43848
   # workloads without an old orphan or 131544 in all, 6 jobs.
-  DEFAULT_COMMIT: 3d603cb1b09bdab0391c770162b3ad3b4a879d0a
+  DEFAULT_COMMIT: 9b4bf1fb3a4fd17b1c2a08f014f7f28d1e4f59e7
   DEFAULT_SET: all
   DEFAULT_FIRST_SEED: "0"
   DEFAULT_WORKLOADS: "43848"
