@@ -187,9 +187,15 @@ module SQLiteWriteOracle
     # C's integrity_check failure on the engine's file, or the query that
     # failed while either file was dumped; nil when equal.
     def file_difference : String?
+      file_difference(&.itself)
+    end
+
+    # `file_difference` of what the block makes of each line of both dumps.
+    def file_difference(& : String -> String) : String?
       list = Pair.wal? ? child_engine_dump : Pair.checked_dump(@engine_path)
       return list.first unless list.first == "ok"
-      compare_dumps(Pair.dump(@c_connection), list[1..])
+      expected = Pair.dump(@c_connection).map { |line| yield line }
+      compare_dumps(expected, list[1..].map { |line| yield line })
     rescue error : DumpError
       "dump of C's file: #{error.message}"
     end

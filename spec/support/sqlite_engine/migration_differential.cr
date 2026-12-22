@@ -176,6 +176,8 @@ module MigrationDifferential
   class Replay
     @copy_pending = false
 
+    @started_at : Time = Time.utc
+
     def initialize(@path : String, @name : String, @report : Report, @work : String)
     end
 
@@ -221,7 +223,8 @@ module MigrationDifferential
         pair.rowid_in_step = false
         return
       end
-      expected = normalized(expected, pair, sql)
+      expected = without_clock(normalized(expected, pair, sql))
+      actual = without_clock(actual)
       if found = SQLiteWriteOracle::Pair.difference(expected, actual, ordered?(sql), pair.changes_in_step?, pair.rowid_in_step?)
         difference("#{context}\n  #{sql}\n  #{found}\n  C:      #{outcome_text(expected.outcome)}\n  engine: #{outcome_text(actual.outcome)}")
       else
@@ -264,6 +267,14 @@ module MigrationDifferential
       result.copy_with(outcome: outcome.copy_with(list_of_rows: rows, list_of_column_names: names))
     end
 
+    private def without_clock(result : SQLiteWriteOracle::StepResult) : SQLiteWriteOracle::StepResult
+      now = Time.utc
+      rows = result.outcome.list_of_rows.map do |row|
+        row.map { |value| value.is_a?(String) ? MigrationDifferential.without_clock(value, @started_at, now).as(Value) : value }
+      end
+      result.copy_with(outcome: result.outcome.copy_with(list_of_rows: rows))
+    end
+
     private def ordered?(sql : String) : Bool
       verb = MigrationDifferential.verb(sql)
       return false if verb.in?("UPDATE", "DELETE")
@@ -301,7 +312,7 @@ module MigrationDifferential
       end
       # The files are compared as they stand, before a skipped write's copy.
       return unless idle?(pair)
-      if found = pair.file_difference
+      if found = pair.file_difference { |line| MigrationDifferential.without_clock(line, @started_at, Time.utc) }
         difference("#{context}: files\n  #{found}")
       end
       return unless File::Info.executable?(SHELL)
@@ -310,6 +321,22 @@ module MigrationDifferential
       unless output.to_s.strip == "ok"
         difference("#{context}: #{SHELL} integrity_check of the engine's file\n  #{output.to_s.strip[0, 400]}")
       end
+    end
+  end
+
+  # *text* with each date, or date and time, between *first* and *last* (UTC,
+  # to the second) as "now". A migration that stores CURRENT_TIMESTAMP runs
+  # on C and then on the engine, and the clock may reach the next second, or
+  # the next day, in between: both then stored the right time, and any other
+  # time still differs.
+  def self.without_clock(text : String, first : Time, last : Time) : String
+    text.gsub(/\d{4}-\d\d-\d\d( \d\d:\d\d:\d\d)?/) do |found|
+      in_run = if found.size == 10
+                 first.to_s("%F") <= found <= last.to_s("%F")
+               else
+                 first.to_s("%F %T") <= found <= last.to_s("%F %T")
+               end
+      in_run ? "now" : found
     end
   end
 

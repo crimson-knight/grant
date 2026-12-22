@@ -213,3 +213,28 @@ describe "Grant::SQLiteEngine common migrations" do
     pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on the migration corpus")
   end
 end
+
+describe MigrationDifferential do
+  describe ".without_clock" do
+    first = Time.utc(2026, 12, 22, 23, 59, 59)
+    last = Time.utc(2026, 12, 23, 0, 0, 1)
+
+    it "takes the times of the run for the same, wherever they stand" do
+      MigrationDifferential.without_clock("a|2026-12-23 00:00:00|2026-12-22|2026-12-23", first, last).should eq("a|now|now|now")
+    end
+
+    context "at the boundary: the first and the last second" do
+      it "takes them for the time of the run" do
+        MigrationDifferential.without_clock("2026-12-22 23:59:59 2026-12-23 00:00:01", first, last).should eq("now now")
+      end
+    end
+
+    context "just past the boundary: a second before and a second after" do
+      it "leaves them, so they differ" do
+        text = "2026-12-22 23:59:58 2026-12-23 00:00:02 2026-12-21 2026-12-24"
+        MigrationDifferential.without_clock(text, first, last).should eq(text)
+        MigrationDifferential.without_clock(text, first, last).should_not contain("now")
+      end
+    end
+  end
+end
