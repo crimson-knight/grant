@@ -23,17 +23,23 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 3. Check the copy with the `sqlite3` program. Here the folder is `check`:
 
    ```sh
-   sqlite3 check/app.db "PRAGMA integrity_check; PRAGMA foreign_key_check;"
+   sqlite3 check/app.db "PRAGMA integrity_check(1000000); PRAGMA foreign_key_check;"
    ```
 
+   Keep the number: without it the check stops after 100 lines and can leave out the one that matters.
    Use that program, because Grant's own `PRAGMA integrity_check` misses some of this damage until
    the next release (#384). A clean check does not prove that no row was lost.
-4. If the check printed anything but `ok`, use the tested repair steps in the
-   [release notes](https://github.com/crimson-knight/grant/releases/tag/v0.32.2). Do that before you
-   run `REINDEX`, which can erase the last trace of a lost row.
+4. If the check printed anything but `ok`, use the tested repair steps in
+   [Check and repair a SQLite file](docs/migration/check-and-repair-sqlite-files.md). The
+   [release notes](https://github.com/crimson-knight/grant/releases/tag/v0.32.2) have them too. Do that
+   before you run `REINDEX`, which can erase the last trace of a lost row.
 5. Look for an index written as `ON users('email')`, with the column in single quotes. It needs
    `REINDEX` before the app starts on the new version. Grant's `add_index :users, :email` never
    writes one; your own SQL can.
+   - Until you do, 0.32.2 can miss rows when it searches through that index, without an error. In our
+     test on a file from 0.32.1, a SELECT and an UPDATE by email found no row, a list sorted by email
+     showed the word `email` in every row, and a DELETE failed with "database disk image is
+     malformed".
    - Run `REINDEX` with 0.32.2 or the `sqlite3` program. In 0.27.0 through 0.32.1 it does nothing and
      gives no error.
    - An old index on a column that does not exist, such as `ON users('zz')`, needs `DROP INDEX`. Until
@@ -119,6 +125,44 @@ They are in this release and planned for a later one.
   column of the same name, or the table itself: `SELECT status FROM status` becomes
   `SELECT state FROM state`. After the rename, drop and recreate each view that names the table whose
   column you renamed.
+- **`rename_column` also renames text in single quotes that equals the old column name, without an
+  error (#450).** In a table with a column `email` and `CHECK(channel IN ('email', 'sms'))`,
+  `rename_column(:t, :email, :mail)` turns the CHECK into `channel IN ("mail", 'sms')`, which refuses
+  `'email'`. The same happens in defaults in parentheses, generated columns, views, and partial and
+  expression indexes. With the name in a default in parentheses, inserts into the table fail after the
+  rename. This is in 0.27.0 through this release. Before a rename, look for the column's name in single
+  quotes, here `email`:
+
+  ```sql
+  SELECT name, sql FROM sqlite_schema WHERE sql LIKE '%''email''%';
+  ```
+
+  If the SQL of the table, or of a view or an index that uses it, shows the name that way, postpone
+  the rename until the next release.
+- **Dropping a column that another column's CHECK uses**
+  ([#473](https://github.com/crimson-knight/grant/issues/473)). This is in 0.32.1 and this release. With
+  `b INT CHECK(b > a)`, Grant's own SQLite engine lets you drop `a`: with
+  `ALTER TABLE t DROP COLUMN a`, or with `remove_column` while the table is empty. After that, INSERTs
+  into the table and UPDATEs of its rows fail with `no such column: a`, and the `sqlite3` program cannot
+  open the file. The other rows and tables are still there. To get the table working again, add the
+  column back in Grant with `add_column :t, :a, :integer`. The values that were in `a` are gone unless
+  you have a backup. Before you drop a column, look for its name in the CHECKs of the table's other
+  columns.
+- **`remove_column` on SQLite also drops a CHECK or an index that holds the column's name only as text**
+  ([#475](https://github.com/crimson-knight/grant/issues/475)). This is on both SQLite adapters, and
+  there is no error. In a table with `CONSTRAINT ck CHECK(channel IN ('email', 'sms'))`,
+  `remove_column :t, :email` drops that CHECK, and the table then accepts any `channel`. An index such
+  as `ON t(channel) WHERE channel <> 'email'` goes too. A CHECK written on a column itself stays. To
+  notice it, run this before and after the migration, and compare:
+
+  ```sql
+  SELECT name, sql FROM sqlite_schema WHERE tbl_name = 't';
+  ```
+
+  To put the rules back, first find the rows that were stored without the CHECK, and correct them:
+  `SELECT * FROM t WHERE NOT (channel IN ('email', 'sms'));`. Then add the CHECK in a migration with
+  `add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"`, and run the index's old SQL
+  again with `execute`.
 - **`rename_table` leaves the old name in a constraint, partial index or trigger that names its table
   (#430).** C SQLite then cannot open the file. After `check_constraint("orders.a < orders.b")` or
   `where: "orders.b > 0"`, inserts into the renamed table fail as well. A trigger made with `execute`
@@ -131,6 +175,21 @@ They are in this release and planned for a later one.
   with `execute`: `CREATE UNIQUE INDEX idx_email ON users("email" COLLATE NOCASE)`. Leave an
   existing index as it is. A schema dump and `rename_index` drop the COLLATE of the new one without
   an error (#457), so run your SQL again after either.
+- **If another program made your database with UTF-16 text, open it with Grant only through the adapter
+  on the C library** (`require "grant/adapter/sqlite"`), or after moving the data into a UTF-8 file
+  ([#469](https://github.com/crimson-knight/grant/issues/469)). On Grant's own engine, in 0.32.1 and
+  this release, searches and writes that look rows up by text can miss rows or pick the wrong ones,
+  without an error, and an index on an expression over binary data can be damaged. Files that Grant
+  creates are always UTF-8. To check, run `PRAGMA encoding` in the `sqlite3` program, because Grant's
+  own PRAGMA always answers UTF-8:
+
+  ```sh
+  sqlite3 check/app.db "PRAGMA encoding;"
+  ```
+
+  `UTF-16le` and `UTF-16be` are the affected ones. If you move the data, compare every row: the
+  `sqlite3` program's `.dump` leaves out `PRAGMA user_version`, and changed the number `1e300` in our
+  test.
 
 ### Differences from C SQLite
 
