@@ -28,6 +28,18 @@
   statement that uses only an attached file no longer locks the main one, and a
   file another connection has locked no longer stops statements that do not use
   it.
+- #506: On Grant's SQLite engine, a trigger in an attached file reads that file's
+  tables, as in C. Before, a table name without a schema in its body or its WHEN
+  meant the table of that name in TEMP or main first, or in a file attached
+  earlier. With one file per tenant, such a trigger read another tenant's rows
+  and could store a wrong result, with no error. A trigger in main reads main's
+  table also when a TEMP table has the same name. TEMP triggers search as before.
+  - **What to check:** if you use triggers in attached files and two files have a
+    table of the same name, check what those triggers stored.
+  - A trigger that names a table its own file lacks is refused by C. Grant still
+    runs it when the statement itself fires it. When an upsert's UPDATE, a
+    REPLACE or a foreign key action fires it, the statement now fails and changes
+    nothing. Make it a TEMP trigger, which may name tables of every file.
 - #513: A COMMIT over several files stores all of them or none when one cannot be
   written because of a full disk, an I/O error or a reader that does not finish.
   Before, the main file could be stored without the attached one. With two or
