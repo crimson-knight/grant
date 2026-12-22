@@ -131,6 +131,7 @@ module Grant::SQLiteEngine::Query
       database.pager.secure_delete = @database.pager.secure_delete
       join_one_write(database) if @database.pager.in_write_transaction?
       @list_of_attached << {name, database}
+      note_attached_database(database)
       reset_schema
     end
 

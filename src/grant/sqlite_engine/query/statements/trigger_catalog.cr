@@ -117,7 +117,8 @@ module Grant::SQLiteEngine::Query
 
     # Looks the names up again when a schema cookie moved for another reason
     # than this connection's own change: another connection's change, or a
-    # ROLLBACK of one.
+    # ROLLBACK of one. C notices another connection's change when a statement
+    # uses that file; the engine compares every file, one statement earlier.
     # collar: none, only the statements that change a schema and #table_database_of call it; schema_bound_names_differential_spec.cr covers it through SQL
     def refresh_temp_trigger_tables : Nil
       return unless @temp_trigger_tables
@@ -125,6 +126,13 @@ module Grant::SQLiteEngine::Query
         list_of_databases.any?(&.same?(known)) && cookie_of(known) != cookie
       end
       look_up_temp_trigger_tables if moved
+    end
+
+    # Notes the schema cookie of a *database* just attached, so that another
+    # connection's change to it is noticed. ATTACH moves no trigger.
+    # collar: none, only #attach calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def note_attached_database(database : Database) : Nil
+      @list_of_known_cookies << {database, cookie_of(database)} if @temp_trigger_tables
     end
 
     # Keeps the TEMP triggers on their tables after this connection's own

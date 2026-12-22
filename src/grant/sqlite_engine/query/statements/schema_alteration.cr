@@ -240,15 +240,20 @@ module Grant::SQLiteEngine::Query
     # *old_name* of this database, so that `old_name.column` means it.
     # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def reads_table?(tokens : Array(SourceToken), index : Int32, old_name : String) : Bool
-      ends = ->(token : SourceToken) { token.kind.semicolon? || token.kind.begin? }
-      first = (tokens.rindex(index, &ends) || -1) + 1
-      last = tokens.index(index, &ends) || tokens.size
+      first = (tokens.rindex(index) { |token| ends_statement?(token) } || -1) + 1
+      last = tokens.index(index) { |token| ends_statement?(token) } || tokens.size
       (first...last).any? do |position|
         next false unless tokens[position].same_name?(old_name)
         qualified = position > first + 1 && tokens[position - 1].kind.dot?
         next false if qualified && !names_this_database?(tokens[position - 2])
         source_name?(tokens, position - (qualified ? 3 : 1))
       end
+    end
+
+    # Whether *token* parts two statements of a trigger, or its WHEN from them.
+    # collar: none, only #reads_table? calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def ends_statement?(token : SourceToken) : Bool
+      token.kind.semicolon? || token.kind.begin?
     end
 
     # True when the comma before *index* separates FROM items.

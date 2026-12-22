@@ -267,6 +267,17 @@ describe "SQLite engine: the table a TEMP trigger is on" do
       "ON main.t BEGIN SELECT 1",
     }.each { |body| matches_c "in #{body}", setup + ["CREATE TEMP TRIGGER r AFTER INSERT #{body}; END"] + rename + rows }
 
+    describe "with no other table of that name" do
+      alone = setup.reject(&.includes?("CREATE TABLE main.log")).reject(&.includes?("CREATE TABLE aux.log")) + ["CREATE TABLE aux.o(z)", "INSERT INTO temp.log VALUES (2, 0), (3, 0), (8, 8)"]
+      alone_rows = ["INSERT INTO main.t VALUES (2)", "INSERT INTO aux.t VALUES (3)", "SELECT * FROM temp.log2", "SELECT * FROM main.o"]
+      {"main.t", "aux.t"}.each do |table|
+        {"INSERT INTO log(z) VALUES (new.a)", "UPDATE log SET y = 1 WHERE z = new.a", "DELETE FROM log WHERE z = new.a", "INSERT INTO main.o SELECT z FROM log", "SELECT z FROM log"}.each do |body|
+          matches_c "in #{body} on #{table}", alone + ["CREATE TEMP TRIGGER r AFTER INSERT ON #{table} BEGIN #{body.sub("main.o", "o")}; END"] + rename + alone_rows
+        end
+        matches_c "in a WHEN on #{table}", alone + ["CREATE TEMP TRIGGER r AFTER INSERT ON #{table} WHEN (SELECT max(z) FROM log) = 8 BEGIN INSERT INTO o VALUES (new.a); END"] + rename + alone_rows
+      end
+    end
+
     describe "at the boundary: another table of that name" do
       {
         "ON main.t BEGIN INSERT INTO o SELECT count(log.z) FROM main.log", "ON main.t BEGIN INSERT INTO o SELECT count(main.log.z) FROM main.log", "ON aux.t BEGIN INSERT INTO o SELECT count(z) FROM aux.log", "ON main.t BEGIN INSERT INTO o SELECT count(log.z) FROM o AS log",
@@ -290,6 +301,21 @@ describe "SQLite engine: the table a TEMP trigger is on" do
 
   # C 3.51.0's results, since the comparison above has one connection.
   describe "after a change by another connection" do
+    {"CREATE TABLE y(q)" => "main", "INSERT INTO x VALUES (1)" => "aux"}.each do |change, expected|
+      it "fires on #{expected} after #{change} in a file attached after the trigger" do
+        with_view("CREATE TABLE log(z)") do |session, path|
+          later = "#{path}-later.db"
+          with_session(later) { |other| rows_of(other, "CREATE TABLE x(q)") }
+          {"ATTACH ':memory:' AS aux", "CREATE TABLE aux.t(a)", on.call("t"), "CREATE TABLE main.t(a)", "ATTACH '#{later}' AS later", "SELECT count(*) FROM later.x"}.each { |sql| rows_of(session, sql) }
+          with_session(later) { |other| rows_of(other, change) }
+          {"SELECT count(*) FROM later.x", "INSERT INTO main.t(a) VALUES ('main')", "INSERT INTO aux.t(a) VALUES ('aux')"}.each { |sql| rows_of(session, sql) }
+          rows_of(session, "SELECT * FROM log").should eq([[expected] of Grant::SQLiteEngine::Value])
+        ensure
+          File.delete?(later) if later
+        end
+      end
+    end
+
     {"trigger" => {"CREATE TABLE zz(q)" => ["main"], "INSERT INTO log VALUES ('other')" => ["other", "main"], "DROP TABLE t" => [] of String, "ALTER TABLE t RENAME TO t9" => [] of String},
      "table"   => {"CREATE TABLE zz(q)" => ["temp"], "INSERT INTO log VALUES ('other')" => ["other", "temp"], "DROP TABLE t" => ["temp"], "ALTER TABLE t RENAME TO t9" => ["temp"]}}.each do |first, changes|
       changes.each do |change, expected|
