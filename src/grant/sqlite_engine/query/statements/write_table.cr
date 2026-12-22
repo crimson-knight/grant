@@ -387,6 +387,10 @@ module Grant::SQLiteEngine::Query
       return {nil, expressions} unless statement.is_a?(SQL::CreateIndex)
       statement.columns.each_with_index do |term, position|
         next unless index.list_of_key_positions[position]? == IndexLayout::EXPRESSION
+        if word = index.list_of_words[position]?
+          expressions << SQL::Literal.new(SQL::LiteralKind::String, "'#{word.gsub("'", "''")}'")
+          next
+        end
         expression = term.expression
         expression = expression.operand if expression.is_a?(SQL::Collate)
         expressions << expression

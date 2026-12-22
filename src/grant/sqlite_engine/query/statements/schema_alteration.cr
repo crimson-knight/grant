@@ -208,6 +208,7 @@ module Grant::SQLiteEngine::Query
 
     # C reports a missing column by its token as written, quotes and all
     # (%T), inside its own double quotes.
+    # collar: none, #perform reaches it; index_readings_spec.cr covers it through RENAME COLUMN
     private def rename_column(entry : SchemaEntry, old_name : SQL::Name, new_name : SQL::Name) : Nil
       old_column = old_name.value
       info = @session.table(entry.object_name, @schema_name) || raise SQLError.new("no such table: #{entry.object_name}")
@@ -220,6 +221,7 @@ module Grant::SQLiteEngine::Query
       end
       new_quoted = new_name.text != new_name.value || new_name.text.empty? || new_name.text[0].in?('"', '`', '[', '\'')
       table_name = entry.object_name
+      holding_the_name = indexes_holding_the_name(info, old_column)
       database.rewrite_schema_rows do |record|
         type, name, record_table, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
         next unless type.is_a?(String) && sql.is_a?(String) && record_table.is_a?(String)
@@ -240,6 +242,20 @@ module Grant::SQLiteEngine::Query
       end
       @session.reset_schema
       check_indexes_after("after rename")
+      holding_the_name.each do |name|
+        found = database.index_and_table(name)
+        database.rebuild_index(found[0], @run, renamed_column: true) if found
+      end
+    end
+
+    # The indexes in which an earlier Grant release wrote the column's name in
+    # every entry, for a term in single quotes. The rename changes the term,
+    # so such an index is made anew, as C reads it.
+    # collar: none, a filter without bounds; index_readings_spec.cr covers it through RENAME COLUMN
+    private def indexes_holding_the_name(table : TableInfo, column_name : String) : Array(String)
+      table.list_of_indexes.select do |index|
+        !index.reading.current? && index.list_of_words.any? { |word| word && word.compare(column_name, case_insensitive: true) == 0 }
+      end.map(&.entry.object_name)
     end
 
     # renameTestSchema with double-quoted strings off: every index must

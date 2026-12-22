@@ -44,6 +44,9 @@ module Grant::SQLiteEngine
     def initialize(@pager : Pager, @file_name : String = "")
     end
 
+    # How each index is read: as C reads it, or as an earlier release did.
+    getter index_readings : IndexReadings { IndexReadings.new(self) }
+
     # The database header; nil for an empty (zero-page) database.
     def header : DatabaseHeader?
       @pager.header
@@ -144,6 +147,7 @@ module Grant::SQLiteEngine
     end
 
     def close : Nil
+      @index_readings.try(&.leave)
       @pager.close
     end
 

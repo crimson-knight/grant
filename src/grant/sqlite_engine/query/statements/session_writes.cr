@@ -23,6 +23,11 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # A write statement found an index read otherwise than when it was compiled;
+  # nothing is written yet.
+  class IndexReadingChanged < Error
+  end
+
   class Session
     # PRAGMA foreign_keys (off by default, as C's default build).
     property? foreign_keys = false
@@ -386,6 +391,7 @@ module Grant::SQLiteEngine::Query
     # wait for the write lock and move to the newest snapshot.
     def begin_statement_read(for_transaction : Bool = true) : Nil
       pager = @database.pager
+      note_read_start if @open_statement_reads == 0 && !@holds_transaction_read_lock
       wait_while_busy(handler: pager.busy_handler) { pager.acquire_read_lock }
       @open_statement_reads += 1
       if for_transaction && @in_transaction && !@holds_transaction_read_lock
@@ -412,6 +418,39 @@ module Grant::SQLiteEngine::Query
       return if generation == @seen_generation
       @seen_generation = generation
       reset_schema
+      verify_index_readings
+    end
+
+    # Whether the index of *error* can be used after all: another connection
+    # rebuilt it.
+    # collar: none, a yes or no without bounds; index_readings_spec.cr covers both
+    def settled?(error : MixedIndexEntries) : Bool
+      settled = list_of_databases.all? { |database| !database.schema.list_of_indexes.includes?(error.entry) || database.index_readings.settled?(error) }
+      reset_schema
+      settled
+    end
+
+    private def note_read_start : Nil
+      @database.index_readings.note_read_start
+      each_secondary_database(&.index_readings.note_read_start)
+    end
+
+    private def verify_index_readings(nothing_written : Bool = false) : Nil
+      @database.index_readings.verify(nothing_written)
+      each_secondary_database(&.index_readings.verify(nothing_written))
+    end
+
+    # Before the first change of a write statement, under the write lock:
+    # another connection may have rebuilt an index since the statement was
+    # compiled for the earlier release's order, and an entry that proved that
+    # order may be gone. The statement then compiles again.
+    # collar: none, a yes or no without bounds; index_readings_spec.cr covers both
+    private def check_index_readings(compiled_under : UInt32, autocommit : Bool) : Nil
+      verify_index_readings(nothing_written: autocommit)
+      return if index_reading_epoch == compiled_under
+      rollback_everywhere if autocommit
+      reset_schema
+      raise IndexReadingChanged.new
     end
 
     # BEGIN: opens a transaction. IMMEDIATE and EXCLUSIVE take the write
@@ -519,7 +558,9 @@ module Grant::SQLiteEngine::Query
     def run_write(list_of_parameters : Array(Value), counts_changes : Bool = true, returning : Bool = false, & : WriteRun -> T) : T forall T
       finish_pending_commit
       autocommit = !@in_transaction
+      compiled_under = index_reading_epoch
       begin_write_transaction
+      check_index_readings(compiled_under, autocommit)
       save_positions_of_open_reads
       pager = @database.pager
       depth = open_savepoint_everywhere

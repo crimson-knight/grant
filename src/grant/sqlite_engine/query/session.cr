@@ -6,7 +6,7 @@ module Grant::SQLiteEngine::Query
   # it exists), and the attached ones in attach order (nil with none
   # attached, so the common stamp allocates nothing). Statements and the
   # session's schema cache compare stamps to see a schema change.
-  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?
+  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?, index_readings : UInt32
 
   # A connection to one database for running SQL: the schema as the
   # compiler sees it, the functions the application registered, and the
@@ -185,13 +185,24 @@ module Grant::SQLiteEngine::Query
       @list_of_attached.each { |(_, database)| yield database }
     end
 
-    # The schema cookie of every database, main first: a statement compiled
-    # under other cookies compiles again.
+    # Changes when an index of any database is to be read otherwise than
+    # before.
+    # collar: none, a sum of counters; index_readings_spec.cr covers it through an attached file
+    def index_reading_epoch : UInt32
+      sum = @database.index_readings.epoch
+      each_secondary_database { |database| sum &+= database.index_readings.epoch }
+      sum
+    end
+
+    # The schema cookie of every database, main first: and how
+    # their indexes are read: a statement compiled under another stamp
+    # compiles again.
+    # collar: none, a stamp without bounds; index_readings_spec.cr covers it through prepared statements
     def schema_stamp : SchemaStamp
       main = @database.header.try(&.schema_cookie)
       temp = @temp_database.try(&.header).try(&.schema_cookie)
-      return SchemaStamp.new(main, temp, nil) if @list_of_attached.empty?
-      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) })
+      return SchemaStamp.new(main, temp, nil, @database.index_readings.epoch) if @list_of_attached.empty?
+      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) }, index_reading_epoch)
     end
 
     def initialize(@database : Database)
@@ -360,6 +371,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # *qualified*: the statement named the schema.
+    # collar: none, #table reaches it; index_readings_spec.cr covers it there
     private def load_table(name : String, database : Database, qualified : Bool) : TableInfo?
       lower = name.downcase
       temp = database.same?(@temp_database)
@@ -393,7 +405,7 @@ module Grant::SQLiteEngine::Query
       indexes = database.schema.list_of_indexes.select do |index_entry|
         index_entry.table_name.compare(entry.object_name, case_insensitive: true) == 0
       end
-      layouts = indexes.map { |index_entry| IndexLayout.build(index_entry, definition, database.text_encoding) }
+      layouts = indexes.map { |index_entry| database.index_layout(index_entry, definition) }
       TableInfo.new(entry, definition, layouts, database)
     end
 

@@ -23,10 +23,16 @@ module Grant::SQLiteEngine
     getter? partial : Bool
     # The table columns the expression terms mention.
     getter list_of_expression_columns : Array(Int32)
+    # How the entries are read: the key terms above follow it.
+    getter reading : IndexReading
+    # The word an earlier release put in every entry for a term in single
+    # quotes, by key term (nil for the others).
+    getter list_of_words : Array(String?)
 
     def initialize(@entry : SchemaEntry, @list_of_key_positions : Array(Int32), @list_of_tail_positions : Array(Int32),
                    @comparator : KeyComparator, @unique : Bool, @primary_key : Bool, @partial : Bool = false,
-                   @list_of_expression_columns : Array(Int32) = [] of Int32)
+                   @list_of_expression_columns : Array(Int32) = [] of Int32,
+                   @reading : IndexReading = IndexReading::Current, @list_of_words : Array(String?) = [] of String?)
     end
 
     # Whether some key term is an expression.
@@ -70,7 +76,9 @@ module Grant::SQLiteEngine
     end
 
     # `entry_for`, written into *key* (emptied first) instead of a new array.
+    # collar: none, it copies the key values in order; index_readings_spec.cr covers it through writes under each reading
     def fill_entry(key : Array(Value), values : Array(Value), rowid : Int64?, expression_values : Array(Value)? = nil) : Array(Value)
+      raise MixedIndexEntries.new(@entry) if @reading.mixed?
       key.clear
       next_expression = 0
       @list_of_key_positions.each do |position|
@@ -105,9 +113,12 @@ module Grant::SQLiteEngine
       position ? table.list_of_unique_constraint_terms[position]? : nil
     end
 
-    # The layout of the index *entry* of *table*.
-    def self.build(entry : SchemaEntry, table : TableDefinition, encoding : TextEncoding) : IndexLayout
-      terms, unique, partial = key_terms(entry, table)
+    # The layout of the index *entry* of *table*, its key terms read as
+    # *reading* tells.
+    # collar: none, the engine builds one per index of a table it uses; the query specs cover it there
+    def self.build(entry : SchemaEntry, table : TableDefinition, encoding : TextEncoding,
+                   reading : IndexReading = IndexReading::Current) : IndexLayout
+      terms, unique, partial = key_terms(entry, table, reading)
       positions = [] of Int32
       columns = [] of KeyColumn
       mentioned = [] of Int32
@@ -119,7 +130,10 @@ module Grant::SQLiteEngine
           # string under DQS): its collation is the one written for it.
           positions << EXPRESSION
           columns << KeyColumn.new(Collation.named(term.collation || "BINARY"), term.descending)
-          term.list_of_mentioned_names.each do |name|
+          names = term.list_of_mentioned_names
+          names += [term.word] if term.word
+          names.each do |name|
+            next unless name
             if found = table.column_index(name)
               mentioned << found unless mentioned.includes?(found)
             end
@@ -144,16 +158,17 @@ module Grant::SQLiteEngine
         end
       end
       primary = entry.sql.nil? && same_columns?(terms, table.list_of_primary_key_columns)
-      new(entry, positions, tail, KeyComparator.new(columns, encoding), unique, primary, partial, mentioned)
+      new(entry, positions, tail, KeyComparator.new(columns, encoding), unique, primary, partial, mentioned, reading, terms.map(&.word))
     end
 
     private def self.same_columns?(terms : Array(IndexDefinition::KeyTerm), names : Array(String)) : Bool
       terms.size == names.size && terms.zip(names).all? { |term, name| term.column_name.try(&.downcase) == name.downcase }
     end
 
-    private def self.key_terms(entry : SchemaEntry, table : TableDefinition) : {Array(IndexDefinition::KeyTerm), Bool, Bool}
+    # collar: none, .build reaches it; index_readings_spec.cr covers it there
+    private def self.key_terms(entry : SchemaEntry, table : TableDefinition, reading : IndexReading) : {Array(IndexDefinition::KeyTerm), Bool, Bool}
       if sql = entry.sql
-        definition = IndexDefinition.parse(sql)
+        definition = IndexDefinition.parse(sql, reading)
         return {definition.list_of_key_terms, definition.unique?, definition.partial?}
       end
       number = entry.object_name.rpartition('_').last.to_i?

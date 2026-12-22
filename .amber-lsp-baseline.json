@@ -959,7 +959,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/schema/introspection.cr": {
-      "library/public-method-has-spec": 14
+      "library/public-method-has-spec": 13
     },
     "src/grant/schema/loader.cr": {
       "library/public-method-has-spec": 3
@@ -1271,7 +1271,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/session.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/sqlite_engine/query/statements/analyze_plan.cr": {
       "library/public-method-has-spec": 1

@@ -352,6 +352,7 @@ module Grant::SQLiteEngine::Query
         end
         next unless rule.unique?
         index = rule.layout
+        next if leaves_alone?(table, index, old, row, rowid)
         next unless index_includes?(table, index, row, rowid)
         entry = index_entry(table, index, row, rowid)
         existing = table.database.index_entry_matching(index, entry)
@@ -559,8 +560,8 @@ module Grant::SQLiteEngine::Query
       if table.list_of_index_layouts.all? { |index| !index.needs_evaluation? && !names_a_set_column?(table, index, list_of_changed) && same_columns?(index, old_row, new_row) }
         return {NO_INDEX_ENTRIES, NO_INDEX_ENTRIES}
       end
-      old_entries = index_entries(table, old_row, rowid)
-      new_entries = index_entries(table, new_row, rowid)
+      old_entries = index_entries(table, old_row, rowid, list_of_changed)
+      new_entries = index_entries(table, new_row, rowid, list_of_changed)
       # C deletes and inserts again the entry of every index that holds a
       # column the SET list names, even when its value is the same
       # (indexColumnIsBeingUpdated), and leaves the other indexes alone.
@@ -666,10 +667,28 @@ module Grant::SQLiteEngine::Query
       entry_list.list_of_entries
     end
 
-    # Each index of *table* that holds the row, with the row's entry.
-    def index_entries(table : WriteTable, row : Array(Value), rowid : Int64?) : Array({IndexLayout, Array(Value)})
+    # Whether *index* is one whose order is not known (`IndexReading::Mixed`)
+    # and an UPDATE of the columns *list_of_changed* leaves it as it is.
+    # collar: none, a yes or no without bounds; index_readings_spec.cr covers both
+    private def leaves_alone?(table : WriteTable, index : IndexLayout, list_of_changed : Array(Int32)) : Bool
+      index.reading.mixed? && !index.depends_on_any?(list_of_changed) && !names_a_set_column?(table, index, list_of_changed)
+    end
+
+    # Whether the UPDATE of the row *old* to *row* leaves *index* alone.
+    # collar: none, a yes or no without bounds; index_readings_spec.cr covers both
+    private def leaves_alone?(table : WriteTable, index : IndexLayout, old : {Int64?, Array(Value)}?, row : Array(Value), rowid : Int64?) : Bool
+      return false unless old && index.reading.mixed? && old[0] == rowid
+      changed = (0...row.size).select { |position| !WriteRun.same_value?(old[1][position], row[position]) }
+      leaves_alone?(table, index, changed)
+    end
+
+    # Each index of *table* that holds the row, with the row's entry. An
+    # UPDATE gives the columns it changes (*list_of_changed*).
+    # collar: none, it goes through a list; the UPDATE specs cover it there
+    def index_entries(table : WriteTable, row : Array(Value), rowid : Int64?, list_of_changed : Array(Int32)? = nil) : Array({IndexLayout, Array(Value)})
       table.list_of_indexes.compact_map do |rule|
         index = rule.layout
+        next if list_of_changed && leaves_alone?(table, index, list_of_changed)
         next unless index_includes?(table, index, row, rowid)
         {index, index_entry(table, index, row, rowid)}
       end

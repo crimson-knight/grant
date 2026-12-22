@@ -79,6 +79,8 @@ module Grant::SQLiteEngine
     # Counts the times cached pages were dropped (another connection's commit,
     # a rollback); a cached schema older than this is stale.
     getter generation = 0
+    # Rollbacks of the transaction, of a savepoint or of one statement.
+    getter rollback_count = 0_u64
     # Pages changed since the pager opened (any page_for_write call).
     getter change_count = 0_u64
     # The rightmost path (root, interior pages with the child taken, leaf)
@@ -1012,9 +1014,11 @@ module Grant::SQLiteEngine
     end
 
     # Ends the open write transaction without writing anything.
+    # collar: none, it has one path; index_readings_spec.cr covers its count through ROLLBACK
     def rollback : Nil
       file = writer_file
       return unless @in_write_transaction
+      @rollback_count &+= 1_u64
       # Page 1 as the transaction left it, changed or taken by a spill.
       written_first_page = @dirty[1_u32]? || @spilled[1_u32]?
       written_cookie = written_first_page ? get_u32(written_first_page, SCHEMA_COOKIE_OFFSET) : nil
@@ -1213,6 +1217,7 @@ module Grant::SQLiteEngine
     def rollback_to_savepoint(depth : Int32) : Nil
       return if depth < 1 || depth > @list_of_savepoint_levels.size
       @generation += 1
+      @rollback_count &+= 1_u64
       @rightmost_path_hint = nil
       while @list_of_savepoint_levels.size >= depth
         level = @list_of_savepoint_levels.pop
