@@ -1,0 +1,82 @@
+# Temporary: checks of one branch, on this branch only, which is deleted afterward.
+name: evidence grant-473
+on:
+  push:
+    branches: ["evidence/grant-473"]
+permissions:
+  contents: read
+concurrency:
+  group: evidence-grant-473
+  cancel-in-progress: true
+env:
+  CRYSTAL: crystal
+  BASE: "41a19803a92b9b9618ef9f750913e2ab015d9545"
+jobs:
+  part0:
+    name: "grant "
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: sudo apt-get update
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Build C SQLite 3.51.0 (pinned by sha256 in the script)
+        run: echo "CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh "$RUNNER_TEMP/sqlite")" >> "$GITHUB_ENV"
+      - name: Specs
+        env:
+          CURRENT_ADAPTER: sqlite
+          SQLITE_DATABASE_URL: sqlite3:./grant.db
+          SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
+          GRANT_SQLITE_ENGINE: grant
+        run: crystal spec --warnings all --no-color spec/grant/schema/ spec/grant/sqlite_engine/sql/ spec/grant/drivers/sqlite3/quoted_index_column_spec.cr spec/grant/sqlite_engine/query/table_check_differential_spec.cr spec/grant/sqlite_engine/query/generated_columns_spec.cr spec/grant/sqlite_engine/query/case_sensitive_like_spec.cr 
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: amberframework/amber_cli
+          ref: ede25163faa5574a0b7d28c83a97eef288d9f272
+          path: .amber_cli_for_lint
+          persist-credentials: false
+      - name: Lint
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -uo pipefail; code=0
+          git config user.name x; git config user.email x@example.com
+          git rm -q .github/workflows/evidence-*.yml; git commit -qm x
+          (cd .amber_cli_for_lint && crystal build src/amber_lsp.cr -o "$RUNNER_TEMP/amber-lsp") || exit 1
+          C=(--carried-in src/grant/drivers --carried-in spec/grant/drivers/pg/upstream --carried-in spec/grant/drivers/sqlite3/upstream)
+          "$RUNNER_TEMP/amber-lsp" check --all "${C[@]}" --format json --advisory > "$RUNNER_TEMP/all.json" || code=1
+          git show "$BASE:.amber-lsp-baseline.json" > "$RUNNER_TEMP/base.json"
+          crystal build scripts/check_amber_lsp_baseline.cr -o "$RUNNER_TEMP/cb"
+          "$RUNNER_TEMP/cb" check "$RUNNER_TEMP/all.json" .amber-lsp-baseline.json "$RUNNER_TEMP/base.json" "$(git -C .amber_cli_for_lint rev-parse HEAD)" || code=1
+          "$RUNNER_TEMP/amber-lsp" check --since "$BASE" "${C[@]}" --format github || code=1
+          crystal tool format --check src spec || code=1
+          exit $code
+  part1:
+    name: "c "
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: sudo apt-get update
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Build C SQLite 3.51.0 (pinned by sha256 in the script)
+        run: echo "CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh "$RUNNER_TEMP/sqlite")" >> "$GITHUB_ENV"
+      - name: Specs
+        env:
+          CURRENT_ADAPTER: sqlite
+          SQLITE_DATABASE_URL: sqlite3:./grant.db
+          SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
+        run: crystal spec --warnings all --no-color spec/grant/schema/ spec/grant/sqlite_engine/sql/
