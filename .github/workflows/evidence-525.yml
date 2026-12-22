@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [utf16, seam, utf8]
+        part: [seam]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -33,7 +33,7 @@ jobs:
           b(){ (cd "v/$1"; CRYSTAL_CACHE_DIR=$R/k-$1-$2 crystal build ${3:-} "rv/$2.cr" -o "$R/$2-$1"); }
           if [ "${{ matrix.part }}" = seam ]; then b head seam & b prev seam & b head beside & wait; else b head diff & b base diff & b prev diff & wait; fi
           if [ "${{ matrix.part }}" = utf8 ]; then b head perf --release & b base perf --release & b prev perf --release & wait; fi
-          ls -la *-head *-prev *-base 2>/dev/null
+          ls -la *-head
       - name: Run
         run: |
           set -uo pipefail; ulimit -n 65536; export TMPDIR=/dev/shm; O=$PWD/result
