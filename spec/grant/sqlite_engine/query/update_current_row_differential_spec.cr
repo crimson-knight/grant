@@ -158,6 +158,22 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
         ["CREATE TABLE t (id INTEGER PRIMARY KEY, v, w, x)", "CREATE INDEX ti ON t (w)", rows, "#{running} WHERE #{where}"])
     end
 
+    # C reads these in table order, so the running values follow the key.
+    {"a partial index of no use" => "CREATE INDEX ti ON t (w) WHERE x > 'b'", "an index of another first column" => "CREATE INDEX ti ON t (x, w)"}.each do |kind, index|
+      ["", " WHERE w > 1", " WHERE id > 2"].each do |where|
+        ["", " WITHOUT ROWID"].each do |suffix|
+          next if suffix != "" && kind.starts_with?("an") && where != " WHERE id > 2"
+          Scenario.check("follows the table beside #{kind}#{where}#{suffix}",
+            ["CREATE TABLE t (id INTEGER PRIMARY KEY, v, w, x)#{suffix}", index, rows, "#{running}#{where}"])
+        end
+      end
+    end
+
+    # The UPDATE leaves the REPLACE index alone, so C writes in its order.
+    Scenario.check("follows a unique index declared ON CONFLICT REPLACE",
+      ["CREATE TABLE t (id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, c)", "INSERT INTO t VALUES (1, 9, 1), (2, 3, 2), (3, 5, 3)",
+       "UPDATE t SET c = c + (SELECT max(o.c) FROM t AS o WHERE o.id <> t.id) WHERE a > 2"])
+
     # C goes through the descending index, so it reads only rows not written yet.
     {"a WITHOUT ROWID table" => {" WITHOUT ROWID", ""}, "a rowid table" => {"", " WHERE id BETWEEN 2 AND 9"}}.each do |kind, (suffix, where)|
       Scenario.check("keeps the first pass's values where C reads #{kind} backward",

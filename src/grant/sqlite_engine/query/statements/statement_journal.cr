@@ -95,7 +95,11 @@ module Grant::SQLiteEngine::Query
                                     override : ConflictAction, list_of_changed : Array(Int32), scan_index_root : UInt32?) : Bool
       return true unless statement.returning.nil? && statement.from.nil?
       return true if list_of_changed.includes?(-1) || table.rowid_alias.try { |position| list_of_changed.includes?(position) }
-      return true if override.replace? || table.rowid_conflict.replace? || table.list_of_indexes.any?(&.conflict.replace?)
+      # bReplace: an index declared ON CONFLICT REPLACE counts when the
+      # statement names no conflict action and changes one of its columns.
+      return true if override.replace? || (override.default? && table.list_of_indexes.any? do |rule|
+                       rule.conflict.replace? && rule.layout.list_of_key_positions.any? { |position| list_of_changed.includes?(position) }
+                     end)
       if session.foreign_keys?
         child = table.list_of_foreign_keys.any? { |rule| rule.list_of_child_positions.any? { |position| list_of_changed.includes?(position) } }
         return true if child || !session.list_of_child_tables(table).empty?

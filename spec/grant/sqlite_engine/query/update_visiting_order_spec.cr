@@ -56,20 +56,30 @@ describe Grant::SQLiteEngine::Query::UpdateVisitingOrder do
 
     context "at the boundary: one index answers the whole WHERE" do
       it "is certain for one ascending range" do
-        ["w = 1", "w > 0", "2 >= w", "w BETWEEN 1 AND 3", "w > 1 AND w < ?", "w > -1"].each do |where|
+        ["w = 1", "w > 0", "2 >= w", "w BETWEEN 1 AND 3", "w > 1 AND w < ?", "w > -1", "w > 0 AND x = 1", "w > abs(1)"].each do |where|
           Fixture.certain?("w)", "WHERE #{where}").should be_true, where
         end
       end
     end
 
+    context "at the boundary: an index C cannot search or use" do
+      it "is certain, because C reads the table" do
+        Fixture.certain?("x, w)", "WHERE w > 0").should be_true
+        Fixture.certain?("w) WHERE x > 2").should be_true
+        Fixture.certain?("w) WHERE x > 2", "WHERE w > 0").should be_true
+        Fixture.certain?("w) WHERE x > 2", table_sql: Fixture::WITHOUT_ROWID).should be_true
+        Fixture.certain?("w)", "WHERE id > 2 AND x = 1", table_sql: Fixture::WITHOUT_ROWID).should be_true
+      end
+    end
+
     context "just past the boundary: C's planner may visit the rows another way" do
       it "is not certain" do
-        ["w IN (5, 1)", "w = 3 OR w = 1", "w IS NOT NULL", "w > 0 AND id > 1", "w > 0 AND x = 1", "w > x"].each do |where|
+        ["w IN (5, 1)", "w = 3 OR w = 1", "w IS NOT NULL", "w > 0 AND id > 1", "w > 0 AND rowid > 1", "w > x", "w > NULL"].each do |where|
           Fixture.certain?("w)", "WHERE #{where}").should be_false, where
         end
         Fixture.certain?("w DESC)", "WHERE w > 0").should be_false
         Fixture.certain?("w COLLATE NOCASE)", "WHERE w > 0").should be_false
-        Fixture.certain?("w) WHERE x > 2", "WHERE w > 0").should be_false
+        Fixture.certain?("w) WHERE x > 2", "WHERE w > 0 AND x > 2").should be_false
         Fixture.certain?("w)", table_sql: Fixture::WITHOUT_ROWID).should be_false
       end
     end
@@ -105,9 +115,17 @@ describe Grant::SQLiteEngine::Query::UpdateVisitingOrder do
       end
     end
 
+    context "at the boundary: a unique index declared ON CONFLICT REPLACE" do
+      it "makes C sort the keys only when the UPDATE changes it" do
+        table = "CREATE TABLE t (id INTEGER PRIMARY KEY, v, w UNIQUE ON CONFLICT REPLACE, x)"
+        Fixture.certain?(nil, "WHERE w IN (5, 1)", table_sql: table, set: "w = v").should be_true
+        Fixture.certain?(nil, "WHERE w IN (5, 1)", table_sql: table).should be_false
+      end
+    end
+
     context "just past the boundary: a partial index, or a named one" do
       it "is not certain" do
-        Fixture.scan_certain?("UPDATE t SET v = id + 1", "w) WHERE x > 2").should be_false
+        Fixture.scan_certain?("UPDATE t SET v = id + 1 WHERE x > 2", "w) WHERE x > 2").should be_false
         Fixture.scan_certain?("UPDATE t INDEXED BY ti SET v = 1 WHERE w > 0", "w)").should be_false
       end
     end
