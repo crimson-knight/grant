@@ -185,8 +185,9 @@ module Grant::SQLiteEngine
       forget_rolled_back unless @in_transaction.empty?
       return if @lasting.none? { |_, finding| finding.reading.earlier? } && @in_transaction.none? { |_, finding| finding.reading.earlier? }
       (@lasting.keys | @in_transaction.keys).each do |name|
-        finding = finding_of(name)
+        finding = @in_transaction[name]? || @lasting[name]?
         next unless finding && finding.reading.earlier?
+        next forget(name) unless finding.cookie == cookie
         next unless found = @database.index_and_table(name)
         entry, table = found
         proof = finding.proof
@@ -199,6 +200,17 @@ module Grant::SQLiteEngine
     end
 
     @nothing_written = false
+
+    # The schema changed since the index *name* was looked at, so another
+    # connection may have rebuilt it: what was compiled for the earlier order
+    # is compiled again, which finds the reading anew.
+    # collar: none, it drops one finding; index_readings_spec.cr covers it through an attached file
+    private def forget(name : String) : Nil
+      @in_transaction.delete(name)
+      @lasting.delete(name)
+      @epoch &+= 1_u32
+      @database.forget_layouts
+    end
 
     # Reads the index of *error* again, which another connection may have
     # rebuilt. True when it can be used now; a damaged page raises.

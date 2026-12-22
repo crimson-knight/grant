@@ -6,6 +6,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/write_oracle"
+require "../../../support/sqlite_engine/sqlite3_shell"
 
 # Files whose index on `(email COLLATE NOCASE)` or `'email'` holds what Grant
 # 0.27.0 through 0.32.1 wrote there (#455). Each is made by filling the index
@@ -472,6 +473,40 @@ describe "An index that an earlier Grant release wrote" do
       Old.run_all(database, "REINDEX old.idx_email", "INSERT INTO old.users(email) VALUES ('Bc@x')")
       database.close
       Old.integrity_in_c(path).should eq("ok")
+    end
+  end
+
+  it "is written as C writes it in an attached file once another connection ran REINDEX, Grant's or C's" do
+    ["DELETE", "WAL"].each do |mode|
+      ["Grant", "C"].each do |engine|
+        Old.with_file([Old::TABLE, Old::BINARY, Old::ROWS, "PRAGMA journal_mode = #{mode}"], Old::NOCASE) do |path|
+          database = Old.open(":memory:")
+          Old.run_all(database, "ATTACH '#{path}' AS old", "INSERT INTO old.users(email) VALUES ('Bb@x')")
+          code, statement = database.prepare("INSERT INTO old.users(email) VALUES ('B' || (SELECT max(id) FROM old.users))")
+          code.should eq(0)
+          Old.rows_of(database, statement).should eq([] of String)
+          if engine == "C"
+            shell = SQLiteEngineShell.new(path, busy_timeout: 2000)
+            shell.run("REINDEX idx_email;").should eq([] of String)
+            shell.close
+          else
+            other = Old.open(path)
+            Old.run_all(other, "REINDEX idx_email")
+            other.close
+          end
+          statement.reset
+          Old.rows_of(database, statement).should eq([] of String)
+          statement.finalize_statement
+          Old.run_all(database, "INSERT INTO old.users(email) VALUES ('c')")
+          Old.run(database, "SELECT id FROM old.users WHERE email = 'BB@X' COLLATE NOCASE").should eq(["7"])
+          Old.run(database, "INSERT INTO old.users(email) VALUES ('B@X')").should eq("UNIQUE constraint failed: users.email")
+          database.close
+          reader = Old.open(path)
+          {mode, engine, Old.keys(reader)}.should eq({mode, engine, [nil, nil, "A@x", "B7", "B8", "b@x", "Bb@x", "c", "C@x", "d@x"]})
+          reader.close
+          Old.integrity_in_c(path).should eq("ok")
+        end
+      end
     end
   end
 
