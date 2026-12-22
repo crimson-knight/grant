@@ -182,3 +182,56 @@ describe "A child column no parent index term pairs with against C SQLite (#350)
     "PRAGMA foreign_key_check",
   ])
 end
+
+describe "The triggers of the actions a DROP TABLE runs against C SQLite (#465)" do
+  after = ["SELECT changes(), total_changes()", "SELECT * FROM log", "SELECT name FROM sqlite_schema ORDER BY name", "SELECT * FROM k"]
+  parent = ["PRAGMA foreign_keys = ON", "CREATE TABLE log(z)", "CREATE TABLE p(a INTEGER PRIMARY KEY, b)", "INSERT INTO p VALUES (1, 1), (2, 2)"]
+
+  {"CASCADE" => "DELETE", "SET NULL" => "UPDATE", "SET DEFAULT" => "UPDATE"}.each do |action, event|
+    {"BEFORE", "AFTER"}.each do |time|
+      ForeignKeyDifferential.check("fires #{time} #{event} of ON DELETE #{action}", parent + [
+        "CREATE TABLE k(x DEFAULT NULL REFERENCES p(a) ON DELETE #{action})", "INSERT INTO k VALUES (1), (1), (2)",
+        "CREATE TRIGGER g #{time} #{event} ON k BEGIN INSERT INTO log VALUES (old.x); END", "DROP TABLE p",
+      ] + after)
+    end
+
+    ForeignKeyDifferential.check("refuses a DROP whose ON DELETE #{action} fires a trigger that does not compile", parent + [
+      "CREATE TABLE k(x DEFAULT NULL REFERENCES p(a) ON DELETE #{action})", "INSERT INTO k VALUES (1)",
+      "CREATE TRIGGER g AFTER #{event} ON k BEGIN INSERT INTO gone VALUES (old.x); END", "DROP TABLE p", "SELECT * FROM p",
+      "CREATE TABLE gone(z)", "DROP TABLE p", "SELECT * FROM gone",
+    ] + after)
+  end
+
+  cascade = parent + ["CREATE TABLE k(x REFERENCES p(a) ON DELETE CASCADE)", "INSERT INTO k VALUES (1), (2)"]
+  ForeignKeyDifferential.check("at the boundary: refuses it with no row in either table", cascade + [
+    "DELETE FROM p", "CREATE TRIGGER g AFTER DELETE ON k BEGIN INSERT INTO gone VALUES (1); END", "DROP TABLE p", "SELECT * FROM p",
+  ] + after)
+  ForeignKeyDifferential.check("just past the boundary: drops with foreign keys off and fires nothing", cascade + [
+    "PRAGMA foreign_keys = OFF", "CREATE TRIGGER g AFTER DELETE ON k BEGIN INSERT INTO gone VALUES (1); END", "DROP TABLE p",
+  ] + after)
+  ForeignKeyDifferential.check("neither fires nor compiles the dropped table's own triggers", cascade + [
+    "CREATE TRIGGER own AFTER DELETE ON p BEGIN INSERT INTO log VALUES ('own'); END", "CREATE TRIGGER bad BEFORE DELETE ON p BEGIN INSERT INTO gone VALUES (1); END", "DROP TABLE p",
+  ] + after)
+  ForeignKeyDifferential.check("fires them for the rows an action deletes from the table itself", [
+    "PRAGMA foreign_keys = ON", "CREATE TABLE log(z)", "CREATE TABLE k(x)", "CREATE TABLE p(a INTEGER PRIMARY KEY, b REFERENCES p(a) ON DELETE CASCADE)",
+    "INSERT INTO p VALUES (1, 1), (2, 1), (3, 2), (4, NULL)", "CREATE TRIGGER own AFTER DELETE ON p BEGIN INSERT INTO log VALUES (old.a); END", "DROP TABLE p",
+  ] + after)
+  ForeignKeyDifferential.check("fires those of a second level of actions", cascade + [
+    "CREATE TABLE m(a INTEGER PRIMARY KEY REFERENCES p(a) ON DELETE CASCADE)", "CREATE TABLE n(y REFERENCES m(a) ON DELETE SET NULL)", "INSERT INTO m VALUES (1), (2)", "INSERT INTO n VALUES (1), (2)",
+    "CREATE TRIGGER g AFTER UPDATE ON n BEGIN INSERT INTO log VALUES ('n' || old.y); END", "CREATE TRIGGER h AFTER DELETE ON m BEGIN INSERT INTO log VALUES ('m' || old.a); END", "DROP TABLE p",
+  ] + after)
+  ForeignKeyDifferential.check("lets a trigger write and delete rows of the dropped table", cascade + [
+    "CREATE TRIGGER g AFTER DELETE ON k WHEN old.x = 1 BEGIN DELETE FROM p WHERE a = 2; INSERT INTO p VALUES (9, 9); INSERT INTO log SELECT a FROM p; END", "DROP TABLE p",
+  ] + after)
+  {"ABORT", "FAIL", "ROLLBACK"}.each do |action|
+    ForeignKeyDifferential.check("ends the DROP on a RAISE(#{action}) of such a trigger", cascade + [
+      "BEGIN", "INSERT INTO log VALUES ('before')", "CREATE TRIGGER g AFTER DELETE ON k WHEN old.x = 2 BEGIN SELECT RAISE(#{action}, 'no'); END", "DROP TABLE p", "SELECT * FROM p",
+    ] + after)
+    ForeignKeyDifferential.check("counts the deleted parents on a RAISE(#{action}) in a DELETE", cascade + [
+      "CREATE TRIGGER g AFTER DELETE ON k WHEN old.x = 2 BEGIN SELECT RAISE(#{action}, 'no'); END", "DELETE FROM p", "SELECT * FROM p",
+    ] + after)
+  end
+  ForeignKeyDifferential.check("goes on after a RAISE(IGNORE) of such a trigger", cascade + [
+    "CREATE TRIGGER g BEFORE DELETE ON k WHEN old.x = 2 BEGIN SELECT RAISE(IGNORE); END", "DROP TABLE p", "SELECT * FROM p",
+  ] + after)
+end

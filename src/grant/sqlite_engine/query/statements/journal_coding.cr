@@ -142,6 +142,14 @@ module Grant::SQLiteEngine::Query
       delete_rows(table, ConflictAction::Default, with_triggers: true, returning: !statement.returning.nil?)
     end
 
+    # The implicit DELETE of a DROP TABLE (sqlite3FkDropTable): *table*'s own
+    # triggers are off, those its foreign key actions fire are not.
+    # collar: none, only SchemaPlan calls it; foreign_key_drop_differential_spec.cr covers it through SQL
+    protected def drop(table : WriteTable) : Nil
+      @multi_write = true
+      delete_rows(table, ConflictAction::Default, with_triggers: false)
+    end
+
     # A write of *view*: its rows are read, and each runs the INSTEAD OF
     # triggers, coded as BEFORE triggers.
     def view_write(view : ViewInfo, statement : SQL::Statement, override : ConflictAction) : Nil

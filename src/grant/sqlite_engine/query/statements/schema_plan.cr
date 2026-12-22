@@ -32,6 +32,7 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("no such #{statement.kind.to_s.downcase}: #{schema.value}.#{statement.name.value}")
         end
         prepare_foreign_keys(@session)
+        refuse_late_drop(statement)
       when SQL::AlterTable
         if (schema = statement.schema) && !@session.schema?(schema.value)
           raise SQLError.new("no such table: #{schema.value}.#{statement.table.value}")
@@ -91,6 +92,20 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Refuses a DROP TABLE when a trigger its foreign key actions would fire
+    # does not compile, as C does before it runs.
+    # collar: none, only this plan calls it; foreign_key_drop_differential_spec.cr covers it through SQL
+    private def refuse_late_drop(statement : SQL::Drop) : Nil
+      return unless statement.kind.table?
+      schema = statement.schema.try(&.value)
+      return unless codes_implicit_delete?(statement.name.value, schema)
+      table = @session.write_table(statement.name.value, schema) || return
+      coding = JournalCoding.new(@session)
+      coding.drop(table)
+      coding.late_error.try { |error| raise error }
+    end
+
+    # collar: none, PreparedQuery calls it; foreign_key_drop_differential_spec.cr covers it through SQL
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       return [] of Array(Value) if @drops_nothing
       return [] of Array(Value) if changes_nothing?
@@ -98,7 +113,10 @@ module Grant::SQLiteEngine::Query
       # sqlite3FkDropTable codes a DELETE first, which sets changes().
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
-      prepare_foreign_keys(@session) if counts
+      if counts && statement.is_a?(SQL::Drop)
+        prepare_foreign_keys(@session)
+        refuse_late_drop(statement)
+      end
       @session.run_write(list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
@@ -407,8 +425,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # The DELETE of sqlite3FkDropTable: deleting a parent's rows runs the
-    # children's actions, and a child row left without its parent fails
-    # the DROP.
+    # children's actions with their triggers, and a child row left without
+    # its parent fails the DROP.
+    # collar: none, only #drop calls it; foreign_key_drop_differential_spec.cr covers it through SQL
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
@@ -417,7 +436,10 @@ module Grant::SQLiteEngine::Query
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
       begin
-        rows.each { |rowid, row| run.delete_row(table, rowid, row) }
+        rows.each do |rowid, row|
+          # A foreign key action or a trigger may have changed or deleted it.
+          run.refreshed(table, rowid, row).try { |current| run.delete_row(table, rowid, current) }
+        end
       ensure
         run.triggers_disabled = false
       end

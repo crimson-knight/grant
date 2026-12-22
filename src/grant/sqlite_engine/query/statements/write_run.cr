@@ -153,6 +153,9 @@ module Grant::SQLiteEngine::Query
       {InsertResult::Inserted, rowid, row}
     end
 
+    # Rows the running foreign key action changed.
+    @action_changes = 0_i64
+
     # The RETURNING rows of the statement this run writes; nil without
     # RETURNING.
     property returning : ReturningRows? = nil
@@ -167,13 +170,14 @@ module Grant::SQLiteEngine::Query
     end
 
     # A row the statement changed counts in changes(); a row a trigger step
-    # changed counts in total_changes() when the step ends (OP_ResetCount);
-    # a row a foreign key action changed counts there at once, as the rows
-    # of C's action programs do, even when the statement then fails.
+    # changed counts in total_changes() when the step ends (OP_ResetCount),
+    # and so does one a foreign key action changed, whose program is one
+    # step for each parent row; both stay counted when the statement fails.
+    # collar: none, only the row writes call it; foreign_key_drop_differential_spec.cr covers it through SQL
     private def count_change : Nil
       return if @silent
       if @nested > 0
-        @session.total_changes += 1
+        @action_changes += 1
       elsif @trigger_depth > 0
         @step_changes += 1
       else
@@ -1112,6 +1116,7 @@ module Grant::SQLiteEngine::Query
     # DELETE triggers fire, except for a REPLACE with recursive_triggers
     # off; *override* is the conflict policy their programs take.
     # *holds_lock* marks the delete for which `replace_row` locked the table.
+    # collar: none, only the write plans call it; foreign_key_drop_differential_spec.cr covers it through SQL
     def delete_row(table : WriteTable, rowid : Int64?, row : Array(Value), replace : Bool = false,
                    override : ConflictAction = ConflictAction::Default, holds_lock : Bool = false) : Nil
       fill_virtual_columns(table, row, rowid)
@@ -1141,11 +1146,11 @@ module Grant::SQLiteEngine::Query
         @session.give_back_index_entry_list(entry_list)
       end
       give_up_lock_of_empty_table(table) if holds_lock
+      # C counts the row when it leaves the table, before its actions, one of
+      # which may end the statement.
+      count_change unless replace
       parent_actions(table, original_row, nil) if foreign_keys?
-      unless replace
-        count_change
-        capture_returning(rowid, original_row)
-      end
+      capture_returning(rowid, original_row) unless replace
       fire_table_triggers(table, SQL::TriggerEvent::Delete, false, rowid, original_row, nil, nil, override) if fires
     end
 
@@ -1274,6 +1279,7 @@ module Grant::SQLiteEngine::Query
 
     # The ON DELETE / ON UPDATE actions (sqlite3FkActions), after the
     # parent row changed.
+    # collar: none, only a write of a parent row calls it; foreign_key_drop_differential_spec.cr covers it through SQL
     private def parent_actions(table : WriteTable, old_row : Array(Value), new_row : Array(Value)?,
                                list_of_changed : Array(Int32)? = nil) : Nil
       referencing(table, list_of_changed).each do |child_table, rule, lookup|
@@ -1297,6 +1303,12 @@ module Grant::SQLiteEngine::Query
         @nested += 1
         site = WriteRun.action_site(rule, !new_row.nil?)
         unchecked = unchecked_new_parent_at(site, child_table)
+        silent = @triggers_disabled
+        # C compiles the action as a program of its own, whose triggers fire
+        # also where a DROP TABLE turns those of the dropped table off.
+        @triggers_disabled = false
+        outer_changes = @action_changes
+        @action_changes = 0_i64
         begin
           children.each do |child_rowid, child_row|
             current = refreshed(child_table, child_rowid, child_row)
@@ -1332,7 +1344,10 @@ module Grant::SQLiteEngine::Query
             # (codeRowTrigger's ignoreJump): the action goes on with the next
             # child, and the outer row with its own triggers.
           end
+          @session.total_changes += @action_changes
         ensure
+          @action_changes = outer_changes
+          @triggers_disabled = silent
           @nested -= 1
         end
       end
@@ -1349,7 +1364,8 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def refreshed(table : WriteTable, rowid : Int64?, row : Array(Value)) : Array(Value)?
+    # collar: none, only a write and the DELETE of a DROP TABLE call it; foreign_key_drop_differential_spec.cr covers it through SQL
+    protected def refreshed(table : WriteTable, rowid : Int64?, row : Array(Value)) : Array(Value)?
       return table.database.row_at(table.layout, rowid) if rowid
       table.database.row_with_key_of(table.layout, row)
     end

@@ -382,8 +382,9 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # DROP TABLE deletes a parent table's rows with triggers off
-    # (sqlite3FkDropTable sets disableTriggers).
+    # DROP TABLE deletes a parent table's rows with that table's triggers
+    # off (sqlite3FkDropTable sets disableTriggers); those of the foreign
+    # key actions fire.
     property? triggers_disabled = false
 
     # Whether *table* has a trigger for *event*, in a run that fires them.

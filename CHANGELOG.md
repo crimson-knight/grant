@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- #465: `DROP TABLE` of a parent table on Grant's SQLite engine now fires the
+  triggers of the foreign key actions it runs, as C SQLite does. Previously
+  the child rows were deleted or changed and the triggers, such as those of
+  an audit log, were skipped with no error. A trigger there that does not
+  compile now refuses the DROP.
+
 - #404: Grant's SQLite engine reads a DEFAULT written as a name, such as
   `status TEXT DEFAULT active`, as text, as C SQLite does. Previously an
   INSERT that left the column out failed with "no such column: active", and
