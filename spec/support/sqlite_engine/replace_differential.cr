@@ -53,6 +53,10 @@ module ReplaceDifferential
     # The engine refused a row whose missing parent C overlooks after ON
     # DELETE SET NULL work; C's own foreign_key_check reports it (#399).
     CKeptAnOrphan
+    # Both refuse the statement for a foreign key, and C, which gave it no
+    # statement journal, keeps what it had done with its orphans; the engine
+    # undoes all of it (#382, section 4).
+    CKeptPartOfARefusedStatement
     # A FAIL outside a transaction left a deferred violation, which C undoes
     # and the engine commits (#381).
     EngineCommittedADeferredViolation
@@ -128,6 +132,7 @@ module ReplaceDifferential
         rows_before = list_of_live_rows(pair)
         rows_of_engine_before = list_of_live_rows(pair, of_engine: true)
         tables_before = replaces_before_a_later_key?(pair, sql) ? tables_of_engine(pair) : nil
+        engine_before = in_transaction && pair.session.foreign_keys? ? {tables_of_engine(pair), pair.session.deferred_violations.of_deferred_keys} : nil
         rows_one_by_one = in_split(sql) { |list| rows_after_one_by_one(pair, list) }
         expected, expected_code = c_step(pair, sql)
         actual, actual_code = engine_step(pair, sql)
@@ -149,6 +154,7 @@ module ReplaceDifferential
         named = nil.as(Named?)
         if found
           named = named_difference(pair, sql, expected.outcome.error, actual.outcome.error, in_transaction, rows_before)
+          named ||= Named::CKeptPartOfARefusedStatement if engine_before && c_kept_part_of_a_refused_statement?(pair, expected, actual, engine_before)
           named ||= Named::CLostTheRowOfASkippedInsert if tables_before && c_skipped_it_too?(pair, sql, expected, actual) && tables_before == tables_of_engine(pair)
           named ||= name_in_the_first_row(list_of_statements[0...position], sql, list_of_c_statements)
           named ||= name_in_the_first_inserted_row(list_of_statements[0...position], sql, list_of_c_statements) if tables_before
@@ -343,6 +349,19 @@ module ReplaceDifferential
   end
 
   # The rows of every table as the engine's connection sees them.
+  # Whether both refused the statement for a foreign key and C alone kept a part:
+  # its orphans are there, and the engine has none, counts no change, and holds
+  # the rows and the deferred violations of *engine_before*.
+  private def self.c_kept_part_of_a_refused_statement?(pair : SQLiteWriteOracle::Pair, expected : StepResult, actual : StepResult,
+                                                       engine_before : {Array(Array(String)), Int64}) : Bool
+    refused = "FOREIGN KEY constraint failed"
+    return false unless expected.outcome.error == refused && actual.outcome.error == refused && actual.changes == 0 && pair.session.in_transaction?
+    return false if pair.c_connection.query("PRAGMA foreign_key_check").list_of_rows.empty?
+    violations = engine_step(pair, "PRAGMA foreign_key_check").first.outcome
+    return false unless violations.error.nil? && violations.list_of_rows.empty?
+    engine_before == {tables_of_engine(pair), pair.session.deferred_violations.of_deferred_keys} && engine_commits_a_sound_file?(pair)
+  end
+
   private def self.tables_of_engine(pair : SQLiteWriteOracle::Pair) : Array(Array(String))
     names = engine_step(pair, "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").first.outcome.list_of_rows
     names.map do |row|

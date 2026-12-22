@@ -1,6 +1,7 @@
 require "spec"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
+require "../../../support/sqlite_engine/replace_differential"
 
 # RAISE(IGNORE) in a trigger that a foreign key action fires (#375), against C
 # SQLite 3.51.0: it ends the work on one child row, and the action, the other
@@ -45,6 +46,18 @@ module RaiseIgnoreInActionFixture
     ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, v)", "CREATE TABLE log(a, b)"] +
       names.map { |name| "CREATE TABLE #{name}(x DEFAULT 9 REFERENCES t(id) #{keys[name]}, y)" } +
       ["INSERT INTO t VALUES (1, 'old'), (8, 'mover'), (9, 'other')", "INSERT INTO c VALUES (1, 1), (1, 2), (9, 3)", "INSERT INTO e VALUES (1, 1), (1, 2), (9, 3)"]
+  end
+
+  # The rows of t, c, e and log in the file at *path*, and how many rows
+  # foreign_key_check reports.
+  def self.rows(path : String) : {Array(String), Array(String), Array(String), Array(String), Int32}
+    connection = SQLiteQueryOracle::Connection.new(path)
+    tables = {"t", "c", "e", "log"}.map do |name|
+      connection.query("SELECT * FROM #{name} ORDER BY rowid").list_of_rows.map { |row| row.map(&.to_s).join("|") }
+    end
+    {tables[0], tables[1], tables[2], tables[3], connection.query("PRAGMA foreign_key_check").list_of_rows.size}
+  ensure
+    connection.try(&.close)
   end
 
   # Registers one example that runs *list_of_statements* on both sides.
@@ -127,6 +140,8 @@ describe "RAISE(IGNORE) in a trigger a foreign key action fires, against C SQLit
           ["BEFORE", "AFTER"].each do |time|
             [["c", "e"], ["e", "c"]].each do |names|
               [nil, "BEGIN"].each do |wrapper|
+                # C keeps part of these four refused statements: see below.
+                next if verb == "DELETE" && wrapper && time == "BEFORE" && action != "SET DEFAULT" && deferral.empty?
                 child_event = event == "ON DELETE" ? "DELETE" : "UPDATE"
                 description = "#{verb} runs #{event} #{action}#{deferral.downcase} past a #{time} trigger, #{names.join(" before ")}#{", in a transaction" if wrapper}"
                 RaiseIgnoreInActionFixture.check(description,
@@ -139,6 +154,43 @@ describe "RAISE(IGNORE) in a trigger a foreign key action fires, against C SQLit
           end
         end
       end
+    end
+  end
+
+  # C gives a statement no journal when only CASCADE and SET NULL keys name the
+  # row (sqlite3FkCheck leaves mayAbort unset), so a DELETE it refuses because
+  # RAISE(IGNORE) kept a child stays half done, and COMMIT stores the orphans.
+  # Grant undoes the statement (#382, section 4).
+  if SQLiteEngineReferenceLibrary.linked?
+    describe "in a transaction, a DELETE refused for the child it kept" do
+      {"SET NULL" => ["|1", "|2", "9|3"], "CASCADE" => ["9|3"]}.each do |action, rows_c_keeps|
+        [["c", "e"], ["e", "c"]].each do |names|
+          it "is undone, where C keeps its part: #{action}, #{names.join(" before ")}" do
+            ReplaceDifferential.with_pair do |pair|
+              setup = RaiseIgnoreInActionFixture.two_children(names, "ON DELETE #{action}", "ON DELETE CASCADE") +
+                      ["CREATE TRIGGER r BEFORE DELETE ON e BEGIN INSERT INTO log VALUES ('e', old.y); SELECT RAISE(IGNORE); END", "BEGIN"]
+              setup.each { |sql| {pair.c_step(sql), pair.engine_step(sql)}.each(&.outcome.error.should be_nil) }
+              {pair.c_step("DELETE FROM t WHERE id = 1"), pair.engine_step("DELETE FROM t WHERE id = 1")}.each do |refused|
+                refused.outcome.error.should eq("FOREIGN KEY constraint failed")
+              end
+              pair.session.changes.should eq(0)
+              pair.session.deferred_violations.nothing_counted?.should be_true
+              {pair.c_step("COMMIT"), pair.engine_step("COMMIT")}.each(&.outcome.error.should be_nil)
+              kept_children = ["1|1", "1|2", "9|3"]
+              RaiseIgnoreInActionFixture.rows(pair.engine_path).should eq({["1|old", "8|mover", "9|other"], kept_children, kept_children, [] of String, 0})
+              RaiseIgnoreInActionFixture.rows(pair.c_path).should eq({["8|mover", "9|other"], rows_c_keeps, kept_children, ["e|1", "e|2"], 2})
+            end
+          end
+        end
+      end
+
+      # One immediate key without an action gives the statement its journal.
+      RaiseIgnoreInActionFixture.check("is undone in C as well when an empty table's key has NO ACTION",
+        RaiseIgnoreInActionFixture.two_children(["c", "e"], "ON DELETE SET NULL", "ON DELETE CASCADE") + [
+          "CREATE TABLE other(x REFERENCES t(id))",
+          "CREATE TRIGGER r BEFORE DELETE ON e BEGIN SELECT RAISE(IGNORE); END",
+          "BEGIN", "DELETE FROM t WHERE id = 1", "SELECT * FROM e ORDER BY y",
+        ] + RaiseIgnoreInActionFixture::READS + ["COMMIT"])
     end
   end
 
