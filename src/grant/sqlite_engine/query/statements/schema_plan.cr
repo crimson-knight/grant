@@ -367,7 +367,6 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("table #{entry.object_name} may not be dropped")
         end
         drop_table_rows(entry.object_name, run)
-        @session.lost_parents.drop_table(database, entry.object_name)
         # C drops each trigger, which writes the cookie, before the b-trees.
         has_a_trigger = database.schema.list_of_entries.any? do |other|
           other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
@@ -375,6 +374,9 @@ module Grant::SQLiteEngine::Query
         @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
         database.drop(entry.object_name)
         drop_temp_triggers_of(entry.object_name)
+        @session.lost_parents.drop_table(database, entry.object_name)
+        # The rows still remembered are judged by the schema without the table.
+        @session.reset_schema unless @session.lost_parents.empty?
       when .view?
         unless entry && entry.object_type == "view"
           if entry && entry.table?

@@ -125,6 +125,12 @@ describe "a row that loses its parent beside one that never had any (#491)" do
       # The parent takes two off a sum of one, and C refuses any sum but 0.
       LostParentFixture.check("a second row names the old orphan's key, and then the parent comes", accepted,
         other + ["INSERT INTO t VALUES (2, 99)", "INSERT INTO p VALUES (99)", "COMMIT"], outcome_in_c: refused)
+      below_zero = ["INSERT INTO t VALUES (2, 99)", "INSERT INTO p VALUES (99)"]
+      LostParentFixture.check("the same in a savepoint released before", accepted, other + ["SAVEPOINT s"] + below_zero + ["RELEASE s", "COMMIT"], outcome_in_c: refused)
+      LostParentFixture.check("the same with a later row taken back by ROLLBACK TO", accepted,
+        other + below_zero + ["SAVEPOINT s", "INSERT INTO t VALUES (3, 98)", "ROLLBACK TO s", "COMMIT"], outcome_in_c: refused)
+      LostParentFixture.check("the same by the RELEASE of the outermost savepoint", accepted,
+        other.map { |sql| sql == "BEGIN" ? "SAVEPOINT o" : sql } + below_zero + ["RELEASE o"], outcome_in_c: refused)
       LostParentFixture.check("just past the boundary: the same, and a third row stays without a parent", refused,
         other + ["INSERT INTO t VALUES (2, 99)", "INSERT INTO p VALUES (99)", "INSERT INTO t VALUES (3, 98)", "COMMIT"], ["t|3"], outcome_in_c: accepted)
       LostParentFixture.check("at the boundary: the old orphan is only written", accepted, own + ["UPDATE t SET n = 1 WHERE id = 1", "COMMIT"], ["t|1"])
@@ -200,6 +206,7 @@ describe "a row that loses its parent beside one that never had any (#491)" do
       LostParentFixture.check("a column with a key is added before a key of the table", refused,
         [p, q, "CREATE TABLE t(id INTEGER PRIMARY KEY, d, FOREIGN KEY(d) REFERENCES p(id)#{clause})"] + begins +
         ["INSERT INTO t VALUES (1, 5)", "ALTER TABLE t ADD COLUMN x REFERENCES q(id)", "COMMIT"], ["t|1"])
+      LostParentFixture.check("its parent table is dropped by a statement of its own", refused, (child - begins) + [on, "DROP TABLE p"]) if put_off.empty?
       LostParentFixture.check("its parent table is dropped", refused, child + ["DROP TABLE p", "COMMIT"], ["t|1"])
       LostParentFixture.check("a view takes the name of its parent table", refused, child + ["DROP TABLE p", "CREATE VIEW p AS SELECT 5 AS id", "COMMIT"], nil)
       rebuilt = ["INSERT INTO np(id) SELECT id FROM p", "DROP TABLE p", "ALTER TABLE np RENAME TO p", "COMMIT"]
@@ -273,6 +280,11 @@ describe "a row that loses its parent beside one that never had any (#491)" do
   end
 
   describe "when the key's index has another collation than its column (#413)" do
+    # C compares a row's own key by its bytes, and any other row's by the index.
+    LostParentFixture.check("a row names its own key in another case", accepted,
+      ["CREATE TABLE t(k TEXT NOT NULL, d TEXT REFERENCES t, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID", on, "INSERT INTO t VALUES ('b', 'B')"], outcome_in_c: refused)
+    LostParentFixture.check("just past the boundary: it names a key no row has", refused,
+      ["CREATE TABLE t(k TEXT NOT NULL, d TEXT REFERENCES t, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID", on, "INSERT INTO t VALUES ('b', 'C')"])
     LostParentFixture.check("the index ignores case, and the parent goes", refused,
       ["CREATE TABLE p(a TEXT, PRIMARY KEY(a COLLATE NOCASE))", "CREATE TABLE c(x TEXT REFERENCES p)", on, "INSERT INTO p VALUES ('A')", "INSERT INTO c VALUES ('a')", "DELETE FROM p"],
       outcome_in_c: accepted)
