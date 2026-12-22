@@ -166,6 +166,34 @@ if CURRENT_ADAPTER == "sqlite"
       SqliteIndexText.adapter.schema.columns(SqliteIndexText::TABLE).map(&.name).should contain("City")
     end
   end
+
+  describe "The collation of a SQLite column" do
+    before_each { SqliteIndexText.create }
+    after_all { SqliteIndexText.reset }
+
+    it "is in the dump and in the table a load makes" do
+      SqliteIndexText.create_index("nc, city)", "ixt_ci")
+      text = SqliteIndexText.snapshot.to_crystal
+      text.should contain(%(t.text "nc", collation: "NOCASE"\n))
+      text.should contain(%(t.text "email"\n))
+      SqliteIndexText.reload
+      SqliteIndexText.refuses_other_case?("nc").should be_true
+      SqliteIndexText.snapshot.to_crystal.should eq(text)
+    end
+
+    it "is kept for key columns, odd names and a type Grant has no kind for" do
+      SqliteIndexText.reset
+      SchemaFixture.exec <<-SQL
+        CREATE TABLE #{SqliteIndexText::TABLE}(code VARCHAR(8) NOT NULL COLLATE "NOCASE", "My Key" ODD DEFAULT 'x' COLLATE rtrim,
+          plain TEXT COLLATE binary, city TEXT, n INT CHECK (n COLLATE nocase <> 1), PRIMARY KEY (code, "My Key"))
+        SQL
+      SqliteIndexText.adapter.reset_schema_caches!
+      text = SqliteIndexText.snapshot.to_crystal
+      text.scan(/t\.\w+ "([^"\n]+)".* collation: "(\w+)"/).map { |match| {match[1], match[2]} }.should eq([{"code", "NOCASE"}, {"My Key", "rtrim"}])
+      SqliteIndexText.reload
+      SqliteIndexText.refuses_other_case?("code").should be_true
+    end
+  end
 end
 
 # collar: none, the module holds only class methods, whose results are strings and hashes
@@ -196,6 +224,16 @@ describe Grant::Schema::SqliteStoredSql do
       parts.terms.map { |term| {term.sql, term.descending} }.should eq([{"\"a,b\"", true}, {"f(a, ')')", false}, {"desc", true}])
       parts.where.should eq("a > 0")
       stored.index_parts("CREATE INDEX i ON t(somewhere)").where.should be_nil
+    end
+  end
+
+  # collar: none, SQL text has no bounds
+  describe ".column_collations" do
+    it "reads the COLLATE of each column, the last one written, up to the table constraints" do
+      stored.column_collations(<<-SQL).should eq({"a" => "NOCASE", "b c" => "my coll", "constraint" => "RTRIM"})
+        CREATE TABLE "t(x)" (A TEXT /* COLLATE x */ COLLATE rtrim COLLATE NOCASE, [b c] DEFAULT (1 COLLATE y) COLLATE 'my coll',
+          "constraint" COLLATE RTRIM, d TEXT COLLATE Binary, e, UNIQUE (d COLLATE NOCASE), CHECK (a COLLATE NOCASE))
+        SQL
     end
   end
 end

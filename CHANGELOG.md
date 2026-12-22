@@ -10,6 +10,11 @@
   dropped, and on SQLite the statements of one schema call are undone
   together when one fails. While a rename runs, the file holds both indexes.
 
+- #477: On SQLite, the schema dump has a column's own collation, as
+  `t.text "email", collation: "NOCASE"`. Before, it was left out, so a table
+  made from the dump compared the column by BINARY, and a UNIQUE index on it
+  took values that differ only in case. Upgrade note: dump the schema again.
+
 - #392: On Grant's SQLite engine, a subquery that finds rows through an
   index now sees what its own statement wrote before. Before, an upsert, or
   an UPDATE of a table with a trigger or a foreign key action, could miss

@@ -195,6 +195,7 @@ module Grant::Schema
       @io << "  end\n"
     end
 
+    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
     private def column_line(column : ColumnDefinition) : ::String
       kind = column.type
       options = [] of ::String
@@ -204,6 +205,7 @@ module Grant::Schema
       options << "scale: #{column.scale}" if column.scale
       options << "default_sql: #{column.default_sql.inspect}" if column.default_sql
       options << "comment: #{column.comment.inspect}" if column.comment
+      options << "collation: #{column.collation.inspect}" if column.collation
       options << "primary_key: true" if column.primary_key?
       head = if kind.is_a?(ColumnKind)
                "t.#{kind.to_s.downcase} #{column.name.inspect}"
@@ -283,6 +285,8 @@ module Grant::Schema
     # `{table, index name}` => column => "DESC", for catalogs that report key
     # order per column instead of as `CREATE INDEX` text (MySQL).
     getter index_orders = Hash({::String, ::String}, Hash(::String, ::String)).new
+    # Table => lowercase column name => its COLLATE, on SQLite.
+    getter column_collations = Hash(::String, Hash(::String, ::String)).new
     # `{table, foreign key name}` => `true` or `:deferred`.
     getter deferrable_keys = Hash({::String, ::String}, Bool | Symbol).new
 
@@ -398,7 +402,9 @@ module Grant::Schema
       end
     end
 
+    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
     private def read_sqlite_table(table : ::String, sql : ::String) : Nil
+      @column_collations[table] = SqliteStoredSql.column_collations(sql)
       TableRebuild.new(table, sql).items.each do |item|
         case item.kind
         when :check
@@ -474,9 +480,10 @@ module Grant::Schema
   # What round-trips: columns (type, null, default, comment), primary keys
   # (auto, custom, composite), indexes (unique, partial, expression, `using`,
   # descending columns, `include`, operator classes, comments on PostgreSQL),
+  # column collations on SQLite,
   # foreign keys (actions, deferral), check, unique and exclusion constraints,
   # table comments, PostgreSQL extensions and enum types. Not captured:
-  # `NULLS FIRST/LAST` of an index column, column collations, views, triggers,
+  # `NULLS FIRST/LAST` of an index column, collations on PostgreSQL and MySQL, views, triggers,
   # functions and non-enum PostgreSQL types. Use the SQL structure dump
   # (`Dumper.dump_structure`) when those matter.
   class Dumper
@@ -553,13 +560,15 @@ module Grant::Schema
       end
     end
 
+    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
     private def build_table(name : ::String, infos : Array(ColumnInfo), indexes : Array(IndexInfo),
                             keys : Array(ForeignKeyInfo), extras : CatalogExtras) : DumpedTable
       definition = TableDefinition.new(name)
       id, primary_key, skipped = primary_key_form(infos)
       infos.each do |info|
         next if info.name == skipped
-        add_column(definition, info, single_key: primary_key.nil? && id == false && info.primary_key? && infos.count(&.primary_key?) == 1)
+        add_column(definition, info, single_key: primary_key.nil? && id == false && info.primary_key? && infos.count(&.primary_key?) == 1,
+          collation: extras.column_collations[name]?.try(&.[info.name.downcase]?))
       end
       table = DumpedTable.new(name, definition, extras.table_comments[name]?, id, primary_key)
       add_unique_constraints(table, extras.uniques[name]? || [] of CatalogExtras::Unique)
@@ -611,14 +620,15 @@ module Grant::Schema
              ColumnKind::DateTime, ColumnKind::Timestamp, ColumnKind::Time, ColumnKind::Date, ColumnKind::Binary,
              ColumnKind::Json, ColumnKind::Jsonb, ColumnKind::Uuid]
 
-    private def add_column(definition : TableDefinition, info : ColumnInfo, single_key : Bool) : Nil
+    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
+    private def add_column(definition : TableDefinition, info : ColumnInfo, single_key : Bool, collation : ::String?) : Nil
       default = info.default
       if serial = serial_type(info)
-        definition.column(info.name, serial, info.null?, UNSET, nil, nil, nil, nil, info.comment, nil, false, single_key)
+        definition.column(info.name, serial, info.null?, UNSET, nil, nil, nil, nil, info.comment, collation, false, single_key)
       elsif match = matching_kind(info)
-        definition.column(info.name, match[0], info.null?, UNSET, default, match[1], match[2], match[3], info.comment, nil, false, single_key)
+        definition.column(info.name, match[0], info.null?, UNSET, default, match[1], match[2], match[3], info.comment, collation, false, single_key)
       else
-        definition.column(info.name, info.sql_type, info.null?, UNSET, default, nil, nil, nil, info.comment, nil, false, single_key)
+        definition.column(info.name, info.sql_type, info.null?, UNSET, default, nil, nil, nil, info.comment, collation, false, single_key)
       end
     end
 

@@ -43,6 +43,9 @@ module Grant::Schema
     # The entries of a CREATE INDEX in key order, and its WHERE condition.
     record IndexParts, terms : Array(IndexTerm), where : ::String?
 
+    # Words that start a table constraint in place of a column's name.
+    TABLE_CONSTRAINTS = %w[CONSTRAINT PRIMARY UNIQUE CHECK FOREIGN]
+
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
     def self.index_parts(create_sql : ::String) : IndexParts
       list_of_entries, after = entries(create_sql)
@@ -66,6 +69,35 @@ module Grant::Schema
       name = tokens[position]? || raise InvalidDefinition.new("Cannot read the index definition #{create_sql.inspect}")
       last = tokens[position + 1]?.try(&.text.==(".")) ? tokens[position + 2]? || name : name
       "#{create_sql.byte_slice(0, name.start)}#{quoted_name}#{create_sql.byte_slice(last.finish)}"
+    end
+
+    # The COLLATE each column of a CREATE TABLE declares, by the column's
+    # lowercase name. Columns that sort by BINARY, the default, are left out.
+    # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
+    def self.column_collations(create_sql : ::String) : Hash(::String, ::String)
+      collations = {} of ::String => ::String
+      entries(create_sql).first.each do |tokens|
+        break if TABLE_CONSTRAINTS.any? { |word| tokens.first.keyword?(word) }
+        depth = 0
+        declared = nil.as(::String?)
+        tokens.each_with_index do |token, position|
+          case token.text
+          when "(" then depth += 1
+          when ")" then depth -= 1
+          else
+            next unless position > 0 && depth == 0 && token.keyword?("COLLATE")
+            declared = tokens[position + 1]?.try { |name| unquote(name.text) }
+          end
+        end
+        next if declared.nil? || declared.compare("BINARY", case_insensitive: true) == 0
+        collations[unquote(tokens.first.text).downcase] = declared
+      end
+      collations
+    end
+
+    # collar: none, ColumnDefinition#to_sql reaches it; sqlite_index_text_spec.cr covers it there
+    def self.collation_name(collation : ::String) : ::String
+      Naming.identifier?(collation) ? collation : quote_name(collation)
     end
 
     # *name* quoted whole: a dot in it is part of the name.
