@@ -105,6 +105,7 @@ module OwnResult
     return (DROPS_ITSELF if false_error_of_a_drop?(list, last)) if list[last].starts_with?("DROP TABLE")
     by_c = again(list, first, last, by: Judge::C)
     by_engine = again(list, first, last, by: Judge::Engine)
+    return KEY_IT_HAS_NOW if by_engine.empty? && action_on_the_key_it_has_now?(list, first, last)
     return if by_c == by_engine
     if by_c == REFUSED && by_engine.empty?
       left = again(list, first, last, by: Judge::C, defers: true)
@@ -118,6 +119,55 @@ module OwnResult
     end
     return unless moves_a_key_first?(list, list[last])
     PARENT_TAKEN_BACK if by_engine == REFUSED && by_c.empty? && takes_a_parent_back?(list, first, last)
+  end
+
+  # A write of one row of t by its id.
+  ONE_ROW = /\A(UPDATE|DELETE) .*\bWHERE id = (\d+)\z/
+  # A trigger that runs before one: its event, WHEN and body.
+  A_TRIGGER_FIRST = /\ACREATE TRIGGER \w+ BEFORE (UPDATE|DELETE) ON t(?: WHEN (.+?))? BEGIN (.+?);? END;?\z/
+
+  # Whether C's own answer differs from the engine's rows, and C gives them when
+  # the body of the workload's only trigger runs first, as statements of their
+  # own, and *last* then runs without the trigger: its actions look for the key
+  # the row has by then. In one statement C looks for the key from before the
+  # trigger, and the child that followed it stays as it is.
+  private def self.action_on_the_key_it_has_now?(list : Array(String), first : Int32, last : Int32) : Bool
+    return false unless write = list[last].match(ONE_ROW)
+    list_of_triggers = list[0...last].select(&.starts_with?("CREATE TRIGGER"))
+    return false unless list_of_triggers.size == 1 && (trigger = list_of_triggers.first.match(A_TRIGGER_FIRST)) && trigger[1] == write[1]
+    path = File.tempname("first", ".db")
+    copy_before(list, first, last, path)
+    settings = list[0...last].select(&.starts_with?("PRAGMA")).reject(&.starts_with?("PRAGMA defer"))
+    once = settings + ["BEGIN", list[last]]
+    by_engine = rows_after(path, once, engine: true)
+    return false if by_engine.nil? || by_engine == rows_after(path, once, engine: false)
+    connection = SQLiteQueryOracle::Connection.new(path)
+    row = connection.query("SELECT quote(id), quote(a), quote(b), quote(d) FROM t WHERE id = #{write[2]}").list_of_rows.first?
+    return false unless row
+    with_values = ->(sql : String) { ["id", "a", "b", "d"].zip(row).reduce(sql) { |text, (name, value)| text.gsub("old.#{name}", value.to_s) } }
+    condition = trigger[2]? || "1"
+    return false if connection.query("SELECT 1 WHERE #{with_values.call(condition)}").list_of_rows.empty?
+    body = trigger[3].split("; ").map { |sql| with_values.call(sql) }
+    by_engine == rows_after(path, settings + ["BEGIN", "PRAGMA defer_foreign_keys = ON"] + body + NO_TRIGGER + [list[last]], engine: false)
+  ensure
+    connection.try(&.close)
+    File.delete?(path) if path
+  end
+
+  # The rows of t, c and log after *steps* on a copy of the file at *path*, by C
+  # or the engine; nil when a step is refused.
+  private def self.rows_after(path : String, steps : Array(String), engine : Bool) : Array(String)?
+    copy = File.tempname("steps", ".db")
+    File.copy(path, copy)
+    connection = engine ? nil : SQLiteQueryOracle::Connection.new(copy)
+    session = engine ? SQLiteWriteOracle::Pair.open_session(copy) : nil
+    run = ->(sql : String) { session ? SQLiteQueryOracle.engine_query(session, sql) : connection.not_nil!.query(sql) }
+    return if steps.any? { |sql| run.call(sql).error }
+    ["t", "c", "log"].flat_map { |name| run.call("SELECT '#{name}', * FROM #{name} NOT INDEXED").list_of_rows.map(&.inspect).sort! }
+  ensure
+    connection.try(&.close)
+    session.try(&.database.close)
+    File.delete?(copy) if copy
   end
 
   DROPS_ITSELF = "as the last release: a false \"malformed\" for DROP TABLE of a table that refers to itself"

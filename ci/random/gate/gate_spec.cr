@@ -177,6 +177,25 @@ describe OwnResult do
     OwnResult.intended_differences(list).should eq(accepted ? {7 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
   end
 
+  # Seeds 4740955 and 4740095: the trigger changes the parent's key and the child
+  # follows, or a child without a parent gets one, before the action runs.
+  it "names the action for the key a BEFORE trigger gave the row only when C agrees step by step" do
+    table = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, d REFERENCES t(a) ON DELETE CASCADE)"]
+    rows = ["INSERT INTO t VALUES (1, 1, 1, NULL), (2, 2, 2, NULL)", "INSERT INTO c VALUES (1, 1), (5, 2)"]
+    deleted = table + ["CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE, y)"] + rows +
+              ["CREATE TRIGGER r0 BEFORE DELETE ON t WHEN old.a = 1 BEGIN UPDATE t SET a = 5 WHERE id = old.id; END;", "PRAGMA foreign_keys = ON", "DELETE FROM t WHERE id = 1"]
+    changed = table + ["CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE SET NULL, y)"] + rows +
+              ["CREATE TRIGGER r0 BEFORE UPDATE ON t WHEN old.a = 1 BEGIN UPDATE t SET a = 5 WHERE a = 1; END;", "PRAGMA foreign_keys = ON", "UPDATE OR REPLACE t SET a = 2 WHERE id = 1"]
+    {deleted, changed}.each do |list|
+      OwnResult.intended_differences(list).should eq({6 => OwnResult::KEY_IT_HAS_NOW})
+      # The trigger's WHEN leaves the other row alone.
+      OwnResult.intended_differences(list[0..5] + [list[6].sub("id = 1", "id = 2").sub("a = 2", "a = 9")]).should be_empty
+      # Without the trigger, or with one that fires afterward, C and the engine agree.
+      OwnResult.intended_differences(list[0..3] + list[5..6]).should be_empty
+      OwnResult.intended_differences(list[0..3] + [list[4].sub("BEFORE", "AFTER")] + list[5..6]).should be_empty
+    end
+  end
+
   # The transaction's own COMMIT would be refused, so the rows are carried over.
   it "runs one statement alone from the rows of a transaction that waits" do
     list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)", "CREATE TABLE c(x REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED, y)",
