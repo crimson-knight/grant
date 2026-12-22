@@ -129,9 +129,23 @@ module Grant::SQLiteEngine::Query
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
+      read_schema_to_attach(database)
       @list_of_attached << {name, database}
       @attach_count &+= 1
       reset_schema
+    end
+
+    # ATTACH reads the schema (attachFunc calls sqlite3Init), so statements
+    # that do not use the file run while another connection has it locked. A
+    # file locked now is waited for on the busy handler and then not attached.
+    # collar: none, only #attach calls it; write_locks_differential_spec.cr covers it through SQL
+    private def read_schema_to_attach(database : Database) : Nil
+      wait_while_busy(handler: @database.pager.busy_handler) { database.pager.with_read_lock { database.schema if database.page_count > 0 } }
+    rescue error : SQLError
+      database.close
+      raise error
+    rescue Error | IO::Error
+      # The first statement that uses the file reports what is wrong with it.
     end
 
     # DETACH: closes the database attached as *name* (detachFunc).

@@ -28,7 +28,7 @@ module TwoFileScenarios
   # A line is SQL for the first connection, or, with FILE `main` or `aux`:
   # `FILE: SQL` for a second connection to that file that closes again,
   # `hold FILE: SQL` for one that stays open until `free`, for the
-  # next `hold` too. `step: SQL`
+  # next `hold` too. `attach: NAME` attaches the file `aux` again. `step: SQL`
   # reads one row of a statement that stays open until `reset`. `limit: N`
   # makes every write past the first N bytes of a file fail until `unlimited`.
   def self.outcome(engine : Engine, directory : String, list_of_lines : Array(String)) : Array(String)
@@ -49,6 +49,8 @@ module TwoFileScenarios
       when "hold main", "hold aux"
         second = holder ||= engine.open(files[verb.lchop("hold ")])[1]
         "#{line} -> #{run(second, sql)}"
+      when "attach"
+        "#{line} -> #{run(database, "ATTACH '#{files["aux"]}' AS #{sql}")}"
       when "free"
         holder.try(&.close)
         holder = nil

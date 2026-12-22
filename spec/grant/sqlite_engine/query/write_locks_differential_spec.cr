@@ -117,6 +117,18 @@ describe "SQLite engine: which files count as read by a transaction or by an ope
   end
 end
 
+# ATTACH reads the schema of the file, so later statements need no lock for it.
+describe "SQLite engine: ATTACH and a file another connection has locked" do
+  uses = ["INSERT INTO t VALUES (2, 20)", "SELECT * FROM t", "SELECT * FROM aux.t", "UPDATE aux.t SET q = 11"]
+  JOURNAL_MODES.each do |mode, set_mode|
+    {"BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"}.each do |lock|
+      matches_c "#{mode}, #{lock} before ATTACH", SETUP + set_mode + ["DETACH aux", "hold aux: #{lock}", "attach: aux"] + uses + ["free", "attach: aux"] + uses
+      matches_c "#{mode}, #{lock} after ATTACH", SETUP + set_mode + ["DETACH aux", "attach: aux", "hold aux: #{lock}"] + uses + ["free"] + uses
+      matches_c "#{mode}, #{lock} after ATTACH in a transaction", SETUP + set_mode + ["DETACH aux", "BEGIN", "attach: aux", "hold aux: #{lock}"] + uses + ["free"] + uses + ["COMMIT"] + uses
+    end
+  end
+end
+
 describe "SQLite engine: savepoints of a transaction whose files join one by one" do
   orders = [["main", "aux", "temp"], ["aux", "main", "temp"], ["temp", "aux", "main"]]
   orders.each do |order|
