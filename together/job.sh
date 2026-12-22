@@ -1,0 +1,30 @@
+#!/bin/bash
+# job.sh together|old   Builds the programs from the given commits and compares them with C.
+set -u
+export CRYSTAL=${CRYSTAL:-crystal-alpha}; SHARDS=${SHARDS:-shards-alpha}
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH CRYSTAL_WORKERS=2 CRYSTAL_CACHE_DIR=$PWD/cache
+H=$PWD/together; WORK=$(mktemp -d "${TMPDIR:-/tmp}/g323job.XXXXXX"); mkdir -p out "$WORK/tmp"
+export CRYSTAL_LIBRARY_PATH=$(bash scripts/build_reference_sqlite.sh "$PWD/ref")
+export C_SHELL=$PWD/ref/sqlite-amalgamation-3510000/sqlite3 TMPDIR=$WORK/tmp
+trap 'rm -rf "$WORK"' EXIT
+programs=()
+build() { # name, folder
+  cp "$H/repl.cr" "$2/repl.cr"
+  (cd "$2" && { $SHARDS install --frozen --skip-postinstall --skip-executables || $SHARDS install --skip-postinstall --skip-executables; } && "$CRYSTAL" build repl.cr -o "$WORK/$1") >"out/build-$1.txt" 2>&1 \
+    && programs+=("$1=$WORK/$1") || { echo "BUILD FAILED $1"; tail -15 "out/build-$1.txt"; }
+}
+git fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+if [ "$1" = old ]; then
+  for v in v0.27.0 v0.28.0 v0.28.2 v0.29.0 v0.30.0 v0.31.0 v0.31.3 v0.32.0 v0.32.1 v0.32.2; do git worktree add -q --detach "$WORK/src-$v" $v && build $v "$WORK/src-$v"; done
+  python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt
+else
+  git worktree add -q --detach "$WORK/src-now" v0.32.2 && build v0.32.2 "$WORK/src-now"
+  git worktree add -q --detach "$WORK/merged" "$(sed -n 1p "$H/heads.txt" | cut -d' ' -f1)"; ok=yes
+  while read -r sha what; do
+    git -C "$WORK/merged" -c user.name=check -c user.email=check@localhost merge -q --no-edit "$sha" >out/merge.txt 2>&1 && echo "merged $sha $what" || { echo "CLASH at $sha $what"; git -C "$WORK/merged" diff --name-only --diff-filter=U; git -C "$WORK/merged" diff | head -200; ok=no; break; }
+  done < <(sed 1d "$H/heads.txt")
+  [ $ok = yes ] && { git -C "$WORK/merged" rev-parse 'HEAD^{tree}'; build merged "$WORK/merged"; }
+  python3 "$H/single.py" "${programs[@]}" 2>&1 | tee out/single.txt; python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt
+fi
+for w in "$WORK"/src-* "$WORK"/merged; do [ -d "$w" ] && git worktree remove --force "$w"; done
+exit 0
