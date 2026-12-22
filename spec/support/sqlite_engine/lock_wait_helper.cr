@@ -7,7 +7,9 @@
 #
 # ROLE: writer_to_kill (inserts until killed), reader (counts the rows),
 # inserter (INSERTS_EACH single-row transactions), wal_switcher (turns the
-# database to WAL, then inserts one row). ENGINE: grant or libsqlite3.
+# database to WAL, then inserts one row), changer (changes the indexed text of
+# every seventh row of t and changes it back, each in a transaction of its own,
+# until PATH.stop exists, once at least). ENGINE: grant or libsqlite3.
 require "../../../src/grant/drivers/sqlite3/sqlite3/type"
 require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
@@ -80,6 +82,17 @@ module LockWaitHelper
       code = database.exec("PRAGMA journal_mode=WAL; INSERT INTO entries (label) VALUES ('#{Process.pid}')")
       leave("switch: #{code} #{database.error_message}", database: database) unless code == Engine::OK_CODE
       leave("rows 1", 0, database)
+    when "changer"
+      rounds = 0
+      loop do
+        {"UPDATE t SET a = 'z' || a WHERE id % 7 = 1", "UPDATE t SET a = substr(a, 2) WHERE id % 7 = 1"}.each do |sql|
+          code = database.exec(sql)
+          leave("round #{rounds}: #{code} #{database.error_message}", database: database) unless code == Engine::OK_CODE
+        end
+        rounds += 1
+        break if File.exists?("#{path}.stop")
+      end
+      leave("rounds #{rounds}", 0, database)
     when "writer_to_kill"
       number = 0
       loop do

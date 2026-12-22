@@ -6,9 +6,16 @@ module Grant::SQLiteEngine::Query
     @attach : SQL::Attach? = nil
     @detach : SQL::Detach? = nil
 
+    # collar: none, only StatementCompiler makes one; attached_schema_change_differential_spec.cr covers it through SQL
     def initialize(@session : Session, statement : SQL::Statement)
       @attach = statement.as?(SQL::Attach)
       @detach = statement.as?(SQL::Detach)
+      # The expressions compile again when they run. Here they note the files
+      # that a subquery reads.
+      {@attach.try(&.file), @attach.try(&.schema), @detach.try(&.schema)}.each do |expression|
+        next if expression.nil? || expression.is_a?(SQL::ColumnReference) || expression.is_a?(SQL::Literal)
+        RowProgram.new(@session, RowProgram.columns([expression]), [] of PseudoTable)
+      end
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))

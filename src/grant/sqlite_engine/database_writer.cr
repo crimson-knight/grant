@@ -360,6 +360,12 @@ module Grant::SQLiteEngine
 
     # --- Internals --------------------------------------------------------
 
+    # Whether only a session writes the database now, in transactions that it
+    # starts. A write outside of one is then a fault of the engine, which must
+    # not commit on its own.
+    # collar: none, the session sets it; write_locks_differential_spec.cr covers it
+    protected property? written_by_session : Bool = false
+
     # Runs one write: inside a transaction as a statement that is undone
     # alone when it raises, otherwise in a transaction of its own.
     private def write_statement(*, journal : Bool = true, & : -> T) : T forall T
@@ -385,6 +391,7 @@ module Grant::SQLiteEngine
         @pager.end_statement
         return result
       end
+      raise Error.new("a statement writes #{@file_name.empty? ? "a file" : @file_name} without a write transaction") if written_by_session?
       @pager.begin_write
       begin
         result = yield
@@ -416,7 +423,7 @@ module Grant::SQLiteEngine
       cookie = @pager.header_field(Pager::SCHEMA_COOKIE_OFFSET)
       @pager.set_header_field(Pager::SCHEMA_COOKIE_OFFSET, cookie &+ 1)
       @schema_cookie_written = true
-      @schema = nil
+      @schema = @last_schema = nil
       @table_layouts.clear
     end
 

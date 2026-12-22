@@ -680,15 +680,19 @@ module Grant::SQLiteEngine::Query
     getter right : Expr
     getter comparison_affinity : ExpressionAffinity
     getter collation : Collation
+    # `collation` in the database's text encoding.
+    @ordering : Collation
 
-    def initialize(@operator : ComparisonOperator, @left : Expr, @right : Expr)
+    # *encoding* matters to an operator that asks which value comes first.
+    def initialize(@operator : ComparisonOperator, @left : Expr, @right : Expr, encoding : TextEncoding = TextEncoding::UTF8)
       mark_collate_from({@left, @right})
       @comparison_affinity = ValueSemantics.comparison_affinity(@left.affinity, @right.affinity)
       @collation = Query.binary_collation(@left, @right)
+      @ordering = @collation.ordered_in(encoding)
     end
 
     def evaluate(frame : Frame) : Value
-      ComparisonExpr.compare_values(@operator, @left.evaluate(frame), @right.evaluate(frame), @comparison_affinity, @collation)
+      ComparisonExpr.compare_values(@operator, @left.evaluate(frame), @right.evaluate(frame), @comparison_affinity, @ordering)
     end
 
     def self.compare_values(operator : ComparisonOperator, left : Value, right : Value,
@@ -743,9 +747,10 @@ module Grant::SQLiteEngine::Query
   class VectorComparisonExpr < Expr
     @pairs : Array({ExpressionAffinity, Collation})
 
-    def initialize(@operator : ComparisonOperator, @left : Array(Expr), @right : Array(Expr))
+    # *encoding* matters to an operator that asks which value comes first.
+    def initialize(@operator : ComparisonOperator, @left : Array(Expr), @right : Array(Expr), encoding : TextEncoding = TextEncoding::UTF8)
       @pairs = @left.zip(@right).map do |pair|
-        {ValueSemantics.comparison_affinity(pair[0].affinity, pair[1].affinity), Query.binary_collation(pair[0], pair[1])}
+        {ValueSemantics.comparison_affinity(pair[0].affinity, pair[1].affinity), Query.binary_collation(pair[0], pair[1]).ordered_in(encoding)}
       end
     end
 

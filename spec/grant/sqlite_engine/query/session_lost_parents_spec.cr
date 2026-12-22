@@ -25,6 +25,35 @@ end
 describe Grant::SQLiteEngine::Query::Session do
   new_orphan = "INSERT INTO s VALUES (3, 99)"
 
+  describe "#foreign_keys=" do
+    it "makes prepared statements compile again" do
+      session = SessionLostParentsFixture.session
+      before = session.schema_stamp
+      session.foreign_keys = false
+      session.foreign_keys?.should be_false
+      session.schema_stamp.should_not eq(before)
+    end
+
+    context "at the boundary: the setting it has" do
+      it "leaves them as they are" do
+        session = SessionLostParentsFixture.session
+        before = session.schema_stamp
+        session.foreign_keys = true
+        session.schema_stamp.should eq(before)
+      end
+    end
+
+    context "just past the boundary: turned on after the statement was prepared" do
+      it "refuses the row the statement would have stored" do
+        session = SessionLostParentsFixture.session
+        session.foreign_keys = false
+        query = session.prepare(new_orphan)
+        session.foreign_keys = true
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { query.step }
+      end
+    end
+  end
+
   describe "#begin_transaction" do
     it "starts with no row" do
       session = SessionLostParentsFixture.session
@@ -118,27 +147,34 @@ describe Grant::SQLiteEngine::Query::Session do
   # As in C, a statement no check can abort keeps what it did before a runtime
   # error, inside a transaction (#490). C stores the orphan it left.
   describe "#commit_transaction after a DELETE that failed halfway through its cascade" do
-    failed = ->(failing_row : Int32) do
+    failed = ->(failing_row : Int32, schema : String) do
       session = SessionLostParentsFixture.session
-      ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(id INTEGER PRIMARY KEY, x REFERENCES p(id) ON DELETE CASCADE)", "CREATE TABLE log(id INTEGER PRIMARY KEY)",
-       "CREATE TRIGGER z BEFORE DELETE ON c WHEN old.id = #{failing_row} BEGIN INSERT OR IGNORE INTO log VALUES ('abc'); END",
+      ["ATTACH ':memory:' AS aux", "CREATE TABLE #{schema}.p(id INTEGER PRIMARY KEY)", "CREATE TABLE #{schema}.c(id INTEGER PRIMARY KEY, x REFERENCES p(id) ON DELETE CASCADE)", "CREATE TABLE #{schema}.log(id INTEGER PRIMARY KEY)",
+       "CREATE TRIGGER #{schema}.z BEFORE DELETE ON c WHEN old.id = #{failing_row} BEGIN INSERT OR IGNORE INTO log VALUES ('abc'); END",
        "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1, 1), (2, 1), (3, 2)", "BEGIN"].each { |sql| SessionLostParentsFixture.run(session, sql) }
       expect_raises(Grant::SQLiteEngine::SQLError, "datatype mismatch") { SessionLostParentsFixture.run(session, "DELETE FROM p") }
       session
     end
 
-    it "refuses while a child is left without its parent, and commits once it is deleted" do
-      session = failed.call(2)
+    commits_once_the_child_is_gone = ->(session : Grant::SQLiteEngine::Query::Session) do
       expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
       SessionLostParentsFixture.run(session, "DROP TRIGGER z")
       SessionLostParentsFixture.run(session, "DELETE FROM c WHERE id = 2")
       session.commit_transaction
-      session.in_transaction?.should be_false
+      !session.in_transaction?
+    end
+
+    it "refuses while a child is left without its parent, and commits once it is deleted" do
+      commits_once_the_child_is_gone.call(failed.call(2, "main")).should be_true
+    end
+
+    it "does the same when only an attached file is written" do
+      commits_once_the_child_is_gone.call(failed.call(2, "aux")).should be_true
     end
 
     context "at the boundary: it failed on the first child of the last parent" do
       it "commits once that parent is back" do
-        session = failed.call(3)
+        session = failed.call(3, "main")
         SessionLostParentsFixture.run(session, "INSERT OR IGNORE INTO p VALUES (2)")
         session.commit_transaction
         session.in_transaction?.should be_false
@@ -147,7 +183,7 @@ describe Grant::SQLiteEngine::Query::Session do
 
     context "just past the boundary: a later statement leaves no row of its own" do
       it "accepts that statement, and still refuses COMMIT for the rows of the failed one" do
-        session = failed.call(2)
+        session = failed.call(2, "main")
         SessionLostParentsFixture.run(session, "INSERT INTO p VALUES (7)")
         expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
       end

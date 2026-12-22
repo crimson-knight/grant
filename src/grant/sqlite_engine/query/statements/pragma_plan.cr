@@ -14,6 +14,7 @@ module Grant::SQLiteEngine::Query
       "wal_autocheckpoint"        => {1000_i64, "wal_autocheckpoint"},
       "temp_store"                => {0_i64, "temp_store"},
       "recursive_triggers"        => {0_i64, "recursive_triggers"},
+      "ignore_check_constraints"  => {0_i64, "ignore_check_constraints"},
       "automatic_index"           => {1_i64, "automatic_index"},
       "legacy_alter_table"        => {0_i64, "legacy_alter_table"},
       "cell_size_check"           => {0_i64, "cell_size_check"},
@@ -41,6 +42,7 @@ module Grant::SQLiteEngine::Query
         end
       end
       name = @statement.name.value.downcase
+      @session.note_pragma_read(name, @statement.value.try { |text| PragmaPlan.unquote(text) }, @statement.schema.try(&.value))
       @list_of_column_names = case name
                               when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
                                 Catalog.function_columns("pragma_#{name}")
@@ -55,7 +57,7 @@ module Grant::SQLiteEngine::Query
                               when "wal_checkpoint"                 then %w[busy log checkpointed]
                               when "foreign_key_check"
                                 value = @statement.value.try { |text| PragmaPlan.unquote(text) }
-                                @foreign_key_check = ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value))
+                                @foreign_key_check = ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value)).note_files_read
                                 %w[table rowid parent fkid]
                               else
                                 if extra_columns = PragmaExtras.columns(name, @statement.value)
@@ -68,6 +70,15 @@ module Grant::SQLiteEngine::Query
                                   [] of String
                                 end
                               end
+    end
+
+    # The name PRAGMA encoding gives an encoding (encnames).
+    def self.encoding_name(encoding : TextEncoding) : String
+      case encoding
+      in .utf8?     then "UTF-8"
+      in .utf16_le? then "UTF-16le"
+      in .utf16_be? then "UTF-16be"
+      end
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
@@ -123,7 +134,7 @@ module Grant::SQLiteEngine::Query
         offset = name == "user_version" ? USER_VERSION_OFFSET : APPLICATION_ID_OFFSET
         if value
           number = (PragmaPlan.integer(value) || 0_i64).to_i32!
-          @session.run_write(list_of_parameters, counts_changes: false) do
+          @session.run_write(@session.only_main, list_of_parameters, counts_changes: false) do
             @session.database.write_header_field(offset, number.to_u32!)
           end
           return [] of Array(Value)
@@ -145,14 +156,17 @@ module Grant::SQLiteEngine::Query
       when "freelist_count"
         [[header_field(36).to_i64] of Value]
       when "encoding"
-        [["UTF-8"] of Value]
+        [[PragmaPlan.encoding_name(@session.database.text_encoding)] of Value]
       when "integrity_check", "quick_check"
-        IntegrityCheck.new(@session, quick: name == "quick_check").rows
+        check = IntegrityCheck.new(@session, quick: name == "quick_check", schema: @statement.schema.try(&.value), argument: @statement.value)
+        rows = check.rows
+        @error_after_rows = check.error
+        rows
       else
         return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
         if remembered = REMEMBERED[name]?
           if value
-            number = if name == "query_only"
+            number = if name.in?("query_only", "ignore_check_constraints")
                        # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
                        # whether it is on is kept, as C's db->flags bit.
                        PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
@@ -164,6 +178,7 @@ module Grant::SQLiteEngine::Query
                        PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
                      end
             @session.pragma_values[name] = number
+            @session.count_schema_change if name == "recursive_triggers"
             apply_to_pager(name, number)
             return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
           end
@@ -341,51 +356,109 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # PRAGMA integrity_check: every table and index b-tree is read, each
-  # row's whole entry (key and rowid) in every index of its table is
-  # present, and an index without a WHERE holds no others (C counts the
-  # entries of a partial index nowhere). PRAGMA quick_check (*quick*,
-  # C's isQuick) skips the per-row lookup and keeps the entry count.
+  # PRAGMA integrity_check and quick_check (*quick*): every table and index
+  # b-tree is read, and each row is checked (`IntegrityRowCheck`). Without a
+  # *schema* every database of the connection is checked, as in C. The
+  # *argument*, as the statement writes it, is the most faults to report or
+  # the one table to check: C reads the token after a minus sign as the number,
+  # so -1 is 1, and a quoted number is a name.
   class IntegrityCheck
-    def initialize(@session : Session, @quick : Bool = false)
+    # SQLITE_INTEGRITY_CHECK_ERROR_MAX: C stops at this many faults.
+    MAXIMUM_PROBLEMS = 100_u32
+
+    # The most faults this check reports.
+    getter maximum_problems : UInt32 = MAXIMUM_PROBLEMS
+
+    # The table the argument names; nil checks every table.
+    @only_table : String? = nil
+    @only_database : Database? = nil
+
+    # An error a row's CHECK or generated column raised; C reports it after
+    # the faults found before it.
+    getter error : SQLError? = nil
+
+    def initialize(@session : Session, @quick : Bool = false, @schema : String? = nil, argument : String? = nil)
+      return unless argument
+      if number = PragmaValue.int32(argument.lchop('-'))
+        @maximum_problems = number.to_u32 if number > 0
+      else
+        @only_table = PragmaPlan.unquote(argument)
+      end
     end
 
     def rows : Array(Array(Value))
       problems = [] of String
-      database = @session.database
-      return [["ok"] of Value] if database.page_count == 0
-      begin
-        database.schema.list_of_tables.each do |entry|
-          next unless entry.has_a_btree?
-          table = @session.write_table(entry.object_name)
-          next unless table
-          counts = Hash(String, Int64).new(0_i64)
-          run = WriteRun.new(@session, [] of Value)
-          run.cursor_rows(table) do |rowid, row|
-            table.list_of_index_layouts.each do |index|
-              next unless run.index_includes?(table, index, row, rowid)
-              counts[index.entry.object_name] += 1
-              next if @quick
-              entry_values = run.index_entry(table, index, database.stored_values(table.definition, row), rowid)
-              unless database.index_holds?(index, entry_values)
-                problems << "row #{rowid} missing from index #{index.entry.object_name}"
-              end
-            end
-          end
-          table.list_of_index_layouts.each do |index|
-            next if index.partial?
-            entries = 0_i64
-            database.each_index_entry(index.entry) { entries += 1 }
-            if entries != counts[index.entry.object_name]
-              problems << "wrong # of entries in index #{index.entry.object_name}"
-            end
-          end
+      find_the_only_table
+      list_of_checks = list_of_schemas.map { |schema| row_checks(schema, problems) }
+      # C compiles the whole check before it reads a row.
+      list_of_checks.each &.each(&.compile)
+      list_of_checks.each do |checks|
+        run(checks, problems)
+        break if @error
+      end
+      return [["ok"] of Value] if problems.empty? && @error.nil?
+      problems.first(maximum_problems).map { |problem| [problem] of Value }
+    end
+
+    # sqlite3LocateTable: the argument names a table or a view, of the named
+    # database or of the first that has one. A view has no row to check.
+    private def find_the_only_table : Nil
+      return unless name = @only_table
+      list_of_databases = (schema = @schema) ? [@session.existing_database_named(schema)].compact : @session.list_of_databases
+      @only_database = list_of_databases.find do |database|
+        next false if database.page_count == 0
+        database.schema.list_of_entries.any? do |entry|
+          entry.object_type.in?("table", "view") && same_name?(entry.object_name, name)
         end
+      end
+      return if @only_database || SCHEMA_TABLES.includes?(name.downcase)
+      raise SQLError.new("no such table: #{schema.try { |given| "#{given}." }}#{name}")
+    end
+
+    SCHEMA_TABLES = %w[sqlite_schema sqlite_master sqlite_temp_schema sqlite_temp_master]
+
+    private def checks_table?(database : Database, name : String) : Bool
+      return true unless only = @only_table
+      same_name?(name, only) && database.same?(@only_database)
+    end
+
+    private def same_name?(name : String, other : String) : Bool
+      name.compare(other, case_insensitive: true) == 0
+    end
+
+    # The databases to check, in C's order: main, temp, then the attached ones.
+    private def list_of_schemas : Array(String)
+      if schema = @schema
+        return [schema]
+      end
+      ["main", "temp"] + @session.list_of_attached.map(&.first)
+    end
+
+    # The checks of every table of *schema*, whose name may be in use in
+    # another database too.
+    private def row_checks(schema : String, problems : Array(String)) : Array(IntegrityRowCheck)
+      database = @session.existing_database_named(schema)
+      return [] of IntegrityRowCheck if database.nil? || database.page_count == 0
+      database.schema.list_of_tables.compact_map do |entry|
+        next unless entry.has_a_btree? && checks_table?(database, entry.object_name)
+        table = @session.write_table(entry.object_name, schema)
+        IntegrityRowCheck.new(@session, table, @quick, problems, maximum_problems) if table
       rescue error : CorruptDatabase
         problems << (error.message || "database disk image is malformed")
+        nil
       end
-      return [["ok"] of Value] if problems.empty?
-      problems.first(100).map { |problem| [problem] of Value }
+    end
+
+    # Damage ends the check of its database; an error in a row ends the PRAGMA.
+    private def run(checks : Array(IntegrityRowCheck), problems : Array(String)) : Nil
+      checks.each do |check|
+        return if problems.size >= maximum_problems
+        check.check
+      end
+    rescue error : CorruptDatabase
+      problems << (error.message || "database disk image is malformed")
+    rescue error : SQLError
+      @error = error if problems.size < maximum_problems
     end
   end
 end

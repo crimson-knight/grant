@@ -71,15 +71,25 @@ module Grant::SQLiteEngine::Query
     end
 
     # The rows of `pragma_NAME` read as a table.
+    # collar: none, only Catalog calls it; integrity_check_differential_spec.cr and attached_schema_change_differential_spec.cr cover it through SQL
     def self.table_valued_rows(name : String, argument : String, session : Session) : Array(Array(Value))
       return [] of Array(Value) unless TABLE_VALUED.has_key?(name)
       pragma_name = name.lchop("pragma_")
       if pragma_name == "foreign_key_check"
-        return ForeignKeyCheck.new(session, argument.empty? ? nil : argument).rows
+        return session.rows_of_foreign_key_check(argument.empty? ? nil : argument)
+      elsif pragma_name == "optimize"
+        return PragmaOptimize.new(session, nil, argument.empty? ? nil : argument).rows
       end
-      statement = SQL::Parser.parse_schema("PRAGMA #{pragma_name}").as?(SQL::Pragma)
+      # pragmaVtabFilter writes the argument as a text, so it is always a name.
+      value = "('#{argument.gsub("'", "''")}')" if !argument.empty? && pragma_name.in?("integrity_check", "quick_check")
+      statement = SQL::Parser.parse_schema("PRAGMA #{pragma_name}#{value}").as?(SQL::Pragma)
       return [] of Array(Value) unless statement
-      PragmaPlan.new(session, statement).run([] of Value)
+      plan = PragmaPlan.new(session, statement)
+      rows = plan.run([] of Value)
+      # pragmaVtabNext passes on the code of an error raised while the PRAGMA
+      # runs, not its message.
+      raise SQLError.new("SQL logic error") if plan.error_after_rows
+      rows
     end
 
     # analysis_limit: a value of 0 or more becomes the limit; the limit is
@@ -128,8 +138,15 @@ module Grant::SQLiteEngine::Query
 
     # pragma.c locates the keys during preparation. Without a schema,
     # a named check searches temp first, but a whole-schema check walks main.
+    # The files looked through for keys are not read by that alone
+    # (`#note_files_read`).
+    # collar: none, only the PRAGMA makes one; attached_schema_change_differential_spec.cr covers it through SQL
     def initialize(@session : Session, table_name : String?, schema : String? = nil)
       @run = WriteRun.new(@session, [] of Value)
+      @session.without_noting_files { prepare_tables(table_name, schema) }
+    end
+
+    private def prepare_tables(table_name : String?, schema : String?) : Nil
       if table_name
         prepare_named_table(table_name, schema)
       else
@@ -142,6 +159,20 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
+    end
+
+    # The databases whose rows the check reads.
+    # collar: none, only Session and #note_files_read call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def list_of_files_read : Array(Database)
+      @list_of_checks.map { |(table, _)| table.table_info.database }.uniq!(&.object_id)
+    end
+
+    # Has the statement being compiled read the file of each table that has a
+    # foreign key: C reads no file where none has one.
+    # collar: none, only PragmaPlan and the compiler of FROM call it; attached_schema_change_differential_spec.cr covers it through SQL
+    def note_files_read : self
+      @list_of_checks.each { |(table, _)| @session.note_file_read(table.table_info) }
+      self
     end
 
     def rows : Array(Array(Value))

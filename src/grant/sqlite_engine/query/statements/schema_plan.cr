@@ -13,11 +13,36 @@ module Grant::SQLiteEngine::Query
   # lang_droptable.html, lang_altertable.html). Each runs as a write
   # statement and leaves the session's schema cache empty.
   class SchemaPlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      choose_target(@statement)
+      # The TEMP schema holds triggers on every other database's tables,
+      # which a RENAME or a DROP changes.
+      @session.in_schema_order([@target, @session.temp_database].compact | files_of_dropped_rows)
+    end
+
+    # The files that the triggers of the foreign key actions of a DROP TABLE
+    # write: sqlite3FkDropTable codes them with the DELETE of the table's rows.
+    # collar: none, only #list_of_files_written calls it; write_locks_differential_spec.cr covers it through SQL
+    private def files_of_dropped_rows : Array(Database)
+      statement = @statement
+      return PreparedQuery::NO_FILES unless statement.is_a?(SQL::Drop) && statement.kind.table? && @session.foreign_keys?
+      table = @session.write_table(statement.name.value, schema_name)
+      return PreparedQuery::NO_FILES unless table
+      files_written_with(@session, table.database, &.drop(table))
+    end
+
     def initialize(@session : Session, @statement : SQL::Statement, @text : String)
       statement = @statement
       case statement
       when SQL::CreateTable
         check_schema_name(statement.schema)
+        note_files_of_query(statement)
       when SQL::CreateIndex
         check_schema_name(statement.schema)
       when SQL::CreateView
@@ -43,6 +68,15 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # CREATE TABLE ... AS compiles its SELECT when it runs. C compiles it with
+    # the statement, unless the name is taken, and so locks what it reads.
+    # collar: none, only the constructor calls it; write_locks_differential_spec.cr covers it through SQL
+    private def note_files_of_query(statement : SQL::CreateTable) : Nil
+      return unless query = statement.as_select
+      return if found_in?(creation_database(statement.schema, statement.temporary), statement.name.value) { true }
+      Compiler.new(@session).compile_plan(query)
+    end
+
     private def check_schema_name(schema : SQL::Name?) : Nil
       return unless schema
       return if @session.schema?(schema.value)
@@ -51,12 +85,13 @@ module Grant::SQLiteEngine::Query
 
     # The database the statement changes: the one it names; for CREATE
     # TABLE, temp when it says TEMP; for CREATE INDEX the database of its
-    # table; for DROP the first database holding the object, temp first.
+    # table; for DROP the first database holding the object, temp first;
+    # nil when none has it. A view goes to main.
     @target : Database? = nil
 
     private def choose_target(statement : SQL::Statement) : Nil
       schema = case statement
-               when SQL::CreateTable, SQL::CreateIndex, SQL::Drop then statement.schema.try(&.value)
+               when SQL::CreateTable, SQL::CreateIndex, SQL::Drop, SQL::AlterTable then statement.schema.try(&.value)
                end
       if schema
         @target = @session.database_named(schema)
@@ -67,10 +102,15 @@ module Grant::SQLiteEngine::Query
         @target = statement.temporary ? @session.temp_database! : @session.database
       when SQL::CreateIndex
         @target = @session.table(statement.table.value).try(&.database)
+      when SQL::CreateView    then @target = @session.database
+      when SQL::CreateTrigger then @target = trigger_database(statement)
+      when SQL::AlterTable    then @target = @session.table(statement.table.value).try(&.database)
       when SQL::Drop
         name = statement.name.value
         @target = @session.list_of_databases.find do |candidate|
-          candidate.page_count > 0 && candidate.schema.list_of_entries.any? { |entry| entry.object_name.compare(name, case_insensitive: true) == 0 }
+          candidate.page_count > 0 && candidate.schema.list_of_entries.any? do |entry|
+            entry.object_name.compare(name, case_insensitive: true) == 0 && (entry.object_type == "trigger") == statement.kind.trigger?
+          end
         end
       end
     end
@@ -99,7 +139,7 @@ module Grant::SQLiteEngine::Query
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
-      @session.run_write(list_of_parameters, counts_changes: counts) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
         when SQL::CreateTable   then create_table(statement, run)
@@ -114,7 +154,10 @@ module Grant::SQLiteEngine::Query
       rescue error : ConstraintViolation
         raise ConstraintError.new(error.message || "constraint failed")
       end
+      @session.count_schema_change
       @session.reset_schema
+      # C's schema changes in memory with the file (OP_ParseSchema).
+      @session.load_schemas
       [] of Array(Value)
     end
 
@@ -150,7 +193,9 @@ module Grant::SQLiteEngine::Query
         return false unless statement.if_not_exists
         return false unless present?(statement.table_schema)
         table_schema = statement.table_schema.try(&.value)
-        table = @session.table(statement.table.value, table_schema)
+        # In any file, for a TEMP trigger: C looks in the schema it holds and
+        # takes no lock, and no row of the table is read.
+        table = @session.without_noting_files { @session.table(statement.table.value, table_schema) }
         return false unless table || @session.view(statement.table.value)
         database = creation_database(statement.schema, statement.temporary)
         # An unqualified trigger on a temp table goes to temp, as C places

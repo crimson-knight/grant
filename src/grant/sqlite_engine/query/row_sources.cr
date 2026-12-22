@@ -676,7 +676,7 @@ module Grant::SQLiteEngine::Query
         return stop_past_key unless @probe.empty? || @order.compare(entry, @probe) == 0
         if @has_high
           position = @probe.size
-          collation = @order.collations[position]? || Collation::Binary
+          collation = @order.collations[position]? || @order.tail
           beyond = ValueSemantics.compare(entry[position]?, @high, collation)
           if beyond > 0 || (@strict_high && beyond == 0)
             @empty = true

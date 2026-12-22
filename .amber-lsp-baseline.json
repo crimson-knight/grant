@@ -570,7 +570,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/drivers/sqlite3/grant_engine.cr": {
-      "library/unchecked-cast": 4
+      "library/unchecked-cast": 3
     },
     "src/grant/drivers/sqlite3/sqlite3/connection.cr": {
       "library/swallowed-rescue": 2
@@ -1179,13 +1179,13 @@
     },
     "src/grant/sqlite_engine/query/compiler.cr": {
       "library/public-method-has-spec": 2,
-      "library/unchecked-cast": 2
+      "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/condition_logic.cr": {
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/date_time.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/sqlite_engine/query/date_time_functions.cr": {
       "library/public-method-has-spec": 10,

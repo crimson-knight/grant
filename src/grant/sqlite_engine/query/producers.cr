@@ -26,10 +26,13 @@ module Grant::SQLiteEngine::Query
     getter? distinct : Bool
     getter filter : Expr?
     getter collation : Collation
+    # `collation` in the database's text encoding, for min and max.
+    getter ordering : Collation
     getter result_index : Int32
 
     def initialize(@kind : AggregateFunctions::Kind, @list_of_arguments : Array(Expr), @distinct : Bool, @filter : Expr?,
-                   @collation : Collation, @result_index : Int32)
+                   @collation : Collation, @result_index : Int32, encoding : TextEncoding)
+      @ordering = @collation.ordered_in(encoding)
     end
 
     def min_or_max? : Bool
@@ -427,7 +430,8 @@ module Grant::SQLiteEngine::Query
         list << new_group([] of Value, calls, slots.size)
       end
       unless aggregation.list_of_group_keys.empty?
-        collations = aggregation.list_of_key_collations
+        encoding = frame.session.database.text_encoding
+        collations = aggregation.list_of_key_collations.map(&.ordered_in(encoding))
         list = Sorting.stable_sort(list) do |left, right|
           Sorting.compare_keys(left.list_of_key_values, right.list_of_key_values, collations)
         end
@@ -436,7 +440,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def new_group(key_values : Array(Value), calls : Array(AggregateCall), slot_count : Int32) : Group
-      accumulators = calls.map { |call| AggregateFunctions::Accumulator.for(call.kind, call.collation) }
+      accumulators = calls.map { |call| AggregateFunctions::Accumulator.for(call.kind, call.ordering) }
       distinct_sets = calls.map { |call| call.distinct? ? Set(Array(EqualityKey)).new : nil }
       Group.new(key_values, accumulators, distinct_sets, slot_count)
     end
@@ -506,8 +510,9 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # One ORDER BY key: where it sits in the row, and how it sorts.
-  record SortKey, position : Int32, collation : Collation, descending : Bool, nulls_first : Bool
+  # One ORDER BY key: where it sits in the row, and how it sorts. *ordering*
+  # is *collation* in the database's text encoding.
+  record SortKey, position : Int32, collation : Collation, ordering : Collation, descending : Bool, nulls_first : Bool
 
   # `SELECT count(*) FROM table` (isSimpleCount, OP_Count): one row, the
   # number of entries in the table's b-tree.
@@ -521,9 +526,12 @@ module Grant::SQLiteEngine::Query
       @done = false
     end
 
+    # collar: none, only the engine's frames call it; attached_schema_change_differential_spec.cr covers the empty database through SQL
     def next_row(frame : Frame) : Array(Value)?
       return if @done
       @done = true
+      # A database without a page yet has a schema table without a row.
+      return [0_i64] of Value if @database.page_count == 0
       @table.check_readable
       [BTreeCount.entries(@database, count_root_page, frame.session)] of Value
     end
@@ -581,6 +589,7 @@ module Grant::SQLiteEngine::Query
       SortProducer.compare(@list_of_keys, left, right)
     end
 
+    # collar: none, only the producers call it; utf16_order_differential_spec.cr covers it through ORDER BY and compound SELECTs
     def self.compare(list_of_keys : Array(SortKey), left : Array(Value), right : Array(Value)) : Int32
       list_of_keys.each do |key|
         left_value = left[key.position]
@@ -589,7 +598,7 @@ module Grant::SQLiteEngine::Query
           next if left_value.nil? && right_value.nil?
           return left_value.nil? == key.nulls_first ? -1 : 1
         end
-        comparison = ValueSemantics.compare(left_value, right_value, key.collation)
+        comparison = ValueSemantics.compare(left_value, right_value, key.ordering)
         comparison = -comparison if key.descending
         return comparison if comparison != 0
       end
@@ -912,7 +921,7 @@ module Grant::SQLiteEngine::Query
           next if left_value.nil? && right_value.nil?
           return left_value.nil? == key.nulls_first ? -1 : 1
         end
-        comparison = ValueSemantics.compare(left_value, right_value, key.collation)
+        comparison = ValueSemantics.compare(left_value, right_value, key.ordering)
         comparison = -comparison if key.descending
         return comparison if comparison != 0
       end

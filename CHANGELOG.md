@@ -2,6 +2,77 @@
 
 ## Unreleased
 
+- #384: `PRAGMA integrity_check` on Grant's SQLite engine now reports what C
+  SQLite 3.51.0 reports about rows and keys: two rows with one key in a
+  UNIQUE index, NULL in a NOT NULL column, a row its CHECK refuses, a value
+  of the wrong type, and a WITHOUT ROWID table out of key order.
+  `PRAGMA quick_check` reports the ones it does in C. Previously both
+  answered `ok` for such a file. A file an earlier version wrote can hold
+  such rows (#352), so `integrity_check` can now report a file it passed.
+  Rows are numbered by their place in the table, as in C, no longer by rowid.
+- #467: `PRAGMA integrity_check` and `PRAGMA quick_check` now check temp and
+  attached databases too, and `PRAGMA aux.integrity_check` checks the one it
+  names. Previously only `main` was checked, and a TEMP table with the name of
+  a table in `main` was checked in its place: a sound database could be
+  reported as damaged, and a damaged one as sound.
+- #285: `PRAGMA integrity_check(1)` reports at most that many faults, and
+  `PRAGMA integrity_check(orders)` checks that table alone, as in C SQLite.
+  Previously the argument was ignored. The order of several faults can still
+  differ from C's.
+- #384: Grant's SQLite engine now has the SQL function `unistr()`, as C SQLite
+  has since 3.50.0. A CHECK that calls it made `integrity_check` stop.
+- #384: `PRAGMA ignore_check_constraints` now works as in C: while it is on,
+  writes and `integrity_check` leave out CHECK constraints. Previously it was
+  accepted and did nothing.
+- #384: in a database whose text is stored as UTF-16, a search for one text
+  key through an index now finds its row. Previously it could miss it, so a
+  `SELECT`, `UPDATE` or `DELETE` skipped the row.
+- #469: in a database whose text is stored as UTF-16, `<`, `BETWEEN`,
+  `ORDER BY`, `GROUP BY`, `min`, `max` and compound SELECTs now order text as C
+  SQLite does, by the stored bytes. Previously they used the UTF-8 order, so a
+  range could give other rows, and a write by a range could change them.
+  `PRAGMA encoding` names the file's encoding; it always answered `UTF-8`.
+  `ATTACH` of a file with another encoding than `main` is now refused, with C's
+  message. UTF-8 databases behave as before.
+- #489, #498, #361, #505: On Grant's SQLite engine, a prepared statement on a table of an
+  attached file is prepared again when another connection has changed that
+  file's schema. Before, it ran its old plan once: it could write or empty
+  another table, or leave a new index without the row, with no error. The
+  same holds for a statement prepared before the file was detached and
+  attached again.
+  A SELECT on an attached file could also keep returning the rows from
+  before another connection's write. In WAL mode, a write after such a SELECT
+  could then lose rows and damage an index, with no schema change at all. The
+  SELECT now reads the current rows. It keeps
+  its read lock on the file until its last row or its reset, and in a
+  transaction until that ends, as in C. Closing a connection now closes its
+  attached files at once and gives back their locks, also when one of them
+  cannot be closed cleanly. `PRAGMA table_info`, `integrity_check` and the
+  others that read a schema lock the attached files they read, as in C, and a
+  statement prepared while another connection holds the file waits for the
+  busy timeout and then fails with `database is locked` (code 5, not 1).
+- #506, #512, #516: On Grant's SQLite engine, a statement takes the write lock of
+  the files it changes and of no other. Before, a write took the lock of every
+  attached file and moved each to its newest state. So a transaction that had
+  read an attached file in WAL mode could then overwrite what another connection
+  had stored in it since, with no error. That write is now refused with
+  "database is locked", as in C: roll the transaction back and start it again. A
+  statement that uses only an attached file no longer locks the main one, and a
+  file another connection has locked no longer stops statements that do not use
+  it.
+- #513: A COMMIT over several files stores all of them or none when one cannot be
+  written because of a full disk, an I/O error or a reader that does not finish.
+  Before, the main file could be stored without the attached one. With two or
+  more files in WAL mode, a full disk can still stop COMMIT after the first; the
+  error then says which files are stored. (A crash in that moment is #515.) A
+  failed write now reports "disk I/O error" or "database or disk is full" and
+  ends the transaction, where a `File::Error` reached the app before.
+- #506: On Grant's SQLite engine, a prepared SELECT follows a schema change that
+  its own connection made in the open transaction, or took back with ROLLBACK or
+  ROLLBACK TO. Before, it ran its old plan: it could miss a new column, answer
+  "malformed" after a DROP INDEX, or return another table's rows.
+- `SELECT count(*) FROM sqlite_schema` answers 0 for a database that has no table
+  yet. Before, Grant's SQLite engine answered "database disk image is malformed".
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
