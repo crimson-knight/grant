@@ -5,8 +5,9 @@
 ## 0.32.2 (2026-12-22)
 
 This release fixes faults in Grant's own SQLite engine that could lose rows, store duplicate rows
-or store wrong values. **If your app uses SQLite through Grant's engine, upgrade now, then check
-your database files.**
+or store wrong values. **If your app uses SQLite through Grant's engine, upgrade now, and check your
+database files before the app starts again.** In this text, "C" is the original SQLite library, which
+is written in C.
 
 **Who is affected:** apps that `require "grant/adapter/sqlite/grant_engine"`. New SQLite apps made
 by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite library
@@ -25,16 +26,19 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 
    Use that program, because Grant's own `PRAGMA integrity_check` misses some of this damage until
    the next release (#384). A clean check does not prove that no row was lost.
-4. Look for an index written as `ON users('email')`, with the column in single quotes. It needs
+4. If the check printed anything but `ok`, use the tested repair steps in the
+   [release notes](https://github.com/crimson-knight/grant/releases/tag/v0.32.2). Do that before you
+   run `REINDEX`, which can erase the last trace of a lost row.
+5. Look for an index written as `ON users('email')`, with the column in single quotes. It needs
    `REINDEX` before the app starts on the new version. Grant's `add_index :users, :email` never
    writes one; your own SQL can.
    - Run `REINDEX` with 0.32.2 or the `sqlite3` program. In 0.27.0 through 0.32.1 it does nothing and
      gives no error.
    - An old index on a column that does not exist, such as `ON users('zz')`, needs `DROP INDEX`. Until
      then `REINDEX` and every write to that table fail with "no such column: zz".
-5. If the check printed anything but `ok`, use the tested repair steps in the
-   [release notes](https://github.com/crimson-knight/grant/releases/tag/v0.32.2). Do that before you
-   run `REINDEX`, which can erase the last trace of a lost row.
+6. For each file: move the original away together with its old `-wal`, `-shm` and `-journal` files, put the
+   checked copy in its place, and start the app. An old `-wal` file left there would be read into the
+   new file.
 
 **An exception to step 3:** for an index made by `add_index :users, "email COLLATE NOCASE"`, the
 `sqlite3` program reports errors such as `row 1 missing from index idx_email`. Your rows are not
@@ -44,24 +48,23 @@ in Grant can then fail with "database disk image is malformed". The next release
 
 ### Lost or duplicated rows
 
-Both faults reproduce on 0.30.0, 0.31.0, 0.31.1, 0.32.0 and 0.32.1. Other releases were not run. The
-engine first shipped in 0.27.0, so check any file that 0.27.0 to 0.32.1 wrote.
+Check every file that Grant's engine wrote with 0.27.0, its first release, through 0.32.1.
 
-- **Lost rows (#351):** a DELETE inside a transaction that failed with `datatype mismatch`, because
-  a child table has an `ON DELETE SET NULL` key on its `INTEGER PRIMARY KEY`, still deleted the
-  parent row, and COMMIT kept the loss.
-- **Duplicate or overwritten rows (#352):** `INSERT OR REPLACE` or `UPDATE OR REPLACE` stored two
-  rows with one key, or wrote over another row, when a delete trigger or foreign key action set off
-  by the replaced row wrote to the same table.
+- **Lost rows (#351), in 0.27.0 through 0.32.1:** a DELETE inside a transaction that failed with
+  `datatype mismatch`, because a child table has an `ON DELETE SET NULL` key on its
+  `INTEGER PRIMARY KEY`, still deleted the parent row, and COMMIT kept the loss.
+- **Duplicate or overwritten rows (#352), in 0.29.0 through 0.32.1:** `INSERT OR REPLACE` or
+  `UPDATE OR REPLACE` stored two rows with one key, or wrote over another row, when a delete trigger
+  or foreign key action set off by the replaced row wrote to the same table.
 
 ### Wrong values
 
-- **Index on a quoted column (#428):** `CREATE INDEX i ON users('email')` indexed the word `email`
-  instead of the column. With a UNIQUE index, `INSERT OR REPLACE` deleted an unrelated row and
-  `INSERT OR IGNORE` dropped the new one.
-- **Upserts that read the new key (#390):** `DO UPDATE SET b = excluded.id` stored the existing row's
-  key. Rows stored that way keep the wrong value, and no check finds them, so compare them with
-  their source. This covers `excluded.<key>` and `excluded.rowid`.
+- **Index on a quoted column (#428), in 0.27.0 through 0.32.1:** `CREATE INDEX i ON users('email')`
+  indexed the word `email` instead of the column. With a UNIQUE index, `INSERT OR REPLACE` deleted an
+  unrelated row and `INSERT OR IGNORE` dropped the new one.
+- **Upserts that read the new key (#390), in 0.27.0 through 0.32.1:** `DO UPDATE SET b = excluded.id`
+  stored the existing row's key. Rows stored that way keep the wrong value, and no check finds them,
+  so compare them with their source. This covers `excluded.<key>` and `excluded.rowid`.
 - **Subqueries in a write (#392):** an upsert, or an UPDATE of a table with a trigger or a foreign
   key action, could miss rows its own statement had just written, and store a wrong value.
 - **Upserts with several ON CONFLICT clauses (#444):** the wrong clause could run.
@@ -81,7 +84,7 @@ engine first shipped in 0.27.0, so check any file that 0.27.0 to 0.32.1 wrote.
 - **A SELECT read row by row** while its own connection writes to the table goes on as in C. A query
   that sorts or groups first still returns the rows from before the write (#374).
 - **File layout:** #159, #160, #166, #220, #225, #226, #227, #228, #250 and #254 give the same bytes
-  as C SQLite, and `REINDEX` rebuilds indexes; in 0.32.1 and earlier it did nothing (#365 was on `main` only).
+  as C SQLite, and `REINDEX` rebuilds indexes; in 0.32.1 and earlier it did nothing.
 - **Our own tests:** #354 and #377.
 
 ### Before you upgrade
