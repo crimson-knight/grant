@@ -24,9 +24,14 @@
   REPLACE tables could store two rows with one key. As in C, a trigger or
   action that writes the table while `UPDATE OR REPLACE` deletes a
   conflicting row found by an index fails with `constraint failed`.
-  RAISE(IGNORE) in a trigger of that delete no longer loses the new row. In
-  the rare shapes listed in #382 the engine differs from C on purpose: it
-  refuses two duplicates C stores, and accepts a valid UPDATE C refuses.
+  RAISE(IGNORE) in a trigger of that delete no longer loses the new row.
+  Index expressions and partial index conditions are now computed among
+  these checks as in C, so one that fails (such as `json_extract` of text
+  that is no JSON) no longer lets `INSERT OR REPLACE` or `UPDATE OR REPLACE`
+  in a transaction lose the row it was replacing. In the rare shapes listed
+  in #382 the engine differs from C on purpose: an UPDATE's own key always
+  passes, any other row's key is always refused, and a statement that fails
+  keeps the rows it would have replaced.
 
 - #383: a DELETE whose BEFORE DELETE trigger rewrites the row now checks
   foreign keys, and runs their actions, with the row as it was before the
