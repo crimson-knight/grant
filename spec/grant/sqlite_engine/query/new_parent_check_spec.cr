@@ -175,6 +175,20 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       end
     end
 
+    # A REAL column stores a whole number as an integer and reads it as a real,
+    # so a TEXT parent column pairs 5.0 with '5.0' and not with '5'.
+    {"REAL", "DOUBLE PRECISION"}.each do |type|
+      two_tables = [on, "CREATE TABLE p(a VARCHAR(20) UNIQUE)", "CREATE TABLE c(d #{type} REFERENCES p(a))", "INSERT INTO p VALUES ('5'), ('6.0'), ('7.5')"]
+      own_row = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, d #{type} REFERENCES t(a) ON DELETE SET NULL)"
+      NewParentFixture.check("a whole #{type} number whose parent is its text as a real", false, two_tables + ["INSERT INTO c VALUES (6.0)"])
+      NewParentFixture.check("at the boundary: a #{type} number with a fraction", false, two_tables + ["INSERT INTO c VALUES (7.5)"])
+      NewParentFixture.check("just past the boundary: a whole #{type} number whose text as an integer is there", true, two_tables + ["INSERT INTO c VALUES (5.0)"])
+      NewParentFixture.check("a row that is its own parent through a whole #{type} number", false, [on, own_row, "INSERT OR REPLACE INTO t VALUES (4, 5.0, 5.0)"])
+      NewParentFixture.check("the same row through a plain INSERT", false, [on, own_row, "INSERT INTO t VALUES (4, 5.0, 5.0)"])
+      NewParentFixture.check("just past the boundary: a row whose key is the integer's text", true, [on, own_row, "INSERT INTO t VALUES (4, '5', 5.0)"])
+      NewParentFixture.check("an UPDATE of a child to a whole #{type} number", false, two_tables + ["INSERT INTO c VALUES (7.5)", "UPDATE c SET d = 6.0"])
+    end
+
     # The forms of #421 and #422.
     NewParentFixture.check("a trigger's INSERT after its own DELETE of the parent (#421)", true,
       [on, "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, p_id REFERENCES p(id) ON DELETE SET NULL)", "CREATE TABLE q(x)",

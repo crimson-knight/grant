@@ -1196,13 +1196,24 @@ module Grant::SQLiteEngine::Query
         lookup = parent_lookup(rule, table)
         next unless lookup
         next if lookup.child_key_has_a_null?(row)
-        values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
+        values = child_key_values(table, rule, row)
         next if lookup.self_reference?(row, values)
         next if lookup.parent_exists?(values)
         if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && !updating
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
         count_violation(rule, 1)
+      end
+    end
+
+    # The values of *rule* in *row*, in the rule's order. A new row holds a whole
+    # number of a REAL column as the integer its record stores. SQLite reads it as
+    # a real (OP_RealAffinity), so under a TEXT parent column it is '5.0', not '5'.
+    private def child_key_values(table : WriteTable, rule : ForeignKeyRule, row : Array(Value)) : Array(Value)
+      affinities = table.table_info.list_of_affinities
+      rule.list_of_child_positions.map do |position|
+        value = row[position]
+        (value.is_a?(Int64) && affinities[position].real? ? value.to_f64 : value).as(Value)
       end
     end
 
@@ -1213,7 +1224,7 @@ module Grant::SQLiteEngine::Query
         lookup = parent_lookup(rule, table)
         next unless lookup
         next if lookup.child_key_has_a_null?(row)
-        values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
+        values = child_key_values(table, rule, row)
         next if no_violations_counted?(rule)
         count_violation(rule, -1) unless lookup.parent_exists?(values)
       end
