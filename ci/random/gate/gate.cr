@@ -37,7 +37,7 @@ seeds_by_name = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of 
 seeds_by_own_fault = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
 list_of_faults = [] of String
 by_the_rows = kind.in?("selfrefs", "deferred")
-orphans = named = valid_refused = regressions = 0
+orphans = named = stored_too = valid_refused = regressions = 0
 
 # The causes of what *pinned* says of *statements*, and what has none.
 def causes_of(statements : Array(String), pinned : ReplaceGate::Answer, program : String) : {Array(String), String?}
@@ -80,8 +80,11 @@ count.times do |number|
     if fault.cause.starts_with?(OwnResult::VALID_REFUSED)
       valid_refused += 1
     elsif fault.position >= 0 && !OwnResult::REFUSALS.includes?(fault.cause)
-      named += 1 if fault.cause == OwnResult::OLD_ORPHAN
-      orphans += 1 unless fault.cause == OwnResult::OLD_ORPHAN
+      case fault.cause
+      when OwnResult::OLD_ORPHAN then named += 1
+      when OwnResult::STORED_TOO then stored_too += 1
+      else                            orphans += 1
+      end
       regressions += 1 unless fault.stored_by_the_release? || fault.cause == OwnResult::OLD_ORPHAN
     end
     next if is_381 || fault.expected?
@@ -92,7 +95,7 @@ rescue error
   list_of_faults << "seed #{seed + number}: the gate stopped: #{error.message}\n  #{error.backtrace.first(4).join("\n  ")}"
 end
 puts "seed #{seed}, #{count} #{kind} workloads, #{list_of_faults.size} not explained"
-puts "result: #{count} #{kind} workloads run, #{orphans} rows without a parent stored (and #{named} of #491), #{valid_refused} valid statements refused, #{regressions} regressions against the last release"
+puts "result: #{count} #{kind} workloads run, #{orphans} rows without a parent stored (and #{named} of #491, #{stored_too} the last release stores too without a name), #{valid_refused} valid statements refused, #{regressions} regressions against the last release"
 seeds_by_cause.each { |cause, seeds| puts "#{cause}: #{seeds.size} workloads, seeds #{seeds.join(" ")}" }
 puts "faults in the engine's own result, whatever C did:"
 seeds_by_own_fault.each { |cause, seeds| puts "  #{cause}: #{seeds.size} workloads, seeds #{seeds.join(" ")}" }

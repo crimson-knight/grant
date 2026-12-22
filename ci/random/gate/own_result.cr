@@ -18,6 +18,9 @@ module OwnResult
   # A row is moved onto its own parent, which REPLACE deletes.
   OWN_PARENT    = "#422"
   VALID_REFUSED = "a valid statement is refused, which the last release accepts"
+  # The same, but the last release refuses it too once the old rows without a
+  # parent are cleaned. It fails the set like the other: each is read by hand.
+  NEW_FOR_OLD = VALID_REFUSED + ", but not once the old rows without a parent are cleaned"
   # A refusal that is not new, by what the last release does from the same rows.
   REFUSED_BEFORE   = "a refusal the last release makes too"
   STOPPED_BEFORE   = "refused; the last release stops with an error of its own"
@@ -27,6 +30,8 @@ module OwnResult
   # The gate's own answer when the engine gives no number of rows.
   NOT_COUNTED = "the engine does not count its rows"
   WRONG_IN_C  = "C stores a row without its parent, and the engine refuses"
+  # No step back, but not clean either: each form of it needs an issue.
+  STORED_TOO = "stored by the last release too, no name yet"
   # The causes of a refusal that is right, or as it was in the last release.
   REFUSALS = {WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE}
   # RAISE(IGNORE) in a trigger on the child keeps the key's own action from
@@ -44,9 +49,9 @@ module OwnResult
     # the last release leaves it too.
     def expected? : Bool
       case cause
-      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, OLD_ORPHAN then true
-      when TRIGGER                                                                                                               then released != REFUSED && !released.empty?
-      else                                                                                                                            (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
+      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, OLD_ORPHAN, STORED_TOO then true
+      when TRIGGER                                                                                                                           then released != REFUSED && !released.empty?
+      else                                                                                                                                        (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
       end
     end
 
@@ -235,9 +240,25 @@ module OwnResult
   # only when the last release accepts it from the same rows.
   private def self.valid_refused(list_of_statements : Array(String), first : Int32, last : Int32) : String
     answer = again(list_of_statements, first, last, by: Judge::Release)
-    return VALID_REFUSED if answer.empty?
+    return refused_when_clean?(list_of_statements, first, last) ? NEW_FOR_OLD : VALID_REFUSED if answer.empty?
     return REFUSED_BEFORE if answer == REFUSED
     answer.includes?('|') && !answer.includes?("malformed") ? STORED_BEFORE : STOPPED_BEFORE
+  end
+
+  # Whether there were old rows without a parent, and the last release refuses
+  # the same statement for a foreign key once they are cleaned.
+  private def self.refused_when_clean?(list : Array(String), first : Int32, last : Int32) : Bool
+    path = File.tempname("clean", ".db")
+    copy_before(list, first, first, path)
+    connection = SQLiteQueryOracle::Connection.new(path)
+    return false if violations_in(connection).empty?
+    clean(connection)
+    connection.close
+    settings = list[0...first].select { |sql| sql.starts_with?("PRAGMA") && !sql.starts_with?("PRAGMA defer") }
+    answers_of([ENV["RELEASED"]], path, settings + list[first..last]).last.first.try(&.includes?("FOREIGN KEY")) || false
+  ensure
+    connection.try(&.close)
+    File.delete?(path) if path
   end
 
   # *always* judges the rows even while foreign_keys is OFF, which proves that the
@@ -260,8 +281,10 @@ module OwnResult
           # Rows that wait show up when defer_foreign_keys goes OFF or a savepoint
           # comes back: no statement wrote them, and the COMMIT judges them. One
           # that is refused leaves the transaction open and stores nothing.
-          if open && sql.starts_with?(/PRAGMA|ROLLBACK TO|COMMIT|RELEASE/)
+          # A table that gets another name takes its rows along.
+          if open && sql.starts_with?(/PRAGMA|ROLLBACK TO|COMMIT|RELEASE|ALTER TABLE/)
             known = found
+            rows = number(pair, "SELECT count(*) FROM t") if pair.session.table("t")
             next
           end
           # What ends a transaction answers for every row since it began.
@@ -275,7 +298,9 @@ module OwnResult
                   else
                     cause(list_of_statements, started, position, deleted_a_row?(pair, list_of_statements, sql, rows))
                   end
-            return Fault.new(sql, text, why, again(list_of_statements, started, position, by: Judge::Release), position)
+            released = again(list_of_statements, started, position, by: Judge::Release)
+            why = STORED_TOO if why.starts_with?(NOT_KNOWN) && released == again(list_of_statements, started, position, by: Judge::Engine) && released.includes?('|')
+            return Fault.new(sql, text, why, released, position)
           end
           known = found
           committed = found unless open
