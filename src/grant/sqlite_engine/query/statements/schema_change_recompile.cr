@@ -246,7 +246,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # Looks tables up that the statement does not read.
-    # collar: none, only the PRAGMAs and ReindexPlan call it; write_locks_differential_spec.cr covers it through SQL
+    # collar: none, only the PRAGMAs, ReindexPlan and ALTER TABLE call it; write_locks_differential_spec.cr covers it through SQL
     protected def without_noting_files(& : -> T) : T forall T
       main_noted, temp_noted = @main_noted, @temp_noted
       noting_files_in([] of Database) { yield }
