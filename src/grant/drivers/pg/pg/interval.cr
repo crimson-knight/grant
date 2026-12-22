@@ -32,11 +32,10 @@ module Grant::PG
       Time::MonthSpan.new(months)
     end
 
-    def to_spans
-      {
-        to_time_span,
-        to_time_month_span,
-      }
+    # The days and time of the interval, and its months. Together they hold the
+    # whole interval, so no month is approximated.
+    def to_spans : {Time::Span, Time::MonthSpan}
+      {Interval.new(microseconds, days).to_span, to_month_span}
     end
   end
 end
