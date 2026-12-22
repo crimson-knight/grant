@@ -5,7 +5,7 @@
 # `known_faults.txt`. The sets `selfrefs` and `deferred` are judged without C's
 # foreign key code (`SelfReferences`).
 #
-#   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|forms]
+#   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|numbers|forms]
 #
 # Build it twice: linked to the pinned library (the program to run) and to the
 # patched one (PATCHED_PROGRAM, which this program asks about each difference).
@@ -30,7 +30,7 @@ if ARGV[0]? == "run"
 end
 
 abort "RELEASED names no program built from released.cr" unless ENV["RELEASED"]?.try { |path| File.exists?(path) }
-abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
+abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|numbers|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
 count, seed, program = ARGV[0].to_u32, ARGV[1].to_u64, ARGV[2]
 ENV["PATCHED"] = program
 kind = ARGV[3]? || "mixed"

@@ -48,6 +48,7 @@ module OwnResult
       case cause
       when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, OLD_ORPHAN, STORED_TOO then true
       when TRIGGER                                                                                                                           then released != REFUSED && !released.empty?
+      when EQUAL_NUMBER                                                                                                                      then stored_by_the_release?
       else                                                                                                                                        (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
       end
     end
@@ -593,7 +594,7 @@ module OwnResult
 
   # A new key that equals another row's key only as a number ('5' and 5.0) takes
   # that row, which has its parent, off the count.
-  EQUAL_NUMBER = "a new key takes a row with an equal number off the count ('5' and 5.0); C and the last release store it too"
+  EQUAL_NUMBER = "#413: a new key takes a row with an equal number off the count ('5' and 5.0); C and the last release store it too"
 
   # With no other row to take, the engine refuses the statement.
   private def self.takes_an_equal_number?(list : Array(String), first : Int32, last : Int32) : Bool

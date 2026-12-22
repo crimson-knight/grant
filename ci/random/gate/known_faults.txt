@@ -1,10 +1,5 @@
 # ISSUE SET SEED: START OF THE GATE'S TEXT, as in KnownFaults
 
-# #413: A key that equals another only as a number ('5' and 5.0), or a row that is its own parent before its values are converted.
-#413 differences 4742180: rows without a parent: t|2|t|0
-#413 differences 4743085: rows without a parent: t|2|t|0
-#413 differences 4744334: rows without a parent: t|NULL|t|0
-#413 differences 4744433: rows without a parent: t|NULL|t|0
 
 # #382: C commits a row without its parent, and the engine refuses.
 #382 actions 4731054: pinned [] COMMIT: C nil, engine "FOREIGN KEY constraint failed"

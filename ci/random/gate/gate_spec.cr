@@ -177,6 +177,14 @@ describe OwnResult do
     OwnResult.intended_differences(list).should eq(accepted ? {7 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
   end
 
+  it "mixes keys that are equal only as numbers in both orders, in one INSERT too" do
+    list = (4770000_u64...4770300_u64).flat_map { |seed| SelfReferences.workload("numbers", seed) }
+    list.should eq((4770000_u64...4770300_u64).flat_map { |seed| SelfReferences.workload("numbers", seed) })
+    list.count(&.matches?(/VALUES \(\d, '5.0', .*\), \(\d, '5', /)).should be > 0
+    list.count(&.matches?(/VALUES \(\d, '5', .*\), \(\d, '5.0', /)).should be > 0
+    list.count(&.matches?(/UPDATE t SET a = .*, d = /)).should be > 0
+  end
+
   # Seeds 4740955 and 4740095: the trigger changes the parent's key and the child
   # follows, or a child without a parent gets one, before the action runs.
   it "names the action for the key a BEFORE trigger gave the row only when C agrees step by step" do

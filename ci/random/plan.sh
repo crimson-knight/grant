@@ -36,6 +36,7 @@ case $KIND in
     add_split rebuild 4760000 5000 3
     add_split actions 4730000 10000 2
     add_split deferred 4720000 10000 2
+    add numbers 4770000 5000
     if [[ $KIND == full ]]; then
       add selfrefs 4710000 10000
       add cascades 110000 2000
@@ -56,6 +57,7 @@ case $KIND in
     add actions 4731000 600
     add cascades 110000 300
     add mixed 352202612 300
+    add numbers 4770000 300
     ;;
   # The sets that draw RESTRICT keys.
   restrict)
@@ -67,7 +69,7 @@ case $KIND in
     add_split upserts 70000 2000 2
     add_split upserts 90000 2000 2
     ;;
-  cascades | mixed | focused | upserts | selfrefs | deferred | actions | differences | orphans | rebuild | forms)
+  cascades | mixed | focused | upserts | selfrefs | deferred | actions | differences | orphans | rebuild | numbers | forms)
     [[ $FIRST_SEED == 0 ]] || number "the first seed" "$FIRST_SEED"
     number "the number of workloads" "$WORKLOADS"
     number "the number of parallel jobs" "$PARALLEL_JOBS"
@@ -81,7 +83,7 @@ case $KIND in
       seed=$((seed + count))
     done
     ;;
-  *) fail "the set must be full, keys, restrict, check, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild or forms" ;;
+  *) fail "the set must be full, keys, restrict, check, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, numbers or forms" ;;
 esac
 
 matrix=$(IFS=,; echo "{\"set\":[${rows[*]}]}")

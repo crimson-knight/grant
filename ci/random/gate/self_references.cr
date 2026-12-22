@@ -18,7 +18,7 @@ class SelfReferences
   # The workload of *seed* of any set: this class's own, `KeyForms`' or `ReplaceWorkload`'s.
   def self.workload(kind : String, seed : UInt64) : Array(String)
     return KeyForms.statements(seed) if kind == "forms"
-    kind.in?("selfrefs", "deferred", "actions", "differences", "orphans", "rebuild") ? of_kind(kind, seed) : ReplaceWorkload.of_kind(kind, seed)
+    kind.in?("selfrefs", "deferred", "actions", "differences", "orphans", "rebuild", "numbers") ? of_kind(kind, seed) : ReplaceWorkload.of_kind(kind, seed)
   end
 
   # The workload of *seed*, the same on every machine.
@@ -30,6 +30,7 @@ class SelfReferences
     when "differences" then workload.differences
     when "orphans"     then workload.orphans
     when "rebuild"     then workload.rebuild
+    when "numbers"     then workload.numbers
     else                    workload.statements
     end
   end
@@ -200,6 +201,31 @@ class SelfReferences
       when 3    then "UPDATE t SET d = #{text.call} WHERE id = #{number}"
       else           "UPDATE t SET a = #{text.call} WHERE id = #{number}"
       end
+    end
+    list
+  end
+
+  # Keys that are equal only as numbers ('5' and '5.0'), in either order, on a t
+  # whose reference has another type than its key (#413): two rows in one INSERT,
+  # REPLACE, and an UPDATE that sets the key and the reference together.
+  def numbers : Array(String)
+    key = -> { ["'5'", "'5.0'", "5", "5.0"].sample(@random) }
+    reference = -> { ["'5'", "'5.0'", "5", "5.0", "'x'", "x'35'", "6", "9", "NULL"].sample(@random) }
+    row = -> { "(#{number}, #{key.call}, #{reference.call})" }
+    keys = [" ON DELETE SET NULL", " ON DELETE CASCADE ON UPDATE CASCADE", " ON UPDATE SET NULL", "", ""].sample(@random)
+    keys += " DEFERRABLE INITIALLY DEFERRED" if @random.rand(3) == 0
+    list = ["PRAGMA foreign_keys = ON",
+            "CREATE TABLE t(id PRIMARY KEY, a#{[" TEXT", " TEXT", "", " REAL"].sample(@random)} UNIQUE, d#{[" REAL", " REAL", "", " TEXT", " NUMERIC"].sample(@random)} REFERENCES t(a)#{keys})#{" WITHOUT ROWID" if @random.rand(4) == 0}"]
+    (2 + @random.rand(4)).times do
+      write = case @random.rand(6)
+              when 0 then "INSERT#{" OR REPLACE" if @random.rand(3) == 0} INTO t(id, a, d) VALUES #{row.call}, #{row.call}"
+              when 1 then "INSERT INTO t(id, a, d) VALUES #{row.call}"
+              when 2 then "INSERT OR REPLACE INTO t(id, a, d) VALUES #{row.call}"
+              when 3 then "UPDATE t SET a = #{key.call}, d = #{reference.call} WHERE id = #{number}"
+              when 4 then "UPDATE t SET a = #{key.call} WHERE id = #{number}"
+              else        "UPDATE t SET d = #{reference.call} WHERE id = #{number}"
+              end
+      list.concat(@random.rand(5) == 0 ? ["BEGIN", write, "INSERT INTO t(id, a, d) VALUES #{row.call}", "COMMIT", "ROLLBACK"] : [write])
     end
     list
   end

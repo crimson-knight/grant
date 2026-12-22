@@ -26,7 +26,7 @@ on:
         description: Kind of workload; "full", "keys", "restrict" and "check" run their standing sets and ignore the next three
         required: true
         type: choice
-        options: [full, keys, restrict, check, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, forms]
+        options: [full, keys, restrict, check, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, numbers, forms]
       first_seed:
         description: First seed
         type: string
