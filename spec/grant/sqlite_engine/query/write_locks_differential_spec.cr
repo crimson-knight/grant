@@ -289,6 +289,25 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
 end
 
 describe Grant::SQLiteEngine::Query::Session do
+  describe "#foreign_keys=" do
+    it "makes prepared statements compile again" do
+      session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")))
+      before = session.schema_stamp
+      session.foreign_keys = true
+      session.foreign_keys?.should be_true
+      session.schema_stamp.should_not eq(before)
+    end
+
+    context "just past the boundary: the setting it has" do
+      it "leaves them as they are" do
+        session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")))
+        before = session.schema_stamp
+        session.foreign_keys = false
+        session.schema_stamp.should eq(before)
+      end
+    end
+  end
+
   describe "#end_statement_read" do
     with_session = ->(block : Proc(Grant::SQLiteEngine::Query::Session, Grant::SQLiteEngine::Query::PreparedQuery, Nil)) do
       path = File.join(Dir.tempdir, "grant-statement-read-#{Random::Secure.hex(6)}.db")
@@ -452,6 +471,27 @@ describe "SQLite engine: a table looked up while a statement runs" do
     it "is refused, in an attached file and in main" do
       answer.call("SELECT looks_up('b', 't') FROM a.t").should contain("table t read in a file its statement has not locked")
       answer.call("SELECT looks_up('main', 'm') FROM a.t").should contain("table m read in a file its statement has not locked")
+    end
+
+    it "leaves a write that had stored rows with none of them, alone and in a transaction" do
+      _, database = Grant::SQLite3::Engine::GrantEngine.new.open(":memory:")
+      raise "expected Grant's engine" unless database.is_a?(Grant::SQLite3::Engine::GrantEngine::Database)
+      ["ATTACH ':memory:' AS a", "CREATE TABLE a.t(q)", "CREATE TABLE main.m(q)", "CREATE TABLE main.source(q)", "INSERT INTO main.source VALUES (1), (2), (3)"].each { |line| TwoFileScenarios.run(database, line).should start_with("101") }
+      session = database.session
+      calls = 0
+      database.create_function("looks_up", 0) do |_|
+        session.table("t", "a") if (calls += 1) == 3
+        "found".as(Grant::SQLite3::Engine::Value)
+      end
+      write = "INSERT INTO main.m SELECT looks_up() FROM main.source"
+      TwoFileScenarios.run(database, write).should eq("1 internal error: table t read in a file its statement has not locked. #{Grant::SQLiteEngine::Pager::REPORT_FAULT} []")
+      TwoFileScenarios.run(database, "SELECT count(*) FROM m").should contain("[\"0\"]")
+      ["BEGIN", "INSERT INTO main.m VALUES ('kept')"].each { |line| TwoFileScenarios.run(database, line).should start_with("101") }
+      calls = 0
+      TwoFileScenarios.run(database, write).should start_with("1 internal error")
+      TwoFileScenarios.run(database, "COMMIT").should start_with("101")
+      TwoFileScenarios.run(database, "SELECT * FROM m").should contain("[\"kept\"]")
+      database.close
     end
 
     it "is refused although another open SELECT has that file locked" do

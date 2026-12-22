@@ -1194,10 +1194,12 @@ module Grant::SQLiteEngine
       uncount_statement
     end
 
+    # collar: none, the write API and Session call it; btree_pages_spec.cr covers it
     def end_statement : Nil
       release_savepoint(savepoint_depth) unless @list_of_savepoint_levels.empty?
     end
 
+    # collar: none, the write API and Session call it; btree_pages_spec.cr covers it
     def rollback_statement : Nil
       depth = savepoint_depth
       return if depth == 0
@@ -1207,6 +1209,7 @@ module Grant::SQLiteEngine
 
     # Opens a savepoint level inside the write transaction and returns its
     # depth (1 for the outermost).
+    # collar: none, the write API and Session call it; btree_pages_spec.cr covers it
     def open_savepoint : UInt32
       raise Error.new("no write transaction is open") unless @in_write_transaction
       start_change

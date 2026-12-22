@@ -8,10 +8,9 @@ module Grant::SQLiteEngine::Query
     getter? foreign_keys = false
 
     # What a compiled statement fires depends on it, so statements compile again.
-    # collar: none, only the PRAGMA sets it; attached_schema_change_differential_spec.cr covers it through SQL
-    def foreign_keys=(@foreign_keys : Bool) : Bool
-      count_schema_change
-      @foreign_keys
+    def foreign_keys=(enforced : Bool) : Bool
+      count_schema_change unless enforced == @foreign_keys
+      @foreign_keys = enforced
     end
 
     # PRAGMA defer_foreign_keys: immediate constraints count as deferred.
@@ -795,7 +794,7 @@ module Grant::SQLiteEngine::Query
       reset_schema
     end
 
-    private def undo_statement(depth : Int32, autocommit : Bool, saved_lost_parents : UInt32) : Nil
+    private def undo_statement(depth : UInt32, autocommit : Bool, saved_lost_parents : UInt32) : Nil
       if autocommit
         rollback_everywhere
         forget_lost_parents
