@@ -19,7 +19,7 @@ S['506 a write to main keeps the snapshot']=x+[('A','CREATE TABLE m(a)'),('A','B
 S['512 main write leaves the file free']=x+[('A','CREATE TABLE m(a)'),('A','BEGIN'),('A','INSERT INTO main.m VALUES (1)'),('B','UPDATE x SET q = 100'),('A','COMMIT'),R]
 S['512 busy file, write to main']=x+[('A','CREATE TABLE m(a)'),('B','BEGIN IMMEDIATE'),('A','INSERT INTO main.m VALUES (1)'),('B','COMMIT'),('A','SELECT * FROM m')]
 S['512 BEGIN IMMEDIATE locks both']=x+[('A','BEGIN IMMEDIATE'),('B','UPDATE x SET q = 100'),('A','COMMIT'),R]
-S['512 a trigger writes the other table']=x+[('A','CREATE TABLE m(a)'),('A','CREATE TEMP TRIGGER z AFTER INSERT ON main.m BEGIN UPDATE x SET q = q + 1; END'),('A','BEGIN'),('A','INSERT INTO main.m VALUES (1)'),('B','UPDATE x SET q = 100'),('A','COMMIT'),R]
+S['512 a trigger writes the other table']=x+[R,('A','CREATE TABLE m(a)'),('A','CREATE TEMP TRIGGER z AFTER INSERT ON main.m BEGIN UPDATE x SET q = q + 1; END'),('A','BEGIN'),('A','INSERT INTO main.m VALUES (1)'),('B','UPDATE x SET q = 100'),('A','COMMIT'),R]
 two=x+[('A','CREATE TABLE t(id INTEGER PRIMARY KEY, q)'),('A','INSERT INTO t VALUES(1, 10)'),('B','BEGIN'),('B','SELECT * FROM x'),('A','BEGIN'),('A','UPDATE main.t SET q = 11'),('A','UPDATE aux.x SET q = 11'),('A','COMMIT')]
 S['513 COMMIT again']=two+[('B','COMMIT'),('A','COMMIT'),('A','ROLLBACK'),('A','SELECT q FROM t'),R]
 S['513 ROLLBACK']=two+[('A','ROLLBACK'),('B','COMMIT'),('A','SELECT q FROM t'),R]

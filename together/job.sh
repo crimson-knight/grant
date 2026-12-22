@@ -24,6 +24,7 @@ else
     git -C "$WORK/merged" -c user.name=check -c user.email=check@localhost merge -q --no-edit "$sha" >out/merge.txt 2>&1 && echo "merged $sha $what" || { echo "CLASH at $sha $what"; git -C "$WORK/merged" diff --name-only --diff-filter=U; git -C "$WORK/merged" diff | head -200; ok=no; break; }
   done < <(sed 1d "$H/heads.txt")
   [ $ok = yes ] && { git -C "$WORK/merged" rev-parse 'HEAD^{tree}'; build merged "$WORK/merged"; }
+  if [ -s "$H/trial.txt" ]; then git worktree add -q --detach "$WORK/src-trial" "$(cat "$H/trial.txt")" && build trial "$WORK/src-trial"; fi
   python3 "$H/single.py" "${programs[@]}" 2>&1 | tee out/single.txt; python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt; python3 "$H/json538.py" "${programs[@]}" 2>&1 | tee out/json538.txt
 fi
 for w in "$WORK"/src-* "$WORK"/merged; do [ -d "$w" ] && git worktree remove --force "$w"; done
