@@ -25,7 +25,8 @@ module OwnResult
       reader = nil.as(SQLiteQueryOracle::Connection?)
       begin
         known = [] of String
-        started = rows = 0
+        started = 0
+        rows = 0_i64
         list_of_statements.each_with_index do |sql, position|
           started = position unless pair.session.in_transaction?
           error = ReplaceDifferential.engine_step(pair, sql).first.outcome.error
@@ -106,10 +107,21 @@ module OwnResult
     end
     connection.query("SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND sql LIKE 'CREATE UNIQUE INDEX%'").list_of_rows.each do |row|
       parts = row[1].to_s.match(/ON t\((.*?)\)(?: WHERE (.*))?\z/) || raise "not read: #{row[1]}"
-      terms = parts[1].split(/, (?![^(]*\))/).map(&.sub(/ DESC\z/, ""))
+      terms = terms_of(parts[1])
       keys << {row[0].to_s, terms, parts[2]? || ""}
     end
     keys
+  end
+
+  # The terms of an index's list, cut at the commas outside parentheses.
+  private def self.terms_of(list : String) : Array(String)
+    terms = [""]
+    depth = 0
+    list.each_char do |character|
+      depth += {'(' => 1, ')' => -1}[character]? || 0
+      character == ',' && depth == 0 ? (terms << "") : (terms[-1] += character)
+    end
+    terms.map(&.strip.rchop(" DESC"))
   end
 
   # C goes on from the engine's file as it was before the statement, or before
