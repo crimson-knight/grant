@@ -1,5 +1,5 @@
 module Grant::SQLiteEngine::Query
-  # A SAVEPOINT on the session's stack: its name, the pager's savepoint
+  # A SAVEPOINT on the session's stack: its name, the pagers' savepoint
   # depth for it, and the deferred foreign key counts when it opened.
   record SavepointMark, savepoint_name : String, depth : Int32, deferred_violations : DeferredViolations
 
@@ -179,87 +179,73 @@ module Grant::SQLiteEngine::Query
 
     # --- Transactions -------------------------------------------------------
     #
-    # The pagers of temp and of each attached database follow the main
-    # pager's transaction: each joins a write transaction when one is open,
-    # keeps a savepoint for every main savepoint opened while it takes part
-    # (its marks map main depth to its own depth), and commits or rolls
-    # back with main. A rollback to a savepoint opened before a database
-    # joined undoes all of that database's part.
+    # Main, temp and each attached database take part in the open transaction
+    # alike. A file in the write holds one pager savepoint for each SAVEPOINT,
+    # statement and undo point of the connection. A file that joins later opens
+    # the ones it misses (sqlite3BtreeBeginTrans), so a rollback to any of them
+    # undoes all it wrote.
 
-    @secondary_marks = {} of Database => Hash(Int32, Int32)
+    # The savepoints open in each file in the write.
+    @savepoint_depth = 0
+
+    private def each_file_in_write(& : Database ->) : Nil
+      yield @database if @database.pager.in_write_transaction?
+      each_secondary_database do |database|
+        yield database if database.pager.in_write_transaction?
+      end
+    end
+
+    # Whether the open transaction, or the running statement, writes a file.
+    private def writing? : Bool
+      each_file_in_write { return true }
+      false
+    end
 
     private def join_secondary_writes : Nil
       each_secondary_database { |database| join_one_write(database) }
     end
 
     private def join_one_write(database : Database) : Nil
-      database.pager.begin_write unless database.pager.in_write_transaction?
+      return if database.pager.in_write_transaction?
+      database.pager.begin_write
+      open_missing_savepoints(database.pager)
     end
 
-    private def forget_secondary_marks(database : Database) : Nil
-      @secondary_marks.delete(database)
-    end
-
-    private def each_secondary_in_write(& : Database ->) : Nil
-      each_secondary_database do |database|
-        yield database if database.pager.in_write_transaction?
+    private def open_missing_savepoints(pager : Pager) : Nil
+      while pager.savepoint_depth < @savepoint_depth
+        pager.open_savepoint
       end
     end
 
     private def open_savepoint_everywhere : Int32
-      depth = @database.pager.open_savepoint
-      each_secondary_in_write do |database|
-        (@secondary_marks[database] ||= {} of Int32 => Int32)[depth] = database.pager.open_savepoint
-      end
-      depth
+      each_file_in_write(&.pager.open_savepoint)
+      @savepoint_depth += 1
     end
 
     private def release_savepoint_everywhere(depth : Int32) : Nil
-      @database.pager.release_savepoint(depth)
-      each_secondary_in_write do |database|
-        marks = @secondary_marks[database]?
-        next unless marks
-        if own_depth = marks[depth]?
-          database.pager.release_savepoint(own_depth)
-        end
-        marks.reject! { |main_depth, _| main_depth >= depth }
-      end
+      each_file_in_write(&.pager.release_savepoint(depth))
+      @savepoint_depth = depth - 1
     end
 
     private def rollback_to_savepoint_everywhere(depth : Int32) : Nil
-      save_positions_of_open_reads
-      @database.pager.rollback_to_savepoint(depth)
-      each_secondary_in_write do |database|
-        marks = @secondary_marks[database]?
-        if marks && (own_depth = marks[depth]?)
-          database.pager.rollback_to_savepoint(own_depth)
-          marks.reject! { |main_depth, _| main_depth > depth }
-        else
-          database.pager.rollback
-          @secondary_marks.delete(database)
-          database.pager.begin_write
-        end
-      end
-    end
-
-    private def commit_secondaries : Nil
-      each_secondary_in_write(&.pager.commit)
-      @secondary_marks.clear
+      save_positions_of_open_reads if writing?
+      each_file_in_write(&.pager.rollback_to_savepoint(depth))
+      @savepoint_depth = depth
     end
 
     # COMMIT waits up to busy_timeout for the readers of a rollback-journal
     # database to finish (pager_wait_on_lock); still refused, the
     # transaction stays open and COMMIT can be tried again.
-    private def commit_everywhere : Nil
-      wait_while_busy { @database.pager.commit }
-      commit_secondaries
+    private def commit_everywhere(handler : BusyWait::Handler? = nil) : Nil
+      wait_while_busy(handler: handler) { @database.pager.commit } if @database.pager.in_write_transaction?
+      each_file_in_write(&.pager.commit)
+      @savepoint_depth = 0
     end
 
     private def rollback_everywhere : Nil
       save_positions_of_open_reads
-      @database.pager.rollback
-      each_secondary_in_write(&.pager.rollback)
-      @secondary_marks.clear
+      each_file_in_write(&.pager.rollback)
+      @savepoint_depth = 0
     end
 
     # Takes the write lock for the open transaction or for one statement,
@@ -311,12 +297,9 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("database schema has changed", 17)
         end
       end
+      open_missing_savepoints(pager)
       join_secondary_writes
       refresh_after_other_connections
-      @list_of_savepoints.each_with_index do |mark, position|
-        next unless mark.depth < 0
-        @list_of_savepoints[position] = mark.copy_with(depth: open_savepoint_everywhere)
-      end
     end
 
     # Runs *block* until it stops raising Busy, sleeping between tries as
@@ -451,7 +434,7 @@ module Grant::SQLiteEngine::Query
     def commit_transaction : Nil
       raise SQLError.new("cannot commit - no transaction is active") unless @in_transaction
       raise ConstraintError.new("FOREIGN KEY constraint failed") if commit_refused?
-      commit_everywhere if @database.pager.in_write_transaction?
+      commit_everywhere if writing?
       end_transaction
     end
 
@@ -502,6 +485,7 @@ module Grant::SQLiteEngine::Query
       @transaction_snapshot_pinned = false
       @opened_by_savepoint = false
       @list_of_savepoints.clear
+      @savepoint_depth = 0
       @deferred_violations = DeferredViolations.new
       if @holds_transaction_read_lock
         @holds_transaction_read_lock = false
@@ -510,15 +494,14 @@ module Grant::SQLiteEngine::Query
       release_held_files
     end
 
-    # SAVEPOINT: a pager savepoint once the transaction writes (depth -1
-    # until then, since nothing before the first write needs undoing).
+    # SAVEPOINT: a pager savepoint in each file the transaction writes. A file
+    # it writes later opens its own then.
     def savepoint(name : String) : Nil
       unless @in_transaction
         begin_transaction
         @opened_by_savepoint = true
       end
-      depth = @database.pager.in_write_transaction? ? open_savepoint_everywhere : -1
-      @list_of_savepoints << SavepointMark.new(name, depth, @deferred_violations)
+      @list_of_savepoints << SavepointMark.new(name, open_savepoint_everywhere, @deferred_violations)
     end
 
     private def savepoint_position(name : String) : Int32
@@ -536,7 +519,7 @@ module Grant::SQLiteEngine::Query
         return
       end
       mark = @list_of_savepoints[position]
-      release_savepoint_everywhere(mark.depth) if mark.depth >= 0
+      release_savepoint_everywhere(mark.depth)
       @list_of_savepoints.truncate(0, position)
     end
 
@@ -544,7 +527,7 @@ module Grant::SQLiteEngine::Query
     def rollback_to(name : String) : Nil
       position = savepoint_position(name)
       mark = @list_of_savepoints[position]
-      rollback_to_savepoint_everywhere(mark.depth) if mark.depth >= 0
+      rollback_to_savepoint_everywhere(mark.depth)
       abort_open_reads_after_schema_change
       @list_of_savepoints.truncate(0, position + 1)
       @deferred_violations = mark.deferred_violations
@@ -567,12 +550,11 @@ module Grant::SQLiteEngine::Query
       autocommit = !@in_transaction
       begin_write_transaction
       save_positions_of_open_reads
-      pager = @database.pager
       depth = open_savepoint_everywhere
       # OP_Transaction opens a statement journal only inside a transaction
       # (db->autoCommit==0): an autocommit statement is no savepoint of C's
       # pager.
-      pager.uncount_statement if autocommit
+      @database.pager.uncount_statement if autocommit
       saved_deferred = @deferred_violations
       run = take_write_run(list_of_parameters)
       run.autocommit = autocommit
@@ -623,7 +605,7 @@ module Grant::SQLiteEngine::Query
         record_changes(0_i64) if counts_changes
         raise error
       rescue error
-        if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && pager.in_write_transaction?
+        if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && writing?
           release_savepoint_everywhere(depth)
         else
           undo_statement(depth, autocommit, saved_deferred)
@@ -689,8 +671,7 @@ module Grant::SQLiteEngine::Query
       @deferred_violations = DeferredViolations.new
       @defer_foreign_keys = false
       begin
-        wait_while_busy(handler: @database.pager.busy_handler) { @database.pager.commit }
-        commit_secondaries
+        commit_everywhere(@database.pager.busy_handler)
       rescue error
         rollback_everywhere
         reset_schema
@@ -699,12 +680,11 @@ module Grant::SQLiteEngine::Query
     end
 
     private def undo_statement(depth : Int32, autocommit : Bool, saved_deferred : DeferredViolations) : Nil
-      pager = @database.pager
       if autocommit
         rollback_everywhere
         @deferred_violations = DeferredViolations.new
         @defer_foreign_keys = false
-      elsif pager.in_write_transaction?
+      elsif writing?
         rollback_to_savepoint_everywhere(depth)
         release_savepoint_everywhere(depth)
         @deferred_violations = saved_deferred

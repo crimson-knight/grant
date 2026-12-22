@@ -152,7 +152,6 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction? || database.pager.reading?
       @list_of_attached.delete_at(position)
       @attach_count &+= 1
-      forget_secondary_marks(database)
       @lists_of_one_file.delete(database)
       database.close
       reset_schema
