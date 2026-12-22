@@ -1,5 +1,6 @@
 require "spec"
 require "file_utils"
+require "../../support/sqlite_engine/busy_clock"
 require "../../support/sqlite_engine/crash_file"
 require "../../support/sqlite_engine/sqlite3_shell"
 
@@ -44,6 +45,30 @@ private def engine_rows(database : Engine::Database, table : String) : Array(Arr
   database.rows(table).map(&.values)
 end
 
+# Yields a rollback-journal database with busy_timeout 300 whose busy
+# handler is used up, while a `sqlite3` process reads it, and the clock on
+# which that reader lets go once the engine has waited *milliseconds*.
+private def with_reader_until(name : String, milliseconds : UInt32, & : Engine::Database, BusyClock ->) : Nil
+  path = wal_database(name)
+  sqlite3(path, "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+  database = Engine::Database.open(path, read_write: true)
+  shell = SQLiteEngineShell.new(path)
+  begin
+    database.pager.busy_timeout = 300.milliseconds
+    BusyClock.new.run do
+      while database.pager.busy_handler.waited_for_another_try?
+      end
+    end
+    shell.run("BEGIN; SELECT count(*) FROM t;").should eq(["1"])
+    clock = BusyClock.new
+    clock.at(milliseconds) { shell.run("COMMIT;") }
+    yield database, clock
+  ensure
+    shell.close
+    database.close
+  end
+end
+
 describe "Grant::SQLiteEngine WAL mode" do
   describe "#journal_mode=" do
     it "writes 2 into header bytes 18 and 19, as C does, and back to 1 when the WAL is left" do
@@ -70,24 +95,24 @@ describe "Grant::SQLiteEngine WAL mode" do
     end
 
     # The switch's lock waits share one busy budget, started over for it,
-    # as a statement's are (#216).
-    context "at the boundary: a busy handler used up before, and a reader that lets go within busy_timeout" do
-      it "starts the handler over, waits for the reader and switches" do
-        path = wal_database("used_up_handler")
-        sqlite3(path, "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
-        database = Engine::Database.open(path, read_write: true)
-        shell = SQLiteEngineShell.new(path)
-        begin
-          database.pager.busy_timeout = 300.milliseconds
-          while database.pager.busy_handler.waited_for_another_try?
-          end
-          shell.run("BEGIN; SELECT count(*) FROM t;")
-          shell.send_without_waiting(".system sleep 0.1\nCOMMIT;")
-          database.journal_mode = Engine::JournalMode::Wal
+    # as a statement's are (#216). The reader lets go inside a wait of the
+    # switch, at a sum of waits, not at a time on the wall (#429).
+    context "at the boundary: a busy handler used up before, and a reader that lets go as busy_timeout ends" do
+      it "starts the handler over, waits for the reader and switches on its last try" do
+        with_reader_until("used_up_handler", 300_u32) do |database, clock|
+          clock.run { database.journal_mode = Engine::JournalMode::Wal }
           database.journal_mode.should eq(Engine::JournalMode::Wal)
-        ensure
-          shell.close
-          database.close
+          clock.waited_milliseconds.should eq(300)
+        end
+      end
+    end
+
+    context "just past the boundary: a reader that lets go 1 ms after busy_timeout" do
+      it "refuses the switch after one timeout" do
+        with_reader_until("reader_too_long", 301_u32) do |database, clock|
+          expect_raises(Engine::Busy) { clock.run { database.journal_mode = Engine::JournalMode::Wal } }
+          database.journal_mode.should_not eq(Engine::JournalMode::Wal)
+          clock.waited_milliseconds.should eq(300)
         end
       end
     end
@@ -101,9 +126,9 @@ describe "Grant::SQLiteEngine WAL mode" do
         begin
           database.pager.busy_timeout = 1.second
           shell.run("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);")
-          started = Time.instant
-          expect_raises(Engine::Busy) { database.journal_mode = Engine::JournalMode::Wal }
-          (Time.instant - started).should be < 100.milliseconds
+          clock = BusyClock.new
+          expect_raises(Engine::Busy) { clock.run { database.journal_mode = Engine::JournalMode::Wal } }
+          clock.waited_milliseconds.should eq(0)
           database.journal_mode.should_not eq(Engine::JournalMode::Wal)
         ensure
           shell.run("COMMIT;")

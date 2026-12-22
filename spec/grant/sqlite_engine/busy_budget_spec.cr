@@ -87,7 +87,7 @@ module BusyBudget
         ends_at += second
       end
       clock.at(ends_at) { hold(shell, "COMMIT;") }
-      code = clock.run { statement.step }
+      code = clock.run_with_c { statement.step }
       statement.finalize_statement
       outcome = Outcome.new(code, clock.waited_milliseconds)
       clock.finish
@@ -175,7 +175,7 @@ module BusyBudget
   def self.prepare_and_step(database : Engine::Database, sql : String) : Outcome
     clock = BusyClock.new
     code = Engine::OK_CODE
-    clock.run do
+    clock.run_with_c do
       code, statement = database.prepare(sql)
       if code == Engine::OK_CODE
         loop do
