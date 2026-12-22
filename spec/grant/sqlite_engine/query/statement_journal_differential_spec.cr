@@ -349,6 +349,22 @@ describe "The statement journal of a write, next to C" do
     end
   end
 
+  describe "a function behind a name of the FROM clause" do
+    reads = ["CREATE TABLE s (a, v AS (abs(a)))", "INSERT INTO s (a) VALUES (1), (2)", "CREATE VIEW sv AS SELECT v FROM s"]
+    {
+      "a WITH table that reads a later one"           => "SELECT (WITH x AS (SELECT * FROM y), y AS (SELECT abs(1)) SELECT * FROM x)",
+      "a view that reads a table a WITH clause hides" => "SELECT (WITH s AS (SELECT 1 AS v) SELECT max(v) FROM sv)",
+      "a join term that names a later table"          => "SELECT count(*) FROM t AS a JOIN t AS b ON a.id = c.v JOIN s AS c",
+      "a table called old"                            => "SELECT count(*) FROM s AS old WHERE old.v > 0",
+    }.each do |name, query|
+      Scenario.check_trigger("undoes the statement with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE t SET v = v", setup: reads)
+    end
+    Scenario.check_trigger("undoes the statement whose own WITH hides a view's table", "INSERT OR IGNORE INTO probe VALUES (new.v);",
+      "WITH s AS (SELECT 1 AS v) UPDATE t SET v = v WHERE EXISTS (SELECT v FROM sv WHERE v > 0)", setup: reads)
+    Scenario.check_trigger("keeps the earlier rows with a WITH table no FROM names", "INSERT OR IGNORE INTO probe VALUES (new.v);",
+      "WITH x AS (SELECT abs(1)), y AS (SELECT 1 AS v) UPDATE t SET v = v WHERE EXISTS (SELECT v FROM y)")
+  end
+
   describe "a call C codes without mayAbort" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",

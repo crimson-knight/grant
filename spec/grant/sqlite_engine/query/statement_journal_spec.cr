@@ -277,6 +277,26 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     end
   end
 
+  # Grant refuses window functions and, on a view, UPDATE ... FROM and
+  # RETURNING when it compiles them, so only the flags can be compared.
+  describe "a statement Grant does not run yet" do
+    it "reads the terms of a WINDOW and an OVER clause" do
+      Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER w FROM plain WINDOW w AS (ORDER BY abs(a)))").should be_true
+      Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER (PARTITION BY abs(a)) FROM plain)").should be_true
+      Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER (ROWS abs(1) PRECEDING) FROM plain)").should be_true
+      Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER w FROM plain WINDOW w AS (ORDER BY a))").should be_false
+    end
+
+    it "reads the FROM and the RETURNING of a view's write" do
+      Fixture.journal?("UPDATE seen SET id = 2 FROM (SELECT abs(1) AS x)").should be_true
+      Fixture.journal?("UPDATE seen SET id = 2 RETURNING abs(id)").should be_true
+      Fixture.journal?("INSERT INTO seen (a) VALUES (1) RETURNING abs(a)").should be_true
+      Fixture.journal?("DELETE FROM seen RETURNING abs(id)").should be_true
+      Fixture.journal?("UPDATE seen SET id = 2 FROM plain RETURNING id").should be_false
+      Fixture.journal?("DELETE FROM seen RETURNING id").should be_false
+    end
+  end
+
   describe "#view_write" do
     it "reads the INSTEAD OF trigger's program" do
       Fixture.flags("UPDATE seen SET a = 1").should eq({true, true})
