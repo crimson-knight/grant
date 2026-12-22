@@ -1211,9 +1211,10 @@ module Grant::SQLiteEngine::Query
     # a real (OP_RealAffinity), so under a TEXT parent column it is '5.0', not '5'.
     private def child_key_values(table : WriteTable, rule : ForeignKeyRule, row : Array(Value)) : Array(Value)
       affinities = table.table_info.list_of_affinities
-      rule.list_of_child_positions.map do |position|
-        value = row[position]
-        (value.is_a?(Int64) && affinities[position].real? ? value.to_f64 : value).as(Value)
+      positions = rule.list_of_child_positions
+      Array(Value).new(positions.size) do |offset|
+        value = row[positions[offset]]
+        value.is_a?(Int64) && affinities[positions[offset]].real? ? value.to_f64 : value
       end
     end
 
