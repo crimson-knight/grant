@@ -22,8 +22,9 @@ add_split() {
 }
 
 case $KIND in
-  # The sets with foreign keys, the slowest first and in small jobs.
-  keys)
+  # The sets with foreign keys, the slowest first and in small jobs. "full" adds
+  # the other standing sets.
+  keys | full)
     add_split orphans 4750000 5000 5
     add_split focused 50000 2000 4
     add_split focused 30000 2000 2
@@ -31,6 +32,17 @@ case $KIND in
     add_split rebuild 4760000 5000 3
     add_split actions 4730000 10000 2
     add_split deferred 4720000 10000 2
+    if [[ $KIND == full ]]; then
+      add selfrefs 4710000 10000
+      add cascades 110000 2000
+      add cascades 130000 2000
+      add mixed 20261221 2000
+      add mixed 352202612 2000
+      add mixed 352390 3000
+      add upserts 70000 2000
+      add upserts 90000 2000
+      add cascades 130900 1
+    fi
     ;;
   all)
     add deferred 4720000 10000
@@ -66,7 +78,7 @@ case $KIND in
       seed=$((seed + count))
     done
     ;;
-  *) fail "the set must be all, keys, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild or forms" ;;
+  *) fail "the set must be all, keys, full, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild or forms" ;;
 esac
 
 matrix=$(IFS=,; echo "{\"set\":[${rows[*]}]}")
