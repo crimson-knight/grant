@@ -513,6 +513,7 @@ module Grant::SQLiteEngine::Query
         @holds_transaction_read_lock = false
         @database.pager.release_read_lock
       end
+      release_held_files
     end
 
     # SAVEPOINT: a pager savepoint once the transaction writes (depth -1
