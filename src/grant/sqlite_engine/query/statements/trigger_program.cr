@@ -149,11 +149,13 @@ module Grant::SQLiteEngine::Query
 
     # Compiles, or finds, the programs of the triggers in *list* that
     # *event* fires, as a write plan does while it compiles: a body error
-    # fails the statement before it runs.
+    # fails the statement before it runs. *before* picks the triggers of one
+    # time, nil those of both.
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers it through SQL
     def self.for_plan(session : Session, list : Array(TriggerDefinition), target : TriggerTarget, event : SQL::TriggerEvent,
-                      list_of_changed_names : Array(String)?, override : ConflictAction) : TriggerProgramCache?
-      cache = session.trigger_compilation
-      matching = list.select { |trigger| trigger.event == event && trigger.fires_for?(list_of_changed_names) }
+                      list_of_changed_names : Array(String)?, override : ConflictAction, before : Bool? = nil,
+                      cache : TriggerProgramCache? = session.trigger_compilation) : TriggerProgramCache?
+      matching = list.select { |trigger| trigger.event == event && trigger.fires_for?(list_of_changed_names) && (before.nil? || trigger.before? == before) }
       return cache if matching.empty?
       cache ||= TriggerProgramCache.new
       matching.each { |trigger| cache.program_for(session, trigger, target, override) }
@@ -172,15 +174,6 @@ module Grant::SQLiteEngine::Query
         return TriggerProgramCache.new.program_for(session, trigger, target, override)
       end
       compile(session, trigger, target, override)
-    end
-
-    # Whether the program of *trigger* compiles: one that names a table or
-    # column the schema no longer has does not.
-    def compiles?(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : Bool
-      program_for(session, trigger, target, override)
-      true
-    rescue SQLError | UnsupportedSQL
-      false
     end
 
     private def compile(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram

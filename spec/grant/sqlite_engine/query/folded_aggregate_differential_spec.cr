@@ -44,12 +44,6 @@ private def each_write_matches_c(description : String, *queries : String) : Nil
   }
 end
 
-# *queries* refused as the value of a one-row UPDATE and an UPDATE of every row
-# (a refused upsert resets changes() here: #452).
-private def each_update_matches_c(description : String, *queries : String) : Nil
-  matches_c description, queries.to_a.flat_map { |query| ["UPDATE t SET b = (#{query}) WHERE a = 4", "UPDATE t SET b = (#{query})", "SELECT * FROM t"] }
-end
-
 describe "SQLite engine: an aggregate over the written row under a FROM subquery" do
   {"count(t.a) FROM v1 GROUP BY s", "count(t.a) FROM (SELECT x FROM u) GROUP BY x", "sum(t.a) FROM v1 GROUP BY y ORDER BY y"}.each do |query|
     value = "(SELECT #{query})"
@@ -90,13 +84,13 @@ describe "SQLite engine: an aggregate over the written row read over a subquery 
   each_write_matches_c "is computed when a later aggregate makes the query between an aggregate one",
     "SELECT (SELECT sum(t.a) + max(v1.s) FROM u) FROM v1", "SELECT (SELECT sum(t.a) FROM u) + max(v1.s) FROM v1", "SELECT (SELECT 1 FROM u GROUP BY y HAVING sum(t.a) < max(v1.s)) FROM v1",
     "SELECT EXISTS(SELECT count(u.x) FROM u WHERE sum(t.a) < max(v1.s) GROUP BY u.y) FROM v1", "SELECT (SELECT sum(t.a) FROM u) || EXISTS(SELECT max(v1.s) FROM u) FROM v1"
-  each_update_matches_c "at the boundary: stays refused when the aggregate is the subquery's own",
+  each_write_matches_c "at the boundary: stays refused when the aggregate is the subquery's own",
     "SELECT count(t.a) FROM (SELECT count(x) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT count(*) AS k, x FROM u) GROUP BY x",
     "SELECT count(t.a) FROM (SELECT count(rowid) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT count(oid) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT sum(t.b + x) AS k, x FROM u) GROUP BY x",
     "SELECT count(t.a) FROM (SELECT count((SELECT u.x)) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT sum(s) AS k, s FROM v1) GROUP BY s",
     "SELECT count(t.a) FROM (SELECT count(z) AS k, z FROM (SELECT x AS z FROM u)) GROUP BY z", "SELECT count(t.a) FROM (WITH w(z) AS (SELECT x FROM u) SELECT count(z) AS k, z FROM w) GROUP BY z",
     "SELECT count(t.a) FROM (SELECT count(j.x) AS k, x FROM (SELECT * FROM u) AS j) GROUP BY x", "SELECT count(t.a) + k FROM (SELECT count(t.b) AS k, x FROM u) GROUP BY x"
-  each_update_matches_c "just past the boundary: stays refused when no query between aggregates",
+  each_write_matches_c "just past the boundary: stays refused when no query between aggregates",
     "SELECT (SELECT sum(t.a) FROM u) FROM v1", "SELECT (SELECT sum(t.a) FROM u) + s FROM v1 ORDER BY s"
 end
 

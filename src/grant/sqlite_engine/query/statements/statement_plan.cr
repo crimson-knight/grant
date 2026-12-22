@@ -49,6 +49,26 @@ module Grant::SQLiteEngine::Query
       @foreign_key_settings = settings
     end
 
+    # The walk that made the journal choices, until its `late_error` is taken:
+    # why a program the plan fires late does not compile.
+    @coding : JournalCoding? = nil
+    @late_error : SQLError? = nil
+
+    # Refuses the statement when a program that a foreign key action, a
+    # REPLACE delete or an upsert's UPDATE would fire does not compile: C
+    # compiles each while it prepares the statement. A trigger's step leaves
+    # them to the statement that fires it, whose walk reaches them.
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers it through SQL
+    protected def refuse_late_programs(session : Session, & : -> Tuple(Bool, Bool, Bool)) : Nil
+      return if session.trigger_compilation
+      yield
+      if coding = @coding
+        @coding = nil
+        @late_error = coding.late_error
+      end
+      @late_error.try { |error| raise error }
+    end
+
     # The plan's foreign key work, as C codes it; a plan that writes no
     # table records none.
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
@@ -87,6 +107,19 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # A SET list names a column it cannot assign. sqlite3Update resolves each
+  # value before it looks its column up, so a wrong name in
+  # *list_of_expressions*, the values up to that column, is reported first.
+  class AssignmentError < SQLError
+    getter assignments : AssignmentList
+    getter list_of_expressions : Array(SQL::Expression)
+
+    def initialize(message : String, @assignments : AssignmentList, value : SQL::Expression)
+      @list_of_expressions = @assignments.list_of_expressions + [value]
+      super(message)
+    end
+  end
+
   # One UPDATE-style SET list compiled against a table: the positions
   # assigned (-1 for the rowid) and the value expressions in the same
   # order. A later assignment to a column replaces an earlier one.
@@ -97,6 +130,7 @@ module Grant::SQLiteEngine::Query
     def initialize(@list_of_positions : Array(Int32), @list_of_expressions : Array(SQL::Expression))
     end
 
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers it through SQL
     def self.compile(table : TableInfo, assignments : Array(SQL::Assignment), generated : Set(Int32)) : AssignmentList
       positions = [] of Int32
       expressions = [] of SQL::Expression
@@ -119,11 +153,13 @@ module Grant::SQLiteEngine::Query
         assignment.columns.each_with_index do |column, offset|
           position = table.column_index(column.value)
           if position.nil?
-            raise SQLError.new("no such column: #{column.value}") if !RowidName.rowid?(table, column.value) || table.without_rowid?
+            if !RowidName.rowid?(table, column.value) || table.without_rowid?
+              raise AssignmentError.new("no such column: #{column.value}", new(positions, expressions), values[offset])
+            end
             position = table.rowid_alias || -1
           end
           if generated.includes?(position)
-            raise SQLError.new(%(cannot UPDATE generated column "#{table.list_of_column_names[position]}"))
+            raise AssignmentError.new(%(cannot UPDATE generated column "#{table.list_of_column_names[position]}"), new(positions, expressions), values[offset])
           end
           if existing = positions.index(position)
             positions.delete_at(existing)
@@ -196,6 +232,7 @@ module Grant::SQLiteEngine::Query
       @list_of_clauses.find(&.index_rule.same?(rule)) || @list_of_clauses.find(&.untargeted?)
     end
 
+    # collar: none, only InsertPlan and the journal walk call it; late_programs_differential_spec.cr covers it through SQL
     def self.compile(table : WriteTable, upserts : Array(SQL::Upsert), target_name : String) : UpsertPlan?
       return if upserts.empty?
       info = table.table_info
@@ -233,8 +270,15 @@ module Grant::SQLiteEngine::Query
             raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint") unless rule
           end
         end
-        assignments = upsert.assignments.try { |list| AssignmentList.compile(info, list, generated) }
-        UpsertClause.new(targets.nil?, rowid_target, rule, assignments, upsert.where, target_name)
+        refused = nil.as(AssignmentError?)
+        assignments = upsert.assignments.try do |list|
+          AssignmentList.compile(info, list, generated)
+        rescue error : AssignmentError
+          # C looks at the SET list only of a clause it codes.
+          refused = error
+          error.assignments
+        end
+        UpsertClause.new(targets.nil?, rowid_target, rule, assignments, upsert.where, target_name, refused)
       end
       new(clauses)
     end
@@ -264,12 +308,12 @@ module Grant::SQLiteEngine::Query
     getter where : SQL::Expression?
 
     @program : RowProgram? = nil
-    # NEW and OLD when the INSERT is a trigger step: the program compiles
-    # on first use, after the trigger statements did.
+    # NEW and OLD when the INSERT is a trigger step, for a program that
+    # `prepare` leaves to its first use.
     property trigger_scope : TriggerScope? = nil
 
     def initialize(@untargeted : Bool, @targets_rowid : Bool, @index_rule : IndexRule?, @assignments : AssignmentList?,
-                   @where : SQL::Expression?, @target_name : String)
+                   @where : SQL::Expression?, @target_name : String, @refused : AssignmentError? = nil)
     end
 
     def do_update? : Bool
@@ -291,16 +335,33 @@ module Grant::SQLiteEngine::Query
       @run_frame ||= program.frame_for_run(list_of_parameters)
     end
 
-    def program(run : WriteRun, table : WriteTable) : RowProgram
-      @program ||= begin
-        assignments = @assignments || raise Error.new("DO NOTHING has no assignments")
-        existing = PseudoTable.new(@target_name, table.table_info, outermost_only: true)
-        # Its own name here, since the target can be named `excluded` too.
-        excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
-        excluded.excluded_row = true
-        run.session.with_trigger_scope(@trigger_scope) do
-          RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where, refuses_aggregates: true)
-        end
+    # Compiles the DO UPDATE's SET list and WHERE (sqlite3UpsertDoUpdate
+    # codes them with the constraint check), raising C's error for them.
+    # What only Grant cannot run is left to the first conflict.
+    # collar: none, only InsertPlan calls it; late_programs_differential_spec.cr covers it through SQL
+    def prepare(session : Session, table : WriteTable) : Nil
+      return unless do_update?
+      if refused = @refused
+        compile(session, table, refused.list_of_expressions, nil)
+        raise refused
+      end
+      program(session, table)
+    rescue UnsupportedSQL
+    end
+
+    # collar: none, only the upsert of a write calls it; upsert_excluded_differential_spec.cr covers it through SQL
+    def program(session : Session, table : WriteTable) : RowProgram
+      @program ||= compile(session, table, (@assignments || raise Error.new("DO NOTHING has no assignments")).list_of_expressions, @where)
+    end
+
+    # collar: none, only #prepare and #program call it; late_programs_differential_spec.cr covers it through SQL
+    private def compile(session : Session, table : WriteTable, list_of_expressions : Array(SQL::Expression), where : SQL::Expression?) : RowProgram
+      existing = PseudoTable.new(@target_name, table.table_info, outermost_only: true)
+      # Its own name here, since the target can be named `excluded` too.
+      excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
+      excluded.excluded_row = true
+      session.with_trigger_scope(@trigger_scope) do
+        RowProgram.new(session, RowProgram.columns(list_of_expressions), [existing, excluded], where, refuses_aggregates: true)
       end
     end
   end

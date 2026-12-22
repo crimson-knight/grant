@@ -78,6 +78,19 @@ module Grant::SQLiteEngine::Query
       if (upsert = @upsert) && (scope = @session.trigger_scope)
         upsert.list_of_clauses.each(&.trigger_scope=(scope))
       end
+      # A loop among the generated columns fails the statement when it is
+      # prepared, whatever rows it would write.
+      @table.list_of_generated_in_order(@session)
+      # C locates the parent keys before it codes the AFTER triggers, and
+      # an error of its own is the one it reports.
+      prepare_foreign_keys(@session)
+      # Then in the order C codes them, so the first error is the one it
+      # reports: the DEFAULTs, the BEFORE triggers, each DO UPDATE a constraint check can
+      # reach, what those checks fire, RETURNING and the AFTER triggers.
+      prepare_defaults
+      prepare_triggers(before: true)
+      each_conflict_check { |_, clause| clause.try(&.prepare(@session, @table)) }
+      refuse_late_programs(@session) { insert_choices }
       if returning = @statement.returning
         # RETURNING names the table, never its alias (C resolves it
         # against the table itself).
@@ -86,14 +99,37 @@ module Grant::SQLiteEngine::Query
         @returning = program
         @list_of_column_names = program.list_of_column_names
       end
-      # A loop among the generated columns fails the statement when it is
-      # prepared, whatever rows it would write.
-      @table.list_of_generated_in_order(@session)
-      # C locates the parent keys before it codes the AFTER triggers, and
-      # an error of its own is the one it reports.
-      prepare_foreign_keys(@session)
+      prepare_triggers(before: false)
+    end
+
+    # What a DEFAULT's call of a function it cannot call is refused with.
+    UNCALLABLE = /\A(?:no such function: |wrong number of arguments to function |misuse of aggregate(?: function|:) )(.+?)(?:\(\))?\z/
+
+    # Compiles the DEFAULT of each column the INSERT may need it for: one it
+    # gives no value, or one whose NULL a REPLACE turns into the DEFAULT.
+    # C codes a DEFAULT without resolving its names, so a call it cannot make
+    # has a message of its own, and the last one is reported.
+    # collar: none, only the constructor calls it; late_programs_differential_spec.cr covers it through SQL
+    private def prepare_defaults : Nil
+      message = nil.as(String?)
+      @table.list_of_columns.each do |column|
+        next if column.generated? || column.position == @table.rowid_alias
+        replaces_null = column.not_null.try { |own| StatementJournal.resolved(@override, own).replace? }
+        next if !replaces_null && @list_of_source_positions.includes?(column.position)
+        WriteRun.default_program(@session, @table, column)
+      rescue error : SQLError
+        message = error.message
+        message = "unknown function: #{$1}()" if message =~ UNCALLABLE
+      rescue UnsupportedSQL
+        # Refused when a row needs it.
+      end
+      raise SQLError.new(message) if message
+    end
+
+    # collar: none, only the constructor calls it; late_programs_differential_spec.cr covers it through SQL
+    private def prepare_triggers(before : Bool) : Nil
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
-        SQL::TriggerEvent::Insert, nil, @override)
+        SQL::TriggerEvent::Insert, nil, @override, before, @trigger_programs || @session.trigger_compilation)
     end
 
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
@@ -106,20 +142,28 @@ module Grant::SQLiteEngine::Query
     # constraints, in its order (`WriteRun#code_insert_order`).
     private def list_of_conflict_programs : Array(ConflictProgram)
       list = [] of ConflictProgram
+      each_conflict_check { |conflict, clause| add_conflict_program(list, conflict, clause) }
+      list
+    end
+
+    # Yields the conflict action of each uniqueness check C codes and the
+    # upsert clause that takes it. A clause for a key that is not checked,
+    # such as a rowid the INSERT does not give, is never coded.
+    # collar: none, only this plan calls it; late_programs_differential_spec.cr covers it through SQL
+    private def each_conflict_check(& : ConflictAction, UpsertClause? ->) : Nil
       upsert = @upsert
       if gives_rowid? && !@table.without_rowid?
-        add_conflict_program(list, @table.rowid_conflict, upsert.try(&.clause_for_rowid))
+        yield @table.rowid_conflict, upsert.try(&.clause_for_rowid)
       end
       ordered = upsert ? upsert.list_of_rules_in_check_order(@table) : @table.list_of_rules_in_check_order
       ordered.each do |rule|
         if rule
           next unless rule.unique?
-          add_conflict_program(list, rule.conflict, upsert.try(&.clause_for(rule)))
+          yield rule.conflict, upsert.try(&.clause_for(rule))
         else
-          add_conflict_program(list, @table.primary_key_conflict, upsert.try(&.clause_for_rowid))
+          yield @table.primary_key_conflict, upsert.try(&.clause_for_rowid)
         end
       end
-      list
     end
 
     private def add_conflict_program(list : Array(ConflictProgram), conflict : ConflictAction, clause : UpsertClause?) : Nil
@@ -132,6 +176,7 @@ module Grant::SQLiteEngine::Query
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
+      refuse_late_programs(@session) { insert_choices }
       returned = @returning ? [] of Array(Value) : NO_ROWS
       @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
         # A single-row INSERT (no SELECT, one VALUES row, no RETURNING
@@ -154,7 +199,7 @@ module Grant::SQLiteEngine::Query
     private def insert_choices : Tuple(Bool, Bool, Bool)
       journal_choices(@session) do
         multi, journal = StatementJournal.for_insert(@session, @table, @statement, @override, @list_of_source_positions,
-          StatementJournal.several_rows?(@statement))
+          StatementJournal.several_rows?(@statement), @coding = JournalCoding.new(@session))
         {multi, journal, false}
       end
     end

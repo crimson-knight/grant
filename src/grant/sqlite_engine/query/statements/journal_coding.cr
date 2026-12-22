@@ -77,6 +77,8 @@ module Grant::SQLiteEngine::Query
     @fires_late : Bool = false
     # Those programs, compiled to learn whether they can be.
     @late_programs : TriggerProgramCache? = nil
+    # C's error for the first of them that does not compile.
+    getter late_error : SQLError? = nil
 
     def initialize(@session : Session)
     end
@@ -359,7 +361,7 @@ module Grant::SQLiteEngine::Query
         run = @lookup_run ||= WriteRun.new(@session, [] of Value)
         list_of_positions = ParentLookup.locate(run, rule, table).list_of_child_positions
         if action == "SET DEFAULT"
-          list_of_positions.each { |position| child.list_of_columns[position].default_expression.try { |default| expression(default) } }
+          list_of_positions.each { |position| set_default(child, child.list_of_columns[position]) }
         end
         update_rows(child, ConflictAction::Abort, list_of_positions, nil, one_row: false)
       end
@@ -367,6 +369,17 @@ module Grant::SQLiteEngine::Query
       # The statement's foreign key preparation reports a key without a
       # parent key before a row is written.
       @may_abort = true
+    end
+
+    # The DEFAULT a SET DEFAULT action stores in *column* of *child*.
+    # collar: none, only #action_program calls it; late_programs_differential_spec.cr covers it through SQL
+    private def set_default(child : WriteTable, column : ColumnRule) : Nil
+      column.default_expression.try { |default| expression(default) }
+      WriteRun.default_program(@session, child, column)
+    rescue error : SQLError
+      @late_error ||= error
+    rescue UnsupportedSQL
+      @multi_write = @may_abort = true
     end
 
     # Locates the parent keys of SET NULL, SET DEFAULT and CASCADE updates.
@@ -451,11 +464,16 @@ module Grant::SQLiteEngine::Query
     end
 
     # C compiles every program before the statement starts and refuses the
-    # statement when one names a table that is gone. Grant finds that out when
-    # a late program fires, and undoes the rows written until then.
+    # statement when one does not compile (`late_error`). What only Grant
+    # cannot compile fails when the program fires, and the rows written until
+    # then are undone.
+    # collar: none, only #trigger_program calls it; late_programs_differential_spec.cr covers it through SQL
     private def check_late_program(trigger : TriggerDefinition, table : WriteTable, override : ConflictAction) : Nil
       programs = @late_programs ||= @session.trigger_compilation || TriggerProgramCache.new(remembers_failures: true)
-      return if programs.compiles?(@session, trigger, table.trigger_target, override)
+      programs.program_for(@session, trigger, table.trigger_target, override)
+    rescue error : SQLError
+      @late_error ||= error
+    rescue UnsupportedSQL
       @multi_write = @may_abort = true
     end
 

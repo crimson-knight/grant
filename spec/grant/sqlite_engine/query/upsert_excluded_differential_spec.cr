@@ -18,8 +18,8 @@ private def upsert(description : String, table : Array(String), *statements : St
   ReplaceDifferential.check(description, table + statements.to_a)
 end
 
-# Compares only the error: the engine reports a wrong name in DO UPDATE at the
-# first conflict and C at the prepare, so changes() differs after it.
+# *statement* is refused with C's error, and leaves the rows and changes() as
+# C does.
 private def refusal(description : String, table : Array(String), statement : String) : Nil
   unless SQLiteEngineReferenceLibrary.linked?
     pending SQLiteEngineReferenceLibrary.pending_reason(description)
@@ -30,6 +30,7 @@ private def refusal(description : String, table : Array(String), statement : Str
     expected.should_not be_nil
     actual.should eq(expected)
   end
+  upsert "#{description}, changing nothing", table, statement
 end
 
 # What *query* returns on C and on the engine after *list_of_statements*.

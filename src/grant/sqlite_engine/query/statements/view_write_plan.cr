@@ -90,6 +90,7 @@ module Grant::SQLiteEngine::Query
       end
       @trigger_programs = TriggerProgramCache.for_plan(@session, @list_of_triggers, @target, @event,
         @list_of_changed_names, @override)
+      refuse_late_programs(@session) { view_choices }
     end
 
     # The view's columns as NEW and OLD read them: names made unique as
@@ -176,10 +177,17 @@ module Grant::SQLiteEngine::Query
       compiler.compile(query)
     end
 
-    def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      _, journal, _ = journal_choices(@session) do
-        {true, StatementJournal.for_view_write(@session, @view, @statement, @override), false}
+    # The statement journal of the write.
+    # collar: none, only this plan calls it; statement_journal_differential_spec.cr covers it through SQL
+    private def view_choices : Tuple(Bool, Bool, Bool)
+      journal_choices(@session) do
+        {true, StatementJournal.for_view_write(@session, @view, @statement, @override, @coding = JournalCoding.new(@session)), false}
       end
+    end
+
+    def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      refuse_late_programs(@session) { view_choices }
+      _, journal, _ = view_choices
       @session.run_write(list_of_parameters) do |run|
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs

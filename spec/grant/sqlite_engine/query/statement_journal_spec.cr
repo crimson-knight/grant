@@ -132,10 +132,10 @@ private module StatementJournalFixture
     end
   end
 
-  # A child of `parent` whose DELETE trigger writes `gone`, which is missing,
+  # A child of `parent` whose DELETE trigger writes `gone`, the table to drop,
   # and a row for the trigger to fire on.
   def self.set_up_missing_table(session : Query::Session) : Nil
-    ["CREATE TABLE fired (id INTEGER PRIMARY KEY, x REFERENCES parent(id) ON DELETE CASCADE)",
+    ["CREATE TABLE gone (a)", "CREATE TABLE fired (id INTEGER PRIMARY KEY, x REFERENCES parent(id) ON DELETE CASCADE)",
      "CREATE TRIGGER write_gone AFTER DELETE ON fired BEGIN INSERT INTO gone VALUES (old.id); END",
      "INSERT INTO parent VALUES (1, 1)", "INSERT INTO fired VALUES (1, 1)"].each { |statement| run(session, statement) }
   end
@@ -415,15 +415,19 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
                    "INSERT INTO ring#{Math.min(index + 2, count - 1)} VALUES (1); INSERT INTO ring#{index + 1} VALUES (1); END"
         end
         setup << "DROP TABLE ring#{count}"
-        found, time = Fixture.timed_flags(setup, "DELETE FROM parent WHERE id = 1")
-        found.should eq({true, true})
-        time.should be < limit
+        Fixture.with_session do |session|
+          setup.each { |statement| Fixture.run(session, statement) }
+          started = Time.instant
+          expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.ring#{count}") { session.prepare("DELETE FROM parent WHERE id = 1") }
+          (Time.instant - started).should be < limit
+        end
       end
     end
   end
 
   # The analysis remembers the triggers it could not compile, and forgets
-  # them when it ends: one prepared DELETE follows the schema.
+  # them when it ends: a DELETE prepared while the table was there follows
+  # the schema, and C prepares none while it is missing.
   describe "a trigger whose table is missing for a while" do
     {
       "is created"                         => {["CREATE TABLE gone (a)"], [] of String},
@@ -433,6 +437,8 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
         Fixture.with_session do |session|
           Fixture.set_up_missing_table(session)
           delete = session.prepare("DELETE FROM parent WHERE id = 1")
+          Fixture.run(session, "DROP TABLE gone")
+          expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") { session.prepare("DELETE FROM parent WHERE id = 1") }
           Fixture.error_of(session, delete).should eq("no such table: main.gone")
           list_of_creations.each { |statement| Fixture.run(session, statement) }
           Fixture.error_of(session, delete).should be_nil
@@ -460,6 +466,8 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
         Fixture.run(first, "CREATE TABLE parent (id INTEGER PRIMARY KEY, v)")
         Fixture.set_up_missing_table(first)
         delete = first.prepare("DELETE FROM parent WHERE id = 1")
+        Fixture.run(first, "DROP TABLE gone")
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") { first.prepare("DELETE FROM parent WHERE id = 1") }
         Fixture.error_of(first, delete).should eq("no such table: main.gone")
         Fixture.run(second, "CREATE TABLE gone (a)")
         Fixture.error_of(first, delete).should be_nil
@@ -541,27 +549,6 @@ describe Grant::SQLiteEngine::Query::TriggerProgramCache do
             end
           end
         end
-      end
-    end
-  end
-
-  describe "#compiles?" do
-    it "is true for a program whose tables are there" do
-      compiles_gone_trigger?([] of String).should eq([true, true])
-    end
-
-    context "at the boundary: the table is dropped and created again" do
-      it "is true" do
-        compiles_gone_trigger?(["DROP TABLE gone", "CREATE TABLE gone (z)"]).should eq([true, true])
-      end
-    end
-
-    context "just past the boundary: the table or its column is gone" do
-      it "is false, asked once or twice" do
-        dropped = compiles_gone_trigger?(["DROP TABLE gone"])
-        dropped.should eq([false, false])
-        dropped.first.should_not be_true
-        compiles_gone_trigger?(["DROP TABLE gone", "CREATE TABLE gone (z, y)"]).should eq([false, false])
       end
     end
   end
@@ -768,13 +755,6 @@ private def with_gone_trigger(changes : Array(String), & : Fixture::Query::Trigg
     (setup + changes).each { |statement| session.prepare(statement).step }
     table = session.write_table("plain") || raise "missing plain"
     yield Fixture::Query::TriggerProgramCache.new, session, table.list_of_triggers(session).first, table.trigger_target
-  end
-end
-
-# What one cache answers, asked twice, about that trigger.
-private def compiles_gone_trigger?(changes : Array(String)) : Array(Bool)
-  with_gone_trigger(changes) do |cache, session, trigger, target|
-    Array.new(2) { cache.compiles?(session, trigger, target, Fixture::Query::ConflictAction::Default) }
   end
 end
 

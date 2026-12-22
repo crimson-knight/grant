@@ -183,13 +183,6 @@ module Grant::SQLiteEngine::Query
       end
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,
         columns, statement.from, statement.where, statement.with_clause)
-      if returning = statement.returning
-        # RETURNING names the table, never its alias.
-        pseudo = PseudoTable.new(info.name, info, outermost_only: true)
-        program = RowProgram.new(@session, returning, [pseudo], returning: true)
-        @returning = program
-        @list_of_column_names = program.list_of_column_names
-      end
       # A loop among the generated columns fails the statement when it is
       # prepared, whatever rows it would write.
       @table.list_of_generated_in_order(@session)
@@ -197,6 +190,14 @@ module Grant::SQLiteEngine::Query
       prepare_foreign_keys(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Update, @list_of_changed_names, @override)
+      refuse_late_programs(@session) { update_choices }
+      if returning = statement.returning
+        # RETURNING names the table, never its alias.
+        pseudo = PseudoTable.new(info.name, info, outermost_only: true)
+        program = RowProgram.new(@session, returning, [pseudo], returning: true)
+        @returning = program
+        @list_of_column_names = program.list_of_column_names
+      end
     end
 
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
@@ -205,6 +206,7 @@ module Grant::SQLiteEngine::Query
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
+      refuse_late_programs(@session) { update_choices }
       returned = @returning ? [] of Array(Value) : NO_ROWS
       @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = update_choices
@@ -231,7 +233,8 @@ module Grant::SQLiteEngine::Query
     private def update_choices : Tuple(Bool, Bool, Bool)
       positions = @assignments.list_of_positions
       journal_choices(@session) do
-        {StatementJournal.for_update(@session, @table, @statement, @override, positions), false, rows_in_rowid_order?}
+        journal = StatementJournal.for_update(@session, @table, @statement, @override, positions, @coding = JournalCoding.new(@session))
+        {journal, false, rows_in_rowid_order?}
       end
     end
 
@@ -330,6 +333,10 @@ module Grant::SQLiteEngine::Query
       info = @table.table_info
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,
         [] of SQL::ResultColumn, nil, statement.where, statement.with_clause)
+      prepare_foreign_keys(@session)
+      @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
+        SQL::TriggerEvent::Delete, nil, ConflictAction::Default)
+      refuse_late_programs(@session) { delete_choices }
       if returning = statement.returning
         # RETURNING names the table, never its alias.
         pseudo = PseudoTable.new(info.name, info, outermost_only: true)
@@ -337,9 +344,6 @@ module Grant::SQLiteEngine::Query
         @returning = program
         @list_of_column_names = program.list_of_column_names
       end
-      prepare_foreign_keys(@session)
-      @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
-        SQL::TriggerEvent::Delete, nil, ConflictAction::Default)
     end
 
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
@@ -348,6 +352,7 @@ module Grant::SQLiteEngine::Query
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
+      refuse_late_programs(@session) { delete_choices }
       returned = @returning ? [] of Array(Value) : NO_ROWS
       @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = delete_choices
@@ -403,7 +408,8 @@ module Grant::SQLiteEngine::Query
     # The statement journal and whether rows go in rowid order.
     private def delete_choices : Tuple(Bool, Bool, Bool)
       journal_choices(@session) do
-        {StatementJournal.for_delete(@session, @table, @statement), false, rows_in_rowid_order?}
+        journal = StatementJournal.for_delete(@session, @table, @statement, @coding = JournalCoding.new(@session))
+        {journal, false, rows_in_rowid_order?}
       end
     end
 

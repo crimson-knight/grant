@@ -16,30 +16,28 @@ module Grant::SQLiteEngine::Query
 
     # {isMultiWrite, usesStmtJournal} of an INSERT.
     def self.for_insert(session : Session, table : WriteTable, statement : SQL::Insert, override : ConflictAction,
-                        list_of_positions : Array(Int32), several_rows : Bool) : {Bool, Bool}
-      coding = JournalCoding.new(session)
+                        list_of_positions : Array(Int32), several_rows : Bool, coding : JournalCoding = JournalCoding.new(session)) : {Bool, Bool}
       coding.insert(table, statement, override, list_of_positions, several_rows)
       {coding.multi_write?, coding.journal?}
     end
 
     # usesStmtJournal of an UPDATE that assigns *list_of_changed*.
     def self.for_update(session : Session, table : WriteTable, statement : SQL::Update, override : ConflictAction,
-                        list_of_changed : Array(Int32)) : Bool
-      coding = JournalCoding.new(session)
+                        list_of_changed : Array(Int32), coding : JournalCoding = JournalCoding.new(session)) : Bool
       coding.update(table, statement, override, list_of_changed)
       coding.journal?
     end
 
     # usesStmtJournal of a DELETE.
-    def self.for_delete(session : Session, table : WriteTable, statement : SQL::Delete) : Bool
-      coding = JournalCoding.new(session)
+    def self.for_delete(session : Session, table : WriteTable, statement : SQL::Delete,
+                        coding : JournalCoding = JournalCoding.new(session)) : Bool
       coding.delete(table, statement)
       coding.journal?
     end
 
     # usesStmtJournal of a write of *view* through its INSTEAD OF triggers.
-    def self.for_view_write(session : Session, view : ViewInfo, statement : SQL::Statement, override : ConflictAction) : Bool
-      coding = JournalCoding.new(session)
+    def self.for_view_write(session : Session, view : ViewInfo, statement : SQL::Statement, override : ConflictAction,
+                            coding : JournalCoding = JournalCoding.new(session)) : Bool
       coding.view_write(view, statement, override)
       coding.journal?
     end

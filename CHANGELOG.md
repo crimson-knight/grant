@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- #452: Grant's SQLite engine now compiles everything a write can run before
+  its first row, as C SQLite does. Previously an upsert with a wrong name in
+  its DO UPDATE, such as a misspelled column, stored its row and reported
+  success when nothing conflicted, and in a transaction it could fail and
+  still leave its earlier rows for the COMMIT. The same now holds for the
+  triggers a DO UPDATE, a REPLACE delete or a foreign key action can fire,
+  and for a DEFAULT that calls a function the connection does not have. An
+  app with such a mistake in its SQL or its triggers now gets the error at
+  the first write, not when a row meets it. A refused write keeps changes().
+
 - #411: Grant's SQLite engine now refuses an aggregate of the write itself in
   the SET list of an UPDATE or an upsert and in RETURNING, with C SQLite
   3.51.0's "misuse of aggregate" errors. Previously `UPDATE t SET b = (SELECT

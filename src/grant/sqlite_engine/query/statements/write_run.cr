@@ -932,11 +932,15 @@ module Grant::SQLiteEngine::Query
 
     # The DEFAULT of *column*, evaluated (NULL without one).
     def default_value(table : WriteTable, column : ColumnRule) : Value
-      expression = column.default_expression
-      return unless expression
-      program = table.default_programs[column.position] ||= RowProgram.new(@session, RowProgram.columns([expression] of SQL::Expression),
-        [] of PseudoTable)
-      program.evaluate([] of Value).try(&.[0]?)
+      WriteRun.default_program(@session, table, column).try(&.evaluate([] of Value)).try(&.[0]?)
+    end
+
+    # The compiled DEFAULT of *column*, or nil without one.
+    # collar: none, only InsertPlan and #default_value call it; late_programs_differential_spec.cr covers it through SQL
+    protected def self.default_program(session : Session, table : WriteTable, column : ColumnRule) : RowProgram?
+      expression = column.default_expression || return
+      table.default_programs[column.position] ||= RowProgram.new(session, RowProgram.columns([expression] of SQL::Expression), [] of PseudoTable,
+        refuses_aggregates: true)
     end
 
     # --- Upsert -------------------------------------------------------------
@@ -946,7 +950,7 @@ module Grant::SQLiteEngine::Query
     # *proposed* at *proposed_rowid* (nil in a WITHOUT ROWID table).
     private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed_rowid : Int64?, proposed : Array(Value),
                               clause : UpsertClause, constraint : UInt16) : CheckResult
-      program = clause.program(self, table)
+      program = clause.program(@session, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
       existing_pseudo.rowid = target[0]
