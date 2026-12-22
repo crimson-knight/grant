@@ -380,8 +380,8 @@ describe "SQLite engine: locks after a statement that fails" do
   end
 
   it "keeps no write lock when it refuses an auto_vacuum file under an open read" do
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("an auto_vacuum file")) unless SQLiteEngineReferenceLibrary.linked?
     with_files.call(->(database : Grant::SQLite3::Engine::GrantEngine::Database, directory : String) do
-      next unless SQLiteEngineReferenceLibrary.linked?
       file = File.join(directory, "main.db")
       _, maker = Grant::SQLite3::Engine::LibSQLite3Engine.new.open(file)
       ["PRAGMA auto_vacuum = FULL", "CREATE TABLE t(q)", "INSERT INTO t VALUES (1), (2)"].each { |sql| TwoFileScenarios.run(maker, sql).should start_with("101") }
