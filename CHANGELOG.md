@@ -195,12 +195,26 @@ They are in this release and planned for a later one.
 
 - In a few rare cases Grant differs on purpose, mostly to keep a row that C loses. They are listed
   in #382.
+- With `foreign_keys` on, Grant refuses some statements and COMMITs that C accepts and that would
+  leave a row without its parent: an `INSERT OR REPLACE` or `UPDATE OR REPLACE` under an
+  `ON DELETE SET NULL` key, and a COMMIT after `PRAGMA defer_foreign_keys = OFF`. Where C refuses a
+  row that is its own parent through its column's type or collation, such as `'5'` under 5, Grant
+  accepts it. #382 has a script for each. #490 and #491 list rare cases that both still accept.
 - A few rare subqueries that aggregate over the row being written are refused with "misuse of
   aggregate" where C answers. Nothing is stored. #459 has an example under "Known differences".
 
 Dependencies and the minimum Crystal version are unchanged.
 
 ### Every change
+
+- #421, #422: With `foreign_keys` on, an `INSERT OR REPLACE` or `UPDATE OR
+  REPLACE` no longer stores a row without its parent. Grant's SQLite engine now
+  looks up the parent of every row it writes. After `PRAGMA defer_foreign_keys =
+  OFF`, a COMMIT is refused only when a row has no parent, so a table rebuild
+  with `RENAME TO` commits when every row has one; 0.32.1 refused it. #414, #471
+  and the row without a parent in #488 were found and fixed before this release.
+  For the script of #488, 0.32.1 reported "database disk image is malformed" on a
+  sound file; it now succeeds.
 
 - #411: Grant's SQLite engine now refuses an aggregate of the write itself in
   the SET list of an UPDATE or an upsert and in RETURNING, with C SQLite

@@ -1,9 +1,9 @@
 require "spec"
 require "../../../support/sqlite_engine/replace_differential"
 
-# The two statements after which C SQLite 3.51.0 keeps a row without its
-# parent and Grant does not (#382, section 4; #399): each example states both
-# results.
+# Statements after which C SQLite 3.51.0 keeps a row without its parent and
+# Grant does not (#382, section 4; #399), and what a BEFORE trigger that moves
+# the parent key does (#268): each example states both results.
 module ForeignKeyOrphanFixture
   # What one side is left with: the error of the statement, the rows of t and
   # c after COMMIT, and how many rows foreign_key_check reports.
@@ -55,6 +55,38 @@ describe "a statement after which C SQLite 3.51.0 keeps an orphan (#382)" do
       ])
       of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|6"], [] of String, 1))
       of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, ["5|6"], [] of String, 1))
+    end
+
+    # C runs its checks and actions for the key the row had before the trigger;
+    # the engine for the key the UPDATE or DELETE takes away.
+    {"UPDATE" => {"UPDATE t SET a = 20", ["1|20"], ["20"], ["11"]}, "DELETE" => {"DELETE FROM t", [] of String, [] of String, ["11"]}}.each do |event, expected|
+      sql, rows_of_t, children, children_of_c = expected
+      it "cascades the #{event} of a key a BEFORE trigger moved to the children it has now (#268)" do
+        of_c, of_engine = ForeignKeyOrphanFixture.outcomes([
+          "PRAGMA foreign_keys = ON",
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER UNIQUE)",
+          "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE)",
+          "INSERT INTO t VALUES (1, 10)", "INSERT INTO c VALUES (10)",
+          "CREATE TRIGGER r BEFORE #{event} ON t WHEN old.a = 10 BEGIN UPDATE t SET a = 11; END",
+          "BEGIN", sql,
+        ])
+        of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, rows_of_t, children, 0))
+        of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, rows_of_t, children_of_c, 1))
+      end
+    end
+
+    # The row without a parent was stored with foreign keys off. The trigger
+    # gives it one, and the UPDATE takes it away again.
+    it "refuses an UPDATE that takes away the parent its trigger gave an old orphan" do
+      of_c, of_engine = ForeignKeyOrphanFixture.outcomes([
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER UNIQUE)",
+        "CREATE TABLE c(x REFERENCES t(a))",
+        "INSERT INTO t VALUES (1, 10)", "INSERT INTO c VALUES (11)",
+        "CREATE TRIGGER r BEFORE UPDATE ON t WHEN old.a = 10 BEGIN UPDATE t SET a = 11; END",
+        "PRAGMA foreign_keys = ON", "BEGIN", "UPDATE t SET a = 20",
+      ])
+      of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["1|10"], ["11"], 1))
+      of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, ["1|20"], ["11"], 1))
     end
   else
     pending SQLiteEngineReferenceLibrary.pending_reason("a statement after which C keeps an orphan")

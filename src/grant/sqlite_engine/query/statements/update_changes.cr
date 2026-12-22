@@ -78,6 +78,18 @@ module Grant::SQLiteEngine::Query
       requirement
     end
 
+    # Whether a foreign key of the table, or one naming it, has one of
+    # *list_of_positions* among its child or parent columns.
+    def foreign_key_reads?(session : Session, list_of_positions : Array(Int32)) : Bool
+      return false if list_of_positions.empty?
+      return true if @table.list_of_foreign_keys.any? { |rule| ForeignKeyPreparation.child_modified?(rule, @table, list_of_positions) }
+      session.list_of_child_tables(@table).any? do |child|
+        child.list_of_foreign_keys.any? do |rule|
+          same_table?(rule.parent_table) && ForeignKeyPreparation.parent_modified?(rule, @table, list_of_positions)
+        end
+      end
+    end
+
     # `hasFK > 1 || chngKey`: update.c deletes the old row before it checks
     # the new one.
     def deletes_old_row_first?(requirement : ForeignKeyRequirement) : Bool

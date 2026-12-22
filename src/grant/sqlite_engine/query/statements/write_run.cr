@@ -100,11 +100,8 @@ module Grant::SQLiteEngine::Query
     # rowid or NULL) into *table*. *explicit_rowid* is a rowid given by name
     # (`INSERT INTO t(rowid, ...)`) for a table without an alias. Returns the
     # outcome, the rowid and the row as stored.
-    #
-    # *unchecked* is a foreign key whose new parent C does not look up for
-    # this statement's rows (`unchecked_new_parent`).
     def insert_row(table : WriteTable, row : Array(Value), explicit_rowid : Value, override : ConflictAction,
-                   upsert : UpsertPlan? = nil, unchecked : ForeignKeyRule? = nil) : {InsertResult, Int64?, Array(Value)}
+                   upsert : UpsertPlan? = nil) : {InsertResult, Int64?, Array(Value)}
       if triggers_fire?(table, SQL::TriggerEvent::Insert, before: true)
         new_rowid, new = new_row_before_insert(table, row, explicit_rowid)
         fire_table_triggers(table, SQL::TriggerEvent::Insert, true, nil, nil, new_rowid, new, override)
@@ -131,7 +128,7 @@ module Grant::SQLiteEngine::Query
       result = check_constraints(table, rowid, row, nil, override, upsert, rowid_is_new)
       return {result[0], result[1], result[2]} unless result[0].inserted?
       if foreign_keys?
-        child_added(table, row, unchecked: unchecked)
+        child_added(table, row)
         parent_added(table, rowid, row)
       end
       refuse_write_under_lock(table)
@@ -502,7 +499,7 @@ module Grant::SQLiteEngine::Query
         {InsertResult::Ignored, rowid, row, false}
       when .update?
         target = table.database.row_at(table.layout, rowid) || return false
-        upsert_update(table, {rowid.as(Int64?), target}, rowid, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, nil))
+        upsert_update(table, {rowid.as(Int64?), target}, rowid, row, clause || raise(Error.new("upsert without a clause")))
       when .replace?
         victim = table.database.row_at(table.layout, rowid) || return false
         compute_keys_before_replace(table, rowid, row, updated)
@@ -671,7 +668,7 @@ module Grant::SQLiteEngine::Query
     private def update_conflicting_row(table : WriteTable, rule : IndexRule?, key : Int64 | Array(Value),
                                        rowid : Int64?, row : Array(Value), clause : UpsertClause?) : CheckResult
       target = existing_row(table, key) || raise CorruptDatabase.new("a unique key of #{table.name} names a missing row")
-      upsert_update(table, target, rowid, row, clause || raise(Error.new("upsert without a clause")), WriteRun.upsert_constraint(table, rule))
+      upsert_update(table, target, rowid, row, clause || raise(Error.new("upsert without a clause")))
     end
 
     # sqlite3RowidConstraint's message.
@@ -945,7 +942,7 @@ module Grant::SQLiteEngine::Query
     # UPDATE assignments, with `excluded` holding the row that was refused,
     # *proposed* at *proposed_rowid* (nil in a WITHOUT ROWID table).
     private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed_rowid : Int64?, proposed : Array(Value),
-                              clause : UpsertClause, constraint : UInt16) : CheckResult
+                              clause : UpsertClause) : CheckResult
       program = clause.program(self, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
@@ -963,8 +960,7 @@ module Grant::SQLiteEngine::Query
           new_row[position] = values[index]
         end
       end
-      updated = update_row(table, target[0], target[1], new_row, explicit_rowid, ConflictAction::Abort, clause.list_of_positions,
-        unchecked: unchecked_new_parent(table, constraint))
+      updated = update_row(table, target[0], target[1], new_row, explicit_rowid, ConflictAction::Abort, clause.list_of_positions)
       return {InsertResult::Ignored, target[0], target[1], false} unless updated
       {InsertResult::Upserted, updated[0], updated[1], false}
     end
@@ -981,7 +977,7 @@ module Grant::SQLiteEngine::Query
     # UPDATE OF triggers match; by default the names of *list_of_changed*.
     def update_row(table : WriteTable, old_rowid : Int64?, old_row : Array(Value), new_row : Array(Value),
                    explicit_rowid : Value, override : ConflictAction, list_of_changed : Array(Int32),
-                   list_of_changed_names : Array(String)? = nil, unchecked : ForeignKeyRule? = nil) : {Int64?, Array(Value)}?
+                   list_of_changed_names : Array(String)? = nil) : {Int64?, Array(Value)}?
       rowid = old_rowid
       unless table.without_rowid?
         if alias_index = table.rowid_alias
@@ -1019,15 +1015,14 @@ module Grant::SQLiteEngine::Query
       if result[3]
         # The DELETE triggers and foreign key actions of a REPLACE can change
         # or delete this row: C finds it again (`bReplace || chngKey`) and
-        # skips it when it is gone. The foreign key checks and actions read
-        # the old values as they were (regOld).
+        # skips it when it is gone.
         current = refreshed(table, old_rowid, old_row)
         return unless current
         fill_virtual_columns(table, current, old_rowid)
         stored_row = current
       end
       refuse_write_under_lock(table)
-      write_updated_row(table, old_rowid, original_old_row, stored_row, rowid, new_row, changes, requirement, unchecked)
+      write_updated_row(table, old_rowid, stored_row, rowid, new_row, changes, requirement, replaced: result[3])
       count_change
       capture_returning(rowid, new_row)
       if names
@@ -1039,23 +1034,36 @@ module Grant::SQLiteEngine::Query
     # sqlite3Update from the old-row check to the ON UPDATE actions, in
     # C's order:
     # 1. when sqlite3FkRequired is not 0, the old row's check
-    #    (sqlite3FkCheck with regOld: *original_old_row*, the row as it was
-    #    before the BEFORE UPDATE triggers);
+    #    (sqlite3FkCheck with regOld). C checks the row as it was before the
+    #    BEFORE UPDATE triggers and a REPLACE; the engine checks *stored_row*,
+    #    so the count stays that of the rows without a parent (#422, #382);
     # 2. the index entries the UPDATE moves come out, or, with `hasFK > 1`,
     #    a changed key, the whole old row
     #    (*stored_row*, the row the b-trees hold now);
     # 3. when required, the new row's check, against the b-trees as step 2
     #    left them, so the old row is found only where it is still stored;
     # 4. the new row is written (sqlite3CompleteInsertion);
-    # 5. when required, the ON UPDATE actions, from *original_old_row*.
-    private def write_updated_row(table : WriteTable, old_rowid : Int64?, original_old_row : Array(Value),
-                                  stored_row : Array(Value), rowid : Int64?, new_row : Array(Value),
+    # 5. when required, the ON UPDATE actions, from *stored_row* too.
+    private def write_updated_row(table : WriteTable, old_rowid : Int64?, stored_row : Array(Value), rowid : Int64?, new_row : Array(Value),
                                   changes : UpdateChanges, requirement : ForeignKeyRequirement,
-                                  unchecked : ForeignKeyRule?) : Nil
-      checked = !requirement.none?
+                                  replaced : Bool) : Nil
+      acts = !requirement.none?
+      checked = acts
+      list_of_checked = changes.list_of_changed
+      # An action or a trigger of the REPLACE (*replaced*) may have changed any
+      # column of the stored row, and the UPDATE writes back the value it read
+      # before. A key whose columns keep their values counts as before, so an
+      # orphan from a time with foreign_keys off stays as it is.
+      if replaced && foreign_keys?
+        list_of_written_back = list_of_differing(stored_row, new_row) - list_of_checked
+        if changes.foreign_key_reads?(@session, list_of_written_back)
+          checked = true
+          list_of_checked |= list_of_written_back
+        end
+      end
       if checked
-        child_removed(table, original_old_row, changes.list_of_changed)
-        parent_removed(table, old_rowid, original_old_row, changes.list_of_changed)
+        child_removed(table, stored_row, list_of_checked)
+        parent_removed(table, old_rowid, stored_row, list_of_checked)
       end
       if changes.deletes_old_row_first?(requirement)
         new_entries = index_entries(table, new_row, rowid)
@@ -1065,8 +1073,8 @@ module Grant::SQLiteEngine::Query
         table.database.remove_index_entries(table.layout, removed)
       end
       if checked
-        child_added(table, new_row, changes.list_of_changed, unchecked, updating: true)
-        parent_added(table, rowid, new_row, changes.list_of_changed, updating: true)
+        child_added(table, new_row, list_of_checked, updating: true)
+        parent_added(table, rowid, new_row, list_of_checked, updating: true)
       end
       if new_entries
         table.database.write_row(table.layout, rowid, new_row, new_entries, primary_slot: primary_slot(table, new_entries))
@@ -1074,7 +1082,12 @@ module Grant::SQLiteEngine::Query
         entries = added || NO_INDEX_ENTRIES
         table.database.overwrite_row(table.layout, rowid, new_row, entries, primary_slot: primary_slot(table, entries))
       end
-      parent_actions(table, original_old_row, new_row, changes.list_of_changed) if checked
+      parent_actions(table, stored_row, new_row, changes.list_of_changed) if acts
+    end
+
+    # The positions at which two rows of one table hold different values.
+    private def list_of_differing(row : Array(Value), other : Array(Value)) : Array(Int32)
+      (0...row.size).reject { |position| WriteRun.same_value?(row[position], other[position]) }
     end
 
     # The column names of the positions an UPDATE changes (-1: the rowid).
@@ -1120,11 +1133,13 @@ module Grant::SQLiteEngine::Query
         fill_virtual_columns(table, current, rowid)
         row = current
       end
-      # The foreign key checks and actions read the row as it was before its
-      # BEFORE triggers (iOld), whatever they stored in its place.
+      # C's foreign key checks and actions read the row as it was before its
+      # BEFORE triggers (iOld), whatever they stored in its place. The engine's
+      # read the stored row, so the count stays that of the rows without a
+      # parent and the actions reach the children it has now (#382).
       if foreign_keys?
-        child_removed(table, original_row)
-        parent_removed(table, rowid, original_row)
+        child_removed(table, row)
+        parent_removed(table, rowid, row)
       end
       refuse_write_under_lock(table, holds_lock)
       # The entries are built in the session's reused list, as an insert's
@@ -1136,7 +1151,7 @@ module Grant::SQLiteEngine::Query
         @session.give_back_index_entry_list(entry_list)
       end
       give_up_lock_of_empty_table(table) if holds_lock
-      parent_actions(table, original_row, nil) if foreign_keys?
+      parent_actions(table, row, nil) if foreign_keys?
       unless replace
         count_change
         capture_returning(rowid, original_row)
@@ -1175,10 +1190,9 @@ module Grant::SQLiteEngine::Query
     # On an UPDATE (*updating*), *list_of_changed* holds the changed
     # positions and the caller checks only when sqlite3FkRequired is not 0.
     private def child_added(table : WriteTable, row : Array(Value), list_of_changed : Array(Int32)? = nil,
-                            unchecked : ForeignKeyRule? = nil, updating : Bool = false) : Nil
+                            updating : Bool = false) : Nil
       table.list_of_foreign_keys.each do |rule|
         next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
-        next if unchecked && WriteRun.same_rule?(rule, unchecked)
         lookup = parent_lookup(rule, table)
         next unless lookup
         next if lookup.child_key_has_a_null?(row)
@@ -1206,10 +1220,15 @@ module Grant::SQLiteEngine::Query
     end
 
     # A parent row was added: children waiting for it are no longer
-    # violations. The row itself is not written yet (an INSERT writes it
-    # after, an UPDATE after its new-row check), so a row of the table that
-    # is still stored, the old row of an UPDATE that keeps it, counts like
-    # any other child (fkScanChildren with nIncr < 0 leaves no row out).
+    # violations. The row itself never waited: `child_added` judges its own
+    # reference by its new values, and `parent_removed` left it out. An UPDATE
+    # that keeps the old row stored finds it among the children here, so it is
+    # left out here too.
+    #
+    # C does not leave it out (fkScanChildren with nIncr < 0), unless it reads
+    # the children through an index whose entry of the row the UPDATE moved. The
+    # row then hides a child another row lost, and C stores that orphan. This is
+    # a named difference (#382).
     private def parent_added(table : WriteTable, rowid : Int64?, row : Array(Value), list_of_changed : Array(Int32)? = nil,
                              updating : Bool = false) : Nil
       # sqlite3FkCheck: a single-row INSERT at the top level looks up no
@@ -1220,7 +1239,11 @@ module Grant::SQLiteEngine::Query
         next if no_violations_counted?(rule)
         key = parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
         next if key.any?(Nil)
-        count = matching_children(child_table, lookup, table, key).size
+        children = matching_children(child_table, lookup, table, key)
+        count = children.size
+        if count > 0 && same_table?(child_table.name, table.name) && child_table.database.same?(table.database)
+          count = children.count { |child_rowid, child_row| !stored_as?(table, rowid, row, child_rowid, child_row) }
+        end
         count_violation(rule, -count.to_i64) if count > 0
       end
     end
@@ -1250,6 +1273,15 @@ module Grant::SQLiteEngine::Query
                                  child_rowid : Int64?, child_row : Array(Value)) : Bool
       return child_rowid == rowid if rowid
       parent_positions.each_with_index.all? { |position, offset| WriteRun.same_value?(child_row[position], key[offset]) }
+    end
+
+    # Whether the stored row *stored* of *table* at *stored_rowid* is the one
+    # *row* at *rowid* takes the place of: the same rowid, or the same PRIMARY
+    # KEY in a WITHOUT ROWID table. An UPDATE that changes either has deleted the
+    # old row by now.
+    private def stored_as?(table : WriteTable, rowid : Int64?, row : Array(Value), stored_rowid : Int64?, stored : Array(Value)) : Bool
+      return stored_rowid == rowid if rowid
+      table.layout.list_of_primary_key_positions.all? { |position| WriteRun.same_value?(stored[position], row[position]) }
     end
 
     # fkActionTrigger makes a program for every action but NO ACTION, and
@@ -1290,8 +1322,6 @@ module Grant::SQLiteEngine::Query
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
         @nested += 1
-        site = WriteRun.action_site(rule, !new_row.nil?)
-        unchecked = unchecked_new_parent_at(site, child_table)
         begin
           children.each do |child_rowid, child_row|
             current = refreshed(child_table, child_rowid, child_row)
@@ -1303,24 +1333,18 @@ module Grant::SQLiteEngine::Query
                 child_positions.each_with_index do |position, offset|
                   updated[position] = changed_row[parent_positions[offset]]
                 end
-                with_check_site(site) do
-                  update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, child_positions,
-                    unchecked: unchecked)
-                end
+                update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, child_positions)
               else
                 # The action's DELETE codes the child's triggers with
                 # OE_Default (sqlite3DeleteFrom), as any DELETE does.
-                with_check_site(site) { delete_row(child_table, child_rowid, current) }
+                delete_row(child_table, child_rowid, current)
               end
             when "SET NULL", "SET DEFAULT"
               updated = current.dup
               child_positions.each do |position|
                 updated[position] = action == "SET NULL" ? nil : default_value(child_table, child_table.list_of_columns[position])
               end
-              with_check_site(site) do
-                update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, child_positions,
-                  unchecked: unchecked)
-              end
+              update_row(child_table, child_rowid, current, updated, nil, ConflictAction::Abort, child_positions)
             end
           rescue TriggerIgnore
             # A RAISE(IGNORE) ends the row the action's own program is at
@@ -1616,13 +1640,55 @@ module Grant::SQLiteEngine::Query
         return ValueSemantics.compare(row[@list_of_parent_positions[0]], key_values(values)[0]) == 0
       end
       # Through an index (a WITHOUT ROWID table's PRIMARY KEY or a UNIQUE
-      # index), C's OP_Ne on the stored values: no affinity, BINARY, and
-      # a NULL on either side is not a match.
+      # index), C compares the stored values as they are (OP_Ne) and refuses a
+      # row that is its own parent only by the key's type or collation. The
+      # engine compares as `parent_exists?` does for any other row (#382).
+      collations = @parent.table_info.list_of_collations
+      keys = key_values(values)
       @list_of_parent_positions.each_with_index.all? do |position, term|
-        child = row[@list_of_child_positions[term]]
+        child = keys[term]
         parent = row[position]
-        !child.nil? && !parent.nil? && ValueSemantics.compare(child, parent) == 0
+        !child.nil? && !parent.nil? && ValueSemantics.compare(child, parent, collations[position]) == 0
       end
+    end
+  end
+
+  # The parent of a foreign key whose parent columns are no key, so that
+  # `ParentLookup` finds no index for them (C's mismatch): every row of the parent
+  # table is read. Only the check at a COMMIT needs it, in a transaction that
+  # made the parent table again without its key.
+  class ParentRows
+    # The parent of *rule*, or nil when a view or a table without the named
+    # columns stands in its place, which holds no parent row.
+    def self.for_child(run : WriteRun, rule : ForeignKeyRule, child : WriteTable) : ParentRows?
+      parent = run.session.write_table(rule.parent_table, run.session.schema_name_of(child.database))
+      return unless parent
+      parent_info = parent.table_info
+      names = rule.list_of_parent_columns || parent_info.definition.list_of_primary_key_columns
+      positions = names.compact_map { |name| parent_info.column_index(name) }
+      return unless positions.size == rule.list_of_child_positions.size
+      new(run, rule, parent, positions)
+    end
+
+    # *list_of_parent_positions* holds the parent column of each child column.
+    def initialize(@run : WriteRun, @rule : ForeignKeyRule, @parent : WriteTable, @list_of_parent_positions : Array(Int32))
+    end
+
+    def child_key_has_a_null?(row : Array(Value)) : Bool
+      @rule.list_of_child_positions.any? { |position| row[position].nil? }
+    end
+
+    # Whether a parent row holds *values*, compared with the parent columns'
+    # affinity and collation.
+    def parent_exists?(values : Array(Value)) : Bool
+      parent_info = @parent.table_info
+      keys = values.map_with_index { |value, offset| ValueSemantics.apply_record_affinity(value, parent_info.list_of_affinities[@list_of_parent_positions[offset]]) }
+      @run.cursor_rows(@parent) do |_, row|
+        return true if @list_of_parent_positions.each_with_index.all? do |position, offset|
+                         !row[position].nil? && ValueSemantics.compare(keys[offset], row[position], parent_info.list_of_collations[position]) == 0
+                       end
+      end
+      false
     end
   end
 

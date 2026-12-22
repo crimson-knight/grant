@@ -103,7 +103,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # The programs sqlite3GenerateConstraintChecks codes for the
-    # constraints, in its order (`WriteRun#code_insert_order`).
+    # constraints, in its order.
     private def list_of_conflict_programs : Array(ConflictProgram)
       list = [] of ConflictProgram
       upsert = @upsert
@@ -141,7 +141,6 @@ module Grant::SQLiteEngine::Query
         run.single_row = !multi
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
-        run.top_plan = self
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
@@ -163,10 +162,6 @@ module Grant::SQLiteEngine::Query
       write_returning_rows(run, list_of_parameters)
     end
 
-    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
-      run.code_insert_order(site, @table, @override, gives_rowid?, @upsert)
-    end
-
     # Whether the INSERT gives the rowid (C's pkChng), so C codes the rowid
     # uniqueness check.
     private def gives_rowid? : Bool
@@ -177,7 +172,6 @@ module Grant::SQLiteEngine::Query
     private def write_returning_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
       run.open_autoincrement(@table)
       @upsert.try(&.start_run)
-      unchecked = run.unchecked_new_parent(@table)
       each_source_row(list_of_parameters) do |values|
         row = take_row_buffer
         begin
@@ -200,7 +194,7 @@ module Grant::SQLiteEngine::Query
             row[column.position] = run.default_value(@table, column)
           end
           begin
-            run.insert_row(@table, row, explicit_rowid, @override, @upsert, unchecked)
+            run.insert_row(@table, row, explicit_rowid, @override, @upsert)
           rescue TriggerIgnore
           end
         ensure

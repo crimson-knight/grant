@@ -358,7 +358,7 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
     end
   end
 
-  ReplaceDifferential.check_named("an index C damages inside a SAVEPOINT stays right in the engine", :c_damaged_an_index, [
+  ReplaceDifferential.check_named("a row whose parent goes inside a SAVEPOINT is refused; C stores it and damages an index (#422)", :c_kept_an_orphan, [
     "PRAGMA foreign_keys = ON",
     "CREATE TABLE t(id UNIQUE, a UNIQUE, b UNIQUE ON CONFLICT FAIL, d REFERENCES t(id) ON DELETE SET NULL ON UPDATE NO ACTION)",
     "CREATE INDEX plain_d ON t(d)",
@@ -644,14 +644,27 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
       end
       {"DELETE FROM p WHERE id = 1", "INSERT OR REPLACE INTO p VALUES (1, 1)"}.each do |statement|
         ["NO ACTION", "RESTRICT", "CASCADE", "SET NULL"].each do |action|
-          ReplaceDifferential.check("of the parent, ON DELETE #{action}: #{statement}#{deferrable}", [
+          description = "of the parent, ON DELETE #{action}: #{statement}#{deferrable}"
+          list_of_statements = [
             "PRAGMA foreign_keys = ON", "PRAGMA recursive_triggers = ON",
             "CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE)",
             "CREATE TABLE c(w REFERENCES p(k) ON DELETE #{action}#{deferrable})",
             "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1)",
             "CREATE TRIGGER r BEFORE DELETE ON p BEGIN UPDATE p SET k = 7 WHERE id = old.id; END",
             statement,
-          ])
+          ]
+          # C's action looks for children of the key the row had before the
+          # trigger, 1; the engine's for those of the key it has now, 7 (#422).
+          # So C changes a child more in a DELETE both refuse, and refuses a
+          # REPLACE that brings the child's parent back (#382).
+          acts = action.in?("CASCADE", "SET NULL")
+          if acts && statement.starts_with?("INSERT") && SQLiteEngineReferenceLibrary.linked?
+            it "#{description} is accepted, C refuses it" do
+              ReplaceDifferential.last_errors(list_of_statements).should eq({"FOREIGN KEY constraint failed", nil})
+            end
+          else
+            ReplaceDifferential.check(description, list_of_statements, compares_total_changes: !acts)
+          end
         end
       end
     end
