@@ -63,23 +63,27 @@ module Grant::Schema
     end
 
     # *text*, a column or a constraint of the table *table*, with `t.a` in its
-    # CHECKs written as `"a"`, so that it also holds under another table's name.
-    # A CHECK sees one table alone, so both mean the same. *column_names* are
-    # the columns a constraint may name, and empty for a column. A text the
-    # parser cannot read stays as it is, for SQLite to take or refuse.
+    # CHECKs and generated columns written as `"a"`, so that it also holds
+    # under another table's name. A CHECK sees one table alone, so both mean the
+    # same. *column_names* are the table's columns; a name that is none of them
+    # stays as it is, since alone in double quotes it would be a text. A text
+    # the parser cannot read stays as well, for SQLite to take or refuse.
     # collar: none, SQL text has no bounds; sqlite_column_use_spec.cr covers its forms
-    def self.without_table_name(text : ::String, table : ::String, column_names : Array(::String) = [] of ::String) : ::String
-      head = "#{head_of(table)}#{column_list(column_names)}"
+    def self.without_table_name(text : ::String, table : ::String, column_names : Array(::String), column : Bool = false) : ::String
+      head = column ? head_of(table) : "#{head_of(table)}#{column_list(column_names)}"
       statement = begin
         SQL::Parser.parse_schema("#{head}#{text}\n)")
       rescue Grant::SQLiteEngine::Error
         nil
       end
       return text unless statement.is_a?(SQL::CreateTable)
-      checks = statement.columns.flat_map(&.constraints).compact_map(&.as?(SQL::CheckColumnConstraint)).map(&.expression)
+      checks = [] of SQL::Expression
+      statement.columns.flat_map(&.constraints).each do |constraint|
+        checks << constraint.expression if constraint.is_a?(SQL::CheckColumnConstraint) || constraint.is_a?(SQL::GeneratedConstraint)
+      end
       checks.concat(statement.constraints.compact_map(&.as?(SQL::CheckTableConstraint)).map(&.expression))
       places = checks.flat_map(&.column_references).compact_map do |reference|
-        next unless reference.table.try(&.same?(table))
+        next unless reference.table.try(&.same?(table)) && (column_names + ROWID_NAMES).any? { |name| reference.column.same?(name) }
         first = (reference.schema || reference.table).try(&.start)
         last = reference.column.start
         next unless first && last
@@ -94,6 +98,7 @@ module Grant::Schema
 
     # *name* as it reads without its table before it: in quotes, since
     # `current_date`, `'n'` and `true` alone are no names.
+    # collar: none, .without_table_name reaches it; sqlite_column_use_spec.cr covers it there
     private def self.name_alone(name : SQL::Name) : ::String
       ROWID_NAMES.any? { |word| name.same?(word) } ? name.text : SqliteStoredSql.quote_name(name.value)
     end
@@ -122,7 +127,7 @@ module Grant::Schema
     end
 
     private def self.column_list(column_names : Array(::String)) : ::String
-      column_names.uniq(&.downcase).join { |column| "#{SqliteStoredSql.quote_name(column)}, " }
+      column_names.uniq { |column| SQL::Name.key(column) }.join { |column| "#{SqliteStoredSql.quote_name(column)}, " }
     end
 
     # collar: none, the public methods reach it; sqlite_column_use_spec.cr covers it there
@@ -142,7 +147,7 @@ module Grant::Schema
         next true if in_expression?(term.expression, name)
         expression = term.expression
         expression = expression.operand if expression.is_a?(SQL::Collate)
-        expression.is_a?(SQL::Literal) && expression.kind.string? && SQL::Parser.dequote(expression.text).compare(name, case_insensitive: true) == 0
+        expression.is_a?(SQL::Literal) && expression.kind.string? && SQL::Name.same?(SQL::Parser.dequote(expression.text), name)
       end
     end
 

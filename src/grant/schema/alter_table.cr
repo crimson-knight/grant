@@ -1011,7 +1011,7 @@ module Grant::Schema
           create_sql, index_sqls = catalog_sqlite_table(table)
           rebuild = TableRebuild.new(table, create_sql, index_sqls)
           steps.each do |step|
-            if (index = step.removed_index) && rebuild.remove_index(index.rpartition('.').last)
+            if (index = step.removed_index) && rebuild.remove_index(index)
               step.post.clear
             elsif edit = step.edit
               edit.call(rebuild)

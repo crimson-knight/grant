@@ -16,8 +16,9 @@ module Grant::Schema
   # Cost: the rewrite copies every row under a write lock. What only
   # served a removed column goes with it: a foreign key, an index or
   # a UNIQUE constraint on no other column. A CHECK, a generated column, or one
-  # of the three that covers a column that stays as well, stops the removal, as in SQLite's own `DROP COLUMN`, so no rule on the rest of the
-  # table is lost without a word (#475).
+  # of the three that covers a column that stays as well, stops the removal, as
+  # in SQLite's own `DROP COLUMN`, so no rule on the rest of the table is lost
+  # without a word (#475).
   # Triggers and views on the table are not recreated.
   #
   # ```
@@ -41,18 +42,21 @@ module Grant::Schema
       end
     end
 
+    alias Name = Grant::SQLiteEngine::SQL::Name
+
     getter table : ::String
     getter items : Array(Item)
     getter removed_columns = [] of ::String
     @suffix : ::String
     @original_columns : Array(::String)
 
+    # collar: none, a constructor; alter_table_spec.cr covers it through a rebuild
     def initialize(@table : ::String, create_sql : ::String, @index_sqls : Array(::String) = [] of ::String)
       open = create_sql.index('(') || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
       close = Scanner.matching_paren(create_sql, open) || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
       @suffix = create_sql[(close + 1)..].strip
       @items = Scanner.split_items(create_sql[(open + 1)...close]).map { |text| classify(text) }
-      @original_columns = column_items.map(&.name_or_empty.downcase)
+      @original_columns = column_items.map { |item| Name.key(item.name_or_empty) }
     end
 
     # Names of the column items, in order.
@@ -83,11 +87,17 @@ module Grant::Schema
     end
 
     # Leaves out the index *name*, which the same change removes. False when
-    # the table has no index of that name.
+    # the table has no index of that name, and for one of another schema, such
+    # as `aux.i` where the table is in `main`. A rebuild looks a table without
+    # a schema up in `main` alone, so a TEMP table is `temp.t` here.
     # collar: none, a name has no bounds; sqlite_column_use_spec.cr covers one that is there and one that is not
     def remove_index(name : ::String) : Bool
+      if schema = Naming.schema_of(name)
+        return false unless Name.same?(schema, Naming.schema_of(@table) || "main")
+      end
+      bare = name.rpartition('.').last
       before = @index_sqls.size
-      @index_sqls = @index_sqls.reject { |sql| SqliteColumnUse.index_name(sql).compare(name, case_insensitive: true) == 0 }
+      @index_sqls = @index_sqls.reject { |sql| Name.same?(SqliteColumnUse.index_name(sql), bare) }
       @index_sqls.size < before
     end
 
@@ -105,17 +115,18 @@ module Grant::Schema
 
     # Removes foreign keys matching *name*, or matching *columns*, including
     # `REFERENCES` clauses written on a column. Returns how many were removed.
+    # collar: none, a name has no bounds; foreign_keys_spec.cr covers it through remove_foreign_key
     def remove_foreign_key(name : ::String? = nil, columns : Array(::String)? = nil) : Int32
       removed = 0
       @items.reject! do |item|
         next false unless item.kind == :foreign_key
-        next false unless (name && item.name.try(&.downcase) == name.downcase) || (columns && Scanner.fk_columns(item.text) == columns.map(&.downcase))
+        next false unless (name && item.name.try { |own| Name.same?(own, name) }) || (columns && Scanner.fk_columns(item.text) == columns.map { |column| Name.key(column) })
         removed += 1
         true
       end
       if removed == 0 && (wanted = columns) && wanted.size == 1 && name.nil?
         column_items.each do |item|
-          next unless item.name_or_empty.downcase == wanted.first.downcase
+          next unless Name.same?(item.name_or_empty, wanted.first)
           stripped = Scanner.strip_references(item.text)
           if stripped != item.text
             item.text = stripped
@@ -126,11 +137,12 @@ module Grant::Schema
       removed
     end
 
+    # collar: none, a name has no bounds; check_unique_constraints_spec.cr covers it through remove_check_constraint
     def remove_check(name : ::String? = nil, expression : ::String? = nil) : Int32
       removed = 0
       @items.reject! do |item|
         next false unless item.kind == :check
-        by_name = name && item.name.try(&.downcase) == name.downcase
+        by_name = name && item.name.try { |own| Name.same?(own, name) }
         by_expression = expression && Scanner.normalize(Scanner.check_expression(item.text)) == Scanner.normalize(expression)
         next false unless by_name || by_expression
         removed += 1
@@ -139,12 +151,13 @@ module Grant::Schema
       removed
     end
 
+    # collar: none, a name has no bounds; check_unique_constraints_spec.cr covers it through remove_unique_constraint
     def remove_unique(name : ::String? = nil, columns : Array(::String)? = nil) : Int32
       removed = 0
       @items.reject! do |item|
         next false unless item.kind == :unique
-        by_name = name && item.name.try(&.downcase) == name.downcase
-        by_columns = columns && Scanner.fk_columns(item.text) == columns.map(&.downcase)
+        by_name = name && item.name.try { |own| Name.same?(own, name) }
+        by_columns = columns && Scanner.fk_columns(item.text) == columns.map { |column| Name.key(column) }
         next false unless by_name || by_columns
         removed += 1
         true
@@ -165,12 +178,12 @@ module Grant::Schema
       bare = bare_table
       # The scratch table lives beside the original, in the same attached database.
       scratch = Naming.in_schema_of(@table, "__grant_rebuild_#{bare}")
-      kept = column_names.map(&.downcase) & @original_columns
+      kept = column_names.map { |column| Name.key(column) } & @original_columns
       quoted = kept.map { |column| dialect.quote(column_case(column)) }.join(", ")
       # A CHECK with the table's name before a column holds only under that name.
       body = @items.join(",\n  ") do |part|
         case part.kind
-        when :column then SqliteColumnUse.without_table_name(part.text, bare)
+        when :column then SqliteColumnUse.without_table_name(part.text, bare, column_names, column: true)
         when :check  then SqliteColumnUse.without_table_name(part.text, bare, column_names)
         else              part.text
         end
@@ -253,8 +266,9 @@ module Grant::Schema
       end
     end
 
+    # collar: none, #statements reaches it; sqlite_column_use_spec.cr covers it there
     private def column_case(lowered : ::String) : ::String
-      column_names.find { |name| name.downcase == lowered } || lowered
+      column_names.find { |name| Name.key(name) == lowered } || lowered
     end
 
     private def column_items : Array(Item)
@@ -262,7 +276,7 @@ module Grant::Schema
     end
 
     private def find_column(name : ::String) : Item?
-      column_items.find { |item| item.name_or_empty.downcase == name.downcase }
+      column_items.find { |item| Name.same?(item.name_or_empty, name) }
     end
 
     private def classify(text : ::String) : Item
@@ -345,10 +359,11 @@ module Grant::Schema
 
       # Lowercase column names inside the first parenthesis pair of a
       # `FOREIGN KEY (...)` or `UNIQUE (...)` item.
+      # collar: none, SQL text has no bounds; alter_table_spec.cr covers it through a rebuild
       def self.fk_columns(text : ::String) : Array(::String)
         open = text.index('(') || return [] of ::String
         close = matching_paren(text, open) || return [] of ::String
-        text[(open + 1)...close].split(',').map { |part| unquote(part.strip).downcase }
+        text[(open + 1)...close].split(',').map { |part| Name.key(unquote(part.strip)) }
       end
 
       def self.check_expression(text : ::String) : ::String
@@ -357,12 +372,13 @@ module Grant::Schema
         text[(open + 1)...close]
       end
 
+      # collar: none, SQL text has no bounds; check_unique_constraints_spec.cr covers it through remove_check_constraint
       def self.normalize(expression : ::String) : ::String
         trimmed = expression.strip
         while trimmed.starts_with?('(') && matching_paren(trimmed, 0) == trimmed.size - 1
           trimmed = trimmed[1...-1].strip
         end
-        trimmed.gsub(/\s+/, " ").downcase
+        Name.key(trimmed.gsub(/\s+/, " "))
       end
 
       def self.strip_references(text : ::String) : ::String

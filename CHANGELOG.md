@@ -40,6 +40,7 @@
   `t.text "email", collation: "NOCASE"`. Before, it was left out, so a table
   made from the dump compared the column by BINARY, and a UNIQUE index on it
   took values that differ only in case. Upgrade note: dump the schema again.
+
 - #475: On SQLite, `remove_column` keeps a CHECK, an index or a foreign key
   that holds the column's name only as text or in a comment, such as
   `CHECK (channel IN ('email', 'sms'))` when the column `email` goes. Before,
@@ -54,7 +55,11 @@
   one. Remove or change these first. An index that the same `change_table`
   removes is no hindrance. A CHECK that names its own table, `CHECK (t.n > 0)`,
   no longer stops a change that rebuilds the table, which stores it as
-  `CHECK (n > 0)`.
+  `CHECK ("n" > 0)`.
+
+- #526: On SQLite, a change that rebuilds a table keeps the values of two columns
+  whose names differ only in the case of a letter such as `é`. Before, one of
+  them came back empty, without an error.
 
 - #510: On SQLite, `change_table` may remove an index and then its column. When
   a statement after the rebuild of the table fails, `change_table` changes
@@ -70,7 +75,13 @@
   As in C, DROP COLUMN first puts a text written in double quotes, such as
   `CHECK (kind <> "none")`, in single quotes in every table and index.
   Upgrade note: a migration whose CHECK names a missing column now stops at
-  its CREATE TABLE instead of at the first INSERT.
+  its CREATE TABLE instead of at the first INSERT. So does a CHECK with a
+  subquery, a parameter or an aggregate, or with a function that the
+  connection has not registered: a program that only migrates has to register
+  the app's functions too. The same goes for a generated column that names its
+  own table, as `AS (t.n + 1)`; write `AS (n + 1)`. A table that already has
+  one still works: ADD COLUMN and DROP COLUMN pass over a fault that a CHECK or
+  a generated column had before, and stop for one that the change causes.
 
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by

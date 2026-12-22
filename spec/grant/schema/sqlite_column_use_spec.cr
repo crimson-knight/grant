@@ -107,14 +107,22 @@ describe Grant::Schema::SqliteColumnUse do
   describe ".without_table_name" do
     it "takes the table's name from before a column, in a CHECK alone" do
       {
-        "CHECK (t.a > 0 AND T.t < \"t\".\"b c\" AND main.t.a <> 't.a')" => "CHECK (a > 0 AND t < \"b c\" AND a <> 't.a')",
-        "CONSTRAINT t CHECK (t(t.a) /* t.a */ > `t` . [a]) -- t.a"      => "CONSTRAINT t CHECK (t(a) /* t.a */ > [a]) -- t.a",
+        "CHECK (t.a > 0 AND T.t < \"t\".\"b c\" AND main.t.a <> 't.a')" => "CHECK (\"a\" > 0 AND \"t\" < \"b c\" AND \"a\" <> 't.a')",
+        "CONSTRAINT t CHECK (t(t.a) /* t.a */ > `t` . [a]) -- t.a"      => "CONSTRAINT t CHECK (t(\"a\") /* t.a */ > \"a\") -- t.a",
         "CHECK (u.a > 0 AND t > 0)"                                     => "CHECK (u.a > 0 AND t > 0)",
-        "CHECK (é.a > 't.é' OR t.\"é\" > t.a)"                          => "CHECK (é.a > 't.é' OR \"é\" > a)",
+        "CHECK (é.a > 't.é' OR t.\"é\" > t.a)"                          => "CHECK (é.a > 't.é' OR \"é\" > \"a\")",
+        "CHECK (t.current_date > t.'a' OR t.rowid > t.true)"            => "CHECK (\"current_date\" > \"a\" OR rowid > \"true\")",
         "UNIQUE (t)"                                                    => "UNIQUE (t)",
         "CHECK (t.a >"                                                  => "CHECK (t.a >",
       }.each { |text, after| Use.without_table_name(text, "t", ["a", "t", "b c", "é"]).should eq(after) }
-      Use.without_table_name("a INT DEFAULT 't.a' CHECK (t.a > 0) REFERENCES t(a)", "t").should eq("a INT DEFAULT 't.a' CHECK (a > 0) REFERENCES t(a)")
+      Use.without_table_name("a INT DEFAULT 't.a' CHECK (t.a > 0) REFERENCES t(a)", "t", ["a"], column: true).should eq("a INT DEFAULT 't.a' CHECK (\"a\" > 0) REFERENCES t(a)")
+      Use.without_table_name("g AS (t.a + 1)", "t", ["a", "g"], column: true).should eq("g AS (\"a\" + 1)")
+      # With or without a column of that name.
+      [["a"], ["a", "rowid"]].each do |names|
+        Use.without_table_name(%(CHECK (t.rowid > t."rowid" AND t.a > 1)), "t", names).should eq(%(CHECK (rowid > "rowid" AND "a" > 1)))
+      end
+      # Alone, "nope" would be a text.
+      Use.without_table_name("CHECK (t.\"nope\" > 1 AND t.a > 1)", "t", ["a"]).should eq("CHECK (t.\"nope\" > 1 AND \"a\" > 1)")
     end
   end
 
@@ -178,6 +186,20 @@ describe Grant::Schema::TableRebuild do
       rebuild.remove_index("one").should be_false
       rebuild.statements.select(&.starts_with?("CREATE INDEX")).should eq(["CREATE INDEX two ON t(b)"])
     end
+
+    it "keeps the table's own index when the name says another schema" do
+      rebuild = Grant::Schema::TableRebuild.new("t", "CREATE TABLE t(a, b)", ["CREATE INDEX i ON t(b)", "CREATE INDEX \"a.i\" ON t(b)"])
+      rebuild.remove_index("aux.i").should be_false
+      rebuild.remove_index("a.i").should be_false
+      rebuild.statements.count(&.starts_with?("CREATE INDEX")).should eq(2)
+      rebuild.remove_index("MAIN.i").should be_true
+      attached = Grant::Schema::TableRebuild.new("aux.t", "CREATE TABLE t(a, b)", ["CREATE INDEX i ON t(b)"])
+      attached.remove_index("main.i").should be_false
+      attached.remove_index("AUX.i").should be_true
+      temporary = Grant::Schema::TableRebuild.new("temp.t", "CREATE TABLE t(a, b)", ["CREATE INDEX i ON t(b)"])
+      temporary.remove_index("main.i").should be_false
+      temporary.remove_index("temp.i").should be_true
+    end
   end
 
   # collar: none, a list of statements has no bounds
@@ -187,7 +209,7 @@ describe Grant::Schema::TableRebuild do
       rebuild.remove_column("a")
       statements = rebuild.statements(after: ["DROP INDEX other"])
       statements.first(2).should eq(["PRAGMA foreign_keys = OFF", "BEGIN"])
-      statements[2].should eq(%(CREATE TABLE "__grant_rebuild_t" (\n  b CHECK (b > 0)\n)))
+      statements[2].should eq(%(CREATE TABLE "__grant_rebuild_t" (\n  b CHECK ("b" > 0)\n)))
       statements.last(4).should eq(["CREATE INDEX two ON t(b)", "DROP INDEX other", "COMMIT", "PRAGMA foreign_keys = ON"])
       rebuild.statements.should_not contain("DROP INDEX other")
     end
@@ -249,6 +271,55 @@ end
       fixture.statements.remove_index(:cu_items, name: "cu_two")
       fixture.statements.remove_column(:cu_items, :email)
       SchemaFixture.adapter.schema.columns("cu_items").map(&.name).should eq(["id", "channel", "note"])
+    end
+
+    it "keeps what a CHECK means for a column named like each word of SQL, with the table's name before it" do
+      words = Grant::SQLiteEngine::SQL::Keywords::TABLE.keys.map(&.downcase) + ["rowid", "oid", "_rowid_", "plain"]
+      forms = words + ["'n'", "\"n\"", "[n]", "`n`", "'current_date'", "\"null\"", "[current_time]", "`true`"]
+      compared = 0_u32
+      forms.each do |form|
+        name = Grant::SQLiteEngine::CreateStatement.unquote(form)
+        fixture.statements.drop_table(:cu_items, if_exists: true)
+        begin
+          SchemaFixture.exec %(CREATE TABLE cu_items(id INTEGER PRIMARY KEY, note TEXT, "#{name}" INT, CHECK (cu_items.#{form} > 5)))
+        rescue Grant::StatementInvalid
+          # SQLite takes the word here only in quotes.
+          next
+        end
+        SchemaFixture.adapter.reset_schema_caches!
+        refused = -> do
+          [1, 5, 6, 9_000].map do |value|
+            SchemaFixture.exec %(INSERT INTO cu_items("#{name}") VALUES (#{value}))
+            false
+          rescue Grant::StatementInvalid
+            true
+          end
+        end
+        before = refused.call
+        fixture.statements.remove_column(:cu_items, :note)
+        {form, refused.call}.should eq({form, before})
+        {form, before}.should eq({form, [true, true, false, false]})
+        compared += 1
+      end
+      compared.should be > 60_u32
+    end
+
+    # Grant's engine takes é and É for one name (#496).
+    if GRANT_SQLITE_ENGINE == :grant
+      pending "keeps the values of the columns é and É, which are two to SQLite"
+    else
+      it "keeps the values of the columns é and É, which are two to SQLite" do
+        fixture.create(%(, "é" TEXT, "É" TEXT, UNIQUE (note)))
+        SchemaFixture.exec %(UPDATE cu_items SET "é" = 'small', "É" = 'large')
+        fixture.statements.remove_column(:cu_items, :note)
+        SchemaFixture.adapter.open(&.query_one(%(SELECT "é", "É" FROM cu_items), as: {String?, String?})).should eq({"small", "large"})
+        SchemaFixture.exec %(CREATE INDEX cu_small ON cu_items("é", channel))
+        SchemaFixture.exec %(CREATE INDEX cu_large ON cu_items("É"))
+        SchemaFixture.adapter.reset_schema_caches!
+        fixture.statements.remove_column(:cu_items, "É")
+        fixture.catalog.map(&.first).should eq(["cu_items", "cu_small"])
+        SchemaFixture.adapter.open(&.query_one(%(SELECT "é" FROM cu_items), as: String?)).should eq("small")
+      end
     end
 
     it "removes an index and a column it covers in one change_table, and still reports an index that is not there" do

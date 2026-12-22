@@ -382,9 +382,10 @@ module Grant::SQLiteEngine::Query
       offset = SchemaAlteration.column_list_end(sql)
       new_sql = "#{sql.byte_slice(0, offset)}, #{column_text}#{sql.byte_slice(offset)}"
       table_name = entry.object_name
-      # The other CHECKs are not read again: a file an earlier Grant release
+      # The other CHECKs are not read again, and what was wrong with a generated
+      # column before does not stop the change: a file an earlier Grant release
       # left with a CHECK over a missing column is repaired by adding it (#473).
-      check = CheckTableDefinition.for_new_table(@session, new_sql, database)
+      check = CheckTableDefinition.for_new_table(@session, new_sql, database).allow_errors_of(CheckTableDefinition.new(@session, info))
       message = check.generated_error(CheckTableDefinition.checks_of(column).compact_map { |expression| check.error_of_check(expression) }.first?)
       if message
         # C reads the new text without looking functions up, and misses one
@@ -478,6 +479,7 @@ module Grant::SQLiteEngine::Query
       end
       check_views("")
       put_texts_in_single_quotes
+      before = CheckTableDefinition.new(@session, @session.table(entry.object_name, @schema_name) || info, after_alter: true)
       sql = database.schema.entry(entry.object_name).sql || raise SQLError.new("table #{entry.object_name} has no CREATE statement")
       new_sql = SchemaAlteration.without_column(sql, position)
       table_name = entry.object_name
@@ -488,7 +490,7 @@ module Grant::SQLiteEngine::Query
         [record[0]?, record[1]?, record[2]?, record[3]?, new_sql] of Value
       end
       @session.reset_schema
-      check_after_drop(table_name, actual)
+      check_after_drop(table_name, actual, before)
       layout = database.write_layout(table_name)
       raise UnsupportedSQL.new("DROP COLUMN of a WITHOUT ROWID table") if layout.definition.without_rowid?
       rows.each do |rowid, row|
@@ -501,11 +503,12 @@ module Grant::SQLiteEngine::Query
     # double-quoted strings off), object by object in sqlite_schema order:
     # the first index, CHECK, foreign key or view that names the dropped
     # column fails the statement.
-    private def check_after_drop(table_name : String, column_name : String) : Nil
+    # collar: none, #perform reaches it; table_check_differential_spec.cr covers it through ALTER TABLE
+    private def check_after_drop(table_name : String, column_name : String, before : CheckTableDefinition) : Nil
       info = @session.table(table_name, @schema_name) || return
       database.schema.list_of_entries.each do |entry|
         if entry.table? && entry.object_name.compare(table_name, case_insensitive: true) == 0
-          check_table_after_drop(info, table_name, column_name)
+          check_table_after_drop(info, table_name, column_name, before)
         elsif entry.index?
           sql = entry.sql
           next unless sql
@@ -526,7 +529,7 @@ module Grant::SQLiteEngine::Query
     # The table re-parsed: its FOREIGN KEY clauses, then what sqlite3EndTable
     # reads, every CHECK and generated column.
     # collar: none, #perform reaches it; table_check_differential_spec.cr covers it through ALTER TABLE
-    private def check_table_after_drop(info : TableInfo, table_name : String, column_name : String) : Nil
+    private def check_table_after_drop(info : TableInfo, table_name : String, column_name : String, before : CheckTableDefinition) : Nil
       sql = info.entry.sql || return
       statement = begin
         SQL::Parser.parse_schema(sql)
@@ -539,7 +542,7 @@ module Grant::SQLiteEngine::Query
         next unless constraint.is_a?(SQL::ForeignKeyTableConstraint) && constraint.columns.any?(&.same?(column_name))
         raise SQLError.new(%(error in table #{table_name} after drop column: unknown column "#{column_name}" in foreign key definition))
       end
-      check = CheckTableDefinition.new(@session, info, after_alter: true)
+      check = CheckTableDefinition.new(@session, info, after_alter: true).allow_errors_of(before)
       if message = check.error
         raise SQLError.new("error in table #{table_name} after drop column: #{message}")
       end

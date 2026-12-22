@@ -26,8 +26,9 @@ module Grant::SQLiteEngine::SQL
         @has_primary_key = true
       end
 
+      # collar: none, a lookup without bounds; name_spec.cr covers it through CREATE TABLE
       def column_index(name : String) : Int32?
-        @column_names.index { |existing| existing.compare(name, case_insensitive: true) == 0 }
+        @column_names.index { |existing| Name.same?(existing, name) }
       end
     end
 

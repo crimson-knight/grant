@@ -170,6 +170,99 @@ describe "A file whose CHECK names a missing column (#473)" do
   end
 end
 
+describe "ALTER TABLE in a file that holds what Grant or C reads otherwise" do
+  # A file whose tables are stored as given, without a look at their CHECKs.
+  with_tables = ->(list_of_sql : Array(String), block : (String -> Array(Array(Grant::SQLiteEngine::Value)) | String) -> Nil) do
+    path = File.tempname("stored-text", ".db")
+    database = Grant::SQLiteEngine::Database.open(path, read_write: true)
+    list_of_sql.each { |sql| database.create_table(sql) }
+    session = Grant::SQLiteEngine::Query::Session.new(database)
+    begin
+      block.call(->(sql : String) do
+        outcome = SQLiteQueryOracle.engine_query(session, sql, [] of Grant::SQLiteEngine::Value)
+        (outcome.error || outcome.list_of_rows).as(Array(Array(Grant::SQLiteEngine::Value)) | String)
+      end)
+    ensure
+      session.database.close
+      File.delete?(path)
+    end
+  end
+
+  # Releases through 0.32.1 took the table's name in a generated column.
+  it "adds and drops another column beside a generated column with the table's name in it" do
+    with_tables.call(["CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, a INT, g AS (t.n + 1), h AS (t.n * 2) STORED)"], ->(run : String -> Array(Array(Grant::SQLiteEngine::Value)) | String) do
+      run.call("INSERT INTO t(id, n, a) VALUES (1, 5, 7)").should be_a(Array(Array(Grant::SQLiteEngine::Value)))
+      run.call("ALTER TABLE t ADD COLUMN b INT DEFAULT 3").should be_a(Array(Array(Grant::SQLiteEngine::Value)))
+      run.call("ALTER TABLE t DROP COLUMN a").should be_a(Array(Array(Grant::SQLiteEngine::Value)))
+      run.call("SELECT * FROM t").should eq([[1_i64, 5_i64, 6_i64, 10_i64, 3_i64]])
+      # What the change itself breaks still stops it.
+      run.call("ALTER TABLE t ADD COLUMN c AS (t.n)").to_s.should contain("operator prohibited in generated columns")
+      run.call("ALTER TABLE t DROP COLUMN n").to_s.should contain("no such column: t.n")
+      nil
+    end)
+  end
+
+  # The table an earlier release left, the change, and the error it causes; nil
+  # when all errors were there before.
+  [
+    {"id INTEGER PRIMARY KEY, email, a, CHECK(nope > 0), CHECK(email > 0)", "DROP COLUMN email", "no such column: email"},
+    {"id INTEGER PRIMARY KEY, email, a, CHECK(email > 0), CHECK(nope > 0)", "DROP COLUMN email", "no such column: email"},
+    {"id INTEGER PRIMARY KEY, email, a, CHECK(nope > email)", "DROP COLUMN email", "no such column: email"},
+    {"id INTEGER PRIMARY KEY, email, a, CHECK(nope > 0), CHECK(a > 0)", "DROP COLUMN email", nil},
+    {"id INTEGER PRIMARY KEY, email, a, g AS (t.a + 1), h AS (email)", "DROP COLUMN email", "no such column: email"},
+    {"id INTEGER PRIMARY KEY, email, a, h AS (email), g AS (t.a + 1)", "DROP COLUMN email", "no such column: email"},
+    {"id INTEGER PRIMARY KEY, email, a, g AS (t.a + email)", "DROP COLUMN email", "no such column: email"},
+    {"id INTEGER PRIMARY KEY, email, a, g AS (t.a + t.email)", "DROP COLUMN email", "no such column: t.email"},
+    {"id INTEGER PRIMARY KEY, email, a, g AS (t.a + 1), CHECK(email > 0)", "DROP COLUMN email", "no such column: email"},
+    {"id INTEGER PRIMARY KEY, email, a, CHECK(nope > 0 OR a <> \"email\" OR a <> \"text\")", "DROP COLUMN email", "no such column: \"email\""},
+    {"id INTEGER PRIMARY KEY, email, a, CHECK(nope > 0 OR a <> \"text\")", "DROP COLUMN email", nil},
+    {"id INTEGER PRIMARY KEY, email, a, CHECK(t.\"nope\" > 0)", "DROP COLUMN email", nil},
+    {"id INTEGER PRIMARY KEY, a, CHECK(nope > 0)", "ADD COLUMN z INT CHECK(nope > 0)", "no such column: nope"},
+    {"id INTEGER PRIMARY KEY, a, CHECK(nope > 0)", "ADD COLUMN z INT CHECK(a > 0)", nil},
+    {"id INTEGER PRIMARY KEY, a, g AS (t.a + 1)", "ADD COLUMN z AS (t.a + 1)", "operator prohibited in generated columns"},
+    {"id INTEGER PRIMARY KEY, a, g AS (t.a + 1)", "ADD COLUMN z AS (a + 1)", nil},
+    {"id INTEGER PRIMARY KEY, a, g AS (t.a + 1)", "ADD COLUMN z INT CHECK(nope > 0)", "no such column: nope"},
+  ].each do |columns, change, message|
+    it "#{change} of a table with #{columns} #{message ? "stops" : "works"}" do
+      with_tables.call(["CREATE TABLE t(#{columns})"], ->(run : String -> Array(Array(Grant::SQLiteEngine::Value)) | String) do
+        before = run.call("SELECT sql FROM sqlite_schema")
+        result = run.call("ALTER TABLE t #{change}")
+        if message
+          result.to_s.should contain(message)
+          run.call("SELECT sql FROM sqlite_schema").should eq(before)
+        else
+          result.should be_a(Array(Array(Grant::SQLiteEngine::Value)))
+          run.call("SELECT sql FROM sqlite_schema").should_not eq(before)
+        end
+        nil
+      end)
+    end
+  end
+
+  if SQLiteEngineReferenceLibrary.linked?
+    it "drops a column beside a virtual table whose text has a double quote" do
+      path = File.tempname("virtual-table", ".db")
+      connection = SQLiteQueryOracle::Connection.new(path)
+      virtual = %(CREATE VIRTUAL TABLE r USING rtree("id", a, b))
+      ["CREATE TABLE t(id INTEGER PRIMARY KEY, a, b CHECK (b <> \"x\"))", "INSERT INTO t VALUES (1, 2, 3)", "PRAGMA writable_schema = ON",
+       "INSERT INTO sqlite_schema VALUES ('table', 'r', 'r', 0, '#{virtual}')"].each { |sql| connection.exec(sql).should be_nil }
+      connection.close
+      database = Grant::SQLiteEngine::Database.open(path, read_write: true)
+      session = Grant::SQLiteEngine::Query::Session.new(database)
+      begin
+        ["ALTER TABLE t DROP COLUMN a", "ALTER TABLE t ADD COLUMN c"].each { |sql| {sql, SQLiteQueryOracle.engine_query(session, sql, [] of Grant::SQLiteEngine::Value).error}.should eq({sql, nil}) }
+        rows = SQLiteQueryOracle.engine_query(session, "SELECT sql FROM sqlite_schema", [] of Grant::SQLiteEngine::Value).list_of_rows
+        rows.should eq([["CREATE TABLE t(id INTEGER PRIMARY KEY, b CHECK (b <> 'x'), c)"], [virtual]])
+      ensure
+        session.database.close
+        File.delete?(path)
+      end
+    end
+  else
+    pending SQLiteEngineReferenceLibrary.pending_reason("drops a column beside a virtual table whose text has a double quote")
+  end
+end
+
 # collar: none, it answers with a message or nil
 describe Grant::SQLiteEngine::Query::CheckTableDefinition do
   statement = ->(sql : String) { Grant::SQLiteEngine::SQL::Parser.parse_schema(sql).as(Grant::SQLiteEngine::SQL::CreateTable) }
@@ -201,6 +294,17 @@ describe Grant::SQLiteEngine::Query::CheckTableDefinition do
       expression = Grant::SQLiteEngine::Query::CheckTableDefinition.checks_of(statement.call("CREATE TABLE t(b CHECK (b > a))")).first
       check.call("a, b").error_of_check(expression).should be_nil
       check.call("b").error_of_check(expression).should eq("no such column: a")
+    end
+  end
+
+  # collar: none, a message or nil
+  describe "#allow_errors_of" do
+    it "leaves out what was wrong before, and reports what the change brings" do
+      check.call("a, g AS (t.a + 1), h AS (t.a + 1)").allow_errors_of(check.call("a, g AS (t.a + 1)")).error.should eq(%(the "." operator prohibited in generated columns))
+      check.call("a, g AS (t.a + b)").allow_errors_of(check.call("a, b, g AS (t.a + b)")).error.should eq("no such column: b")
+      check.call("a, n, g AS (t.n + 1)").allow_errors_of(check.call("n, g AS (t.n + 1)")).error.should be_nil
+      check.call("a, CHECK (c)").allow_errors_of(check.call("a, b, CHECK (c)")).error.should be_nil
+      check.call("a, CHECK (c), CHECK (d)").allow_errors_of(check.call("a, d, CHECK (c), CHECK (d)")).error.should eq("no such column: d")
     end
   end
 

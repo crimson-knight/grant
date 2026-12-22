@@ -11,7 +11,9 @@ module Grant::SQLiteEngine::Query
       edited = {} of {String, String} => String
       database.schema.list_of_entries.each do |entry|
         sql = entry.sql
-        next unless sql && sql.includes?('"') && (table = @session.table(entry.table_name, @schema_name))
+        next unless entry.table? || entry.index?
+        next if sql.nil? || !sql.includes?('"') || virtual_table?(sql)
+        next unless (table = @session.table(entry.table_name, @schema_name))
         texts = double_quoted_texts(sql, table)
         edited[{entry.object_type, entry.object_name}] = in_single_quotes(sql, texts) unless texts.empty?
       end
@@ -22,6 +24,13 @@ module Grant::SQLiteEngine::Query
         [type, name, record[2]?, record[3]?, new_sql] of Value
       end
       @session.reset_schema
+    end
+
+    # Whether *sql* makes a virtual table, whose arguments are its module's to
+    # read (renameFixQuotes leaves out `create virtual%`).
+    # collar: none, a yes or no without bounds; table_check_differential_spec.cr covers both through DROP COLUMN
+    private def virtual_table?(sql : String) : Bool
+      SQL::Name.same?(sql[0, 14], "create virtual")
     end
 
     # The names in double quotes in *sql*, the CREATE of *table* or of an index
