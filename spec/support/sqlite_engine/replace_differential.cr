@@ -267,8 +267,8 @@ module ReplaceDifferential
 
   # The name of the difference *sql* made, or nil when it has none. Each
   # name asks for the errors of its shape and for what C finds in the files.
-  private def self.named_difference(pair : SQLiteWriteOracle::Pair, sql : String, c_error : String?, engine_error : String?,
-                                    in_transaction : Bool, rows_before : Array(String)) : Named?
+  def self.named_difference(pair : SQLiteWriteOracle::Pair, sql : String, c_error : String?, engine_error : String?,
+                            in_transaction : Bool, rows_before : Array(String)) : Named?
     unique = "UNIQUE constraint failed: "
     if c_error == engine_error && sql.starts_with?("INSERT") && c_lost_the_row_of_a_skipped_insert?(pair, sql, rows_before)
       Named::CLostTheRowOfASkippedInsert if engine_commits_a_sound_file?(pair)
@@ -286,11 +286,10 @@ module ReplaceDifferential
       Named::CStoredADuplicate if c_stored_the_refused_key?(pair, sql, engine_error) && engine_commits_a_sound_file?(pair)
     elsif c_error && c_error.starts_with?(unique) && engine_error && engine_error != c_error && engine_error.includes?("constraint failed") && updates_t?(pair, sql)
       # The engine goes on past the key C refuses and fails later.
-      Named::CRefusedAValidUpdate if !without_rowid?(pair) &&
+      Named::CRefusedAValidUpdate if c_refuses_in_its_recheck?(pair, sql, c_error) &&
                                      (engine_refuses_a_later_key?(pair, sql, c_error, engine_error) || engine_passes_the_checks?(pair, sql)) && engine_commits_a_sound_file?(pair)
-    elsif engine_error.nil? && c_error.try(&.starts_with?(unique)) && updates_t?(pair, sql)
-      return unless !without_rowid?(pair) && engine_commits_a_sound_file?(pair)
-      Named::CRefusedAValidUpdate
+    elsif engine_error.nil? && c_error && c_error.starts_with?(unique) && updates_t?(pair, sql)
+      Named::CRefusedAValidUpdate if c_refuses_in_its_recheck?(pair, sql, c_error) && engine_commits_a_sound_file?(pair)
     elsif !in_transaction && c_error == "FOREIGN KEY constraint failed" && engine_error && engine_error != c_error
       return if foreign_key_violations(pair.engine_path).empty? || !foreign_key_violations(pair.c_path).empty?
       Named::EngineCommittedADeferredViolation
@@ -497,6 +496,16 @@ module ReplaceDifferential
       position < 0 || set_list.matches?(/\b#{table.list_of_columns[position].column_name} = /)
     end
     !named || !(sql.matches?(/^(REPLACE|INSERT OR REPLACE|UPDATE OR REPLACE) /) || rule.conflict.replace?)
+  end
+
+  # Whether C can have refused the key *error* names in its recheck, where it
+  # compares a register: in a rowid table, after a delete that could run
+  # something, and for a key that REPLACEs. The first check refuses any other.
+  private def self.c_refuses_in_its_recheck?(pair : SQLiteWriteOracle::Pair, sql : String, error : String) : Bool
+    return false if without_rowid?(pair) || !recheck_runs?(pair)
+    return true if sql.matches?(/^(REPLACE|INSERT OR REPLACE|UPDATE OR REPLACE) /)
+    rule = pair.session.write_table("t").try(&.list_of_indexes.find { |candidate| names_key_of?(error, candidate) })
+    rule.nil? || rule.conflict.replace?
   end
 
   # regTrigCnt: whether deleting a row of t can run a trigger or foreign key
