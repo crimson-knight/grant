@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
+  again before it deletes it, as C SQLite does. Previously a table rebuilt by
+  hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
+  could commit with its references set to NULL, or with a row without its parent
+  that was open before the rebuild; C refuses both. And `DROP TABLE` could fail
+  with a false `database disk image is malformed` when the key has
+  `ON DELETE CASCADE`; the file was sound.
+
 ## 0.32.2 (2026-12-22)
 
 This release fixes faults in Grant's own SQLite engine that could lose rows, store duplicate rows

@@ -1115,6 +1115,13 @@ module Grant::SQLiteEngine::Query
 
     # --- DELETE -------------------------------------------------------------
 
+    # Deletes the row that *row* was read from, as it is now. A foreign key
+    # action of a row deleted before can have deleted it, or changed it.
+    def delete_stored_row(table : WriteTable, rowid : Int64?, row : Array(Value)) : Nil
+      current = refreshed(table, rowid, row)
+      delete_row(table, rowid, current) if current
+    end
+
     # Deletes the row with its index entries, with foreign key processing.
     # *replace* marks a delete REPLACE makes (not counted in changes()).
     # DELETE triggers fire, except for a REPLACE with recursive_triggers

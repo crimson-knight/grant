@@ -118,6 +118,52 @@ describe "The implicit DELETE of DROP TABLE against C SQLite (#274)" do
   ])
 end
 
+# The DROP deletes the rows of t one by one, and the actions of a deleted row
+# change or delete rows of t that are still to come. Counting such a row with the
+# key it had before took a violation off the count that was never on it.
+describe "DROP TABLE of a table that refers to itself against C SQLite (#497, #355)" do
+  look = ["SELECT * FROM t ORDER BY id", "SELECT * FROM c", "PRAGMA foreign_key_check"]
+  {"immediate keys" => "", "deferred keys" => " DEFERRABLE INITIALLY DEFERRED"}.each do |keys, deferred|
+    {"SET NULL", "SET DEFAULT", "CASCADE", "NO ACTION", "RESTRICT"}.each do |action|
+      {"", " WITHOUT ROWID"}.each do |without_rowid|
+        table = ->(name : String) { "CREATE TABLE #{name}(id INTEGER PRIMARY KEY, a UNIQUE, d DEFAULT 2 REFERENCES t(a) ON DELETE #{action}#{deferred})#{without_rowid}" }
+        child = "CREATE TABLE c(x REFERENCES t(a)#{deferred})"
+        rebuild = [table.call("t2"), "INSERT INTO t2 SELECT * FROM t", "DROP TABLE t", "ALTER TABLE t2 RENAME TO t", "COMMIT"]
+        # A row that refers to an earlier one, to a later one, to itself.
+        {"an earlier row" => "(1, 1, NULL), (2, 2, NULL), (3, 3, 1)", "a later row" => "(1, 1, 3), (2, 2, NULL), (3, 3, NULL)",
+         "itself" => "(1, 1, 1), (2, 2, NULL)", "a chain" => "(1, 1, NULL), (2, 2, 1), (3, 3, 2)", "no row" => "(1, 1, NULL), (2, 2, NULL)"}.each do |refers, rows|
+          start = ["PRAGMA foreign_keys = ON", table.call("t"), "INSERT INTO t VALUES #{rows}"]
+          name = "ON DELETE #{action}#{without_rowid}, #{keys}, a row that refers to #{refers}"
+          ForeignKeyDifferential.check("drops the table: #{name}", start + ["DROP TABLE t", "SELECT name FROM sqlite_schema ORDER BY name"])
+          ForeignKeyDifferential.check("refuses a rebuild with a child in another table as C does: #{name}",
+            start + [child, "INSERT INTO c VALUES (2)", "BEGIN", "PRAGMA defer_foreign_keys = ON"] + rebuild + look + ["ROLLBACK"] + look)
+          ForeignKeyDifferential.check("keeps a violation that was open before the rebuild: #{name}",
+            start + [child, "BEGIN", "PRAGMA defer_foreign_keys = ON", "INSERT INTO c VALUES (8)"] + rebuild + look + ["ROLLBACK"] + look)
+          ForeignKeyDifferential.check("rebuilds without another table's child: #{name}",
+            start + [child, "BEGIN", "PRAGMA defer_foreign_keys = ON"] + rebuild + look)
+        end
+      end
+    end
+  end
+
+  # The two scripts of #497.
+  ForeignKeyDifferential.check("refuses a rebuild that would set the copied references to NULL", [
+    "PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, b UNIQUE, d REFERENCES t(b) ON DELETE SET NULL)",
+    "CREATE TABLE c(x REFERENCES t(b))", "INSERT INTO t VALUES (1, 1, NULL), (2, 2, NULL), (3, 3, NULL)", "UPDATE t SET d = 1 WHERE id = 3",
+    "INSERT INTO c VALUES (2)", "BEGIN", "PRAGMA defer_foreign_keys = ON",
+    "CREATE TABLE t2(id INTEGER PRIMARY KEY, b UNIQUE, d REFERENCES t(b) ON DELETE SET NULL)", "INSERT INTO t2 SELECT * FROM t",
+    "DROP TABLE t", "ALTER TABLE t2 RENAME TO t", "COMMIT", "SELECT id, b, d FROM t", "ROLLBACK", "SELECT id, b, d FROM t",
+  ])
+
+  ForeignKeyDifferential.check("refuses a rebuild after a row of another table was stored without its parent", [
+    "PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED)",
+    "CREATE TABLE c(x REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO t VALUES (1, 1, NULL), (2, 2, NULL), (3, 3, 1)",
+    "BEGIN", "INSERT INTO c VALUES (5)", "CREATE TABLE t2(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)",
+    "INSERT INTO t2 SELECT * FROM t", "DROP TABLE t", "ALTER TABLE t2 RENAME TO t", "COMMIT", "PRAGMA foreign_key_check", "ROLLBACK",
+    "SELECT * FROM t", "SELECT * FROM c",
+  ])
+end
+
 # UNIQUE(a, a) pairs both of its terms with y, so x is no part of the key:
 # a NULL in x leaves the key enforced, on the child's side as on the parent's.
 describe "A child column no parent index term pairs with against C SQLite (#350)" do
