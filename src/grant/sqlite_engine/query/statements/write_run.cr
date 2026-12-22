@@ -371,7 +371,7 @@ module Grant::SQLiteEngine::Query
 
     # What a REPLACE's delete, with its triggers and foreign key actions, can
     # change before a later key stops the row.
-    record UndoPoint, depth : Int32, lost_by_statement : UInt32, lost_by_transaction : UInt32, total_changes : Int64
+    record UndoPoint, depth : UInt32, lost_by_statement : UInt32, lost_by_transaction : UInt32, total_changes : Int64
 
     # Whether a key checked after the rowid's REPLACE can skip or fail the
     # row: the one order in which a REPLACE deletes first. Without an upsert
@@ -939,7 +939,7 @@ module Grant::SQLiteEngine::Query
     # *proposed* at *proposed_rowid* (nil in a WITHOUT ROWID table).
     private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed_rowid : Int64?, proposed : Array(Value),
                               clause : UpsertClause) : CheckResult
-      program = clause.program(self, table)
+      program = clause.program(@session, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
       existing_pseudo.rowid = target[0]

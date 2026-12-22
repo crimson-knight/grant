@@ -178,6 +178,7 @@ module Grant::SQLiteEngine::Query
                        PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
                      end
             @session.pragma_values[name] = number
+            @session.count_schema_change if name == "recursive_triggers"
             apply_to_pager(name, number)
             return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
           end

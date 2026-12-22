@@ -55,7 +55,7 @@ module Grant::SQLiteEngine::Query
                       position = info.column_index(column.value)
                       if position.nil?
                         if !RowidName.rowid?(info, column.value) || info.without_rowid?
-                          raise SQLError.new("table #{written_name_of(@statement.table)} has no column named #{column.value}")
+                          raise SQLError.new("table #{written_name_of(@statement.table, @session)} has no column named #{column.value}")
                         end
                         position = info.rowid_alias || -1
                       end
@@ -76,7 +76,7 @@ module Grant::SQLiteEngine::Query
         compiled = Compiler.new(@session).compile(query)
         width = compiled.list_of_column_names.size
         if @statement.columns.nil? && width != positions.size
-          raise SQLError.new("table #{written_name_of(@statement.table)} has #{positions.size} columns but #{width} values were supplied")
+          raise SQLError.new("table #{written_name_of(@statement.table, @session)} has #{positions.size} columns but #{width} values were supplied")
         end
         if @statement.columns && width != positions.size
           raise SQLError.new("#{width} values for #{positions.size} columns")
@@ -90,6 +90,7 @@ module Grant::SQLiteEngine::Query
       if (upsert = @upsert) && (scope = @session.trigger_scope)
         upsert.list_of_clauses.each(&.trigger_scope=(scope))
       end
+      note_files_of_upsert
       if returning = @statement.returning
         # RETURNING names the table, never its alias (C resolves it
         # against the table itself).
@@ -106,6 +107,20 @@ module Grant::SQLiteEngine::Query
       prepare_foreign_keys(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Insert, nil, @override)
+    end
+
+    # The DO UPDATE programs compile when a row conflicts. What they read is
+    # noted here, unless it can only be the file the statement writes. One
+    # that does not compile fails the row that conflicts, having read nothing.
+    # collar: none, only the constructor calls it; write_locks_differential_spec.cr covers it through SQL
+    private def note_files_of_upsert : Nil
+      return unless upsert = @upsert
+      return if @session.list_of_attached.empty? && @table.database.same?(@session.database)
+      upsert.list_of_clauses.each do |clause|
+        clause.compile(@session, @table) if clause.do_update?
+      rescue error : SQLError | UnsupportedSQL
+        raise error if error.is_a?(SQLError) && error.result_code == 5
+      end
     end
 
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil

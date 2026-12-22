@@ -131,7 +131,7 @@ module Grant::SQLiteEngine::Query
       width = @target.list_of_column_names.size
       positions = if columns = statement.columns
                     columns.map do |column|
-                      @target.column_index(column.value) || raise SQLError.new("table #{written_name_of(statement.table)} has no column named #{column.value}")
+                      @target.column_index(column.value) || raise SQLError.new("table #{written_name_of(statement.table, @session)} has no column named #{column.value}")
                     end
                   else
                     (0...width).to_a
@@ -145,7 +145,7 @@ module Grant::SQLiteEngine::Query
       compiled = Compiler.new(@session).compile(query)
       supplied = compiled.list_of_column_names.size
       if statement.columns.nil? && supplied != positions.size
-        raise SQLError.new("table #{written_name_of(statement.table)} has #{positions.size} columns but #{supplied} values were supplied")
+        raise SQLError.new("table #{written_name_of(statement.table, @session)} has #{positions.size} columns but #{supplied} values were supplied")
       end
       if statement.columns && supplied != positions.size
         raise SQLError.new("#{supplied} values for #{positions.size} columns")

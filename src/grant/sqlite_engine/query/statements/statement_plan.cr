@@ -26,9 +26,11 @@ module Grant::SQLiteEngine::Query
     end
 
     # A table as C's errors name it (printf's %S): the alias, or the name and
-    # its schema as they are written.
+    # its schema as they are written. In a trigger, where the schema is added to
+    # the statement and nobody wrote it, the name alone.
     # collar: none, only the plans of INSERT call it; attached_schema_change_differential_spec.cr covers it through SQL
-    protected def written_name_of(table : SQL::QualifiedTable) : String
+    protected def written_name_of(table : SQL::QualifiedTable, session : Session) : String
+      return table.name.value if session.trigger_compilation
       if alias_name = table.alias_name
         return alias_name.value
       end
@@ -42,10 +44,10 @@ module Grant::SQLiteEngine::Query
       PreparedQuery::NO_FILES
     end
 
-    # The files of a write of *database* and the PRAGMA foreign_keys
-    # setting they were worked out for: the programs the statement fires
-    # follow from both.
-    @files_written : Tuple(Bool, Array(Database))? = nil
+    # The files of a write of *database*. Another setting of PRAGMA
+    # foreign_keys or recursive_triggers, which decide what the statement
+    # fires, compiles it again.
+    @list_of_files_with_programs : Array(Database)? = nil
 
     # *database* and the files that the statement's triggers and actions
     # change, which the block walks. Only a TEMP trigger leaves the database
@@ -53,15 +55,11 @@ module Grant::SQLiteEngine::Query
     # collar: none, only the plans of INSERT, UPDATE, DELETE and DROP call it; write_locks_differential_spec.cr covers it through SQL
     protected def files_written_with(session : Session, database : Database, & : JournalCoding ->) : Array(Database)
       return session.only_file(database) unless session.has_temp_triggers?
-      foreign_keys = session.foreign_keys?
-      if (known = @files_written) && known[0] == foreign_keys
-        return known[1]
+      @list_of_files_with_programs ||= begin
+        coding = JournalCoding.new(session)
+        yield coding
+        session.in_schema_order(coding.list_of_files_written)
       end
-      coding = JournalCoding.new(session)
-      yield coding
-      list = session.in_schema_order(coding.list_of_files_written)
-      @files_written = {foreign_keys, list}
-      list
     end
 
     # Writes the statement's rows inside *run*, as one step of a trigger
@@ -340,16 +338,20 @@ module Grant::SQLiteEngine::Query
       @run_frame ||= program.frame_for_run(list_of_parameters)
     end
 
-    def program(run : WriteRun, table : WriteTable) : RowProgram
-      @program ||= begin
-        assignments = @assignments || raise Error.new("DO NOTHING has no assignments")
-        existing = PseudoTable.new(@target_name, table.table_info, outermost_only: true)
-        # Its own name here, since the target can be named `excluded` too.
-        excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
-        excluded.excluded_row = true
-        run.session.with_trigger_scope(@trigger_scope) do
-          RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where, refuses_aggregates: true)
-        end
+    # collar: none, only WriteRun calls it; write_locks_differential_spec.cr covers it through SQL
+    def program(session : Session, table : WriteTable) : RowProgram
+      @program ||= compile(session, table)
+    end
+
+    # collar: none, only #program and InsertPlan call it; write_locks_differential_spec.cr covers it through SQL
+    protected def compile(session : Session, table : WriteTable) : RowProgram
+      assignments = @assignments || raise Error.new("DO NOTHING has no assignments")
+      existing = PseudoTable.new(@target_name, table.table_info, outermost_only: true)
+      # Its own name here, since the target can be named `excluded` too.
+      excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
+      excluded.excluded_row = true
+      session.with_trigger_scope(@trigger_scope) do
+        RowProgram.new(session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where, refuses_aggregates: true)
       end
     end
   end

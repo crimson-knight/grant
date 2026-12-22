@@ -42,6 +42,7 @@ module Grant::SQLiteEngine::Query
       case statement
       when SQL::CreateTable
         check_schema_name(statement.schema)
+        note_files_of_query(statement)
       when SQL::CreateIndex
         check_schema_name(statement.schema)
       when SQL::CreateView
@@ -65,6 +66,15 @@ module Grant::SQLiteEngine::Query
       when SQL::CreateVirtualTable
         raise UnsupportedSQL.new("virtual tables (CREATE VIRTUAL TABLE)")
       end
+    end
+
+    # CREATE TABLE ... AS compiles its SELECT when it runs. C compiles it with
+    # the statement, unless the name is taken, and so locks what it reads.
+    # collar: none, only the constructor calls it; write_locks_differential_spec.cr covers it through SQL
+    private def note_files_of_query(statement : SQL::CreateTable) : Nil
+      return unless query = statement.as_select
+      return if found_in?(creation_database(statement.schema, statement.temporary), statement.name.value) { true }
+      Compiler.new(@session).compile_plan(query)
     end
 
     private def check_schema_name(schema : SQL::Name?) : Nil
@@ -144,6 +154,7 @@ module Grant::SQLiteEngine::Query
       rescue error : ConstraintViolation
         raise ConstraintError.new(error.message || "constraint failed")
       end
+      @session.count_schema_change
       @session.reset_schema
       # C's schema changes in memory with the file (OP_ParseSchema).
       @session.load_schemas
@@ -182,7 +193,9 @@ module Grant::SQLiteEngine::Query
         return false unless statement.if_not_exists
         return false unless present?(statement.table_schema)
         table_schema = statement.table_schema.try(&.value)
-        table = @session.table(statement.table.value, table_schema)
+        # In any file, for a TEMP trigger: C looks in the schema it holds and
+        # takes no lock, and no row of the table is read.
+        table = @session.without_noting_files { @session.table(statement.table.value, table_schema) }
         return false unless table || @session.view(statement.table.value)
         database = creation_database(statement.schema, statement.temporary)
         # An unqualified trigger on a temp table goes to temp, as C places

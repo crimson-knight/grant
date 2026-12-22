@@ -67,6 +67,12 @@
   error then says which files are stored. (A crash in that moment is #515.) A
   failed write now reports "disk I/O error" or "database or disk is full" and
   ends the transaction, where a `File::Error` reached the app before.
+- #506: On Grant's SQLite engine, a prepared SELECT follows a schema change that
+  its own connection made in the open transaction, or took back with ROLLBACK or
+  ROLLBACK TO. Before, it ran its old plan: it could miss a new column, answer
+  "malformed" after a DROP INDEX, or return another table's rows.
+- `SELECT count(*) FROM sqlite_schema` answers 0 for a database that has no table
+  yet. Before, Grant's SQLite engine answered "database disk image is malformed".
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
