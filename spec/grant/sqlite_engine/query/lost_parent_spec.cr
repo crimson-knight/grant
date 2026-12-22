@@ -209,7 +209,7 @@ describe "a row that loses its parent beside one that never had any (#491)" do
       LostParentFixture.check("its parent table is built again and renamed", refused, renamed)
       LostParentFixture.check("the same beside a child with ON DELETE SET NULL", refused,
         ["CREATE TABLE n(x REFERENCES p(id) ON DELETE SET NULL)", "INSERT INTO n VALUES (NULL)"] + child + ["UPDATE n SET x = 5"] + renamed[child.size..])
-      LostParentFixture.check("at the boundary: the row is deleted after the RENAME", accepted, renamed[0...-1] + ["DELETE FROM t", "COMMIT"])
+      LostParentFixture.check("at the boundary: the row is deleted after the RENAME", accepted, renamed[0...-1] + ["DELETE FROM t", "COMMIT"], outcome_in_c: refused)
       LostParentFixture.check("at the boundary: no row refers to the table built again", accepted,
         child + ["CREATE TABLE np(id INTEGER PRIMARY KEY, w)", "DELETE FROM t"] + rebuilt)
       LostParentFixture.check("its parent table is built again and copied back", accepted,
