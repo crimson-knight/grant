@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
+  about 16 MB, in the temporary folder when an index is larger. Before, they
+  held every row and entry in memory: 2.9 GB for 5 million rows, now 0.9 GB.
+
 - #392: On Grant's SQLite engine, a subquery that finds rows through an
   index now sees what its own statement wrote before. Before, an upsert, or
   an UPDATE of a table with a trigger or a foreign key action, could miss
