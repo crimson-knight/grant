@@ -2,9 +2,11 @@
 # workloads and decides by itself. It exits 0 only when every difference has a
 # cause `ReplaceGate` knows, the engine's own result has no fault (`OwnResult`)
 # but those of an open issue that the last release has too, and any other is in
-# `known_faults.txt`. A listed fault that is gone fails the run too, until its line
-# is taken out. The sets `selfrefs` and `deferred` are judged without C's
-# foreign key code (`SelfReferences`).
+# `known_faults.txt`. A valid statement the engine refuses needs a cause read from
+# that one statement (`OwnResult::REFUSALS`), whatever the last release does. A
+# listed fault that is gone fails the run too, until its line is taken out. The
+# sets `selfrefs` and `deferred` are judged without C's foreign key code
+# (`SelfReferences`).
 #
 #   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|numbers|forms]
 #
@@ -54,7 +56,8 @@ end
 
 # Every difference of *statements* from C, with its causes. After one that has
 # none, the workload is compared again without that statement, so a listed fault
-# never hides a later one.
+# never hides a later one. (The sets `selfrefs` and `deferred` stop at their
+# first fault: `SelfReferences` judges a workload as a whole.)
 def differences(statements : Array(String), pinned : ReplaceGate::Answer, program : String) : {Array(String), Array(String)}
   all_causes, list_of_unexplained = [] of String, [] of String
   loop do
@@ -91,12 +94,10 @@ count.times do |number|
     list_of_unexplained.each { |unexplained| list_of_faults << "seed #{current}: #{unexplained}" }
   end
   OwnResult.judging(statements) { OwnResult.faults(statements) }.each do |fault|
-    # #381's difference is named above.
-    is_381 = causes.includes?("#381") && fault.cause.in?(OwnResult::NOT_KNOWN, OwnResult::C_REFUSES) && fault.released != OwnResult::REFUSED
-    name = is_381 ? "#381" : fault.cause
+    name = fault.cause
     name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !OwnResult::REFUSALS.includes?(fault.cause) && fault.cause != OwnResult::VALID_REFUSED && fault.position >= 0
     seeds_by_own_fault[name] << current
-    if fault.cause.starts_with?(OwnResult::VALID_REFUSED)
+    if fault.cause.in?(OwnResult::VALID_REFUSED, OwnResult::NO_REASON)
       valid_refused += 1
     elsif fault.position >= 0 && !OwnResult::REFUSALS.includes?(fault.cause)
       case fault.cause
@@ -106,7 +107,7 @@ count.times do |number|
       end
       regressions += 1 unless fault.stored_by_the_release? || fault.cause == OwnResult::OLD_ORPHAN
     end
-    next if is_381 || fault.expected?
+    next if fault.expected?
     list_of_faults << "seed #{current}, the engine's own result: #{fault.text}\n  after #{fault.statement}\n  cause: #{name}"
   end
 rescue error

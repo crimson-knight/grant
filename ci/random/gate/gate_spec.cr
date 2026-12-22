@@ -48,10 +48,28 @@ private def should_name(statements : Array(String), cause : String) : Nil
 end
 
 # A fault planted in the engine: right after one statement, outside a
-# transaction, another one runs in the same session with its foreign keys OFF.
+# transaction, another one runs in the same session with its foreign keys OFF; or
+# one statement is refused for a foreign key, whatever the rows are.
 module PlantedFault
+  REFUSED = "FOREIGN KEY constraint failed"
   @@statement : String? = nil
+  @@refused : String? = nil
   @@fault = ""
+
+  def self.refusing(statement : String, &) : Nil
+    @@refused = statement
+    yield
+  ensure
+    @@refused = nil
+  end
+
+  def self.refuses?(session : Grant::SQLiteEngine::Query::Session, sql : String) : Bool
+    sql == @@refused && session.foreign_keys?
+  end
+
+  def self.refusal : SQLiteQueryOracle::Outcome
+    SQLiteQueryOracle::Outcome.new([] of String, ([] of Array(SQLiteQueryOracle::Value)), REFUSED, [] of Bool)
+  end
 
   def self.after(statement : String, fault : String, &) : Nil
     @@statement, @@fault = statement, fault
@@ -71,12 +89,16 @@ end
 module SQLiteQueryOracle
   def self.engine_query(session : Grant::SQLiteEngine::Query::Session, sql : String,
                         parameters : Array(Value) = [] of Value, row_limit : Int32 = 100_000) : Outcome
+    return PlantedFault.refusal if PlantedFault.refuses?(session, sql)
     previous_def.tap { |result| PlantedFault.plant(session, sql) unless result.error }
   end
 end
 
 module ReplaceDifferential
   def self.engine_step(pair : SQLiteWriteOracle::Pair, sql : String) : {StepResult, Int32}
+    if PlantedFault.refuses?(pair.session, sql)
+      return {StepResult.new(PlantedFault.refusal, pair.session.changes, pair.session.last_insert_rowid, 0_i64), 19}
+    end
     previous_def.tap { |(result, _)| PlantedFault.plant(pair.session, sql) unless result.outcome.error }
   end
 end
@@ -125,8 +147,54 @@ describe OwnResult do
     # Seed 30229: a trigger moves the key of the row REPLACE deletes.
     list = SelfReferences.workload("focused", 30229)
     list_of_faults = OwnResult.judging(list) { OwnResult.wrong_refusals(list) }
-    list_of_faults.map(&.cause).should contain(OwnResult::REFUSED_BEFORE)
+    list_of_faults.map(&.cause).should contain(OwnResult::C_REFUSES_TOO)
     list_of_faults.all?(&.expected?).should be_true
+  end
+
+  # The engine and the last release both refuse a valid UPDATE. Neither an old row
+  # without its parent in C's file, nor a trigger that writes t, nor the last
+  # release may excuse it.
+  describe "a valid UPDATE of a row that names itself, refused in both versions" do
+    update = "UPDATE t SET a = 3, d = 3 WHERE id = 2"
+    tables = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "CREATE TABLE c(x REFERENCES t(a))",
+              "INSERT INTO t VALUES (1, 1, NULL), (2, 2, 2)"]
+    old_orphan = "INSERT INTO c VALUES (9)"
+    trigger = "CREATE TRIGGER r0 BEFORE UPDATE ON t WHEN old.id = 2 BEGIN UPDATE t SET a = 5 WHERE id = 1; END"
+    keys_on = "PRAGMA foreign_keys = ON"
+    {
+      "with every parent there"               => tables + [keys_on, update],
+      "beside an old row without its parent"  => tables + [old_orphan, keys_on, update],
+      "beside it, with a trigger that writes" => tables + [old_orphan, trigger, keys_on, update],
+      "in a transaction beside it"            => tables + [old_orphan, keys_on, "BEGIN", update],
+    }.each do |description, list|
+      it "is red #{description}" do
+        last = list.size - 1
+        first = list.index("BEGIN") || last
+        # C carries it out and leaves no new row without its parent.
+        OwnResult.again(list, first, last, by: OwnResult::Judge::C).should eq("")
+        with_program("#!/bin/sh\ncat > /dev/null\nprintf '['\nfor one in 1 2 3 4 5 6 7 8 9; do printf '[\"#{PlantedFault::REFUSED}\",[]],'; done\nprintf '[\"#{PlantedFault::REFUSED}\",[]]]'\n") do |release|
+          own = ENV["RELEASED"]
+          ENV["RELEASED"] = release
+          PlantedFault.refusing(update) do
+            list_of_faults = OwnResult.judging(list) { OwnResult.faults(list) }
+            list_of_faults.map(&.cause).should eq([OwnResult::NO_REASON])
+            list_of_faults.first.expected?.should be_false
+            OwnResult.intended_differences(list).should be_empty
+            answer = ReplaceGate.answer(list)
+            {answer.list_of_names, answer.difference.nil?}.should eq({[] of String, false})
+          end
+        ensure
+          ENV["RELEASED"] = own
+        end
+      end
+    end
+  end
+
+  # The other side: C stores the new row without its parent in this statement (a
+  # deferred COMMIT it overlooks, #399 or #382), and the engine refuses it.
+  it "names a refusal by the new row C stores, not by one from before" do
+    workload = SelfReferences.workload("actions", 4730018)
+    ReplaceGate.answer(workload).list_of_names.should contain("CKeptAnOrphan")
   end
 
   describe "an old row without a parent" do
@@ -394,7 +462,10 @@ describe OwnResult do
     fault.call("#{OwnResult::OWN_PARENT}, REPLACE in the statement", "").should be_false
     fault.call("#{OwnResult::SKIPPED_CHECK}, REPLACE in the statement", "t|2|t|0").should be_false
     fault.call(OwnResult::NOT_KNOWN, "t|2|t|0").should be_false
-    fault.call(OwnResult::TRIGGER, "database disk image is malformed").should be_true
+    fault.call(OwnResult::TRIGGER, "database disk image is malformed").should be_false
+    fault.call(OwnResult::TRIGGER, "c|1|t|0").should be_true
+    fault.call(OwnResult::NO_REASON, OwnResult::REFUSED).should be_false
+    fault.call(OwnResult::C_REFUSES_TOO, OwnResult::REFUSED).should be_true
     fault.call(OwnResult::TRIGGER, OwnResult::REFUSED).should be_false
     fault.call(OwnResult::IGNORED, "c|1|t|0").should be_true
     fault.call(OwnResult::IGNORED, OwnResult::REFUSED).should be_false
