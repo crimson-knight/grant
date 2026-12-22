@@ -92,7 +92,7 @@ module Grant::SQLiteEngine::Query
     @returning_slot : Int32? = nil
 
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through RETURNING
-    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, exists : Bool = false) : QueryPlan
+    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, use : QueryUse = QueryUse::Rows) : QueryPlan
       plan = super
       slot = @returning_slot
       table = @returning_table

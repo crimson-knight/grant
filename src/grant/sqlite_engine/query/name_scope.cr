@@ -4,6 +4,10 @@ module Grant::SQLiteEngine::Query
   # becomes a real when its affinity is REAL (OP_RealAffinity).
   record SourceColumn, name : String, affinity : ExpressionAffinity, collation : Collation, realify : Bool = true
 
+  # An error of generating code for a result column of a FROM subquery; the
+  # *column* is nil for a term of the subquery's ORDER BY.
+  record ColumnError, column : Int32?, message : String
+
   # One FROM entry: what it is called, the slot its rows go in, its
   # columns, and whether it has a rowid (tables do; subqueries, views and
   # CTEs do not).
@@ -20,6 +24,9 @@ module Grant::SQLiteEngine::Query
     # The row an upsert refused: only `excluded.x` names it, and its values
     # carry no affinity or collation (`ExcludedColumnExpr`).
     property? excluded_row = false
+    # The errors of a subquery's result columns that C raises only where the
+    # column is read, as it folds the subquery away; nil for none.
+    property list_of_column_errors : Array(ColumnError)? = nil
     # Index hint: the INDEXED BY name, or NOT INDEXED.
     property indexed_by : String? = nil
     property? not_indexed = false
@@ -76,9 +83,11 @@ module Grant::SQLiteEngine::Query
     getter? recursive : Bool
     # The CTE scope it was defined in, which its own body sees.
     getter enclosing : CteScope?
+    # AS MATERIALIZED: computed apart from the query that reads it.
+    getter? materialized : Bool
 
     def initialize(@name : String, @list_of_column_names : Array(String)?, @query : SQL::SelectStatement, @recursive : Bool,
-                   @enclosing : CteScope?)
+                   @enclosing : CteScope?, @materialized : Bool)
     end
   end
 
@@ -100,6 +109,14 @@ module Grant::SQLiteEngine::Query
       end
       nil
     end
+  end
+
+  # What a query's rows are for: read by the statement or an IN, the first
+  # one a value, or only counted by an EXISTS.
+  enum QueryUse : UInt8
+    Rows
+    Value
+    Exists
   end
 
   # Name resolution state for one SELECT core: its FROM entries, its
@@ -128,8 +145,21 @@ module Grant::SQLiteEngine::Query
     # True while a term of ORDER BY, GROUP BY or LIMIT is resolved: such a
     # term reads no enclosing query (resolveSelectStep clears pNext).
     property? hides_outer_names = false
+    # The SELECT compiled in this context; nil for the row of a write.
+    property select_clause : SQL::SelectClause? = nil
+    # The ORDER BY of a SELECT that is a whole query.
+    property list_of_ordering_terms = Compiler::NO_ORDERING_TERMS
+    # True for a SELECT of a compound or one that stops at a LIMIT, as the
+    # query of a value or an EXISTS does.
+    property? limited = false
+    # Errors of generating code for the result columns of a FROM subquery;
+    # nil for none.
+    property list_of_column_errors : Array(ColumnError)? = nil
     # True while the terms of GROUP BY are resolved.
     property? resolves_group_by = false
+    # For a SELECT in another query's FROM, that query; *parent* is then the
+    # query around it.
+    getter reader : QueryContext?
     # False in a SELECT of an EXISTS whose rows only count: C resolves its
     # result columns, DISTINCT and ORDER BY but codes none of them.
     property? codes_result = true
@@ -152,7 +182,12 @@ module Grant::SQLiteEngine::Query
       (@outer_slots ||= Set(Int32).new) << slot
     end
 
-    def initialize(@parent : QueryContext?, @first_slot : Int32, @ctes : CteScope?)
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    def initialize(@parent : QueryContext?, @first_slot : Int32, @ctes : CteScope?, @reader : QueryContext? = nil)
+    end
+
+    def from_item? : Bool
+      !@reader.nil?
     end
 
     def owns_slot?(slot : Int32) : Bool
@@ -166,5 +201,8 @@ module Grant::SQLiteEngine::Query
     # Errors of generating code for the arguments of these calls, kept
     # where the result columns are not coded; nil for none.
     property list_of_codegen_errors : Array(String)? = nil
+    # Aggregates of an outer query that folding a FROM subquery moves here
+    # (`query_of_folded_aggregate`), with their names; nil for none.
+    property list_of_folded_calls : Array({String, AggregateCall})? = nil
   end
 end

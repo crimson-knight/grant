@@ -34,9 +34,12 @@ module Grant::SQLiteEngine::Query
     end
 
     # Registers the FROM entries in *context* and returns them in order.
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def compile_from(from : SQL::From?, context : QueryContext) : Array(JoinStep)
       steps = [] of JoinStep
       return steps unless from
+      # The FROM subqueries whose result columns C may never code.
+      list_of_refused = nil
       from.items.each do |item|
         left_join = false
         natural = false
@@ -51,6 +54,10 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("a NATURAL join may not have an ON or USING clause")
         end
         entry, source = compile_source(item.source, context)
+        if errors = @list_of_column_errors
+          @list_of_column_errors = nil
+          (list_of_refused ||= [] of {FromEntry, SQL::FromItem, Array(ColumnError)}) << {entry, item, errors}
+        end
         entry.right_of_left_join = left_join
         on = nil
         using = item.using
@@ -79,6 +86,7 @@ module Grant::SQLiteEngine::Query
         context.list_of_entries << entry
         steps << JoinStep.new(entry, source, left_join, on, item.on)
       end
+      list_of_refused.try &.each { |(entry, item, errors)| settle_column_errors(entry, item, errors, from, context) }
       steps
     end
 
@@ -119,8 +127,9 @@ module Grant::SQLiteEngine::Query
       reaches_right
     end
 
+    # collar: none, only a FROM item reaches it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def compile_from_subquery(query : SQL::SelectStatement, context : QueryContext) : QueryPlan
-      plan = compile_query(query, context.parent, context.ctes)
+      plan = compile_query(query, context.parent, context.ctes, reader: context)
       plan.outer_slots.each do |slot|
         next if context.owns_slot?(slot)
         context.correlated = true
@@ -294,7 +303,7 @@ module Grant::SQLiteEngine::Query
              else
                # Any other reference to itself from its own body is circular.
                with_cte_error(definition, "circular reference") do
-                 compile_query(query, context.parent, definition.enclosing)
+                 compile_query(query, context.parent, definition.enclosing, reader: context)
                end
              end
       plan.outer_slots.each do |slot|
@@ -369,7 +378,7 @@ module Grant::SQLiteEngine::Query
       end
       initial = SQL::SelectStatement.new(nil, query.cores[0, split], query.operators[0, split - 1], [] of SQL::OrderingTerm, nil)
       initial_plan = with_cte_error(definition, "circular reference") do
-        compile_query(initial, context.parent, definition.enclosing)
+        compile_query(initial, context.parent, definition.enclosing, reader: context)
       end
       columns = subquery_columns(initial_plan, definition.list_of_column_names, cte_name: definition.name)
       queue_row = QueueRowSource.new(-1)
@@ -385,7 +394,7 @@ module Grant::SQLiteEngine::Query
       @recursive_depth = @query_depth + 1
       begin
         recursive_plan = with_cte_error(definition, "multiple recursive references") do
-          compile_query(recursive_query, context.parent, definition.enclosing)
+          compile_query(recursive_query, context.parent, definition.enclosing, reader: context)
         end
       ensure
         @recursive_name = saved_name

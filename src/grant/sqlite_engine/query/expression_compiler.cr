@@ -189,10 +189,10 @@ module Grant::SQLiteEngine::Query
           [] of SQL::CompoundOperator, [] of SQL::OrderingTerm, nil)
         compile_in_select(expression.operand, query, expression.negated, context)
       when SQL::Exists
-        plan = compile_subquery(expression.query, context, exists: true)
+        plan = compile_subquery(expression.query, context, QueryUse::Exists)
         ExistsExpr.new(plan.producer, plan.outer_slots)
       when SQL::ScalarSubquery
-        plan = compile_subquery(expression.query, context)
+        plan = compile_subquery(expression.query, context, QueryUse::Value)
         width = plan.list_of_column_names.size
         if width > 1
           # A row value: each column read from the first row.
@@ -700,14 +700,14 @@ module Grant::SQLiteEngine::Query
     end
 
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
-    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, exists : Bool = false) : QueryPlan
+    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, use : QueryUse = QueryUse::Rows) : QueryPlan
       # A subquery met after an error is recorded is not resolved: the
       # recorded message stands (resolveSelectStep stops on pParse->nErr).
       if (errors = @list_of_name_errors) && (last = errors.last?)
         raise ResolveError.new(last.message || "SQL error", last.result_code)
       end
       saved_aggregates = context.aggregates
-      plan = compile_query(query, context, context.ctes, exists)
+      plan = compile_query(query, context, context.ctes, use)
       context.aggregates = saved_aggregates
       plan.outer_slots.each do |slot|
         next if context.owns_slot?(slot)
@@ -877,9 +877,14 @@ module Grant::SQLiteEngine::Query
       if collector.nil? || owner.inside_aggregate_call?
         # Its own query resolves GROUP BY, here in a subquery (EP_Agg).
         raise SQLError.new("aggregate functions are not allowed in the GROUP BY clause") if owner.resolves_group_by?
-        # analyzeAggregate never collects it: SQLite fails while generating
-        # code for it.
-        record_codegen_error("misuse of aggregate: #{name}()")
+        # analyzeAggregate does not collect it in its own query. Unless a
+        # fold moves it, SQLite fails while generating code for it.
+        if folded = query_of_folded_aggregate(context, owner).try(&.aggregates)
+          list = folded.list_of_folded_calls ||= [] of {String, AggregateCall}
+          list << {name, AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)}
+        else
+          record_codegen_error("misuse of aggregate: #{name}()")
+        end
       else
         if !owner.codes_result? && (errors = @list_of_codegen_errors) && errors.size > codegen_mark
           (collector.list_of_codegen_errors ||= [] of String).concat(errors[codegen_mark..])

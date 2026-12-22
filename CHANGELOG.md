@@ -9,6 +9,11 @@
   reported success. UPDATE ... FROM keeps its aggregates, as in C. An
   aggregate over the row in a RETURNING subquery now counts the subquery's
   rows.
+  Where C folds a view or a FROM subquery into an aggregate subquery, as in
+  `(SELECT count(t.a) FROM v GROUP BY s)`, it computes the aggregate there,
+  and Grant now does so for every row.
+  A result column of a folded subquery that holds such an aggregate is
+  refused only when something reads it.
 
 - #425: Grant's SQLite engine no longer computes what an EXISTS selects or
   orders by, as in C SQLite 3.51.0; the names there are still checked. An

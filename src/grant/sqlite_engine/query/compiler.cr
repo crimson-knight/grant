@@ -97,10 +97,11 @@ module Grant::SQLiteEngine::Query
     end
 
     # Compiles a whole SELECT (WITH, cores, compound operators, ORDER BY,
-    # LIMIT) as a query nested in *parent* (nil at the top level). *exists*:
-    # only whether it has a row counts.
+    # LIMIT) as a query nested in *parent* (nil at the top level); *reader* is
+    # the query whose FROM holds it.
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
-    protected def compile_query(statement : SQL::SelectStatement, parent : QueryContext?, ctes : CteScope?, exists : Bool = false) : QueryPlan
+    protected def compile_query(statement : SQL::SelectStatement, parent : QueryContext?, ctes : CteScope?, use : QueryUse = QueryUse::Rows,
+                                reader : QueryContext? = nil) : QueryPlan
       scope = ctes
       if with_clause = statement.with_clause
         scope = CteScope.new(ctes)
@@ -110,15 +111,15 @@ module Grant::SQLiteEngine::Query
             raise SQLError.new("duplicate WITH table name: #{name}")
           end
           columns = table.columns.try(&.map(&.value))
-          scope.list_of_definitions << CteDefinition.new(name, columns, table.query, with_clause.recursive, scope)
+          scope.list_of_definitions << CteDefinition.new(name, columns, table.query, with_clause.recursive, scope, table.materialization.materialized?)
         end
       end
       @query_depth += 1
       begin
         if statement.cores.size == 1
-          compile_single(statement, statement.cores[0], parent, scope, exists)
+          compile_single(statement, statement.cores[0], parent, scope, use, reader)
         else
-          compile_compound(statement, parent, scope, exists)
+          compile_compound(statement, parent, scope, use, reader)
         end
       ensure
         @query_depth -= 1
@@ -171,12 +172,15 @@ module Grant::SQLiteEngine::Query
 
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
     private def compile_single(statement : SQL::SelectStatement, core : SQL::SelectCore, parent : QueryContext?,
-                               ctes : CteScope?, exists : Bool) : QueryPlan
-      context = QueryContext.new(parent, @slot_count, ctes)
+                               ctes : CteScope?, use : QueryUse, reader : QueryContext?) : QueryPlan
+      exists = use.exists?
+      context = QueryContext.new(parent, @slot_count, ctes, reader)
       context.codes_result = !exists
+      context.limited = exists || use.value? || !statement.limit.nil?
       # resolveSelectStep resolves LIMIT and OFFSET before anything else.
       limit = compile_limit(statement.limit, context)
       core_plan = compile_core(core, context, statement.order_by, limit_rows(statement.limit))
+      hand_up_column_errors(context) if reader
       producer = core_plan.producer
       unless statement.order_by.empty? || exists
         # With every ORDER BY term pinned by an equality in WHERE, no
@@ -274,7 +278,8 @@ module Grant::SQLiteEngine::Query
     end
 
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
-    private def compile_compound(statement : SQL::SelectStatement, parent : QueryContext?, ctes : CteScope?, exists : Bool) : QueryPlan
+    private def compile_compound(statement : SQL::SelectStatement, parent : QueryContext?, ctes : CteScope?, use : QueryUse, reader : QueryContext?) : QueryPlan
+      exists = use.exists?
       plans = [] of CorePlan
       contexts = [] of QueryContext
       list_of_errors = [] of SQLError?
@@ -282,7 +287,8 @@ module Grant::SQLiteEngine::Query
       # SELECTs up to the last other operator fill a set of rows.
       last_set = exists ? statement.operators.rindex { |operator| !operator.union_all? } : nil
       statement.cores.each_with_index do |core, index|
-        context = QueryContext.new(parent, @slot_count, ctes)
+        context = QueryContext.new(parent, @slot_count, ctes, reader)
+        context.limited = true
         context.codes_result = !exists || (!last_set.nil? && index <= last_set + 1)
         begin
           plans << compile_core(core, context, [] of SQL::OrderingTerm)
@@ -293,6 +299,7 @@ module Grant::SQLiteEngine::Query
         contexts << context
       end
       check_compound_members(statement, plans, list_of_errors)
+      hand_up_compound_errors(plans, contexts) if reader
       width = plans[0].list_of_columns.size
       collations = (0...width).map { |index| compound_collation(plans, index) }
       # convertCompoundSelectToSubquery: a compound with an operator other
@@ -575,6 +582,8 @@ module Grant::SQLiteEngine::Query
       raise UnsupportedSQL.new("#{core.class.name} as a SELECT core") unless core.is_a?(SQL::SelectClause)
       raise UnsupportedSQL.new("WINDOW clause") unless core.windows.empty?
       codegen_mark = count_of_codegen_errors
+      context.select_clause = core
+      context.list_of_ordering_terms = order_by
       steps = compile_from(core.from, context)
       # countOfViewOptimization turns count(*) over a UNION ALL subquery
       # into a sum of counts of its SELECTs, whose result columns are then
@@ -624,7 +633,10 @@ module Grant::SQLiteEngine::Query
       result_uses = collation_uses do
         codegen_errors_dropped(!codes_result) do
           result_columns.each_with_index do |column, index|
-            expanded[index] = resolve_expression(column.expression, context) if column
+            next unless column
+            mark = count_of_codegen_errors
+            expanded[index] = resolve_expression(column.expression, context)
+            keep_column_errors(context, index, mark)
           end
         end
       end
@@ -636,6 +648,7 @@ module Grant::SQLiteEngine::Query
       distinct = codes_result && core.distinct.distinct?
       aggregate = !core.group_by.empty? || !collector.list_of_calls.empty?
       context.aggregate_query = aggregate
+      settle_folded_aggregates(collector, aggregate, codes_result)
       if core.having && !aggregate
         raise SQLError.new("HAVING clause on a non-aggregate query")
       end
@@ -646,6 +659,7 @@ module Grant::SQLiteEngine::Query
       having_uses = collation_uses do
         having_expression = core.having.try { |expression| resolve_expression(expression, context) }
       end
+      settle_folded_aggregates(collector, aggregate)
       # An aggregate query resolves aggregates in WHERE (NC_AllowAgg stays
       # set) and fails only when generating code for them.
       context.aggregates = nil
@@ -683,16 +697,20 @@ module Grant::SQLiteEngine::Query
         end
         if position
           key_expression = expanded[position]
+          order_reads_column(context, position)
         else
+          mark = count_of_codegen_errors
           key_expression = codegen_errors_dropped(!codes_result) do
             without_outer_names(context) { resolve_expression(expression, context) }
           end
+          keep_column_errors(context, nil, mark)
         end
         collation = explicit || key_expression.collation_sequence || Collation::Binary
         sort_unknowns << (explicit ? explicit_unknown : key_expression.unknown_collation)
         extras << key_expression
         sort_keys << sort_key(term, expanded.size + extras.size - 1, collation)
       end
+      settle_folded_aggregates(collector, aggregate, codes_result)
       unless codes_result
         sort_keys, sort_unknowns, extras = NO_SORT_KEYS, NO_UNKNOWN_COLLATIONS, NO_EXPRESSIONS
         collector.list_of_calls.truncate(0, count_of_calls)
@@ -836,7 +854,6 @@ module Grant::SQLiteEngine::Query
       step.entry.table
     end
 
-    # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
     private def compile_values(core : SQL::ValuesClause, context : QueryContext, order_by : Array(SQL::OrderingTerm)) : CorePlan
       width = core.rows.first.size
       rows = core.rows.map do |row|
@@ -865,27 +882,31 @@ module Grant::SQLiteEngine::Query
       syntax.try(&.span) || "column#{index + 1}"
     end
 
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def expand_star(column : SQL::AllColumns, context : QueryContext, expanded : Array(Expr),
                             result_columns : Array(SQL::ExpressionColumn?)) : Nil
       entries = context.list_of_entries
       if table = column.table
         entry = entries.find { |candidate| candidate.match_name.compare(table.value, case_insensitive: true) == 0 }
         raise SQLError.new("no such table: #{table.value}") unless entry
-        entry.visible_column_count.times { |index| append_column(entry, index, expanded, result_columns) }
+        entry.visible_column_count.times { |index| append_column(entry, index, context, expanded, result_columns) }
         return
       end
       raise SQLError.new("no tables specified") if entries.empty?
       entries.each do |entry|
         entry.visible_column_count.times do |index|
           next if entry.merged_column?(index)
-          append_column(entry, index, expanded, result_columns)
+          append_column(entry, index, context, expanded, result_columns)
         end
       end
     end
 
-    private def append_column(entry : FromEntry, index : Int32, expanded : Array(Expr),
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def append_column(entry : FromEntry, index : Int32, context : QueryContext, expanded : Array(Expr),
                               result_columns : Array(SQL::ExpressionColumn?)) : Nil
+      mark = count_of_codegen_errors
       expanded << column_expression(entry, index)
+      keep_column_errors(context, expanded.size - 1, mark)
       result_columns << nil
     end
 
@@ -893,6 +914,7 @@ module Grant::SQLiteEngine::Query
     protected def column_expression(entry : FromEntry, index : Int32) : Expr
       column = entry.list_of_columns[index]
       entry.column_use.mark(index)
+      entry.list_of_column_errors.try &.each { |error| record_codegen_error(error.message) if error.column == index }
       expression = ColumnExpr.new(entry.slot, index, column.affinity, column.collation, column.name,
         realify: column.realify && column.affinity.real?)
       entry.excluded_row? ? ExcludedColumnExpr.new(expression, entry.slot) : expression
