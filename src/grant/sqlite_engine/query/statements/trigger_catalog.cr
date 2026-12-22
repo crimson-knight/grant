@@ -56,9 +56,12 @@ module Grant::SQLiteEngine::Query
       @list_of_triggers ||= read_triggers
     end
 
-    # The trigger named *name* in *database* (case-insensitive), or nil.
+    # The trigger named *name* in *database* (case-insensitive), or nil. C
+    # does not load a TEMP trigger whose table it cannot find.
+    # collar: none, only CREATE TRIGGER and DROP TRIGGER call it; schema_bound_names_differential_spec.cr covers it through SQL
     def trigger_named(name : String, database : Database) : TriggerDefinition?
-      list_of_triggers.find { |trigger| trigger.database.same?(database) && trigger.trigger_name.compare(name, case_insensitive: true) == 0 }
+      found = list_of_triggers.find { |trigger| trigger.database.same?(database) && trigger.trigger_name.compare(name, case_insensitive: true) == 0 }
+      found if found && table_database_of(found)
     end
 
     # sqlite3TriggerList: the triggers of the table or view *name* of
@@ -87,18 +90,96 @@ module Grant::SQLiteEngine::Query
     # The list of a table no trigger names; nothing changes it.
     NO_TRIGGERS = [] of TriggerDefinition
 
-    # The database of the table a trigger fires on (pTabSchema): its own,
-    # except that a TEMP trigger may name a table of any database, by a
-    # qualified name or by the search order (temp, main, attached).
+    # The database of the table a trigger fires on (pTabSchema): its own, or
+    # the one a TEMP trigger's name led to when it was looked up; nil when
+    # the lookup found no table.
     # collar: none, only the trigger code calls it; schema_bound_names_differential_spec.cr covers it through SQL
     def table_database_of(trigger : TriggerDefinition) : Database?
       return trigger.database unless trigger.database.same?(@temp_database)
-      name = trigger.table_name
-      if schema = trigger.statement.table_schema
-        return existing_database_named(schema.value)
+      refresh_temp_trigger_tables
+      @temp_trigger_tables.try &.[trigger.trigger_name.downcase]?
+    end
+
+    # The database of each TEMP trigger's table, by the trigger's name in
+    # lower case; nil until this connection creates a TEMP trigger. C looks a
+    # name up when the trigger is created and when it reads the schema again,
+    # not when a later table takes the name.
+    @temp_trigger_tables : Hash(String, Database?)? = nil
+    # The databases as of the last lookup or schema change of this
+    # connection's own, each with its schema cookie.
+    @list_of_known_cookies = [] of {Database, UInt32?}
+
+    # Notes that the TEMP trigger *name* fires on a table of *database*.
+    # collar: none, only CREATE TRIGGER calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    protected def bind_temp_trigger(name : String, database : Database) : Nil
+      (@temp_trigger_tables ||= {} of String => Database?)[name.downcase] = database
+    end
+
+    # Looks the names up again when a schema cookie moved for another reason
+    # than this connection's own change: another connection's change, or a
+    # ROLLBACK of one.
+    # collar: none, only the statements that change a schema and #table_database_of call it; schema_bound_names_differential_spec.cr covers it through SQL
+    def refresh_temp_trigger_tables : Nil
+      return unless @temp_trigger_tables
+      moved = @list_of_known_cookies.any? do |known, cookie|
+        list_of_databases.any?(&.same?(known)) && cookie_of(known) != cookie
       end
-      return @database if view(name)
-      table(name).try(&.database)
+      look_up_temp_trigger_tables if moved
+    end
+
+    # Keeps the TEMP triggers on their tables after this connection's own
+    # schema change.
+    # collar: none, only the statements that change a schema call it; schema_bound_names_differential_spec.cr covers it through SQL
+    def keep_temp_trigger_tables : Nil
+      return unless @temp_trigger_tables
+      @list_of_known_cookies = list_of_databases.map { |database| {database, cookie_of(database)} }
+    end
+
+    # Looks the table of every TEMP trigger up, as C does when it reads the
+    # schema again. It reads the TEMP schema in row order, so a TEMP table
+    # hides another only from the triggers after it.
+    # collar: none, only the statements after which C reads the schema again call it; schema_bound_names_differential_spec.cr covers it through SQL
+    def look_up_temp_trigger_tables : Nil
+      return unless tables = @temp_trigger_tables
+      tables.clear
+      list_of_seen = [] of SchemaEntry
+      if (temp_database = @temp_database) && temp_database.page_count > 0
+        definitions = read_triggers.select(&.database.same?(temp_database))
+        temp_database.schema.list_of_entries.each do |entry|
+          if entry.object_type == "trigger"
+            next unless trigger = definitions.find(&.trigger_name.==(entry.object_name))
+            tables[entry.object_name.downcase] = looked_up_database(trigger, temp_database, list_of_seen)
+          else
+            list_of_seen << entry
+          end
+        end
+      end
+      keep_temp_trigger_tables
+    end
+
+    # The first database, in search order, with the table or view that
+    # *trigger* names; of *temp_database*, only the entries read before it count.
+    # collar: none, only #look_up_temp_trigger_tables calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def looked_up_database(trigger : TriggerDefinition, temp_database : Database, list_of_seen : Array(SchemaEntry)) : Database?
+      schema = trigger.statement.table_schema.try { |written| existing_database_named(written.value) || return }
+      return temp_database if (schema.nil? || schema.same?(temp_database)) && names_table?(list_of_seen, trigger.table_name)
+      list_of_databases.find do |database|
+        next false if database.same?(temp_database) || (schema && !schema.same?(database)) || database.page_count == 0
+        names_table?(database.schema.list_of_entries, trigger.table_name)
+      end
+    end
+
+    # collar: none, only #looked_up_database calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def names_table?(list_of_entries : Array(SchemaEntry), name : String) : Bool
+      list_of_entries.any? { |entry| (entry.table? || entry.object_type == "view") && entry.object_name.compare(name, case_insensitive: true) == 0 }
+    end
+
+    # The schema cookie as it is now, in an open transaction too, where
+    # `Database#header` still shows the committed one.
+    # collar: none, only the TEMP trigger lookup calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def cookie_of(database : Database) : UInt32?
+      pager = database.pager
+      pager.with_read_lock { pager.header_field(Pager::SCHEMA_COOKIE_OFFSET) unless pager.page_count == 0 }
     end
 
     private def read_triggers : Array(TriggerDefinition)

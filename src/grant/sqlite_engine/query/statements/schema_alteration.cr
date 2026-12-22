@@ -41,6 +41,7 @@ module Grant::SQLiteEngine::Query
       @database
     end
 
+    # collar: none, only ALTER TABLE calls it; schema_bound_names_differential_spec.cr covers it through SQL
     def perform : Nil
       name = @statement.table.value
       entry = database.page_count == 0 ? nil : database.schema.list_of_entries.find { |candidate| candidate.object_name.compare(name, case_insensitive: true) == 0 }
@@ -67,6 +68,12 @@ module Grant::SQLiteEngine::Query
       when SQL::DropColumn   then drop_column(entry, action.column_name)
       end
       @session.reset_schema
+      # C reads the schema again after each but this one.
+      if action.is_a?(SQL::AddColumn) && database.same?(@session.temp_database)
+        @session.keep_temp_trigger_tables
+      else
+        @session.look_up_temp_trigger_tables
+      end
     end
 
     # renameColumnFunc and the DROP COLUMN schema test also rewrite and
@@ -116,6 +123,7 @@ module Grant::SQLiteEngine::Query
 
     # --- RENAME TO ----------------------------------------------------------
 
+    # collar: none, only #perform calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def rename_table(entry : SchemaEntry, new_name : SQL::Name) : Nil
       old_name = entry.object_name
       target = new_name.value
@@ -128,6 +136,7 @@ module Grant::SQLiteEngine::Query
       database.rewrite_schema_rows do |record|
         type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
         next unless type.is_a?(String) && name.is_a?(String) && table_name.is_a?(String)
+        next if type == "trigger" && sql.is_a?(String) && on_another_database?(sql)
         own = table_name.compare(old_name, case_insensitive: true) == 0
         new_sql = sql.is_a?(String) ? rename_in(sql, type, old_name, replacement, own) : sql
         new_object = name
@@ -156,6 +165,15 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
+    end
+
+    # Whether the trigger *sql* of the TEMP schema names the table of another
+    # database, whose name a TEMP table's RENAME leaves.
+    # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def on_another_database?(sql : String) : Bool
+      return false unless database.same?(@session.temp_database)
+      schema = SQL::Parser.parse_schema(sql).as?(SQL::CreateTrigger).try(&.table_schema)
+      !schema.nil? && !@session.existing_database_named(schema.value).same?(database)
     end
 
     # The stored statement with references to the table *old_name* renamed.

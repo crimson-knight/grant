@@ -79,6 +79,10 @@ module Grant::SQLiteEngine::Query
       # C codes these as writes (sqlite3BeginWriteOperation, OP_SetCookie)
       # whether or not they change anything.
       @session.begin_write_check if name == "incremental_vacuum" || (name == "schema_version" && value)
+      # C reads the schema again after these.
+      if value && (name == "schema_version" || (name == "writable_schema" && value.compare("reset", case_insensitive: true) == 0))
+        @session.look_up_temp_trigger_tables
+      end
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
         return [] of Array(Value) unless value

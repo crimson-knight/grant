@@ -241,16 +241,18 @@ module Grant::SQLiteEngine
 
     # Drops the table, view or index *name*: a table with its indexes,
     # triggers and sqlite_sequence row, a view with its triggers. Every
-    # page they used goes to the freelist.
-    def drop(name : String) : Nil
+    # page they used goes to the freelist. *list_of_left* names triggers of
+    # this schema on another database's table of that name, which stay.
+    # collar: none, only DROP calls it with triggers to leave; schema_bound_names_differential_spec.cr covers it through SQL
+    def drop(name : String, list_of_left : Array(String) = Query::StatementPlan::NO_COLUMN_NAMES) : Nil
       write_statement do
         entry = schema.entry(name)
         writer = btree_writer
         if entry.table?
           raise SchemaError.new("table #{entry.object_name} may not be dropped") if entry.object_name.downcase.starts_with?("sqlite_") && !entry.object_name.downcase.starts_with?("sqlite_stat")
-          destroy_table(writer, entry)
+          destroy_table(writer, entry, list_of_left)
         elsif entry.object_type == "view"
-          destroy_table(writer, entry)
+          destroy_table(writer, entry, list_of_left)
         elsif entry.index?
           raise SchemaError.new("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped") if entry.sql.nil?
           delete_schema_row(writer, entry)
@@ -266,8 +268,11 @@ module Grant::SQLiteEngine
     # newest first, since each new trigger heads the table's list; then its
     # sqlite_sequence row, then its other schema rows in rowid order, and
     # last its b-trees, the highest root first (destroyTable).
-    private def destroy_table(writer : BTreeWriter, entry : SchemaEntry) : Nil
-      list_of_owned = schema.list_of_entries.select { |other| other.table_name.compare(entry.object_name, case_insensitive: true) == 0 }
+    # collar: none, only #drop calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def destroy_table(writer : BTreeWriter, entry : SchemaEntry, list_of_left : Array(String)) : Nil
+      list_of_owned = schema.list_of_entries.select do |other|
+        other.table_name.compare(entry.object_name, case_insensitive: true) == 0 && !(other.object_type == "trigger" && list_of_left.includes?(other.object_name))
+      end
       list_of_owned.reverse_each { |other| delete_schema_row(writer, other) if other.object_type == "trigger" }
       delete_sequence_row(writer, entry.object_name)
       list_of_roots = [] of UInt32

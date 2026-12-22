@@ -7,6 +7,10 @@ require "../../../support/sqlite_engine/trigger_differential"
 # Results, errors, change counts and stored rows are compared with C
 # SQLite 3.51.0.
 private def matches_c(description : String, *statements : String) : Nil
+  matches_c(description, statements.to_a)
+end
+
+private def matches_c(description : String, statements : Array(String)) : Nil
   unless SQLiteEngineReferenceLibrary.linked?
     pending SQLiteEngineReferenceLibrary.pending_reason(description)
     return
@@ -15,7 +19,7 @@ private def matches_c(description : String, *statements : String) : Nil
     report = TriggerReport.new
     work = File.join(Dir.tempdir, "grant-bound-names-#{Random::Secure.hex(6)}")
     begin
-      TriggerDifferential.new(report, work).run(TriggerScenario.new(description, statements.to_a))
+      TriggerDifferential.new(report, work).run(TriggerScenario.new(description, statements))
     ensure
       FileUtils.rm_rf(work)
     end
@@ -159,28 +163,133 @@ describe "SQLite engine: names bound to their own database" do
   end
 end
 
-# Yields a session whose main database holds the table m and the view v, after *statement*.
-private def with_view(statement : String? = nil, & : Grant::SQLiteEngine::Query::Session ->) : Nil
-  path = File.tempname("grant-session-view", ".db")
+# Yields a session on the database at *path*.
+private def with_session(path : String, & : Grant::SQLiteEngine::Query::Session ->) : Nil
   database = Grant::SQLiteEngine::Database.open(path, read_write: true)
   begin
-    session = Grant::SQLiteEngine::Query::Session.new(database)
-    ["CREATE TABLE m(x)", "CREATE VIEW v AS SELECT x FROM m", statement].compact.each do |sql|
-      query = session.prepare(sql)
-      while query.step
-      end
-    end
-    yield session
+    yield Grant::SQLiteEngine::Query::Session.new(database)
   ensure
     database.close
-    {path, "#{path}-wal", "#{path}-shm", "#{path}-journal"}.each { |file| File.delete?(file) }
+  end
+end
+
+private def rows_of(session : Grant::SQLiteEngine::Query::Session, sql : String) : Array(Array(Grant::SQLiteEngine::Value))
+  query = session.prepare(sql)
+  list = [] of Array(Grant::SQLiteEngine::Value)
+  while query.step
+    list << query.row.dup
+  end
+  list
+end
+
+# Yields a session whose main database holds the table m and the view v,
+# after *statements*, and the path of its file.
+private def with_view(*statements : String?, & : Grant::SQLiteEngine::Query::Session, String ->) : Nil
+  path = File.tempname("grant-session-view", ".db")
+  with_session(path) do |session|
+    {"CREATE TABLE m(x)", "CREATE VIEW v AS SELECT x FROM m", *statements}.each { |sql| rows_of(session, sql) if sql }
+    yield session, path
+  end
+ensure
+  {"", "-wal", "-shm", "-journal"}.each { |suffix| File.delete?("#{path}#{suffix}") } if path
+end
+
+# What C does to the table a TEMP trigger is on: it is looked up when the
+# trigger is created and when C reads the schema again, in the TEMP schema's
+# row order, and never because a later table takes the name.
+describe "SQLite engine: the table a TEMP trigger is on" do
+  base = ["CREATE TABLE t(a)", "CREATE TABLE log(z)", "CREATE TABLE x1(q, r)", "CREATE INDEX ix ON x1(q)", ATTACH]
+  on = ->(table : String) { "CREATE TEMP TRIGGER r AFTER INSERT ON #{table} BEGIN INSERT INTO log VALUES (new.a); END" }
+  orders = {
+    "a trigger before the TEMP table"                 => base + [on.call("t"), "CREATE TEMP TABLE t(a)"],
+    "a trigger that names main before the TEMP table" => base + [on.call("main.t"), "CREATE TEMP TABLE t(a)"],
+    "a trigger after the TEMP table"                  => base + ["CREATE TEMP TABLE t(a)", on.call("t")],
+    "a trigger on an attached table before main's"    => base[1..] + ["CREATE TABLE aux.t(a)", on.call("t"), "CREATE TABLE main.t(a)"],
+  }
+  events = {
+    "nothing"                      => [] of String,
+    "CREATE TABLE"                 => ["CREATE TABLE main.zz(q)"],
+    "CREATE TEMP TABLE"            => ["CREATE TEMP TABLE zz(q)"],
+    "another CREATE TEMP TRIGGER"  => ["CREATE TEMP TRIGGER r2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('r2:' || new.a); END"],
+    "RENAME of another table"      => ["ALTER TABLE x1 RENAME TO x2"],
+    "RENAME of another TEMP table" => ["CREATE TEMP TABLE y1(q)", "ALTER TABLE y1 RENAME TO y2"],
+    "RENAME COLUMN"                => ["ALTER TABLE x1 RENAME COLUMN q TO q2"],
+    "ADD COLUMN on main"           => ["ALTER TABLE main.t ADD COLUMN n"],
+    "DROP COLUMN"                  => ["ALTER TABLE x1 DROP COLUMN r"],
+    "ATTACH and DETACH"            => ["ATTACH ':memory:' AS more", "DETACH more"],
+    "DETACH"                       => ["DETACH aux"],
+    "a rolled back CREATE TABLE"   => ["BEGIN", "CREATE TABLE main.zz(q)", "ROLLBACK"],
+    "a rolled back TEMP table"     => ["BEGIN", "CREATE TEMP TABLE zz(q)", "ROLLBACK"],
+    "a rolled back INSERT"         => ["BEGIN", "INSERT INTO x1 VALUES (1, 1)", "ROLLBACK"],
+    "ROLLBACK TO"                  => ["SAVEPOINT s", "CREATE TABLE main.zz(q)", "ROLLBACK TO s", "RELEASE s"],
+    "VACUUM"                       => ["VACUUM"],
+    "VACUUM, then CREATE TABLE"    => ["VACUUM", "CREATE TABLE main.zz(q)"],
+    "ANALYZE"                      => ["ANALYZE"],
+    "REINDEX"                      => ["REINDEX"],
+    "PRAGMA writable_schema=RESET" => ["PRAGMA writable_schema = RESET"],
+    "DROP INDEX"                   => ["DROP INDEX ix"],
+    "DROP TABLE main.t"            => ["DROP TABLE main.t"],
+    "DROP TABLE IF EXISTS main.t"  => ["DROP TABLE IF EXISTS main.t"],
+    "main.t dropped and created"   => ["DROP TABLE main.t", "CREATE TABLE main.t(a)"],
+    "VACUUM, then DROP TABLE"      => ["VACUUM", "DROP TABLE main.t"],
+    "DETACH, then DROP TABLE"      => ["DETACH aux", "DROP TABLE main.t"],
+    "DROP TABLE temp.t"            => ["DROP TABLE temp.t"],
+    "temp.t dropped and created"   => ["DROP TABLE temp.t", "CREATE TEMP TABLE t(a)"],
+    "VACUUM, then DROP temp.t"     => ["VACUUM", "DROP TABLE temp.t"],
+    "a rolled back DROP of temp.t" => ["BEGIN", "CREATE TEMP TABLE u(q)", "DROP TABLE temp.t", "ROLLBACK"],
+  }
+  tail = ["INSERT INTO main.t(a) VALUES ('main')", "INSERT INTO temp.t(a) VALUES ('temp')", "INSERT INTO aux.t(a) VALUES ('aux')", "SELECT * FROM log",
+          "SELECT name, tbl_name FROM temp.sqlite_schema", "DROP TRIGGER r", "INSERT INTO t(a) VALUES ('last')", "SELECT * FROM log"]
+  orders.each do |order, setup|
+    events.each do |event, statements|
+      next if order.includes?("attached") && event.includes?("temp.t")
+      matches_c "#{order}: #{event}", setup + statements + tail
+    end
+  end
+
+  # A trigger that names main is left out: C rewrites its text (#430), and
+  # refuses the TEMP table's rename for it (#359).
+  {"a trigger before the TEMP table" => {"temp.t", "main.t"}, "a trigger after the TEMP table" => {"temp.t", "main.t"}}.each do |order, tables|
+    tables.each { |table| matches_c "#{order}: RENAME of #{table}", orders[order] + ["ALTER TABLE #{table} RENAME TO t9"] + tail + ["INSERT INTO t9(a) VALUES ('t9')", "SELECT * FROM log"] }
+  end
+
+  describe "for an INSTEAD OF trigger on a view a TEMP table hides" do
+    view = base + ["CREATE VIEW v AS SELECT a FROM t", "CREATE TEMP TRIGGER r INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES ('fired:' || new.a); END", "CREATE TEMP TABLE v(a)"]
+    view_tail = ["INSERT INTO main.v(a) VALUES ('main')", "INSERT INTO temp.v(a) VALUES ('temp')", "INSERT INTO v VALUES ('bare')", "SELECT * FROM log", "SELECT name, tbl_name FROM temp.sqlite_schema", "SELECT * FROM temp.v", "DROP TRIGGER r"]
+    {"nothing", "ADD COLUMN on main", "ATTACH and DETACH", "a rolled back CREATE TABLE"}.each { |event| matches_c event, view + events[event] + view_tail }
+    {"DROP VIEW main.v", "DROP VIEW IF EXISTS main.v", "DROP TABLE temp.v"}.each { |drop| matches_c drop, view + [drop] + view_tail }
+    {"INSERT INTO v VALUES (5)", "INSERT INTO temp.v VALUES (5)", "UPDATE v SET x = 5", "DELETE FROM v"}.each do |write|
+      event = write.split.first
+      matches_c "#{write} runs no trigger that deletes rows", ["CREATE TABLE m(x)", "CREATE TABLE log(z)", "INSERT INTO log VALUES ('keep1'), ('keep2')", "CREATE VIEW v AS SELECT x FROM m",
+                                                               "CREATE TEMP TRIGGER r INSTEAD OF #{event} ON v BEGIN DELETE FROM log; END", "CREATE TEMP TABLE v(x)", "INSERT INTO temp.v VALUES (1)", write, "SELECT * FROM log", "SELECT * FROM temp.v"]
+    end
+  end
+
+  # C 3.51.0's results, since the comparison above has one connection.
+  describe "after a change by another connection" do
+    {"trigger" => {"CREATE TABLE zz(q)" => ["main"], "INSERT INTO log VALUES ('other')" => ["other", "main"], "DROP TABLE t" => [] of String, "ALTER TABLE t RENAME TO t9" => [] of String},
+     "table"   => {"CREATE TABLE zz(q)" => ["temp"], "INSERT INTO log VALUES ('other')" => ["other", "temp"], "DROP TABLE t" => ["temp"], "ALTER TABLE t RENAME TO t9" => ["temp"]}}.each do |first, changes|
+      changes.each do |change, expected|
+        it "fires on #{expected} after #{change}, the #{first} created first" do
+          with_view("CREATE TABLE t(a)", "CREATE TABLE log(z)") do |session, path|
+            hidden = [on.call("t"), "CREATE TEMP TABLE t(a)"]
+            hidden.reverse! if first == "table"
+            hidden.each { |sql| rows_of(session, sql) }
+            with_session(path) { |other| rows_of(other, change) }
+            rows_of(session, "INSERT INTO main.t(a) VALUES ('main')") unless change.includes?(" t")
+            rows_of(session, "INSERT INTO temp.t(a) VALUES ('temp')")
+            rows_of(session, "SELECT * FROM log").should eq(expected.map { |value| [value] of Grant::SQLiteEngine::Value })
+          end
+        end
+      end
+    end
   end
 end
 
 describe Grant::SQLiteEngine::Query::Session do
   describe "#view" do
     it "finds a view of main by its name alone and by main's, in any case" do
-      with_view do |session|
+      with_view(nil) do |session|
         {nil, "main", "MAIN"}.each { |schema| session.view("v", schema).try(&.name).should eq("v") }
       end
     end
@@ -196,7 +305,7 @@ describe Grant::SQLiteEngine::Query::Session do
 
     context "just past the boundary: a name that is no view of main" do
       it "returns nil for another schema, a table and an unknown name" do
-        with_view do |session|
+        with_view(nil) do |session|
           session.view("v", "temp").should be_nil
           session.view("v", "aux").should be_nil
           session.view("m").should be_nil

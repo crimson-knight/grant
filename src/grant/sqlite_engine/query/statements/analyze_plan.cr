@@ -65,6 +65,7 @@ module Grant::SQLiteEngine::Query
     # Analyzes *list_of_targets* in one write statement. changes(),
     # total_changes() and last_insert_rowid() stay as they were: C writes
     # the statistics rows without counting them.
+    # collar: none, only ANALYZE and PRAGMA optimize call it; schema_bound_names_differential_spec.cr covers it through SQL
     def self.perform(session : Session, list_of_targets : Array(Target), limit : Int64,
                      list_of_parameters : Array(Value) = [] of Value) : Nil
       changes = session.changes
@@ -75,7 +76,9 @@ module Grant::SQLiteEngine::Query
       session.statistics
       begin
         session.run_write(list_of_parameters, counts_changes: false) do |run|
+          session.refresh_temp_trigger_tables
           list_of_targets.each { |target| GatherStatisticsForAnalyze.new(session, run, target, limit).perform }
+          session.keep_temp_trigger_tables
         end
       ensure
         session.changes = changes

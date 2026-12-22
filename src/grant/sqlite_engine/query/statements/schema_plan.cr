@@ -100,6 +100,7 @@ module Grant::SQLiteEngine::Query
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
       @session.run_write(list_of_parameters, counts_changes: counts) do |run|
+        @session.refresh_temp_trigger_tables
         choose_target(statement)
         case statement
         when SQL::CreateTable   then create_table(statement, run)
@@ -109,6 +110,7 @@ module Grant::SQLiteEngine::Query
         when SQL::Drop          then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
         when SQL::AlterTable    then SchemaAlteration.new(@session, run, statement, @text).perform
         end
+        @session.keep_temp_trigger_tables unless statement.is_a?(SQL::AlterTable)
       rescue error : SchemaError
         raise SQLError.new(error.message || "schema error")
       rescue error : ConstraintViolation
@@ -365,13 +367,14 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("table #{entry.object_name} may not be dropped")
         end
         drop_table_rows(entry.object_name, run)
+        list_of_left = triggers_left_by_drop(entry.object_name)
         # C drops each trigger, which writes the cookie, before the b-trees.
         has_a_trigger = database.schema.list_of_entries.any? do |other|
-          other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
+          other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0 && !list_of_left.includes?(other.object_name)
         end
         @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
         list_of_temp_triggers = temp_triggers_on(entry.object_name)
-        database.drop(entry.object_name)
+        database.drop(entry.object_name, list_of_left)
         drop_temp_triggers(list_of_temp_triggers)
       when .view?
         unless entry && entry.object_type == "view"

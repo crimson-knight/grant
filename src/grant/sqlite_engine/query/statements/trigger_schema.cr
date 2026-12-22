@@ -38,6 +38,7 @@ module Grant::SQLiteEngine::Query
       check_body_schemas(statement, database) unless temporary
       database.add_schema_row("trigger", trigger_name, table_name, 0_u32, "CREATE TRIGGER #{SchemaPlan.trigger_text(@text)}")
       database.note_schema_change
+      @session.bind_temp_trigger(trigger_name, table.try(&.database) || @session.database) if temporary
     end
 
     private def check_body_schemas(statement : SQL::CreateTrigger, database : Database) : Nil
@@ -95,14 +96,24 @@ module Grant::SQLiteEngine::Query
       found.database.delete_schema_rows { |record| record[0]? == "trigger" && record[1]? == trigger_name }
     end
 
-    # The TEMP triggers DROP TABLE or DROP VIEW drops with *name*: those on
-    # this database's, not on another's of that name. Read before the drop,
-    # while each still finds its table.
+    # The TEMP triggers on this database's *name*, which DROP TABLE or DROP
+    # VIEW drops with it.
     # collar: none, only the drop of a table or view calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def temp_triggers_on(name : String) : Array(TriggerDefinition)
       temp_database = @session.temp_database
       return Session::NO_TRIGGERS if temp_database.nil? || database.same?(temp_database) || temp_database.page_count == 0
       @session.list_of_triggers_on(name, database).select(&.database.same?(temp_database))
+    end
+
+    # The names of the TEMP triggers on another database's table called
+    # *name*, which the drop of the TEMP table leaves.
+    # collar: none, only the drop of a table calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def triggers_left_by_drop(name : String) : Array(String)
+      return StatementPlan::NO_COLUMN_NAMES unless database.same?(@session.temp_database)
+      list = @session.list_of_triggers.select do |trigger|
+        trigger.database.same?(database) && trigger.table_name.compare(name, case_insensitive: true) == 0 && !@session.table_database_of(trigger).same?(database)
+      end
+      list.map(&.trigger_name)
     end
 
     # collar: none, only the drop of a table or view calls it; schema_bound_names_differential_spec.cr covers it through SQL
