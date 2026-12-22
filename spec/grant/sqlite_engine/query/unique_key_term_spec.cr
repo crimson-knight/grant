@@ -31,6 +31,18 @@ private module UniqueKeyTermFixture
     session.database.close if session
   end
 
+  # Whether *query*, a scalar subquery in `UPDATE t SET a =`, names the row.
+  def self.query_reads_row?(query : String) : Bool
+    pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
+    session = Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
+    ["CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b)", "CREATE TABLE other (k, a)"].each { |sql| session.prepare(sql).step }
+    statement = SQL::Parser.parse("UPDATE t SET a = #{query}").as(SQL::Update)
+    value = statement.assignments[0].value.as(SQL::ScalarSubquery)
+    Term.query_reads_row?(session, session.write_table("t") || raise("missing t"), "t", value.query, nil)
+  ensure
+    session.database.close if session
+  end
+
   def self.column(sql : String) : SQL::ColumnReference
     statement = SQL::Parser.parse("DELETE FROM t WHERE #{sql}").as?(SQL::Delete)
     statement.try(&.where).as?(SQL::ColumnReference) || raise "expected a column: #{sql}"
@@ -103,6 +115,26 @@ describe Grant::SQLiteEngine::Query::UniqueKeyTerm do
       it "is false" do
         Fixture::Term.trigger_row?(Fixture.column("t.a")).should be_false
         Fixture::Term.trigger_row?(Fixture.column("old")).should be_false
+      end
+    end
+  end
+
+  describe ".query_reads_row?" do
+    it "is true for a query that names a column of the row" do
+      Fixture.query_reads_row?("(SELECT max(o.a) FROM other AS o WHERE o.k = t.id)").should be_true
+      Fixture.query_reads_row?("(SELECT max(k) FROM other WHERE k = b)").should be_true
+    end
+
+    context "at the boundary: another row of the same table" do
+      it "is false, because the query's own table hides the name" do
+        Fixture.query_reads_row?("(SELECT max(o.a) FROM t AS o WHERE o.id > 1)").should be_false
+        Fixture.query_reads_row?("(SELECT max(a) FROM t)").should be_false
+      end
+    end
+
+    context "just past the boundary: a query over a source that is no plain table" do
+      it "counts as naming the row" do
+        Fixture.query_reads_row?("(SELECT max(n) FROM (SELECT 1 AS n))").should_not be_false
       end
     end
   end

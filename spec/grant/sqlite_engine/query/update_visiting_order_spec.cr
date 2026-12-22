@@ -75,6 +75,24 @@ describe Grant::SQLiteEngine::Query::UpdateVisitingOrder do
     end
   end
 
+  describe ".new" do
+    it "knows the table by its own name" do
+      Fixture.scan_certain?("UPDATE t SET v = 1 WHERE t.w > 0", "w)").should be_true
+    end
+
+    context "at the boundary: an alias" do
+      it "takes the alias for the table" do
+        Fixture.scan_certain?("UPDATE t AS a SET v = 1 WHERE a.w > 0", "w)").should be_true
+      end
+    end
+
+    context "just past the boundary: the name an alias hides" do
+      it "does not take it for the table's column" do
+        Fixture.scan_certain?("UPDATE t AS a SET v = 1 WHERE t.w > 0", "w)").should be_false
+      end
+    end
+  end
+
   describe "#scan_certain?" do
     it "is certain with NOT INDEXED, which leaves the table alone to scan" do
       Fixture.scan_certain?("UPDATE t NOT INDEXED SET v = 1 WHERE w IN (5, 1)", "w)").should be_true

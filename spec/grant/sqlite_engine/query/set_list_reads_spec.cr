@@ -70,6 +70,7 @@ describe Grant::SQLiteEngine::Query::SetListReads do
         Fixture.kind("a = (SELECT o.a FROM seen AS o WHERE o.id = t.id)").should eq(Fixture::Kind::Unproven)
         Fixture.kind("b = abs(b), a = (SELECT max(o.a) FROM t AS o JOIN other ON k = o.a WHERE x = t.id)").should eq(Fixture::Kind::Unproven)
         Fixture.kind("a = (SELECT max(a) FROM t)", "WITH s AS (SELECT 1) ").should eq(Fixture::Kind::Unproven)
+        Fixture.kind("a = (SELECT o.a FROM seen AS o WHERE o.id = t.id)").should_not eq(Fixture::Kind::Live)
       end
     end
   end
@@ -96,6 +97,7 @@ describe Grant::SQLiteEngine::Query::SetListReads do
          "(SELECT count(*) FROM other WHERE x IN (SELECT a FROM t) AND k < t.id)",
          "(SELECT o.a FROM (SELECT id, a FROM t) AS o WHERE o.id = t.id)",
          "(SELECT a FROM t AS o WHERE o.id = t.id UNION SELECT 1)"].each { |value| Fixture.kind_of(value).should eq(Fixture::Kind::Unproven) }
+        Fixture.kind_of("(SELECT o.a FROM (SELECT id, a FROM t) AS o WHERE o.id = t.id)").should_not eq(Fixture::Kind::Live)
       end
     end
   end
