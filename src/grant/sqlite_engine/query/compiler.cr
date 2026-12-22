@@ -74,12 +74,21 @@ module Grant::SQLiteEngine::Query
       errors ? errors.size : 0
     end
 
+    # Whether C generates no code for what is being resolved.
+    @codes_nothing = false
+
     # Runs the block; when *dropped*, forgets the errors of generating code
     # it recorded, as C generates none for it.
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
     private def codegen_errors_dropped(dropped : Bool, & : -> T) : T forall T
       mark = count_of_codegen_errors
-      result = yield
+      saved = @codes_nothing
+      @codes_nothing = true if dropped
+      result = begin
+        yield
+      ensure
+        @codes_nothing = saved
+      end
       @list_of_codegen_errors.try(&.truncate(0, mark)) if dropped
       result
     end
@@ -96,24 +105,30 @@ module Grant::SQLiteEngine::Query
       index
     end
 
+    # The WITH tables a query with this *with_clause* sees: its own, then
+    # *ctes*.
+    # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    protected def cte_scope(with_clause : SQL::WithClause?, ctes : CteScope?) : CteScope?
+      return ctes unless with_clause
+      scope = CteScope.new(ctes)
+      with_clause.tables.each do |table|
+        name = table.name.value
+        if scope.list_of_definitions.any? { |definition| definition.name.compare(name, case_insensitive: true) == 0 }
+          raise SQLError.new("duplicate WITH table name: #{name}")
+        end
+        columns = table.columns.try(&.map(&.value))
+        scope.list_of_definitions << CteDefinition.new(name, columns, table.query, with_clause.recursive, scope, table.materialization.materialized?)
+      end
+      scope
+    end
+
     # Compiles a whole SELECT (WITH, cores, compound operators, ORDER BY,
     # LIMIT) as a query nested in *parent* (nil at the top level); *reader* is
     # the query whose FROM holds it.
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
     protected def compile_query(statement : SQL::SelectStatement, parent : QueryContext?, ctes : CteScope?, use : QueryUse = QueryUse::Rows,
                                 reader : QueryContext? = nil) : QueryPlan
-      scope = ctes
-      if with_clause = statement.with_clause
-        scope = CteScope.new(ctes)
-        with_clause.tables.each do |table|
-          name = table.name.value
-          if scope.list_of_definitions.any? { |definition| definition.name.compare(name, case_insensitive: true) == 0 }
-            raise SQLError.new("duplicate WITH table name: #{name}")
-          end
-          columns = table.columns.try(&.map(&.value))
-          scope.list_of_definitions << CteDefinition.new(name, columns, table.query, with_clause.recursive, scope, table.materialization.materialized?)
-        end
-      end
+      scope = cte_scope(statement.with_clause, ctes)
       @query_depth += 1
       begin
         if statement.cores.size == 1

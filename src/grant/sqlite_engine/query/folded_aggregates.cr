@@ -18,17 +18,19 @@ module Grant::SQLiteEngine::Query
         # C counts the query that reads a FROM subquery as a level too.
         current = current.reader || current.parent || return
       end
+      undecided = nil
       level = list_of_queries.size
       (level - 1).downto(0) do |index|
         query = list_of_queries[index]
         level = Math.max(index, level - count_of_folds(query, innermost: index == 0))
         next unless level == index && (collector = query.aggregates) && !query.inside_aggregate_call?
-        # Whether the innermost query is an aggregate one is known once its
-        # result columns are resolved (`settle_folded_aggregates`).
-        return query if (index == 0 && !query.from_item?) || !collector.list_of_calls.empty?
-        return query if fold_reader(query).try(&.aggregate)
+        return query if !collector.list_of_calls.empty? || fold_reader(query).try(&.aggregate)
+        # Whether it is an aggregate query can be known only once all its
+        # result columns are resolved (`settle_folded_aggregates`): a later
+        # subquery there may hand it an aggregate. C asks the outermost first.
+        undecided ||= query unless query.from_item?
       end
-      nil
+      @codes_nothing ? nil : undecided
     end
 
     # collar: none, only query_of_folded_aggregate reaches it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
@@ -46,9 +48,11 @@ module Grant::SQLiteEngine::Query
       from.items.sum do |from_item|
         query, scope = subquery_of(from_item.source, ctes)
         next 0 unless query && folds?(query, from_item, from, reader, joined)
-        clause = query.cores.first
-        next 0 unless clause.is_a?(SQL::SelectClause)
-        next 0 if clause.columns.any? { |column| column.is_a?(SQL::ExpressionColumn) && contains_aggregate?(column.expression) }
+        list_of_clauses = query.cores.compact_map(&.as?(SQL::SelectClause))
+        # A subquery with an aggregate of its own is folded nowhere; one over
+        # a row further out leaves it an ordinary query.
+        next 0 unless list_of_clauses.all? { |clause| own_aggregates_of(clause, scope).empty? }
+        clause = list_of_clauses.first
         1 + count_of_folds(clause.from, scope, reader, joined)
       end
     end
@@ -64,39 +68,132 @@ module Grant::SQLiteEngine::Query
     private def fold_reader(context : QueryContext, aggregate : Bool = false) : FoldReader?
       clause = context.select_clause || return
       coded = context.codes_result?
-      list_of_own_aggregates = [] of String
-      clause.columns.each do |column|
-        collect_own_aggregates(column.expression, context, list_of_own_aggregates) if column.is_a?(SQL::ExpressionColumn)
-      end
+      list_of_own_aggregates = own_aggregates_of(clause, context.ctes)
       FoldReader.new(clause, coded ? context.list_of_ordering_terms : NO_ORDERING_TERMS,
         aggregate: aggregate || !clause.group_by.empty? || !list_of_own_aggregates.empty?,
         distinct: coded && clause.distinct.distinct?, limited: context.limited?,
         keeps_order: list_of_own_aggregates.any? { |name| !name.in?("count", "min", "max") })
     end
 
-    # Adds the names of the aggregates of *expression* that belong to
-    # *context*: they read one of its FROM entries, or no column.
-    # collar: none, only fold_reader calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
-    private def collect_own_aggregates(expression : SQL::Expression, context : QueryContext, names : Array(String)) : Nil
+    # The names of the aggregates in the result columns of *clause* that
+    # belong to it: they read a column its own FROM offers, or none.
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def own_aggregates_of(clause : SQL::SelectClause, ctes : CteScope?) : Array(String)
+      names = [] of String
+      clause.columns.each do |column|
+        collect_own_aggregates(column.expression, clause.from, ctes, names) if column.is_a?(SQL::ExpressionColumn)
+      end
+      names
+    end
+
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def collect_own_aggregates(expression : SQL::Expression, from : SQL::From?, ctes : CteScope?, names : Array(String)) : Nil
       if expression.is_a?(SQL::FunctionCall) && contains_aggregate?(expression) && expression.arguments.none? { |argument| contains_aggregate?(argument) }
         references = [] of SQL::ColumnReference
-        expression.arguments.each { |argument| collect_references(argument, references) }
-        own = references.empty? || references.any? do |reference|
-          table = reference.table.try(&.value)
-          context.list_of_entries.any? do |entry|
-            (table.nil? || entry.match_name.compare(table, case_insensitive: true).zero?) && entry.column_index(reference.column.value)
-          end
-        end
+        each_child_of(expression) { |argument| collect_references(argument, ctes, references) }
+        own = references.empty? || references.any? { |reference| offers_column?(from, ctes, reference) }
         names << expression.name.value.downcase if own
       else
-        each_child_of(expression) { |child| collect_own_aggregates(child, context, names) }
+        each_child_of(expression) { |child| collect_own_aggregates(child, from, ctes, names) }
       end
     end
 
-    # collar: none, only collect_own_aggregates calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
-    private def collect_references(expression : SQL::Expression, references : Array(SQL::ColumnReference)) : Nil
-      references << expression if expression.is_a?(SQL::ColumnReference)
-      each_child_of(expression) { |child| collect_references(child, references) }
+    # Adds the columns *expression* reads, but not those a query inside it
+    # finds in its own FROM.
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def collect_references(expression : SQL::Expression, ctes : CteScope?, references : Array(SQL::ColumnReference)) : Nil
+      case expression
+      when SQL::ColumnReference                            then references << expression
+      when SQL::ScalarSubquery, SQL::Exists, SQL::InSelect then collect_outer_references(expression.query, ctes, references)
+      end
+      each_child_of(expression) { |child| collect_references(child, ctes, references) }
+    end
+
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def collect_outer_references(query : SQL::SelectStatement, ctes : CteScope?, references : Array(SQL::ColumnReference)) : Nil
+      scope = cte_scope(query.with_clause, ctes)
+      query.cores.each do |clause|
+        next unless clause.is_a?(SQL::SelectClause)
+        list = [] of SQL::ColumnReference
+        clause.columns.each { |column| collect_references(column.expression, scope, list) if column.is_a?(SQL::ExpressionColumn) }
+        clause.where.try { |expression| collect_references(expression, scope, list) }
+        references.concat(list.reject { |reference| offers_column?(clause.from, scope, reference) })
+      end
+    end
+
+    # Whether *reference* finds its column in *from*; true for an entry
+    # whose columns are not known here.
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def offers_column?(from : SQL::From?, ctes : CteScope?, reference : SQL::ColumnReference) : Bool
+      return false unless from
+      table = reference.table.try(&.value)
+      from.items.any? do |from_item|
+        source = from_item.source
+        next false if table && (written = written_name_of(source)) && !same_text?(written, table)
+        names = column_names_of(source, ctes) || next true
+        names.any? { |name| same_text?(name, reference.column.value) } || (rowid_table?(source, ctes) && reference.column.value.downcase.in?("rowid", "_rowid_", "oid"))
+      end
+    end
+
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def same_text?(one : String, other : String) : Bool
+      one.compare(other, case_insensitive: true).zero?
+    end
+
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def written_name_of(source : SQL::TableSource) : String?
+      case source
+      when SQL::TableReference then (source.alias_name || source.name).value
+      when SQL::SubquerySource then source.alias_name.try(&.value)
+      end
+    end
+
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def rowid_table?(source : SQL::TableSource, ctes : CteScope?) : Bool
+      return false unless source.is_a?(SQL::TableReference) && subquery_of(source, ctes).first.nil?
+      table = @session.table(source.name.value, source.schema.try(&.value))
+      !table.nil? && !table.without_rowid?
+    end
+
+    # The most subqueries inside one another `column_names_of` reads.
+    LARGEST_NAME_DEPTH = 32_u8
+
+    # The columns a FROM entry offers, or nil when they are not known here.
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def column_names_of(source : SQL::TableSource, ctes : CteScope?, depth : UInt8 = 0_u8) : Array(String)?
+      return if depth == LARGEST_NAME_DEPTH
+      case source
+      when SQL::SubquerySource then result_names_of(source.query, cte_scope(source.query.with_clause, ctes), depth)
+      when SQL::TableReference
+        name = source.name.value
+        if source.schema.nil? && (definition = ctes.try(&.find(name)))
+          return definition.list_of_column_names || result_names_of(definition.query, cte_scope(definition.query.with_clause, definition.enclosing), depth)
+        end
+        if view = @session.view(name)
+          return view.list_of_column_names || result_names_of(view.query, cte_scope(view.query.with_clause, nil), depth)
+        end
+        @session.table(name, source.schema.try(&.value)).try(&.list_of_column_names)
+      end
+    end
+
+    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    private def result_names_of(query : SQL::SelectStatement, ctes : CteScope?, depth : UInt8) : Array(String)?
+      clause = query.cores.first
+      return unless clause.is_a?(SQL::SelectClause)
+      names = [] of String
+      clause.columns.each do |column|
+        case column
+        when SQL::ExpressionColumn
+          names << (column.alias_value || column.expression.as?(SQL::ColumnReference).try(&.column.value) || "")
+        when SQL::AllColumns
+          table = column.table.try(&.value)
+          clause.from.try &.items.each do |from_item|
+            next if table && written_name_of(from_item.source).try { |written| !same_text?(written, table) }
+            names.concat(column_names_of(from_item.source, ctes, depth + 1) || return)
+          end
+        end
+      end
+      names
     end
 
     # Whether C leaves out the ORDER BY of the FROM subquery *query*
@@ -259,14 +356,15 @@ module Grant::SQLiteEngine::Query
     # collar: none, only query_of_folded_aggregate reaches it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def subquery_of(source : SQL::TableSource, ctes : CteScope?) : {SQL::SelectStatement?, CteScope?}
       case source
-      when SQL::SubquerySource then {source.query, ctes}
+      when SQL::SubquerySource then {source.query, cte_scope(source.query.with_clause, ctes)}
       when SQL::TableReference
         name = source.name.value
         if source.schema.nil? && (definition = ctes.try(&.find(name)))
           fence = definition.materialized? || recursive_split(definition.query, definition.name)
-          return {fence ? nil : definition.query, definition.enclosing}
+          return {fence ? nil : definition.query, cte_scope(definition.query.with_clause, definition.enclosing)}
         end
-        {@session.view(name).try(&.query), nil}
+        query = @session.view(name).try(&.query)
+        {query, cte_scope(query.try(&.with_clause), nil)}
       else
         {nil, nil}
       end
