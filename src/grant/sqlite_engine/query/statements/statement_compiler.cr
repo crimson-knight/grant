@@ -67,7 +67,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      list = list_of_rebuilds
+      list = @session.without_noting_files { list_of_rebuilds }
       return [] of Array(Value) if list.empty?
       @session.begin_write_check
       @session.run_write(list_of_files_written, list_of_parameters, counts_changes: false) do |run|

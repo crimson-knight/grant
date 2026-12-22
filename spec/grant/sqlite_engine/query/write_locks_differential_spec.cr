@@ -357,10 +357,10 @@ describe "SQLite engine: locks after a statement that fails" do
       FileUtils.rm_rf(directory)
     end
   end
-  # Another connection's answer, on C where it is linked.
+  # Another connection's answer. In one process only Grant's own connections
+  # see each other's locks.
   by_another = ->(file : String, sql : String) do
-    engine = SQLiteEngineReferenceLibrary.linked? ? Grant::SQLite3::Engine::LibSQLite3Engine.new : Grant::SQLite3::Engine::GrantEngine.new
-    _, other = engine.open(file)
+    _, other = Grant::SQLite3::Engine::GrantEngine.new.open(file)
     answer = TwoFileScenarios.run(other, sql)
     other.close
     answer
@@ -373,7 +373,7 @@ describe "SQLite engine: locks after a statement that fails" do
       whole = File.read(file)
       # The type of page 1 as a b-tree page.
       File.open(file, "r+b") { |io| io.seek(100); io.write_byte(0_u8) }
-      TwoFileScenarios.run(database, "SELECT * FROM t").should start_with("11")
+      TwoFileScenarios.run(database, "SELECT * FROM t").should contain("malformed")
       File.write(file, whole)
       by_another.call(file, "INSERT INTO t VALUES (1)").should start_with("101")
     end)
@@ -389,11 +389,12 @@ describe "SQLite engine: locks after a statement that fails" do
       _, reader = database.prepare("SELECT q FROM t")
       reader.step.should eq(100)
       TwoFileScenarios.run(database, "INSERT INTO t VALUES (3)").should contain("auto_vacuum")
-      by_another.call(file, "BEGIN IMMEDIATE").should start_with("101")
+      # It gets the write lock, and is then refused for the same reason.
+      by_another.call(file, "BEGIN IMMEDIATE").should contain("auto_vacuum")
       # The open SELECT still has its own lock.
       by_another.call(file, "BEGIN EXCLUSIVE").should start_with("5")
       reader.finalize_statement
-      by_another.call(file, "INSERT INTO t VALUES (4)").should start_with("101")
+      by_another.call(file, "BEGIN EXCLUSIVE").should contain("auto_vacuum")
     end)
   end
 

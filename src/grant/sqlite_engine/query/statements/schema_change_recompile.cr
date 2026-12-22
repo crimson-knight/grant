@@ -391,6 +391,9 @@ module Grant::SQLiteEngine::Query
       return if !@in_transaction || !attached?(file) || @list_of_files_held.any?(&.same?(file))
       file.pager.acquire_read_lock
       @list_of_files_held << file
+    rescue Busy
+      # Its SHARED lock was given up for a write that waited.
+      raise SQLError.new("database is locked", 5)
     end
 
     # collar: none, only the end of a transaction calls it; attached_schema_change_differential_spec.cr covers it through SQL
