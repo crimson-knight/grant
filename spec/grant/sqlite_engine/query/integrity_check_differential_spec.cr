@@ -271,6 +271,17 @@ describe "PRAGMA integrity_check and quick_check against C SQLite 3.51.0 (#384)"
                 "UPDATE t SET a = -3 WHERE id = 2"])
   end
 
+  describe "pragma_integrity_check read as a table" do
+    read = ["SELECT integrity_check FROM pragma_integrity_check", "SELECT count(*) FROM pragma_integrity_check"]
+    IntegrityCheckDifferential.check_connection("gives ok for a sound database", ["CREATE TABLE t(a UNIQUE)", "INSERT INTO t VALUES (1)"], [["ok"], ["1"]], queries: read)
+    IntegrityCheckDifferential.check_connection("gives one row for each fault", ["CREATE TABLE t(a)", "INSERT INTO t VALUES (NULL), (1), (NULL)"] + IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(a NOT NULL)"),
+      [["NULL value in t.a", "NULL value in t.a"], ["2"]], queries: read)
+    IntegrityCheckDifferential.check_connection("raises the error of a CHECK", ["CREATE TABLE t(a CHECK (abs(a) > 0))", "PRAGMA ignore_check_constraints = ON", "INSERT INTO t VALUES (-9223372036854775808)"],
+      [["Error: SQL logic error"], ["Error: SQL logic error"]], queries: read)
+    IntegrityCheckDifferential.check_connection("names a function that is not there", ["CREATE TABLE t(a)"] + IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(a CHECK (nosuch(a)))"),
+      [["Error: unknown function: nosuch()"], ["Error: unknown function: nosuch()"]], queries: read)
+  end
+
   describe "the number of faults reported" do
     {99, 100, 101}.each do |faults|
       IntegrityCheckDifferential.check_connection("stops at 100: #{faults} faults", [

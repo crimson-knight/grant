@@ -82,9 +82,9 @@ module Grant::SQLiteEngine::Query
       return [] of Array(Value) unless statement
       plan = PragmaPlan.new(session, statement)
       rows = plan.run([] of Value)
-      if error = plan.error_after_rows
-        raise error
-      end
+      # pragmaVtabNext passes on the code of an error raised while the PRAGMA
+      # runs, not its message.
+      raise SQLError.new("SQL logic error") if plan.error_after_rows
       rows
     end
 
