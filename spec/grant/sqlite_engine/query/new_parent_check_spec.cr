@@ -213,6 +213,17 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       end
     end
 
+    # The other direction: the row's own key is '5', and its REAL reference is '5.0'.
+    {"", " WITHOUT ROWID"}.each do |layout|
+      {"", " COLLATE NOCASE"}.each do |collation|
+        own_row = [on, "CREATE TABLE t(id INT PRIMARY KEY, a TEXT#{collation} UNIQUE, d REAL REFERENCES t(a))#{layout}"]
+        {"'5.0'", "'5'", "5", "5.0"}.each do |reference|
+          NewParentFixture.check("a row whose own key is '5' and whose reference is #{reference}#{collation}#{layout}", true, own_row + ["INSERT INTO t VALUES (1, '5', #{reference})"])
+          NewParentFixture.check("at the boundary, the own key '5.0' and the reference #{reference}#{collation}#{layout}", false, own_row + ["INSERT INTO t VALUES (1, '5.0', #{reference})"])
+        end
+      end
+    end
+
     # The forms of #421 and #422.
     NewParentFixture.check("a trigger's INSERT after its own DELETE of the parent (#421)", true,
       [on, "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, p_id REFERENCES p(id) ON DELETE SET NULL)", "CREATE TABLE q(x)",
