@@ -23,7 +23,7 @@ module OwnResult
   # RAISE(IGNORE) in a trigger on the child keeps the key's own action from
   # changing it, so the child names a parent that is gone.
   IGNORED   = "as C: RAISE(IGNORE) stops the key's action"
-  TRIGGER   = "as C: a trigger changes t while the statement writes it"
+  TRIGGER   = "#488, as C: a trigger changes t while the statement writes it"
   C_REFUSES = "not known; C leaves no such row"
   NOT_KNOWN = "not known"
 
