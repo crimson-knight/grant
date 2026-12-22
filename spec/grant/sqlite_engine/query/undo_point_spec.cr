@@ -27,22 +27,45 @@ private module UndoPointFixture
   end
 
   def self.ids(session : Query::Session) : Array(Grant::SQLiteEngine::Value)
+    rows(session, "SELECT id FROM t ORDER BY id")
+  end
+
+  # The values of every row *sql* returns, in one list.
+  def self.rows(session : Query::Session, sql : String) : Array(Grant::SQLiteEngine::Value)
     list = [] of Grant::SQLiteEngine::Value
-    query = session.prepare("SELECT id FROM t ORDER BY id")
+    query = session.prepare(sql)
     while query.step
-      list << query.row[0]
+      list.concat(query.row)
     end
     list
+  end
+
+  # Inserts *values* over row 1 of p, whose child k waits for COMMIT, and yields
+  # the rows of p and how many changes were counted. Row 1 or its successor is
+  # there in both cases, so no deferred violation is left and COMMIT passes.
+  def self.after_the_upsert(values : String, & : Array(Grant::SQLiteEngine::Value), Int64 -> Nil) : Nil
+    with_session do |session|
+      run(session, "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE ON CONFLICT IGNORE)",
+        "CREATE TABLE k(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)", "INSERT INTO k VALUES (1)")
+      total = session.total_changes
+      run(session, "INSERT INTO p VALUES #{values} ON CONFLICT(a) DO NOTHING")
+      session.deferred_violations.nothing_counted?.should be_true
+      yield rows(session, "SELECT * FROM p ORDER BY id"), session.total_changes - total
+      run(session, "COMMIT")
+    end
   end
 end
 
 describe Grant::SQLiteEngine::Query::Session do
   describe "#open_undo_point" do
-    it "returns the depth of the savepoint it opens" do
-      UndoPointFixture.with_session do |session|
-        depth = session.open_undo_point
-        depth.should eq(session.database.pager.savepoint_depth)
-        session.open_undo_point.should eq(depth + 1)
+    context "at the boundary: one write has opened the transaction" do
+      it "returns the depth of the savepoint it opens" do
+        UndoPointFixture.with_session do |session|
+          depth = session.open_undo_point
+          depth.should eq(session.database.pager.savepoint_depth)
+          session.open_undo_point.should eq(depth + 1)
+        end
       end
     end
 
@@ -57,14 +80,16 @@ describe Grant::SQLiteEngine::Query::Session do
   end
 
   describe "#close_undo_point" do
-    it "keeps what was written since" do
-      UndoPointFixture.with_session do |session|
-        before = session.database.pager.savepoint_depth
-        depth = session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
-        session.close_undo_point(depth)
-        session.database.pager.savepoint_depth.should eq(before)
-        UndoPointFixture.ids(session).should eq([1, 2])
+    context "at the boundary: the innermost open point" do
+      it "keeps what was written since" do
+        UndoPointFixture.with_session do |session|
+          before = session.database.pager.savepoint_depth
+          depth = session.open_undo_point
+          UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
+          session.close_undo_point(depth)
+          session.database.pager.savepoint_depth.should eq(before)
+          UndoPointFixture.ids(session).should eq([1, 2])
+        end
       end
     end
 
@@ -79,7 +104,7 @@ describe Grant::SQLiteEngine::Query::Session do
       end
     end
 
-    context "at the boundary: a point already closed" do
+    context "just past the boundary: a point already closed" do
       it "changes nothing" do
         UndoPointFixture.with_session do |session|
           depth = session.open_undo_point
@@ -92,14 +117,16 @@ describe Grant::SQLiteEngine::Query::Session do
   end
 
   describe "#undo_to" do
-    it "takes back what was written since, and closes the point" do
-      UndoPointFixture.with_session do |session|
-        before = session.database.pager.savepoint_depth
-        depth = session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO t VALUES (2)", "DELETE FROM t WHERE id = 1")
-        session.undo_to(depth)
-        session.database.pager.savepoint_depth.should eq(before)
-        UndoPointFixture.ids(session).should eq([1])
+    context "at the boundary: the innermost open point" do
+      it "takes back what was written since, and closes the point" do
+        UndoPointFixture.with_session do |session|
+          before = session.database.pager.savepoint_depth
+          depth = session.open_undo_point
+          UndoPointFixture.run(session, "INSERT INTO t VALUES (2)", "DELETE FROM t WHERE id = 1")
+          session.undo_to(depth)
+          session.database.pager.savepoint_depth.should eq(before)
+          UndoPointFixture.ids(session).should eq([1])
+        end
       end
     end
 
@@ -137,7 +164,7 @@ describe Grant::SQLiteEngine::Query::Session do
       end
     end
 
-    context "at the boundary: a point already closed" do
+    context "just past the boundary: a point already closed" do
       it "changes nothing" do
         UndoPointFixture.with_session do |session|
           depth = session.open_undo_point
@@ -153,16 +180,21 @@ end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#check_constraints" do
-    it "restores the deferred violations and total_changes() with the row it puts back" do
-      UndoPointFixture.with_session do |session|
-        UndoPointFixture.run(session, "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE ON CONFLICT IGNORE)",
-          "CREATE TABLE k(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
-          "INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)", "INSERT INTO k VALUES (1)")
-        total = session.total_changes
-        UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
-        session.total_changes.should eq(total)
-        session.deferred_violations.nothing_counted?.should be_true
-        UndoPointFixture.run(session, "COMMIT")
+    context "at the boundary: the last key stops the row after the REPLACE deleted one" do
+      it "restores the row, the deferred violations and total_changes()" do
+        UndoPointFixture.after_the_upsert("(1, 5, 2)") do |rows, changes|
+          rows.should eq([1, 1, 1, 2, 2, 2])
+          changes.should eq(0)
+        end
+      end
+    end
+
+    context "just past the boundary: no key stops the row" do
+      it "stores the new row in place of the old one and counts it" do
+        UndoPointFixture.after_the_upsert("(1, 5, 9)") do |rows, changes|
+          rows.should eq([1, 5, 9, 2, 2, 2])
+          changes.should eq(1)
+        end
       end
     end
   end
