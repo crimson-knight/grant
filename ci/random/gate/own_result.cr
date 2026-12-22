@@ -14,6 +14,7 @@ require "../grant/spec/support/sqlite_engine/replace_workload"
 module OwnResult
   OWN_COPY  = "#471's cause: the old copy of the row was counted as a child"
   SET_NULL  = "#421 or #422"
+  C_REFUSES = "not known; C leaves no such row"
   NOT_KNOWN = "not known"
 
   # A fault after *statement*, with its cause when it is known.
@@ -129,7 +130,7 @@ module OwnResult
   # as soon as an index over the child column and the keys lets it read the
   # children without the row's own old copy: then that copy was counted.
   private def self.cause(list_of_statements : Array(String), first : Int32, last : Int32) : String
-    return NOT_KNOWN if violations_of_c(list_of_statements, first, last, [] of String).empty?
+    return C_REFUSES if violations_of_c(list_of_statements, first, last, [] of String).empty?
     return OWN_COPY if violations_of_c(list_of_statements, first, last, OWN_COPY_INDEX).empty?
     set_null = list_of_statements.any?(&.matches?(/CREATE TABLE t\(.* d REFERENCES t\(\w+\) ON DELETE SET NULL/))
     replaces = list_of_statements.any?(&.includes?("REPLACE"))

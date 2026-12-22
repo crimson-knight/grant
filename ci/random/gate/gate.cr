@@ -56,7 +56,7 @@ count.times do |number|
   next unless own_fault
   # #381's difference and an orphan both builds of C have are named above.
   cause = own_fault.cause
-  cause = causes.find { |name| name.in?("#381", ReplaceGate::ORPHAN_IN_BOTH) } || cause if cause == OwnResult::NOT_KNOWN
+  cause = causes.find { |name| name.in?("#381", ReplaceGate::ORPHAN_IN_BOTH) } || cause if cause.in?(OwnResult::NOT_KNOWN, OwnResult::C_REFUSES)
   seeds_by_own_fault[cause] << current
   next if cause.in?("#381", OwnResult::SET_NULL)
   list_of_faults << "seed #{current}, the engine's own result: #{own_fault.text}\n  after #{own_fault.statement}\n  cause: #{cause}"
