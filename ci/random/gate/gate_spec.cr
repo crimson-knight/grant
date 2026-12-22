@@ -135,36 +135,36 @@ describe OwnResult do
   end
 
   # A refusal the last release does not make: named by the whole rows.
-  off = "PRAGMA foreign_keys = OFF"
-  on = "PRAGMA foreign_keys = ON"
+  keys_off = "PRAGMA foreign_keys = OFF"
+  keys_on = "PRAGMA foreign_keys = ON"
   refusals = ->(list : Array(String)) { OwnResult.judging(list) { OwnResult.wrong_refusals(list).map(&.cause) } }
 
   it "tells a new row without a parent from the old one whose value it has" do
     table = "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(b) ON DELETE SET NULL)"
     rows = "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, NULL), (2, 2, 2, 9)"
-    refusals.call([off, table, rows, on, "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 6, 6, 9)"]).should eq([OwnResult::NEW_ROW])
+    refusals.call([keys_off, table, rows, keys_on, "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 6, 6, 9)"]).should eq([OwnResult::NEW_ROW])
     # The same row with a parent is accepted.
-    refusals.call([off, table, rows, on, "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 6, 6, 1)"]).should be_empty
+    refusals.call([keys_off, table, rows, keys_on, "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 6, 6, 1)"]).should be_empty
   end
 
   it "names section 8.8 only where the last release refuses the plain UPDATE" do
     table = "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(a) ON DELETE SET NULL ON UPDATE CASCADE)"
     rows = "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, 1), (8, 8, 8, 77)"
-    refusals.call([off, table, rows, on, "UPDATE OR REPLACE t SET a = 9 WHERE id = 8"]).should eq([OwnResult::OLD_WRITES])
+    refusals.call([keys_off, table, rows, keys_on, "UPDATE OR REPLACE t SET a = 9 WHERE id = 8"]).should eq([OwnResult::OLD_WRITES])
     # Another row gets the old one's key: a new row without a parent.
-    refusals.call([off, table, rows, on, "UPDATE OR REPLACE t SET a = 8, d = 77 WHERE id = 1"]).should_not contain(OwnResult::OLD_WRITES)
+    refusals.call([keys_off, table, rows, keys_on, "UPDATE OR REPLACE t SET a = 8, d = 77 WHERE id = 1"]).should_not contain(OwnResult::OLD_WRITES)
     OwnResult.plain_update("UPDATE OR REPLACE t SET a = 1, d = 77", "8").should eq("UPDATE t SET a = 9001, d = d WHERE id = 8")
   end
 
   it "names a refused COMMIT of sound rows only when an old row without a parent is behind it" do
     tables = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(a))", "CREATE TABLE c(x REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED, y)"]
     transaction = ["BEGIN", "INSERT INTO c VALUES (7, 2)", "INSERT INTO t(id, a, b, d) VALUES (7, 7, 7, NULL)", "COMMIT"]
-    refusals.call([off] + tables + ["INSERT INTO c VALUES (7, 1)", on] + transaction).should eq([OwnResult::BELOW_ZERO])
-    refusals.call([off] + tables + [on] + transaction).should be_empty
+    refusals.call([keys_off] + tables + ["INSERT INTO c VALUES (7, 1)", keys_on] + transaction).should eq([OwnResult::BELOW_ZERO])
+    refusals.call([keys_off] + tables + [keys_on] + transaction).should be_empty
   end
 
   it "knows the old rows again that a ROLLBACK brings back" do
-    old = [off, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "INSERT INTO t(id, a, d) VALUES (1, 1, 9)", on, "BEGIN", "DELETE FROM t WHERE id = 1"]
+    old = [keys_off, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "INSERT INTO t(id, a, d) VALUES (1, 1, 9)", keys_on, "BEGIN", "DELETE FROM t WHERE id = 1"]
     [old, old + ["ROLLBACK"], old + ["ROLLBACK", "INSERT INTO t(id, a, d) VALUES (2, 2, 2)"]].each do |list|
       OwnResult.judging(list) { OwnResult.fault(list) }.should be_nil
     end
