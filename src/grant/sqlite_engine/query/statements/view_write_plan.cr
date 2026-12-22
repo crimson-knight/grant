@@ -155,6 +155,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # sqlite3MaterializeView: the view's rows the WHERE selects.
+    # collar: none, only ViewWritePlan.new calls it; write_list_aggregates_differential_spec.cr covers it through a view
     private def view_rows(reference : SQL::QualifiedTable, columns : Array(SQL::ResultColumn), where : SQL::Expression?,
                           with_clause : SQL::WithClause?) : CompiledSelect
       source = SQL::TableReference.new(nil, reference.name, reference.alias_name, nil, false)
@@ -163,7 +164,9 @@ module Grant::SQLiteEngine::Query
         where, [] of SQL::Expression, nil, [] of SQL::WindowDefinition)
       query = SQL::SelectStatement.new(with_clause, [core] of SQL::SelectCore, [] of SQL::CompoundOperator,
         [] of SQL::OrderingTerm, nil)
-      Compiler.new(@session).compile(query)
+      compiler = Compiler.new(@session)
+      compiler.refuses_aggregates = true
+      compiler.compile(query)
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))

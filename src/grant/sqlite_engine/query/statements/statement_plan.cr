@@ -280,7 +280,7 @@ module Grant::SQLiteEngine::Query
         excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
         excluded.excluded_row = true
         run.session.with_trigger_scope(@trigger_scope) do
-          RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where)
+          RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where, refuses_aggregates: true)
         end
       end
     end

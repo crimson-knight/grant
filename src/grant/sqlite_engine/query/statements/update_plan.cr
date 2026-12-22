@@ -14,6 +14,7 @@ module Grant::SQLiteEngine::Query
     # The index the rows are read through (nil: the table, in rowid order).
     getter scan_index_root : UInt32?
 
+    # collar: none, only UpdatePlan and DeletePlan build it; write_list_aggregates_differential_spec.cr covers it through UPDATE and DELETE
     def initialize(@session : Session, table : TableInfo, reference : SQL::QualifiedTable, indexed_by : SQL::Name?,
                    not_indexed : Bool, columns : Array(SQL::ResultColumn), from : SQL::From?, where : SQL::Expression?,
                    with_clause : SQL::WithClause?)
@@ -32,6 +33,9 @@ module Grant::SQLiteEngine::Query
         [] of SQL::OrderingTerm, nil)
       compiler = Compiler.new(@session)
       compiler.capture_name = reference.name.value
+      # C computes the SET list of an UPDATE ... FROM as the result columns of
+      # a SELECT (updateFromSelect), which may aggregate.
+      compiler.refuses_aggregates = from.nil?
       @compiled = compiler.compile(statement)
       @slot = compiler.captured_slot || raise Error.new("the target table of a write was not compiled")
       @scan_index_root = compiler.captured_index_root
@@ -174,7 +178,7 @@ module Grant::SQLiteEngine::Query
       # computing the values in the scan.
       if statement.from.nil? && (!@table.list_of_triggers(@session).empty? || @table.has_writing_foreign_key_actions?(@session))
         current = PseudoTable.new(statement.table.alias_name.try(&.value) || info.name, info, outermost_only: true)
-        @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause)
+        @current_values = RowProgram.new(@session, columns, [current], with_clause: statement.with_clause, refuses_aggregates: true)
         columns = [] of SQL::ResultColumn
       end
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,

@@ -507,6 +507,7 @@ module Grant::SQLiteEngine::Query
       count.to_f64 + offset.to_f64
     end
 
+    # collar: none, only the compiler calls it; excluded_row_spec.cr covers the change through RowProgram.new
     private def compile_core(core : SQL::SelectCore, context : QueryContext, order_by : Array(SQL::OrderingTerm),
                              limit_rows : Float64? = nil) : CorePlan
       if core.is_a?(SQL::ValuesClause)
@@ -566,8 +567,9 @@ module Grant::SQLiteEngine::Query
       # hands up (its arguments read this query's FROM), or GROUP BY makes
       # an aggregate query (HAVING alone does not, nor ORDER BY).
       collector = AggregateCollector.new
-      context.aggregates = collector
-      context.aggregates_allowed = true
+      refuses_aggregates = @query_depth == 1 && refuses_aggregates?
+      context.aggregates = refuses_aggregates ? nil : collector
+      context.aggregates_allowed = !refuses_aggregates
       context.aliases_visible = false
       result_uses = collation_uses do
         result_columns.each_with_index do |column, index|

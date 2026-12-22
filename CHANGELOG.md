@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #411: Grant's SQLite engine now refuses an aggregate of the write itself in
+  the SET list of an UPDATE or an upsert and in RETURNING, with C SQLite
+  3.51.0's "misuse of aggregate" errors. Previously `UPDATE t SET b = (SELECT
+  sum(t.a) FROM u)` stored one sum in one row, left the other rows alone and
+  reported success. UPDATE ... FROM keeps its aggregates, as in C. An
+  aggregate over the row in a RETURNING subquery now counts the subquery's
+  rows.
+
 - #402: on Grant's SQLite engine, a recursive CTE that reads a row of the query
   around it is now computed for each such row. Previously the first row's
   result was reused for every row, with no error: a SELECT returned wrong

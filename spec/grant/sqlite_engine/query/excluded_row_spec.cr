@@ -149,3 +149,30 @@ describe "SQLite engine: a REPLACE of the rowid" do
     rows(session, "SELECT * FROM t").should eq([[1_i64, 5_i64]])
   end
 end
+
+describe Grant::SQLiteEngine::Query::RowProgram do
+  describe ".new" do
+    it "takes an aggregate over the refused row as its subquery's own" do
+      session = session_with("CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "INSERT INTO t VALUES (3, 0, 1)", "CREATE TABLE u(x)", "INSERT INTO u VALUES (1), (2)",
+        "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(excluded.a) FROM u)")
+      rows(session, "SELECT b FROM t").should eq([[16]])
+    end
+
+    context "at the boundary: a subquery without a FROM" do
+      it "aggregates its one row" do
+        session = session_with("CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "INSERT INTO t VALUES (3, 0, 1)",
+          "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(excluded.a))")
+        rows(session, "SELECT b FROM t").should eq([[8]])
+      end
+    end
+
+    context "just past the boundary: an aggregate of the DO UPDATE itself" do
+      it "raises" do
+        session = session_with("CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "INSERT INTO t VALUES (3, 0, 1)")
+        expect_raises(Grant::SQLiteEngine::SQLError, "misuse of aggregate function sum()") do
+          rows(session, "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = sum(excluded.a)")
+        end
+      end
+    end
+  end
+end

@@ -883,9 +883,10 @@ module Grant::SQLiteEngine::Query
       used = Set(Int32).new
       arguments.each { |argument| ExpressionWalk.slots(argument, used) }
       ExpressionWalk.slots(filter, used) if filter
-      # exprRefToSrcList looks for TK_COLUMN: `excluded.x` is a register,
-      # which refers to no query's FROM.
+      # exprRefToSrcList looks for TK_COLUMN: `excluded.x`, and the row a
+      # RETURNING list reads, are registers, which refer to no query's FROM.
       @excluded_slot.try { |slot| used.delete(slot) }
+      @returning_slot.try { |slot| used.delete(slot) }
       return context if used.empty?
       current = context
       while current

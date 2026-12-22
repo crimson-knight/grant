@@ -102,6 +102,15 @@ describe "SQLite engine: excluded in DO UPDATE" do
       "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT max(x) FROM u GROUP BY x > 3 HAVING sum(excluded.a) = 16)"
     upsert "of a subquery without a FROM", numbers,
       "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(excluded.a))"
+    {"sum(excluded.a)", "count(*)", "(SELECT sum(t.a) FROM u)", "(SELECT sum(excluded.a + t.a) FROM u)", "max(t.a)"}.each do |expression|
+      refusal "is refused as the DO UPDATE's own: #{expression}", numbers,
+        "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = #{expression}"
+    end
+  end
+
+  describe "in an aggregate over a target that is itself named excluded" do
+    refusal "is the target's column and refused", ROWID_TABLE + ["CREATE TABLE u(x)"],
+      "INSERT INTO t AS excluded(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(excluded.a) FROM u)"
   end
 
   describe "in a CTE" do
