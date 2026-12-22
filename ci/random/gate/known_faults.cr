@@ -1,7 +1,8 @@
 # The faults of the standing sets that are known and not fixed yet, so that a red
 # set means a new one. `known_faults.txt` has one line for each: its issue, the
-# set, the seed, and the start of the gate's text. A fix takes its lines out: a
-# listed fault the set no longer has is printed as "fixed".
+# set, the seed, and the start of the gate's text. A seed has a
+# line for each of its faults. A fix takes its lines out in the same pull request:
+# a listed fault the set no longer has is printed as "fixed" and fails the run.
 module KnownFaults
   record Known, issue : String, kind : String, seed : UInt64, text : String
 
@@ -17,6 +18,11 @@ module KnownFaults
       list_of_known << Known.new(match[1], match[2], match[3].to_u64, match[4])
     end
     list_of_known
+  end
+
+  # The faults of *list* that a run of *seeds* no longer has.
+  def self.fixed(list : Array(Known), kind : String, seeds : Range(UInt64, UInt64), list_of_faults : Array(String)) : Array(Known)
+    list.select { |known| known.kind == kind && seeds.includes?(known.seed) && list_of_faults.none? { |fault| issue_of([known], kind, fault) } }
   end
 
   # The issue of *fault*, a text of the gate that starts with its seed, or nil.

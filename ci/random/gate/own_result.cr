@@ -27,7 +27,8 @@ module OwnResult
   # The gate's own answer when the engine gives no number of rows.
   NOT_COUNTED = "the engine does not count its rows"
   WRONG_IN_C  = "C stores a row without its parent, and the engine refuses"
-  # No step back, but not clean either: each form of it needs an issue.
+  # No step back, but not clean either: each one needs an issue and its line in
+  # known_faults.txt.
   STORED_TOO = "stored by the last release too, no name yet"
   # The causes of a refusal that is right, or as it was in the last release.
   REFUSALS = {WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE}
@@ -46,10 +47,10 @@ module OwnResult
     # the last release leaves it too.
     def expected? : Bool
       case cause
-      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, OLD_ORPHAN, STORED_TOO then true
-      when TRIGGER                                                                                                                           then released != REFUSED && !released.empty?
-      when EQUAL_NUMBER                                                                                                                      then stored_by_the_release?
-      else                                                                                                                                        (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
+      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, OLD_ORPHAN then true
+      when TRIGGER                                                                                                               then released != REFUSED && !released.empty?
+      when EQUAL_NUMBER                                                                                                          then stored_by_the_release?
+      else                                                                                                                            (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
       end
     end
 
@@ -66,10 +67,15 @@ module OwnResult
     while found = fault(list)
       list_of_faults << found
       break if found.position < 0
-      rest = list[found.position] == "COMMIT" ? ["ROLLBACK"] : [] of String
-      list = list[0...found.position] + rest + list[found.position + 1..]
+      list = without_statement(list, found.position)
     end
     list_of_faults + wrong_refusals(list)
+  end
+
+  # *list* without the statement at *position*; a COMMIT becomes a ROLLBACK.
+  def self.without_statement(list : Array(String), position : Int32) : Array(String)
+    rest = list[position] == "COMMIT" ? ["ROLLBACK"] : [] of String
+    list[0...position] + rest + list[position + 1..]
   end
 
   # The differences from C that the engine makes on purpose (#382), each tied to

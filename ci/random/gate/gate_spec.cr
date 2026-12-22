@@ -368,6 +368,12 @@ describe OwnResult do
     list.map(&.issue).should eq(["#497", "#376"])
     KnownFaults.issue_of(list, "rebuild", "seed 12: pinned [] error: C \"x\"").should eq("#497")
     KnownFaults.issue_of(list, "rebuild", "seed 12: another text").should be_nil
+    # A listed fault that is gone, among the seeds that ran.
+    here = ["seed 12: pinned [] error: C \"x\""]
+    KnownFaults.fixed(list, "rebuild", 12_u64...14_u64, here).map(&.seed).should eq([13])
+    KnownFaults.fixed(list, "rebuild", 12_u64...13_u64, here).should be_empty
+    KnownFaults.fixed(list, "rebuild", 12_u64...13_u64, [] of String).map(&.seed).should eq([12])
+    KnownFaults.fixed(list, "orphans", 12_u64...14_u64, here).should be_empty
     KnownFaults.issue_of(list, "rebuild", "seed 121: pinned [] error: C \"x\"").should be_nil
     KnownFaults.issue_of(list, "orphans", "seed 12: pinned [] error: C \"x\"").should be_nil
     KnownFaults.issue_of(list, "rebuild", "seed 13: rows of c").should eq("#376")
@@ -380,6 +386,8 @@ describe OwnResult do
   end
 
   it "expects only a row of an open issue that the last release leaves too" do
+    # A row the last release stores too is red until an issue names it.
+    OwnResult::Fault.new("UPDATE", "rows", OwnResult::STORED_TOO, "c|1|t", 1).expected?.should be_false
     fault = ->(cause : String, released : String) { OwnResult::Fault.new("UPDATE", "rows", cause, released, 1).expected? }
     fault.call("#{OwnResult::OWN_PARENT}, REPLACE in the statement", "t|2|t|0").should be_true
     fault.call("#{OwnResult::OWN_PARENT}, REPLACE in the statement", OwnResult::REFUSED).should be_false
