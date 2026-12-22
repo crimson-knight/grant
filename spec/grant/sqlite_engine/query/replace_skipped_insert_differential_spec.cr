@@ -6,6 +6,10 @@ require "../../../support/sqlite_engine/replace_differential"
 # clauses that take indexes alone, C checks the rowid after the last of those
 # and before the other keys, so a rowid's REPLACE deletes first. Then C loses
 # the row, or its index entries; the engine puts the row back.
+#
+# None of SQLite's own test cases has ON CONFLICT clauses on a table whose keys
+# declare different actions: this file is the only spec that guards the shape,
+# beside the random `ReplaceWorkload.upserts`.
 module ReplaceSkippedInsertFixture
   # What the delete of a row runs: nothing, a trigger, a cascade.
   FIRES = {

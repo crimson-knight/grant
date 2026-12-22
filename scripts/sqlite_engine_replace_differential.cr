@@ -16,6 +16,18 @@
 # total_changes() after a statement that failed inside a foreign key action (#376)
 # (`ReplaceDifferential.check`). Link the reference build of C SQLite
 # (scripts/build_reference_sqlite.sh).
+#
+# What no kind of workload produces, so a clean run says nothing about it:
+# - INSERT ... SELECT with ON CONFLICT clauses; DO UPDATE with WHERE or
+#   `excluded`; a clause that takes a partial index by its WHERE;
+# - more than one child table, cascades over more than two tables, foreign keys of
+#   several columns; temp and attached tables;
+# - WAL, tables of several pages, a SELECT that is open during the write;
+# - UPDATE that assigns from other columns, UPDATE FROM, SET with a subquery;
+# - DELETE as a statement of its own, RETURNING, views with INSTEAD OF
+#   triggers, UPDATE OF triggers;
+# - AUTOINCREMENT, generated columns, STRICT, collations, DESC keys, and keys of
+#   text, blobs or mixed types.
 require "../spec/support/sqlite_engine/replace_workload"
 
 unless SQLiteEngineReferenceLibrary.linked?
