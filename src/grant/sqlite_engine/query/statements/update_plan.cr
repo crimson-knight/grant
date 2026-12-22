@@ -374,7 +374,7 @@ module Grant::SQLiteEngine::Query
       return false if @statement.where || @returning
       return false if @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete)
       return true unless @session.foreign_keys?
-      @table.list_of_foreign_keys.empty? && @session.list_of_child_tables(@table.name).empty?
+      @table.list_of_foreign_keys.empty? && @session.list_of_child_tables(@table).empty?
     end
 
     # A rowid table is cleared first. A WITHOUT ROWID primary key is

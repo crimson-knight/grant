@@ -248,8 +248,7 @@ module Grant::SQLiteEngine::Query
       order = @set_null_order
       return unless order
       on_update = !list_of_changed.nil?
-      referencing(table, list_of_changed).each do |child, rule, parent_positions|
-        next if list_of_changed && !touches?(parent_positions, list_of_changed, table)
+      referencing(table, list_of_changed).each do |child, rule, lookup|
         action = on_update ? rule.on_update : rule.on_delete
         next unless action_program?(action)
         site = WriteRun.action_site(rule, on_update)
@@ -257,10 +256,10 @@ module Grant::SQLiteEngine::Query
         order.newest_set_null = action == "SET NULL" ? rule : nil
         case action
         when "SET NULL", "SET DEFAULT"
-          code_update_order(site, child, ConflictAction::Abort, rule.list_of_child_positions, nil, false)
+          code_update_order(site, child, ConflictAction::Abort, lookup.list_of_child_positions, nil, false)
         when "CASCADE"
           if on_update
-            code_update_order(site, child, ConflictAction::Abort, rule.list_of_child_positions, nil, false)
+            code_update_order(site, child, ConflictAction::Abort, lookup.list_of_child_positions, nil, false)
           else
             code_row_delete_order(child, ConflictAction::Default, true)
           end
