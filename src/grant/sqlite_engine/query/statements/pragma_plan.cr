@@ -251,7 +251,8 @@ module Grant::SQLiteEngine::Query
 
     # journal_mode: WAL, or a rollback journal (the engine deletes it at
     # each commit whichever rollback mode is named, and reports the mode
-    # named). Changing into or out of WAL is refused inside a transaction,
+    # named). Changing into or out of WAL is refused inside a transaction and
+    # while a SELECT on any file is open,
     # and leaving WAL needs every other connection closed. An in-memory
     # database reports "memory".
     private def journal_mode(value : String?) : Array(Array(Value))
@@ -263,7 +264,7 @@ module Grant::SQLiteEngine::Query
       mode = value.try(&.downcase)
       return [[current] of Value] unless mode && JOURNAL_MODES.includes?(mode)
       if mode == "wal" || pager.wal_mode?
-        if mode != current && @session.in_transaction?
+        if mode != current && (@session.in_transaction? || @session.other_statement_reads_a_file?)
           raise SQLError.new("cannot change #{mode == "wal" ? "into" : "out of"} wal mode from within a transaction")
         end
         begin

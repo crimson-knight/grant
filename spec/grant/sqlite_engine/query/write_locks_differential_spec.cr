@@ -493,3 +493,36 @@ describe "SQLite engine: a table looked up while a statement runs" do
     end
   end
 end
+
+describe "SQLite engine: ORDER BY of a SELECT that gives one row (#546)" do
+  {
+    "no FROM"           => "SELECT 1 ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "no FROM, DISTINCT" => "SELECT DISTINCT 1 ORDER BY (SELECT q FROM %s.t LIMIT 1) DESC",
+    "an aggregate"      => "SELECT count(*) FROM temp.scratch ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "two terms"         => "SELECT 1 ORDER BY 1, (SELECT q FROM %s.t LIMIT 1)",
+    "an alias"          => "SELECT (SELECT q FROM %s.t LIMIT 1) AS x ORDER BY x",
+    "one row of a file" => "SELECT a FROM temp.scratch ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "GROUP BY"          => "SELECT count(*) FROM temp.scratch GROUP BY a ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "a missing table"   => "SELECT 1 ORDER BY (SELECT q FROM %s.gone)",
+    "a missing column"  => "SELECT 1 ORDER BY (SELECT gone FROM %s.t)",
+  }.each do |name, sql|
+    {"main", "aux"}.each do |file|
+      select_it = sql % file
+      matches_c "#{name}, #{file}: another connection writes in the transaction", SETUP + ["BEGIN", select_it, "#{file}: UPDATE t SET q = 100", "SELECT * FROM #{file}.t", "COMMIT"]
+      matches_c "#{name}, #{file}: locked by another connection", SETUP + ["hold #{file}: BEGIN EXCLUSIVE", select_it, "free", select_it]
+    end
+    matches_c "#{name}: DETACH in the transaction", SETUP + ["BEGIN", sql % "aux", "DETACH aux", "COMMIT", "DETACH aux"]
+  end
+end
+
+describe "SQLite engine: PRAGMA journal_mode while a SELECT is open (#546)" do
+  {"main.t", "aux.t", "temp.scratch", "main.t, aux.t"}.each do |tables|
+    ["wal", "delete"].each do |mode|
+      start = mode == "wal" ? "PRAGMA journal_mode = delete" : "PRAGMA journal_mode = wal"
+      change = "PRAGMA journal_mode = #{mode}"
+      rows = "INSERT INTO temp.scratch VALUES (1), (2)"
+      matches_c "#{tables} open: #{change}", SETUP + [start, rows, "step: SELECT * FROM #{tables}", change, start, "reset", change, "PRAGMA journal_mode"]
+    end
+  end
+  matches_c "no table open", SETUP + ["step: VALUES (1), (2)", "PRAGMA journal_mode = wal", "reset", "PRAGMA journal_mode"]
+end

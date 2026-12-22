@@ -91,6 +91,7 @@ module Grant::SQLiteEngine::Query
         @list_of_attached_files = fresh.list_of_attached_files
         @compiled_schema_cookie = fresh.@compiled_schema_cookie
         @uses_main = fresh.uses_main?
+        @reads_temp = fresh.reads_temp?
         if @uses_main && @main_read.skipped?
           @session.begin_main_read
           @main_read = MainRead::Held
@@ -126,10 +127,21 @@ module Grant::SQLiteEngine::Query
       @list_of_locked_files.any?(&.same?(file))
     end
 
-    # Notes what the compiled statement uses: *reads_main* and the attached
-    # files its compilation looked tables up in.
+    # Whether the statement reads a table of TEMP.
+    # collar: none, only #reads_a_file? and a recompile call it; write_locks_differential_spec.cr covers it through SQL
+    protected getter? reads_temp : Bool = false
+
+    # Whether the open statement reads a file, TEMP too: one that C counts in
+    # nVdbeRead.
+    # collar: none, only Session#other_statement_reads_a_file? calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def reads_a_file? : Bool
+      @main_read.held? || @reads_temp || !@list_of_locked_files.empty?
+    end
+
+    # Notes what the compiled statement uses: *reads_main*, the attached
+    # files its compilation looked tables up in, and TEMP.
     # collar: none, only Session#compile_query calls it; write_locks_differential_spec.cr covers it through SQL
-    protected def note_files_used(reads_main : Bool, @list_of_attached_files : Array(Database)) : Nil
+    protected def note_files_used(reads_main : Bool, @list_of_attached_files : Array(Database), @reads_temp : Bool) : Nil
       @uses_main = if writes_files?
                      reads_main || list_of_files_written.any?(&.same?(@session.database))
                    else
@@ -166,6 +178,8 @@ module Grant::SQLiteEngine::Query
     @list_of_files_read : Array(Database)? = nil
     # Whether the statement being compiled reads a table of main.
     @main_noted = false
+    # Whether it reads a table of TEMP.
+    @temp_noted = false
 
     # Compiles *sql*. A schema that has to be read from a file another
     # connection holds is waited for on the busy handler, as in C
@@ -191,18 +205,26 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Whether a SELECT that is open beside the running statement reads a file
+    # (`db->nVdbeRead > 1`).
+    # collar: none, only PRAGMA journal_mode calls it; write_locks_differential_spec.cr covers it through SQL
+    def other_statement_reads_a_file? : Bool
+      @list_of_open_reads.any? { |query| !query.same?(@running_query) && query.reads_a_file? }
+    end
+
     # Compiles *sql* and notes the files whose tables it looked up, for a
     # write those of the programs it fires too.
     # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def compile_query(sql : String) : PreparedQuery
       @main_noted = false
+      @temp_noted = false
       files = @list_of_attached.empty? ? PreparedQuery::NO_FILES : [] of Database
       query = noting_files_in(files) do
         compiled = PreparedQuery.new(self, sql)
         compiled.list_of_files_written if compiled.writes_files? && (has_temp_triggers? || !@list_of_attached.empty?)
         compiled
       end
-      query.note_files_used(@main_noted, files)
+      query.note_files_used(@main_noted, files, @temp_noted)
       query
     end
 
@@ -226,10 +248,11 @@ module Grant::SQLiteEngine::Query
     # Looks tables up that the statement does not read.
     # collar: none, only the PRAGMAs and ReindexPlan call it; write_locks_differential_spec.cr covers it through SQL
     protected def without_noting_files(& : -> T) : T forall T
-      main_noted = @main_noted
+      main_noted, temp_noted = @main_noted, @temp_noted
       noting_files_in([] of Database) { yield }
     ensure
       @main_noted = main_noted || false
+      @temp_noted = temp_noted || false
     end
 
     # collar: none, only #table calls it; attached_schema_change_differential_spec.cr covers it through SQL
@@ -238,6 +261,8 @@ module Grant::SQLiteEngine::Query
       return check_lock_of_run(info) unless @noting_files
       if info.database.same?(@database)
         @main_noted = true
+      elsif info.database.same?(@temp_database)
+        @temp_noted = true
       elsif files = @list_of_files_read
         files << info.database if attached?(info.database) && files.none?(&.same?(info.database))
       end

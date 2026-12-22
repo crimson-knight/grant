@@ -695,6 +695,9 @@ module Grant::SQLiteEngine::Query
       sort_keys = order_by.empty? ? NO_SORT_KEYS : Array(SortKey).new(order_by.size)
       sort_unknowns = order_by.empty? ? NO_UNKNOWN_COLLATIONS : Array(String?).new(order_by.size)
       extras = order_by.empty? ? NO_EXPRESSIONS : Array(Expr).new(order_by.size)
+      # One row at most needs no order: C resolves the terms and codes none,
+      # so a file that only they read is not opened.
+      single_row = core.from.nil? || (aggregate && core.group_by.empty?)
       order_by.each_with_index do |term, term_index|
         expression = term.expression
         explicit = nil
@@ -716,7 +719,13 @@ module Grant::SQLiteEngine::Query
         else
           mark = count_of_codegen_errors
           key_expression = codegen_errors_dropped(!codes_result) do
-            without_outer_names(context) { resolve_expression(expression, context) }
+            without_outer_names(context) do
+              if single_row
+                @session.without_noting_files { resolve_expression(expression, context) }
+              else
+                resolve_expression(expression, context)
+              end
+            end
           end
           keep_column_errors(context, nil, mark)
         end
@@ -754,6 +763,7 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("ON clause references tables to its right") if on_reaches_right
       record_collation_error(group_keys, sort_unknowns, distinct ? expanded : nil,
         where_uses, having_uses, result_uses)
+      sort_keys, extras = NO_SORT_KEYS, NO_EXPRESSIONS if single_row
       aggregation = nil
       if aggregate
         key_collations = group_keys.map { |key| key.collation_sequence || Collation::Binary }
