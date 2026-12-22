@@ -10,8 +10,8 @@ trap 'rm -rf "$WORK"' EXIT
 programs=()
 build() { # name, folder
   cp "$H/repl.cr" "$2/repl.cr"
-  (cd "$2" && { $SHARDS install --frozen --skip-postinstall --skip-executables || $SHARDS install --skip-postinstall --skip-executables; } && "$CRYSTAL" build repl.cr -o "$WORK/$1") >"out/build-$1.txt" 2>&1 \
-    && programs+=("$1=$WORK/$1") || { echo "BUILD FAILED $1"; tail -15 "out/build-$1.txt"; }
+  (cd "$2" && { $SHARDS install --frozen --skip-postinstall --skip-executables || $SHARDS install --skip-postinstall --skip-executables; } && "$CRYSTAL" build repl.cr -o "$WORK/bin-$1") >"out/build-$1.txt" 2>&1 \
+    && programs+=("$1=$WORK/bin-$1") || { echo "BUILD FAILED $1"; tail -15 "out/build-$1.txt"; }
 }
 git fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
 if [ "$1" = old ]; then
