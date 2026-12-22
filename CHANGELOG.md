@@ -30,6 +30,28 @@
   `t.text "email", collation: "NOCASE"`. Before, it was left out, so a table
   made from the dump compared the column by BINARY, and a UNIQUE index on it
   took values that differ only in case. Upgrade note: dump the schema again.
+- #475: On SQLite, `remove_column` keeps a CHECK, an index or a foreign key
+  that holds the column's name only as text or in a comment, such as
+  `CHECK (channel IN ('email', 'sms'))` when the column `email` goes. Before,
+  it dropped them without a word, and the table took values the CHECK refused.
+  An index (partial or not), UNIQUE constraint or foreign key on the removed
+  column alone still goes with it, as on PostgreSQL and MySQL. Both SQLite
+  adapters.
+  Upgrade note: a migration that passed silently before may now stop. A CHECK
+  or a generated column that uses the column, and an index, UNIQUE constraint
+  or foreign key that also covers a column that stays, raise an error that
+  names them, as does an index on another column whose WHERE uses the removed
+  one. Remove or change these first. An index that the same `change_table`
+  removes is no hindrance. A CHECK that names its own table, `CHECK (t.n > 0)`,
+  no longer stops a change that rebuilds the table, which stores it as
+  `CHECK (n > 0)`.
+
+- #510: On SQLite, `change_table` may remove an index and then its column. When
+  a statement after the rebuild of the table fails, `change_table` changes
+  nothing and reports the cause. Before, in a call outside a transaction, the
+  rebuilt table stayed, and the error was "cannot rollback - no transaction is
+  active".
+
 - #473: On Grant's SQLite engine, CREATE TABLE, `ALTER TABLE ADD COLUMN` and
   `ALTER TABLE DROP COLUMN` refuse a CHECK that names a column the table does
   not have, with C SQLite's error. Before, DROP COLUMN could leave a table
