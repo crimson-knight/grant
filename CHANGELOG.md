@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #395, #409, #419, #470: On Grant's SQLite engine, an upsert's conflict
+  target can be the rowid by any of its names, or an index expression such as
+  `ON CONFLICT(lower(email))`. It can carry a WHERE beside a full UNIQUE
+  index, and its DO UPDATE can read the INSERT's own WITH. Each was refused
+  before. An UPDATE of a view can set the rowid (#483), and a hex literal can
+  have leading zeros past 16 digits (#294).
+
 - #404: Grant's SQLite engine reads a DEFAULT written as a name, such as
   `status TEXT DEFAULT active`, as text, as C SQLite does. Previously an
   INSERT that left the column out failed with "no such column: active", and

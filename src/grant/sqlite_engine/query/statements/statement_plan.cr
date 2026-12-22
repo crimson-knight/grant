@@ -244,28 +244,16 @@ module Grant::SQLiteEngine::Query
         rowid_target = false
         rule = nil.as(IndexRule?)
         if targets
-          names = targets.map do |term|
-            expression = term.expression
-            collation = nil.as(String?)
-            while expression.is_a?(SQL::Collate)
-              collation ||= expression.collation.value
-              expression = expression.operand
-            end
-            unless expression.is_a?(SQL::ColumnReference)
-              raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
-            end
-            {expression.column.value, collation}
-          end
-          if names.size == 1 && (alias_index = info.rowid_alias) && upsert.target_where.nil? &&
-             info.list_of_column_names[alias_index].compare(names[0][0], case_insensitive: true) == 0
+          terms = targets.map { |term| ConflictTerm.of(term.expression, table, target_name) }
+          if terms.size == 1 && terms[0].names_rowid?(info)
             rowid_target = true
-          elsif table.without_rowid? && upsert.target_where.nil? && names.all? { |name| name[1].nil? } &&
-                names.map(&.[0].downcase).sort! == table.definition.list_of_primary_key_columns.map(&.downcase).sort!
+          elsif table.without_rowid? && terms.all?(&.names_key_column?(table)) &&
+                terms.compact_map(&.column_name.try(&.downcase)).sort! == table.definition.list_of_primary_key_columns.map(&.downcase).sort!
             # A WITHOUT ROWID table's PRIMARY KEY is its own key, checked as
             # the rowid is.
             rowid_target = true
           else
-            rule = table.list_of_indexes.find { |candidate| UpsertPlan.matches?(candidate, info, names, upsert.target_where) }
+            rule = table.list_of_indexes.find { |candidate| UpsertPlan.matches?(candidate, info, terms, upsert.target_where) }
             raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint") unless rule
           end
         end
@@ -281,18 +269,129 @@ module Grant::SQLiteEngine::Query
       new(clauses)
     end
 
-    def self.matches?(rule : IndexRule, info : TableInfo, names : Array({String, String?}), where : SQL::Expression?) : Bool
+    # Refuses a name or function that the target of an ON CONFLICT clause or
+    # its WHERE gets wrong, before the target is looked for.
+    # collar: none, only InsertPlan calls it; late_programs_differential_spec.cr covers it through SQL
+    def self.check_targets(session : Session, table : WriteTable, upserts : Array(SQL::Upsert), target_name : String) : Nil
+      upserts.each do |upsert|
+        targets = upsert.target || next
+        where = upsert.target_where
+        list_of_expressions = targets.map(&.expression)
+        next if where.nil? && list_of_expressions.all? { |expression| column_of?(table, expression) }
+        begin
+          RowProgram.new(session, RowProgram.columns(list_of_expressions), [PseudoTable.new(target_name, table.table_info)], where, refuses_aggregates: true)
+        rescue UnsupportedSQL
+          # What only Grant cannot run names no wrong column.
+        end
+      end
+    end
+
+    # collar: none, only .check_targets calls it; late_programs_differential_spec.cr covers it through SQL
+    private def self.column_of?(table : WriteTable, expression : SQL::Expression) : Bool
+      expression.is_a?(SQL::ColumnReference) && expression.table.nil? && !table.table_info.column_index(expression.column.value).nil?
+    end
+
+    # sqlite3UpsertAnalyzeTarget: whether the target *terms* name each key of
+    # the unique index *rule*, in any order. A WHERE counts only for a partial
+    # index; a full one covers its rows too.
+    # collar: none, only #compile calls it; late_programs_differential_spec.cr covers it through SQL
+    def self.matches?(rule : IndexRule, info : TableInfo, terms : Array(ConflictTerm), where : SQL::Expression?) : Bool
       return false unless rule.unique?
       layout = rule.layout
-      return false unless layout.key_count == names.size
-      return false unless (rule.where.nil? && where.nil?) || (where && rule.where.try(&.to_sql) == where.to_sql)
-      names.all? do |name, collation|
-        position = info.column_index(name)
-        next false unless position
-        offset = layout.list_of_key_positions.index(position)
-        next false unless offset
-        collation.nil? || layout.comparator.list_of_key_columns[offset].collation == Collation.named(collation)
+      return false unless layout.key_count == terms.size
+      return false unless rule.where.nil? || (where && rule.where.try(&.to_sql) == where.to_sql)
+      list_of_expressions = rule.list_of_key_expressions.each
+      layout.list_of_key_positions.each_with_index.all? do |position, offset|
+        expression = position == IndexLayout::EXPRESSION ? list_of_expressions.next.as?(SQL::Expression) : nil
+        collation = layout.comparator.list_of_key_columns[offset].collation
+        terms.any?(&.names_key?(info, position, expression, collation))
       end
+    end
+  end
+
+  # One term of an ON CONFLICT target: a column or an expression of the
+  # table, and the collation written after it.
+  record ConflictTerm, column_name : String?, tokens : Array(String), collation : String? do
+    # collar: none, only UpsertPlan.compile calls it; late_programs_differential_spec.cr covers it through SQL
+    def self.of(expression : SQL::Expression, table : WriteTable, target_name : String) : ConflictTerm
+      collation = nil.as(String?)
+      while expression.is_a?(SQL::Collate)
+        collation ||= expression.collation.value
+        expression = expression.operand
+      end
+      name = nil.as(String?)
+      if expression.is_a?(SQL::ColumnReference)
+        qualifier = expression.table
+        name = expression.column.value if qualifier.nil? || qualifier.same?(target_name)
+      end
+      new(name, tokens_of(expression, target_name), collation)
+    end
+
+    # The tokens of *expression*, names without quotes, case and the table's
+    # name before them, so that two spellings of one expression are equal.
+    # collar: none, only this record calls it; late_programs_differential_spec.cr covers it through SQL
+    def self.tokens_of(expression : SQL::Expression, table_name : String) : Array(String)
+      tokens = SchemaAlteration.tokens(expression.to_sql)
+      while tokens.size > 2 && wrapped?(tokens)
+        tokens = tokens[1...-1]
+      end
+      list = [] of String
+      tokens.each_with_index do |token, index|
+        next if token.kind.dot? && tokens[index - 1].same_name?(table_name)
+        next if token.same_name?(table_name) && tokens[index + 1]?.try(&.kind.dot?)
+        # A text literal keeps its quotes and its case.
+        list << (token.kind.string? && token.text.starts_with?('\'') ? token.text : SQL::Parser.dequote(token.text).downcase)
+      end
+      list
+    end
+
+    # Whether one pair of parentheses holds all of *tokens*.
+    # collar: none, only .tokens_of calls it; late_programs_differential_spec.cr covers it through SQL
+    private def self.wrapped?(tokens : Array(SchemaAlteration::SourceToken)) : Bool
+      return false unless tokens.first.kind.left_paren? && tokens.last.kind.right_paren?
+      depth = 0
+      tokens.each_with_index do |token, index|
+        depth += 1 if token.kind.left_paren?
+        depth -= 1 if token.kind.right_paren?
+        return index == tokens.size - 1 if depth == 0
+      end
+      false
+    end
+
+    # Whether it is the rowid, by any of its names, without a collation.
+    # collar: none, only UpsertPlan.compile calls it; late_programs_differential_spec.cr covers it through SQL
+    def names_rowid?(info : TableInfo) : Bool
+      return false unless @collation.nil? && (name = @column_name) && !info.without_rowid?
+      RowidName.rowid?(info, name) || (!info.rowid_alias.nil? && info.column_index(name) == info.rowid_alias)
+    end
+
+    # Whether it is a column with the collation a PRIMARY KEY gives it.
+    # collar: none, only UpsertPlan.compile calls it; late_programs_differential_spec.cr covers it through SQL
+    def names_key_column?(table : WriteTable) : Bool
+      return false unless (name = @column_name) && (position = table.table_info.column_index(name))
+      written = @collation
+      return true if written.nil?
+      offset = table.definition.list_of_primary_key_columns.index { |key| key.compare(name, case_insensitive: true) == 0 }
+      return false unless offset
+      own = table.definition.list_of_primary_key_collations[offset]?
+      Collation.named(written) == (own ? Collation.named(own) : table.table_info.list_of_collations[position])
+    end
+
+    # Whether it is the index key at the table's *position*, or the key
+    # *expression*, sorted by *collation*.
+    # collar: none, only UpsertPlan.matches? calls it; late_programs_differential_spec.cr covers it through SQL
+    def names_key?(info : TableInfo, position : Int32, expression : SQL::Expression?, collation : Collation) : Bool
+      if written = @collation
+        return false unless Collation.named(written) == collation
+      end
+      if expression
+        while expression.is_a?(SQL::Collate)
+          expression = expression.operand
+        end
+        return @tokens == ConflictTerm.tokens_of(expression, info.name)
+      end
+      name = @column_name
+      !name.nil? && info.column_index(name) == position
     end
   end
 
@@ -310,6 +409,8 @@ module Grant::SQLiteEngine::Query
     # NEW and OLD when the INSERT is a trigger step, for a program that
     # `prepare` leaves to its first use.
     property trigger_scope : TriggerScope? = nil
+    # The WITH of the INSERT, whose tables the SET list and WHERE can read.
+    property with_clause : SQL::WithClause? = nil
 
     # *update* is the DO UPDATE's SET list, or why it cannot run; nil for
     # DO NOTHING.
@@ -401,7 +502,7 @@ module Grant::SQLiteEngine::Query
       excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
       excluded.excluded_row = true
       session.with_trigger_scope(@trigger_scope) do
-        RowProgram.new(session, RowProgram.columns(list_of_expressions), [existing, excluded], where, refuses_aggregates: true)
+        RowProgram.new(session, RowProgram.columns(list_of_expressions), [existing, excluded], where, with_clause: @with_clause, refuses_aggregates: true)
       end
     end
   end

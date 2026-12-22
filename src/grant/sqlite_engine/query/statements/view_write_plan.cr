@@ -43,6 +43,8 @@ module Grant::SQLiteEngine::Query
     # Per source column (INSERT) or SET value (UPDATE), the view column it
     # fills.
     @list_of_positions = [] of Int32
+    # The position of the rowid, which a SET list may name.
+    ROWID = -1
     @list_of_changed_names : Array(String)? = nil
     @trigger_programs : TriggerProgramCache?
 
@@ -152,7 +154,8 @@ module Grant::SQLiteEngine::Query
       statement.assignments.each do |assignment|
         raise UnsupportedSQL.new("row-value SET on a view") if assignment.columns.size > 1
         column = assignment.columns[0]
-        position = @target.column_index(column.value) || raise SQLError.new("no such column: #{column.value}")
+        position = @target.column_index(column.value) ||
+                   (ExpressionCompiler::ROWID_NAMES.includes?(column.value.downcase) ? ROWID : raise SQLError.new("no such column: #{column.value}"))
         names << column.value
         @list_of_positions << position
         expressions << assignment.value
@@ -214,7 +217,11 @@ module Grant::SQLiteEngine::Query
         when .update?
           old = values[0, width]
           new = old.dup
-          @list_of_positions.each_with_index { |position, index| new[position] = values[width + index] }
+          @list_of_positions.each_with_index do |position, index|
+            value = values[width + index]
+            # A view has no rowid to change, but C checks the new one.
+            position == ROWID ? WriteRun.must_be_int(value) : (new[position] = value)
+          end
           run.fire_triggers(@list_of_triggers, @target, @event, true, nil, old, nil, new, @override, @list_of_changed_names)
         else
           run.fire_triggers(@list_of_triggers, @target, @event, true, nil, values[0, width], nil, nil, @override)

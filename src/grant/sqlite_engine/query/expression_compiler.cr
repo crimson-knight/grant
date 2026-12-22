@@ -262,8 +262,10 @@ module Grant::SQLiteEngine::Query
       digits = text.includes?('_') ? text.delete('_') : text
       if digits.size > 2 && digits[0] == '0' && digits[1].in?('x', 'X')
         hex = digits[2..]
+        # sqlite3DecOrHexToI64 skips the leading zeros before it counts.
+        hex = hex.lstrip('0')
         raise SQLError.new("hex literal too big: #{negative ? "-" : ""}#{text}") if hex.size > 16
-        value = hex.to_u64(16).to_i64!
+        value = hex.empty? ? 0_i64 : hex.to_u64(16).to_i64!
         return negative ? 0_i64 &- value : value
       end
       parse = NumericText.atoi64(negative ? "-#{digits}" : digits)

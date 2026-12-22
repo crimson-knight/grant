@@ -107,6 +107,57 @@ describe "SQLite engine: a valid upsert with a value only Grant cannot run" do
   end
 end
 
+# Forms Grant refused only at a conflict before every DO UPDATE was compiled at
+# prepare. C runs each, so the row that meets no conflict is stored too.
+describe "SQLite engine: a valid DO UPDATE is accepted whether or not a row conflicts" do
+  setup = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "INSERT INTO t VALUES (3, 0, 1)", "CREATE TABLE w(v)", "INSERT INTO w VALUES (7)", "CREATE TABLE u(x INTEGER PRIMARY KEY)", "INSERT INTO u VALUES (1), (2)"]
+  {8, 1}.each do |key|
+    each_matches_c "reads the INSERT's WITH", setup, {
+      "WITH w(v) AS (SELECT 42) INSERT INTO t(a, c) VALUES (8, #{key}) ON CONFLICT(c) DO UPDATE SET b = (SELECT v FROM w)",
+      "WITH q(v) AS (SELECT 42) INSERT INTO t(a, c) VALUES (8, #{key}) ON CONFLICT(c) DO UPDATE SET b = 5 WHERE 42 IN (SELECT v FROM q)",
+      "WITH q(v) AS (SELECT 42) INSERT INTO t(a, c) SELECT 8, #{key} FROM q WHERE 1 ON CONFLICT(c) DO UPDATE SET b = (SELECT v + excluded.a + t.a FROM q)",
+      "WITH RECURSIVE q(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM q WHERE v < 5) INSERT INTO t(a, c) VALUES (8, #{key}) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(v) FROM q)",
+      "WITH t(v) AS (SELECT 42) INSERT INTO t(a, c) VALUES (8, #{key}) ON CONFLICT(c) DO UPDATE SET b = (SELECT v FROM t)",
+      "WITH q(v) AS (SELECT 42) INSERT INTO t(a, c) VALUES (8, #{key}) ON CONFLICT(c) DO UPDATE SET b = (SELECT nosuch FROM q)",
+      "INSERT INTO t(a, c) WITH q(v) AS (SELECT 42) SELECT 8, #{key} FROM q WHERE 1 ON CONFLICT(c) DO UPDATE SET b = (SELECT v FROM q)",
+      "WITH q(v) AS (SELECT 42) INSERT INTO t(a, c) VALUES (8, #{key}) ON CONFLICT(c) DO UPDATE SET nocol = (SELECT v FROM q)",
+    }
+    hex = {"0x00000000000000001", "-0x00000000000000001", "0x0000000000000000000FFFFFFFFFFFFFFFF", "0x00000000000000000", "0x10000000000000000"}
+    each_matches_c "reads a hex literal with leading zeros", setup, hex.flat_map { |literal|
+      {"SET b = #{literal}", "SET b = 1 WHERE #{literal}"}.map { |set| "INSERT INTO t(a, c) VALUES (8, #{key}) ON CONFLICT(c) DO UPDATE #{set}" }.to_a
+    }
+  end
+end
+
+describe "SQLite engine: the target of an ON CONFLICT clause" do
+  setup = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, d)", "INSERT INTO t VALUES (1, 1, 5)"]
+  each_matches_c "is the rowid by any of its names", setup, {"rowid", "OID", "_rowid_", "a", "t.a", "t.rowid", "rowid) WHERE (d > 1", "a) WHERE (d > 1", "a COLLATE binary", "rowid COLLATE binary", "q.rowid"}.map { |target| "INSERT INTO t VALUES (1, 9, 9) ON CONFLICT(#{target}) DO UPDATE SET d = excluded.d + 1" }
+  each_matches_c "is a column named as the rowid is", ["CREATE TABLE t(oid UNIQUE, d)", "INSERT INTO t VALUES (1, 1)"], {"oid", "rowid"}.map { |target| "INSERT INTO t(rowid, oid) VALUES (1, 1) ON CONFLICT(#{target}) DO UPDATE SET d = 7" }
+  each_matches_c "is no rowid of a WITHOUT ROWID table", ["CREATE TABLE t(k COLLATE nocase PRIMARY KEY, d) WITHOUT ROWID", "INSERT INTO t VALUES ('x', 1)"], {"rowid", "k", "k) WHERE (d", "k COLLATE nocase", "k COLLATE binary", "t.k", "d"}.map { |target| "INSERT INTO t VALUES ('X', 9) ON CONFLICT(#{target}) DO UPDATE SET d = 7" }
+  each_matches_c "takes a WHERE that a full index has no use for", setup, {"b) WHERE (d > 2", "b) WHERE (nosuch", "b) WHERE (nofunc(1)", "b, b", "b, a", "t.b", "nosuch", "d", "b COLLATE binary", "b COLLATE nocase"}.map { |target| "INSERT INTO t VALUES (5, 1, 9) ON CONFLICT(#{target}) DO UPDATE SET d = 30" }
+  each_matches_c "names the table by its alias", setup, {"q.b", "t.b"}.map { |target| "INSERT INTO t AS q VALUES (5, 1, 9) ON CONFLICT(#{target}) DO UPDATE SET d = q.d + 1" }
+  partial = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b, d)", "CREATE UNIQUE INDEX i ON t(b) WHERE d > 2", "INSERT INTO t VALUES (1, 1, 5)"]
+  each_matches_c "needs the WHERE of a partial index", partial, {"b", "b) WHERE (d > 2", "b) WHERE (d > 3"}.map { |target| "INSERT INTO t VALUES (5, 1, 9) ON CONFLICT(#{target}) DO UPDATE SET d = 30" }
+
+  addresses = ["CREATE TABLE t(a INTEGER PRIMARY KEY, email, n)", "CREATE UNIQUE INDEX i ON t(lower(email))", "INSERT INTO t VALUES (1, 'a@b', 0)"]
+  {"A@b", "new"}.each do |email|
+    each_matches_c "is an index expression, for #{email}", addresses, {"lower(email)", "LOWER(\"Email\")", "(lower(t.email))", "lower([email])", "lower(email) COLLATE binary", "lower(email) COLLATE nocase", "upper(email)", "lower(n)", "lower(nosuch)", "lower('email')", "email", "count(email)"}.map { |target| "INSERT INTO t(email, n) VALUES ('#{email}', 1) ON CONFLICT(#{target}) DO UPDATE SET n = n + 40" }
+  end
+  each_matches_c "is an index expression beside a column", ["CREATE TABLE t(a INTEGER PRIMARY KEY, email, n)", "CREATE UNIQUE INDEX i ON t(lower(email) COLLATE nocase, n, n || 'Xy')", "INSERT INTO t VALUES (1, 'a@b', 0)"],
+    {"n, n || 'Xy', lower(email)", "lower(email) COLLATE nocase, n, n || 'Xy'", "lower(email) COLLATE binary, n, n || 'Xy'", "lower(email), n, n || 'xy'", "lower(email), n"}.map { |target| "INSERT INTO t(email, n) VALUES ('A@b', 0) ON CONFLICT(#{target}) DO UPDATE SET n = 40" }
+
+  # Each in a trigger that only a DO UPDATE fires.
+  fired = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "INSERT INTO t VALUES (1, 1, 1)", "CREATE TABLE e(x UNIQUE, y)", "CREATE UNIQUE INDEX ei ON e(lower(y))", "CREATE VIEW v AS SELECT x, y FROM e", "CREATE TABLE log(z)", "CREATE TRIGGER vi INSTEAD OF UPDATE ON v BEGIN INSERT INTO log VALUES (new.x); END", "INSERT INTO e VALUES (1, 'q')"]
+  {"INSERT INTO e(rowid, x) VALUES (1, 4) ON CONFLICT(rowid) DO UPDATE SET x = 5", "INSERT INTO e VALUES (3, 'Q') ON CONFLICT(lower(y)) DO UPDATE SET x = 5", "INSERT INTO e VALUES (1, 'z') ON CONFLICT(x) WHERE x > 0 DO UPDATE SET y = 'w'", "UPDATE v SET rowid = 5", "UPDATE v SET oid = 'x'", "UPDATE v SET y = 3, rowid = 5"}.each do |body|
+    {"e", "log"}.each { |table| each_matches_c "is accepted in a trigger with #{body}, #{table}", fired + ["CREATE TRIGGER g AFTER UPDATE ON t BEGIN #{body}; END"], {9, 1}.map { |key| "INSERT INTO t(c) VALUES (#{key}) ON CONFLICT(c) DO UPDATE SET b = 2" }, table: table }
+  end
+end
+
+describe "SQLite engine: an UPDATE of a view that sets the rowid" do
+  view = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b)", "INSERT INTO t VALUES (1, 1), (2, 2)", "CREATE VIEW v AS SELECT a, b FROM t", "CREATE TABLE log(z)", "CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN INSERT INTO log VALUES (new.a || '|' || new.b); END", "CREATE TRIGGER g2 INSTEAD OF UPDATE OF rowid ON v BEGIN INSERT INTO log VALUES ('rowid'); END"]
+  each_matches_c "runs its triggers", view, {"UPDATE v SET rowid = 5", "UPDATE v SET oid = 5, b = 8", "UPDATE v SET rowid = '7' WHERE a = 2", "UPDATE v SET rowid = 'x'", "UPDATE v SET rowid = NULL", "UPDATE v SET rowid = nosuch", "UPDATE v SET rowed = 5"}, table: "log"
+end
+
 describe "SQLite engine: triggers a write can fire are compiled when it is prepared" do
   write = "INSERT INTO t(c) VALUES (9) ON CONFLICT(c) DO UPDATE SET b = "
   {"AFTER UPDATE", "BEFORE UPDATE", "AFTER UPDATE OF b"}.each { |fires| each_matches_c "refuses #{fires} fired by a DO UPDATE", TABLE + [broken("g", fires)], {write + "1", write + "nosuch"} }

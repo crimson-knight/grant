@@ -106,6 +106,7 @@ module Grant::SQLiteEngine::Query
       gives_rowid = list_of_positions.includes?(-1) ||
                     table.rowid_alias.try { |position| list_of_positions.includes?(position) } || false
       upsert = UpsertPlan.compile(table, statement.upserts, statement.table.alias_name.try(&.value) || table.name)
+      upsert.try &.list_of_clauses.each(&.with_clause=(statement.with_clause))
       triggers(table, SQL::TriggerEvent::Insert, nil, override, before: true)
       constraint_checks(table, override, nil, gives_rowid, upsert)
       new_parent_checks(table, nil)
@@ -280,7 +281,7 @@ module Grant::SQLiteEngine::Query
       # A WITHOUT ROWID row found through another index halts as corrupt
       # when the table does not hold it.
       @may_abort = true if rule && table.without_rowid?
-      with_readable(table, nil) do
+      with_readable(table, clause.with_clause) do
         assignments.list_of_expressions.each { |value| expression(value) }
         clause.where.try { |where| expression(where) }
       end
