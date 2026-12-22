@@ -406,24 +406,74 @@ module Grant::SQLiteEngine::Query
       arguments.each do |argument|
         code = ValueSemantics.integer_value(argument)
         code = 0xfffd_i64 if code < 0 || code > 0x10ffff
-        point = (code & 0x1fffff).to_u32
-        if point < 0x80
-          io.write_byte(point.to_u8)
-        elsif point < 0x800
-          io.write_byte((0xC0 + ((point >> 6) & 0x1F)).to_u8)
-          io.write_byte((0x80 + (point & 0x3F)).to_u8)
-        elsif point < 0x10000
-          io.write_byte((0xE0 + ((point >> 12) & 0x0F)).to_u8)
-          io.write_byte((0x80 + ((point >> 6) & 0x3F)).to_u8)
-          io.write_byte((0x80 + (point & 0x3F)).to_u8)
-        else
-          io.write_byte((0xF0 + ((point >> 18) & 0x07)).to_u8)
-          io.write_byte((0x80 + ((point >> 12) & 0x3F)).to_u8)
-          io.write_byte((0x80 + ((point >> 6) & 0x3F)).to_u8)
-          io.write_byte((0x80 + (point & 0x3F)).to_u8)
-        end
+        write_character(io, code.to_u32)
       end
       String.new(io.to_slice)
+    end
+
+    # The UTF-8 bytes of *point*, as sqlite3AppendOneUtf8Character writes
+    # them: a surrogate or a point past U+10FFFF gets its bytes too.
+    private def self.write_character(io : IO, point : UInt32) : Nil
+      if point < 0x80
+        io.write_byte(point.to_u8)
+      elsif point < 0x800
+        io.write_byte((0xC0 + ((point >> 6) & 0x1F)).to_u8)
+        io.write_byte((0x80 + (point & 0x3F)).to_u8)
+      elsif point < 0x10000
+        io.write_byte((0xE0 + ((point >> 12) & 0x0F)).to_u8)
+        io.write_byte((0x80 + ((point >> 6) & 0x3F)).to_u8)
+        io.write_byte((0x80 + (point & 0x3F)).to_u8)
+      else
+        io.write_byte((0xF0 + ((point >> 18) & 0x07)).to_u8)
+        io.write_byte((0x80 + ((point >> 12) & 0x3F)).to_u8)
+        io.write_byte((0x80 + ((point >> 6) & 0x3F)).to_u8)
+        io.write_byte((0x80 + (point & 0x3F)).to_u8)
+      end
+    end
+
+    # unistr(X): the text with each escape (`\\XXXX`, `\\uXXXX`, `\\+XXXXXX`,
+    # `\\UXXXXXXXX`, `\\\\`) replaced by its character (unistrFunc).
+    def self.unistr(argument : Value) : Value
+      source = text(argument)
+      return unless source
+      bytes = source.to_slice
+      io = IO::Memory.new(bytes.size)
+      offset = 0
+      while offset < bytes.size
+        # strchr: a zero byte ends the search, and the rest stays as it is.
+        found = bytes.index(offset) { |byte| byte == 0x5c || byte == 0 }
+        if found.nil? || bytes[found] == 0
+          io.write(bytes[offset..])
+          break
+        end
+        io.write(bytes[offset, found - offset])
+        kind = bytes[found + 1]?.try(&.unsafe_chr)
+        if kind == '\\'
+          io.write_byte(0x5c_u8)
+          offset = found + 2
+          next
+        end
+        start, count = case kind
+                       when 'u' then {found + 2, 4}
+                       when '+' then {found + 2, 6}
+                       when 'U' then {found + 2, 8}
+                       else          {found + 1, 4}
+                       end
+        write_character(io, escaped_point(bytes, start, count))
+        offset = start + count
+      end
+      String.new(io.to_slice)
+    end
+
+    # The number *count* hexadecimal digits from *start* spell (isNHex).
+    private def self.escaped_point(bytes : Bytes, start : Int32, count : Int32) : UInt32
+      point = 0_u32
+      count.times do |index|
+        digit = bytes[start + index]?.try(&.unsafe_chr.to_i?(16))
+        raise SQLError.new("invalid Unicode escape") unless digit
+        point = (point << 4) | digit
+      end
+      point
     end
 
     def self.unicode(argument : Value) : Value
@@ -507,6 +557,7 @@ module Grant::SQLiteEngine::Query
         define("glob", 2, 2) { |arguments, _| like(arguments, glob: true) },
         define("hex", 1, 1) { |arguments, _| hex(arguments[0]) },
         define("unhex", 1, 2) { |arguments, _| unhex(arguments) },
+        define("unistr", 1, 1) { |arguments, _| unistr(arguments[0]) },
         # The extension loader is off for SQL (SQLITE_LoadExtFunc is unset),
         # so loadExt reports sqlite3_load_extension's refusal.
         define("load_extension", 1, 2) { |_, _| raise SQLError.new("not authorized") },

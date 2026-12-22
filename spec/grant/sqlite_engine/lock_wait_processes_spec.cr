@@ -1,4 +1,5 @@
 require "spec"
+require "file_utils"
 require "../../../src/grant/drivers/sqlite3/sqlite3/type"
 require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
@@ -72,6 +73,40 @@ module LockWaitProcesses
     end
   end
 
+  # The rounds of checks each engine makes while the files change. Without the
+  # locks nearly every round finds a sound file damaged with a rollback journal,
+  # and one in three with a WAL.
+  ROUNDS_OF_CHECKS = 15
+
+  # Yields the paths of *count* new databases in *journal_mode*, each with 5,000
+  # rows whose text has an index, then removes their files.
+  def self.with_indexed_text(journal_mode : String, count : Int32, & : Array(String) ->) : Nil
+    directory = File.tempname("grant_attached_checks")
+    Dir.mkdir(directory)
+    list_of_paths = Array.new(count) { |number| File.join(directory, "#{number}.db") }
+    list_of_paths.each do |path|
+      code, creator = engine_named(:libsqlite3).open(path)
+      raise "open failed (#{code})" unless code == Engine::OK_CODE
+      code = creator.exec("PRAGMA journal_mode=#{journal_mode}; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, b);
+        WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO t SELECT i, 'text ' || (i * 7919 % 5000), i FROM n")
+      raise "setup failed (#{code}): #{creator.error_message}" unless code == Engine::OK_CODE
+      creator.close
+    end
+    yield list_of_paths
+  ensure
+    FileUtils.rm_rf(directory) if directory
+  end
+
+  # The first line *sql* gives, or its error.
+  def self.first_line(database : Engine::Database, sql : String) : String
+    code, statement = database.prepare(sql)
+    return "#{code} #{database.error_message}" unless code == Engine::OK_CODE
+    code = statement.step
+    code == Engine::ROW_CODE ? statement.column_text(0) : "#{code} #{database.error_message}"
+  ensure
+    statement.try(&.finalize_statement)
+  end
+
   def self.row_count(path : String) : Int64
     code, database = engine_named(:libsqlite3).open(path)
     raise "open failed (#{code})" unless code == Engine::OK_CODE
@@ -125,6 +160,35 @@ describe "Grant::SQLiteEngine lock waits between processes" do
           LockWaitProcesses.row_count(path).should eq succeeded
           # Header bytes 18 and 19 say WAL (fileformat2.html §1.3.5).
           File.open(path, &.read_at(18, 2, &.getb_to_end)).should eq Bytes[2, 2]
+        end
+      end
+    end
+  end
+
+  # The check reads many pages of a file another process writes, so it needs one
+  # state of the whole file: a lock or a snapshot from its first page to its last.
+  {"DELETE", "WAL"}.each do |journal_mode|
+    {1 => ["PRAGMA integrity_check", "PRAGMA file0.integrity_check", "PRAGMA quick_check"], 2 => ["PRAGMA integrity_check", "PRAGMA file1.quick_check"]}.each do |files, list_of_checks|
+      it "finds #{files} attached #{files == 1 ? "file" : "files"} sound while other processes write in #{journal_mode} mode, and lets them write afterward" do
+        LockWaitProcesses::LIST_OF_ENGINES.each do |engine|
+          LockWaitProcesses.with_indexed_text(journal_mode, files) do |list_of_paths|
+            code, database = LockWaitProcesses.engine_named(engine).open(":memory:")
+            code.should eq LockWaitProcesses::Engine::OK_CODE
+            begin
+              database.exec("PRAGMA busy_timeout=10000")
+              list_of_paths.each_with_index { |path, number| database.exec("ATTACH '#{path}' AS file#{number}").should eq LockWaitProcesses::Engine::OK_CODE }
+              list_of_changers = list_of_paths.map { |path| LockWaitProcesses.start_helper("changer", :libsqlite3, path) }
+              list_of_answers = Array.new(LockWaitProcesses::ROUNDS_OF_CHECKS) { list_of_checks.map { |sql| {sql, LockWaitProcesses.first_line(database, sql)} } }.flatten
+              list_of_paths.each { |path| File.touch("#{path}.stop") }
+              LockWaitProcesses.answers_of(list_of_changers).each { |answer| {engine, answer}.should match({engine, /\Arounds [1-9]/}) }
+              {engine, list_of_answers.uniq}.should eq({engine, list_of_checks.map { |sql| {sql, "ok"} }})
+              # The connection is still open: no lock of a check may be left.
+              last_changers = list_of_paths.map { |path| LockWaitProcesses.start_helper("changer", :libsqlite3, path) }
+              LockWaitProcesses.answers_of(last_changers).each { |answer| {engine, answer}.should eq({engine, "rounds 1"}) }
+            ensure
+              database.close
+            end
+          end
         end
       end
     end

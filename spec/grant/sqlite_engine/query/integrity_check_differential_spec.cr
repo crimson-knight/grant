@@ -271,6 +271,50 @@ describe "PRAGMA integrity_check and quick_check against C SQLite 3.51.0 (#384)"
                 "UPDATE t SET a = -3 WHERE id = 2"])
   end
 
+  describe "a CHECK that calls unistr()" do
+    escape = ->(text : String) { "unistr('#{text}')" }
+    table = ->(check : String) { ["CREATE TABLE t(id INTEGER PRIMARY KEY, a CHECK (#{check}))", "PRAGMA ignore_check_constraints = ON", "INSERT INTO t VALUES (1, 'a')"] }
+    IntegrityCheckDifferential.check_connection("finds a sound row sound", table.call("#{escape.call("\\0061")} = a"), [["ok"], ["ok"]])
+    IntegrityCheckDifferential.check_connection("finds a row it refuses", table.call("#{escape.call("\\0062")} = a"), [["CHECK constraint failed in t"]] * 2)
+    IntegrityCheckDifferential.check_connection("fails for an unknown function beside it", ["CREATE TABLE t(a)"] + IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(a CHECK (#{escape.call("a")} = nosuch(a)))"),
+      [["Error: unknown function: nosuch()"]] * 2)
+    IntegrityCheckDifferential.check_connection("gives C's text for every kind of escape", ["CREATE TABLE t(a)"], [
+      ["61|C3BF|C480"], ["ED9FBF|EE8080|EFBFBF"], ["F0908080|F48FBFBF"], ["5C|6162C3A963|"], ["ED9FBF"], [""], ["F4908080"], ["66003030"],
+    ], queries: [
+      "SELECT hex(#{escape.call("\\0061")}), hex(#{escape.call("\\u00fF")}), hex(#{escape.call("\\0100")})",
+      "SELECT hex(#{escape.call("\\uD7FF")}), hex(#{escape.call("\\E000")}), hex(#{escape.call("\\FFFF")})",
+      "SELECT hex(#{escape.call("\\+010000")}), hex(#{escape.call("\\U0010FFFF")})",
+      "SELECT hex(#{escape.call("\\\\")}), hex(#{escape.call("ab\\00e9c")}), hex(#{escape.call("")})",
+      "SELECT hex(#{escape.call("\\+00D7FF")})",
+      "SELECT unistr(NULL)",
+      "SELECT hex(#{escape.call("\\+110000")})",
+      "SELECT hex(unistr(CAST(x'66003030' AS TEXT)))",
+    ])
+    IntegrityCheckDifferential.check_connection("refuses what is no escape", ["CREATE TABLE t(a)"], [["Error: invalid Unicode escape"]] * 7,
+      queries: ["\\", "\\00e", "\\u12G4", "\\+12345", "\\U0010FFF", "\\x41", "a\\ "].map { |text| "SELECT #{escape.call(text)}" })
+  end
+
+  # A number is the most faults to report; anything else names one table.
+  describe "the argument" do
+    faults = ->(count : Int32) { [["NULL value in t.a"] * count] * 2 }
+    damaged = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a)", "CREATE TABLE u(a)", "CREATE VIEW v AS SELECT 1", "INSERT INTO t VALUES (1, NULL), (2, NULL), (3, NULL)", "INSERT INTO u VALUES (1)"] +
+              IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(id INTEGER PRIMARY KEY, a NOT NULL)")
+    ask = ->(argument : String) { ["PRAGMA integrity_check(#{argument})", "PRAGMA quick_check = #{argument}"] }
+    {"1" => 1, "2" => 2, "3" => 3, "4" => 3, "0" => 3, "-1" => 3, "2147483647" => 3, "t" => 3, "T" => 3, "'t'" => 3}.each do |argument, count|
+      IntegrityCheckDifferential.check_connection("#{argument} gives #{count} of 3 faults", damaged, faults.call(count), queries: ask.call(argument))
+    end
+    {"u", "v", "sqlite_schema"}.each do |name|
+      IntegrityCheckDifferential.check_connection("#{name} leaves out the faults of another table", damaged, [["ok"]] * 2, queries: ask.call(name))
+    end
+    {"nosuch", "2147483648", "1.5"}.each do |name|
+      IntegrityCheckDifferential.check_connection("#{name} names no table", damaged, [["Error: no such table: #{name}"]] * 2, queries: ask.call(name))
+    end
+    IntegrityCheckDifferential.check_connection("names a table of the named database, or of the first that has it", damaged,
+      [["ok"], ["NULL value in t.a"] * 3, ["ok"], ["Error: no such table: aux.v"], ["NULL value in w.a"], ["Error: no such table: main.w"]],
+      attached: ["CREATE TABLE t(a)", "INSERT INTO t VALUES (NULL)", "CREATE TABLE u(a)", "CREATE TABLE w(a)", "INSERT INTO w VALUES (NULL)"] + IntegrityCheckDifferential.rewrite("w", "CREATE TABLE w(a NOT NULL)"),
+      queries: ["PRAGMA aux.integrity_check(t)", "PRAGMA integrity_check(t)", "PRAGMA aux.integrity_check(u)", "PRAGMA aux.integrity_check(v)", "PRAGMA integrity_check(w)", "PRAGMA main.integrity_check(w)"])
+  end
+
   describe "pragma_integrity_check read as a table" do
     read = ["SELECT integrity_check FROM pragma_integrity_check", "SELECT count(*) FROM pragma_integrity_check"]
     IntegrityCheckDifferential.check_connection("gives ok for a sound database", ["CREATE TABLE t(a UNIQUE)", "INSERT INTO t VALUES (1)"], [["ok"], ["1"]], queries: read)
