@@ -32,6 +32,17 @@ describe Grant::SQLiteEngine::Query::Session do
       session.lost_parents.empty?.should be_true
     end
 
+    context "at the boundary: the transaction before it was rolled back with a row" do
+      it "starts with none" do
+        session = SessionLostParentsFixture.session
+        session.begin_transaction
+        SessionLostParentsFixture.run(session, new_orphan)
+        session.rollback_transaction
+        session.begin_transaction
+        session.lost_parents.empty?.should be_true
+      end
+    end
+
     context "just past the boundary: a transaction already open" do
       it "refuses and keeps its rows" do
         session = SessionLostParentsFixture.session
@@ -74,6 +85,75 @@ describe Grant::SQLiteEngine::Query::Session do
         SessionLostParentsFixture.run(session, "DELETE FROM s WHERE a = 3")
         session.commit_transaction
         session.in_transaction?.should be_false
+      end
+    end
+  end
+
+  # As in C, a statement no check can abort keeps what it did before a runtime
+  # error, inside a transaction (#490). C stores the orphan it left.
+  describe "#commit_transaction after a DELETE that failed halfway through its cascade" do
+    failed = ->(failing_row : Int32) do
+      session = SessionLostParentsFixture.session
+      ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(id INTEGER PRIMARY KEY, x REFERENCES p(id) ON DELETE CASCADE)", "CREATE TABLE log(id INTEGER PRIMARY KEY)",
+       "CREATE TRIGGER z BEFORE DELETE ON c WHEN old.id = #{failing_row} BEGIN INSERT OR IGNORE INTO log VALUES ('abc'); END",
+       "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1, 1), (2, 1), (3, 2)", "BEGIN"].each { |sql| SessionLostParentsFixture.run(session, sql) }
+      expect_raises(Grant::SQLiteEngine::SQLError, "datatype mismatch") { SessionLostParentsFixture.run(session, "DELETE FROM p") }
+      session
+    end
+
+    it "refuses while a child is left without its parent, and commits once it is deleted" do
+      session = failed.call(2)
+      expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
+      SessionLostParentsFixture.run(session, "DROP TRIGGER z")
+      SessionLostParentsFixture.run(session, "DELETE FROM c WHERE id = 2")
+      session.commit_transaction
+      session.in_transaction?.should be_false
+    end
+
+    context "just past the boundary: the next statement leaves no row" do
+      it "is not refused for the rows of the failed one" do
+        session = failed.call(2)
+        SessionLostParentsFixture.run(session, "INSERT INTO p VALUES (7)")
+        session.lost_parents.empty?.should be_false
+      end
+    end
+  end
+
+  describe "#savepoint" do
+    it "remembers the rows it opened with" do
+      session = SessionLostParentsFixture.session
+      session.begin_transaction
+      SessionLostParentsFixture.run(session, new_orphan)
+      session.savepoint("s")
+      SessionLostParentsFixture.run(session, "INSERT INTO s VALUES (4, 98)")
+      session.rollback_to("s")
+      session.lost_parents.size.should eq(1)
+    end
+
+    context "at the boundary: one inside another" do
+      it "keeps the rows of each" do
+        session = SessionLostParentsFixture.session
+        session.begin_transaction
+        {"INSERT INTO s VALUES (3, 99)", "INSERT INTO s VALUES (4, 98)", "INSERT INTO s VALUES (5, 97)"}.each_with_index do |sql, position|
+          session.savepoint("s#{position}")
+          SessionLostParentsFixture.run(session, sql)
+        end
+        session.rollback_to("s2")
+        session.lost_parents.size.should eq(2)
+        session.rollback_to("s1")
+        session.lost_parents.size.should eq(1)
+      end
+    end
+
+    context "just past the boundary: it is released" do
+      it "keeps the later rows, and cannot be gone back to" do
+        session = SessionLostParentsFixture.session
+        session.begin_transaction
+        session.savepoint("s")
+        SessionLostParentsFixture.run(session, new_orphan)
+        session.release("s")
+        session.lost_parents.size.should eq(1)
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such savepoint: s") { session.rollback_to("s") }
       end
     end
   end
@@ -144,6 +224,104 @@ describe Grant::SQLiteEngine::Query::Session do
         session.lost_parents.empty?.should be_true
         session.changes.should eq(0)
         session.total_changes.should eq(total)
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::WriteRun do
+  # Rows 1 and 2 of s are old orphans, and row 9 is a parent.
+  judge = ->(rowid : Int64, sql : String) do
+    session = SessionLostParentsFixture.session
+    SessionLostParentsFixture.run(session, "INSERT INTO s VALUES (9, NULL)")
+    SessionLostParentsFixture.run(session, sql)
+    table = session.write_table("s") || raise "no table s"
+    run = Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)
+    run.lost_parents.add(table, table.list_of_foreign_keys.first, rowid)
+    run
+  end
+
+  describe "#leaves_an_orphan?" do
+    it "finds a remembered row without a parent" do
+      judge.call(1_i64, "PRAGMA user_version").leaves_an_orphan?.should be_true
+    end
+
+    context "at the boundary: its parent came" do
+      it "finds none, though another old orphan is stored" do
+        judge.call(1_i64, "UPDATE s SET x = 9 WHERE a = 1").leaves_an_orphan?.should be_false
+      end
+    end
+
+    context "just past the boundary: no row is remembered" do
+      it "finds none" do
+        run = Grant::SQLiteEngine::Query::WriteRun.new(SessionLostParentsFixture.session, [] of Grant::SQLiteEngine::Value)
+        run.leaves_an_orphan?.should_not be_true
+      end
+    end
+  end
+
+  describe "#holds_an_orphan?" do
+    it "finds a row that no parent repairs any more, though its parent is there" do
+      run = judge.call(1_i64, "UPDATE s SET x = 9 WHERE a = 1")
+      table = run.table("s")
+      run.lost_parents.leave_unrepaired(table, table.list_of_foreign_keys.first)
+      run.holds_an_orphan?(run.lost_parents).should be_true
+    end
+
+    context "at the boundary: the rows alone decide" do
+      it "finds its parent" do
+        run = judge.call(1_i64, "UPDATE s SET x = 9 WHERE a = 1")
+        table = run.table("s")
+        run.lost_parents.leave_unrepaired(table, table.list_of_foreign_keys.first)
+        run.holds_an_orphan?(run.lost_parents, compares_rows: true).should be_false
+      end
+    end
+
+    context "just past the boundary: the row is gone, or its reference is NULL" do
+      it "finds none" do
+        {"DELETE FROM s WHERE a = 1", "UPDATE s SET x = NULL WHERE a = 1"}.each do |sql|
+          run = judge.call(1_i64, sql)
+          run.holds_an_orphan?(run.lost_parents).should_not be_true
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::SchemaAlteration do
+  describe "#perform" do
+    # A row of t waits for a parent in p under the second of two keys.
+    waiting = -> do
+      session = SessionLostParentsFixture.session
+      ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, x REFERENCES p(id), y REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+       "BEGIN", "INSERT INTO t VALUES (1, NULL, 5)"].each { |sql| SessionLostParentsFixture.run(session, sql) }
+      session
+    end
+
+    it "takes the waiting rows along when the table is renamed" do
+      session = waiting.call
+      SessionLostParentsFixture.run(session, "ALTER TABLE t RENAME TO u")
+      table = session.write_table("u") || raise "no table u"
+      session.lost_parents.includes?(table, table.list_of_foreign_keys[1], 1_i64).should be_true
+    end
+
+    context "at the boundary: DROP COLUMN takes out the key before theirs" do
+      it "moves them to the key's new place" do
+        session = waiting.call
+        SessionLostParentsFixture.run(session, "ALTER TABLE t DROP COLUMN x")
+        table = session.write_table("t") || raise "no table t"
+        session.lost_parents.includes?(table, table.list_of_foreign_keys[0], 1_i64).should be_true
+      end
+    end
+
+    context "just past the boundary: the statement is refused" do
+      it "leaves them where they are" do
+        session = waiting.call
+        expect_raises(Grant::SQLiteEngine::SQLError, "there is already another table or index with this name: p") do
+          SessionLostParentsFixture.run(session, "ALTER TABLE t RENAME TO p")
+        end
+        table = session.write_table("t") || raise "no table t"
+        session.lost_parents.includes?(table, table.list_of_foreign_keys[1], 1_i64).should be_true
       end
     end
   end

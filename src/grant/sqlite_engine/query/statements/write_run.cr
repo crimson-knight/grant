@@ -1659,7 +1659,8 @@ module Grant::SQLiteEngine::Query
     private getter(list_of_keys : Array(Array(Value))) do
       keys = [] of Array(Value)
       @run.cursor_rows(@parent) do |_, row|
-        keys << @list_of_parent_positions.map { |position| row[position].as(Value) } unless @list_of_parent_positions.any? { |position| row[position].nil? }
+        next if @list_of_parent_positions.any? { |position| row[position].nil? }
+        keys << Array(Value).new(@list_of_parent_positions.size) { |offset| row[@list_of_parent_positions[offset]] }
       end
       keys.sort! { |left, right| compare(left, right) }
     end
