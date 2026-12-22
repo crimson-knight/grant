@@ -139,6 +139,13 @@ module Grant::SQLiteEngine::Query
   # conflict policy (getRowTrigger's list).
   class TriggerProgramCache
     @programs = {} of {TriggerDefinition, ConflictAction} => TriggerProgram
+    # Why programs did not compile, for a cache that asks after many of them
+    # (*remembers_failures*). Such a cache lives as long as one analysis, so a
+    # table created later is never missed.
+    @failures = {} of {TriggerDefinition, ConflictAction} => Exception
+
+    def initialize(@remembers_failures : Bool = false)
+    end
 
     # Compiles, or finds, the programs of the triggers in *list* that
     # *event* fires, as a write plan does while it compiles: a body error
@@ -158,12 +165,22 @@ module Grant::SQLiteEngine::Query
     # stay its own.
     def program_for(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
       key = {trigger, override}
+      @failures[key]?.try { |error| raise error }
       if existing = @programs[key]?
         return existing unless existing.running?
         # A list of its own, where the copy's body finds the copy.
         return TriggerProgramCache.new.program_for(session, trigger, target, override)
       end
       compile(session, trigger, target, override)
+    end
+
+    # Whether the program of *trigger* compiles: one that names a table or
+    # column the schema no longer has does not.
+    def compiles?(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : Bool
+      program_for(session, trigger, target, override)
+      true
+    rescue SQLError | UnsupportedSQL
+      false
     end
 
     private def compile(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
@@ -175,6 +192,11 @@ module Grant::SQLiteEngine::Query
       session.trigger_compilation = self
       begin
         program.compile(session, override)
+      rescue error
+        # Half a program must not run for a later row.
+        @programs.delete({trigger, override})
+        @failures[{trigger, override}] = error if @remembers_failures
+        raise error
       ensure
         session.trigger_compilation = saved
       end
@@ -294,10 +316,8 @@ module Grant::SQLiteEngine::Query
           value = condition.evaluate(NO_PARAMETERS).try(&.[0]?)
           return unless ValueSemantics.truth(value) == true
         end
-        @list_of_steps.each_with_index do |step, index|
-          run.with_check_site(WriteRun.trigger_site(@trigger, @override, index.to_u32)) do
-            step.write_rows(run, NO_PARAMETERS)
-          end
+        @list_of_steps.each do |step|
+          step.write_rows(run, NO_PARAMETERS)
           run.finish_trigger_step unless step.is_a?(SelectStepPlan)
         end
       ensure

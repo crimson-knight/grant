@@ -31,7 +31,7 @@ scan:
 
 # History stays as written: whole files, and a version right after one of
 # these words.
-history_files: [docs/parity/*.md]
+history_files: [docs/parity/*.md, docs/migration/check-and-repair-sqlite-files.md]
 history_words: [since, before, until, added in, changed in, fixed in, new in]
 
 # Sentences, as {path, text}, whose numbers stay as written: another
@@ -43,9 +43,9 @@ history_words: [since, before, until, added in, changed in, fixed in, new in]
 # if they differ. They move to a `pins` key once Mica's script has one
 # (amberframework/mica#82).
 allowed_text:
-  - {path: docs/quick_start.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/readme.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/monorepo_cross_device.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/getting-started/installation.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/getting-started/quick-start.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/advanced/data-management/migrations.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
+  - {path: docs/quick_start.md, text: "commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1"}
+  - {path: docs/readme.md, text: "commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1"}
+  - {path: docs/monorepo_cross_device.md, text: "commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1"}
+  - {path: docs/getting-started/installation.md, text: "commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1"}
+  - {path: docs/getting-started/quick-start.md, text: "commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1"}
+  - {path: docs/advanced/data-management/migrations.md, text: "commit: e21c0f83aceda9734ce3b99479f42d94ca881454 # v0.32.1"}

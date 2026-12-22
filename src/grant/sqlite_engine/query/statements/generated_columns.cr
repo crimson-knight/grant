@@ -78,11 +78,13 @@ module Grant::SQLiteEngine::Query
 
     @changed_with_generated : Hash(Array(Int32), Array(Int32))? = nil
 
-    # The order NOT NULL is checked in: the ordinary columns, then the
-    # generated ones (sqlite3GenerateConstraintChecks leaves them to its
-    # second pass).
-    getter list_of_columns_in_not_null_order : Array(ColumnRule) do
-      has_generated_columns? ? @list_of_columns.reject(&.generated?) + @list_of_columns.select(&.generated?) : @list_of_columns
+    # sqlite3ExprReferencesUpdatedColumn: whether *expression* reads a column
+    # or the rowid an UPDATE of *changes* changes.
+    def reads_a_changed_column?(session : Session, expression : SQL::Expression, changes : UpdateChanges) : Bool
+      compiler = Compiler.new(session)
+      read = compiler.columns_read_by(@table_info, expression)
+      changes.list_of_changed.any? { |position| read.includes?(position) } ||
+        (changes.changes_rowid? && reads_rowid?(compiler, expression))
     end
 
     def has_virtual_columns? : Bool

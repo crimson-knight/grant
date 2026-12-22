@@ -2,11 +2,401 @@
 
 ## Unreleased
 
+## 0.32.2 (2026-12-22)
+
+This release fixes faults in Grant's own SQLite engine that could lose rows, store duplicate rows
+or store wrong values. **If your app uses SQLite through Grant's engine, upgrade now, and check your
+database files before the app starts again.** In this text, "C" is the original SQLite library, which
+is written in C.
+
+**Who is affected:** apps that `require "grant/adapter/sqlite/grant_engine"`. New SQLite apps made
+by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite library
+(`require "grant/adapter/sqlite"`), PostgreSQL or MySQL are not affected.
+
+### What to do
+
+1. **Stop the app and copy each database file**, with any `-wal` and `-journal` file beside it. Copy
+   the files into an empty folder and keep their names, because `app.db-wal` belongs to `app.db` by its
+   name. Without its `-wal` file, a copy can lack your latest rows and still pass every check. Keep
+   the original, and do every later step on the copy in that folder.
+2. Move to Grant 0.32.2: pin it, run `minecart update grant` and build the app, but do not start it.
+3. Check the copy with the `sqlite3` program. Here the folder is `check`:
+
+   ```sh
+   sqlite3 check/app.db "PRAGMA integrity_check(1000000); PRAGMA foreign_key_check;"
+   ```
+
+   Keep the number: without it the check stops after 100 lines and can leave out the one that matters.
+   Use that program, because Grant's own `PRAGMA integrity_check` misses some of this damage until
+   the next release (#384). A clean check does not prove that no row was lost.
+4. If the check printed anything but `ok`, use the tested repair steps in
+   [Check and repair a SQLite file](docs/migration/check-and-repair-sqlite-files.md). The
+   [release notes](https://github.com/crimson-knight/grant/releases/tag/v0.32.2) have them too. Do that
+   before you run `REINDEX`, which can erase the last trace of a lost row.
+   - A line such as `settings|20|teams|0` counts too, even below an `ok`: row 20 of `settings` has no
+     parent in `teams`. Repair every such row before the app starts (section 6), because a new one can
+     hide behind it (#491). If you repair with foreign keys on, do it by itself, not in a transaction
+     that also stores other rows.
+5. Look for an index written as `ON users('email')`, with the column in single quotes. It needs
+   `REINDEX` before the app starts on the new version. Grant's `add_index :users, :email` never
+   writes one; your own SQL can.
+   - Until you do, 0.32.2 can miss rows when it searches through that index, without an error. In our
+     test on a file from 0.32.1, a SELECT and an UPDATE by email found no row, a list sorted by email
+     showed the word `email` in every row, and a DELETE failed with "database disk image is
+     malformed".
+   - Run `REINDEX` with 0.32.2 or the `sqlite3` program. In 0.27.0 through 0.32.1 it does nothing and
+     gives no error.
+   - An old index on a column that does not exist, such as `ON users('zz')`, needs `DROP INDEX`. Until
+     then `REINDEX` and every write to that table fail with "no such column: zz".
+6. For each file: move the original away together with its old `-wal`, `-shm` and `-journal` files, put the
+   checked copy in its place, with any `-wal` file beside it, and start the app. An old `-wal` file
+   left there would be read into the new file.
+
+**An exception to step 3:** for an index made by `add_index :users, "email COLLATE NOCASE"`, the
+`sqlite3` program reports errors such as `row 1 missing from index idx_email`. Your rows are not
+damaged. Do not run the `sqlite3` program's `REINDEX` on such a file while Grant uses it: a DELETE
+in Grant can then fail with "database disk image is malformed". The next release settles this
+(#455).
+
+### Lost or duplicated rows
+
+Check every file that Grant's engine wrote with 0.27.0, its first release, through 0.32.1.
+
+- **Lost rows (#351), in 0.27.0 through 0.32.1:** a DELETE inside a transaction that failed with
+  `datatype mismatch`, because a child table has an `ON DELETE SET NULL` key on its
+  `INTEGER PRIMARY KEY`, still deleted the parent row, and COMMIT kept the loss.
+- **Duplicate or overwritten rows (#352), in 0.27.0 through 0.32.1:** `INSERT OR REPLACE` or
+  `UPDATE OR REPLACE` stored two rows with one key, or wrote over another row, when a delete trigger
+  or foreign key action set off by the replaced row wrote to the same table.
+
+### Wrong values
+
+- **Index on a quoted column (#428), in 0.27.0 through 0.32.1:** `CREATE INDEX i ON users('email')`
+  indexed the word `email` instead of the column. With a UNIQUE index, `INSERT OR REPLACE` deleted an
+  unrelated row and `INSERT OR IGNORE` dropped the new one.
+- **Upserts that read the new key (#390), in 0.27.0 through 0.32.1:** `DO UPDATE SET b = excluded.id`
+  stored the existing row's key. Rows stored that way keep the wrong value, and no check finds them,
+  so compare them with their source. This covers `excluded.<key>` and `excluded.rowid`.
+- **Subqueries in a write (#392):** an upsert, or an UPDATE of a table with a trigger or a foreign
+  key action, could miss rows its own statement had just written, and store a wrong value.
+- **Upserts with several ON CONFLICT clauses (#444):** the wrong clause could run.
+- **Recursive queries (#402):** a recursive CTE that reads the row around it reused the first row's
+  result for every row.
+- **Aggregates in a SET list (#411):** `SET b = (SELECT sum(t.a) FROM u)` stored one wrong value. It is
+  now refused, as in C SQLite.
+
+### Fixed as well
+
+- **Rows without a parent (#421, #422), in 0.32.1:** with `foreign_keys` on, a REPLACE, also one
+  declared in the table as `ON CONFLICT REPLACE`, could store a row whose parent does not exist. It is
+  now refused. The check in step 3 lists such rows that are already in your file, and the repair steps
+  show how to keep them.
+- **Foreign keys:** #375 (`RAISE(IGNORE)` in a child's trigger ended the whole action), #383 (a DELETE
+  whose trigger rewrites the row passed the check), #381 (a statement that ended with FAIL could
+  commit violations), and #155, #253, #255, #259, #260, #264 to #268, #273, #274, #275 and #350.
+- **Queries:** #412 (a subquery's ORDER BY, GROUP BY and LIMIT accepted the outer query's columns)
+  and #425 (EXISTS with an aggregate in its ORDER BY was refused). `printf()` and `format()` work
+  now (#235).
+- **A SELECT read row by row** while its own connection writes to the table goes on as in C. A query
+  that sorts or groups first still returns the rows from before the write (#374).
+- **File layout:** #159, #160, #166, #220, #225, #226, #227, #228, #250 and #254 give the same bytes
+  as C SQLite, and `REINDEX` rebuilds indexes; in 0.32.1 and earlier it did nothing.
+- **Our own tests:** #354 and #377.
+
+### Before you upgrade
+
+These can change what a working app does:
+
+- A REPLACE whose trigger or foreign key action puts a conflicting row back now fails with
+  `UNIQUE constraint failed`, where it used to store the duplicate.
+- `excluded.name = 'abc'` in an upsert no longer uses the column's NOCASE collation, as in C.
+- More statements that break a foreign key are refused with `FOREIGN KEY constraint failed`. Most of
+  them C refuses too; "Differences from C SQLite" below names examples of the others. A foreign key
+  without a matching parent key fails when the statement is prepared.
+- A statement waits for a lock for one `busy_timeout` per step, where it could wait about three (#216).
+- DROP TABLE and DROP INDEX are refused with "database table is locked" while the same connection
+  still has a SELECT open. Read or close the result set first.
+- `PRAGMA query_only`, `max_page_count`, `secure_delete` and `case_sensitive_like` now take effect.
+- On macOS the engine starts with upstream SQLite's defaults, not Apple's: a smaller page cache, and
+  no `F_FULLFSYNC` at checkpoints. `PRAGMA checkpoint_fullfsync = ON` turns that sync on.
+- For every database: `in_chunks(of:)` no longer takes an `Int64`; pass a `UInt32` or an `Int32`.
+  A join you asked for yourself now stays after `unscope(:eager_load)`, so such a query can return
+  an owner more than once; add `distinct` to keep one (#236).
+- Inside a transaction, a plain INSERT, a DELETE and an UPDATE of a UNIQUE column take about 13 to
+  16% longer than in 0.32.1, less than half a millionth of a second per row (#472). An `INSERT OR
+  REPLACE` into a table that refers to itself with `ON DELETE SET NULL` takes about 30% longer, 0.6
+  millionths, mostly because Grant now looks up the parent. Replacing rows of a table that another
+  table refers to takes about 36% longer, 1.6 millionths, because Grant now checks the keys again
+  (#352). An UPDATE of a plain column is about 31% faster and an upsert about 47%. An INSERT with
+  its own COMMIT takes as long as before.
+- An `UPDATE OR REPLACE` that sets a referenced key of a row without a parent, or sets that row's
+  own foreign key to a value without a parent, in a table that refers to itself with `ON DELETE SET
+  NULL`, is now refused, as the plain UPDATE already was (#382).
+- A REAL column that refers to a TEXT column now looks for the parent `'5.0'` when it holds 5, as C does
+  (#503). 0.32.1 looked for `'5'` and stored such a row, although it has no parent; it is now refused.
+  The check in step 3 lists the rows that are already in your file. Give both columns the same type.
+  That also avoids `ON DELETE` and `ON UPDATE` actions between such columns, which can still differ from
+  C (#413).
+
+### Known bugs, with a way around each
+
+They are in this release and planned for a later one.
+
+- **Nested JSON from a subquery is stored as quoted text (#447).** Where the value is always JSON,
+  wrap it in `json(...)`:
+  `json_set(doc, '$.tags', json((SELECT json_group_array(name) FROM tags)))`.
+- **`rename_column` can break a view or change what it reads (#448).** It also renames another table's
+  column of the same name, or the table itself: `SELECT status FROM status` becomes
+  `SELECT state FROM state`. After the rename, drop and recreate each view that names the table whose
+  column you renamed.
+- **`rename_column` also renames text in single quotes that equals the old column name, without an
+  error (#450).** In a table with a column `email` and `CHECK(channel IN ('email', 'sms'))`,
+  `rename_column(:t, :email, :mail)` turns the CHECK into `channel IN ("mail", 'sms')`, which refuses
+  `'email'`. The same happens in defaults in parentheses, generated columns, views, and partial and
+  expression indexes. With the name in a default in parentheses, inserts into the table fail after the
+  rename. This is in 0.27.0 through this release. Before a rename, look for the column's name in single
+  quotes, here `email`:
+
+  ```sql
+  SELECT name, sql FROM sqlite_schema WHERE sql LIKE '%''email''%';
+  ```
+
+  If the SQL of the table, or of a view or an index that uses it, shows the name that way, postpone
+  the rename until the next release.
+- **Dropping a column that another column's CHECK uses**
+  ([#473](https://github.com/crimson-knight/grant/issues/473)). This is in 0.32.1 and this release. With
+  `b INT CHECK(b > a)`, Grant's own SQLite engine lets you drop `a`: with
+  `ALTER TABLE t DROP COLUMN a`, or with `remove_column` while the table is empty. After that, INSERTs
+  into the table and UPDATEs of its rows fail with `no such column: a`, and the `sqlite3` program cannot
+  open the file. The other rows and tables are still there. To get the table working again, add the
+  column back in Grant with `add_column :t, :a, :integer`. The values that were in `a` are gone unless
+  you have a backup. Before you drop a column, look for its name in the CHECKs of the table's other
+  columns.
+- **`remove_column` on SQLite also drops a CHECK or an index that holds the column's name only as text**
+  ([#475](https://github.com/crimson-knight/grant/issues/475)). This is on both SQLite adapters, and
+  there is no error. In a table with `CONSTRAINT ck CHECK(channel IN ('email', 'sms'))`,
+  `remove_column :t, :email` drops that CHECK, and the table then accepts any `channel`. An index such
+  as `ON t(channel) WHERE channel <> 'email'` goes too. A CHECK written on a column itself stays. To
+  notice it, run this before and after the migration, and compare:
+
+  ```sql
+  SELECT name, sql FROM sqlite_schema WHERE tbl_name = 't';
+  ```
+
+  To put the rules back, first find the rows that were stored without the CHECK, and correct them:
+  `SELECT * FROM t WHERE NOT (channel IN ('email', 'sms'));`. Then add the CHECK in a migration with
+  `add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"`, and run the index's old SQL
+  again with `execute`.
+- **`rename_table` leaves the old name in a constraint, partial index or trigger that names its table
+  (#430).** C SQLite then cannot open the file. After `check_constraint("orders.a < orders.b")` or
+  `where: "orders.b > 0"`, inserts into the renamed table fail as well. A trigger made with `execute`
+  as `ON main.orders` goes on working in Grant. Before the rename, leave the name out: `a < b`,
+  `b > 0`, `ON orders`.
+- **An UPDATE that reads rows it has just changed can store other values than C (#379).** This is a SET
+  list with a subquery over the same table, or an `UPDATE OR REPLACE` that moves keys. Run one
+  UPDATE per row, in key order.
+- **An index on `"email COLLATE NOCASE"` sorts by case (#455).** For a new index, run your own SQL
+  with `execute`: `CREATE UNIQUE INDEX idx_email ON users("email" COLLATE NOCASE)`. Leave an
+  existing index as it is. A schema dump and `rename_index` drop the COLLATE of the new one without
+  an error (#457), so run your SQL again after either.
+- **If another program made your database with UTF-16 text, open it with Grant only through the adapter
+  on the C library** (`require "grant/adapter/sqlite"`), or after moving the data into a UTF-8 file
+  ([#469](https://github.com/crimson-knight/grant/issues/469)). On Grant's own engine, in 0.32.1 and
+  this release, searches and writes that look rows up by text can miss rows or pick the wrong ones,
+  without an error, and an index on an expression over binary data can be damaged. Files that Grant
+  creates are always UTF-8. To check, run `PRAGMA encoding` in the `sqlite3` program, because Grant's
+  own PRAGMA always answers UTF-8:
+
+  ```sh
+  sqlite3 check/app.db "PRAGMA encoding;"
+  ```
+
+  `UTF-16le` and `UTF-16be` are the affected ones. If you move the data, compare every row: the
+  `sqlite3` program's `.dump` leaves out `PRAGMA user_version`, and changed the number `1e300` in our
+  test.
+- **If your file already holds rows without their parent, 0.32.2 can accept a change that leaves another
+  one, in some cases where 0.32.1 refused (#491).** This can happen when a statement or transaction
+  repairs or deletes such a row, or gives it a parent. C does the same. 0.32.2 can also refuse a COMMIT
+  that is right, as C does, when the transaction adds a second row with the same missing parent and then
+  that parent; 0.32.1 accepted that. So repair such rows before the app starts. The check in step 3
+  lists them.
+- **Turn `foreign_keys` off when you rebuild a table with your own SQL.** That means: create a new
+  table, copy the rows, DROP the old table, rename. With the keys on, the DROP also acts on every row
+  that refers to the table: `ON DELETE SET NULL` sets those references to NULL and `ON DELETE CASCADE`
+  deletes those rows, without an error. The copied rows are included if the table refers to itself. C
+  SQLite does the same, but refuses the COMMIT in some of these cases where Grant accepts it (#497).
+  0.32.2 refuses the COMMIT of some rebuilds that 0.32.1 accepted, as C does: in some of them 0.32.1 had
+  set references to NULL, in others the rows were right. Run `PRAGMA foreign_keys = OFF` before `BEGIN`,
+  because inside a transaction it does nothing, and turn it on again after `COMMIT`. The DROP also
+  removes the table's indexes and triggers, so create them again. When Grant rebuilds a table itself, as
+  for `change_column` or `remove_column`, it turns the keys off for you. A Grant migration also does it
+  for your SQL and for `drop_table`, unless it runs without a transaction (`disable_ddl_transaction!` or
+  `-- +micrate NoTransaction`): there, write the two PRAGMA lines yourself.
+- **On SQLite, `change_column`, `remove_column`, `change_column_default`, `add_foreign_key` and other
+  changes for which Grant rebuilds the table leave the table's triggers out, without an error (#500).**
+  0.32.1 does the same, on both SQLite engines. If the table has triggers, list them before the change
+  with `SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'posts'`, and create them
+  again after it, for example with `execute` in the same migration.
+- **An attached database file (`ATTACH`) that another connection changes can give old rows (#498) or
+  take a wrong write (#489), without an error.** 0.32.1 does the same. After another connection has
+  written to the file, a SELECT on it can return the old rows. After another connection has changed the
+  file's tables or indexes, a statement you have run before can write to another table, delete its rows,
+  or damage an index. The main database file is not affected. So open such a file in a connection of its
+  own instead of attaching it. If you must attach it, put every read and write of it in a transaction
+  that starts with `BEGIN IMMEDIATE`; a plain `BEGIN` is not enough. Do not rely on `DETACH` and a new
+  `ATTACH`: a SELECT you have run before can then fail with `Bad file descriptor` (#505).
+
+### Differences from C SQLite
+
+- In a few rare cases Grant differs on purpose, mostly to keep a row that C loses. They are listed
+  in #382.
+- With `foreign_keys` on, Grant refuses some statements and COMMITs that C accepts and that would
+  leave a row without its parent: an `INSERT OR REPLACE` or `UPDATE OR REPLACE` under an
+  `ON DELETE SET NULL` key, and a COMMIT after `PRAGMA defer_foreign_keys = OFF`. Where C refuses a
+  row that is its own parent through its column's type or collation, such as `'5'` under 5, Grant
+  accepts it. #382 has a script for each. #490 and #491 list cases that both
+  still accept; 0.32.1 refused some of those in #491.
+- A few rare subqueries that aggregate over the row being written are refused with "misuse of
+  aggregate" where C answers. Nothing is stored. #459 has an example under "Known differences".
+
+Dependencies and the minimum Crystal version are unchanged.
+
+### Every change
+
+- #421, #422: With `foreign_keys` on, an `INSERT OR REPLACE` or `UPDATE OR
+  REPLACE` no longer stores a row without its parent. Grant's SQLite engine now
+  looks up the parent of every row it writes. After `PRAGMA defer_foreign_keys =
+  OFF`, a COMMIT is refused only when a row has no parent, so a table rebuild
+  with `RENAME TO` commits when every row has one; 0.32.1 refused it. #414, #471
+  and the row without a parent in #488 were found and fixed before this release.
+  For the script of #488, 0.32.1 reported "database disk image is malformed" on a
+  sound file; it now succeeds.
+
+- #502: In a `WITHOUT ROWID` table, a row that is its own parent through a REAL
+  key with a whole number can now be deleted; 0.32.1 refused it.
+
+- #503: A REAL column that refers to a TEXT column now looks up the whole number
+  5 as `'5.0'`, as C does. 0.32.1 looked up `'5'`, so it could store a row
+  without a parent and refuse a valid one.
+
+- #411: Grant's SQLite engine now refuses an aggregate of the write itself in
+  the SET list of an UPDATE or an upsert and in RETURNING, with C SQLite
+  3.51.0's "misuse of aggregate" errors. Previously `UPDATE t SET b = (SELECT
+  sum(t.a) FROM u)` stored one sum in one row, left the other rows alone and
+  reported success. UPDATE ... FROM keeps its aggregates, as in C. An
+  aggregate over the row in a RETURNING subquery now counts the subquery's
+  rows.
+  Where C folds a view or a FROM subquery into an aggregate subquery, as in
+  `(SELECT count(t.a) FROM v GROUP BY s)`, it computes the aggregate there,
+  and Grant now does so for every row.
+  A result column of a folded subquery that holds such an aggregate is
+  refused only when something reads it.
+
+- #425: Grant's SQLite engine no longer computes what an EXISTS selects or
+  orders by, as in C SQLite 3.51.0; the names there are still checked. An
+  aggregate over an outer row, an overflow or an unknown collation there no
+  longer fails the statement.
+
+- #412: Grant's SQLite engine now refuses a column of the outer query in a
+  subquery's ORDER BY, GROUP BY, LIMIT or OFFSET with "no such column", as C
+  SQLite 3.51.0 does. Such SQL never worked on the C library driver.
+
+- #402: on Grant's SQLite engine, a recursive CTE that reads a row of the query
+  around it is now computed for each such row. Previously the first row's
+  result was reused for every row, with no error: a SELECT returned wrong
+  values, UPDATE and upserts stored them, and DELETE kept rows it should remove.
+
+- #390: on Grant's SQLite engine, `excluded` in an upsert's DO UPDATE now
+  holds the whole row that was refused, as in C SQLite 3.51.0. Previously
+  `excluded.<key>`, `excluded.rowid`, `excluded._rowid_` and `excluded.oid`
+  read the existing row's key, so `SET b = excluded.id` stored a wrong value
+  and `SET id = excluded.id` did nothing, with no error. As in C, a value read
+  through `excluded` now compares without its column's affinity or collation
+  (`excluded.name = 'abc'` ignores a NOCASE column), and after a conflict on
+  the rowid it is the value as given, before the column's affinity. An
+  unqualified `rowid` in DO UPDATE names the existing row instead of failing
+  as ambiguous. An aggregate over `excluded` belongs to the subquery it is
+  written in, so `(SELECT sum(excluded.n) FROM u)` adds once per row of `u`
+  instead of once. Three results differ from C on purpose (#382): `excluded.x`
+  keeps its own type after a comparison with a TEXT or REAL column, where C
+  can convert it for the rest of the statement; a REAL column gives a real
+  beside a VIRTUAL column, where C can give an integer; and an omitted column's
+  DEFAULT reads the same in every row. Upgrade note: rows an earlier version upserted with one of
+  these reads can hold the wrong value; `excluded.id` written there equals the
+  row's own key at that time.
+
+- #352: Grant's SQLite engine now checks a row's constraints in the order of
+  C SQLite 3.51.0's sqlite3GenerateConstraintChecks. When REPLACE deletes a
+  row and DELETE triggers or foreign key actions can run, the rowid and
+  every key that resolved to REPLACE are checked again, and a key one of
+  them put back fails the statement with C's `UNIQUE constraint failed`.
+  Previously, `INSERT OR REPLACE`, `UPDATE OR REPLACE` and ON CONFLICT
+  REPLACE tables could store two rows with one key. As in C, a trigger or
+  action that writes the table while `UPDATE OR REPLACE` deletes a
+  conflicting row found by an index fails with `constraint failed`.
+  RAISE(IGNORE) in a trigger of that delete no longer loses the new row.
+  Index expressions and partial index conditions are now computed among
+  these checks as in C, so one that fails (such as `json_extract` of text
+  that is no JSON) no longer lets `INSERT OR REPLACE` or `UPDATE OR REPLACE`
+  in a transaction lose the row it was replacing. In the rare shapes listed
+  in #382 the engine differs from C on purpose: an UPDATE's own key always
+  passes, any other row's key is always refused, and a statement that fails
+  keeps the rows it would have replaced, as does an INSERT that another
+  key's ON CONFLICT IGNORE skips.
+
+- #375: RAISE(IGNORE) in a trigger that a foreign key action fires now ends
+  only that child row's work, as in C SQLite. Previously it ended the whole
+  action: the other children and child tables kept their old key, and a
+  valid DELETE or REPLACE failed with `FOREIGN KEY constraint failed` or
+  reported no changes.
+
+- #444: an upsert with several ON CONFLICT clauses now runs the clause C
+  SQLite runs when the new row conflicts with more than one key: an
+  `INTEGER PRIMARY KEY` is checked in its clause's place. Previously a later
+  clause could run instead, and the row was updated with that clause's
+  values.
+
+- #383: a DELETE whose BEFORE DELETE trigger rewrites the row now checks
+  foreign keys, and runs their actions, with the row as it was before the
+  trigger, as C does. Previously a violation the trigger added could be
+  counted out again, and the DELETE passed where C reports
+  `FOREIGN KEY constraint failed`.
+
+- #351: Grant's SQLite engine now gives a write statement a statement
+  journal by C SQLite 3.51.0's rule, read over every trigger and
+  foreign key action the statement runs. Before, `ON DELETE SET NULL` on an
+  `INTEGER PRIMARY KEY` child failed with `datatype mismatch` as in C, but
+  the parent rows the statement had already deleted stayed deleted inside
+  an open transaction, and COMMIT made the loss permanent. The other way
+  round, a statement whose triggers cannot abort (`OR IGNORE`, `OR FAIL`)
+  now keeps the rows it wrote before such a failure, as C does. A DELETE
+  counts the functions of the virtual columns C loads into the OLD row for
+  its triggers, foreign keys and RETURNING. A statement whose trigger names
+  a dropped table, which fails when that trigger fires, now leaves none of
+  its rows behind either.
+
 - #392: On Grant's SQLite engine, a subquery that finds rows through an
   index now sees what its own statement wrote before. Before, an upsert, or
   an UPDATE of a table with a trigger or a foreign key action, could miss
   rows, store a wrong value and report success, and a subquery in RETURNING
   could give back wrong values.
+
+- #428: Grant's SQLite engine reads `CREATE INDEX i ON users('email')`, a
+  column in single quotes, as an index on the column `email`, as C SQLite
+  does. Before, every entry held the word `email`: a UNIQUE index refused
+  every row after the first, or let duplicates into a file C made, and a
+  DELETE from such a file failed with "database disk image is malformed".
+  `ON users('zz')` with no such column made a file C cannot open; it is now
+  refused with "no such column: zz". Upgrade note: run `REINDEX` on an index
+  that Grant 0.27.0 through 0.32.1 wrote with a column in single quotes
+  before the app uses the new version. Run it with 0.32.2 or the `sqlite3`
+  program: in 0.27.0 through 0.32.1 REINDEX does nothing and gives no error.
+  An old index on a column that does not exist, such as `ON users('zz')`,
+  needs `DROP INDEX`: until then REINDEX and every write to that table fail
+  with "no such column: zz". Until the REINDEX a SELECT by that column
+  can miss rows and an UPDATE or DELETE can fail. `add_index :users, :email`
+  writes `"email"`, which was always right. Known issue: an index made by
+  `add_index :users, "email COLLATE NOCASE"` still sorts by case (#455).
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free
@@ -23,8 +413,10 @@
   with inline constraints, DROP TABLE and DELETE without WHERE.
 
 - A SELECT that waits between two rows while the same connection writes its
-  tables goes on as in C: it finds its place again and returns the rows the
-  write left. Before, it raised "database disk image is malformed" or returned
+  tables goes on as in C when the engine reads the tables row by row: it finds
+  its place again and returns the rows the write left. A query that it sorts,
+  groups or compounds first still returns the rows from before the write, which
+  differs from C (#374). Before, it raised "database disk image is malformed" or returned
   rows from pages the write had changed. While such a SELECT is open, DROP
   TABLE and DROP INDEX are refused with "database table is locked" (code 6),
   and rolling back a schema change ends it with "abort due to ROLLBACK"
@@ -111,6 +503,38 @@
   binds than it accepts. The ceiling error now reads "This chunked IN
   statement needs one database statement and exceeds ...".
 
+- #381: a statement that ends with FAIL outside a transaction no longer commits
+  a deferred foreign key violation on Grant's SQLite engine.
+
+- #273, #274, #275, #264, #350: foreign keys on Grant's SQLite engine follow C
+  SQLite 3.51.0 in more cases. A child finds its parent in its own schema. DROP
+  TABLE of a parent whose child key has no parent key works. RESTRICT waits for
+  COMMIT under `PRAGMA defer_foreign_keys`. An action that would write a
+  generated column is refused. A NULL exempts a child row only in a column the
+  parent key pairs with.
+
+- #155, #253, #255, #259, #260, #265, #266, #267, #268: foreign keys on Grant's
+  SQLite engine are checked in C's order. A WITHOUT ROWID table's PRIMARY KEY
+  works as a parent key. A foreign key without a parent key fails when the
+  statement is prepared. ON UPDATE CASCADE reads the row as it was before its
+  triggers, and does not run for a change its collation ignores. Upgrade note:
+  UPDATEs that C refuses are now refused with `FOREIGN KEY constraint failed`.
+
+- #216: a statement on Grant's SQLite engine waits for a lock for one
+  `busy_timeout` per step, as in C. Before, it could wait about three.
+
+- #235, #252: `printf()` and `format()` work on Grant's SQLite engine, as C
+  SQLite 3.51.0 formats them. `sum()`, `total()` and `avg()` whose result is no
+  number give NULL.
+
+- #159, #160, #166, #227: Grant's SQLite engine writes an unchanged row, frees
+  pages and starts a new file as C does. `PRAGMA page_size` before the first
+  table now takes effect.
+
+- #236: for every database, a join or DISTINCT you asked for yourself stays
+  after `unscope(:eager_load)` on a merged relation. Upgrade note: such a query
+  can return an owner more than once; add `distinct` to keep one.
+
 ### Upgrading (#212)
 
 - `in_chunks(of : Int64)`, released in 0.32.0 and called by no caller, is
@@ -119,6 +543,8 @@
 - Since 0.32.0, `or!` and `not!` raise `ArgumentError` for an unsupported
   operator, where 0.31.3 raised a plain `Exception`. A `rescue ArgumentError`
   now catches it; a `rescue Exception` still does.
+
+Minimum Crystal: 1.19.0
 
 ## 0.32.1 (2026-12-20)
 

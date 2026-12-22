@@ -76,7 +76,7 @@ module Grant::SQLiteEngine::Query
     # The implicit DELETE of a DROP still prepares actions for usable keys.
     def delete(table : WriteTable, dropping : Bool = false) : Nil
       unless dropping
-        old_row_mask(table) unless table.list_of_foreign_keys.empty? && referencing(table).empty?
+        old_row_mask(table) unless table.list_of_foreign_keys.empty? && ForeignKeyPreparation.referencing(@session, table).empty?
         record(check_row(table, nil))
       end
       actions(table, nil, dropping)
@@ -109,7 +109,7 @@ module Grant::SQLiteEngine::Query
     # sqlite3FkOldmask: the old row's columns every key naming *table*
     # reads, found by locating each one; each failure records its message.
     private def old_row_mask(table : WriteTable) : Nil
-      referencing(table).each { |_, rule| record(locate(rule, table)) }
+      ForeignKeyPreparation.referencing(@session, table).each { |_, rule| record(locate(rule, table)) }
     end
 
     private def record(message : String?) : Nil
@@ -121,12 +121,12 @@ module Grant::SQLiteEngine::Query
     # Returns the first failure's message, where C returns.
     private def check_row(table : WriteTable, list_of_changed : Array(Int32)?, single_row_insert : Bool = false) : String?
       table.list_of_foreign_keys.reverse_each do |rule|
-        next if list_of_changed && !same_name?(table.name, rule.parent_table) &&
+        next if list_of_changed && !ForeignKeyPreparation.same_name?(table.name, rule.parent_table) &&
                 !ForeignKeyPreparation.child_modified?(rule, table, list_of_changed)
         message = locate_parent(rule, table)
         return message if message
       end
-      referencing(table).each do |_, rule|
+      ForeignKeyPreparation.referencing(@session, table).each do |_, rule|
         next unless ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
         next if single_row_insert && !rule.deferred? && !@session.defer_foreign_keys?
         message = locate(rule, table)
@@ -139,7 +139,7 @@ module Grant::SQLiteEngine::Query
     # program (fkActionTrigger) locates its parent key; the program's own
     # UPDATE or DELETE of the child is then prepared like a trigger step.
     private def actions(table : WriteTable, list_of_changed : Array(Int32)?, dropping : Bool = false) : Nil
-      referencing(table).each do |child, rule|
+      ForeignKeyPreparation.referencing(@session, table).each do |child, rule|
         next unless ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
         action = list_of_changed ? rule.on_update : rule.on_delete
         next if action == "NO ACTION" || (action == "RESTRICT" && @session.defer_foreign_keys?)
@@ -180,9 +180,9 @@ module Grant::SQLiteEngine::Query
     # order (sqlite3FkReferences: the newest first). Like C, which reads
     # the parent's own schema, only children in *table*'s schema count: a
     # temp or attached child does not reference main's table.
-    private def referencing(table : WriteTable) : Array({WriteTable, ForeignKeyRule})
+    def self.referencing(session : Session, table : WriteTable) : Array({WriteTable, ForeignKeyRule})
       list = [] of {WriteTable, ForeignKeyRule}
-      @session.list_of_child_tables(table).each do |child|
+      session.list_of_child_tables(table).each do |child|
         child.list_of_foreign_keys.each do |rule|
           list << {child, rule} if same_name?(rule.parent_table, table.name)
         end
@@ -206,7 +206,8 @@ module Grant::SQLiteEngine::Query
       error.message
     end
 
-    private def same_name?(left : String, right : String) : Bool
+    # Whether two table names are one, ignoring ASCII case.
+    def self.same_name?(left : String, right : String) : Bool
       left.compare(right, case_insensitive: true) == 0
     end
   end

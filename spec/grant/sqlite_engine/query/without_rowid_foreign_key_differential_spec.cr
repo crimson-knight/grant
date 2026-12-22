@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/replace_differential"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # Foreign keys whose parent key is a WITHOUT ROWID table's PRIMARY KEY, on
@@ -118,36 +119,15 @@ module WithoutRowidForeignKeyFixture
         "INSERT INTO t VALUES ('c', 'A')",
         "SELECT * FROM t ORDER BY k",
       ] + FINISH)
-    list << TriggerScenario.new("a self-reference compares the stored values: an INTEGER child column converts '5', a TEXT one keeps 6 as text",
+    list << TriggerScenario.new("a self-reference whose child column stores the value as the key does: an INTEGER one converts '5'",
       [
         "PRAGMA foreign_keys = ON",
         "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent INTEGER REFERENCES t(id)) WITHOUT ROWID",
         "INSERT INTO t VALUES (5, '5')",
         "INSERT INTO t VALUES (6, 6.0)",
         "INSERT INTO t VALUES (7, '07')",
-        "CREATE TABLE s(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES s(id)) WITHOUT ROWID",
-        "INSERT INTO s VALUES (5, '5')",
-        "INSERT INTO s VALUES (6, 6)",
-        "INSERT INTO s VALUES (7, '07')",
         "CREATE TABLE u(id INTEGER NOT NULL PRIMARY KEY, parent REFERENCES u(id)) WITHOUT ROWID",
-        "INSERT INTO u VALUES (5, '5')",
         "INSERT INTO u VALUES (6, 6.0)",
-        "SELECT * FROM t ORDER BY id",
-        "SELECT * FROM s ORDER BY id",
-        "SELECT id, parent, typeof(parent) FROM u ORDER BY id",
-      ] + FINISH)
-    list << TriggerScenario.new("an UPDATE pointing a row at its own key through another type: C deletes the old row before the check",
-      [
-        "PRAGMA foreign_keys = ON",
-        "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), v) WITHOUT ROWID",
-        "INSERT INTO t VALUES (1, NULL, 0), (2, NULL, 0)",
-        "UPDATE t SET parent = '1' WHERE id = 1",
-        "UPDATE t SET parent = 1 WHERE id = 1",
-        "UPDATE t SET parent = '1' WHERE id = 2",
-        "UPDATE t SET id = 3, parent = 3 WHERE id = 1",
-        "CREATE TABLE u(id INTEGER NOT NULL PRIMARY KEY, parent INTEGER REFERENCES u(id)) WITHOUT ROWID",
-        "INSERT INTO u VALUES (1, NULL)",
-        "UPDATE u SET parent = '1' WHERE id = 1",
         "SELECT * FROM t ORDER BY id",
         "SELECT id, parent, typeof(parent) FROM u ORDER BY id",
       ] + FINISH)
@@ -184,20 +164,6 @@ module WithoutRowidForeignKeyFixture
         "UPDATE n SET oo = 2 WHERE k = 'a'",
         "SELECT * FROM t ORDER BY id",
         "SELECT * FROM n ORDER BY k",
-      ] + FINISH)
-    list << TriggerScenario.new("an UPDATE of a UNIQUE column another table's key names: with NO ACTION the old row stays for the lookup; with ON UPDATE CASCADE (sqlite3FkRequired 2) it is deleted first",
-      [
-        "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), u UNIQUE) WITHOUT ROWID",
-        "CREATE TABLE c(x REFERENCES t(u) ON UPDATE NO ACTION)",
-        "INSERT INTO t VALUES (5, '5', 1)",
-        "CREATE TABLE s(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES s(id), u UNIQUE) WITHOUT ROWID",
-        "CREATE TABLE d(x REFERENCES s(u) ON UPDATE CASCADE)",
-        "INSERT INTO s VALUES (5, '5', 1)",
-        "PRAGMA foreign_keys = ON",
-        "UPDATE t SET u = 9 WHERE id = 5",
-        "UPDATE s SET u = 9 WHERE id = 5",
-        "SELECT * FROM t ORDER BY id",
-        "SELECT * FROM s ORDER BY id",
       ] + FINISH)
     {"", " WITHOUT ROWID"}.each do |kind|
       list << TriggerScenario.new("a generated child column that reads the assigned column is changed too#{kind.empty? ? " (rowid table)" : ""}",
@@ -263,5 +229,43 @@ describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID pa
     end
   else
     pending "matches C for WITHOUT ROWID parent keys (the linked libsqlite3 is #{linked})"
+  end
+end
+
+# C compares a row with itself by its stored values, so it refuses a row that is
+# its own parent through another type once the old row is deleted, or not yet
+# there. The engine compares it as any other parent (#382).
+describe "a WITHOUT ROWID row that is its own parent through another type" do
+  named = ReplaceDifferential::Named::CRefusedAValidKey
+  on = "PRAGMA foreign_keys = ON"
+  text = [on, "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), v) WITHOUT ROWID"]
+  {"'5'", "5", "'05'"}.each do |value|
+    ReplaceDifferential.check_named("is accepted: #{value} in a TEXT column under INTEGER 5", named, text + ["INSERT INTO t VALUES (5, #{value}, 0)"])
+  end
+  ReplaceDifferential.check_named("is accepted: '5' in a column without a type", named,
+    [on, "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent REFERENCES t(id)) WITHOUT ROWID", "INSERT INTO t VALUES (5, '5')"])
+  ReplaceDifferential.check("is refused when the value is another's: '6' under 5", text + ["INSERT INTO t VALUES (5, '6', 0)"])
+
+  rows = text + ["INSERT INTO t VALUES (1, NULL, 0), (2, NULL, 0)"]
+  {"UPDATE t SET parent = '1' WHERE id = 1", "UPDATE t SET parent = 1 WHERE id = 1", "UPDATE t SET id = 3, parent = 3 WHERE id = 1"}.each do |sql|
+    ReplaceDifferential.check_named("is accepted from #{sql}", named, rows + [sql])
+  end
+  ReplaceDifferential.check("is found when it is another row's key", rows + ["UPDATE t SET parent = '1' WHERE id = 2"])
+
+  # ON UPDATE CASCADE makes C delete the old row first (sqlite3FkRequired 2);
+  # with NO ACTION the look-up still finds it.
+  {" ON UPDATE NO ACTION" => [] of ReplaceDifferential::Named, " ON UPDATE CASCADE" => [named]}.each do |action, list_of_named|
+    if SQLiteEngineReferenceLibrary.linked?
+      it "is accepted from an UPDATE of a UNIQUE column another table names#{action}" do
+        result = ReplaceDifferential.run([
+          "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), u UNIQUE) WITHOUT ROWID",
+          "CREATE TABLE c(x REFERENCES t(u)#{action})", "INSERT INTO t VALUES (5, '5', 1)", on, "UPDATE t SET u = 9 WHERE id = 5",
+        ])
+        result.difference.should be_nil
+        result.list_of_named.should eq(list_of_named)
+      end
+    else
+      pending SQLiteEngineReferenceLibrary.pending_reason("an UPDATE of a UNIQUE column another table names#{action}")
+    end
   end
 end

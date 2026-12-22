@@ -258,19 +258,28 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
       end
     end
 
-    context "just past the boundary: the key value stored as text" do
-      it "is not its own parent, as C compares the stored values with no affinity" do
-        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, "5"), ParentLookupFixture.values("5")).should_not(be_true))
+    # C compares the stored values with no affinity and refuses these rows (#260);
+    # for any other row it uses the parent column's, as the engine always does (#382).
+    context "at the boundary: the key value stored as text" do
+      it "is its own parent by the key's type" do
+        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, "5"), ParentLookupFixture.values("5")).should(be_true))
       end
     end
 
-    context "just past the boundary: a TEXT child value through a UNIQUE index on an INTEGER column" do
-      it "is not its own parent, as C compares the stored values with no affinity (#260)" do
+    context "at the boundary: a TEXT child value through a UNIQUE index on an INTEGER column" do
+      it "is its own parent by the column's type" do
         ParentLookupFixture.with_lookup("u") do |lookup|
           lookup.key.should eq(Grant::SQLiteEngine::Query::ParentLookup::Key::Index)
-          lookup.self_reference?(ParentLookupFixture.values(1_i64, 5_i64, "5"), ParentLookupFixture.values("5")).should_not be_true
+          lookup.self_reference?(ParentLookupFixture.values(1_i64, 5_i64, "5"), ParentLookupFixture.values("5")).should be_true
           lookup.self_reference?(ParentLookupFixture.values(1_i64, 5_i64, 5_i64), ParentLookupFixture.values(5_i64)).should be_true
         end
+      end
+    end
+
+    context "just past the boundary: text that is no number" do
+      it "is not its own parent" do
+        ParentLookupFixture.with_lookup("t", &.self_reference?(ParentLookupFixture.values(5_i64, "5x"), ParentLookupFixture.values("5x")).should_not(be_true))
+        ParentLookupFixture.with_lookup("u", &.self_reference?(ParentLookupFixture.values(1_i64, 5_i64, "5x"), ParentLookupFixture.values("5x")).should_not(be_true))
       end
     end
 
