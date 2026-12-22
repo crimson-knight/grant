@@ -32,8 +32,11 @@ module Grant::SQLiteEngine::Query
   class TriggerScope
     getter new_row : TriggerRow?
     getter old_row : TriggerRow?
+    # The schema the trigger's names are read in (sqlite3FixTriggerStep), or
+    # nil for a TEMP trigger, whose names follow the search order.
+    getter schema : String?
 
-    def initialize(@new_row : TriggerRow?, @old_row : TriggerRow?)
+    def initialize(@new_row : TriggerRow?, @old_row : TriggerRow?, @schema : String?)
     end
 
     # The expression `table_name.column_name` reads, or nil when the name
@@ -229,12 +232,12 @@ module Grant::SQLiteEngine::Query
     def compile(session : Session, override : ConflictAction) : Nil
       @override = override
       event = @trigger.event
-      scope = TriggerScope.new(event.delete? ? nil : @new_row, event.insert? ? nil : @old_row)
+      schema = @trigger.database.same?(session.temp_database) ? nil : session.schema_name_of(@trigger.database)
+      scope = TriggerScope.new(event.delete? ? nil : @new_row, event.insert? ? nil : @old_row, schema)
       session.with_trigger_scope(scope) do
         if condition = @trigger.statement.when_condition
           @when = RowProgram.new(session, RowProgram.columns([condition] of SQL::Expression), [] of PseudoTable)
         end
-        schema = @trigger.database.same?(session.temp_database) ? nil : session.schema_name_of(@trigger.database)
         @trigger.statement.body.each do |statement|
           @list_of_steps << TriggerProgram.step_plan(session, TriggerProgram.in_schema(statement, schema), override)
         end

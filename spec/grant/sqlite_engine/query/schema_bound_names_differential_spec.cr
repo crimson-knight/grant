@@ -1,0 +1,208 @@
+require "spec"
+require "../../../support/sqlite_engine/reference_library"
+require "../../../support/sqlite_engine/trigger_differential"
+
+# Names in foreign keys, triggers and views are read in the database that
+# holds them, whatever TEMP or attached table shares the name (#401).
+# Results, errors, change counts and stored rows are compared with C
+# SQLite 3.51.0.
+private def matches_c(description : String, *statements : String) : Nil
+  unless SQLiteEngineReferenceLibrary.linked?
+    pending SQLiteEngineReferenceLibrary.pending_reason(description)
+    return
+  end
+  it description do
+    report = TriggerReport.new
+    work = File.join(Dir.tempdir, "grant-bound-names-#{Random::Secure.hex(6)}")
+    begin
+      TriggerDifferential.new(report, work).run(TriggerScenario.new(description, statements.to_a))
+    ensure
+      FileUtils.rm_rf(work)
+    end
+    report.list_of_differences.should eq([] of String)
+    report.list_of_unexpressed.should eq([] of String)
+  end
+end
+
+private ON     = "PRAGMA foreign_keys = ON"
+private ATTACH = "ATTACH 'o.db' AS aux"
+private PARENT = "CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE)"
+
+describe "SQLite engine: names bound to their own database" do
+  describe "a foreign key of main while a TEMP table shares a name" do
+    {"CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"}.each do |action|
+      matches_c "runs ON DELETE and ON UPDATE #{action} on main's child", ON, PARENT,
+        "CREATE TABLE c(x DEFAULT 3 REFERENCES p(id) ON DELETE #{action} ON UPDATE #{action})",
+        "INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)", "INSERT INTO c VALUES (1), (2)", "CREATE TEMP TABLE c AS SELECT * FROM c",
+        "DELETE FROM p WHERE id = 1", "UPDATE p SET id = 9 WHERE id = 2", "SELECT * FROM main.c", "SELECT * FROM temp.c",
+        "PRAGMA foreign_key_check"
+    end
+    matches_c "looks a parent up in main", ON, PARENT, "CREATE TABLE c(x REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO p VALUES (1, 1), (2, 2)",
+      "CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)", "INSERT INTO c VALUES (2)", "INSERT INTO temp.p VALUES (3)", "INSERT INTO c VALUES (3)",
+      "UPDATE c SET x = 3", "UPDATE c SET x = 1", "DELETE FROM temp.p", "DELETE FROM main.p", "SELECT * FROM main.c"
+    matches_c "checks a deferred key in main at COMMIT", ON, PARENT, "CREATE TABLE c(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+      "CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)", "INSERT INTO temp.p VALUES (1)", "BEGIN", "INSERT INTO c VALUES (1)", "COMMIT",
+      "INSERT INTO main.p VALUES (1, 1)", "COMMIT", "SELECT * FROM c"
+    matches_c "reports main's missing parent and mismatch", ON, "CREATE TABLE c(x REFERENCES p(id))", "CREATE TABLE d(x REFERENCES q(id))",
+      "CREATE TABLE q(id)", "CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)", "CREATE TEMP TABLE q(id INTEGER PRIMARY KEY)",
+      "INSERT INTO c VALUES (1)", "INSERT INTO d VALUES (1)", "INSERT INTO c VALUES (NULL)"
+    matches_c "runs for REPLACE, a DELETE of every row and DROP TABLE", ON, PARENT, "CREATE TABLE c(x REFERENCES p(id) ON DELETE CASCADE)",
+      "INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)", "INSERT INTO c VALUES (1), (2), (3)", "CREATE TEMP TABLE c(x)", "INSERT INTO temp.c VALUES (1)",
+      "REPLACE INTO p VALUES (4, 1)", "SELECT * FROM main.c", "DROP TABLE p", "SELECT * FROM main.c", "SELECT * FROM temp.c"
+    matches_c "is what PRAGMA foreign_key_check reads", PARENT, "CREATE TABLE c(x REFERENCES p(id))", "INSERT INTO c VALUES (1), (2)",
+      "INSERT INTO p VALUES (1, 1)", "CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)", "INSERT INTO temp.p VALUES (2)", "PRAGMA foreign_key_check",
+      "PRAGMA foreign_key_check(c)", "CREATE TEMP TABLE c(x REFERENCES p(id))", "INSERT INTO temp.c VALUES (1)", "PRAGMA foreign_key_check",
+      "PRAGMA foreign_key_check(c)"
+  end
+
+  describe "a foreign key of TEMP or of an attached database" do
+    {"CASCADE", "SET NULL", "RESTRICT", "NO ACTION"}.each do |action|
+      matches_c "stays in the attached database with #{action}", ON, PARENT, "CREATE TABLE c(x REFERENCES p(id) ON DELETE #{action} ON UPDATE #{action})",
+        "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1)", ATTACH, "CREATE TABLE aux.p(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE aux.c(x REFERENCES p(id) ON DELETE #{action} ON UPDATE #{action})", "INSERT INTO aux.c VALUES (1)",
+        "INSERT INTO aux.p VALUES (1), (2), (3)", "INSERT INTO aux.c VALUES (1), (2)", "UPDATE aux.p SET id = 7 WHERE id = 2",
+        "DELETE FROM aux.p WHERE id = 1", "SELECT * FROM aux.c", "SELECT * FROM main.c", "DELETE FROM main.p", "SELECT * FROM main.c",
+        "SELECT * FROM aux.c", "DROP TABLE aux.p", "SELECT * FROM aux.c"
+    end
+    matches_c "names the attached database in an error", ON, PARENT, "INSERT INTO p VALUES (1, 1)", ATTACH, "CREATE TABLE aux.c(x REFERENCES p(id))",
+      "INSERT INTO aux.c VALUES (1)", "CREATE TABLE aux.p(id)", "INSERT INTO aux.c VALUES (1)"
+    matches_c "stays in TEMP", ON, PARENT, "INSERT INTO p VALUES (1, 1)", "CREATE TEMP TABLE c(x REFERENCES p(id) ON DELETE CASCADE)",
+      "INSERT INTO c VALUES (1)", "DELETE FROM p", "CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)", "INSERT INTO c VALUES (1)", "INSERT INTO p VALUES (1)",
+      "INSERT INTO c VALUES (1)", "DELETE FROM p", "SELECT * FROM c"
+  end
+
+  describe "a foreign key's parent (#273)" do
+    matches_c "is missing or mismatched in the child's own database", ON, "ATTACH ':memory:' AS aux", "CREATE TEMP TABLE c0(x REFERENCES nosuch(a))",
+      "INSERT INTO c0 VALUES (NULL)", "CREATE TABLE mp(a INTEGER PRIMARY KEY, b)", "INSERT INTO mp VALUES (1, 2)", "CREATE TEMP TABLE tc(x REFERENCES mp(a))",
+      "INSERT INTO tc VALUES (1)", "CREATE TABLE aux.c1(x REFERENCES nosuch(a))", "INSERT INTO aux.c1 VALUES (NULL)",
+      "CREATE TABLE pu(a INTEGER PRIMARY KEY, b UNIQUE)", "CREATE TABLE aux.pu(a INTEGER PRIMARY KEY, b)", "CREATE TABLE aux.cu(x REFERENCES pu(b))",
+      "INSERT INTO aux.cu VALUES (NULL)", "SELECT * FROM tc"
+    matches_c "cannot be a view", ON, "CREATE TABLE vt(a)", "CREATE VIEW vp AS SELECT a FROM vt", "CREATE TABLE cv(x REFERENCES VP(a))", "DELETE FROM cv WHERE 0",
+      "INSERT INTO cv VALUES (NULL)", "UPDATE cv SET x = 1", "PRAGMA foreign_key_check(cv)", "PRAGMA foreign_key_check", "PRAGMA foreign_keys = OFF",
+      "INSERT INTO cv VALUES (1)", "PRAGMA foreign_key_check(cv)"
+  end
+
+  describe "a trigger" do
+    body = "BEGIN UPDATE t1 SET b = (SELECT y FROM m WHERE x = new.a) WHERE a = new.a; INSERT INTO m VALUES (new.a + 1, 'step'); " \
+           "INSERT INTO log SELECT y FROM m; UPDATE t1 SET b = b || m.y FROM m WHERE m.x = new.a AND a = new.a; " \
+           "DELETE FROM log WHERE z IN (SELECT y FROM m WHERE x = 5) AND 4 IN (SELECT x FROM m); END"
+    tables = ->(schema : String) { ["t1(a, b)", "m(x, y)", "log(z)"].map { |table| "CREATE TABLE #{schema}#{table}" } }
+    main, attached = tables.call(""), tables.call("aux.")
+    matches_c "of main reads main past a TEMP table", main[0], main[1], main[2], "INSERT INTO m VALUES (2, 'main'), (5, 'gone')",
+      "CREATE TRIGGER r AFTER INSERT ON t1 WHEN EXISTS (SELECT 1 FROM m WHERE x = new.a) #{body}", "CREATE TEMP TABLE m(x, y)",
+      "INSERT INTO temp.m VALUES (2, 'temp'), (3, 'temp'), (7, 'temp')", "CREATE TEMP TABLE log(z)", "INSERT INTO t1(a) VALUES (2), (3), (7)",
+      "SELECT * FROM t1", "SELECT * FROM main.m", "SELECT * FROM temp.m", "SELECT * FROM main.log", "SELECT * FROM temp.log"
+    matches_c "of an attached database reads its own tables", main[0], main[1], main[2], "INSERT INTO m VALUES (2, 'main')", ATTACH, attached[0],
+      attached[1], attached[2], "CREATE TRIGGER aux.r AFTER INSERT ON t1 WHEN EXISTS (SELECT 1 FROM m WHERE x = new.a) #{body}",
+      "INSERT INTO aux.t1(a) VALUES (2)", "SELECT * FROM aux.log", "INSERT INTO aux.m VALUES (3, 'aux'), (5, 'gone')", "INSERT INTO aux.t1(a) VALUES (3), (2)",
+      "SELECT * FROM aux.t1", "SELECT * FROM aux.m", "SELECT * FROM aux.log", "SELECT * FROM main.t1", "SELECT * FROM main.m", "SELECT * FROM main.log"
+    matches_c "writes its own upserts and WITH from its own tables", main[0], "CREATE TABLE m(x PRIMARY KEY, y)", "INSERT INTO m VALUES (2, 'main')",
+      "CREATE TRIGGER r AFTER INSERT ON t1 BEGIN INSERT INTO m VALUES (new.a, 'new') ON CONFLICT(x) DO UPDATE SET y = (SELECT group_concat(y) FROM m); END",
+      "CREATE TEMP TABLE m(x PRIMARY KEY, y)", "INSERT INTO temp.m VALUES (2, 'temp')", "INSERT INTO t1(a) VALUES (2), (4)", "SELECT * FROM main.m",
+      "SELECT * FROM temp.m"
+    matches_c "names its database when a table is missing", main[0], ATTACH, attached[0], main[1],
+      "CREATE TRIGGER aux.r AFTER INSERT ON t1 BEGIN INSERT INTO t1 SELECT * FROM m; END",
+      "CREATE TRIGGER r AFTER INSERT ON t1 BEGIN UPDATE t1 SET b = (SELECT y FROM gone); END", "CREATE TEMP TABLE gone(y)",
+      "INSERT INTO aux.t1(a) VALUES (1)", "INSERT INTO main.t1(a) VALUES (1)", "SELECT * FROM aux.t1", "SELECT * FROM main.t1"
+    matches_c "of TEMP follows the search order", main[0], main[1], main[2], "INSERT INTO m VALUES (2, 'main')",
+      "CREATE TEMP TRIGGER r AFTER INSERT ON main.t1 BEGIN INSERT INTO log SELECT y FROM m; END", "INSERT INTO t1(a) VALUES (1)",
+      "CREATE TEMP TABLE m(x, y)", "INSERT INTO m VALUES (2, 'temp')", "INSERT INTO t1(a) VALUES (1)", "SELECT * FROM log"
+    matches_c "of an attached database updates FROM its table (triggerupfrom-3.0)", "CREATE TABLE mmm(x, y)", "INSERT INTO mmm VALUES (1, 'one'), (2, 'two')",
+      ATTACH, "CREATE TABLE aux.t1(a, b)", "CREATE TABLE aux.mmm(x, y)", "INSERT INTO aux.mmm VALUES (1, 'ONE'), (2, 'TWO')",
+      "CREATE TRIGGER aux.ttt AFTER INSERT ON t1 BEGIN UPDATE t1 SET b = y FROM mmm WHERE x = new.a AND a = new.a; END",
+      "INSERT INTO t1(a) VALUES (2)", "SELECT * FROM t1"
+  end
+
+  describe "a TEMP trigger" do
+    {"main.t", "t", "aux.t"}.each do |table|
+      {"main.t", "aux.t"}.each do |dropped|
+        matches_c "on #{table} goes only with its own table when #{dropped} is dropped", ATTACH, "CREATE TABLE t(a)", "CREATE TABLE aux.t(a)", "CREATE TABLE log(z)",
+          "CREATE TEMP TRIGGER r AFTER INSERT ON #{table} BEGIN INSERT INTO log VALUES (new.a); END", "DROP TABLE #{dropped}",
+          "SELECT name FROM temp.sqlite_schema", "INSERT INTO t VALUES (5)", "SELECT * FROM log"
+      end
+    end
+    matches_c "on a view goes with the view, not with an attached table of its name", ATTACH, "CREATE TABLE m(x)", "CREATE VIEW v AS SELECT x FROM m",
+      "CREATE TABLE aux.v(x)", "CREATE TEMP TRIGGER r INSTEAD OF INSERT ON main.v BEGIN INSERT INTO m VALUES (new.x); END", "DROP TABLE aux.v",
+      "INSERT INTO v VALUES (1)", "SELECT * FROM m", "DROP VIEW v", "SELECT name FROM temp.sqlite_schema"
+  end
+
+  describe "a view" do
+    matches_c "reads main past a TEMP table, from a trigger too", "CREATE TABLE t(a)", "CREATE TABLE m(x)", "CREATE TABLE log(z)", "INSERT INTO m VALUES (1), (2)",
+      "CREATE VIEW v AS SELECT x FROM m WHERE x IN (SELECT x FROM m)", "CREATE VIEW w AS SELECT x + 10 AS x FROM v",
+      "CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log SELECT x FROM w; END", "CREATE TEMP TABLE m(x)", "INSERT INTO temp.m VALUES (5)",
+      "SELECT * FROM v", "SELECT * FROM w", "SELECT v.x, m.x FROM v, m", "INSERT INTO t VALUES (1)", "SELECT * FROM log",
+      "WITH m(x) AS (SELECT 7) SELECT v.x, m.x FROM v, m", "DROP TABLE main.m", "SELECT * FROM v"
+    matches_c "is hidden by a TEMP table of its name", "CREATE TABLE m(x)", "INSERT INTO m VALUES (1)", "CREATE VIEW v AS SELECT x FROM m",
+      "CREATE TEMP TABLE v(x)", "INSERT INTO v VALUES (5)", "UPDATE v SET x = x + 1", "SELECT * FROM v", "SELECT * FROM main.v", "SELECT * FROM temp.v",
+      "INSERT INTO main.v VALUES (1)", "DELETE FROM main.v", "DELETE FROM v", "SELECT * FROM v"
+    matches_c "of main leaves an attached table of its name alone", "CREATE TABLE m(x)", "INSERT INTO m VALUES (1)", "CREATE VIEW v AS SELECT x FROM m", ATTACH,
+      "CREATE TABLE aux.v(x)", "INSERT INTO aux.v VALUES (5)", "UPDATE aux.v SET x = 6", "CREATE INDEX aux.i ON v(x)", "SELECT * FROM aux.v", "SELECT * FROM v",
+      "INSERT INTO v VALUES (1)", "DELETE FROM aux.v", "SELECT * FROM aux.v"
+    matches_c "fires its INSTEAD OF triggers past a TEMP table", "CREATE TABLE m(x)", "INSERT INTO m VALUES (1), (2)", "CREATE VIEW v AS SELECT x FROM m",
+      "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO m SELECT new.x + max(x) FROM m; END",
+      "CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN UPDATE m SET x = new.x WHERE x = old.x; END",
+      "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN DELETE FROM m WHERE x = old.x; END", "CREATE TABLE t(a)",
+      "CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO v VALUES (new.a); UPDATE v SET x = x * 2 WHERE x > 2; DELETE FROM v WHERE x = 1; END",
+      "CREATE TEMP TABLE m(x)", "INSERT INTO temp.m VALUES (50)", "INSERT INTO v VALUES (3)", "UPDATE v SET x = x + 1", "DELETE FROM v WHERE x = 2",
+      "CREATE TEMP TABLE v(x)", "INSERT INTO temp.v VALUES (9)", "INSERT INTO t VALUES (4)", "WITH v AS (SELECT 3 AS x) DELETE FROM main.v WHERE x = 3",
+      "SELECT * FROM main.m", "SELECT * FROM temp.m", "SELECT * FROM temp.v"
+  end
+
+  describe "with no shared name" do
+    matches_c "works as before", ON, PARENT, "CREATE TABLE c(x REFERENCES p(id) ON DELETE CASCADE)", "CREATE TABLE log(z)", ATTACH, "CREATE TABLE aux.q(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE aux.d(x REFERENCES q(id) ON DELETE CASCADE)", "CREATE TABLE aux.alog(z)", "CREATE TRIGGER aux.r AFTER DELETE ON d BEGIN INSERT INTO alog SELECT old.x; END",
+      "CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT INTO log SELECT old.x; END", "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1)", "INSERT INTO q VALUES (1)",
+      "INSERT INTO d VALUES (1)", "INSERT INTO d VALUES (2)", "DELETE FROM p", "DELETE FROM q", "SELECT * FROM log", "SELECT * FROM alog", "SELECT * FROM c", "SELECT * FROM d"
+    matches_c "leaves main's foreign keys alone while an attached file holds the same names", ON, PARENT, "CREATE TABLE c(x REFERENCES p(id) ON DELETE CASCADE)", ATTACH,
+      "CREATE TABLE aux.p(id INTEGER PRIMARY KEY)", "CREATE TABLE aux.c(x REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1)",
+      "INSERT INTO c VALUES (2)", "DELETE FROM p", "SELECT * FROM c", "SELECT count(*) FROM aux.c"
+  end
+end
+
+# Yields a session whose main database holds the table m and the view v, after *statement*.
+private def with_view(statement : String? = nil, & : Grant::SQLiteEngine::Query::Session ->) : Nil
+  path = File.tempname("grant-session-view", ".db")
+  database = Grant::SQLiteEngine::Database.open(path, read_write: true)
+  begin
+    session = Grant::SQLiteEngine::Query::Session.new(database)
+    ["CREATE TABLE m(x)", "CREATE VIEW v AS SELECT x FROM m", statement].compact.each do |sql|
+      query = session.prepare(sql)
+      while query.step
+      end
+    end
+    yield session
+  ensure
+    database.close
+    {path, "#{path}-wal", "#{path}-shm", "#{path}-journal"}.each { |file| File.delete?(file) }
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Session do
+  describe "#view" do
+    it "finds a view of main by its name alone and by main's, in any case" do
+      with_view do |session|
+        {nil, "main", "MAIN"}.each { |schema| session.view("v", schema).try(&.name).should eq("v") }
+      end
+    end
+
+    context "at the boundary: a TEMP table of the view's name" do
+      it "hides the view from the name alone, but not from main's" do
+        with_view("CREATE TEMP TABLE v(x)") do |session|
+          session.view("v").should be_nil
+          session.view("v", "main").try(&.name).should eq("v")
+        end
+      end
+    end
+
+    context "just past the boundary: a name that is no view of main" do
+      it "returns nil for another schema, a table and an unknown name" do
+        with_view do |session|
+          session.view("v", "temp").should be_nil
+          session.view("v", "aux").should be_nil
+          session.view("m").should be_nil
+          session.view("nosuch", "main").should be_nil
+        end
+      end
+    end
+  end
+end

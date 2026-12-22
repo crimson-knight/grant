@@ -308,8 +308,16 @@ module Grant::SQLiteEngine::Query
       @tables[name] = found
     end
 
-    def view(name : String) : ViewInfo?
+    # The view named *name*, or nil. Every view is main's: a name with
+    # another *schema* means none, and without one a TEMP table hides the
+    # view (sqlite3FindTable).
+    def view(name : String, schema : String? = nil) : ViewInfo?
       check_schema
+      if schema
+        return unless schema.compare("main", case_insensitive: true) == 0
+      elsif @temp_database && table(name, "temp")
+        return
+      end
       return @views[name] if @views.has_key?(name)
       @views[name] = load_view(name)
     end

@@ -94,6 +94,7 @@ module Grant::SQLiteEngine::Query
 
     # Whether the FROM of *query*'s last SELECT (the top Select of a
     # compound) names *table* itself.
+    # collar: none, only the compile of RETURNING calls it; same_table_reads_differential_spec.cr covers it through SQL
     private def names_table_in_from?(query : SQL::SelectStatement, table : TableInfo) : Bool
       core = query.cores.last
       return false unless core.is_a?(SQL::SelectClause)
@@ -102,7 +103,7 @@ module Grant::SQLiteEngine::Query
       from.items.any? do |item|
         source = item.source
         next false unless source.is_a?(SQL::TableReference)
-        found = @session.table(source.name.value, source.schema.try(&.value))
+        found = @session.table(source.name.value, schema_of(source.schema))
         !found.nil? && found.name.compare(table.name, case_insensitive: true) == 0 && found.database.same?(table.database)
       end
     end

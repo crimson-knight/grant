@@ -151,7 +151,7 @@ module Grant::SQLiteEngine::Query
         return false unless present?(statement.table_schema)
         table_schema = statement.table_schema.try(&.value)
         table = @session.table(statement.table.value, table_schema)
-        return false unless table || @session.view(statement.table.value)
+        return false unless table || @session.view(statement.table.value, table_schema)
         database = creation_database(statement.schema, statement.temporary)
         # An unqualified trigger on a temp table goes to temp, as C places
         # it.
@@ -299,7 +299,7 @@ module Grant::SQLiteEngine::Query
     private def create_index(statement : SQL::CreateIndex, run : WriteRun) : Nil
       name = statement.name.value
       table_name = statement.table.value
-      if @session.view(table_name)
+      if @session.view(table_name, statement.schema.try(&.value))
         raise SQLError.new("views may not be indexed")
       end
       info = @session.table(table_name, statement.schema.try(&.value)) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
@@ -370,8 +370,9 @@ module Grant::SQLiteEngine::Query
           other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
         end
         @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
+        list_of_temp_triggers = temp_triggers_on(entry.object_name)
         database.drop(entry.object_name)
-        drop_temp_triggers_of(entry.object_name)
+        drop_temp_triggers(list_of_temp_triggers)
       when .view?
         unless entry && entry.object_type == "view"
           if entry && entry.table?
@@ -380,8 +381,9 @@ module Grant::SQLiteEngine::Query
           return if statement.if_exists
           raise SQLError.new("no such view: #{name}")
         end
+        list_of_temp_triggers = temp_triggers_on(entry.object_name)
         database.drop(entry.object_name)
-        drop_temp_triggers_of(entry.object_name)
+        drop_temp_triggers(list_of_temp_triggers)
       when .index?
         unless entry && entry.index?
           return if statement.if_exists

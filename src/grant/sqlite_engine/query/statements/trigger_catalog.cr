@@ -90,14 +90,15 @@ module Grant::SQLiteEngine::Query
     # The database of the table a trigger fires on (pTabSchema): its own,
     # except that a TEMP trigger may name a table of any database, by a
     # qualified name or by the search order (temp, main, attached).
+    # collar: none, only the trigger code calls it; schema_bound_names_differential_spec.cr covers it through SQL
     def table_database_of(trigger : TriggerDefinition) : Database?
       return trigger.database unless trigger.database.same?(@temp_database)
       name = trigger.table_name
       if schema = trigger.statement.table_schema
         return existing_database_named(schema.value)
       end
-      return table(name).try(&.database) if table(name)
-      view(name) ? @database : nil
+      return @database if view(name)
+      table(name).try(&.database)
     end
 
     private def read_triggers : Array(TriggerDefinition)

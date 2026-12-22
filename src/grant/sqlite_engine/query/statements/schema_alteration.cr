@@ -564,9 +564,10 @@ module Grant::SQLiteEngine::Query
 
     # The view of *entry* resolved as a query in main reads it, failing as
     # "error in view NAME[ MOMENT]: MESSAGE".
+    # collar: none, only ALTER TABLE calls it; migration_parity_spec.cr covers it through SQL
     private def check_view(entry : SchemaEntry, moment : String) : Nil
       return unless database.same?(@session.database)
-      return unless @session.view(entry.object_name)
+      return unless @session.view(entry.object_name, @schema_name)
       query = SQL::Parser.parse("SELECT * FROM main.#{SchemaAlteration.quoted(entry.object_name)}").as?(SQL::SelectStatement)
       Compiler.new(@session).compile(query) if query
     rescue error : SQLError

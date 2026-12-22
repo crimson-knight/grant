@@ -48,14 +48,10 @@ module Grant::SQLiteEngine::Query
 
     # The view *reference* names when it has an INSTEAD OF trigger for
     # *event*, or nil.
+    # collar: none, only the INSERT, UPDATE and DELETE compiles above call it; schema_bound_names_differential_spec.cr covers it through SQL
     def self.view_with_triggers(session : Session, reference : SQL::QualifiedTable, event : SQL::TriggerEvent,
                                 list_of_changed_names : Array(String)? = nil) : ViewInfo?
-      if schema = reference.schema
-        return unless session.database_named(schema.value).same?(session.database)
-      end
-      name = reference.name.value
-      return if session.table(name)
-      view = session.view(name)
+      view = session.view(reference.name.value, reference.schema.try(&.value))
       return unless view
       list = session.list_of_triggers_on(view.name, session.database)
       list.any? { |trigger| trigger.event == event && trigger.fires_for?(list_of_changed_names) } ? view : nil
@@ -155,9 +151,11 @@ module Grant::SQLiteEngine::Query
     end
 
     # sqlite3MaterializeView: the view's rows the WHERE selects.
+    # collar: none, only the constructor calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def view_rows(reference : SQL::QualifiedTable, columns : Array(SQL::ResultColumn), where : SQL::Expression?,
                           with_clause : SQL::WithClause?) : CompiledSelect
-      source = SQL::TableReference.new(nil, reference.name, reference.alias_name, nil, false)
+      # In the view's own schema, past any CTE of its name.
+      source = SQL::TableReference.new(SQL::Name.bare("main"), reference.name, reference.alias_name, nil, false)
       columns = [SQL::AllColumns.new(nil).as(SQL::ResultColumn)] if columns.empty?
       core = SQL::SelectClause.new(SQL::DistinctMode::None, columns, SQL::From.new([SQL::FromItem.new(nil, source, nil, nil)]),
         where, [] of SQL::Expression, nil, [] of SQL::WindowDefinition)

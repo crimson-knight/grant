@@ -25,7 +25,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("no such table: #{schema.value}.#{table_name}")
       end
       schema_text = schema.try(&.value)
-      if @session.view(table_name)
+      if @session.view(table_name, schema_text)
         raise SQLError.new("cannot modify #{table_name} because it is a view")
       end
       if Session::MASTER_NAMES.includes?(table_name.downcase) || Session::TEMP_MASTER_NAMES.includes?(table_name.downcase)

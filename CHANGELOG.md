@@ -7,6 +7,13 @@
   an UPDATE of a table with a trigger or a foreign key action, could miss
   rows, store a wrong value and report success, and a subquery in RETURNING
   could give back wrong values.
+- #401: On Grant's SQLite engine, triggers and views read the tables of the
+  database that holds them, as in C. Before, a TEMP table, or a table of
+  another attached database, with the name of the real one was read instead,
+  so a trigger or view could read or write the wrong rows with no error. An
+  app whose table names are unique on its connection was not affected. A TEMP
+  table now also hides a view of its name, and dropping a table leaves the
+  TEMP triggers on another database's table of that name.
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free

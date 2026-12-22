@@ -43,8 +43,20 @@ module Grant::SQLiteEngine::Query
     # NEW and OLD when the statement is a step of a trigger program.
     @trigger_scope : TriggerScope?
 
+    # The schema a FROM name without one is read in: the trigger's or the
+    # view's own (sqlite3FixSrcList), or nil for the search order.
+    @object_schema : String?
+
     def initialize(@session : Session)
       @trigger_scope = @session.trigger_scope
+      @object_schema = @trigger_scope.try(&.schema)
+    end
+
+    # The schema *written* names, else the one of the trigger or view being
+    # compiled.
+    # collar: none, only the compiler calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def schema_of(written : SQL::Name?) : String?
+      written.try(&.value) || @object_schema
     end
 
     def compile(statement : SQL::SelectStatement) : CompiledSelect

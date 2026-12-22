@@ -87,6 +87,7 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3Analyze: no name analyzes every schema but temp; a lone name
     # is a schema when one has it, else an index, else a table.
+    # collar: none, only this plan calls it; analyze_spec.cr covers it through ANALYZE
     private def list_of_targets : Array(Target)
       name = @statement.name
       schema = @statement.schema
@@ -119,7 +120,7 @@ module Grant::SQLiteEngine::Query
       end
       table_info = @session.table(name.value, schema.try(&.value))
       # A view is found and carries no statistics.
-      if table_info.nil? && @session.view(name.value)
+      if table_info.nil? && @session.view(name.value, schema.try(&.value))
         return [Target.new(@session.database, @session.schema_name_of(@session.database), name.value, nil)]
       end
       unless table_info

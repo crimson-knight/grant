@@ -118,6 +118,7 @@ module Grant::SQLiteEngine::Query
 
   # Checks shared by UPDATE and DELETE: the target must be a writable table.
   module WritableTarget
+    # collar: none, only the write plans call it; schema_bound_names_differential_spec.cr covers it through SQL
     def self.check(session : Session, reference : SQL::QualifiedTable) : WriteTable
       table_name = reference.name.value
       schema = reference.schema
@@ -125,7 +126,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("no such table: #{schema.value}.#{table_name}")
       end
       schema_text = schema.try(&.value)
-      if session.view(table_name)
+      if session.view(table_name, schema_text)
         raise SQLError.new("cannot modify #{table_name} because it is a view")
       end
       if Session::MASTER_NAMES.includes?(table_name.downcase) || Session::TEMP_MASTER_NAMES.includes?(table_name.downcase)

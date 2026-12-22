@@ -72,13 +72,12 @@ module Grant::SQLiteEngine::Query
         schema = statement.table_schema.try(&.value)
         table = @session.table(name, schema)
         return {table, nil} if table
-        return {nil, nil} if schema && @session.database_named(schema) != @session.database
-        return {nil, @session.view(name)}
+        return {nil, @session.view(name, schema)}
       end
-      table = @session.table(name, @session.schema_name_of(database))
+      schema = @session.schema_name_of(database)
+      table = @session.table(name, schema)
       return {table, nil} if table
-      return {nil, nil} unless database.same?(@session.database)
-      {nil, @session.view(name)}
+      {nil, @session.view(name, schema)}
     end
 
     private def drop_trigger(statement : SQL::Drop) : Nil
@@ -96,17 +95,21 @@ module Grant::SQLiteEngine::Query
       found.database.delete_schema_rows { |record| record[0]? == "trigger" && record[1]? == trigger_name }
     end
 
-    # DROP TABLE also drops the TEMP triggers on the table.
-    private def drop_temp_triggers_of(table_name : String) : Nil
+    # The TEMP triggers DROP TABLE or DROP VIEW drops with *name*: those on
+    # this database's, not on another's of that name. Read before the drop,
+    # while each still finds its table.
+    # collar: none, only the drop of a table or view calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def temp_triggers_on(name : String) : Array(TriggerDefinition)
       temp_database = @session.temp_database
-      return if temp_database.nil?
-      return if database.same?(temp_database) || temp_database.page_count == 0
-      doomed = @session.list_of_triggers.select do |trigger|
-        trigger.database.same?(temp_database) && trigger.table_name.compare(table_name, case_insensitive: true) == 0
-      end
-      return if doomed.empty?
-      names = doomed.map(&.trigger_name)
-      temp_database.delete_schema_rows { |record| record[0]? == "trigger" && names.includes?(record[1]?) }
+      return Session::NO_TRIGGERS if temp_database.nil? || database.same?(temp_database) || temp_database.page_count == 0
+      @session.list_of_triggers_on(name, database).select(&.database.same?(temp_database))
+    end
+
+    # collar: none, only the drop of a table or view calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def drop_temp_triggers(list_of_triggers : Array(TriggerDefinition)) : Nil
+      return if list_of_triggers.empty?
+      names = list_of_triggers.map(&.trigger_name)
+      @session.temp_database.try &.delete_schema_rows { |record| record[0]? == "trigger" && names.includes?(record[1]?) }
     end
 
     # sqlite3FixExpr refuses a bound parameter anywhere in a trigger.

@@ -172,6 +172,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only the compiler calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
       name = reference.name.value
       alias_name = reference.alias_name.try(&.value) || name
@@ -198,11 +199,11 @@ module Grant::SQLiteEngine::Query
           return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?).as(RowSource)}
         end
       end
+      schema = schema_of(reference.schema)
       if schema && !@session.schema?(schema)
         raise SQLError.new("no such table: #{schema}.#{name}")
       end
-      main_schema = schema.nil? || schema.compare("main", case_insensitive: true).zero?
-      if main_schema && (view = @session.view(name))
+      if view = @session.view(name, schema)
         # sqlite3IndexedByLookup finds no index on a view.
         if indexed_by = reference.indexed_by
           raise SQLError.new("no such index: #{indexed_by.value}")
@@ -219,11 +220,7 @@ module Grant::SQLiteEngine::Query
       if table.nil? && (Catalog.known?(name.downcase) || name.downcase.in?("json_each", "json_tree"))
         return catalog_source(name, alias_name, [] of Expr)
       end
-      unless table
-        # A view's body names its tables in the view's own schema.
-        full = schema ? "#{schema}.#{name}" : (@view_depth > 0 ? "main.#{name}" : name)
-        raise SQLError.new("no such table: #{full}")
-      end
+      raise SQLError.new("no such table: #{schema ? "#{schema}.#{name}" : name}") unless table
       slot = allocate_slot
       entry = FromEntry.new(alias_name, slot, table.list_of_source_columns, table)
       if indexed_by = reference.indexed_by
@@ -431,33 +428,34 @@ module Grant::SQLiteEngine::Query
     @recursive_name : String? = nil
     @recursive_source : {QueueRowSource, Int32, Array(SourceColumn)}? = nil
 
-    @view_depth = 0
-
+    # collar: none, only the compiler calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def compile_view(view : ViewInfo) : QueryPlan
-      @view_depth += 1
+      saved = @object_schema
+      @object_schema = "main"
       begin
         compile_query(view.query, nil, nil)
       ensure
-        @view_depth -= 1
+        @object_schema = saved
       end
     end
 
     # selectExpander finds the table of `name(arguments)` before any name
     # in the arguments resolves: a table or view takes no arguments, and
     # an unknown name is reported as written, with its schema.
+    # collar: none, only the compiler calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def compile_table_function(source : SQL::TableFunction, context : QueryContext) : {FromEntry, RowSource}
       name = source.name.value
-      schema = source.schema.try(&.value)
-      in_main = schema.nil? || schema.compare("main", case_insensitive: true).zero?
-      cte = schema.nil? && context.ctes.try(&.find(name))
-      if cte || (in_main && (@session.view(name) || @session.table(name)))
+      written = source.schema.try(&.value)
+      in_main = written.nil? || written.compare("main", case_insensitive: true).zero?
+      cte = written.nil? && context.ctes.try(&.find(name))
+      schema = schema_of(source.schema)
+      if cte || (in_main && (@session.view(name, schema) || @session.table(name, schema)))
         raise SQLError.new("'#{name}' is not a function")
       end
       lower = name.downcase
       known = Catalog.known?(lower) || lower.in?("json_each", "json_tree", "jsonb_each", "jsonb_tree")
       unless in_main && known
-        full = schema ? "#{schema}.#{name}" : (@view_depth > 0 ? "main.#{name}" : name)
-        raise SQLError.new("no such table: #{full}")
+        raise SQLError.new("no such table: #{schema ? "#{schema}.#{name}" : name}")
       end
       arguments = source.arguments.map { |argument| compile_expression(argument, context) }
       catalog_source(name, source.alias_name.try(&.value) || name, arguments)
