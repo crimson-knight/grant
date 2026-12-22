@@ -32,7 +32,7 @@ describe Grant::SQLiteEngine::Query::ScalarFunctions do
     context "just past the boundary: an escape that is one digit short, or has another character" do
       it "raises C's error" do
         ["\\", "\\004", "\\u004", "\\+00004", "\\U0000004", "\\00g1", "\\x41"].each do |source|
-          expect_raises(Grant::SQLiteEngine::Query::SQLError, "invalid Unicode escape") { unistr.call(source) }
+          expect_raises(Grant::SQLiteEngine::SQLError, "invalid Unicode escape") { unistr.call(source) }
         end
       end
     end
