@@ -26,8 +26,8 @@ that is already in your file. This page finds and repairs what an earlier versio
    Put the repaired copy in place when its checks are clean.
 4. Use the `sqlite3` program for every step, except where a step says to use Grant. Grant's own
    `PRAGMA integrity_check` misses some of this damage until the next release
-   ([#384](https://github.com/crimson-knight/grant/issues/384)), and `REINDEX` in Grant 0.32.1
-   and earlier does nothing.
+   ([#384](https://github.com/crimson-knight/grant/issues/384)), and `REINDEX` in Grant 0.27.0
+   through 0.32.1 does nothing and gives no error. Run it with 0.32.2 or the `sqlite3` program.
 5. Keep `REINDEX` for the step that names it. Run too early, it can erase the last trace of a
    lost row (section 5).
 
@@ -178,7 +178,8 @@ PRAGMA integrity_check;
 
 ### The index names a column that does not exist
 
-C SQLite refuses to open such a file. With the `sqlite3` program:
+C SQLite refuses to open such a file. In Grant 0.32.2, `REINDEX` and every write to that table fail
+with `no such column: zz` until the index is dropped. With the `sqlite3` program:
 
 ```
 .bail on

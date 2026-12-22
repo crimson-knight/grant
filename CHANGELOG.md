@@ -18,6 +18,10 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 2. **Before the app starts on the new version**, look for an index written as `ON users('email')`,
    with the column in single quotes, and run `REINDEX` on it. Grant's `add_index :users, :email`
    never writes one; your own SQL can.
+   - Run `REINDEX` with 0.32.2 or the `sqlite3` program. In 0.27.0 through 0.32.1 it does nothing and
+     gives no error.
+   - An old index on a column that does not exist, such as `ON users('zz')`, needs `DROP INDEX`. Until
+     then `REINDEX` and every write to that table fail with "no such column: zz".
 3. Check each file with the `sqlite3` program, on a copy:
 
    ```sh
@@ -238,7 +242,11 @@ Dependencies and the minimum Crystal version are unchanged.
   `ON users('zz')` with no such column made a file C cannot open; it is now
   refused with "no such column: zz". Upgrade note: run `REINDEX` on an index
   that Grant 0.27.0 through 0.32.1 wrote with a column in single quotes
-  before the app uses the new version. Until then a SELECT by that column
+  before the app uses the new version. Run it with 0.32.2 or the `sqlite3`
+  program: in 0.27.0 through 0.32.1 REINDEX does nothing and gives no error.
+  An old index on a column that does not exist, such as `ON users('zz')`,
+  needs `DROP INDEX`: until then REINDEX and every write to that table fail
+  with "no such column: zz". Until the REINDEX a SELECT by that column
   can miss rows and an UPDATE or DELETE can fail. `add_index :users, :email`
   writes `"email"`, which was always right. Known issue: an index made by
   `add_index :users, "email COLLATE NOCASE"` still sorts by case (#455).
