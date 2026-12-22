@@ -3,6 +3,11 @@ module Grant::SQLiteEngine::Query
   # DEFAULT VALUES, mapped to the table's columns, written with C's
   # constraint order, conflict resolution, upsert and RETURNING.
   class InsertPlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
     # Which columns the statement gives a value, for the row being built.
     @assigned = [] of Bool
     @table : WriteTable

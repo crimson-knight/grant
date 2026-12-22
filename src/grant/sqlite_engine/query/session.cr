@@ -135,6 +135,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # DETACH: closes the database attached as *name* (detachFunc).
+    # collar: none, only the DETACH statement calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def detach(name : String) : Nil
       position = @list_of_attached.index { |(attached, _)| attached.compare(name, case_insensitive: true) == 0 }
       unless position
@@ -144,7 +145,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("no such database: #{name}")
       end
       database = @list_of_attached[position][1]
-      raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction?
+      raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction? || database.pager.reading?
       @list_of_attached.delete_at(position)
       forget_secondary_marks(database)
       database.close
@@ -273,7 +274,15 @@ module Grant::SQLiteEngine::Query
           return spare.restart_as_savepoint(sql, name, compiled)
         end
       end
-      PreparedQuery.new(self, sql)
+      stamp = schema_stamp
+      begin
+        compile_query(sql)
+      rescue error : SQLError
+        # C checks the cookies after an error too, and compiles once more
+        # when its schema was an old one (sqlite3LockAndPrepare).
+        raise error unless attached_schema_moved?(stamp)
+        compile_query(sql)
+      end
     end
 
     # Finalized SAVEPOINT and RELEASE statements, kept for the next ones: an
@@ -293,6 +302,13 @@ module Grant::SQLiteEngine::Query
     # hides a main table of the same name (sqlite3LocateTable searches
     # temp first).
     def table(name : String, schema : String? = nil) : TableInfo?
+      info = look_up_table(name, schema)
+      note_file_read(info)
+      info
+    end
+
+    # collar: none, only #table calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def look_up_table(name : String, schema : String?) : TableInfo?
       check_schema
       if schema
         key = {schema, name}

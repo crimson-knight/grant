@@ -13,6 +13,11 @@ module Grant::SQLiteEngine::Query
   # lang_droptable.html, lang_altertable.html). Each runs as a write
   # statement and leaves the session's schema cache empty.
   class SchemaPlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
     def initialize(@session : Session, @statement : SQL::Statement, @text : String)
       statement = @statement
       case statement

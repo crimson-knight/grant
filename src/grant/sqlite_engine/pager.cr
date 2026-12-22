@@ -584,6 +584,12 @@ module Grant::SQLiteEngine
       @read_lock_yielded = true
     end
 
+    # Whether a read is open, such as a statement between two rows.
+    # collar: none, only Session#detach calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def reading? : Bool
+      @read_depth > 0
+    end
+
     def release_read_lock : Nil
       file = @file
       return unless file && @read_depth > 0

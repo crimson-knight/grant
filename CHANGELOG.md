@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #489: On Grant's SQLite engine, a prepared statement on a table of an
+  attached file is prepared again when another connection has changed that
+  file's schema. Before, it ran its old plan once: it could write or empty
+  another table, or leave a new unique index without the row, with no error.
+  A SELECT now also keeps its read lock on an attached file until its last
+  row or its reset, as in C.
+
 ## 0.32.2 (2026-12-22)
 
 This release fixes faults in Grant's own SQLite engine that could lose rows, store duplicate rows

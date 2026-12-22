@@ -33,6 +33,11 @@ module Grant::SQLiteEngine::Query
   # as the statement makes it. The statement itself changes nothing, so
   # changes() stays 0.
   class ViewWritePlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
     @target : TriggerTarget
     @list_of_triggers : Array(TriggerDefinition)
     @event : SQL::TriggerEvent

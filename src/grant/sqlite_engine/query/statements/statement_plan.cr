@@ -15,6 +15,12 @@ module Grant::SQLiteEngine::Query
 
     abstract def run(list_of_parameters : Array(Value)) : Array(Array(Value))
 
+    # Whether a run takes the write lock of every attached file.
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      false
+    end
+
     # Writes the statement's rows inside *run*, as one step of a trigger
     # body: no statement journal, savepoint or RETURNING of its own.
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
