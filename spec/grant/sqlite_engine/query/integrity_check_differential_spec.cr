@@ -6,32 +6,60 @@ require "../../../support/sqlite_engine/write_oracle"
 # files C itself builds. A damaged one is written under one schema and then
 # given another through PRAGMA writable_schema, so its rows break the new one.
 module IntegrityCheckDifferential
-  # What C and the engine answer for both PRAGMAs on the file
-  # *list_of_statements* builds.
-  def self.answers(list_of_statements : Array(String)) : {Array(Array(String)), Array(Array(String))}
+  PRAGMAS = ["PRAGMA integrity_check", "PRAGMA quick_check"]
+
+  # What C and the engine answer to each of *list_of_queries* on the file
+  # *list_of_statements* builds, after each has run *list_of_settings* on its
+  # own connection. C builds a second file from *list_of_attached_statements*
+  # and both attach it as aux. An error is the last line of an answer.
+  def self.answers(list_of_statements : Array(String), list_of_settings : Array(String) = [] of String,
+                   list_of_attached_statements : Array(String) = [] of String,
+                   list_of_queries : Array(String) = PRAGMAS) : {Array(Array(String)), Array(Array(String))}
     directory = File.join(Dir.tempdir, "grant-integrity-#{Random::Secure.hex(6)}")
     FileUtils.mkdir_p(directory)
-    path = File.join(directory, "checked.db")
     begin
-      with_c(path) do |connection|
-        list_of_statements.each do |sql|
-          error = connection.query(sql).error
-          raise "C refused #{sql}: #{error}" if error
+      path = build(File.join(directory, "checked.db"), list_of_statements)
+      engine_path = File.join(directory, "engine.db")
+      FileUtils.cp(path, engine_path)
+      unless list_of_attached_statements.empty?
+        attached = build(File.join(directory, "attached.db"), list_of_attached_statements)
+        list_of_settings = ["ATTACH '#{attached}' AS aux"] + list_of_settings
+      end
+      expected = with_c(path) do |connection|
+        list_of_settings.each { |sql| refuse_error(sql, connection.query(sql).error) }
+        list_of_queries.map do |sql|
+          outcome = connection.query(sql)
+          lines(outcome.list_of_rows, outcome.error)
         end
       end
-      pragmas = ["PRAGMA integrity_check", "PRAGMA quick_check"]
-      expected = with_c(path) do |connection|
-        pragmas.map { |pragma| connection.query(pragma).list_of_rows.map { |row| row[0].to_s } }
-      end
-      session = SQLiteWriteOracle::Pair.open_session(path)
+      session = SQLiteWriteOracle::Pair.open_session(engine_path)
       begin
-        {expected, pragmas.map { |pragma| engine_rows(session, pragma) }}
+        list_of_settings.each { |sql| engine_lines(session, sql) }
+        {expected, list_of_queries.map { |sql| engine_lines(session, sql) }}
       ensure
         session.database.close
       end
     ensure
       FileUtils.rm_rf(directory)
     end
+  end
+
+  # Builds the file at *path* with C.
+  private def self.build(path : String, list_of_statements : Array(String)) : String
+    with_c(path) do |connection|
+      list_of_statements.each { |sql| refuse_error(sql, connection.query(sql).error) }
+    end
+    path
+  end
+
+  private def self.refuse_error(sql : String, error : String?) : Nil
+    raise "C refused #{sql}: #{error}" if error
+  end
+
+  private def self.lines(rows : Array(Array(Grant::SQLiteEngine::Value)), error : String?) : Array(String)
+    list = rows.map(&.join('|'))
+    list << "Error: #{error}" if error
+    list
   end
 
   # Registers one example: C names each fault of *faults* (none: the file is
@@ -45,6 +73,22 @@ module IntegrityCheckDifferential
     it description do
       expected, actual = answers(list_of_statements)
       expected.map(&.sort).should eq([faults, quick_faults].map { |lines| lines.empty? ? ["ok"] : lines.sort })
+      actual.map(&.sort).should eq(expected.map(&.sort))
+    end
+  end
+
+  # Registers one example that compares the answers as `answers` gives them;
+  # *faults* are C's.
+  def self.check_connection(description : String, list_of_statements : Array(String), faults : Array(Array(String)),
+                            settings : Array(String) = [] of String, attached : Array(String) = [] of String,
+                            queries : Array(String) = PRAGMAS) : Nil
+    unless SQLiteEngineReferenceLibrary.linked?
+      pending SQLiteEngineReferenceLibrary.pending_reason(description)
+      return
+    end
+    it description do
+      expected, actual = answers(list_of_statements, settings, attached, queries)
+      expected.map(&.sort).should eq(faults.map(&.sort))
       actual.map(&.sort).should eq(expected.map(&.sort))
     end
   end
@@ -63,13 +107,15 @@ module IntegrityCheckDifferential
     end
   end
 
-  private def self.engine_rows(session : Grant::SQLiteEngine::Query::Session, sql : String) : Array(String)
-    rows = [] of String
+  private def self.engine_lines(session : Grant::SQLiteEngine::Query::Session, sql : String) : Array(String)
+    rows = [] of Array(Grant::SQLiteEngine::Value)
     query = session.prepare(sql)
     while query.step
-      rows << query.row[0].to_s
+      rows << query.row.dup
     end
-    rows
+    lines(rows, nil)
+  rescue error : Grant::SQLiteEngine::SQLError
+    lines(rows || [] of Array(Grant::SQLiteEngine::Value), error.message)
   end
 end
 
@@ -146,5 +192,98 @@ describe "PRAGMA integrity_check and quick_check against C SQLite 3.51.0 (#384)"
       "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b)", "CREATE INDEX i ON t(b)",
       "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO t SELECT i, i * 7 % 3001, i % 5 FROM n",
     ], [] of String)
+  end
+
+  describe "the same table name in two databases (#467)" do
+    healthy = ["CREATE TABLE m(x, y)", "CREATE INDEX i ON m(y)", "INSERT INTO m VALUES (1, 1), (2, 2)"]
+    damaged = ["CREATE TABLE m(x, y)", "CREATE INDEX i ON m(y) WHERE y <> 2", "INSERT INTO m VALUES (1, 1), (2, 2)"] +
+              IntegrityCheckDifferential.rewrite("i", "CREATE INDEX i ON m(y)")
+    faults = [["row 2 missing from index i", "wrong # of entries in index i"], ["wrong # of entries in index i"]]
+    ok = [["ok"], ["ok"]]
+    temp = ["CREATE TEMP TABLE m(x, y)", "CREATE INDEX temp.j ON m(x)", "INSERT INTO temp.m VALUES (7, 7)"]
+    in_schema = ->(schema : String) { ["PRAGMA #{schema}.integrity_check", "PRAGMA #{schema}.quick_check"] }
+
+    IntegrityCheckDifferential.check_connection("a TEMP table adds no fault to a sound one", healthy, ok, temp)
+    IntegrityCheckDifferential.check_connection("a TEMP table hides no fault", damaged, faults, temp)
+    IntegrityCheckDifferential.check_connection("a TEMP table hides no fault from the check of main", damaged, faults, temp, queries: in_schema.call("main"))
+    IntegrityCheckDifferential.check_connection("the check of temp leaves main out", damaged, ok, temp, queries: in_schema.call("temp"))
+    IntegrityCheckDifferential.check_connection("the check of temp passes without a TEMP table", damaged, ok, queries: in_schema.call("temp"))
+    IntegrityCheckDifferential.check_connection("an attached sound table adds no fault", healthy, ok, attached: ["CREATE TABLE m(x, y)", "CREATE INDEX j ON m(x)", "INSERT INTO m VALUES (7, 7)"])
+    IntegrityCheckDifferential.check_connection("an attached damaged table is reported beside a sound one", healthy, faults, attached: damaged)
+    IntegrityCheckDifferential.check_connection("an attached sound table hides no fault of main", damaged, faults, attached: healthy)
+    IntegrityCheckDifferential.check_connection("the check of an attached database reports its fault alone", healthy, faults, attached: damaged, queries: in_schema.call("aux"))
+    IntegrityCheckDifferential.check_connection("the check of main leaves an attached one out", healthy, ok, attached: damaged, queries: in_schema.call("main"))
+  end
+
+  describe "text in UTF-16" do
+    {"UTF-16le" => {"Łukasz", "Zoe"}, "UTF-16be" => {"\u{1F600}", "\u{FF21}"}}.each do |encoding, (middle, last)|
+      ["", " WITHOUT ROWID"].each do |suffix|
+        table = ["PRAGMA encoding = '#{encoding}'", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b)#{suffix}", "CREATE INDEX i ON t(a)"]
+        unique = IntegrityCheckDifferential.rewrite("i", "CREATE UNIQUE INDEX i ON t(a)")
+        IntegrityCheckDifferential.check("passes a sound #{encoding} table#{suffix}", table + ["INSERT INTO t VALUES (1, 'Adam', 1), (2, '#{middle}', 2), (3, '#{last}', 3)"] + unique, [] of String)
+        IntegrityCheckDifferential.check("reports two rows with one key in #{encoding}#{suffix}", table + ["INSERT INTO t VALUES (1, 'Adam', 1), (2, '#{middle}', 2), (3, '#{last}', 3), (4, '#{last}', 4)"] + unique,
+          ["non-unique entry in index i"], [] of String)
+      end
+      IntegrityCheckDifferential.check("passes text keys of a WITHOUT ROWID table in #{encoding}", ["PRAGMA encoding = '#{encoding}'", "CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT UNIQUE) WITHOUT ROWID",
+                                                                                                    "INSERT INTO t VALUES ('Adam', '#{last}'), ('#{middle}', '#{middle}'), ('#{last}', 'Adam')"], [] of String)
+    end
+    ["\u{FE}", "\u{FF}", "\u{100}", "\u{101}"].each_cons_pair do |left, right|
+      IntegrityCheckDifferential.check("passes #{left.inspect} beside #{right.inspect} in UTF-16le", ["PRAGMA encoding = 'UTF-16le'", "CREATE TABLE t(a TEXT UNIQUE)", "INSERT INTO t VALUES ('A'), ('#{left}'), ('#{right}'), ('Z')"], [] of String)
+    end
+  end
+
+  describe "the number of a row" do
+    IntegrityCheckDifferential.check_connection("is its place in the table, not its rowid", [
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)", "CREATE INDEX i ON t(b COLLATE NOCASE)", "INSERT INTO t VALUES (10, 'x', 'X'), (20, 'y', 'z')",
+    ] + IntegrityCheckDifferential.rewrite("i", "CREATE INDEX i ON t(a COLLATE NOCASE)"),
+      [["row 1 values differ from index i", "row 2 missing from index i"], ["ok"]])
+    IntegrityCheckDifferential.check_connection("is there for a WITHOUT ROWID table", [
+      "CREATE TABLE t(id PRIMARY KEY, a, b) WITHOUT ROWID", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (10, 1, 1), (20, 2, 3)",
+    ] + IntegrityCheckDifferential.rewrite("i", "CREATE INDEX i ON t(b)"),
+      [["row 2 missing from index i"], ["ok"]])
+    IntegrityCheckDifferential.check_connection("is named when an entry has a value after its rowid", [
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)", "CREATE TABLE w(a TEXT, r INT, z, PRIMARY KEY(a, r)) WITHOUT ROWID", "CREATE INDEX i ON t(a)",
+      "INSERT INTO t VALUES (1, 'x'), (2, 'y')", "INSERT INTO w VALUES ('x', 1, 99), ('y', 2, 98)", "PRAGMA writable_schema = ON",
+      "CREATE TEMP TABLE roots AS SELECT name, rootpage FROM main.sqlite_schema WHERE name IN ('i', 'w')",
+      "UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM roots WHERE roots.name <> sqlite_schema.name) WHERE name IN ('i', 'w')",
+    ], [["rowid not at end-of-record for row 1 of index i", "rowid not at end-of-record for row 2 of index i"], ["ok"]])
+  end
+
+  describe "a CHECK" do
+    table = ->(checks : String) { ["CREATE TABLE t(id INTEGER PRIMARY KEY, a, #{checks})", "PRAGMA ignore_check_constraints = ON"] }
+    failed = "CHECK constraint failed in t"
+    IntegrityCheckDifferential.check_connection("that raises an error ends the check after the faults before it", table.call("CHECK (abs(a) > 0)") + ["INSERT INTO t VALUES (1, 0), (2, -9223372036854775808), (3, 0)"],
+      [[failed, "Error: integer overflow"], [failed, "Error: integer overflow"]])
+    IntegrityCheckDifferential.check_connection("declared last is read first, before one that raises", table.call("CHECK (abs(a) > 0), CHECK (a <> -9223372036854775808)") + ["INSERT INTO t VALUES (1, -9223372036854775808)"],
+      [[failed], [failed]])
+    IntegrityCheckDifferential.check_connection("declared first is read after one that raises", table.call("CHECK (a <> -9223372036854775808), CHECK (abs(a) > 0)") + ["INSERT INTO t VALUES (1, -9223372036854775808)"],
+      [["Error: integer overflow"], ["Error: integer overflow"]])
+    IntegrityCheckDifferential.check_connection("with an unknown function fails for a table without a row, before any other fault", [
+      "CREATE TABLE u(a)", "INSERT INTO u VALUES (NULL)", "CREATE TABLE t(a)",
+    ] + IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(a CHECK (nosuch(a)))") + IntegrityCheckDifferential.rewrite("u", "CREATE TABLE u(a NOT NULL)"),
+      [["Error: unknown function: nosuch()"], ["Error: unknown function: nosuch()"]])
+    IntegrityCheckDifferential.check_connection("is left out while ignore_check_constraints is on, and read again after it", table.call("CHECK (a > 0)") + ["INSERT INTO t VALUES (1, -1)"],
+      [["0"], [] of String, ["1"], ["ok"], [] of String, [failed]],
+      queries: ["PRAGMA ignore_check_constraints", "PRAGMA ignore_check_constraints = ON", "PRAGMA ignore_check_constraints", "PRAGMA integrity_check", "PRAGMA ignore_check_constraints = OFF", "PRAGMA integrity_check"])
+    IntegrityCheckDifferential.check_connection("is left out of writes while ignore_check_constraints is on", ["CREATE TABLE t(id INTEGER PRIMARY KEY, a CHECK (a > 0))"],
+      [["Error: CHECK constraint failed: a > 0"], [] of String, [] of String, [] of String, [] of String, ["1|-2", "2|5"], ["Error: CHECK constraint failed: a > 0"]],
+      queries: ["INSERT INTO t VALUES (1, -1)", "PRAGMA ignore_check_constraints = ON", "INSERT INTO t VALUES (1, -1), (2, 5)", "UPDATE t SET a = -2 WHERE id = 1", "PRAGMA ignore_check_constraints = OFF", "SELECT * FROM t",
+                "UPDATE t SET a = -3 WHERE id = 2"])
+  end
+
+  describe "the number of faults reported" do
+    {99, 100, 101}.each do |faults|
+      IntegrityCheckDifferential.check_connection("stops at 100: #{faults} faults", [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a)", "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < #{faults}) INSERT INTO t SELECT i, NULL FROM n",
+      ] + IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(id INTEGER PRIMARY KEY, a NOT NULL)"),
+        [["NULL value in t.a"] * Math.min(faults, 100)] * 2)
+    end
+    IntegrityCheckDifferential.check_connection("stops at 100 over two databases, before an error in a later row", [
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a CHECK (abs(a) > 0))", "PRAGMA ignore_check_constraints = ON",
+      "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 60) INSERT INTO t SELECT i, 0 FROM n",
+    ], [["CHECK constraint failed in t"] * 100] * 2, attached: [
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a CHECK (abs(a) > 0))", "PRAGMA ignore_check_constraints = ON",
+      "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 40) INSERT INTO t SELECT i, 0 FROM n", "INSERT INTO t VALUES (41, -9223372036854775808)",
+    ])
   end
 end

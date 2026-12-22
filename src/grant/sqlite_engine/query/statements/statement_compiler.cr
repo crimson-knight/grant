@@ -240,6 +240,9 @@ module Grant::SQLiteEngine::Query
         @position += 1
         return row
       end
+      if error = @plan.error_after_rows
+        raise error
+      end
       @session.finish_pending_commit
       nil
     end

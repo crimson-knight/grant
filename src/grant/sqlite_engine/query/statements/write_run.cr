@@ -471,7 +471,7 @@ module Grant::SQLiteEngine::Query
     # the row holds (sqlite3ExprReferencesUpdatedColumn).
     private def checks_hold?(table : WriteTable, rowid : Int64?, row : Array(Value), override : ConflictAction,
                              updated : UpdatedKeys?) : Bool
-      return true if table.list_of_checks.empty?
+      return true if table.list_of_checks.empty? || @session.ignore_check_constraints?
       checks = check_programs(table)
       table.list_of_checks.each_with_index do |check, index|
         program = checks[index]

@@ -9,6 +9,19 @@
   `PRAGMA quick_check` reports the ones it does in C. Previously both
   answered `ok` for such a file. A file an earlier version wrote can hold
   such rows (#352), so `integrity_check` can now report a file it passed.
+  Rows are numbered by their place in the table, as in C, no longer by rowid.
+- #467: `PRAGMA integrity_check` and `PRAGMA quick_check` now check temp and
+  attached databases too, and `PRAGMA aux.integrity_check` checks the one it
+  names. Previously only `main` was checked, and a TEMP table with the name of
+  a table in `main` was checked in its place: a sound database could be
+  reported as damaged, and a damaged one as sound.
+- #384: `PRAGMA ignore_check_constraints` now works as in C: while it is on,
+  writes and `integrity_check` leave out CHECK constraints. Previously it was
+  accepted and did nothing.
+- #384: in a database whose text is stored as UTF-16, a search for one text
+  key through an index now finds its row. Previously it could miss it, so a
+  `SELECT`, `UPDATE` or `DELETE` skipped the row. Ranges and sorting of such
+  text still differ from C (#469).
 
 ## 0.32.2 (2026-12-22)
 

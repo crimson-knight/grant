@@ -24,7 +24,18 @@ module Grant::SQLiteEngine::Query
       @previous_key = nil.as(Array(Value)?)
     end
 
+    # Compiles the CHECK constraints. C does so for a table without a row
+    # too, and words an unknown function its own way there.
+    def compile : Nil
+      @run.compile_checks(@table) unless @session.ignore_check_constraints?
+    rescue error : SQLError
+      name = error.message.try(&.lchop?("no such function: "))
+      raise error unless name
+      raise SQLError.new("unknown function: #{name}()")
+    end
+
     # Checks every row, then the entry count of every index without a WHERE.
+    # Ends early once the PRAGMA has all the faults it reports.
     def check : Nil
       @run.cursor_rows(@table) do |rowid, row|
         @row_number += 1
@@ -36,6 +47,7 @@ module Grant::SQLiteEngine::Query
           @list_of_counts[offset] += 1
           check_entry(index, @list_of_cursors[offset], row, rowid) unless @quick
         end
+        return if @list_of_problems.size >= IntegrityCheck::MAXIMUM_PROBLEMS
       end
       @list_of_layouts.each_with_index do |index, offset|
         next if index.partial?
@@ -108,7 +120,7 @@ module Grant::SQLiteEngine::Query
       name = index.entry.object_name
       stored = cursor.seek(entry) ? cursor.record : nil
       if stored.nil? || index.comparator.compare(stored, entry, entry.size) != 0
-        @list_of_problems << "row #{rowid} missing from index #{name}"
+        @list_of_problems << "row #{@row_number} missing from index #{name}"
       elsif rowid && stored.last? != rowid
         @list_of_problems << "rowid not at end-of-record for row #{@row_number} of index #{name}"
       elsif values_differ?(index, stored, entry)
@@ -140,16 +152,24 @@ module Grant::SQLiteEngine::Query
   end
 
   class WriteRun
+    # collar: none, IntegrityRowCheck#compile calls it; integrity_row_check_spec.cr covers it there
+    def compile_checks(table : WriteTable) : Nil
+      check_programs(table)
+    end
+
     # Whether a CHECK constraint of *table* is false for the stored *row*.
+    # The last one declared is evaluated first, as in C, which decides
+    # between a false one and one that raises an error.
     def refused_by_a_check?(table : WriteTable, row : Array(Value), rowid : Int64?) : Bool
-      return false if table.list_of_checks.empty?
-      check_programs(table).any? do |program|
+      return false if table.list_of_checks.empty? || @session.ignore_check_constraints?
+      check_programs(table).reverse_each do |program|
         pseudo = program.list_of_pseudo_tables[0]
         pseudo.row = row
         pseudo.rowid = rowid
         value = program.evaluate(@list_of_parameters).try(&.[0]?)
-        !value.nil? && ValueSemantics.truth(value) == false
+        return true if !value.nil? && ValueSemantics.truth(value) == false
       end
+      false
     end
   end
 end

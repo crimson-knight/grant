@@ -79,6 +79,12 @@ module Grant::SQLiteEngine::Query
       @pragma_values["writable_schema"]? == 1_i64
     end
 
+    # PRAGMA ignore_check_constraints (SQLITE_IgnoreChecks): writes and
+    # integrity_check leave out the CHECK constraints.
+    def ignore_check_constraints? : Bool
+      @pragma_values["ignore_check_constraints"]? == 1_i64
+    end
+
     # True between BEGIN (or a SAVEPOINT outside a transaction) and the
     # COMMIT or ROLLBACK that ends it.
     getter? in_transaction = false

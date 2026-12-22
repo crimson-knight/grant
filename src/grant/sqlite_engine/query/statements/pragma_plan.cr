@@ -14,6 +14,7 @@ module Grant::SQLiteEngine::Query
       "wal_autocheckpoint"        => {1000_i64, "wal_autocheckpoint"},
       "temp_store"                => {0_i64, "temp_store"},
       "recursive_triggers"        => {0_i64, "recursive_triggers"},
+      "ignore_check_constraints"  => {0_i64, "ignore_check_constraints"},
       "automatic_index"           => {1_i64, "automatic_index"},
       "legacy_alter_table"        => {0_i64, "legacy_alter_table"},
       "cell_size_check"           => {0_i64, "cell_size_check"},
@@ -149,12 +150,15 @@ module Grant::SQLiteEngine::Query
       when "encoding"
         [["UTF-8"] of Value]
       when "integrity_check", "quick_check"
-        IntegrityCheck.new(@session, quick: name == "quick_check").rows
+        check = IntegrityCheck.new(@session, quick: name == "quick_check", schema: @statement.schema.try(&.value))
+        rows = check.rows
+        @error_after_rows = check.error
+        rows
       else
         return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
         if remembered = REMEMBERED[name]?
           if value
-            number = if name == "query_only"
+            number = if name.in?("query_only", "ignore_check_constraints")
                        # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
                        # whether it is on is kept, as C's db->flags bit.
                        PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
@@ -344,27 +348,65 @@ module Grant::SQLiteEngine::Query
   end
 
   # PRAGMA integrity_check and quick_check (*quick*): every table and index
-  # b-tree is read, and each row is checked (`IntegrityRowCheck`).
+  # b-tree is read, and each row is checked (`IntegrityRowCheck`). Without a
+  # *schema* every database of the connection is checked, as in C.
   class IntegrityCheck
-    def initialize(@session : Session, @quick : Bool = false)
+    # SQLITE_INTEGRITY_CHECK_ERROR_MAX: C stops at this many faults.
+    MAXIMUM_PROBLEMS = 100
+
+    # An error a row's CHECK or generated column raised; C reports it after
+    # the faults found before it.
+    getter error : SQLError? = nil
+
+    def initialize(@session : Session, @quick : Bool = false, @schema : String? = nil)
     end
 
     def rows : Array(Array(Value))
       problems = [] of String
-      database = @session.database
-      return [["ok"] of Value] if database.page_count == 0
-      begin
-        database.schema.list_of_tables.each do |entry|
-          next unless entry.has_a_btree?
-          table = @session.write_table(entry.object_name)
-          next unless table
-          IntegrityRowCheck.new(@session, table, @quick, problems).check
-        end
+      list_of_checks = list_of_schemas.map { |schema| row_checks(schema, problems) }
+      # C compiles the whole check before it reads a row.
+      list_of_checks.each &.each(&.compile)
+      list_of_checks.each do |checks|
+        run(checks, problems)
+        break if @error
+      end
+      return [["ok"] of Value] if problems.empty? && @error.nil?
+      problems.first(MAXIMUM_PROBLEMS).map { |problem| [problem] of Value }
+    end
+
+    # The databases to check, in C's order: main, temp, then the attached ones.
+    private def list_of_schemas : Array(String)
+      if schema = @schema
+        return [schema]
+      end
+      ["main", "temp"] + @session.list_of_attached.map(&.first)
+    end
+
+    # The checks of every table of *schema*, whose name may be in use in
+    # another database too.
+    private def row_checks(schema : String, problems : Array(String)) : Array(IntegrityRowCheck)
+      database = @session.existing_database_named(schema)
+      return [] of IntegrityRowCheck if database.nil? || database.page_count == 0
+      database.schema.list_of_tables.compact_map do |entry|
+        next unless entry.has_a_btree?
+        table = @session.write_table(entry.object_name, schema)
+        IntegrityRowCheck.new(@session, table, @quick, problems) if table
       rescue error : CorruptDatabase
         problems << (error.message || "database disk image is malformed")
+        nil
       end
-      return [["ok"] of Value] if problems.empty?
-      problems.first(100).map { |problem| [problem] of Value }
+    end
+
+    # Damage ends the check of its database; an error in a row ends the PRAGMA.
+    private def run(checks : Array(IntegrityRowCheck), problems : Array(String)) : Nil
+      checks.each do |check|
+        return if problems.size >= MAXIMUM_PROBLEMS
+        check.check
+      end
+    rescue error : CorruptDatabase
+      problems << (error.message || "database disk image is malformed")
+    rescue error : SQLError
+      @error = error if problems.size < MAXIMUM_PROBLEMS
     end
   end
 end

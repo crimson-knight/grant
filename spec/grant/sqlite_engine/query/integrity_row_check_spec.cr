@@ -39,6 +39,30 @@ module IntegrityRowCheckFixture
 end
 
 describe Grant::SQLiteEngine::Query::IntegrityRowCheck do
+  describe "#compile" do
+    checks = ->(condition : String) do
+      session, table = IntegrityRowCheckFixture.table("CREATE TABLE t(a CHECK (#{condition}))")
+      Grant::SQLiteEngine::Query::IntegrityRowCheck.new(session, table, false, [] of String)
+    end
+
+    it "passes a CHECK whose functions exist" do
+      checks.call("abs(a) > 0").compile.should be_nil
+    end
+
+    context "at the boundary: a table without a CHECK" do
+      it "passes" do
+        session, table = IntegrityRowCheckFixture.table("CREATE TABLE t(a)")
+        Grant::SQLiteEngine::Query::IntegrityRowCheck.new(session, table, false, [] of String).compile.should be_nil
+      end
+    end
+
+    context "just past the boundary: a function that is not there, in a table without a row" do
+      it "raises C's message" do
+        expect_raises(Grant::SQLiteEngine::SQLError, "unknown function: nosuch()") { checks.call("nosuch(a)").compile }
+      end
+    end
+  end
+
   describe "#check" do
     it "finds nothing in a sound table" do
       session, table = IntegrityRowCheckFixture.table("CREATE TABLE t(a UNIQUE, b NOT NULL CHECK (b > 0))", "INSERT INTO t VALUES (1, 1), (NULL, 2), (NULL, 3)")

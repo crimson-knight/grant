@@ -15,6 +15,10 @@ module Grant::SQLiteEngine::Query
 
     abstract def run(list_of_parameters : Array(Value)) : Array(Array(Value))
 
+    # The error the last `run` ended with after the rows it returned: the
+    # step after the last row raises it, as C's does.
+    getter error_after_rows : SQLError? = nil
+
     # Writes the statement's rows inside *run*, as one step of a trigger
     # body: no statement journal, savepoint or RETURNING of its own.
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil

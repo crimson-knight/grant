@@ -79,7 +79,12 @@ module Grant::SQLiteEngine::Query
       end
       statement = SQL::Parser.parse_schema("PRAGMA #{pragma_name}").as?(SQL::Pragma)
       return [] of Array(Value) unless statement
-      PragmaPlan.new(session, statement).run([] of Value)
+      plan = PragmaPlan.new(session, statement)
+      rows = plan.run([] of Value)
+      if error = plan.error_after_rows
+        raise error
+      end
+      rows
     end
 
     # analysis_limit: a value of 0 or more becomes the limit; the limit is
