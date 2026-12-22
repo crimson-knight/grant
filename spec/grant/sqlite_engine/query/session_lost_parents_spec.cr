@@ -110,11 +110,20 @@ describe Grant::SQLiteEngine::Query::Session do
       session.in_transaction?.should be_false
     end
 
-    context "just past the boundary: the next statement leaves no row" do
-      it "is not refused for the rows of the failed one" do
+    context "at the boundary: it failed on the first child of the last parent" do
+      it "commits once that parent is back" do
+        session = failed.call(3)
+        SessionLostParentsFixture.run(session, "INSERT OR IGNORE INTO p VALUES (2)")
+        session.commit_transaction
+        session.in_transaction?.should be_false
+      end
+    end
+
+    context "just past the boundary: a later statement leaves no row of its own" do
+      it "accepts that statement, and still refuses COMMIT for the rows of the failed one" do
         session = failed.call(2)
         SessionLostParentsFixture.run(session, "INSERT INTO p VALUES (7)")
-        session.lost_parents.empty?.should be_false
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
       end
     end
   end
@@ -230,6 +239,7 @@ describe Grant::SQLiteEngine::Query::Session do
 end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
+  new_orphan = "INSERT INTO s VALUES (3, 99)"
   # Rows 1 and 2 of s are old orphans, and row 9 is a parent.
   judge = ->(rowid : Int64, sql : String) do
     session = SessionLostParentsFixture.session
@@ -249,6 +259,17 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     context "at the boundary: its parent came" do
       it "finds none, though another old orphan is stored" do
         judge.call(1_i64, "UPDATE s SET x = 9 WHERE a = 1").leaves_an_orphan?.should be_false
+      end
+    end
+
+    context "at the boundary: another row waits for COMMIT without a parent" do
+      it "looks at no such row, so a statement costs the same however many wait" do
+        session = SessionLostParentsFixture.session
+        session.begin_transaction
+        SessionLostParentsFixture.run(session, new_orphan)
+        run = Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)
+        run.holds_an_orphan?(session.lost_parents).should be_true
+        run.leaves_an_orphan?.should be_false
       end
     end
 
