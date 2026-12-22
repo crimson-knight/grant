@@ -1,4 +1,5 @@
 require "../../../support/sqlite_engine/foreign_key_differential"
+require "../../../support/sqlite_engine/replace_differential"
 
 # C counts the deferred violations of a transaction up and down and refuses
 # its COMMIT for any sum but zero (sqlite3VdbeCheckFkDeferred). A parent row
@@ -65,8 +66,11 @@ describe "The two deferred foreign key counts against C SQLite" do
   ForeignKeyDifferential.check("refuses COMMIT when an immediate key put off ends below zero", put_off + ["COMMIT"] + ForeignKeyDeferredCount::ROWS +
                                                                                                ["ROLLBACK"] + ForeignKeyDeferredCount::ROWS)
 
-  ForeignKeyDifferential.check("forgets the count when defer_foreign_keys is turned off",
-    put_off + ["PRAGMA defer_foreign_keys = OFF", "COMMIT"] + ForeignKeyDeferredCount::ROWS)
+  # C forgets the count when defer_foreign_keys is turned off, so its COMMIT
+  # stores the orphan (#382); new_parent_check_spec.cr holds the repairs.
+  ReplaceDifferential.check_named("refuses the COMMIT of an orphan after defer_foreign_keys is turned off", ReplaceDifferential::Named::CKeptAnOrphan,
+    ["CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(x REFERENCES p(a))", ForeignKeyDeferredCount::ON, "BEGIN", "PRAGMA defer_foreign_keys = ON",
+     "INSERT INTO c VALUES (2)", "PRAGMA defer_foreign_keys = OFF", "COMMIT"])
 
   # The stored orphan of the immediate key leaves while only the deferred
   # key's count holds something, so nothing is taken off.

@@ -61,8 +61,15 @@ module Grant::SQLiteEngine::Query
       list.any? { |trigger| trigger.event == event && trigger.fires_for?(list_of_changed_names) } ? view : nil
     end
 
+    # The view and the statement writing it, for its journal rule.
+    @view : ViewInfo
+    @statement : SQL::Statement
+
+    # collar: none, the statement it keeps only decides #run's journal. See the view cases in statement_journal_differential_spec.cr.
     def initialize(@session : Session, view : ViewInfo, statement : SQL::Insert | SQL::Update | SQL::Delete,
                    override : ConflictAction)
+      @view = view
+      @statement = statement
       @list_of_triggers = @session.list_of_triggers_on(view.name, @session.database)
       @target = ViewWritePlan.target_of(@session, view)
       case statement
@@ -155,6 +162,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # sqlite3MaterializeView: the view's rows the WHERE selects.
+    # collar: none, only ViewWritePlan.new calls it; write_list_aggregates_differential_spec.cr covers it through a view
     private def view_rows(reference : SQL::QualifiedTable, columns : Array(SQL::ResultColumn), where : SQL::Expression?,
                           with_clause : SQL::WithClause?) : CompiledSelect
       source = SQL::TableReference.new(nil, reference.name, reference.alias_name, nil, false)
@@ -163,22 +171,21 @@ module Grant::SQLiteEngine::Query
         where, [] of SQL::Expression, nil, [] of SQL::WindowDefinition)
       query = SQL::SelectStatement.new(with_clause, [core] of SQL::SelectCore, [] of SQL::CompoundOperator,
         [] of SQL::OrderingTerm, nil)
-      Compiler.new(@session).compile(query)
+      compiler = Compiler.new(@session)
+      compiler.refuses_aggregates = true
+      compiler.compile(query)
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      _, journal, _ = journal_choices(@session) do
+        {true, StatementJournal.for_view_write(@session, @view, @statement, @override), false}
+      end
       @session.run_write(list_of_parameters) do |run|
+        run.statement_journal = journal
         run.trigger_programs = @trigger_programs
-        run.top_plan = self
         write_rows(run, list_of_parameters)
       end
       NO_ROWS
-    end
-
-    # A write of a view codes its INSTEAD OF trigger programs, each linked
-    # as the newest when first coded, like any trigger (#155).
-    def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
-      run.code_view_write_order(@list_of_triggers, @target, @event, @list_of_changed_names, @override)
     end
 
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil

@@ -296,6 +296,7 @@ module Grant::SQLiteEngine::Query
       plain ? text : %("#{text.gsub('"', "\"\"")}")
     end
 
+    # collar: none, #run reaches it; quoted_index_column_differential_spec.cr covers it there
     private def create_index(statement : SQL::CreateIndex, run : WriteRun) : Nil
       name = statement.name.value
       table_name = statement.table.value
@@ -312,7 +313,8 @@ module Grant::SQLiteEngine::Query
           expression = expression.operand
         end
         if expression.is_a?(SQL::ColumnReference) && expression.table.nil? && info.column_index(expression.column.value).nil?
-          unless RowidName.rowid?(info, expression.column.value)
+          # A name in single quotes is a column's, never the rowid's.
+          if expression.column.text.starts_with?('\'') || !RowidName.rowid?(info, expression.column.value)
             # A double-quoted name that is no column reads as a string
             # (DQS in DDL), which makes an expression index.
             next if expression.column.text.starts_with?('"')

@@ -327,6 +327,28 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # `excluded.x` in an upsert's DO UPDATE. C reads it as a bare register
+  # (TK_REGISTER), so a comparison takes the affinity and collation of its
+  # other side only.
+  class ExcludedColumnExpr < Expr
+    getter slot : Int32
+
+    def initialize(@value : ColumnExpr | RowidExpr, @slot : Int32)
+    end
+
+    def evaluate(frame : Frame) : Value
+      @value.evaluate(frame)
+    end
+
+    def column_name? : String?
+      @value.column_name?
+    end
+
+    def children : Array(Expr)
+      [@value] of Expr
+    end
+  end
+
   # An aggregate's result for the current group.
   class AggregateResultExpr < Expr
     def initialize(@index : Int32)

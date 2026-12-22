@@ -148,10 +148,10 @@ module Grant::SQLiteEngine::Query
           [] of SQL::CompoundOperator, [] of SQL::OrderingTerm, nil)
         compile_in_select(expression.operand, query, expression.negated, context)
       when SQL::Exists
-        plan = compile_subquery(expression.query, context)
+        plan = compile_subquery(expression.query, context, QueryUse::Exists)
         ExistsExpr.new(plan.producer, plan.outer_slots)
       when SQL::ScalarSubquery
-        plan = compile_subquery(expression.query, context)
+        plan = compile_subquery(expression.query, context, QueryUse::Value)
         width = plan.list_of_column_names.size
         if width > 1
           # A row value: each column read from the first row.
@@ -240,6 +240,7 @@ module Grant::SQLiteEngine::Query
 
     # ---------------------------------------------------------- names
 
+    # collar: none, only the compiler calls it; subquery_outer_names_differential_spec.cr covers it through SELECT and UPDATE
     private def resolve_column(reference : SQL::ColumnReference, context : QueryContext) : Expr
       column_name = reference.column.value
       table_name = reference.table.try(&.value)
@@ -273,17 +274,20 @@ module Grant::SQLiteEngine::Query
               raise SQLError.new("misuse of aliased aggregate #{alias_entry[0]}")
             end
             saved = current.aliases_visible?
+            saved_hiding = current.hides_outer_names?
             current.aliases_visible = false
+            current.hides_outer_names = false
             begin
               compiled = compile_expression(alias_entry[1], current)
             ensure
               current.aliases_visible = saved
+              current.hides_outer_names = saved_hiding
             end
             correlate_to_query(context, current) unless current.same?(context)
             return compiled
           end
         end
-        current = current.parent
+        current = current.hides_outer_names? ? nil : current.parent
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
         # SQLite's double-quoted string literal fallback (DQS).
@@ -310,7 +314,7 @@ module Grant::SQLiteEngine::Query
 
     private def mark_correlated(context : QueryContext, owner : QueryContext, found : Expr) : Nil
       return if context.same?(owner)
-      slot = found.as?(ColumnExpr).try(&.slot) || found.as?(RowidExpr).try(&.slot)
+      slot = found.slot if found.is_a?(ColumnExpr) || found.is_a?(RowidExpr) || found.is_a?(ExcludedColumnExpr)
       return unless slot
       current = context
       while current && !current.same?(owner)
@@ -343,6 +347,10 @@ module Grant::SQLiteEngine::Query
         next unless candidate_entry?(entry, table_name, schema_database)
         if index = entry.column_index(column_name)
           next if table_name.nil? && entry.merged_column?(index)
+          # A target that is itself named `excluded` hides the refused row's
+          # columns, but not its rowid: lookupName settles on a FROM entry's
+          # rowid only after it has tried `excluded`.
+          next if match && entry.excluded_row?
           table = entry.table
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
@@ -357,6 +365,7 @@ module Grant::SQLiteEngine::Query
         with_rowid = nil
         context.list_of_entries.each do |entry|
           next unless candidate_entry?(entry, table_name, schema_database) && entry.has_rowid?
+          return rowid_expression(entry) if entry.excluded_row?
           raise SQLError.new("ambiguous column name: #{column_name}") if with_rowid
           with_rowid = entry
         end
@@ -366,8 +375,10 @@ module Grant::SQLiteEngine::Query
     end
 
     # Whether *entry* is one *table_name* (and *schema_database*) can name:
-    # any entry when the column reference names no table.
+    # any entry when the column reference names no table. C finds `excluded`
+    # after the FROM entries, by that name alone.
     private def candidate_entry?(entry : FromEntry, table_name : String?, schema_database : Database?) : Bool
+      return false if entry.excluded_row? && (table_name.nil? || schema_database)
       return false if schema_database && !schema_database.same?(entry.database)
       table_name.nil? || SQL::Name.same?(entry.match_name, table_name)
     end
@@ -647,14 +658,15 @@ module Grant::SQLiteEngine::Query
       ConstantExpr.new(nil)
     end
 
-    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext) : QueryPlan
+    # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
+    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, use : QueryUse = QueryUse::Rows) : QueryPlan
       # A subquery met after an error is recorded is not resolved: the
       # recorded message stands (resolveSelectStep stops on pParse->nErr).
       if (errors = @list_of_name_errors) && (last = errors.last?)
         raise ResolveError.new(last.message || "SQL error", last.result_code)
       end
       saved_aggregates = context.aggregates
-      plan = compile_query(query, context, context.ctes)
+      plan = compile_query(query, context, context.ctes, use)
       context.aggregates = saved_aggregates
       plan.outer_slots.each do |slot|
         next if context.owns_slot?(slot)
@@ -792,6 +804,7 @@ module Grant::SQLiteEngine::Query
 
     private def compile_aggregate(call : SQL::FunctionCall, kind : AggregateFunctions::Kind, context : QueryContext) : Expr
       name = call.name.value
+      codegen_mark = count_of_codegen_errors
       if !context.aggregates_allowed? || context.inside_aggregate_call?
         raise SQLError.new("misuse of aggregate function #{name}()")
       end
@@ -821,19 +834,34 @@ module Grant::SQLiteEngine::Query
       owner = aggregate_owner(arguments, filter, context)
       collector = owner.aggregates
       if collector.nil? || owner.inside_aggregate_call?
-        # analyzeAggregate never collects it: SQLite fails while generating
-        # code for it.
-        record_codegen_error("misuse of aggregate: #{name}()")
+        # Its own query resolves GROUP BY, here in a subquery (EP_Agg).
+        raise SQLError.new("aggregate functions are not allowed in the GROUP BY clause") if owner.resolves_group_by?
+        # analyzeAggregate does not collect it in its own query. Unless a
+        # fold moves it, SQLite fails while generating code for it.
+        if folded = query_of_folded_aggregate(context, owner).try(&.aggregates)
+          list = folded.list_of_folded_calls ||= [] of {String, AggregateCall}
+          list << {name, AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)}
+        else
+          record_codegen_error("misuse of aggregate: #{name}()")
+        end
       else
+        if !owner.codes_result? && (errors = @list_of_codegen_errors) && errors.size > codegen_mark
+          (collector.list_of_codegen_errors ||= [] of String).concat(errors[codegen_mark..])
+        end
         collector.list_of_calls << AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)
       end
       kind.json? ? JsonAggregateResultExpr.new(index) : AggregateResultExpr.new(index)
     end
 
+    # collar: none, only compile_aggregate calls it; excluded_row_spec.cr covers it through UpsertClause#program
     private def aggregate_owner(arguments : Array(Expr), filter : Expr?, context : QueryContext) : QueryContext
       used = Set(Int32).new
       arguments.each { |argument| ExpressionWalk.slots(argument, used) }
       ExpressionWalk.slots(filter, used) if filter
+      # exprRefToSrcList looks for TK_COLUMN: `excluded.x`, and the row a
+      # RETURNING list reads, are registers, which refer to no query's FROM.
+      @excluded_slot.try { |slot| used.delete(slot) }
+      @returning_slot.try { |slot| used.delete(slot) }
       return context if used.empty?
       current = context
       while current

@@ -38,7 +38,7 @@ Create a project (`crystal-alpha init app my_app`, then `cd my_app`) and add Gra
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0
+    commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2
 
   # PostgreSQL and SQLite drivers ship inside Grant. Add this only for MySQL:
   mysql:

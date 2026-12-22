@@ -42,7 +42,7 @@ Add Grant to `shard.yml`:
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0
+    commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2
 
   # SQLite and PostgreSQL drivers ship inside Grant; there is nothing else to add.
 ```
