@@ -276,8 +276,10 @@ module Grant::Schema
     end
 
     # Returns the SQL that renames index *old* to *new*. SQLite has no
-    # `ALTER INDEX`: the index is dropped and created again, which needs a
-    # runner that can read the existing index.
+    # `ALTER INDEX`: the index is created again under the new name, from the
+    # `CREATE INDEX` text the database keeps, and then the old one is
+    # dropped. That needs a runner that can read the existing index.
+    # collar: none, it writes SQL text, without bounds; sqlite_index_text_spec.cr runs it on both engines
     def rename_index_statements(table : TableName, old : ::String | Symbol, new : ::String | Symbol) : Array(::String)
       dialect = self.dialect
       case dialect
@@ -288,7 +290,7 @@ module Grant::Schema
       in .sqlite?
         info = lookup_indexes(table.to_s).try(&.find { |index| index.name == old.to_s })
         raise UnsupportedOperation.new("Renaming index '#{old}' on SQLite needs a database connection to read it") unless info
-        recreate_index_statements(info, info.columns, new.to_s)
+        rename_sqlite_index_statements(info, new.to_s)
       end
     end
 
@@ -445,6 +447,7 @@ module Grant::Schema
     # Returns the SQL that renames a table. On PostgreSQL the primary key
     # sequence (`<table>_<pk>_seq`) and index (`<table>_pkey`) follow, and on
     # every dialect the indexes that carry the default name.
+    # collar: none, it writes SQL text, without bounds; sqlite_index_text_spec.cr runs it on both engines
     def rename_table_statements(old : TableName, new : TableName) : Array(::String)
       dialect = self.dialect
       old_name = old.to_s
@@ -455,6 +458,7 @@ module Grant::Schema
                in .mysql?        then ["RENAME TABLE #{dialect.quote(old_name)} TO #{dialect.quote(new_name)}"]
                in .pg?, .sqlite? then ["ALTER TABLE #{dialect.quote(old_name)} RENAME TO #{dialect.quote(bare_new)}"]
                end
+      renamed_indexes = [] of ::String
       if dialect.pg?
         keys = lookup_primary_key(old_name) || ["id"]
         old_bare = old_name.rpartition('.').last
@@ -467,12 +471,14 @@ module Grant::Schema
         next unless index.name == Naming.index_name(old_name, index.columns)
         target = Naming.index_name(new_name, index.columns)
         if dialect.sqlite?
-          result.concat recreate_index_statements(index, index.columns, target, new_name)
+          renamed_indexes.concat rename_sqlite_index_statements(index, target)
         else
           result.concat rename_index_statements(new_name, index.name, target)
         end
       end
-      result
+      # On SQLite the indexes come first: their text names the old table, and
+      # ALTER TABLE then changes it in all of them.
+      renamed_indexes + result
     end
 
     # ---- join tables, references, comments ------------------------------
@@ -803,23 +809,29 @@ module Grant::Schema
     end
 
     # :nodoc:
+    # collar: none, it writes SQL text, without bounds; sqlite_index_text_spec.cr runs it on both engines
     def step_rename_column(table : ::String, old : ::String, new : ::String) : AlterStep
       dialect = self.dialect
       step = AlterStep.new
-      statements = ["ALTER TABLE #{dialect.quote(table)} RENAME COLUMN #{dialect.quote(old)} TO #{dialect.quote(new)}"]
+      rename = "ALTER TABLE #{dialect.quote(table)} RENAME COLUMN #{dialect.quote(old)} TO #{dialect.quote(new)}"
+      statements = [] of ::String
       (lookup_indexes(table) || [] of IndexInfo).each do |index|
         next unless index.name == Naming.index_name(table, index.columns) && index.columns.includes?(old)
         columns = index.columns.map { |column| column == old ? new : column }
         target = Naming.index_name(table, columns)
         if dialect.sqlite?
-          statements.concat recreate_index_statements(index, columns, target)
+          statements.concat rename_sqlite_index_statements(index, target)
         else
           statements.concat rename_index_statements(table, index.name, target)
         end
       end
       if dialect.sqlite?
+        # The indexes come first: their text names the old column, and ALTER
+        # TABLE then changes it in all of them.
         step.native.concat statements
+        step.native << rename
       else
+        step.post << rename
         step.post.concat statements
       end
       step
@@ -1021,9 +1033,19 @@ module Grant::Schema
 
     # ---- helpers ---------------------------------------------------------
 
-    private def recreate_index_statements(info : IndexInfo, columns : Array(::String), name : ::String, table : ::String = info.table_name) : Array(::String)
-      definition = IndexDefinition.new(table, columns, name, info.unique?, info.where)
-      ["DROP INDEX #{dialect.quote(Naming.in_schema_of(table, info.name))}", definition.to_sql(dialect)]
+    # Creates the index anew from its own text, with only the name changed,
+    # and then drops the old one, so a CREATE that fails leaves it in place.
+    # A name that differs only in case is the same name to SQLite: there the
+    # DROP comes first, and `AdapterStatements#execute_batch` undoes it when
+    # the CREATE fails.
+    # collar: none, #rename_index_statements reaches it; sqlite_index_text_spec.cr runs its SQL
+    private def rename_sqlite_index_statements(index : IndexInfo, name : ::String) : Array(::String)
+      return [] of ::String if index.name == name
+      schema = Naming.schema_of(index.table_name).try { |attached| "#{SqliteStoredSql.quote_name(attached)}." }
+      stored = index.create_sql || IndexDefinition.from_info(index).to_sql(dialect)
+      create = SqliteStoredSql.rename_index(stored, "#{schema}#{SqliteStoredSql.quote_name(name)}")
+      drop = "DROP INDEX #{schema}#{SqliteStoredSql.quote_name(index.name)}"
+      index.name.compare(name, case_insensitive: true) == 0 ? [drop, create] : [create, drop]
     end
 
     private def resolve_foreign_key_name(table : ::String, to_table : TableName?, column : ColumnNames?) : ::String

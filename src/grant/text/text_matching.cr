@@ -146,21 +146,6 @@ module Grant::TextMatching
     false
   end
 
-  # Replaces `piece.sub(/\s+(?:ASC|DESC)\z/i, "")`: an index column without its
-  # trailing sort direction.
-  def self.strip_trailing_sort_direction(piece : String) : String
-    return CharacterScan.strip_trailing_sort_direction(piece) unless piece.single_byte_optimizable?
-    bytes = piece.to_slice
-    size = bytes.size
-    word_start = if keyword_at?(bytes, size - 3, "asc")
-                   size - 3
-                 elsif keyword_at?(bytes, size - 4, "desc")
-                   size - 4
-                 end
-    return piece unless word_start && space_byte?(byte_at(bytes, word_start - 1))
-    piece.byte_slice(0, space_run_start(bytes, word_start - 1))
-  end
-
   # Replaces `text.gsub(/\$\d+/) { |match| ... }`: yields each `$<digits>`
   # placeholder and puts the block's result in its place.
   def self.replace_numbered_placeholders(text : String, & : String -> String) : String

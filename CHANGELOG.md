@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #476: On SQLite, `rename_index`, `rename_table` and `rename_column` make the
+  index again from the text the database keeps, with only the name changed.
+  Before, they put it together from parts: `DESC` and `COLLATE` were lost, and
+  for a column whose name needs quotes the old index was dropped and the new
+  one could not be made. The new index is now made before the old one is
+  dropped, and on SQLite the statements of one schema call are undone
+  together when one fails. While a rename runs, the file holds both indexes.
+
 - #392: On Grant's SQLite engine, a subquery that finds rows through an
   index now sees what its own statement wrote before. Before, an upsert, or
   an UPDATE of a table with a trigger or a foreign key action, could miss
