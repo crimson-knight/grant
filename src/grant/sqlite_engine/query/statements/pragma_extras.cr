@@ -71,6 +71,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # The rows of `pragma_NAME` read as a table.
+    # collar: none, only the FROM compiler calls it; integrity_check_differential_spec.cr covers it through pragma_integrity_check
     def self.table_valued_rows(name : String, argument : String, session : Session) : Array(Array(Value))
       return [] of Array(Value) unless TABLE_VALUED.has_key?(name)
       pragma_name = name.lchop("pragma_")

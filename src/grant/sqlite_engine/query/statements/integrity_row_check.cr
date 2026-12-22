@@ -152,7 +152,8 @@ module Grant::SQLiteEngine::Query
   end
 
   class WriteRun
-    # collar: none, IntegrityRowCheck#compile calls it; integrity_row_check_spec.cr covers it there
+    # Compiles the CHECK constraints of *table*, so that one that cannot
+    # compile fails before any row is read.
     def compile_checks(table : WriteTable) : Nil
       check_programs(table)
     end

@@ -91,6 +91,29 @@ describe Grant::SQLiteEngine::Query::IntegrityRowCheck do
 end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
+  describe "#compile_checks" do
+    compile = ->(columns : String) do
+      session, table = IntegrityRowCheckFixture.table("CREATE TABLE t(#{columns})")
+      Grant::SQLiteEngine::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value).compile_checks(table)
+    end
+
+    it "passes CHECKs that compile" do
+      compile.call("a CHECK (a > 0), b CHECK (length(b) < 4)").should be_nil
+    end
+
+    context "at the boundary: a table without a CHECK" do
+      it "passes" do
+        compile.call("a").should be_nil
+      end
+    end
+
+    context "just past the boundary: the last of two CHECKs calls a function that is not there" do
+      it "raises" do
+        expect_raises(Grant::SQLiteEngine::SQLError, "nosuch") { compile.call("a CHECK (a > 0), b CHECK (nosuch(b))") }
+      end
+    end
+  end
+
   describe "#refused_by_a_check?" do
     session, table = IntegrityRowCheckFixture.table("CREATE TABLE t(a CHECK (a > 0), b CHECK (b < 10))")
     refused = ->(a : Grant::SQLiteEngine::Value, b : Grant::SQLiteEngine::Value) do

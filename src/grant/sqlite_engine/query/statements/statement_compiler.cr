@@ -235,6 +235,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # After the last row, an autocommit write that returned rows commits.
+    # collar: none, Statement#step calls it; integrity_check_differential_spec.cr covers the error after the rows
     def next_row(frame : Frame) : Array(Value)?
       if row = @rows[@position]?
         @position += 1

@@ -240,6 +240,7 @@ module Grant::SQLiteEngine::Query
     # Compares the first values of the record in *payload* with *probe* the
     # way *order* sorts them (sqlite3VdbeRecordCompare), decoding only as
     # many values as it needs.
+    # collar: none, IndexCursor calls it for each entry; utf16_index_search_differential_spec.cr covers it through searches
     def self.compare_prefix(payload : Bytes, encoding : TextEncoding, page_number : UInt32, probe : Array(Value),
                             order : IndexOrder) : Int32
       header_size, length = Varint.decode(payload, 0)
