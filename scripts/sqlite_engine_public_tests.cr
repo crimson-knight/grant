@@ -16,6 +16,9 @@ require "../spec/support/sqlite_engine/reference_library"
 
 module SQLitePublicTests
   FILE_TIME_LIMIT = 20.minutes
+  # How many statements of one file may end the process before the rest of the
+  # file is given up.
+  FATAL_STATEMENTS = 5
 
   # One .test file, in a process of its own: a crash or a hang costs that
   # file only.
@@ -26,10 +29,26 @@ module SQLitePublicTests
       @output = File.join(@directory, "#{@file}.json")
     end
 
-    # The file's report, or what kept it from finishing.
+    # The file's report, or what kept it from finishing. A statement that ends
+    # the process is a difference: the file runs again without giving it to the
+    # engine.
     def run : Report | String
+      list_of_fatal_positions = [] of String
+      loop do
+        result = run_once(list_of_fatal_positions)
+        return result unless result.is_a?(String) && result.starts_with?("ended with")
+        position = File.exists?("#{@output}.position") ? File.read("#{@output}.position") : ""
+        return result if position.empty? || list_of_fatal_positions.includes?(position) || list_of_fatal_positions.size == FATAL_STATEMENTS
+        list_of_fatal_positions << position
+      end
+    ensure
+      File.delete?("#{@output}.position")
+    end
+
+    private def run_once(list_of_fatal_positions : Array(String)) : Report | String
       errors = IO::Memory.new
-      process = Process.new(Process.executable_path || PROGRAM_NAME, ["file", @suite, @file, File.join(@directory, "work", @file), @output],
+      process = Process.new(Process.executable_path || PROGRAM_NAME,
+        ["file", @suite, @file, File.join(@directory, "work", @file), @output] + list_of_fatal_positions,
         output: errors, error: errors)
       finished = Channel(Process::Status).new(1)
       spawn { finished.send(process.wait) }
@@ -63,7 +82,7 @@ module SQLitePublicTests
       failures = @known.failures(@report) + @list_of_unfinished
       failures << "no statement ran" unless @report.counts["statements"]?
       write_details
-      summary = summary(files.size, (Time.instant - started).total_seconds, failures)
+      summary = summary(files, (Time.instant - started).total_seconds, failures)
       File.write(File.join(@directory, "summary.txt"), summary)
       STDOUT << summary
       failures.empty?
@@ -122,9 +141,9 @@ module SQLitePublicTests
       File.write(File.join(@directory, "unreproduced.txt"), @report.list_of_unreproduced_results.map { |line| "#{line}\n" }.join)
     end
 
-    private def summary(files : Int32, seconds : Float64, failures : Array(String)) : String
+    private def summary(files : Array(String), seconds : Float64, failures : Array(String)) : String
       String.build do |io|
-        io << "SQLite's own tests on Grant's engine: " << files << " files, " << seconds.round(1) << " s\n"
+        io << "SQLite's own tests on Grant's engine: " << files.size << " files, " << seconds.round(1) << " s\n"
         io << "C SQLite " << SQLiteSQLOracle.version << '\n'
         @report.counts.keys.sort!.each { |name| io << name << ": " << @report.counts[name] << '\n' }
         io << "differences by issue:\n"
@@ -135,7 +154,7 @@ module SQLitePublicTests
         @report.list_of_refusals.map(&.construct).tally.to_a.sort_by! { |construct, amount| {0 - amount, construct} }.each do |construct, amount|
           io << "  " << amount << "  " << construct << '\n'
         end
-        absent = @known.list_of_absent_keys(@report)
+        absent = @known.list_of_absent_keys(@report, files)
         io << "listed differences this run did not find: " << absent.size << '\n'
         absent.group_by(&.first).each { |issue, list| io << "  #" << issue << ": " << list.size << '\n' }
         failures.each { |failure| io << "FAIL " << failure << '\n' }
@@ -153,7 +172,7 @@ when "run"
   run = SQLitePublicTests::SuiteRun.new(File.realpath(ARGV[1]), known, ARGV[3].to_u32, File.expand_path(ARGV[4]), ARGV[5..])
   exit(run.perform ? 0 : 1)
 when "file"
-  _, suite, file, work, output = ARGV
+  suite, file, work, output = ARGV[1..4]
   records = [] of SQLitePublicTests::Record
   File.each_line(suite) do |line|
     record = SQLitePublicTests::Record.from_json(line)
@@ -163,7 +182,9 @@ when "file"
   FileUtils.rm_rf(work)
   Dir.mkdir_p(work)
   # A name no rewriting catches creates its file here, not in the checkout.
-  Dir.cd(work) { SQLitePublicTests::FileRun.new(work, report).run(records) }
+  File.open("#{output}.position", "w") do |position|
+    Dir.cd(work) { SQLitePublicTests::FileRun.new(work, report, ARGV[5..], position).run(records) }
+  end
   File.write(output, report.to_json)
 else
   abort "usage: sqlite_engine_public_tests run SUITE.jsonl KNOWN.yml WORKERS REPORT_DIR [FILE.test...]"

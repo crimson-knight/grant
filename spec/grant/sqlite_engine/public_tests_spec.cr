@@ -44,10 +44,10 @@ module PublicTestsSpecFixture
   end
 
   # The report of records written as the extraction writes them.
-  def self.report(*lines : String) : SQLitePublicTests::Report
+  def self.report(*lines : String, fatal_positions : Array(String) = [] of String) : SQLitePublicTests::Report
     report = SQLitePublicTests::Report.new
     records = lines.map { |line| SQLitePublicTests::Record.from_json(line) }.to_a
-    with_directory { |directory| SQLitePublicTests::FileRun.new(File.join(directory, "run"), report).run(records) }
+    with_directory { |directory| SQLitePublicTests::FileRun.new(File.join(directory, "run"), report, fatal_positions).run(records) }
     report
   end
 
@@ -236,6 +236,7 @@ describe SQLitePublicTests::Engines do
     it "gives the engine C's rows, TEMP objects, attached files and settings" do
       PublicTestsSpecFixture.with_engines do |engines|
         ["PRAGMA foreign_keys = ON", "CREATE TABLE t(a)", "INSERT INTO t VALUES (1)", "CREATE TEMP TABLE s(b)", "INSERT INTO s(rowid, b) VALUES (7, 'x')",
+         "CREATE TEMP TABLE w(k PRIMARY KEY, v) WITHOUT ROWID", "INSERT INTO w VALUES ('k', 4)",
          "ATTACH 'other.db' AS other", "CREATE TABLE other.o(c)", "INSERT INTO o VALUES (3)"].each do |sql|
           engines.c_step(sql).outcome.error.should be_nil
         end
@@ -313,6 +314,22 @@ describe SQLitePublicTests::FileRun do
     report.counts["statements matching C"].should eq 5
   end
 
+  it "leaves out only the column name of ALTER TABLE's own check, and compares the rest" do
+    report = PublicTestsSpecFixture.report(
+      PublicTestsSpecFixture.sql_line("CREATE TABLE t(a); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN b CHECK (b > 0); SELECT * FROM t", expected_rows: ["1", ""]))
+    report.list_of_differences.should be_empty
+    report.counts["ALTER TABLE ADD COLUMN where only C names a result column of its own check"].should eq 1
+    report.counts["statements matching C"].should eq 4
+  end
+
+  it "reports a statement that ended the process, and compares what follows it" do
+    report = PublicTestsSpecFixture.report(
+      PublicTestsSpecFixture.sql_line("CREATE TABLE t(a); INSERT INTO t VALUES (1); SELECT a FROM t"), fatal_positions: ["x.test/x-1#1.2"])
+    report.list_of_differences.map(&.detail).should eq ["C ok, the engine ended the process"]
+    report.counts["statements compared"].should eq 3
+    report.counts["statements matching C"].should eq 2
+  end
+
   it "keeps the rows when a test closes its database and loses them when it deletes the file" do
     close = %({"file":"x.test","test":"x-1","kind":"close"})
     open = %({"file":"x.test","test":"x-1","kind":"open","path":"test.db"})
@@ -354,8 +371,26 @@ describe SQLitePublicTests::KnownDifferences do
     report.list_of_differences << changed
     known.failures(report).size.should eq 1
     known.failures(report).first.should contain changed.key
-    known.list_of_absent_keys(report).should be_empty
-    known.list_of_absent_keys(SQLitePublicTests::Report.new).should eq [{352_u32, listed.key}]
+    known.list_of_absent_keys(report, ["x.test"]).should be_empty
+    known.list_of_absent_keys(SQLitePublicTests::Report.new, ["x.test"]).should eq [{352_u32, listed.key}]
+    known.list_of_absent_keys(SQLitePublicTests::Report.new, ["y.test"]).should be_empty
+  end
+
+  it "passes as many differences of a listed statement form as the file has, and fails one more" do
+    form = SQLitePublicTests::KnownDifferences::StatementForm.new(406_u32, "a cause", "\\A\\s*EXPLAIN\\s+QUERY", "SCAN", {"x.test" => 1_u32})
+    known = SQLitePublicTests::KnownDifferences.new([] of SQLitePublicTests::KnownDifferences::Cause, {} of String => Array(String), [form])
+    plan = SQLitePublicTests::Difference.new("x.test/x-1#1.1", :result, "explain query plan SELECT 1", "SCAN t1", [] of String)
+    row = SQLitePublicTests::Difference.new("x.test/x-1#1.1", :rows, "explain query plan SELECT 1", "SCAN t1", [] of String)
+    report = SQLitePublicTests::Report.new
+    report.list_of_differences << plan
+    known.failures(report).should be_empty
+    known.issue_of(plan).should eq 406
+    known.issue_of(row).should be_nil
+    report.list_of_differences << plan
+    known.failures(report).size.should eq 1
+    known.failures(report).first.should contain "x.test: 2, listed 1"
+    both = SQLitePublicTests::KnownDifferences.new([SQLitePublicTests::KnownDifferences::Cause.new(406_u32, "a cause", [plan.key])], {} of String => Array(String), [form])
+    both.failures(report).should be_empty
   end
 
   it "fails a refusal at a statement it does not list" do

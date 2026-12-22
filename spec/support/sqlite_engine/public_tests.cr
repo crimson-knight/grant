@@ -86,6 +86,11 @@ module SQLitePublicTests
     def initialize(@position : String, @kind : DifferenceKind, @sql : String, @detail : String, @list_of_statements : Array(String))
     end
 
+    # The .test file it was found in.
+    def file : String
+      @position.partition('/').first
+    end
+
     # Names this difference in the list of known ones. The detail is part of
     # it, so a known difference that changes is a new one.
     def key : String
@@ -148,17 +153,41 @@ module SQLitePublicTests
       end
     end
 
+    # A cause that shows in every statement of one form, whose details say
+    # nothing about the data: the entry holds how many a file has, so one more
+    # is new.
+    struct StatementForm
+      include YAML::Serializable
+
+      getter issue : UInt32
+      getter cause : String
+      # What the statement and the detail match, whatever the case.
+      getter statement : String
+      getter detail : String
+      @[YAML::Field(key: "differences")]
+      getter amount_by_file : Hash(String, UInt32)
+
+      def initialize(@issue : UInt32, @cause : String, @statement : String, @detail : String, @amount_by_file : Hash(String, UInt32))
+      end
+
+      def matches?(difference : Difference) : Bool
+        difference.kind.result? && difference.sql.matches?(Regex.new(@statement, :ignore_case)) && difference.detail.matches?(Regex.new(@detail))
+      end
+    end
+
+    @[YAML::Field(key: "statement_forms")]
+    getter list_of_statement_forms : Array(StatementForm) = [] of StatementForm
     @[YAML::Field(key: "causes")]
     getter list_of_causes : Array(Cause)
     @[YAML::Field(key: "refused")]
     getter refused_positions : Hash(String, Array(String))
 
-    def initialize(@list_of_causes : Array(Cause), @refused_positions : Hash(String, Array(String)))
+    def initialize(@list_of_causes : Array(Cause), @refused_positions : Hash(String, Array(String)), @list_of_statement_forms : Array(StatementForm) = [] of StatementForm)
     end
 
     def issue_of(difference : Difference) : UInt32?
       key = difference.key
-      @list_of_causes.find(&.list_of_keys.includes?(key)).try(&.issue)
+      @list_of_causes.find(&.list_of_keys.includes?(key)).try(&.issue) || @list_of_statement_forms.find(&.matches?(difference)).try(&.issue)
     end
 
     # What a run found that this list does not hold: the lines to print, and
@@ -171,13 +200,31 @@ module SQLitePublicTests
         next if @refused_positions[refusal.construct]?.try(&.includes?(refusal.position))
         lines << "newly refused as unsupported: #{refusal.position}: #{refusal.construct}\n  #{refusal.sql}"
       end
+      lines.concat(forms_with_more(report))
       lines
     end
 
-    # Listed differences that this run did not find.
-    def list_of_absent_keys(report : Report) : Array({UInt32, String})
+    private def forms_with_more(report : Report) : Array(String)
+      lines = [] of String
+      listed_alone = @list_of_causes.flat_map(&.list_of_keys).to_set
+      @list_of_statement_forms.each do |form|
+        found = report.list_of_differences.select { |difference| form.matches?(difference) && !listed_alone.includes?(difference.key) }
+        found.group_by(&.file).each do |file, list|
+          listed = form.amount_by_file[file]? || 0_u32
+          next if list.size <= listed
+          lines << "more differences than listed: #{file}: #{list.size}, listed #{listed}: #{form.cause}\n  the last: #{list.last.key}\n  #{list.last.sql.strip}\n  #{list.last.detail}"
+        end
+      end
+      lines
+    end
+
+    # Listed differences in *files* that this run did not find.
+    def list_of_absent_keys(report : Report, files : Array(String)) : Array({UInt32, String})
       found = report.list_of_differences.map(&.key).to_set
-      @list_of_causes.flat_map { |cause| cause.list_of_keys.reject(&.in?(found)).map { |key| {cause.issue, key} } }
+      @list_of_causes.flat_map do |cause|
+        absent = cause.list_of_keys.select { |key| files.includes?(key.split('/').first) && !found.includes?(key) }
+        absent.map { |key| {cause.issue, key} }
+      end
     end
   end
 
@@ -434,7 +481,8 @@ module SQLitePublicTests
     private def query_difference(what : String, sql : String) : String?
       actual = begin
         engine_query(sql, ROW_LIMIT + 1)
-      rescue error : Grant::SQLiteEngine::Error
+      rescue error
+        # Whatever class it is: an engine that raises has not read the table.
         return "#{what}: the engine cannot read it: #{error.message}"
       end
       Engines.outcome_difference(what, @connection.query(sql, row_limit: ROW_LIMIT + 1), actual)
@@ -616,9 +664,15 @@ module SQLitePublicTests
         return "a TEMP object: #{created.error}" if created.error
         next unless row[0] == "table"
         rows = @connection.query("SELECT rowid, * FROM temp.#{Engines.quoted(name)}")
-        return "a TEMP table without rowid" if rows.error
+        list = [Engines.quoted("rowid")]
+        if rows.error
+          # A table without rowid.
+          rows = @connection.query("SELECT * FROM temp.#{Engines.quoted(name)}")
+          return "a TEMP table: #{rows.error}" if rows.error
+          list.clear
+        end
+        list.concat(rows.list_of_column_names[list.size..].map { |column| Engines.quoted(column) })
         rows.list_of_rows.each do |values|
-          list = [Engines.quoted("rowid")] + rows.list_of_column_names[1..].map { |column| Engines.quoted(column) }
           marks = Array.new(values.size, "?").join(", ")
           inserted = SQLiteQueryOracle.engine_query(@session, "INSERT INTO temp.#{Engines.quoted(name)}(#{list.join(", ")}) VALUES (#{marks})", values)
           return "a TEMP row: #{inserted.error}" if inserted.error
@@ -699,7 +753,10 @@ module SQLitePublicTests
     @waits_for_commit : String? = nil
     @waits_for_open : String? = nil
 
-    def initialize(@directory : String, @report : Report)
+    # *list_of_fatal_positions* are the statements that ended this process
+    # before. *current_position* is told which statement the engine runs next.
+    def initialize(@directory : String, @report : Report, @list_of_fatal_positions : Array(String) = [] of String,
+                   @current_position : File? = nil)
     end
 
     def run(records : Array(Record)) : Nil
@@ -824,6 +881,8 @@ module SQLitePublicTests
         synchronize(engines, "after clock values in the same transaction")
         return {expected, nil}
       end
+      return ended_the_process(engines, sql, position) if @list_of_fatal_positions.includes?(position)
+      mark(position)
       # The engine goes first: what it refuses in a state that could not be
       # copied to it afterward, C is not given either.
       problem = nil.as(Exception?)
@@ -845,6 +904,10 @@ module SQLitePublicTests
           compare(engines, sql, position, without_row, actual)
           return {expected, actual.copy_with(outcome: expected.outcome)}
         end
+        if only_c_names_a_column_of_alter?(sql, expected, actual)
+          @report.count("ALTER TABLE ADD COLUMN where only C names a result column of its own check")
+          expected = expected.copy_with(outcome: expected.outcome.copy_with(list_of_column_names: [] of String))
+        end
         compare(engines, sql, position, expected, actual)
       else
         @report.count("statements compared")
@@ -855,10 +918,37 @@ module SQLitePublicTests
       {expected, actual}
     end
 
+    private def mark(position : String) : Nil
+      return unless file = @current_position
+      file.pos = 0
+      file.truncate
+      file.print(position)
+      file.flush
+    end
+
+    # C runs the statement and the engine gets its files, so that the rest of
+    # the file is compared.
+    private def ended_the_process(engines : Engines, sql : String, position : String) : {StepResult?, StepResult?}
+      note(sql)
+      expected = engines.c_step(sql)
+      @report.count("statements compared")
+      @report.count("statements differing from C")
+      add(DifferenceKind::Exception, sql, "C #{expected.outcome.error || "ok"}, the engine ended the process", position)
+      synchronize(engines, "after a difference in the same transaction")
+      {expected, nil}
+    end
+
     private def only_c_counts_changes?(sql : String, expected : StepResult, actual : StepResult) : Bool
       expected.outcome.list_of_column_names.in?(COUNT_CHANGES_COLUMNS) && expected.outcome.error.nil? &&
         actual.outcome.error.nil? && actual.outcome.list_of_column_names.empty? && !sql.matches?(/\bRETURNING\b/i) &&
         Engines.first_word(sql).in?("INSERT", "REPLACE", "UPDATE", "DELETE", "WITH")
+    end
+
+    # C tests the stored rows against a new CHECK, NOT NULL or STRICT type with
+    # a SELECT inside the ALTER, whose column name shows. It never returns a row.
+    private def only_c_names_a_column_of_alter?(sql : String, expected : StepResult, actual : StepResult) : Bool
+      expected.outcome.list_of_column_names.size == 1 && expected.outcome.list_of_rows.empty? && expected.outcome.error.nil? &&
+        actual.outcome.error.nil? && actual.outcome.list_of_column_names.empty? && Engines.first_word(sql) == "ALTER"
     end
 
     private def note(sql : String) : Nil
@@ -890,7 +980,7 @@ module SQLitePublicTests
       @report.count("results in another order where the statement asks for none") if result.nil? && engines.order_differs?(expected, actual)
       list = begin
         engines.state_differences
-      rescue error : Grant::SQLiteEngine::Error
+      rescue error
         [{DifferenceKind::Exception, "reading the engine's tables raised #{error.class}: #{error.message}"}]
       end
       list.each { |kind, detail| add(kind, sql, detail, position) }

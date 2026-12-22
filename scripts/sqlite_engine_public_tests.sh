@@ -6,7 +6,8 @@
 #   scripts/sqlite_engine_public_tests.sh [COMMIT [FILE.test...]]
 #
 # Tests the engine of this checkout (COMMIT left out or `-`), or src/ of COMMIT
-# with this checkout's runner. WORKERS (default 4) files run at once; the report and all scratch
+# with this checkout's runner. BATCH names the tests (writes, the default, or
+# storage; see fetch_sqlite_public_tests.sh). WORKERS (default 4) files run at once; the report and all scratch
 # go under WORK (default tmp/sqlite-public-tests). Install the shards first.
 set -euo pipefail
 
@@ -29,7 +30,7 @@ if test "$commit" != -; then
 fi
 echo "engine: $commit (- is this checkout)"
 
-suite=$("$root/scripts/fetch_sqlite_public_tests.sh" "$work/suite")
+suite=$("$root/scripts/fetch_sqlite_public_tests.sh" "$work/suite" "${BATCH:-writes}")
 library_path=$("$root/scripts/build_reference_sqlite.sh" "$work/reference")
 export CRYSTAL_LIBRARY_PATH=$library_path
 (cd "$tree" && "${CRYSTAL:-crystal-alpha}" build --release scripts/sqlite_engine_public_tests.cr -o "$work/sqlite_engine_public_tests")

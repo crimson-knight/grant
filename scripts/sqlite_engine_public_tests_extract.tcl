@@ -396,6 +396,10 @@ set harness {
     }
   }
   proc source {args} { return "" }
+  # Nothing runs here, so there is nothing to wait for.
+  proc after {args} { return "" }
+  proc vwait {args} { return "" }
+  proc update {args} { return "" }
   proc puts {args} { return "" }
   proc flush {args} { return "" }
   proc finish_test {args} { return "" }
