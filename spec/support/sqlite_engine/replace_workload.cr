@@ -29,6 +29,24 @@ class ReplaceWorkload
     new(Random::PCG32.new(seed)).focused
   end
 
+  # A workload of *seed* of INSERTs with ON CONFLICT clauses into a table whose
+  # keys each have a conflict clause of their own, with and without DELETE
+  # triggers and foreign key actions: a REPLACE can then delete a row before
+  # another key skips or fails the new one.
+  def self.upserts(seed : UInt64) : Array(String)
+    new(Random::PCG32.new(seed)).upserts
+  end
+
+  # The kinds of workload by the name the script takes.
+  def self.of_kind(kind : String, seed : UInt64) : Array(String)
+    case kind
+    when "mixed"   then statements(seed)
+    when "focused" then focused(seed)
+    when "upserts" then upserts(seed)
+    else                raise ArgumentError.new("no workload is called #{kind}")
+    end
+  end
+
   # The shortest list the reducer finds that still differs in the same way
   # (`kind_of_difference`): it leaves out runs of statements, halving their
   # length, until none can go. total_changes() is left out
@@ -92,6 +110,38 @@ class ReplaceWorkload
     (1 + @random.rand(2)).times { |number| list << focused_trigger(number) }
     (3 + @random.rand(5)).times { list.concat(@random.rand(4) == 0 ? ["BEGIN", focused_write, focused_write, "COMMIT"] : [focused_write]) }
     list
+  end
+
+  def upserts : Array(String)
+    fires = @random.rand(2) == 0
+    list = ["PRAGMA recursive_triggers = #{fires ? switch(70) : "OFF"}", "PRAGMA foreign_keys = #{fires ? switch(60) : "OFF"}", "CREATE TABLE log(x)"]
+    # Mostly a rowid that REPLACEs, for its order among the other keys.
+    primary = @random.rand(4) > 0 ? " ON CONFLICT REPLACE" : upsert_action
+    list << "CREATE TABLE t(id INTEGER PRIMARY KEY#{primary}, a UNIQUE#{upsert_action}, b UNIQUE#{upsert_action}, d UNIQUE#{upsert_action})#{" WITHOUT ROWID" if @without_rowid}"
+    list << "CREATE TABLE c(x REFERENCES t(#{@key}) ON DELETE #{action}, y)"
+    list << "CREATE UNIQUE INDEX partial_b ON t(b) WHERE d > 2" if @random.rand(6) == 0
+    list << "CREATE INDEX plain_d ON t(d)" if @random.rand(6) == 0
+    list << "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, NULL)" << "INSERT INTO c VALUES (1, 1), (2, 2)"
+    list << trigger(0) if fires
+    (3 + @random.rand(5)).times do
+      list.concat(@random.rand(3) == 0 ? ["BEGIN", upsert, upsert, ["COMMIT", "COMMIT", "ROLLBACK"].sample(@random)] : [upsert])
+    end
+    list
+  end
+
+  private def upsert_action : String
+    ["", " ON CONFLICT IGNORE", " ON CONFLICT IGNORE", " ON CONFLICT FAIL", " ON CONFLICT ABORT", " ON CONFLICT ROLLBACK", " ON CONFLICT REPLACE"].sample(@random)
+  end
+
+  # An INSERT of one to three rows whose keys are others' keys or new ones,
+  # with up to three ON CONFLICT clauses.
+  private def upsert : String
+    rows = Array.new([1, 1, 2, 3].sample(@random)) { "(#{Array.new(4) { @random.rand(3) == 0 ? value : (10 + @random.rand(20)).to_s }.join(", ")})" }
+    targets = ["(id)", "(a)", "(a)", "(b)", "(d)"].sample(@random.rand(3), @random)
+    targets << "" if @random.rand(6) == 0
+    clauses = targets.map { |target| " ON CONFLICT#{target} DO #{@random.rand(4) == 0 ? "UPDATE SET #{["a", "b", "d"].sample(@random)} = #{value}" : "NOTHING"}" }
+    override = ["", "", "", "", "OR REPLACE ", "OR IGNORE ", "OR FAIL "].sample(@random)
+    "INSERT #{override}INTO t(id, a, b, d) VALUES #{rows.join(", ")}#{clauses.join}"
   end
 
   private def focused_table : String

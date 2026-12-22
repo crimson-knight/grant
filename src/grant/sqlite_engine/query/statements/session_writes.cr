@@ -666,6 +666,26 @@ module Grant::SQLiteEngine::Query
       reset_schema
     end
 
+    # Opens a savepoint inside the running statement and returns its depth,
+    # for a delete the same row can still take back. C's pager has none here,
+    # so it does not count as one (`Pager#uncount_statement`).
+    def open_undo_point : Int32
+      depth = open_savepoint_everywhere
+      @database.pager.uncount_statement
+      depth
+    end
+
+    # Keeps what was written since the undo point *depth*.
+    def close_undo_point(depth : Int32) : Nil
+      release_savepoint_everywhere(depth)
+    end
+
+    # Takes back what was written since the undo point *depth*, and closes it.
+    def undo_to(depth : Int32) : Nil
+      rollback_to_savepoint_everywhere(depth)
+      release_savepoint_everywhere(depth)
+    end
+
     private def record_changes(count : Int64) : Nil
       @changes = count
       @total_changes += count

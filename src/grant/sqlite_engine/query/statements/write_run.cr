@@ -261,7 +261,9 @@ module Grant::SQLiteEngine::Query
     #    key expressions are computed, which can fail, then a unique key is
     #    checked. A REPLACE deletes the conflicting row at once, with its
     #    triggers and foreign key actions;
-    # 4. the rowid, when it waited;
+    # 4. the rowid, when it waited; for an upsert it comes in the loop, after
+    #    the last index a clause takes (`UpsertPlan#rowid_follows?`), and its
+    #    REPLACE is taken back when a later key skips or fails the row;
     # 5. when a REPLACE could run DELETE triggers or foreign key actions
     #    (regTrigCnt), the keys that resolved to REPLACE once more, now as
     #    ABORT (`recheck_replaced_keys`).
@@ -293,6 +295,9 @@ module Grant::SQLiteEngine::Query
       # trigger or an action (regTrigCnt counts them).
       replaced = false
       fired = false
+      # Where the rowid's REPLACE goes back to when a key checked after it
+      # skips or fails the row.
+      undo_point = nil.as(UndoPoint?)
       rowid_action = ConflictAction::Default
       rowid_clause = nil.as(UpsertClause?)
       if rowid && !table.without_rowid?
@@ -327,6 +332,7 @@ module Grant::SQLiteEngine::Query
           unless old && same_row?(table, victim_key, old)
             case action = key_action(table, rule, unique_override, clause)
             when .ignore?
+              undo_replace(undo_point) if undo_point
               return {InsertResult::Ignored, rowid, row, false}
             when .update?
               return update_conflicting_row(table, rule, victim_key, row, clause)
@@ -338,6 +344,7 @@ module Grant::SQLiteEngine::Query
               replaced = true
               fired ||= replace_fires?(table)
             else
+              undo_replace(undo_point) if undo_point && action.fail?
               raise ConstraintError.new(key_message(table, rule), action)
             end
           end
@@ -346,6 +353,7 @@ module Grant::SQLiteEngine::Query
         end
         if rowid_waits_for_clause && clause && upsert && upsert.rowid_follows?(clause)
           rowid_waits_for_clause = rowid_waits = false
+          undo_point = open_undo_point if rowid_action.replace? && a_later_key_can_stop?(table, ordered, upsert)
           conflict = check_rowid(table, rowid, row, old, rowid_action, rowid_clause, upsert, rowid_is_new, updated)
           return conflict if conflict.is_a?(CheckResult)
           replaced ||= conflict
@@ -358,11 +366,38 @@ module Grant::SQLiteEngine::Query
         replaced ||= conflict
         fired ||= conflict && replace_fires?(table)
       end
+      @session.close_undo_point(undo_point.depth) if undo_point
       if fired
         recheck_replaced_keys(table, rowid, row, old, unique_override, upsert, updated, ordered)
         refuse_duplicate(table, rowid, row, old, ordered)
       end
       {InsertResult::Inserted, rowid, row, replaced}
+    end
+
+    # What a REPLACE's delete, with its triggers and foreign key actions, can
+    # change before a later key stops the row.
+    record UndoPoint, depth : Int32, immediate_violations : Int64, deferred_violations : DeferredViolations, total_changes : Int64
+
+    # Whether a key checked after the rowid's REPLACE can skip or fail the
+    # row: the one order in which a REPLACE deletes first. Without an upsert
+    # every REPLACE comes last. With one whose clauses take indexes alone, C
+    # checks the rowid after the last of those and before the other keys, so
+    # their IGNORE or FAIL leaves C with a damaged file, or without the row
+    # when its delete ran a trigger or an action (#382). ABORT and ROLLBACK
+    # undo the statement in both.
+    private def a_later_key_can_stop?(table : WriteTable, ordered : Array(IndexRule?), upsert : UpsertPlan) : Bool
+      ordered.any? { |rule| rule && rule.unique? && (rule.conflict.ignore? || rule.conflict.fail?) && upsert.clause_for(rule).nil? }
+    end
+
+    private def open_undo_point : UndoPoint
+      UndoPoint.new(@session.open_undo_point, @immediate_violations, @session.deferred_violations, @session.total_changes)
+    end
+
+    private def undo_replace(point : UndoPoint) : Nil
+      @session.undo_to(point.depth)
+      @immediate_violations = point.immediate_violations
+      @session.deferred_violations = point.deferred_violations
+      @session.total_changes = point.total_changes
     end
 
     # The action a constraint resolves to: the statement's OR clause, else

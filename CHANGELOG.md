@@ -18,7 +18,8 @@
   in a transaction lose the row it was replacing. In the rare shapes listed
   in #382 the engine differs from C on purpose: an UPDATE's own key always
   passes, any other row's key is always refused, and a statement that fails
-  keeps the rows it would have replaced.
+  keeps the rows it would have replaced, as does an INSERT that another
+  key's ON CONFLICT IGNORE skips.
 
 - #383: a DELETE whose BEFORE DELETE trigger rewrites the row now checks
   foreign keys, and runs their actions, with the row as it was before the

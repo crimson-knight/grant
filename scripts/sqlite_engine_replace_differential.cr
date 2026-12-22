@@ -4,9 +4,10 @@
 # rows, the change counters, and C's integrity_check and foreign_key_check of
 # both files are compared.
 #
-#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [focused]
+#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [mixed|focused|upserts]
 #
-# With `focused`, the workloads are those of `ReplaceWorkload.focused`.
+# The workloads are those of `ReplaceWorkload.statements` (mixed), `.focused` or
+# `.upserts`.
 #
 # Workload number N runs on SEED + N, so `-- 1 SEED+N` repeats one. A workload
 # that differs is reduced to a short script and printed. Exits 1 when any
@@ -26,8 +27,8 @@ PRINTED = 15
 
 count = (ARGV[0]? || "2000").to_u32
 seed = (ARGV[1]? || Random::Secure.rand(UInt32).to_s).to_u64
-focused = ARGV[2]? == "focused"
-puts "seed #{seed}, #{count} #{"focused " if focused}workloads, C SQLite #{SQLiteEngineReferenceLibrary.source_id}"
+kind = ARGV[2]? || "mixed"
+puts "seed #{seed}, #{count} #{kind} workloads, C SQLite #{SQLiteEngineReferenceLibrary.source_id}"
 statement_count = 0_u64
 error_count = 0_u64
 unsound_count = 0_u64
@@ -35,7 +36,7 @@ seeds_by_name = {} of ReplaceDifferential::Named => Array(UInt64)
 miscount_count = 0_u32
 list_of_failures = [] of UInt64
 count.times do |number|
-  statements = focused ? ReplaceWorkload.focused(seed + number) : ReplaceWorkload.statements(seed + number)
+  statements = ReplaceWorkload.of_kind(kind, seed + number)
   result = ReplaceDifferential.run(statements)
   statement_count += statements.size
   error_count += result.error_count
