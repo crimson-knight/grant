@@ -1109,21 +1109,22 @@ module Grant::SQLiteEngine::Query
     # --- Foreign keys -------------------------------------------------------
 
     private def count_violation(rule : ForeignKeyRule, amount : Int64) : Nil
-      if rule.deferred? || @session.defer_foreign_keys?
-        @session.deferred_violations += amount
+      counted = @session.deferred_violations
+      if rule.deferred?
+        @session.deferred_violations = counted.copy_with(of_deferred_keys: counted.of_deferred_keys + amount)
+      elsif @session.defer_foreign_keys?
+        @session.deferred_violations = counted.copy_with(of_immediate_keys: counted.of_immediate_keys + amount)
       else
         @immediate_violations += amount
       end
     end
 
     # OP_FkIfZero: fkLookupParent and fkScanChildren skip a decrement while
-    # the counter it would lower is zero.
+    # the counter it would lower is zero. A deferred key looks at both of the
+    # transaction's counts, an immediate one at the statement's and its own.
     private def no_violations_counted?(rule : ForeignKeyRule) : Bool
-      if rule.deferred? || @session.defer_foreign_keys?
-        @session.deferred_violations == 0
-      else
-        @immediate_violations == 0
-      end
+      return @session.deferred_violations.nothing_counted? if rule.deferred?
+      @immediate_violations == 0 && @session.deferred_violations.of_immediate_keys == 0
     end
 
     # fkChildIsModified / fkParentIsModified for an UPDATE.
@@ -1219,9 +1220,11 @@ module Grant::SQLiteEngine::Query
       action != "NO ACTION" && !(action == "RESTRICT" && @session.defer_foreign_keys?)
     end
 
-    # The same foreign key, read from two copies of its table's rules.
+    # The same foreign key, read from two copies of its table's rules. Two
+    # keys on the same columns are told apart by their place in the table.
     def self.same_rule?(rule : ForeignKeyRule, other : ForeignKeyRule) : Bool
-      rule.child_table.compare(other.child_table, case_insensitive: true) == 0 &&
+      rule.ordinal == other.ordinal &&
+        rule.child_table.compare(other.child_table, case_insensitive: true) == 0 &&
         rule.parent_table.compare(other.parent_table, case_insensitive: true) == 0 &&
         rule.list_of_child_positions == other.list_of_child_positions
     end

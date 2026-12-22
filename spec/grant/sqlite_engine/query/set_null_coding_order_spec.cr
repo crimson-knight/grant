@@ -112,6 +112,14 @@ module SetNullOrderFixture
     session.write_table("p") || raise "no table p"
   end
 
+  # Three foreign keys on one child column, the third written as the first.
+  def self.sibling_rules : Array(Grant::SQLiteEngine::Query::ForeignKeyRule)
+    session = self.session
+    run(session, "CREATE TABLE q(a UNIQUE, b UNIQUE)")
+    run(session, "CREATE TABLE s(x REFERENCES q(a) ON DELETE SET NULL REFERENCES q(b) REFERENCES q(a) ON DELETE SET NULL)")
+    (session.write_table("s") || raise "no table s").list_of_foreign_keys
+  end
+
   # The first trigger on p and the foreign key of p, read by a session.
   def self.trigger_and_rule : {Grant::SQLiteEngine::Query::TriggerDefinition, Grant::SQLiteEngine::Query::ForeignKeyRule}
     session = self.session
@@ -166,6 +174,27 @@ describe Grant::SQLiteEngine::Query::WriteRun do
         expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") do
           SetNullOrderFixture.ids_after([SetNullOrderFixture::BODY_INSERT_THEN_DELETE, "INSERT INTO log VALUES (1)"])
         end
+      end
+    end
+  end
+
+  describe ".same_rule?" do
+    it "finds one key in two copies of its table's rules" do
+      first, second = SetNullOrderFixture.sibling_rules, SetNullOrderFixture.sibling_rules
+      Grant::SQLiteEngine::Query::WriteRun.same_rule?(first[0], second[0]).should be_true
+    end
+
+    context "at the boundary: a sibling on the same columns that names another parent column" do
+      it "is another key" do
+        rules = SetNullOrderFixture.sibling_rules
+        Grant::SQLiteEngine::Query::WriteRun.same_rule?(rules[0], rules[1]).should be_false
+      end
+    end
+
+    context "just past the boundary: the same declaration written twice" do
+      it "is another key" do
+        rules = SetNullOrderFixture.sibling_rules
+        Grant::SQLiteEngine::Query::WriteRun.same_rule?(rules[0], rules[2]).should_not be_true
       end
     end
   end
