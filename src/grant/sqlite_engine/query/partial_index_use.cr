@@ -56,7 +56,7 @@ module Grant::SQLiteEngine::Query
 
     # The operand of `x IS NOT NULL` / `x NOTNULL` (TK_NOTNULL after
     # binaryToUnaryIfNull), or nil.
-    private def self.not_null_operand(part : SQL::Expression) : SQL::Expression?
+    def self.not_null_operand(part : SQL::Expression) : SQL::Expression?
       if part.is_a?(SQL::NullTest)
         return part.operand unless part.form.is_null_keyword?
       elsif part.is_a?(SQL::BinaryOperation) && (part.operator.is_not? || part.operator.is_distinct_from?) && null_literal?(part.right)

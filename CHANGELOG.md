@@ -47,6 +47,11 @@
     once for each foreign key. A million of them, inserted 1,000 at a time, took
     about 60 MB, and about 200 MB as one statement or after a SAVEPOINT. Load
     parents before their children to use none.
+- #468: With `foreign_keys` on, a DELETE, an UPDATE of the key or a REPLACE of a
+  parent row now finds its child rows through an index on the child column, as C
+  SQLite does. It used to read the whole child table for each parent row. Without
+  an index that starts with the child column it still does, so add one to large
+  child tables. A numeric parent key also needs a numeric child column for this.
 
 ## 0.32.2 (2026-12-22)
 

@@ -292,6 +292,54 @@ describe Grant::SQLiteEngine::Query::ParentLookup do
     end
   end
 
+  describe "#parent_affinity" do
+    it "is the parent column's" do
+      ParentLookupFixture.with_lookup("t", &.parent_affinity(0_u16).should(eq(Grant::SQLiteEngine::Query::ExpressionAffinity::Integer)))
+    end
+
+    context "at the boundary: a parent column without a type" do
+      it "is the one that changes no value" do
+        ParentLookupFixture.with_lookup("dc", &.parent_affinity(0_u16).should(eq(Grant::SQLiteEngine::Query::ExpressionAffinity::Blob)))
+      end
+    end
+
+    context "just past the boundary: a term the key does not have" do
+      it "raises" do
+        ParentLookupFixture.with_lookup("t") { |lookup| expect_raises(IndexError) { lookup.parent_affinity(1_u16) } }
+      end
+    end
+  end
+
+  describe "#child_row_search" do
+    it "searches the child table" do
+      session = ParentLookupFixture.session
+      ParentLookupFixture.with_rule(session, "wi") do |run, rule, parent|
+        lookup = Grant::SQLiteEngine::Query::ParentLookup.locate(run, rule, parent)
+        lookup.child_row_search(run.table("wi")).path.should eq(Grant::SQLiteEngine::Query::ChildRowSearch::Path::Scan)
+      end
+    end
+
+    context "at the boundary: a second call" do
+      it "is the same search" do
+        session = ParentLookupFixture.session
+        ParentLookupFixture.with_rule(session, "wi") do |run, rule, parent|
+          lookup = Grant::SQLiteEngine::Query::ParentLookup.locate(run, rule, parent)
+          lookup.child_row_search(run.table("wi")).should be(lookup.child_row_search(run.table("wi")))
+        end
+      end
+    end
+
+    context "just past the boundary: another look-up of the same key" do
+      it "has a search of its own" do
+        session = ParentLookupFixture.session
+        ParentLookupFixture.with_rule(session, "wi") do |run, rule, parent|
+          first, second = Array.new(2) { Grant::SQLiteEngine::Query::ParentLookup.locate(run, rule, parent) }
+          first.child_row_search(run.table("wi")).should_not be(second.child_row_search(run.table("wi")))
+        end
+      end
+    end
+  end
+
   describe "#same_key?" do
     it "tells a row that kept its key" do
       ParentLookupFixture.same_key?("a TEXT PRIMARY KEY", "A", "A").should be_true

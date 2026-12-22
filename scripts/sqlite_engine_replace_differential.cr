@@ -4,11 +4,12 @@
 # rows, the change counters, and C's integrity_check and foreign_key_check of
 # both files are compared.
 #
-#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [mixed|focused|upserts|cascades|selfrefs]
+#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [mixed|focused|upserts|cascades|selfrefs|children]
 #
 # The workloads are those of `ReplaceWorkload.statements` (mixed), `.focused`,
 # `.upserts` or `.cascades`, or of `SelfReferenceWorkload` (selfrefs), which are
-# judged by foreign_key_check too (`ForeignKeyTruth`).
+# judged by foreign_key_check too (`ForeignKeyTruth`), or of `ForeignKeyWorkload`
+# (children: how the child rows of a parent row are found, #468).
 #
 # Workload number N runs on SEED + N, so `-- 1 SEED+N` repeats one. A workload
 # that differs is reduced to a short script and printed. Exits 1 when any

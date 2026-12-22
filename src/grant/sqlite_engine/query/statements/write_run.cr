@@ -1392,14 +1392,13 @@ module Grant::SQLiteEngine::Query
       list.reverse!
     end
 
-    # The child rows of the parent whose key is *key*, by the comparison that
+    # The child rows of the parent whose key is *key*, in the child table's own
+    # order, through an index where one serves (#468) and by the comparison that
     # finds a parent (`ParentLookup#child_of?`). C compares with the types of
     # both columns here (fkScanChildren), so a text and a number can be parent and
     # child in one direction alone: a named difference (#382).
     private def matching_children(child : WriteTable, lookup : ParentLookup, key : Array(Value)) : Array({Int64?, Array(Value)})
-      found = [] of {Int64?, Array(Value)}
-      cursor_rows(child) { |rowid, row| found << {rowid, row} if lookup.child_of?(row, key) }
-      found
+      lookup.child_row_search(child).rows_matching(self, key)
     end
 
     # Every row of a table (rowid, declared-order values).
@@ -1571,10 +1570,24 @@ module Grant::SQLiteEngine::Query
     end
 
     # The collation each key term compares by: that of the key's own index.
-    private getter(list_of_collations : Array(Collation)) do
+    getter(list_of_collations : Array(Collation)) do
       comparator = @index.try(&.comparator) || (@key.primary_key? ? @parent.layout.comparator : nil)
       Array(Collation).new(@list_of_parent_positions.size) { |term| comparator ? comparator.list_of_key_columns[term].collation : Collation::Binary }
     end
+
+    # The affinity the look-up applies to a child's value for the key term *term*.
+    def parent_affinity(term : UInt16) : ExpressionAffinity
+      @parent.table_info.list_of_affinities[@list_of_parent_positions[term]]
+    end
+
+    # How the rows of *child*, the key's child table, are found from the key of a
+    # parent row. Worked out on first use: writing a child row only looks for its
+    # parent.
+    def child_row_search(child : WriteTable) : ChildRowSearch
+      @child_row_search ||= ChildRowSearch.new(child, self)
+    end
+
+    @child_row_search : ChildRowSearch? = nil
 
     # Whether the stored child row *row* has the parent whose key is *key* (one
     # value for each key term): what `parent_exists?` finds, seen from the parent.

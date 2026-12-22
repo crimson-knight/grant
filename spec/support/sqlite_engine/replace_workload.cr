@@ -1,3 +1,4 @@
+require "./foreign_key_workload"
 require "./replace_differential"
 require "./self_reference_workload"
 
@@ -55,6 +56,7 @@ class ReplaceWorkload
     when "focused"  then focused(seed)
     when "upserts"  then upserts(seed)
     when "cascades" then cascades(seed)
+    when "children" then ForeignKeyWorkload.statements(seed)
     when "selfrefs" then SelfReferenceWorkload.statements(seed)
     else                 raise ArgumentError.new("no workload is called #{kind}")
     end
