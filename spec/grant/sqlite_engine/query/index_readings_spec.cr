@@ -530,6 +530,26 @@ describe "An index that an earlier Grant release wrote" do
     end
   end
 
+  it "is written as C writes it in an attached file when a SELECT comes between another connection's REINDEX and the INSERT" do
+    ["DELETE", "WAL"].each do |mode|
+      ["SELECT id FROM users WHERE email = 'zed' COLLATE NOCASE", "SELECT count(*) FROM users", "BEGIN"].each do |between|
+        Old.with_file([Old::TABLE, Old::BINARY, Old::ROWS, "PRAGMA journal_mode = #{mode}"], Old::NOCASE) do |path|
+          database = Old.open(":memory:")
+          Old.run_all(database, "ATTACH '#{path}' AS old", "INSERT INTO old.users(email) VALUES ('Bb@x')")
+          other = Old.open(path)
+          Old.run_all(other, "REINDEX idx_email")
+          Old.run(database, between).should be_a(Array(String))
+          Old.run_all(database, "INSERT INTO old.users(email) VALUES ('Bc@x')")
+          Old.run_all(database, "COMMIT") if between == "BEGIN"
+          database.close
+          {mode, between, Old.keys(other)}.should eq({mode, between, [nil, nil, "A@x", "b@x", "Bb@x", "Bc@x", "C@x", "d@x"]})
+          other.close
+          Old.integrity_in_c(path).should eq("ok")
+        end
+      end
+    end
+  end
+
   it "is written as C writes it in an attached file once another connection ran REINDEX, Grant's or C's" do
     ["DELETE", "WAL"].each do |mode|
       ["Grant", "C"].each do |engine|

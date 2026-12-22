@@ -184,6 +184,14 @@ module Grant::SQLiteEngine
     def verify(nothing_written : Bool = false) : Nil
       forget_rolled_back unless @in_transaction.empty?
       return if @lasting.none? { |_, finding| finding.reading.earlier? } && @in_transaction.none? { |_, finding| finding.reading.earlier? }
+      pager.with_read_lock { verify_each(nothing_written) }
+    rescue Busy
+      # Another connection writes to this attached file. The statement that
+      # uses it waits for its lock and looks then.
+    end
+
+    # collar: none, #verify reaches it; index_readings_spec.cr covers it there
+    private def verify_each(nothing_written : Bool) : Nil
       (@lasting.keys | @in_transaction.keys).each do |name|
         finding = @in_transaction[name]? || @lasting[name]?
         next unless finding && finding.reading.earlier?
@@ -224,7 +232,7 @@ module Grant::SQLiteEngine
     def settled?(error : MixedIndexEntries) : Bool
       found = @database.index_and_table(error.entry.object_name) || return true
       entry, table = found
-      reading, proof = examine(entry, table)
+      reading, proof = pager.with_read_lock { examine(entry, table) }
       record(entry, reading, proof)
       !reading.mixed?
     end
@@ -259,9 +267,16 @@ module Grant::SQLiteEngine
     end
 
     # Finds the reading of *entry* and remembers it. An index that cannot be
-    # read is left alone, and the statement that needs it says why.
+    # read is left alone, and the statement that needs it says why. A statement
+    # being compiled holds no lock of an attached file, and in WAL mode a page
+    # read without one is the page before the last commits.
     # collar: none, #reading_of and #verify reach it; index_readings_spec.cr covers it there
     private def find(entry : SchemaEntry, table : TableDefinition) : Finding
+      pager.with_read_lock { find_locked(entry, table) }
+    end
+
+    # collar: none, #find reaches it; index_readings_spec.cr covers it there
+    private def find_locked(entry : SchemaEntry, table : TableDefinition) : Finding
       key = {cookie, entry.root_page, entry.sql || "", @database.create_table_sql(entry.table_name)}
       shared = pager.in_write_transaction? ? nil : (@known_current ||= IndexesKnownCurrent.join(@database.file_name))
       return record(entry, IndexReading::Current, nil) if shared && shared.found_before?(key, @read_started_at)
