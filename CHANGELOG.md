@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- #447: JSON from a scalar subquery stays JSON on Grant's SQLite engine.
+  `json_set(doc, '$.tags', (SELECT json_group_array(name) FROM tags ...))`
+  stored `{"tags":"[\"a\",\"b\"]"}`, a text in place of the array, with no
+  error; it now stores `{"tags":["a","b"]}` as C SQLite does. The same holds
+  for JSON that passes through `nullif`, `min`, `max`, unary `+` or
+  `CAST(... AS TEXT)`. Where C loses the mark that a value is JSON (a sorter,
+  a UNION, the key of a GROUP BY, a column of a FROM subquery), Grant does
+  too. Upgrade notes:
+  - **An index that uses one of these forms needs a `REINDEX`** with the new
+    version, before the app uses the file and with every process on an older
+    Grant stopped. It can use the form in its expression, in its `WHERE` or
+    through a VIRTUAL column, and the index can be the automatic one of a
+    UNIQUE column. Without the `REINDEX`, a SELECT by such a VIRTUAL column
+    finds no old row, a UNIQUE index accepts a duplicate of an old row (both
+    without an error), and an UPDATE or DELETE of an old row stops with
+    "database disk image is malformed". This lists the indexes to look at; it
+    can list a few that are fine:
+
+        SELECT i.name, i.tbl_name FROM sqlite_schema AS i
+        JOIN sqlite_schema AS t ON t.type = 'table' AND t.name = i.tbl_name
+        WHERE i.type = 'index' AND (i.sql LIKE '%json%' OR t.sql LIKE '%json%')
+          AND (coalesce(i.sql, '') || t.sql LIKE '%nullif%'
+            OR coalesce(i.sql, '') || t.sql LIKE '%min%'
+            OR coalesce(i.sql, '') || t.sql LIKE '%max%'
+            OR coalesce(i.sql, '') || t.sql LIKE '%cast%'
+            OR coalesce(i.sql, '') || t.sql LIKE '%+%');
+
+  - Rows written earlier keep the text. Find them with
+    `json_type(doc, '$.tags') = 'text'` and, where the text was meant as JSON,
+    run `UPDATE posts SET doc = json_set(doc, '$.tags', json(doc ->> '$.tags'))`
+    on those rows.
+  - A STORED column that uses one of these forms keeps the text until its row
+    is updated: `UPDATE posts SET doc = doc`, naming the column it reads,
+    refreshes all.
+  - A foreign key to a UNIQUE VIRTUAL column of this kind: the child rows hold
+    a copy of the old text. `PRAGMA foreign_key_check` lists them after the
+    `REINDEX`; update them to the parent's new value.
+  - A CHECK written around the old text refuses new rows, and updates of the
+    columns it reads.
+
 - An ORDER BY on Grant's SQLite engine no longer sorts when a unique key
   leaves one row at most, as in C SQLite.
 

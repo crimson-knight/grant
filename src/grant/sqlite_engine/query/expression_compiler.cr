@@ -811,7 +811,9 @@ module Grant::SQLiteEngine::Query
         return IifExpr.new(call.arguments.map { |argument| compile_expression(argument, context) })
       when "subtype"
         raise SQLError.new("wrong number of arguments to function #{name}()") unless count == 1
-        return SubtypeExpr.new(compile_expression(call.arguments[0], context))
+        operand = compile_expression(call.arguments[0], context)
+        SubtypeReader.prepare(operand)
+        return SubtypeExpr.new(operand)
       when "likely", "unlikely"
         raise SQLError.new("wrong number of arguments to function #{name}()") unless count == 1
         return PassThroughExpr.new(compile_expression(call.arguments[0], context))
@@ -838,7 +840,15 @@ module Grant::SQLiteEngine::Query
       end
       definition = ScalarFunctions.lookup(lower, count) || raise SQLError.new("no such function: #{name}")
       arguments = call.arguments.map { |argument| compile_expression(argument, context) }
-      function = definition.reads_subtypes ? SubtypeReadingFunctionExpr.new(definition, arguments) : FunctionExpr.new(definition, arguments)
+      function = if definition.reads_subtypes
+                   SubtypeReadingFunctionExpr.new(definition, arguments)
+                 elsif definition.needs_collation
+                   # min, max and nullif: SQLite's functions that compare
+                   # (SQLITE_FUNC_NEEDCOLL) all return an argument.
+                   SubtypePassingFunctionExpr.new(definition, arguments)
+                 else
+                   FunctionExpr.new(definition, arguments)
+                 end
       note_collation_use(function.needed_unknown_collation)
       function
     end
@@ -873,6 +883,7 @@ module Grant::SQLiteEngine::Query
       # FROM its arguments read (sqlite3ReferencesSrcList); with no column
       # at all, to the query it is written in.
       owner = aggregate_owner(arguments, filter, context)
+      aggregate_call = AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)
       collector = owner.aggregates
       if collector.nil? || owner.inside_aggregate_call?
         # Its own query resolves GROUP BY, here in a subquery (EP_Agg).
@@ -881,7 +892,7 @@ module Grant::SQLiteEngine::Query
         # fold moves it, SQLite fails while generating code for it.
         if folded = query_of_folded_aggregate(context, owner).try(&.aggregates)
           list = folded.list_of_folded_calls ||= [] of {String, AggregateCall}
-          list << {name, AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)}
+          list << {name, aggregate_call}
         else
           record_codegen_error("misuse of aggregate: #{name}()")
         end
@@ -889,9 +900,10 @@ module Grant::SQLiteEngine::Query
         if !owner.codes_result? && (errors = @list_of_codegen_errors) && errors.size > codegen_mark
           (collector.list_of_codegen_errors ||= [] of String).concat(errors[codegen_mark..])
         end
-        collector.list_of_calls << AggregateCall.new(kind, arguments, call.distinct.distinct?, filter, collation, index)
+        collector.list_of_calls << aggregate_call
       end
-      kind.json? ? JsonAggregateResultExpr.new(index) : AggregateResultExpr.new(index)
+      return JsonAggregateResultExpr.new(index) if kind.json?
+      aggregate_call.min_or_max? ? MinMaxResultExpr.new(index, aggregate_call) : AggregateResultExpr.new(index)
     end
 
     # collar: none, only compile_aggregate calls it; excluded_row_spec.cr covers it through UpsertClause#program

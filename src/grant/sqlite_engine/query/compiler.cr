@@ -110,6 +110,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, only the compiler calls it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     protected def cte_scope(with_clause : SQL::WithClause?, ctes : CteScope?) : CteScope?
       return ctes unless with_clause
+      @with_clause_seen = true
       scope = CteScope.new(ctes)
       with_clause.tables.each do |table|
         name = table.name.value
@@ -140,6 +141,9 @@ module Grant::SQLiteEngine::Query
         @query_depth -= 1
       end
     end
+
+    # Parse.bHasWith: a WITH clause came earlier in the statement.
+    @with_clause_seen = false
 
     # The name errors recorded while resolving the current expression
     # (ExpressionCompiler#resolve_expression); nil until one is.
@@ -202,7 +206,8 @@ module Grant::SQLiteEngine::Query
         # key is left and rows pass through as they come, as C drops the
         # sorter.
         producer = SortProducer.new(producer, core_plan.list_of_sort_keys, core_plan.list_of_columns.size,
-          presorted: core_plan.presorted? || core_plan.list_of_sort_keys.empty?)
+          presorted: core_plan.presorted? || core_plan.list_of_sort_keys.empty?,
+          carries_subtype: core_plan.carries_subtype? || core_plan.list_of_sort_keys.empty?)
       end
       producer = LimitProducer.new(producer, limit[0], limit[1]) if limit
       propagate_correlation(context, parent)
@@ -334,6 +339,13 @@ module Grant::SQLiteEngine::Query
       merge_keys = keys + (0...width).reject { |index| keys.any? { |key| key.position == index } }.map do |index|
         SortKey.new(index, collations[index], false, true)
       end
+      if ordered
+        # multiSelectOrderBy: each SELECT comes sorted into the merge.
+        statement.cores.each_with_index do |core, index|
+          producer = plans[index].producer
+          producer.drops_subtype = true if producer.is_a?(CoreProducer) && core.is_a?(SQL::SelectClause) && core.from
+        end
+      end
       producer = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
         ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey).as(Producer)
       if wrapped && column_affinities.any?(&.real?)
@@ -343,7 +355,7 @@ module Grant::SQLiteEngine::Query
       # the leftmost SELECT only (multiSelectCollSeq, which looks further
       # right, is for the compound's own comparisons).
       leftmost_collations = leftmost_collations(plans)
-      producer = SortProducer.new(producer, keys, width) unless keys.empty?
+      producer = SortProducer.new(producer, keys, width, carries_subtype: ordered) unless keys.empty?
       producer = apply_limit(producer, statement.limit, contexts[0])
       contexts.each { |context| propagate_correlation(context, parent) }
       names = plans[0].list_of_names
@@ -532,14 +544,19 @@ module Grant::SQLiteEngine::Query
       # The collation of each result column (BINARY where it has none).
       getter list_of_collations : Array(Collation)
 
+      # collar: none, it only stores its arguments
       def initialize(@producer : Producer, @list_of_columns : Array(Expr), @list_of_names : Array(String),
                      @list_of_result_columns : Array(SQL::ExpressionColumn?), @list_of_sort_keys : Array(SortKey), @presorted : Bool = false,
-                     list_of_collations : Array(Collation)? = nil)
+                     list_of_collations : Array(Collation)? = nil, @carries_subtype : Bool = false)
         @list_of_collations = list_of_collations || @list_of_columns.map { |column| column.collation_sequence || Collation::Binary }
       end
 
       # True when the core's rows already come in ORDER BY order.
       getter? presorted : Bool
+
+      # True when C gives the ORDER BY order without a sorter (it also reads
+      # a table or an index backward, and sorts groups in either direction).
+      getter? carries_subtype : Bool
 
       # The position of the first of *result_columns* whose alias is
       # *name*, ignoring ASCII case; nil when none is.
@@ -781,16 +798,70 @@ module Grant::SQLiteEngine::Query
       # Rows stop at the LIMIT only when nothing between the scan and the
       # LIMIT keeps them all (no aggregate, no DISTINCT).
       stopping = aggregation.nil? && !distinct ? limit_rows : nil
-      source, where, ordered = plan_access(steps, where, context, ordering, stopping)
+      whole_where = where
+      source, where, ordered, one_row = plan_access(steps, where, context, ordering, stopping)
       presorted = aggregation ? groups_give_order?(aggregation, sort_keys, extras, expanded.size) : ordered
+      carries_subtype = @query_depth > 1 && !sort_keys.empty? &&
+                        if aggregation
+                          aggregation.list_of_group_keys.empty? ||
+                          (!one_row && groups_sorted_as_ordered?(aggregation, sort_keys, extras, expanded.size))
+                        elsif distinct && order_by.size == 1 && names_first_column?(core, order_by[0].expression)
+                          # C turns DISTINCT with the same ORDER BY into a GROUP BY.
+                          sort_keys[0].descending
+                        elsif first_step = steps.first?
+                          ordered || ordered_without_sorter?(first_step, whole_where, context, ordering, stopping)
+                        else
+                          true
+                        end
       column_collations = expanded.map { |column| column.collation_sequence || Collation::Binary }
       row = codes_result ? expanded : Array(Expr).new(expanded.size, ConstantExpr.new(nil))
-      producer : Producer = CoreProducer.new(source, where, row, extras, aggregation, distinct, column_collations,
+      core_producer = CoreProducer.new(source, where, row, extras, aggregation, distinct, column_collations,
         streaming: !aggregation.nil? && ordered)
+      core_producer.drops_subtype = @query_depth > 1 && !one_row && core.group_by.any? { |term| names_first_column?(core, term) }
+      producer : Producer = core_producer
       if table = simple_count_table(core, steps, order_by)
         producer = TableCountProducer.new(table.database, table)
       end
-      CorePlan.new(producer, expanded, names, result_columns, sort_keys, presorted, column_collations)
+      CorePlan.new(producer, expanded, names, result_columns, sort_keys, presorted, column_collations, carries_subtype)
+    end
+
+    # sqlite3Select's orderByGrp: the groups are sorted in ORDER BY order when
+    # its terms are the GROUP BY terms, whatever their directions.
+    # collar: none, Compiler#compile reaches it; json_subtype_differential_spec.cr covers it there
+    private def groups_sorted_as_ordered?(aggregation : Aggregation, sort_keys : Array(SortKey), extras : Array(Expr), width : Int32) : Bool
+      keys = aggregation.list_of_group_keys
+      return false if sort_keys.size != keys.size
+      sort_keys.each_with_index.all? do |sort_key, index|
+        term = extras[sort_key.position - width]
+        sort_key.nulls_first == !sort_key.descending && (term.same?(keys[index]) || same_column?(term, keys[index]))
+      end
+    end
+
+    # Whether C gives *ordering* without a sorter where this engine sorts: it
+    # also reads a table or an index backward, and reads the NULLs of the
+    # first ordered column in a pass of their own (WHERE_BIGNULL_SORT).
+    # collar: none, Compiler#compile reaches it; json_subtype_differential_spec.cr covers it there
+    private def ordered_without_sorter?(step : JoinStep, where : Expr?, context : QueryContext, ordering : Array(OrderTerm),
+                                        limit_rows : Float64?) : Bool
+      terms = ExpressionWalk.conjuncts(where).select { |term| slots_read_by(term).includes?(step.entry.slot) }
+      {false, true}.any? do |backward|
+        read = ordering.map_with_index do |term, index|
+          descending = term.descending != backward
+          OrderTerm.new(term.expression, term.collation, descending, index == 0 ? !descending : term.nulls_first != backward)
+        end
+        choose_ordered_access(step, terms, NO_SLOTS, context, read, limit_rows)[1]
+      end
+    end
+
+    # Whether *term* (of GROUP BY or ORDER BY) is the first result column, by
+    # number, by alias or as the same expression.
+    # collar: none, Compiler#compile reaches it; json_subtype_differential_spec.cr covers it there
+    private def names_first_column?(core : SQL::SelectClause, term : SQL::Expression) : Bool
+      column = core.columns.first?
+      return false unless column.is_a?(SQL::ExpressionColumn)
+      return true if constant_integer(term) == 1
+      written = term.to_sql
+      written == column.expression.to_sql || written == column.alias_value
     end
 
     NO_ORDERING_TERMS = [] of SQL::OrderingTerm
@@ -869,6 +940,7 @@ module Grant::SQLiteEngine::Query
       step.entry.table
     end
 
+    # collar: none, Compiler#compile reaches it; json_subtype_differential_spec.cr covers it there
     private def compile_values(core : SQL::ValuesClause, context : QueryContext, order_by : Array(SQL::OrderingTerm)) : CorePlan
       width = core.rows.first.size
       rows = core.rows.map do |row|
@@ -882,7 +954,12 @@ module Grant::SQLiteEngine::Query
         raise UnsupportedSQL.new("ORDER BY expression on VALUES") unless position
         sort_key(term, position, Collation::Binary)
       end
-      CorePlan.new(ValuesProducer.new(rows), first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
+      # sqlite3MultiValues: a co-routine, whose columns hold no subtype, runs
+      # the rows unless one of these makes C code them as a UNION ALL.
+      coroutine = rows.size > 1 && !@with_clause_seen && @view_depth == 0 &&
+                  rows[1].all? { |expression| ExpressionWalk.constant_term?(expression) } &&
+                  first.all? { |expression| ExpressionWalk.constant_term?(expression) && expression.affinity.none? }
+      CorePlan.new(ValuesProducer.new(rows, coroutine), first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
     end
 
     # generateColumnNames: the alias, else a column's declared name, else

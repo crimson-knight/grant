@@ -120,11 +120,14 @@ module Grant::SQLiteEngine::Query
     # Returns the source, the WHERE terms left for after the joins, and
     # whether the rows come in *ordering* (the first entry is read in an
     # order that gives it when that is cheaper than sorting, or there is one
-    # row at most).
+    # row at most), and whether there is one row at most.
     # collar: none, Compiler#compile reaches it; one_row_order_differential_spec.cr covers it there
     private def plan_access(steps : Array(JoinStep), where : Expr?, context : QueryContext,
-                            ordering : Array(OrderTerm) = [] of OrderTerm, limit_rows : Float64? = nil) : {RowSource, Expr?, Bool}
-      return {SingleRowSource.new.as(RowSource), where, false} if steps.empty?
+                            ordering : Array(OrderTerm) = [] of OrderTerm, limit_rows : Float64? = nil) : {RowSource, Expr?, Bool, Bool}
+      if steps.empty?
+        single_row : RowSource = SingleRowSource.new
+        return {single_row, where, false, true}
+      end
       check_partial_index_hints(steps, where)
       ordered = false
       one_row = true
@@ -209,7 +212,7 @@ module Grant::SQLiteEngine::Query
       if gate = constant_terms.try { |terms| ExpressionWalk.conjunction(terms) }
         source = ConstantGateSource.new(source, gate)
       end
-      {source, residual.try { |terms| ExpressionWalk.conjunction(terms) }, ordered || (one_row && !ordering.empty?)}
+      {source, residual.try { |terms| ExpressionWalk.conjunction(terms) }, ordered || (one_row && !ordering.empty?), one_row}
     end
 
     # *terms* with the equalities a seek would use first (SQLite consumes

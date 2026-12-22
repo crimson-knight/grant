@@ -62,6 +62,16 @@ module Grant::SQLiteEngine::Query
       abstract def step_one(value : Value) : Nil
       abstract def finish : Value
 
+      # `step` for a call that reads subtypes.
+      def step_with_subtypes(arguments : Array(Value), list_of_subtypes : Array(UInt8)) : Nil
+        step(arguments)
+      end
+
+      # The subtype of `finish`'s value.
+      def subtype : UInt8
+        0_u8
+      end
+
       # Starts over for a new group, as a new accumulator would.
       abstract def reset : Nil
 
@@ -232,6 +242,9 @@ module Grant::SQLiteEngine::Query
     # strictly smaller (min) or larger (max).
     class MinMaxAccumulator < Accumulator
       @best : Value = nil
+      # The best value's subtype (minmaxStep copies the whole Mem), kept only
+      # by `step_with_subtypes`.
+      getter subtype = 0_u8
       @has_value = false
       @hit = false
 
@@ -240,6 +253,11 @@ module Grant::SQLiteEngine::Query
 
       def step(arguments : Array(Value)) : Nil
         step_one(arguments[0])
+      end
+
+      def step_with_subtypes(arguments : Array(Value), list_of_subtypes : Array(UInt8)) : Nil
+        step_one(arguments[0])
+        @subtype = list_of_subtypes[0] if @hit
       end
 
       def step_one(value : Value) : Nil
@@ -270,6 +288,7 @@ module Grant::SQLiteEngine::Query
 
       def reset : Nil
         @best = nil
+        @subtype = 0_u8
         @has_value = false
         @hit = false
       end

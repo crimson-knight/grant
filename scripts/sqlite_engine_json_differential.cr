@@ -155,7 +155,8 @@ class JsonCallGenerator
   # An SQL value for a VALUE argument.
   def value_expression(depth : Int32) : String
     roll = @random.rand(100)
-    return pick(SQL_VALUES) if depth <= 0 || roll < 55
+    return pick(SQL_VALUES) if depth <= 0 || roll < 40
+    return carried_expression(depth - 1) if roll < 55
     inner_paths = [] of String
     if roll < 85
       call(depth - 1, inner_paths, json_only: false)
@@ -167,6 +168,34 @@ class JsonCallGenerator
       "iif(#{@random.rand(2)}, #{json_expression(depth - 1, inner_paths)}, #{pick(SQL_VALUES)})"
     else
       "(#{json_expression(depth - 1, inner_paths)} || '')"
+    end
+  end
+
+  # A value that reaches its reader through a subquery, a function that
+  # returns one of its arguments, or a cast: some keep the JSON subtype.
+  # Two things stay out: C leaves the last row's value in place of NULL when
+  # an OFFSET passes the end of a DISTINCT, and Grant runs every SELECT of a
+  # UNION ALL where C stops at the first row, so it can report a later error.
+  def carried_expression(depth : Int32) : String
+    value = chance(1, 5) ? pick(SQL_VALUES) : json_expression(depth, [] of String)
+    column = pick(["json(j)", "j", "v", "json_quote(v)", "json_array(id, v)", "j -> '$'", "iif(id % 2, json(j), j)", "nullif(json(j), v)"])
+    aggregate = pick(["json_group_array(#{column})", "max(#{column})", "min(#{column})", "json_group_object(k, #{column})", "jsonb_group_array(#{column})"])
+    where = "id #{pick(["<", ">", "="])} #{@random.rand(14)}"
+    case @random.rand(16)
+    when 0, 1 then "(SELECT #{value})"
+    when 2    then "nullif(#{value}, #{value_expression(depth)})"
+    when 3    then "max(#{value}, #{value_expression(depth)})"
+    when 4    then "min(#{value}, #{value_expression(depth)})"
+    when 5    then "CAST(#{value} AS #{pick(["TEXT", "TEXT", "BLOB", "NUMERIC", "INTEGER"])})"
+    when 6    then "+#{value}"
+    when 7    then "(SELECT #{value} UNION #{chance(2, 3) ? "ALL " : ""}SELECT #{pick(SQL_VALUES)})"
+    when 8    then "(VALUES(#{value}), (#{value_expression(depth)}))"
+    when 9    then "(SELECT x FROM (SELECT #{value} AS x))"
+    when 10   then "(SELECT #{column} FROM t WHERE #{where} ORDER BY #{pick(["id", "id DESC", "k", "1", "v DESC"])})"
+    when 11   then "(SELECT #{chance(1, 3) ? "DISTINCT #{column} FROM t WHERE #{where} LIMIT 1" : "#{column} FROM t WHERE #{where} LIMIT 1 OFFSET #{@random.rand(3)}"})"
+    when 12   then "(SELECT #{aggregate} FROM t WHERE #{where} GROUP BY #{pick(["k", "id % 3", "id"])})"
+    when 13   then "likely(#{value}) COLLATE nocase"
+    else           "(SELECT #{aggregate} FROM t WHERE #{where})"
     end
   end
 
