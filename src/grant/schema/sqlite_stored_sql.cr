@@ -95,7 +95,26 @@ module Grant::Schema
       collations
     end
 
-    # collar: none, ColumnDefinition#to_sql reaches it; sqlite_index_text_spec.cr covers it there
+    # *name* as an index column with *collation*, the form every Grant
+    # release and SQLite read alike: `"email" COLLATE NOCASE`, without
+    # parentheses.
+    def self.collated_column(name : ::String, collation : ::String) : ::String
+      "#{quote_name(name)} COLLATE #{collation_name(collation)}"
+    end
+
+    # The SQL of an `add_index` column given as `email COLLATE NOCASE` or as
+    # a quoted name, or nil when *text* is another expression.
+    # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
+    def self.index_column(text : ::String) : ::String?
+      words = unwrap(Grant::SQLiteEngine::CreateStatement.tokenize(text))
+      name = words.first?
+      return unless name && name?(name.text)
+      return quote_name(unquote(name.text)) if words.size == 1
+      return unless words.size == 3 && words[1].keyword?("COLLATE") && (name?(words[2].text) || words[2].text.starts_with?('\''))
+      collated_column(unquote(name.text), unquote(words[2].text))
+    end
+
+    # collar: none, .index_column reaches it; sqlite_index_text_spec.cr covers it there
     def self.collation_name(collation : ::String) : ::String
       Naming.identifier?(collation) ? collation : quote_name(collation)
     end
@@ -116,6 +135,13 @@ module Grant::Schema
         tokens = tokens[1...-1]
       end
       tokens
+    end
+
+    # A bare or quoted name, not a string or a number.
+    # collar: none, .index_column reaches it; sqlite_index_text_spec.cr covers it there
+    private def self.name?(text : ::String) : Bool
+      first = text.byte_at(0)
+      first.unsafe_chr.in?('"', '`', '[', '_') || first.unsafe_chr.ascii_letter? || first >= 0x80
     end
 
     # The position of the parenthesis that closes the first one.

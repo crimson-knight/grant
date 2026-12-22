@@ -109,7 +109,7 @@ if CURRENT_ADAPTER == "sqlite"
     after_all { SqliteIndexText.reset }
 
     SqliteIndexText::INDEXES.each do |tail|
-      it "stays whole through rename_index, rename_table and rename_column: #{tail.inspect}" do
+      it "stays whole through rename_index, rename_table, rename_column, a dump and a load: #{tail.inspect}" do
         SchemaFixture.exec "CREATE UNIQUE INDEX ixt_first ON #{SqliteIndexText::TABLE}(#{tail}"
         first = SqliteIndexText.shapes(SqliteIndexText::TABLE)
         SchemaFixture.exec "DROP INDEX ixt_first"
@@ -128,7 +128,25 @@ if CURRENT_ADAPTER == "sqlite"
         SqliteIndexText.indexes(SqliteIndexText::TABLE).map(&.first).should eq([name.sub(/city\z/, "town")])
         statements.rename_column(SqliteIndexText::TABLE, :town, :city)
         SqliteIndexText.shapes(SqliteIndexText::TABLE).should eq(first)
+
+        SqliteIndexText.reload
+        SqliteIndexText.indexes(SqliteIndexText::TABLE).map(&.first).should eq([name])
+        SqliteIndexText.shapes(SqliteIndexText::TABLE).should eq(first)
+        SqliteIndexText.adapter.open(&.scalar("PRAGMA integrity_check")).should eq("ok")
       end
+    end
+
+    it "keeps a UNIQUE index from taking values that differ only in case after a rename and after a load" do
+      SqliteIndexText.create_index(%{"order" COLLATE NOCASE, city)}, "ixt_ci")
+      SqliteIndexText.refuses_other_case?(%("order")).should be_true
+      SqliteIndexText.reload
+      SqliteIndexText.refuses_other_case?(%("order")).should be_true
+    end
+
+    it "is dumped as a name, a column with its collation, or an expression, with its order" do
+      SqliteIndexText.create_index(%{email COLLATE NOCASE DESC, "odd name", lower(name) DESC, city)}, "ixt_ci")
+      SqliteIndexText.snapshot.to_crystal.should contain(
+        %q(t.index ["\"email\" COLLATE NOCASE", "\"odd name\"", "lower(name)", "city"], name: "ixt_ci", unique: true, order: {"\"email\" COLLATE NOCASE" => "DESC", "lower(name)" => "DESC"}))
     end
 
     it "stays when the new name is taken, outside and inside a transaction" do
@@ -164,6 +182,28 @@ if CURRENT_ADAPTER == "sqlite"
       SqliteIndexText.indexes(SqliteIndexText::TABLE).map(&.first).should eq(["IXT_Name"])
       statements.rename_column(SqliteIndexText::TABLE, :city, :City)
       SqliteIndexText.adapter.schema.columns(SqliteIndexText::TABLE).map(&.name).should contain("City")
+    end
+
+    it "is written by add_index as a column with its collation, which counts as the same index as the older form" do
+      statements = SqliteIndexText.statements
+      create = ->(form : String) { SchemaFixture.exec "CREATE UNIQUE INDEX ixt_ci ON #{SqliteIndexText::TABLE} (#{form})" }
+      stored = -> { SqliteIndexText.adapter.open(&.scalar("SELECT sql FROM sqlite_master WHERE name = 'ixt_ci'")) }
+      statements.add_index(SqliteIndexText::TABLE, "order COLLATE NOCASE", name: "ixt_ci", unique: true, order: :desc)
+      stored.call.should eq(%(CREATE UNIQUE INDEX "ixt_ci" ON "#{SqliteIndexText::TABLE}" ("order" COLLATE NOCASE DESC)))
+      statements.remove_index(SqliteIndexText::TABLE, name: "ixt_ci")
+      ["(email COLLATE NOCASE)", %("email" COLLATE NOCASE)].each do |form|
+        create.call(form)
+        text = stored.call
+        statements.add_index(SqliteIndexText::TABLE, "email COLLATE NOCASE", name: "ixt_ci", unique: true, if_not_exists: true)
+        stored.call.should eq(text)
+        # Grant's own engine calls a term in parentheses an expression (#428),
+        # so only the load shows what that dump holds.
+        SqliteIndexText.snapshot.to_crystal.should contain(%q(t.index ["\"email\" COLLATE NOCASE"], name: "ixt_ci", unique: true)) unless form.starts_with?('(')
+        SqliteIndexText.reload
+        stored.call.should eq(%(CREATE UNIQUE INDEX "ixt_ci" ON "#{SqliteIndexText::TABLE}" ("email" COLLATE NOCASE)))
+        SqliteIndexText.refuses_other_case?("email").should be_true
+        SqliteIndexText.create
+      end
     end
   end
 
@@ -224,6 +264,23 @@ describe Grant::Schema::SqliteStoredSql do
       parts.terms.map { |term| {term.sql, term.descending} }.should eq([{"\"a,b\"", true}, {"f(a, ')')", false}, {"desc", true}])
       parts.where.should eq("a > 0")
       stored.index_parts("CREATE INDEX i ON t(somewhere)").where.should be_nil
+    end
+  end
+
+  # collar: none, SQL text has no bounds
+  describe ".index_column" do
+    it "quotes a name and its collation, and leaves other expressions" do
+      {
+        "email COLLATE NOCASE"        => %("email" COLLATE NOCASE),
+        %(("a""b"collate "my coll"))  => %("a""b" COLLATE "my coll"),
+        "`odd name`"                  => %("odd name"),
+        "lower(email) COLLATE NOCASE" => nil,
+        "a || b COLLATE NOCASE"       => nil,
+        "(a) COLLATE (b)"             => nil,
+        "'email'"                     => nil,
+        "5"                           => nil,
+        ""                            => nil,
+      }.each { |text, sql| stored.index_column(text).should eq(sql) }
     end
   end
 

@@ -386,19 +386,12 @@ module Grant::Schema
       end
     end
 
-    # One read of `sqlite_master` holds every table's constraints and every
-    # index's text.
+    # One read of `sqlite_master` holds every table's constraints and column
+    # collations. `IndexInfo#create_sql` holds each index's text.
     private def load_sqlite : Nil
-      query("SELECT type, tbl_name, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'") do |rs|
-        type = rs.read(::String)
+      query("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'") do |rs|
         table = rs.read(::String)
-        name = rs.read(::String)
-        sql = rs.read(::String)
-        if type == "index"
-          @index_texts[{table, name}] = IndexText.new(sql, nil)
-        elsif type == "table"
-          read_sqlite_table(table, sql)
-        end
+        read_sqlite_table(table, rs.read(::String))
       end
     end
 
@@ -479,8 +472,8 @@ module Grant::Schema
   #
   # What round-trips: columns (type, null, default, comment), primary keys
   # (auto, custom, composite), indexes (unique, partial, expression, `using`,
-  # descending columns, `include`, operator classes, comments on PostgreSQL),
-  # column collations on SQLite,
+  # descending columns, `include`, operator classes, comments on PostgreSQL,
+  # collations on SQLite), column collations on SQLite,
   # foreign keys (actions, deferral), check, unique and exclusion constraints,
   # table comments, PostgreSQL extensions and enum types. Not captured:
   # `NULLS FIRST/LAST` of an index column, collations on PostgreSQL and MySQL, views, triggers,
@@ -713,6 +706,7 @@ module Grant::Schema
       table.explicit_names << exclusion.name if exclusion.name != default
     end
 
+    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
     private def add_indexes(table : DumpedTable, indexes : Array(IndexInfo), extras : CatalogExtras) : Nil
       backing = table.definition.unique_constraints.map(&.name).to_set
       table.definition.exclusion_constraints.each { |exclusion| backing << exclusion.name }
@@ -720,24 +714,52 @@ module Grant::Schema
         next if info.name.starts_with?("sqlite_autoindex_")
         next if backing.includes?(info.name)
         text = extras.index_texts[{table.name, info.name}]?
+        columns = info.columns.map { |column| unwrap_expression(column) }
         using = nil.as(::String?)
         orders = {} of ::String => ::String
         classes = {} of ::String => ::String
         covering = [] of ::String
-        if text
+        if sql = info.create_sql
+          columns, orders = sqlite_index_columns(sql, info)
+        elsif text
           using, orders, classes, covering = index_options(text.sql, info)
         elsif descending = extras.index_orders[{table.name, info.name}]?
           orders = descending
         end
-        table.definition.indexes << IndexDefinition.new(table.name, info.columns.map { |column| unwrap_expression(column) }, info.name, info.unique?, info.where,
+        table.definition.indexes << IndexDefinition.new(table.name, columns, info.name, info.unique?, info.where,
           using, orders, classes, covering, {} of ::String => Int32, nil, false, text.try(&.comment))
       end
     end
 
-    # SQLite reports an expression as `(expr)`; the DSL adds the parentheses.
+    # PostgreSQL can report an expression as `(expr)`; the DSL adds the
+    # parentheses.
     private def unwrap_expression(column : ::String) : ::String
       return column if Naming.identifier?(column) || !column.starts_with?('(')
       TableRebuild::Scanner.matching_paren(column, 0) == column.size - 1 ? column[1...-1] : column
+    end
+
+    # The entries of a SQLite index as `t.index` takes them, and which of
+    # them sort DESC: a plain name, a column with its collation or a name
+    # that needs quotes, or an expression, to which the DSL adds the
+    # parentheses.
+    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
+    private def sqlite_index_columns(create_sql : ::String, index : IndexInfo) : {Array(::String), Hash(::String, ::String)}
+      orders = {} of ::String => ::String
+      columns = SqliteStoredSql.index_parts(create_sql).terms.map_with_index do |term, position|
+        name = index.columns[position]?
+        column = if name && term.column?(name)
+                   if collation = term.collation
+                     SqliteStoredSql.collated_column(name, collation)
+                   else
+                     Naming.identifier?(name) ? name : SqliteStoredSql.quote_name(name)
+                   end
+                 else
+                   term.expression
+                 end
+        orders[column] = "DESC" if term.descending
+        column
+      end
+      {columns, orders}
     end
 
     # `{using, order, opclass, include}` read from the index's `CREATE INDEX`
