@@ -13,6 +13,29 @@
   counts the functions of the virtual columns C loads into the OLD row for
   its triggers, foreign keys and RETURNING.
 
+- #365: `REINDEX` on Grant's SQLite engine works on an index of more
+  than one page again. Since #243 it put the index's root page on the free
+  list while the index still used it, so it usually failed with "database disk
+  image is malformed" (code 11), and it could commit a file that C's
+  `PRAGMA integrity_check` rejects. No release has this defect: through
+  0.32.1 the engine accepts REINDEX and leaves every index as it is. A file
+  that a build of `main` between #243 and this entry ran REINDEX on is worth
+  a `PRAGMA integrity_check`.
+
+- #250, #225, #254, #220, #228, #226: Grant's SQLite engine leaves the same
+  bytes as C SQLite 3.51.0 after index builds, writes to tables with several
+  indexes or WITHOUT ROWID, updates that change a record's size, CREATE TABLE
+  with inline constraints, DROP TABLE and DELETE without WHERE.
+
+- A SELECT that waits between two rows while the same connection writes its
+  tables goes on as in C: it finds its place again and returns the rows the
+  write left. Before, it raised "database disk image is malformed" or returned
+  rows from pages the write had changed. While such a SELECT is open, DROP
+  TABLE and DROP INDEX are refused with "database table is locked" (code 6),
+  and rolling back a schema change ends it with "abort due to ROLLBACK"
+  (code 4), both as in C. Upgrade note: read or close a result set before the
+  same connection drops a table or an index.
+
 - #270: Grant's SQLite engine now starts every connection with upstream C
   SQLite 3.51.0's defaults on every platform. Previously, new connections
   on macOS used Apple's libsqlite3 defaults. On macOS, `PRAGMA cache_size`

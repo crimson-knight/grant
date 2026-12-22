@@ -86,9 +86,12 @@ module Grant::SQLiteEngine::Query
     getter on_delete : String
     getter on_update : String
     getter? deferred : Bool
+    # Its place among the foreign keys the child table declares.
+    getter ordinal : UInt32
 
     def initialize(@child_table : String, @list_of_child_positions : Array(Int32), @parent_table : String,
-                   @list_of_parent_columns : Array(String)?, @on_delete : String, @on_update : String, @deferred : Bool)
+                   @list_of_parent_columns : Array(String)?, @on_delete : String, @on_update : String, @deferred : Bool,
+                   @ordinal : UInt32)
     end
   end
 
@@ -278,7 +281,7 @@ module Grant::SQLiteEngine::Query
           when SQL::DeferrableConstraint
             if last = @list_of_foreign_keys.last?
               @list_of_foreign_keys[-1] = ForeignKeyRule.new(last.child_table, last.list_of_child_positions, last.parent_table,
-                last.list_of_parent_columns, last.on_delete, last.on_update, WriteTable.deferred?(constraint.deferrability))
+                last.list_of_parent_columns, last.on_delete, last.on_update, WriteTable.deferred?(constraint.deferrability), last.ordinal)
             end
           end
         end
@@ -347,7 +350,7 @@ module Grant::SQLiteEngine::Query
       on_delete = clause.actions.find(&.event.==("DELETE")).try(&.action) || "NO ACTION"
       on_update = clause.actions.find(&.event.==("UPDATE")).try(&.action) || "NO ACTION"
       @list_of_foreign_keys << ForeignKeyRule.new(name, positions, clause.table.value, clause.columns.try(&.map(&.value)),
-        on_delete, on_update, WriteTable.deferred?(clause.deferrability))
+        on_delete, on_update, WriteTable.deferred?(clause.deferrability), @list_of_foreign_keys.size.to_u32)
     end
 
     def self.deferred?(deferrability : SQL::Deferrability?) : Bool

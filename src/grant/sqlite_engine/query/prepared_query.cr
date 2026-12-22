@@ -148,7 +148,28 @@ module Grant::SQLiteEngine::Query
 
     @statement_clock = StatementClock.new
 
+    # Another statement is about to write while this one waits between two
+    # rows: its cursors keep the keys they are on, and the next step finds
+    # them again in the trees as the write left them.
+    def save_position : Nil
+      return if @frame.nil? || @done
+      @select_frame.try &.save_positions
+      @position_saved = true
+    end
+
+    # A rollback took back a schema change: the next step that reads
+    # through a cursor fails with SQLITE_ABORT_ROLLBACK.
+    def abort_position : Nil
+      @select_frame.try &.abort_positions
+    end
+
+    @position_saved = false
+
     private def advance : Bool
+      if @position_saved
+        @position_saved = false
+        @select_frame.try &.restore_rows
+      end
       frame = @frame ||= begin
         @session.json_cache.clear
         new_frame = frame_for_run
@@ -176,6 +197,7 @@ module Grant::SQLiteEngine::Query
     def reset : Nil
       @statement_clock.reset
       @frame = nil
+      @position_saved = false
       @done = false
       @row = NO_ROW
     end

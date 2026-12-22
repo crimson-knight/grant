@@ -164,13 +164,16 @@ module Grant::SQLiteEngine
         @pager.set_unset_schema_format(text_encoding)
         writer = btree_writer
         root = writer.create_tree(table: !definition.without_rowid?)
-        insert_schema_row(writer, "table", name, name, root, statement.stored_sql)
+        # The automatic indexes get their rows between the reservation
+        # of the table's row and its final record.
+        table_rowid = reserve_schema_row(writer)
         primary_key = definition.list_of_primary_key_columns.map(&.downcase)
         definition.list_of_unique_constraints.each_with_index do |columns, position|
           next if definition.without_rowid? && columns.map(&.downcase) == primary_key
           index_root = writer.create_tree(table: false)
           insert_schema_row(writer, "index", "sqlite_autoindex_#{name}_#{position + 1}", name, index_root, nil)
         end
+        write_schema_row(writer, table_rowid, "table", name, name, root, statement.stored_sql)
         if definition.autoincrement? && find_entry(SEQUENCE_TABLE).nil?
           sequence_root = writer.create_tree(table: true)
           insert_schema_row(writer, "table", SEQUENCE_TABLE, SEQUENCE_TABLE, sequence_root, SEQUENCE_TABLE_SQL)
@@ -236,33 +239,44 @@ module Grant::SQLiteEngine
       end
     end
 
-    # Drops the table or index *name*: a table with its indexes, triggers
-    # and sqlite_sequence row. Every page they used goes to the freelist.
+    # Drops the table, view or index *name*: a table with its indexes,
+    # triggers and sqlite_sequence row, a view with its triggers. Every
+    # page they used goes to the freelist.
     def drop(name : String) : Nil
       write_statement do
         entry = schema.entry(name)
         writer = btree_writer
         if entry.table?
           raise SchemaError.new("table #{entry.object_name} may not be dropped") if entry.object_name.downcase.starts_with?("sqlite_") && !entry.object_name.downcase.starts_with?("sqlite_stat")
-          dependents = schema.list_of_entries.select do |other|
-            (other.index? || other.object_type == "trigger") && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
-          end
-          dependents.each do |dependent|
-            writer.free_tree(dependent.root_page) if dependent.has_a_btree?
-            delete_schema_row(writer, dependent)
-          end
-          writer.free_tree(entry.root_page) if entry.has_a_btree?
-          delete_schema_row(writer, entry)
-          delete_sequence_row(writer, entry.object_name)
+          destroy_table(writer, entry)
+        elsif entry.object_type == "view"
+          destroy_table(writer, entry)
         elsif entry.index?
           raise SchemaError.new("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped") if entry.sql.nil?
-          writer.free_tree(entry.root_page)
           delete_schema_row(writer, entry)
+          writer.free_tree(entry.root_page)
         else
           raise UnsupportedSQL.new("dropping a #{entry.object_type}")
         end
         schema_changed
       end
+    end
+
+    # sqlite3CodeDropTable: the table's (or view's) triggers go first, the
+    # newest first, since each new trigger heads the table's list; then its
+    # sqlite_sequence row, then its other schema rows in rowid order, and
+    # last its b-trees, the highest root first (destroyTable).
+    private def destroy_table(writer : BTreeWriter, entry : SchemaEntry) : Nil
+      list_of_owned = schema.list_of_entries.select { |other| other.table_name.compare(entry.object_name, case_insensitive: true) == 0 }
+      list_of_owned.reverse_each { |other| delete_schema_row(writer, other) if other.object_type == "trigger" }
+      delete_sequence_row(writer, entry.object_name)
+      list_of_roots = [] of UInt32
+      list_of_owned.each do |other|
+        next if other.object_type == "trigger"
+        list_of_roots << other.root_page if other.has_a_btree?
+        delete_schema_row(writer, other)
+      end
+      list_of_roots.sort!.reverse_each { |root| writer.free_tree(root) }
     end
 
     # --- Rows -------------------------------------------------------------
@@ -393,9 +407,15 @@ module Grant::SQLiteEngine
 
     @btree_writer : BTreeWriter?
 
+    # Whether a statement wrote the schema cookie since the session last
+    # began a transaction, even a statement that then failed
+    # (DBFLAG_SchemaChange): rolling back ends the SELECTs still open.
+    property? schema_cookie_written : Bool = false
+
     private def schema_changed : Nil
       cookie = @pager.header_field(Pager::SCHEMA_COOKIE_OFFSET)
       @pager.set_header_field(Pager::SCHEMA_COOKIE_OFFSET, cookie &+ 1)
+      @schema_cookie_written = true
       @schema = nil
       @table_layouts.clear
     end
@@ -436,8 +456,32 @@ module Grant::SQLiteEngine
       end
     end
 
+    # Adds a schema row. C creates sqlite_sequence, sqlite_stat1 and every
+    # view through sqlite3StartTable, so their rows are reserved first; an
+    # index or a trigger gets its record at once.
     private def insert_schema_row(writer : BTreeWriter, type : String, name : String, table_name : String, root : UInt32, sql : String?) : Nil
-      rowid = (writer.table_max_rowid(1_u32) || 0_i64) + 1
+      rowid = type == "table" || type == "view" ? reserve_schema_row(writer) : next_schema_rowid(writer)
+      write_schema_row(writer, rowid, type, name, table_name, root, sql)
+    end
+
+    private def next_schema_rowid(writer : BTreeWriter) : Int64
+      (writer.table_max_rowid(1_u32) || 0_i64) + 1
+    end
+
+    # sqlite3StartTable's placeholder: a record of five NULLs.
+    RESERVED_SCHEMA_RECORD = Bytes[6, 0, 0, 0, 0, 0, read_only: true]
+
+    # Takes the next sqlite_schema rowid with a placeholder record, as
+    # sqlite3StartTable does, and returns it. Writing the final record over
+    # it can leave an eight-byte freeblock on page 1.
+    private def reserve_schema_row(writer : BTreeWriter) : Int64
+      rowid = next_schema_rowid(writer)
+      writer.table_insert(1_u32, rowid, RESERVED_SCHEMA_RECORD)
+      rowid
+    end
+
+    private def write_schema_row(writer : BTreeWriter, rowid : Int64, type : String, name : String, table_name : String,
+                                 root : UInt32, sql : String?) : Nil
       values = [type, name, table_name, root.to_i64, sql] of Value
       writer.table_insert(1_u32, rowid, RecordEncoder.encode(values, text_encoding))
     end
