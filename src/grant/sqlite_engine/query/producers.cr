@@ -521,9 +521,12 @@ module Grant::SQLiteEngine::Query
       @done = false
     end
 
+    # collar: none, only the engine's frames call it; attached_schema_change_differential_spec.cr covers the empty database through SQL
     def next_row(frame : Frame) : Array(Value)?
       return if @done
       @done = true
+      # A database without a page yet has a schema table without a row.
+      return [0_i64] of Value if @database.page_count == 0
       @table.check_readable
       [BTreeCount.entries(@database, count_root_page, frame.session)] of Value
     end

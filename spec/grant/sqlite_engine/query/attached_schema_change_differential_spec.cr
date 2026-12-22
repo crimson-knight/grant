@@ -329,6 +329,14 @@ describe "SQLite engine: CREATE TEMP TRIGGER on a table another connection dropp
   end
 end
 
+describe "SQLite engine: counting the schema table of a database that has nothing yet" do
+  {"main" => [] of String, "aux" => ["ATTACH 'o.db' AS aux"], "third" => ["ATTACH ':memory:' AS third"], "temp" => ["CREATE TEMP TABLE scratch(a)", "DROP TABLE scratch"]}.each do |schema, lines|
+    counts = ["SELECT count(*) FROM #{schema}.sqlite_schema", "SELECT count(*) + 1 FROM #{schema}.sqlite_master", "SELECT name FROM #{schema}.sqlite_schema"]
+    matches_c "#{schema}, empty", lines + counts
+    matches_c "#{schema}, after a refused statement and its first table", lines + ["CREATE TABLE #{schema}.t(a, a)"] + counts + ["CREATE TABLE #{schema}.t(a)"] + counts
+  end
+end
+
 # Both look a name up before their own lock on its file, or without one.
 describe "SQLite engine: REINDEX and CREATE TRIGGER after another connection changed what they name" do
   {"a rollback journal" => [] of String, "WAL mode" => ["other: PRAGMA journal_mode = WAL"]}.each do |mode, set_mode|
