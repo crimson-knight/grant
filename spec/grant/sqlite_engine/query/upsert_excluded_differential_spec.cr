@@ -10,6 +10,10 @@ private TYPED_TABLE = [
   "INSERT INTO t VALUES (3, 'x', 1, 1, 1, 0)",
 ]
 
+# Row (3, 0, 1), and '8' as a TEXT value and as a TEXT key.
+private CONVERTING_TABLES = ROWID_TABLE + ["CREATE TABLE u(y TEXT)", "CREATE TABLE w(k TEXT PRIMARY KEY) WITHOUT ROWID",
+                                           "INSERT INTO u VALUES ('8')", "INSERT INTO w VALUES ('8')"]
+
 private def upsert(description : String, table : Array(String), *statements : String) : Nil
   ReplaceDifferential.check(description, table + statements.to_a)
 end
@@ -83,6 +87,33 @@ describe "SQLite engine: excluded in DO UPDATE" do
       "INSERT INTO s VALUES (8), (9)"
   end
 
+  # A register is no column of any query, so an aggregate over it belongs to
+  # the subquery it is written in.
+  describe "in an aggregate" do
+    numbers = ROWID_TABLE + ["CREATE TABLE u(x INTEGER PRIMARY KEY)", "INSERT INTO u VALUES (3), (8), (9)"]
+    upsert "sums and counts the subquery's rows", numbers,
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(excluded.a) FROM u)",
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT count(excluded.a) FROM u WHERE x < 9)",
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT count(*) FILTER (WHERE excluded.a > x) FROM u)",
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum((SELECT excluded.a + 1)) FROM u)",
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT (SELECT sum(excluded.a) FROM u v) || sum(excluded.a) FROM u)"
+    upsert "in the DO UPDATE's WHERE and in a HAVING", numbers,
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = 'w' WHERE (SELECT sum(excluded.a) FROM u) = 24",
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT max(x) FROM u GROUP BY x > 3 HAVING sum(excluded.a) = 16)"
+    upsert "of a subquery without a FROM", numbers,
+      "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = (SELECT sum(excluded.a))"
+  end
+
+  describe "in a CTE" do
+    upsert "computes a recursive CTE again in the DO UPDATE's WHERE", ROWID_TABLE + ["INSERT INTO t VALUES (4, 0, 2)"],
+      "INSERT INTO t(a, c) VALUES (9, 2), (7, 1) ON CONFLICT(c) DO UPDATE SET b = 'w' WHERE (WITH RECURSIVE q(v) AS (SELECT excluded.a UNION ALL SELECT v + 1 FROM q WHERE v < 9) SELECT count(*) FROM q) = 3"
+    upsert "computes a recursive CTE again for each refused row", ROWID_TABLE + ["INSERT INTO t VALUES (4, 0, 2)"],
+      "INSERT INTO t(a, c) VALUES (9, 2), (NULL, 1) ON CONFLICT(c) DO UPDATE SET b = (WITH RECURSIVE q(v) AS (SELECT excluded.a UNION ALL SELECT v + 1 FROM q WHERE v < 12) SELECT group_concat(v) FROM q)",
+      "INSERT INTO t(a, c) VALUES (9, 2), (7, 1) ON CONFLICT(c) DO UPDATE SET b = (WITH RECURSIVE q(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM q WHERE v < excluded.a) SELECT max(v) FROM q)"
+    upsert "computes an ordinary CTE again for each refused row", ROWID_TABLE + ["INSERT INTO t VALUES (4, 0, 2)"],
+      "INSERT INTO t(a, c) VALUES (9, 2), (7, 1) ON CONFLICT(c) DO UPDATE SET b = (WITH w(v) AS (SELECT excluded.a UNION SELECT 1) SELECT group_concat(v) FROM w)"
+  end
+
   describe "WITHOUT ROWID" do
     upsert "reads a key of one column", ["CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE) WITHOUT ROWID", "INSERT INTO t VALUES (3, 0, 1)"],
       "INSERT INTO t VALUES (8, 0, 1) ON CONFLICT(c) DO UPDATE SET b = excluded.a"
@@ -99,6 +130,8 @@ describe "SQLite engine: excluded in DO UPDATE" do
     upsert "are as given after a rowid conflict", TYPED_TABLE,
       "INSERT INTO t VALUES (3, 5, '7', '8', 2, 0) ON CONFLICT(a) DO UPDATE SET o = typeof(excluded.b) || typeof(excluded.r) || typeof(excluded.n)",
       "INSERT INTO t VALUES (3, 5, 7, '8', 2, 0) ON CONFLICT(a) DO UPDATE SET o = excluded.b, b = excluded.r WHERE typeof(excluded.r) = 'real'"
+    upsert "have their column's affinity after a rowid conflict that waited for an index", TYPED_TABLE,
+      "INSERT INTO t VALUES (3, 5, '7', '8', 2, 0) ON CONFLICT(c) DO UPDATE SET o = 'c' ON CONFLICT(a) DO UPDATE SET o = typeof(excluded.b) || typeof(excluded.r) || typeof(excluded.n)"
     upsert "have their column's affinity after a rowid conflict with a CHECK", ["CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, o, CHECK (a > 0))", "INSERT INTO t VALUES (3, 'x', 0)"],
       "INSERT INTO t VALUES (3, 5, 0) ON CONFLICT(a) DO UPDATE SET o = excluded.b"
     upsert "compare without their column's affinity or collation", TYPED_TABLE,
@@ -134,12 +167,25 @@ describe "SQLite engine: excluded in DO UPDATE" do
   # the refused row's value both times.
   if SQLiteEngineReferenceLibrary.linked?
     describe "a named difference from C" do
-      it "keeps the value's type after IN, where C's OP_Affinity converts its register" do
-        both_values([
-          "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "CREATE TABLE u(y TEXT)",
-          "INSERT INTO t VALUES (3, 0, 1)", "INSERT INTO u VALUES ('8')",
-          "INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = excluded.a WHERE excluded.a IN (SELECT y FROM u)",
-        ], "SELECT typeof(b) FROM t").should eq({"text", "integer"})
+      # Each looks the value up in a TEXT index or set, for which C converts
+      # its register in place (OP_Affinity).
+      {"after IN"                          => "excluded.a IN (SELECT y FROM u)",
+       "after a lookup in a TEXT index"    => "(SELECT count(*) FROM w WHERE k = excluded.a) = 1",
+       "after EXISTS on a TEXT index"      => "EXISTS (SELECT 1 FROM w WHERE k = excluded.a)",
+       "after a join through a TEXT index" => "(SELECT count(*) FROM u JOIN w ON k = excluded.a) = 1",
+      }.each do |description, condition|
+        it "keeps the value's type #{description}, where C converts its register" do
+          both_values(CONVERTING_TABLES + ["INSERT INTO t(a, c) VALUES (8, 1) ON CONFLICT(c) DO UPDATE SET b = excluded.a WHERE #{condition}"],
+            "SELECT typeof(b) FROM t WHERE c = 1").should eq({"text", "integer"})
+        end
+      end
+
+      it "refuses a second row with the value as a key, where C's converted register is another key" do
+        errors = ReplaceDifferential.last_errors(CONVERTING_TABLES + [
+          "INSERT INTO t VALUES (8, 0, 9), (1, 0, 8)",
+          "INSERT INTO t(a, c) VALUES (8, 50) ON CONFLICT(a) DO UPDATE SET c = excluded.a WHERE excluded.a IN (SELECT y FROM u)",
+        ])
+        errors.should eq({nil, "UNIQUE constraint failed: t.c"})
       end
 
       it "stores a REAL column's real beside a VIRTUAL column, where C stores its MEM_IntReal as an integer" do
@@ -159,8 +205,10 @@ describe "SQLite engine: excluded in DO UPDATE" do
 
     it "matches C on 300 generated workloads" do
       300_u64.times do |number|
-        result = ReplaceDifferential.run(UpsertWorkload.statements(379_000_u64 + number))
-        result.difference.should be_nil
+        statements = UpsertWorkload.statements(379_000_u64 + number)
+        result = ReplaceDifferential.run(statements)
+        difference = result.difference
+        difference.should be_nil unless difference && UpsertWorkload.real_kept_as_integer?(statements, difference)
         result.list_of_named.should be_empty
       end
     end

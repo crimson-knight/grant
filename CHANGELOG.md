@@ -16,7 +16,13 @@
   (`excluded.name = 'abc'` ignores a NOCASE column), and after a conflict on
   the rowid it is the value as given, before the column's affinity. An
   unqualified `rowid` in DO UPDATE names the existing row instead of failing
-  as ambiguous. Upgrade note: rows an earlier version upserted with one of
+  as ambiguous. An aggregate over `excluded` belongs to the subquery it is
+  written in, so `(SELECT sum(excluded.n) FROM u)` adds once per row of `u`
+  instead of once. Three results differ from C on purpose (#382): `excluded.x`
+  keeps its own type after a comparison with a TEXT or REAL column, where C
+  can convert it for the rest of the statement; a REAL column gives a real
+  beside a VIRTUAL column, where C can give an integer; and an omitted column's
+  DEFAULT reads the same in every row. Upgrade note: rows an earlier version upserted with one of
   these reads can hold the wrong value; `excluded.id` written there equals the
   row's own key at that time.
 

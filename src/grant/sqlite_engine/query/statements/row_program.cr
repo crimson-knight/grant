@@ -44,6 +44,8 @@ module Grant::SQLiteEngine::Query
     # from (UPDATE, DELETE): its slot is captured while compiling.
     property capture_name : String? = nil
     getter captured_slot : Int32? = nil
+    # The slot of the row an upsert refused.
+    @excluded_slot : Int32? = nil
 
     # collar: none, only the compiler's FROM calls it; excluded_row_spec.cr covers it through UpsertClause#program
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
@@ -52,6 +54,7 @@ module Grant::SQLiteEngine::Query
         slot = allocate_slot
         table = pseudo.table
         @returning_slot = slot if @query_depth == 1 && table.same?(@returning_table)
+        @excluded_slot = slot if pseudo.excluded_row?
         columns = (0...table.list_of_column_names.size).map do |index|
           affinity = table.list_of_affinities[index]
           affinity = ExpressionAffinity::Real if pseudo.excluded_row? && table.excluded_reads_as_real?(index)

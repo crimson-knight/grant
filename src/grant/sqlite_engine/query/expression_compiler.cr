@@ -878,10 +878,14 @@ module Grant::SQLiteEngine::Query
       kind.json? ? JsonAggregateResultExpr.new(index) : AggregateResultExpr.new(index)
     end
 
+    # collar: none, only compile_aggregate calls it; excluded_row_spec.cr covers it through UpsertClause#program
     private def aggregate_owner(arguments : Array(Expr), filter : Expr?, context : QueryContext) : QueryContext
       used = Set(Int32).new
       arguments.each { |argument| ExpressionWalk.slots(argument, used) }
       ExpressionWalk.slots(filter, used) if filter
+      # exprRefToSrcList looks for TK_COLUMN: `excluded.x` is a register,
+      # which refers to no query's FROM.
+      @excluded_slot.try { |slot| used.delete(slot) }
       return context if used.empty?
       current = context
       while current

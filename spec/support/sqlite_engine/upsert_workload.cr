@@ -9,9 +9,11 @@ require "./replace_differential"
 # Every key is drawn from a small range, so most rows conflict.
 #
 # Left out, because C and the engine differ there by design or in another
-# issue: `excluded.x IN (SELECT column)`, a VIRTUAL column beside a REAL one
-# and a DEFAULT its column's affinity converts (#390, all in upsert_excluded_differential_spec.cr), and the message of
-# a STRICT type error under a BEFORE INSERT trigger.
+# issue: a comparison that converts `excluded.x` in C's register, a DEFAULT its
+# column's affinity converts (#382, both in
+# upsert_excluded_differential_spec.cr), and the message of a STRICT type error
+# under a BEFORE INSERT trigger. A REAL column beside a VIRTUAL one is
+# generated, and `real_kept_as_integer?` recognizes its difference.
 class UpsertWorkload
   # How the table holds its key.
   enum Shape : UInt8
@@ -26,6 +28,26 @@ class UpsertWorkload
   # The workload of *seed*, the same on every machine.
   def self.statements(seed : UInt64) : Array(String)
     new(Random::PCG32.new(seed)).statements
+  end
+
+  # Whether *difference*, found after *list_of_statements*, is C's integer in
+  # the place of a REAL column's whole number, which C gives for a table with a
+  # VIRTUAL and a REAL column (#382): both sides are equal once 5.0 reads as 5.
+  def self.real_kept_as_integer?(list_of_statements : Array(String), difference : String) : Bool
+    table = list_of_statements.first
+    return false unless table.includes?("VIRTUAL") && table.includes?("REAL")
+    expected, _, actual = difference.lines.first.partition(", engine ")
+    expected = expected.partition("C ").last
+    !actual.empty? && whole_numbers(expected) == whole_numbers(actual)
+  end
+
+  # *text* with each whole real written as an integer, as
+  # `SQLiteQueryOracle.token` writes values and inside texts.
+  private def self.whole_numbers(text : String) : String
+    text.gsub(/\br:([0-9a-f]{1,16})\b/) do |token, match|
+      value = match[1].to_u64(16).unsafe_as(Float64)
+      value.finite? && value == value.trunc && value.abs < 1e15 ? "i:#{value.to_i64}" : token
+    end.gsub(/(\d)\.0/, "\\1")
   end
 
   @shape : Shape
@@ -74,9 +96,7 @@ class UpsertWorkload
   # A STRICT table takes a value of any type only in an ANY column.
   private def type(preferred : String) : String
     list = @is_strict ? ["ANY", preferred] : [preferred, preferred, "TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB", ""]
-    chosen = list.sample(@random)
-    return chosen unless chosen == "REAL" && @generated == "VIRTUAL"
-    @is_strict ? "ANY" : "NUMERIC"
+    list.sample(@random)
   end
 
   private def value : String
@@ -133,6 +153,18 @@ class UpsertWorkload
     " WHERE #{condition(name)}"
   end
 
+  # *subquery*, or a plain read when the target is itself named `excluded`:
+  # its columns are then the target's. Both refuse an aggregate over them, C at
+  # the prepare and the engine at the first conflict, and a UNION ALL after a
+  # REAL one keeps integers in any statement (#418).
+  private def subquery_of(name : String, subquery : String) : String
+    name == "excluded" ? excluded : subquery
+  end
+
+  private def aggregate : String
+    ["sum", "count", "max", "group_concat", "total", "count(*) || max", "count(DISTINCT x) || min"].sample(@random)
+  end
+
   private def excluded_key : String
     has_rowid = @shape.rowid_alias? || @shape.hidden_rowid?
     has_rowid && @random.rand(2) == 0 ? "excluded.#{ROWID_NAMES.sample(@random)}" : "excluded.id"
@@ -145,7 +177,7 @@ class UpsertWorkload
   end
 
   private def condition(name : String) : String
-    case @random.rand(8)
+    case @random.rand(9)
     when 0 then "#{excluded} = '5'"
     when 1 then "#{excluded} = #{name}.b"
     when 2 then "#{excluded} IN (SELECT +y FROM u)"
@@ -153,12 +185,13 @@ class UpsertWorkload
     when 4 then "#{excluded} BETWEEN 1 AND '5'"
     when 5 then "EXISTS (SELECT 1 FROM u WHERE x = #{excluded})"
     when 6 then "'A' = #{excluded}"
+    when 7 then subquery_of(name, "(SELECT #{aggregate}(#{excluded}) FROM u)") + " IS NOT NULL"
     else        "#{excluded} < #{name}.d"
     end
   end
 
   private def expression(name : String) : String
-    case @random.rand(11)
+    case @random.rand(16)
     when 0, 1 then excluded
     when 2    then "typeof(#{excluded}) || ':' || quote(#{excluded})"
     when 3    then "#{excluded} + #{name}.id"
@@ -168,6 +201,10 @@ class UpsertWorkload
     when 7    then "CASE #{excluded} WHEN '5' THEN 'five' WHEN #{name}.id THEN 'key' ELSE #{excluded} END"
     when 8    then "coalesce(#{excluded}, id, 'none')"
     when 9    then "(SELECT y FROM u WHERE y = #{excluded} OR x = #{excluded} ORDER BY x LIMIT 1)"
+    when 10   then subquery_of(name, "(SELECT #{aggregate}(#{excluded}) FROM u WHERE x > #{@random.rand(6)})")
+    when 11   then subquery_of(name, "(SELECT sum(x + #{excluded}) FROM u GROUP BY x > 2 HAVING count(#{excluded}) > 0 ORDER BY 1 LIMIT 1)")
+    when 12   then "(WITH RECURSIVE q(v, n) AS (SELECT #{excluded}, 1 UNION ALL SELECT v || #{excluded}, n + 1 FROM q WHERE n < 3) SELECT group_concat(v) FROM q)"
+    when 13   then subquery_of(name, "(WITH w(v) AS (SELECT #{excluded} UNION ALL SELECT x FROM u) SELECT count(v) || quote(max(v)) FROM w)")
     else           "(#{condition(name)})"
     end
   end
