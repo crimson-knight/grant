@@ -30,16 +30,23 @@ jobs:
           W=$PWD/work; mkdir -p "$W/bin" "$W/release/gate"
           cp -R ci/random/gate "$W/gate"; cp ci/random/gate/released.cr "$W/release/gate/"; ln -s "$W/grant" "$W/release/released"
           pinned=$(scripts/build_reference_sqlite.sh "$W/pinned"); patched=$(scripts/build_reference_sqlite.sh "$W/patched" --recheck-rule)
-          cp review/seeds.cr review/refusals.cr "$W/gate/"; cd "$W/grant"
-          CRYSTAL_LIBRARY_PATH=$pinned crystal build ../gate/seeds.cr -o ../bin/se &
-          CRYSTAL_CACHE_DIR=$W/cache CRYSTAL_LIBRARY_PATH=$pinned crystal build --release ../gate/refusals.cr -o ../bin/rf; wait
-          CRYSTAL_LIBRARY_PATH=$pinned crystal build --release ../release/gate/released.cr -o ../bin/go
-          cd "$W"; mkdir -p result; ulimit -n 65536; export TMPDIR=/dev/shm RELEASED=$W/bin/go; export PATCHED=$W/bin/none
-          bin/se < gate/known_faults.txt > result/seeds137.txt 2>&1 || true
-          grep "^VERDICT" result/seeds137.txt | cut -f3- | sort | uniq -c
-          r(){ timeout 1500 bin/rf $1 $2 $3 > result/refusals-$1-$2.txt 2>&1 || echo "$1 $2 ended $?"; grep "^TOTAL" result/refusals-$1-$2.txt || true; }
+          H=352594d76191f890dcf592d28a2576d2cd4bc3ee; V=$PWD/work-head; mkdir -p "$V"
+          git clone -q "$W/grant" "$V/grant"; cd "$V/grant"; git fetch -q https://github.com/crimson-knight/grant.git "$H"; git checkout -q "$H"; test "$(git rev-parse HEAD)" = "$H"
+          cp -R "$W/grant/lib" "$V/grant/" 2>/dev/null || true; cd "$W/.."
+          cp review/seeds.cr review/refusals.cr "$W/gate/"; cp -R "$W/gate" "$V/gate"
+          b(){ (cd "$1/grant"; CRYSTAL_CACHE_DIR=$W/cache-$4 CRYSTAL_LIBRARY_PATH=$2 crystal build $5 ../gate/$3 -o "$W/bin/$4"); }
+          b "$W" "$pinned" refusals.cr rf --release & b "$V" "$pinned" refusals.cr rh --release & wait
+          b "$W" "$patched" gate.cr gr --release & b "$W" "$pinned" seeds.cr se & b "$V" "$pinned" seeds.cr sh & wait
+          (cd "$W/grant"; CRYSTAL_LIBRARY_PATH=$pinned crystal build --release ../release/gate/released.cr -o ../bin/go)
+          cd "$W"; mkdir -p result; ulimit -n 65536; export TMPDIR=/dev/shm RELEASED=$W/bin/go PATCHED=$W/bin/gr
+          for x in se sh; do bin/$x < gate/known_faults.txt > result/seeds137-$x.txt 2>&1 || true; echo "$x"; grep "^VERDICT" result/seeds137-$x.txt | cut -f3- | sort | uniq -c; done
+          r(){ timeout 1500 bin/rf $1 $2 $3 > result/refusals-$1-$2.txt 2>&1 || echo "$1 $2 ended $?"; timeout 900 bin/rh check < result/refusals-$1-$2.txt > result/head-$1-$2.txt 2>&1 || echo "head $1 $2 ended $?"
+               timeout 1500 bin/rh $1 $2 $3 > result/own-head-$1-$2.txt 2>&1 || echo "own head $1 $2 ended $?"; }
+          t(){ cat result/$1-*.txt | grep "^$2" | cut -f7- | sort | uniq -c | sort -rn | head -40; }
           r orphans 4750000 300 & r rebuild 4760000 300 & r differences 4740000 400 & r actions 4731000 600 & wait
-          r orphans 4751000 4000 & r rebuild 4761000 4000 & r differences 4741000 4000 & r deferred 4720000 3000 & wait
+          echo "== the small sets: cause, C from Grant's rows, C in the workload, form, #535's head"; t head H
+          r orphans 4750300 4700 & r rebuild 4760300 4700 & r differences 4740400 4600 & r deferred 4720000 5000 & wait
+          echo "== all"; t head H; echo "== what #535's head refuses in the same sets"; t own-head R
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
