@@ -253,6 +253,29 @@ describe "SQLite engine: the table a TEMP trigger is on" do
     tables.each { |table| matches_c "#{order}: RENAME of #{table}", orders[order] + ["ALTER TABLE #{table} RENAME TO t9"] + tail + ["INSERT INTO t9(a) VALUES ('t9')", "SELECT * FROM log"] }
   end
 
+  # The body and WHEN of a TEMP trigger on another database's table follow
+  # a TEMP table they name; the name after ON stays.
+  describe "when a TEMP table that a trigger's body names is renamed" do
+    setup = ["ATTACH ':memory:' AS aux", "CREATE TABLE main.t(a)", "CREATE TABLE main.log(z, y)", "CREATE TABLE main.o(z)", "CREATE TABLE aux.log(z, y)", "CREATE TABLE aux.t(a)", "CREATE TEMP TABLE log(z, y)", "CREATE TEMP TABLE tt(a)"]
+    rename = ["ALTER TABLE temp.log RENAME TO log2"]
+    rows = ["INSERT INTO main.t VALUES (2)", "INSERT INTO aux.t VALUES (3)", "INSERT INTO tt VALUES (4)", "SELECT * FROM temp.log2", "SELECT * FROM main.log", "SELECT * FROM aux.log", "SELECT * FROM o", "SELECT tbl_name, sql FROM temp.sqlite_schema WHERE type = 'trigger'"]
+    {
+      "ON main.t BEGIN INSERT INTO log(z) VALUES (new.a)", "ON aux.t BEGIN INSERT INTO log(z) VALUES (new.a)", "ON t BEGIN INSERT INTO log(z) VALUES (new.a)", "ON tt BEGIN INSERT INTO log(z) VALUES (new.a)",
+      "ON main.t WHEN (SELECT count(log.z) FROM log) = 0 BEGIN INSERT INTO log(z) VALUES (new.a)", "ON main.t WHEN (SELECT count(log.z) FROM main.log) = 0 BEGIN INSERT INTO o VALUES (new.a)",
+      "ON main.t BEGIN INSERT INTO log(z) VALUES (new.a); UPDATE log SET y = 1 WHERE log.z = new.a; DELETE FROM log WHERE log.z = 9", "ON main.t BEGIN UPDATE o SET z = log.z FROM log WHERE o.z = log.y",
+      "ON main.t BEGIN INSERT INTO o SELECT count(log.z) FROM temp.log", "ON main.t BEGIN INSERT INTO o SELECT count(temp.log.z) FROM temp.log", "ON main.t BEGIN INSERT INTO o SELECT count(l.z) FROM o, log AS l",
+      "ON main.t BEGIN SELECT 1",
+    }.each { |body| matches_c "in #{body}", setup + ["CREATE TEMP TRIGGER r AFTER INSERT #{body}; END"] + rename + rows }
+
+    describe "at the boundary: another table of that name" do
+      {
+        "ON main.t BEGIN INSERT INTO o SELECT count(log.z) FROM main.log", "ON main.t BEGIN INSERT INTO o SELECT count(main.log.z) FROM main.log", "ON aux.t BEGIN INSERT INTO o SELECT count(z) FROM aux.log", "ON main.t BEGIN INSERT INTO o SELECT count(log.z) FROM o AS log",
+        "ON main.log BEGIN INSERT INTO o VALUES (new.z)", "ON aux.log BEGIN INSERT INTO log(z) VALUES (new.z)", "ON main.log BEGIN SELECT 1",
+      }.each { |body| matches_c "in #{body}", setup + ["CREATE TEMP TRIGGER r AFTER INSERT #{body}; END"] + rename + rows }
+      {"ON log", "ON temp.log"}.each { |on| matches_c "a trigger #{on}", setup + ["CREATE TEMP TRIGGER r AFTER INSERT #{on} BEGIN INSERT INTO o SELECT count(z) FROM log; END"] + rename + ["INSERT INTO log2 VALUES (1, 1)"] + rows }
+    end
+  end
+
   describe "for an INSTEAD OF trigger on a view a TEMP table hides" do
     view = base + ["CREATE VIEW v AS SELECT a FROM t", "CREATE TEMP TRIGGER r INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES ('fired:' || new.a); END", "CREATE TEMP TABLE v(a)"]
     view_tail = ["INSERT INTO main.v(a) VALUES ('main')", "INSERT INTO temp.v(a) VALUES ('temp')", "INSERT INTO v VALUES ('bare')", "SELECT * FROM log", "SELECT name, tbl_name FROM temp.sqlite_schema", "SELECT * FROM temp.v", "DROP TRIGGER r"]

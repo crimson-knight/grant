@@ -132,11 +132,11 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("object name reserved for internal use: #{target}") if target.downcase.starts_with?("sqlite_")
       check_views("")
+      refuse_trigger_on_namesake(old_name)
       replacement = SchemaAlteration.quoted(target)
       database.rewrite_schema_rows do |record|
         type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
         next unless type.is_a?(String) && name.is_a?(String) && table_name.is_a?(String)
-        next if type == "trigger" && sql.is_a?(String) && on_another_database?(sql)
         own = table_name.compare(old_name, case_insensitive: true) == 0
         new_sql = sql.is_a?(String) ? rename_in(sql, type, old_name, replacement, own) : sql
         new_object = name
@@ -167,6 +167,17 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # C refuses to rename a TEMP table while a TEMP trigger is on the table
+    # of that name in another database, with no text after the colon.
+    # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def refuse_trigger_on_namesake(table_name : String) : Nil
+      database.schema.list_of_entries.each do |entry|
+        next unless entry.object_type == "trigger" && entry.table_name.compare(table_name, case_insensitive: true) == 0
+        next unless (sql = entry.sql) && on_another_database?(sql)
+        raise SQLError.new("error in trigger #{entry.object_name} after rename: ")
+      end
+    end
+
     # Whether the trigger *sql* of the TEMP schema names the table of another
     # database, whose name a TEMP table's RENAME leaves.
     # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
@@ -176,13 +187,19 @@ module Grant::SQLiteEngine::Query
       !schema.nil? && !@session.existing_database_named(schema.value).same?(database)
     end
 
-    # The stored statement with references to the table *old_name* renamed.
+    # The stored statement with references to the table *old_name* of this
+    # database renamed. A name after another database's stays, and so does
+    # `name.column` in a statement that reads no such table.
+    # collar: none, only #rename_table calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def rename_in(sql : String, type : String, old_name : String, replacement : String, own : Bool) : String
       tokens = SchemaAlteration.tokens(sql)
       replacements = {} of Int32 => String
       tokens.each_with_index do |token, index|
         next unless token.same_name?(old_name)
-        previous = index > 0 ? tokens[index - 1] : nil
+        qualified = index > 1 && tokens[index - 1].kind.dot?
+        next if qualified && !names_this_database?(tokens[index - 2])
+        previous_index = qualified ? index - 3 : index - 1
+        previous = previous_index >= 0 ? tokens[previous_index] : nil
         following = tokens[index + 1]?
         named = case
                 when previous.nil?                then false
@@ -190,12 +207,12 @@ module Grant::SQLiteEngine::Query
                 when previous.kind.exists? && own then type == "table"
                 when previous.kind.references?    then true
                 when previous.kind.on? && own     then type == "index" || type == "trigger"
-                when type == "trigger"
-                  previous.kind.into? || previous.kind.update? || previous.kind.from? || previous.kind.join_keyword? ||
-                    previous.kind.join? || (previous.kind.comma? && view_from_list?(tokens, index)) || following.try(&.kind.dot?) || false
-                when type == "view"
-                  previous.kind.from? || previous.kind.join_keyword? || previous.kind.join? ||
-                    (previous.kind.comma? && view_from_list?(tokens, index)) || following.try(&.kind.dot?) || false
+                when type == "trigger" || type == "view"
+                  if following.try(&.kind.dot?)
+                    reads_table?(tokens, index, old_name)
+                  else
+                    source_name?(tokens, previous_index)
+                  end
                 else
                   false
                 end
@@ -204,7 +221,38 @@ module Grant::SQLiteEngine::Query
       SchemaAlteration.edit(sql, tokens, replacements)
     end
 
+    # Whether *token*, before a dot, names the database being altered.
+    # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def names_this_database?(token : SourceToken) : Bool
+      @session.existing_database_named(SQL::Parser.dequote(token.text)).same?(database)
+    end
+
+    # Whether the name after the token at *previous_index* is a table read
+    # or written.
+    # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def source_name?(tokens : Array(SourceToken), previous_index : Int32) : Bool
+      return false if previous_index < 0
+      kind = tokens[previous_index].kind
+      kind.into? || kind.update? || kind.from? || kind.join_keyword? || kind.join? || (kind.comma? && view_from_list?(tokens, previous_index + 1))
+    end
+
+    # Whether the statement around *index* reads or writes the table
+    # *old_name* of this database, so that `old_name.column` means it.
+    # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
+    private def reads_table?(tokens : Array(SourceToken), index : Int32, old_name : String) : Bool
+      ends = ->(token : SourceToken) { token.kind.semicolon? || token.kind.begin? }
+      first = (tokens.rindex(index, &ends) || -1) + 1
+      last = tokens.index(index, &ends) || tokens.size
+      (first...last).any? do |position|
+        next false unless tokens[position].same_name?(old_name)
+        qualified = position > first + 1 && tokens[position - 1].kind.dot?
+        next false if qualified && !names_this_database?(tokens[position - 2])
+        source_name?(tokens, position - (qualified ? 3 : 1))
+      end
+    end
+
     # True when the comma before *index* separates FROM items.
+    # collar: none, only the rename calls it; schema_bound_names_differential_spec.cr covers it through SQL
     private def view_from_list?(tokens : Array(SourceToken), index : Int32) : Bool
       depth = 0
       position = index - 1
