@@ -6,7 +6,8 @@ module Grant::SQLiteEngine::Query
   # tell. Those of an attached file are read under a SHARED lock that the
   # statement keeps until it ends, as OP_Transaction takes one on each file
   # the statement uses: another connection cannot change the schema between
-  # the check and the last row.
+  # the check and the last row. Taking the lock also drops the pages another
+  # connection's commit changed.
   class PreparedQuery
     @sql = ""
     @compiled_schema_cookie : SchemaStamp? = nil
@@ -72,7 +73,10 @@ module Grant::SQLiteEngine::Query
       if @compiled.producer.as?(PlanProducer).try(&.writes_files?)
         @session.list_of_attached.each { |(_, file)| lock_attached_file(file) }
       else
-        @list_of_attached_files.each { |file| lock_attached_file(file) }
+        @list_of_attached_files.each do |file|
+          lock_attached_file(file)
+          @session.hold_read_lock(file)
+        end
       end
     end
 
@@ -127,6 +131,23 @@ module Grant::SQLiteEngine::Query
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     protected def wait_for_read_lock(file : Database) : Nil
       wait_while_busy(handler: @database.pager.busy_handler) { file.pager.acquire_read_lock }
+    end
+
+    # The attached files a SELECT of the open transaction read. Their SHARED
+    # locks stay until it ends, as C's do.
+    @list_of_files_held = [] of Database
+
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def hold_read_lock(file : Database) : Nil
+      return if !@in_transaction || !attached?(file) || @list_of_files_held.any?(&.same?(file))
+      file.pager.acquire_read_lock
+      @list_of_files_held << file
+    end
+
+    # collar: none, only the end of a transaction calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def release_held_files : Nil
+      @list_of_files_held.each(&.pager.release_read_lock)
+      @list_of_files_held.clear
     end
 
     # Whether another connection changed the schema of an attached file

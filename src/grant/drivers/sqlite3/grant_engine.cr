@@ -214,10 +214,12 @@ module Grant::SQLite3
       end
 
       # sqlite3_close: refused while a statement is unfinalized.
+      # collar: none, attached_schema_change_differential_spec.cr covers the change through both engines
       def close : Int32
         if @open_statement_count > 0
           return fail(5, "unable to close due to unfinalized statements or unfinished backups")
         end
+        @session.close_attached_files
         @engine_database.close
         Engine::OK_CODE
       end

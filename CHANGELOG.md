@@ -2,12 +2,15 @@
 
 ## Unreleased
 
-- #489: On Grant's SQLite engine, a prepared statement on a table of an
+- #489, #498, #361: On Grant's SQLite engine, a prepared statement on a table of an
   attached file is prepared again when another connection has changed that
   file's schema. Before, it ran its old plan once: it could write or empty
   another table, or leave a new unique index without the row, with no error.
-  A SELECT now also keeps its read lock on an attached file until its last
-  row or its reset, as in C.
+  A SELECT on an attached file could also keep returning the rows from
+  before another connection's write; it now reads the current ones. It keeps
+  its read lock on the file until its last row or its reset, and in a
+  transaction until that ends, as in C. Closing a connection now closes its
+  attached files at once and gives back their locks.
 
 ## 0.32.2 (2026-12-22)
 

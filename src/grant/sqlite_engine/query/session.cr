@@ -152,6 +152,14 @@ module Grant::SQLiteEngine::Query
       reset_schema
     end
 
+    # Closes every attached file and gives back its locks, for the close of
+    # the connection. An open transaction on them is rolled back.
+    # collar: none, only the driver's close calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def close_attached_files : Nil
+      @list_of_attached.each { |(_, database)| database.close }
+      @list_of_attached.clear
+    end
+
     # PRAGMA database_list: main, temp once it exists, then each attached
     # database at its index (C numbers attached databases from 2).
     def database_list_rows : Array(Array(Value))

@@ -61,7 +61,7 @@ private module AttachedSchemaChange
     answers
   end
 
-  private def self.run(database : Engine::Database, sql : String) : String
+  def self.run(database : Engine::Database, sql : String) : String
     code, statement = database.prepare(sql)
     answer = code == Engine::OK_CODE ? rows_of(database, statement) : "#{code} #{database.error_message}"
     statement.finalize_statement
@@ -119,7 +119,7 @@ describe "SQLite engine: a statement on an attached file after another connectio
         matches_c "#{change}, #{moment} the first run of #{sql}", SETUP + ["prepare: #{sql}"] + first + lines + ["run", "run", "SELECT * FROM main.z"]
       end
       matches_c "#{change}, in a transaction that wrote main: #{sql}", SETUP + ["prepare: #{sql}"] + lines + ["BEGIN", "INSERT INTO main.z VALUES (0)", "run", "run", "COMMIT", "SELECT * FROM main.z"]
-      matches_c "#{change}, in WAL mode: #{sql}", SETUP + ["PRAGMA aux.journal_mode = WAL", "prepare: #{sql}", "run"] + lines + ["run", "run", "SELECT * FROM main.z"]
+      matches_c "#{change}, in WAL mode: #{sql}", SETUP + ["other: PRAGMA journal_mode = WAL", "prepare: #{sql}", "run"] + lines + ["run", "run", "SELECT * FROM main.z"]
     end
   end
 
@@ -139,6 +139,75 @@ describe "SQLite engine: the lock of an attached file a statement reads" do
   describe "at the boundary: a file another connection holds" do
     {"BEGIN EXCLUSIVE", "BEGIN IMMEDIATE"}.each do |hold|
       matches_c "under #{hold}, refuses only a reader of it", SETUP + ["INSERT INTO main.z VALUES (1)", "prepare: SELECT a FROM aux.t", "hold: #{hold}", "run", "SELECT * FROM main.z", "free", "run"]
+    end
+  end
+end
+
+# #498: the pages of an attached file are dropped when another connection
+# has changed them, before a SELECT reads the file.
+describe "SQLite engine: a SELECT on an attached file after another connection wrote rows to it" do
+  read = "SELECT * FROM aux.t"
+  modes = {"a rollback journal" => SETUP, "WAL mode" => SETUP + ["other: PRAGMA journal_mode = WAL"]}
+  changes = {"INSERT" => "INSERT INTO t(a) VALUES (7)", "UPDATE" => "UPDATE t SET a = a + 10", "DELETE" => "DELETE FROM t",
+             "a table of many pages" => "INSERT INTO t(a) WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) SELECT i FROM n"}
+  modes.each do |mode, setup|
+    changes.each do |change, sql|
+      matches_c "#{change}, #{mode}", setup + [read, "other: #{sql}", read, read, "other: #{sql}", read]
+      matches_c "#{change}, prepared, #{mode}", setup + ["prepare: #{read}", "run", "other: #{sql}", "run", "run"]
+      matches_c "#{change} before BEGIN, #{mode}", setup + [read, "other: #{sql}", "BEGIN", read, "INSERT INTO aux.t(a) VALUES (8)", "COMMIT", read]
+      matches_c "#{change} between BEGIN and the first read, #{mode}", setup + [read, "BEGIN", "other: #{sql}", read, "COMMIT", read]
+      matches_c "#{change} between two reads of a transaction, #{mode}", setup + ["BEGIN", read, "other: #{sql}", read, "COMMIT", "other: #{sql}", read]
+      matches_c "#{change}, read in a join and a subquery, #{mode}", setup + ["INSERT INTO main.z VALUES (1)", read, "other: #{sql}", "SELECT count(*) FROM main.z, aux.t", "other: #{sql}", "SELECT (SELECT count(*) FROM aux.t) FROM main.z"]
+    end
+  end
+
+  # At the boundary of the lock: it goes with the transaction that read, and
+  # a transaction that did not read the file never holds it.
+  locked = ["other: INSERT INTO t(a) VALUES (7)", read]
+  {"COMMIT", "ROLLBACK"}.each { |finish| matches_c "holds the file until #{finish}", SETUP + ["BEGIN", read] + locked + [finish] + locked }
+  matches_c "holds the file until an INSERT OR ROLLBACK", SETUP + ["CREATE TABLE main.u(a UNIQUE)", "INSERT INTO u VALUES (1)", "BEGIN", read] + locked + ["INSERT OR ROLLBACK INTO u VALUES (1)"] + locked
+  matches_c "holds no file the transaction left alone", SETUP + ["BEGIN", "SELECT * FROM main.z"] + locked + ["COMMIT"]
+  matches_c "keeps the file attached until the transaction ends", SETUP + ["BEGIN", read, "DETACH aux", "COMMIT", "DETACH aux"]
+  matches_c "writes over what it read", SETUP + ["BEGIN", read, "UPDATE aux.t SET a = 5", "other: INSERT INTO t(a) VALUES (7)", "COMMIT", read]
+end
+
+# Yields a connection with a.db and b.db attached, after *statements*, and
+# their folder.
+private def with_two_files(statements : Array(String), & : Grant::SQLite3::Engine::Database, String ->) : Nil
+  folder = File.join(Dir.tempdir, "grant-close-#{Random::Secure.hex(6)}")
+  FileUtils.mkdir_p(folder)
+  _, database = Grant::SQLite3::Engine::GrantEngine.new.open(File.join(folder, "main.db"))
+  (["ATTACH '#{folder}/a.db' AS a", "ATTACH '#{folder}/b.db' AS b", "CREATE TABLE a.t(x)", "CREATE TABLE b.t(x)"] + statements).each { |sql| AttachedSchemaChange.run(database, sql).should start_with("101") }
+  yield database, folder
+ensure
+  FileUtils.rm_rf(folder) if folder
+end
+
+# #361: a connection that closes closes its attached files too.
+describe "SQLite engine: closing a connection with attached files" do
+  {"in autocommit" => ["SELECT * FROM a.t"], "in a transaction that read them" => ["BEGIN", "SELECT * FROM a.t, b.t"], "in a transaction that wrote them" => ["BEGIN", "INSERT INTO a.t VALUES (1)", "INSERT INTO b.t VALUES (1)"]}.each do |moment, statements|
+    it "leaves no descriptor and no lock #{moment}" do
+      before = Dir.children("/dev/fd").size
+      with_two_files(statements) do |database, folder|
+        database.close.should eq(0)
+        Dir.children("/dev/fd").size.should be <= before
+        {"a", "b"}.each do |name|
+          _, other = Grant::SQLite3::Engine::GrantEngine.new.open(File.join(folder, "#{name}.db"))
+          AttachedSchemaChange.run(other, "INSERT INTO t VALUES (2)").should start_with("101")
+          AttachedSchemaChange.run(other, "SELECT * FROM t").should eq(%(101  ["2"]))
+          other.close
+        end
+      end
+    end
+  end
+
+  it "keeps the files usable when the close is refused" do
+    with_two_files([] of String) do |database|
+      _, statement = database.prepare("SELECT * FROM a.t")
+      database.close.should eq(5)
+      {"a", "b"}.each { |name| AttachedSchemaChange.run(database, "INSERT INTO #{name}.t VALUES (1)").should start_with("101") }
+      statement.finalize_statement
+      database.close.should eq(0)
     end
   end
 end
