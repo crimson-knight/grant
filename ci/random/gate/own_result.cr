@@ -127,21 +127,28 @@ module OwnResult
   # A trigger that runs before one: its event, WHEN and body.
   A_TRIGGER_FIRST = /\ACREATE TRIGGER \w+ BEFORE (UPDATE|DELETE) ON t(?: WHEN (.+?))? BEGIN (.+?);? END;?\z/
 
-  # Whether C's own answer differs from the engine's rows, and C gives them when
-  # the body of the workload's only trigger runs first, as statements of their
-  # own, and *last* then runs without the trigger: its actions look for the key
-  # the row has by then. In one statement C looks for the key from before the
-  # trigger, and the child that followed it stays as it is.
-  private def self.action_on_the_key_it_has_now?(list : Array(String), first : Int32, last : Int32) : Bool
+  # Whether a difference from C is only this: the action runs for the key the row
+  # has by then. All of these must hold for *last*, run once more on the rows
+  # from before it:
+  #
+  # 1. The engine leaves no new row without its parent, by C's foreign_key_check.
+  # 2. C's own rows differ from the engine's.
+  # 3. C gives the engine's rows when the body of the workload's only trigger runs
+  #    first, as statements of their own, and *last* then runs without the trigger.
+  #    In one statement C looks for the key from before the trigger, and the child
+  #    that followed it stays as it is.
+  def self.action_on_the_key_it_has_now?(list : Array(String), first : Int32, last : Int32) : Bool
     return false unless write = list[last].match(ONE_ROW)
     list_of_triggers = list[0...last].select(&.starts_with?("CREATE TRIGGER"))
     return false unless list_of_triggers.size == 1 && (trigger = list_of_triggers.first.match(A_TRIGGER_FIRST)) && trigger[1] == write[1]
     path = File.tempname("first", ".db")
     copy_before(list, first, last, path)
     settings = list[0...last].select(&.starts_with?("PRAGMA")).reject(&.starts_with?("PRAGMA defer"))
-    once = settings + ["BEGIN", list[last]]
-    by_engine = rows_after(path, once, engine: true)
-    return false if by_engine.nil? || by_engine == rows_after(path, once, engine: false)
+    old = left_by(path, [] of String, engine: false)
+    by_engine = left_by(path, settings + [list[last]], engine: true)
+    return false if old.nil? || by_engine.nil? || !new_ones(by_engine[1], old[1]).empty?
+    by_c = left_by(path, settings + [list[last]], engine: false)
+    return false if by_c && by_c[0] == by_engine[0]
     connection = SQLiteQueryOracle::Connection.new(path)
     row = connection.query("SELECT quote(id), quote(a), quote(b), quote(d) FROM t WHERE id = #{write[2]}").list_of_rows.first?
     return false unless row
@@ -149,25 +156,35 @@ module OwnResult
     condition = trigger[2]? || "1"
     return false if connection.query("SELECT 1 WHERE #{with_values.call(condition)}").list_of_rows.empty?
     body = trigger[3].split("; ").map { |sql| with_values.call(sql) }
-    by_engine == rows_after(path, settings + ["BEGIN", "PRAGMA defer_foreign_keys = ON"] + body + NO_TRIGGER + [list[last]], engine: false)
+    in_steps = left_by(path, settings + ["BEGIN", "PRAGMA defer_foreign_keys = ON"] + body + NO_TRIGGER + [list[last], "COMMIT"], engine: false)
+    !in_steps.nil? && in_steps[0] == by_engine[0]
   ensure
     connection.try(&.close)
     File.delete?(path) if path
   end
 
-  # The rows of t, c and log after *steps* on a copy of the file at *path*, by C
-  # or the engine; nil when a step is refused.
-  private def self.rows_after(path : String, steps : Array(String), engine : Bool) : Array(String)?
+  # The rows of t, c and log, and the lines of C's foreign_key_check, after
+  # *steps* on a copy of the file at *path*, by C or the engine; nil when a step
+  # is refused. C reads the file in both cases.
+  private def self.left_by(path : String, steps : Array(String), engine : Bool) : {Array(String), Array(String)}?
     copy = File.tempname("steps", ".db")
     File.copy(path, copy)
-    connection = engine ? nil : SQLiteQueryOracle::Connection.new(copy)
-    session = engine ? SQLiteWriteOracle::Pair.open_session(copy) : nil
-    run = ->(sql : String) { session ? SQLiteQueryOracle.engine_query(session, sql) : connection.not_nil!.query(sql) }
-    return if steps.any? { |sql| run.call(sql).error }
-    ["t", "c", "log"].flat_map { |name| run.call("SELECT '#{name}', * FROM #{name} NOT INDEXED").list_of_rows.map(&.inspect).sort! }
+    if engine
+      session = SQLiteWriteOracle::Pair.open_session(copy)
+      begin
+        return if steps.any? { |sql| SQLiteQueryOracle.engine_query(session, sql).error }
+      ensure
+        session.database.close
+      end
+    end
+    connection = SQLiteQueryOracle::Connection.new(copy)
+    return if !engine && steps.any? { |sql| connection.query(sql).error }
+    rows = ["t", "c", "log"].flat_map { |name| connection.query("SELECT '#{name}', * FROM #{name} NOT INDEXED").list_of_rows.map(&.inspect).sort! }
+    checks = connection.query("PRAGMA foreign_key_check")
+    checks.error.try { |error| raise "foreign_key_check: #{error}" }
+    {rows, checks.list_of_rows.map(&.inspect)}
   ensure
     connection.try(&.close)
-    session.try(&.database.close)
     File.delete?(copy) if copy
   end
 

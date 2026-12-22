@@ -47,6 +47,40 @@ private def should_name(statements : Array(String), cause : String) : Nil
   OwnResult.fault(statements).try(&.cause).should eq(stores?(statements) ? cause : nil)
 end
 
+# A fault planted in the engine: right after one statement, outside a
+# transaction, another one runs in the same session with its foreign keys OFF.
+module PlantedFault
+  @@statement : String? = nil
+  @@fault = ""
+
+  def self.after(statement : String, fault : String, &) : Nil
+    @@statement, @@fault = statement, fault
+    yield
+  ensure
+    @@statement = nil
+  end
+
+  def self.plant(session : Grant::SQLiteEngine::Query::Session, sql : String) : Nil
+    return unless sql == @@statement && session.foreign_keys? && !session.in_transaction?
+    ["PRAGMA foreign_keys = OFF", @@fault, "PRAGMA foreign_keys = ON"].each do |step|
+      SQLiteQueryOracle.engine_query(session, step).error.try { |error| raise "#{step}: #{error}" }
+    end
+  end
+end
+
+module SQLiteQueryOracle
+  def self.engine_query(session : Grant::SQLiteEngine::Query::Session, sql : String,
+                        parameters : Array(Value) = [] of Value, row_limit : Int32 = 100_000) : Outcome
+    previous_def.tap { |result| PlantedFault.plant(session, sql) unless result.error }
+  end
+end
+
+module ReplaceDifferential
+  def self.engine_step(pair : SQLiteWriteOracle::Pair, sql : String) : {StepResult, Int32}
+    previous_def.tap { |(result, _)| PlantedFault.plant(pair.session, sql) unless result.outcome.error }
+  end
+end
+
 describe OwnResult do
   # The two that hold for a correct engine: with foreign_keys OFF any engine
   # writes the row.
@@ -175,6 +209,24 @@ describe OwnResult do
     OwnResult.again(list, 7, 7, by: OwnResult::Judge::C).should eq(OwnResult::REFUSED)
     accepted = OwnResult.again(list, 7, 7, by: OwnResult::Judge::Engine).empty?
     OwnResult.intended_differences(list).should eq(accepted ? {7 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
+  end
+
+  # An engine that forgets the children which followed the trigger's key.
+  it "stays red when the engine leaves the children of the new key behind" do
+    tables = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, d REFERENCES t(a))", "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE, y)",
+              "INSERT INTO t VALUES (1, 1, 1, NULL), (2, 2, 2, NULL)", "INSERT INTO c VALUES (1, 1)"]
+    {"UPDATE t SET a = 9 WHERE id = 1" => "UPDATE c SET x = 5 WHERE y = 1", "DELETE FROM t WHERE id = 1" => "INSERT INTO c VALUES (5, 1)"}.each do |sql, fault|
+      list = tables + ["CREATE TRIGGER r0 BEFORE #{sql.split.first} ON t WHEN old.a = 1 BEGIN UPDATE t SET a = 5 WHERE id = old.id; END;", "PRAGMA foreign_keys = ON", sql]
+      OwnResult.judging(list) do
+        OwnResult.faults(list).should be_empty
+        OwnResult.intended_differences(list).should eq({6 => OwnResult::KEY_IT_HAS_NOW})
+        PlantedFault.after(sql, fault) do
+          OwnResult.action_on_the_key_it_has_now?(list, 6, 6).should be_false
+          OwnResult.intended_differences(list).should be_empty
+          OwnResult.faults(list).reject(&.expected?).map(&.text).should eq(["rows without a parent: c|5|t"])
+        end
+      end
+    end
   end
 
   it "mixes keys that are equal only as numbers in both orders, in one INSERT too" do
