@@ -58,6 +58,12 @@ S['401 way around: other names']=[(w,q.replace('TABLE m(','TABLE mm(').replace('
 S['401 a foreign key in the attached file']=[('A','PRAGMA foreign_keys = ON'),('A','CREATE TABLE p(id INTEGER PRIMARY KEY)'),('A','INSERT INTO p VALUES (1)'),('A','CREATE TABLE aux.p(id INTEGER PRIMARY KEY)'),('A','CREATE TABLE aux.c(x REFERENCES p(id) ON DELETE CASCADE)'),('A','INSERT INTO aux.c VALUES (1)'),('A','INSERT INTO aux.p VALUES (1), (2)'),('A','INSERT INTO aux.c VALUES (1), (2)'),('A','DELETE FROM aux.p WHERE id = 1')]
 S['357 user_version of the attached file']=[('A','PRAGMA aux.user_version = 9'),('A','PRAGMA aux.user_version'),('A','PRAGMA main.user_version'),('B','PRAGMA user_version'),('M','PRAGMA user_version')]
 S['357 application_id of the attached file']=[('A','PRAGMA aux.application_id = 9'),('A','PRAGMA aux.application_id'),('A','PRAGMA main.application_id'),('B','PRAGMA application_id'),('M','PRAGMA application_id')]
+# The second small finding on #539: a constant ORDER BY with a subquery on the attached file, in a transaction.
+for name,q in (('constant with a subquery','SELECT 1 ORDER BY (SELECT q FROM aux.x LIMIT 1)'),('main table, subquery','SELECT count(*) FROM main.made ORDER BY (SELECT q FROM aux.x LIMIT 1)'),('way around, left out','SELECT 1'),('way around, left out, main table','SELECT count(*) FROM main.made'),('sorted rows','SELECT value FROM (SELECT 1 AS value UNION ALL SELECT 2) ORDER BY (SELECT q FROM aux.x LIMIT 1), value')):
+    S['ORDER BY '+name+', another writes']=x+[('A','BEGIN'),('A',q),('B','UPDATE x SET q = 100'),('A','COMMIT'),('B','UPDATE x SET q = q + 1')]
+    S['ORDER BY '+name+', DETACH']=x+[('A','BEGIN'),('A',q),('A','DETACH aux'),('A','COMMIT')]
+    S['ORDER BY '+name+', no transaction']=x+[('A',q),('B','UPDATE x SET q = 100'),('A','DETACH aux')]
+if os.environ.get('ONLY'): S={k:v for k,v in S.items() if k.startswith(os.environ['ONLY'])}
 def one(program,script,mode,encoding):
     d=tempfile.mkdtemp(prefix='g323.'); main,aux=d+'/main.db',d+'/aux.db'
     for f in (main,aux): lib.look(f,f"PRAGMA encoding = '{encoding}'; PRAGMA journal_mode = {mode}; CREATE TABLE made(a);")
