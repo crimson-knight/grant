@@ -9,10 +9,14 @@
   that was open before the rebuild; C refuses both. And `DROP TABLE` could fail
   with a false `database disk image is malformed` when the key has
   `ON DELETE CASCADE`; the file was sound.
-- #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of the rows
-  its foreign key actions delete or update in other tables, as C SQLite does.
-  It fired none. The triggers of the dropped table itself still do not fire for
-  the rows `DROP TABLE` deletes.
+- #353, #465, #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of
+  the rows its foreign key actions delete or update in other tables, as C SQLite
+  does. It fired none. So a child table's trigger that raises, or that names a
+  missing table, can now refuse the `DROP`, and then nothing is dropped. The
+  triggers of the dropped table itself still do not fire for the rows `DROP TABLE`
+  deletes. A `Grant::Schema` migration runs with the keys off, so nothing changes
+  there. The keys can be on in a migration with `disable_ddl_transaction!`, or in
+  one that `bin/micrate` runs with `foreign_keys` in its `DATABASE_URL`.
 - #491, #413: With `foreign_keys` on, Grant's SQLite engine no longer
   stores a new row without its parent because an old one was repaired in the same
   statement or transaction. It used to keep a sum of violations, as C SQLite
@@ -34,7 +38,8 @@
     are now refused, by the statement or by COMMIT, where 0.32.2 could accept
     them beside another row that waits or was repaired: to insert the missing
     parent and delete it again; to delete such a row and insert it again; the
-    same through `INSERT OR REPLACE`; and to give it another missing reference.
+    same through `INSERT OR REPLACE`, or through an `UPDATE OR REPLACE` of
+    another row that takes its place; and to give it another missing reference.
     An UPDATE that writes back the same missing reference is accepted now, where
     0.32.2 refused it. `PRAGMA foreign_key_check` lists these rows.
   - **If you rebuild a table by hand in a transaction with `foreign_keys` on** (new
