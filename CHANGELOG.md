@@ -9,6 +9,10 @@
   that was open before the rebuild; C refuses both. And `DROP TABLE` could fail
   with a false `database disk image is malformed` when the key has
   `ON DELETE CASCADE`; the file was sound.
+- #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of the rows
+  its foreign key actions delete or update in other tables, as C SQLite does.
+  It fired none. The triggers of the dropped table itself still do not fire for
+  the rows `DROP TABLE` deletes.
 
 ## 0.32.2 (2026-12-22)
 

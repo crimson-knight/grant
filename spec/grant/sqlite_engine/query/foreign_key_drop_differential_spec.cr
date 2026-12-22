@@ -228,3 +228,78 @@ describe "A child column no parent index term pairs with against C SQLite (#350)
     "PRAGMA foreign_key_check",
   ])
 end
+
+# DROP TABLE lists the rows of a parent table and deletes them one by one. The
+# action of one row can delete or change a later one, which refers to it.
+describe "DROP TABLE of a table that refers to itself against C SQLite (item 3 of #355)" do
+  on = "PRAGMA foreign_keys = ON"
+  left = ["SELECT changes(), total_changes()", "SELECT x FROM log ORDER BY rowid", "SELECT name FROM sqlite_schema ORDER BY name", "PRAGMA foreign_key_check"]
+  log = ["CREATE TABLE log(x)",
+         "CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO log VALUES ('p-' || old.a); END",
+         "CREATE TRIGGER pu AFTER UPDATE ON p BEGIN INSERT INTO log VALUES ('p' || old.a || quote(new.x)); END"]
+  # Two levels deep: 1 <- 2 <- 3, two rows under 1, and one that is its own parent.
+  rows = "INSERT INTO p VALUES (1, NULL), (2, 1), (3, 2), (4, 1), (5, 5)"
+
+  {"a rowid table" => "a UNIQUE, x DEFAULT NULL %s)", "a WITHOUT ROWID table" => "a PRIMARY KEY, x DEFAULT NULL %s) WITHOUT ROWID"}.each do |name, columns|
+    {"", "CREATE INDEX px ON p(x)"}.each do |index|
+      ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"].each do |action|
+        {"", " DEFERRABLE INITIALLY DEFERRED"}.each do |deferred|
+          table = ["CREATE TABLE p(#{columns % "REFERENCES p(a) ON DELETE #{action}#{deferred}"}"]
+          table << index unless index.empty?
+          ForeignKeyDifferential.check_each("drops #{name}#{index.empty? ? "" : " with an index on the child column"} under #{action}#{deferred}", [
+            table + log + [on, rows, "DROP TABLE p"] + left,
+            table + log + [on, rows, "PRAGMA recursive_triggers = ON", "DROP TABLE p"] + left,
+            table + log + [on, rows, "BEGIN", "DROP TABLE p"] + left + ["ROLLBACK", "SELECT * FROM p ORDER BY a"] + left,
+            # The children come before their parents.
+            table + log + [on, "INSERT INTO p VALUES (1, 2), (2, 3), (3, NULL)", "DROP TABLE p"] + left,
+          ])
+        end
+      end
+    end
+  end
+
+  # One row past the last child: nothing refers to any row.
+  ForeignKeyDifferential.check("drops one with rows that have no parent and no child", [
+    "CREATE TABLE p(a UNIQUE, x REFERENCES p(a) ON DELETE CASCADE)", on, "INSERT INTO p VALUES (1, NULL), (2, NULL)", "DROP TABLE p",
+    "SELECT changes(), total_changes()", "SELECT name FROM sqlite_schema",
+  ])
+
+  ForeignKeyDifferential.check("refuses it while a row of another table refers to a row the cascade deletes", [
+    "CREATE TABLE p(a UNIQUE, x REFERENCES p(a) ON DELETE CASCADE)", "CREATE TABLE c(y REFERENCES p(a))", on,
+    "INSERT INTO p VALUES (1, NULL), (2, 1), (3, 2)", "INSERT INTO c VALUES (3)", "DROP TABLE p", "SELECT changes(), total_changes()",
+    "SELECT * FROM p", "SELECT * FROM c", "DELETE FROM c", "DROP TABLE p", "SELECT name FROM sqlite_schema",
+  ])
+end
+
+describe "The triggers of the child tables of a dropped table against C SQLite (item 3 of #355)" do
+  on = "PRAGMA foreign_keys = ON"
+  left = ["SELECT changes(), total_changes()", "SELECT x FROM log ORDER BY rowid", "SELECT * FROM c ORDER BY 1", "SELECT * FROM g ORDER BY 1",
+          "SELECT name FROM sqlite_schema ORDER BY name"]
+
+  ["CASCADE", "SET NULL", "SET DEFAULT"].each do |action|
+    tables = ["CREATE TABLE log(x)", "CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(b UNIQUE, y REFERENCES p(a) ON DELETE #{action})",
+              "CREATE TABLE g(z REFERENCES c(b) ON DELETE #{action})",
+              "CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO log VALUES ('p-' || old.a); END"]
+    triggers = ["BEFORE", "AFTER"].flat_map do |time|
+      ["CREATE TRIGGER cd#{time} #{time} DELETE ON c BEGIN INSERT INTO log VALUES ('#{time} c-' || old.b); END",
+       "CREATE TRIGGER cu#{time} #{time} UPDATE ON c BEGIN INSERT INTO log VALUES ('#{time} c' || old.b); END",
+       "CREATE TRIGGER gd#{time} #{time} DELETE ON g BEGIN INSERT INTO log VALUES ('#{time} g-' || old.z); END"]
+    end
+    rows = [on, "INSERT INTO p VALUES (1), (2), (3)", "INSERT INTO c VALUES (10, 1), (11, 1), (12, 2), (13, NULL)", "INSERT INTO g VALUES (10), (12), (13)"]
+
+    ForeignKeyDifferential.check("fire once for each row that #{action} changes, two levels deep, and the table's own do not",
+      tables + triggers + rows + ["DROP TABLE p"] + left)
+
+    ["ABORT", "FAIL", "IGNORE"].each do |kind|
+      raises = "CREATE TRIGGER r BEFORE #{action == "CASCADE" ? "DELETE" : "UPDATE"} ON c WHEN old.b = 12 BEGIN SELECT RAISE(#{kind}#{kind == "IGNORE" ? "" : ", 'no'"}); END"
+      ForeignKeyDifferential.check("can stop #{action} with RAISE(#{kind})", tables + [raises] + rows + ["DROP TABLE p"] + left)
+    end
+  end
+
+  # C refuses it while it prepares the statement, and changes() keeps its value.
+  # It also refuses it without a child row, as it does a DELETE.
+  ForeignKeyDifferential.check("refuse the DROP when one that fires names a missing table", [
+    "CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(y REFERENCES p(a) ON DELETE CASCADE)", "CREATE TRIGGER m AFTER DELETE ON c BEGIN INSERT INTO missing VALUES (1); END",
+    on, "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1)", "DROP TABLE p", "SELECT * FROM p", "SELECT * FROM c",
+  ], compares_counts: false)
+end
