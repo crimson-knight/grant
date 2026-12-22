@@ -555,6 +555,16 @@ describe "SQLite engine: ALTER TABLE beside a stored view or trigger that names 
     end
   end
 
+  # With it C leaves the views unchecked for RENAME TO, not for a change of a
+  # column.
+  JOURNAL_MODES.each do |mode, set_mode|
+    ["RENAME TO renamed", "ADD COLUMN r"].each do |change|
+      sql = "ALTER TABLE main.t #{change}"
+      view = "CREATE VIEW main.far AS SELECT id FROM parent"
+      matches_c "#{mode}, legacy_alter_table and a view of main on a table of that file: #{sql}", plain + set_mode + [view, "PRAGMA legacy_alter_table = ON", sql, "SELECT * FROM main.t", "SELECT * FROM main.renamed"]
+    end
+  end
+
   # C refuses these. Grant cannot tell the view from one made as `aux.far`,
   # which it stores in main too (#356), and lets the change through as 0.32.2.
   changes.each do |change|
