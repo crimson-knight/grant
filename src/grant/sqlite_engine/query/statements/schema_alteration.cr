@@ -344,6 +344,7 @@ module Grant::SQLiteEngine::Query
 
     # --- ADD COLUMN ---------------------------------------------------------
 
+    # collar: none, #perform reaches it; table_check_differential_spec.cr covers it through ALTER TABLE
     private def add_column(entry : SchemaEntry, column : SQL::ColumnDefinition) : Nil
       info = @session.table(entry.object_name, @schema_name) || raise SQLError.new("no such table: #{entry.object_name}")
       name = column.name.value
@@ -381,7 +382,16 @@ module Grant::SQLiteEngine::Query
       offset = SchemaAlteration.column_list_end(sql)
       new_sql = "#{sql.byte_slice(0, offset)}, #{column_text}#{sql.byte_slice(offset)}"
       table_name = entry.object_name
-      if message = CheckGeneratedColumnsOfTable.for_new_table(@session, new_sql, database).parse_error
+      # The other CHECKs are not read again: a file an earlier Grant release
+      # left with a CHECK over a missing column is repaired by adding it (#473).
+      check = CheckTableDefinition.for_new_table(@session, new_sql, database)
+      message = check.generated_error(CheckTableDefinition.checks_of(column).compact_map { |expression| check.error_of_check(expression) }.first?)
+      if message
+        # C reads the new text without looking functions up, and misses one
+        # when its quick_check of the rows calls it.
+        if name = message.lchop?("no such function: ")
+          raise SQLError.new("unknown function: #{name}()")
+        end
         raise SQLError.new("error in table #{table_name} after add column: #{message}")
       end
       database.rewrite_schema_rows do |record|
@@ -448,6 +458,7 @@ module Grant::SQLiteEngine::Query
 
     # --- DROP COLUMN --------------------------------------------------------
 
+    # collar: none, #perform reaches it; table_check_differential_spec.cr covers it through ALTER TABLE
     private def drop_column(entry : SchemaEntry, column_syntax : SQL::Name) : Nil
       column_name = column_syntax.value
       table = @run.table(entry.object_name, @schema_name)
@@ -466,7 +477,8 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new(%(cannot drop column "#{actual}": no other columns exist))
       end
       check_views("")
-      sql = entry.sql || raise SQLError.new("table #{entry.object_name} has no CREATE statement")
+      put_texts_in_single_quotes
+      sql = database.schema.entry(entry.object_name).sql || raise SQLError.new("table #{entry.object_name} has no CREATE statement")
       new_sql = SchemaAlteration.without_column(sql, position)
       table_name = entry.object_name
       rows = [] of {Int64?, Array(Value)}
@@ -511,8 +523,9 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # The table re-parsed as sqlite3EndTable reads it: its CHECK and
-    # FOREIGN KEY clauses, then its generated columns.
+    # The table re-parsed: its FOREIGN KEY clauses, then what sqlite3EndTable
+    # reads, every CHECK and generated column.
+    # collar: none, #perform reaches it; table_check_differential_spec.cr covers it through ALTER TABLE
     private def check_table_after_drop(info : TableInfo, table_name : String, column_name : String) : Nil
       sql = info.entry.sql || return
       statement = begin
@@ -523,19 +536,11 @@ module Grant::SQLiteEngine::Query
       end
       return unless statement.is_a?(SQL::CreateTable)
       statement.constraints.each do |constraint|
-        case constraint
-        when SQL::CheckTableConstraint
-          if constraint.expression.to_sql.downcase.includes?(column_name.downcase) &&
-             SchemaAlteration.tokens(constraint.expression.to_sql).any?(&.same_name?(column_name))
-            raise SQLError.new("error in table #{table_name} after drop column: no such column: #{column_name}")
-          end
-        when SQL::ForeignKeyTableConstraint
-          if constraint.columns.any?(&.same?(column_name))
-            raise SQLError.new(%(error in table #{table_name} after drop column: unknown column "#{column_name}" in foreign key definition))
-          end
-        end
+        next unless constraint.is_a?(SQL::ForeignKeyTableConstraint) && constraint.columns.any?(&.same?(column_name))
+        raise SQLError.new(%(error in table #{table_name} after drop column: unknown column "#{column_name}" in foreign key definition))
       end
-      if message = CheckGeneratedColumnsOfTable.new(@session, info).parse_error
+      check = CheckTableDefinition.new(@session, info, after_alter: true)
+      if message = check.error
         raise SQLError.new("error in table #{table_name} after drop column: #{message}")
       end
     end

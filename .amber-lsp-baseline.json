@@ -1280,7 +1280,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/generated_columns.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/statements/pragma_extras.cr": {
       "library/public-method-has-spec": 2

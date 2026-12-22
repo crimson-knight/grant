@@ -40,6 +40,10 @@ module Grant::SQLiteEngine::Query
     @slot_count = 0
     @aggregate_count = 0
 
+    # Whether a name in double quotes that names no column is a string
+    # (SQLITE_DqsDDL); C turns it off to read a schema ALTER TABLE changed.
+    property? double_quoted_strings = true
+
     # NEW and OLD when the statement is a step of a trigger program.
     @trigger_scope : TriggerScope?
 

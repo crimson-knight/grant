@@ -334,8 +334,8 @@ describe Grant::SQLiteEngine::Query::Session do
   end
 end
 
-describe Grant::SQLiteEngine::Query::CheckGeneratedColumnsOfTable do
-  describe "#parse_error" do
+describe Grant::SQLiteEngine::Query::CheckTableDefinition do
+  describe "#error" do
     it "refuses a generated column that calls LIKE once the PRAGMA is set, with C's message" do
       grant, c = LikeDeterminism.outcomes(["PRAGMA case_sensitive_like = 1"], LikeDeterminism::GENERATED)
       grant.should eq(c)

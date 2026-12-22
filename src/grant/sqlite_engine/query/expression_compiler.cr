@@ -291,7 +291,8 @@ module Grant::SQLiteEngine::Query
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
         # SQLite's double-quoted string literal fallback (DQS).
-        return ConstantExpr.new(column_name)
+        return ConstantExpr.new(column_name) if double_quoted_strings?
+        raise SQLError.new(SchemaAlteration.no_such_column(reference.column.text))
       end
       if table_name.nil?
         # sqlite3ExprIdToTrueFalse: an unresolved TRUE or FALSE is 1 or 0.
