@@ -159,6 +159,7 @@ module Grant::SQLiteEngine::Query
       rescue error : ConstraintViolation
         raise ConstraintError.new(error.message || "constraint failed")
       end
+      @session.count_schema_change
       @session.reset_schema
       # C's schema changes in memory with the file (OP_ParseSchema).
       @session.load_schemas

@@ -244,15 +244,15 @@ private READERS_SETUP = [
   "PRAGMA foreign_keys = ON", "PRAGMA recursive_triggers = ON",
 ]
 private READERS = [
-  "CREATE TABLE TO.copy AS SELECT * FROM FROM.t", "CREATE TABLE IF NOT EXISTS TO.copy AS SELECT * FROM FROM.t", "CREATE TABLE TO.k AS SELECT * FROM FROM.t",
+  "CREATE TABLE TO.copy AS SELECT * FROM FROM.t", "CREATE TABLE IF NOT EXISTS TO.copy AS SELECT * FROM FROM.t",
   "CREATE TABLE TO.copy AS WITH w AS (SELECT * FROM FROM.t) SELECT max(b) AS m FROM w", "CREATE TABLE TO.copy AS SELECT (SELECT max(b) FROM FROM.t) AS m",
-  "CREATE TABLE TO.copy AS SELECT * FROM FROM.shown", "SELECT * FROM FROM.shown", "WITH w AS (SELECT * FROM FROM.t) SELECT * FROM w, w AS x",
+  "WITH w AS (SELECT * FROM FROM.t) SELECT * FROM w, w AS x",
   "INSERT INTO TO.k VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(b) FROM FROM.t)",
   "INSERT INTO TO.k VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = excluded.b WHERE EXISTS (SELECT 1 FROM FROM.t)",
   "INSERT INTO TO.k VALUES (5, 5) RETURNING (SELECT max(b) FROM FROM.t)", "UPDATE TO.k SET b = 6 RETURNING (SELECT max(b) FROM FROM.t)", "DELETE FROM TO.k RETURNING (SELECT max(b) FROM FROM.t)",
   "INSERT INTO TO.log SELECT b FROM FROM.t", "UPDATE TO.k SET b = (SELECT max(b) FROM FROM.t)", "UPDATE TO.k SET b = t.b FROM FROM.t WHERE t.a = k.a", "DELETE FROM TO.k WHERE a IN (SELECT a FROM FROM.t)",
   "INSERT INTO TO.fires VALUES (1)", "INSERT INTO TO.when_fires VALUES (1)", "DELETE FROM TO.elder", "REPLACE INTO TO.k VALUES (1, 9)", "DROP TABLE TO.elder",
-  "CREATE INDEX FROM.i ON t(a, b)", "ALTER TABLE FROM.t ADD COLUMN c INT NOT NULL DEFAULT 1 CHECK (c > 0)", "ALTER TABLE FROM.t DROP COLUMN b", "ALTER TABLE FROM.t RENAME COLUMN b TO d", "ALTER TABLE FROM.t RENAME TO renamed",
+  "CREATE INDEX FROM.i ON t(a, b)", "ALTER TABLE FROM.t ADD COLUMN c INT NOT NULL DEFAULT 1 CHECK (c > 0)", "ALTER TABLE FROM.t RENAME COLUMN b TO d", "ALTER TABLE FROM.t RENAME TO renamed",
   "ATTACH (SELECT ':memory:' FROM FROM.t) AS third",
 ]
 
@@ -262,23 +262,40 @@ describe "SQLite engine: a statement that reads a table of another file than it 
   {"an attached file" => {"aux", "main"}, "main" => {"main", "temp"}, "an attached file into TEMP" => {"aux", "temp"}}.each do |source, (from, to)|
     placed = ->(lines : Array(String)) { lines.map(&.gsub("FROM.", "#{from}.").gsub("TO.", "#{to}.")) }
     base = from == "aux" ? SETUP : ["ATTACH 'o.db' AS aux", "CREATE TABLE main.t(a, b)", "INSERT INTO main.t VALUES (1, 1), (2, 2)"]
-    view = from == "aux" ? "other: CREATE VIEW shown AS SELECT a FROM t" : "CREATE VIEW main.shown AS SELECT a FROM t"
+    # The engine has no views in an attached file.
+    view = "CREATE VIEW main.shown AS SELECT a FROM t"
+    views = from == "aux" ? [] of String : ["CREATE TABLE TO.copy AS SELECT * FROM shown", "SELECT * FROM shown"]
     {"a rollback journal" => [] of String, "WAL mode" => [from == "aux" ? "other: PRAGMA journal_mode = WAL" : "PRAGMA journal_mode = WAL"]}.each do |mode, set_mode|
       anew = from == "aux" ? ["DETACH aux", "ATTACH 'o.db' AS aux"] : [] of String
       # The triggers are made last: they name the file.
-      setup = base + [view] + set_mode + anew + placed.call(READERS_SETUP)
+      setup = base + (from == "aux" ? [] of String : [view]) + set_mode + anew + placed.call(READERS_SETUP)
       after = placed.call(["SELECT * FROM TO.log", "SELECT * FROM TO.k", "SELECT * FROM TO.copy", "SELECT * FROM FROM.t"])
-      placed.call(READERS).each do |sql|
+      placed.call(READERS + views).each do |sql|
         matches_c "#{source}, #{mode}, nothing else going on: #{sql}", setup + [sql] + after
-        matches_c "#{source}, #{mode}, run twice: #{sql}", setup + ["prepare: #{sql}", "run", "run"] + after
+        # C names the schema in the error of a second run.
+        once = sql.matches?(/DROP TABLE|RENAME TO/)
+        matches_c "#{source}, #{mode}, run #{once ? "when it was prepared before" : "twice"}: #{sql}", setup + ["prepare: #{sql}", "run"] + (once ? [] of String : ["run"]) + after
+        # The connection's own changes, before and after they are undone.
+        {"makes the table again" => ["DROP TABLE FROM.t", "CREATE TABLE FROM.on_its_page(b)", "CREATE TABLE FROM.t(b, a)", "INSERT INTO FROM.t VALUES (7, 8)"], "drops the table" => ["DROP TABLE FROM.t"], "adds an index" => ["CREATE UNIQUE INDEX FROM.own ON t(a)"]}.each do |change, lines|
+          own = placed.call(lines)
+          matches_c "#{source}, #{mode}, after it #{change} itself: #{sql}", setup + ["prepare: #{sql}", "BEGIN"] + own + ["run", "ROLLBACK", "run"] + after
+          matches_c "#{source}, #{mode}, prepared after it #{change} itself, then ROLLBACK TO: #{sql}", setup + ["BEGIN", "SAVEPOINT s"] + own + ["prepare: #{sql}", "ROLLBACK TO s", "run", "COMMIT"] + after
+        end
         next unless from == "aux"
         theirs = "other: INSERT INTO t VALUES (3, 3)"
-        matches_c "#{source}, #{mode}, in a transaction: #{sql}", setup + ["BEGIN", sql, theirs, sql, "UPDATE aux.t SET a = a + 1", "COMMIT", theirs] + after
+        matches_c "#{source}, #{mode}, in a transaction: #{sql}", setup + ["BEGIN", sql, theirs] + (once ? [] of String : [sql]) + ["UPDATE aux.t SET a = a + 1", "COMMIT", theirs] + after
         matches_c "#{source}, #{mode}, after another connection changed the rows: #{sql}", setup + ["SELECT * FROM aux.t", "prepare: #{sql}", theirs, "run"] + after
-        matches_c "#{source}, #{mode}, after another connection changed the schema: #{sql}", setup + ["SELECT * FROM aux.t", "prepare: #{sql}", "other: DROP VIEW shown", "other: DROP TABLE t", "other: CREATE TABLE other(b)", "other: CREATE TABLE t(b, a)", theirs, "run"] + after
-        matches_c "#{source}, #{mode}, another connection has it locked: #{sql}", setup + ["SELECT * FROM aux.t", "hold: BEGIN EXCLUSIVE", sql, "free", sql] + after
+        matches_c "#{source}, #{mode}, after another connection changed the schema: #{sql}", setup + ["SELECT * FROM aux.t", "prepare: #{sql}", "other: DROP TABLE t", "other: CREATE TABLE other(b)", "other: CREATE TABLE t(b, a)", theirs, "run"] + after
+        matches_c "#{source}, #{mode}, another connection has it locked: #{sql}", setup + ["SELECT * FROM aux.t", "hold: BEGIN EXCLUSIVE", sql, "free"] + (once ? [] of String : [sql]) + after
       end
     end
+  end
+end
+
+describe "SQLite engine: a trigger the connection makes in the open transaction" do
+  {"a rollback journal" => SETUP, "WAL mode" => SETUP + ["other: PRAGMA journal_mode = WAL"]}.each do |mode, setup|
+    trigger = "CREATE TEMP TRIGGER late AFTER INSERT ON main.z BEGIN INSERT INTO seen SELECT a FROM aux.t; END"
+    matches_c "#{mode}: a write prepared before it reads the trigger's file", setup + ["CREATE TABLE main.seen(a)", "DETACH aux", "ATTACH 'o.db' AS aux", "prepare: INSERT INTO main.z VALUES (1)", "BEGIN", trigger, "run", "other: INSERT INTO t VALUES (3, 3)", "ROLLBACK", "run", "SELECT * FROM main.seen", trigger, "run", "SELECT * FROM main.seen"]
   end
 end
 

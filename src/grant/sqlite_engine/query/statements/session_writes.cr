@@ -390,7 +390,9 @@ module Grant::SQLiteEngine::Query
     private def abort_open_reads_after_schema_change : Nil
       changed = @database.schema_cookie_written?
       each_secondary_database { |database| changed ||= database.schema_cookie_written? }
-      @list_of_open_reads.each(&.abort_position) if changed
+      return unless changed
+      count_schema_change
+      @list_of_open_reads.each(&.abort_position)
     end
 
     private def forget_schema_cookie_writes : Nil

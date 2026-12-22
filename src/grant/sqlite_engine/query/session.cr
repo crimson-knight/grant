@@ -4,11 +4,13 @@ module Grant::SQLiteEngine::Query
 
   # The schema cookies of a connection's databases: main, temp (nil until
   # it exists), and the attached ones in attach order (nil with none
-  # attached, so the common stamp allocates nothing), with the number of ATTACH
-  # and DETACH statements so far: a file attached again has its old cookie and
-  # is another `Database`. Statements and the session's schema cache compare
-  # stamps to see a schema change.
-  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?, attach_count : UInt32
+  # attached, so the common stamp allocates nothing). The cookies do not tell
+  # everything, so *change_count* counts what they leave out: ATTACH and DETACH
+  # (a file attached again has its old cookie and is another `Database`), and
+  # the connection's own schema changes, whose cookie is only read at COMMIT,
+  # with the rollbacks that undo them. Statements and the session's schema
+  # cache compare stamps to see a schema change.
+  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?, change_count : UInt32
 
   # A connection to one database for running SQL: the schema as the
   # compiler sees it, the functions the application registered, and the
@@ -64,7 +66,12 @@ module Grant::SQLiteEngine::Query
     @qualified_tables = {} of {String, String} => TableInfo?
     @views = {} of String => ViewInfo?
     @schema_stamp : SchemaStamp? = nil
-    @attach_count = 0_u32
+    @change_count = 0_u32
+
+    # collar: none, only SchemaPlan and a rollback call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def count_schema_change : Nil
+      @change_count &+= 1
+    end
 
     # The connection's TEMP database (schema "temp"), held in memory and
     # created when a statement first needs it, as C opens it lazily; it
@@ -131,7 +138,7 @@ module Grant::SQLiteEngine::Query
       database.pager.secure_delete = @database.pager.secure_delete
       read_schema_to_attach(database)
       @list_of_attached << {name, database}
-      @attach_count &+= 1
+      @change_count &+= 1
       reset_schema
     end
 
@@ -161,7 +168,7 @@ module Grant::SQLiteEngine::Query
       database = @list_of_attached[position][1]
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction? || database.pager.reading?
       @list_of_attached.delete_at(position)
-      @attach_count &+= 1
+      @change_count &+= 1
       @lists_of_one_file.delete(database)
       database.close
       reset_schema
@@ -222,8 +229,8 @@ module Grant::SQLiteEngine::Query
     def schema_stamp : SchemaStamp
       main = @database.header.try(&.schema_cookie)
       temp = @temp_database.try(&.header).try(&.schema_cookie)
-      return SchemaStamp.new(main, temp, nil, @attach_count) if @list_of_attached.empty?
-      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) }, @attach_count)
+      return SchemaStamp.new(main, temp, nil, @change_count) if @list_of_attached.empty?
+      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) }, @change_count)
     end
 
     def initialize(@database : Database)
