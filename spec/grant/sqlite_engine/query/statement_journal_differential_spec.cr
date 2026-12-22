@@ -298,6 +298,19 @@ describe "The statement journal of a write, next to C" do
     Scenario.check("undoes a DELETE whose trigger reads the virtual column",
       computed + ["CREATE TRIGGER d AFTER DELETE ON t WHEN old.g > 0 BEGIN INSERT OR IGNORE INTO probe VALUES (old.b); END"], "DELETE FROM t")
 
+    # C resolves the names of an EXISTS before it leaves out its columns and
+    # its ORDER BY, so a column of OLD there is loaded all the same.
+    {
+      "in the columns of an EXISTS" => "SELECT old.g", "in the ORDER BY of an EXISTS" => "SELECT 1 ORDER BY old.g",
+      "in an EXISTS inside another" => "SELECT 1 WHERE EXISTS (SELECT old.g)",
+    }.each do |place, query|
+      ["", " WHERE a = 3"].each do |where|
+        Scenario.check("undoes a DELETE#{where} whose trigger names the virtual column #{place}",
+          computed + ["CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT EXISTS (#{query}); INSERT OR IGNORE INTO probe VALUES (old.b); END"],
+          "DELETE FROM t#{where}")
+      end
+    end
+
     own_table = "CREATE TRIGGER d AFTER DELETE ON t BEGIN DELETE FROM t WHERE a = old.a + 100; INSERT OR IGNORE INTO probe VALUES (old.b); END"
     Scenario.check("undoes a DELETE whose trigger deletes from its own table", computed + [own_table], "DELETE FROM t")
     Scenario.check("undoes a parent's DELETE that cascades to such a table",
@@ -323,11 +336,174 @@ describe "The statement journal of a write, next to C" do
        "CREATE TABLE c (y REFERENCES t(k) ON DELETE CASCADE)", trigger], "DELETE FROM t")
   end
 
+  describe "a virtual column with a function that a trigger's query reads" do
+    reads = ["CREATE TABLE s (a, v AS (abs(a)))", "INSERT INTO s (a) VALUES (1), (2)"]
+    {
+      "an EXISTS with GROUP BY"       => "SELECT EXISTS (SELECT v FROM s GROUP BY a)",
+      "an EXISTS of every column"     => "SELECT EXISTS (SELECT * FROM s GROUP BY a HAVING count(*) > 0)",
+      "a join with USING"             => "SELECT count(*) FROM s JOIN s AS z USING (v)",
+      "a NATURAL join"                => "SELECT count(*) FROM s NATURAL JOIN s AS z",
+      "an EXISTS with a NATURAL join" => "SELECT EXISTS (SELECT 1 FROM s NATURAL JOIN s AS z)",
+    }.each do |name, query|
+      Scenario.check_trigger("undoes the statement with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE", reads)
+    end
+  end
+
+  describe "a function behind a name of the FROM clause" do
+    reads = ["CREATE TABLE s (a, v AS (abs(a)))", "INSERT INTO s (a) VALUES (1), (2)", "CREATE VIEW sv AS SELECT v FROM s"]
+    {
+      "a WITH table that reads a later one"           => "SELECT (WITH x AS (SELECT * FROM y), y AS (SELECT abs(1)) SELECT * FROM x)",
+      "a view that reads a table a WITH clause hides" => "SELECT (WITH s AS (SELECT 1 AS v) SELECT max(v) FROM sv)",
+      "a join term that names a later table"          => "SELECT count(*) FROM t AS a JOIN t AS b ON a.id = c.v JOIN s AS c",
+      "a table called old"                            => "SELECT count(*) FROM s AS old WHERE old.v > 0",
+    }.each do |name, query|
+      Scenario.check_trigger("undoes the statement with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (new.v);", "UPDATE t SET v = v", setup: reads)
+    end
+    Scenario.check_trigger("undoes the statement whose own WITH hides a view's table", "INSERT OR IGNORE INTO probe VALUES (new.v);",
+      "WITH s AS (SELECT 1 AS v) UPDATE t SET v = v WHERE EXISTS (SELECT v FROM sv WHERE v > 0)", setup: reads)
+    Scenario.check_trigger("keeps the earlier rows with a WITH table no FROM names", "INSERT OR IGNORE INTO probe VALUES (new.v);",
+      "WITH x AS (SELECT abs(1)), y AS (SELECT 1 AS v) UPDATE t SET v = v WHERE EXISTS (SELECT v FROM y)")
+  end
+
+  # DROP TABLE leaves the triggers that name the table. C refuses the
+  # statement before it runs; Grant undoes what it wrote when one fires, so
+  # changes() is 0 there and the earlier statement's in C.
+  describe "a trigger that names a dropped table" do
+    gone = Scenario::PARENTS + ["CREATE TABLE c (x INTEGER PRIMARY KEY, y REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+                                "INSERT INTO c VALUES (1, 3)", "CREATE TABLE gone (a)"]
+    upsert = "INSERT INTO p VALUES (7, 1), (3, 2) ON CONFLICT (id) DO UPDATE SET v = 5"
+    {
+      "a DELETE whose CASCADE fires it"             => {"AFTER DELETE ON c", "DELETE FROM p"},
+      "an UPDATE whose CASCADE fires it"            => {"AFTER UPDATE ON c", "UPDATE p SET id = id + 10"},
+      "an INSERT OR REPLACE whose CASCADE fires it" => {"BEFORE DELETE ON c", "INSERT OR REPLACE INTO p VALUES (7, 1), (3, 2)"},
+      "an upsert whose UPDATE fires it"             => {"AFTER UPDATE ON p", upsert},
+      "an INSERT"                                   => {"AFTER INSERT ON p", "INSERT INTO p VALUES (7, 1), (8, 2)"},
+      "a DELETE"                                    => {"AFTER DELETE ON p", "DELETE FROM p WHERE id < 3"},
+      "an UPDATE"                                   => {"AFTER UPDATE ON p", "UPDATE p SET v = v + 1"},
+    }.each do |name, (event, statement)|
+      ["INSERT INTO gone VALUES (1);", "DELETE FROM gone;"].each do |step|
+        Scenario.check("keeps no row of #{name}, with #{step}",
+          gone + ["CREATE TRIGGER r #{event} BEGIN #{step} END", "DROP TABLE gone"], statement, compares_counts: false)
+      end
+    end
+    Scenario.check("runs once the table is back", gone + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (old.x); END",
+                                                          "DROP TABLE gone", "CREATE TABLE gone (a, b DEFAULT 1)", "DROP TABLE gone", "CREATE TABLE gone (z)"],
+      "DELETE FROM p")
+  end
+
+  # FAIL keeps the rows written before the failure, whether or not the
+  # statement has a journal. Each of these has one only in Grant.
+  describe "FAIL in a statement with an extra journal" do
+    extra = "SELECT EXISTS (SELECT abs(new.id));"
+    unique = ["CREATE TABLE u (a UNIQUE)", "INSERT INTO u VALUES ('x')"]
+    Scenario.check("keeps the rows of UPDATE OR FAIL",
+      Scenario::T_ROWS + ["CREATE UNIQUE INDEX t_v ON t (v)", "CREATE TRIGGER r AFTER UPDATE ON t BEGIN #{extra} END"],
+      "UPDATE OR FAIL t SET v = CASE id WHEN 3 THEN 11 ELSE v + 1 END")
+    Scenario.check_trigger("keeps the rows before RAISE(FAIL)", "#{extra} SELECT RAISE(FAIL, 'stop') WHERE new.id = 3;", "UPDATE t SET v = v")
+    Scenario.check("keeps the rows of INSERT OR FAIL",
+      Scenario::T_ROWS + unique + ["CREATE TRIGGER r AFTER INSERT ON u BEGIN #{extra.gsub("new.id", "new.a")} END"],
+      "INSERT OR FAIL INTO u SELECT v FROM t")
+  end
+
+  describe "a trigger step that writes a table called old or new" do
+    {"old", "NEW"}.each do |name|
+      {
+        "in its WHERE"              => "DELETE FROM #{name} WHERE #{name}.v = 77;",
+        "in an EXISTS of its WHERE" => "DELETE FROM #{name} WHERE EXISTS (SELECT 1 WHERE #{name}.v = 77);",
+        "in the WHERE of an UPDATE" => "UPDATE #{name} SET b = 2 WHERE #{name}.v = 77;",
+        "in a CHECK an INSERT runs" => "INSERT OR IGNORE INTO #{name} (a, b) VALUES (3, 3);",
+      }.each do |place, step|
+        Scenario.check("undoes a DELETE that reads #{name}'s virtual column #{place}",
+          [Scenario::PROBE, "CREATE TABLE #{name} (a, b, v AS (abs(a)), CHECK (#{name}.v <> 78))", "INSERT INTO #{name} VALUES (1, 1)",
+           "CREATE TABLE t (a INTEGER PRIMARY KEY, b)", "INSERT INTO t VALUES (1, 1), (3, 'x')",
+           "CREATE TRIGGER d AFTER DELETE ON t BEGIN #{step} INSERT OR IGNORE INTO probe VALUES (old.b); END"],
+          "DELETE FROM t WHERE a = 3")
+      end
+    end
+  end
+
+  # The analysis of a schema whose parts name each other ends, and gives
+  # C's answer (statement_journal_spec.cr times the larger ones).
+  describe "a schema whose parts name each other" do
+    Scenario.check("runs an INSERT from two tables whose virtual columns share names",
+      ["CREATE TABLE invoice (id INTEGER PRIMARY KEY, net INT, tax INT, total AS (net + tax))",
+       "CREATE TABLE quote (id INTEGER PRIMARY KEY, total INT, tax INT, net AS (total - tax))", "CREATE TABLE report (a, b)",
+       "INSERT INTO invoice (id, net, tax) VALUES (1, 10, 2)", "INSERT INTO quote (id, total, tax) VALUES (1, 30, 5)"],
+      "INSERT INTO report SELECT invoice.total, quote.net FROM invoice JOIN quote ON invoice.id = quote.id")
+
+    {"c0" => "keeps the earlier rows", "abs(c0)" => "undoes the statement"}.each do |first, outcome|
+      columns = (2..8).map { |index| "c#{index} AS (c#{index - 1} + c#{index - 1})" }
+      Scenario.check("#{outcome} with a chain of virtual columns on #{first}",
+        [Scenario::PROBE, "CREATE TABLE doubling (c0, c1 AS (#{first}), #{columns.join(", ")})", "INSERT INTO doubling VALUES (1), (2)",
+         "CREATE TABLE t (id INTEGER PRIMARY KEY, v)", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 'x')",
+         "CREATE TRIGGER r AFTER UPDATE ON t BEGIN SELECT max(c8) FROM doubling; INSERT OR IGNORE INTO probe VALUES (new.v); END"],
+        "UPDATE t SET v = v")
+    end
+
+    {"" => "keeps the earlier rows", "SELECT abs(new.v); " => "undoes the statement"}.each do |call, outcome|
+      ring = (0..9).flat_map do |index|
+        ["CREATE TABLE ring#{index} (v)",
+         "CREATE TRIGGER turn#{index} AFTER INSERT ON ring#{index} BEGIN #{call if index == 9}INSERT INTO ring#{(index + 1) % 10} VALUES (new.v); END"]
+      end
+      Scenario.check("#{outcome} in a ring of 10 tables whose triggers write each other",
+        [Scenario::PROBE] + ring + ["CREATE TRIGGER last AFTER INSERT ON ring5 BEGIN INSERT OR IGNORE INTO probe VALUES (new.v); END"],
+        "INSERT INTO ring0 VALUES (1), (2), ('x')", compares_counts: false)
+
+      keys = (0..9).map { |index| "CREATE TABLE ring#{index} (id INTEGER PRIMARY KEY, v, up REFERENCES ring#{(index + 9) % 10}(id) ON DELETE CASCADE)" }
+      rows = (0..9).map { |index| "INSERT INTO ring#{index} VALUES (1, 1, #{index == 0 ? "NULL" : 1}), (2, 'x', #{index == 0 ? "NULL" : 2})" }
+      Scenario.check("#{outcome} in a ring of 10 foreign keys",
+        [Scenario::PROBE] + keys + rows + ["UPDATE ring0 SET up = id",
+                                           "CREATE TRIGGER last AFTER DELETE ON ring9 BEGIN #{call.gsub("new", "old")}INSERT OR IGNORE INTO probe VALUES (old.v); END"],
+        "DELETE FROM ring0", compares_counts: false)
+    end
+  end
+
+  # The rule walks a column and a view once. Each script reads one in two
+  # places, of which only one computes it, or both, in either order.
+  describe "a virtual column or view read in two places" do
+    unread = "SELECT count(*) FROM s WHERE EXISTS (SELECT 1 FROM s AS u WHERE u.a = 9);"
+    column, seen = "SELECT max(v) FROM s;", "SELECT max(v) FROM sv;"
+    last = "INSERT OR IGNORE INTO probe VALUES (new.v);"
+    reads = ["CREATE TABLE s (a, v AS (abs(a)), CHECK (v >= 0))", "INSERT INTO s (a) VALUES (1), (2)", "CREATE VIEW sv AS SELECT v, a FROM s"]
+    {
+      "nowhere, then a trigger"      => {"#{unread} #{column} #{last}", "UPDATE t SET v = v"},
+      "a trigger, then nowhere"      => {"#{column} #{unread} #{last}", "UPDATE t SET v = v"},
+      "a view, then the table"       => {"SELECT max(a) FROM sv; #{column} #{last}", "UPDATE t SET v = v"},
+      "the table, then a view"       => {"#{unread} #{seen} #{last}", "UPDATE t SET v = v"},
+      "a CHECK, then the statement"  => {"INSERT INTO s (a) VALUES (5); #{last}", "UPDATE t SET v = v WHERE id IN (SELECT id FROM t, s WHERE s.v > 0)"},
+      "the statement, then a view"   => {"#{seen} #{last}", "UPDATE t SET v = v WHERE EXISTS (SELECT 1 FROM s WHERE v > 0)"},
+      "a hidden view, then the view" => {"SELECT (WITH sv AS (SELECT 1 AS v) SELECT v FROM sv); #{seen} #{last}", "UPDATE t SET v = v"},
+      "the view, then a hidden view" => {"#{seen} SELECT (WITH sv AS (SELECT 1 AS v) SELECT v FROM sv); #{last}", "UPDATE t SET v = v"},
+    }.each do |places, (body, statement)|
+      Scenario.check_trigger("undoes the statement that reads #{places}", body, statement, setup: reads)
+    end
+
+    computed = [Scenario::PROBE, "CREATE TABLE t (a INTEGER PRIMARY KEY, b, g AS (abs(a)))", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 'x')"]
+    fails = "INSERT OR IGNORE INTO probe VALUES (old.b);"
+    {
+      "the WHERE, then OLD"            => {["CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT old.g; #{fails} END"], "DELETE FROM t WHERE g > 0"},
+      "OLD in the second trigger only" => {["CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT old.g; END", "CREATE TRIGGER e BEFORE DELETE ON t BEGIN #{fails} END"], "DELETE FROM t"},
+      "OLD in the first trigger only"  => {["CREATE TRIGGER d AFTER DELETE ON t BEGIN #{fails} END", "CREATE TRIGGER e BEFORE DELETE ON t BEGIN SELECT old.g; END"], "DELETE FROM t"},
+    }.each do |places, (triggers, statement)|
+      Scenario.check("undoes the DELETE that reads #{places}", computed + triggers, statement)
+    end
+  end
+
+  # A TEMP trigger finds its table in the temp schema first.
+  describe "a TEMP trigger whose TEMP table is missing for a while" do
+    ForeignKeyDifferential.check("works once the table is created",
+      ["PRAGMA foreign_keys = ON"] + Scenario::PARENTS +
+      ["CREATE TABLE c (x INTEGER PRIMARY KEY, y REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO c VALUES (1, 1), (2, 2)",
+       "CREATE TEMP TABLE gone (a)", "CREATE TEMP TRIGGER r AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (old.x); END", "DROP TABLE gone",
+       "DELETE FROM p WHERE id = 1", "CREATE TEMP TABLE gone (a)", "DELETE FROM p WHERE id = 1", "SELECT a FROM gone", "DROP TABLE gone",
+       "DELETE FROM p WHERE id = 2", "CREATE TABLE gone (a)", "DELETE FROM p WHERE id = 2", "SELECT a FROM gone"], compares_counts: false)
+  end
+
   describe "a call C codes without mayAbort" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",
       "json_group_object" => "SELECT json_group_object(old.id, old.v)", "jsonb_group_object" => "SELECT jsonb_group_object(old.id, old.v)",
-      "string_agg" => "SELECT string_agg(old.v, ',')", "a function in the columns of EXISTS" => "SELECT EXISTS (SELECT abs(old.id))",
+      "string_agg" => "SELECT string_agg(old.v, ',')",
     }.each do |name, query|
       Scenario.check_trigger("keeps the earlier rows with #{name}", "#{query}; INSERT OR IGNORE INTO probe VALUES (old.v);", "DELETE FROM t", "AFTER DELETE")
     end

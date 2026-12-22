@@ -40,7 +40,7 @@
   `FOREIGN KEY constraint failed`.
 
 - #351: Grant's SQLite engine now gives a write statement a statement
-  journal exactly by C SQLite 3.51.0's rule, read over every trigger and
+  journal by C SQLite 3.51.0's rule, read over every trigger and
   foreign key action the statement runs. Before, `ON DELETE SET NULL` on an
   `INTEGER PRIMARY KEY` child failed with `datatype mismatch` as in C, but
   the parent rows the statement had already deleted stayed deleted inside
@@ -48,7 +48,15 @@
   round, a statement whose triggers cannot abort (`OR IGNORE`, `OR FAIL`)
   now keeps the rows it wrote before such a failure, as C does. A DELETE
   counts the functions of the virtual columns C loads into the OLD row for
-  its triggers, foreign keys and RETURNING.
+  its triggers, foreign keys and RETURNING. A statement whose trigger names
+  a dropped table, which fails when that trigger fires, now leaves none of
+  its rows behind either.
+
+- #392: On Grant's SQLite engine, a subquery that finds rows through an
+  index now sees what its own statement wrote before. Before, an upsert, or
+  an UPDATE of a table with a trigger or a foreign key action, could miss
+  rows, store a wrong value and report success, and a subquery in RETURNING
+  could give back wrong values.
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free

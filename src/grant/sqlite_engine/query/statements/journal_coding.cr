@@ -55,10 +55,28 @@ module Grant::SQLiteEngine::Query
     @newest_set_null : ForeignKeyRule? = nil
     # The tables with virtual columns that a name can read here.
     @list_of_readable_tables = [] of WriteTable
-    # The WITH clauses' queries in reach, the innermost last.
-    @list_of_common_tables = [] of SQL::CommonTableExpression
-    # The views being walked, so a view that reads itself ends.
-    @list_of_open_views = [] of String
+    # The tables of each WITH clause in reach, the innermost clause last.
+    @list_of_with_clauses = [] of Array(SQL::CommonTableExpression)
+    # The WITH tables being walked, so a recursive one ends.
+    @list_of_open_common_tables = [] of SQL::CommonTableExpression
+    # The WITH tables of the program being coded that were walked, each with
+    # the readable tables it was walked with. It is walked again only with
+    # more of them, so a WITH table read in many places costs few walks.
+    @walked_common_tables = {} of UInt64 => Array(WriteTable)
+    # The generated columns and views walked. Neither reads anything of the
+    # statement around it, so one walk each serves the whole analysis.
+    @walked_generated_columns = Set(UInt64).new
+    @walked_views = Set(String).new
+    # Whether the program being coded reads or writes a table called "old"
+    # or "new", which hides the trigger's row of that name there.
+    @hides_trigger_row : Bool = false
+
+    # Whether the programs being coded are ones the statement's plan does
+    # not compile before it runs: those a foreign key action, a REPLACE
+    # delete or an upsert's UPDATE fires.
+    @fires_late : Bool = false
+    # Those programs, compiled to learn whether they can be.
+    @late_programs : TriggerProgramCache? = nil
 
     def initialize(@session : Session)
     end
@@ -128,19 +146,25 @@ module Grant::SQLiteEngine::Query
       @multi_write = true
       case statement
       when SQL::Insert
-        with_clause_tables(statement.with_clause) { statement.source.try { |source| query(source) } }
+        with_clause_tables(statement.with_clause) do
+          statement.source.try { |source| query(source) }
+          result_columns(statement.returning)
+        end
         view_triggers(view, SQL::TriggerEvent::Insert, nil, override)
       when SQL::Update
         with_clause_tables(statement.with_clause) do
           view_query(view)
+          statement.from.try { |from| sources(from) }
           statement.assignments.each { |assignment| expression(assignment.value) }
           statement.where.try { |where| expression(where) }
+          result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Update, statement.assignments.flat_map(&.columns).map(&.value), override)
       when SQL::Delete
         with_clause_tables(statement.with_clause) do
           view_query(view)
           statement.where.try { |where| expression(where) }
+          result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Delete, nil, override)
       end
@@ -232,7 +256,7 @@ module Grant::SQLiteEngine::Query
     private def replace_delete(table : WriteTable, rule : IndexRule?, fires_programs : Bool) : Nil
       if fires_programs
         @multi_write = true
-        delete_rows(table, ConflictAction::Replace, with_triggers: @session.recursive_triggers?)
+        with_late_programs { delete_rows(table, ConflictAction::Replace, with_triggers: @session.recursive_triggers?) }
         # The recheck, sqlite3UniqueConstraint or sqlite3RowidConstraint with OE_Abort.
         @may_abort = true
       elsif rule || table.without_rowid?
@@ -254,7 +278,7 @@ module Grant::SQLiteEngine::Query
         clause.assignments.try(&.list_of_expressions.each { |value| expression(value) })
         clause.where.try { |where| expression(where) }
       end
-      update_rows(table, ConflictAction::Abort, clause.list_of_positions, nil, one_row: true)
+      with_late_programs { update_rows(table, ConflictAction::Abort, clause.list_of_positions, nil, one_row: true) }
     end
 
     private def not_null_checks(table : WriteTable, override : ConflictAction, changes : UpdateChanges?) : Nil
@@ -319,7 +343,7 @@ module Grant::SQLiteEngine::Query
         kind = on_update ? CheckSiteKind::OnUpdateAction : CheckSiteKind::OnDeleteAction
         next unless @coded.add?({kind, rule.object_id, ConflictAction::Abort})
         @newest_set_null = action == "SET NULL" ? rule : nil
-        action_program(table, child, rule, action, on_update)
+        with_late_programs { action_program(table, child, rule, action, on_update) }
       end
     end
 
@@ -405,7 +429,7 @@ module Grant::SQLiteEngine::Query
       return if mask == 0 || !table.has_virtual_columns?
       with_readable(table, nil) do
         table.list_of_columns.each do |column|
-          virtual_column(column) if mask == EVERY_COLUMN || (column.position < 32 && mask.bit(column.position) == 1)
+          virtual_column(table, column) if mask == EVERY_COLUMN || (column.position < 32 && mask.bit(column.position) == 1)
         end
       end
     end
@@ -420,6 +444,21 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    private def with_late_programs(& : ->) : Nil
+      saved, @fires_late = @fires_late, true
+      yield
+      @fires_late = saved
+    end
+
+    # C compiles every program before the statement starts and refuses the
+    # statement when one names a table that is gone. Grant finds that out when
+    # a late program fires, and undoes the rows written until then.
+    private def check_late_program(trigger : TriggerDefinition, table : WriteTable, override : ConflictAction) : Nil
+      programs = @late_programs ||= @session.trigger_compilation || TriggerProgramCache.new(remembers_failures: true)
+      return if programs.compiles?(@session, trigger, table.trigger_target, override)
+      @multi_write = @may_abort = true
+    end
+
     # codeRowTrigger: the WHEN and the steps of *trigger*, coded once for
     # each conflict policy. Returns the OLD columns the program reads, which
     # is every column when it is reached again before it ends.
@@ -429,11 +468,14 @@ module Grant::SQLiteEngine::Query
         return mask
       end
       @old_masks[key] = EVERY_COLUMN
+      check_late_program(trigger, table, override) if table && @fires_late
       @newest_set_null = nil
       schema = trigger.database.same?(@session.temp_database) ? nil : @session.schema_name_of(trigger.database)
-      saved_tables, saved_common_tables = @list_of_readable_tables, @list_of_common_tables
+      saved_tables, saved_with_clauses = @list_of_readable_tables, @list_of_with_clauses
       @list_of_readable_tables = [] of WriteTable
-      @list_of_common_tables = [] of SQL::CommonTableExpression
+      @list_of_with_clauses = [] of Array(SQL::CommonTableExpression)
+      saved_hides_trigger_row, @hides_trigger_row = @hides_trigger_row, false
+      saved_walked, @walked_common_tables = @walked_common_tables, {} of UInt64 => Array(WriteTable)
       saved_mask, saved_trigger_table, saved_in_trigger = @old_mask, @trigger_table, @in_trigger
       @old_mask, @trigger_table, @in_trigger = 0_u32, table, true
       begin
@@ -441,7 +483,8 @@ module Grant::SQLiteEngine::Query
         trigger.statement.body.each { |statement| trigger_step(TriggerProgram.in_schema(statement, schema), override) }
         @old_masks[key] = @old_mask
       ensure
-        @list_of_readable_tables, @list_of_common_tables = saved_tables, saved_common_tables
+        @list_of_readable_tables, @list_of_with_clauses = saved_tables, saved_with_clauses
+        @hides_trigger_row, @walked_common_tables = saved_hides_trigger_row, saved_walked
         @old_mask, @trigger_table, @in_trigger = saved_mask, saved_trigger_table, saved_in_trigger
       end
     end
@@ -504,12 +547,14 @@ module Grant::SQLiteEngine::Query
       with_readable(table, nil) do
         rule.where.try { |where| expression(where) }
         rule.list_of_key_expressions.each { |key| expression(key) }
-        rule.layout.list_of_key_positions.each { |position| virtual_column(table.list_of_columns[position]) if position >= 0 }
+        rule.layout.list_of_key_positions.each { |position| virtual_column(table, table.list_of_columns[position]) if position >= 0 }
       end
     end
 
     # ONEPASS_SINGLE: the WHERE names at most one row (WHERE_ONEROW), by the
-    # rowid or by every column of a unique key.
+    # rowid or by every column of a unique key. Past three columns C's cost
+    # estimates choose between the key, another index and a scan of the
+    # table, so a longer key counts as one row only where nothing competes.
     private def one_row?(table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression?, indexed_by : SQL::Name?,
                          not_indexed : Bool, with_clause : SQL::WithClause?) : Bool
       return false unless where
@@ -528,12 +573,15 @@ module Grant::SQLiteEngine::Query
       return true if names_rowid
       if table.without_rowid?
         comparator = table.layout.comparator
-        return true if comparator && key_named?(table, table.layout.list_of_primary_key_positions, comparator, list_of_terms, takes_is: true)
+        list_of_key_positions = table.layout.list_of_primary_key_positions
+        return true if comparator && (not_indexed || table.list_of_indexes.empty? || list_of_key_positions.size <= SHORT_CUT_KEY_LIMIT) &&
+                       key_named?(table, list_of_key_positions, comparator, list_of_terms, takes_is: true)
       elsif not_indexed
         return false
       end
       table.list_of_indexes.any? do |rule|
         rule.unique? && rule.where.nil? &&
+          rule.layout.list_of_key_positions.size <= SHORT_CUT_KEY_LIMIT &&
           one_row_key?(table, rule.layout.list_of_key_positions, rule.layout.comparator, list_of_terms, short_cut: !not_indexed)
       end
     end
@@ -587,13 +635,14 @@ module Grant::SQLiteEngine::Query
       when SQL::FunctionCall
         @may_abort = true if calls_function?(value)
         value.order_by.each { |term| expression(term.expression) }
+        value.over.try { |over| window(over) }
       when SQL::LikeOperation   then @may_abort = true
       when SQL::BinaryOperation then @may_abort = true if value.operator.extract? || value.operator.extract_text?
       when SQL::Literal
         @may_abort = true if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
       when SQL::Raise           then @may_abort = true if value.action.abort?
       when SQL::ColumnReference then column_read(value)
-      when SQL::Exists          then query(value.query, exists: true)
+      when SQL::Exists          then query(value.query)
       when SQL::ScalarSubquery  then query(value.query)
       when SQL::InSelect        then query(value.query)
       when SQL::InTable
@@ -601,6 +650,16 @@ module Grant::SQLiteEngine::Query
         source(SQL::TableReference.new(value.schema, value.table, nil, nil, false)) unless value.arguments
       end
       ParameterScan::Walker.each_child(value) { |child| expression(child) }
+    end
+
+    # The terms of an OVER or WINDOW clause.
+    private def window(window : SQL::Window) : Nil
+      window.partition_by.each { |term| expression(term) }
+      window.order_by.each { |term| expression(term.expression) }
+      window.frame.try do |frame|
+        frame.start.offset.try { |offset| expression(offset) }
+        frame.finish.try(&.offset.try { |offset| expression(offset) })
+      end
     end
 
     private def calls_function?(call : SQL::FunctionCall) : Bool
@@ -623,28 +682,50 @@ module Grant::SQLiteEngine::Query
     private def column_read(reference : SQL::ColumnReference) : Nil
       name = reference.column.value
       qualifier = reference.table
-      if @in_trigger && qualifier && UniqueKeyTerm.trigger_row?(reference) &&
-         @list_of_readable_tables.none? { |readable| qualifier.same?(readable.name) }
-        return unless qualifier.same?("old")
+      if @in_trigger && qualifier && UniqueKeyTerm.trigger_row?(reference)
         table = @trigger_table
-        position = table.try(&.table_info.column_index(name))
+        position = table.try(&.table_info.column_index(name)) if qualifier.same?("old")
         @old_mask |= column_mask(position) if position && position != table.try(&.rowid_alias)
-        return
+        return unless @hides_trigger_row
       end
       @list_of_readable_tables.each do |table|
         position = table.table_info.column_index(name)
-        virtual_column(table.list_of_columns[position]) if position
+        virtual_column(table, table.list_of_columns[position]) if position
       end
     end
 
-    private def virtual_column(column : ColumnRule) : Nil
-      return if column.generated_stored?
-      column.generated_expression.try { |generated| expression(generated) }
+    private def hide_trigger_row(name : String) : Nil
+      return if @hides_trigger_row || !name.downcase.in?("old", "new")
+      @hides_trigger_row = true
+      # What was walked before may read another row now.
+      @walked_common_tables.clear
+    end
+
+    private def virtual_column(table : WriteTable, column : ColumnRule) : Nil
+      generated_column(table, column) unless column.generated_stored?
+    end
+
+    # The expression of a generated column reads the columns of its own row
+    # only: no other table, no row of a trigger and no subquery.
+    private def generated_column(table : WriteTable, column : ColumnRule) : Nil
+      generated = column.generated_expression
+      return unless generated && @walked_generated_columns.add?(column.object_id)
+      apart_from_statement([table]) { expression(generated) }
+    end
+
+    # Runs the block with only *list_of_readable* in reach.
+    private def apart_from_statement(list_of_readable : Array(WriteTable), & : ->) : Nil
+      saved_tables, saved_with_clauses, saved_in_trigger = @list_of_readable_tables, @list_of_with_clauses, @in_trigger
+      @list_of_readable_tables = list_of_readable
+      @list_of_with_clauses = [] of Array(SQL::CommonTableExpression)
+      @in_trigger = false
+      yield
+      @list_of_readable_tables, @list_of_with_clauses, @in_trigger = saved_tables, saved_with_clauses, saved_in_trigger
     end
 
     # sqlite3ComputeGeneratedColumns: a row that is written computes them all.
     private def generated_columns(table : WriteTable) : Nil
-      table.list_of_columns.each { |column| column.generated_expression.try { |generated| expression(generated) } }
+      table.list_of_columns.each { |column| generated_column(table, column) }
     end
 
     private def result_columns(list : Array(SQL::ResultColumn)?) : Nil
@@ -652,15 +733,16 @@ module Grant::SQLiteEngine::Query
         if column.is_a?(SQL::ExpressionColumn)
           expression(column.expression)
         else
-          @list_of_readable_tables.each { |table| table.list_of_columns.each { |rule| virtual_column(rule) } }
+          @list_of_readable_tables.each { |table| table.list_of_columns.each { |rule| virtual_column(table, rule) } }
         end
       end
     end
 
-    # sqlite3Select, as far as its expressions go. An EXISTS (SRT_Exists)
-    # leaves out the ORDER BY, and the result columns of a query that calls
-    # no aggregate. The queries of a compound EXISTS are read in full.
-    private def query(statement : SQL::SelectStatement, exists : Bool = false) : Nil
+    # sqlite3Select, as far as its expressions go. An EXISTS is read in full,
+    # although C computes its result columns only for some queries and its
+    # ORDER BY for none: resolving their names adds columns of OLD to the
+    # mask all the same (lookupName), and a journal too many loses no row.
+    private def query(statement : SQL::SelectStatement) : Nil
       return if @may_abort
       readable = @list_of_readable_tables.size
       with_clause_tables(statement.with_clause) do
@@ -668,15 +750,16 @@ module Grant::SQLiteEngine::Query
           case core
           when SQL::SelectClause
             core.from.try { |from| sources(from) }
-            result_columns(core.columns) unless exists && statement.cores.size == 1 && !aggregates?(core)
+            result_columns(core.columns)
             core.where.try { |where| expression(where) }
             core.group_by.each { |term| expression(term) }
             core.having.try { |having| expression(having) }
+            core.windows.each { |definition| window(definition.window) }
           when SQL::ValuesClause
             core.rows.each(&.each { |value| expression(value) })
           end
         end
-        statement.order_by.each { |term| expression(term.expression) } unless exists && statement.cores.size == 1
+        statement.order_by.each { |term| expression(term.expression) }
         statement.limit.try do |limit|
           expression(limit.count)
           limit.offset.try { |offset| expression(offset) }
@@ -685,70 +768,86 @@ module Grant::SQLiteEngine::Query
       @list_of_readable_tables.truncate(0, readable)
     end
 
-    # Whether the result columns of *core* call an aggregate or a window
-    # function, whose arguments are computed whatever is read of its result.
-    private def aggregates?(core : SQL::SelectClause) : Bool
-      core.columns.any? { |column| column.is_a?(SQL::ExpressionColumn) && aggregates?(column.expression) }
-    end
-
-    private def aggregates?(value : SQL::Expression) : Bool
-      return true if value.is_a?(SQL::FunctionCall) && (value.over || value.over_name || aggregate?(value))
-      ParameterScan::Walker.children(value).any? { |child| aggregates?(child) }
-    end
-
+    # Every table of *from* first: a term of a join can name a later one.
     private def sources(from : SQL::From) : Nil
+      from.items.each { |from_item| source(from_item.source) }
+      join_terms(from)
+    end
+
+    # What the joins of *from* compare, and the arguments of its functions.
+    private def join_terms(from : SQL::From) : Nil
       from.items.each do |from_item|
-        source(from_item.source)
+        case source = from_item.source
+        when SQL::TableFunction then source.arguments.each { |argument| expression(argument) }
+        when SQL::NestedJoin    then join_terms(source.from)
+        end
+        joined_columns(from_item)
         from_item.on.try { |condition| expression(condition) }
       end
     end
 
+    # The columns USING and NATURAL compare (sqlite3ProcessJoin). NATURAL
+    # counts every virtual column in reach, whether both sides have it or not.
+    private def joined_columns(from_item : SQL::FromItem) : Nil
+      from_item.using.try &.each { |name| column_read(SQL::ColumnReference.new(nil, nil, name)) }
+      return unless from_item.join.try(&.keywords.includes?("NATURAL"))
+      @list_of_readable_tables.each { |table| table.list_of_columns.each { |rule| virtual_column(table, rule) } }
+    end
+
     private def source(source : SQL::TableSource) : Nil
       case source
-      when SQL::TableFunction  then source.arguments.each { |argument| expression(argument) }
       when SQL::SubquerySource then query(source.query)
-      when SQL::NestedJoin     then sources(source.from)
+      when SQL::NestedJoin     then source.from.items.each { |from_item| source(from_item.source) }
       when SQL::TableReference
         name = source.name.value
         schema = source.schema.try(&.value)
-        if schema.nil? && (index = @list_of_common_tables.rindex(&.name.same?(name)))
-          common_table(index)
-        elsif table_info = @session.table(name, schema)
-          return unless table_info.has_virtual_columns?
+        hide_trigger_row(name)
+        source.alias_name.try { |alias_name| hide_trigger_row(alias_name.value) }
+        return if schema.nil? && common_table?(name)
+        if @session.table(name, schema).try(&.has_virtual_columns?)
           @session.write_table(name, schema).try { |table| @list_of_readable_tables << table }
-        elsif view = @session.view(name)
-          view_query(view)
         end
+        # An attached database's table can share a view's name.
+        @session.view(name).try { |view| view_query(view) }
       end
     end
 
-    # The query of a WITH table where a FROM names it: with only the WITH
-    # tables around it in reach, which ends a recursive one.
-    private def common_table(index : Int32) : Nil
-      saved = @list_of_common_tables
-      @list_of_common_tables = saved[0, index]
-      begin
-        query(saved[index].query)
-      ensure
-        @list_of_common_tables = saved
-      end
+    # Reads the query of the WITH table *name*, if one is in reach (searchWith).
+    # The query sees its whole clause, later tables included, and the clauses
+    # around that one. A recursive table ends where it names itself.
+    private def common_table?(name : String) : Bool
+      saved = @list_of_with_clauses
+      index = saved.rindex(&.any?(&.name.same?(name)))
+      common_table = saved[index].find(&.name.same?(name)) if index
+      return false unless index && common_table
+      return true if @list_of_open_common_tables.any?(&.same?(common_table))
+      readable = @list_of_readable_tables
+      walked = @walked_common_tables[common_table.object_id]?
+      return true if walked && readable.all? { |table| walked.any?(&.same?(table)) }
+      together = (walked ? walked + readable : readable).uniq(&.object_id)
+      @walked_common_tables[common_table.object_id] = together
+      @list_of_readable_tables = together.dup
+      @list_of_with_clauses = saved[0..index]
+      @list_of_open_common_tables << common_table
+      query(common_table.query)
+      @list_of_open_common_tables.pop
+      @list_of_with_clauses = saved
+      @list_of_readable_tables = readable
+      true
     end
 
+    # A view's query sees none of the tables and WITH tables around it
+    # (With.bView). A view that reads itself was added before its walk.
     private def view_query(view : ViewInfo) : Nil
-      name = view.name.downcase
-      return if @list_of_open_views.includes?(name)
-      @list_of_open_views << name
-      begin
-        query(view.query)
-      ensure
-        @list_of_open_views.pop
-      end
+      return unless @walked_views.add?(view.name.downcase)
+      apart_from_statement([] of WriteTable) { query(view.query) }
     end
 
     # Runs the block with *table*'s columns and *with_clause*'s tables in
     # reach.
     private def with_readable(table : WriteTable, with_clause : SQL::WithClause?, & : ->) : Nil
       return if @may_abort
+      hide_trigger_row(table.name)
       count = @list_of_readable_tables.size
       @list_of_readable_tables << table if table.has_virtual_columns?
       with_clause_tables(with_clause) { yield }
@@ -756,10 +855,10 @@ module Grant::SQLiteEngine::Query
     end
 
     private def with_clause_tables(with_clause : SQL::WithClause?, & : ->) : Nil
-      count = @list_of_common_tables.size
-      with_clause.try { |clause| @list_of_common_tables.concat(clause.tables) }
+      return yield unless with_clause
+      @list_of_with_clauses << with_clause.tables
       yield
-      @list_of_common_tables.truncate(0, count)
+      @list_of_with_clauses.pop
     end
   end
 end

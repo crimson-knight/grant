@@ -54,6 +54,21 @@ module Grant::SQLiteEngine::Query
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
     end
 
+    # Whether the plan's rows go in rowid order, by the same settings. A
+    # trigger's step asks for this alone: the journal is the choice of the
+    # statement that fired it.
+    @row_order : Bool? = nil
+    @row_order_settings = {false, false, false}
+
+    # collar: none, the plans' #run and #write_rows call it. .delete_in_rowid_order? in statement_journal_spec.cr covers the rule.
+    protected def row_order(session : Session, & : -> Bool) : Bool
+      settings = {session.foreign_keys?, session.defer_foreign_keys?, session.recursive_triggers?}
+      order = @row_order
+      return order unless order.nil? || @row_order_settings != settings
+      @row_order_settings = settings
+      @row_order = yield
+    end
+
     # collar: none, the plans' #run call it. InsertPlan#run in statement_journal_spec.cr changes a pragma between two runs.
     protected def journal_choices(session : Session, & : -> Tuple(Bool, Bool, Bool)) : Tuple(Bool, Bool, Bool)
       choices = @journal_choices

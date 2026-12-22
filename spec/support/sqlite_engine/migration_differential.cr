@@ -126,6 +126,12 @@ module MigrationDifferential
       @list_of_differences << {file, text}
     end
 
+    # Adds what *other* counted and found.
+    def add(other : Report) : Nil
+      other.counts.each { |key, amount| count(key, amount) }
+      @list_of_differences.concat(other.list_of_differences)
+    end
+
     # The differences no remaining rule explains.
     def list_of_unexplained : Array(String)
       @list_of_differences.compact_map { |file, text| MigrationDifferential.remaining(file, text) ? nil : text }
@@ -175,6 +181,9 @@ module MigrationDifferential
   # One migration file on a fresh pair.
   class Replay
     @copy_pending = false
+    # Whether the clock's second changed while the two sides ran one
+    # statement, so they may have stored different current times.
+    getter? clock_ticked : Bool = false
 
     def initialize(@path : String, @name : String, @report : Report, @work : String)
     end
@@ -211,9 +220,10 @@ module MigrationDifferential
         pair.copy_c_file_to_engine
         @copy_pending = false
       end
+      second = Time.utc.to_unix
       expected = pair.c_step(sql)
       actual = begin
-        pair.engine_step(sql)
+        pair.engine_step(sql).tap { @clock_ticked = true if Time.utc.to_unix != second }
       rescue error : Grant::SQLiteEngine::UnsupportedSQL
         difference("#{context}\n  #{sql}\n  engine: unsupported #{error.message}\n  C: #{outcome_text(expected.outcome)}")
         @copy_pending = true if expected.outcome.error.nil?
@@ -313,12 +323,33 @@ module MigrationDifferential
     end
   end
 
+  # How often a migration is replayed because the clock ticked.
+  CLOCK_TICK_REPLAYS = 5_u8
+
+  # The report of a replay the clock did not disturb (issue #377). The block
+  # replays one migration and tells whether the clock ticked between the two
+  # sides; a replay that did and found a difference runs again in full, so a
+  # difference with any other cause is found again and stays in the report.
+  def self.undisturbed(& : -> {Report, Bool}) : Report
+    report, clock_ticked = yield
+    CLOCK_TICK_REPLAYS.times do
+      break if !clock_ticked || report.list_of_unexplained.empty?
+      report, clock_ticked = yield
+    end
+    report
+  end
+
   # Replays every migration of *corpus*, each in its own directory under
   # *work*.
   def self.run(corpus : String, work : String) : Report
     report = Report.new
     list_of_migrations(corpus).each do |name, path|
-      Replay.new(path, name, report, File.join(work, name.gsub('/', '_'))).run
+      report.add(undisturbed do
+        own = Report.new
+        replay = Replay.new(path, name, own, File.join(work, name.gsub('/', '_')))
+        replay.run
+        {own, replay.clock_ticked?}
+      end)
     end
     FileUtils.rm_rf(work)
     report
