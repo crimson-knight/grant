@@ -139,7 +139,8 @@ module Grant::SQLiteEngine::Query
       end
       entry_list = @session.take_index_entry_list
       begin
-        table.database.write_row(table.layout, rowid, row, index_entries_into(entry_list, table, row, rowid))
+        entries = index_entries_into(entry_list, table, row, rowid)
+        table.database.write_row(table.layout, rowid, row, entries, primary_slot: primary_slot(table, entries))
       ensure
         @session.give_back_index_entry_list(entry_list)
       end
@@ -555,7 +556,7 @@ module Grant::SQLiteEngine::Query
     # otherwise the entries of both rows are built and compared.
     private def moved_index_entries(table : WriteTable, old_row : Array(Value), new_row : Array(Value),
                                     rowid : Int64?, list_of_changed : Array(Int32)) : {Array({IndexLayout, Array(Value)}), Array({IndexLayout, Array(Value)})}
-      if table.list_of_index_layouts.all? { |index| !index.needs_evaluation? && !names_a_set_column?(index, list_of_changed) && same_columns?(index, old_row, new_row) }
+      if table.list_of_index_layouts.all? { |index| !index.needs_evaluation? && !names_a_set_column?(table, index, list_of_changed) && same_columns?(index, old_row, new_row) }
         return {NO_INDEX_ENTRIES, NO_INDEX_ENTRIES}
       end
       old_entries = index_entries(table, old_row, rowid)
@@ -564,20 +565,36 @@ module Grant::SQLiteEngine::Query
       # column the SET list names, even when its value is the same
       # (indexColumnIsBeingUpdated), and leaves the other indexes alone.
       removed = old_entries.select do |(index, key)|
-        names_a_set_column?(index, list_of_changed) || !new_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
+        names_a_set_column?(table, index, list_of_changed) || !new_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
       end
       added = new_entries.select do |(index, key)|
-        names_a_set_column?(index, list_of_changed) || !old_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
+        names_a_set_column?(table, index, list_of_changed) || !old_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
       end
       {removed, added}
     end
 
-    # Whether the SET list names a column *index* holds (an index on
-    # expressions, or a partial index, is moved by what its entries hold).
-    private def names_a_set_column?(index : IndexLayout, list_of_changed : Array(Int32)) : Bool
-      return false if index.needs_evaluation?
-      index.list_of_key_positions.any? { |position| list_of_changed.includes?(position) } ||
-        index.list_of_tail_positions.any? { |position| list_of_changed.includes?(position) }
+    # Cache the resolved column positions for this statement, including
+    # the WHERE of a partial index. An unchanged key can still be rewritten
+    # when the SET list names one of these columns (indexWhereClauseMightChange).
+    private getter index_dependencies : Hash(IndexLayout, Set(Int32)) { {} of IndexLayout => Set(Int32) }
+
+    private def names_a_set_column?(table : WriteTable, index : IndexLayout, list_of_changed : Array(Int32)) : Bool
+      return true if index.list_of_key_positions.any? { |position| list_of_changed.includes?(position) }
+      return true if index.list_of_tail_positions.any? { |position| list_of_changed.includes?(position) }
+      return false unless index.needs_evaluation?
+      positions = index_dependencies[index] ||= begin
+        rule = table.list_of_indexes.find(&.layout.same?(index)) ||
+               raise Error.new("index #{index.entry.object_name} is not an index of #{table.name}")
+        columns = Set(Int32).new
+        rule.list_of_key_expressions.each do |expression|
+          columns.concat(index_compiler.columns_read_by(table.table_info, expression))
+        end
+        if predicate = rule.where
+          columns.concat(index_compiler.columns_read_by(table.table_info, predicate))
+        end
+        columns
+      end
+      list_of_changed.any? { |position| positions.includes?(position) }
     end
 
     # Whether the UPDATE keeps the row's key: a rowid table's SET list
@@ -623,11 +640,26 @@ module Grant::SQLiteEngine::Query
       !(value.is_a?(Float64) && other.is_a?(Float64) && value.unsafe_as(UInt64) != other.unsafe_as(UInt64))
     end
 
+    # The primary key occupies its own slot in pIndex. A partial index
+    # that skips this row consumes no slot in the actual write sequence.
+    private def primary_slot(table : WriteTable, list_of_entries : Array({IndexLayout, Array(Value)})) : UInt32
+      return 0_u32 unless table.without_rowid?
+      position = table.primary_key_position
+      return position.to_u32 if table.list_of_indexes.size == list_of_entries.size
+      slot = 0_u32
+      table.list_of_indexes.each_with_index do |rule, ordinal|
+        break if ordinal == position || slot == list_of_entries.size
+        slot += 1 if list_of_entries[slot][0].same?(rule.layout)
+      end
+      slot
+    end
+
     # `index_entries`, built in *entry_list*: its arrays from the row before
     # are refilled, so a row written at once allocates no entries.
     def index_entries_into(entry_list : IndexEntryList, table : WriteTable, row : Array(Value), rowid : Int64?) : Array({IndexLayout, Array(Value)})
       entry_list.start
-      table.list_of_index_layouts.each do |index|
+      table.list_of_indexes.each do |rule|
+        index = rule.layout
         next unless index_includes?(table, index, row, rowid)
         entry_list.add(index, index_entry(table, index, row, rowid, entry_list.spare_key))
       end
@@ -636,7 +668,8 @@ module Grant::SQLiteEngine::Query
 
     # Each index of *table* that holds the row, with the row's entry.
     def index_entries(table : WriteTable, row : Array(Value), rowid : Int64?) : Array({IndexLayout, Array(Value)})
-      table.list_of_index_layouts.compact_map do |index|
+      table.list_of_indexes.compact_map do |rule|
+        index = rule.layout
         next unless index_includes?(table, index, row, rowid)
         {index, index_entry(table, index, row, rowid)}
       end
@@ -797,7 +830,7 @@ module Grant::SQLiteEngine::Query
         new_entries = index_entries(table, new_row, rowid)
         table.database.remove_row(table.layout, old_rowid, stored_row, index_entries(table, stored_row, old_rowid))
       else
-        removed, added = moved_index_entries(table, stored_row, new_row, rowid, list_of_changed)
+        removed, added = moved_index_entries(table, stored_row, new_row, rowid, changes.list_of_changed)
         table.database.remove_index_entries(table.layout, removed)
       end
       if checked
@@ -805,9 +838,10 @@ module Grant::SQLiteEngine::Query
         parent_added(table, rowid, new_row, changes.list_of_changed, updating: true)
       end
       if new_entries
-        table.database.write_row(table.layout, rowid, new_row, new_entries)
+        table.database.write_row(table.layout, rowid, new_row, new_entries, primary_slot: primary_slot(table, new_entries))
       else
-        table.database.overwrite_row(table.layout, rowid, stored_row, new_row, added || NO_INDEX_ENTRIES)
+        entries = added || NO_INDEX_ENTRIES
+        table.database.overwrite_row(table.layout, rowid, new_row, entries, primary_slot: primary_slot(table, entries))
       end
       parent_actions(table, original_old_row, new_row, changes.list_of_changed) if checked
     end
@@ -877,21 +911,22 @@ module Grant::SQLiteEngine::Query
     # --- Foreign keys -------------------------------------------------------
 
     private def count_violation(rule : ForeignKeyRule, amount : Int64) : Nil
-      if rule.deferred? || @session.defer_foreign_keys?
-        @session.deferred_violations += amount
+      counted = @session.deferred_violations
+      if rule.deferred?
+        @session.deferred_violations = counted.copy_with(of_deferred_keys: counted.of_deferred_keys + amount)
+      elsif @session.defer_foreign_keys?
+        @session.deferred_violations = counted.copy_with(of_immediate_keys: counted.of_immediate_keys + amount)
       else
         @immediate_violations += amount
       end
     end
 
     # OP_FkIfZero: fkLookupParent and fkScanChildren skip a decrement while
-    # the counter it would lower is zero.
+    # the counter it would lower is zero. A deferred key looks at both of the
+    # transaction's counts, an immediate one at the statement's and its own.
     private def no_violations_counted?(rule : ForeignKeyRule) : Bool
-      if rule.deferred? || @session.defer_foreign_keys?
-        @session.deferred_violations == 0
-      else
-        @immediate_violations == 0
-      end
+      return @session.deferred_violations.nothing_counted? if rule.deferred?
+      @immediate_violations == 0 && @session.deferred_violations.of_immediate_keys == 0
     end
 
     # fkChildIsModified / fkParentIsModified for an UPDATE.
@@ -987,9 +1022,11 @@ module Grant::SQLiteEngine::Query
       action != "NO ACTION" && !(action == "RESTRICT" && @session.defer_foreign_keys?)
     end
 
-    # The same foreign key, read from two copies of its table's rules.
+    # The same foreign key, read from two copies of its table's rules. Two
+    # keys on the same columns are told apart by their place in the table.
     def self.same_rule?(rule : ForeignKeyRule, other : ForeignKeyRule) : Bool
-      rule.child_table.compare(other.child_table, case_insensitive: true) == 0 &&
+      rule.ordinal == other.ordinal &&
+        rule.child_table.compare(other.child_table, case_insensitive: true) == 0 &&
         rule.parent_table.compare(other.parent_table, case_insensitive: true) == 0 &&
         rule.list_of_child_positions == other.list_of_child_positions
     end

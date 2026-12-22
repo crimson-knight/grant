@@ -285,6 +285,7 @@ module Grant::SQLite3
         session.database.pager.start_busy_handler
         if !@reading && @query.reads_database?
           session.begin_statement_read
+          session.add_open_read(@query)
           @reading = true
         end
         @last_code = @query.step_on_started_busy_handler ? Engine::ROW_CODE : Engine::DONE_CODE
@@ -302,6 +303,7 @@ module Grant::SQLite3
       private def finish_reading : Nil
         return unless @reading
         @reading = false
+        @database.session.forget_open_read(@query)
         @database.session.end_statement_read
       end
 

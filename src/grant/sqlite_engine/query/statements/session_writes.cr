@@ -1,16 +1,35 @@
 module Grant::SQLiteEngine::Query
   # A SAVEPOINT on the session's stack: its name, the pager's savepoint
   # depth for it, and the deferred foreign key count when it opened.
-  record SavepointMark, savepoint_name : String, depth : Int32, deferred_violations : Int64
+  record SavepointMark, savepoint_name : String, depth : Int32, deferred_violations : DeferredViolations
+
+  # The foreign key violations an open transaction carries to its COMMIT, net
+  # of the ones it resolved: *of_deferred_keys* is C's nDeferredCons and
+  # *of_immediate_keys*, which PRAGMA defer_foreign_keys put off, its
+  # nDeferredImmCons. A row that ends more violations than were counted
+  # leaves a count below zero.
+  record DeferredViolations, of_deferred_keys : Int64 = 0_i64, of_immediate_keys : Int64 = 0_i64
+
+  struct DeferredViolations
+    # sqlite3VdbeCheckFkDeferred: whether a COMMIT is refused, for a sum
+    # below zero as for one above it.
+    def refuse_commit? : Bool
+      @of_deferred_keys + @of_immediate_keys != 0
+    end
+
+    # OP_FkIfZero for a deferred key: whether neither count holds anything.
+    def nothing_counted? : Bool
+      @of_deferred_keys == 0 && @of_immediate_keys == 0
+    end
+  end
 
   class Session
     # PRAGMA foreign_keys (off by default, as C's default build).
     property? foreign_keys = false
     # PRAGMA defer_foreign_keys: immediate constraints count as deferred.
     property? defer_foreign_keys = false
-    # Deferred FOREIGN KEY violations of the open transaction
-    # (db->nDeferredCons), checked at COMMIT.
-    property deferred_violations = 0_i64
+    # The open transaction's deferred FOREIGN KEY violations, checked at COMMIT.
+    property deferred_violations = DeferredViolations.new
     # PRAGMA busy_timeout, in milliseconds.
     property busy_timeout = 0
     # The values the PRAGMAs the engine accepts without acting on report.
@@ -187,6 +206,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def rollback_to_savepoint_everywhere(depth : Int32) : Nil
+      save_positions_of_open_reads
       @database.pager.rollback_to_savepoint(depth)
       each_secondary_in_write do |database|
         marks = @secondary_marks[database]?
@@ -215,6 +235,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def rollback_everywhere : Nil
+      save_positions_of_open_reads
       @database.pager.rollback
       each_secondary_in_write(&.pager.rollback)
       @secondary_marks.clear
@@ -308,6 +329,47 @@ module Grant::SQLiteEngine::Query
     # connection's own read transactions in C's terms.
     @open_statement_reads = 0
 
+    # The queries among them, whose cursors a write by another statement
+    # must leave able to go on (BtShared.pCursor).
+    @list_of_open_reads = [] of PreparedQuery
+
+    # *query* reads from its first step until `forget_open_read`.
+    def add_open_read(query : PreparedQuery) : Nil
+      @list_of_open_reads << query
+    end
+
+    def forget_open_read(query : PreparedQuery) : Nil
+      position = @list_of_open_reads.rindex(&.same?(query))
+      @list_of_open_reads.delete_at(position) if position
+    end
+
+    private def save_positions_of_open_reads : Nil
+      @list_of_open_reads.each(&.save_position)
+    end
+
+    # After a rollback of the open transaction or to one of its savepoints:
+    # the queries fail when a statement of the transaction wrote a schema
+    # cookie, undone or not.
+    private def abort_open_reads_after_schema_change : Nil
+      changed = @database.schema_cookie_written?
+      each_secondary_database { |database| changed ||= database.schema_cookie_written? }
+      @list_of_open_reads.each(&.abort_position) if changed
+    end
+
+    private def forget_schema_cookie_writes : Nil
+      @database.schema_cookie_written = false
+      each_secondary_database { |database| database.schema_cookie_written = false }
+    end
+
+    # OP_Destroy: a b-tree goes only while no other statement reads.
+    # *cookie_written_in* is the database whose schema cookie C's program
+    # wrote before it came to the b-tree.
+    def check_no_other_statement_reads(cookie_written_in : Database?) : Nil
+      return unless @open_statement_reads > 1
+      cookie_written_in.schema_cookie_written = true if cookie_written_in
+      raise SQLError.new("database table is locked", SQLError::LOCKED)
+    end
+
     @seen_generation = 0
     @holds_transaction_read_lock = false
 
@@ -360,13 +422,14 @@ module Grant::SQLiteEngine::Query
       begin_write_transaction(exclusive) if immediate
       @in_transaction = true
       @opened_by_savepoint = false
-      @deferred_violations = 0_i64
+      forget_schema_cookie_writes
+      @deferred_violations = DeferredViolations.new
     end
 
     # COMMIT / END: deferred foreign keys must hold.
     def commit_transaction : Nil
       raise SQLError.new("cannot commit - no transaction is active") unless @in_transaction
-      if @deferred_violations > 0
+      if @deferred_violations.refuse_commit?
         raise ConstraintError.new("FOREIGN KEY constraint failed")
       end
       commit_everywhere if @database.pager.in_write_transaction?
@@ -382,6 +445,7 @@ module Grant::SQLiteEngine::Query
       list_of_pagers = [@database.pager] + list_of_secondary_databases.map(&.pager)
       list_of_generations = list_of_pagers.map(&.generation)
       rollback_everywhere
+      abort_open_reads_after_schema_change
       end_transaction
       reset_schema unless list_of_pagers.map(&.generation) == list_of_generations
     end
@@ -395,7 +459,7 @@ module Grant::SQLiteEngine::Query
       @transaction_snapshot_pinned = false
       @opened_by_savepoint = false
       @list_of_savepoints.clear
-      @deferred_violations = 0_i64
+      @deferred_violations = DeferredViolations.new
       if @holds_transaction_read_lock
         @holds_transaction_read_lock = false
         @database.pager.release_read_lock
@@ -437,6 +501,7 @@ module Grant::SQLiteEngine::Query
       position = savepoint_position(name)
       mark = @list_of_savepoints[position]
       rollback_to_savepoint_everywhere(mark.depth) if mark.depth >= 0
+      abort_open_reads_after_schema_change
       @list_of_savepoints.truncate(0, position + 1)
       @deferred_violations = mark.deferred_violations
       reset_schema
@@ -455,6 +520,7 @@ module Grant::SQLiteEngine::Query
       finish_pending_commit
       autocommit = !@in_transaction
       begin_write_transaction
+      save_positions_of_open_reads
       pager = @database.pager
       depth = open_savepoint_everywhere
       # OP_Transaction opens a statement journal only inside a transaction
@@ -472,13 +538,14 @@ module Grant::SQLiteEngine::Query
         hold = autocommit && returning && run.changes > 0
         # sqlite3VdbeCheckFkImmediate refuses any count but 0. An UPDATE that
         # keeps the parent key can take off more children than it added.
-        if run.immediate_violations != 0 || (autocommit && !hold && @deferred_violations > 0)
+        if run.immediate_violations != 0 || (autocommit && !hold && @deferred_violations.refuse_commit?)
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
       rescue error : ConstraintError
-        # sqlite3VdbeCheckFk at OP_Halt: a FAIL that leaves immediate
-        # foreign key violations becomes an ABORT of them.
-        if error.action.fail? && run.immediate_violations != 0
+        # sqlite3VdbeHalt: a FAIL that leaves immediate foreign key
+        # violations, or deferred ones where it would commit, becomes an
+        # ABORT of them.
+        if error.action.fail? && (run.immediate_violations != 0 || (autocommit && @deferred_violations.refuse_commit?))
           error = ConstraintError.new("FOREIGN KEY constraint failed")
         end
         if error.action.fail?
@@ -487,6 +554,7 @@ module Grant::SQLiteEngine::Query
           record_changes(run.changes) if counts_changes
         elsif error.action.rollback?
           rollback_everywhere
+          abort_open_reads_after_schema_change unless autocommit
           end_transaction
           reset_schema
           record_changes(0_i64) if counts_changes
@@ -502,6 +570,7 @@ module Grant::SQLiteEngine::Query
           undo_statement(depth, autocommit, saved_deferred)
         else
           rollback_everywhere
+          abort_open_reads_after_schema_change unless autocommit
           end_transaction
           reset_schema
         end
@@ -554,10 +623,13 @@ module Grant::SQLiteEngine::Query
     def finish_pending_commit : Nil
       return unless @pending_commit
       @pending_commit = false
-      if @deferred_violations > 0
+      if @deferred_violations.refuse_commit?
         rollback_everywhere
-        @deferred_violations = 0_i64
+        @deferred_violations = DeferredViolations.new
         reset_schema
+        # sqlite3VdbeHalt clears nChange, so the undone rows count for nothing.
+        @total_changes -= @changes
+        @changes = 0_i64
         raise ConstraintError.new("FOREIGN KEY constraint failed")
       end
       commit_statement_transaction
@@ -568,7 +640,7 @@ module Grant::SQLiteEngine::Query
     # may have used already (vdbeCommit's sqlite3PagerExclusiveLock); a
     # commit still refused rolls back.
     private def commit_statement_transaction : Nil
-      @deferred_violations = 0_i64
+      @deferred_violations = DeferredViolations.new
       @defer_foreign_keys = false
       begin
         wait_while_busy(handler: @database.pager.busy_handler) { @database.pager.commit }
@@ -580,11 +652,11 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def undo_statement(depth : Int32, autocommit : Bool, saved_deferred : Int64) : Nil
+    private def undo_statement(depth : Int32, autocommit : Bool, saved_deferred : DeferredViolations) : Nil
       pager = @database.pager
       if autocommit
         rollback_everywhere
-        @deferred_violations = 0_i64
+        @deferred_violations = DeferredViolations.new
         @defer_foreign_keys = false
       elsif pager.in_write_transaction?
         rollback_to_savepoint_everywhere(depth)

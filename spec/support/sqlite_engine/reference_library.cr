@@ -16,7 +16,8 @@ module SQLiteEngineReferenceLibrary
   VERSION_NUMBER = 3_051_000
   SOURCE_ID      = "2025-11-04 19:38:17 fb2c931ae597f8d00a37574ff67aeed3eced4e5547f9120744ae4bfa8e74527b"
 
-  @[Link("sqlite3")]
+  # Grant::LibSQLite3 above already links the reference library. The
+  # source-ID check and the database driver must use that same link.
   lib LibReference
     fun sourceid = sqlite3_sourceid : UInt8*
     fun compileoption_used = sqlite3_compileoption_used(name : UInt8*) : Int32

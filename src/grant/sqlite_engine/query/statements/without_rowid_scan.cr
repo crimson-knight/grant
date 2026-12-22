@@ -76,12 +76,18 @@ module Grant::SQLiteEngine::Query
     # or NULL test on the first key column of some index.
     private def self.has_search_term?(where : SQL::Expression, info : TableInfo) : Bool
       leading = info.list_of_indexes.compact_map(&.list_of_key_positions.first?).to_set
+      # A WITHOUT ROWID table is its primary index. It is absent from
+      # the schema's secondary indexes, but a range on its leading
+      # column still takes precedence over a covering full scan.
+      if primary = info.definition.list_of_primary_key_columns.first?
+        if position = info.column_index(primary)
+          leading << position
+        end
+      end
       conjuncts(where).any? do |term|
         column = case term
                  when SQL::BinaryOperation
-                   operator = term.operator
-                   next false unless operator.equal? || operator.double_equal? || operator.less? || operator.less_or_equal? ||
-                                     operator.greater? || operator.greater_or_equal? || operator.is?
+                   next false unless search_comparison?(term)
                    column_position(term.left, info) || column_position(term.right, info)
                  when SQL::InList, SQL::Between
                    term.negated ? nil : column_position(term.operand, info)
@@ -90,6 +96,12 @@ module Grant::SQLiteEngine::Query
                  end
         !column.nil? && leading.includes?(column)
       end
+    end
+
+    private def self.search_comparison?(term : SQL::BinaryOperation) : Bool
+      operator = term.operator
+      operator.equal? || operator.double_equal? || operator.less? || operator.less_or_equal? ||
+        operator.greater? || operator.greater_or_equal? || operator.is?
     end
 
     private def self.conjuncts(expression : SQL::Expression, into = [] of SQL::Expression) : Array(SQL::Expression)

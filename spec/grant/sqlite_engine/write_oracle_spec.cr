@@ -1,4 +1,5 @@
 require "spec"
+require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/write_oracle"
 
 # The comparison of two database files that the write differential specs end
@@ -16,6 +17,17 @@ module WriteOracleSpecFixture
     end
   end
 
+  # Runs the block with a dump limited to *row_limit* rows a query.
+  def self.with_row_limit(row_limit : UInt32, &)
+    previous = SQLiteWriteOracle::Pair.dump_row_limit
+    SQLiteWriteOracle::Pair.dump_row_limit = row_limit
+    begin
+      yield
+    ensure
+      SQLiteWriteOracle::Pair.dump_row_limit = previous
+    end
+  end
+
   def self.with_pair(&)
     directory = File.tempname("grant-write-oracle-spec")
     pair = SQLiteWriteOracle::Pair.new(directory)
@@ -30,6 +42,16 @@ end
 
 describe SQLiteWriteOracle::Pair do
   describe "#file_difference" do
+    it "is nil when both files hold the same rows" do
+      WriteOracleSpecFixture.file_difference([
+        "CREATE TABLE empty (a)",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY AUTOINCREMENT, a, b)",
+        "INSERT INTO p (a, b) VALUES (1, 'x'), (2.5, x'00'), (NULL, '')",
+        "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+        "INSERT INTO w VALUES ('a', 1), ('b', 2)",
+      ]).should be_nil
+    end
+
     it "names the first row whose value differs" do
       difference = WriteOracleSpecFixture.file_difference(
         ["CREATE TABLE p (a, b)", "INSERT INTO p VALUES (1, 'same')"],
@@ -54,26 +76,12 @@ describe SQLiteWriteOracle::Pair do
       difference.should_not be_nil
     end
 
-    context "at the boundary: one row differs in its rowid alone" do
-      it "reports equal values under different rowids" do
-        difference = WriteOracleSpecFixture.file_difference(
-          ["CREATE TABLE p (a)"],
-          c_only: ["INSERT INTO p (rowid, a) VALUES (1, 'x')"],
-          engine_only: ["INSERT INTO p (rowid, a) VALUES (2, 'x')"])
-        difference.should_not be_nil
-      end
-    end
-
-    context "just past the boundary: no row differs" do
-      it "is nil when both files hold the same rows" do
-        WriteOracleSpecFixture.file_difference([
-          "CREATE TABLE empty (a)",
-          "CREATE TABLE p (id INTEGER PRIMARY KEY AUTOINCREMENT, a, b)",
-          "INSERT INTO p (a, b) VALUES (1, 'x'), (2.5, x'00'), (NULL, '')",
-          "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID",
-          "INSERT INTO w VALUES ('a', 1), ('b', 2)",
-        ]).should be_nil
-      end
+    it "reports equal values under different rowids" do
+      difference = WriteOracleSpecFixture.file_difference(
+        ["CREATE TABLE p (a)"],
+        c_only: ["INSERT INTO p (rowid, a) VALUES (1, 'x')"],
+        engine_only: ["INSERT INTO p (rowid, a) VALUES (2, 'x')"])
+      difference.should_not be_nil
     end
 
     it "reads a WITHOUT ROWID table with a composite key" do
@@ -108,15 +116,84 @@ describe SQLiteWriteOracle::Pair do
       difference.should_not(be_nil).should contain("engine side")
     end
 
-    it "reports a table neither file lets C read" do
-      WriteOracleSpecFixture.with_pair do |pair|
-        pair.c_step("CREATE TABLE p (a)")
-        pair.c_step("PRAGMA writable_schema = ON")
-        insert = pair.c_step("INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) " \
-                             "VALUES ('table', 'v', 'v', 0, 'CREATE VIRTUAL TABLE v USING no_such_module(x)')")
-        insert.outcome.error.should be_nil
-        pair.copy_c_file_to_engine
-        pair.file_difference.should_not(be_nil).should contain(%(main."v"))
+    it "compares the rowids of a table with a column named rowid" do
+      difference = WriteOracleSpecFixture.file_difference(
+        ["CREATE TABLE p (RowID TEXT)"],
+        c_only: ["INSERT INTO p (_rowid_, rowid) VALUES (1, 'x')"],
+        engine_only: ["INSERT INTO p (_rowid_, rowid) VALUES (2, 'x')"])
+      difference.should_not(be_nil).should contain("C p i:1|")
+    end
+
+    it "compares the rowids of a table with columns named rowid and _rowid_" do
+      difference = WriteOracleSpecFixture.file_difference(
+        ["CREATE TABLE p (rowid TEXT, _rowid_ TEXT)"],
+        c_only: ["INSERT INTO p (oid, rowid) VALUES (1, 'x')"],
+        engine_only: ["INSERT INTO p (oid, rowid) VALUES (2, 'x')"])
+      difference.should_not(be_nil).should contain("C p i:1|")
+    end
+
+    it "reports a table whose columns hide every name of the rowid" do
+      difference = WriteOracleSpecFixture.file_difference(["CREATE TABLE p (rowid TEXT, _rowid_ TEXT, oid TEXT)"])
+      difference.should_not(be_nil).should contain(%(main."p": columns named rowid, _rowid_, oid hide its rowid))
+    end
+
+    # macOS's own SQLite refuses every write to sqlite_master, which this
+    # example needs to make a table C cannot read.
+    if SQLiteEngineReferenceLibrary.apple_build?
+      pending "reports a table neither file lets C read (macOS's own SQLite refuses the write to sqlite_master that sets it up)"
+    else
+      it "reports a table neither file lets C read" do
+        WriteOracleSpecFixture.with_pair do |pair|
+          pair.c_step("CREATE TABLE p (a)")
+          pair.c_step("PRAGMA writable_schema = ON")
+          insert = pair.c_step("INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) " \
+                               "VALUES ('table', 'v', 'v', 0, 'CREATE VIRTUAL TABLE v USING no_such_module(x)')")
+          insert.outcome.error.should be_nil
+          pair.copy_c_file_to_engine
+          pair.file_difference.should_not(be_nil).should contain(%(main."v"))
+        end
+      end
+    end
+
+    context "at the boundary: a table that holds exactly the row limit" do
+      it "is nil when the rows are equal" do
+        WriteOracleSpecFixture.with_row_limit(3_u32) do
+          WriteOracleSpecFixture.file_difference(
+            ["CREATE TABLE p (a)", "INSERT INTO p VALUES (1), (2), (3)"]).should be_nil
+        end
+      end
+
+      it "reports a difference in the last row" do
+        WriteOracleSpecFixture.with_row_limit(3_u32) do
+          difference = WriteOracleSpecFixture.file_difference(
+            ["CREATE TABLE p (a)", "INSERT INTO p VALUES (1), (2)"],
+            c_only: ["INSERT INTO p VALUES ('c side')"],
+            engine_only: ["INSERT INTO p VALUES ('engine side')"])
+          difference.should_not(be_nil).should contain("engine side")
+        end
+      end
+    end
+
+    context "just past the boundary: a table with one row more than the limit" do
+      it "reports the table and the limit when the rows are equal" do
+        WriteOracleSpecFixture.with_row_limit(3_u32) do
+          difference = WriteOracleSpecFixture.file_difference(
+            ["CREATE TABLE p (a)", "INSERT INTO p VALUES (1), (2), (3), (4)"])
+          difference = difference.should_not be_nil
+          difference.should contain(%(main."p"))
+          difference.should contain("more than 3 rows")
+        end
+      end
+
+      it "reports the extra row's table when only C's file is past the limit" do
+        WriteOracleSpecFixture.with_row_limit(3_u32) do
+          difference = WriteOracleSpecFixture.file_difference(
+            ["CREATE TABLE p (a)", "INSERT INTO p VALUES (1), (2), (3)"],
+            c_only: ["INSERT INTO p VALUES (4)"])
+          difference = difference.should_not be_nil
+          difference.should contain("dump of C's file")
+          difference.should contain("more than 3 rows")
+        end
       end
     end
   end

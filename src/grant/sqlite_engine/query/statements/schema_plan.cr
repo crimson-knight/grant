@@ -365,6 +365,11 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("table #{entry.object_name} may not be dropped")
         end
         drop_table_rows(entry.object_name, run)
+        # C drops each trigger, which writes the cookie, before the b-trees.
+        has_a_trigger = database.schema.list_of_entries.any? do |other|
+          other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
+        end
+        @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
         database.drop(entry.object_name)
         drop_temp_triggers_of(entry.object_name)
       when .view?
@@ -375,17 +380,14 @@ module Grant::SQLiteEngine::Query
           return if statement.if_exists
           raise SQLError.new("no such view: #{name}")
         end
-        view_name = entry.object_name
-        database.delete_schema_rows do |record|
-          (record[0]? == "view" && record[1]? == view_name) ||
-            (record[0]? == "trigger" && record[2]?.as?(String).try(&.compare(view_name, case_insensitive: true)) == 0)
-        end
-        drop_temp_triggers_of(view_name)
+        database.drop(entry.object_name)
+        drop_temp_triggers_of(entry.object_name)
       when .index?
         unless entry && entry.index?
           return if statement.if_exists
           raise SQLError.new("no such index: #{name}")
         end
+        @session.check_no_other_statement_reads(cookie_written_in: database)
         database.drop(entry.object_name)
       end
     end
@@ -410,7 +412,7 @@ module Grant::SQLiteEngine::Query
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
-      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations == 0
+      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.nothing_counted?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
@@ -420,7 +422,7 @@ module Grant::SQLiteEngine::Query
         run.triggers_disabled = false
       end
       unless @session.defer_foreign_keys?
-        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations > 0
+        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations != 0
       end
     end
   end
