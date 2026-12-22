@@ -10,6 +10,11 @@
   aggregate over the row in a RETURNING subquery now counts the subquery's
   rows.
 
+- #425: Grant's SQLite engine no longer computes what an EXISTS selects or
+  orders by, as in C SQLite 3.51.0; the names there are still checked. An
+  aggregate over an outer row, an overflow or an unknown collation there no
+  longer fails the statement.
+
 - #412: Grant's SQLite engine now refuses a column of the outer query in a
   subquery's ORDER BY, GROUP BY, LIMIT or OFFSET with "no such column", as C
   SQLite 3.51.0 does. Such SQL never worked on the C library driver.

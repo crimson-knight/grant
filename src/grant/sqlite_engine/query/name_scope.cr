@@ -128,6 +128,11 @@ module Grant::SQLiteEngine::Query
     # True while a term of ORDER BY, GROUP BY or LIMIT is resolved: such a
     # term reads no enclosing query (resolveSelectStep clears pNext).
     property? hides_outer_names = false
+    # True while the terms of GROUP BY are resolved.
+    property? resolves_group_by = false
+    # False in a SELECT of an EXISTS whose rows only count: C resolves its
+    # result columns, DISTINCT and ORDER BY but codes none of them.
+    property? codes_result = true
     # Set when an expression of this query (or a query inside it) refers to
     # a row of an enclosing query.
     property? correlated = false
@@ -158,5 +163,8 @@ module Grant::SQLiteEngine::Query
   # The aggregate calls of one SELECT core.
   class AggregateCollector
     getter list_of_calls = [] of AggregateCall
+    # Errors of generating code for the arguments of these calls, kept
+    # where the result columns are not coded; nil for none.
+    property list_of_codegen_errors : Array(String)? = nil
   end
 end

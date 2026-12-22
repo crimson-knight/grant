@@ -91,7 +91,8 @@ module Grant::SQLiteEngine::Query
     property returning_table : TableInfo? = nil
     @returning_slot : Int32? = nil
 
-    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext) : QueryPlan
+    # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through RETURNING
+    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, exists : Bool = false) : QueryPlan
       plan = super
       slot = @returning_slot
       table = @returning_table
