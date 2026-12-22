@@ -29,7 +29,7 @@ on:
         type: string
         default: "2000"
       parallel_jobs:
-        description: Number of jobs the workloads are split over (6 run at once)
+        description: Number of jobs the workloads are split over (4 run at once)
         type: string
         default: "1"
 
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       # Pull request checks share the account's runners and go first.
-      max-parallel: 6
+      max-parallel: 4
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
       - name: Get the programs

@@ -13,27 +13,24 @@ add() { rows+=("{\"kind\":\"$1\",\"seed\":\"$2\",\"count\":\"$3\"}"); }
 
 case $KIND in
   all)
+    add deferred 4720000 10000
+    add selfrefs 4710000 10000
+    add actions 4730000 10000
+    add focused 30000 2000
+    add focused 50000 2000
+    add orphans 4750000 5000
+    add rebuild 4760000 5000
+    add differences 4740000 5000
     add cascades 110000 2000
     add cascades 130000 2000
     add mixed 20261221 2000
     add mixed 352202612 2000
     add mixed 352390 3000
-    add focused 30000 2000
-    add focused 50000 2000
     add upserts 70000 2000
     add upserts 90000 2000
     add cascades 130900 1
-    add selfrefs 4710000 10000
-    add deferred 4720000 10000
-    add actions 4730000 10000
-    add differences 4740000 5000
-    add orphans 4750000 5000
-    add rebuild 4760000 5000
-    # The scripts of KeyForms without an old orphan; 131544 in all.
-    add forms 0 10962
-    add forms 10962 10962
-    add forms 21924 10962
-    add forms 32886 10962
+    # The scripts of KeyForms are a set of their own: forms, first seed 0,
+    # 43848 workloads.
     ;;
   cascades | mixed | focused | upserts | selfrefs | deferred | actions | differences | orphans | rebuild | forms)
     [[ $FIRST_SEED == 0 ]] || number "the first seed" "$FIRST_SEED"
