@@ -287,7 +287,7 @@ end
       if FailingSync.writes == FailingSync.last_write
         FailingSync.swapped = {descriptor, LibReferenceFiles.dup(descriptor)}
         ends = uninitialized StaticArray(Int32, 2)
-        LibC.pipe(ends.to_unsafe)
+        LibC.pipe(ends)
         LibC.dup2(ends[1], descriptor)
         ends.each { |pipe_end| LibC.close(pipe_end) }
       end

@@ -193,6 +193,11 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
         list_of_files.call(["CREATE TEMP TRIGGER far AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.id); END"], "INSERT INTO t VALUES (1, 2)").should eq(["main", "aux"])
       end
     end
+    context "just past the boundary: a table that is not there" do
+      it "names no file, as the statement does not compile" do
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such table: nosuch") { list_of_files.call([] of String, "INSERT INTO nosuch VALUES (1)") }
+      end
+    end
     across = "CREATE TEMP TRIGGER across AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.id); END"
     {
       "INSERT INTO t VALUES (1, 2)" => ["main", "aux"], "UPDATE t SET q = 1" => ["main"], "DELETE FROM t" => ["main"], "INSERT INTO u VALUES (1)" => ["main"],
@@ -212,6 +217,60 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       more = ["CREATE TEMP TRIGGER moved AFTER UPDATE OF q ON main.t BEGIN INSERT INTO log VALUES (new.id); END"]
       list_of_files.call(more, "UPDATE t SET q = 1").should eq(["main", "aux"])
       list_of_files.call(more, "UPDATE t SET id = 1").should eq(["main"])
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Session do
+  describe "#end_statement_read" do
+    with_session = ->(block : Proc(Grant::SQLiteEngine::Query::Session, Grant::SQLiteEngine::Query::PreparedQuery, Nil)) do
+      path = File.join(Dir.tempdir, "grant-statement-read-#{Random::Secure.hex(6)}.db")
+      _, maker = Grant::SQLite3::Engine::GrantEngine.new.open(path)
+      ["PRAGMA journal_mode = WAL", "CREATE TABLE t(q)", "INSERT INTO t VALUES (1)"].each { |sql| TwoFileScenarios.run(maker, sql).should start_with("101") }
+      maker.close
+      # A new connection has no page of t in its cache.
+      _, database = Grant::SQLite3::Engine::GrantEngine.new.open(path)
+      begin
+        raise "expected Grant's engine" unless database.is_a?(Grant::SQLite3::Engine::GrantEngine::Database)
+        session = database.session
+        query = session.database.pager.with_read_lock { session.prepare("SELECT * FROM t").as(Grant::SQLiteEngine::Query::PreparedQuery) }
+        block.call(session, query)
+      ensure
+        database.close
+        {"", "-wal", "-shm"}.each { |suffix| File.delete?(path + suffix) }
+      end
+    end
+
+    it "gives back the lock of the statement that ends" do
+      with_session.call(->(session : Grant::SQLiteEngine::Query::Session, query : Grant::SQLiteEngine::Query::PreparedQuery) do
+        session.begin_statement_read(query)
+        session.database.pager.reading?.should be_true
+        session.end_statement_read(query)
+        session.database.pager.reading?.should be_false
+      end)
+    end
+
+    context "at the boundary: another statement still reads" do
+      it "keeps the lock until the last one ends" do
+        with_session.call(->(session : Grant::SQLiteEngine::Query::Session, query : Grant::SQLiteEngine::Query::PreparedQuery) do
+          other = session.prepare("SELECT q FROM t")
+          {query, other}.each { |reader| session.begin_statement_read(reader) }
+          session.end_statement_read(query)
+          session.database.pager.reading?.should be_true
+          session.end_statement_read(other)
+          session.database.pager.reading?.should be_false
+        end)
+      end
+    end
+
+    context "just past the boundary: a page read after the end" do
+      it "is refused in WAL mode" do
+        with_session.call(->(session : Grant::SQLiteEngine::Query::Session, query : Grant::SQLiteEngine::Query::PreparedQuery) do
+          session.begin_statement_read(query)
+          session.end_statement_read(query)
+          expect_raises(Grant::SQLiteEngine::Error, "read in WAL mode outside a read") { session.database.pager.read_page(2_u32) }
+        end)
+      end
     end
   end
 end

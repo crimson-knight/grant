@@ -1070,6 +1070,7 @@ module Grant::SQLiteEngine
       leave_to_hot_journal
     end
 
+    # collar: none, only #rollback calls it; commit_fault_spec.cr covers it through SQL
     private def leave_to_hot_journal : Nil
       journal = @journal_writer.journal
       @journal_writer.finish
@@ -1086,6 +1087,7 @@ module Grant::SQLiteEngine
       finish_transaction(writer_file)
     end
 
+    # collar: none, only #rollback calls it; commit_fault_spec.cr covers it through SQL
     private def undo_transaction : Nil
       file = writer_file
       return unless @in_write_transaction
