@@ -75,13 +75,14 @@ module ReplaceGate
     Answer.new(names.uniq, result.difference)
   end
 
-  def self.patched_answer(program : String, seed : UInt64, kind : String) : Answer
+  # What *program*, the build against patched C, answers for *statements*.
+  def self.patched_answer(program : String, statements : Array(String)) : Answer
     output = IO::Memory.new
-    status = Process.run(program, ["answer", seed.to_s, kind], output: output, error: Process::Redirect::Inherit)
-    raise "#{program} failed on seed #{seed}" unless status.success?
+    status = Process.run(program, ["answer"], input: IO::Memory.new(statements.to_json), output: output, error: Process::Redirect::Inherit)
+    raise "#{program} failed after #{statements.last?}" unless status.success?
     Answer.from_json(output.to_s)
   rescue error : JSON::ParseException
-    raise "#{program} gave no answer on seed #{seed}: #{error.message}"
+    raise "#{program} gave no answer: #{error.message}"
   end
 
   # The fault pinned C's integrity_check finds in the file, or nil.

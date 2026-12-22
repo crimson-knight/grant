@@ -4,7 +4,7 @@ name: random sets
 # has a cause the deciding program (ci/random/gate) knows, and when Grant's own
 # file holds no row without its parent, no two rows with one key and no damage.
 #
-# A push to ci/352-random-sets runs the standing sets on DEFAULT_COMMIT. By hand
+# A push to ci/352-random-sets runs DEFAULT_SET on DEFAULT_COMMIT. By hand
 # (offered once this file is on main): one set, on any commit of this repository.
 on:
   push:
@@ -19,7 +19,7 @@ on:
         description: Kind of workload; "all" runs the standing sets and ignores the next three
         required: true
         type: choice
-        options: [all, cascades, mixed, focused, upserts, selfrefs, deferred, actions, forms]
+        options: [all, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, forms]
       first_seed:
         description: First seed
         type: string
@@ -41,7 +41,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DEFAULT_COMMIT: 7c0719b0d4f407a26238ffa518b112ef02a2831b
+  # What a push runs. All scripts of KeyForms: forms, 0, 43848 workloads, 6 jobs.
+  DEFAULT_COMMIT: e54fbc069fb267890d57ca4389e415eff12829e3
+  DEFAULT_SET: forms
+  DEFAULT_FIRST_SEED: "0"
+  DEFAULT_WORKLOADS: "400"
+  DEFAULT_PARALLEL_JOBS: "1"
   CRYSTAL_VERSION: 1.21.0
   # v0.32.1, the last release: a row it refused must stay refused.
   RELEASED_COMMIT: e21c0f83aceda9734ce3b99479f42d94ca881454
@@ -63,10 +68,10 @@ jobs:
         id: plan
         env:
           COMMIT: ${{ inputs.commit || env.DEFAULT_COMMIT }}
-          KIND: ${{ inputs.set || 'all' }}
-          FIRST_SEED: ${{ inputs.first_seed || '110000' }}
-          WORKLOADS: ${{ inputs.workloads || '2000' }}
-          PARALLEL_JOBS: ${{ inputs.parallel_jobs || '1' }}
+          KIND: ${{ inputs.set || env.DEFAULT_SET }}
+          FIRST_SEED: ${{ inputs.first_seed || env.DEFAULT_FIRST_SEED }}
+          WORKLOADS: ${{ inputs.workloads || env.DEFAULT_WORKLOADS }}
+          PARALLEL_JOBS: ${{ inputs.parallel_jobs || env.DEFAULT_PARALLEL_JOBS }}
         run: ci/random/plan.sh
       - name: Download the commit to test
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

@@ -18,16 +18,17 @@ class SelfReferences
   # The workload of *seed* of any set: this class's own, `KeyForms`' or `ReplaceWorkload`'s.
   def self.workload(kind : String, seed : UInt64) : Array(String)
     return KeyForms.statements(seed) if kind == "forms"
-    kind.in?("selfrefs", "deferred", "actions") ? of_kind(kind, seed) : ReplaceWorkload.of_kind(kind, seed)
+    kind.in?("selfrefs", "deferred", "actions", "differences") ? of_kind(kind, seed) : ReplaceWorkload.of_kind(kind, seed)
   end
 
   # The workload of *seed*, the same on every machine.
   def self.of_kind(kind : String, seed : UInt64) : Array(String)
     workload = new(Random::PCG32.new(seed))
     case kind
-    when "deferred" then workload.deferred
-    when "actions"  then workload.actions
-    else                 workload.statements
+    when "deferred"    then workload.deferred
+    when "actions"     then workload.actions
+    when "differences" then workload.differences
+    else                    workload.statements
     end
   end
 
@@ -133,6 +134,53 @@ class SelfReferences
     list << "INSERT INTO c VALUES #{(1..4).to_a.sample(1 + @random.rand(3), @random).join(", ") { |row| "(#{row}, #{row})" }}"
     (3 + @random.rand(5)).times do
       list.concat(@random.rand(5) == 0 ? ["BEGIN", write, write, ["COMMIT", "ROLLBACK"].sample(@random)] : [write])
+    end
+    list
+  end
+
+  # What the engine does otherwise than C on purpose (#382): rows that are their
+  # own parent through a type or a collation, BEFORE triggers that move a key, and
+  # rows stored without a parent while foreign_keys was OFF.
+  def differences : Array(String)
+    @random.rand(3) == 0 ? own_parents_by_type : moved_keys
+  end
+
+  private def own_parents_by_type : Array(String)
+    types = ["", " TEXT", " TEXT COLLATE NOCASE", " INTEGER", " REAL", " BLOB"]
+    action = ["", " ON DELETE SET NULL", " ON DELETE CASCADE ON UPDATE CASCADE", " ON UPDATE SET NULL"].sample(@random)
+    without_rowid = " WITHOUT ROWID" if @random.rand(3) == 0
+    text = -> { ["5", "'5'", "5.0", "'5.0'", "'x'", "'X'", "x'35'", "6", "NULL"].sample(@random) }
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id PRIMARY KEY, a#{types.sample(@random)} UNIQUE, d#{types.sample(@random)} REFERENCES t(a)#{action}#{" DEFERRABLE INITIALLY DEFERRED" if @random.rand(4) == 0})#{without_rowid}"]
+    (3 + @random.rand(4)).times do
+      list << case @random.rand(5)
+      when 0, 1 then "INSERT INTO t(id, a, d) VALUES (#{number}, #{text.call}, #{text.call})"
+      when 2    then "INSERT OR REPLACE INTO t(id, a, d) VALUES (#{number}, #{text.call}, #{text.call})"
+      when 3    then "UPDATE t SET d = #{text.call} WHERE id = #{number}"
+      else           "UPDATE t SET a = #{text.call} WHERE id = #{number}"
+      end
+    end
+    list
+  end
+
+  private def moved_keys : Array(String)
+    on_delete, on_update = ["", " ON DELETE CASCADE", " ON DELETE SET NULL"].sample(@random), ["", " ON UPDATE CASCADE", " ON UPDATE SET NULL"].sample(@random)
+    event, time = ["UPDATE", "DELETE"].sample(@random), ["BEFORE", "BEFORE", "AFTER"].sample(@random)
+    list = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, d REFERENCES t(a)#{on_delete})",
+            "CREATE TABLE c(x REFERENCES t(a)#{on_delete}#{on_update}#{" DEFERRABLE INITIALLY DEFERRED" if @random.rand(4) == 0}, y)",
+            "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, NULL), (2, 2, 2, #{["NULL", "1", "2"].sample(@random)})",
+            "INSERT INTO c VALUES (1, 1)"]
+    list << "INSERT INTO c VALUES (#{5 + @random.rand(3)}, 2)" if @random.rand(2) == 0
+    moved = 5 + @random.rand(3)
+    list << "CREATE TRIGGER r0 #{time} #{event} ON t WHEN old.a = 1 BEGIN #{["UPDATE t SET a = #{moved} WHERE id = old.id", "UPDATE t SET a = #{moved} WHERE a = 1", "UPDATE t SET b = 9 WHERE id = old.id"].sample(@random)}; END"
+    list << "PRAGMA foreign_keys = ON"
+    (2 + @random.rand(4)).times do
+      list << case @random.rand(6)
+      when 0, 1 then "UPDATE t SET a = #{5 + @random.rand(6)} WHERE id = #{1 + @random.rand(2)}"
+      when 2    then "DELETE FROM t WHERE id = #{1 + @random.rand(2)}"
+      when 3    then "UPDATE t SET b = 3"
+      when 4    then "UPDATE OR REPLACE t SET a = 2 WHERE id = 1"
+      else           "INSERT INTO t(id, a, b, d) VALUES (#{number}, #{number}, 0, NULL) ON CONFLICT DO NOTHING"
+      end
     end
     list
   end

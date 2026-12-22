@@ -47,6 +47,26 @@ private def should_name(statements : Array(String), cause : String) : Nil
 end
 
 describe OwnResult do
+  # The two that hold for a correct engine: with foreign_keys OFF any engine
+  # writes the row.
+  written = ["PRAGMA foreign_keys = OFF", "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(x REFERENCES p(id))", "INSERT INTO c VALUES (7)"]
+
+  it "finds a row without its parent after the statement that wrote it, whatever the engine refuses" do
+    fault = OwnResult.fault(written + ["INSERT INTO p VALUES (1)"], always: true)
+    fault.try { |found| {found.statement, found.text} }.should eq({written.last, "rows without a parent: c|1|p|0"})
+    OwnResult.fault(written[0..2] + ["INSERT INTO p VALUES (7)", written.last], always: true).should be_nil
+  end
+
+  it "finds a row without its parent at the end of a workload, whatever the engine refuses" do
+    ReplaceDifferential.with_pair do |pair|
+      written.each { |sql| ReplaceDifferential.engine_step(pair, sql) }
+      reader = SQLiteQueryOracle::Connection.new(pair.engine_path)
+      OwnResult.orphan_at_the_end(reader, [] of String).try(&.text).should eq("rows without a parent: c|1|p|0")
+      OwnResult.orphan_at_the_end(reader, ["c|1|p|0"]).should be_nil
+      reader.close
+    end
+  end
+
   # The tested commit may have the fault or not; the check must say what
   # foreign_key_check finds in the file.
   it "finds a row without its parent that C stores too, and names the cause" do
@@ -167,6 +187,26 @@ describe OwnResult do
     end
   end
 
+  # Whether the engine makes the difference depends on the tested commit; the name
+  # must stand for that form and rows only.
+  it "names the differences the engine makes on purpose by their form" do
+    by_type = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE UNIQUE, d TEXT REFERENCES t(a))", "INSERT INTO t VALUES (1, 'A', 'a')"]
+    accepted = OwnResult.again(by_type, 2, 2, by: OwnResult::Judge::Engine).empty?
+    OwnResult.intended_differences(by_type).should eq(accepted ? {2 => OwnResult::OWN_PARENT_BY_TYPE} : {} of Int32 => String)
+    moved = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d)", "CREATE TABLE c(x REFERENCES t(a) ON UPDATE CASCADE)", "INSERT INTO t VALUES (1, 10, NULL)", "INSERT INTO c VALUES (10)",
+             "CREATE TRIGGER r0 BEFORE UPDATE ON t WHEN old.a = 10 BEGIN UPDATE t SET a = 11; END", "PRAGMA foreign_keys = ON", "UPDATE t SET a = 20"]
+    follows = OwnResult.again(moved, 6, 6, by: OwnResult::Judge::Engine).empty?
+    OwnResult.intended_differences(moved).should eq(follows ? {6 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
+    taken = moved[0, 3] + ["INSERT INTO c VALUES (11)"] + moved[4..]
+    refuses = OwnResult.again(taken, 6, 6, by: OwnResult::Judge::Engine) == OwnResult::REFUSED
+    OwnResult.intended_differences(taken).should eq(refuses ? {6 => OwnResult::PARENT_TAKEN_BACK} : {} of Int32 => String)
+    # Neither a plain missing parent nor a trigger on another column has a name.
+    OwnResult.intended_differences(by_type[0..1] + ["INSERT INTO t VALUES (1, 'A', 'b')"]).should be_empty
+    OwnResult.key_changes_type?(["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, d TEXT REFERENCES t(a))"]).should be_false
+    OwnResult.key_changes_type?(["CREATE TABLE t(id, a UNIQUE, d INTEGER REFERENCES t(a))"]).should be_true
+    OwnResult.moves_a_key_first?(["CREATE TRIGGER r0 AFTER UPDATE ON t BEGIN UPDATE t SET a = 1; END"], "UPDATE t SET a = 2").should be_false
+  end
+
   it "names a trigger that stops the key's own action, and calls the row an orphan" do
     ignored = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d)", "CREATE TABLE c(x REFERENCES t(id) ON DELETE SET NULL, y)", "INSERT INTO t VALUES (2, 2, NULL)", "INSERT INTO c VALUES (2, 5)",
                "CREATE TRIGGER r0 BEFORE UPDATE ON c BEGIN SELECT RAISE(IGNORE); END", "DELETE FROM t"]
@@ -250,7 +290,7 @@ describe ReplaceGate do
             "INSERT INTO t VALUES (1, 1, NULL), (2, 2, NULL)", "UPDATE t SET d = 2 WHERE id = 1", "UPDATE t SET id = 2 WHERE id = 1"]
 
   it "tells a row without its parent that patched C has too from any other" do
-    ReplaceGate.fault_of_engine(orphan).should eq(ReplaceGate::ORPHAN_IN_BOTH)
+    ReplaceGate.fault_of_engine(orphan).should eq(stores?(orphan) ? ReplaceGate::ORPHAN_IN_BOTH : nil)
     causes(answer(["CRefusedAValidUpdate"]), answer, ReplaceGate::ORPHAN_IN_BOTH).should eq([ReplaceGate::ORPHAN_IN_BOTH, "#382"])
     causes(answer(["CRefusedAValidUpdate"]), answer(difference: "rows"), ReplaceGate::ORPHAN_IN_BOTH).should be_nil
     causes(answer(["CRefusedAValidUpdate"]), answer, "after UPDATE: foreign key violations").should be_nil
@@ -258,7 +298,8 @@ describe ReplaceGate do
 
   # #421's skip in t's own key hides the missing parent of a row of c.
   it "knows the same cause when the row without its parent is in c" do
-    ReplaceGate.fault_of_engine(ReplaceWorkload.of_kind("mixed", 354645_u64)).should eq(ReplaceGate::ORPHAN_IN_BOTH)
+    workload = ReplaceWorkload.of_kind("mixed", 354645_u64)
+    ReplaceGate.fault_of_engine(workload).should eq(stores?(workload) ? ReplaceGate::ORPHAN_IN_BOTH : nil)
   end
 
   it "lets a row stand without its parent when foreign_keys is OFF" do
@@ -269,7 +310,7 @@ describe ReplaceGate do
     ["UPDATE t SET b = 7 WHERE id = 2", "UPDATE t SET d = 9 WHERE id = 2", "INSERT INTO t VALUES (3, 3, 3, 3)"].each do |write|
       SelfReferences.fault(own_copy[0, 4] + [write]).should be_nil
     end
-    ["selfrefs", "deferred", "actions"].each { |kind| SelfReferences.of_kind(kind, 1_u64).should eq(SelfReferences.of_kind(kind, 1_u64)) }
+    ["selfrefs", "deferred", "actions", "differences"].each { |kind| SelfReferences.of_kind(kind, 1_u64).should eq(SelfReferences.of_kind(kind, 1_u64)) }
   end
 
   it "names an index C damaged in both builds" do

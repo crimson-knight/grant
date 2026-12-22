@@ -60,6 +60,62 @@ module OwnResult
     list_of_faults + wrong_refusals(list)
   end
 
+  # The differences from C that the engine makes on purpose (#382), each tied to
+  # the form of the statement and to the rows it leaves. By position.
+  OWN_PARENT_BY_TYPE = "#382: a row that is its own parent through the key's type or collation is accepted"
+  KEY_IT_HAS_NOW     = "#382: an action runs for the key the row has after a BEFORE trigger moved it"
+  PARENT_TAKEN_BACK  = "#382: an UPDATE that takes back the parent its trigger gave an old orphan is refused"
+
+  def self.intended_differences(list_of_statements : Array(String)) : Hash(Int32, String)
+    found = {} of Int32 => String
+    started = 0
+    open = false
+    list_of_statements.each_with_index do |sql, position|
+      started = position unless open
+      open = true if sql.starts_with?(/BEGIN|SAVEPOINT/)
+      open = false if sql.starts_with?(/COMMIT|ROLLBACK\z/)
+      next unless sql.starts_with?(/INSERT|REPLACE|UPDATE|DELETE/)
+      # The statements before, without the differences already found.
+      kept = without(list_of_statements[0..position], found)
+      from = started - found.keys.count(&.< started)
+      name = intended_difference(kept, from, kept.size - 1)
+      found[position] = name if name
+    end
+    found
+  end
+
+  # *list_of_statements* without those at the positions of *found*.
+  def self.without(list_of_statements : Array(String), found : Hash(Int32, String)) : Array(String)
+    list_of_statements.each_with_index.reject { |(_, position)| found.has_key?(position) }.map(&.first).to_a
+  end
+
+  private def self.intended_difference(list : Array(String), first : Int32, last : Int32) : String?
+    by_c = again(list, first, last, by: Judge::C)
+    by_engine = again(list, first, last, by: Judge::Engine)
+    return if by_c == by_engine
+    if by_c == REFUSED && by_engine.empty?
+      left = again(list, first, last, by: Judge::C, defers: true)
+      return OWN_PARENT_BY_TYPE if left.empty? && key_changes_type?(list) && list[last].starts_with?(/(INSERT|REPLACE|UPDATE)\b.*\bt\b/)
+    end
+    return unless moves_a_key_first?(list, list[last])
+    return KEY_IT_HAS_NOW if by_engine.empty? && by_c.includes?('|')
+    PARENT_TAKEN_BACK if by_engine == REFUSED && by_c.includes?('|') && list[last].starts_with?("UPDATE")
+  end
+
+  # Whether d of t has another type or collation than the column of t it names.
+  def self.key_changes_type?(list_of_statements : Array(String)) : Bool
+    table = list_of_statements.find(&.starts_with?("CREATE TABLE t(")) || return false
+    parent = table[%r( d [^,]*REFERENCES t\((\w+)\)), 1]? || return false
+    type = ->(name : String) { table[/[(,] ?#{name} ((INTEGER|TEXT|REAL|BLOB|COLLATE \w+) ?)*/]?.to_s.split.reject { |word| word.ends_with?(name) } }
+    type.call("d") != type.call(parent)
+  end
+
+  # Whether a BEFORE trigger for the statement's event updates t.
+  def self.moves_a_key_first?(list_of_statements : Array(String), sql : String) : Bool
+    event = sql.starts_with?("DELETE") ? "DELETE" : "(UPDATE|DELETE)"
+    list_of_statements.any?(/\ACREATE TRIGGER \w+ BEFORE #{event} ON t\b.*BEGIN.*\bUPDATE (OR \w+ )?t\b/)
+  end
+
   # The statements the engine refuses for a foreign key, judged by the rows.
   # C runs each from the same state with every key deferred: it then runs the
   # keys' actions and refuses nothing, and foreign_key_check tells whether a row
@@ -92,7 +148,9 @@ module OwnResult
     end
   end
 
-  def self.fault(list_of_statements : Array(String)) : Fault?
+  # *always* judges the rows even while foreign_keys is OFF, which proves that the
+  # check finds a row without its parent whatever the engine refuses.
+  def self.fault(list_of_statements : Array(String), always : Bool = false) : Fault?
     deferred = list_of_statements.compact_map { |sql| sql[/\ACREATE TABLE (\w+)\(.*DEFERRABLE INITIALLY DEFERRED/, 1]? }
     ReplaceDifferential.with_pair do |pair|
       reader = nil.as(SQLiteQueryOracle::Connection?)
@@ -108,7 +166,7 @@ module OwnResult
           reader ||= SQLiteQueryOracle::Connection.new(pair.engine_path)
           found = open ? violations(SQLiteQueryOracle.engine_query(pair.session, CHECK)) : violations_in(reader)
           found.reject! { |line| pair.session.defer_foreign_keys? || deferred.includes?(line.split('|').first) } if open
-          if pair.session.foreign_keys? && !(added = new_ones(found, known)).empty?
+          if (always || pair.session.foreign_keys?) && !(added = new_ones(found, known)).empty?
             text = "rows without a parent: #{added.join("; ")}"
             why = cause(list_of_statements, started, position, deleted_a_row?(pair, list_of_statements, sql, rows))
             return Fault.new(sql, text, why, again(list_of_statements, started, position, by: Judge::Release), position)
@@ -121,11 +179,17 @@ module OwnResult
           end
         end
         ReplaceDifferential.engine_step(pair, "ROLLBACK") if pair.session.in_transaction?
-        reader.try { |connection| fault_of_file(connection, list_of_statements) }
+        reader.try { |connection| orphan_at_the_end(connection, known) || fault_of_file(connection, list_of_statements) }
       ensure
         reader.try(&.close)
       end
     end
+  end
+
+  # A row C finds without its parent when the workload is over, beside *known*.
+  def self.orphan_at_the_end(connection : SQLiteQueryOracle::Connection, known : Array(String)) : Fault?
+    added = new_ones(violations_in(connection), known)
+    Fault.new("the last statement", "rows without a parent: #{added.join("; ")}", NOT_KNOWN) unless added.empty?
   end
 
   CHECK = "PRAGMA foreign_key_check"

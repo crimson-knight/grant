@@ -4,7 +4,7 @@
 # (`OwnResult`) but those with an issue of their own that the last release has too, and with another code otherwise. The sets `selfrefs` and `deferred`
 # are judged without C's foreign key code (`SelfReferences`).
 #
-#   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|forms]
+#   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|forms]
 #
 # Build it twice: linked to the pinned library (the program to run) and to the
 # patched one (PATCHED_PROGRAM, which this program asks about each difference).
@@ -17,12 +17,12 @@ unless SQLiteEngineReferenceLibrary.linked?
   abort "link the pinned C SQLite 3.51.0, or its patched build"
 end
 if ARGV[0]? == "answer"
-  puts ReplaceGate.answer(SelfReferences.workload(ARGV[2]? || "mixed", ARGV[1].to_u64)).to_json
+  puts ReplaceGate.answer(Array(String).from_json(STDIN.gets_to_end)).to_json
   exit 0
 end
 
 abort "RELEASED names no program built from released.cr" unless ENV["RELEASED"]?.try { |path| File.exists?(path) }
-abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
+abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
 count, seed, program = ARGV[0].to_u32, ARGV[1].to_u64, ARGV[2]
 kind = ARGV[3]? || "mixed"
 seeds_by_cause = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
@@ -31,6 +31,17 @@ seeds_by_own_fault = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [
 list_of_faults = [] of String
 by_the_rows = kind.in?("selfrefs", "deferred")
 orphans = valid_refused = regressions = 0
+
+# The causes of what *pinned* says of *statements*, and what has none.
+def causes_of(statements : Array(String), pinned : ReplaceGate::Answer, program : String) : {Array(String), String?}
+  return {[] of String, nil} if pinned.list_of_names.empty? && pinned.difference.nil?
+  patched = nil.as(ReplaceGate::Answer?)
+  fault = nil.as(String?)
+  found = ReplaceGate.causes(pinned, -> { fault = ReplaceGate.fault_of_engine(statements) }) { patched = ReplaceGate.patched_answer(program, statements) }
+  return {found, nil} if found
+  {[] of String, "pinned #{pinned.list_of_names} #{pinned.difference}\n  patched #{patched.try(&.list_of_names)} #{patched.try(&.difference)}\n  engine's file: #{fault || "sound, or not checked"}"}
+end
+
 count.times do |number|
   current = seed + number
   statements = SelfReferences.workload(kind, current)
@@ -42,19 +53,20 @@ count.times do |number|
     pinned = ReplaceGate.answer(statements)
     pinned.list_of_names.each { |name| seeds_by_name[name] << current }
     seeds_by_name["no name"] << current if pinned.difference
-    unless pinned.list_of_names.empty? && pinned.difference.nil?
-      patched = nil.as(ReplaceGate::Answer?)
-      fault = nil.as(String?)
-      found = ReplaceGate.causes(pinned, -> { fault = ReplaceGate.fault_of_engine(statements) }) do
-        patched = ReplaceGate.patched_answer(program, current, kind)
+    begin
+      causes, unexplained = causes_of(statements, pinned, program)
+      # A difference the engine makes on purpose is taken out of the workload, and
+      # the rest must be explained without it.
+      if unexplained && !(intended = OwnResult.intended_differences(statements)).empty?
+        rest = OwnResult.without(statements, intended)
+        causes, unexplained = causes_of(rest, ReplaceGate.answer(rest), program)
+        causes.concat(intended.values)
       end
-      if found
-        causes = found
-        causes.each { |cause| seeds_by_cause[cause] << current }
-      else
-        list_of_faults << "seed #{current}: pinned #{pinned.list_of_names} #{pinned.difference}\n  patched #{patched.try(&.list_of_names)} #{patched.try(&.difference)}\n  engine's file: #{fault || "sound, or not checked"}"
-      end
+    rescue error
+      raise "seed #{current}: #{error.message}"
     end
+    causes.uniq.each { |cause| seeds_by_cause[cause] << current }
+    list_of_faults << "seed #{current}: #{unexplained}" if unexplained
   end
   OwnResult.faults(statements).each do |fault|
     # #381's difference is named above.
