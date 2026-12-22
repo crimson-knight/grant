@@ -88,7 +88,7 @@ module OwnResult
   OWN_PARENT_BY_TYPE = "#382: a row that is its own parent through the key's type or collation is accepted"
   KEY_IT_HAS_NOW     = "#382: the action runs for the key the row has now, after a trigger wrote it"
   STORED_IN_C        = "#382: the engine refuses a row without its parent that C stores"
-  PARENT_TAKEN_BACK  = "#382: an UPDATE that takes back the parent its trigger gave an old orphan is refused"
+  PARENT_TAKEN_BACK  = "#382: a statement that takes back the parent its trigger gave an old orphan is refused"
 
   def self.intended_differences(list_of_statements : Array(String)) : Hash(UInt32, String)
     found = {} of UInt32 => String
@@ -134,14 +134,15 @@ module OwnResult
     PARENT_TAKEN_BACK if by_engine == REFUSED && by_c.empty? && takes_a_parent_back?(list, first, last)
   end
 
-  # An old row had no parent, and the statement deletes it and writes a row, or
-  # gives it a key, with a missing parent again. C takes the old one off its count
-  # and accepts (#491). The refusal is right, and it is new only in value.
-  WRITES_AN_ORPHAN = "#491: the refused statement writes a row without its parent in place of an old one"
+  # The statement writes an old row again with the parent it lacked before, such as
+  # a REPLACE over it. No row is new, and C, which counts, accepts it. The row is
+  # written without its parent all the same, so refusing it is right (#491).
+  WRITES_AN_ORPHAN = "#491: the refused statement writes an old row again without its parent"
 
   # Whether *last* leaves a row without its parent when the old ones have no
   # parent to look for before it, by C with every key waiting.
   private def self.writes_an_orphan?(list : Array(String), first : UInt32, last : UInt32) : Bool
+    return again(list, first, last, by: Judge::C, cleaned: true) == REFUSED if list[last].starts_with?(/COMMIT|RELEASE/)
     again(list, first, last, by: Judge::C, defers: true, cleaned: true).includes?('|')
   end
 
@@ -154,7 +155,7 @@ module OwnResult
   # has by then. All of these must hold for *last*, run once more on the rows
   # from before it:
   #
-  # 1. The engine leaves no new row without its parent, by C's foreign_key_check.
+  # 1. The engine leaves no new row without its parent, as C reads the file.
   # 2. C's own rows differ from the engine's.
   # 3. C gives the engine's rows when the body of the workload's only trigger runs
   #    first, as statements of their own, and *last* then runs without the trigger.
@@ -186,7 +187,7 @@ module OwnResult
     File.delete?(path) if path
   end
 
-  # The rows of t, c and log, and the lines of C's foreign_key_check, after
+  # The rows of t, c and log, and the lines of `check`, after
   # *steps* on a copy of the file at *path*, by C or the engine; nil when a step
   # is refused. C reads the file in both cases.
   private def self.left_by(path : String, steps : Array(String), engine : Bool) : {Array(String), Array(String)}?
@@ -203,9 +204,7 @@ module OwnResult
     connection = SQLiteQueryOracle::Connection.new(copy)
     return if !engine && steps.any? { |sql| connection.query(sql).error }
     rows = ["t", "c", "log"].flat_map { |name| connection.query("SELECT '#{name}', * FROM #{name} NOT INDEXED").list_of_rows.map(&.inspect).sort! }
-    checks = connection.query("PRAGMA foreign_key_check")
-    checks.error.try { |error| raise "foreign_key_check: #{error}" }
-    {rows, checks.list_of_rows.map(&.inspect)}
+    {rows, violations_in(connection)}
   ensure
     connection.try(&.close)
     File.delete?(copy) if copy
@@ -243,12 +242,12 @@ module OwnResult
     File.delete?(path) if path
   end
 
-  # Whether the engine refuses the UPDATE *last* only for a row that had no parent
-  # before it and that a BEFORE trigger gives one for a moment: the engine accepts
-  # the same UPDATE without the trigger, and with the trigger once the old rows
+  # Whether the engine refuses *last* only for a row that had no parent before it
+  # and that a BEFORE trigger gives one for a moment: the engine accepts the same
+  # statement without the trigger, and with the trigger once the old rows
   # have no parent to look for.
   private def self.takes_a_parent_back?(list : Array(String), first : UInt32, last : UInt32) : Bool
-    return false unless list[last].starts_with?("UPDATE") && moves_a_key_first?(list, list[last])
+    return false unless list[last].starts_with?(/UPDATE|DELETE/) && moves_a_key_first?(list, list[last])
     again(list, first, last, by: Judge::Engine, changes: NO_TRIGGER).empty? &&
       again(list, first, last, by: Judge::Engine, cleaned: true).empty?
   end
@@ -287,7 +286,7 @@ module OwnResult
         error = ReplaceDifferential.engine_step(pair, sql).first.outcome.error
         next unless error.try(&.includes?("FOREIGN KEY"))
         ends = sql.starts_with?(/COMMIT|RELEASE/)
-        sound = ends && new_ones(violations(SQLiteQueryOracle.engine_query(pair.session, check)), known).empty?
+        sound = ends && new_rows(list_of_statements, started, position, violations(SQLiteQueryOracle.engine_query(pair.session, check)), known).empty?
         list_of_refused << {started, position, sound} if ends || pair.session.foreign_keys?
       end
     end
@@ -328,19 +327,20 @@ module OwnResult
   end
 
   # The fault of refusing the statement at *last*, which leaves no other row
-  # without its parent. That is a step back when the last release accepts it. Three
-  # things name any other: C refuses it too, it writes a row without its parent in
-  # place of an old one, or it takes a parent back.
+  # without its parent. Two things name it whatever the last release does: it
+  # writes an old row again with the same missing parent, or it takes a parent
+  # back. Otherwise it is a step back when the last release accepts it, and right
+  # when C refuses it too.
   private def self.valid_refused(list : Array(String), first : UInt32, last : UInt32, text : String) : Fault
     released = again(list, first, last, by: Judge::Release)
-    cause = if released.empty?
-              takes_a_parent_back?(list, first, last) ? PARENT_TAKEN_BACK : VALID_REFUSED
-            elsif again(list, first, last, by: Judge::C) == REFUSED
-              C_REFUSES_TOO
-            elsif writes_an_orphan?(list, first, last)
+    cause = if writes_an_orphan?(list, first, last)
               WRITES_AN_ORPHAN
+            elsif takes_a_parent_back?(list, first, last)
+              PARENT_TAKEN_BACK
+            elsif released.empty?
+              VALID_REFUSED
             else
-              takes_a_parent_back?(list, first, last) ? PARENT_TAKEN_BACK : NO_REASON
+              again(list, first, last, by: Judge::C) == REFUSED ? C_REFUSES_TOO : NO_REASON
             end
     Fault.new(list[last], text, cause, released, last)
   end
@@ -373,7 +373,7 @@ module OwnResult
           end
           # What ends a transaction answers for every row since it began.
           known = committed if !open && sql.starts_with?(/COMMIT|RELEASE|ROLLBACK/)
-          if (always || pair.session.foreign_keys?) && !(added = new_ones(found, known)).empty?
+          if (always || pair.session.foreign_keys?) && !(added = new_rows(list_of_statements, started, position, found, known)).empty?
             text = "rows without a parent: #{added.join("; ")}"
             why = if kept_by_fail?(list_of_statements, sql, added, deferred, open, error)
                     KEPT_BY_FAIL
@@ -440,14 +440,16 @@ module OwnResult
     self.check = CHECK
   end
 
-  # A query for the child values of the rows without a parent, read from the
-  # rows alone: table, value, parent table. Both tables are scanned, for C and
+  # A query for the rows without a parent, read from the rows alone: table, the
+  # row's own key (id, or the rowid of a table without one), the parent key it
+  # lacks, parent table. Both tables are scanned, for C and
   # the last release can damage an index (#382), which then hides a row.
   def self.check_by_value(list_of_statements : Array(String)) : String
     parts = list_of_statements.flat_map do |sql|
       next [] of String unless table = sql[/\ACREATE TABLE (\w+)\(/, 1]?
+      own_key = sql.starts_with?("CREATE TABLE #{table}(id ") ? "id" : "rowid"
       sql.scan(/(?:\(|, )(\w+)[^,()]* REFERENCES (\w+)\((\w+)\)/).map do |key|
-        "SELECT '#{table}', +#{key[1]}, '#{key[2]}' FROM #{table} NOT INDEXED WHERE #{key[1]} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM #{key[2]} AS p NOT INDEXED WHERE +p.#{key[3]} = +#{table}.#{key[1]})"
+        "SELECT '#{table}', #{own_key}, +#{key[1]}, '#{key[2]}' FROM #{table} NOT INDEXED WHERE #{key[1]} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM #{key[2]} AS p NOT INDEXED WHERE +p.#{key[3]} = +#{table}.#{key[1]})"
       end
     end
     parts.empty? ? CHECK : parts.join(" UNION ALL ")
@@ -466,6 +468,33 @@ module OwnResult
   def self.violations_in(connection : SQLiteQueryOracle::Connection) : Array(String)
     connection.query("SELECT count(*) FROM sqlite_schema")
     violations(connection.query(check))
+  end
+
+  # The rows of *found* that *last* leaves without their parent and that were not so
+  # in *known*. Every cause asks this one question, row by row: a row is its table,
+  # its own key and the parent key it lacks (a line of `check`), and how many there
+  # were before and after says nothing.
+  #
+  # An UPDATE that changes a row's own key gives an old row another line. So a new
+  # line counts as an old row that moved when two things hold: an old line that
+  # lacks the same parent is gone; and C, from the same rows with the old ones'
+  # keys set to NULL, leaves no row that lacks that parent, so the statement does
+  # not write that key itself.
+  def self.new_rows(list : Array(String), first : UInt32, last : UInt32, found : Array(String), known : Array(String), changes : Array(String) = [] of String) : Array(String)
+    added = new_ones(found, known)
+    gone = new_ones(known, found).map { |line| lacked_parent(line) }
+    return added if added.none? { |line| gone.includes?(lacked_parent(line)) }
+    ends = list[last].starts_with?(/COMMIT|RELEASE/)
+    written = again(list, first, last, by: Judge::C, changes: changes, defers: !ends, cleaned: true)
+    return added unless written.empty? || written.includes?('|')
+    list_of_written = written.split("; ").map { |line| lacked_parent(line) }
+    added.reject { |line| gone.includes?(lacked_parent(line)) && !list_of_written.includes?(lacked_parent(line)) }
+  end
+
+  # What a line of `check` says besides the row's own key.
+  private def self.lacked_parent(line : String) : {String, String}
+    table, _, parent = line.partition('|')
+    {table, parent.partition('|').last}
   end
 
   # The lines *found* has more often than *known*.
@@ -766,7 +795,8 @@ module OwnResult
     error, found = answers[open ? -2 : -1]
     return error.includes?("FOREIGN KEY") ? REFUSED : error if error
     return "not known: its foreign_key_check fails" if open && found.nil?
-    new_ones((open ? found : nil) || violations_in(connection), known).join("; ")
+    left = (open ? found : nil) || violations_in(connection)
+    new_rows(list_of_statements, first, last, left, known, changes).join("; ")
   ensure
     connection.try(&.close)
     File.delete?(path) if path

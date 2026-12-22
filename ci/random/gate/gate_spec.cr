@@ -133,7 +133,7 @@ describe OwnResult do
   it "finds a row that a damaged index hides" do
     list = SelfReferences.workload("actions", 4731505)
     list[10].should eq("UPDATE OR REPLACE t SET a = 9 WHERE id = 2")
-    OwnResult.judging(list) { OwnResult.again(list, 10, 10, by: OwnResult::Judge::C) }.should eq("t|1|t")
+    OwnResult.judging(list) { OwnResult.again(list, 10, 10, by: OwnResult::Judge::C) }.should match(/\At\|\d\|1\|t\z/)
   end
 
   # Seed 4738801: the last release stops at statement 18 and commits other rows.
@@ -190,9 +190,24 @@ describe OwnResult do
     end
   end
 
+  # Seed 4753407: the REPLACE deletes row 3, which had no parent, and leaves row 2
+  # without the same one. C counts one before and one after, and accepts it. #491's
+  # rule refuses it, and a refusal is as right as the row is new.
+  it "tells a new row without its parent from an old one, though there are as many" do
+    list = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(id))", "INSERT INTO t VALUES (2, 2, 2, NULL), (3, 3, 3, 1)", "PRAGMA foreign_keys = ON",
+            "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 6, 3, 1)"]
+    OwnResult.judging(list) do
+      OwnResult.again(list, 4, 4, by: OwnResult::Judge::C).should eq("t|2|1|t")
+      accepted = OwnResult.again(list, 4, 4, by: OwnResult::Judge::Engine) != OwnResult::REFUSED
+      OwnResult.fault(list).try(&.cause).should eq(accepted ? OwnResult::OLD_ORPHAN : nil)
+      PlantedFault.refusing(list.last) { OwnResult.wrong_refusals(list).map(&.cause).should eq([OwnResult::WRONG_IN_C]) }
+    end
+    PlantedFault.refusing(list.last) { ReplaceGate.answer(list).list_of_names.should eq(["CKeptAnOrphan"]) }
+  end
+
   # Seed 4750222: C deletes the row that had no parent, which evens out its count,
   # and stores one with the same missing parent.
-  it "names a refusal of a row written without its parent in place of an old one" do
+  it "names a refusal of an old row written again without its parent" do
     list = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED)",
             "INSERT INTO t VALUES (2, 2, 2, 9), (3, 3, 3, NULL)", "PRAGMA foreign_keys = ON", "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 3, 3, 9)"]
     OwnResult.judging(list) do
@@ -253,7 +268,7 @@ describe OwnResult do
 
   it "tells a key equal only as a number from a row that is its own parent" do
     list = [keys_on, "CREATE TABLE t(id PRIMARY KEY, a TEXT UNIQUE, d REAL REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO t(id, a, d) VALUES (1, 5.0, 5)", "INSERT INTO t(id, a, d) VALUES (4, '5', x'35')"]
-    OwnResult.judging(list) { OwnResult.fault(list) }.try(&.cause).should eq(OwnResult::EQUAL_NUMBER)
+    OwnResult.judging(list) { OwnResult.fault(list) }.try(&.cause).should eq(stores?(list) ? OwnResult::EQUAL_NUMBER : nil)
   end
 
   it "knows the old rows again that a ROLLBACK brings back" do
@@ -345,7 +360,7 @@ describe OwnResult do
     OwnResult.judging(list) do
       by_c = ->(sql : String) { OwnResult.again(list + [sql], 4, 7, by: OwnResult::Judge::C, defers: true) }
       by_c.call("INSERT INTO t VALUES (7, 7, 1)").should eq("")
-      by_c.call("INSERT INTO t VALUES (7, 7, 9)").should eq("t|9|t")
+      by_c.call("INSERT INTO t VALUES (7, 7, 9)").should eq("t|7|9|t")
       by_c.call("INSERT INTO t VALUES (6, 7, 1)").should eq("UNIQUE constraint failed: t.id")
       OwnResult.again(list + ["INSERT INTO t VALUES (7, 7, 9)"], 4, 7, by: OwnResult::Judge::C).should eq(OwnResult::REFUSED)
       OwnResult.wrong_refusals(list + ["INSERT INTO t VALUES (7, 7, 9)"]).should be_empty
@@ -358,19 +373,22 @@ describe OwnResult do
             "INSERT INTO t VALUES (2, 2, 2), (1, 1, 2)", "UPDATE t SET id = 2"]
     OwnResult.judging(list) do
       OwnResult.again(list, 3, 3, by: OwnResult::Judge::C, defers: true).should contain("UNIQUE constraint failed")
-      OwnResult.again(list, 3, 3, by: OwnResult::Judge::Patched, defers: true).should eq("t|2|t")
+      OwnResult.again(list, 3, 3, by: OwnResult::Judge::Patched, defers: true).should match(/\At\|\d\|2\|t\z/)
     end
   end
 
   it "tells an old row without a parent that moves from a new one" do
     old = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "INSERT INTO t VALUES (1, 1, 7)", "PRAGMA foreign_keys = ON"]
-    OwnResult.check_by_value(old).should contain("SELECT 't', +d, 't' FROM t NOT INDEXED WHERE d IS NOT NULL")
+    OwnResult.check_by_value(old).should contain("SELECT 't', id, +d, 't' FROM t NOT INDEXED WHERE d IS NOT NULL")
     OwnResult.judging(old) do
       by_c = ->(sql : String) { OwnResult.again(old + [sql], 4, 4, by: OwnResult::Judge::C, defers: true) }
       by_c.call("UPDATE t SET id = 2").should eq("")
       by_c.call("UPDATE t SET id = 2, d = NULL").should eq("")
-      by_c.call("INSERT INTO t VALUES (3, 3, 7)").should eq("t|7|t")
-      by_c.call("UPDATE t SET d = 8").should eq("t|8|t")
+      by_c.call("INSERT INTO t VALUES (3, 3, 7)").should eq("t|3|7|t")
+      by_c.call("UPDATE t SET d = 8").should eq("t|1|8|t")
+      # Another row lacks the same parent, and as many rows lack one as before.
+      by_c.call("INSERT OR REPLACE INTO t VALUES (3, 1, 7)").should eq("t|3|7|t")
+      by_c.call("INSERT OR REPLACE INTO t VALUES (1, 1, 7)").should eq("")
     end
     OwnResult.check.should eq(OwnResult::CHECK)
   end

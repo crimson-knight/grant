@@ -287,7 +287,7 @@ module ReplaceDifferential
     if c_error == engine_error && sql.starts_with?("INSERT") && c_lost_the_row_of_a_skipped_insert?(pair, sql, rows_before)
       Named::CLostTheRowOfASkippedInsert if engine_commits_a_sound_file?(pair)
     elsif c_error.nil? && engine_error == "FOREIGN KEY constraint failed"
-      Named::CKeptAnOrphan if gained?(orphans_before, orphans_of_c(pair)) && engine_commits_a_sound_file?(pair)
+      Named::CKeptAnOrphan if !(orphans_of_c(pair) - orphans_before).empty? && engine_commits_a_sound_file?(pair)
     elsif in_transaction && c_error && c_error == engine_error && !c_error.includes?("constraint")
       Named::CLostAReplacedRow if c_lost_a_row?(pair, rows_before) && engine_commits_a_sound_file?(pair)
     elsif c_error == "database disk image is malformed"
@@ -313,24 +313,23 @@ module ReplaceDifferential
   end
 
   # The rows without their parent as C's connection sees them, each by its table,
-  # its key and the values of that key. So a row that had no parent before keeps
-  # its line when the statement moves it. A WITHOUT ROWID table names no row, and
-  # its lines carry no value.
+  # its own key and the parent key it lacks. An UPDATE that changes the own key of
+  # a row without a parent gives it another line.
   private def self.orphans_of_c(pair : SQLiteWriteOracle::Pair) : Array(String)
     connection = pair.c_connection
-    connection.query("PRAGMA foreign_key_check").list_of_rows.map do |(table, rowid, parent, key)|
-      line = "#{table}|#{parent}|#{key}"
-      next line if rowid.nil?
-      columns = connection.query(%(SELECT "from" FROM pragma_foreign_key_list('#{table}') WHERE id = #{key} ORDER BY seq)).list_of_rows
-      values = connection.query(%(SELECT #{columns.join(", ") { |name| %("#{name.first}") }} FROM "#{table}" NOT INDEXED WHERE rowid = #{rowid})).list_of_rows
-      "#{line}|#{values.map { |row| SQLiteQueryOracle.row_token(row) }.join}"
-    end
-  end
-
-  # Whether a line is in *after* more often than in *before*.
-  private def self.gained?(before : Array(String), after : Array(String)) : Bool
-    counts = before.tally
-    after.tally.any? { |line, count| count > (counts[line]? || 0) }
+    connection.query("PRAGMA foreign_key_check").list_of_rows.flat_map do |(table, rowid, parent, key)|
+      columns = connection.query(%(SELECT "from", "to" FROM pragma_foreign_key_list('#{table}') WHERE id = #{key} ORDER BY seq)).list_of_rows
+      lacked = columns.join(", ") { |row| %(x."#{row[0]}") }
+      if rowid
+        values = connection.query(%(SELECT rowid, #{lacked} FROM "#{table}" AS x NOT INDEXED WHERE rowid = #{rowid})).list_of_rows
+      else
+        # foreign_key_check names no row of a WITHOUT ROWID table: look for all.
+        own_key = connection.query(%(SELECT group_concat('x."' || name || '"') FROM pragma_table_info('#{table}') WHERE pk > 0)).list_of_rows.first.first
+        same = columns.join(" AND ") { |row| %(p."#{row[1]}" = x."#{row[0]}") }
+        values = connection.query(%(SELECT #{own_key}, #{lacked} FROM "#{table}" AS x NOT INDEXED WHERE (#{lacked}) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "#{parent}" AS p NOT INDEXED WHERE #{same}))).list_of_rows
+      end
+      values.map { |row| "#{table}|#{parent}|#{key}|#{SQLiteQueryOracle.row_token(row)}" }
+    end.uniq!
   end
 
   # Whether *sql*, which C refused for a foreign key, leaves C with the engine's
