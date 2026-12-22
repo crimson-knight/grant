@@ -42,6 +42,24 @@ when "held-wal", "held-delete"
   2.times { log "holder says #{h.output.gets}" }
   ["PRAGMA integrity_check", "PRAGMA main.integrity_check", "SELECT count(*) FROM x.t", "UPDATE x.t SET b=1 WHERE id=2"].each { |s| log "while held, #{s}: #{ask(d, s)}" }
   h.input.close; h.wait; log "holder gone"; log "check #{ask(d, "PRAGMA integrity_check")}"; log "close #{d.close}"
+when "first-wal", "first-delete", "writer-wal", "writer-delete"
+  who, mode = ARGV[2].split('-')
+  {300, 3000}.each do |ms|
+    m, a = file("m#{ms}.db"), file("a#{ms}.db"); {m, a}.each { |f| sh(f, "PRAGMA journal_mode=#{mode}; CREATE TABLE t(id INTEGER PRIMARY KEY,a TEXT UNIQUE,b); WITH n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1500) INSERT INTO t SELECT i,'k'||i,i FROM n;") }
+    d = open(m); ask(d, "PRAGMA busy_timeout=#{ms}")
+    log "timeout #{ms}: attach before #{ask(d, "ATTACH '#{a}' AS x")}, check #{ask(d, "PRAGMA integrity_check")}" if who == "writer"
+    h = Process.new("timeout", ["40", SH, a], input: Process::Redirect::Pipe, output: Process::Redirect::Pipe, error: Process::Redirect::Inherit)
+    h.input.puts(who == "first" ? "PRAGMA locking_mode=EXCLUSIVE;\nBEGIN EXCLUSIVE;\nUPDATE t SET b=9 WHERE id=9;\nSELECT 'held';\nSELECT 'end';" : "SELECT 'x';\nBEGIN IMMEDIATE;\nUPDATE t SET b=9 WHERE id=9;\nSELECT 'held';\nSELECT 'end';"); h.input.flush
+    while (line = h.output.gets) && line != "end"
+      log "holder says #{line}"
+    end
+    list = ["PRAGMA integrity_check", "PRAGMA x.quick_check", "SELECT * FROM pragma_integrity_check", "PRAGMA main.integrity_check", "SELECT count(*) FROM x.t", "UPDATE x.t SET b=1 WHERE id=2", "PRAGMA foreign_key_check"]
+    list.unshift("ATTACH '#{a}' AS x") if who == "first"
+    list.each { |s| log "while held, #{s}: #{ask(d, s)}" }
+    # let go while a statement waits
+    ask(d, "PRAGMA busy_timeout=8000"); letter = Process.new("sh", ["-c", "sleep 2; kill #{h.pid}"]); log "let go in 2 s, UPDATE: #{ask(d, "UPDATE x.t SET b=1 WHERE id=2")}, check: #{ask(d, "PRAGMA integrity_check")}"; letter.wait
+    h.input.close; h.wait; log "holder gone"; list.each { |s| log "free, #{s}: #{ask(d, s)}" }; log "close #{d.close}; C reads #{sh(a, "PRAGMA integrity_check; SELECT b FROM t WHERE id IN (2,9);")}"
+  end
 when "restore"
   {"same schema, UTF-16le" => {"CREATE TABLE t(a TEXT)", "PRAGMA encoding='UTF-16le'; CREATE TABLE t(a TEXT); INSERT INTO t VALUES('Zoe'),('Ł'),('z'),('ā');", ["SELECT count(*) FROM t WHERE a>='Zoe'", "SELECT group_concat(a) FROM (SELECT a FROM t ORDER BY a)", "DELETE FROM t WHERE a>='Zoe'", "SELECT count(*) FROM t"]},
    "UTF-8, tables in another order" => {"CREATE TABLE a(x); CREATE TABLE b(x); INSERT INTO a VALUES('old a'); INSERT INTO b VALUES('old b')", "CREATE TABLE b(x); CREATE TABLE a(x); INSERT INTO a VALUES('new a'); INSERT INTO b VALUES('new b');", ["SELECT * FROM a", "SELECT * FROM b", "INSERT INTO a VALUES('written to a')", "SELECT * FROM a", "SELECT * FROM b", "DELETE FROM a"]},
