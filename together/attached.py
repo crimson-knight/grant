@@ -48,6 +48,16 @@ for name,q in (('main','CREATE TABLE main.made2 AS SELECT * FROM aux.x'),('temp'
 S['CTAS from main, then another writes main']=[('A','CREATE TABLE t(q)'),('A','INSERT INTO t VALUES(1)'),('A','BEGIN'),('A','CREATE TEMP TABLE made2 AS SELECT * FROM t'),('M','UPDATE t SET q = 100'),('A','SELECT q FROM t'),('A','UPDATE t SET q = q + 1'),('A','COMMIT'),('A','ROLLBACK'),('A','SELECT q FROM t')]
 S['CTAS from main, main locked by another']=[('A','CREATE TABLE t(q)'),('A','INSERT INTO t VALUES(1)'),('M','BEGIN EXCLUSIVE'),('M','UPDATE t SET q = 100'),('A','CREATE TEMP TABLE made2 AS SELECT * FROM t'),('M','COMMIT'),('A','SELECT count(*) FROM made2')]
 S['CTAS, then DETACH in the transaction']=x+[R,('A','BEGIN'),('A','CREATE TABLE main.made2 AS SELECT * FROM aux.x'),('A','DETACH aux'),('A','COMMIT')]
+# #401: the main file and the attached one hold a table of the same name, m. #357: a PRAGMA meant for the attached file.
+N=[('M','CREATE TABLE m(x, y)'),('M',"INSERT INTO m VALUES (1, 'main'), (2, 'main')"),('B','CREATE TABLE t1(a)'),('B','CREATE TABLE m(x, y)'),('B',"INSERT INTO m VALUES (3, 'aux')"),('B','CREATE TABLE stock(id)'),('B','INSERT INTO stock VALUES (1), (2), (3)'),('B','CREATE TABLE log(z)')]
+T='CREATE TRIGGER w AFTER INSERT ON t1 BEGIN '
+S['401 DELETE by a trigger']=N+[('B',T+'DELETE FROM stock WHERE id IN (SELECT x FROM m); END'),('A','INSERT INTO aux.t1 VALUES (1)')]
+S['401 UPDATE by a trigger']=N+[('B',T+'UPDATE stock SET id = id + 10 WHERE id IN (SELECT x FROM m); END'),('A','INSERT INTO aux.t1 VALUES (1)')]
+S['401 INSERT by a trigger']=N+[('B',T+'INSERT INTO log SELECT y FROM m; END'),('A','INSERT INTO aux.t1 VALUES (1)')]
+S['401 way around: other names']=[(w,q.replace('TABLE m(','TABLE mm(').replace('INTO m ','INTO mm ') if w=='M' else q) for w,q in N]+[('B',T+'DELETE FROM stock WHERE id IN (SELECT x FROM m); END'),('A','INSERT INTO aux.t1 VALUES (1)')]
+S['401 a foreign key in the attached file']=[('A','PRAGMA foreign_keys = ON'),('A','CREATE TABLE p(id INTEGER PRIMARY KEY)'),('A','INSERT INTO p VALUES (1)'),('A','CREATE TABLE aux.p(id INTEGER PRIMARY KEY)'),('A','CREATE TABLE aux.c(x REFERENCES p(id) ON DELETE CASCADE)'),('A','INSERT INTO aux.c VALUES (1)'),('A','INSERT INTO aux.p VALUES (1), (2)'),('A','INSERT INTO aux.c VALUES (1), (2)'),('A','DELETE FROM aux.p WHERE id = 1')]
+S['357 user_version of the attached file']=[('A','PRAGMA aux.user_version = 9'),('A','PRAGMA aux.user_version'),('A','PRAGMA main.user_version'),('B','PRAGMA user_version'),('M','PRAGMA user_version')]
+S['357 application_id of the attached file']=[('A','PRAGMA aux.application_id = 9'),('A','PRAGMA aux.application_id'),('A','PRAGMA main.application_id'),('B','PRAGMA application_id'),('M','PRAGMA application_id')]
 def one(program,script,mode,encoding):
     d=tempfile.mkdtemp(prefix='g323.'); main,aux=d+'/main.db',d+'/aux.db'
     for f in (main,aux): lib.look(f,f"PRAGMA encoding = '{encoding}'; PRAGMA journal_mode = {mode}; CREATE TABLE made(a);")
