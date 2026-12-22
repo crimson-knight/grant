@@ -28,6 +28,7 @@ module Grant::SQLiteEngine::Query
     # the rows before.
     def kind_of(value : SQL::Expression) : Kind
       own = case value
+            when SQL::ColumnReference                                then kind_of_column(value)
             when SQL::ScalarSubquery, SQL::Exists, SQL::InSelect     then kind_of(value.query)
             when SQL::InTable, SQL::FunctionCall, SQL::LikeOperation then Kind::Live
             when SQL::BinaryOperation
@@ -36,6 +37,20 @@ module Grant::SQLiteEngine::Query
             end
       ParameterScan::Walker.children(value).reduce(own) { |kind, child| {kind, kind_of(child)}.max }
     end
+
+    # A VIRTUAL column is its expression, computed where it is read.
+    private def kind_of_column(value : SQL::ColumnReference) : Kind
+      return Kind::Settled unless position = @table.table_info.column_index(value.column.value)
+      return Kind::Settled unless @table.table_info.virtual_column?(position)
+      expression = @table.list_of_columns[position].generated_expression
+      # Columns that generate each other in a loop: the statement fails when it is prepared.
+      return Kind::Settled if expression.nil? || @list_of_virtual_columns.includes?(position)
+      @list_of_virtual_columns << position
+      kind_of(expression).tap { @list_of_virtual_columns.delete(position) }
+    end
+
+    # The virtual columns whose expressions are being read.
+    @list_of_virtual_columns = Set(Int32).new
 
     private def kind_of(query : SQL::SelectStatement) : Kind
       return Kind::Unproven if @with_clause

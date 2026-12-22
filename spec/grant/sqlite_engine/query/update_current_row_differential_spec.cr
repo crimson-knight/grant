@@ -178,6 +178,19 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
     end
   end
 
+  describe "a virtual column whose function fails for a later row" do
+    {"ABORT", "FAIL"}.each do |policy|
+      Scenario.check("reports an earlier row's constraint first, OR #{policy}",
+        ["CREATE TABLE t (id INTEGER PRIMARY KEY, a NOT NULL, b, g AS (abs(b)))",
+         "INSERT INTO t (id, a, b) VALUES (1, 1, 1), (2, 2, NULL), (3, 3, 4)",
+         "UPDATE OR #{policy} t SET a = g"])
+      Scenario.check("stops at the row that overflows, OR #{policy}",
+        ["CREATE TABLE t (id INTEGER PRIMARY KEY, a NOT NULL, b, g AS (abs(b)))",
+         "INSERT INTO t (id, a, b) VALUES (1, 1, 1), (2, 2, NULL), (3, 3, -9223372036854775808)",
+         "UPDATE OR #{policy} t SET a = g"])
+    end
+  end
+
   describe "a function that fails for a later row" do
     rows = "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, -9223372036854775808)"
     {"ABORT", "FAIL", "ROLLBACK", "IGNORE", "REPLACE"}.each do |policy|

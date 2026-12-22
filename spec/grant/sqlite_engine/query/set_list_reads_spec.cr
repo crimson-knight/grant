@@ -8,7 +8,7 @@ private module SetListFixture
   alias SQL = Grant::SQLiteEngine::SQL
   alias Kind = Query::SetListReads::Kind
 
-  SCHEMA = ["CREATE TABLE t (id INTEGER PRIMARY KEY, a, b)", "CREATE TABLE other (k, x)", "CREATE VIEW seen AS SELECT id, a FROM t"]
+  SCHEMA = ["CREATE TABLE t (id INTEGER PRIMARY KEY, a, b, g AS (abs(b)), h AS (g + 1), plain AS (b + 1), kept AS (abs(b)) STORED)", "CREATE TABLE other (k, x)", "CREATE VIEW seen AS SELECT id, a FROM t"]
 
   # The kind of the SET list of `UPDATE t SET` *list*.
   def self.kind(list : String, with_clause : String = "") : Kind
@@ -43,6 +43,18 @@ describe Grant::SQLiteEngine::Query::SetListReads do
       Fixture.kind("a = (SELECT o.a FROM t AS o WHERE o.id = t.id - 1)").should eq(Fixture::Kind::Live)
       Fixture.kind("b = 1, a = EXISTS (SELECT 1 FROM t AS o WHERE o.a = t.b)").should eq(Fixture::Kind::Live)
       Fixture.kind("a = id IN (SELECT a FROM t)").should eq(Fixture::Kind::Live)
+    end
+
+    it "is Live for a virtual column that calls a function, at any depth" do
+      Fixture.kind("a = g").should eq(Fixture::Kind::Live)
+      Fixture.kind("a = h + 1").should eq(Fixture::Kind::Live)
+    end
+
+    context "at the boundary: a generated column without a call to make" do
+      it "is Settled" do
+        Fixture.kind("a = plain").should eq(Fixture::Kind::Settled)
+        Fixture.kind("a = kept").should eq(Fixture::Kind::Settled)
+      end
     end
 
     context "at the boundary: columns, constants and operators only" do
