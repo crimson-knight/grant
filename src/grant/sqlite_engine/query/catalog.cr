@@ -31,7 +31,12 @@ module Grant::SQLiteEngine::Query
     end
 
     # The rows of one function for one argument.
+    # collar: none, only CatalogProducer and PragmaPlan call it; the PRAGMA specs cover it through SQL
     def self.rows(name : String, argument : String, session : Session) : Array(Array(Value))
+      session.without_noting_files { rows_of(name, argument, session) }
+    end
+
+    private def self.rows_of(name : String, argument : String, session : Session) : Array(Array(Value))
       case name
       when "pragma_table_info", "pragma_table_xinfo"
         table_info(argument, session, extended: name == "pragma_table_xinfo")

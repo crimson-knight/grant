@@ -5,11 +5,6 @@ module Grant::SQLiteEngine::Query
   # must be absent or empty. The copy is taken page for page from the
   # current snapshot, in rollback-journal mode whatever the source's mode.
   class VacuumIntoPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     # SQLITE_IOERR, SQLITE_CANTOPEN and SQLITE_NOTADB.
     IO_ERROR_CODE       = 10
     CANNOT_OPEN_CODE    = 14
@@ -91,11 +86,6 @@ module Grant::SQLiteEngine::Query
   # other is refused inside a transaction, and under PRAGMA query_only,
   # where C's rebuild writes.
   class VacuumPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     def initialize(@session : Session, @statement : SQL::Vacuum)
       schema = @statement.schema
       if schema && !@session.schema?(schema.value)

@@ -335,9 +335,139 @@ describe Grant::SQLiteEngine::Query::Session do
         with_session.call(->(session : Grant::SQLiteEngine::Query::Session, query : Grant::SQLiteEngine::Query::PreparedQuery) do
           session.begin_statement_read(query)
           session.end_statement_read(query)
+          # What an app has, without the stricter check of the specs.
+          session.database.pager.requires_a_lock = false
           expect_raises(Grant::SQLiteEngine::Error, "read in WAL mode outside a read") { session.database.pager.read_page(2_u32) }
         end)
       end
+    end
+  end
+end
+
+describe "SQLite engine: locks after a statement that fails" do
+  with_files = ->(block : Proc(Grant::SQLite3::Engine::GrantEngine::Database, String, Nil)) do
+    directory = File.join(Dir.tempdir, "grant-locks-left-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(directory)
+    _, database = Grant::SQLite3::Engine::GrantEngine.new.open(File.join(directory, "main.db"))
+    begin
+      raise "expected Grant's engine" unless database.is_a?(Grant::SQLite3::Engine::GrantEngine::Database)
+      block.call(database, directory)
+    ensure
+      database.close
+      FileUtils.rm_rf(directory)
+    end
+  end
+  # Another connection's answer, on C where it is linked.
+  by_another = ->(file : String, sql : String) do
+    engine = SQLiteEngineReferenceLibrary.linked? ? Grant::SQLite3::Engine::LibSQLite3Engine.new : Grant::SQLite3::Engine::GrantEngine.new
+    _, other = engine.open(file)
+    answer = TwoFileScenarios.run(other, sql)
+    other.close
+    answer
+  end
+
+  it "keeps none when preparing finds a damaged schema" do
+    with_files.call(->(database : Grant::SQLite3::Engine::GrantEngine::Database, directory : String) do
+      file = File.join(directory, "main.db")
+      by_another.call(file, "CREATE TABLE t(q)").should start_with("101")
+      whole = File.read(file)
+      # The type of page 1 as a b-tree page.
+      File.open(file, "r+b") { |io| io.seek(100); io.write_byte(0_u8) }
+      TwoFileScenarios.run(database, "SELECT * FROM t").should start_with("11")
+      File.write(file, whole)
+      by_another.call(file, "INSERT INTO t VALUES (1)").should start_with("101")
+    end)
+  end
+
+  it "keeps no write lock when it refuses an auto_vacuum file under an open read" do
+    with_files.call(->(database : Grant::SQLite3::Engine::GrantEngine::Database, directory : String) do
+      next unless SQLiteEngineReferenceLibrary.linked?
+      file = File.join(directory, "main.db")
+      _, maker = Grant::SQLite3::Engine::LibSQLite3Engine.new.open(file)
+      ["PRAGMA auto_vacuum = FULL", "CREATE TABLE t(q)", "INSERT INTO t VALUES (1), (2)"].each { |sql| TwoFileScenarios.run(maker, sql).should start_with("101") }
+      maker.close
+      _, reader = database.prepare("SELECT q FROM t")
+      reader.step.should eq(100)
+      TwoFileScenarios.run(database, "INSERT INTO t VALUES (3)").should contain("auto_vacuum")
+      by_another.call(file, "BEGIN IMMEDIATE").should start_with("101")
+      # The open SELECT still has its own lock.
+      by_another.call(file, "BEGIN EXCLUSIVE").should start_with("5")
+      reader.finalize_statement
+      by_another.call(file, "INSERT INTO t VALUES (4)").should start_with("101")
+    end)
+  end
+
+  it "gives back every file when one of them cannot stay locked" do
+    with_files.call(->(database : Grant::SQLite3::Engine::GrantEngine::Database, directory : String) do
+      names = {"a", "b", "c"}
+      names.each do |name|
+        TwoFileScenarios.run(database, "ATTACH '#{File.join(directory, name)}' AS #{name}").should start_with("101")
+        TwoFileScenarios.run(database, "CREATE TABLE #{name}.t(q)").should start_with("101")
+        TwoFileScenarios.run(database, "INSERT INTO #{name}.t VALUES (1)").should start_with("101")
+      end
+      _, reader = database.prepare("SELECT * FROM a.t, b.t, c.t")
+      reader.step.should eq(100)
+      TwoFileScenarios.run(database, "BEGIN").should start_with("101")
+      # A write that waits gives up the SHARED lock of the open reads, and
+      # another connection takes the file.
+      pager = database.session.list_of_attached[1][1].pager
+      pager.yield_read_lock
+      _, other = Grant::SQLite3::Engine::GrantEngine.new.open(File.join(directory, "b"))
+      TwoFileScenarios.run(other, "BEGIN EXCLUSIVE").should start_with("101")
+      reader.step.should eq(5)
+      TwoFileScenarios.run(other, "COMMIT").should start_with("101")
+      other.close
+      reader.finalize_statement
+      TwoFileScenarios.run(database, "ROLLBACK").should start_with("101")
+      names.each { |name| by_another.call(File.join(directory, name), "INSERT INTO t VALUES (2)").should start_with("101") }
+    end)
+  end
+end
+
+describe "SQLite engine: a table looked up while a statement runs" do
+  answer = ->(sql : String) do
+    _, database = Grant::SQLite3::Engine::GrantEngine.new.open(":memory:")
+    raise "expected Grant's engine" unless database.is_a?(Grant::SQLite3::Engine::GrantEngine::Database)
+    begin
+      ["ATTACH ':memory:' AS a", "ATTACH ':memory:' AS b", "CREATE TABLE a.t(q)", "CREATE TABLE b.t(q)", "CREATE TABLE main.m(q)"].each { |line| TwoFileScenarios.run(database, line).should start_with("101") }
+      ["a.t", "b.t", "main.m"].each { |table| TwoFileScenarios.run(database, "INSERT INTO #{table} VALUES (1)").should start_with("101") }
+      session = database.session
+      # Stands for a part of a statement that is compiled only when it runs.
+      database.create_function("looks_up", 2) do |arguments|
+        session.table(arguments[1].to_s, arguments[0].to_s)
+        "found".as(Grant::SQLite3::Engine::Value)
+      end
+      TwoFileScenarios.run(database, sql)
+    ensure
+      database.close
+    end
+  end
+
+  it "is found in a file that the statement has locked" do
+    answer.call("SELECT looks_up('a', 't') FROM a.t").should contain("found")
+    answer.call("SELECT looks_up('main', 'm') FROM main.m").should contain("found")
+  end
+
+  context "just past the boundary: a file the statement has not locked" do
+    it "is refused, in an attached file and in main" do
+      answer.call("SELECT looks_up('b', 't') FROM a.t").should contain("table t read in a file its statement has not locked")
+      answer.call("SELECT looks_up('main', 'm') FROM a.t").should contain("table m read in a file its statement has not locked")
+    end
+
+    it "is refused although another open SELECT has that file locked" do
+      _, database = Grant::SQLite3::Engine::GrantEngine.new.open(":memory:")
+      raise "expected Grant's engine" unless database.is_a?(Grant::SQLite3::Engine::GrantEngine::Database)
+      ["ATTACH ':memory:' AS a", "CREATE TABLE a.t(q)", "INSERT INTO a.t VALUES (1), (2)", "CREATE TABLE main.m(q)", "INSERT INTO main.m VALUES (1)"].each { |line| TwoFileScenarios.run(database, line).should start_with("101") }
+      session = database.session
+      database.create_function("looks_up", 0) do |_|
+        session.table("t", "a")
+        "found".as(Grant::SQLite3::Engine::Value)
+      end
+      _, reader = database.prepare("SELECT q FROM a.t")
+      reader.step.should eq(100)
+      TwoFileScenarios.run(database, "SELECT looks_up() FROM main.m").should contain("table t read in a file its statement has not locked")
+      reader.finalize_statement
+      database.close
     end
   end
 end

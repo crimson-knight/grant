@@ -53,8 +53,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, the driver and #step call it; attached_schema_change_differential_spec.cr covers it through SQL
     def step_on_started_busy_handler : Bool
       recompile_after_schema_change if @frame.nil? && !@done
-      @session.running_query = self
-      more = previous_def
+      more = @session.while_running(self) { previous_def }
       unlock_attached_files unless more
       more
     rescue error
@@ -105,7 +104,7 @@ module Grant::SQLiteEngine::Query
       if writes_files?
         # The transaction keeps the locks of the files read as the writes
         # start (`Session#begin_write_transaction`).
-        @session.noting_files_in(@list_of_attached_files) { list_of_files_written }.each { |file| lock_attached_file(file) }
+        @session.without_noting_files { list_of_files_written }.each { |file| lock_attached_file(file) }
         @list_of_attached_files.each { |file| lock_attached_file(file) }
       else
         @list_of_attached_files.each do |file|
@@ -120,15 +119,8 @@ module Grant::SQLiteEngine::Query
       @compiled.producer.as?(PlanProducer).try(&.writes_files?) || false
     end
 
-    # A SELECT is compiled as a whole.
-    # collar: none, only Session#compile_query calls it; write_locks_differential_spec.cr covers it through SQL
-    protected def names_every_file? : Bool
-      producer = @compiled.producer.as?(PlanProducer)
-      producer.nil? || producer.names_every_file?
-    end
-
     # Whether the run holds a lock of its own on *file*, an attached one.
-    # collar: none, only Session#start_write calls it; write_locks_differential_spec.cr covers it through SQL
+    # collar: none, only Session#start_write and #check_lock_of_run call it; write_locks_differential_spec.cr covers it through SQL
     protected def locks?(file : Database) : Bool
       @list_of_locked_files.any?(&.same?(file))
     end
@@ -155,13 +147,15 @@ module Grant::SQLiteEngine::Query
     # collar: none, only #step_on_started_busy_handler and #reset call it; attached_schema_change_differential_spec.cr covers it through SQL
     private def unlock_attached_files : Nil
       return if @list_of_locked_files.empty?
-      reads_only = !writes_files?
-      @list_of_locked_files.each do |file|
+      file = @list_of_locked_files.pop
+      begin
         # A transaction that began while this SELECT ran keeps its lock.
-        @session.hold_read_lock(file) if reads_only
+        @session.hold_read_lock(file) unless writes_files?
+      ensure
+        # A file that fails here leaves no other one locked.
         file.pager.release_read_lock
+        unlock_attached_files
       end
-      @list_of_locked_files.clear
     end
   end
 
@@ -183,51 +177,48 @@ module Grant::SQLiteEngine::Query
       query || raise Error.new("no statement was compiled")
     end
 
-    # The statement that steps now, or stepped last.
-    # collar: none, PreparedQuery sets it; write_locks_differential_spec.cr covers it through SQL
-    protected property running_query : PreparedQuery? = nil
+    # The statement that steps now.
+    @running_query : PreparedQuery? = nil
+
+    # collar: none, only PreparedQuery calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def while_running(query : PreparedQuery, & : -> T) : T forall T
+      saved, @running_query = @running_query, query
+      begin
+        yield
+      ensure
+        @running_query = saved
+      end
+    end
 
     # Compiles *sql* and notes the files whose tables it looked up, for a
     # write those of the programs it fires too.
     # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def compile_query(sql : String) : PreparedQuery
       @main_noted = false
-      @names_every_file = true
       files = @list_of_attached.empty? ? PreparedQuery::NO_FILES : [] of Database
       query = noting_files_in(files) do
         compiled = PreparedQuery.new(self, sql)
         compiled.list_of_files_written if compiled.writes_files? && (has_temp_triggers? || !@list_of_attached.empty?)
         compiled
       end
-      if @names_every_file && query.names_every_file?
-        query.note_files_used(@main_noted, files)
-      else
-        query.note_files_used(true, @list_of_attached.map { |(_, file)| file })
-      end
+      query.note_files_used(@main_noted, files)
       query
     end
 
-    # Whether the statement being compiled has looked up all it can read.
-    @names_every_file = true
-
-    # Compiles what the statement being compiled leaves until it runs, only to
-    # note the files. An error is for the run to report. What such a program
-    # reads is not known, so the statement then locks every file.
-    # collar: none, only the plans call it; write_locks_differential_spec.cr covers it through SQL
-    protected def compile_ahead(& : ->) : Nil
-      yield
-    rescue SQLError | UnsupportedSQL
-      @names_every_file = false
-    end
+    # Whether tables are looked up for a statement being compiled, or for
+    # what reads no rows under the running one's locks.
+    @noting_files = false
 
     # Adds the attached files whose tables the block looks up to *files*.
-    # collar: none, only #compile_query and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
-    protected def noting_files_in(files : Array(Database), & : -> T) : T forall T
+    # collar: none, only #compile_query and #without_noting_files call it; write_locks_differential_spec.cr covers it through SQL
+    private def noting_files_in(files : Array(Database), & : -> T) : T forall T
       saved, @list_of_files_read = @list_of_files_read, @list_of_attached.empty? ? nil : files
+      was_noting, @noting_files = @noting_files, true
       begin
         yield
       ensure
         @list_of_files_read = saved
+        @noting_files = was_noting
       end
     end
 
@@ -243,11 +234,24 @@ module Grant::SQLiteEngine::Query
     # collar: none, only #table calls it; attached_schema_change_differential_spec.cr covers it through SQL
     protected def note_file_read(info : TableInfo?) : Nil
       return unless info
+      return check_lock_of_run(info) unless @noting_files
       if info.database.same?(@database)
         @main_noted = true
       elsif files = @list_of_files_read
         files << info.database if attached?(info.database) && files.none?(&.same?(info.database))
       end
+    end
+
+    # A run looks tables up only in the files that its own statement has locked
+    # or that are being written. Any other file was not noted when the
+    # statement was compiled, so its rows could be of two states.
+    # collar: none, only #note_file_read calls it; write_locks_differential_spec.cr covers it
+    private def check_lock_of_run(info : TableInfo) : Nil
+      file = info.database
+      return unless query = @running_query
+      return if file.same?(@temp_database) || file.pager.in_write_transaction?
+      return if file.same?(@database) ? !query.main_read.skipped? : (query.locks?(file) || !attached?(file))
+      raise Error.new("internal error: table #{info.name} read in a file its statement has not locked. #{Pager::REPORT_FAULT}")
     end
 
     # collar: none, only the compiler of FROM calls it; write_locks_differential_spec.cr covers it through SQL

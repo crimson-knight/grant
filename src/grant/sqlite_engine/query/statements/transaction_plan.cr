@@ -2,11 +2,6 @@ module Grant::SQLiteEngine::Query
   # BEGIN, COMMIT/END, ROLLBACK [TO], SAVEPOINT and RELEASE
   # (lang_transaction.html, lang_savepoint.html).
   class TransactionPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     def initialize(@session : Session, @statement : SQL::Statement)
     end
 

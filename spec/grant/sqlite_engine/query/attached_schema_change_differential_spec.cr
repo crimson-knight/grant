@@ -236,7 +236,7 @@ end
 # runs, with the table in the file FROM and everything it writes in TO.
 private READERS_SETUP = [
   "CREATE TABLE TO.k(a INTEGER PRIMARY KEY, b)", "INSERT INTO TO.k VALUES (1, 1), (2, 2)", "CREATE TABLE TO.log(a)", "CREATE TABLE TO.fires(a)", "CREATE TABLE TO.when_fires(a)",
-  "CREATE TABLE TO.elder(id INTEGER PRIMARY KEY)", "CREATE TABLE TO.younger(a REFERENCES elder ON DELETE CASCADE)", "INSERT INTO TO.elder VALUES (1)", "INSERT INTO TO.younger VALUES (1)",
+  "CREATE INDEX FROM.old ON t(a)", "CREATE TABLE TO.elder(id INTEGER PRIMARY KEY)", "CREATE TABLE TO.younger(a REFERENCES elder ON DELETE CASCADE)", "INSERT INTO TO.elder VALUES (1)", "INSERT INTO TO.younger VALUES (1)",
   "CREATE TEMP TRIGGER copies AFTER INSERT ON TO.fires BEGIN INSERT INTO log SELECT b FROM FROM.t; END",
   "CREATE TEMP TRIGGER asks AFTER INSERT ON TO.when_fires WHEN (SELECT count(*) FROM FROM.t) > 1 BEGIN INSERT INTO log VALUES (new.a); END",
   "CREATE TEMP TRIGGER cascades AFTER DELETE ON TO.younger BEGIN INSERT INTO log SELECT a FROM FROM.t; END",
@@ -246,9 +246,11 @@ private READERS_SETUP = [
 private READERS = [
   "CREATE TABLE TO.copy AS SELECT * FROM FROM.t", "CREATE TABLE IF NOT EXISTS TO.copy AS SELECT * FROM FROM.t",
   "CREATE TABLE TO.copy AS WITH w AS (SELECT * FROM FROM.t) SELECT max(b) AS m FROM w", "CREATE TABLE TO.copy AS SELECT (SELECT max(b) FROM FROM.t) AS m",
-  "WITH w AS (SELECT * FROM FROM.t) SELECT * FROM w, w AS x",
+  "WITH w AS (SELECT * FROM FROM.t) SELECT * FROM w, w AS x", "SELECT * FROM FROM.t WHERE a > 0 ORDER BY a",
   "INSERT INTO TO.k VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(b) FROM FROM.t)",
   "INSERT INTO TO.k VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = excluded.b WHERE EXISTS (SELECT 1 FROM FROM.t)",
+  # No row conflicts, and C still locks the file DO UPDATE names.
+  "INSERT INTO TO.k VALUES (77, 5) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(b) FROM FROM.t)",
   "INSERT INTO TO.k VALUES (5, 5) RETURNING (SELECT max(b) FROM FROM.t)", "UPDATE TO.k SET b = 6 RETURNING (SELECT max(b) FROM FROM.t)", "DELETE FROM TO.k RETURNING (SELECT max(b) FROM FROM.t)",
   "INSERT INTO TO.log SELECT b FROM FROM.t", "UPDATE TO.k SET b = (SELECT max(b) FROM FROM.t)", "UPDATE TO.k SET b = t.b FROM FROM.t WHERE t.a = k.a", "DELETE FROM TO.k WHERE a IN (SELECT a FROM FROM.t)",
   "INSERT INTO TO.fires VALUES (1)", "INSERT INTO TO.when_fires VALUES (1)", "DELETE FROM TO.elder", "REPLACE INTO TO.k VALUES (1, 9)", "DROP TABLE TO.elder",
@@ -258,15 +260,15 @@ private READERS = [
 
 # Those for which C names a missing table when they are prepared and the engine
 # when they run (#271).
-private TOLD_AT_THE_RUN = /\A(CREATE|ALTER|DROP|ATTACH|REPLACE)|DO UPDATE|elder/
+private TOLD_AT_THE_RUN = /\A(CREATE INDEX|ALTER|DROP|REPLACE)|DO UPDATE|elder/
 
 describe "SQLite engine: a statement that reads a table of another file than it writes" do
   # The main file read by a statement that writes TEMP tables needs no
   # attached file; there the other connection never changes it.
-  {"an attached file" => {"aux", "main"}, "main" => {"main", "temp"}, "main with nothing attached" => {"main", "temp"}, "an attached file into TEMP" => {"aux", "temp"}}.each do |source, (from, to)|
+  {"an attached file" => {"aux", "main"}, "main" => {"main", "temp"}, "main with nothing attached" => {"main", "temp"}, "main into an attached file" => {"main", "aux"}, "an attached file into TEMP" => {"aux", "temp"}}.each do |source, (from, to)|
     placed = ->(lines : Array(String)) { lines.map(&.gsub("FROM.", "#{from}.").gsub("TO.", "#{to}.")) }
     base = from == "aux" ? SETUP : ["CREATE TABLE main.t(a, b)", "INSERT INTO main.t VALUES (1, 1), (2, 2)"]
-    base = ["ATTACH 'o.db' AS aux"] + base if source == "main"
+    base = ["ATTACH 'o.db' AS aux"] + base if source.starts_with?("main") && !source.ends_with?("nothing attached")
     # The engine has no views in an attached file (#542).
     view = "CREATE VIEW main.shown AS SELECT a FROM t"
     views = from == "aux" ? [] of String : ["CREATE TABLE TO.copy AS SELECT * FROM shown", "SELECT * FROM shown"]
@@ -281,11 +283,12 @@ describe "SQLite engine: a statement that reads a table of another file than it 
         once = sql.matches?(/DROP TABLE|RENAME TO/)
         matches_c "#{source}, #{mode}, run #{once ? "when it was prepared before" : "twice"}: #{sql}", setup + ["prepare: #{sql}", "run"] + (once ? [] of String : ["run"]) + after
         # The connection's own changes, before and after they are undone.
-        {"makes the table again" => ["DROP TABLE FROM.t", "CREATE TABLE FROM.on_its_page(b)", "CREATE TABLE FROM.t(b, a)", "INSERT INTO FROM.t VALUES (7, 8)"], "drops the table" => ["DROP TABLE FROM.t"], "adds an index" => ["CREATE UNIQUE INDEX FROM.own ON t(a)"]}.each do |change, lines|
+        {"makes the table again" => ["DROP TABLE FROM.t", "CREATE TABLE FROM.on_its_page(b)", "CREATE TABLE FROM.t(b, a)", "INSERT INTO FROM.t VALUES (7, 8)"], "drops the table" => ["DROP TABLE FROM.t"], "adds an index" => ["CREATE UNIQUE INDEX FROM.own ON t(a)"], "drops an index" => ["DROP INDEX FROM.old"], "adds a column" => ["ALTER TABLE FROM.t ADD COLUMN extra DEFAULT 5"]}.each do |change, lines|
           # The engine names the missing table without its schema (#271).
           next if change == "drops the table" && sql.starts_with?("ALTER")
           own = placed.call(lines)
           matches_c "#{source}, #{mode}, after it #{change} itself: #{sql}", setup + ["prepare: #{sql}", "BEGIN"] + own + ["run", "ROLLBACK", "run"] + after
+          matches_c "#{source}, #{mode}, after it #{change} itself, then ROLLBACK TO: #{sql}", setup + ["prepare: #{sql}", "BEGIN", "SAVEPOINT s"] + own + ["run", "ROLLBACK TO s", "run", "COMMIT"] + after
           next if change == "drops the table" && sql.matches?(TOLD_AT_THE_RUN)
           matches_c "#{source}, #{mode}, prepared after it #{change} itself, then ROLLBACK TO: #{sql}", setup + ["BEGIN", "SAVEPOINT s"] + own + ["prepare: #{sql}", "ROLLBACK TO s", "run", "COMMIT"] + after
         end
@@ -297,6 +300,30 @@ describe "SQLite engine: a statement that reads a table of another file than it 
         matches_c "#{source}, #{mode}, after another connection changed the rows: #{sql}", setup + ["SELECT * FROM aux.t", "prepare: #{sql}", theirs, "run"] + after
         matches_c "#{source}, #{mode}, after another connection changed the schema: #{sql}", setup + ["SELECT * FROM aux.t", "prepare: #{sql}", "other: DROP TABLE t", "other: CREATE TABLE other(b)", "other: CREATE TABLE t(b, a)", theirs, "run"] + after
         matches_c "#{source}, #{mode}, another connection has it locked: #{sql}", setup + ["SELECT * FROM aux.t", "hold: BEGIN EXCLUSIVE", sql, "free"] + (once ? [] of String : [sql]) + after
+      end
+    end
+  end
+end
+
+# What a statement fires follows from two settings, which can change between
+# its preparation and its run.
+describe "SQLite engine: a setting changed after the statement was prepared" do
+  {"a rollback journal" => [] of String, "WAL mode" => ["PRAGMA journal_mode = WAL", "other: PRAGMA journal_mode = WAL"]}.each do |mode, set_mode|
+    {"writes the attached file" => "INSERT INTO aux.log VALUES (old.a)", "reads the attached file" => "INSERT INTO main.log SELECT b FROM aux.t", "reads main" => "INSERT INTO aux.log SELECT b FROM main.far", "uses only its own file" => "SELECT 1"}.each do |deed, body|
+      # A body of a trigger names no schema for the table it writes.
+      body = body.gsub(/INTO (aux|main)\.log/) { "INTO #{$1}_log" }
+      {"recursive_triggers" => ["CREATE TEMP TRIGGER fires AFTER DELETE ON REPLACED.k BEGIN #{body}; END", "REPLACE INTO REPLACED.k VALUES (1, 'x')"],
+       "foreign_keys"       => ["CREATE TEMP TRIGGER fires AFTER DELETE ON REPLACED.younger BEGIN #{body}; END", "DELETE FROM REPLACED.k"]}.each do |setting, (trigger, sql)|
+        {"main", "aux"}.each do |place|
+          setup = SETUP + ["CREATE TABLE main.far(b)", "INSERT INTO main.far VALUES (100)", "CREATE TABLE main.main_log(a)", "CREATE TABLE aux.aux_log(a)", "CREATE TABLE #{place}.k(a INTEGER PRIMARY KEY, b)", "CREATE TABLE #{place}.younger(a REFERENCES k ON DELETE CASCADE)",
+                           "INSERT INTO #{place}.k VALUES (1, 1)", "INSERT INTO #{place}.younger VALUES (1)"] + set_mode + ["DETACH aux", "ATTACH 'o.db' AS aux", trigger.gsub("REPLACED", place)]
+          sql_there = sql.gsub("REPLACED", place)
+          after = ["SELECT * FROM main_log", "SELECT * FROM aux_log", "SELECT * FROM #{place}.k", "SELECT * FROM #{place}.younger"]
+          title = "#{setting}, #{mode}, its trigger #{deed}"
+          matches_c "#{title}, turned on: #{sql_there}", setup + ["prepare: #{sql_there}", "PRAGMA #{setting} = ON", "run"] + after
+          matches_c "#{title}, turned on after BEGIN: #{sql_there}", setup + ["prepare: #{sql_there}", "BEGIN", "PRAGMA #{setting} = ON", "run", "other: INSERT INTO t VALUES (3, 3)", "COMMIT"] + after
+          matches_c "#{title}, turned off: #{sql_there}", setup + ["PRAGMA #{setting} = ON", "prepare: #{sql_there}", "PRAGMA #{setting} = OFF", "BEGIN", "run", "other: INSERT INTO t VALUES (3, 3)", "COMMIT"] + after
+        end
       end
     end
   end

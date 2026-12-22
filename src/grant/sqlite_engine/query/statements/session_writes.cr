@@ -1,11 +1,19 @@
 module Grant::SQLiteEngine::Query
   # A SAVEPOINT on the session's stack: its name, the pagers' savepoint
   # depth for it, and the point its rows without a parent go back to.
-  record SavepointMark, savepoint_name : String, depth : Int32, lost_parents : UInt32
+  record SavepointMark, savepoint_name : String, depth : UInt32, lost_parents : UInt32
 
   class Session
     # PRAGMA foreign_keys (off by default, as C's default build).
-    property? foreign_keys = false
+    getter? foreign_keys = false
+
+    # What a compiled statement fires depends on it, so statements compile again.
+    # collar: none, only the PRAGMA sets it; attached_schema_change_differential_spec.cr covers it through SQL
+    def foreign_keys=(@foreign_keys : Bool) : Bool
+      count_schema_change
+      @foreign_keys
+    end
+
     # PRAGMA defer_foreign_keys: immediate constraints count as deferred.
     getter? defer_foreign_keys = false
     # The rows the open transaction left without a parent, judged at COMMIT.
@@ -180,20 +188,20 @@ module Grant::SQLiteEngine::Query
       each_file_in_write(&.pager.skip_savepoint_images)
     end
 
-    private def open_savepoint_everywhere : Int32
+    private def open_savepoint_everywhere : UInt32
       each_file_in_write(&.pager.open_savepoint)
-      (@savepoint_depth += 1).to_i32
+      @savepoint_depth += 1
     end
 
-    private def release_savepoint_everywhere(depth : Int32) : Nil
+    private def release_savepoint_everywhere(depth : UInt32) : Nil
       each_file_in_write(&.pager.release_savepoint(depth))
-      @savepoint_depth = (depth - 1).to_u32
+      @savepoint_depth = depth - 1
     end
 
-    private def rollback_to_savepoint_everywhere(depth : Int32) : Nil
+    private def rollback_to_savepoint_everywhere(depth : UInt32) : Nil
       save_positions_of_open_reads if writing?
       each_file_in_write(&.pager.rollback_to_savepoint(depth))
-      @savepoint_depth = depth.to_u32
+      @savepoint_depth = depth
     end
 
     # vdbeCommit. First every file takes the lock its commit needs: COMMIT
@@ -450,8 +458,14 @@ module Grant::SQLiteEngine::Query
         @open_main_reads += 1
       end
       @open_statement_reads += 1
-      refresh_after_other_connections
-      load_schemas
+      begin
+        refresh_after_other_connections
+        load_schemas
+      rescue error
+        # The caller ends only a read that it was given.
+        end_statement_read
+        raise error
+      end
       true
     end
 
@@ -797,7 +811,7 @@ module Grant::SQLiteEngine::Query
     # Opens a savepoint inside the running statement and returns its depth,
     # for a delete the same row can still take back. C's pager has none here,
     # so it does not count as one (`Pager#uncount_statement`).
-    def open_undo_point : Int32
+    def open_undo_point : UInt32
       raise Error.new("no write transaction is open") unless writing?
       depth = open_savepoint_everywhere
       uncount_statement
@@ -805,12 +819,12 @@ module Grant::SQLiteEngine::Query
     end
 
     # Keeps what was written since the undo point *depth*.
-    def close_undo_point(depth : Int32) : Nil
+    def close_undo_point(depth : UInt32) : Nil
       release_savepoint_everywhere(depth)
     end
 
     # Takes back what was written since the undo point *depth*, and closes it.
-    def undo_to(depth : Int32) : Nil
+    def undo_to(depth : UInt32) : Nil
       rollback_to_savepoint_everywhere(depth)
       release_savepoint_everywhere(depth)
     end

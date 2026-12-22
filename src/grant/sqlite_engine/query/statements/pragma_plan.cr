@@ -3,11 +3,6 @@ module Grant::SQLiteEngine::Query
   # the rows and column names pragma.c returns. A PRAGMA C does not know
   # does nothing and returns no rows, as in C.
   class PragmaPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     USER_VERSION_OFFSET   = 60
     APPLICATION_ID_OFFSET = 68
 
@@ -76,7 +71,14 @@ module Grant::SQLiteEngine::Query
                               end
     end
 
+    # A PRAGMA looks tables up to describe them; one that reads their rows
+    # locks the files itself.
+    # collar: none, only PlanProducer and PragmaExtras call it; the PRAGMA specs cover it through SQL
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      @session.without_noting_files { rows }
+    end
+
+    private def rows : Array(Array(Value))
       if check = @foreign_key_check
         return check.rows
       end
@@ -170,6 +172,7 @@ module Grant::SQLiteEngine::Query
                        PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
                      end
             @session.pragma_values[name] = number
+            @session.count_schema_change if name == "recursive_triggers"
             apply_to_pager(name, number)
             return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
           end

@@ -21,14 +21,6 @@ module Grant::SQLiteEngine::Query
       false
     end
 
-    # Whether all that a run reads is compiled with the plan, which is how the
-    # files it reads are known. A plan that does not say so locks every
-    # attached file and main before it starts.
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      false
-    end
-
     # A table as C's errors name it (printf's %S): the alias, or the name and
     # its schema as they are written.
     # collar: none, only the plans of INSERT call it; attached_schema_change_differential_spec.cr covers it through SQL
@@ -46,10 +38,10 @@ module Grant::SQLiteEngine::Query
       PreparedQuery::NO_FILES
     end
 
-    # The files of a write of *database* and the settings of PRAGMA
-    # foreign_keys and recursive_triggers they were worked out for: the
-    # programs the statement fires follow from all three.
-    @files_written : Tuple(Bool, Bool, Array(Database))? = nil
+    # The files of a write of *database*. Another setting of PRAGMA
+    # foreign_keys or recursive_triggers, which decide what the statement
+    # fires, compiles it again.
+    @list_of_files_with_programs : Array(Database)? = nil
 
     # *database* and the files that the statement's triggers and actions
     # change, which the block walks. Only a TEMP trigger leaves the database
@@ -57,15 +49,11 @@ module Grant::SQLiteEngine::Query
     # collar: none, only the plans of INSERT, UPDATE, DELETE and DROP call it; write_locks_differential_spec.cr covers it through SQL
     protected def files_written_with(session : Session, database : Database, & : JournalCoding ->) : Array(Database)
       return session.only_file(database) unless session.has_temp_triggers?
-      foreign_keys, recursive_triggers = session.foreign_keys?, session.recursive_triggers?
-      if (known = @files_written) && known[0] == foreign_keys && known[1] == recursive_triggers
-        return known[2]
+      @list_of_files_with_programs ||= begin
+        coding = JournalCoding.new(session)
+        yield coding
+        session.in_schema_order(coding.list_of_files_written)
       end
-      coding = JournalCoding.new(session)
-      yield coding
-      list = session.in_schema_order(coding.list_of_files_written)
-      @files_written = {foreign_keys, recursive_triggers, list}
-      list
     end
 
     # Writes the statement's rows inside *run*, as one step of a trigger

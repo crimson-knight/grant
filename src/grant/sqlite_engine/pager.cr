@@ -160,7 +160,7 @@ module Grant::SQLiteEngine
     @journal_images = PageTable.new
     @original_page_count = 0_u32
     @in_write_transaction = false
-    @read_depth = 0
+    @read_depth = 0_u32
     # The open savepoint levels, innermost last: each keeps the image of
     # every page it saw changed first (nil for a page that was not dirty, or
     # did not exist, when the level opened) and the page count it started
@@ -595,7 +595,7 @@ module Grant::SQLiteEngine
     end
 
     # The reads open: one for each `#acquire_read_lock` not given back.
-    getter read_depth : Int32
+    getter read_depth : UInt32
 
     # Whether a read is open, such as a statement between two rows.
     # collar: none, only Session#detach calls it; attached_schema_change_differential_spec.cr covers it through SQL
@@ -898,7 +898,7 @@ module Grant::SQLiteEngine
         file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
         raise Busy.new
       end
-      check_writable_header { file.unlock(LockLevel::None) if @read_depth == 0 }
+      check_writable_header { file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None) }
       # A journal left behind that was not hot (empty, or zeroed) is stale:
       # the commit's `FileSystem#create_journal` cuts it to nothing.
       @in_write_transaction = true
@@ -1195,11 +1195,11 @@ module Grant::SQLiteEngine
     end
 
     def end_statement : Nil
-      release_savepoint(@list_of_savepoint_levels.size) unless @list_of_savepoint_levels.empty?
+      release_savepoint(savepoint_depth) unless @list_of_savepoint_levels.empty?
     end
 
     def rollback_statement : Nil
-      depth = @list_of_savepoint_levels.size
+      depth = savepoint_depth
       return if depth == 0
       rollback_to_savepoint(depth)
       @list_of_savepoint_levels.pop
@@ -1207,12 +1207,12 @@ module Grant::SQLiteEngine
 
     # Opens a savepoint level inside the write transaction and returns its
     # depth (1 for the outermost).
-    def open_savepoint : Int32
+    def open_savepoint : UInt32
       raise Error.new("no write transaction is open") unless @in_write_transaction
       start_change
       level = @spare_levels.pop?.try(&.reopen(@page_count)) || SavepointLevel.new(@page_count)
       @list_of_savepoint_levels << level
-      @list_of_savepoint_levels.size
+      savepoint_depth
     end
 
     # The number of open savepoint levels.
@@ -1244,7 +1244,7 @@ module Grant::SQLiteEngine
     # Closes the levels from *depth* inward, keeping their changes: each
     # page image a closed level kept passes to the level around it, unless
     # that level already holds an older one.
-    def release_savepoint(depth : Int32) : Nil
+    def release_savepoint(depth : UInt32) : Nil
       while @list_of_savepoint_levels.size >= depth && !@list_of_savepoint_levels.empty?
         level = @list_of_savepoint_levels.pop
         parent = @list_of_savepoint_levels.last?
@@ -1286,7 +1286,7 @@ module Grant::SQLiteEngine
     # Puts every page back as it was when level *depth* opened, innermost
     # level first; level *depth* stays open, empty, and the levels inside it
     # close.
-    def rollback_to_savepoint(depth : Int32) : Nil
+    def rollback_to_savepoint(depth : UInt32) : Nil
       return if depth < 1 || depth > @list_of_savepoint_levels.size
       @generation += 1
       @rightmost_path_hint = nil

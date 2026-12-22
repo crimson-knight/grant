@@ -3,11 +3,6 @@ module Grant::SQLiteEngine::Query
   # DEFAULT VALUES, mapped to the table's columns, written with C's
   # constraint order, conflict resolution, upsert and RETURNING.
   class InsertPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       true
@@ -115,13 +110,16 @@ module Grant::SQLiteEngine::Query
     end
 
     # The DO UPDATE programs compile when a row conflicts. What they read is
-    # noted here, unless it can only be the file the statement writes.
+    # noted here, unless it can only be the file the statement writes. One
+    # that does not compile fails the row that conflicts, having read nothing.
     # collar: none, only the constructor calls it; write_locks_differential_spec.cr covers it through SQL
     private def note_files_of_upsert : Nil
       return unless upsert = @upsert
       return if @session.list_of_attached.empty? && @table.database.same?(@session.database)
       upsert.list_of_clauses.each do |clause|
-        @session.compile_ahead { clause.compile(@session, @table) } if clause.do_update?
+        clause.compile(@session, @table) if clause.do_update?
+      rescue error : SQLError | UnsupportedSQL
+        raise error if error.is_a?(SQLError) && error.result_code == 5
       end
     end
 

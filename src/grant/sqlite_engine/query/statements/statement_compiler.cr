@@ -44,11 +44,6 @@ module Grant::SQLiteEngine::Query
   # unknown schema or name is refused. C codes a write only for an index
   # it rebuilds, so PRAGMA query_only refuses REINDEX only then.
   class ReindexPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       true
@@ -192,11 +187,6 @@ module Grant::SQLiteEngine::Query
   # EXPLAIN QUERY PLAN: C's four columns with one row per FROM table (Grant
   # only displays the text); plain EXPLAIN (bytecode) has no equivalent.
   class ExplainPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     def initialize(@session : Session, @statement : SQL::Explain)
       raise UnsupportedSQL.new("EXPLAIN without QUERY PLAN (VDBE bytecode)") unless @statement.query_plan
       @list_of_column_names = %w[id parent notused detail]
@@ -272,11 +262,6 @@ module Grant::SQLiteEngine::Query
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       @plan.writes_files?
-    end
-
-    # collar: none, only PreparedQuery calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      @plan.names_every_file?
     end
 
     # collar: none, only PreparedQuery calls it; write_locks_differential_spec.cr covers it through SQL

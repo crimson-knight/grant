@@ -3,11 +3,6 @@ module Grant::SQLiteEngine::Query
   # position is its own text, as resolveAttachExpr turns TK_ID into a
   # string; any other expression is evaluated, parameters included.
   class AttachPlan < StatementPlan
-    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
-    def names_every_file? : Bool
-      true
-    end
-
     @attach : SQL::Attach? = nil
     @detach : SQL::Detach? = nil
 
@@ -15,10 +10,11 @@ module Grant::SQLiteEngine::Query
     def initialize(@session : Session, statement : SQL::Statement)
       @attach = statement.as?(SQL::Attach)
       @detach = statement.as?(SQL::Detach)
-      # The expressions compile when they run; a subquery there reads files.
+      # The expressions compile again when they run. Here they note the files
+      # that a subquery reads.
       {@attach.try(&.file), @attach.try(&.schema), @detach.try(&.schema)}.each do |expression|
         next if expression.nil? || expression.is_a?(SQL::ColumnReference) || expression.is_a?(SQL::Literal)
-        @session.compile_ahead { RowProgram.new(@session, RowProgram.columns([expression]), [] of PseudoTable) }
+        RowProgram.new(@session, RowProgram.columns([expression]), [] of PseudoTable)
       end
     end
 

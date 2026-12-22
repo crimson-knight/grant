@@ -371,7 +371,7 @@ module Grant::SQLiteEngine::Query
 
     # What a REPLACE's delete, with its triggers and foreign key actions, can
     # change before a later key stops the row.
-    record UndoPoint, depth : Int32, lost_by_statement : UInt32, lost_by_transaction : UInt32, total_changes : Int64
+    record UndoPoint, depth : UInt32, lost_by_statement : UInt32, lost_by_transaction : UInt32, total_changes : Int64
 
     # Whether a key checked after the rowid's REPLACE can skip or fail the
     # row: the one order in which a REPLACE deletes first. Without an upsert

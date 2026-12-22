@@ -7,7 +7,8 @@ require "../../../src/grant/drivers/sqlite3/grant_engine"
 # lock raises, also one from the cache and one of a file with a rollback
 # journal. In an app only a page read from a file in WAL mode does. A
 # statement that forgets to name a file it reads fails here instead of
-# answering with old rows.
+# answering with old rows. The TEMP database is left out by name: no other
+# connection can reach it, so C and Grant read it without a lock.
 class Grant::SQLiteEngine::Pager
   # Set for main and the attached files of a connection the driver opened.
   property? requires_a_lock = false
