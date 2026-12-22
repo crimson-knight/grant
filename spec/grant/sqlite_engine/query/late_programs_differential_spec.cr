@@ -77,6 +77,36 @@ describe "SQLite engine: an upsert is compiled whole when it is prepared" do
     {"INSERT INTO q VALUES (1)", "INSERT INTO q SELECT 1 WHERE 0"}
 end
 
+describe "SQLite engine: a valid upsert with a value only Grant cannot run" do
+  window = "INSERT INTO t(b) VALUES (%d) ON CONFLICT(b) DO UPDATE SET a = 9, b = (SELECT row_number() OVER () FROM t)"
+  rows_of = ->(session : Grant::SQLiteEngine::Query::Session, sql : String) do
+    query = session.prepare(sql)
+    rows = [] of Array(Grant::SQLiteEngine::Value)
+    while query.step
+      rows << query.row.dup
+    end
+    rows
+  end
+  new_session = -> do
+    pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
+    session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
+    ["CREATE TABLE t(a, b UNIQUE)", "INSERT INTO t VALUES (1, 1)"].each { |sql| rows_of.call(session, sql) }
+    session
+  end
+
+  it "stores a row that conflicts with none" do
+    session = new_session.call
+    rows_of.call(session, window % 2)
+    rows_of.call(session, "SELECT a, b FROM t ORDER BY b").should eq([[1_i64, 1_i64], [nil, 2_i64]])
+  end
+
+  it "changes nothing at the first conflict" do
+    session = new_session.call
+    expect_raises(Grant::SQLiteEngine::UnsupportedSQL, /row_number/) { rows_of.call(session, window % 1) }
+    rows_of.call(session, "SELECT a, b FROM t").should eq([[1_i64, 1_i64]])
+  end
+end
+
 describe "SQLite engine: triggers a write can fire are compiled when it is prepared" do
   write = "INSERT INTO t(c) VALUES (9) ON CONFLICT(c) DO UPDATE SET b = "
   {"AFTER UPDATE", "BEFORE UPDATE", "AFTER UPDATE OF b"}.each { |fires| each_matches_c "refuses #{fires} fired by a DO UPDATE", TABLE + [broken("g", fires)], {write + "1", write + "nosuch"} }
@@ -122,5 +152,33 @@ describe "SQLite engine: a DEFAULT is compiled when the write that needs it is p
   {"abs(1, 2)", "count(1)", "coalesce(1)", "1 + nofunc(2) + nob(1)"}.each { |default| each_matches_c "names the last function it cannot call in #{default}", ["CREATE TABLE t(a, b DEFAULT (#{default}))"], {"INSERT INTO t(a) VALUES (1)"} }
   each_matches_c "names the last column's", ["CREATE TABLE t(a, b DEFAULT (nofunc(1)), c DEFAULT (nob(1)))"], {"INSERT INTO t(a) VALUES (1)", "INSERT INTO t(a, c) VALUES (1, 1)"}
   each_matches_c "is needed where REPLACE turns a NULL into it", ["CREATE TABLE t(a UNIQUE, b NOT NULL DEFAULT (nofunc(1)))"], {"INSERT OR REPLACE INTO t(a, b) SELECT 1, 2 WHERE 0", "INSERT INTO t(a, b) VALUES (1, 2)", "INSERT OR IGNORE INTO t(a, b) VALUES (1, 2)"}
+  # `INSERT INTO t SELECT * FROM s` compiles no DEFAULT where C copies the
+  # stored rows, and compiles it where one of the copy's conditions fails.
+  columns = "(a INTEGER PRIMARY KEY, b TEXT NOT NULL ON CONFLICT REPLACE DEFAULT (app(1)), c)"
+  rows = ["INSERT INTO s VALUES (1, 'x', 1)"]
+  copy = "INSERT INTO t SELECT * FROM s"
+  each_matches_c "is not needed where C copies the table", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns.sub(" ON CONFLICT REPLACE", "")}"] + rows, {
+    copy, "INSERT INTO t SELECT * FROM main.s AS q", "INSERT OR ABORT INTO t SELECT * FROM s", "INSERT OR ROLLBACK INTO t SELECT * FROM s", "INSERT OR FAIL INTO t SELECT * FROM s", "INSERT OR IGNORE INTO t SELECT * FROM s", "INSERT OR REPLACE INTO t SELECT * FROM s",
+    "INSERT INTO t(a, b, c) SELECT * FROM s", "INSERT INTO t SELECT a, b, c FROM s", "INSERT INTO t SELECT s.* FROM s", "INSERT INTO t SELECT * FROM s WHERE 1", "INSERT INTO t SELECT * FROM s ORDER BY a", "INSERT INTO t SELECT * FROM s LIMIT 5", "INSERT INTO t SELECT DISTINCT * FROM s",
+    "INSERT INTO t SELECT ALL * FROM s", "INSERT INTO t SELECT * FROM s GROUP BY a", "INSERT INTO t SELECT * FROM (SELECT * FROM s)", "INSERT INTO t SELECT * FROM s UNION ALL SELECT * FROM s WHERE 0", "INSERT INTO t SELECT * FROM s RETURNING a", "WITH q AS (SELECT 1) INSERT INTO t SELECT * FROM s", "INSERT INTO t SELECT * FROM t",
+  }
+  {
+    {columns, columns}, {columns, columns.sub("c)", "d)")}, {columns, columns.sub("c)", "c TEXT)")}, {columns, columns.sub("c)", "c COLLATE nocase)")}, {columns, columns.sub("c)", "c NOT NULL)")}, {columns.sub("c)", "c NOT NULL)"), columns},
+    {columns, columns.sub("app(1)", "app(2)")}, {columns, columns.sub("c)", "c DEFAULT 1)")}, {columns.sub("c)", "c DEFAULT x)"), columns.sub("c)", "c DEFAULT 'x')")}, {columns.sub("c)", "c DEFAULT x)"), columns.sub("c)", "c DEFAULT x)")},
+    {columns.sub(" PRIMARY KEY", ""), columns}, {columns, columns.sub(" PRIMARY KEY", "")}, {columns.sub(" PRIMARY KEY", ""), columns.sub(" PRIMARY KEY", "")}, {columns.sub("KEY", "KEY ON CONFLICT IGNORE"), columns}, {columns.sub("KEY", "KEY ON CONFLICT ROLLBACK"), columns}, {columns.sub("KEY", "KEY AUTOINCREMENT"), columns},
+    {columns.sub("c)", "c UNIQUE)"), columns.sub("c)", "c UNIQUE)")}, {columns, columns.sub("c)", "c UNIQUE)")}, {columns.sub("c)", "c CHECK (c > 0))"), columns}, {columns.sub("c)", "c CHECK (c > 0))"), columns.sub("c)", "c, CONSTRAINT k CHECK (c > 0))")}, {columns, columns.sub("c)", "c CHECK (c > 0))")},
+    {columns.sub("c)", "c REFERENCES s(a))"), columns}, {"#{columns} WITHOUT ROWID", "#{columns} WITHOUT ROWID"}, {columns, "#{columns} WITHOUT ROWID"}, {columns.sub("c)", "c ANY) STRICT"), columns}, {columns, columns.sub("c)", "c ANY) STRICT")},
+  }.each do |table, source|
+    each_matches_c "follows C's conditions for a copy of s#{source} to t#{table}", ["CREATE TABLE t#{table}", "CREATE TABLE s#{source}"] + rows, {copy}
+  end
+  {"t(c)", "t(c DESC)", "t(c COLLATE nocase)", "t(c) WHERE a > 0", "t(c + 1)", "t(c, b)"}.each do |index|
+    {index, "t(c)", "t(c + 1)"}.each do |other|
+      each_matches_c "copies with an index on #{index} from one on #{other}", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns}", "CREATE INDEX i ON #{index}", "CREATE INDEX j ON s#{other.lchop("t")}"] + rows, {copy}
+    end
+  end
+  each_matches_c "copies no table with an INSERT trigger", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns}", "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END"] + rows, {copy}
+  each_matches_c "copies a table with an UPDATE trigger", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns}", "CREATE TRIGGER g AFTER UPDATE ON t BEGIN SELECT 1; END"] + rows, {copy}
+  each_matches_c "copies no table with a foreign key while they are enforced", ["PRAGMA foreign_keys = 1", "CREATE TABLE t#{columns.sub("c)", "c REFERENCES s(a))")}", "CREATE TABLE s#{columns}"] + rows, {copy}
+  each_matches_c "copies from a view never, and from a TEMP table", ["CREATE TABLE t#{columns}", "CREATE TABLE r#{columns}", "CREATE VIEW v AS SELECT * FROM r", "CREATE TEMP TABLE s#{columns}"] + rows, {copy, "INSERT INTO t SELECT * FROM v"}
   each_matches_c "is needed by ON DELETE SET DEFAULT", ["PRAGMA foreign_keys = 1", "CREATE TABLE t(a PRIMARY KEY)", "INSERT INTO t VALUES (1)", "CREATE TABLE k(x DEFAULT (nofunc(1)) REFERENCES t(a) ON DELETE SET DEFAULT)"], {"DELETE FROM t", "UPDATE t SET a = 2"}
 end

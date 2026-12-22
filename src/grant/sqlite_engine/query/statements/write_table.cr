@@ -29,6 +29,8 @@ module Grant::SQLiteEngine::Query
     # The NOT NULL constraint's conflict action, or nil without one.
     property not_null : ConflictAction? = nil
     property default_expression : SQL::Expression? = nil
+    # The DEFAULT as the schema writes it: C tells `x`, "x" and 'x' apart.
+    property default_text : String? = nil
     property generated_expression : SQL::Expression? = nil
     property? generated_stored = false
 
@@ -273,6 +275,7 @@ module Grant::SQLiteEngine::Query
             rule.not_null = ConflictAction.from(constraint.conflict)
           when SQL::DefaultConstraint
             rule.default_expression = WriteTable.default_expression_of(constraint)
+            rule.default_text = constraint.value.to_sql
           when SQL::GeneratedConstraint
             rule.generated_expression = constraint.expression
             rule.generated_stored = constraint.storage.try(&.same?("STORED")) || false
