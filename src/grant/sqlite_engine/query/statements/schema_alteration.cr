@@ -611,7 +611,10 @@ module Grant::SQLiteEngine::Query
       return unless database.same?(@session.database)
       return unless @session.view(entry.object_name)
       query = SQL::Parser.parse("SELECT * FROM main.#{SchemaAlteration.quoted(entry.object_name)}").as?(SQL::SelectStatement)
-      Compiler.new(@session).compile(query) if query
+      # Only the names are looked up: no page of the view's tables is read, so
+      # a table of an attached file needs no lock. A view made as `aux.v` is
+      # stored in main (#356) and names such tables.
+      @session.without_noting_files { Compiler.new(@session).compile(query) } if query
     rescue error : SQLError
       raise SQLError.new("error in view #{entry.object_name}#{moment.empty? ? "" : " #{moment}"}: #{error.message}")
     end

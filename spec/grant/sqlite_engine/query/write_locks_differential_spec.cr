@@ -493,3 +493,106 @@ describe "SQLite engine: a table looked up while a statement runs" do
     end
   end
 end
+
+describe "SQLite engine: ORDER BY of a SELECT that gives one row (#546)" do
+  {
+    "no FROM"           => "SELECT 1 ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "no FROM, DISTINCT" => "SELECT DISTINCT 1 ORDER BY (SELECT q FROM %s.t LIMIT 1) DESC",
+    "an aggregate"      => "SELECT count(*) FROM temp.scratch ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "two terms"         => "SELECT 1 ORDER BY 1, (SELECT q FROM %s.t LIMIT 1)",
+    "an alias"          => "SELECT (SELECT q FROM %s.t LIMIT 1) AS x ORDER BY x",
+    "one row of a file" => "SELECT a FROM temp.scratch ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "GROUP BY"          => "SELECT count(*) FROM temp.scratch GROUP BY a ORDER BY (SELECT q FROM %s.t LIMIT 1)",
+    "a missing table"   => "SELECT 1 ORDER BY (SELECT q FROM %s.gone)",
+    "a missing column"  => "SELECT 1 ORDER BY (SELECT gone FROM %s.t)",
+  }.each do |name, sql|
+    # C resolves such a term and never runs it, so it opens no file for it.
+    # Grant locks the file as if it were read.
+    if name.in?("no FROM", "no FROM, DISTINCT", "an aggregate", "two terms")
+      pending "#{name}: takes no lock on the file of its ORDER BY (#546)"
+      next
+    end
+    {"main", "aux"}.each do |file|
+      select_it = sql % file
+      matches_c "#{name}, #{file}: another connection writes in the transaction", SETUP + ["BEGIN", select_it, "#{file}: UPDATE t SET q = 100", "SELECT * FROM #{file}.t", "COMMIT"]
+      matches_c "#{name}, #{file}: locked by another connection", SETUP + ["hold #{file}: BEGIN EXCLUSIVE", select_it, "free", select_it]
+    end
+    matches_c "#{name}: DETACH in the transaction", SETUP + ["BEGIN", sql % "aux", "DETACH aux", "COMMIT", "DETACH aux"]
+  end
+
+  # An aggregate there is computed with the others, in C too: its files count.
+  ["max((SELECT max(q) FROM aux.t))", "sum(q + (SELECT max(q) FROM aux.t))"].each do |term|
+    sql = "SELECT max(q) FROM main.t ORDER BY #{term}"
+    theirs = "aux: UPDATE t SET q = 100"
+    JOURNAL_MODES.each do |mode, set_mode|
+      matches_c "#{mode}, ORDER BY #{term}", SETUP + set_mode + ["SELECT * FROM aux.t", theirs, sql, "BEGIN", sql, theirs, "UPDATE aux.t SET q = 7", "COMMIT", sql]
+      matches_c "#{mode}, ORDER BY #{term}, its file locked", SETUP + set_mode + ["hold aux: BEGIN EXCLUSIVE", sql, "free", sql]
+    end
+  end
+end
+
+describe "SQLite engine: PRAGMA journal_mode while a SELECT is open (#546)" do
+  {"main.t", "aux.t", "temp.scratch", "main.t, aux.t"}.each do |tables|
+    ["wal", "delete"].each do |mode|
+      start = mode == "wal" ? "PRAGMA journal_mode = delete" : "PRAGMA journal_mode = wal"
+      change = "PRAGMA journal_mode = #{mode}"
+      rows = "INSERT INTO temp.scratch VALUES (1), (2)"
+      matches_c "#{tables} open: #{change}", SETUP + [start, rows, "step: SELECT * FROM #{tables}", change, start, "reset", change, "PRAGMA journal_mode"]
+    end
+  end
+  matches_c "no table open", SETUP + ["step: VALUES (1), (2)", "PRAGMA journal_mode = wal", "reset", "PRAGMA journal_mode"]
+end
+
+describe "SQLite engine: ALTER TABLE beside a stored view or trigger that names an attached table" do
+  changes = ["RENAME TO renamed", "RENAME COLUMN q TO r", "DROP COLUMN q", "ADD COLUMN r"]
+  # A stored definition of its own column would refuse the change.
+  definitions = {
+    "a view made in the attached file"  => ["CREATE VIEW aux.far AS SELECT id FROM fires, parent"],
+    "a view over a view of that file"   => ["CREATE VIEW aux.far AS SELECT id FROM parent", "CREATE VIEW aux.farther AS SELECT id FROM far WHERE id IN (SELECT a FROM fires)"],
+    "a TEMP trigger on that file"       => ["CREATE TEMP TRIGGER far AFTER INSERT ON aux.parent BEGIN INSERT INTO fires VALUES (new.id); END"],
+    "a trigger of that file"            => ["CREATE TRIGGER aux.far AFTER INSERT ON parent BEGIN INSERT INTO fires VALUES (new.id); END"],
+    "a TEMP trigger on main"            => ["CREATE TEMP TRIGGER far AFTER INSERT ON main.fired BEGIN INSERT INTO parent VALUES (new.a); END"],
+    "a view of main"                    => ["CREATE VIEW main.near AS SELECT a FROM fired"],
+    "a view of main on a missing table" => ["CREATE TABLE main.lost(a)", "CREATE VIEW main.near AS SELECT a FROM lost", "DROP TABLE main.lost"],
+  }
+  # The view of SETUP names main.t itself.
+  plain = SETUP + ["DROP VIEW main.shown"]
+  JOURNAL_MODES.each do |mode, set_mode|
+    definitions.each do |name, lines|
+      changes.each do |change|
+        sql = "ALTER TABLE main.t #{change}"
+        # Grant keeps a view made in the attached file in main (#356).
+        drops = lines.select(&.starts_with?("CREATE VIEW aux.")).map { |line| "DROP VIEW #{line.split(/[. ]/)[3]}" }.reverse!
+        rows = ["SELECT * FROM main.t", "SELECT * FROM main.renamed", "INSERT INTO main.fired VALUES (9)", "SELECT * FROM aux.parent"] + drops
+        matches_c "#{mode}, #{name}: #{sql}", plain + set_mode + lines + [sql] + rows
+        matches_c "#{mode}, #{name}, in a transaction: #{sql}", plain + set_mode + lines + ["BEGIN", sql, "aux: UPDATE t SET q = 5", "COMMIT"] + rows
+        matches_c "#{mode}, #{name}, the attached file locked: #{sql}", plain + set_mode + lines + ["hold aux: BEGIN IMMEDIATE", sql, "free"] + rows
+      end
+    end
+  end
+
+  # With it C leaves the views unchecked for RENAME TO, not for a change of a
+  # column.
+  JOURNAL_MODES.each do |mode, set_mode|
+    ["RENAME TO renamed", "ADD COLUMN r"].each do |change|
+      sql = "ALTER TABLE main.t #{change}"
+      view = "CREATE VIEW main.far AS SELECT id FROM parent"
+      matches_c "#{mode}, legacy_alter_table and a view of main on a table of that file: #{sql}", plain + set_mode + [view, "PRAGMA legacy_alter_table = ON", sql, "SELECT * FROM main.t", "SELECT * FROM main.renamed"]
+    end
+  end
+
+  # C refuses these. Grant cannot tell the view from one made as `aux.far`,
+  # which it stores in main too (#356), and lets the change through as 0.32.2.
+  changes.each do |change|
+    it "carries out ALTER TABLE #{change} beside a view of main that names a table only the attached file has" do
+      directory = File.tempname("alter_beside_view")
+      begin
+        lines = plain + ["CREATE VIEW main.far AS SELECT id FROM parent", "ALTER TABLE main.t #{change}", "PRAGMA integrity_check"]
+        answers = TwoFileScenarios.outcome(TwoFileScenarios::Engine::GrantEngine.new, directory, lines).first(lines.size)
+        answers.last(2).map(&.partition(" -> ").last).should eq([%(101  []), %(101  ["ok"])])
+      ensure
+        FileUtils.rm_rf(directory)
+      end
+    end
+  end
+end
