@@ -367,6 +367,7 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("table #{entry.object_name} may not be dropped")
         end
         drop_table_rows(entry.object_name, run)
+        @session.lost_parents.drop_table(database, entry.object_name)
         # C drops each trigger, which writes the cookie, before the b-trees.
         has_a_trigger = database.schema.list_of_entries.any? do |other|
           other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
@@ -414,7 +415,7 @@ module Grant::SQLiteEngine::Query
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
-      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.nothing_counted?
+      return if @session.list_of_child_tables(table).empty?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
@@ -424,7 +425,7 @@ module Grant::SQLiteEngine::Query
         run.triggers_disabled = false
       end
       unless @session.defer_foreign_keys?
-        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations != 0
+        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.leaves_an_orphan?
       end
     end
   end

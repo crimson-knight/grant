@@ -18,7 +18,7 @@ module Grant::SQLiteEngine::Query
   end
 
   # The state of one write statement while it runs: the tables it writes
-  # with their rules, the foreign key counter of its immediate constraints,
+  # with their rules, the rows its immediate foreign keys lost (`#lost_parents`),
   # the rows it changed, and the AUTOINCREMENT values to record at its end.
   class WriteRun
     getter session : Session
@@ -48,9 +48,6 @@ module Grant::SQLiteEngine::Query
 
     # Rows CREATE TABLE ... AS SELECT copies count nowhere.
     property? silent = false
-    # FOREIGN KEY violations of immediate constraints still open in this
-    # statement (Vdbe.nFkConstraint).
-    property immediate_violations = 0_i64
     # True while an action (CASCADE, SET NULL) or REPLACE runs a nested
     # write: it changes no counters the statement reports.
     property nested = 0
@@ -128,8 +125,7 @@ module Grant::SQLiteEngine::Query
       result = check_constraints(table, rowid, row, nil, override, upsert, rowid_is_new)
       return {result[0], result[1], result[2]} unless result[0].inserted?
       if foreign_keys?
-        child_added(table, row)
-        parent_added(table, rowid, row)
+        child_written(table, rowid, row)
       end
       refuse_write_under_lock(table)
       entry_list = @session.take_index_entry_list
@@ -375,7 +371,7 @@ module Grant::SQLiteEngine::Query
 
     # What a REPLACE's delete, with its triggers and foreign key actions, can
     # change before a later key stops the row.
-    record UndoPoint, depth : Int32, immediate_violations : Int64, deferred_violations : DeferredViolations, total_changes : Int64
+    record UndoPoint, depth : Int32, lost_by_statement : UInt32, lost_by_transaction : UInt32, total_changes : Int64
 
     # Whether a key checked after the rowid's REPLACE can skip or fail the
     # row: the one order in which a REPLACE deletes first. Without an upsert
@@ -389,13 +385,13 @@ module Grant::SQLiteEngine::Query
     end
 
     private def open_undo_point : UndoPoint
-      UndoPoint.new(@session.open_undo_point, @immediate_violations, @session.deferred_violations, @session.total_changes)
+      UndoPoint.new(@session.open_undo_point, lost_parents.mark, @session.lost_parents.mark, @session.total_changes)
     end
 
     private def undo_replace(point : UndoPoint) : Nil
       @session.undo_to(point.depth)
-      @immediate_violations = point.immediate_violations
-      @session.deferred_violations = point.deferred_violations
+      lost_parents.undo_to(point.lost_by_statement)
+      @session.lost_parents.undo_to(point.lost_by_transaction)
       @session.total_changes = point.total_changes
     end
 
@@ -1035,8 +1031,8 @@ module Grant::SQLiteEngine::Query
     # C's order:
     # 1. when sqlite3FkRequired is not 0, the old row's check
     #    (sqlite3FkCheck with regOld). C checks the row as it was before the
-    #    BEFORE UPDATE triggers and a REPLACE; the engine checks *stored_row*,
-    #    so the count stays that of the rows without a parent (#422, #382);
+    #    BEFORE UPDATE triggers and a REPLACE; the engine checks *stored_row*
+    #    (#422, #382);
     # 2. the index entries the UPDATE moves come out, or, with `hasFK > 1`,
     #    a changed key, the whole old row
     #    (*stored_row*, the row the b-trees hold now);
@@ -1047,13 +1043,13 @@ module Grant::SQLiteEngine::Query
     private def write_updated_row(table : WriteTable, old_rowid : Int64?, stored_row : Array(Value), rowid : Int64?, new_row : Array(Value),
                                   changes : UpdateChanges, requirement : ForeignKeyRequirement,
                                   replaced : Bool) : Nil
+      rename_lost_row(table, old_rowid, stored_row, rowid, new_row) if foreign_keys?
       acts = !requirement.none?
       checked = acts
       list_of_checked = changes.list_of_changed
       # An action or a trigger of the REPLACE (*replaced*) may have changed any
       # column of the stored row, and the UPDATE writes back the value it read
-      # before. A key whose columns keep their values counts as before, so an
-      # orphan from a time with foreign_keys off stays as it is.
+      # before.
       if replaced && foreign_keys?
         list_of_written_back = list_of_differing(stored_row, new_row) - list_of_checked
         if changes.foreign_key_reads?(@session, list_of_written_back)
@@ -1062,7 +1058,6 @@ module Grant::SQLiteEngine::Query
         end
       end
       if checked
-        child_removed(table, stored_row, list_of_checked)
         parent_removed(table, old_rowid, stored_row, list_of_checked)
       end
       if changes.deletes_old_row_first?(requirement)
@@ -1073,8 +1068,7 @@ module Grant::SQLiteEngine::Query
         table.database.remove_index_entries(table.layout, removed)
       end
       if checked
-        child_added(table, new_row, list_of_checked, updating: true)
-        parent_added(table, rowid, new_row, list_of_checked, updating: true)
+        child_written(table, rowid, new_row, list_of_checked, stored_row)
       end
       if new_entries
         table.database.write_row(table.layout, rowid, new_row, new_entries, primary_slot: primary_slot(table, new_entries))
@@ -1142,10 +1136,10 @@ module Grant::SQLiteEngine::Query
       end
       # C's foreign key checks and actions read the row as it was before its
       # BEFORE triggers (iOld), whatever they stored in its place. The engine's
-      # read the stored row, so the count stays that of the rows without a
-      # parent and the actions reach the children it has now (#382).
+      # read the stored row, so the actions reach the children it has now (#382).
       if foreign_keys?
-        child_removed(table, row)
+        row_name = row_name(table, rowid, row)
+        each_lost_parents(&.remove_row(table, row_name))
         parent_removed(table, rowid, row)
       end
       refuse_write_under_lock(table, holds_lock)
@@ -1168,48 +1162,55 @@ module Grant::SQLiteEngine::Query
 
     # --- Foreign keys -------------------------------------------------------
 
-    private def count_violation(rule : ForeignKeyRule, amount : Int64) : Nil
-      counted = @session.deferred_violations
-      if rule.deferred?
-        @session.deferred_violations = counted.copy_with(of_deferred_keys: counted.of_deferred_keys + amount)
-      elsif @session.defer_foreign_keys?
-        @session.deferred_violations = counted.copy_with(of_immediate_keys: counted.of_immediate_keys + amount)
-      else
-        @immediate_violations += amount
-      end
-    end
-
-    # OP_FkIfZero: fkLookupParent and fkScanChildren skip a decrement while
-    # the counter it would lower is zero. A deferred key looks at both of the
-    # transaction's counts, an immediate one at the statement's and its own.
-    private def no_violations_counted?(rule : ForeignKeyRule) : Bool
-      return @session.deferred_violations.nothing_counted? if rule.deferred?
-      @immediate_violations == 0 && @session.deferred_violations.of_immediate_keys == 0
-    end
-
     # fkChildIsModified / fkParentIsModified for an UPDATE.
     private def touches?(positions : Array(Int32), list_of_changed : Array(Int32)?, table : WriteTable) : Bool
       return true unless list_of_changed
       positions.any? { |position| list_of_changed.includes?(position) || (position == table.rowid_alias && list_of_changed.includes?(-1)) }
     end
 
-    # A child row was added: a missing parent is a violation.
-    # On an UPDATE (*updating*), *list_of_changed* holds the changed
-    # positions and the caller checks only when sqlite3FkRequired is not 0.
-    private def child_added(table : WriteTable, row : Array(Value), list_of_changed : Array(Int32)? = nil,
-                            updating : Bool = false) : Nil
+    # A child row is written: without a parent it is remembered until the
+    # statement or the transaction ends. An UPDATE gives the row it replaces in
+    # *stored_row* and the changed positions in *list_of_changed*, and the caller
+    # checks only when sqlite3FkRequired is not 0.
+    #
+    # An UPDATE that writes back a reference that had no parent before makes no
+    # new orphan. C counts it as one: a named difference (#382).
+    private def child_written(table : WriteTable, rowid : Int64?, row : Array(Value), list_of_changed : Array(Int32)? = nil,
+                              stored_row : Array(Value)? = nil) : Nil
       table.list_of_foreign_keys.each do |rule|
         next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
         lookup = parent_lookup(rule, table)
         next unless lookup
-        next if lookup.child_key_has_a_null?(row)
+        if lookup.child_key_has_a_null?(row)
+          each_lost_parents(&.remove(table, rule, row_name(table, rowid, row))) if stored_row
+          next
+        end
         values = child_key_values(table, rule, row)
         next if lookup.self_reference?(row, values)
         next if lookup.parent_exists?(values)
-        if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && !updating
+        if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && stored_row.nil?
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
-        count_violation(rule, 1)
+        row_name = row_name(table, rowid, row)
+        next if stored_row && old_orphan?(table, rule, lookup, stored_row, row) && !lost_parent?(table, rule, row_name)
+        lose_parent(table, rule, row_name)
+      end
+    end
+
+    # Whether *stored_row* had no parent under *rule*, given that *row*, which
+    # takes its place, has none: the two hold the same reference, and
+    # *stored_row* was not its own parent.
+    private def old_orphan?(table : WriteTable, rule : ForeignKeyRule, lookup : ParentLookup, stored_row : Array(Value), row : Array(Value)) : Bool
+      rule.list_of_child_positions.all? { |position| WriteRun.same_value?(stored_row[position], row[position]) } &&
+        !lookup.self_reference?(stored_row, child_key_values(table, rule, stored_row))
+    end
+
+    # An UPDATE gives a remembered row another rowid or PRIMARY KEY.
+    private def rename_lost_row(table : WriteTable, old_rowid : Int64?, stored_row : Array(Value), rowid : Int64?, new_row : Array(Value)) : Nil
+      each_lost_parents do |lost|
+        old_name = row_name(table, old_rowid, stored_row)
+        new_name = row_name(table, rowid, new_row)
+        lost.rename_row(table, old_name, new_name) unless old_name == new_name
       end
     end
 
@@ -1225,63 +1226,20 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # A child row was removed: if it had no parent, a violation ends.
-    private def child_removed(table : WriteTable, row : Array(Value), list_of_changed : Array(Int32)? = nil) : Nil
-      table.list_of_foreign_keys.each do |rule|
-        next unless touches?(rule.list_of_child_positions, list_of_changed, table) || same_table?(rule.parent_table, table.name)
-        lookup = parent_lookup(rule, table)
-        next unless lookup
-        next if lookup.child_key_has_a_null?(row)
-        values = child_key_values(table, rule, row)
-        next if no_violations_counted?(rule)
-        count_violation(rule, -1) unless lookup.parent_exists?(values)
-      end
-    end
-
-    # A parent row was added: children waiting for it are no longer
-    # violations. The row itself never waited: `child_added` judges its own
-    # reference by its new values, and `parent_removed` left it out. An UPDATE
-    # that keeps the old row stored finds it among the children here, so it is
-    # left out here too.
-    #
-    # C does not leave it out (fkScanChildren with nIncr < 0), unless it reads
-    # the children through an index whose entry of the row the UPDATE moved. The
-    # row then hides a child another row lost, and C stores that orphan. This is
-    # a named difference (#382).
-    private def parent_added(table : WriteTable, rowid : Int64?, row : Array(Value), list_of_changed : Array(Int32)? = nil,
-                             updating : Bool = false) : Nil
-      # sqlite3FkCheck: a single-row INSERT at the top level looks up no
-      # immediate key naming the table, not even its parent key.
-      single_row_insert = @single_row && @nested == 0 && !updating
-      referencing(table, list_of_changed, single_row_insert).each do |child_table, rule, lookup|
-        parent_positions = lookup.list_of_parent_positions
-        next if no_violations_counted?(rule)
-        key = parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
-        next if key.any?(Nil)
-        children = matching_children(child_table, lookup, table, key)
-        count = children.size
-        if count > 0 && same_table?(child_table.name, table.name) && child_table.database.same?(table.database)
-          count = children.count { |child_rowid, child_row| !stored_as?(table, rowid, row, child_rowid, child_row) }
-        end
-        count_violation(rule, -count.to_i64) if count > 0
-      end
-    end
-
-    # A parent row was removed: its children become violations until an
-    # action resolves them.
+    # A parent row is removed: its children are remembered until an action or
+    # another parent resolves them.
     private def parent_removed(table : WriteTable, rowid : Int64?, row : Array(Value), list_of_changed : Array(Int32)? = nil) : Nil
       referencing(table, list_of_changed).each do |child_table, rule, lookup|
         parent_positions = lookup.list_of_parent_positions
         key = parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
         next if key.any?(Nil)
-        children = matching_children(child_table, lookup, table, key)
-        count = children.size
-        if count > 0 && same_table?(child_table.name, table.name) && child_table.database.same?(table.database)
-          # fkScanChildren leaves out the row being changed itself when the
-          # child table is the parent table.
-          count = children.count { |child_rowid, child_row| !same_parent_row?(table, rowid, key, parent_positions, child_rowid, child_row) }
+        # fkScanChildren leaves out the row being changed itself when the
+        # child table is the parent table.
+        own_table = same_table?(child_table.name, table.name) && child_table.database.same?(table.database)
+        matching_children(child_table, lookup, table, key).each do |child_rowid, child_row|
+          next if own_table && same_parent_row?(table, rowid, key, parent_positions, child_rowid, child_row)
+          lose_parent(child_table, rule, row_name(child_table, child_rowid, child_row))
         end
-        count_violation(rule, count.to_i64) if count > 0
       end
     end
 
@@ -1294,15 +1252,6 @@ module Grant::SQLiteEngine::Query
                                  child_rowid : Int64?, child_row : Array(Value)) : Bool
       return child_rowid == rowid if rowid
       parent_positions.each_with_index.all? { |position, offset| ValueSemantics.compare(child_row[position], key[offset]) == 0 }
-    end
-
-    # Whether the stored row *stored* of *table* at *stored_rowid* is the one
-    # *row* at *rowid* takes the place of: the same rowid, or the same PRIMARY
-    # KEY in a WITHOUT ROWID table, compared as `same_parent_row?` does. An UPDATE
-    # that changes either has deleted the old row by now.
-    private def stored_as?(table : WriteTable, rowid : Int64?, row : Array(Value), stored_rowid : Int64?, stored : Array(Value)) : Bool
-      return stored_rowid == rowid if rowid
-      table.layout.list_of_primary_key_positions.all? { |position| ValueSemantics.compare(stored[position], row[position]) == 0 }
     end
 
     # fkActionTrigger makes a program for every action but NO ACTION, and
@@ -1409,13 +1358,11 @@ module Grant::SQLiteEngine::Query
     # earlier table's RESTRICT stops the statement.
     #
     # As in C, a key whose parent columns *list_of_changed* leaves alone
-    # (fkParentIsModified) is not looked up, and with *single_row_insert*
-    # neither is an immediate one; so a key without a parent key fails
+    # (fkParentIsModified) is not looked up, so a key without a parent key fails
     # only the statements whose preparation refused it already (#255).
     # The names in the declaration decide that, as in C: a name the parent
     # key has no term for counts too.
-    private def referencing(table : WriteTable, list_of_changed : Array(Int32)? = nil,
-                            single_row_insert : Bool = false) : Array({WriteTable, ForeignKeyRule, ParentLookup})
+    private def referencing(table : WriteTable, list_of_changed : Array(Int32)? = nil) : Array({WriteTable, ForeignKeyRule, ParentLookup})
       list_of_children = @session.list_of_child_tables(table)
       # Callers only read the list, so a table no foreign key names shares
       # one empty list instead of a new one for every row written.
@@ -1425,7 +1372,6 @@ module Grant::SQLiteEngine::Query
         child.list_of_foreign_keys.each do |rule|
           next unless same_table?(rule.parent_table, table.name)
           next unless ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
-          next if single_row_insert && !rule.deferred? && !@session.defer_foreign_keys?
           lookup = parent_lookup(rule, child)
           next unless lookup
           list << {child, rule, lookup}
@@ -1632,7 +1578,7 @@ module Grant::SQLiteEngine::Query
     # Whether a child row holds a NULL in its key, which then needs no
     # parent row. Like fkLookupParent, it reads only the paired columns: a
     # NULL in a column no index term pairs with leaves the key enforced
-    # (#350), so the child's side counts the rows `matching_children` finds.
+    # (#350).
     def child_key_has_a_null?(row : Array(Value)) : Bool
       @list_of_child_positions.any? { |position| row[position].nil? }
     end
@@ -1702,14 +1648,28 @@ module Grant::SQLiteEngine::Query
     # Whether a parent row holds *values*, compared with the parent columns'
     # affinity and collation.
     def parent_exists?(values : Array(Value)) : Bool
-      parent_info = @parent.table_info
-      keys = values.map_with_index { |value, offset| ValueSemantics.apply_record_affinity(value, parent_info.list_of_affinities[@list_of_parent_positions[offset]]) }
+      affinities = @parent.table_info.list_of_affinities
+      key = values.map_with_index { |value, offset| ValueSemantics.apply_record_affinity(value, affinities[@list_of_parent_positions[offset]]) }
+      found = list_of_keys.bsearch { |candidate| compare(candidate, key) >= 0 }
+      !found.nil? && compare(found, key) == 0
+    end
+
+    # The parent rows' keys in order, read once for all the children judged.
+    private getter(list_of_keys : Array(Array(Value))) do
+      keys = [] of Array(Value)
       @run.cursor_rows(@parent) do |_, row|
-        return true if @list_of_parent_positions.each_with_index.all? do |position, offset|
-                         !row[position].nil? && ValueSemantics.compare(keys[offset], row[position], parent_info.list_of_collations[position]) == 0
-                       end
+        keys << @list_of_parent_positions.map { |position| row[position].as(Value) } unless @list_of_parent_positions.any? { |position| row[position].nil? }
       end
-      false
+      keys.sort! { |left, right| compare(left, right) }
+    end
+
+    private def compare(left : Array(Value), right : Array(Value)) : Int32
+      collations = @parent.table_info.list_of_collations
+      @list_of_parent_positions.each_with_index do |position, offset|
+        order = ValueSemantics.compare(left[offset], right[offset], collations[position])
+        return order unless order == 0
+      end
+      0
     end
   end
 

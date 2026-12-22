@@ -1,56 +1,19 @@
 module Grant::SQLiteEngine::Query
   # A SAVEPOINT on the session's stack: its name, the pager's savepoint
-  # depth for it, and the deferred foreign key counts when it opened.
-  record SavepointMark, savepoint_name : String, depth : Int32, deferred_violations : DeferredViolations
-
-  # The foreign key violations an open transaction carries to its COMMIT, net
-  # of the ones it resolved: *of_deferred_keys* is C's nDeferredCons and
-  # *of_immediate_keys*, which PRAGMA defer_foreign_keys put off, its
-  # nDeferredImmCons. A row that ends more violations than were counted
-  # leaves a count below zero.
-  #
-  # *set_aside* holds the violations of immediate keys while the pragma is off
-  # again. C forgets them, and every count with them, so its COMMIT stores the
-  # rows left without a parent: a named difference (#382). No statement reads or
-  # changes it, for with the pragma off they leave out repairs of such a key. So
-  # once the pragma was turned off a count says only that rows may be without a
-  # parent, and *rows_decide* asks them.
-  record DeferredViolations, of_deferred_keys : Int64 = 0_i64, of_immediate_keys : Int64 = 0_i64,
-    set_aside : Int64 = 0_i64, rows_decide : Bool = false
-
-  struct DeferredViolations
-    # sqlite3VdbeCheckFkDeferred: whether a COMMIT is refused, for a sum
-    # below zero as for one above it. With *rows_decide* it is refused only when
-    # a row has no parent, and no count hides another.
-    def refuse_commit? : Bool
-      return @of_deferred_keys != 0 || @of_immediate_keys != 0 || @set_aside != 0 if @rows_decide
-      @of_deferred_keys + @of_immediate_keys != 0
-    end
-
-    # The counts once PRAGMA defer_foreign_keys is on.
-    def with_deferral : DeferredViolations
-      copy_with(of_immediate_keys: @of_immediate_keys + @set_aside, set_aside: 0_i64)
-    end
-
-    # The counts once it is off. Outside a transaction there are none.
-    def without_deferral : DeferredViolations
-      copy_with(of_immediate_keys: 0_i64, set_aside: @set_aside + @of_immediate_keys,
-        rows_decide: @rows_decide || @of_deferred_keys != 0 || @of_immediate_keys != 0)
-    end
-
-    # OP_FkIfZero for a deferred key: whether neither count holds anything.
-    def nothing_counted? : Bool
-      @of_deferred_keys == 0 && @of_immediate_keys == 0
-    end
-  end
+  # depth for it, and the point its rows without a parent go back to.
+  record SavepointMark, savepoint_name : String, depth : Int32, lost_parents : UInt32
 
   class Session
     # PRAGMA foreign_keys (off by default, as C's default build).
     property? foreign_keys = false
     # PRAGMA defer_foreign_keys: immediate constraints count as deferred.
     getter? defer_foreign_keys = false
-    # The open transaction's deferred FOREIGN KEY violations, checked at COMMIT.
-    property deferred_violations = DeferredViolations.new
+    # The rows the open transaction left without a parent, judged at COMMIT.
+    getter lost_parents = LostParents.new
+    # Whether PRAGMA defer_foreign_keys was turned off while rows waited. C
+    # forgets their count and stores them: a named difference (#382). The engine
+    # judges them, also under a parent table made again without its key.
+    @deferral_ended = false
     # PRAGMA busy_timeout, in milliseconds.
     property busy_timeout = 0
     # The values the PRAGMAs the engine accepts without acting on report.
@@ -444,7 +407,7 @@ module Grant::SQLiteEngine::Query
       @in_transaction = true
       @opened_by_savepoint = false
       forget_schema_cookie_writes
-      @deferred_violations = DeferredViolations.new
+      forget_lost_parents
     end
 
     # COMMIT / END: deferred foreign keys must hold.
@@ -455,28 +418,21 @@ module Grant::SQLiteEngine::Query
       end_transaction
     end
 
-    # PRAGMA defer_foreign_keys = ON or OFF.
+    # PRAGMA defer_foreign_keys = ON or OFF. The rows that wait go on waiting.
     def defer_foreign_keys=(@defer_foreign_keys : Bool) : Bool
-      set_violations_aside_or_back
+      @deferral_ended = true unless @defer_foreign_keys || @lost_parents.empty?
       @defer_foreign_keys
     end
 
-    private def set_violations_aside_or_back : Nil
-      @deferred_violations = @defer_foreign_keys ? @deferred_violations.with_deferral : @deferred_violations.without_deferral
-    end
-
-    # Whether foreign keys refuse the open transaction's COMMIT.
+    # Whether foreign keys refuse the open transaction's COMMIT: a row that is
+    # new without a parent in it has none now.
     private def commit_refused? : Bool
-      @deferred_violations.refuse_commit? && (!@deferred_violations.rows_decide || holds_an_orphan?)
+      !@lost_parents.empty? && WriteRun.new(self, [] of Value).holds_an_orphan?(@lost_parents, compares_rows: @deferral_ended)
     end
 
-    # Whether a row in any database of the session has no parent, from before the
-    # transaction or not.
-    private def holds_an_orphan? : Bool
-      database_list_rows.any? do |row|
-        schema_name = row[1]
-        schema_name.is_a?(String) && !ForeignKeyCheck.new(self, nil, schema_name, compares_rows: true).rows.empty?
-      end
+    private def forget_lost_parents : Nil
+      @lost_parents.clear
+      @deferral_ended = false
     end
 
     # ROLLBACK of the whole transaction. The schema caches go only when the
@@ -502,7 +458,7 @@ module Grant::SQLiteEngine::Query
       @transaction_snapshot_pinned = false
       @opened_by_savepoint = false
       @list_of_savepoints.clear
-      @deferred_violations = DeferredViolations.new
+      forget_lost_parents
       if @holds_transaction_read_lock
         @holds_transaction_read_lock = false
         @database.pager.release_read_lock
@@ -517,7 +473,7 @@ module Grant::SQLiteEngine::Query
         @opened_by_savepoint = true
       end
       depth = @database.pager.in_write_transaction? ? open_savepoint_everywhere : -1
-      @list_of_savepoints << SavepointMark.new(name, depth, @deferred_violations)
+      @list_of_savepoints << SavepointMark.new(name, depth, @lost_parents.mark)
     end
 
     private def savepoint_position(name : String) : Int32
@@ -546,9 +502,7 @@ module Grant::SQLiteEngine::Query
       rollback_to_savepoint_everywhere(mark.depth) if mark.depth >= 0
       abort_open_reads_after_schema_change
       @list_of_savepoints.truncate(0, position + 1)
-      @deferred_violations = mark.deferred_violations
-      # The pragma is not rolled back with the counts of immediate keys.
-      set_violations_aside_or_back unless mark.deferred_violations.of_immediate_keys == 0 && mark.deferred_violations.set_aside == 0
+      @lost_parents.undo_to(mark.lost_parents)
       reset_schema
     end
 
@@ -572,7 +526,7 @@ module Grant::SQLiteEngine::Query
       # (db->autoCommit==0): an autocommit statement is no savepoint of C's
       # pager.
       pager.uncount_statement if autocommit
-      saved_deferred = @deferred_violations
+      saved_lost_parents = @lost_parents.mark
       run = take_write_run(list_of_parameters)
       run.autocommit = autocommit
       hold = false
@@ -581,16 +535,15 @@ module Grant::SQLiteEngine::Query
         run.finish_autoincrement
         # RETURNING hands out one row per changed row.
         hold = autocommit && returning && run.changes > 0
-        # sqlite3VdbeCheckFkImmediate refuses any count but 0. An UPDATE that
-        # keeps the parent key can take off more children than it added.
-        if run.immediate_violations != 0 || (autocommit && !hold && @deferred_violations.refuse_commit?)
+        # sqlite3VdbeCheckFk, by the rows instead of a count.
+        if run.leaves_an_orphan? || (autocommit && !hold && commit_refused?)
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
       rescue error : ConstraintError
         # sqlite3VdbeHalt: a FAIL that leaves immediate foreign key
         # violations, or deferred ones where it would commit, becomes an
         # ABORT of them.
-        if error.action.fail? && (run.immediate_violations != 0 || (autocommit && @deferred_violations.refuse_commit?))
+        if error.action.fail? && (run.leaves_an_orphan? || (autocommit && commit_refused?))
           error = ConstraintError.new("FOREIGN KEY constraint failed")
         end
         if error.action.fail?
@@ -604,7 +557,7 @@ module Grant::SQLiteEngine::Query
           reset_schema
           record_changes(0_i64) if counts_changes
         else
-          undo_statement(depth, autocommit, saved_deferred)
+          undo_statement(depth, autocommit, saved_lost_parents)
           record_changes(0_i64) if counts_changes
         end
         raise error
@@ -612,7 +565,7 @@ module Grant::SQLiteEngine::Query
         # sqlite3VdbeHalt: SQLITE_FULL undoes only the statement when it
         # has a statement journal, and otherwise the whole transaction.
         if run.statement_journal?
-          undo_statement(depth, autocommit, saved_deferred)
+          undo_statement(depth, autocommit, saved_lost_parents)
         else
           rollback_everywhere
           abort_open_reads_after_schema_change unless autocommit
@@ -623,9 +576,12 @@ module Grant::SQLiteEngine::Query
         raise error
       rescue error
         if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && pager.in_write_transaction?
+          # The statement keeps the rows it wrote (#490), so COMMIT judges those
+          # it left without a parent.
+          @lost_parents.add_all(run.lost_parents)
           release_savepoint_everywhere(depth)
         else
-          undo_statement(depth, autocommit, saved_deferred)
+          undo_statement(depth, autocommit, saved_lost_parents)
         end
         record_changes(0_i64) if counts_changes
         raise error
@@ -638,6 +594,8 @@ module Grant::SQLiteEngine::Query
         else
           commit_statement_transaction
         end
+      elsif @list_of_savepoints.empty?
+        @lost_parents.forget_changes
       end
       # Nothing holds the run once its statement finished; a run that
       # failed is not kept.
@@ -668,9 +626,9 @@ module Grant::SQLiteEngine::Query
     def finish_pending_commit : Nil
       return unless @pending_commit
       @pending_commit = false
-      if @deferred_violations.refuse_commit?
+      if commit_refused?
         rollback_everywhere
-        @deferred_violations = DeferredViolations.new
+        forget_lost_parents
         reset_schema
         # sqlite3VdbeHalt clears nChange, so the undone rows count for nothing.
         @total_changes -= @changes
@@ -685,7 +643,7 @@ module Grant::SQLiteEngine::Query
     # may have used already (vdbeCommit's sqlite3PagerExclusiveLock); a
     # commit still refused rolls back.
     private def commit_statement_transaction : Nil
-      @deferred_violations = DeferredViolations.new
+      forget_lost_parents
       @defer_foreign_keys = false
       begin
         wait_while_busy(handler: @database.pager.busy_handler) { @database.pager.commit }
@@ -697,16 +655,16 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def undo_statement(depth : Int32, autocommit : Bool, saved_deferred : DeferredViolations) : Nil
+    private def undo_statement(depth : Int32, autocommit : Bool, saved_lost_parents : UInt32) : Nil
       pager = @database.pager
       if autocommit
         rollback_everywhere
-        @deferred_violations = DeferredViolations.new
+        forget_lost_parents
         @defer_foreign_keys = false
       elsif pager.in_write_transaction?
         rollback_to_savepoint_everywhere(depth)
         release_savepoint_everywhere(depth)
-        @deferred_violations = saved_deferred
+        @lost_parents.undo_to(saved_lost_parents)
       end
       reset_schema
     end

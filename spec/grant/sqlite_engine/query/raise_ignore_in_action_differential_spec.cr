@@ -188,7 +188,7 @@ describe "RAISE(IGNORE) in a trigger a foreign key action fires, against C SQLit
               refused.outcome.error.should eq("FOREIGN KEY constraint failed")
             end
             pair.session.changes.should eq(0)
-            pair.session.deferred_violations.nothing_counted?.should be_true
+            pair.session.lost_parents.empty?.should be_true
             ending = start == "BEGIN" ? "COMMIT" : "RELEASE s"
             {pair.c_step(ending), pair.engine_step(ending)}.each(&.outcome.error.should be_nil)
             RaiseIgnoreInActionFixture.rows(pair.engine_path).should eq({["1|old", "8|mover", "9|other"], rows_before, kept, [] of String, 0})
