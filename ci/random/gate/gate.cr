@@ -21,9 +21,16 @@ if ARGV[0]? == "answer"
   exit 0
 end
 
+if ARGV[0]? == "run"
+  # The judge `OwnResult::Judge::Patched`: statements on a file.
+  puts OwnResult.answers_of_c(ARGV[1], Array(String).from_json(STDIN.gets_to_end), with: ARGV[2]).to_json
+  exit 0
+end
+
 abort "RELEASED names no program built from released.cr" unless ENV["RELEASED"]?.try { |path| File.exists?(path) }
 abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
 count, seed, program = ARGV[0].to_u32, ARGV[1].to_u64, ARGV[2]
+ENV["PATCHED"] = program
 kind = ARGV[3]? || "mixed"
 seeds_by_cause = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
 seeds_by_name = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
@@ -53,17 +60,13 @@ count.times do |number|
     pinned = ReplaceGate.answer(statements)
     pinned.list_of_names.each { |name| seeds_by_name[name] << current }
     seeds_by_name["no name"] << current if pinned.difference
-    begin
-      causes, unexplained = causes_of(statements, pinned, program)
-      # A difference the engine makes on purpose is taken out of the workload, and
-      # the rest must be explained without it.
-      if unexplained && !(intended = OwnResult.judging(statements) { OwnResult.intended_differences(statements) }).empty?
-        rest = OwnResult.without(statements, intended)
-        causes, unexplained = causes_of(rest, ReplaceGate.answer(rest), program)
-        causes.concat(intended.values)
-      end
-    rescue error
-      raise "seed #{current}: #{error.message}"
+    causes, unexplained = causes_of(statements, pinned, program)
+    # A difference the engine makes on purpose is taken out of the workload, and
+    # the rest must be explained without it.
+    if unexplained && !(intended = OwnResult.judging(statements) { OwnResult.intended_differences(statements) }).empty?
+      rest = OwnResult.without(statements, intended)
+      causes, unexplained = causes_of(rest, ReplaceGate.answer(rest), program)
+      causes.concat(intended.values)
     end
     causes.uniq.each { |cause| seeds_by_cause[cause] << current }
     list_of_faults << "seed #{current}: #{unexplained}" if unexplained
@@ -72,17 +75,20 @@ count.times do |number|
     # #381's difference is named above.
     is_381 = causes.includes?("#381") && fault.cause.in?(OwnResult::NOT_KNOWN, OwnResult::C_REFUSES) && fault.released != OwnResult::REFUSED
     name = is_381 ? "#381" : fault.cause
-    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK) && !fault.cause.starts_with?(OwnResult::VALID_REFUSED) && fault.position >= 0
+    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::WRONG_IN_PATCHED, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK) && !fault.cause.starts_with?(OwnResult::VALID_REFUSED) && fault.position >= 0
     seeds_by_own_fault[name] << current
     if fault.cause.starts_with?(OwnResult::VALID_REFUSED)
       valid_refused += 1
-    elsif fault.position >= 0 && !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK)
+    elsif fault.position >= 0 && !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::WRONG_IN_PATCHED, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK)
       orphans += 1
       regressions += 1 unless fault.stored_by_the_release?
     end
     next if is_381 || fault.expected?
     list_of_faults << "seed #{current}, the engine's own result: #{fault.text}\n  after #{fault.statement}\n  cause: #{name}"
   end
+rescue error
+  # One workload the gate cannot judge is a finding, and the set goes on.
+  list_of_faults << "seed #{seed + number}: the gate stopped: #{error.message}\n  #{error.backtrace.first(4).join("\n  ")}"
 end
 puts "seed #{seed}, #{count} #{kind} workloads, #{list_of_faults.size} not explained"
 puts "result: #{count} #{kind} workloads run, #{orphans} rows without a parent stored, #{valid_refused} valid statements refused, #{regressions} regressions against the last release"

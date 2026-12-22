@@ -16,10 +16,13 @@ module OwnResult
   # C leaves out the check of a new row after a SET NULL action.
   SKIPPED_CHECK = "#421"
   # A row is moved onto its own parent, which REPLACE deletes.
-  OWN_PARENT    = "#422"
-  VALID_REFUSED = "a valid statement is refused"
-  UNDECIDED     = "refused; C stops with another error"
-  WRONG_IN_C    = "C stores a row without its parent, and the engine refuses"
+  OWN_PARENT       = "#422"
+  VALID_REFUSED    = "a valid statement is refused"
+  WRONG_IN_PATCHED = "refused rightly by the rows patched C leaves; C stops with the false UNIQUE error of #382"
+  UNDECIDED        = "refused; C stops with another error"
+  # The gate's own answer when the engine gives no number of rows.
+  NOT_COUNTED = "the engine does not count its rows"
+  WRONG_IN_C  = "C stores a row without its parent, and the engine refuses"
   # RAISE(IGNORE) in a trigger on the child keeps the key's own action from
   # changing it, so the child names a parent that is gone.
   IGNORED   = "as C: RAISE(IGNORE) stops the key's action"
@@ -35,9 +38,9 @@ module OwnResult
     # the last release leaves it too.
     def expected? : Bool
       case cause
-      when WRONG_IN_C, UNDECIDED, PARENT_TAKEN_BACK then true
-      when TRIGGER                                  then released != REFUSED && !released.empty?
-      else                                               (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
+      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK then true
+      when TRIGGER                                                    then released != REFUSED && !released.empty?
+      else                                                                 (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
       end
     end
 
@@ -63,7 +66,8 @@ module OwnResult
   # The differences from C that the engine makes on purpose (#382), each tied to
   # the form of the statement and to the rows it leaves. By position.
   OWN_PARENT_BY_TYPE = "#382: a row that is its own parent through the key's type or collation is accepted"
-  KEY_IT_HAS_NOW     = "#382: an action runs for the key the row has after a BEFORE trigger moved it"
+  KEY_IT_HAS_NOW     = "#382: the action runs for the key the row has now, after a trigger wrote it"
+  STORED_IN_C        = "#382: the engine refuses a row without its parent that C stores"
   PARENT_TAKEN_BACK  = "#382: an UPDATE that takes back the parent its trigger gave an old orphan is refused"
 
   def self.intended_differences(list_of_statements : Array(String)) : Hash(Int32, String)
@@ -97,8 +101,13 @@ module OwnResult
       left = again(list, first, last, by: Judge::C, defers: true)
       return OWN_PARENT_BY_TYPE if left.empty? && key_changes_type?(list) && list[last].starts_with?(/(INSERT|REPLACE|UPDATE)\b.*\bt\b/)
     end
+    return STORED_IN_C if by_engine == REFUSED && by_c.includes?('|')
+    if by_engine.empty? && (by_c == REFUSED || by_c.includes?('|')) && list[last].starts_with?("UPDATE") && writes_t_in_a_trigger?(list)
+      # Without the triggers there is nothing to differ about.
+      plain = [Judge::C, Judge::Engine].map { |judge| again(list, first, last, by: judge, changes: NO_TRIGGER) }
+      return KEY_IT_HAS_NOW if plain.first == plain.last
+    end
     return unless moves_a_key_first?(list, list[last])
-    return KEY_IT_HAS_NOW if by_engine.empty? && by_c.includes?('|')
     PARENT_TAKEN_BACK if by_engine == REFUSED && by_c.empty? && takes_a_parent_back?(list, first, last)
   end
 
@@ -163,11 +172,21 @@ module OwnResult
       restricts = list_of_statements.any?(/\ACREATE TABLE .* ON (DELETE|UPDATE) RESTRICT/)
       next if restricts && again(list_of_statements, started, position, by: Judge::C) == REFUSED
       left = again(list_of_statements, started, position, by: Judge::C, defers: true)
+      false_error = false
+      by_patched = ""
+      unless left.empty? || left.includes?('|')
+        by_patched = again(list_of_statements, started, position, by: Judge::Patched, defers: true)
+        false_error = by_patched.includes?('|')
+        left = "" if by_patched.empty?
+      end
       if left.empty?
         cause = takes_a_parent_back?(list_of_statements, started, position) ? PARENT_TAKEN_BACK : VALID_REFUSED
         next Fault.new(sql, "refused, but no other row would be without its parent", cause, position: position)
       end
-      next Fault.new(sql, "refused; C stops with #{left}", UNDECIDED, position: position) unless left.includes?('|')
+      unless left.includes?('|')
+        next Fault.new(sql, "refused; C stops with #{left}", UNDECIDED, position: position) unless false_error
+        next Fault.new(sql, "refused; patched C leaves #{by_patched}", WRONG_IN_PATCHED, position: position)
+      end
       answer = again(list_of_statements, started, position, by: Judge::C)
       Fault.new(sql, "refused; C leaves #{answer}", WRONG_IN_C, position: position) if answer.includes?('|')
     end
@@ -182,7 +201,7 @@ module OwnResult
       begin
         known = [] of String
         started = 0
-        rows = 0_i64
+        rows = 0_i64.as(Int64?)
         list_of_statements.each_with_index do |sql, position|
           started = position unless pair.session.in_transaction?
           error = ReplaceDifferential.engine_step(pair, sql).first.outcome.error
@@ -199,7 +218,9 @@ module OwnResult
           known = found
           next unless pair.session.table("t")
           before, rows = rows, number(pair, "SELECT count(*) FROM t")
-          if error.nil? && (text = miscounted(list_of_statements, sql, before, rows, number(pair, "SELECT changes()")))
+          changes = number(pair, "SELECT changes()")
+          return Fault.new(sql, "no answer to count(*) of t or changes()", NOT_COUNTED) unless before && rows && changes
+          if error.nil? && (text = miscounted(list_of_statements, sql, before, rows, changes))
             return Fault.new(sql, text, NOT_KNOWN)
           end
         end
@@ -223,9 +244,12 @@ module OwnResult
   CHECK = "PRAGMA foreign_key_check"
   class_property check : String = CHECK
 
-  # Judges the block's workload by the check that fits it.
+  # Judges the block's workload by value, or by foreign_key_check where the
+  # values do not tell: a key that changes the type of its column compares by
+  # affinity, and a table that is made again has other names for a while.
   def self.judging(list_of_statements : Array(String), & : -> T) : T forall T
-    self.check = list_of_statements.first? == "PRAGMA foreign_keys = OFF" ? check_by_value(list_of_statements) : CHECK
+    by_value = !key_changes_type?(list_of_statements) && list_of_statements.none?(&.matches?(/\A(ALTER|DROP) TABLE/))
+    self.check = by_value ? check_by_value(list_of_statements) : CHECK
     yield
   ensure
     self.check = CHECK
@@ -264,8 +288,9 @@ module OwnResult
     found.tally.select { |line, count| count > (counts[line]? || 0) }.keys
   end
 
-  private def self.number(pair : SQLiteWriteOracle::Pair, sql : String) : Int64
-    SQLiteQueryOracle.engine_query(pair.session, sql).list_of_rows.first.first.to_s[/-?\d+/].to_i64
+  # The number *sql* asks the engine for, or nil when it gives none.
+  def self.number(pair : SQLiteWriteOracle::Pair, sql : String) : Int64?
+    SQLiteQueryOracle.engine_query(pair.session, sql).list_of_rows.first?.try(&.first?).to_s[/-?\d+/]?.try(&.to_i64)
   end
 
   # changes() counts the rows an INSERT or UPDATE wrote, not those a REPLACE,
@@ -362,6 +387,11 @@ module OwnResult
     list_of_statements.any? { |sql| sql.starts_with?("CREATE TRIGGER") && sql.split("BEGIN", 2).last.matches?(/\bUPDATE (OR \w+ )?t\b/) }
   end
 
+  # Whether a trigger writes or deletes rows of t.
+  def self.writes_t_in_a_trigger?(list_of_statements : Array(String)) : Bool
+    list_of_statements.any? { |sql| sql.starts_with?("CREATE TRIGGER") && sql.split("BEGIN", 2).last.matches?(/\b(UPDATE (OR \w+ )?|INTO |DELETE FROM )t\b/) }
+  end
+
   def self.changed_key(text : String) : Array(String)
     ["PRAGMA writable_schema = ON", "UPDATE sqlite_schema SET sql = #{text} WHERE name = 't'", "PRAGMA writable_schema = RESET"]
   end
@@ -387,11 +417,12 @@ module OwnResult
 
   # Whether *sql* left fewer rows than it wrote. A trigger can hide that, so with
   # one the statement's form alone decides.
-  private def self.deleted_a_row?(pair : SQLiteWriteOracle::Pair, list_of_statements : Array(String), sql : String, before : Int64) : Bool
+  private def self.deleted_a_row?(pair : SQLiteWriteOracle::Pair, list_of_statements : Array(String), sql : String, before : Int64?) : Bool
     return true if list_of_statements.any?(&.starts_with?("CREATE TRIGGER"))
     return false unless pair.session.table("t")
-    after = number(pair, "SELECT count(*) FROM t")
-    sql.starts_with?("UPDATE") ? after < before : after - before < number(pair, "SELECT changes()")
+    after, changes = number(pair, "SELECT count(*) FROM t"), number(pair, "SELECT changes()")
+    return false unless before && after && changes
+    sql.starts_with?("UPDATE") ? after < before : after - before < changes
   end
 
   def self.own_copy_index(list_of_statements : Array(String)) : Array(String)
@@ -401,9 +432,11 @@ module OwnResult
 
   REFUSED = "refused for a foreign key"
 
-  # Who runs a statement again: pinned C, the tested engine, or the last release.
+  # Who runs a statement again: pinned C, C with the recheck rule of #382 (which
+  # has no false UNIQUE error), the tested engine, or the last release.
   enum Judge
     C
+    Patched
     Engine
     Release
   end
@@ -435,9 +468,9 @@ module OwnResult
       answers = steps.map { |sql| {SQLiteQueryOracle.engine_query(session, sql).error, open ? violations(SQLiteQueryOracle.engine_query(session, check)) : nil} }
       session.database.close
       connection = SQLiteQueryOracle::Connection.new(path)
-    in .release?
+    in .release?, .patched?
       connection.close
-      answers = answers_of_the_release(path, steps)
+      answers = answers_of(judge.release? ? [ENV["RELEASED"]] : [ENV["PATCHED"], "run"], path, steps)
       connection = SQLiteQueryOracle::Connection.new(path)
     end
     error, found = answers[open ? -2 : -1]
@@ -449,13 +482,22 @@ module OwnResult
     File.delete?(path) if path
   end
 
-  # Runs *steps* on the file at *path* with the program RELEASED names, built
-  # from the last release's source (`released.cr`).
-  private def self.answers_of_the_release(path : String, steps : Array(String)) : Array({String?, Array(String)?})
+  # Runs *steps* on the file at *path* with *command*: the last release
+  # (`released.cr`), or `gate run` built against patched C.
+  private def self.answers_of(command : Array(String), path : String, steps : Array(String)) : Array({String?, Array(String)?})
     output = IO::Memory.new
-    status = Process.run(ENV["RELEASED"], [path, check], input: IO::Memory.new(steps.to_json), output: output, error: Process::Redirect::Inherit)
-    raise "#{ENV["RELEASED"]} failed after #{steps.last}" unless status.success?
+    status = Process.run(command.first, command[1..] + [path, check], input: IO::Memory.new(steps.to_json), output: output, error: Process::Redirect::Inherit)
+    raise "#{command.first} failed after #{steps.last}" unless status.success?
     Array({String?, Array(String)?}).from_json(output.to_s)
+  end
+
+  # What C, the one this program is linked to, answers for *steps* on *path*.
+  def self.answers_of_c(path : String, steps : Array(String), with check : String) : Array({String?, Array(String)?})
+    self.check = check
+    connection = SQLiteQueryOracle::Connection.new(path)
+    steps.map { |sql| {connection.query(sql).error, violations_in(connection).as(Array(String)?)} }
+  ensure
+    connection.try(&.close)
   end
 
   # A copy of the engine's file from before statement *from*. *begins*: that
@@ -464,25 +506,50 @@ module OwnResult
   record Copied, from : Int32, begins : Bool, open : Bool
 
   # Copies the engine's file as it was before *last*, its transaction committed.
-  # When that COMMIT is refused, or *last* ends the transaction, as it was before
-  # *first*, where the transaction began.
+  # When that COMMIT is refused the rows are read out of the open transaction, so
+  # *last* alone runs again in any case. When *last* ends the transaction, the
+  # copy is from before *first*, where the transaction began.
   private def self.copy_before(list_of_statements : Array(String), first : Int32, last : Int32, path : String) : Copied
     ends = list_of_statements[last].starts_with?(/COMMIT|RELEASE/)
     unless ends
-      begins = copied = false
+      begins = false
       ReplaceDifferential.with_pair do |pair|
         list_of_statements[0...last].each { |sql| ReplaceDifferential.engine_step(pair, sql) }
         begins = pair.session.in_transaction?
-        copied = !begins || ReplaceDifferential.engine_step(pair, "COMMIT").first.outcome.error.nil?
-        File.copy(pair.engine_path, path) if copied
+        if !begins || ReplaceDifferential.engine_step(pair, "COMMIT").first.outcome.error.nil?
+          File.copy(pair.engine_path, path)
+        else
+          write_rows(pair.session, path)
+        end
       end
-      return Copied.new(last, begins, begins) if copied
+      return Copied.new(last, begins, begins)
     end
     ReplaceDifferential.with_pair do |pair|
       list_of_statements[0...first].each { |sql| ReplaceDifferential.engine_step(pair, sql) }
       raise "a transaction is open before #{list_of_statements[first]}" if pair.session.in_transaction?
       File.copy(pair.engine_path, path)
     end
-    Copied.new(first, false, !ends)
+    Copied.new(first, false, false)
+  end
+
+  # Writes the schema and the rows *session* sees, those without a parent
+  # included, to a new file at *path*, with C and foreign_keys OFF.
+  private def self.write_rows(session : Grant::SQLiteEngine::Query::Session, path : String) : Nil
+    read = ->(sql : String) { SQLiteQueryOracle.engine_query(session, sql).tap { |result| result.error.try { |error| raise "#{sql}: #{error}" } }.list_of_rows }
+    schema = read.call("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL")
+    connection = SQLiteQueryOracle::Connection.new(path)
+    write = ->(sql : String) { connection.query(sql).tap { |result| result.error.try { |error| raise "#{sql}: #{error}" } }.list_of_rows }
+    tables, others = schema.partition { |row| row[0] == "table" }
+    tables.each do |row|
+      write.call(row[2].to_s)
+      columns = write.call("SELECT name FROM pragma_table_info('#{row[1]}')").map(&.first.to_s)
+      columns.unshift("rowid") unless row[2].to_s.ends_with?("WITHOUT ROWID")
+      read.call("SELECT #{columns.join(", ") { |column| "quote(#{column})" }} FROM #{row[1]}").each do |values|
+        write.call("INSERT INTO #{row[1]}(#{columns.join(", ")}) VALUES (#{values.join(", ")})")
+      end
+    end
+    others.each { |row| write.call(row[2].to_s) }
+  ensure
+    connection.try(&.close)
   end
 end

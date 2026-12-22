@@ -57,6 +57,50 @@ describe OwnResult do
     OwnResult.fault(written[0..2] + ["INSERT INTO t(id) VALUES (7)", written.last], always: true).should be_nil
   end
 
+  it "gives no number where the engine has none, and goes on" do
+    ReplaceDifferential.with_pair do |pair|
+      ReplaceDifferential.engine_step(pair, "CREATE TABLE t(a)")
+      OwnResult.number(pair, "SELECT count(*) FROM t").should eq(0)
+      OwnResult.number(pair, "SELECT count(*) FROM gone").should be_nil
+      OwnResult.number(pair, "SELECT a FROM t").should be_nil
+    end
+  end
+
+  # Seed 353069: the REPLACE's CASCADE deletes the child, whose trigger puts the
+  # updated row in place again with another key.
+  it "names an action that runs for the key a trigger gave the row" do
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE log(x)", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE)", "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE NO ACTION, y)",
+            "INSERT INTO t VALUES (2, 2), (6, 5)", "INSERT INTO c VALUES (2, 2)",
+            "CREATE TRIGGER r0 AFTER DELETE ON c WHEN (SELECT count(*) FROM log) < 1 BEGIN INSERT INTO log VALUES (1); INSERT OR REPLACE INTO t VALUES (6, old.x); END", "UPDATE OR REPLACE t SET id = 2, a = 4 WHERE id = 6"]
+    OwnResult.again(list, 7, 7, by: OwnResult::Judge::C).should eq(OwnResult::REFUSED)
+    accepted = OwnResult.again(list, 7, 7, by: OwnResult::Judge::Engine).empty?
+    OwnResult.intended_differences(list).should eq(accepted ? {7 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
+  end
+
+  # The transaction's own COMMIT would be refused, so the rows are carried over.
+  it "runs one statement alone from the rows of a transaction that waits" do
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)", "CREATE TABLE c(x REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED, y)",
+            "INSERT INTO t VALUES (4, 1, NULL)", "BEGIN", "INSERT INTO c VALUES (8, 'it''s')", "UPDATE t SET id = 6"]
+    OwnResult.judging(list) do
+      by_c = ->(sql : String) { OwnResult.again(list + [sql], 4, 7, by: OwnResult::Judge::C, defers: true) }
+      by_c.call("INSERT INTO t VALUES (7, 7, 1)").should eq("")
+      by_c.call("INSERT INTO t VALUES (7, 7, 9)").should eq("t|9|t")
+      by_c.call("INSERT INTO t VALUES (6, 7, 1)").should eq("UNIQUE constraint failed: t.id")
+      OwnResult.again(list + ["INSERT INTO t VALUES (7, 7, 9)"], 4, 7, by: OwnResult::Judge::C).should eq(OwnResult::REFUSED)
+      OwnResult.wrong_refusals(list + ["INSERT INTO t VALUES (7, 7, 9)"]).should be_empty
+    end
+  end
+
+  # An UPDATE that moves both rows and replaces: C's recheck stops with an error.
+  it "asks patched C where C stops with its false UNIQUE error" do
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT REPLACE, d REFERENCES t(a) ON DELETE SET DEFAULT)",
+            "INSERT INTO t VALUES (2, 2, 2), (1, 1, 2)", "UPDATE t SET id = 2"]
+    OwnResult.judging(list) do
+      OwnResult.again(list, 3, 3, by: OwnResult::Judge::C, defers: true).should contain("UNIQUE constraint failed")
+      OwnResult.again(list, 3, 3, by: OwnResult::Judge::Patched, defers: true).should eq("t|2|t")
+    end
+  end
+
   it "tells an old row without a parent that moves from a new one" do
     old = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "INSERT INTO t VALUES (1, 1, 7)", "PRAGMA foreign_keys = ON"]
     OwnResult.check_by_value(old).should contain("SELECT 't', +d, 't' FROM t WHERE d IS NOT NULL")
