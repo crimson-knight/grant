@@ -118,6 +118,13 @@ describe "a row that loses its parent beside one that never had any (#491)" do
         own + ["UPDATE t SET d = 98 WHERE id = 2", "UPDATE t SET d = NULL WHERE id = 1", "COMMIT"], ["t|2"], outcome_in_c: accepted)
       LostParentFixture.check("a new orphan is stored and the old one gets its parent", refused,
         own + ["UPDATE t SET d = 98 WHERE id = 2", "INSERT INTO t VALUES (99, 0, NULL)", "COMMIT"], ["t|2"], outcome_in_c: accepted)
+      LostParentFixture.check("a new orphan is stored, the old one gets its parent, and the new one is written again", refused,
+        own + ["UPDATE t SET d = 98 WHERE id = 2", "INSERT INTO t VALUES (99, 0, NULL)", "UPDATE t SET n = 5 WHERE id = 2", "COMMIT"], ["t|2"], outcome_in_c: accepted)
+      # The parent takes two off a sum of one, and C refuses any sum but 0.
+      LostParentFixture.check("a second row names the old orphan's key, and then the parent comes", accepted,
+        other + ["INSERT INTO t VALUES (2, 99)", "INSERT INTO p VALUES (99)", "COMMIT"], outcome_in_c: refused)
+      LostParentFixture.check("just past the boundary: the same, and a third row stays without a parent", refused,
+        other + ["INSERT INTO t VALUES (2, 99)", "INSERT INTO p VALUES (99)", "INSERT INTO t VALUES (3, 98)", "COMMIT"], ["t|3"], outcome_in_c: accepted)
       LostParentFixture.check("at the boundary: the old orphan is only written", accepted, own + ["UPDATE t SET n = 1 WHERE id = 1", "COMMIT"], ["t|1"])
       LostParentFixture.check("at the boundary: the old orphan is deleted", accepted, own + ["DELETE FROM t WHERE id = 1", "COMMIT"])
       LostParentFixture.check("at the boundary: the new orphan gets its parent as well", accepted,
