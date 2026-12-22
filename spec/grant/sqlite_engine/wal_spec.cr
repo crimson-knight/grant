@@ -199,6 +199,22 @@ describe "Grant::SQLiteEngine WAL mode" do
     end
   end
 
+  it "reads by a schema entry, the freelist and the pointer map outside a read of the caller" do
+    path = wal_database("own_reads")
+    sqlite3(path, "PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(a); CREATE INDEX i ON t(a); CREATE TABLE gone(a); INSERT INTO gone VALUES (zeroblob(9000)); INSERT INTO t VALUES (7); DROP TABLE gone; PRAGMA journal_mode = WAL;")
+    reads = {
+      "rows"        => ->(database : Engine::Database) { list = [] of Array(Engine::Value); database.each_row(database.schema.entry("t")) { |row| list << row.values }; list.should eq([values(7_i64)]) },
+      "entries"     => ->(database : Engine::Database) { list = [] of Array(Engine::Value); database.each_index_entry(database.schema.entry("i")) { |entry| list << entry }; list.should eq([values(7_i64, 1_i64)]) },
+      "freelist"    => ->(database : Engine::Database) { database.freelist.list_of_trunk_pages.should_not be_empty },
+      "pointer map" => ->(database : Engine::Database) { database.pointer_map_entries.should_not be_empty },
+    }
+    reads.each_value do |read|
+      database = Engine::Database.open(path, read_write: true)
+      read.call(database)
+      database.close
+    end
+  end
+
   describe "locks shared with C" do
     it "refuses a write while C holds the WAL write lock, and writes once C commits" do
       path = wal_database("write_lock")

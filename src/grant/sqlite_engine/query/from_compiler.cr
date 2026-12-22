@@ -483,7 +483,8 @@ module Grant::SQLiteEngine::Query
       if name == "foreign_key_check"
         ForeignKeyCheck.new(@session, argument, schema).note_files_read if arguments.empty? || argument
       elsif arguments.empty? || argument
-        @session.note_pragma_read(name, argument, schema)
+        # The run of an optimize looks at every file, whatever schema is given.
+        @session.note_pragma_read(name, argument, name == "optimize" ? nil : schema)
       else
         @session.note_pragma_read("table_list", nil, nil)
       end

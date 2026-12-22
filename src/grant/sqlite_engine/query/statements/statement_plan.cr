@@ -50,7 +50,7 @@ module Grant::SQLiteEngine::Query
     # *database* and the files that the statement's triggers and actions
     # change, which the block walks. Only a TEMP trigger leaves the database
     # of its table, so without one nothing is walked.
-    # collar: none, only the plans of INSERT, UPDATE and DELETE call it; write_locks_differential_spec.cr covers it through SQL
+    # collar: none, only the plans of INSERT, UPDATE, DELETE and DROP call it; write_locks_differential_spec.cr covers it through SQL
     protected def files_written_with(session : Session, database : Database, & : JournalCoding ->) : Array(Database)
       return session.only_file(database) unless session.has_temp_triggers?
       foreign_keys = session.foreign_keys?

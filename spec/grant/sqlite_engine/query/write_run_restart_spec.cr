@@ -22,7 +22,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       run.changes = 7_i64
       run.single_row = true
       run.silent = true
-      run.immediate_violations = 3_i64
+      lost_parents = run.lost_parents
       run.nested = 2
       run.triggers_disabled = true
       run.autocommit = true
@@ -36,7 +36,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       run.statement_journal?.should eq(fresh.statement_journal?)
       run.autocommit?.should eq(fresh.autocommit?)
       run.silent?.should eq(fresh.silent?)
-      run.immediate_violations.should eq(fresh.immediate_violations)
+      run.lost_parents.should_not be(lost_parents)
       run.nested.should eq(fresh.nested)
       run.trigger_depth.should eq(fresh.trigger_depth)
       run.triggers_disabled?.should eq(fresh.triggers_disabled?)

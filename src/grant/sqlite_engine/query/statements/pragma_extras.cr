@@ -77,6 +77,8 @@ module Grant::SQLiteEngine::Query
       pragma_name = name.lchop("pragma_")
       if pragma_name == "foreign_key_check"
         return session.rows_of_foreign_key_check(argument.empty? ? nil : argument)
+      elsif pragma_name == "optimize"
+        return PragmaOptimize.new(session, nil, argument.empty? ? nil : argument).rows
       end
       # pragmaVtabFilter writes the argument as a text, so it is always a name.
       value = "('#{argument.gsub("'", "''")}')" if !argument.empty? && pragma_name.in?("integrity_check", "quick_check")
@@ -132,16 +134,14 @@ module Grant::SQLiteEngine::Query
   # makes every other row one. The rowid is NULL for a WITHOUT ROWID table,
   # and fkid is the key's id in `PRAGMA foreign_key_list`.
   class ForeignKeyCheck
-    @list_of_checks = [] of {WriteTable, Array({ForeignKeyRule, ParentLookup | ParentRows | Nil})}
+    @list_of_checks = [] of {WriteTable, Array({ForeignKeyRule, ParentLookup?})}
 
     # pragma.c locates the keys during preparation. Without a schema,
     # a named check searches temp first, but a whole-schema check walks main.
-    # A foreign key whose parent columns are no key raises C's mismatch; with
-    # *compares_rows* its rows are compared with the parent table's instead.
     # The files looked through for keys are not read by that alone
     # (`#note_files_read`).
-    # collar: none, only the PRAGMAs and COMMIT make one; attached_schema_change_differential_spec.cr covers it through SQL
-    def initialize(@session : Session, table_name : String?, schema : String? = nil, *, @compares_rows : Bool = false)
+    # collar: none, only the PRAGMA makes one; attached_schema_change_differential_spec.cr covers it through SQL
+    def initialize(@session : Session, table_name : String?, schema : String? = nil)
       @run = WriteRun.new(@session, [] of Value)
       @session.without_noting_files { prepare_tables(table_name, schema) }
     end
@@ -219,16 +219,9 @@ module Grant::SQLiteEngine::Query
       return if table.list_of_foreign_keys.empty?
       # C numbers a table's keys from the last one declared.
       checks = table.list_of_foreign_keys.reverse.map do |rule|
-        {rule, parent_of(rule, table).as(ParentLookup | ParentRows | Nil)}
+        {rule, ParentLookup.for_child(@run, rule, table)}
       end
       @list_of_checks << {table, checks}
-    end
-
-    private def parent_of(rule : ForeignKeyRule, table : WriteTable) : ParentLookup | ParentRows | Nil
-      ParentLookup.for_child(@run, rule, table)
-    rescue mismatch : ForeignKeyMismatch
-      raise mismatch unless @compares_rows
-      ParentRows.for_child(@run, rule, table)
     end
   end
 
