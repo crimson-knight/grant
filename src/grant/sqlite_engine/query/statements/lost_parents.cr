@@ -18,8 +18,8 @@ module Grant::SQLiteEngine::Query
       # The rows a parent can repair.
       getter waiting = Set(RowName).new
       # The rows whose parent table was dropped, once another took its name. C
-      # counts no repair for a RENAME, and refuses the COMMIT until the child
-      # itself changes.
+      # counts no repair for the parents a RENAME brings along, and refuses the
+      # COMMIT until a parent row is written after it or the child changes.
       getter unrepaired = Set(RowName).new
 
       def size : UInt32
@@ -113,7 +113,13 @@ module Grant::SQLiteEngine::Query
       rows.waiting.to_a.each { |row_name| move(row_name, rows.waiting, rows.unrepaired) }
     end
 
-    # The row is written with a reference that has a parent.
+    # Whether a row waits that a parent repairs only when it is written.
+    def unrepaired? : Bool
+      each_key { |_, _, _, rows| return true unless rows.unrepaired.empty? }
+      false
+    end
+
+    # The row is written with a reference that has a parent, or its parent is.
     def repair(table : WriteTable, rule : ForeignKeyRule, row_name : RowName) : Nil
       children = children_of(table.database, table.name)
       return unless children

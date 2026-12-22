@@ -126,6 +126,7 @@ module Grant::SQLiteEngine::Query
       return {result[0], result[1], result[2]} unless result[0].inserted?
       if foreign_keys?
         child_written(table, rowid, row)
+        parent_written(table, rowid, row)
       end
       refuse_write_under_lock(table)
       entry_list = @session.take_index_entry_list
@@ -1069,6 +1070,7 @@ module Grant::SQLiteEngine::Query
       end
       if checked
         child_written(table, rowid, new_row, list_of_checked, stored_row)
+        parent_written(table, rowid, new_row, list_of_checked)
       end
       if new_entries
         table.database.write_row(table.layout, rowid, new_row, new_entries, primary_slot: primary_slot(table, new_entries))
@@ -1225,6 +1227,19 @@ module Grant::SQLiteEngine::Query
       Array(Value).new(positions.size) do |offset|
         value = row[positions[offset]]
         value.is_a?(Int64) && affinities[positions[offset]].real? ? value.to_f64 : value
+      end
+    end
+
+    # A parent row arrives. The end of the statement or the transaction finds
+    # it, so this matters only to the children that lost their parent table before
+    # a RENAME gave another its name: their parent is written now, after it.
+    private def parent_written(table : WriteTable, rowid : Int64?, row : Array(Value), list_of_changed : Array(Int32)? = nil) : Nil
+      lost = @session.lost_parents
+      return unless lost.unrepaired?
+      referencing(table, list_of_changed).each do |child_table, rule, lookup|
+        key = lookup.list_of_parent_positions.map { |position| (position == table.rowid_alias ? rowid : row[position]).as(Value) }
+        next if key.any?(Nil)
+        matching_children(child_table, lookup, key).each { |child_rowid, child_row| lost.repair(child_table, rule, row_name(child_table, child_rowid, child_row)) }
       end
     end
 

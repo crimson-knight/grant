@@ -223,6 +223,63 @@ describe "a row that loses its parent beside one that never had any (#491)" do
         child + ["CREATE TABLE cp AS SELECT * FROM p", "DROP TABLE p", "CREATE TABLE p(id INTEGER PRIMARY KEY, w)", "INSERT INTO p(id) SELECT id FROM cp", "COMMIT"])
       LostParentFixture.check("just past the boundary: its parent table is built again without the key", refused,
         child + ["CREATE TABLE np(id INT, w)"] + rebuilt, nil)
+
+      # The RENAME alone repairs nothing. A parent row that arrives after it does.
+      two = [p, "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause})", "INSERT INTO p VALUES (5), (6)", "INSERT INTO t VALUES (1, 5), (2, 6)"] +
+            begins + ["CREATE TABLE np(id INTEGER PRIMARY KEY, w)"]
+      drop, rename, insert = "DROP TABLE p", "ALTER TABLE np RENAME TO p", "INSERT INTO p(id) VALUES (5), (6)"
+      copy, later = "INSERT INTO np(id) VALUES (5), (6)", "INSERT INTO np(id) VALUES (15), (16)"
+      {"INSERT" => [insert], "INSERT OR REPLACE" => ["INSERT OR REPLACE INTO p(id) VALUES (5), (6)"],
+       "a trigger" => ["CREATE TABLE s(x)", "CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO p(id) VALUES (new.x); END", "INSERT INTO s VALUES (5), (6)"],
+       "INSERT inside a savepoint" => ["SAVEPOINT s", insert, "RELEASE s"], "INSERT, undone and repeated" => ["SAVEPOINT s", insert, "ROLLBACK TO s", insert],
+       "INSERT into a third table of the name" => [drop, p, insert]}.each do |name, list_of_statements|
+        LostParentFixture.check("the parents come after the RENAME by #{name}", accepted, two + [drop, rename] + list_of_statements + ["COMMIT"])
+      end
+      {"UPDATE" => "UPDATE p SET id = id - 10", "an upsert" => "INSERT INTO p(id) VALUES (15), (16) ON CONFLICT(id) DO UPDATE SET id = id - 10"}.each do |name, sql|
+        LostParentFixture.check("the parents get their keys after the RENAME by #{name}", accepted, two + [later, drop, rename, sql, "COMMIT"])
+      end
+      LostParentFixture.check("the RENAME is undone, and the parents go into a new table", accepted,
+        two + [drop, "SAVEPOINT s", rename, "ROLLBACK TO s", p, insert, "COMMIT"])
+      LostParentFixture.check("the parents of a TEXT key come after the RENAME", accepted,
+        ["CREATE TABLE p(id TEXT UNIQUE)", "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause})", "INSERT INTO p VALUES (5)", "INSERT INTO t VALUES (1, '5')"] +
+        begins + ["CREATE TABLE np(w, id TEXT UNIQUE)", drop, rename, "INSERT INTO p(id) VALUES (5)", "COMMIT"])
+      LostParentFixture.check("just past the boundary: one of two parents comes after the RENAME", refused,
+        two + [drop, rename, "INSERT INTO p(id) VALUES (5)", "COMMIT"], ["t|2"])
+      LostParentFixture.check("half the parents come before the RENAME, half after", refused,
+        two + ["INSERT INTO np(id) VALUES (5)", drop, rename, "INSERT INTO p(id) VALUES (6)", "COMMIT"])
+      LostParentFixture.check("the parents come between the DROP and the RENAME", refused, two + [drop, copy, rename, "COMMIT"])
+      LostParentFixture.check("another column of the parents is written after the RENAME", refused, two + [copy, drop, rename, "UPDATE p SET w = 1", "COMMIT"])
+      LostParentFixture.check("the parents that came after the RENAME are undone", refused,
+        two + [drop, rename, "SAVEPOINT s", insert, "ROLLBACK TO s", "COMMIT"], ["t|1", "t|2"])
+      LostParentFixture.check("a parent that came after the RENAME is deleted", refused, two + [drop, rename, insert, "DELETE FROM p WHERE id = 5", "COMMIT"], ["t|1"])
+      LostParentFixture.check("the RENAME is undone and made again with the parents", refused,
+        two + [drop, "SAVEPOINT s", rename, "ROLLBACK TO s", copy, rename, "COMMIT"])
+      # C counts one repair too few in these, for rows that all have a parent.
+      {"half the parents come after the RENAME, and the child of the others is deleted" => ["INSERT INTO np(id) VALUES (5)", drop, rename, "INSERT INTO p(id) VALUES (6)", "DELETE FROM t WHERE id = 1"],
+       "the parents are deleted and inserted again after the RENAME"                    => [copy, drop, rename, "DELETE FROM p", insert],
+       "the parents are replaced after the RENAME"                                      => [copy, drop, rename, "INSERT OR REPLACE INTO p(id) VALUES (5), (6)"],
+       "the children get another parent after the RENAME"                               => [copy, drop, rename, "UPDATE t SET d = 11 - d"],
+       "the references are emptied after the RENAME"                                    => [copy, drop, rename, "UPDATE t SET d = NULL"]}.each do |name, list_of_statements|
+        LostParentFixture.check(name, accepted, two + list_of_statements + ["COMMIT"], outcome_in_c: refused)
+      end
+
+      self_reference = ["CREATE TABLE p(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause})", "INSERT INTO p VALUES (1, 1), (2, 1)"] + begins +
+                       ["CREATE TABLE np(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause})"]
+      LostParentFixture.check("a table that refers to itself is filled after the RENAME", accepted, self_reference + [drop, rename, "INSERT INTO p VALUES (2, 1), (1, 1)", "COMMIT"])
+      LostParentFixture.check("a row of it that waited before the RENAME gets its parent after it", accepted,
+        self_reference + ["INSERT INTO np VALUES (2, 3)", drop, rename, "INSERT INTO p VALUES (3, 2)", "COMMIT"])
+      LostParentFixture.check("just past the boundary: it gets another row", refused,
+        self_reference + ["INSERT INTO np VALUES (2, 3)", drop, rename, "INSERT INTO p VALUES (4, 2)", "COMMIT"], ["p|2"])
+      LostParentFixture.check("a table that refers to itself is copied before the RENAME", refused, self_reference + ["INSERT INTO np SELECT * FROM p", drop, rename, "COMMIT"])
+
+      {"temp" => [] of String, "a" => ["ATTACH ':memory:' AS a"]}.each do |schema, attach|
+        inside = ->(list : Array(String)) { attach + list.map(&.gsub(/(INTO|FROM|(?:CREATE|DROP|ALTER) TABLE) (np|p|t)\b/) { "#{$1} #{schema}.#{$2}" }) }
+        LostParentFixture.check("the parents come after the RENAME in the schema #{schema}", accepted, inside.call(two + [drop, rename, insert, "COMMIT"]))
+        LostParentFixture.check("they come before it in the schema #{schema}", refused, inside.call(two + [copy, drop, rename, "COMMIT"]))
+        LostParentFixture.check("they come after it in main, not in the schema #{schema}", refused,
+          inside.call(two + [drop, rename]) + ["CREATE TABLE main.p(id INTEGER PRIMARY KEY)", "INSERT INTO main.p VALUES (5), (6)", "COMMIT"], nil)
+      end
+
       LostParentFixture.check("its rowid and the column of another key change in one UPDATE", refused,
         [p, q, "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause}, y REFERENCES q(id)#{clause})", "INSERT INTO q VALUES (1)"] + begins +
         ["INSERT INTO t VALUES (1, 5, NULL)", "UPDATE t SET id = 2, y = 1", "COMMIT"], ["t|2"])

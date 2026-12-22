@@ -257,6 +257,36 @@ describe Grant::SQLiteEngine::Query::LostParents do
     end
   end
 
+  describe "#unrepaired?" do
+    it "finds a row that only a parent written later repairs" do
+      LostParentsFixture.with_rows do |lost, _, table, x|
+        lost.add(table, x, 1_i64)
+        lost.leave_unrepaired(table, x)
+        lost.unrepaired?.should be_true
+      end
+    end
+
+    context "at the boundary: that parent is written" do
+      it "finds none" do
+        LostParentsFixture.with_rows do |lost, _, table, x|
+          lost.add(table, x, 1_i64)
+          lost.leave_unrepaired(table, x)
+          lost.repair(table, x, 1_i64)
+          lost.unrepaired?.should be_false
+        end
+      end
+    end
+
+    context "just past the boundary: a row that any parent repairs" do
+      it "is not one" do
+        LostParentsFixture.with_rows do |lost, _, table, x|
+          lost.add(table, x, 1_i64)
+          lost.unrepaired?.should_not be_true
+        end
+      end
+    end
+  end
+
   describe "#rename_table" do
     it "remembers the rows under the new name" do
       LostParentsFixture.with_rows do |lost, session, table, x, y|
