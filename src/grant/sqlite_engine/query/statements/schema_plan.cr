@@ -193,6 +193,8 @@ module Grant::SQLiteEngine::Query
         return false unless statement.if_not_exists
         return false unless present?(statement.table_schema)
         table_schema = statement.table_schema.try(&.value)
+        # In any file, for a TEMP trigger: C looks in the schema it holds and
+        # takes no lock, and no row of the table is read.
         table = @session.without_noting_files { @session.table(statement.table.value, table_schema) }
         return false unless table || @session.view(statement.table.value)
         database = creation_database(statement.schema, statement.temporary)

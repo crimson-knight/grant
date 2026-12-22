@@ -103,7 +103,8 @@ module Grant::SQLiteEngine::Query
       return if @session.list_of_attached.empty?
       if writes_files?
         # The transaction keeps the locks of the files read as the writes
-        # start (`Session#begin_write_transaction`).
+        # start (`Session#begin_write_transaction`). The list itself comes from
+        # the schema: it is what the locks below are taken for.
         @session.without_noting_files { list_of_files_written }.each { |file| lock_attached_file(file) }
         @list_of_attached_files.each { |file| lock_attached_file(file) }
       else
@@ -285,6 +286,8 @@ module Grant::SQLiteEngine::Query
         note_index_read(argument, schema) if argument
       when "foreign_key_list"
         return unless argument
+        # C reads a table's file here only when the table has a foreign key,
+        # so it is noted after the look.
         found = without_noting_files { write_table(argument, schema).as(WriteTable?) }
         note_file_read(found.table_info) if found && !found.list_of_foreign_keys.empty?
       end
@@ -367,6 +370,8 @@ module Grant::SQLiteEngine::Query
           # Looking the table up can itself read a new schema, so the stamp
           # comes first. A new schema can lead to a file not locked yet.
           stamp = schema_stamp
+          # This lookup finds which files to lock; the rows are read below,
+          # under those locks and with the schema the lookup saw.
           check = without_noting_files { ForeignKeyCheck.new(self, table_name) }
           check.list_of_files_read.each do |file|
             next if !attached?(file) || list_of_locked.any?(&.same?(file))

@@ -330,6 +330,23 @@ describe "SQLite engine: REINDEX and CREATE TRIGGER after another connection cha
   end
 end
 
+# These two find out which files they read only as they run.
+describe "SQLite engine: a foreign key check named by a column, and PRAGMA optimize, lock what they read" do
+  {"a rollback journal" => [] of String, "WAL mode" => ["PRAGMA journal_mode = WAL", "other: PRAGMA journal_mode = WAL"]}.each do |mode, set_mode|
+    setup = SETUP + ["CREATE TABLE main.named(n)", "INSERT INTO main.named VALUES ('child')", "CREATE TABLE aux.child(x REFERENCES parent(a))", "CREATE TABLE aux.parent(a INTEGER PRIMARY KEY)", "CREATE INDEX aux.by_x ON child(x)",
+                     "INSERT INTO aux.child VALUES (1), (2)", "INSERT INTO aux.parent VALUES (1)"] + set_mode + ["DETACH aux", "ATTACH 'o.db' AS aux", "SELECT * FROM aux.child WHERE x > 0", "SELECT * FROM aux.parent"]
+    after = ["SELECT tbl, idx, stat FROM aux.sqlite_stat1 ORDER BY 1, 2", "SELECT * FROM aux.child"]
+    ["SELECT f.rowid, f.parent FROM main.named, pragma_foreign_key_check(n) AS f", "SELECT * FROM pragma_foreign_key_check('child')", "PRAGMA foreign_key_check(child)", "PRAGMA aux.foreign_key_check",
+     "PRAGMA optimize", "PRAGMA optimize(0x10002)", "PRAGMA aux.optimize(0x10002)", "SELECT * FROM pragma_optimize(0x10002)", "SELECT * FROM pragma_optimize"].each do |sql|
+      matches_c "#{mode}, after another connection changed cached rows: #{sql}", setup + ["other: DELETE FROM parent", "other: INSERT INTO child VALUES (3), (4)", sql] + after
+      matches_c "#{mode}, while another connection has the file locked: #{sql}", setup + ["hold: BEGIN EXCLUSIVE", sql, "free", sql] + after
+      matches_c "#{mode}, then another connection writes in the open transaction: #{sql}", setup + ["BEGIN", sql, "other: INSERT INTO child VALUES (5)", sql, "COMMIT", "other: INSERT INTO child VALUES (6)"] + after
+      matches_c "#{mode}, then DETACH in the transaction: #{sql}", setup + ["BEGIN", sql, "DETACH aux", "COMMIT"] + after
+      matches_c "#{mode}, after another connection made the table again: #{sql}", setup + ["prepare: #{sql}", "other: DROP TABLE child", "other: CREATE TABLE other(b)", "other: CREATE TABLE child(z, x REFERENCES parent(a))", "other: INSERT INTO child VALUES (9, 8)", "run"] + after
+    end
+  end
+end
+
 describe "SQLite engine: the table an INSERT names when its columns are wrong" do
   tables = SETUP + ["main", "aux"].flat_map { |schema| ["CREATE TABLE #{schema}.c(a, b)", "CREATE TABLE #{schema}.fires(k)"] } + ["CREATE VIEW main.shown AS SELECT a, b FROM c", "CREATE TRIGGER main.instead INSTEAD OF INSERT ON shown BEGIN SELECT 1; END"]
   {"too few values" => " VALUES (1)", "a column it lacks" => "(nope) VALUES (1)"}.each do |fault, rest|
