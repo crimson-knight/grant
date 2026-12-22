@@ -47,6 +47,17 @@ count.times do |n|
       key = "C from Grant's rows: #{alone.empty? ? "accepts" : alone} | C in the workload: #{whole.last || "accepts"} | #{form}"
       total[key] += 1
       puts "R\t#{kind}\t#{seed}\t#{f.position}\t#{started}\t#{f.statement}\t#{f.cause}\t#{alone.presence || "accepts"}\t#{whole.last || "accepts"}\t#{form}"
+      if alone.empty?
+        # Grant's own rows before the statement (before BEGIN for a COMMIT), to run it on C again.
+        ReplaceDifferential.with_pair do |pair|
+          list[0...started].each { |sql| ReplaceDifferential.engine_step(pair, sql) }
+          rows = {"t" => "", "c" => "rowid, ", "log" => "rowid, "}.compact_map do |table, id|
+            found = SQLiteQueryOracle.engine_query(pair.session, "SELECT #{id}* FROM #{table}")
+            {table, found.list_of_rows.map(&.map(&.to_s))} unless found.error
+          end
+          puts "B\t#{{kind: kind, seed: seed, before: list[0...started], open: pair.session.in_transaction?, defers: pair.session.defer_foreign_keys?, rows: rows, run: list[started..f.position]}.to_json}"
+        end
+      end
       if alone.empty? && (shown[key] += 1) <= 60
         puts "--- #{kind} #{seed}: #{f.cause}; #{f.text}\n#{list[0..f.position].map { |sql| "  #{sql};" }.join("\n")}"
       end
