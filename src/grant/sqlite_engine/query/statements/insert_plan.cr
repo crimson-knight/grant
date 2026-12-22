@@ -48,7 +48,7 @@ module Grant::SQLiteEngine::Query
                       position = info.column_index(column.value)
                       if position.nil?
                         if !RowidName.rowid?(info, column.value) || info.without_rowid?
-                          raise SQLError.new("table #{info.name} has no column named #{column.value}")
+                          raise SQLError.new("table #{written_name_of(@statement.table)} has no column named #{column.value}")
                         end
                         position = info.rowid_alias || -1
                       end
@@ -69,7 +69,7 @@ module Grant::SQLiteEngine::Query
         compiled = Compiler.new(@session).compile(query)
         width = compiled.list_of_column_names.size
         if @statement.columns.nil? && width != positions.size
-          raise SQLError.new("table #{info.name} has #{positions.size} columns but #{width} values were supplied")
+          raise SQLError.new("table #{written_name_of(@statement.table)} has #{positions.size} columns but #{width} values were supplied")
         end
         if @statement.columns && width != positions.size
           raise SQLError.new("#{width} values for #{positions.size} columns")

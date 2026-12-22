@@ -21,10 +21,15 @@ module Grant::SQLiteEngine::Query
     # A statement on main alone shares this list; nothing adds to it.
     NO_FILES = [] of Database
 
+    # The cookies are those from before the compilation: it can start with
+    # tables the session remembers and then read a file that another
+    # connection has changed. Such a plan is an old one, whatever the
+    # cookies are at its end.
     def initialize(@session : Session, sql : String)
+      stamp = @session.schema_stamp
       previous_def
       @sql = sql
-      @compiled_schema_cookie = @session.schema_stamp
+      @compiled_schema_cookie = stamp
     end
 
     # Both `#step` and the driver's step (which starts the busy handler
@@ -91,7 +96,12 @@ module Grant::SQLiteEngine::Query
     # collar: none, only #step_on_started_busy_handler and #reset call it; attached_schema_change_differential_spec.cr covers it through SQL
     private def unlock_attached_files : Nil
       return if @list_of_locked_files.empty?
-      @list_of_locked_files.each(&.pager.release_read_lock)
+      reads_only = !@compiled.producer.as?(PlanProducer).try(&.writes_files?)
+      @list_of_locked_files.each do |file|
+        # A transaction that began while this SELECT ran keeps its lock.
+        @session.hold_read_lock(file) if reads_only
+        file.pager.release_read_lock
+      end
       @list_of_locked_files.clear
     end
   end
@@ -100,6 +110,17 @@ module Grant::SQLiteEngine::Query
     # The attached files whose tables the statement being compiled reads;
     # nil while none is compiled.
     @list_of_files_read : Array(Database)? = nil
+
+    # Compiles *sql*. A schema that has to be read from a file another
+    # connection holds is waited for on the busy handler, as in C
+    # (sqlite3InitOne), and then refused with SQLITE_BUSY.
+    # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def compile_when_free(sql : String) : PreparedQuery
+      return compile_query(sql) if @list_of_attached.empty?
+      query : PreparedQuery? = nil
+      wait_while_busy(handler: @database.pager.busy_handler) { query = compile_query(sql) }
+      query || raise Error.new("no statement was compiled")
+    end
 
     # Compiles *sql* and notes the attached files whose tables it looked up.
     # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
@@ -116,9 +137,64 @@ module Grant::SQLiteEngine::Query
     end
 
     # collar: none, only #table calls it; attached_schema_change_differential_spec.cr covers it through SQL
-    private def note_file_read(info : TableInfo?) : Nil
+    protected def note_file_read(info : TableInfo?) : Nil
       return unless info && (files = @list_of_files_read)
       files << info.database if attached?(info.database) && files.none?(&.same?(info.database))
+    end
+
+    # Notes the attached files that PRAGMA *name* reads, where C starts a read
+    # of them: for a table, an index or a foreign key it finds, the file that
+    # holds it; for the whole schema, the file named *schema* or every file.
+    # collar: none, only PragmaPlan and the compiler of FROM call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def note_pragma_read(name : String, argument : String?, schema : String?) : Nil
+      return if @list_of_files_read.nil?
+      case name
+      when "table_info", "table_xinfo"
+        note_schema_read(schema) if argument
+      when "table_list", "integrity_check", "quick_check"
+        note_schema_read(schema)
+      when "index_list"
+        table(argument, schema) if argument
+      when "index_info", "index_xinfo"
+        note_index_read(argument, schema) if argument
+      when "foreign_key_list"
+        return unless argument
+        found = without_noting_files { write_table(argument, schema).as(WriteTable?) }
+        note_file_read(found.table_info) if found && !found.list_of_foreign_keys.empty?
+      end
+    end
+
+    # collar: none, only #note_pragma_read calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def note_index_read(name : String, schema : String?) : Nil
+      each_database_in_search_order do |database|
+        next if database.page_count == 0 || (schema && schema_name_of(database).compare(schema, case_insensitive: true) != 0)
+        next unless entry = database.schema.list_of_indexes.find { |index| index.object_name.compare(name, case_insensitive: true) == 0 }
+        table(entry.table_name, schema_name_of(database))
+        return
+      end
+    end
+
+    # Looks tables up that the statement does not read.
+    # collar: none, only the PRAGMAs call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def without_noting_files(& : -> T) : T forall T
+      files, @list_of_files_read = @list_of_files_read, nil
+      begin
+        yield
+      ensure
+        @list_of_files_read = files
+      end
+    end
+
+    # sqlite3CodeVerifyNamedSchema for a PRAGMA: a read of the attached file
+    # named *schema*, or of every one without a name.
+    # collar: none, only #note_pragma_read calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def note_schema_read(schema : String?) : Nil
+      files = @list_of_files_read
+      return unless files
+      @list_of_attached.each do |(name, file)|
+        next unless schema.nil? || name.compare(schema, case_insensitive: true) == 0
+        files << file if files.none?(&.same?(file))
+      end
     end
 
     # collar: none, only PreparedQuery and #note_file_read call it; attached_schema_change_differential_spec.cr covers it through SQL

@@ -473,8 +473,25 @@ module Grant::SQLiteEngine::Query
       catalog_source(name, source.alias_name.try(&.value) || name, arguments)
     end
 
+    # The files `pragma_table_info('t')` and its kind read. Which one an
+    # argument leads to is known here for a constant; any other argument
+    # stands for all files.
+    # collar: none, only #catalog_source calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    private def note_function_read(name : String, arguments : Array(Expr)) : Nil
+      argument, schema = {0, 1}.map { |position| arguments[position]?.as?(ConstantExpr).try(&.value.as?(String)) }
+      if name == "foreign_key_check"
+        ForeignKeyCheck.new(@session, argument, schema).note_files_read
+      elsif arguments.empty? || argument
+        @session.note_pragma_read(name, argument, schema)
+      else
+        @session.note_pragma_read("table_list", nil, nil)
+      end
+    end
+
+    # collar: none, only this class calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def catalog_source(display_name : String, alias_name : String, arguments : Array(Expr)) : {FromEntry, RowSource}
       name = display_name.downcase
+      note_function_read(name.lchop("pragma_"), arguments) if name.starts_with?("pragma_")
       if name.in?("json_each", "json_tree")
         if arguments.size > 2
           raise SQLError.new("too many arguments on #{display_name}() - max 2")

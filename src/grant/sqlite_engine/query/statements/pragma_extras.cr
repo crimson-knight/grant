@@ -130,8 +130,15 @@ module Grant::SQLiteEngine::Query
     # a named check searches temp first, but a whole-schema check walks main.
     # A foreign key whose parent columns are no key raises C's mismatch; with
     # *compares_rows* its rows are compared with the parent table's instead.
+    # The files looked through for keys are not read by that alone
+    # (`#note_files_read`).
+    # collar: none, only the PRAGMAs and COMMIT make one; attached_schema_change_differential_spec.cr covers it through SQL
     def initialize(@session : Session, table_name : String?, schema : String? = nil, *, @compares_rows : Bool = false)
       @run = WriteRun.new(@session, [] of Value)
+      @session.without_noting_files { prepare_tables(table_name, schema) }
+    end
+
+    private def prepare_tables(table_name : String?, schema : String?) : Nil
       if table_name
         prepare_named_table(table_name, schema)
       else
@@ -144,6 +151,14 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
+    end
+
+    # Has the statement being compiled read the file of each table that has a
+    # foreign key: C reads no file where none has one.
+    # collar: none, only PragmaPlan and the compiler of FROM call it; attached_schema_change_differential_spec.cr covers it through SQL
+    def note_files_read : self
+      @list_of_checks.each { |(table, _)| @session.note_file_read(table.table_info) }
+      self
     end
 
     def rows : Array(Array(Value))

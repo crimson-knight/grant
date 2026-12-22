@@ -119,13 +119,14 @@ module Grant::SQLiteEngine::Query
       TriggerTarget.new(names, affinities, collations, nil, false, false)
     end
 
+    # collar: none, only the constructor calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def compile_insert(view : ViewInfo, statement : SQL::Insert) : Nil
       raise SQLError.new("cannot UPSERT a view") unless statement.upserts.empty?
       raise UnsupportedSQL.new("RETURNING on a view") if statement.returning
       width = @target.list_of_column_names.size
       positions = if columns = statement.columns
                     columns.map do |column|
-                      @target.column_index(column.value) || raise SQLError.new("table #{view.name} has no column named #{column.value}")
+                      @target.column_index(column.value) || raise SQLError.new("table #{written_name_of(statement.table)} has no column named #{column.value}")
                     end
                   else
                     (0...width).to_a
@@ -139,7 +140,7 @@ module Grant::SQLiteEngine::Query
       compiled = Compiler.new(@session).compile(query)
       supplied = compiled.list_of_column_names.size
       if statement.columns.nil? && supplied != positions.size
-        raise SQLError.new("table #{view.name} has #{positions.size} columns but #{supplied} values were supplied")
+        raise SQLError.new("table #{written_name_of(statement.table)} has #{positions.size} columns but #{supplied} values were supplied")
       end
       if statement.columns && supplied != positions.size
         raise SQLError.new("#{supplied} values for #{positions.size} columns")

@@ -490,10 +490,15 @@ module Grant::SQLiteEngine
     end
 
     # The bytes of *page_number* as the WAL or the database file holds them.
+    # Outside a read the WAL does not say which pages it holds. The file's
+    # copy can then be an old one, and in the cache it would outlive the next
+    # lock.
+    # collar: none, only #read_page calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def read_from_file(page_number : UInt32) : Bytes
       buffer = Bytes.new(@page_size)
       wal = @wal
       log = @wal_log
+      raise Error.new("internal error: page #{page_number} read in WAL mode outside a read") if log && !log.reading?
       unless (log && log.read_page(page_number, buffer)) || (wal && wal.read_page(page_number, buffer))
         offset = (page_number.to_i64 - 1) * @page_size
         read = @main.read_at(offset, buffer)
@@ -522,16 +527,18 @@ module Grant::SQLiteEngine
     # Closes the files. In WAL mode the last connection to the database (the
     # one that gets its EXCLUSIVE lock) checkpoints the WAL and removes the
     # `-wal` and `-shm` files, as sqlite3WalClose does.
+    # The file is closed, which gives back its locks, also when the rollback
+    # or the last checkpoint fails.
+    # collar: none, only Database#close calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def close : Nil
       rollback if @in_write_transaction
-      if file = @file
-        if log = @wal_log
-          log.end_read
-          log.close(file, exclusive: file.lock(LockLevel::Exclusive))
-          @wal_log = nil
-        end
-        file.unlock(LockLevel::None)
+      if (file = @file) && (log = @wal_log)
+        log.end_read
+        log.close(file, exclusive: file.lock(LockLevel::Exclusive))
+        @wal_log = nil
       end
+    ensure
+      @file.try(&.unlock(LockLevel::None))
       @main.close
       @wal.try &.close
       @cache.clear

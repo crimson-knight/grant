@@ -4,9 +4,11 @@ module Grant::SQLiteEngine::Query
 
   # The schema cookies of a connection's databases: main, temp (nil until
   # it exists), and the attached ones in attach order (nil with none
-  # attached, so the common stamp allocates nothing). Statements and the
-  # session's schema cache compare stamps to see a schema change.
-  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?
+  # attached, so the common stamp allocates nothing), with the number of ATTACH
+  # and DETACH statements so far: a file attached again has its old cookie and
+  # is another `Database`. Statements and the session's schema cache compare
+  # stamps to see a schema change.
+  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?, attach_count : UInt32
 
   # A connection to one database for running SQL: the schema as the
   # compiler sees it, the functions the application registered, and the
@@ -62,6 +64,7 @@ module Grant::SQLiteEngine::Query
     @qualified_tables = {} of {String, String} => TableInfo?
     @views = {} of String => ViewInfo?
     @schema_stamp : SchemaStamp? = nil
+    @attach_count = 0_u32
 
     # The connection's TEMP database (schema "temp"), held in memory and
     # created when a statement first needs it, as C opens it lazily; it
@@ -131,6 +134,7 @@ module Grant::SQLiteEngine::Query
       database.pager.secure_delete = @database.pager.secure_delete
       join_one_write(database) if @database.pager.in_write_transaction?
       @list_of_attached << {name, database}
+      @attach_count &+= 1
       reset_schema
     end
 
@@ -147,17 +151,25 @@ module Grant::SQLiteEngine::Query
       database = @list_of_attached[position][1]
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction? || database.pager.reading?
       @list_of_attached.delete_at(position)
+      @attach_count &+= 1
       forget_secondary_marks(database)
       database.close
       reset_schema
     end
 
     # Closes every attached file and gives back its locks, for the close of
-    # the connection. An open transaction on them is rolled back.
+    # the connection. An open transaction on them is rolled back. A file
+    # whose close fails keeps no other one open; its error is raised at the
+    # end.
     # collar: none, only the driver's close calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def close_attached_files : Nil
-      @list_of_attached.each { |(_, database)| database.close }
-      @list_of_attached.clear
+      attached = @list_of_attached.shift?
+      return unless attached
+      begin
+        attached[1].close
+      ensure
+        close_attached_files
+      end
     end
 
     # PRAGMA database_list: main, temp once it exists, then each attached
@@ -196,11 +208,12 @@ module Grant::SQLiteEngine::Query
 
     # The schema cookie of every database, main first: a statement compiled
     # under other cookies compiles again.
+    # collar: none, only PreparedQuery and the session's caches compare it; attached_schema_change_differential_spec.cr covers it through SQL
     def schema_stamp : SchemaStamp
       main = @database.header.try(&.schema_cookie)
       temp = @temp_database.try(&.header).try(&.schema_cookie)
-      return SchemaStamp.new(main, temp, nil) if @list_of_attached.empty?
-      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) })
+      return SchemaStamp.new(main, temp, nil, @attach_count) if @list_of_attached.empty?
+      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) }, @attach_count)
     end
 
     def initialize(@database : Database)
@@ -284,12 +297,13 @@ module Grant::SQLiteEngine::Query
       end
       stamp = schema_stamp
       begin
-        compile_query(sql)
-      rescue error : SQLError
+        compile_when_free(sql)
+      rescue error : Error
         # C checks the cookies after an error too, and compiles once more
-        # when its schema was an old one (sqlite3LockAndPrepare).
-        raise error unless attached_schema_moved?(stamp)
-        compile_query(sql)
+        # when its schema was an old one (sqlite3LockAndPrepare). Such an
+        # error can come from a table that is remembered and gone.
+        raise error if error.is_a?(Busy) || !attached_schema_moved?(stamp)
+        compile_when_free(sql)
       end
     end
 
