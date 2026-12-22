@@ -1,0 +1,62 @@
+name: evidence 525
+# Temporary, for the review of #525: Grant beside C SQLite in UTF-16 and UTF-8 files, the locks of integrity_check, and speed.
+on:
+  push:
+    branches: [evidence/525-review]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [utf16, seam, utf8]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - name: Build
+        run: |
+          set -euo pipefail; export CRYSTAL=crystal
+          shards install --frozen --skip-postinstall --skip-executables
+          R=$PWD; mkdir -p result
+          lib=$(scripts/build_reference_sqlite.sh "$R/ref"); echo "CRYSTAL_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"; export CRYSTAL_LIBRARY_PATH=$lib
+          for p in "head e7917669b13dc0629e7ff4ddd154bf1b70cdb9db" "prev f2fabd871f11dd5ecbcdf06ac5cb44fbf3ace322" "base db6cea351c9b2a7df5821911f035f8bbea3f7ffa"; do
+            set -- $p; git clone -q https://github.com/crimson-knight/grant.git "v/$1"; (cd "v/$1"; git fetch -q origin "$2"; git checkout -q "$2"; test "$(git rev-parse HEAD)" = "$2"); cp -R lib "v/$1/"; cp -R review "v/$1/rv"
+          done
+          b(){ (cd "v/$1"; CRYSTAL_CACHE_DIR=$R/k-$1-$2 crystal build ${3:-} "rv/$2.cr" -o "$R/$2-$1"); }
+          if [ "${{ matrix.part }}" = seam ]; then b head seam & b prev seam & b head beside & wait; else b head diff & b base diff & b prev diff & wait; fi
+          if [ "${{ matrix.part }}" = utf8 ]; then b head perf --release & b base perf --release & b prev perf --release & wait; fi
+          ls -la *-head *-prev *-base 2>/dev/null
+      - name: Run
+        run: |
+          set -uo pipefail; ulimit -n 65536; export TMPDIR=/dev/shm; O=$PWD/result
+          go(){ for v in head base prev; do timeout 1500 ./diff-$v $O/$1.in > $O/$1-$v.txt 2>&1 & done; wait; python3 -I review/cmp16.py $O/$1-head.txt $O/$1-base.txt $O/$1-prev.txt > $O/$1.report; head -5 $O/$1.report; }
+          case "${{ matrix.part }}" in
+          utf16)
+            python3 -I review/gen16.py 525 5000 > $O/all16.in; go all16
+            for k in utf16 utf16j utf16r utf16o; do python3 -I review/gen_random.py $k 25 1500 > $O/$k.in; go $k; done
+            for k in damaged sound; do python3 -I review/gen_random.py $k 25 3000 > $O/$k.in; go $k; done ;;
+          utf8)
+            python3 -I review/gen16.py 526 4000 UTF-8 > $O/all8.in; go all8
+            python3 -I review/gen_u8.py 525 3000 > $O/u8.in; go u8
+            for k in utf168 utf16r8 utf16o8; do python3 -I review/gen_random.py $k 26 1500 | python3 -I review/half.py > $O/$k.in; go $k; done
+            python3 -I review/gen_directed.py > $O/directed.in; go directed
+            for i in 1 2 3 4 5 6 7 8 9; do for v in $([ $((i%2)) = 0 ] && echo head base prev || echo prev base head); do ./perf-$v | sed "s/^/$v\t/"; done; done > $O/perf.tsv ;;
+          seam)
+            for v in head prev; do timeout 1500 ./seam-$v $PWD/ref /dev/shm > $O/seam-$v.txt 2>&1; echo "$v $?"; done
+            timeout 1500 ./beside-head $PWD/ref /dev/shm > $O/beside.txt 2>&1; echo "beside $?" ;;
+          esac
+          rm -f $O/*.in.gz; gzip -f $O/*.in 2>/dev/null; ls -la $O
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: result-${{ matrix.part }}
+          path: result
+          retention-days: 7
