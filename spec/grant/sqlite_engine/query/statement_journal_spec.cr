@@ -63,37 +63,50 @@ private module StatementJournalFixture
 
   # {isMultiWrite, usesStmtJournal} of *sql*, a write of a table or view.
   def self.flags(sql : String, foreign_keys : Bool = true) : {Bool, Bool}
-    with_session(foreign_keys) do |session|
-      coding = Query::JournalCoding.new(session)
-      case statement = SQL::Parser.parse(sql)
-      when SQL::Insert
-        override = statement.verb.replace? ? Query::ConflictAction::Replace : Query::ConflictAction.from(statement.conflict)
-        if view = session.view(statement.table.name.value)
-          coding.view_write(view, statement, override)
-        else
-          table = table(session, statement.table)
-          coding.insert(table, statement, override, Query::StatementJournal.source_positions(table, statement),
-            Query::StatementJournal.several_rows?(statement))
-        end
-      when SQL::Update
-        override = Query::ConflictAction.from(statement.conflict)
-        if view = session.view(statement.table.name.value)
-          coding.view_write(view, statement, override)
-        else
-          table = table(session, statement.table)
-          positions = statement.assignments.flat_map(&.columns).map { |name| table.table_info.column_index(name.value) || -1 }
-          coding.update(table, statement, override, positions)
-        end
-      when SQL::Delete
-        if view = session.view(statement.table.name.value)
-          coding.view_write(view, statement, Query::ConflictAction::Default)
-        else
-          coding.delete(table(session, statement.table), statement)
-        end
+    with_session(foreign_keys) { |session| flags_in(session, sql) }
+  end
+
+  # The same in *session*, whose schema may hold more.
+  def self.flags_in(session : Query::Session, sql : String) : {Bool, Bool}
+    coding = Query::JournalCoding.new(session)
+    case statement = SQL::Parser.parse(sql)
+    when SQL::Insert
+      override = statement.verb.replace? ? Query::ConflictAction::Replace : Query::ConflictAction.from(statement.conflict)
+      if view = session.view(statement.table.name.value)
+        coding.view_write(view, statement, override)
       else
-        raise "expected a write: #{sql}"
+        table = table(session, statement.table)
+        coding.insert(table, statement, override, Query::StatementJournal.source_positions(table, statement),
+          Query::StatementJournal.several_rows?(statement))
       end
-      {coding.multi_write?, coding.journal?}
+    when SQL::Update
+      override = Query::ConflictAction.from(statement.conflict)
+      if view = session.view(statement.table.name.value)
+        coding.view_write(view, statement, override)
+      else
+        table = table(session, statement.table)
+        positions = statement.assignments.flat_map(&.columns).map { |name| table.table_info.column_index(name.value) || -1 }
+        coding.update(table, statement, override, positions)
+      end
+    when SQL::Delete
+      if view = session.view(statement.table.name.value)
+        coding.view_write(view, statement, Query::ConflictAction::Default)
+      else
+        coding.delete(table(session, statement.table), statement)
+      end
+    else
+      raise "expected a write: #{sql}"
+    end
+    {coding.multi_write?, coding.journal?}
+  end
+
+  # What the analysis of *sql* gives after *setup*, and how long it takes.
+  def self.timed_flags(setup : Array(String), sql : String) : { {Bool, Bool}, Time::Span }
+    with_session do |session|
+      setup.each { |statement| session.prepare(statement).step }
+      started = Time.instant
+      found = flags_in(session, sql)
+      {found, Time.instant - started}
     end
   end
 
@@ -285,6 +298,80 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     context "just past the boundary: only a check that can abort" do
       it "is false" do
         Fixture.journal?("UPDATE strict_row SET a = 1 WHERE id = 1").should be_false
+      end
+    end
+  end
+
+  # Each part of the schema is walked once, so the analysis takes time in
+  # step with the schema. A walk that repeats needs minutes for these, or
+  # never ends.
+  describe "a schema whose parts name each other" do
+    limit = 2.seconds
+
+    it "ends for virtual columns of two tables that name each other's column names" do
+      found, time = Fixture.timed_flags(["CREATE TABLE invoice (id INTEGER PRIMARY KEY, net INT, tax INT, total AS (net + tax))",
+                                         "CREATE TABLE quote (id INTEGER PRIMARY KEY, total INT, tax INT, net AS (total - tax))"],
+        "INSERT INTO plain (a, b) SELECT invoice.total, quote.net FROM invoice JOIN quote ON invoice.id = quote.id")
+      found.should eq({true, false})
+      time.should be < limit
+    end
+
+    it "walks a chain of 25 virtual columns that each name the one before twice" do
+      columns = (1..25).map { |index| "c#{index} AS (c#{index - 1} + c#{index - 1})" }
+      found, time = Fixture.timed_flags(["CREATE TABLE doubling (c0 INT, #{columns.join(", ")})"], "INSERT INTO plain (a) SELECT c25 FROM doubling")
+      found.should eq({true, false})
+      time.should be < limit
+      columns[0] = "c1 AS (abs(c0))"
+      found, time = Fixture.timed_flags(["CREATE TABLE doubling (c0 INT, #{columns.join(", ")})"], "INSERT INTO plain (a) SELECT c25 FROM doubling")
+      found.should eq({true, true})
+      time.should be < limit
+    end
+
+    it "walks 25 views and 25 WITH tables that each read the one before twice" do
+      views = (1..25).map { |index| "CREATE VIEW w#{index} AS SELECT x.a FROM w#{index - 1} AS x JOIN w#{index - 1} AS y" }
+      found, time = Fixture.timed_flags(["CREATE VIEW w0 AS SELECT abs(a) AS a FROM plain"] + views, "INSERT INTO plain (a) SELECT a FROM w25")
+      found.should eq({true, true})
+      time.should be < limit
+      tables = (1..25).map { |index| "w#{index} AS (SELECT x.a FROM w#{index - 1} AS x JOIN computed AS c JOIN w#{index - 1} AS y)" }
+      found, time = Fixture.timed_flags([] of String, "WITH w0 AS (SELECT a FROM plain), #{tables.join(", ")} INSERT INTO plain (a) SELECT a FROM w25")
+      found.should eq({true, false})
+      time.should be < limit
+    end
+
+    {10, 200}.each do |count|
+      it "walks a ring of #{count} tables whose triggers write the next two" do
+        setup = (0...count).map { |index| "CREATE TABLE ring#{index} (a)" }
+        count.times do |index|
+          setup << "CREATE TRIGGER turn#{index} AFTER INSERT ON ring#{index} BEGIN " \
+                   "INSERT INTO ring#{(index + 1) % count} VALUES (1); INSERT INTO ring#{(index + 2) % count} VALUES (1); END"
+        end
+        found, time = Fixture.timed_flags(setup, "INSERT INTO ring0 VALUES (1)")
+        found.should eq({true, false})
+        time.should be < limit
+      end
+
+      it "walks a ring of #{count} foreign keys, two to a table" do
+        setup = (0...count).map do |index|
+          "CREATE TABLE ring#{index} (id INTEGER PRIMARY KEY, x REFERENCES ring#{(index + 1) % count}(id) ON DELETE CASCADE, " \
+          "y REFERENCES ring#{(index + 2) % count}(id) ON DELETE CASCADE)"
+        end
+        found, time = Fixture.timed_flags(setup, "DELETE FROM ring0 WHERE id = 1")
+        found.should eq({true, false})
+        time.should be < limit
+      end
+
+      it "tries each of #{count} triggers that lead to a dropped table once" do
+        setup = ["CREATE TABLE fired (id INTEGER PRIMARY KEY, x REFERENCES parent(id) ON DELETE CASCADE)"]
+        setup.concat((0..count).map { |index| "CREATE TABLE ring#{index} (a)" })
+        setup << "CREATE TRIGGER start AFTER DELETE ON fired BEGIN INSERT INTO ring0 VALUES (1); END"
+        count.times do |index|
+          setup << "CREATE TRIGGER turn#{index} AFTER INSERT ON ring#{index} BEGIN " \
+                   "INSERT INTO ring#{Math.min(index + 2, count - 1)} VALUES (1); INSERT INTO ring#{index + 1} VALUES (1); END"
+        end
+        setup << "DROP TABLE ring#{count}"
+        found, time = Fixture.timed_flags(setup, "DELETE FROM parent WHERE id = 1")
+        found.should eq({true, true})
+        time.should be < limit
       end
     end
   end

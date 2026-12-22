@@ -139,6 +139,9 @@ module Grant::SQLiteEngine::Query
   # conflict policy (getRowTrigger's list).
   class TriggerProgramCache
     @programs = {} of {TriggerDefinition, ConflictAction} => TriggerProgram
+    # Why a program did not compile. The schema decides that, and a new one
+    # compiles the statement again, so no program is tried twice.
+    @failures = {} of {TriggerDefinition, ConflictAction} => Exception
 
     # Compiles, or finds, the programs of the triggers in *list* that
     # *event* fires, as a write plan does while it compiles: a body error
@@ -158,6 +161,7 @@ module Grant::SQLiteEngine::Query
     # stay its own.
     def program_for(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
       key = {trigger, override}
+      @failures[key]?.try { |error| raise error }
       if existing = @programs[key]?
         return existing unless existing.running?
         # A list of its own, where the copy's body finds the copy.
@@ -187,6 +191,7 @@ module Grant::SQLiteEngine::Query
       rescue error
         # Half a program must not run for a later row.
         @programs.delete({trigger, override})
+        @failures[{trigger, override}] = error
         raise error
       ensure
         session.trigger_compilation = saved

@@ -422,6 +422,42 @@ describe "The statement journal of a write, next to C" do
     end
   end
 
+  # The analysis of a schema whose parts name each other ends, and gives
+  # C's answer (statement_journal_spec.cr times the larger ones).
+  describe "a schema whose parts name each other" do
+    Scenario.check("runs an INSERT from two tables whose virtual columns share names",
+      ["CREATE TABLE invoice (id INTEGER PRIMARY KEY, net INT, tax INT, total AS (net + tax))",
+       "CREATE TABLE quote (id INTEGER PRIMARY KEY, total INT, tax INT, net AS (total - tax))", "CREATE TABLE report (a, b)",
+       "INSERT INTO invoice (id, net, tax) VALUES (1, 10, 2)", "INSERT INTO quote (id, total, tax) VALUES (1, 30, 5)"],
+      "INSERT INTO report SELECT invoice.total, quote.net FROM invoice JOIN quote ON invoice.id = quote.id")
+
+    {"c0" => "keeps the earlier rows", "abs(c0)" => "undoes the statement"}.each do |first, outcome|
+      columns = (2..8).map { |index| "c#{index} AS (c#{index - 1} + c#{index - 1})" }
+      Scenario.check("#{outcome} with a chain of virtual columns on #{first}",
+        [Scenario::PROBE, "CREATE TABLE doubling (c0, c1 AS (#{first}), #{columns.join(", ")})", "INSERT INTO doubling VALUES (1), (2)",
+         "CREATE TABLE t (id INTEGER PRIMARY KEY, v)", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 'x')",
+         "CREATE TRIGGER r AFTER UPDATE ON t BEGIN SELECT max(c8) FROM doubling; INSERT OR IGNORE INTO probe VALUES (new.v); END"],
+        "UPDATE t SET v = v")
+    end
+
+    {"" => "keeps the earlier rows", "SELECT abs(new.v); " => "undoes the statement"}.each do |call, outcome|
+      ring = (0..9).flat_map do |index|
+        ["CREATE TABLE ring#{index} (v)",
+         "CREATE TRIGGER turn#{index} AFTER INSERT ON ring#{index} BEGIN #{call if index == 9}INSERT INTO ring#{(index + 1) % 10} VALUES (new.v); END"]
+      end
+      Scenario.check("#{outcome} in a ring of 10 tables whose triggers write each other",
+        [Scenario::PROBE] + ring + ["CREATE TRIGGER last AFTER INSERT ON ring5 BEGIN INSERT OR IGNORE INTO probe VALUES (new.v); END"],
+        "INSERT INTO ring0 VALUES (1), (2), ('x')", compares_counts: false)
+
+      keys = (0..9).map { |index| "CREATE TABLE ring#{index} (id INTEGER PRIMARY KEY, v, up REFERENCES ring#{(index + 9) % 10}(id) ON DELETE CASCADE)" }
+      rows = (0..9).map { |index| "INSERT INTO ring#{index} VALUES (1, 1, #{index == 0 ? "NULL" : 1}), (2, 'x', #{index == 0 ? "NULL" : 2})" }
+      Scenario.check("#{outcome} in a ring of 10 foreign keys",
+        [Scenario::PROBE] + keys + rows + ["UPDATE ring0 SET up = id",
+                                           "CREATE TRIGGER last AFTER DELETE ON ring9 BEGIN #{call.gsub("new", "old")}INSERT OR IGNORE INTO probe VALUES (old.v); END"],
+        "DELETE FROM ring0", compares_counts: false)
+    end
+  end
+
   describe "a call C codes without mayAbort" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",
