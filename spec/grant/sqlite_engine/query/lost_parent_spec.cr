@@ -25,15 +25,16 @@ private module LostParentFixture
   end
 
   # Registers one example. Every statement before the last is accepted, and the
-  # last ends as *outcome* says, on C as *outcome_in_c* says.
-  def self.check(description : String, outcome : Outcome, list_of_statements : Array(String), list_of_orphans : Array(String) = [] of String,
+  # last ends as *outcome* says, on C as *outcome_in_c* says. *list_of_orphans* is
+  # nil where foreign_key_check itself reports a parent table without the key.
+  def self.check(description : String, outcome : Outcome, list_of_statements : Array(String), list_of_orphans : Array(String)? = [] of String,
                  outcome_in_c : Outcome = outcome) : Nil
     it "#{outcome.to_s.downcase}: #{description}" do
       pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
       session = Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
       list_of_statements[0...-1].each { |sql| error_of(session, sql).should be_nil }
       error = error_of(session, list_of_statements.last)
-      orphans(session).should eq(list_of_orphans)
+      orphans(session).should eq(list_of_orphans) if list_of_orphans
       error.should eq(message(outcome))
       if SQLiteEngineReferenceLibrary.linked?
         ReplaceDifferential.last_errors(list_of_statements).first.should eq(message(outcome_in_c))
@@ -155,6 +156,92 @@ describe "a row that loses its parent beside one that never had any (#491)" do
           waiting + ["SAVEPOINT s", "DELETE FROM t WHERE id = 1", "DELETE FROM t WHERE id = 2", "ROLLBACK TO s", "COMMIT"], ["t|1", "t|2"])
       end
     end
+  end
+
+  describe "an old orphan that is written again" do
+    old = ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id), n)", "INSERT INTO t VALUES (1, 99, 0)", on]
+
+    # C counts the reference it had before: a named difference (#382).
+    LostParentFixture.check("an UPDATE writes the same reference", accepted, old + ["UPDATE t SET d = 99, n = 1 WHERE id = 1"], ["t|1"], outcome_in_c: refused)
+    LostParentFixture.check("an upsert writes the same reference", accepted,
+      old + ["INSERT INTO t VALUES (1, 99, 1) ON CONFLICT(id) DO UPDATE SET d = excluded.d, n = excluded.n"], ["t|1"], outcome_in_c: refused)
+    LostParentFixture.check("its own key moves in a table that refers to itself", accepted,
+      ["CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES t(id))", "INSERT INTO t VALUES (2, 6)", on, "UPDATE t SET id = 5"], ["t|5"], outcome_in_c: refused)
+    LostParentFixture.check("just past the boundary: it names another missing key", refused, old + ["UPDATE t SET d = 98 WHERE id = 1"], ["t|1"])
+    LostParentFixture.check("just past the boundary: the row was its own parent, and names its old key", refused,
+      ["CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "INSERT INTO t VALUES (1, 1, 1)", on, "UPDATE t SET a = 2, d = 1"])
+  end
+
+  LostParentFixture::WAYS_TO_WAIT.each do |way, (clause, put_off)|
+    describe "beside a row that waits for COMMIT and is then repaired, with #{way}" do
+      old = ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause}, n)", "INSERT INTO t VALUES (1, 99, 0)", on, "BEGIN"] + put_off + ["INSERT INTO t VALUES (2, 5, 0)"]
+      repair = ["INSERT INTO p VALUES (5)", "COMMIT"]
+
+      LostParentFixture.check("the old orphan is written with the same reference", accepted, old + ["UPDATE t SET d = 99, n = 1 WHERE id = 1"] + repair, ["t|1"])
+      # Without the waiting row C refuses these four as well: named (#382).
+      LostParentFixture.check("the old orphan's parent comes and goes", refused, old + ["INSERT INTO p VALUES (99)", "DELETE FROM p WHERE id = 99"] + repair,
+        ["t|1"], outcome_in_c: accepted)
+      LostParentFixture.check("the old orphan is deleted and inserted again", refused, old + ["DELETE FROM t WHERE id = 1", "INSERT INTO t VALUES (1, 99, 1)"] + repair,
+        ["t|1"], outcome_in_c: accepted)
+      LostParentFixture.check("the old orphan is replaced by the same row", refused, old + ["INSERT OR REPLACE INTO t VALUES (1, 99, 1)"] + repair,
+        ["t|1"], outcome_in_c: accepted)
+      LostParentFixture.check("the old orphan gets another missing key", refused, old + ["UPDATE t SET d = 98 WHERE id = 1"] + repair, ["t|1"], outcome_in_c: accepted)
+    end
+
+    describe "when the schema changes under a row that waits, with #{way}" do
+      begins = [on, "BEGIN"] + put_off
+      p, q = "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE q(id INTEGER PRIMARY KEY)"
+      child = [p, "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause})", "INSERT INTO p VALUES (5)", "INSERT INTO t VALUES (1, 5)"] + begins
+
+      LostParentFixture.check("a key before its own is dropped with its column", refused,
+        [p, q, "CREATE TABLE t(id INTEGER PRIMARY KEY, x REFERENCES q(id)#{clause}, d REFERENCES p(id)#{clause})"] + begins +
+        ["INSERT INTO t VALUES (1, NULL, 5)", "ALTER TABLE t DROP COLUMN x", "COMMIT"], ["t|1"])
+      LostParentFixture.check("a column with a key is added before a key of the table", refused,
+        [p, q, "CREATE TABLE t(id INTEGER PRIMARY KEY, d, FOREIGN KEY(d) REFERENCES p(id)#{clause})"] + begins +
+        ["INSERT INTO t VALUES (1, 5)", "ALTER TABLE t ADD COLUMN x REFERENCES q(id)", "COMMIT"], ["t|1"])
+      LostParentFixture.check("its parent table is dropped", refused, child + ["DROP TABLE p", "COMMIT"], ["t|1"])
+      LostParentFixture.check("a view takes the name of its parent table", refused, child + ["DROP TABLE p", "CREATE VIEW p AS SELECT 5 AS id", "COMMIT"], nil)
+      rebuilt = ["INSERT INTO np(id) SELECT id FROM p", "DROP TABLE p", "ALTER TABLE np RENAME TO p", "COMMIT"]
+      # Every row has its parent again: a named difference (#382).
+      LostParentFixture.check("its parent table is built again and renamed", accepted, child + ["CREATE TABLE np(id INTEGER PRIMARY KEY, w)"] + rebuilt, outcome_in_c: refused)
+      LostParentFixture.check("its parent table is built again and copied back", accepted,
+        child + ["CREATE TABLE cp AS SELECT * FROM p", "DROP TABLE p", "CREATE TABLE p(id INTEGER PRIMARY KEY, w)", "INSERT INTO p(id) SELECT id FROM cp", "COMMIT"])
+      LostParentFixture.check("just past the boundary: its parent table is built again without the key", refused,
+        child + ["CREATE TABLE np(id INT, w)"] + rebuilt, nil)
+      LostParentFixture.check("its rowid and the column of another key change in one UPDATE", refused,
+        [p, q, "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause}, y REFERENCES q(id)#{clause})", "INSERT INTO q VALUES (1)"] + begins +
+        ["INSERT INTO t VALUES (1, 5, NULL)", "UPDATE t SET id = 2, y = 1", "COMMIT"], ["t|2"])
+      LostParentFixture.check("it is written while a parent of another collation is there, which then goes", refused,
+        ["CREATE TABLE p(a TEXT, PRIMARY KEY(a COLLATE NOCASE))", "CREATE TABLE c(x TEXT REFERENCES p#{clause}, n)"] + begins +
+        ["INSERT INTO c VALUES ('a', 0)", "INSERT INTO p VALUES ('A')", "UPDATE c SET x = 'a', n = 1", "DELETE FROM p", "COMMIT"], ["c|1"])
+    end
+  end
+
+  describe "a row that waits for COMMIT" do
+    deferred = LostParentFixture::DEFERRED
+    off = "PRAGMA defer_foreign_keys = OFF"
+    child = LostParentFixture.parent_and_child + [on, "BEGIN", LostParentFixture::PUT_OFF, "INSERT INTO t VALUES (1, 5)", off]
+
+    LostParentFixture.check("its reference is written again once the pragma is off", refused, child + ["UPDATE t SET d = 5"], ["t|1"])
+    LostParentFixture.check("it gets another missing key once the pragma is off", refused, child + ["UPDATE t SET d = 6"], ["t|1"])
+    LostParentFixture.check("at the boundary: it gets its parent after such a refusal", accepted, child + ["INSERT INTO p VALUES (5)", "UPDATE t SET d = 5", "COMMIT"])
+    LostParentFixture.check("a RENAME of its table is taken back by ROLLBACK TO", refused,
+      LostParentFixture.parent_and_child(deferred) + ["INSERT INTO t VALUES (9, 99)", on, "BEGIN", "INSERT INTO t VALUES (1, 5)", "SAVEPOINT s",
+                                                      "ALTER TABLE t RENAME TO u", "DELETE FROM u WHERE id = 1", "ROLLBACK TO s", "COMMIT"], ["t|1", "t|9"])
+    LostParentFixture.check("its PRIMARY KEY changes its case, and the row is deleted", accepted,
+      ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(k TEXT COLLATE NOCASE PRIMARY KEY, d REFERENCES p(id)#{deferred}) WITHOUT ROWID", on, "BEGIN",
+       "INSERT INTO t VALUES ('a', 5)", "UPDATE t SET k = 'A'", "DELETE FROM t WHERE k = 'a'", "COMMIT"])
+    LostParentFixture.check("a table in temp has the same name, and its row alone is repaired", refused,
+      LostParentFixture.parent_and_child(deferred) + ["CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)", "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{deferred})",
+                                                      on, "BEGIN", "INSERT INTO main.t VALUES (1, 5)", "INSERT INTO temp.t VALUES (1, 5)", "INSERT INTO temp.p VALUES (5)", "COMMIT"], ["t|1"])
+    LostParentFixture.check("a statement of its own returns rows", refused,
+      LostParentFixture.parent_and_child(deferred) + [on, "INSERT INTO t VALUES (1, 5) RETURNING id"])
+  end
+
+  describe "when '2' and 2 are in one key column without a type" do
+    LostParentFixture.check("an upsert stores '2' beside the parent of 2", refused,
+      ["CREATE TABLE t(id UNIQUE, a, d NUMERIC REFERENCES t(id))", "CREATE TRIGGER r AFTER UPDATE ON t BEGIN SELECT 1; END", "INSERT INTO t VALUES (2, 2, 2)", on,
+       "INSERT INTO t VALUES ('2', 3, 9) ON CONFLICT(id) DO UPDATE SET a = 7"], outcome_in_c: accepted)
   end
 
   describe "when the parent column has no type and the child is an INTEGER" do
