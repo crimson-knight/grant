@@ -110,6 +110,77 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Whether the token at *index* names the column *name*. A word before a
+    # parenthesis is a function, one after COLLATE a collation, one after AS
+    # an alias or a type; and a text in single quotes is a value, but where
+    # C's grammar takes only a name (#450).
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
+    protected def self.names_column?(tokens : Array(SourceToken), index : Int32, name : String) : Bool
+      token = tokens[index]
+      return false unless token.same_name?(name)
+      previous = index > 0 ? tokens[index - 1].kind : nil
+      return false if previous && (previous.collate? || previous == SQL::TokenKind::As)
+      return previous.try(&.dot?) || key_term?(tokens, index) if token.kind.string?
+      !tokens[index + 1]?.try(&.kind.left_paren?)
+    end
+
+    # Whether the text at *index* is a whole term of a key list, with at most
+    # one COLLATE (build.c, sqlite3StringToId): of CREATE INDEX, PRIMARY KEY,
+    # UNIQUE, FOREIGN KEY or REFERENCES.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
+    private def self.key_term?(tokens : Array(SourceToken), index : Int32) : Bool
+      first = index - 1
+      last = index + 1
+      has_a_collation = false
+      while (before = tokens[first]?) && (after = tokens[last]?)
+        if after.kind.collate?
+          return false if has_a_collation
+          has_a_collation = true
+          last += 2
+        elsif after.kind.asc? || after.kind.desc?
+          last += 1
+        elsif before.kind.left_paren? && after.kind.right_paren? && !key_list?(tokens, first)
+          first -= 1
+          last += 1
+        else
+          return false unless before.kind.left_paren? || before.kind.comma?
+          return false unless after.kind.right_paren? || after.kind.comma?
+          open = opening_parenthesis(tokens, first)
+          return !open.nil? && key_list?(tokens, open)
+        end
+      end
+      false
+    end
+
+    # The parenthesis that opens the list the token at *index* stands in, or
+    # is, when it is one itself.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
+    private def self.opening_parenthesis(tokens : Array(SourceToken), index : Int32) : Int32?
+      depth = 0
+      index.downto(0) do |position|
+        kind = tokens[position].kind
+        depth += 1 if kind.right_paren?
+        next unless kind.left_paren?
+        return position if depth == 0
+        depth -= 1
+      end
+      nil
+    end
+
+    # Whether the parenthesis at *open* starts a list of column names.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
+    private def self.key_list?(tokens : Array(SourceToken), open : Int32) : Bool
+      return false if open < 2
+      return true if tokens[open - 1].kind.key? || tokens[open - 1].kind.unique?
+      before_name = tokens[open - 2].kind
+      before_name.references? || (before_name.on? && index_statement?(tokens))
+    end
+
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
+    private def self.index_statement?(tokens : Array(SourceToken)) : Bool
+      (1..2).any? { |position| tokens[position]?.try(&.kind.index?) }
+    end
+
     def self.quoted(name : String) : String
       %("#{name.gsub('"', "\"\"")}")
     end
@@ -262,6 +333,7 @@ module Grant::SQLiteEngine::Query
     # Column names in the table's own CREATE: each column-name position at
     # the top of the column list, and names inside constraint expressions
     # and key lists (not inside REFERENCES to another table).
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
     private def column_in_table(sql : String, old_column : String, target : String, new_quoted : Bool, table_name : String) : String
       tokens = SchemaAlteration.tokens(sql)
       replacements = {} of Int32 => String
@@ -292,34 +364,34 @@ module Grant::SQLiteEngine::Query
           next
         end
         next if depth < 2 || (foreign_depth > 0 && depth >= foreign_depth)
-        replacements[index] = column_replacement(token, target, new_quoted) if token.same_name?(old_column)
+        replacements[index] = column_replacement(token, target, new_quoted) if SchemaAlteration.names_column?(tokens, index, old_column)
       end
       SchemaAlteration.edit(sql, tokens, replacements)
     end
 
     # Column names in an index of the table: its key list and WHERE.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
     private def column_in_index(sql : String, old_column : String, target : String, new_quoted : Bool) : String
       tokens = SchemaAlteration.tokens(sql)
       replacements = {} of Int32 => String
       on = tokens.index(&.kind.on?) || return sql
       tokens.each_with_index do |token, index|
         next if index <= on + 1
-        replacements[index] = column_replacement(token, target, new_quoted) if token.same_name?(old_column)
+        replacements[index] = column_replacement(token, target, new_quoted) if SchemaAlteration.names_column?(tokens, index, old_column)
       end
       SchemaAlteration.edit(sql, tokens, replacements)
     end
 
     # Column references in a view that reads the table (renameColumnFunc
     # walks the view's SELECT; names used as aliases or functions stay).
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
     private def column_in_view(sql : String, table_name : String, old_column : String, target : String, new_quoted : Bool) : String
       tokens = SchemaAlteration.tokens(sql)
       return sql unless tokens.any?(&.same_name?(table_name))
       replacements = {} of Int32 => String
       tokens.each_with_index do |token, index|
-        next unless token.same_name?(old_column)
-        previous = index > 0 ? tokens[index - 1] : nil
-        next if previous && (previous.kind == SQL::TokenKind::As || previous.kind.view?)
-        next if tokens[index + 1]?.try(&.kind.left_paren?)
+        next unless SchemaAlteration.names_column?(tokens, index, old_column)
+        next if index > 0 && tokens[index - 1].kind.view?
         replacements[index] = column_replacement(token, target, new_quoted)
       end
       SchemaAlteration.edit(sql, tokens, replacements)
@@ -489,6 +561,7 @@ module Grant::SQLiteEngine::Query
     # double-quoted strings off), object by object in sqlite_schema order:
     # the first index, CHECK, foreign key or view that names the dropped
     # column fails the statement.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
     private def check_after_drop(table_name : String, column_name : String) : Nil
       info = @session.table(table_name, @schema_name) || return
       database.schema.list_of_entries.each do |entry|
@@ -499,8 +572,8 @@ module Grant::SQLiteEngine::Query
           next unless sql
           if entry.table_name.compare(table_name, case_insensitive: true) == 0
             # An index of this table that names the column.
-            if token = SchemaAlteration.tokens(sql).find(&.same_name?(column_name))
-              raise SQLError.new("error in index #{entry.object_name} after drop column: #{SchemaAlteration.no_such_column(token.text)}")
+            if message = dropped_column_in_index(sql, column_name)
+              raise SQLError.new("error in index #{entry.object_name} after drop column: #{message}")
             end
           elsif missing = missing_index_column(entry, sql)
             raise SQLError.new("error in index #{entry.object_name} after drop column: no such column: #{missing}")
@@ -511,8 +584,20 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # C's message for the first place, after the table's name, where an index
+    # of the table names the dropped column; nil when none does.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
+    private def dropped_column_in_index(sql : String, column_name : String) : String?
+      tokens = SchemaAlteration.tokens(sql)
+      on = tokens.index(&.kind.on?) || return
+      position = (on + 2...tokens.size).find { |index| SchemaAlteration.names_column?(tokens, index, column_name) }
+      return unless position
+      SchemaAlteration.qualified_no_such_column(tokens, position) || SchemaAlteration.no_such_column(tokens[position].text)
+    end
+
     # The table re-parsed as sqlite3EndTable reads it: its CHECK and
     # FOREIGN KEY clauses, then its generated columns.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
     private def check_table_after_drop(info : TableInfo, table_name : String, column_name : String) : Nil
       sql = info.entry.sql || return
       statement = begin
@@ -525,9 +610,10 @@ module Grant::SQLiteEngine::Query
       statement.constraints.each do |constraint|
         case constraint
         when SQL::CheckTableConstraint
-          if constraint.expression.to_sql.downcase.includes?(column_name.downcase) &&
-             SchemaAlteration.tokens(constraint.expression.to_sql).any?(&.same_name?(column_name))
-            raise SQLError.new("error in table #{table_name} after drop column: no such column: #{column_name}")
+          tokens = SchemaAlteration.tokens(constraint.expression.to_sql)
+          if position = (0...tokens.size).find { |index| SchemaAlteration.names_column?(tokens, index, column_name) }
+            message = SchemaAlteration.qualified_no_such_column(tokens, position) || "no such column: #{column_name}"
+            raise SQLError.new("error in table #{table_name} after drop column: #{message}")
           end
         when SQL::ForeignKeyTableConstraint
           if constraint.columns.any?(&.same?(column_name))
@@ -550,6 +636,14 @@ module Grant::SQLiteEngine::Query
       else
         "no such column: #{SQL::Parser.dequote(text)}"
       end
+    end
+
+    # The message for a name written after its table's, `t.a`; nil when the
+    # name at *position* stands alone.
+    # collar: none, #perform reaches it; alter_column_names_differential_spec.cr covers it there
+    protected def self.qualified_no_such_column(tokens : Array(SourceToken), position : Int32) : String?
+      return unless position >= 2 && tokens[position - 1].kind.dot?
+      "no such column: #{SQL::Parser.dequote(tokens[position - 2].text)}.#{SQL::Parser.dequote(tokens[position].text)}"
     end
 
     # renameTestSchema before ALTER TABLE edits the schema: every view of
