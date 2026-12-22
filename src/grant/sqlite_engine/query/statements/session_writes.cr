@@ -296,6 +296,7 @@ module Grant::SQLiteEngine::Query
       # A write while PRAGMA query_only is on fails before it changes
       # anything, inside a transaction too.
       begin_write_check
+      return if @list_of_attached.empty? && list_of_files.size == 1 && list_of_files[0].pager.in_write_transaction?
       list_of_files_read = @in_transaction && !@list_of_attached.empty? ? files_read_by_writer : PreparedQuery::NO_FILES
       if list_of_files_read.empty?
         list_of_files.each { |file| start_write(file, exclusive, compiled) }
