@@ -267,6 +267,13 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
     "INSERT INTO t VALUES (1, 5, 2, NULL) ON CONFLICT(a) DO NOTHING", "SELECT * FROM t",
   ])
 
+  # The comparison goes on from C's file after a named difference, so it ends
+  # where C damaged that file: here two indexes have no entry for row 1.
+  ReplaceDifferential.check_named("ends the comparison where C damaged its file", :c_lost_the_row_of_a_skipped_insert,
+    ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT IGNORE") + [
+      ReplaceSkippedInsertFixture::ROWS, "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING", "BEGIN", "INSERT INTO t VALUES (8, 8, 8)", "COMMIT",
+    ])
+
   # An orphan the REPLACE's delete left for COMMIT goes with the undo.
   ReplaceDifferential.check_named("takes back the deferred violations of the delete", :c_lost_the_row_of_a_skipped_insert, [
     "PRAGMA foreign_keys = ON",

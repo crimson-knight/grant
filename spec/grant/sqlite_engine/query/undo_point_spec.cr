@@ -40,18 +40,16 @@ private module UndoPointFixture
     list
   end
 
-  # Inserts *values* over row 1 of p, whose child k waits for COMMIT, and yields
-  # the rows of p and how many changes were counted. Row 1 or its successor is
-  # there in both cases, so no deferred violation is left and COMMIT passes.
-  def self.after_the_upsert(values : String, & : Array(Grant::SQLiteEngine::Value), Int64 -> Nil) : Nil
+  # A session with rows 1 and 2 of p, whose last key takes *action*, and a child
+  # of row 1 that waits for COMMIT. Row 1 is there at the end of every example,
+  # so no deferred violation may be left and COMMIT passes.
+  def self.with_parent_and_child(action : String, & : Query::Session -> Nil) : Nil
     with_session do |session|
-      run(session, "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE ON CONFLICT IGNORE)",
+      run(session, "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE ON CONFLICT #{action})",
         "CREATE TABLE k(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
         "INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)", "INSERT INTO k VALUES (1)")
-      total = session.total_changes
-      run(session, "INSERT INTO p VALUES #{values} ON CONFLICT(a) DO NOTHING")
+      yield session
       session.deferred_violations.nothing_counted?.should be_true
-      yield rows(session, "SELECT * FROM p ORDER BY id"), session.total_changes - total
       run(session, "COMMIT")
     end
   end
@@ -59,12 +57,18 @@ end
 
 describe Grant::SQLiteEngine::Query::Session do
   describe "#open_undo_point" do
+    it "opens each point inside the one before it" do
+      UndoPointFixture.with_session do |session|
+        depth = session.open_undo_point
+        session.open_undo_point.should eq(depth + 1)
+      end
+    end
+
     context "at the boundary: one write has opened the transaction" do
       it "returns the depth of the savepoint it opens" do
         UndoPointFixture.with_session do |session|
           depth = session.open_undo_point
           depth.should eq(session.database.pager.savepoint_depth)
-          session.open_undo_point.should eq(depth + 1)
         end
       end
     end
@@ -110,6 +114,7 @@ describe Grant::SQLiteEngine::Query::Session do
           depth = session.open_undo_point
           UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
           2.times { session.close_undo_point(depth) }
+          (session.database.pager.savepoint_depth >= depth).should be_false
           UndoPointFixture.ids(session).should eq([1, 2])
         end
       end
@@ -170,6 +175,7 @@ describe Grant::SQLiteEngine::Query::Session do
           depth = session.open_undo_point
           UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
           session.close_undo_point(depth)
+          (session.database.pager.savepoint_depth >= depth).should be_false
           session.undo_to(depth)
           UndoPointFixture.ids(session).should eq([1, 2])
         end
@@ -180,20 +186,33 @@ end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#check_constraints" do
-    context "at the boundary: the last key stops the row after the REPLACE deleted one" do
+    it "stores the new row in place of the one it REPLACEs, and counts it" do
+      UndoPointFixture.with_parent_and_child("IGNORE") do |session|
+        total = session.total_changes
+        UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 9) ON CONFLICT(a) DO NOTHING")
+        UndoPointFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 5, 9, 2, 2, 2])
+        (session.total_changes - total).should eq(1)
+      end
+    end
+
+    context "at the boundary: the last key skips the row after the REPLACE deleted one" do
       it "restores the row, the deferred violations and total_changes()" do
-        UndoPointFixture.after_the_upsert("(1, 5, 2)") do |rows, changes|
-          rows.should eq([1, 1, 1, 2, 2, 2])
-          changes.should eq(0)
+        UndoPointFixture.with_parent_and_child("IGNORE") do |session|
+          total = session.total_changes
+          UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
+          UndoPointFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 1, 1, 2, 2, 2])
+          session.total_changes.should eq(total)
         end
       end
     end
 
-    context "just past the boundary: no key stops the row" do
-      it "stores the new row in place of the old one and counts it" do
-        UndoPointFixture.after_the_upsert("(1, 5, 9)") do |rows, changes|
-          rows.should eq([1, 5, 9, 2, 2, 2])
-          changes.should eq(1)
+    context "just past the boundary: the last key fails the statement" do
+      it "restores the same, and raises" do
+        UndoPointFixture.with_parent_and_child("FAIL") do |session|
+          expect_raises(Exception, "UNIQUE constraint failed: p.b") do
+            UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
+          end
+          UndoPointFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 1, 1, 2, 2, 2])
         end
       end
     end

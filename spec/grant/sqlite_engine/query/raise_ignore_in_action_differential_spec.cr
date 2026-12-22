@@ -157,29 +157,42 @@ describe "RAISE(IGNORE) in a trigger a foreign key action fires, against C SQLit
     end
   end
 
-  # C gives a statement no journal when only CASCADE and SET NULL keys name the
-  # row (sqlite3FkCheck leaves mayAbort unset), so a DELETE it refuses because
-  # RAISE(IGNORE) kept a child stays half done, and COMMIT stores the orphans.
-  # Grant undoes the statement (#382, section 4).
+  # Of the keys that name the table, only an immediate one with an action other
+  # than CASCADE and SET NULL gives C's statement a journal (sqlite3FkCheck sets
+  # mayAbort for that one alone). Without one, a DELETE it refuses because
+  # RAISE(IGNORE) kept a child stays half done, after BEGIN and in a SAVEPOINT,
+  # and COMMIT or RELEASE stores the orphans. Grant undoes the statement (#382,
+  # section 4).
   if SQLiteEngineReferenceLibrary.linked?
     describe "in a transaction, a DELETE refused for the child it kept" do
-      {"SET NULL" => ["|1", "|2", "9|3"], "CASCADE" => ["9|3"]}.each do |action, rows_c_keeps|
-        [["c", "e"], ["e", "c"]].each do |names|
-          it "is undone, where C keeps its part: #{action}, #{names.join(" before ")}" do
-            ReplaceDifferential.with_pair do |pair|
-              setup = RaiseIgnoreInActionFixture.two_children(names, "ON DELETE #{action}", "ON DELETE CASCADE") +
-                      ["CREATE TRIGGER r BEFORE DELETE ON e BEGIN INSERT INTO log VALUES ('e', old.y); SELECT RAISE(IGNORE); END", "BEGIN"]
-              setup.each { |sql| {pair.c_step(sql), pair.engine_step(sql)}.each(&.outcome.error.should be_nil) }
-              {pair.c_step("DELETE FROM t WHERE id = 1"), pair.engine_step("DELETE FROM t WHERE id = 1")}.each do |refused|
-                refused.outcome.error.should eq("FOREIGN KEY constraint failed")
-              end
-              pair.session.changes.should eq(0)
-              pair.session.deferred_violations.nothing_counted?.should be_true
-              {pair.c_step("COMMIT"), pair.engine_step("COMMIT")}.each(&.outcome.error.should be_nil)
-              kept_children = ["1|1", "1|2", "9|3"]
-              RaiseIgnoreInActionFixture.rows(pair.engine_path).should eq({["1|old", "8|mover", "9|other"], kept_children, kept_children, [] of String, 0})
-              RaiseIgnoreInActionFixture.rows(pair.c_path).should eq({["8|mover", "9|other"], rows_c_keeps, kept_children, ["e|1", "e|2"], 2})
+      deferred = "DEFERRABLE INITIALLY DEFERRED"
+      kept = ["1|1", "1|2", "9|3"]
+      # The key of c, the order of the tables, how the transaction starts, and
+      # the rows of c before the DELETE and after it in C.
+      [
+        {"ON DELETE SET NULL", ["c", "e"], "BEGIN", kept, ["|1", "|2", "9|3"]},
+        {"ON DELETE SET NULL", ["e", "c"], "BEGIN", kept, ["|1", "|2", "9|3"]},
+        {"ON DELETE CASCADE", ["c", "e"], "BEGIN", kept, ["9|3"]},
+        {"ON DELETE CASCADE", ["e", "c"], "BEGIN", kept, ["9|3"]},
+        {"ON DELETE NO ACTION #{deferred}", ["c", "e"], "BEGIN", ["9|3"], ["9|3"]},
+        {"ON DELETE SET DEFAULT #{deferred}", ["c", "e"], "BEGIN", kept, ["9|1", "9|2", "9|3"]},
+        {"ON DELETE SET NULL", ["c", "e"], "SAVEPOINT s", kept, ["|1", "|2", "9|3"]},
+      ].each do |key, names, start, rows_before, rows_c_keeps|
+        it "is undone, where C keeps its part: #{key.downcase}, #{names.join(" before ")}, #{start}" do
+          ReplaceDifferential.with_pair do |pair|
+            setup = RaiseIgnoreInActionFixture.two_children(names, key, "ON DELETE CASCADE") +
+                    ["CREATE TRIGGER r BEFORE DELETE ON e BEGIN INSERT INTO log VALUES ('e', old.y); SELECT RAISE(IGNORE); END"]
+            setup << "DELETE FROM c WHERE x = 1" if rows_before.size == 1
+            (setup << start).each { |sql| {pair.c_step(sql), pair.engine_step(sql)}.each(&.outcome.error.should be_nil) }
+            {pair.c_step("DELETE FROM t WHERE id = 1"), pair.engine_step("DELETE FROM t WHERE id = 1")}.each do |refused|
+              refused.outcome.error.should eq("FOREIGN KEY constraint failed")
             end
+            pair.session.changes.should eq(0)
+            pair.session.deferred_violations.nothing_counted?.should be_true
+            ending = start == "BEGIN" ? "COMMIT" : "RELEASE s"
+            {pair.c_step(ending), pair.engine_step(ending)}.each(&.outcome.error.should be_nil)
+            RaiseIgnoreInActionFixture.rows(pair.engine_path).should eq({["1|old", "8|mover", "9|other"], rows_before, kept, [] of String, 0})
+            RaiseIgnoreInActionFixture.rows(pair.c_path).should eq({["8|mover", "9|other"], rows_c_keeps, kept, ["e|1", "e|2"], 2})
           end
         end
       end
