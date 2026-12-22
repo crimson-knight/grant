@@ -111,6 +111,27 @@ private module StatementJournalFixture
     end
   end
 
+  # The flags of an INSERT that reads the end of a chain of 25 virtual
+  # columns, the first one *first* and each other the one before added to
+  # itself, worked out within 2 seconds. CREATE TABLE codes the last column
+  # in 2^25 steps, as C does, so the chain is written into the schema row of
+  # a table that has none.
+  def self.timed_chain(first : String) : {Bool, Bool}
+    names = (0..25).map { |index| "c#{index}" }
+    chain = names.each_cons(2).skip(1).map { |(before, name)| "#{name} AS (#{before} + #{before})" }
+    with_session do |session|
+      ["CREATE TABLE doubling (#{names.join(", ")})", "BEGIN IMMEDIATE"].each { |statement| session.prepare(statement).step }
+      session.database.rewrite_schema_rows do |row|
+        next unless row[1] == "doubling"
+        row[0, 4] + ["CREATE TABLE doubling (c0, c1 AS (#{first}), #{chain.join(", ")})".as(Grant::SQLiteEngine::Value)]
+      end
+      started = Time.instant
+      found = flags_in(session, "INSERT INTO plain (a) SELECT c25 FROM doubling")
+      raise "the analysis took #{Time.instant - started}" if Time.instant - started > 2.seconds
+      found
+    end
+  end
+
   # A child of `parent` whose DELETE trigger writes `gone`, which is missing,
   # and a row for the trigger to fire on.
   def self.set_up_missing_table(session : Query::Session) : Nil
@@ -348,14 +369,8 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     end
 
     it "walks a chain of 25 virtual columns that each name the one before twice" do
-      columns = (1..25).map { |index| "c#{index} AS (c#{index - 1} + c#{index - 1})" }
-      found, time = Fixture.timed_flags(["CREATE TABLE doubling (c0 INT, #{columns.join(", ")})"], "INSERT INTO plain (a) SELECT c25 FROM doubling")
-      found.should eq({true, false})
-      time.should be < limit
-      columns[0] = "c1 AS (abs(c0))"
-      found, time = Fixture.timed_flags(["CREATE TABLE doubling (c0 INT, #{columns.join(", ")})"], "INSERT INTO plain (a) SELECT c25 FROM doubling")
-      found.should eq({true, true})
-      time.should be < limit
+      Fixture.timed_chain("c0").should eq({true, false})
+      Fixture.timed_chain("abs(c0)").should eq({true, true})
     end
 
     it "walks 25 views and 25 WITH tables that each read the one before twice" do
