@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- #402: on Grant's SQLite engine, a recursive CTE that reads a row of the query
+  around it is now computed for each such row. Previously the first row's
+  result was reused for every row, with no error: a SELECT returned wrong
+  values, UPDATE and upserts stored them, and DELETE kept rows it should remove.
+
 - #390: on Grant's SQLite engine, `excluded` in an upsert's DO UPDATE now
   holds the whole row that was refused, as in C SQLite 3.51.0. Previously
   `excluded.<key>`, `excluded.rowid`, `excluded._rowid_` and `excluded.oid`

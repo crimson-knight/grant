@@ -284,17 +284,19 @@ module Grant::SQLiteEngine::Query
       width > 0 ? width : nil
     end
 
+    # collar: none, only compile_cte calls it; correlated_recursive_cte_spec.cr covers it through SELECT, UPDATE, DELETE and an upsert
     private def compile_cte_body(definition : CteDefinition, context : QueryContext) : QueryPlan
       query = definition.query
       # SQLite treats a CTE whose FROM names itself as recursive whether or
       # not the WITH says RECURSIVE (withExpand).
-      if recursive_split(query, definition.name)
-        return compile_recursive(definition, context)
-      end
-      # Any other reference to itself from its own body is circular.
-      plan = with_cte_error(definition, "circular reference") do
-        compile_query(query, context.parent, definition.enclosing)
-      end
+      plan = if recursive_split(query, definition.name)
+               compile_recursive(definition, context)
+             else
+               # Any other reference to itself from its own body is circular.
+               with_cte_error(definition, "circular reference") do
+                 compile_query(query, context.parent, definition.enclosing)
+               end
+             end
       plan.outer_slots.each do |slot|
         next if context.owns_slot?(slot)
         context.correlated = true
@@ -352,6 +354,7 @@ module Grant::SQLiteEngine::Query
         core.having.try { |having| contains_aggregate?(having) } || false
     end
 
+    # collar: none, only compile_cte_body calls it; correlated_recursive_cte_spec.cr covers it through SELECT, UPDATE, DELETE and an upsert
     private def compile_recursive(definition : CteDefinition, context : QueryContext) : QueryPlan
       query = definition.query
       name = definition.name
