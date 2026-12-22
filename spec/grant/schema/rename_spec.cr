@@ -73,6 +73,14 @@ describe "M02b renames" do
       schema.indexes(:m02b_rn).find!(&.name.== "index_m02b_rn_on_full_name_and_city").columns.should eq ["full_name", "city"]
     end
 
+    it "keeps a text equal to the column's old name in a check constraint" do
+      statements.add_check_constraint(:m02b_rn, "city IN ('name', 'c')", name: "m02b_rn_city_check")
+      statements.rename_column(:m02b_rn, :name, :full_name)
+      SchemaFixture.exec "INSERT INTO m02b_rn (full_name, city) VALUES ('other', 'name')"
+      m02b_rename_scalar("SELECT full_name FROM m02b_rn WHERE city = 'name'").should eq "other"
+      expect_raises(Exception) { SchemaFixture.exec "INSERT INTO m02b_rn (full_name, city) VALUES ('junk', 'junk')" }
+    end
+
     it "renames a column inside change_table" do
       statements.change_table(:m02b_rn, &.rename(:city, :town))
       schema.columns(:m02b_rn).map(&.name).should eq ["id", "name", "town"]

@@ -83,6 +83,17 @@
   one still works: ADD COLUMN and DROP COLUMN pass over a fault that a CHECK or
   a generated column had before, and stop for one that the change causes.
 
+- #450: On Grant's SQLite engine, RENAME COLUMN (`rename_column`) leaves a
+  text that equals the column's old name alone, as C SQLite does. Before,
+  renaming `email` changed `CHECK(channel IN ('email', 'sms'))` to
+  `CHECK(channel IN ("mail", 'sms'))`, so the check compared with the column.
+  The same happened in generated columns, defaults in parentheses, views, and
+  partial or expression indexes, whose entries then no longer fit. A function,
+  collation or type named like the column is left alone too, and DROP COLUMN
+  no longer refuses an index over such a text. Upgrade note: if a migration
+  renamed a column on Grant's engine, compare the table's checks, views and
+  indexes in `sqlite_schema` with the migrations that made them.
+
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
