@@ -20,6 +20,10 @@
   statement prepared while another connection holds the file waits for the
   busy timeout and then fails with `database is locked` (code 5, not 1).
 
+- #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
+  about 16 MB, in the temporary folder when an index is larger. Before, they
+  held every row and entry in memory: 2.9 GB for 5 million rows, now 0.9 GB.
+
 ## 0.32.2 (2026-12-22)
 
 This release fixes faults in Grant's own SQLite engine that could lose rows, store duplicate rows

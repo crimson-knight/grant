@@ -52,6 +52,13 @@ module Grant::SQLiteEngine
       @list_of_key_positions.size
     end
 
+    # Whether two entries hold the same key, which a UNIQUE index refuses;
+    # NULLs are distinct.
+    # collar: none, a yes or no without bounds; entry_sorter_spec.cr covers it
+    def same_index_key?(left : Array(Value), right : Array(Value)) : Bool
+      @comparator.compare(left, right, key_count) == 0 && (0...key_count).none? { |position| left[position].nil? }
+    end
+
     # The entry for a row: *values* are the row's columns in declared order
     # (the rowid alias holding the rowid) and *rowid* is nil for a WITHOUT
     # ROWID table.
