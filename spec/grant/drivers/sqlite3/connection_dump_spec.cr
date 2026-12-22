@@ -224,8 +224,8 @@ describe "Grant::SQLite3::Connection#dump" do
               commits.times { |index| list_of_connections[index].exec "UPDATE restored_notes SET body = ?", "later #{index}" }
               list_of_connections.each { |connection| connection.scalar("SELECT count(*) FROM restored_notes WHERE title = ?", "kept").should eq(1) }
               copy.dump(list_of_connections[0].as(Grant::SQLite3::Connection))
-              list_of_connections.reverse_each do |connection|
-                connection.scalar("SELECT body FROM restored_notes WHERE title = ?", "kept").should eq("0")
+              list_of_connections.each_with_index do |connection, updates|
+                connection.scalar("SELECT body FROM restored_notes WHERE title = ?", "kept").should eq(updates.to_s)
                 connection.exec "UPDATE restored_notes SET body = body + 1"
               end
               list_of_connections.each(&.release)
