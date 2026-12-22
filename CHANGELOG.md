@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- #404: Grant's SQLite engine reads a DEFAULT written as a name, such as
+  `status TEXT DEFAULT active`, as text, as C SQLite does. Previously an
+  INSERT that left the column out failed with "no such column: active", and
+  so did reading a row stored before ALTER TABLE added the column.
+
 - #452: Grant's SQLite engine now compiles everything a write can run before
   its first row, as C SQLite does. Previously an upsert with a wrong name in
   its DO UPDATE, such as a misspelled column, stored its row and reported

@@ -247,13 +247,15 @@ module Grant::SQLiteEngine
                              end
     end
 
+    # collar: none, only #default_clause calls it; default_name_differential_spec.cr covers it through SQL
     private def default_keyword(column : ColumnDefinition, token : SchemaTokenizer::Token) : Value
       return if token.keyword?("NULL")
       return 1_i64 if token.keyword?("TRUE")
       return 0_i64 if token.keyword?("FALSE")
-      # CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and a bare identifier
-      # (which SQLite reads as a string) are kept as text to evaluate.
-      return token.text if token.kind.identifier?
+      unless token.keyword?("CURRENT_TIME") || token.keyword?("CURRENT_DATE") || token.keyword?("CURRENT_TIMESTAMP")
+        # SQLite reads a name, quoted or not, as a string.
+        return token.text
+      end
       column.default_expression = token.text
       nil
     end

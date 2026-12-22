@@ -250,6 +250,17 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # The expression a DEFAULT stores. A name without parentheses is text,
+    # quoted or not, but for a bare TRUE or FALSE (parse.y's `DEFAULT id`).
+    # collar: none, only #read_constraints calls it; default_name_differential_spec.cr covers it through SQL
+    protected def self.default_expression_of(constraint : SQL::DefaultConstraint) : SQL::Expression
+      value = constraint.value
+      return value unless constraint.form.identifier? && value.is_a?(SQL::ColumnReference)
+      return value if value.column.text.downcase.in?("true", "false")
+      SQL::Literal.new(SQL::LiteralKind::String, "'#{value.column.value.gsub("'", "''")}'")
+    end
+
+    # collar: none, only the constructor calls it; default_name_differential_spec.cr covers the change through SQL
     private def read_constraints(statement : SQL::CreateTable, list_of_keys : Array(KeyConstraint)) : Nil
       statement.columns.each_with_index do |column_syntax, position|
         rule = @list_of_columns[position]? || next
@@ -261,7 +272,7 @@ module Grant::SQLiteEngine::Query
           when SQL::NotNullConstraint
             rule.not_null = ConflictAction.from(constraint.conflict)
           when SQL::DefaultConstraint
-            rule.default_expression = constraint.value
+            rule.default_expression = WriteTable.default_expression_of(constraint)
           when SQL::GeneratedConstraint
             rule.generated_expression = constraint.expression
             rule.generated_stored = constraint.storage.try(&.same?("STORED")) || false
