@@ -23,7 +23,17 @@ module Grant::SQLiteEngine::Query
       choose_target(@statement)
       # The TEMP schema holds triggers on every other database's tables,
       # which a RENAME or a DROP changes.
-      @session.in_schema_order([@target, @session.temp_database].compact)
+      @session.in_schema_order([@target, @session.temp_database].compact | files_of_dropped_rows)
+    end
+
+    # The files that the triggers of the foreign key actions of a DROP TABLE
+    # write: sqlite3FkDropTable codes them with the DELETE of the table's rows.
+    private def files_of_dropped_rows : Array(Database)
+      statement = @statement
+      return PreparedQuery::NO_FILES unless statement.is_a?(SQL::Drop) && statement.kind.table? && @session.foreign_keys?
+      table = @session.write_table(statement.name.value, schema_name)
+      return PreparedQuery::NO_FILES unless table
+      files_written_with(@session, table.database, &.drop(table))
     end
 
     def initialize(@session : Session, @statement : SQL::Statement, @text : String)
@@ -395,6 +405,9 @@ module Grant::SQLiteEngine::Query
         @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
         database.drop(entry.object_name)
         drop_temp_triggers_of(entry.object_name)
+        @session.lost_parents.drop_table(database, entry.object_name)
+        # The rows still remembered are judged by the schema without the table.
+        @session.reset_schema unless @session.lost_parents.empty?
       when .view?
         unless entry && entry.object_type == "view"
           if entry && entry.table?
@@ -431,21 +444,23 @@ module Grant::SQLiteEngine::Query
 
     # The DELETE of sqlite3FkDropTable: deleting a parent's rows runs the
     # children's actions, and a child row left without its parent fails
-    # the DROP.
+    # the DROP. A table that is no parent has its rows deleted, and counted by
+    # changes(), only while a row of any table waits for its parent. C asks its
+    # sum of violations for that, the engine the rows, as for a COMMIT (#491).
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
-      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.nothing_counted?
+      return if @session.list_of_child_tables(table).empty? && !@session.commit_refused?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
       begin
-        rows.each { |rowid, row| run.delete_row(table, rowid, row) }
+        rows.each { |rowid, row| run.delete_stored_row(table, rowid, row) }
       ensure
         run.triggers_disabled = false
       end
       unless @session.defer_foreign_keys?
-        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations != 0
+        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.leaves_an_orphan?
       end
     end
   end

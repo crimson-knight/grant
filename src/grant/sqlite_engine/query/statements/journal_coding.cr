@@ -160,6 +160,14 @@ module Grant::SQLiteEngine::Query
       delete_rows(table, ConflictAction::Default, with_triggers: true, returning: !statement.returning.nil?)
     end
 
+    # sqlite3FkDropTable: the DELETE of a table to be dropped, whose own
+    # triggers do not fire.
+    # collar: none, only SchemaPlan calls it; write_locks_differential_spec.cr covers it through SQL
+    def drop(table : WriteTable) : Nil
+      writes_file(table.database)
+      delete_rows(table, ConflictAction::Default, with_triggers: false)
+    end
+
     # A write of *view*: its rows are read, and each runs the INSTEAD OF
     # triggers, coded as BEFORE triggers.
     def view_write(view : ViewInfo, statement : SQL::Statement, override : ConflictAction) : Nil

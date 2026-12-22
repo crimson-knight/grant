@@ -159,6 +159,57 @@ describe "SQLite engine: COMMIT of several files while another connection reads 
   end
 end
 
+# Foreign keys within each file, and TEMP triggers that carry a write from
+# one file to the other. Row 5 has a parent in both files, 98 and 99 in none.
+private KEYS = [
+  "CREATE TABLE main.elder(id INTEGER PRIMARY KEY)", "INSERT INTO main.elder VALUES (5)", "INSERT INTO aux.parent VALUES (5)",
+  "CREATE TABLE main.waits_in_main(a REFERENCES elder DEFERRABLE INITIALLY DEFERRED)",
+  "CREATE TABLE aux.waits_in_aux(a REFERENCES parent DEFERRABLE INITIALLY DEFERRED)",
+  "CREATE TABLE main.now(a)", "CREATE TEMP TRIGGER now_in_aux AFTER INSERT ON main.now BEGIN INSERT INTO child VALUES (new.a); END",
+  "CREATE TABLE main.later(a)", "CREATE TEMP TRIGGER later_in_both AFTER INSERT ON main.later BEGIN INSERT INTO waits_in_aux VALUES (new.a); INSERT INTO waits_in_main VALUES (new.a); END",
+  "PRAGMA foreign_keys = ON",
+]
+private ROWS = ["now", "child", "later", "waits_in_aux", "waits_in_main", "fired", "elder", "parent"].map { |table| "SELECT * FROM #{table}" }
+
+describe "SQLite engine: rows without a parent in a write to several files" do
+  JOURNAL_MODES.each do |mode, set_mode|
+    setup = SETUP + KEYS + set_mode
+    {"now", "later"}.each do |table|
+      writes = ["INSERT INTO #{table} VALUES (5)", "INSERT INTO #{table} VALUES (5), (99)"]
+      matches_c "#{mode}, #{table}: refused in autocommit", setup + writes + ROWS
+      matches_c "#{mode}, #{table}: refused in a transaction, then repaired", setup + ["BEGIN"] + writes + ROWS + ["COMMIT", "INSERT INTO elder VALUES (99)", "COMMIT", "INSERT INTO parent VALUES (99)", "COMMIT"] + ROWS
+      matches_c "#{mode}, #{table}: refused in a transaction, then ROLLBACK", setup + ["BEGIN"] + writes + ["COMMIT", "ROLLBACK"] + ROWS + writes + ROWS
+    end
+    {"waits_in_main" => "waits_in_aux", "waits_in_aux" => "waits_in_main"}.each do |first, second|
+      waiting = ["BEGIN", "SAVEPOINT a", "INSERT INTO #{first} VALUES (99)", "SAVEPOINT b", "INSERT INTO #{second} VALUES (98)"]
+      matches_c "#{mode}, #{first} waits before #{second}: ROLLBACK TO each savepoint", setup + waiting + ["COMMIT", "ROLLBACK TO b", "COMMIT", "ROLLBACK TO a", "COMMIT"] + ROWS
+      matches_c "#{mode}, #{first} waits before #{second}: ROLLBACK TO, then the parent of the other", setup + waiting + ["ROLLBACK TO b", "INSERT INTO elder VALUES (99)", "INSERT INTO parent VALUES (99)", "COMMIT"] + ROWS
+      matches_c "#{mode}, #{first} waits before #{second}: RELEASE keeps the row", setup + waiting + ["RELEASE b", "COMMIT", "ROLLBACK TO a", "COMMIT"] + ROWS
+      matches_c "#{mode}, #{first} waits before #{second}: ROLLBACK TO takes the repair back", setup + ["BEGIN", "INSERT INTO #{first} VALUES (99)", "SAVEPOINT a", "INSERT INTO elder VALUES (99)", "INSERT INTO parent VALUES (99)", "INSERT INTO #{second} VALUES (99)", "ROLLBACK TO a", "COMMIT", "DELETE FROM #{first}", "COMMIT"] + ROWS
+    end
+    {"waits_in_main" => "elder", "waits_in_aux" => "parent"}.each do |child, parent|
+      matches_c "#{mode}, only the file of #{child} is written: COMMIT refused, then repaired", setup + ["BEGIN", "INSERT INTO #{child} VALUES (99)", "COMMIT", "INSERT INTO #{parent} VALUES (99)", "COMMIT"] + ROWS
+    end
+    {"main", "aux"}.each do |file|
+      reader = ["hold #{file}: BEGIN", "hold #{file}: SELECT * FROM t"]
+      writes = ["BEGIN", "UPDATE main.t SET q = 11", "UPDATE aux.t SET q = 11", "INSERT INTO later VALUES (99)", "COMMIT"]
+      parents = ["INSERT INTO elder VALUES (99)", "INSERT INTO parent VALUES (99)", "COMMIT"]
+      # The rows are judged before the files are locked, at each COMMIT anew.
+      next matches_c("#{mode}, #{file} read by another connection: COMMIT stores the repaired rows", setup + reader + writes + parents + ROWS) if mode == "WAL"
+      matches_c "#{mode}, #{file} read by another connection: COMMIT refused, then COMMIT again", setup + reader + writes + parents + ["free", "COMMIT"] + ROWS
+      matches_c "#{mode}, #{file} read by another connection: COMMIT refused, then the parent goes", setup + reader + writes + parents + ["DELETE FROM parent WHERE id = 99", "free", "COMMIT", "INSERT INTO parent VALUES (99)", "COMMIT"] + ROWS
+    end
+    # DROP TABLE fires the triggers of the rows its foreign key actions delete.
+    gone = "CREATE TEMP TRIGGER gone AFTER DELETE ON aux.child BEGIN INSERT INTO fired VALUES (old.a); END"
+    refuses = "CREATE TEMP TRIGGER refuses AFTER DELETE ON aux.child BEGIN INSERT INTO fired VALUES (old.a); SELECT RAISE(ABORT, 'kept'); END"
+    dropped = setup + ["INSERT INTO aux.child VALUES (5)"]
+    matches_c "#{mode}: DROP TABLE of a parent writes the file of a child's trigger", dropped + [gone, "DROP TABLE aux.parent"] + ROWS
+    matches_c "#{mode}: DROP TABLE of a parent waits for the file of a child's trigger", dropped + [gone, "hold main: BEGIN IMMEDIATE", "DROP TABLE aux.parent", "free"] + ROWS + ["DROP TABLE aux.parent"] + ROWS
+    matches_c "#{mode}: DROP TABLE of a parent in a transaction, then ROLLBACK", dropped + [gone, "BEGIN", "DROP TABLE aux.parent"] + ROWS + ["ROLLBACK"] + ROWS
+    matches_c "#{mode}: DROP TABLE of a parent refused by a child's trigger", dropped + [refuses, "DROP TABLE aux.parent"] + ROWS + ["BEGIN", "INSERT INTO fired VALUES (1)", "DROP TABLE aux.parent", "COMMIT"] + ROWS
+  end
+end
+
 describe Grant::SQLiteEngine::Query::PreparedQuery do
   describe "#list_of_files_written" do
     setup = [
@@ -222,6 +273,12 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       more = ["CREATE TEMP TRIGGER gone AFTER DELETE ON aux.child BEGIN INSERT INTO u VALUES (old.a); END"]
       list_of_files.call(more, "DELETE FROM aux.t").should eq(["aux"])
       list_of_files.call(["PRAGMA foreign_keys = ON"] + more, "DELETE FROM aux.t").should eq(["main", "aux"])
+    end
+    it "follows the foreign key actions of a DROP TABLE only while they are enforced" do
+      more = ["CREATE TEMP TRIGGER gone AFTER DELETE ON aux.child BEGIN INSERT INTO u VALUES (old.a); END"]
+      list_of_files.call(more, "DROP TABLE aux.t").should eq(["temp", "aux"])
+      list_of_files.call(["PRAGMA foreign_keys = ON"] + more, "DROP TABLE aux.t").should eq(["main", "temp", "aux"])
+      list_of_files.call(["PRAGMA foreign_keys = ON"] + more, "DROP TABLE aux.child").should eq(["temp", "aux"])
     end
     it "follows an UPDATE OF trigger only for its columns" do
       more = ["CREATE TEMP TRIGGER moved AFTER UPDATE OF q ON main.t BEGIN INSERT INTO log VALUES (new.id); END"]
