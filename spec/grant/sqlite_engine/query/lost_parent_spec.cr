@@ -72,6 +72,18 @@ private module LostParentFixture
     rows
   end
 
+  COUNTS = "SELECT changes(), total_changes()"
+
+  # What `COUNTS` gives after *list_of_statements*, all of them accepted.
+  def self.counts_after(list_of_statements : Array(String)) : String
+    pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
+    session = Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
+    list_of_statements.each { |sql| error_of(session, sql).should be_nil }
+    query = session.prepare(COUNTS)
+    query.step
+    query.row.join('|')
+  end
+
   # Tables p and t, whose d refers to p.
   def self.parent_and_child(clause : String = "") : Array(String)
     ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES p(id)#{clause})"]
@@ -340,6 +352,23 @@ describe "a row that loses its parent beside one that never had any (#491)" do
       LostParentFixture.check("just past the boundary: #{parent} is no parent of #{child} (#{parent_type.presence || "typeless"}, #{child_type}), and may go", accepted,
         ["CREATE TABLE p(a #{parent_type} UNIQUE)", "CREATE TABLE c(x #{child_type} REFERENCES p(a) ON DELETE CASCADE)", "INSERT INTO c VALUES (#{child})", on,
          "INSERT INTO p VALUES (#{parent})", "DELETE FROM p"], ["c|1"], beside_c: false)
+    end
+  end
+
+  # DROP TABLE deletes and counts the rows of a table with a deferred key while a
+  # row waits. The old orphan that goes makes C's sum 0, so C counts none (#382).
+  it "counts the rows of a dropped table while a new row waits, though an old one went" do
+    list_of_statements = ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE w(d REFERENCES p(id)#{LostParentFixture::DEFERRED})",
+                          "CREATE TABLE z(a REFERENCES p(id)#{LostParentFixture::DEFERRED})", "INSERT INTO w VALUES (9)", "INSERT INTO z VALUES (NULL), (NULL)", on,
+                          "BEGIN", "INSERT INTO w VALUES (5)", "DELETE FROM w WHERE d = 9", "DROP TABLE z"]
+    # Four rows were written and one deleted; the DROP adds two.
+    LostParentFixture.counts_after(list_of_statements[0...-1]).should eq("1|5")
+    LostParentFixture.counts_after(list_of_statements).should eq("2|7")
+    if SQLiteEngineReferenceLibrary.linked?
+      ReplaceDifferential.with_pair do |pair|
+        list_of_statements.each { |sql| pair.c_connection.query(sql).error.should be_nil }
+        pair.c_connection.query(LostParentFixture::COUNTS).list_of_rows.first.join('|').should eq("0|5")
+      end
     end
   end
 

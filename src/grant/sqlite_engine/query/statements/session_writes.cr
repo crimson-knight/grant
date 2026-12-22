@@ -426,7 +426,7 @@ module Grant::SQLiteEngine::Query
 
     # Whether foreign keys refuse the open transaction's COMMIT: a row that is
     # new without a parent in it has none now.
-    private def commit_refused? : Bool
+    def commit_refused? : Bool
       !@lost_parents.empty? && WriteRun.new(self, [] of Value).holds_an_orphan?(@lost_parents, compares_rows: @deferral_ended)
     end
 

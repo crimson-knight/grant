@@ -89,6 +89,32 @@ describe Grant::SQLiteEngine::Query::Session do
     end
   end
 
+  describe "#commit_refused?" do
+    # Whether a COMMIT would be refused in a transaction that ran *list_of_statements*.
+    refused = ->(list_of_statements : Array(String)) do
+      session = SessionLostParentsFixture.session
+      session.begin_transaction
+      list_of_statements.each { |sql| SessionLostParentsFixture.run(session, sql) }
+      session.commit_refused?
+    end
+
+    it "is true while a new row waits for its parent" do
+      refused.call([new_orphan]).should be_true
+    end
+
+    context "at the boundary: the parent of the waiting row came" do
+      it "is false, though the old orphans are there" do
+        refused.call([new_orphan, "INSERT INTO s VALUES (99, NULL)"]).should be_false
+      end
+    end
+
+    context "just past the boundary: no row waits" do
+      it "is not true" do
+        refused.call(["INSERT INTO s VALUES (3, 1)"]).should_not be_true
+      end
+    end
+  end
+
   # As in C, a statement no check can abort keeps what it did before a runtime
   # error, inside a transaction (#490). C stores the orphan it left.
   describe "#commit_transaction after a DELETE that failed halfway through its cascade" do

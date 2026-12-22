@@ -303,3 +303,67 @@ describe "The triggers of the child tables of a dropped table against C SQLite (
     on, "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1)", "DROP TABLE p", "SELECT * FROM p", "SELECT * FROM c",
   ], compares_counts: false)
 end
+
+# With foreign_keys on, DROP TABLE runs a hidden DELETE of the rows, and changes()
+# counts it: always for a table a foreign key refers to, and for a table with a
+# deferred key only while a row of any table waits for its parent
+# (sqlite3FkDropTable, OP_FkIfZero). TriggerDifferential compares changes() and
+# total_changes() after every statement.
+describe "changes() after DROP TABLE against C SQLite" do
+  on = "PRAGMA foreign_keys = ON"
+  put_off = "PRAGMA defer_foreign_keys = ON"
+  deferred = " DEFERRABLE INITIALLY DEFERRED"
+  # w holds the row that waits. The trigger of other logs both counts as a
+  # statement after the DROP sees them.
+  tables = ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE w(x REFERENCES p(id)#{deferred})", "CREATE TABLE log(a, b)", "CREATE TABLE other(z)",
+            "CREATE TRIGGER o AFTER INSERT ON other BEGIN INSERT INTO log VALUES (changes(), total_changes()); END", "INSERT INTO p VALUES (1), (2), (3)"]
+  after = ["SELECT changes(), total_changes()", "CREATE TABLE later(q)", "SELECT changes(), total_changes()", "INSERT INTO other VALUES (1)", "SELECT * FROM log",
+           "UPDATE other SET z = 2", "SELECT changes(), total_changes()"]
+
+  dropped = {
+    "a parent"                                   => ["CREATE TABLE d(a UNIQUE)", "CREATE TABLE k(y REFERENCES d(a) ON DELETE CASCADE)", "INSERT INTO d VALUES (1), (2)", "INSERT INTO k VALUES (1)"],
+    "a parent without a child row"               => ["CREATE TABLE d(a UNIQUE)", "CREATE TABLE k(y REFERENCES d(a))", "INSERT INTO d VALUES (1), (2)"],
+    "a child with a deferred key"                => ["CREATE TABLE d(a, x REFERENCES p(id)#{deferred})", "INSERT INTO d VALUES (1, 1), (2, 2)"],
+    "a child with an immediate key"              => ["CREATE TABLE d(a, x REFERENCES p(id))", "INSERT INTO d VALUES (1, 1), (2, 2)"],
+    "a child with a deferred and another key"    => ["CREATE TABLE d(a REFERENCES p(id), x REFERENCES p(id)#{deferred})", "INSERT INTO d VALUES (1, 1), (2, 2)"],
+    "a child WITHOUT ROWID with a deferred key"  => ["CREATE TABLE d(a PRIMARY KEY, x REFERENCES p(id)#{deferred}) WITHOUT ROWID", "INSERT INTO d VALUES (1, 1), (2, 2)"],
+    "a table that refers to itself"              => ["CREATE TABLE d(a UNIQUE, x REFERENCES d(a) ON DELETE SET NULL#{deferred})", "INSERT INTO d VALUES (1, NULL), (2, 1)"],
+    "a table without a foreign key"              => ["CREATE TABLE d(a)", "INSERT INTO d VALUES (1), (2)"],
+    "an empty parent"                            => ["CREATE TABLE d(a UNIQUE)", "CREATE TABLE k(y REFERENCES d(a))"],
+    "an empty child"                             => ["CREATE TABLE d(a, x REFERENCES p(id)#{deferred})"],
+    "a child with an old row without its parent" => ["CREATE TABLE d(a, x REFERENCES p(id)#{deferred})", "INSERT INTO d VALUES (1, 77), (2, 2)"],
+  }
+  before = {
+    "outside a transaction"                      => [] of String,
+    "in a transaction where no row waits"        => ["BEGIN", "INSERT INTO other VALUES (0)"],
+    "while a row of another table waits"         => ["BEGIN", "INSERT INTO w VALUES (9)"],
+    "after the parent of the waiting row came"   => ["BEGIN", "INSERT INTO w VALUES (9)", "INSERT INTO p VALUES (9)"],
+    "after the waiting row went"                 => ["BEGIN", "INSERT INTO w VALUES (9)", "DELETE FROM w"],
+    "after a COMMIT the waiting row refused"     => ["BEGIN", "INSERT INTO w VALUES (9)", "COMMIT"],
+    "while a row waits under defer_foreign_keys" => ["BEGIN", put_off, "INSERT INTO w VALUES (9)"],
+    "with defer_foreign_keys and no waiting row" => ["BEGIN", put_off],
+    "with a waiting row and foreign_keys off"    => ["BEGIN", "INSERT INTO w VALUES (9)", "ROLLBACK", "PRAGMA foreign_keys = OFF"],
+  }
+  dropped.each do |table, statements|
+    ForeignKeyDifferential.check_each("counts the rows of #{table} as C does", before.values.map do |start|
+      tables + statements + [on] + start + ["DROP TABLE d"] + after + ["ROLLBACK", "SELECT changes(), total_changes()"]
+    end)
+  end
+
+  waits = ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE w(d REFERENCES p(id)#{deferred})", "CREATE TABLE z(a REFERENCES p(id)#{deferred})"]
+  counts = "SELECT changes(), total_changes()"
+  ForeignKeyDifferential.check("counts rows whose reference is NULL while a row of another table waits",
+    waits + ["INSERT INTO z VALUES (NULL), (NULL)", on, "BEGIN", "INSERT INTO w VALUES (5)", counts, "DROP TABLE z", counts])
+  ForeignKeyDifferential.check("counts none when the other table's reference is NULL, so no row waits",
+    waits + ["INSERT INTO z VALUES (NULL), (NULL)", on, "BEGIN", "INSERT INTO w VALUES (NULL)", counts, "DROP TABLE z", counts])
+  ForeignKeyDifferential.check("counts the rows that wait in the dropped table itself, and the COMMIT succeeds",
+    waits + [on, "BEGIN", "INSERT INTO z VALUES (5), (6), (7)", "DROP TABLE z", counts, "COMMIT", counts, "PRAGMA foreign_key_check"])
+
+  {"", deferred}.each do |clause|
+    children = ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(x REFERENCES p(id)#{clause})", "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1), (2), (NULL)"]
+    ForeignKeyDifferential.check("drops a parent and then its child in one transaction#{clause}",
+      children + [on, "BEGIN", put_off, "DROP TABLE p", counts, "DROP TABLE c", counts, "COMMIT", counts, "SELECT name FROM sqlite_schema"])
+    ForeignKeyDifferential.check("drops a child and then its parent in one transaction#{clause}",
+      children + [on, "BEGIN", put_off, "DROP TABLE c", counts, "DROP TABLE p", counts, "COMMIT", counts, "SELECT name FROM sqlite_schema"])
+  end
+end

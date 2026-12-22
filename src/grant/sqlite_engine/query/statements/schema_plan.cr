@@ -413,11 +413,13 @@ module Grant::SQLiteEngine::Query
 
     # The DELETE of sqlite3FkDropTable: deleting a parent's rows runs the
     # children's actions, and a child row left without its parent fails
-    # the DROP.
+    # the DROP. A table that is no parent has its rows deleted, and counted by
+    # changes(), only while a row of any table waits for its parent. C asks its
+    # sum of violations for that, the engine the rows, as for a COMMIT (#491).
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
-      return if @session.list_of_child_tables(table).empty?
+      return if @session.list_of_child_tables(table).empty? && !@session.commit_refused?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
