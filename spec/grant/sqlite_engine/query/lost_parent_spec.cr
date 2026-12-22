@@ -202,8 +202,15 @@ describe "a row that loses its parent beside one that never had any (#491)" do
       LostParentFixture.check("its parent table is dropped", refused, child + ["DROP TABLE p", "COMMIT"], ["t|1"])
       LostParentFixture.check("a view takes the name of its parent table", refused, child + ["DROP TABLE p", "CREATE VIEW p AS SELECT 5 AS id", "COMMIT"], nil)
       rebuilt = ["INSERT INTO np(id) SELECT id FROM p", "DROP TABLE p", "ALTER TABLE np RENAME TO p", "COMMIT"]
-      # Every row has its parent again: a named difference (#382).
-      LostParentFixture.check("its parent table is built again and renamed", accepted, child + ["CREATE TABLE np(id INTEGER PRIMARY KEY, w)"] + rebuilt, outcome_in_c: refused)
+      # C counts no repair for a RENAME. The refusal also undoes what DROP TABLE
+      # did to a child with ON DELETE SET NULL, whose references it empties.
+      renamed = child + ["CREATE TABLE np(id INTEGER PRIMARY KEY, w)"] + rebuilt
+      LostParentFixture.check("its parent table is built again and renamed", refused, renamed)
+      LostParentFixture.check("the same beside a child with ON DELETE SET NULL", refused,
+        ["CREATE TABLE n(x REFERENCES p(id) ON DELETE SET NULL)", "INSERT INTO n VALUES (NULL)"] + child + ["UPDATE n SET x = 5"] + renamed[child.size..])
+      LostParentFixture.check("at the boundary: the row is deleted after the RENAME", accepted, renamed[0...-1] + ["DELETE FROM t", "COMMIT"])
+      LostParentFixture.check("at the boundary: no row refers to the table built again", accepted,
+        child + ["CREATE TABLE np(id INTEGER PRIMARY KEY, w)", "DELETE FROM t"] + rebuilt)
       LostParentFixture.check("its parent table is built again and copied back", accepted,
         child + ["CREATE TABLE cp AS SELECT * FROM p", "DROP TABLE p", "CREATE TABLE p(id INTEGER PRIMARY KEY, w)", "INSERT INTO p(id) SELECT id FROM cp", "COMMIT"])
       LostParentFixture.check("just past the boundary: its parent table is built again without the key", refused,

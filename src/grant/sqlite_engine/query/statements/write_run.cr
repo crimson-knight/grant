@@ -1186,8 +1186,10 @@ module Grant::SQLiteEngine::Query
           next
         end
         values = child_key_values(table, rule, row)
-        next if lookup.self_reference?(row, values)
-        next if lookup.parent_exists?(values)
+        if lookup.self_reference?(row, values) || lookup.parent_exists?(values)
+          each_lost_parents(&.repair(table, rule, row_name(table, rowid, row))) if stored_row
+          next
+        end
         if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && stored_row.nil?
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end

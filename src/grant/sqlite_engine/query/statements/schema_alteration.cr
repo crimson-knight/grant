@@ -151,6 +151,7 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("object name reserved for internal use: #{target}") if target.downcase.starts_with?("sqlite_")
       check_views("")
+      leave_lost_parents_unrepaired(target)
       @session.lost_parents.rename_table(database, old_name, target)
       replacement = SchemaAlteration.quoted(target)
       database.rewrite_schema_rows do |record|
@@ -184,6 +185,19 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
+    end
+
+    # The rows that wait for a parent in the dropped table *name*, which another
+    # table is about to be called, go on waiting (C counts no repair).
+    private def leave_lost_parents_unrepaired(name : String) : Nil
+      list_of_keys = [] of {WriteTable, ForeignKeyRule}
+      @session.lost_parents.each_key do |child_database, table_name, ordinal, _|
+        next unless child_database.same?(database)
+        table = @run.table(table_name, @schema_name)
+        rule = table.list_of_foreign_keys[ordinal]?
+        list_of_keys << {table, rule} if rule && rule.parent_table.compare(name, case_insensitive: true) == 0
+      end
+      list_of_keys.each { |table, rule| @session.lost_parents.leave_unrepaired(table, rule) }
     end
 
     # The stored statement with references to the table *old_name* renamed.

@@ -13,25 +13,48 @@ module Grant::SQLiteEngine::Query
     # The rowid, or the PRIMARY KEY values in a WITHOUT ROWID table.
     alias RowName = Int64 | Array(Value)
 
-    # The remembered rows of one child table, one set for each of its foreign
-    # keys, at the key's ordinal.
+    # The remembered rows of one foreign key, each in one of the two sets.
+    class KeyRows
+      # The rows a parent can repair.
+      getter waiting = Set(RowName).new
+      # The rows whose parent table was dropped, once another took its name. C
+      # counts no repair for a RENAME, and refuses the COMMIT until the child
+      # itself changes.
+      getter unrepaired = Set(RowName).new
+
+      def size : UInt32
+        (@waiting.size + @unrepaired.size).to_u32
+      end
+
+      def includes?(row_name : RowName) : Bool
+        @waiting.includes?(row_name) || @unrepaired.includes?(row_name)
+      end
+
+      def each_set(& : Set(RowName) ->) : Nil
+        yield @waiting
+        yield @unrepaired
+      end
+    end
+
+    # The remembered rows of one child table, at the ordinal of each of its
+    # foreign keys.
     private class ChildRows
       getter database : Database
       getter table_name : String
-      getter list_of_sets : Array(Set(RowName))
+      getter list_of_keys : Array(KeyRows)
 
-      def initialize(@database : Database, @table_name : String, @list_of_sets = [] of Set(RowName))
+      def initialize(@database : Database, @table_name : String, @list_of_keys = [] of KeyRows)
       end
 
       def of?(database : Database, table_name : String) : Bool
         @database.same?(database) && @table_name.compare(table_name, case_insensitive: true) == 0
       end
 
-      def rows_of(ordinal : UInt32) : Set(RowName)
-        while @list_of_sets.size <= ordinal
-          @list_of_sets << Set(RowName).new
+      def rows_of(ordinal : UInt32) : KeyRows
+        while @list_of_keys.size <= ordinal
+          @list_of_keys << KeyRows.new
         end
-        @list_of_sets[ordinal]
+        @list_of_keys[ordinal]
       end
     end
 
@@ -65,7 +88,8 @@ module Grant::SQLiteEngine::Query
         children = ChildRows.new(database, table_name)
         @list_of_children << children
       end
-      enter(children.rows_of(ordinal), row_name)
+      rows = children.rows_of(ordinal)
+      enter(rows.waiting, row_name) unless rows.unrepaired.includes?(row_name)
     end
 
     def includes?(table : WriteTable, rule : ForeignKeyRule, row_name : RowName) : Bool
@@ -78,25 +102,39 @@ module Grant::SQLiteEngine::Query
     def remove(table : WriteTable, rule : ForeignKeyRule, row_name : RowName) : Nil
       return if empty?
       children = children_of(table.database, table.name)
-      leave(children.rows_of(rule.ordinal), row_name) if children
+      children.rows_of(rule.ordinal).each_set { |rows| leave(rows, row_name) } if children
+    end
+
+    # Another table takes the name of the dropped parent table of *rule*.
+    def leave_unrepaired(table : WriteTable, rule : ForeignKeyRule) : Nil
+      children = children_of(table.database, table.name)
+      return unless children
+      rows = children.rows_of(rule.ordinal)
+      rows.waiting.to_a.each { |row_name| move(row_name, rows.waiting, rows.unrepaired) }
+    end
+
+    # The row is written with a reference that has a parent.
+    def repair(table : WriteTable, rule : ForeignKeyRule, row_name : RowName) : Nil
+      children = children_of(table.database, table.name)
+      return unless children
+      rows = children.rows_of(rule.ordinal)
+      move(row_name, rows.unrepaired, rows.waiting)
     end
 
     # The row is deleted.
     def remove_row(table : WriteTable, row_name : RowName) : Nil
       return if empty?
-      children_of(table.database, table.name).try(&.list_of_sets.each { |rows| leave(rows, row_name) })
+      children_of(table.database, table.name).try(&.list_of_keys.each(&.each_set { |rows| leave(rows, row_name) }))
     end
 
     # The row has another rowid or PRIMARY KEY.
     def rename_row(table : WriteTable, old_name : RowName, new_name : RowName) : Nil
       return if empty?
-      children_of(table.database, table.name).try(&.list_of_sets.each do |rows|
-        enter(rows, new_name) if leave(rows, old_name)
-      end)
+      children_of(table.database, table.name).try(&.list_of_keys.each(&.each_set { |rows| enter(rows, new_name) if leave(rows, old_name) }))
     end
 
     def rename_table(database : Database, old_name : String, new_name : String) : Nil
-      replace_children(database, old_name) { |children| ChildRows.new(database, new_name, children.list_of_sets) }
+      replace_children(database, old_name) { |children| ChildRows.new(database, new_name, children.list_of_keys) }
     end
 
     def drop_table(database : Database, table_name : String) : Nil
@@ -107,11 +145,11 @@ module Grant::SQLiteEngine::Query
     # new one at each old one, or nil for a key that is gone.
     def renumber(database : Database, table_name : String, list_of_ordinals : Array(UInt32?)) : Nil
       replace_children(database, table_name) do |children|
-        renumbered = [] of Set(RowName)
-        children.list_of_sets.each_with_index do |rows, old_ordinal|
+        renumbered = [] of KeyRows
+        children.list_of_keys.each_with_index do |rows, old_ordinal|
           next unless ordinal = list_of_ordinals[old_ordinal]?
           while renumbered.size <= ordinal
-            renumbered << Set(RowName).new
+            renumbered << KeyRows.new
           end
           renumbered[ordinal] = rows
         end
@@ -121,11 +159,11 @@ module Grant::SQLiteEngine::Query
 
     # Yields the child table's database and name, the foreign key's ordinal and
     # its rows, for each key with a remembered row.
-    def each_key(& : Database, String, UInt32, Set(RowName) ->) : Nil
+    def each_key(& : Database, String, UInt32, KeyRows ->) : Nil
       return if empty?
       @list_of_children.each do |children|
-        children.list_of_sets.each_with_index do |rows, ordinal|
-          yield children.database, children.table_name, ordinal.to_u32, rows unless rows.empty?
+        children.list_of_keys.each_with_index do |rows, ordinal|
+          yield children.database, children.table_name, ordinal.to_u32, rows unless rows.size == 0
         end
       end
     end
@@ -133,7 +171,7 @@ module Grant::SQLiteEngine::Query
     # Takes in the rows of *other*.
     def add_all(other : LostParents) : Nil
       other.each_key do |database, table_name, ordinal, rows|
-        rows.each { |row_name| add(database, table_name, ordinal, row_name) }
+        rows.waiting.each { |row_name| add(database, table_name, ordinal, row_name) }
       end
     end
 
@@ -189,7 +227,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def list_of_children=(@list_of_children : Array(ChildRows)) : Array(ChildRows)
-      @count = @list_of_children.sum(0_u32) { |children| children.list_of_sets.sum(0_u32, &.size.to_u32) }
+      @count = @list_of_children.sum(0_u32) { |children| children.list_of_keys.sum(0_u32, &.size) }
       @list_of_children
     end
 
@@ -197,6 +235,10 @@ module Grant::SQLiteEngine::Query
       return unless rows.add?(row_name)
       @count += 1
       @list_of_changes << RowChange.new(rows, row_name, entered: true) if @keeps_changes
+    end
+
+    private def move(row_name : RowName, from : Set(RowName), to : Set(RowName)) : Nil
+      enter(to, row_name) if leave(from, row_name)
     end
 
     # Whether the row was there.
@@ -221,8 +263,9 @@ module Grant::SQLiteEngine::Query
       !lost.nil? && holds_an_orphan?(lost)
     end
 
-    # Whether a row of *lost* has no parent now. With *compares_rows*, a parent
-    # table that lost its key is read row by row; otherwise it holds no parent.
+    # Whether a row of *lost* has no parent now. With *compares_rows*, the rows
+    # alone decide: a table that took the name of a dropped parent holds parents,
+    # and one that lost its key is read row by row. Otherwise neither does.
     def holds_an_orphan?(lost : LostParents, compares_rows : Bool = false) : Bool
       lost.each_key do |database, table_name, ordinal, rows|
         table = @session.write_table(table_name, @session.schema_name_of(database))
@@ -230,18 +273,18 @@ module Grant::SQLiteEngine::Query
         rule = table.list_of_foreign_keys[ordinal]?
         next unless rule
         parent = parent_at_the_end(rule, table, compares_rows)
-        rows.each do |row_name|
-          row = row_named(table, row_name)
-          next unless row
-          if parent
-            next if parent.child_key_has_a_null?(row) || parent.parent_exists?(child_key_values(table, rule, row))
-          elsif rule.list_of_child_positions.any? { |position| row[position].nil? }
-            next
-          end
-          return true
-        end
+        return true if rows.waiting.any? { |row_name| orphan?(table, rule, parent, row_name) }
+        return true if rows.unrepaired.any? { |row_name| orphan?(table, rule, compares_rows ? parent : nil, row_name) }
       end
       false
+    end
+
+    # Whether the row is there and *parent* holds no parent for its reference.
+    private def orphan?(table : WriteTable, rule : ForeignKeyRule, parent : ParentLookup | ParentRows | Nil, row_name : LostParents::RowName) : Bool
+      row = row_named(table, row_name)
+      return false unless row
+      return rule.list_of_child_positions.none? { |position| row[position].nil? } unless parent
+      !parent.child_key_has_a_null?(row) && !parent.parent_exists?(child_key_values(table, rule, row))
     end
 
     private def parent_at_the_end(rule : ForeignKeyRule, table : WriteTable, compares_rows : Bool) : ParentLookup | ParentRows | Nil

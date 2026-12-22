@@ -35,6 +35,21 @@ private module CommitJudgeFixture
     Query::ParentRows.for_child(Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value), child.list_of_foreign_keys.first, child)
   end
 
+  # The rows foreign_key_check reports, or, when the parent table of c has no key,
+  # the rows of c without a parent.
+  private def self.rows_without_a_parent(session : Query::Session) : Int32
+    Query::ForeignKeyCheck.new(session, nil).rows.size
+  rescue Query::ForeignKeyMismatch
+    parent = parent_rows(session)
+    count = 0
+    child = session.write_table("c") || raise "no table c"
+    position = child.list_of_foreign_keys.first.list_of_child_positions.first
+    Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value).cursor_rows(child) do |_, row|
+      count += 1 unless row[position].nil? || parent.try(&.parent_exists?([row[position]] of Grant::SQLiteEngine::Value))
+    end
+    count
+  end
+
   # Runs *list_of_statements*: one that starts with ! is refused for a foreign
   # key, every other one before the last is accepted, and the last ends as
   # *outcome* says, on C as *outcome_in_c* says. Afterward foreign_key_check
@@ -48,7 +63,7 @@ private module CommitJudgeFixture
         refused = position == list_of_statements.size - 1 ? outcome.refused? : sql.starts_with?('!')
         error_of(session, sql.lchop('!')).should eq(refused ? ForeignKeyTruth::REFUSED : nil)
       end
-      ForeignKeyCheck.new(session, nil, compares_rows: true).rows.size.should eq(orphan_count)
+      rows_without_a_parent(session).should eq(orphan_count)
       if beside_c && SQLiteEngineReferenceLibrary.linked?
         c_error, _ = ReplaceDifferential.last_errors(list_of_statements.map(&.lchop('!')))
         c_error.should eq(outcome_in_c.refused? ? ForeignKeyTruth::REFUSED : nil)
