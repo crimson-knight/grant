@@ -133,7 +133,7 @@ module Grant::SQLiteEngine::Query
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       return [] of Array(Value) if @drops_nothing
-      return [] of Array(Value) if changes_nothing?
+      return [] of Array(Value) if @session.without_noting_files { changes_nothing? }
       statement = @statement
       # sqlite3FkDropTable codes a DELETE first, which sets changes().
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
@@ -142,12 +142,15 @@ module Grant::SQLiteEngine::Query
       @session.run_write(list_of_files_written, list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
-        when SQL::CreateTable   then create_table(statement, run)
-        when SQL::CreateIndex   then create_index(statement, run)
-        when SQL::CreateView    then create_view(statement)
-        when SQL::CreateTrigger then create_trigger(statement)
-        when SQL::Drop          then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
-        when SQL::AlterTable    then SchemaAlteration.new(@session, run, statement, @text).perform
+        when SQL::CreateTable then create_table(statement, run)
+        when SQL::CreateIndex then create_index(statement, run)
+        when SQL::CreateView  then create_view(statement)
+        when SQL::CreateTrigger
+          # A TEMP trigger's table can be in any file. It is looked up for its
+          # schema alone, which C does without a lock on that file.
+          @session.without_noting_files { create_trigger(statement) }
+        when SQL::Drop       then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
+        when SQL::AlterTable then SchemaAlteration.new(@session, run, statement, @text).perform
         end
       rescue error : SchemaError
         raise SQLError.new(error.message || "schema error")
