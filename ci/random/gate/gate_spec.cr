@@ -57,6 +57,66 @@ describe OwnResult do
     OwnResult.fault(written[0..2] + ["INSERT INTO t(id) VALUES (7)", written.last], always: true).should be_nil
   end
 
+  # Seed 4720143. The row waits for its parent when defer_foreign_keys goes OFF,
+  # and no statement after it wrote it.
+  waiting = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, n, d REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE c(x REFERENCES t(a), y)",
+             "INSERT INTO t(id, a, b, n) VALUES (3, 3, 3, 0)", "INSERT INTO c VALUES (3, 0)", "BEGIN", "PRAGMA defer_foreign_keys = ON", "UPDATE t SET a = 8 WHERE id = 3", "PRAGMA defer_foreign_keys = OFF"]
+
+  it "does not count a row that waits when defer_foreign_keys goes OFF" do
+    OwnResult.judging(waiting) { OwnResult.faults(waiting + ["UPDATE t SET n = 2 WHERE id = 2"]) }.should be_empty
+  end
+
+  it "judges a COMMIT by the file it leaves, and a refused one not at all" do
+    [["COMMIT"], ["COMMIT", "SELECT 1", "UPDATE t SET n = 2 WHERE id = 2"], ["COMMIT", "UPDATE t SET a = 3", "COMMIT"]].each do |last|
+      OwnResult.judging(waiting) { OwnResult.fault(waiting + last) }.nil?.should eq(!stores?(waiting + last))
+    end
+  end
+
+  # Seed 4731505: C damages the index over d here, and the row has no entry in it.
+  it "finds a row that a damaged index hides" do
+    list = SelfReferences.workload("actions", 4731505)
+    list[10].should eq("UPDATE OR REPLACE t SET a = 9 WHERE id = 2")
+    OwnResult.judging(list) do
+      OwnResult.again(list, 10, 10, by: OwnResult::Judge::C).should eq("t|1|t")
+      OwnResult.again(list, 10, 10, by: OwnResult::Judge::Release).should eq("t|1|t")
+    end
+  end
+
+  # Seed 4738801: the last release stops at statement 18 and commits other rows.
+  it "holds no refusal against rows another version never had" do
+    list = SelfReferences.workload("actions", 4738801)
+    list[18].should eq("UPDATE OR REPLACE t SET b = 2 WHERE id = 3")
+    OwnResult.judging(list) { OwnResult.faults(list) }.select { |fault| !fault.expected? && fault.statement == "COMMIT" }.should be_empty
+  end
+
+  it "asks the last release about a refusal of rows that are sound" do
+    # Seed 30229: a trigger moves the key of the row REPLACE deletes.
+    list = SelfReferences.workload("focused", 30229)
+    list_of_faults = OwnResult.judging(list) { OwnResult.wrong_refusals(list) }
+    list_of_faults.map(&.cause).uniq.should eq([OwnResult::REFUSED_BEFORE])
+    list_of_faults.all?(&.expected?).should be_true
+  end
+
+  # #491, case 1. The rows are as in the issue.
+  it "names a COMMIT whose count an old row evened out, and no other" do
+    old = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, n, d REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO t VALUES (1, 0, 99), (2, 0, NULL)", "PRAGMA foreign_keys = ON"]
+    touched = old + ["BEGIN", "UPDATE t SET n = 1 WHERE id = 1", "UPDATE t SET d = 98 WHERE id = 2", "DELETE FROM t WHERE id = 1", "COMMIT"]
+    cause = ->(list : Array(String)) { OwnResult.judging(list) { OwnResult.fault(list) }.try(&.cause) }
+    cause.call(touched).should eq(OwnResult::FIRST_CASE) if stores?(touched)
+    # Without the write to the old row it is not that case.
+    cause.call(touched[0..4] + touched[6..]).should_not eq(OwnResult::FIRST_CASE)
+  end
+
+  # Seed 4760002.
+  it "names a false error of DROP TABLE only for a table that refers to itself" do
+    list = SelfReferences.workload("rebuild", 4760002)
+    list[9].should eq("DROP TABLE t")
+    stops = OwnResult.again(list, 9, 9, by: OwnResult::Judge::Engine).includes?("malformed")
+    OwnResult.intended_differences(list)[9]?.should eq(stops ? OwnResult::DROPS_ITSELF : nil)
+    plain = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(a)", "INSERT INTO t VALUES (1)", "DROP TABLE t"]
+    OwnResult.intended_differences(plain).should be_empty
+  end
+
   it "gives no number where the engine has none, and goes on" do
     ReplaceDifferential.with_pair do |pair|
       ReplaceDifferential.engine_step(pair, "CREATE TABLE t(a)")

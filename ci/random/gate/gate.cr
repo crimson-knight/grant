@@ -75,13 +75,13 @@ count.times do |number|
     # #381's difference is named above.
     is_381 = causes.includes?("#381") && fault.cause.in?(OwnResult::NOT_KNOWN, OwnResult::C_REFUSES) && fault.released != OwnResult::REFUSED
     name = is_381 ? "#381" : fault.cause
-    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::WRONG_IN_PATCHED, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK) && !fault.cause.starts_with?(OwnResult::VALID_REFUSED) && fault.position >= 0
+    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !OwnResult::REFUSALS.includes?(fault.cause) && fault.cause != OwnResult::VALID_REFUSED && fault.position >= 0
     seeds_by_own_fault[name] << current
     if fault.cause.starts_with?(OwnResult::VALID_REFUSED)
       valid_refused += 1
-    elsif fault.position >= 0 && !fault.cause.in?(OwnResult::WRONG_IN_C, OwnResult::WRONG_IN_PATCHED, OwnResult::UNDECIDED, OwnResult::PARENT_TAKEN_BACK)
+    elsif fault.position >= 0 && !OwnResult::REFUSALS.includes?(fault.cause)
       orphans += 1
-      regressions += 1 unless fault.stored_by_the_release?
+      regressions += 1 unless fault.stored_by_the_release? || fault.cause == OwnResult::FIRST_CASE
     end
     next if is_381 || fault.expected?
     list_of_faults << "seed #{current}, the engine's own result: #{fault.text}\n  after #{fault.statement}\n  cause: #{name}"
