@@ -1,4 +1,8 @@
 # diff FILE : scenarios. C builds the file(s); then C and Grant each run the @test lines on their own copy.
+require "file_utils"
+require "../src/grant"
+require "../src/adapter/sqlite/grant_engine"
+require "../src/grant/drivers/sqlite3/libsqlite3"
 require "../spec/support/sqlite_engine/write_oracle"
 require "../spec/support/sqlite_engine/reference_library"
 abort "wrong C library" unless SQLiteEngineReferenceLibrary.linked?
@@ -8,20 +12,32 @@ def show(o) : Array(String)
   l << "ERR #{o.error}" if o.error
   l
 end
-def grant(s, sql) : Array(String)
+# One statement through the driver's engine, as an app's.
+alias Engine = Grant::SQLite3::Engine
+def ask(d : Engine::Database, sql : String) : Array(String)
   rows = [] of String
-  s.begin_statement_read
-  begin
-    q = s.prepare(sql)
-    while q.step; rows << Q.row_token(q.row); end
-  rescue e : Grant::SQLiteEngine::SQLError
-    rows << "ERR #{e.message}"
-  rescue e : Grant::SQLiteEngine::UnsupportedSQL
-    rows << "UNSUPPORTED #{e.message}"
-  ensure
-    s.end_statement_read
+  code, st = d.prepare(sql)
+  return ["ERR #{d.error_message}"] unless code == Engine::OK_CODE
+  while (code = st.step) == Engine::ROW_CODE
+    row = Array(Q::Value).new(st.column_count) do |i|
+      case st.column_type(i)
+      when .integer? then st.column_int64(i)
+      when .float?   then st.column_double(i)
+      when .text?    then st.column_text(i)
+      when .blob?    then st.column_blob(i).dup
+      else                nil
+      end.as(Q::Value)
+    end
+    rows << Q.row_token(row)
   end
+  rows << "ERR #{d.error_message}" unless code == Engine::DONE_CODE
+  st.finalize_statement
   rows
+end
+def open(e : Engine, path : String) : Engine::Database
+  code, d = e.open(path)
+  raise "open #{path}: #{code}" unless code == Engine::OK_CODE
+  d
 end
 def dump(path) : Array(String)
   c = Q::Connection.new(path); l = [] of String
@@ -41,9 +57,9 @@ def run(name : String, setup : Array(String), aux : Array(String), test : Array(
   {"c.db" => setup, "a.db" => aux}.each do |f, l|
     next if l.empty?
     if l.first == "--grant"
-      made = SQLiteWriteOracle::Pair.open_session(File.join(W, f))
-      l.skip(1).each { |s| e = grant(made, s).find(&.starts_with?(/ERR|UNSUPPORTED/)); puts "SETUP\t#{name}\t#{s}\t#{e}" if e }
-      made.database.close
+      made = open(Engine::GrantEngine.new, File.join(W, f))
+      l.skip(1).each { |s| e = ask(made, s).find(&.starts_with?("ERR")); puts "SETUP\t#{name}\t#{s}\t#{e}" if e }
+      made.close
     else
       c = Q::Connection.new(File.join(W, f))
       l.each { |s| e = c.query(s).error; puts "SETUP\t#{name}\t#{s}\t#{e}" if e }
@@ -51,15 +67,15 @@ def run(name : String, setup : Array(String), aux : Array(String), test : Array(
     end
     FileUtils.cp(File.join(W, f), File.join(W, "g" + f))
   end
-  c = Q::Connection.new(File.join(W, "c.db")); g = SQLiteWriteOracle::Pair.open_session(File.join(W, "gc.db"))
+  c = open(Engine::LibSQLite3Engine.new, File.join(W, "c.db")); g = open(Engine::GrantEngine.new, File.join(W, "gc.db"))
   unless aux.empty?
-    c.query("ATTACH '#{File.join(W, "a.db")}' AS aux"); grant(g, "ATTACH '#{File.join(W, "ga.db")}' AS aux")
+    { {c, "a.db"}, {g, "ga.db"} }.each { |d, f| l = ask(d, "ATTACH '#{File.join(W, f)}' AS aux"); puts "SETUP\t#{name}\tATTACH #{f}\t#{l}" unless l.empty? }
   end
   test.each_with_index do |given, i|
     s = given.gsub("@NEW@", File.join(W, "gn.db")); given = given.gsub("@NEW@", File.join(W, "n.db"))
-    a = show(c.query(given))
+    a = ask(c, given)
     b = begin
-      grant(g, s)
+      ask(g, s)
     rescue e
       ["EXC #{e.class} #{e.message}"]
     end
@@ -67,7 +83,7 @@ def run(name : String, setup : Array(String), aux : Array(String), test : Array(
     puts "S\t#{name}\t#{i}\t#{status}\t#{s}#{status.in?("same", "order") ? "" : "\tC #{a.first(8)}\tG #{b.first(8)}"}"
   end
   c.close
-  begin; g.database.close; rescue e; puts "CLOSE #{name} #{e.message}"; end
+  begin; code = g.close; puts "CLOSE #{name} #{code}" unless code == 0; rescue e; puts "CLOSE #{name} #{e.message}"; end
   {"c.db" => setup, "a.db" => aux, "n.db" => ["x"]}.each do |f, l|
     next if l.empty?
     here = {f, "g" + f}.map { |x| File.exists?(File.join(W, x)) && File.size(File.join(W, x)) > 0 }

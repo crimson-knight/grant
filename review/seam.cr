@@ -109,7 +109,7 @@ CHECKS = ["PRAGMA integrity_check", "PRAGMA quick_check", "SELECT * FROM pragma_
     run("9 #{at}") do
       DB.connect("sqlite3::memory:") do |c|
         c.exec "CREATE TABLE t(id INTEGER PRIMARY KEY,a TEXT UNIQUE,b)"; c.exec "CREATE TEMP TABLE tt(a TEXT PRIMARY KEY)"; q = "SELECT count(*) FROM t WHERE a>='z' AND a<'ā'"; x = rows(c, q)
-        DB.connect("sqlite3:#{m}") { |s| s.as(SQLite3::Connection).dump(c.as(SQLite3::Connection)) }
+        DB.connect("sqlite3:#{m}") { |s| s.as(Grant::SQLite3::Connection).dump(c.as(Grant::SQLite3::Connection)) }
         say "9 restored #{at}", x, rows(c, q), rows(c, "PRAGMA encoding"), rows(c, "PRAGMA integrity_check"), "C " + sh(m, q)
       end
     end
