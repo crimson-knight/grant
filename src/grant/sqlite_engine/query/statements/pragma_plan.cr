@@ -32,6 +32,8 @@ module Grant::SQLiteEngine::Query
     # PRAGMAs whose setting returns the new value as a row.
     SETTING_RETURNS_ROW = %w[busy_timeout wal_autocheckpoint mmap_size threads]
 
+    @foreign_key_check : ForeignKeyCheck?
+
     def initialize(@session : Session, @statement : SQL::Pragma)
       if schema = @statement.schema
         unless @session.schema?(schema.value)
@@ -51,7 +53,10 @@ module Grant::SQLiteEngine::Query
                               when "busy_timeout"                   then %w[timeout]
                               when "cache_spill"                    then @statement.value ? [] of String : %w[cache_spill]
                               when "wal_checkpoint"                 then %w[busy log checkpointed]
-                              when "foreign_key_check"              then ForeignKeyCheck.columns(@session, @statement.value.try { |text| PragmaPlan.unquote(text) })
+                              when "foreign_key_check"
+                                value = @statement.value.try { |text| PragmaPlan.unquote(text) }
+                                @foreign_key_check = ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value))
+                                %w[table rowid parent fkid]
                               else
                                 if extra_columns = PragmaExtras.columns(name, @statement.value)
                                   extra_columns
@@ -66,6 +71,9 @@ module Grant::SQLiteEngine::Query
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
+      if check = @foreign_key_check
+        return check.rows
+      end
       name = @statement.name.value.downcase
       value = @statement.value.try { |text| PragmaPlan.unquote(text) }
       # C codes these as writes (sqlite3BeginWriteOperation, OP_SetCookie)
@@ -86,6 +94,8 @@ module Grant::SQLiteEngine::Query
       when "defer_foreign_keys"
         return [[@session.defer_foreign_keys? ? 1_i64 : 0_i64] of Value] unless value
         @session.defer_foreign_keys = PragmaPlan.boolean(value)
+        # PragTyp_FLAG: turning it off forgets the violations counted so far.
+        @session.deferred_violations = DeferredViolations.new unless @session.defer_foreign_keys?
         [] of Array(Value)
       when "busy_timeout"
         if value
@@ -140,8 +150,6 @@ module Grant::SQLiteEngine::Query
         [["UTF-8"] of Value]
       when "integrity_check", "quick_check"
         IntegrityCheck.new(@session, quick: name == "quick_check").rows
-      when "foreign_key_check"
-        ForeignKeyCheck.new(@session, value).rows
       else
         return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
         if remembered = REMEMBERED[name]?

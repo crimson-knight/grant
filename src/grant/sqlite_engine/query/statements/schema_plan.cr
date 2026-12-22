@@ -31,6 +31,7 @@ module Grant::SQLiteEngine::Query
           return if statement.if_exists
           raise SQLError.new("no such #{statement.kind.to_s.downcase}: #{schema.value}.#{statement.name.value}")
         end
+        prepare_foreign_keys(@session)
       when SQL::AlterTable
         if (schema = statement.schema) && !@session.schema?(schema.value)
           raise SQLError.new("no such table: #{schema.value}.#{statement.table.value}")
@@ -81,13 +82,23 @@ module Grant::SQLiteEngine::Query
     # DROP ... IF EXISTS naming a schema the connection lacks.
     @drops_nothing = false
 
+    # Prepares the implicit DELETE's actions even when the table is empty.
+    def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
+      statement = @statement
+      return unless statement.is_a?(SQL::Drop) && statement.kind.table?
+      if table = @session.write_table(statement.name.value, statement.schema.try(&.value))
+        preparation.delete(table, dropping: true)
+      end
+    end
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       return [] of Array(Value) if @drops_nothing
       return [] of Array(Value) if changes_nothing?
       statement = @statement
       # sqlite3FkDropTable codes a DELETE first, which sets changes().
-      counts = statement.is_a?(SQL::Drop) && statement.kind.table? && !@session.table(statement.name.value).nil? &&
-               codes_implicit_delete?(statement.name.value)
+      counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
+               codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
+      prepare_foreign_keys(@session) if counts
       @session.run_write(list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
@@ -354,6 +365,11 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("table #{entry.object_name} may not be dropped")
         end
         drop_table_rows(entry.object_name, run)
+        # C drops each trigger, which writes the cookie, before the b-trees.
+        has_a_trigger = database.schema.list_of_entries.any? do |other|
+          other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
+        end
+        @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
         database.drop(entry.object_name)
         drop_temp_triggers_of(entry.object_name)
       when .view?
@@ -364,17 +380,14 @@ module Grant::SQLiteEngine::Query
           return if statement.if_exists
           raise SQLError.new("no such view: #{name}")
         end
-        view_name = entry.object_name
-        database.delete_schema_rows do |record|
-          (record[0]? == "view" && record[1]? == view_name) ||
-            (record[0]? == "trigger" && record[2]?.as?(String).try(&.compare(view_name, case_insensitive: true)) == 0)
-        end
-        drop_temp_triggers_of(view_name)
+        database.drop(entry.object_name)
+        drop_temp_triggers_of(entry.object_name)
       when .index?
         unless entry && entry.index?
           return if statement.if_exists
           raise SQLError.new("no such index: #{name}")
         end
+        @session.check_no_other_statement_reads(cookie_written_in: database)
         database.drop(entry.object_name)
       end
     end
@@ -385,11 +398,11 @@ module Grant::SQLiteEngine::Query
     # and the transaction holds deferred violations (OP_FkIfZero). Either
     # way the statement then sets changes(), to 0 when the DELETE was
     # skipped.
-    private def codes_implicit_delete?(name : String, schema : String? = nil) : Bool
+    private def codes_implicit_delete?(name : String, schema : String?) : Bool
       return false unless @session.foreign_keys?
-      return true unless @session.list_of_child_tables(name).empty?
       rules = @session.write_table(name, schema)
       return false unless rules
+      return true unless @session.list_of_child_tables(rules).empty?
       rules.list_of_foreign_keys.any? { |rule| rule.deferred? || @session.defer_foreign_keys? }
     end
 
@@ -398,8 +411,8 @@ module Grant::SQLiteEngine::Query
     # the DROP.
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
-      return if @session.list_of_child_tables(name).empty? && @session.deferred_violations == 0
       table = run.table(name, schema_name)
+      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.nothing_counted?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
@@ -409,7 +422,7 @@ module Grant::SQLiteEngine::Query
         run.triggers_disabled = false
       end
       unless @session.defer_foreign_keys?
-        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations > 0
+        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations != 0
       end
     end
   end
