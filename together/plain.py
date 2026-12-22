@@ -164,6 +164,32 @@ MORE=[ # several statements in one connection
 ['DETACH aux',"ATTACH '@AT@/aux.db' AS aux",'CREATE TABLE made AS SELECT * FROM aux.a','DETACH aux',"ATTACH '@AT@/aux.db' AS other",'SELECT * FROM other.a','INSERT INTO other.a(name) SELECT name || 5 FROM made'],
 ["ATTACH '@AT@/third.db' AS third",'CREATE TABLE third.made AS SELECT * FROM aux.a','CREATE TABLE third.both AS SELECT a.name, m.n FROM aux.a JOIN m USING (id)','INSERT INTO aux.a(name) SELECT name || 6 FROM third.made','SELECT count(*) FROM third.made JOIN aux.a JOIN m'],
 ]
+# Each kind of statement with a subquery that scans another file than the one written: into main from aux, into aux from main, into temp from main and from aux.
+SCAN=[]
+for to,frm in (('main.m','aux.a'),('aux.a','main.m'),('temp.k','main.m'),('temp.k','aux.a')):
+    t,f=to.split('.')[1],frm.split('.')[1]; o=frm.split('.')[0]
+    pre=['CREATE TEMP TABLE k(id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INT DEFAULT 5)',"INSERT INTO k VALUES (1,'ann',10),(2,'bob',20),(3,'cy',30)"] if t=='k' else []
+    big=f'(SELECT max(n) FROM {frm})'; lst=f'(SELECT n FROM {frm} WHERE n > 5)'; cor=f'(SELECT count(*) FROM {frm} z WHERE z.n >= {t}.n)'
+    for q in (f"INSERT INTO {to}(id, name) VALUES (1, 'zed') ON CONFLICT(id) DO UPDATE SET n = {big}",
+              f"INSERT INTO {to}(id, name) VALUES (1, 'zed') ON CONFLICT(id) DO UPDATE SET name = excluded.name WHERE {big} > 5",
+              f"INSERT INTO {to}(id, name) SELECT id, name || 9 FROM {frm} WHERE true ON CONFLICT(id) DO UPDATE SET n = n + {big}",
+              f"INSERT INTO {to}(name, n) VALUES ('sub', {big})",
+              f"INSERT INTO {to}(name, n) VALUES ('sub', 1) RETURNING id, {big}",
+              f"INSERT OR REPLACE INTO {to}(id, name, n) SELECT id, name, {big} FROM {frm}",
+              f"INSERT OR IGNORE INTO {to}(name) SELECT name FROM {frm} UNION ALL SELECT 'x' || n FROM {frm}",
+              f"WITH q AS (SELECT sum(n) AS s FROM {frm}) INSERT INTO {to}(name, n) SELECT 'cte', s FROM q",
+              f"UPDATE {to} SET n = {big}",f"UPDATE {to} SET n = 0 WHERE n IN {lst}",f"UPDATE {to} SET n = {cor}",f"UPDATE {to} SET n = 1 WHERE id = 1 RETURNING {big}",
+              f"UPDATE {to} SET n = z.s FROM (SELECT id, sum(n) AS s FROM {frm} GROUP BY id) z WHERE z.id = {t}.id",
+              f"WITH q AS (SELECT max(n) AS b FROM {frm}) UPDATE {to} SET n = (SELECT b FROM q)",
+              f"DELETE FROM {to} WHERE n IN {lst}",f"DELETE FROM {to} WHERE n = {big}",f"DELETE FROM {to} WHERE EXISTS (SELECT 1 FROM {frm} z WHERE z.n > {t}.n)",f"DELETE FROM {to} WHERE id = 2 RETURNING {big}",
+              f"SELECT name, {big}, {cor} FROM {to} ORDER BY n IN {lst}, 1",f"SELECT name FROM {to} WHERE n < {big} UNION ALL SELECT name FROM {frm}",
+              f"CREATE TABLE {to.split('.')[0]}.made AS SELECT name, {big} AS b FROM {to}",f"CREATE TABLE {to.split('.')[0]}.made AS SELECT * FROM {to} WHERE n IN {lst}",
+              f"SELECT (SELECT group_concat(name) FROM {frm}) LIMIT (SELECT count(*) FROM {frm})"):
+        SCAN.append(pre+[q,f'SELECT * FROM {to} ORDER BY id'])
+    if o=='main' and t=='k':
+        SCAN.append(pre+['CREATE TEMP TRIGGER z AFTER INSERT ON k BEGIN UPDATE k SET n = (SELECT max(n) FROM m) WHERE id = new.id; END',"INSERT INTO k(name) VALUES ('t')",'SELECT * FROM k'])
+        SCAN.append(['CREATE TEMP TRIGGER z AFTER INSERT ON main.m BEGIN UPDATE a SET n = (SELECT max(n) FROM m) WHERE id = new.id - 3; END',"INSERT INTO m(name, n) VALUES ('t', 77)",'SELECT * FROM aux.a'])
+MORE+=SCAN
 DAY=['PRAGMA journal_mode = WAL','PRAGMA foreign_keys = ON','CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY)','BEGIN','CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, created_at TEXT DEFAULT CURRENT_DATE)','CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT, body TEXT, doc TEXT)','CREATE INDEX posts_user ON posts(user_id, title)','INSERT INTO migrations VALUES (1)','COMMIT',
 "INSERT INTO users(email) VALUES ('a@x.test'), ('b@x.test'), ('c@x.test') RETURNING id, email","INSERT INTO users(email) VALUES ('a@x.test')","INSERT INTO posts(user_id, title, body, doc) "+B.replace('{n}','500')+"SELECT 1 + i % 3, 'title ' || i, printf('%0300d', i), json_object('n', i) FROM c",
 'SELECT id, title FROM posts ORDER BY id DESC LIMIT 5','SELECT u.email, count(*) FROM users u LEFT JOIN posts p ON p.user_id = u.id GROUP BY u.id ORDER BY 1',"SELECT id FROM posts WHERE user_id = 2 AND title >= 'title 45' ORDER BY title LIMIT 4","SELECT sum(json_extract(doc, '$.n')) FROM posts",'BEGIN',"UPDATE posts SET title = 'edited' WHERE id = 7",'SAVEPOINT s','DELETE FROM users WHERE id = 3','ROLLBACK TO s','RELEASE s','COMMIT',
