@@ -522,7 +522,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # ONEPASS_SINGLE: the WHERE names at most one row (WHERE_ONEROW), by the
-    # rowid or by every column of a unique key.
+    # rowid or by every column of a unique key. Past three columns C's cost
+    # estimates choose between the key, another index and a scan of the
+    # table, so a longer key counts as one row only where nothing competes.
     private def one_row?(table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression?, indexed_by : SQL::Name?,
                          not_indexed : Bool, with_clause : SQL::WithClause?) : Bool
       return false unless where
@@ -542,24 +544,16 @@ module Grant::SQLiteEngine::Query
       if table.without_rowid?
         comparator = table.layout.comparator
         list_of_key_positions = table.layout.list_of_primary_key_positions
-        return true if comparator && searched_by?(list_of_key_positions, only_key: not_indexed || table.list_of_indexes.empty?) &&
+        return true if comparator && (not_indexed || table.list_of_indexes.empty? || list_of_key_positions.size <= SHORT_CUT_KEY_LIMIT) &&
                        key_named?(table, list_of_key_positions, comparator, list_of_terms, takes_is: true)
       elsif not_indexed
         return false
       end
       table.list_of_indexes.any? do |rule|
         rule.unique? && rule.where.nil? &&
-          searched_by?(rule.layout.list_of_key_positions, only_key: table.list_of_indexes.size == 1 && !table.without_rowid?) &&
+          rule.layout.list_of_key_positions.size <= SHORT_CUT_KEY_LIMIT &&
           one_row_key?(table, rule.layout.list_of_key_positions, rule.layout.comparator, list_of_terms, short_cut: !not_indexed)
       end
-    end
-
-    # Whether C surely searches the table by a key that names one row. Up to
-    # three columns whereShortCut takes it; past that, and unless it is the
-    # table's *only_key*, the planner's cost estimates may prefer another
-    # index, which counts as many rows.
-    private def searched_by?(list_of_key_positions : Array(Int32), only_key : Bool) : Bool
-      only_key || list_of_key_positions.size <= SHORT_CUT_KEY_LIMIT
     end
 
     # Whether *list_of_terms* limits a unique index to one entry. NULLs repeat
