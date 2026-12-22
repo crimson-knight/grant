@@ -19,6 +19,22 @@
   others that read a schema lock the attached files they read, as in C, and a
   statement prepared while another connection holds the file waits for the
   busy timeout and then fails with `database is locked` (code 5, not 1).
+- #506, #512, #516: On Grant's SQLite engine, a statement takes the write lock of
+  the files it changes and of no other. Before, a write took the lock of every
+  attached file and moved each to its newest state. So a transaction that had
+  read an attached file in WAL mode could then overwrite what another connection
+  had stored in it since, with no error. That write is now refused with
+  "database is locked", as in C: roll the transaction back and start it again. A
+  statement that uses only an attached file no longer locks the main one, and a
+  file another connection has locked no longer stops statements that do not use
+  it.
+- #513: A COMMIT over several files stores all of them or none when one cannot be
+  written because of a full disk, an I/O error or a reader that does not finish.
+  Before, the main file could be stored without the attached one. With two or
+  more files in WAL mode, a full disk can still stop COMMIT after the first; the
+  error then says which files are stored. (A crash in that moment is #515.) A
+  failed write now reports "disk I/O error" or "database or disk is full" and
+  ends the transaction, where a `File::Error` reached the app before.
 
 ## 0.32.2 (2026-12-22)
 

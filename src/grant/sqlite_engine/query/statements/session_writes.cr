@@ -233,14 +233,49 @@ module Grant::SQLiteEngine::Query
       @savepoint_depth = depth
     end
 
-    # COMMIT waits up to busy_timeout for the readers of a rollback-journal
-    # database to finish (pager_wait_on_lock); still refused, the
-    # transaction stays open and COMMIT can be tried again.
+    # vdbeCommit. First every file takes the lock its commit needs: COMMIT
+    # waits up to busy_timeout for the readers of a rollback-journal database
+    # (pager_wait_on_lock), and still refused has written nothing, so the
+    # transaction stays open and COMMIT can be tried again. Then every such
+    # database is written and synced, and only when all of that went well does
+    # the first file become permanent.
     private def commit_everywhere(handler : BusyWait::Handler? = nil) : Nil
       each_file_in_write do |database|
-        wait_while_busy(handler: handler) { database.pager.commit }
+        wait_while_busy(handler: handler) { database.pager.lock_for_commit }
+      end
+      list_of_committed = PreparedQuery::NO_FILES
+      begin
+        each_file_in_write(&.pager.write_for_commit)
+        # A WAL can still fail to take the changed pages, so it goes before the
+        # journals, whose end writes nothing.
+        {true, false}.each do |wal_mode|
+          each_file_in_write do |database|
+            next unless database.pager.wal_mode? == wal_mode
+            database.pager.finish_commit
+            list_of_committed += only_file(database)
+          end
+        end
+      rescue error : IO::Error
+        raise storage_error(error, list_of_committed)
       end
       @savepoint_depth = 0
+    end
+
+    # SQLITE_FULL and SQLITE_IOERR.
+    FULL_CODE     = 13
+    IO_ERROR_CODE = 10
+
+    # What a failed write to a file is to C. A COMMIT that failed after some
+    # files became permanent says which: C's message leaves that out.
+    # collar: none, only #commit_everywhere and #run_write call it; commit_failure_differential_spec.cr covers it through SQL
+    private def storage_error(error : IO::Error, list_of_committed : Array(Database) = PreparedQuery::NO_FILES) : SQLError
+      full = error.os_error == {% if flag?(:win32) %} WinError::ERROR_DISK_FULL {% else %} Errno::ENOSPC {% end %}
+      message = full ? "database or disk is full" : "disk I/O error"
+      unless list_of_committed.empty?
+        names = list_of_committed.join(", ") { |database| schema_name_of(database) }
+        message += " (COMMIT stored the changes to #{names} and rolled the others back)"
+      end
+      SQLError.new(message, full ? FULL_CODE : IO_ERROR_CODE)
     end
 
     private def rollback_everywhere : Nil
@@ -520,7 +555,13 @@ module Grant::SQLiteEngine::Query
     def commit_transaction : Nil
       raise SQLError.new("cannot commit - no transaction is active") unless @in_transaction
       raise ConstraintError.new("FOREIGN KEY constraint failed") if commit_refused?
-      commit_everywhere if writing?
+      begin
+        commit_everywhere if writing?
+      rescue error
+        # sqlite3VdbeHalt: any failure but SQLITE_BUSY ends the transaction.
+        end_failed_transaction unless error.is_a?(SQLError) && error.result_code == 5
+        raise error
+      end
       end_transaction
     end
 
@@ -668,10 +709,7 @@ module Grant::SQLiteEngine::Query
           commit_statement_transaction if autocommit
           record_changes(run.changes) if counts_changes
         elsif error.action.rollback?
-          rollback_everywhere
-          abort_open_reads_after_schema_change unless autocommit
-          end_transaction
-          reset_schema
+          end_failed_transaction(autocommit)
           record_changes(0_i64) if counts_changes
         else
           undo_statement(depth, autocommit, saved_deferred)
@@ -684,13 +722,15 @@ module Grant::SQLiteEngine::Query
         if run.statement_journal?
           undo_statement(depth, autocommit, saved_deferred)
         else
-          rollback_everywhere
-          abort_open_reads_after_schema_change unless autocommit
-          end_transaction
-          reset_schema
+          end_failed_transaction(autocommit)
         end
         record_changes(0_i64) if counts_changes
         raise error
+      rescue error : IO::Error
+        # SQLITE_IOERR ends the transaction whatever statement journal there is.
+        end_failed_transaction(autocommit)
+        record_changes(0_i64) if counts_changes
+        raise storage_error(error)
       rescue error
         if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && writing?
           release_savepoint_everywhere(depth)
@@ -766,6 +806,14 @@ module Grant::SQLiteEngine::Query
         reset_schema
         raise error
       end
+    end
+
+    # sqlite3RollbackAll for an error that ends the whole transaction.
+    private def end_failed_transaction(autocommit : Bool = false) : Nil
+      rollback_everywhere
+      abort_open_reads_after_schema_change unless autocommit
+      end_transaction
+      reset_schema
     end
 
     private def undo_statement(depth : Int32, autocommit : Bool, saved_deferred : DeferredViolations) : Nil

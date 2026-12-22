@@ -1,10 +1,5 @@
 require "spec"
-require "file_utils"
-require "../../../../src/grant/drivers/sqlite3/sqlite3/type"
-require "../../../../src/grant/drivers/sqlite3/sqlite3/flags"
-require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
-require "../../../../src/grant/drivers/sqlite3/grant_engine"
-require "../../../support/sqlite_engine/reference_library"
+require "../../../support/sqlite_engine/two_file_scenarios"
 
 # Which files a write statement locks, and what it does to a file its
 # transaction read before another connection changed it (#506). C SQLite
@@ -12,89 +7,8 @@ require "../../../support/sqlite_engine/reference_library"
 # (sqlite3BeginWriteOperation), and refuses one the transaction holds an
 # older snapshot of (SQLITE_BUSY_SNAPSHOT). Each scenario runs on both
 # engines, each on files of its own, a main file and an attached one.
-private module WriteLocks
-  alias Engine = Grant::SQLite3::Engine
-
-  # SQLITE_BUSY_SNAPSHOT.
-  BUSY_SNAPSHOT = 517
-
-  # A line is SQL for the first connection, or, with FILE `main` or `aux`:
-  # `FILE: SQL` for a second connection to that file that closes again,
-  # `hold FILE: SQL` for one that stays open until `free`, for the
-  # next `hold` too. `step: SQL`
-  # reads one row of a statement that stays open until `reset`.
-  def self.outcome(engine : Engine, directory : String, list_of_lines : Array(String)) : Array(String)
-    FileUtils.mkdir_p(directory)
-    files = {"main" => File.join(directory, "main.db"), "aux" => File.join(directory, "aux.db")}
-    _, database = engine.open(files["main"])
-    run(database, "ATTACH '#{files["aux"]}' AS aux")
-    open_read = nil.as(Engine::PreparedStatement?)
-    holder = nil.as(Engine::Database?)
-    answers = list_of_lines.map do |line|
-      verb, _, sql = line.partition(": ")
-      case verb
-      when "main", "aux"
-        _, second = engine.open(files[verb])
-        answer = run(second, sql)
-        second.close
-        "#{line} -> #{answer}"
-      when "hold main", "hold aux"
-        second = holder ||= engine.open(files[verb.lchop("hold ")])[1]
-        "#{line} -> #{run(second, sql)}"
-      when "free"
-        holder.try(&.close)
-        holder = nil
-        line
-      when "step"
-        _, statement = database.prepare(sql)
-        open_read = statement
-        "#{line} -> #{statement.step}"
-      when "reset" then "#{line} -> #{open_read.try(&.reset)}"
-      else              "#{line} -> #{run(database, line)}"
-      end
-    end
-    open_read.try(&.finalize_statement)
-    holder.try(&.close)
-    database.close
-    answers + files.values.flat_map { |file| contents_of(file) }
-  end
-
-  # What C reads from *file* once every connection is closed.
-  private def self.contents_of(file : String) : Array(String)
-    _, reader = Engine::LibSQLite3Engine.new.open(file)
-    contents = {"PRAGMA integrity_check", "SELECT name FROM sqlite_schema ORDER BY name", "SELECT * FROM t"}.map { |sql| "#{File.basename(file)}: #{sql} -> #{run(reader, sql)}" }
-    reader.close
-    contents.to_a
-  end
-
-  private def self.run(database : Engine::Database, sql : String) : String
-    code, statement = database.prepare(sql)
-    rows = [] of String
-    if code == Engine::OK_CODE
-      while (code = statement.step) == Engine::ROW_CODE
-        rows << (0...statement.column_count).join('|') { |column| statement.column_type(column).null? ? "NULL" : statement.column_text(column) }
-      end
-    end
-    message = code == Engine::DONE_CODE ? "" : "#{database.error_message}#{" (snapshot)" if database.extended_error_code == BUSY_SNAPSHOT}"
-    statement.finalize_statement
-    "#{code} #{message} #{rows}"
-  end
-end
-
 private def matches_c(description : String, list_of_lines : Array(String)) : Nil
-  unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason(description)
-    return
-  end
-  it description do
-    work = File.join(Dir.tempdir, "grant-write-locks-#{Random::Secure.hex(6)}")
-    begin
-      expected = WriteLocks.outcome(Grant::SQLite3::Engine::LibSQLite3Engine.new, File.join(work, "c"), list_of_lines)
-      WriteLocks.outcome(Grant::SQLite3::Engine::GrantEngine.new, File.join(work, "grant"), list_of_lines).should eq(expected)
-    ensure
-      FileUtils.rm_rf(work)
-    end
-  end
+  TwoFileScenarios.matches_c(description, list_of_lines)
 end
 
 # A table t with one row in each file, a TEMP table, and TEMP triggers that
@@ -197,6 +111,10 @@ describe "SQLite engine: savepoints of a transaction whose files join one by one
     writes = order.map { |file| file == "temp" ? "INSERT INTO temp.scratch VALUES (1)" : "UPDATE #{file}.t SET q = q + 1" }
     reads = ["SELECT * FROM main.t", "SELECT * FROM aux.t", "SELECT * FROM temp.scratch"]
     matches_c "#{order.join(", ")}: ROLLBACK TO each savepoint", SETUP + ["SAVEPOINT a", writes[0], "SAVEPOINT b", writes[1], "SAVEPOINT c", writes[2]] + reads + ["ROLLBACK TO c"] + reads + ["ROLLBACK TO b"] + reads + ["ROLLBACK TO a"] + reads + [writes[2], writes[1], "RELEASE a"] + reads
+    theirs = ["main: UPDATE t SET q = 100", "aux: UPDATE t SET q = 100"]
+    JOURNAL_MODES.each do |mode, set_mode|
+      matches_c "#{mode}, #{order.join(", ")}: the locks after ROLLBACK TO and RELEASE", SETUP + set_mode + ["SAVEPOINT a", "SAVEPOINT b", writes[0], "SAVEPOINT c", writes[1], "ROLLBACK TO b"] + theirs + reads + ["RELEASE b"] + theirs + ["ROLLBACK TO a", writes[2], "ROLLBACK TO a"] + theirs + ["RELEASE a"] + theirs + reads
+    end
     matches_c "#{order.join(", ")}: RELEASE, then ROLLBACK TO the first", SETUP + ["BEGIN", "SAVEPOINT a", writes[0], "SAVEPOINT b", writes[1], writes[2], "RELEASE b"] + reads + ["ROLLBACK TO a"] + reads + [writes[1], "COMMIT"] + reads
     matches_c "#{order.join(", ")}: a failed statement is undone alone", SETUP + ["BEGIN", writes[0], "INSERT INTO aux.t VALUES (7, 7), (1, 1)", writes[1], "INSERT INTO main.t VALUES (7, 7), (1, 1)"] + reads + ["ROLLBACK"] + reads
   end
@@ -208,8 +126,10 @@ describe "SQLite engine: COMMIT of several files while another connection reads 
       reader = ["hold #{file}: BEGIN", "hold #{file}: SELECT * FROM t"]
       both = ["UPDATE main.t SET q = 11", "UPDATE aux.t SET q = 11"]
       seen = ["main: SELECT * FROM t", "aux: SELECT * FROM t"]
+      other = file == "main" ? "aux" : "main"
       matches_c "#{mode}, #{file} read by it: COMMIT, then COMMIT again", SETUP + set_mode + reader + ["BEGIN"] + both + ["COMMIT"] + seen + ["free", "COMMIT"] + seen
       matches_c "#{mode}, #{file} read by it: COMMIT, then ROLLBACK", SETUP + set_mode + reader + ["BEGIN"] + both + ["COMMIT", "ROLLBACK"] + seen
+      matches_c "#{mode}, #{file} read by it: COMMIT that changed no row", SETUP + set_mode + reader + ["BEGIN IMMEDIATE", "COMMIT"] + seen + ["ROLLBACK", "UPDATE #{file}.t SET q = 1 WHERE 0", "UPDATE #{other}.t SET q = 1"] + seen
       matches_c "#{mode}, #{file} read by it: one statement that writes both", SETUP + set_mode + reader + ["INSERT INTO aux.fires VALUES (3)", "free", "SELECT * FROM aux.fires", "SELECT * FROM main.fired"]
     end
   end
