@@ -46,6 +46,11 @@ module Grant::SQLiteEngine::Query
   # when the schema lacks it, the rows of the analyzed objects are replaced
   # and the new rows are appended in the order C writes them.
   class AnalyzePlan < StatementPlan
+    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
+    def names_every_file? : Bool
+      true
+    end
+
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       true

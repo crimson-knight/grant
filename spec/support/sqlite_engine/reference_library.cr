@@ -1,4 +1,5 @@
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
+require "./strict_reads"
 
 # The C SQLite Grant's engine is checked against: 3.51.0, built with the
 # amalgamation's own defaults from sqlite-amalgamation-3510000.zip, sha256

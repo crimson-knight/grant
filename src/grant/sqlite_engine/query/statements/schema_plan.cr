@@ -13,6 +13,11 @@ module Grant::SQLiteEngine::Query
   # lang_droptable.html, lang_altertable.html). Each runs as a write
   # statement and leaves the session's schema cache empty.
   class SchemaPlan < StatementPlan
+    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
+    def names_every_file? : Bool
+      true
+    end
+
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       true
@@ -42,6 +47,7 @@ module Grant::SQLiteEngine::Query
       case statement
       when SQL::CreateTable
         check_schema_name(statement.schema)
+        note_files_of_query(statement)
       when SQL::CreateIndex
         check_schema_name(statement.schema)
       when SQL::CreateView
@@ -65,6 +71,15 @@ module Grant::SQLiteEngine::Query
       when SQL::CreateVirtualTable
         raise UnsupportedSQL.new("virtual tables (CREATE VIRTUAL TABLE)")
       end
+    end
+
+    # CREATE TABLE ... AS compiles its SELECT when it runs. C compiles it with
+    # the statement, unless the name is taken, and so locks what it reads.
+    # collar: none, only the constructor calls it; write_locks_differential_spec.cr covers it through SQL
+    private def note_files_of_query(statement : SQL::CreateTable) : Nil
+      return unless query = statement.as_select
+      return if found_in?(creation_database(statement.schema, statement.temporary), statement.name.value) { true }
+      @session.compile_ahead { Compiler.new(@session).compile_plan(query) }
     end
 
     private def check_schema_name(schema : SQL::Name?) : Nil

@@ -3,6 +3,11 @@ module Grant::SQLiteEngine::Query
   # DEFAULT VALUES, mapped to the table's columns, written with C's
   # constraint order, conflict resolution, upsert and RETURNING.
   class InsertPlan < StatementPlan
+    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
+    def names_every_file? : Bool
+      true
+    end
+
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       true
@@ -90,6 +95,7 @@ module Grant::SQLiteEngine::Query
       if (upsert = @upsert) && (scope = @session.trigger_scope)
         upsert.list_of_clauses.each(&.trigger_scope=(scope))
       end
+      note_files_of_upsert
       if returning = @statement.returning
         # RETURNING names the table, never its alias (C resolves it
         # against the table itself).
@@ -106,6 +112,17 @@ module Grant::SQLiteEngine::Query
       prepare_foreign_keys(@session)
       @trigger_programs = TriggerProgramCache.for_plan(@session, @table.list_of_triggers(@session), @table.trigger_target,
         SQL::TriggerEvent::Insert, nil, @override)
+    end
+
+    # The DO UPDATE programs compile when a row conflicts. What they read is
+    # noted here, unless it can only be the file the statement writes.
+    # collar: none, only the constructor calls it; write_locks_differential_spec.cr covers it through SQL
+    private def note_files_of_upsert : Nil
+      return unless upsert = @upsert
+      return if @session.list_of_attached.empty? && @table.database.same?(@session.database)
+      upsert.list_of_clauses.each do |clause|
+        @session.compile_ahead { clause.compile(@session, @table) } if clause.do_update?
+      end
     end
 
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil

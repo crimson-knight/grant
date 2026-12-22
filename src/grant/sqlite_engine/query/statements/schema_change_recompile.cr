@@ -120,6 +120,13 @@ module Grant::SQLiteEngine::Query
       @compiled.producer.as?(PlanProducer).try(&.writes_files?) || false
     end
 
+    # A SELECT is compiled as a whole.
+    # collar: none, only Session#compile_query calls it; write_locks_differential_spec.cr covers it through SQL
+    protected def names_every_file? : Bool
+      producer = @compiled.producer.as?(PlanProducer)
+      producer.nil? || producer.names_every_file?
+    end
+
     # Whether the run holds a lock of its own on *file*, an attached one.
     # collar: none, only Session#start_write calls it; write_locks_differential_spec.cr covers it through SQL
     protected def locks?(file : Database) : Bool
@@ -185,14 +192,32 @@ module Grant::SQLiteEngine::Query
     # collar: none, only #prepare calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def compile_query(sql : String) : PreparedQuery
       @main_noted = false
+      @names_every_file = true
       files = @list_of_attached.empty? ? PreparedQuery::NO_FILES : [] of Database
       query = noting_files_in(files) do
         compiled = PreparedQuery.new(self, sql)
-        compiled.list_of_files_written if compiled.writes_files? && !@list_of_attached.empty?
+        compiled.list_of_files_written if compiled.writes_files? && (has_temp_triggers? || !@list_of_attached.empty?)
         compiled
       end
-      query.note_files_used(@main_noted, files)
+      if @names_every_file && query.names_every_file?
+        query.note_files_used(@main_noted, files)
+      else
+        query.note_files_used(true, @list_of_attached.map { |(_, file)| file })
+      end
       query
+    end
+
+    # Whether the statement being compiled has looked up all it can read.
+    @names_every_file = true
+
+    # Compiles what the statement being compiled leaves until it runs, only to
+    # note the files. An error is for the run to report. What such a program
+    # reads is not known, so the statement then locks every file.
+    # collar: none, only the plans call it; write_locks_differential_spec.cr covers it through SQL
+    protected def compile_ahead(& : ->) : Nil
+      yield
+    rescue SQLError | UnsupportedSQL
+      @names_every_file = false
     end
 
     # Adds the attached files whose tables the block looks up to *files*.

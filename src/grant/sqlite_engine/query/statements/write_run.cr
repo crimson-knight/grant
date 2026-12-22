@@ -939,7 +939,7 @@ module Grant::SQLiteEngine::Query
     # *proposed* at *proposed_rowid* (nil in a WITHOUT ROWID table).
     private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed_rowid : Int64?, proposed : Array(Value),
                               clause : UpsertClause) : CheckResult
-      program = clause.program(self, table)
+      program = clause.program(@session, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
       existing_pseudo.rowid = target[0]

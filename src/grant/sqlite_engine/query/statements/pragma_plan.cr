@@ -3,6 +3,11 @@ module Grant::SQLiteEngine::Query
   # the rows and column names pragma.c returns. A PRAGMA C does not know
   # does nothing and returns no rows, as in C.
   class PragmaPlan < StatementPlan
+    # collar: none, only PlanProducer calls it; write_locks_differential_spec.cr covers it through SQL
+    def names_every_file? : Bool
+      true
+    end
+
     USER_VERSION_OFFSET   = 60
     APPLICATION_ID_OFFSET = 68
 
