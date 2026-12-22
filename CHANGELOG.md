@@ -32,7 +32,7 @@
   | `CREATE INDEX` holds | Grant 0.27.0 through 0.32.1 wrote | Until `REINDEX` | New indexes, and after `REINDEX` |
   | --- | --- | --- | --- |
   | `(email COLLATE NOCASE)` (0.32.2 as well) | `email` sorted by BINARY | UNIQUE takes `a@x` beside `A@x` | sorted by NOCASE |
-  | `'email'` | the word `email` in every entry | a UNIQUE index takes one row | the column `email` |
+  | `'email'`, with or without a COLLATE | the word `email` in every entry | a UNIQUE index takes one row | the column `email` |
   | `email`, `"email"`, `"email" COLLATE NOCASE` | what C writes | no change | no change |
 
   Upgrade note: the log names each such index once, and `PRAGMA

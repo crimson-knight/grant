@@ -152,8 +152,8 @@ module Grant::SQLiteEngine::Query
     end
 
     # Fills the VIRTUAL columns of *row*. False when one cannot be computed,
-    # for example with a function that only the application registers.
-    # collar: none, a yes or no without bounds; index_readings_spec.cr covers both
+    # for example with a function that is not registered yet.
+    # collar: none, a yes or no without bounds; index_readings_spec.cr covers it through a function registered late
     def fill(row : Array(Value), rowid : Int64?) : Bool
       run.fill_virtual_columns(table, row, rowid)
       true

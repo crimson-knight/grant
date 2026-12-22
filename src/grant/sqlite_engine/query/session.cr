@@ -57,7 +57,8 @@ module Grant::SQLiteEngine::Query
     # The JSON texts the running statement has parsed (json.c's JsonCache).
     getter json_cache : Json::Cache { Json::Cache.new }
 
-    @user_functions = {} of String => Hash(Int32, UserFunction)
+    # Every session on one database computes with the same functions.
+    @user_functions : Hash(String, Hash(Int32, UserFunction))
     # Tables found by a name without a schema, keyed by the name as the
     # statement spelled it (spellings that differ in case each get an
     # entry), and by schema and name.
@@ -134,6 +135,7 @@ module Grant::SQLiteEngine::Query
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
       join_one_write(database) if @database.pager.in_write_transaction?
+      database.user_functions = @user_functions
       @list_of_attached << {name, database}
       @attach_count &+= 1
       reset_schema
@@ -228,6 +230,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def initialize(@database : Database)
+      @user_functions = @database.user_functions
     end
 
     @progress_handler : Proc(Bool)? = nil

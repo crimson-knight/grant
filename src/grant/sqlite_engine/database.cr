@@ -47,6 +47,11 @@ module Grant::SQLiteEngine
     # How each index is read: as C reads it, or as an earlier release did.
     getter index_readings : IndexReadings { IndexReadings.new(self) }
 
+    # The functions the application registered on the connection, by name and
+    # argument count. A generated column can call them, so what computes one
+    # outside a statement needs them as well.
+    property user_functions = {} of String => Hash(Int32, Query::Session::UserFunction)
+
     # The database header; nil for an empty (zero-page) database.
     def header : DatabaseHeader?
       @pager.header

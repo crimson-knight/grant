@@ -334,20 +334,32 @@ describe "An index that an earlier Grant release wrote" do
 
   it "is not written while the values of a VIRTUAL column, which would tell, cannot be computed" do
     table = "CREATE TABLE users(id INTEGER PRIMARY KEY, raw TEXT, email TEXT AS (app_word(raw)) VIRTUAL, active INT)"
-    Old.with_file([Old::TABLE], Old::WORD) do |path|
-      database = Old.open("#{path}.function")
-      database.create_function("app_word", 1) { |arguments| arguments.first }
-      Old.run_all(database, table, "CREATE INDEX idx_email ON users(email)", "INSERT INTO users(raw) VALUES ('email')")
-      Old.change_sql(database, Old::WORD)
-      Old.reading(database).should eq(Old::Reading::Mixed)
-      Old.run(database, "INSERT INTO users(raw) VALUES ('a')").to_s.should contain(%(run REINDEX "idx_email"))
-      Old.run_all(database, "UPDATE users SET active = 1", "REINDEX idx_email", "INSERT INTO users(raw) VALUES ('a')")
-      Old.keys(database).should eq(["a", "email"])
-      database.close
-      # Two values are no earlier release's work.
-      database = Old.open("#{path}.function")
-      Old.reading(database).should eq(Old::Reading::Current)
-      database.close
+    # The healthy index, and an earlier release's.
+    ["email", "'email' || ''"].each do |term|
+      Old.with_file([Old::TABLE], Old::WORD) do |path|
+        path += ".function"
+        register = ->(database : Old::GrantDatabase) { database.create_function("app_word", 1) { |arguments| arguments.first.to_s.rchop('!').as(Grant::SQLite3::Engine::Value) } }
+        database = Old.open(path)
+        register.call(database)
+        Old.run_all(database, table, "CREATE INDEX idx_email ON users(#{term})", "INSERT INTO users(raw) VALUES ('#{term == "email" ? "email!" : "x"}')")
+        Old.change_sql(database, Old::WORD)
+        database.close
+        database = Old.open(path)
+        Old.reading(database).should eq(Old::Reading::Mixed)
+        Old.run(database, "DELETE FROM users WHERE id = 1").should be_a(String)
+        # Registered later, the function lets the next statement tell.
+        register.call(database)
+        Old.run_all(database, "INSERT INTO users(raw) VALUES ('a!')")
+        Old.reading(database).should eq(term == "email" ? Old::Reading::Current : Old::Reading::Earlier)
+        Old.keys(database).should eq(term == "email" ? ["a", "email"] : ["email", "email"])
+        # Through an attached file as well.
+        other = Old.open(":memory:")
+        register.call(other)
+        Old.run_all(other, "ATTACH '#{path}' AS old", "INSERT INTO old.users(raw) VALUES ('b!')")
+        other.close
+        Old.keys(database).should eq(term == "email" ? ["a", "b", "email"] : ["email", "email", "email"])
+        database.close
+      end
     end
   end
 
@@ -525,6 +537,24 @@ describe "An index that an earlier Grant release wrote" do
         Old.run(database, sql).to_s.should contain("malformed")
       end
       database.close
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::VirtualColumnsOfTable do
+  # collar: none, a yes or no without bounds
+  describe "#fill" do
+    it "computes the VIRTUAL columns of a row, and says when it cannot" do
+      {"raw || '!'" => "a!", "nowhere(raw)" => nil}.each do |expression, value|
+        definition = Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(raw TEXT, email TEXT AS (#{expression}) VIRTUAL)")
+        entry = Grant::SQLiteEngine::SchemaEntry.new("table", "t", "t", 2_u32, "CREATE TABLE t(raw TEXT, email TEXT AS (#{expression}) VIRTUAL)")
+        database = Old.open(":memory:")
+        layout = Grant::SQLiteEngine::TableLayout.new(entry, definition, Array(Grant::SQLiteEngine::IndexLayout).new, Grant::SQLiteEngine::TextEncoding::UTF8)
+        row = ["a", nil] of Grant::SQLiteEngine::Value
+        Grant::SQLiteEngine::Query::VirtualColumnsOfTable.new(layout, database.engine_database).fill(row, 1_i64).should eq(!value.nil?)
+        row.should eq(["a", value])
+        database.close
+      end
     end
   end
 end
