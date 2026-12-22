@@ -69,9 +69,9 @@ describe OwnResult do
   # Seed 353069: the REPLACE's CASCADE deletes the child, whose trigger puts the
   # updated row in place again with another key.
   it "names an action that runs for the key a trigger gave the row" do
-    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE log(x)", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE)", "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE NO ACTION, y)",
-            "INSERT INTO t VALUES (2, 2), (6, 5)", "INSERT INTO c VALUES (2, 2)",
-            "CREATE TRIGGER r0 AFTER DELETE ON c WHEN (SELECT count(*) FROM log) < 1 BEGIN INSERT INTO log VALUES (1); INSERT OR REPLACE INTO t VALUES (6, old.x); END", "UPDATE OR REPLACE t SET id = 2, a = 4 WHERE id = 6"]
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE log(x)", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, d REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE)", "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE NO ACTION, y)",
+            "INSERT INTO t VALUES (2, 2, 2, 2), (6, 5, NULL, 2)", "INSERT INTO c VALUES (2, 2)",
+            "CREATE TRIGGER r0 AFTER DELETE ON c WHEN (SELECT count(*) FROM log) < 12 BEGIN INSERT INTO log VALUES ('r0'); INSERT OR REPLACE INTO t(id, a, b, d) VALUES (6, old.x, 4, 3); END", "UPDATE OR REPLACE t SET id = 2, a = 4 WHERE id = 6"]
     OwnResult.again(list, 7, 7, by: OwnResult::Judge::C).should eq(OwnResult::REFUSED)
     accepted = OwnResult.again(list, 7, 7, by: OwnResult::Judge::Engine).empty?
     OwnResult.intended_differences(list).should eq(accepted ? {7 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
