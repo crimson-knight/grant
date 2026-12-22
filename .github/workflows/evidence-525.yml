@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [hold]
+        part: [hold, speed]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -27,12 +27,12 @@ jobs:
           shards install --frozen --skip-postinstall --skip-executables
           R=$PWD; mkdir -p result
           lib=$(scripts/build_reference_sqlite.sh "$R/ref"); echo "CRYSTAL_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"; export CRYSTAL_LIBRARY_PATH=$lib
-          for p in "head e7917669b13dc0629e7ff4ddd154bf1b70cdb9db" "prev f2fabd871f11dd5ecbcdf06ac5cb44fbf3ace322" "base db6cea351c9b2a7df5821911f035f8bbea3f7ffa"; do
+          for p in "head e7917669b13dc0629e7ff4ddd154bf1b70cdb9db" "prev f2fabd871f11dd5ecbcdf06ac5cb44fbf3ace322" "base db6cea351c9b2a7df5821911f035f8bbea3f7ffa" "next e33b5971af301be8f855827179fc71a086a41d49"; do
             set -- $p; git clone -q https://github.com/crimson-knight/grant.git "v/$1"; (cd "v/$1"; git fetch -q origin "$2"; git checkout -q "$2"; test "$(git rev-parse HEAD)" = "$2"); cp -R lib "v/$1/"; cp -R review "v/$1/rv"
           done
           b(){ (cd "v/$1"; CRYSTAL_CACHE_DIR=$R/k-$1-$2 crystal build ${3:-} "rv/$2.cr" -o "$R/$2-$1"); }
-          if [ "${{ matrix.part }}" = hold ]; then for v in head prev base; do b $v probe & done; wait; elif [ "${{ matrix.part }}" = seam ]; then b head seam & b prev seam & b head beside & wait; for v in head prev base; do b $v probe & done; wait; else b head diff & b base diff & b prev diff & wait; fi
-          if [ "${{ matrix.part }}" = utf8 ]; then b head perf --release & b base perf --release & b prev perf --release & wait; fi
+          if [ "${{ matrix.part }}" = hold ]; then for v in head prev base next; do b $v probe & done; wait; elif [ "${{ matrix.part }}" = seam ]; then b head seam & b prev seam & b head beside & wait; for v in head prev base; do b $v probe & done; wait; elif [ "${{ matrix.part }}" != speed ]; then b head diff & b base diff & b prev diff & wait; fi
+          if [ "${{ matrix.part }}" = speed ]; then b head perf --release & b base perf --release & b prev perf --release & wait; fi
           ls -la *-head
       - name: Run
         run: |
@@ -48,7 +48,7 @@ jobs:
             python3 -I review/gen_u8.py 525 3000 > $O/u8.in; go u8
             for k in utf168 utf16r8 utf16o8; do python3 -I review/gen_random.py $k 26 1500 | python3 -I review/half.py > $O/$k.in; go $k; done
             python3 -I review/gen_directed.py > $O/directed.in; go directed
-            for i in 1 2 3 4 5 6 7 8 9; do for v in $([ $((i%2)) = 0 ] && echo head base prev || echo prev base head); do ./perf-$v | sed "s/^/$v\t/"; done; done > $O/perf.tsv ;;
+            true ;;
           seam)
             set +e; p=$PWD
             for v in head prev base; do for c in held-delete held-wal restore detach; do for e in grant c; do
@@ -60,13 +60,15 @@ jobs:
             done; done; done
             for v in head prev; do timeout 700 ./seam-$v $p/ref /dev/shm > $O/seam-$v.txt 2>&1; echo "seam $v $?"; done
             timeout 900 ./beside-head $p/ref /dev/shm > $O/beside.txt 2>&1; echo "beside $?" ;;
+          speed)
+            for i in 1 2 3 4 5 6 7 8 9; do for v in $([ $((i%2)) = 0 ] && echo head base prev || echo prev base head); do ./perf-$v | sed "s/^/$v\t/"; done; done > $O/perf.tsv ;;
           hold)
             set +e; p=$PWD
-            for v in head prev base; do for c in first-wal first-delete writer-wal writer-delete; do for e in grant c; do
+            for v in head prev base next; do for c in detach2 restore2 restore3 restore4; do for e in grant c; do
               [ $e = c ] && [ $v != head ] && continue
               ./probe-$v $p/ref /dev/shm $c $e > $O/probe-$c-$v-$e.txt 2>&1 & P=$!
               for i in $(seq 150); do kill -0 $P 2>/dev/null || break; sleep 1; done
-              if kill -0 $P 2>/dev/null; then echo "STALLED $v $c $e" | tee -a $O/probe-$c-$v-$e.txt; sudo gdb -batch -ex "thread apply all bt 40" -p $P >> $O/probe-$c-$v-$e.txt 2>&1; kill -9 $P; fi
+              if kill -0 $P 2>/dev/null; then echo "STALLED $v $c $e" | tee -a $O/probe-$c-$v-$e.txt; sudo timeout 60 gdb -batch -ex "thread apply all bt 40" -p $P >> $O/probe-$c-$v-$e.txt 2>&1; kill -9 $P; fi
               wait $P; echo "$v $c $e ended $?"
             done; done; done ;;
           esac

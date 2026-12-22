@@ -71,6 +71,72 @@ when "restore"
     kept.each { |q, st| log "   #{q} -> #{step(d, st)}"; st.reset }
     log "   prepared again: #{list.select(&.starts_with?("SELECT")).map { |q| ask(d, q) }}  #{ask(d, "PRAGMA integrity_check")}"
   end
+when "restore2"
+  # old plans over other kinds of pages; the target is a file that another process also has open
+  {"index page is now a table" => {"CREATE TABLE a(x); CREATE INDEX i ON a(x); CREATE TABLE c(y); INSERT INTO a VALUES('o')", "CREATE TABLE a(x); CREATE TABLE b(x); CREATE INDEX i ON b(x); INSERT INTO a VALUES('new a'); INSERT INTO b VALUES('new b')"},
+   "table page is now an index" => {"CREATE TABLE b(x); CREATE TABLE a(x)", "CREATE TABLE b(x); CREATE INDEX i ON b(x); CREATE TABLE a(x); INSERT INTO a VALUES('new a'); INSERT INTO b VALUES('new b')"},
+   "page is past the end" => {"CREATE TABLE b(x); CREATE TABLE c(x); CREATE TABLE a(x)", "CREATE TABLE b(x); CREATE TABLE a(x); INSERT INTO a VALUES('new a'); INSERT INTO b VALUES('new b'); PRAGMA user_version=1"},
+   "an index more, same tables" => {"CREATE TABLE a(x); CREATE TABLE b(x); INSERT INTO a VALUES('o')", "CREATE TABLE a(x); CREATE UNIQUE INDEX i ON a(x); INSERT INTO a VALUES('new a')"}}.each_with_index do |(name, (before, source)), n|
+    {"delete", "wal"}.each do |mode|
+      {"INSERT INTO a VALUES('new a')", "UPDATE a SET x='z'", "DELETE FROM a"}.each_with_index do |q, k|
+        f, g = file("s#{n}#{mode}#{k}.db"), file("d#{n}#{mode}#{k}.db")
+        sh(f, source); sh(g, "PRAGMA journal_mode=#{mode}; #{before}")
+        # one schema cookie on both sides, as two histories of equal length give
+        {f, g}.each { |x| sh(x, "PRAGMA schema_version=77") }
+        s = open(f); d = open(g); st = d.prepare(q)[1]; step(d, st); st.reset
+        copied = s.backup_to(d); r = step(d, st); st.finalize_statement
+        log "#{name} | #{mode} | #{q}: copy #{copied}, then #{r} | C: #{sh(g, "PRAGMA integrity_check; SELECT 'a',* FROM a; SELECT 'b',* FROM b;")[0, 330]}"
+        d.close; s.close
+      end
+    end
+  end
+when "restore3"
+  # another process with the file open: C's shell, and a second connection of this engine
+  {"delete", "wal"}.each do |mode|
+    f, g = file("s#{mode}.db"), file("d#{mode}.db")
+    sh(f, "CREATE TABLE b(x); CREATE TABLE a(x); INSERT INTO a VALUES('new a'); INSERT INTO b VALUES('new b'); PRAGMA schema_version=77")
+    sh(g, "PRAGMA journal_mode=#{mode}; CREATE TABLE a(x); CREATE TABLE b(x); INSERT INTO a VALUES('old a'); INSERT INTO b VALUES('old b'); PRAGMA schema_version=77")
+    h = Process.new("timeout", ["30", SH, g], input: Process::Redirect::Pipe, output: Process::Redirect::Pipe, error: Process::Redirect::Inherit)
+    h.input.puts "SELECT x FROM a;\nSELECT 'end';"; h.input.flush
+    while (l = h.output.gets) && l != "end"
+      log "#{mode}: shell before #{l}"
+    end
+    d = open(g); e = open(g); ask(e, "SELECT * FROM a"); st = e.prepare("SELECT * FROM a")[1]; step(e, st); st.reset; s = open(f)
+    log "#{mode}: copy #{s.backup_to(d)}, cookie #{ask(d, "PRAGMA schema_version")}"
+    log "#{mode}: second connection, kept statement #{step(e, st)}, new statement #{ask(e, "SELECT * FROM a")}"; st.reset
+    h.input.puts "SELECT x FROM a;\nINSERT INTO a VALUES('for a');\nDELETE FROM a WHERE x='new b';\nSELECT 'end';"; h.input.flush
+    while (l = h.output.gets) && l != "end"
+      log "#{mode}: shell after #{l}"
+    end
+    h.input.close; h.wait; st.finalize_statement; {d, e, s}.each(&.close)
+    log "#{mode}: a new C process: #{sh(g, "PRAGMA integrity_check; SELECT 'a',* FROM a; SELECT 'b',* FROM b;")}"
+  end
+when "restore4"
+  # the way an application does it: crystal-db's own statement cache and Connection#dump
+  f = file("s.db"); sh(f, "CREATE TABLE b(x); CREATE TABLE a(x); INSERT INTO a VALUES('new a'); INSERT INTO b VALUES('new b')")
+  DB.connect("sqlite3::memory:") do |c|
+    c.exec "CREATE TABLE a(x)"; c.exec "CREATE TABLE b(x)"; c.exec "INSERT INTO a VALUES(?)", "old a"; c.exec "DELETE FROM a"
+    DB.connect("sqlite3:#{f}") { |x| x.as(Grant::SQLite3::Connection).dump(c.as(Grant::SQLite3::Connection)) }
+    c.exec "INSERT INTO a VALUES(?)", "for a"; log "after INSERT: a #{c.query_all("SELECT x FROM  a", as: String)} b #{c.query_all("SELECT x FROM  b", as: String)}"
+    c.exec "DELETE FROM a"; log "after DELETE FROM a: a #{c.query_all("SELECT x FROM a ", as: String)} b #{c.query_all("SELECT x FROM b ", as: String)}"
+  end
+when "detach2"
+  {"delete", "wal"}.each do |mm|
+    {"delete", "wal"}.each do |am|
+      {"BEGIN", "SAVEPOINT s", ""}.each do |start|
+        {"nothing" => [] of String, "CREATE of a table that exists" => ["CREATE TABLE new.t(a TEXT PRIMARY KEY,b)"], "CREATE IF NOT EXISTS" => ["CREATE TABLE IF NOT EXISTS new.t(a)"],
+         "failed CREATE, then failed INSERT" => ["CREATE TABLE new.t(a TEXT PRIMARY KEY,b)", "INSERT OR IGNORE INTO new.t SELECT 1,2 FROM main.t"], "CREATE INDEX that exists" => ["CREATE INDEX new.i ON t(a)"], "DROP of a missing table" => ["DROP TABLE new.nosuch"], "DROP IF EXISTS, missing" => ["DROP TABLE IF EXISTS new.nosuch"],
+         "INSERT that breaks UNIQUE" => ["INSERT INTO new.t VALUES(1,'k',1)"], "an INSERT" => ["INSERT INTO new.t VALUES(5,'n',1)"], "a SELECT" => ["SELECT count(*) FROM new.t"], "a SELECT of one row, sorted" => ["SELECT a FROM new.t WHERE id=1 ORDER BY a"], "ALTER that fails" => ["ALTER TABLE new.t RENAME TO u"], "PRAGMA table_info" => ["PRAGMA new.table_info(t)"]}.each do |name, list|
+          m, a = file("m.db"), file("a.db"); {m, a}.each { |f| {f, f + "-wal", f + "-shm", f + "-journal"}.each { |x| File.delete?(x) } }
+          sh(m, "PRAGMA journal_mode=#{mm}; CREATE TABLE t(id INTEGER PRIMARY KEY,a,b); INSERT INTO t VALUES(1,'k',1);")
+          sh(a, "PRAGMA journal_mode=#{am}; CREATE TABLE t(id INTEGER PRIMARY KEY,a TEXT UNIQUE,b); CREATE INDEX i ON t(b); CREATE TABLE u(x); INSERT INTO t VALUES(1,'k',1);")
+          d = open(m); ask(d, "SELECT count(*) FROM t"); ask(d, start) unless start.empty?; ask(d, "ATTACH '#{a}' AS new")
+          l = list.map { |q| ask(d, q)[0, 60] }; r = ask(d, "DETACH new"); e = start.empty? ? "" : ask(d, "COMMIT"); again = ask(d, "DETACH new")
+          puts "main #{mm} | new #{am} | #{start} | #{name}: #{l} | DETACH: #{r.presence || "done"} | COMMIT: #{e} | DETACH again: #{again.presence || "done"}"; d.close
+        end
+      end
+    end
+  end
 when "detach"
   a = file("a.db"); sh(a, "CREATE TABLE t(a,b,c,d); INSERT INTO t VALUES(1,2,3,4);")
   {"nothing used" => [] of String, "a CREATE that fails" => ["CREATE TABLE new.t(a)"], "an INSERT that fails" => ["INSERT INTO new.t VALUES(1)"], "PRAGMA encoding" => ["PRAGMA new.encoding"], "a SELECT" => ["SELECT * FROM new.t"]}.each do |name, list|
