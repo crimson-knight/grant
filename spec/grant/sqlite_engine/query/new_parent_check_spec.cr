@@ -186,7 +186,31 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       NewParentFixture.check("a row that is its own parent through a whole #{type} number", false, [on, own_row, "INSERT OR REPLACE INTO t VALUES (4, 5.0, 5.0)"])
       NewParentFixture.check("the same row through a plain INSERT", false, [on, own_row, "INSERT INTO t VALUES (4, 5.0, 5.0)"])
       NewParentFixture.check("just past the boundary: a row whose key is the integer's text", true, [on, own_row, "INSERT INTO t VALUES (4, '5', 5.0)"])
+      NewParentFixture.check("a row whose parent is an older row, through INSERT OR REPLACE", false,
+        [on, own_row, "INSERT INTO t VALUES (4, 5.0, NULL)", "INSERT OR REPLACE INTO t(id, d) VALUES (5, 5.0)"])
+      NewParentFixture.check("zero, whose text is 0.0", false, two_tables + ["INSERT INTO p VALUES ('0.0')", "INSERT INTO c VALUES (0)"])
+      NewParentFixture.check("just past the boundary: zero without the text 0.0", true, two_tables + ["INSERT INTO p VALUES ('0')", "INSERT INTO c VALUES (0.0)"])
+      NewParentFixture.check("a number of more than six bytes", false, two_tables + ["INSERT INTO p VALUES (9007199254740992.0)", "INSERT INTO c VALUES (9007199254740992)"])
       NewParentFixture.check("an UPDATE of a child to a whole #{type} number", false, two_tables + ["INSERT INTO c VALUES (7.5)", "UPDATE c SET d = 6.0"])
+    end
+
+    # A row being written holds a whole number of a REAL column as an integer, and
+    # a row read back holds it as a real: they are one number, and one row.
+    {"" => "id INTEGER PRIMARY KEY, a %s UNIQUE", " WITHOUT ROWID" => "id INT PRIMARY KEY, a %s UNIQUE", " WITHOUT ROWID, by its PRIMARY KEY" => "id INT, a %s PRIMARY KEY"}.each do |layout, columns|
+      { {"REAL", "REAL"}, {"REAL", "INTEGER"}, {"INTEGER", "REAL"}, {"NUMERIC", "REAL"} }.each do |parent_type, child_type|
+        list = [on, "CREATE TABLE t(#{columns % parent_type}, d #{child_type} REFERENCES t(a))#{layout.partition(',').first}"]
+        {"5", "5.5", "0.0", "-0.0", "9007199254740992", "9007199254740993", "140737488355328"}.each do |value|
+          # REAL rounds this one, so an INTEGER column holds another number.
+          next if value == "9007199254740993" && parent_type != child_type
+          row = list + ["INSERT INTO t VALUES (4, #{value}, #{value})"]
+          name = "#{value} in a #{child_type} column under a #{parent_type} one#{layout}"
+          NewParentFixture.check("an UPDATE of its own parent to the same key: #{name}", false, row + ["UPDATE t SET a = #{value}, d = #{value}"])
+          NewParentFixture.check("an UPDATE OR REPLACE of its own parent to another key: #{name}", false, row + ["UPDATE OR REPLACE t SET a = 6, d = 6"])
+          NewParentFixture.check("a DELETE of its own parent: #{name}", false, row + ["DELETE FROM t"])
+          NewParentFixture.check("just past the boundary, only the referenced key moves: #{name}", true, row + ["UPDATE t SET a = 6"])
+          NewParentFixture.check("just past the boundary, another row loses its parent: #{name}", true, row + ["INSERT INTO t VALUES (7, 8, #{value})", "UPDATE t SET a = 6, d = 6 WHERE id = 4"])
+        end
+      end
     end
 
     # The forms of #421 and #422.
@@ -291,6 +315,29 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       NewParentFixture.check("the COMMIT after that row is deleted#{deferred}", false, child + ["DELETE FROM c", "COMMIT"])
       NewParentFixture.check("the COMMIT after the repair is rolled back#{deferred}", true,
         open + ["SAVEPOINT s", "UPDATE t SET d = 1", "ROLLBACK TO s", "COMMIT"])
+    end
+  end
+
+  describe "a foreign key of two REAL columns" do
+    {"", " WITHOUT ROWID"}.each do |layout|
+      rows = ["PRAGMA foreign_keys = ON",
+              "CREATE TABLE t(id INT PRIMARY KEY, a REAL, b REAL, d REAL, e REAL, UNIQUE(a, b), FOREIGN KEY(d, e) REFERENCES t(a, b))#{layout}",
+              "INSERT INTO t VALUES (4, 5, 7, 5, 7)"]
+      { {"UPDATE t SET a = 5, b = 7, d = 5, e = 7", nil}, {"UPDATE OR REPLACE t SET a = 6, d = 6", nil}, {"DELETE FROM t", nil},
+       {"UPDATE t SET b = 8", ForeignKeyTruth::REFUSED} }.each do |sql, expected|
+        it "#{expected ? "refuses" : "accepts"} #{sql} on a row that is its own parent#{layout}" do
+          session = NewParentFixture.session
+          rows.each { |statement| NewParentFixture.run(session, statement) }
+          error = begin
+            NewParentFixture.run(session, sql)
+          rescue failure : Grant::SQLiteEngine::Query::ConstraintError
+            failure.message
+          end
+          error.should eq(expected)
+          NewParentFixture.rows(session, "PRAGMA foreign_key_check").should be_empty
+          ReplaceDifferential.last_errors(rows + [sql]).first.should eq(expected) if SQLiteEngineReferenceLibrary.linked?
+        end
+      end
     end
   end
 
