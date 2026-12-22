@@ -20,7 +20,13 @@ module Grant::PQ
     end
 
     def self.encode(val : Time)
-      text Time::Format::RFC_3339.format(val, fraction_digits: 9)
+      text time_text(val)
+    end
+
+    # The text of a time, alone or in an array. `Time#to_s` leaves out the
+    # fraction of the second, so neither uses it.
+    private def self.time_text(time : Time) : String
+      Time::Format::RFC_3339.format(time, fraction_digits: 9)
     end
 
     def self.encode(val : Enum)
@@ -118,6 +124,10 @@ module Grant::PQ
 
     def self.encode_array(io, value : Bool)
       io << (value ? 't' : 'f')
+    end
+
+    def self.encode_array(io, value : Time)
+      io << '"' << time_text(value) << '"'
     end
 
     def self.encode_array(io, value : Bytes)
