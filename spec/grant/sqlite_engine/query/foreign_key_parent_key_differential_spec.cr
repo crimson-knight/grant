@@ -117,14 +117,11 @@ describe "The parent key a foreign key uses against C SQLite (#274, #350)" do
       next unless without_rowid.empty? || key.starts_with?("PRIMARY")
       ["(a, b)", "(b, a)", ""].each do |reference|
         scripts = ForeignKeyParentKeys::MODES.map do |mode|
-          # The row (8, 1, 1, 8) makes this UPDATE count -1. C refuses the
-          # COMMIT of a deferred -1 and Grant accepts it until #355.
-          keeping_the_key = mode.empty? ? ForeignKeyParentKeys.transaction(["UPDATE s SET b = 9 WHERE a = 1"], ["s"]) : [] of String
           ["CREATE TABLE s(a, b, x, y, #{key}, FOREIGN KEY(x, y) REFERENCES s#{reference}#{mode})#{without_rowid}", ForeignKeyParentKeys::ON] +
             ["(1, 2, 1, 2)", "(3, 4, 3, 5)", "(5, 5, 5, 5)", "(6, 7, 6, NULL)", "(8, 1, 1, 8)"].flat_map do |row|
               ForeignKeyParentKeys.transaction(["INSERT INTO s VALUES #{row}"], ["s"])
             end +
-            keeping_the_key +
+            ForeignKeyParentKeys.transaction(["UPDATE s SET b = 9 WHERE a = 1"], ["s"]) +
             ForeignKeyParentKeys.transaction(["UPDATE s SET a = 9 WHERE a = 5"], ["s"]) +
             ForeignKeyParentKeys.transaction(["INSERT INTO s VALUES (10, 10, 11, 11)", "UPDATE s SET b = 12 WHERE a = 5"], ["s"]) +
             ForeignKeyParentKeys.transaction(["DELETE FROM s WHERE a = 5"], ["s"])
@@ -265,5 +262,35 @@ describe "The layouts that decide a foreign key's parent key against C SQLite" d
         "INSERT INTO p VALUES ('a', 9)",
       ] + ["('a', 'A')", "('A', 'a')", "('b', 'A')"].flat_map { |row| ForeignKeyParentKeys.transaction(["INSERT INTO c VALUES #{row}"]) })
     end
+  end
+end
+
+# C leaves out the new-parent check of the one key whose SET NULL action
+# runs (isSetNullAction), and still checks a sibling on the same columns.
+describe "Two foreign keys on the same child columns against C SQLite" do
+  deferred = "DEFERRABLE INITIALLY DEFERRED"
+
+  # p's UNIQUE(a, a) pairs only y with the first key and only x with the
+  # second, so SET NULL on y leaves x without a parent.
+  ForeignKeyDifferential.check("counts the sibling key's orphan after a SET NULL action", [
+    "CREATE TABLE p(a, b, UNIQUE(a, a))",
+    "CREATE TABLE c(x, y, z, FOREIGN KEY(y, x) REFERENCES p(a, b) ON DELETE SET NULL #{deferred}, " \
+    "FOREIGN KEY(y, x) REFERENCES p(b, a) ON DELETE SET NULL #{deferred})",
+    "PRAGMA foreign_keys = ON",
+    "INSERT INTO p VALUES (1, 1)",
+  ] + ForeignKeyParentKeys.transaction(["INSERT INTO c VALUES (2, 1, 1)", "DELETE FROM p", "PRAGMA foreign_key_check"], ["p", "c"]))
+
+  {"another parent column" => "p(b)", "the same parent column" => "p(a) ON DELETE SET NULL"}.each do |kind, sibling|
+    ForeignKeyDifferential.check("refuses an orphan of a sibling key on #{kind} after a BEFORE INSERT trigger coded a SET NULL action", [
+      "CREATE TABLE p(a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(k, x REFERENCES p(a) ON DELETE SET NULL REFERENCES #{sibling})",
+      "CREATE TRIGGER t BEFORE INSERT ON c BEGIN DELETE FROM p WHERE a = 9; END",
+      "PRAGMA foreign_keys = ON",
+      "INSERT INTO p VALUES (1, 2)",
+      "INSERT INTO c VALUES (0, 2)",
+      "INSERT INTO c VALUES (1, 1)",
+      "INSERT INTO c VALUES (2, 7)",
+      "SELECT * FROM c ORDER BY k",
+    ])
   end
 end
