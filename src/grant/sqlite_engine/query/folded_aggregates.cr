@@ -151,7 +151,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def rowid_table?(source : SQL::TableSource, ctes : CteScope?) : Bool
       return false unless source.is_a?(SQL::TableReference) && subquery_of(source, ctes).first.nil?
-      table = @session.table(source.name.value, source.schema.try(&.value))
+      table = @session.table(source.name.value, @session.schema_of_table(source.name.value, source.schema.try(&.value)))
       !table.nil? && !table.without_rowid?
     end
 
@@ -172,7 +172,7 @@ module Grant::SQLiteEngine::Query
         if view = @session.view(name)
           return view.list_of_column_names || result_names_of(view.query, cte_scope(view.query.with_clause, nil), depth)
         end
-        @session.table(name, source.schema.try(&.value)).try(&.list_of_column_names)
+        @session.table(name, @session.schema_of_table(name, source.schema.try(&.value))).try(&.list_of_column_names)
       end
     end
 

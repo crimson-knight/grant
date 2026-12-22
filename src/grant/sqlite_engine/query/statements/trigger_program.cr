@@ -33,7 +33,10 @@ module Grant::SQLiteEngine::Query
     getter new_row : TriggerRow?
     getter old_row : TriggerRow?
 
-    def initialize(@new_row : TriggerRow?, @old_row : TriggerRow?)
+    # The file the trigger is in, or nil for a TEMP trigger.
+    getter own_file : Database?
+
+    def initialize(@new_row : TriggerRow?, @old_row : TriggerRow?, @own_file : Database? = nil)
     end
 
     # The expression `table_name.column_name` reads, or nil when the name
@@ -132,6 +135,19 @@ module Grant::SQLiteEngine::Query
       ensure
         @trigger_scope = saved
       end
+    end
+
+    # The schema in which to look for the table that a FROM names as
+    # *table_name*, or as *schema*.*table_name*. sqlite3FixSelect: a name
+    # without a schema in a trigger outside TEMP means a table of the
+    # trigger's own file. C refuses the trigger when that file has none; the
+    # name is then looked for in every file (nil), as outside a trigger.
+    # collar: none, only the compiler and the journal rules call it; trigger_names_differential_spec.cr covers it through SQL
+    protected def schema_of_table(table_name : String, schema : String?) : String?
+      return schema if schema
+      return unless own_file = @trigger_scope.try(&.own_file)
+      own_schema = schema_name_of(own_file)
+      own_schema if without_noting_files { table(table_name, own_schema) }
     end
   end
 
@@ -251,7 +267,8 @@ module Grant::SQLiteEngine::Query
     def compile(session : Session, override : ConflictAction) : Nil
       @override = override
       event = @trigger.event
-      scope = TriggerScope.new(event.delete? ? nil : @new_row, event.insert? ? nil : @old_row)
+      own_file = @trigger.database unless @trigger.database.same?(session.temp_database)
+      scope = TriggerScope.new(event.delete? ? nil : @new_row, event.insert? ? nil : @old_row, own_file)
       session.with_trigger_scope(scope) do
         if condition = @trigger.statement.when_condition
           @when = RowProgram.new(session, RowProgram.columns([condition] of SQL::Expression), [] of PseudoTable)

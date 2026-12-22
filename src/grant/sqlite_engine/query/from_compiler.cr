@@ -181,6 +181,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only the compiler calls it; trigger_names_differential_spec.cr covers it through SQL
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
       name = reference.name.value
       alias_name = reference.alias_name.try(&.value) || name
@@ -210,6 +211,7 @@ module Grant::SQLiteEngine::Query
       if schema && !@session.schema?(schema)
         raise SQLError.new("no such table: #{schema}.#{name}")
       end
+      schema = @session.schema_of_table(name, schema)
       main_schema = schema.nil? || schema.compare("main", case_insensitive: true).zero?
       if main_schema && (view = @session.view(name))
         # sqlite3IndexedByLookup finds no index on a view.
@@ -443,10 +445,12 @@ module Grant::SQLiteEngine::Query
 
     @view_depth = 0
 
+    # collar: none, only the compiler calls it; trigger_names_differential_spec.cr covers it through SQL
     private def compile_view(view : ViewInfo) : QueryPlan
       @view_depth += 1
       begin
-        compile_query(view.query, nil, nil)
+        # A view's names are not the trigger's that reads it.
+        @session.with_trigger_scope(nil) { compile_query(view.query, nil, nil) }
       ensure
         @view_depth -= 1
       end

@@ -512,8 +512,10 @@ module Grant::SQLiteEngine::Query
       saved_mask, saved_trigger_table, saved_in_trigger = @old_mask, @trigger_table, @in_trigger
       @old_mask, @trigger_table, @in_trigger = 0_u32, table, true
       begin
-        trigger.statement.when_condition.try { |condition| expression(condition) }
-        trigger.statement.body.each { |statement| trigger_step(TriggerProgram.in_schema(statement, schema), override) }
+        @session.with_trigger_scope(TriggerScope.new(nil, nil, schema && trigger.database)) do
+          trigger.statement.when_condition.try { |condition| expression(condition) }
+          trigger.statement.body.each { |statement| trigger_step(TriggerProgram.in_schema(statement, schema), override) }
+        end
         @old_masks[key] = @old_mask
       ensure
         @list_of_readable_tables, @list_of_with_clauses = saved_tables, saved_with_clauses
@@ -752,7 +754,7 @@ module Grant::SQLiteEngine::Query
       @list_of_readable_tables = list_of_readable
       @list_of_with_clauses = [] of Array(SQL::CommonTableExpression)
       @in_trigger = false
-      yield
+      @session.with_trigger_scope(nil) { yield }
       @list_of_readable_tables, @list_of_with_clauses, @in_trigger = saved_tables, saved_with_clauses, saved_in_trigger
     end
 
@@ -837,6 +839,7 @@ module Grant::SQLiteEngine::Query
         hide_trigger_row(name)
         source.alias_name.try { |alias_name| hide_trigger_row(alias_name.value) }
         return if schema.nil? && common_table?(name)
+        schema = @session.schema_of_table(name, schema)
         if @session.table(name, schema).try(&.has_virtual_columns?)
           @session.write_table(name, schema).try { |table| @list_of_readable_tables << table }
         end
