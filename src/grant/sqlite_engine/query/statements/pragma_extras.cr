@@ -72,7 +72,7 @@ module Grant::SQLiteEngine::Query
 
     # The rows of `pragma_NAME` read as a table.
     # collar: none, only Catalog calls it; integrity_check_differential_spec.cr and attached_schema_change_differential_spec.cr cover it through SQL
-    def self.table_valued_rows(name : String, argument : String, session : Session) : Array(Array(Value))
+    def self.table_valued_rows(name : String, argument : String, session : Session, schema : String? = nil) : Array(Array(Value))
       return [] of Array(Value) unless TABLE_VALUED.has_key?(name)
       pragma_name = name.lchop("pragma_")
       if pragma_name == "foreign_key_check"
@@ -82,7 +82,9 @@ module Grant::SQLiteEngine::Query
       end
       # pragmaVtabFilter writes the argument as a text, so it is always a name.
       value = "('#{argument.gsub("'", "''")}')" if !argument.empty? && pragma_name.in?("integrity_check", "quick_check")
-      statement = SQL::Parser.parse_schema("PRAGMA #{pragma_name}#{value}").as?(SQL::Pragma)
+      # It writes the schema as a text too ("%Q.").
+      prefix = schema ? "'#{schema.gsub("'", "''")}'." : ""
+      statement = SQL::Parser.parse_schema("PRAGMA #{prefix}#{pragma_name}#{value}").as?(SQL::Pragma)
       return [] of Array(Value) unless statement
       plan = PragmaPlan.new(session, statement)
       rows = plan.run([] of Value)

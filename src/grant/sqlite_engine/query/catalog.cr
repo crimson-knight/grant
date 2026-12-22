@@ -34,11 +34,11 @@ module Grant::SQLiteEngine::Query
     # They describe the schema, which is read under a short lock of its own;
     # `foreign_key_check`, which reads rows, locks its files itself.
     # collar: none, only CatalogProducer and PragmaPlan call it; the PRAGMA specs cover it through SQL
-    def self.rows(name : String, argument : String, session : Session) : Array(Array(Value))
-      session.without_noting_files { rows_of(name, argument, session) }
+    def self.rows(name : String, argument : String, session : Session, schema : String? = nil) : Array(Array(Value))
+      session.without_noting_files { rows_of(name, argument, session, schema) }
     end
 
-    private def self.rows_of(name : String, argument : String, session : Session) : Array(Array(Value))
+    private def self.rows_of(name : String, argument : String, session : Session, schema : String?) : Array(Array(Value))
       case name
       when "pragma_table_info", "pragma_table_xinfo"
         table_info(argument, session, extended: name == "pragma_table_xinfo")
@@ -53,7 +53,7 @@ module Grant::SQLiteEngine::Query
       when "pragma_table_list"
         table_list(argument.empty? ? nil : argument, session)
       else
-        PragmaExtras.table_valued_rows(name, argument, session)
+        PragmaExtras.table_valued_rows(name, argument, session, schema)
       end
     end
 
@@ -299,7 +299,10 @@ module Grant::SQLiteEngine::Query
       argument = "" if @name == "pragma_database_list"
       argument ||= "" if @name == "pragma_table_list"
       argument ||= "" if PragmaExtras::TABLE_VALUED.has_key?(@name)
-      @rows = argument ? Catalog.rows(@name, argument, @session) : [] of Array(Value)
+      # The check reads the file that the compiler locked for this argument
+      # (`note_function_read`). The other functions ignore it (#263).
+      schema = @list_of_arguments[1]?.try { |given| ValueSemantics.text(given.evaluate(frame)) } if @name.in?("pragma_integrity_check", "pragma_quick_check")
+      @rows = argument ? Catalog.rows(@name, argument, @session, schema) : [] of Array(Value)
       @position = 0
     end
 

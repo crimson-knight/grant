@@ -168,7 +168,7 @@ describe "Grant::SQLiteEngine lock waits between processes" do
   # The check reads many pages of a file another process writes, so it needs one
   # state of the whole file: a lock or a snapshot from its first page to its last.
   {"DELETE", "WAL"}.each do |journal_mode|
-    {1_u8 => ["PRAGMA integrity_check", "PRAGMA file0.integrity_check", "PRAGMA quick_check"], 2_u8 => ["PRAGMA integrity_check", "PRAGMA file1.quick_check"]}.each do |files, list_of_checks|
+    {1_u8 => ["PRAGMA integrity_check", "PRAGMA file0.integrity_check", "PRAGMA quick_check"], 2_u8 => ["PRAGMA integrity_check", "PRAGMA file1.quick_check", "SELECT * FROM pragma_integrity_check('t', 'file1')", "SELECT * FROM pragma_quick_check('t', 'file1')"]}.each do |files, list_of_checks|
       it "finds #{files} attached #{files == 1 ? "file" : "files"} sound while other processes write in #{journal_mode} mode, and lets them write afterward" do
         LockWaitProcesses::LIST_OF_ENGINES.each do |engine|
           LockWaitProcesses.with_indexed_text(journal_mode, files) do |list_of_paths|

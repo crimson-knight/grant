@@ -318,6 +318,33 @@ describe "PRAGMA integrity_check and quick_check against C SQLite 3.51.0 (#384)"
       queries: ["PRAGMA aux.integrity_check(t)", "PRAGMA integrity_check(t)", "PRAGMA aux.integrity_check(u)", "PRAGMA aux.integrity_check(v)", "PRAGMA integrity_check(w)", "PRAGMA main.integrity_check(w)"])
   end
 
+  # The check reads the named file and leaves the faults of the others out.
+  describe "the schema given to the function" do
+    {"a rollback journal" => [] of String, "WAL mode" => ["PRAGMA journal_mode = WAL"]}.each do |mode, set_mode|
+      main = set_mode + ["CREATE TABLE t(a)", "CREATE TABLE u(a)", "INSERT INTO t VALUES (NULL), (NULL)"] + IntegrityCheckDifferential.rewrite("t", "CREATE TABLE t(a NOT NULL)")
+      attached = set_mode + ["CREATE TABLE t(a)", "CREATE TABLE w(a)", "INSERT INTO t VALUES (NULL)", "INSERT INTO w VALUES (NULL)"] + IntegrityCheckDifferential.rewrite("w", "CREATE TABLE w(a NOT NULL)")
+      answers_of = {
+        "'t', 'aux'"   => ["ok"],
+        "'t', 'AUX'"   => ["ok"],
+        "'t', 'main'"  => ["NULL value in t.a"] * 2,
+        "'t'"          => ["NULL value in t.a"] * 2,
+        "'t', NULL"    => ["NULL value in t.a"] * 2,
+        "NULL, 'aux'"  => ["NULL value in w.a"],
+        "NULL, 'main'" => ["NULL value in t.a"] * 2,
+        "'w', 'aux'"   => ["NULL value in w.a"],
+        "'w', 'main'"  => ["Error: no such table: main.w"],
+        "'u', 'aux'"   => ["Error: no such table: aux.u"],
+        "'t', 'none'"  => ["Error: unknown database 'none'"],
+      }
+      ["integrity_check", "quick_check"].each do |name|
+        IntegrityCheckDifferential.check_connection("#{mode}: pragma_#{name}", main, answers_of.values, attached: attached,
+          queries: answers_of.keys.map { |arguments| "SELECT * FROM pragma_#{name}(#{arguments})" })
+        IntegrityCheckDifferential.check_connection("#{mode}: pragma_#{name} with the schema of a row", main, [["ok"], ["NULL value in t.a"] * 2], attached: attached,
+          queries: ["aux", "main"].map { |schema| "SELECT p.#{name} FROM (SELECT '#{schema}' AS s) AS x, pragma_#{name}('t', x.s) AS p" })
+      end
+    end
+  end
+
   describe "pragma_integrity_check read as a table" do
     read = ["SELECT integrity_check FROM pragma_integrity_check", "SELECT count(*) FROM pragma_integrity_check"]
     IntegrityCheckDifferential.check_connection("gives ok for a sound database", ["CREATE TABLE t(a UNIQUE)", "INSERT INTO t VALUES (1)"], [["ok"], ["1"]], queries: read)
