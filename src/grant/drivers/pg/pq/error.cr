@@ -18,6 +18,19 @@ module Grant::PQ
     end
   end
 
+  # The most bytes a message may take after its type byte: the length field is
+  # an Int32 and counts itself.
+  LARGEST_MESSAGE_SIZE = Int32::MAX.to_u32
+
+  # Raised before a message larger than the protocol's length field holds is
+  # sent.
+  class MessageTooLargeError < ConnectionError
+    # *message_size* is the size the message would take, its length included.
+    def initialize(message_size : UInt64)
+      super("The PostgreSQL message takes #{message_size} bytes; the protocol's length field holds at most #{LARGEST_MESSAGE_SIZE}")
+    end
+  end
+
   class PQError < Exception
     getter fields : Array(Frame::ErrorResponse::Field)
 

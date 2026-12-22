@@ -730,12 +730,10 @@ module Grant::PQ
     def send_bind_message(params, result_format = 1_i16, statement_name = "")
       nparams = params.size
       validate_bind_parameter_count(nparams)
-      total_size = params.reduce(0) do |acc, p|
-        acc + 4 + (p.size == -1 ? 0 : p.size)
-      end
+      message_size = validate_bind_message_size(params, statement_name)
 
       write_chr 'B'
-      write_i32 4 + 1 + statement_name.bytesize + 1 + 2 + (2*nparams) + 2 + total_size + 2 + 2
+      write_i32 message_size
       write_null # unnamed destination portal
       soc << statement_name
       write_null               # end of the prepared statement name
@@ -755,6 +753,24 @@ module Grant::PQ
       if parameter_count > MAX_BIND_PARAMETER_COUNT
         raise TooManyParametersError.new(parameter_count)
       end
+    end
+
+    # :nodoc:
+    #
+    # Returns the length field of the Bind message for *params*. Raises
+    # `MessageTooLargeError` when the field cannot hold it. A caller that queues
+    # messages before the Bind calls this first, so a refusal leaves nothing
+    # half-written.
+    def validate_bind_message_size(params, statement_name : String) : Int32
+      # The length, the portal and statement names with their NULs, the format
+      # codes and values with their counts, and one result format.
+      message_size = 4_u64 + 1 + statement_name.bytesize + 1 + 2 + 2 + 2 + 2
+      params.each do |param|
+        message_size += 2 + 4
+        message_size += param.size unless param.size == -1
+      end
+      raise MessageTooLargeError.new(message_size) if message_size > LARGEST_MESSAGE_SIZE
+      message_size.to_i32
     end
 
     def send_describe_portal_message

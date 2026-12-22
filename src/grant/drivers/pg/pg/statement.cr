@@ -64,6 +64,7 @@ class Grant::PG::Statement < ::DB::Statement
   # went out, which is how many CloseComplete frames arrive first.
   private def send_statement_messages(conn, params, statement_name : String?, must_parse : Bool) : Int32
     conn.validate_bind_parameter_count(params.size)
+    conn.validate_bind_message_size(params, statement_name || "")
     count_of_closes = conn.send_close_messages_for_released_statements
     if statement_name && @must_close_before_parsing
       conn.send_close_statement_message(statement_name)
