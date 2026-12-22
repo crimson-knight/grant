@@ -37,7 +37,7 @@ module OwnResult
   # The causes of a refusal. Each is read from this one statement, run again from
   # the rows before it. What the file held before and what the last release does
   # excuse none.
-  REFUSALS = {WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, C_REFUSES_TOO, PARENT_TAKEN_BACK}
+  REFUSALS = {WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, C_REFUSES_TOO, PARENT_TAKEN_BACK, WRITES_AN_ORPHAN}
   # RAISE(IGNORE) in a trigger on the child keeps the key's own action from
   # changing it, so the child names a parent that is gone.
   IGNORED   = "as C: RAISE(IGNORE) stops the key's action"
@@ -48,7 +48,7 @@ module OwnResult
   # A fault after *statement*, with its cause when it is known, and what the last
   # release (`released.cr`) answers from the same state: REFUSED, another error,
   # or the rows it leaves without a parent. *released* is empty for other faults.
-  record Fault, statement : String, text : String, cause : String, released : String = "", position : Int32 = -1 do
+  record Fault, statement : String, text : String, cause : String, released : String = "", position : UInt32? = nil do
     # An orphan is expected only for a cause with its own issue, and only when
     # the last release leaves it too.
     def expected? : Bool
@@ -71,14 +71,14 @@ module OwnResult
     list, list_of_faults = list_of_statements, [] of Fault
     while found = fault(list)
       list_of_faults << found
-      break if found.position < 0
-      list = without_statement(list, found.position)
+      break unless position = found.position
+      list = without_statement(list, position)
     end
     list_of_faults + wrong_refusals(list)
   end
 
   # *list* without the statement at *position*; a COMMIT becomes a ROLLBACK.
-  def self.without_statement(list : Array(String), position : Int32) : Array(String)
+  def self.without_statement(list : Array(String), position : UInt32) : Array(String)
     rest = list[position] == "COMMIT" ? ["ROLLBACK"] : [] of String
     list[0...position] + rest + list[position + 1..]
   end
@@ -90,11 +90,11 @@ module OwnResult
   STORED_IN_C        = "#382: the engine refuses a row without its parent that C stores"
   PARENT_TAKEN_BACK  = "#382: an UPDATE that takes back the parent its trigger gave an old orphan is refused"
 
-  def self.intended_differences(list_of_statements : Array(String)) : Hash(Int32, String)
-    found = {} of Int32 => String
-    started = 0
+  def self.intended_differences(list_of_statements : Array(String)) : Hash(UInt32, String)
+    found = {} of UInt32 => String
+    started = 0_u32
     open = false
-    list_of_statements.each_with_index do |sql, position|
+    list_of_statements.each_with_index(0_u32) do |sql, position|
       started = position unless open
       open = true if sql.starts_with?(/BEGIN|SAVEPOINT/)
       open = false if sql.starts_with?(/COMMIT|ROLLBACK\z/)
@@ -102,18 +102,18 @@ module OwnResult
       # The statements before, without the differences already found.
       kept = without(list_of_statements[0..position], found)
       from = started - found.keys.count(&.< started)
-      name = intended_difference(kept, from, kept.size - 1)
+      name = intended_difference(kept, from, kept.size.to_u32 - 1)
       found[position] = name if name
     end
     found
   end
 
   # *list_of_statements* without those at the positions of *found*.
-  def self.without(list_of_statements : Array(String), found : Hash(Int32, String)) : Array(String)
-    list_of_statements.each_with_index.reject { |(_, position)| found.has_key?(position) }.map(&.first).to_a
+  def self.without(list_of_statements : Array(String), found : Hash(UInt32, String)) : Array(String)
+    list_of_statements.each_with_index(0_u32).reject { |(_, position)| found.has_key?(position) }.map(&.first).to_a
   end
 
-  private def self.intended_difference(list : Array(String), first : Int32, last : Int32) : String?
+  private def self.intended_difference(list : Array(String), first : UInt32, last : UInt32) : String?
     return (DROPS_ITSELF if false_error_of_a_drop?(list, last)) if list[last].starts_with?("DROP TABLE")
     by_c = again(list, first, last, by: Judge::C)
     by_engine = again(list, first, last, by: Judge::Engine)
@@ -124,6 +124,7 @@ module OwnResult
       return OWN_PARENT_BY_TYPE if left.empty? && key_changes_type?(list) && list[last].starts_with?(/(INSERT|REPLACE|UPDATE)\b.*\bt\b/)
     end
     return STORED_IN_C if by_engine == REFUSED && by_c.includes?('|')
+    return WRITES_AN_ORPHAN if by_engine == REFUSED && by_c.empty? && writes_an_orphan?(list, first, last)
     if by_engine.empty? && (by_c == REFUSED || by_c.includes?('|')) && list[last].starts_with?("UPDATE") && writes_t_in_a_trigger?(list)
       # Without the triggers there is nothing to differ about.
       plain = [Judge::C, Judge::Engine].map { |judge| again(list, first, last, by: judge, changes: NO_TRIGGER) }
@@ -131,6 +132,17 @@ module OwnResult
     end
     return unless moves_a_key_first?(list, list[last])
     PARENT_TAKEN_BACK if by_engine == REFUSED && by_c.empty? && takes_a_parent_back?(list, first, last)
+  end
+
+  # An old row had no parent, and the statement deletes it and writes a row, or
+  # gives it a key, with a missing parent again. C takes the old one off its count
+  # and accepts (#491). The refusal is right, and it is new only in value.
+  WRITES_AN_ORPHAN = "#491: the refused statement writes a row without its parent in place of an old one"
+
+  # Whether *last* leaves a row without its parent when the old ones have no
+  # parent to look for before it, by C with every key waiting.
+  private def self.writes_an_orphan?(list : Array(String), first : UInt32, last : UInt32) : Bool
+    again(list, first, last, by: Judge::C, defers: true, cleaned: true).includes?('|')
   end
 
   # A write of one row of t by its id.
@@ -148,7 +160,7 @@ module OwnResult
   #    first, as statements of their own, and *last* then runs without the trigger.
   #    In one statement C looks for the key from before the trigger, and the child
   #    that followed it stays as it is.
-  def self.action_on_the_key_it_has_now?(list : Array(String), first : Int32, last : Int32) : Bool
+  def self.action_on_the_key_it_has_now?(list : Array(String), first : UInt32, last : UInt32) : Bool
     return false unless write = list[last].match(ONE_ROW)
     list_of_triggers = list[0...last].select(&.starts_with?("CREATE TRIGGER"))
     return false unless list_of_triggers.size == 1 && (trigger = list_of_triggers.first.match(A_TRIGGER_FIRST)) && trigger[1] == write[1]
@@ -204,7 +216,7 @@ module OwnResult
   # Whether *last* drops a table that refers to itself, and the engine and the
   # last release stop with the same "malformed", change no row and leave a file
   # C's integrity_check finds sound.
-  private def self.false_error_of_a_drop?(list : Array(String), last : Int32) : Bool
+  private def self.false_error_of_a_drop?(list : Array(String), last : UInt32) : Bool
     table = list[last].split.last
     path = File.tempname("drop", ".db")
     answers = [] of String?
@@ -235,7 +247,7 @@ module OwnResult
   # before it and that a BEFORE trigger gives one for a moment: the engine accepts
   # the same UPDATE without the trigger, and with the trigger once the old rows
   # have no parent to look for.
-  private def self.takes_a_parent_back?(list : Array(String), first : Int32, last : Int32) : Bool
+  private def self.takes_a_parent_back?(list : Array(String), first : UInt32, last : UInt32) : Bool
     return false unless list[last].starts_with?("UPDATE") && moves_a_key_first?(list, list[last])
     again(list, first, last, by: Judge::Engine, changes: NO_TRIGGER).empty? &&
       again(list, first, last, by: Judge::Engine, cleaned: true).empty?
@@ -263,11 +275,11 @@ module OwnResult
   # when it runs the statement as it is: WRONG_IN_C. When C and patched C stop with
   # another error the statement is UNDECIDED. A COMMIT is judged by the rows before it.
   def self.wrong_refusals(list_of_statements : Array(String)) : Array(Fault)
-    list_of_refused = [] of {Int32, Int32, Bool}
+    list_of_refused = [] of {UInt32, UInt32, Bool}
     ReplaceDifferential.with_pair do |pair|
-      started = 0
+      started = 0_u32
       known = [] of String
-      list_of_statements.each_with_index do |sql, position|
+      list_of_statements.each_with_index(0_u32) do |sql, position|
         unless pair.session.in_transaction?
           started = position
           known = violations(SQLiteQueryOracle.engine_query(pair.session, check)) if sql.starts_with?(/BEGIN|SAVEPOINT/)
@@ -316,14 +328,17 @@ module OwnResult
   end
 
   # The fault of refusing the statement at *last*, which leaves no other row
-  # without its parent. That is a step back when the last release accepts it. Two
-  # things name any other: C refuses it too, or it takes a parent back.
-  private def self.valid_refused(list : Array(String), first : Int32, last : Int32, text : String) : Fault
+  # without its parent. That is a step back when the last release accepts it. Three
+  # things name any other: C refuses it too, it writes a row without its parent in
+  # place of an old one, or it takes a parent back.
+  private def self.valid_refused(list : Array(String), first : UInt32, last : UInt32, text : String) : Fault
     released = again(list, first, last, by: Judge::Release)
     cause = if released.empty?
               takes_a_parent_back?(list, first, last) ? PARENT_TAKEN_BACK : VALID_REFUSED
             elsif again(list, first, last, by: Judge::C) == REFUSED
               C_REFUSES_TOO
+            elsif writes_an_orphan?(list, first, last)
+              WRITES_AN_ORPHAN
             else
               takes_a_parent_back?(list, first, last) ? PARENT_TAKEN_BACK : NO_REASON
             end
@@ -338,9 +353,9 @@ module OwnResult
       reader = nil.as(SQLiteQueryOracle::Connection?)
       begin
         known = committed = [] of String
-        started = 0
-        rows = 0_i64.as(Int64?)
-        list_of_statements.each_with_index do |sql, position|
+        started = 0_u32
+        rows = 0_u64.as(UInt64?)
+        list_of_statements.each_with_index(0_u32) do |sql, position|
           started = position unless pair.session.in_transaction?
           error = ReplaceDifferential.engine_step(pair, sql).first.outcome.error
           open = pair.session.in_transaction?
@@ -460,21 +475,21 @@ module OwnResult
   end
 
   # The number *sql* asks the engine for, or nil when it gives none.
-  def self.number(pair : SQLiteWriteOracle::Pair, sql : String) : Int64?
-    SQLiteQueryOracle.engine_query(pair.session, sql).list_of_rows.first?.try(&.first?).to_s[/-?\d+/]?.try(&.to_i64)
+  def self.number(pair : SQLiteWriteOracle::Pair, sql : String) : UInt64?
+    SQLiteQueryOracle.engine_query(pair.session, sql).list_of_rows.first?.try(&.first?).to_s[/\A\d+\z/]?.try(&.to_u64)
   end
 
   # changes() counts the rows an INSERT or UPDATE wrote, not those a REPLACE,
   # a trigger or a foreign key action wrote or deleted. A trigger can write any
   # number of rows, so a workload with one is left out. Without one, only a
   # REPLACE and its cascades make rows fewer than changes() says.
-  private def self.miscounted(list_of_statements : Array(String), sql : String, before : Int64, after : Int64, changes : Int64) : String?
+  private def self.miscounted(list_of_statements : Array(String), sql : String, before : UInt64, after : UInt64, changes : UInt64) : String?
     return if list_of_statements.any?(&.starts_with?("CREATE TRIGGER"))
     replaces = sql.includes?("REPLACE") || list_of_statements.any?(&.matches?(/\ACREATE TABLE.*ON CONFLICT REPLACE/))
     wrong = if sql.matches?(/\AUPDATE (OR \w+ )?t /)
               after > before || (!replaces && after != before)
             elsif sql.matches?(/\A(INSERT|REPLACE) (OR \w+ )?INTO t\(/)
-              after - before > changes || (!replaces && !sql.includes?("DO UPDATE") && after - before != changes)
+              after > before + changes || (!replaces && !sql.includes?("DO UPDATE") && after != before + changes)
             end
     "#{before} rows before, #{after} after, changes() #{changes}" if wrong
   end
@@ -511,9 +526,10 @@ module OwnResult
   # The terms of an index's list, cut at the commas outside parentheses.
   private def self.terms_of(list : String) : Array(String)
     terms = [""]
-    depth = 0
+    depth = 0_u8
     list.each_char do |character|
-      depth += {'(' => 1, ')' => -1}[character]? || 0
+      depth += 1 if character == '('
+      depth -= 1 if character == ')'
       character == ',' && depth == 0 ? (terms << "") : (terms[-1] += character)
     end
     terms.map(&.strip.rchop(" DESC"))
@@ -531,7 +547,7 @@ module OwnResult
   #   (isSetNullAction). The engine refuses it then: that skip, which is #421.
   # - NO ACTION on t's key. The engine refuses it then, and the statement is an
   #   UPDATE whose REPLACE deletes a row: it deleted the row's parent, #422.
-  private def self.cause(list_of_statements : Array(String), first : Int32, last : Int32, deleted : Bool) : String
+  private def self.cause(list_of_statements : Array(String), first : UInt32, last : UInt32, deleted : Bool) : String
     return C_REFUSES if again(list_of_statements, first, last, by: Judge::C) == REFUSED
     return OWN_COPY if again(list_of_statements, first, last, by: Judge::C, changes: own_copy_index(list_of_statements)) == REFUSED
     form = replace_form(list_of_statements, list_of_statements[last])
@@ -556,7 +572,7 @@ module OwnResult
   # 3. From the same rows with the old ones cleaned, the engine stores none.
   OLD_ORPHAN = "#491: an old row without a parent evened out the count"
 
-  def self.hidden_by_an_old_orphan?(list : Array(String), first : Int32, last : Int32, found : Array(String)) : Bool
+  def self.hidden_by_an_old_orphan?(list : Array(String), first : UInt32, last : UInt32, found : Array(String)) : Bool
     path = File.tempname("old", ".db")
     copy_before(list, first, first, path)
     connection = SQLiteQueryOracle::Connection.new(path)
@@ -632,7 +648,7 @@ module OwnResult
   # column's types: C, the last release and the engine store the same.
   OWN_VALUE = "a new row is its own parent before its values are converted; C and the last release store it too"
 
-  private def self.own_value?(list : Array(String), first : Int32, last : Int32, stored : String) : Bool
+  private def self.own_value?(list : Array(String), first : UInt32, last : UInt32, stored : String) : Bool
     return false unless key_changes_type?(list) && !stored.empty? && list[last].matches?(/\A(INSERT|REPLACE|UPDATE)\b.*\bt\b/)
     [Judge::C, Judge::Release].all? { |judge| again(list, first, last, by: judge) == stored }
   end
@@ -642,12 +658,12 @@ module OwnResult
   EQUAL_NUMBER = "#413: a new key takes a row with an equal number off the count ('5' and 5.0); C and the last release store it too"
 
   # With no other row to take, the engine refuses the statement.
-  private def self.takes_an_equal_number?(list : Array(String), first : Int32, last : Int32) : Bool
+  private def self.takes_an_equal_number?(list : Array(String), first : UInt32, last : UInt32) : Bool
     again(list, first, last, by: Judge::Engine, changes: ["PRAGMA foreign_keys = OFF", "UPDATE t SET d = NULL"]) == REFUSED
   end
 
   # C stores the same row without its parent, and none without the triggers.
-  private def self.made_by_a_trigger?(list_of_statements : Array(String), first : Int32, last : Int32) : Bool
+  private def self.made_by_a_trigger?(list_of_statements : Array(String), first : UInt32, last : UInt32) : Bool
     return false unless list_of_statements.any?(&.starts_with?("CREATE TRIGGER"))
     again(list_of_statements, first, last, by: Judge::C) == again(list_of_statements, first, last, by: Judge::Engine) &&
       again(list_of_statements, first, last, by: Judge::C, changes: NO_TRIGGER).in?("", REFUSED)
@@ -689,12 +705,12 @@ module OwnResult
 
   # Whether *sql* left fewer rows than it wrote. A trigger can hide that, so with
   # one the statement's form alone decides.
-  private def self.deleted_a_row?(pair : SQLiteWriteOracle::Pair, list_of_statements : Array(String), sql : String, before : Int64?) : Bool
+  private def self.deleted_a_row?(pair : SQLiteWriteOracle::Pair, list_of_statements : Array(String), sql : String, before : UInt64?) : Bool
     return true if list_of_statements.any?(&.starts_with?("CREATE TRIGGER"))
     return false unless pair.session.table("t")
     after, changes = number(pair, "SELECT count(*) FROM t"), number(pair, "SELECT changes()")
     return false unless before && after && changes
-    sql.starts_with?("UPDATE") ? after < before : after - before < changes
+    sql.starts_with?("UPDATE") ? after < before : after < before + changes
   end
 
   def self.own_copy_index(list_of_statements : Array(String)) : Array(String)
@@ -717,7 +733,7 @@ module OwnResult
   # were not there before it.
   # With *defers* every key waits, so nothing is refused for one. With *cleaned*
   # the old rows without a parent have none to look for (`clean`).
-  def self.again(list_of_statements : Array(String), first : Int32, last : Int32, by judge : Judge, changes : Array(String) = [] of String, defers : Bool = false, cleaned : Bool = false) : String
+  def self.again(list_of_statements : Array(String), first : UInt32, last : UInt32, by judge : Judge, changes : Array(String) = [] of String, defers : Bool = false, cleaned : Bool = false) : String
     path = File.tempname("again", ".db")
     copied = copy_before(list_of_statements, first, last, path)
     # COMMIT and ROLLBACK turn defer_foreign_keys off, so only the open
@@ -777,13 +793,13 @@ module OwnResult
   # A copy of the engine's file from before statement *from*. *begins*: that
   # statement ran in a transaction, which is committed in the file and has to
   # begin again. *open*: the last statement leaves a transaction open.
-  record Copied, from : Int32, begins : Bool, open : Bool
+  record Copied, from : UInt32, begins : Bool, open : Bool
 
   # Copies the engine's file as it was before *last*, its transaction committed.
   # When that COMMIT is refused the rows are read out of the open transaction, so
   # *last* alone runs again in any case. When *last* ends the transaction, the
   # copy is from before *first*, where the transaction began.
-  private def self.copy_before(list_of_statements : Array(String), first : Int32, last : Int32, path : String) : Copied
+  private def self.copy_before(list_of_statements : Array(String), first : UInt32, last : UInt32, path : String) : Copied
     ends = list_of_statements[last].starts_with?(/COMMIT|RELEASE/)
     unless ends
       begins = false

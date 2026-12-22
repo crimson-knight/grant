@@ -65,11 +65,11 @@ module KeyForms
   }
 
   DIMENSIONS = [ACTIONS, PARENTS, TABLES, TIMES, CLAUSES, ROWS.keys, WRITES.keys, BEGINNINGS.keys]
-  SIZE       = DIMENSIONS.product(&.size)
+  SIZE       = DIMENSIONS.product(1_u64, &.size)
 
   # What script *number* combines, one name of each dimension.
-  def self.form(number : Int) : Array(String)
-    raise ArgumentError.new("there are #{SIZE} scripts, 0 to #{SIZE - 1}") unless 0 <= number < SIZE
+  def self.form(number : UInt64) : Array(String)
+    raise ArgumentError.new("there are #{SIZE} scripts, 0 to #{SIZE - 1}") unless number < SIZE
     rest = number
     DIMENSIONS.map do |names|
       rest, position = rest.divmod(names.size)
@@ -77,7 +77,7 @@ module KeyForms
     end
   end
 
-  def self.statements(number : Int) : Array(String)
+  def self.statements(number : UInt64) : Array(String)
     action, parent, table, time, clause, rows, write, beginning = form(number)
     other = parent == "a" ? "id" : "a"
     kind = table == "WITHOUT ROWID" ? "PRIMARY KEY" : table

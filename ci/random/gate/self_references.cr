@@ -315,14 +315,14 @@ class SelfReferences
       list << "UPDATE t SET d = #{parent} WHERE id = #{row}" if parent
     end
     list << "INSERT INTO c VALUES (#{1 + @random.rand(3)}, 0)"
-    (1 + @random.rand(2)).times { |number| list.concat(transaction(number)) }
+    (1_u8 + @random.rand(2).to_u8).times { |number| list.concat(transaction(number)) }
     list
   end
 
-  private def transaction(number : Int32) : Array(String)
-    writes = Array.new(1 + @random.rand(3)) { |position| write_in_transaction(10 * number + position + 1) }
+  private def transaction(number : UInt8) : Array(String)
+    writes = Array.new(1 + @random.rand(3)) { |position| write_in_transaction(10_u8 * number + position.to_u8 + 1_u8) }
     if @random.rand(3) == 0
-      undone = [write_in_transaction(10 * number + 8), write_in_transaction(10 * number + 9)].first(1 + @random.rand(2))
+      undone = [write_in_transaction(10_u8 * number + 8_u8), write_in_transaction(10_u8 * number + 9_u8)].first(1 + @random.rand(2))
       writes.insert_all(@random.rand(writes.size + 1), ["SAVEPOINT s"] + undone + (@random.rand(4) == 0 ? [] of String : ["ROLLBACK TO s"]) + ["RELEASE s"])
     end
     return ["BEGIN"] + writes + ["COMMIT", "ROLLBACK"] unless @random.rand(3) == 0
@@ -331,7 +331,7 @@ class SelfReferences
     start + writes + ["COMMIT", "ROLLBACK"]
   end
 
-  private def write_in_transaction(number : Int32) : String
+  private def write_in_transaction(number : UInt8) : String
     row = 1 + @random.rand(3)
     case @random.rand(8)
     when 0 then "INSERT INTO c VALUES (#{1 + @random.rand(9)}, #{number})"

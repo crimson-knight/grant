@@ -42,7 +42,7 @@ seeds_by_name = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of 
 seeds_by_own_fault = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
 list_of_faults = [] of String
 by_the_rows = kind.in?("selfrefs", "deferred")
-orphans = named = stored_too = valid_refused = regressions = 0
+orphans = named = stored_too = valid_refused = regressions = 0_u32
 
 # The causes of what *pinned* says of *statements*, and what has none.
 def causes_of(statements : Array(String), pinned : ReplaceGate::Answer, program : String) : {Array(String), String?}
@@ -71,8 +71,8 @@ def differences(statements : Array(String), pinned : ReplaceGate::Answer, progra
     end
     all_causes.concat(causes)
     return {all_causes.uniq, list_of_unexplained} unless unexplained
-    list_of_unexplained << unexplained
-    position = (0...statements.size).find { |last| causes_of(statements[0..last], ReplaceGate.answer(statements[0..last]), program)[1] } || raise "no first difference in #{unexplained}"
+    position = (0_u32...statements.size.to_u32).find { |last| causes_of(statements[0..last], ReplaceGate.answer(statements[0..last]), program)[1] } || raise "no first difference in #{unexplained}"
+    list_of_unexplained << "#{unexplained}#{KnownFaults::AT}#{statements[position]}"
     statements = OwnResult.without_statement(statements, position)
     pinned = ReplaceGate.answer(statements)
   end
@@ -95,11 +95,11 @@ count.times do |number|
   end
   OwnResult.judging(statements) { OwnResult.faults(statements) }.each do |fault|
     name = fault.cause
-    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !OwnResult::REFUSALS.includes?(fault.cause) && fault.cause != OwnResult::VALID_REFUSED && fault.position >= 0
+    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !OwnResult::REFUSALS.includes?(fault.cause) && fault.cause != OwnResult::VALID_REFUSED && fault.position
     seeds_by_own_fault[name] << current
     if fault.cause.in?(OwnResult::VALID_REFUSED, OwnResult::NO_REASON)
       valid_refused += 1
-    elsif fault.position >= 0 && !OwnResult::REFUSALS.includes?(fault.cause)
+    elsif fault.position && !OwnResult::REFUSALS.includes?(fault.cause)
       case fault.cause
       when OwnResult::OLD_ORPHAN then named += 1
       when OwnResult::STORED_TOO then stored_too += 1
@@ -108,7 +108,7 @@ count.times do |number|
       regressions += 1 unless fault.stored_by_the_release? || fault.cause == OwnResult::OLD_ORPHAN
     end
     next if fault.expected?
-    list_of_faults << "seed #{current}, the engine's own result: #{fault.text}\n  after #{fault.statement}\n  cause: #{name}"
+    list_of_faults << "seed #{current}, the engine's own result: #{fault.text}\n  cause: #{name}#{KnownFaults::AT}#{fault.statement}"
   end
 rescue error
   # One workload the gate cannot judge is a finding, and the set goes on.

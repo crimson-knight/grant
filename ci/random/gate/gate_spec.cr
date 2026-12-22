@@ -168,8 +168,8 @@ describe OwnResult do
       "in a transaction beside it"            => tables + [old_orphan, keys_on, "BEGIN", update],
     }.each do |description, list|
       it "is red #{description}" do
-        last = list.size - 1
-        first = list.index("BEGIN") || last
+        last = list.size.to_u32 - 1
+        first = list.index("BEGIN").try(&.to_u32) || last
         # C carries it out and leaves no new row without its parent.
         OwnResult.again(list, first, last, by: OwnResult::Judge::C).should eq("")
         with_program("#!/bin/sh\ncat > /dev/null\nprintf '['\nfor one in 1 2 3 4 5 6 7 8 9; do printf '[\"#{PlantedFault::REFUSED}\",[]],'; done\nprintf '[\"#{PlantedFault::REFUSED}\",[]]]'\n") do |release|
@@ -188,6 +188,20 @@ describe OwnResult do
         end
       end
     end
+  end
+
+  # Seed 4750222: C deletes the row that had no parent, which evens out its count,
+  # and stores one with the same missing parent.
+  it "names a refusal of a row written without its parent in place of an old one" do
+    list = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO t VALUES (2, 2, 2, 9), (3, 3, 3, NULL)", "PRAGMA foreign_keys = ON", "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (2, 3, 3, 9)"]
+    OwnResult.judging(list) do
+      OwnResult.again(list, 4, 4, by: OwnResult::Judge::C).should eq("")
+      refuses = OwnResult.again(list, 4, 4, by: OwnResult::Judge::Engine) == OwnResult::REFUSED
+      OwnResult.wrong_refusals(list).map(&.cause).should eq(refuses ? [OwnResult::WRITES_AN_ORPHAN] : [] of String)
+      OwnResult.intended_differences(list).should eq(refuses ? {4_u32 => OwnResult::WRITES_AN_ORPHAN} : {} of UInt32 => String)
+    end
+    ReplaceGate.answer(list).list_of_names.should be_empty
   end
 
   # The other side: C stores the new row without its parent in this statement (a
@@ -276,7 +290,7 @@ describe OwnResult do
             "CREATE TRIGGER r0 AFTER DELETE ON c WHEN (SELECT count(*) FROM log) < 12 BEGIN INSERT INTO log VALUES ('r0'); INSERT OR REPLACE INTO t(id, a, b, d) VALUES (6, old.x, 4, 3); END", "UPDATE OR REPLACE t SET id = 2, a = 4 WHERE id = 6"]
     OwnResult.again(list, 7, 7, by: OwnResult::Judge::C).should eq(OwnResult::REFUSED)
     accepted = OwnResult.again(list, 7, 7, by: OwnResult::Judge::Engine).empty?
-    OwnResult.intended_differences(list).should eq(accepted ? {7 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
+    OwnResult.intended_differences(list).should eq(accepted ? {7_u32 => OwnResult::KEY_IT_HAS_NOW} : {} of UInt32 => String)
   end
 
   # An engine that forgets the children which followed the trigger's key.
@@ -431,22 +445,26 @@ describe OwnResult do
     OwnResult.again(default[0..1] + ["INSERT INTO t VALUES (2, 2, 2)"], 2, 2, by: OwnResult::Judge::Release).should eq("")
   end
 
-  it "knows a listed fault by its set, its seed and its text" do
-    list = KnownFaults.parse("# comment\n\n#497 rebuild 12: pinned [] error: C\n#376 rebuild 13: rows of c\n")
+  it "knows a listed fault by its set, its seed, its text and its statement" do
+    list = KnownFaults.parse("# comment\n\n#497 rebuild 12: pinned [] error: C => DROP TABLE t\n#376 rebuild 13: rows of c => UPDATE t SET a = 1\n")
     list.map(&.issue).should eq(["#497", "#376"])
-    KnownFaults.issue_of(list, "rebuild", "seed 12: pinned [] error: C \"x\"").should eq("#497")
-    KnownFaults.issue_of(list, "rebuild", "seed 12: another text").should be_nil
+    list.map(&.statement).should eq(["DROP TABLE t", "UPDATE t SET a = 1"])
+    fault = "seed 12: pinned [] error: C \"x\"\n  at: DROP TABLE t"
+    KnownFaults.issue_of(list, "rebuild", fault).should eq("#497")
+    KnownFaults.issue_of(list, "rebuild", "seed 12: another text\n  at: DROP TABLE t").should be_nil
+    KnownFaults.issue_of(list, "rebuild", fault.sub("DROP TABLE t", "DROP TABLE c")).should be_nil
+    KnownFaults.issue_of(list, "rebuild", fault + "x").should be_nil
+    KnownFaults.issue_of(list, "rebuild", "seed 12: pinned [] error: C").should be_nil
+    KnownFaults.issue_of(list, "rebuild", fault.sub("seed 12", "seed 121")).should be_nil
+    KnownFaults.issue_of(list, "orphans", fault).should be_nil
     # A listed fault that is gone, among the seeds that ran.
-    here = ["seed 12: pinned [] error: C \"x\""]
-    KnownFaults.fixed(list, "rebuild", 12_u64...14_u64, here).map(&.seed).should eq([13])
-    KnownFaults.fixed(list, "rebuild", 12_u64...13_u64, here).should be_empty
+    KnownFaults.fixed(list, "rebuild", 12_u64...14_u64, [fault]).map(&.seed).should eq([13])
+    KnownFaults.fixed(list, "rebuild", 12_u64...13_u64, [fault]).should be_empty
     KnownFaults.fixed(list, "rebuild", 12_u64...13_u64, [] of String).map(&.seed).should eq([12])
-    KnownFaults.fixed(list, "orphans", 12_u64...14_u64, here).should be_empty
-    KnownFaults.issue_of(list, "rebuild", "seed 121: pinned [] error: C \"x\"").should be_nil
-    KnownFaults.issue_of(list, "orphans", "seed 12: pinned [] error: C \"x\"").should be_nil
-    KnownFaults.issue_of(list, "rebuild", "seed 13: rows of c").should eq("#376")
+    KnownFaults.fixed(list, "orphans", 12_u64...14_u64, [fault]).should be_empty
     KnownFaults.parse("").should be_empty
     expect_raises(ArgumentError, "line 1") { KnownFaults.parse("rebuild 12") }
+    expect_raises(ArgumentError, "line 1") { KnownFaults.parse("#497 rebuild 12: no statement") }
   end
 
   it "reads its own list, with no line twice" do
@@ -484,10 +502,10 @@ describe OwnResult do
   it "makes every script of KeyForms once, and refuses a number past the last" do
     KeyForms.form(0).should eq(KeyForms::DIMENSIONS.map(&.first))
     KeyForms.form(KeyForms::SIZE - 1).should eq(KeyForms::DIMENSIONS.map(&.last))
-    Array.new(5000) { |number| KeyForms.form(number) }.uniq!.size.should eq(5000)
+    Array.new(5000) { |number| KeyForms.form(number.to_u64) }.uniq!.size.should eq(5000)
     expect_raises(ArgumentError) { KeyForms.form(KeyForms::SIZE) }
     # Each script must reach its last statement: the rows go in without an error.
-    (0...KeyForms::SIZE).step(997) do |number|
+    (0_u64...KeyForms::SIZE).step(997) do |number|
       ReplaceDifferential.with_pair do |pair|
         KeyForms.statements(number)[0..-2].each { |sql| pair.c_connection.query(sql).error.should be_nil }
       end
@@ -523,14 +541,14 @@ describe OwnResult do
   it "names the differences the engine makes on purpose by their form" do
     by_type = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE UNIQUE, d TEXT REFERENCES t(a))", "INSERT INTO t VALUES (1, 'A', 'a')"]
     accepted = OwnResult.again(by_type, 2, 2, by: OwnResult::Judge::Engine).empty?
-    OwnResult.intended_differences(by_type).should eq(accepted ? {2 => OwnResult::OWN_PARENT_BY_TYPE} : {} of Int32 => String)
+    OwnResult.intended_differences(by_type).should eq(accepted ? {2_u32 => OwnResult::OWN_PARENT_BY_TYPE} : {} of UInt32 => String)
     moved = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d)", "CREATE TABLE c(x REFERENCES t(a) ON UPDATE CASCADE)", "INSERT INTO t VALUES (1, 10, NULL)", "INSERT INTO c VALUES (10)",
              "CREATE TRIGGER r0 BEFORE UPDATE ON t WHEN old.a = 10 BEGIN UPDATE t SET a = 11; END", "PRAGMA foreign_keys = ON", "UPDATE t SET a = 20"]
     follows = OwnResult.again(moved, 6, 6, by: OwnResult::Judge::Engine).empty?
-    OwnResult.intended_differences(moved).should eq(follows ? {6 => OwnResult::KEY_IT_HAS_NOW} : {} of Int32 => String)
+    OwnResult.intended_differences(moved).should eq(follows ? {6_u32 => OwnResult::KEY_IT_HAS_NOW} : {} of UInt32 => String)
     taken = [moved[0], "CREATE TABLE c(x REFERENCES t(a))", moved[2], "INSERT INTO c VALUES (11)"] + moved[4..]
     refuses = OwnResult.again(taken, 6, 6, by: OwnResult::Judge::Engine) == OwnResult::REFUSED
-    OwnResult.intended_differences(taken).should eq(refuses ? {6 => OwnResult::PARENT_TAKEN_BACK} : {} of Int32 => String)
+    OwnResult.intended_differences(taken).should eq(refuses ? {6_u32 => OwnResult::PARENT_TAKEN_BACK} : {} of UInt32 => String)
     # Neither a plain missing parent nor a trigger on another column has a name.
     OwnResult.intended_differences(by_type[0..1] + ["INSERT INTO t VALUES (1, 'A', 'b')"]).should be_empty
     OwnResult.key_changes_type?(["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, d TEXT REFERENCES t(a))"]).should be_false
