@@ -277,6 +277,10 @@ module Grant::SQLiteEngine::Query
       return unless query = @running_query
       return if file.same?(@temp_database) || file.pager.in_write_transaction?
       return if file.same?(@database) ? !query.main_read.skipped? : (query.locks?(file) || !attached?(file))
+      # A trigger that is compiled as it fires names a table its own file lacks.
+      if own_file = @trigger_scope.try(&.own_file)
+        raise SQLError.new("no such table: #{schema_name_of(own_file)}.#{info.name}") unless own_file.same?(file)
+      end
       raise Error.new("internal error: table #{info.name} read in a file its statement has not locked. #{Pager::REPORT_FAULT}")
     end
 

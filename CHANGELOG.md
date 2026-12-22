@@ -38,8 +38,9 @@
     table of the same name, check what those triggers stored.
   - A trigger that names a table its own file lacks is refused by C. Grant still
     runs it when the statement itself fires it. When an upsert's UPDATE, a
-    REPLACE or a foreign key action fires it, the statement now fails and changes
-    nothing. Make it a TEMP trigger, which may name tables of every file.
+    REPLACE or a foreign key action fires it, the statement now fails with C's
+    `no such table: file.name` and changes nothing. Name a table of the trigger's
+    own file, or make it a TEMP trigger with the file written out (`file.name`).
 - #513: A COMMIT over several files stores all of them or none when one cannot be
   written because of a full disk, an I/O error or a reader that does not finish.
   Before, the main file could be stored without the attached one. With two or

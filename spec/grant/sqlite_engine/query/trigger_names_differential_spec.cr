@@ -103,7 +103,7 @@ describe "SQLite engine: the file of a table name without a schema in a trigger"
 
   # C refuses the statement: "no such table: aux.only". 0.32.2 ran it, and it
   # still runs where the trigger fires at once. Fired late, the file is not
-  # locked: the statement fails and changes nothing.
+  # locked: the statement fails with C's message and changes nothing.
   FIRINGS.each do |firing, (event, table, list_of_lines)|
     it "#{firing == "an INSERT" ? "reads" : "refuses"} a table that only main has in a trigger of the attached file fired by #{firing}" do
       directory = File.tempname("trigger_names")
@@ -116,7 +116,7 @@ describe "SQLite engine: the file of a table name without a schema in a trigger"
           fired.should eq("101  []")
           seen.should eq(%(101  ["4"]))
         else
-          fired.should start_with("1 internal error: table only read in a file its statement has not locked")
+          fired.should eq("1 no such table: aux.only []")
           seen.should eq("101  []")
         end
       ensure
@@ -140,7 +140,7 @@ private EMPTY_LISTS = {
   "INSERT, RETURNING"    => ["INSERT INTO WRITTEN.t(a, c) VALUES (9, 'x') RETURNING (SELECT a FROM READ.t) NOT IN ()"],
   "INSERT, an upsert"    => ["INSERT INTO WRITTEN.t(a, c) VALUES (1, 'x') ON CONFLICT(a) DO UPDATE SET c = (SELECT a FROM READ.t) IN () WHERE (SELECT a FROM READ.t) NOT IN ()"],
   "INSERT, a CHECK"      => ["CREATE TABLE WRITTEN.k(a CHECK ((SELECT a FROM READ.t) NOT IN ()))", "INSERT INTO WRITTEN.k VALUES (1)", "SELECT * FROM WRITTEN.k"],
-  "INSTEAD OF"           => ["CREATE TEMP VIEW v AS SELECT a FROM WRITTEN.t", "CREATE TEMP TRIGGER v_d INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = OLD.a; END", "DELETE FROM v WHERE (SELECT a FROM READ.t) IN ()"],
+  "INSTEAD OF"           => ["CREATE VIEW main.v AS SELECT a FROM main.t", "CREATE TRIGGER main.v_d INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = OLD.a; END", "DELETE FROM v WHERE (SELECT a FROM READ.t) IN ()"],
   "just past, IN (NULL)" => ["DELETE FROM WRITTEN.t WHERE (SELECT a FROM READ.t) IN (NULL)"],
   "just past, IN (1)"    => ["DELETE FROM WRITTEN.t WHERE (SELECT a FROM READ.t) IN (1)"],
 }
