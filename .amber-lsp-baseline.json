@@ -573,7 +573,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/drivers/sqlite3/grant_engine.cr": {
-      "library/unchecked-cast": 4
+      "library/unchecked-cast": 3
     },
     "src/grant/drivers/sqlite3/sqlite3/connection.cr": {
       "library/swallowed-rescue": 2

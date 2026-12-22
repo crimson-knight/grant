@@ -594,6 +594,9 @@ module Grant::SQLiteEngine
       @read_lock_yielded = true
     end
 
+    # The reads open: one for each `#acquire_read_lock` not given back.
+    getter read_depth : Int32
+
     # Whether a read is open, such as a statement between two rows.
     # collar: none, only Session#detach calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def reading? : Bool
@@ -924,21 +927,33 @@ module Grant::SQLiteEngine
     # synchronous=OFF leaves the syncs out, and fullfsync makes each one a
     # `SyncMode::Full` sync. In WAL mode it appends the changed pages to
     # the WAL instead.
+    #
+    # A transaction on several files takes the three steps for all of them
+    # one after the other, as vdbeCommit does.
     def commit : Nil
+      lock_for_commit
+      write_for_commit
+      finish_commit
+    end
+
+    # sqlite3PagerExclusiveLock: the lock that a commit needs, which raises
+    # `Busy` while another connection reads. Nothing is written yet, so the
+    # commit can be tried again unchanged. In WAL mode readers stop nothing.
+    # collar: none, only Session and #commit call it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
+    def lock_for_commit : Nil
       file = writer_file
       raise Error.new("no write transaction is open") unless @in_write_transaction
-      if @dirty.empty? && @spilled.empty?
-        end_journal
-        finish_transaction(file)
-        return
-      end
-      if log = @wal_log
-        commit_to_log(log, file)
-        return
-      end
-      # The EXCLUSIVE lock first, so a commit refused while another
-      # connection reads can be tried again unchanged.
-      raise Busy.new unless file.lock(LockLevel::Exclusive)
+      raise Busy.new unless @wal_log || file.lock(LockLevel::Exclusive)
+    end
+
+    # sqlite3PagerCommitPhaseOne with a rollback journal: the journal and the
+    # changed pages are written and synced. Until the journal ends the
+    # transaction can still roll back, here or after a crash. A WAL commits
+    # with its last frame, so in WAL mode `#finish_commit` writes them all.
+    # collar: none, only Session and #commit call it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
+    def write_for_commit : Nil
+      file = writer_file
+      return if @wal_log || (@dirty.empty? && @spilled.empty?)
       page_one = page_for_write(1_u32)
       counter = get_u32(page_one, CHANGE_COUNTER_OFFSET) &+ 1
       put_u32(page_one, CHANGE_COUNTER_OFFSET, counter)
@@ -980,13 +995,29 @@ module Grant::SQLiteEngine
       write_page_runs(file, list_of_pages)
       extend_to_page_count(file)
       file.sync(sync_mode) unless @synchronous.off?
-      end_journal
       list_of_pages.clear
+    end
+
+    # sqlite3PagerCommitPhaseTwo: the step that makes the transaction
+    # permanent. The journal goes, or the WAL gets the changed pages.
+    # collar: none, only Session and #commit call it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
+    def finish_commit : Nil
+      file = writer_file
+      if @dirty.empty? && @spilled.empty?
+        end_journal
+        finish_transaction(file)
+        return
+      end
+      if log = @wal_log
+        commit_to_log(log, file)
+        return
+      end
+      end_journal
       # The changed pages stay in the clean cache; a page a spill took
       # stays only where a read cached it, as when the spill wrote it, so
       # the next transaction fetches (and spills) where C's does.
       @dirty.each { |page_number, buffer| @cache[page_number] = buffer }
-      @header = DatabaseHeader.parse(page_one)
+      @header = DatabaseHeader.parse(read_page(1_u32))
       finish_transaction(file)
     end
 
@@ -1027,8 +1058,37 @@ module Grant::SQLiteEngine
       file.write_at(size - @page_size, Bytes.new(@page_size))
     end
 
-    # Ends the open write transaction without writing anything.
+    # Ends the open write transaction without writing anything, or when a
+    # COMMIT failed partway puts back what it wrote. When that fails too, the
+    # journal stays for the next connection that reads the file, this one
+    # included, to roll back (pager_error).
+    # collar: none, the session calls it; commit_failure_differential_spec.cr and commit_fault_spec.cr cover it through SQL
     def rollback : Nil
+      undo_transaction
+    rescue error : IO::Error
+      raise error unless @in_write_transaction && @wal_log.nil?
+      leave_to_hot_journal
+    end
+
+    # collar: none, only #rollback calls it; commit_fault_spec.cr covers it through SQL
+    private def leave_to_hot_journal : Nil
+      journal = @journal_writer.journal
+      @journal_writer.finish
+      begin
+        journal.try(&.close)
+      rescue IO::Error
+      end
+      @generation += 1
+      @cache.clear
+      @page_size = 0
+      @usable_size = 0
+      @page_count = 0_u32
+      @header = nil
+      finish_transaction(writer_file)
+    end
+
+    # collar: none, only #rollback calls it; commit_fault_spec.cr covers it through SQL
+    private def undo_transaction : Nil
       file = writer_file
       return unless @in_write_transaction
       # Page 1 as the transaction left it, changed or taken by a spill.

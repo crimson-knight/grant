@@ -8,6 +8,13 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @table.database) do |coding|
+        coding.insert(@table, @statement, @override, @list_of_source_positions, StatementJournal.several_rows?(@statement))
+      end
+    end
+
     # Which columns the statement gives a value, for the row being built.
     @assigned = [] of Bool
     @table : WriteTable
@@ -138,7 +145,7 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
-      @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, returning: !@returning.nil?) do |run|
         # A single-row INSERT (no SELECT, one VALUES row, no RETURNING
         # trigger, no REPLACE that deletes rows) raises an immediate foreign
         # key at once (fkLookupParent's !isMultiWrite case).

@@ -16,8 +16,7 @@ module Grant::SQLiteEngine::Query
     @parameters : Array(Value)
 
     # False for a statement that only moves the transaction state (BEGIN
-    # DEFERRED, COMMIT, ROLLBACK of the whole transaction, SAVEPOINT,
-    # RELEASE): like C's OP_AutoCommit and OP_Savepoint, it reads no page,
+    # DEFERRED, COMMIT, ROLLBACK [TO], SAVEPOINT, RELEASE): like C's OP_AutoCommit and OP_Savepoint, it reads no page,
     # so running it takes no read lock of its own. False too for a PRAGMA
     # that reads no page (`PragmaFileAccess`).
     getter? reads_database = true
@@ -94,10 +93,10 @@ module Grant::SQLiteEngine::Query
       @parameters = Array(Value).new(@parameter_count, nil)
     end
 
+    # collar: none, only #initialize calls it; write_locks_differential_spec.cr covers it through SQL
     def self.transaction_control?(statement : SQL::Statement) : Bool
       return !(statement.mode.immediate? || statement.mode.exclusive?) if statement.is_a?(SQL::Begin)
-      return statement.savepoint.nil? if statement.is_a?(SQL::Rollback)
-      statement.is_a?(SQL::Commit) || statement.is_a?(SQL::Savepoint) || statement.is_a?(SQL::Release)
+      statement.is_a?(SQL::Commit) || statement.is_a?(SQL::Rollback) || statement.is_a?(SQL::Savepoint) || statement.is_a?(SQL::Release)
     end
 
     def self.statement_kind(statement : SQL::Statement) : String

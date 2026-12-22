@@ -18,6 +18,14 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      choose_target(@statement)
+      # The TEMP schema holds triggers on every other database's tables,
+      # which a RENAME or a DROP changes.
+      @session.in_schema_order([@target, @session.temp_database].compact)
+    end
+
     def initialize(@session : Session, @statement : SQL::Statement, @text : String)
       statement = @statement
       case statement
@@ -56,12 +64,13 @@ module Grant::SQLiteEngine::Query
 
     # The database the statement changes: the one it names; for CREATE
     # TABLE, temp when it says TEMP; for CREATE INDEX the database of its
-    # table; for DROP the first database holding the object, temp first.
+    # table; for DROP the first database holding the object, temp first;
+    # nil when none has it. A view goes to main.
     @target : Database? = nil
 
     private def choose_target(statement : SQL::Statement) : Nil
       schema = case statement
-               when SQL::CreateTable, SQL::CreateIndex, SQL::Drop then statement.schema.try(&.value)
+               when SQL::CreateTable, SQL::CreateIndex, SQL::Drop, SQL::AlterTable then statement.schema.try(&.value)
                end
       if schema
         @target = @session.database_named(schema)
@@ -72,10 +81,15 @@ module Grant::SQLiteEngine::Query
         @target = statement.temporary ? @session.temp_database! : @session.database
       when SQL::CreateIndex
         @target = @session.table(statement.table.value).try(&.database)
+      when SQL::CreateView    then @target = @session.database
+      when SQL::CreateTrigger then @target = trigger_database(statement)
+      when SQL::AlterTable    then @target = @session.table(statement.table.value).try(&.database)
       when SQL::Drop
         name = statement.name.value
         @target = @session.list_of_databases.find do |candidate|
-          candidate.page_count > 0 && candidate.schema.list_of_entries.any? { |entry| entry.object_name.compare(name, case_insensitive: true) == 0 }
+          candidate.page_count > 0 && candidate.schema.list_of_entries.any? do |entry|
+            entry.object_name.compare(name, case_insensitive: true) == 0 && (entry.object_type == "trigger") == statement.kind.trigger?
+          end
         end
       end
     end
@@ -104,7 +118,7 @@ module Grant::SQLiteEngine::Query
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
-      @session.run_write(list_of_parameters, counts_changes: counts) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
         when SQL::CreateTable   then create_table(statement, run)
@@ -120,6 +134,8 @@ module Grant::SQLiteEngine::Query
         raise ConstraintError.new(error.message || "constraint failed")
       end
       @session.reset_schema
+      # C's schema changes in memory with the file (OP_ParseSchema).
+      @session.load_schemas
       [] of Array(Value)
     end
 

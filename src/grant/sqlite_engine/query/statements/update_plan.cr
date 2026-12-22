@@ -147,6 +147,11 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @table.database) { |coding| coding.update(@table, @statement, @override, @assignments.list_of_positions) }
+    end
+
     @table : WriteTable
     @assignments : AssignmentList
     @targets : TargetRows
@@ -211,7 +216,7 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
-      @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = update_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
@@ -320,6 +325,11 @@ module Grant::SQLiteEngine::Query
       true
     end
 
+    # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    def list_of_files_written : Array(Database)
+      files_written_with(@session, @table.database) { |coding| coding.delete(@table, @statement) }
+    end
+
     @table : WriteTable
     @targets : TargetRows
     @returning : RowProgram?
@@ -353,7 +363,7 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
-      @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = delete_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs

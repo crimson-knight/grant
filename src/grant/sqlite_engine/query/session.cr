@@ -77,14 +77,10 @@ module Grant::SQLiteEngine::Query
     # C's limit on attached databases (SQLITE_MAX_ATTACHED).
     MAX_ATTACHED = 10
 
-    # The temp database, created on first use. Inside an open write
-    # transaction it joins that transaction, so ROLLBACK undoes its
-    # changes with the main file's.
+    # The temp database, created on first use, in main's text encoding.
     # collar: none, the compilers call it; utf16_order_differential_spec.cr covers it through CREATE TEMP TABLE
     def temp_database! : Database
-      database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:", text_encoding: @database.text_encoding))
-      join_secondary_writes if @database.pager.in_write_transaction?
-      database
+      @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:", text_encoding: @database.text_encoding)).tap(&.written_by_session = true)
     end
 
     # The database a schema name means: "main", "temp", an attached name,
@@ -130,19 +126,32 @@ module Grant::SQLiteEngine::Query
                      raise SQLError.new("unable to open database: #{file}")
                    end
                  end
-      # One encoding orders the text of the whole connection. A new file
-      # takes main's.
-      if database.text_encoding != @database.text_encoding
-        database.close
-        raise SQLError.new("attached databases must use the same text encoding as main database")
-      end
+      database.written_by_session = true
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
-      join_one_write(database) if @database.pager.in_write_transaction?
+      read_schema_to_attach(database)
       @list_of_attached << {name, database}
       @attach_count &+= 1
       reset_schema
+    end
+
+    # ATTACH reads the schema (attachFunc calls sqlite3Init), so statements
+    # that do not use the file run while another connection has it locked. A
+    # file locked now is waited for on the busy handler and then not attached.
+    # One encoding orders the text of the whole connection, so a file with
+    # another one than main's is not attached either. A new file takes main's.
+    # collar: none, only #attach calls it; write_locks_differential_spec.cr and utf16_order_differential_spec.cr cover it through SQL
+    private def read_schema_to_attach(database : Database) : Nil
+      wait_while_busy(handler: @database.pager.busy_handler) { database.pager.with_read_lock { database.schema if database.page_count > 0 } }
+      if database.text_encoding != @database.text_encoding
+        raise SQLError.new("attached databases must use the same text encoding as main database")
+      end
+    rescue error : SQLError
+      database.close
+      raise error
+    rescue Error | IO::Error
+      # The first statement that uses the file reports what is wrong with it.
     end
 
     # DETACH: closes the database attached as *name* (detachFunc).
@@ -159,7 +168,7 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction? || database.pager.reading?
       @list_of_attached.delete_at(position)
       @attach_count &+= 1
-      forget_secondary_marks(database)
+      @lists_of_one_file.delete(database)
       database.close
       reset_schema
     end

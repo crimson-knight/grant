@@ -59,14 +59,31 @@ module Grant::SQLiteEngine
 
     # The schema, read from `sqlite_schema` on first use (under the read
     # lock, so in WAL mode it comes from the current snapshot).
+    # collar: none, every statement reads through it; write_locks_differential_spec.cr covers it through SQL
     def schema : Schema
       @pager.with_read_lock do
         current = @schema
         next current if current && @schema_generation == @pager.generation
         @schema_generation = @pager.generation
         @table_layouts.clear
-        @schema = read_schema
+        @schema = @last_schema = read_schema
       end
+    rescue error : Busy
+      # The file is locked: the schema read last stands, as C's does until a
+      # statement checks the schema cookie.
+      schema = @last_schema
+      raise error unless schema && holds_schema?
+      schema
+    end
+
+    # The schema as it was read last, kept when `#forget_layouts` lets go of
+    # what a rollback may have changed; nil once this connection changed it.
+    @last_schema : Schema? = nil
+
+    # Whether the schema was read from the snapshot the pager has now.
+    # collar: none, only #schema and the session call it; write_locks_differential_spec.cr covers it through SQL
+    protected def holds_schema? : Bool
+      !@last_schema.nil? && @schema_generation == @pager.generation
     end
 
     # Yields every row of *table_name*.

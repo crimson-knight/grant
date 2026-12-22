@@ -190,12 +190,10 @@ describe "SQLite engine: a statement on an attached file after another connectio
       anew = ["DETACH aux", "ATTACH 'o.db' AS aux"]
       after = ["SELECT * FROM aux.sqlite_stat1", "SELECT * FROM main.sqlite_stat1"]
       matches_c "#{mode}, statistics in each file: #{sql}", setup + analyzed + anew + [sql, grown, sql] + after
-      # A write here locks files it does not change (#506), a file must be free
-      # to look a foreign key up, VACUUM has nothing to do here and is not
-      # refused, and C locks a file for writing just to list what to analyze.
-      next if sql.starts_with?(/UPDATE main|INSERT|ANALYZE main|VACUUM|PRAGMA optimize\((-1|0x10003)/)
+      # VACUUM has nothing to do here and is not refused, and C locks a file
+      # for writing just to list what to analyze.
+      next if sql.starts_with?(/VACUUM|PRAGMA optimize\((-1|0x10003)/)
       matches_c "#{mode}, statistics in each file, in a transaction: #{sql}", setup + analyzed + anew + ["BEGIN", sql, grown, sql, "COMMIT"] + after
-      next if sql.includes?("foreign_key_check")
       matches_c "#{mode}, statistics in each file, another connection has it locked: #{sql}", setup + analyzed + ["SELECT * FROM aux.t WHERE a = 1", "hold: BEGIN EXCLUSIVE", sql, "free", sql] + after
     end
     broken = ["CREATE TABLE aux.child(a REFERENCES t(a))", "INSERT INTO aux.child VALUES (77)", "CREATE UNIQUE INDEX aux.k ON t(a)", "INSERT INTO main.z VALUES ('child')", "DETACH aux", "ATTACH 'o.db' AS aux"]

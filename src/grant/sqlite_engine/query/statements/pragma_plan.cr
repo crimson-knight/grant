@@ -134,7 +134,7 @@ module Grant::SQLiteEngine::Query
         offset = name == "user_version" ? USER_VERSION_OFFSET : APPLICATION_ID_OFFSET
         if value
           number = (PragmaPlan.integer(value) || 0_i64).to_i32!
-          @session.run_write(list_of_parameters, counts_changes: false) do
+          @session.run_write(@session.only_main, list_of_parameters, counts_changes: false) do
             @session.database.write_header_field(offset, number.to_u32!)
           end
           return [] of Array(Value)
