@@ -245,13 +245,18 @@ module Grant::SQLiteEngine::SQL
     # `DEFAULT literal`, `DEFAULT +|- literal`, `DEFAULT (expression)` or
     # `DEFAULT identifier` (parse.y ccons), checked as build.c's
     # sqlite3AddDefaultValue does.
+    # collar: none, only the column parser calls it; late_programs_differential_spec.cr covers the change through SQL
     private def parse_default(table : TableUnderConstruction, column : Int32) : ColumnConstraint
       expect(TokenKind::Default)
       form = DefaultForm::Literal
+      start = peek.start
+      finish = nil.as(Int32?)
       value = case kind
               when .left_paren?
                 advance
+                start = peek.start
                 expression = parse_expression
+                finish = peek.start
                 expect(TokenKind::RightParen)
                 form = DefaultForm::Parenthesized
                 expression
@@ -275,7 +280,9 @@ module Grant::SQLiteEngine::SQL
         action_error("cannot use DEFAULT on a generated column")
       end
       table.defaulted_columns << column
-      DefaultConstraint.new(value, form)
+      default = DefaultConstraint.new(value, form)
+      default.source_text = @tokenizer.span(start, finish || peek.start)
+      default
     end
 
     private def default_term_start? : Bool

@@ -146,6 +146,7 @@ module Grant::SQLiteEngine::Query
       @rows = compiled
     end
 
+    # collar: none, only the constructor calls it; late_programs_differential_spec.cr covers the change through SQL
     private def compile_update(view : ViewInfo, statement : SQL::Update) : Nil
       raise UnsupportedSQL.new("RETURNING on a view") if statement.returning
       raise UnsupportedSQL.new("UPDATE ... FROM on a view") if statement.from
@@ -206,6 +207,7 @@ module Grant::SQLiteEngine::Query
       run.code_view_write_order(@list_of_triggers, @target, @event, @list_of_changed_names, @override)
     end
 
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers the change through SQL
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil
       width = @target.list_of_column_names.size
       each_row(list_of_parameters) do |values|

@@ -115,7 +115,6 @@ module Grant::SQLiteEngine::Query
     # has a message of its own, and the last one is reported.
     # collar: none, only the constructor calls it; late_programs_differential_spec.cr covers it through SQL
     private def prepare_defaults : Nil
-      return if TableCopy.new(@session, @table, @statement, @override).only_copies?
       message = nil.as(String?)
       @table.list_of_columns.each do |column|
         next if column.generated? || column.position == @table.rowid_alias
@@ -128,7 +127,8 @@ module Grant::SQLiteEngine::Query
       rescue UnsupportedSQL
         # Refused when a row needs it.
       end
-      raise SQLError.new(message) if message
+      return if message.nil? || TableCopy.new(@session, @table, @statement, @override).only_copies?
+      raise SQLError.new(message)
     end
 
     # collar: none, only the constructor calls it; late_programs_differential_spec.cr covers it through SQL

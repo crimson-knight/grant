@@ -227,6 +227,28 @@ describe "SQLite engine: a DEFAULT is compiled when the write that needs it is p
       each_matches_c "copies with an index on #{index} from one on #{other}", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns}", "CREATE INDEX i ON #{index}", "CREATE INDEX j ON s#{other.lchop("t")}"] + rows, {copy}
     end
   end
+  # What the copy compares by meaning, and what it compares as written.
+  checked = ->(check : String) { columns.sub("c)", "c CHECK (#{check}))") }
+  {
+    {"c > 0", "C > 0"}, {"c > 0", "\"c\" > 0"}, {"c > 0", "(c) > 0"}, {"c > 0", "c >= 0"}, {"c = 1", "c == 1"}, {"c <> 0", "c != 0"}, {"abs(c) > 0", "ABS(c) > 0"}, {"c IS NOT NULL", "c NOTNULL"}, {"c > 'x'", "c > 'X'"},
+    {"c > 0", "0 < c"}, {"c > 0 AND c > 0", "c > 0"}, {"c > 0", "a > 0"}, {"c IS DISTINCT FROM 0", "c IS NOT 0"},
+  }.each do |own, other|
+    each_matches_c "compares CHECK (#{own}) and CHECK (#{other}) as C does", ["CREATE TABLE t#{checked.call(own)}", "CREATE TABLE s#{checked.call(other)}"] + rows, {copy}
+  end
+  each_matches_c "compares the columns of a CHECK by position", ["CREATE TABLE t#{checked.call("t.c > 0")}", "CREATE TABLE s#{columns.sub("c)", "d CHECK (s.d > 0))")}"] + rows, {copy}
+  {"app( 1 )", " app(1) ", "APP(1)", "(app(1))"}.each do |default|
+    each_matches_c "compares DEFAULT (app(1)) and DEFAULT (#{default}) as C does", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns.sub("app(1)", default)}"] + rows, {copy}
+  end
+  {"DEFAULT 1", "DEFAULT (1)", "DEFAULT ( 1 )", "DEFAULT +1", "DEFAULT + 1", "DEFAULT x", "DEFAULT \"x\"", "DEFAULT (1 + 1)", "DEFAULT (1+1)"}.each_cons_pair do |own, other|
+    each_matches_c "compares #{own} and #{other} as C does", ["CREATE TABLE t#{columns.sub("c)", "c #{own})")}", "CREATE TABLE s#{columns.sub("c)", "c #{other})")}"] + rows, {copy}
+  end
+  schema_columns = "type, name, tbl_name, rootpage, sql"
+  {"sqlite_schema", "sqlite_master", "main.sqlite_schema", "SQLITE_Schema", "sqlite_temp_schema", "sqlite_schema WHERE 1"}.each do |schema_table|
+    {schema_columns, schema_columns.sub("name,", "name TEXT NOT NULL ON CONFLICT REPLACE DEFAULT (app(1)),"), schema_columns.sub("name,", "name DEFAULT (app(1)),")}.each do |saved|
+      each_matches_c "stores the rows of the schema table in (#{saved})", ["CREATE TABLE t(#{saved})", "CREATE TEMP TABLE r(a)"], {"INSERT INTO t SELECT * FROM #{schema_table}", "INSERT OR ROLLBACK INTO t SELECT * FROM #{schema_table}"}
+    end
+  end
+  matches_c "stores the rows of the schema table in a trigger", ["CREATE TABLE t(#{schema_columns})", "CREATE TABLE r(a)", "CREATE TRIGGER g AFTER INSERT ON r BEGIN INSERT INTO t SELECT * FROM sqlite_schema; END", "INSERT INTO r VALUES (1)", "SELECT * FROM t"]
   each_matches_c "copies no table with an INSERT trigger", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns}", "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END"] + rows, {copy}
   each_matches_c "copies a table with an UPDATE trigger", ["CREATE TABLE t#{columns}", "CREATE TABLE s#{columns}", "CREATE TRIGGER g AFTER UPDATE ON t BEGIN SELECT 1; END"] + rows, {copy}
   each_matches_c "copies no table with a foreign key while they are enforced", ["PRAGMA foreign_keys = 1", "CREATE TABLE t#{columns.sub("c)", "c REFERENCES s(a))")}", "CREATE TABLE s#{columns}"] + rows, {copy}

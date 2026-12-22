@@ -275,7 +275,7 @@ module Grant::SQLiteEngine::Query
             rule.not_null = ConflictAction.from(constraint.conflict)
           when SQL::DefaultConstraint
             rule.default_expression = WriteTable.default_expression_of(constraint)
-            rule.default_text = constraint.value.to_sql
+            rule.default_text = constraint.source_text
           when SQL::GeneratedConstraint
             rule.generated_expression = constraint.expression
             rule.generated_stored = constraint.storage.try(&.same?("STORED")) || false

@@ -272,7 +272,7 @@ module Grant::SQLiteEngine::Query
     # Refuses a name or function that the target of an ON CONFLICT clause or
     # its WHERE gets wrong, before the target is looked for.
     # collar: none, only InsertPlan calls it; late_programs_differential_spec.cr covers it through SQL
-    def self.check_targets(session : Session, table : WriteTable, upserts : Array(SQL::Upsert), target_name : String) : Nil
+    protected def self.check_targets(session : Session, table : WriteTable, upserts : Array(SQL::Upsert), target_name : String) : Nil
       upserts.each do |upsert|
         targets = upsert.target || next
         where = upsert.target_where
@@ -295,7 +295,7 @@ module Grant::SQLiteEngine::Query
     # the unique index *rule*, in any order. A WHERE counts only for a partial
     # index; a full one covers its rows too.
     # collar: none, only #compile calls it; late_programs_differential_spec.cr covers it through SQL
-    def self.matches?(rule : IndexRule, info : TableInfo, terms : Array(ConflictTerm), where : SQL::Expression?) : Bool
+    protected def self.matches?(rule : IndexRule, info : TableInfo, terms : Array(ConflictTerm), where : SQL::Expression?) : Bool
       return false unless rule.unique?
       layout = rule.layout
       return false unless layout.key_count == terms.size
@@ -313,7 +313,7 @@ module Grant::SQLiteEngine::Query
   # table, and the collation written after it.
   record ConflictTerm, column_name : String?, tokens : Array(String), collation : String? do
     # collar: none, only UpsertPlan.compile calls it; late_programs_differential_spec.cr covers it through SQL
-    def self.of(expression : SQL::Expression, table : WriteTable, target_name : String) : ConflictTerm
+    protected def self.of(expression : SQL::Expression, table : WriteTable, target_name : String) : ConflictTerm
       collation = nil.as(String?)
       while expression.is_a?(SQL::Collate)
         collation ||= expression.collation.value
@@ -330,7 +330,7 @@ module Grant::SQLiteEngine::Query
     # The tokens of *expression*, names without quotes, case and the table's
     # name before them, so that two spellings of one expression are equal.
     # collar: none, only this record calls it; late_programs_differential_spec.cr covers it through SQL
-    def self.tokens_of(expression : SQL::Expression, table_name : String) : Array(String)
+    protected def self.tokens_of(expression : SQL::Expression, table_name : String) : Array(String)
       tokens = SchemaAlteration.tokens(expression.to_sql)
       while tokens.size > 2 && wrapped?(tokens)
         tokens = tokens[1...-1]
@@ -360,14 +360,14 @@ module Grant::SQLiteEngine::Query
 
     # Whether it is the rowid, by any of its names, without a collation.
     # collar: none, only UpsertPlan.compile calls it; late_programs_differential_spec.cr covers it through SQL
-    def names_rowid?(info : TableInfo) : Bool
+    protected def names_rowid?(info : TableInfo) : Bool
       return false unless @collation.nil? && (name = @column_name) && !info.without_rowid?
       RowidName.rowid?(info, name) || (!info.rowid_alias.nil? && info.column_index(name) == info.rowid_alias)
     end
 
     # Whether it is a column with the collation a PRIMARY KEY gives it.
     # collar: none, only UpsertPlan.compile calls it; late_programs_differential_spec.cr covers it through SQL
-    def names_key_column?(table : WriteTable) : Bool
+    protected def names_key_column?(table : WriteTable) : Bool
       return false unless (name = @column_name) && (position = table.table_info.column_index(name))
       written = @collation
       return true if written.nil?
@@ -380,7 +380,7 @@ module Grant::SQLiteEngine::Query
     # Whether it is the index key at the table's *position*, or the key
     # *expression*, sorted by *collation*.
     # collar: none, only UpsertPlan.matches? calls it; late_programs_differential_spec.cr covers it through SQL
-    def names_key?(info : TableInfo, position : Int32, expression : SQL::Expression?, collation : Collation) : Bool
+    protected def names_key?(info : TableInfo, position : Int32, expression : SQL::Expression?, collation : Collation) : Bool
       if written = @collation
         return false unless Collation.named(written) == collation
       end

@@ -416,6 +416,12 @@ module Grant::SQLiteEngine::SQL
 
   define_node DefaultConstraint, ColumnConstraint, value : Expression, form : DefaultForm
 
+  class DefaultConstraint
+    # The value as written, without the parentheses around it, which C keeps
+    # as the column's DEFAULT: `x + 1` keeps its spaces.
+    property source_text : String? = nil
+  end
+
   define_node CollateConstraint, ColumnConstraint, collation : Name
 
   define_node ReferencesConstraint, ColumnConstraint, clause : ForeignKeyClause

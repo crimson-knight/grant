@@ -32,8 +32,12 @@ module Grant::SQLiteEngine::Query
       items = clause.from.try(&.items) || return
       return unless items.size == 1
       reference = items[0].source.as?(SQL::TableReference) || return
-      return if @session.view(reference.name.value)
-      @session.write_table(reference.name.value, reference.schema.try(&.value))
+      name, schema = reference.name.value, reference.schema.try(&.value)
+      return if @session.view(name)
+      # The schema table promises no value NOT NULL, which each column that
+      # needs its DEFAULT here is.
+      return if (Session::MASTER_NAMES + Session::TEMP_MASTER_NAMES).any?(&.compare(name, case_insensitive: true).zero?)
+      @session.write_table(name, schema)
     end
 
     # collar: none, only #only_copies? calls it; late_programs_differential_spec.cr covers it through SQL
@@ -59,7 +63,7 @@ module Grant::SQLiteEngine::Query
       @table.list_of_columns.zip(source.list_of_columns).each_with_index.all? do |(column, from), position|
         own.list_of_collations[position] == other.list_of_collations[position] &&
           column.generated_stored? == from.generated_stored? &&
-          same_text?(column.generated_expression, from.generated_expression) &&
+          same_meaning?(column.generated_expression, from.generated_expression, source) &&
           (column.not_null.nil? || !from.not_null.nil?) &&
           (position == 0 || column.default_text == from.default_text)
       end
@@ -72,20 +76,46 @@ module Grant::SQLiteEngine::Query
         source.list_of_indexes.any? do |from|
           !from.unique? && index.layout.list_of_key_positions == from.layout.list_of_key_positions &&
             index.layout.comparator.list_of_key_columns == from.layout.comparator.list_of_key_columns &&
-            same_text?(index.where, from.where) &&
-            index.list_of_key_expressions.map(&.to_sql) == from.list_of_key_expressions.map(&.to_sql)
+            same_meaning?(index.where, from.where, source) &&
+            index.list_of_key_expressions.map { |key| meaning(key, @table) } == from.list_of_key_expressions.map { |key| meaning(key, source) }
         end
       end
     end
 
     # collar: none, only #only_copies? calls it; late_programs_differential_spec.cr covers it through SQL
     private def checks_match?(source : WriteTable) : Bool
-      @table.list_of_checks.empty? || @table.list_of_checks.map(&.expression.to_sql) == source.list_of_checks.map(&.expression.to_sql)
+      @table.list_of_checks.empty? ||
+        @table.list_of_checks.map { |check| meaning(check.expression, @table) } == source.list_of_checks.map { |check| meaning(check.expression, source) }
     end
 
     # collar: none, only this struct calls it; late_programs_differential_spec.cr covers it through SQL
-    private def same_text?(one : SQL::Expression?, other : SQL::Expression?) : Bool
-      one.try(&.to_sql) == other.try(&.to_sql)
+    private def same_meaning?(one : SQL::Expression?, other : SQL::Expression?, source : WriteTable) : Bool
+      return one.nil? && other.nil? if one.nil? || other.nil?
+      meaning(one, @table) == meaning(other, source)
     end
+
+    # The tokens of *expression* that sqlite3ExprCompare tells apart: a column
+    # of *table* by its position, a function without its case, and one
+    # spelling for operators that have several. Literals count as written.
+    # collar: none, only this struct calls it; late_programs_differential_spec.cr covers it through SQL
+    private def meaning(expression : SQL::Expression, table : WriteTable) : String
+      tokens = ConflictTerm.tokens_of(expression, table.name)
+      text = tokens.map_with_index do |token, index|
+        position = table.table_info.column_index(token) unless tokens[index + 1]? == "("
+        case
+        when position      then "##{position}"
+        when token == "==" then "="
+        when token == "<>" then "!="
+        else                    token
+        end
+      end.join('\0')
+      SPELLINGS.reduce(text) { |changed, (spelling, common)| changed.gsub(spelling, common) }
+    end
+
+    # Spellings of one operator, a NUL between their words.
+    SPELLINGS = {
+      {"is\0not\0distinct\0from", "is"}, {"is\0distinct\0from", "is\0not"},
+      {"is\0not\0null", "notnull"}, {"not\0null", "notnull"}, {"is\0null", "isnull"},
+    }
   end
 end
