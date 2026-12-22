@@ -40,7 +40,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DEFAULT_COMMIT: ecdde715d21465a174b1a6fb566fc16063fa23e7
+  DEFAULT_COMMIT: 15acd2c7964a568fdbbc5cb868bbaa111c73db51
   CRYSTAL_VERSION: 1.21.0
 
 jobs:
