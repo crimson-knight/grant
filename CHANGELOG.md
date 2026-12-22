@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #384: `PRAGMA integrity_check` on Grant's SQLite engine now reports what C
+  SQLite 3.51.0 reports about rows and keys: two rows with one key in a
+  UNIQUE index, NULL in a NOT NULL column, a row its CHECK refuses, a value
+  of the wrong type, and a WITHOUT ROWID table out of key order.
+  `PRAGMA quick_check` reports the ones it does in C. Previously both
+  answered `ok` for such a file. A file an earlier version wrote can hold
+  such rows (#352), so `integrity_check` can now report a file it passed.
+
 - #270: Grant's SQLite engine now starts every connection with upstream C
   SQLite 3.51.0's defaults on every platform. Previously, new connections
   on macOS used Apple's libsqlite3 defaults. On macOS, `PRAGMA cache_size`
