@@ -157,7 +157,7 @@ module Grant::SQLiteEngine::Query
       when "encoding"
         [[PragmaPlan.encoding_name(@session.database.text_encoding)] of Value]
       when "integrity_check", "quick_check"
-        check = IntegrityCheck.new(@session, quick: name == "quick_check", schema: @statement.schema.try(&.value))
+        check = IntegrityCheck.new(@session, quick: name == "quick_check", schema: @statement.schema.try(&.value), argument: @statement.value)
         rows = check.rows
         @error_after_rows = check.error
         rows
@@ -356,20 +356,37 @@ module Grant::SQLiteEngine::Query
 
   # PRAGMA integrity_check and quick_check (*quick*): every table and index
   # b-tree is read, and each row is checked (`IntegrityRowCheck`). Without a
-  # *schema* every database of the connection is checked, as in C.
+  # *schema* every database of the connection is checked, as in C. The
+  # *argument*, as the statement writes it, is the most faults to report or
+  # the one table to check: C reads the token after a minus sign as the number,
+  # so -1 is 1, and a quoted number is a name.
   class IntegrityCheck
     # SQLITE_INTEGRITY_CHECK_ERROR_MAX: C stops at this many faults.
-    MAXIMUM_PROBLEMS = 100
+    MAXIMUM_PROBLEMS = 100_u32
+
+    # The most faults this check reports.
+    getter maximum_problems : UInt32 = MAXIMUM_PROBLEMS
+
+    # The table the argument names; nil checks every table.
+    @only_table : String? = nil
+    @only_database : Database? = nil
 
     # An error a row's CHECK or generated column raised; C reports it after
     # the faults found before it.
     getter error : SQLError? = nil
 
-    def initialize(@session : Session, @quick : Bool = false, @schema : String? = nil)
+    def initialize(@session : Session, @quick : Bool = false, @schema : String? = nil, argument : String? = nil)
+      return unless argument
+      if number = PragmaValue.int32(argument.lchop('-'))
+        @maximum_problems = number.to_u32 if number > 0
+      else
+        @only_table = PragmaPlan.unquote(argument)
+      end
     end
 
     def rows : Array(Array(Value))
       problems = [] of String
+      find_the_only_table
       list_of_checks = list_of_schemas.map { |schema| row_checks(schema, problems) }
       # C compiles the whole check before it reads a row.
       list_of_checks.each &.each(&.compile)
@@ -378,7 +395,33 @@ module Grant::SQLiteEngine::Query
         break if @error
       end
       return [["ok"] of Value] if problems.empty? && @error.nil?
-      problems.first(MAXIMUM_PROBLEMS).map { |problem| [problem] of Value }
+      problems.first(maximum_problems).map { |problem| [problem] of Value }
+    end
+
+    # sqlite3LocateTable: the argument names a table or a view, of the named
+    # database or of the first that has one. A view has no row to check.
+    private def find_the_only_table : Nil
+      return unless name = @only_table
+      list_of_databases = (schema = @schema) ? [@session.existing_database_named(schema)].compact : @session.list_of_databases
+      @only_database = list_of_databases.find do |database|
+        next false if database.page_count == 0
+        database.schema.list_of_entries.any? do |entry|
+          entry.object_type.in?("table", "view") && same_name?(entry.object_name, name)
+        end
+      end
+      return if @only_database || SCHEMA_TABLES.includes?(name.downcase)
+      raise SQLError.new("no such table: #{schema.try { |given| "#{given}." }}#{name}")
+    end
+
+    SCHEMA_TABLES = %w[sqlite_schema sqlite_master sqlite_temp_schema sqlite_temp_master]
+
+    private def checks_table?(database : Database, name : String) : Bool
+      return true unless only = @only_table
+      same_name?(name, only) && database.same?(@only_database)
+    end
+
+    private def same_name?(name : String, other : String) : Bool
+      name.compare(other, case_insensitive: true) == 0
     end
 
     # The databases to check, in C's order: main, temp, then the attached ones.
@@ -395,9 +438,9 @@ module Grant::SQLiteEngine::Query
       database = @session.existing_database_named(schema)
       return [] of IntegrityRowCheck if database.nil? || database.page_count == 0
       database.schema.list_of_tables.compact_map do |entry|
-        next unless entry.has_a_btree?
+        next unless entry.has_a_btree? && checks_table?(database, entry.object_name)
         table = @session.write_table(entry.object_name, schema)
-        IntegrityRowCheck.new(@session, table, @quick, problems) if table
+        IntegrityRowCheck.new(@session, table, @quick, problems, maximum_problems) if table
       rescue error : CorruptDatabase
         problems << (error.message || "database disk image is malformed")
         nil
@@ -407,13 +450,13 @@ module Grant::SQLiteEngine::Query
     # Damage ends the check of its database; an error in a row ends the PRAGMA.
     private def run(checks : Array(IntegrityRowCheck), problems : Array(String)) : Nil
       checks.each do |check|
-        return if problems.size >= MAXIMUM_PROBLEMS
+        return if problems.size >= maximum_problems
         check.check
       end
     rescue error : CorruptDatabase
       problems << (error.message || "database disk image is malformed")
     rescue error : SQLError
-      @error = error if problems.size < MAXIMUM_PROBLEMS
+      @error = error if problems.size < maximum_problems
     end
   end
 end

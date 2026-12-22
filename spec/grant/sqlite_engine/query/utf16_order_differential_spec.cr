@@ -51,6 +51,27 @@ module UTF16Order
     "writes by a range" => ["UPDATE t SET g = 7 WHERE a > 'Z'", "SELECT id, g FROM t ORDER BY id", "DELETE FROM t WHERE a <= '\u{100}'", "SELECT id FROM t ORDER BY id"],
   }
 
+  # Every way one table's text is looked up for each row of another. p has no
+  # index, t(a) has one, and w and u are ordered by the text.
+  JOINS = {
+    "CROSS JOIN"        => ["SELECT p.n, t.id FROM p CROSS JOIN t ON t.a = p.k", "SELECT p.n, w.v FROM p CROSS JOIN w ON w.a = p.k", "SELECT p.n, t.id FROM u CROSS JOIN p ON p.k = u.k CROSS JOIN t ON t.a = u.k"],
+    "JOIN"              => ["SELECT p.n, t.id FROM p JOIN t ON t.a = p.k", "SELECT count(*) FROM t JOIN t AS other USING (a)", "SELECT p.n, t.id FROM p JOIN t ON t.a = p.k AND t.g = 1"],
+    "LEFT JOIN"         => ["SELECT p.n, t.id FROM p LEFT JOIN t ON t.a = p.k", "SELECT p.n FROM p LEFT JOIN t ON t.a = p.k WHERE t.id IS NULL"],
+    "EXISTS"            => ["SELECT n FROM p WHERE EXISTS (SELECT 1 FROM t WHERE t.a = p.k)", "SELECT n FROM p WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.a = p.k)"],
+    "a count subquery"  => ["SELECT n, (SELECT count(*) FROM t WHERE t.a = p.k) FROM p", "SELECT n, (SELECT count(*) FROM t WHERE t.a < p.k) FROM p"],
+    "IN"                => ["SELECT n FROM p WHERE k IN (SELECT a FROM t)", "SELECT id FROM t WHERE a IN (SELECT k FROM p) ORDER BY id", "SELECT id FROM t WHERE (a, id) IN (SELECT k, n FROM p) ORDER BY id"],
+    "a write by a join" => ["UPDATE p SET n = -n WHERE EXISTS (SELECT 1 FROM t WHERE t.a = p.k)", "DELETE FROM t WHERE a IN (SELECT k FROM p WHERE n % 2 = 0)", "SELECT * FROM p", "SELECT id FROM t ORDER BY id"],
+  }
+
+  # The keys of every place in t, and all of them and one stranger in p and u.
+  def self.joined_tables : Array(String)
+    list_of_keys = LIST_OF_KEYS.values.flatten.uniq!
+    values = list_of_keys.map_with_index(1) { |key, number| "(#{number}, '#{key}', #{number % 2})" }
+    ["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, g)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES #{values.join(", ")}", "CREATE TABLE p(k TEXT, n)",
+     "INSERT INTO p SELECT a, id FROM t ORDER BY id", "INSERT INTO p VALUES ('\u{100}\u{100}', 0)", "CREATE TABLE u(k TEXT UNIQUE)", "INSERT INTO u SELECT k FROM p",
+     "CREATE TABLE w(a TEXT PRIMARY KEY, v) WITHOUT ROWID", "INSERT INTO w SELECT a, id FROM t"]
+  end
+
   def self.setup(list_of_keys : Array(String)) : Array(String)
     rows = list_of_keys.map_with_index { |key, index| "(#{index + 1}, '#{key}', '#{list_of_keys[index * 5 % 7]}', #{index % 2})" }
     ["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, b TEXT, g)", "CREATE INDEX tb ON t(b, a)", "CREATE INDEX tp ON t(b) WHERE a > 'Z'",
@@ -136,7 +157,7 @@ module UTF16Order
     with_both(seed.even? ? "UTF-16le" : "UTF-16be", random_tables(random)) do |connection, session, directory|
       statements = ["PRAGMA foreign_keys = ON"] + Array.new(200) { random_statement(random) }
       statements.each { |sql| same(differences, connection, session, sql) }
-      ["SELECT * FROM p NOT INDEXED", "SELECT * FROM t NOT INDEXED", "SELECT * FROM w", "SELECT a FROM t ORDER BY a DESC", "PRAGMA integrity_check"].each { |sql| same(differences, connection, session, sql) }
+      ["SELECT * FROM p NOT INDEXED", "SELECT * FROM t NOT INDEXED", "SELECT * FROM w", "SELECT a FROM t ORDER BY a DESC", "SELECT p.n, t.id FROM p JOIN t ON t.f = p.k ORDER BY 1, 2", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM w WHERE w.k = t.a) ORDER BY id", "PRAGMA integrity_check"].each { |sql| same(differences, connection, session, sql) }
       reader = SQLiteQueryOracle::Connection.new(File.join(directory, "engine.db"))
       begin
         reader.query("PRAGMA integrity_check").list_of_rows.should eq([["ok"]])
@@ -170,6 +191,16 @@ describe "The order of text in a UTF-16 database, against C SQLite 3.51.0 (#469)
               list_of_queries.each { |sql| UTF16Order.same(differences, connection, session, sql) }
             end
           end
+        end
+      end
+    end
+  end
+
+  describe "joins and subqueries by a text key" do
+    UTF16Order::ENCODINGS.each_cartesian(UTF16Order::JOINS.to_a) do |encoding, (kind, list_of_queries)|
+      UTF16Order.example("#{kind} in #{encoding}") do |differences|
+        UTF16Order.with_both(encoding, UTF16Order.joined_tables) do |connection, session, _|
+          list_of_queries.each { |sql| UTF16Order.same(differences, connection, session, sql) }
         end
       end
     end
