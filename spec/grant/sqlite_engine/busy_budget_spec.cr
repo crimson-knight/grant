@@ -139,9 +139,18 @@ module BusyBudget
   # A wait that ends at once, the busy handler having no call left.
   AT_ONCE = 100_u32
 
+  # Leaves the running example pending in the Coverage job, which sets
+  # GRANT_SPECS_UNDER_KCOV: kcov slows the engine and the helper unevenly, so
+  # a wait measured on the clock says little there (#429). Every other CI job
+  # runs the example.
+  private def self.require_steady_clock : Nil
+    pending!("kcov slows the clock this example measures (#429)") if ENV["GRANT_SPECS_UNDER_KCOV"]? == "1"
+  end
+
   # The outcome on C and on Grant's engine.
   def self.both(sql : String, list_of_holds : Array(UInt16),
                 first_lock : HeldLock = HeldLock::Exclusive, second_lock : HeldLock = HeldLock::Reserved) : {Outcome, Outcome}
+    require_steady_clock
     {step_while_held(:libsqlite3, sql, list_of_holds, first_lock, second_lock),
      step_while_held(:grant, sql, list_of_holds, first_lock, second_lock)}
   end
@@ -228,6 +237,7 @@ module BusyBudget
   # on a database a `sqlite3` process holds EXCLUSIVE, runs each of
   # *list_of_sql* in turn (prepare, then step), and gives each outcome.
   def self.while_exclusive(engine : Symbol, timeout : UInt16, list_of_sql : Array(String)) : Array(Outcome)
+    require_steady_clock
     path = File.join(scratch, "#{engine}_exclusive.db")
     create_table_t(path)
     shell = SQLiteEngineShell.new(path)
