@@ -473,6 +473,7 @@ module Grant::SQLiteEngine::Query
           @strict_high = high[2] && unchanged?(raw, value)
         end
       end
+      @database.check_index_usable(@root_page)
       index_cursor = @index_cursor ||= IndexCursor.new(@database, @root_page, @order)
       # Not after a write either: a subquery of a SET list or RETURNING opens
       # this source between the writes of two rows, which can put an entry

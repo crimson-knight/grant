@@ -7,12 +7,15 @@ module Grant::SQLiteEngine
     ABORT      =  4
     LOCKED     =  6
     INTERRUPT  =  9
+    CORRUPT    = 11
     TOO_BIG    = 18
     CONSTRAINT = 19
     MISMATCH   = 20
     RANGE      = 25
     # SQLITE_ABORT_ROLLBACK, an extended code of ABORT.
     ABORT_ROLLBACK = 516
+    # SQLITE_CORRUPT_INDEX, an extended code of CORRUPT.
+    CORRUPT_INDEX = 779
 
     getter result_code : Int32
     # The extended result code (sqlite3_extended_errcode): *result_code* in

@@ -62,12 +62,52 @@ module Grant::SQLiteEngine
     # The existing entry of *index* whose key equals *entry*'s key, or nil.
     # *entry* holds at least the key terms; what follows them is not read.
     # NULLs are distinct, so a key holding one matches nothing.
+    # collar: none, the write statements reach it; earlier_index_entries_spec.cr covers its refusal and the write specs the rest
     def index_entry_matching(index : IndexLayout, entry : Array(Value)) : Array(Value)?
       key_count = index.key_count
       return if (0...key_count).any? { |position| entry[position].nil? }
+      check_index_usable(index.entry.root_page)
       existing = btree_writer.index_first_at_least(index.entry.root_page, entry, key_count, index.comparator)
       return unless existing && index.comparator.compare(existing, entry, key_count) == 0
       existing
+    end
+
+    # The indexes whose entries an earlier Grant release wrote wrongly and
+    # that could not be rebuilt: root page => what a statement that uses one
+    # is told. Nil when there is none.
+    @refused_indexes : Hash(UInt32, String)? = nil
+
+    # collar: none, it has two states; earlier_index_entries_spec.cr covers both
+    def refuse_index(root_page : UInt32, message : String) : Nil
+      (@refused_indexes ||= {} of UInt32 => String)[root_page] = message
+    end
+
+    # The refused indexes, which are refused no longer.
+    # collar: none, it has two states; earlier_index_entries_spec.cr covers both
+    def take_refused_indexes : Hash(UInt32, String)
+      refused = @refused_indexes || {} of UInt32 => String
+      @refused_indexes = nil
+      refused
+    end
+
+    # Whether the index at *root_page* is refused.
+    # collar: none, it has two states; earlier_index_entries_spec.cr covers both
+    def index_refused?(root_page : UInt32) : Bool
+      @refused_indexes.try(&.has_key?(root_page)) || false
+    end
+
+    # Raises when the index at *root_page* is refused.
+    # collar: none, it has two states; earlier_index_entries_spec.cr covers both
+    def check_index_usable(root_page : UInt32) : Nil
+      message = @refused_indexes.try(&.[root_page]?)
+      return unless message
+      raise SQLError.new(message, SQLError::CORRUPT, SQLError::CORRUPT_INDEX)
+    end
+
+    # collar: none, the write statements reach it; earlier_index_entries_spec.cr covers its refusal and the write specs the rest
+    private def check_indexes_usable(list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+      return unless @refused_indexes
+      list_of_entries.each { |index, _| check_index_usable(index.entry.root_page) }
     end
 
     # Whether the index holds exactly *entry*: its key and the rowid or
@@ -116,8 +156,10 @@ module Grant::SQLiteEngine
     # codes OP_IdxInsert ahead of OP_Insert, so pages a split needs come
     # from the freelist (or the end of the file) in C's order. For WITHOUT ROWID,
     # *primary_slot* counts the secondary entries preceding the primary key.
+    # collar: none, the write statements reach it; earlier_index_entries_spec.cr covers its refusal and the write specs the rest
     def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)}),
                   *, primary_slot : UInt32 = 0_u32) : Nil
+      check_indexes_usable(list_of_entries)
       writer = btree_writer
       if rowid
         list_of_entries.each do |index, entry|
@@ -160,8 +202,10 @@ module Grant::SQLiteEngine
     # A record of the old size is written over
     # the old one and leaves every page whose bytes do not change clean
     # (`BTreeWriter#table_overwrite`, `BTreeWriter#index_overwrite`).
+    # collar: none, the write statements reach it; earlier_index_entries_spec.cr covers its refusal and the write specs the rest
     def overwrite_row(layout : TableLayout, rowid : Int64?, row : Array(Value),
                       list_of_entries : Array({IndexLayout, Array(Value)}), *, primary_slot : UInt32 = 0_u32) : Nil
+      check_indexes_usable(list_of_entries)
       writer = btree_writer
       if rowid
         list_of_entries.each do |index, entry|
@@ -188,7 +232,9 @@ module Grant::SQLiteEngine
     end
 
     # Removes index entries of a row of *layout*'s table, leaving the row.
+    # collar: none, the write statements reach it; earlier_index_entries_spec.cr covers its refusal and the write specs the rest
     def remove_index_entries(layout : TableLayout, list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+      check_indexes_usable(list_of_entries)
       writer = btree_writer
       list_of_entries.each do |index, entry|
         unless writer.index_delete(index.entry.root_page, entry, index.comparator)
@@ -212,7 +258,9 @@ module Grant::SQLiteEngine
 
     # Removes the index entries of the row only (REPLACE of a conflicting
     # rowid: the table entry is overwritten by the new row).
+    # collar: none, the write statements reach it; earlier_index_entries_spec.cr covers its refusal and the write specs the rest
     def remove_index_entries(list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+      check_indexes_usable(list_of_entries)
       writer = btree_writer
       list_of_entries.each do |index, entry|
         writer.index_delete(index.entry.root_page, entry, index.comparator)

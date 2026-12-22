@@ -99,6 +99,7 @@ module Grant::SQLite3
       # the end, as sqlite3_prepare sets nBusy to 0.
       def prepare(sql : String) : {Int32, Engine::PreparedStatement}
         query = if Database.compiles_without_the_schema?(sql)
+                  @session.settle_earlier_index_entries_before_a_transaction if Database.transaction_control?(sql)
                   @session.prepare(sql)
                 else
                   @session.database.pager.start_busy_handler if SQLiteEngine::Query::PragmaFileAccess.name_in(sql)
@@ -106,6 +107,7 @@ module Grant::SQLite3
                   # transaction's snapshot unpinned, as C does.
                   @session.begin_statement_read(for_transaction: false)
                   begin
+                    @session.settle_earlier_index_entries
                     @session.prepare(sql)
                   ensure
                     @session.end_statement_read
@@ -218,6 +220,7 @@ module Grant::SQLite3
         if @open_statement_count > 0
           return fail(5, "unable to close due to unfinalized statements or unfinished backups")
         end
+        @session.forget_earlier_index_entries
         @engine_database.close
         Engine::OK_CODE
       end

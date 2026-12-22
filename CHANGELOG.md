@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- #455: Grant's SQLite engine reads an index on `(email COLLATE NOCASE)`, which
+  `add_index :users, "email COLLATE NOCASE"` makes, as C SQLite does: sorted
+  without regard to case. Before, a UNIQUE index stored both `A@x` and `a@x`,
+  and C reported missing rows in the file. `ON users(rowid)`, which made a
+  file C cannot open, is now refused with "no such column: rowid".
+  Upgrade notes:
+  - **Existing indexes are repaired on their own.** Before a process's first
+    statement on a file, Grant compares each index of this form, and each on a
+    column in single quotes (#428), with its table's rows. It rebuilds a wrong
+    one and logs its name (`grant.sqlite_engine`, level info).
+  - **Large table or small server: run `REINDEX` yourself first**, with the new
+    version and at a moment you choose. A rebuild took about 2 seconds and
+    200 MB of memory per million rows on an M2 Ultra; the comparison alone
+    0.4 seconds and 13 MB, once per process.
+  - **Stop every process on an older Grant before the new one starts.** The
+    older release writes such an index in its own order, so a rolling deploy
+    can damage it again until the next start.
+  - **Two values that differ only in case** keep a UNIQUE index from being
+    rebuilt. Statements that use it then fail with an error that names the
+    index and gives the query that lists the rows; other statements work. The
+    same goes for a read-only file and a full drive.
+
 - #455: CREATE INDEX and REINDEX on Grant's SQLite engine sort in batches of
   about 16 MB, in the temporary folder when an index is larger. Before, they
   held every row and entry in memory: 2.9 GB for 5 million rows, now 0.9 GB.

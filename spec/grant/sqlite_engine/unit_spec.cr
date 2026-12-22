@@ -148,20 +148,11 @@ describe Grant::SQLiteEngine::IndexDefinition do
     end
 
     context "just past the boundary: a string with two COLLATEs, and a list left open" do
-      it "keeps the string an expression" do
+      it "keeps the string an expression, unlike a bare name" do
         terms = Grant::SQLiteEngine::IndexDefinition.parse(
-          "CREATE INDEX i ON t('a' COLLATE NOCASE COLLATE BINARY, lower('a'))").list_of_key_terms
-        terms.map(&.column_name).should eq([nil, nil])
-        terms.map(&.collation).should eq(["BINARY", nil])
-      end
-
-      # C reads the first as the column a. Existing files hold entries made
-      # this way, so it changes only with an upgrade path (#455).
-      it "keeps a bare name with COLLATE in parentheses an expression" do
-        terms = Grant::SQLiteEngine::IndexDefinition.parse(
-          "CREATE INDEX i ON t((a COLLATE NOCASE), (a COLLATE NOCASE) DESC, a COLLATE NOCASE)").list_of_key_terms
-        terms.map(&.column_name).should eq([nil, nil, "a"])
-        terms.map(&.collation).should eq([nil, nil, "NOCASE"])
+          "CREATE INDEX i ON t('a' COLLATE NOCASE COLLATE BINARY, (a COLLATE NOCASE) COLLATE BINARY, lower('a'))").list_of_key_terms
+        terms.map(&.column_name).should eq([nil, "a", nil])
+        terms.map(&.collation).should eq(["BINARY", "BINARY", nil])
       end
 
       it "refuses a list left open after a string" do

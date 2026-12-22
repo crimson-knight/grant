@@ -531,11 +531,12 @@ module Grant::SQLiteEngine::Query
     # OP_Count reads the b-tree with the fewest columns (select.c, the
     # isSimpleCount branch of sqlite3Select): an index other than a partial
     # one holds one entry per row in fewer pages than the table.
+    # collar: none, SELECT count(*) reaches it; earlier_index_entries_spec.cr and the count specs cover it there
     private def count_root_page : UInt32
       best = nil
       unless @table.without_rowid?
         @table.list_of_indexes.each do |layout|
-          next if layout.partial?
+          next if layout.partial? || @database.index_refused?(layout.entry.root_page)
           size = layout.key_count + layout.list_of_tail_positions.size
           best = {size, layout.entry.root_page} if best.nil? || size < best[0]
         end

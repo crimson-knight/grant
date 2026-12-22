@@ -66,6 +66,7 @@ module Grant::SQLiteEngine::Query
       rescue error : SchemaError
         raise SQLError.new(error.message || "schema error")
       end
+      @session.earlier_index_entries.compare_again
       [] of Array(Value)
     end
 

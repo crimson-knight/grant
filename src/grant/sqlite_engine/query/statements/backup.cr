@@ -10,6 +10,7 @@ module Grant::SQLiteEngine::Query
     # Raises `SQLError` "destination database is in use" while *target* has
     # a transaction open (sqlite3_backup_init's check), and what
     # `Pager#replace_contents_with` raises.
+    # collar: none, the driver's restore_from_file reaches it; earlier_index_entries_spec.cr covers the changed line there
     def self.copy(source : Pager, target : Session) : Nil
       target_pager = target.database.pager
       if target.in_transaction? || target_pager.in_write_transaction?
@@ -22,6 +23,7 @@ module Grant::SQLiteEngine::Query
         # sqlite3ResetAllSchemasOfConnection: the copied schema cookie may
         # equal the old one, so the session forgets the schema outright.
         target.reset_schema
+        target.earlier_index_entries.compared.forget
       end
     end
   end
