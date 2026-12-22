@@ -97,14 +97,41 @@ describe OwnResult do
     list_of_faults.all?(&.expected?).should be_true
   end
 
-  # #491, case 1. The rows are as in the issue.
-  it "names a COMMIT whose count an old row evened out, and no other" do
-    old = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, n, d REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO t VALUES (1, 0, 99), (2, 0, NULL)", "PRAGMA foreign_keys = ON"]
-    touched = old + ["BEGIN", "UPDATE t SET n = 1 WHERE id = 1", "UPDATE t SET d = 98 WHERE id = 2", "DELETE FROM t WHERE id = 1", "COMMIT"]
+  describe "an old row without a parent" do
+    # The issue's script, and seed 4740728 with an immediate key.
+    deferred = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, n, d REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO t VALUES (1, 0, 99), (2, 0, NULL)", "PRAGMA foreign_keys = ON",
+                "BEGIN", "UPDATE t SET n = 1 WHERE id = 1", "UPDATE t SET d = 98 WHERE id = 2", "DELETE FROM t WHERE id = 1", "COMMIT"]
+    moved = ["PRAGMA foreign_keys = OFF", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, d REFERENCES t(a) ON DELETE CASCADE)", "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE, y)",
+             "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, NULL), (2, 2, 2, 1)", "INSERT INTO c VALUES (1, 1)", "INSERT INTO c VALUES (7, 2)",
+             "CREATE TRIGGER r0 AFTER UPDATE ON t WHEN old.a = 1 BEGIN UPDATE t SET a = 7 WHERE id = old.id; END", "PRAGMA foreign_keys = ON", "UPDATE t SET b = 3"]
     cause = ->(list : Array(String)) { OwnResult.judging(list) { OwnResult.fault(list) }.try(&.cause) }
-    cause.call(touched).should eq(OwnResult::FIRST_CASE) if stores?(touched)
-    # Without the write to the old row it is not that case.
-    cause.call(touched[0..4] + touched[6..]).should_not eq(OwnResult::FIRST_CASE)
+
+    it "names the new row it hides, when a deferred or an immediate key counts even" do
+      [deferred, moved].each { |list| cause.call(list).should eq(OwnResult::OLD_ORPHAN) if stores?(list) }
+    end
+
+    it "names nothing without the old one" do
+      sound = [deferred.map(&.sub("(1, 0, 99)", "(1, 0, NULL)")), moved[0..4] + moved[6..]]
+      sound.each { |list| cause.call(list).should_not eq(OwnResult::OLD_ORPHAN) }
+      # As if an engine stored the new row there.
+      OwnResult.judging(sound[1]) { OwnResult.hidden_by_an_old_orphan?(sound[1], 7, 7, ["t|1|t"]) }.should be_false
+    end
+
+    it "names nothing when more came than went, or in another count" do
+      OwnResult.evened_out?(["c|7|t"], ["t|1|t"], [] of String).should be_true
+      OwnResult.evened_out?(["c|7|t"], ["t|1|t", "t|2|t"], [] of String).should be_false
+      OwnResult.evened_out?(["c|7|t"], ["c|7|t", "t|1|t"], [] of String).should be_false
+      OwnResult.evened_out?(["c|7|t"], ["t|1|t"], ["c"]).should be_false
+      OwnResult.evened_out?(["c|7|t"], ["t|1|t"], nil).should be_true
+      OwnResult.evened_out?([] of String, [] of String, nil).should be_false
+      OwnResult.judging(moved) { OwnResult.hidden_by_an_old_orphan?(moved, 8, 8, ["t|1|t", "t|2|t"]) }.should be_false
+    end
+
+    it "names nothing that is stored with the old one cleaned as well" do
+      # foreign_keys is still OFF, so the new row is stored whatever is counted.
+      list = moved[0..6] + ["UPDATE c SET x = 8 WHERE x = 1"]
+      OwnResult.judging(list) { OwnResult.hidden_by_an_old_orphan?(list, 7, 7, ["c|8|t"]) }.should be_false
+    end
   end
 
   # Seed 4760002.

@@ -11,7 +11,27 @@ number() { [[ $2 =~ ^[1-9][0-9]{0,9}$ ]] || fail "$1 must be a whole number from
 rows=()
 add() { rows+=("{\"kind\":\"$1\",\"seed\":\"$2\",\"count\":\"$3\"}"); }
 
+# add_split KIND FIRST_SEED WORKLOADS JOBS
+add_split() {
+  local seed=$2 job count
+  for ((job = 0; job < $4; job++)); do
+    count=$(($3 / $4 + (job < $3 % $4 ? 1 : 0)))
+    add "$1" "$seed" "$count"
+    seed=$((seed + count))
+  done
+}
+
 case $KIND in
+  # The sets with foreign keys, the slowest first and in small jobs.
+  keys)
+    add_split orphans 4750000 5000 5
+    add_split focused 50000 2000 4
+    add_split focused 30000 2000 2
+    add_split differences 4740000 5000 3
+    add_split rebuild 4760000 5000 3
+    add_split actions 4730000 10000 2
+    add_split deferred 4720000 10000 2
+    ;;
   all)
     add deferred 4720000 10000
     add selfrefs 4710000 10000
@@ -46,7 +66,7 @@ case $KIND in
       seed=$((seed + count))
     done
     ;;
-  *) fail "the set must be all, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild or forms" ;;
+  *) fail "the set must be all, keys, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild or forms" ;;
 esac
 
 matrix=$(IFS=,; echo "{\"set\":[${rows[*]}]}")

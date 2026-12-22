@@ -16,10 +16,10 @@ on:
         required: true
         type: string
       set:
-        description: Kind of workload; "all" runs the standing sets and ignores the next three
+        description: Kind of workload; "all" and "keys" run their standing sets and ignores the next three
         required: true
         type: choice
-        options: [all, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, forms]
+        options: [all, keys, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, forms]
       first_seed:
         description: First seed
         type: string
@@ -29,7 +29,7 @@ on:
         type: string
         default: "2000"
       parallel_jobs:
-        description: Number of jobs the workloads are split over (4 run at once)
+        description: Number of jobs the workloads are split over (10 run at once)
         type: string
         default: "1"
 
@@ -44,7 +44,7 @@ env:
   # What a push runs. The scripts of KeyForms: forms, first seed 0, 43848
   # workloads without an old orphan or 131544 in all, 6 jobs.
   DEFAULT_COMMIT: 9b4bf1fb3a4fd17b1c2a08f014f7f28d1e4f59e7
-  DEFAULT_SET: all
+  DEFAULT_SET: keys
   DEFAULT_FIRST_SEED: "0"
   DEFAULT_WORKLOADS: "43848"
   DEFAULT_PARALLEL_JOBS: "6"
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       # Pull request checks share the account's runners and go first.
-      max-parallel: 4
+      max-parallel: 10
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
       - name: Get the programs

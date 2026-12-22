@@ -44,7 +44,7 @@ module OwnResult
     # the last release leaves it too.
     def expected? : Bool
       case cause
-      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, FIRST_CASE then true
+      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, OLD_ORPHAN then true
       when TRIGGER                                                                                                               then released != REFUSED && !released.empty?
       else                                                                                                                            (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
       end
@@ -243,7 +243,7 @@ module OwnResult
   # *always* judges the rows even while foreign_keys is OFF, which proves that the
   # check finds a row without its parent whatever the engine refuses.
   def self.fault(list_of_statements : Array(String), always : Bool = false) : Fault?
-    deferred = list_of_statements.compact_map { |sql| sql[/\ACREATE TABLE (\w+)\(.*DEFERRABLE INITIALLY DEFERRED/, 1]? }
+    deferred = deferred_tables(list_of_statements)
     ReplaceDifferential.with_pair do |pair|
       reader = nil.as(SQLiteQueryOracle::Connection?)
       begin
@@ -256,8 +256,7 @@ module OwnResult
           open = pair.session.in_transaction?
           next if sql.starts_with?("PRAGMA") && !open
           reader ||= SQLiteQueryOracle::Connection.new(pair.engine_path)
-          found = open ? violations(SQLiteQueryOracle.engine_query(pair.session, check)) : violations_in(reader)
-          found.reject! { |line| pair.session.defer_foreign_keys? || deferred.includes?(line.split('|').first) } if open
+          found = open ? visible(pair.session, deferred) : violations_in(reader)
           # Rows that wait show up when defer_foreign_keys goes OFF or a savepoint
           # comes back: no statement wrote them, and the COMMIT judges them. One
           # that is refused leaves the transaction open and stores nothing.
@@ -269,7 +268,13 @@ module OwnResult
           known = committed if !open && sql.starts_with?(/COMMIT|RELEASE/)
           if (always || pair.session.foreign_keys?) && !(added = new_ones(found, known)).empty?
             text = "rows without a parent: #{added.join("; ")}"
-            why = first_case?(list_of_statements, started, position, committed) ? FIRST_CASE : cause(list_of_statements, started, position, deleted_a_row?(pair, list_of_statements, sql, rows))
+            why = if hidden_by_an_old_orphan?(list_of_statements, started, position, found)
+                    OLD_ORPHAN
+                  elsif committed.empty? && own_value?(list_of_statements, started, position, added.join("; "))
+                    OWN_VALUE
+                  else
+                    cause(list_of_statements, started, position, deleted_a_row?(pair, list_of_statements, sql, rows))
+                  end
             return Fault.new(sql, text, why, again(list_of_statements, started, position, by: Judge::Release), position)
           end
           known = found
@@ -434,20 +439,95 @@ module OwnResult
     NOT_KNOWN
   end
 
-  # #491, case 1: a transaction writes an old row without a parent, leaves
-  # another one and then repairs or deletes the old one. The count comes out even,
-  # and the COMMIT is accepted. The last release counted the old row when it was
-  # written, and refused by that accident: without that write it commits too.
-  FIRST_CASE = "#491, case 1; the last release commits it without the write to the old row"
+  # #491: C and the engine count rows without a parent instead of looking for
+  # them. An old one that gains a parent, is changed or is deleted takes one off
+  # the count and hides a new one. Named only when all three hold:
+  #
+  # 1. There was an old one just before the transaction (before the statement
+  #    outside one).
+  # 2. As many old ones went as new ones came, among the keys that share a count.
+  # 3. From the same rows with the old ones cleaned, the engine stores none.
+  OLD_ORPHAN = "#491: an old row without a parent evened out the count"
 
-  def self.first_case?(list_of_statements : Array(String), first : Int32, last : Int32, committed : Array(String)) : Bool
-    return false if committed.empty? || !list_of_statements[last].starts_with?(/COMMIT|RELEASE/) || again(list_of_statements, first, last, by: Judge::Release) != REFUSED
-    (first + 1...last).any? do |position|
-      next false unless list_of_statements[position].starts_with?("UPDATE")
-      shorter = list_of_statements[0...position] + list_of_statements[position + 1..]
-      stored = again(shorter, first, last - 1, by: Judge::Release)
-      stored.includes?('|') && stored == again(shorter, first, last - 1, by: Judge::Engine) && stored == again(list_of_statements, first, last, by: Judge::Engine)
+  def self.hidden_by_an_old_orphan?(list : Array(String), first : Int32, last : Int32, found : Array(String)) : Bool
+    path = File.tempname("old", ".db")
+    copy_before(list, first, first, path)
+    connection = SQLiteQueryOracle::Connection.new(path)
+    old = violations_in(connection)
+    waits_all = list[first..last].any?("PRAGMA defer_foreign_keys = ON")
+    return false unless evened_out?(old, found, waits_all ? nil : deferred_tables(list))
+    clean(connection)
+    return false unless violations_in(connection).empty? && connection.query("PRAGMA foreign_key_check").list_of_rows.empty?
+    connection.close
+    session = SQLiteWriteOracle::Pair.open_session(path)
+    list[0...first].each { |sql| SQLiteQueryOracle.engine_query(session, sql) if sql.starts_with?("PRAGMA") && !sql.starts_with?("PRAGMA defer") }
+    list[first..last].each { |sql| SQLiteQueryOracle.engine_query(session, sql) }
+    left = [] of String
+    if session.in_transaction?
+      left = visible(session, deferred_tables(list))
+      # Nothing may be left when it is committed either.
+      SQLiteQueryOracle.engine_query(session, "COMMIT")
+      SQLiteQueryOracle.engine_query(session, "ROLLBACK") if session.in_transaction?
     end
+    session.database.close
+    connection = SQLiteQueryOracle::Connection.new(path)
+    left.empty? && violations_in(connection).empty?
+  ensure
+    connection.try(&.close)
+    File.delete?(path) if path
+  end
+
+  # Whether at least as many rows without a parent went from *old* as came in
+  # *found*. The immediate keys share one count and the deferred ones another; with
+  # defer_foreign_keys ON (nil) all share one.
+  def self.evened_out?(old : Array(String), found : Array(String), deferred : Array(String)?) : Bool
+    return false if old.empty?
+    came, went = missing(found, old), missing(old, found)
+    [true, false].all? do |waits|
+      of_this_count = ->(line : String) { (deferred.nil? || deferred.includes?(line.split('|').first)) == waits }
+      came.count(&of_this_count) <= went.count(&of_this_count)
+    end
+  end
+
+  # The lines *some* has more often than *others*, each as often as that.
+  private def self.missing(some : Array(String), others : Array(String)) : Array(String)
+    counts = others.tally
+    some.tally.flat_map { |line, count| Array.new(Math.max(0, count - (counts[line]? || 0)), line) }
+  end
+
+  # Gives every row without a parent NULL for its key, until there is none. No
+  # trigger may see it.
+  private def self.clean(connection : SQLiteQueryOracle::Connection) : Nil
+    connection.query("PRAGMA foreign_keys = OFF")
+    triggers = connection.query("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'").list_of_rows
+    triggers.each { |row| connection.query("DROP TRIGGER #{row[0]}") }
+    keys = connection.query("SELECT m.name, f.\"from\", f.\"table\", coalesce(f.\"to\", 'id') FROM sqlite_schema m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table'").list_of_rows
+    10.times do
+      break if connection.query("PRAGMA foreign_key_check").list_of_rows.empty?
+      keys.each do |key|
+        table, column = key[0], key[1]
+        connection.query("UPDATE #{table} SET #{column} = NULL WHERE #{column} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM #{key[2]} AS p NOT INDEXED WHERE p.#{key[3]} = #{table}.#{column})").error.try { |error| raise "clean #{table}: #{error}" }
+      end
+    end
+    triggers.each { |row| connection.query(row[1].to_s) }
+  end
+
+  def self.deferred_tables(list_of_statements : Array(String)) : Array(String)
+    list_of_statements.compact_map { |sql| sql[/\ACREATE TABLE (\w+)\(.*DEFERRABLE INITIALLY DEFERRED/, 1]? }
+  end
+
+  # The rows without a parent in an open transaction that no key waits for.
+  private def self.visible(session : Grant::SQLiteEngine::Query::Session, deferred : Array(String)) : Array(String)
+    violations(SQLiteQueryOracle.engine_query(session, check)).reject { |line| session.defer_foreign_keys? || deferred.includes?(line.split('|').first) }
+  end
+
+  # A row that is its own parent only before its values are converted to the
+  # column's types: C, the last release and the engine store the same.
+  OWN_VALUE = "a new row is its own parent before its values are converted; C and the last release store it too"
+
+  private def self.own_value?(list : Array(String), first : Int32, last : Int32, stored : String) : Bool
+    return false unless key_changes_type?(list) && !stored.empty? && list[last].matches?(/\A(INSERT|REPLACE|UPDATE)\b.*\bt\b/)
+    [Judge::C, Judge::Release].all? { |judge| again(list, first, last, by: judge) == stored }
   end
 
   # C stores the same row without its parent, and none without the triggers.
