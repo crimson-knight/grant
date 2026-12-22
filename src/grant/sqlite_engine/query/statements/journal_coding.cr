@@ -541,14 +541,25 @@ module Grant::SQLiteEngine::Query
       return true if names_rowid
       if table.without_rowid?
         comparator = table.layout.comparator
-        return true if comparator && key_named?(table, table.layout.list_of_primary_key_positions, comparator, list_of_terms, takes_is: true)
+        list_of_key_positions = table.layout.list_of_primary_key_positions
+        return true if comparator && searched_by?(list_of_key_positions, only_key: not_indexed || table.list_of_indexes.empty?) &&
+                       key_named?(table, list_of_key_positions, comparator, list_of_terms, takes_is: true)
       elsif not_indexed
         return false
       end
       table.list_of_indexes.any? do |rule|
         rule.unique? && rule.where.nil? &&
+          searched_by?(rule.layout.list_of_key_positions, only_key: table.list_of_indexes.size == 1 && !table.without_rowid?) &&
           one_row_key?(table, rule.layout.list_of_key_positions, rule.layout.comparator, list_of_terms, short_cut: !not_indexed)
       end
+    end
+
+    # Whether C surely searches the table by a key that names one row. Up to
+    # three columns whereShortCut takes it; past that, and unless it is the
+    # table's *only_key*, the planner's cost estimates may prefer another
+    # index, which counts as many rows.
+    private def searched_by?(list_of_key_positions : Array(Int32), only_key : Bool) : Bool
+      only_key || list_of_key_positions.size <= SHORT_CUT_KEY_LIMIT
     end
 
     # Whether *list_of_terms* limits a unique index to one entry. NULLs repeat
