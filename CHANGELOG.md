@@ -16,9 +16,12 @@
   such column made a file C cannot open; it is now refused with "no such
   column: zz". `(email COLLATE NOCASE)` in parentheses is read as the column
   with that collation too, and `ON t(rowid)` is refused, both as in C.
-  Upgrade note: run `REINDEX` on an index that Grant 0.27.0 through 0.32.1
-  wrote this way before the app uses the new version. Until then a SELECT by
-  that column can miss rows and an UPDATE or DELETE can fail.
+  Upgrade note: Grant 0.27.0 through 0.32.1 wrote wrong entries for these
+  two forms, `('email')` and `((email COLLATE NOCASE))`, which
+  `add_index :users, "email COLLATE NOCASE"` makes. Run `REINDEX` on such an
+  index before the app uses the new version. Until then a SELECT by that
+  column can miss rows and an UPDATE or DELETE can fail. An index on
+  `email` or `"email"`, as `add_index :users, :email` makes, is right.
 
 - #365: `REINDEX` on Grant's SQLite engine works on an index of more
   than one page again. Since #243 it put the index's root page on the free
