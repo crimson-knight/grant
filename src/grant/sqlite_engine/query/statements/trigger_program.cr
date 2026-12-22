@@ -316,10 +316,8 @@ module Grant::SQLiteEngine::Query
           value = condition.evaluate(NO_PARAMETERS).try(&.[0]?)
           return unless ValueSemantics.truth(value) == true
         end
-        @list_of_steps.each_with_index do |step, index|
-          run.with_check_site(WriteRun.trigger_site(@trigger, @override, index.to_u32)) do
-            step.write_rows(run, NO_PARAMETERS)
-          end
+        @list_of_steps.each do |step|
+          step.write_rows(run, NO_PARAMETERS)
           run.finish_trigger_step unless step.is_a?(SelectStepPlan)
         end
       ensure

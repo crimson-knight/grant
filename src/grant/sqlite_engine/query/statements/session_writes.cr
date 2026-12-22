@@ -536,6 +536,7 @@ module Grant::SQLiteEngine::Query
         run.finish_autoincrement
         # RETURNING hands out one row per changed row.
         hold = autocommit && returning && run.changes > 0
+        settle_put_off_violations(run)
         # sqlite3VdbeCheckFkImmediate refuses any count but 0. An UPDATE that
         # keeps the parent key can take off more children than it added.
         if run.immediate_violations != 0 || (autocommit && !hold && @deferred_violations.refuse_commit?)
@@ -545,6 +546,7 @@ module Grant::SQLiteEngine::Query
         # sqlite3VdbeHalt: a FAIL that leaves immediate foreign key
         # violations, or deferred ones where it would commit, becomes an
         # ABORT of them.
+        settle_put_off_violations(run)
         if error.action.fail? && (run.immediate_violations != 0 || (autocommit && @deferred_violations.refuse_commit?))
           error = ConstraintError.new("FOREIGN KEY constraint failed")
         end
@@ -650,6 +652,16 @@ module Grant::SQLiteEngine::Query
         reset_schema
         raise error
       end
+    end
+
+    # A statement of *run* that repairs more rows without a parent than it leaves
+    # ends below zero. The rest are violations PRAGMA defer_foreign_keys put off
+    # before it was turned off again, so they come off the transaction's count.
+    private def settle_put_off_violations(run : WriteRun) : Nil
+      repaired = Math.min(-run.immediate_violations, @deferred_violations.of_immediate_keys)
+      return unless repaired > 0
+      run.immediate_violations += repaired
+      @deferred_violations = @deferred_violations.copy_with(of_immediate_keys: @deferred_violations.of_immediate_keys - repaired)
     end
 
     private def undo_statement(depth : Int32, autocommit : Bool, saved_deferred : DeferredViolations) : Nil

@@ -1,4 +1,5 @@
 require "../../../support/sqlite_engine/foreign_key_differential"
+require "../../../support/sqlite_engine/replace_differential"
 
 # sqlite3FkLocateIndex decides two things for every reader of a foreign key:
 # which key of the parent it uses, and which child column each term of that
@@ -38,6 +39,27 @@ module ForeignKeyParentKeys
     "UNIQUE(a, a), then PRIMARY KEY(a, b), both REPLACE, WITHOUT ROWID" => [", UNIQUE(a, a) ON CONFLICT REPLACE, PRIMARY KEY(a, b) ON CONFLICT REPLACE) WITHOUT ROWID"],
     "PRIMARY KEY(a, a COLLATE NOCASE) WITHOUT ROWID"                    => [", PRIMARY KEY(a, a COLLATE NOCASE)) WITHOUT ROWID"],
   }
+
+  # Keys of a self-reference whose first usable index holds the column a alone.
+  # C then counts the row an UPDATE of b changes as a child that finds its
+  # parent again, and refuses it or hides another orphan (#382).
+  KEYS_OF_ONE_COLUMN = ["UNIQUE(a, a)", "UNIQUE(a, b), UNIQUE(a, a)", "PRIMARY KEY(a, a)"]
+
+  # Registers one example that runs each script beside C, where every
+  # difference is that count's.
+  def self.check_beside_c(description : String, list_of_scripts : Array(Array(String))) : Nil
+    unless SQLiteEngineReferenceLibrary.linked?
+      pending SQLiteEngineReferenceLibrary.pending_reason(description)
+      return
+    end
+    it description do
+      results = list_of_scripts.map { |script| ReplaceDifferential.run(script.reject(&.includes?("total_changes()"))) }
+      results.compact_map(&.difference).should eq([] of String)
+      list_of_named = results.flat_map(&.list_of_named).uniq
+      list_of_named.should_not be_empty
+      (list_of_named - [ReplaceDifferential::Named::CRefusedAValidKey, ReplaceDifferential::Named::CKeptAnOrphan]).should be_empty
+    end
+  end
 
   # What the child names: its own columns and the parent's.
   REFERENCES = [{"x, y", "(a, b)"}, {"x, y", "(b, a)"}, {"x, y", "(b, b)"}, {"x, y", "(a, nosuch)"}, {"x, y", ""},
@@ -126,7 +148,11 @@ describe "The parent key a foreign key uses against C SQLite (#274, #350)" do
             ForeignKeyParentKeys.transaction(["INSERT INTO s VALUES (10, 10, 11, 11)", "UPDATE s SET b = 12 WHERE a = 5"], ["s"]) +
             ForeignKeyParentKeys.transaction(["DELETE FROM s WHERE a = 5"], ["s"])
         end
-        ForeignKeyDifferential.check_each("#{key}#{without_rowid}: a self-reference to s#{reference}", scripts)
+        if ForeignKeyParentKeys::KEYS_OF_ONE_COLUMN.includes?(key) && !without_rowid.presence && !reference.empty?
+          ForeignKeyParentKeys.check_beside_c("#{key}: a self-reference to s#{reference}", scripts)
+        else
+          ForeignKeyDifferential.check_each("#{key}#{without_rowid}: a self-reference to s#{reference}", scripts)
+        end
       end
     end
   end
@@ -218,19 +244,18 @@ describe "The layouts that decide a foreign key's parent key against C SQLite" d
 
   # fkParentIsModified reads the names in REFERENCES: an UPDATE of b looks
   # for children although no term of UNIQUE(a, a) holds b. It then finds the
-  # row that is its own parent, which C counts only when the new key is added.
+  # row that is its own parent, which C counts only when the new key is added,
+  # and the engine not at all (#382).
   context "with an UPDATE of a named parent column the key has no term for" do
-    ForeignKeyDifferential.check("refuses it for a row that is its own parent under an immediate key", [
+    ReplaceDifferential.check_named("accepts it for a row that is its own parent under an immediate key", ReplaceDifferential::Named::CRefusedAValidKey, [
       "CREATE TABLE s(a, b, x, y, UNIQUE(a, a), FOREIGN KEY(x, y) REFERENCES s(a, b))",
       on,
       "INSERT INTO s VALUES (1, 2, 1, 2), (3, 4, 1, 2)",
       "UPDATE s SET b = 9 WHERE a = 3",
       "UPDATE s SET b = 9 WHERE a = 1",
-      "SELECT changes(), total_changes()",
-      "SELECT * FROM s ORDER BY a",
     ])
 
-    ForeignKeyDifferential.check("counts that row against another deferred orphan", [
+    ReplaceDifferential.check_named("refuses the COMMIT that leaves another deferred orphan beside it", ReplaceDifferential::Named::CKeptAnOrphan, [
       "CREATE TABLE s(a, b, x, y, UNIQUE(a, a), FOREIGN KEY(x, y) REFERENCES s(a, b) DEFERRABLE INITIALLY DEFERRED)",
       on,
       "INSERT INTO s VALUES (5, 5, 5, 5)",
@@ -280,17 +305,21 @@ describe "Two foreign keys on the same child columns against C SQLite" do
     "INSERT INTO p VALUES (1, 1)",
   ] + ForeignKeyParentKeys.transaction(["INSERT INTO c VALUES (2, 1, 1)", "DELETE FROM p", "PRAGMA foreign_key_check"], ["p", "c"]))
 
-  {"another parent column" => "p(b)", "the same parent column" => "p(a) ON DELETE SET NULL"}.each do |kind, sibling|
-    ForeignKeyDifferential.check("refuses an orphan of a sibling key on #{kind} after a BEFORE INSERT trigger coded a SET NULL action", [
-      "CREATE TABLE p(a UNIQUE, b UNIQUE)",
-      "CREATE TABLE c(k, x REFERENCES p(a) ON DELETE SET NULL REFERENCES #{sibling})",
-      "CREATE TRIGGER t BEFORE INSERT ON c BEGIN DELETE FROM p WHERE a = 9; END",
-      "PRAGMA foreign_keys = ON",
-      "INSERT INTO p VALUES (1, 2)",
-      "INSERT INTO c VALUES (0, 2)",
-      "INSERT INTO c VALUES (1, 1)",
-      "INSERT INTO c VALUES (2, 7)",
-      "SELECT * FROM c ORDER BY k",
-    ])
+  script = ->(sibling : String) do
+    ["CREATE TABLE p(a UNIQUE, b UNIQUE)",
+     "CREATE TABLE c(k, x REFERENCES p(a) ON DELETE SET NULL REFERENCES #{sibling})",
+     "CREATE TRIGGER t BEFORE INSERT ON c BEGIN DELETE FROM p WHERE a = 9; END",
+     "PRAGMA foreign_keys = ON",
+     "INSERT INTO p VALUES (1, 2)",
+     "INSERT INTO c VALUES (0, 2)",
+     "INSERT INTO c VALUES (1, 1)",
+     "INSERT INTO c VALUES (2, 7)",
+     "SELECT * FROM c ORDER BY k"]
   end
+
+  # C checks the sibling key alone, whose parent (0, 2) finds (#421).
+  ReplaceDifferential.check_named("refuses an orphan of the key whose SET NULL action a BEFORE INSERT trigger coded, beside a sibling key on another parent column",
+    ReplaceDifferential::Named::CKeptAnOrphan, script.call("p(b)"))
+  ForeignKeyDifferential.check("refuses an orphan of a sibling key on the same parent column after a BEFORE INSERT trigger coded a SET NULL action",
+    script.call("p(a) ON DELETE SET NULL"))
 end

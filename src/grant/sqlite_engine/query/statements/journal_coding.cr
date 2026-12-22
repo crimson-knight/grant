@@ -1,4 +1,10 @@
 module Grant::SQLiteEngine::Query
+  # Which action of a foreign key a program was coded for.
+  enum ActionProgramKind : UInt8
+    OnDelete
+    OnUpdate
+  end
+
   # What one write statement and every program C codes for it add to the two
   # flags of C's toplevel Parse that decide its statement journal
   # (`usesStmtJournal = isMultiWrite && mayAbort`, sqlite3FinishCoding).
@@ -39,7 +45,7 @@ module Grant::SQLiteEngine::Query
 
     # The action programs coded: {kind, foreign key, conflict policy}. C
     # codes each once (getRowTrigger), which ends a cycle.
-    @coded = Set({CheckSiteKind, UInt64, ConflictAction}).new
+    @coded = Set({ActionProgramKind, UInt64, ConflictAction}).new
     # The trigger programs coded, each with the mask of the OLD columns it
     # reads (TriggerPrg.aColmask[0]): every column while it is being coded.
     @old_masks = {} of {UInt64, ConflictAction} => UInt32
@@ -340,10 +346,14 @@ module Grant::SQLiteEngine::Query
         next unless ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
         action = on_update ? rule.on_update : rule.on_delete
         next if action == "NO ACTION" || (action == "RESTRICT" && @session.defer_foreign_keys?)
-        kind = on_update ? CheckSiteKind::OnUpdateAction : CheckSiteKind::OnDeleteAction
+        kind = on_update ? ActionProgramKind::OnUpdate : ActionProgramKind::OnDelete
         next unless @coded.add?({kind, rule.object_id, ConflictAction::Abort})
         @newest_set_null = action == "SET NULL" ? rule : nil
         with_late_programs { action_program(table, child, rule, action, on_update) }
+        # C goes on taking this action for the newest program and skips the
+        # check of rows written later, which stores orphans. The engine checks
+        # every new row (#421), so the statement can still fail.
+        @newest_set_null = nil
       end
     end
 
