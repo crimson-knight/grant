@@ -26,7 +26,7 @@ jobs:
         working-directory: work/grant
       - name: Build and read the 46 seeds
         run: |
-          set -euo pipefail
+          set -euo pipefail; export CRYSTAL=crystal
           W=$PWD/work; mkdir -p "$W/bin" "$W/release/gate"
           cp -R ci/random/gate "$W/gate"; cp ci/random/gate/released.cr "$W/release/gate/"; ln -s "$W/grant" "$W/release/released"
           pinned=$(scripts/build_reference_sqlite.sh "$W/pinned"); patched=$(scripts/build_reference_sqlite.sh "$W/patched" --recheck-rule)
