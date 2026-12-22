@@ -23,8 +23,9 @@ case $KIND in
     add upserts 70000 2000
     add upserts 90000 2000
     add cascades 130900 1
+    add selfrefs 4710000 10000
     ;;
-  cascades | mixed | focused | upserts)
+  cascades | mixed | focused | upserts | selfrefs)
     number "the first seed" "$FIRST_SEED"
     number "the number of workloads" "$WORKLOADS"
     number "the number of parallel jobs" "$PARALLEL_JOBS"
@@ -38,7 +39,7 @@ case $KIND in
       seed=$((seed + count))
     done
     ;;
-  *) fail "the set must be all, cascades, mixed, focused or upserts" ;;
+  *) fail "the set must be all, cascades, mixed, focused, upserts or selfrefs" ;;
 esac
 
 matrix=$(IFS=,; echo "{\"set\":[${rows[*]}]}")

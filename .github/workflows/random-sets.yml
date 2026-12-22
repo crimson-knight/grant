@@ -1,7 +1,8 @@
 name: random sets
 # Generated REPLACE workloads on Grant's SQLite engine, against C SQLite 3.51.0
 # and a patched build of it (#382's rule). A set passes when every difference
-# has a cause the deciding program (ci/random/gate) knows.
+# has a cause the deciding program (ci/random/gate) knows, and when Grant's own
+# file holds no row without its parent, no two rows with one key and no damage.
 #
 # A push to ci/352-random-sets runs the standing sets on DEFAULT_COMMIT. By hand
 # (offered once this file is on main): one set, on any commit of this repository.
@@ -18,7 +19,7 @@ on:
         description: Kind of workload; "all" runs the standing sets and ignores the next three
         required: true
         type: choice
-        options: [all, cascades, mixed, focused, upserts]
+        options: [all, cascades, mixed, focused, upserts, selfrefs]
       first_seed:
         description: First seed
         type: string
@@ -40,7 +41,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DEFAULT_COMMIT: 15acd2c7964a568fdbbc5cb868bbaa111c73db51
+  DEFAULT_COMMIT: 7c0719b0d4f407a26238ffa518b112ef02a2831b
   CRYSTAL_VERSION: 1.21.0
 
 jobs:

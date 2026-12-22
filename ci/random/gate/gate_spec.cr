@@ -1,5 +1,7 @@
 require "spec"
+require "./own_result"
 require "./replace_gate"
+require "./self_references"
 
 # Tests of the deciding script. GATE and PATCHED name the two builds of gate.cr.
 private def answer(names = [] of String, difference : String? = nil) : ReplaceGate::Answer
@@ -22,6 +24,50 @@ private def with_program(text : String, & : String ->) : Nil
   yield path
 ensure
   File.delete?(path) if path
+end
+
+# The old copy of a row that refers to itself hides that c lost its parent (#471).
+# C stores the same row without a parent.
+private def own_copy : Array(String)
+  ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)",
+   "CREATE TABLE c(x REFERENCES t(b), y)", "INSERT INTO t VALUES (2, 2, 2, 2)", "INSERT INTO c VALUES (2, 2)", "UPDATE t SET a = 2, b = 7 WHERE id = 2"]
+end
+
+describe OwnResult do
+  # The tested commit may have the fault or not; the check must say what
+  # foreign_key_check finds in the file.
+  it "finds a row without its parent that C stores too, and names the cause" do
+    stored = ReplaceDifferential.with_pair do |pair|
+      own_copy.each { |sql| ReplaceDifferential.engine_step(pair, sql) }
+      !ReplaceGate.checks_of(pair.engine_path)[:violations].empty?
+    end
+    [own_copy, own_copy[0..-2] + ["BEGIN", own_copy.last, "COMMIT"]].each do |statements|
+      OwnResult.fault(statements).try(&.cause).should eq(stored ? OwnResult::OWN_COPY : nil)
+      SelfReferences.fault(statements).nil?.should eq(!stored)
+    end
+  end
+
+  it "finds nothing when foreign_keys is OFF" do
+    OwnResult.fault(["PRAGMA foreign_keys = OFF"] + own_copy[1..]).should be_nil
+  end
+
+  it "puts a row that REPLACE and ON DELETE SET NULL left alone down to #421 and #422" do
+    fault = OwnResult.fault(["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)",
+                             "INSERT INTO t VALUES (1, 1, NULL), (2, 2, NULL)", "UPDATE t SET d = 2 WHERE id = 1", "UPDATE OR REPLACE t SET id = 2 WHERE id = 1"])
+    fault.try(&.cause).should eq(OwnResult::SET_NULL)
+  end
+
+  it "lets a deferred key wait for COMMIT" do
+    tables = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)", "CREATE TABLE c(x REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED, y)"]
+    OwnResult.fault(tables + ["BEGIN", "INSERT INTO c VALUES (5, 1)", "INSERT INTO t VALUES (5, 5, 5)", "COMMIT"]).should be_nil
+  end
+
+  it "reads the keys of every kind of t, and agrees with the number of rows REPLACE leaves" do
+    ["", " WITHOUT ROWID"].each do |suffix|
+      OwnResult.fault(["CREATE TABLE t(id INTEGER, a UNIQUE, b, d, PRIMARY KEY(id, a))#{suffix}", "CREATE UNIQUE INDEX sum_bd ON t(b + d)", "CREATE UNIQUE INDEX pair ON t(b, d DESC) WHERE d > 2",
+                       "INSERT INTO t VALUES (1, 1, 1, 1), (1, 2, 1, 2), (2, 3, NULL, 3), (3, 4, NULL, 3)", "REPLACE INTO t(id, a, b, d) VALUES (9, 1, 1, 2)", "UPDATE t SET b = NULL"]).should be_nil
+    end
+  end
 end
 
 describe ReplaceGate do
@@ -78,6 +124,13 @@ describe ReplaceGate do
 
   it "lets a row stand without its parent when foreign_keys is OFF" do
     ReplaceGate.fault_of_engine(["PRAGMA foreign_keys = OFF"] + orphan[1..]).should be_nil
+  end
+
+  it "judges rows that refer to themselves without C's foreign keys" do
+    ["UPDATE t SET b = 7 WHERE id = 2", "UPDATE t SET d = 9 WHERE id = 2", "INSERT INTO t VALUES (3, 3, 3, 3)"].each do |write|
+      SelfReferences.fault(own_copy[0, 4] + [write]).should be_nil
+    end
+    SelfReferences.statements(1_u64).should eq(SelfReferences.statements(1_u64))
   end
 
   it "names an index C damaged in both builds" do
