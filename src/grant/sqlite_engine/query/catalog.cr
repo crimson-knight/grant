@@ -31,6 +31,8 @@ module Grant::SQLiteEngine::Query
     end
 
     # The rows of one function for one argument.
+    # They describe the schema, which is read under a short lock of its own;
+    # `foreign_key_check`, which reads rows, locks its files itself.
     # collar: none, only CatalogProducer and PragmaPlan call it; the PRAGMA specs cover it through SQL
     def self.rows(name : String, argument : String, session : Session) : Array(Array(Value))
       session.without_noting_files { rows_of(name, argument, session) }

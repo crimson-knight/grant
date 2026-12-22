@@ -306,6 +306,30 @@ describe "SQLite engine: a statement that reads a table of another file than it 
   end
 end
 
+# Both look a name up before their own lock on its file, or without one.
+describe "SQLite engine: REINDEX and CREATE TRIGGER after another connection changed what they name" do
+  {"a rollback journal" => [] of String, "WAL mode" => ["other: PRAGMA journal_mode = WAL"]}.each do |mode, set_mode|
+    setup = SETUP + ["other: CREATE INDEX named ON t(b)", "other: CREATE TABLE seen(a)"] + set_mode + ["DETACH aux", "ATTACH 'o.db' AS aux", "SELECT * FROM aux.t"]
+    after = ["SELECT name FROM temp.sqlite_schema", "SELECT * FROM aux.t", "INSERT INTO aux.t(rowid) VALUES (90)", "SELECT * FROM main.z", "REINDEX aux.t", "PRAGMA aux.integrity_check"]
+    {"drops the index"                    => ["other: DROP INDEX named"],
+     "drops the table"                    => ["other: DROP TABLE t"],
+     "makes the index on another table"   => ["other: DROP INDEX named", "other: CREATE INDEX named ON seen(a)"],
+     "puts another table on its page"     => ["other: DROP TABLE t", "other: CREATE TABLE t(z, b)", "other: INSERT INTO t VALUES (7, 8)", "other: CREATE INDEX named ON t(z)"],
+     "changes the rows"                   => ["other: INSERT INTO t VALUES (5, 5)"],
+     "locks the file"                     => ["hold: BEGIN EXCLUSIVE"],
+     "drops the index and locks the file" => ["other: DROP INDEX named", "hold: BEGIN EXCLUSIVE"]}.each do |change, lines|
+      ["REINDEX aux.named", "REINDEX named", "REINDEX aux.t", "REINDEX BINARY", "REINDEX",
+       "CREATE TEMP TRIGGER made AFTER INSERT ON aux.t BEGIN INSERT INTO z VALUES (60); END",
+       "CREATE TEMP TRIGGER IF NOT EXISTS made AFTER INSERT ON aux.t BEGIN INSERT INTO z VALUES (60); END",
+       "CREATE TRIGGER aux.made AFTER INSERT ON t BEGIN INSERT INTO seen VALUES (60); END"].each do |sql|
+        matches_c "it #{change}, #{mode}, between the preparation and the run: #{sql}", setup + ["prepare: #{sql}"] + lines + ["run", "free"] + after
+        matches_c "it #{change}, #{mode}, before the statement: #{sql}", setup + lines + [sql, "free"] + after
+        matches_c "it #{change}, #{mode}, in a transaction: #{sql}", setup + ["BEGIN", "INSERT INTO main.z VALUES (1)"] + lines + [sql, "free", "COMMIT"] + after
+      end
+    end
+  end
+end
+
 describe "SQLite engine: the table an INSERT names when its columns are wrong" do
   tables = SETUP + ["main", "aux"].flat_map { |schema| ["CREATE TABLE #{schema}.c(a, b)", "CREATE TABLE #{schema}.fires(k)"] } + ["CREATE VIEW main.shown AS SELECT a, b FROM c", "CREATE TRIGGER main.instead INSTEAD OF INSERT ON shown BEGIN SELECT 1; END"]
   {"too few values" => " VALUES (1)", "a column it lacks" => "(nope) VALUES (1)"}.each do |fault, rest|

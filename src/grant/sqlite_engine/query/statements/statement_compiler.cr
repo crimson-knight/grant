@@ -51,7 +51,7 @@ module Grant::SQLiteEngine::Query
 
     # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
     def list_of_files_written : Array(Database)
-      @session.in_schema_order(@session.without_noting_files { list_of_rebuilds }.map(&.[0].database))
+      @session.in_schema_order(@rebuilds.map(&.[0].database))
     end
 
     COLLATIONS = {"BINARY" => SQLiteEngine::Collation::Binary, "NOCASE" => SQLiteEngine::Collation::NoCase, "RTRIM" => SQLiteEngine::Collation::RTrim}
@@ -63,11 +63,15 @@ module Grant::SQLiteEngine::Query
 
     def initialize(@session : Session, @statement : SQL::Reindex)
       # C reads no table to find the indexes, only the schema it holds.
-      @session.without_noting_files { list_of_rebuilds }
+      @rebuilds = @session.without_noting_files { list_of_rebuilds }
     end
 
+    # What C's program names when it is prepared. A schema that has changed
+    # since, in a file it writes, compiles the statement again.
+    @rebuilds : Array(Rebuild)
+
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      list = @session.without_noting_files { list_of_rebuilds }
+      list = @rebuilds
       return [] of Array(Value) if list.empty?
       @session.begin_write_check
       @session.run_write(list_of_files_written, list_of_parameters, counts_changes: false) do |run|

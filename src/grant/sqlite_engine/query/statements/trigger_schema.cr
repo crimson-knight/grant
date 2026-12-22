@@ -57,7 +57,8 @@ module Grant::SQLiteEngine::Query
       if schema = statement.schema
         return @session.database_named(schema.value) || raise SQLError.new("unknown database #{schema.value}")
       end
-      found = @session.table(statement.table.value)
+      # A search for a TEMP table of that name; it can end in any file.
+      found = @session.without_noting_files { @session.table(statement.table.value) }
       if found && found.database.same?(@session.temp_database)
         return found.database
       end
@@ -70,7 +71,9 @@ module Grant::SQLiteEngine::Query
       name = statement.table.value
       if temporary
         schema = statement.table_schema.try(&.value)
-        table = @session.table(name, schema)
+        # C looks the table up in the schema it holds and takes no lock on its
+        # file: no row of it is read, and the trigger is stored in TEMP.
+        table = @session.without_noting_files { @session.table(name, schema) }
         return {table, nil} if table
         return {nil, nil} if schema && @session.database_named(schema) != @session.database
         return {nil, @session.view(name)}

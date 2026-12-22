@@ -367,7 +367,7 @@ module Grant::SQLiteEngine::Query
           # Looking the table up can itself read a new schema, so the stamp
           # comes first. A new schema can lead to a file not locked yet.
           stamp = schema_stamp
-          check = ForeignKeyCheck.new(self, table_name)
+          check = without_noting_files { ForeignKeyCheck.new(self, table_name) }
           check.list_of_files_read.each do |file|
             next if !attached?(file) || list_of_locked.any?(&.same?(file))
             wait_for_read_lock(file)
