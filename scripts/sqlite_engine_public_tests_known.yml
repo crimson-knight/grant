@@ -1,0 +1,254 @@
+# What scripts/sqlite_engine_public_tests.cr finds and has an issue for. Any other
+# difference, a listed one whose detail changed, and a refusal at another statement
+# fail the run. A key is FILE/TEST#BLOCK[.STATEMENT] KIND DIGEST, as the report's
+# keys.txt gives it. Rows are the rows of the issue's table.
+# Remove the entries a fix makes match: the summary counts them.
+causes:
+- issue: 274
+  cause: "DROP TABLE of a parent whose child key has no parent key is refused"
+  differences:
+  - "e_fkey.test/e_fkey-60.3#563.2 foreign_keys f30c813f31"
+  - "e_fkey.test/e_fkey-60.3#563.2 result 2158be0401"
+  - "e_fkey.test/e_fkey-60.3#563.2 rows 42dcae79a2"
+- issue: 401
+  cause: "a trigger of an attached database reads main's table"
+  differences:
+  - "triggerupfrom.test/triggerupfrom-3.0#18.12 rows dd9d0e1adc"
+- issue: 403
+  cause: "a table CHECK with an ON CONFLICT clause"
+  differences:
+  - "conflict.test/conflict-16.2#447.1 exception b0ffcc8046"
+  - "conflict.test/conflict-16.3#448.1 exception 15b6321747"
+  - "conflict.test/conflict-16.4#449.1 exception 039174218b"
+  - "conflict.test/conflict-16.5#450.1 exception 039174218b"
+  - "conflict.test/conflict-16.5#450.2 exception 039174218b"
+- issue: 404
+  cause: "DEFAULT with a bare word"
+  differences:
+  - "insert.test/insert-2.11#33.1 file fb8e55a207"
+  - "insert.test/insert-2.11#33.1 result 3c21f680b6"
+  - "insert.test/insert-2.11#33.1 rows 204d2f94b7"
+  - "insert.test/insert-2.12#35.1 file ca28c5601d"
+  - "insert.test/insert-2.12#35.1 result 3c21f680b6"
+  - "insert.test/insert-2.12#35.1 rows 5417cd20bd"
+  - "insert.test/insert-3.2#38.1 file 1767249ce1"
+  - "insert.test/insert-3.2#38.1 result 3c21f680b6"
+  - "insert.test/insert-3.2#38.1 rows 14894a61b5"
+  - "insert.test/insert-3.3#40.1 file 2b72d8ac51"
+  - "insert.test/insert-3.3#40.1 result 3c21f680b6"
+  - "insert.test/insert-3.3#40.1 rows 57124f33e7"
+- issue: 405
+  cause: "a column named twice in an INSERT"
+  differences:
+  - "insert.test/insert-12.1#76.4 file 5419f2306f"
+  - "insert.test/insert-12.1#76.4 rows 98dc085525"
+- issue: 406
+  cause: "row 2: PRAGMA encoding = 'UTF16' returns a row and changes nothing"
+  differences:
+  - "update.test/update-18.10#172 expected 708481e827"
+  - "update.test/update-18.10#172.1 result 8dd4837a2a"
+  - "update.test/update-18.20#176 expected aaea512194"
+  - "update.test/update-18.20#176.1 result 8dd4837a2a"
+- issue: 406
+  cause: "row 3: RENAME under legacy_alter_table rewrites REFERENCES"
+  differences:
+  - "e_fkey.test/e_fkey-61.2.2#579.3 file 9c44ae106f"
+  - "e_fkey.test/e_fkey-61.2.2#579.3 rows d0972829ff"
+- issue: 406
+  cause: "row 4: DETACH succeeds inside a savepoint"
+  differences:
+  - "savepoint.test/savepoint-10.1.1#125.3 result e154a14dec"
+  - "savepoint.test/savepoint-10.1.1#125.3 rows ca7457aa69"
+  - "savepoint.test/savepoint-10.1.2#127.2 result e154a14dec"
+  - "savepoint.test/savepoint-10.1.2#127.2 rows ca7457aa69"
+- issue: 406
+  cause: "row 5: an unknown collation on a constant is accepted"
+  differences:
+  - "insert4.test/insert4-9.1#125 expected dd04be4f12"
+  - "insert4.test/insert4-9.1#125.3 file d298fe28d3"
+  - "insert4.test/insert4-9.1#125.3 result 4e5a930ec3"
+  - "insert4.test/insert4-9.1#125.3 rows 5f6b4ff8d7"
+- issue: 406
+  cause: "row 6: a table's name used as a qualifier in GROUP BY is accepted"
+  differences:
+  - "insert5.test/insert5-2.9#13 expected c872a97ac7"
+  - "insert5.test/insert5-2.9#13.1 result d7b032313d"
+- issue: 406
+  cause: "row 7: VACUUM changes last_insert_rowid() in C"
+  differences:
+  - "insert4.test/insert4-4.1b#88.4 result 4b299aff7f"
+- issue: 406
+  cause: "row 8: changes() is 0 after a statement that fails on a name"
+  differences:
+  - "e_fkey.test/e_fkey-51.2#455.1 result 4675eb4161"
+  - "e_fkey.test/e_fkey-51.3#456.5 result 4675eb4161"
+  - "upsert2.test/upsert2-202#6.1 result 9772fdffb8"
+- issue: 406
+  cause: "row 9: the message of pragma_foreign_key_check for a missing table"
+  differences:
+  - "fkey5.test/fkey5-13.1#70 expected 48d1b3874f"
+  - "fkey5.test/fkey5-13.1#70.1 result d61e4725e1"
+- issue: 406
+  cause: "row 10: a space at the end of a CREATE statement is dropped"
+  differences:
+  - "e_fkey.test/e_fkey-18.3#96.2 file a9de54dd0d"
+  - "e_fkey.test/e_fkey-18.3#96.2 rows df4920dd01"
+  - "fkey8.test/fkey8-4.0#46.1 file d6e6148382"
+  - "fkey8.test/fkey8-4.0#46.1 rows 854cf23789"
+- issue: 406
+  cause: "row 11: EXPLAIN QUERY PLAN"
+  differences:
+  - "e_fkey.test/e_fkey-25.2#202.2 result e728983241"
+  - "e_fkey.test/e_fkey-25.3#203.2 result c939b0e743"
+  - "e_fkey.test/e_fkey-27.3#249.1 result e81b5d4564"
+  - "e_fkey.test/e_fkey-27.4#250.1 result c939b0e743"
+  - "transitive1.test/transitive1-570eqp#34.1 result 0b62504fc5"
+  - "update.test/update-21.12#195.1 result e75bc1c2ed"
+- issue: 406
+  cause: "kept on purpose: ROLLBACK TO works under journal_mode = off"
+  differences:
+  - "savepoint.test/savepoint-13.4#181.5 rows 676d5d20ba"
+- issue: 407
+  cause: "row 1: CREATE TABLE sqlite_stat1 under writable_schema"
+  differences:
+  - "fkey1.test/fkey1-8.1#29 expected 91ecb21c8b"
+  - "fkey1.test/fkey1-8.1#29.3 file 7964077f46"
+  - "fkey1.test/fkey1-8.1#29.3 result f5cc39fc72"
+  - "fkey1.test/fkey1-8.1#29.3 rows 70e6e34abc"
+  - "fkey1.test/fkey1-8.2#33.4 file 53fc71d3d5"
+  - "fkey1.test/fkey1-8.2#33.4 result f5cc39fc72"
+  - "fkey1.test/fkey1-8.2#33.4 rows 69e212b960"
+- issue: 407
+  cause: "row 3: REINDEX of an index whose schema was edited"
+  differences:
+  - "fkey1.test/fkey1-8.3#34 expected 982c4622fa"
+  - "fkey1.test/fkey1-8.3#34.1 result 4c89b2f0ab"
+- issue: 407
+  cause: "row 4: DROP TRIGGER on a schema that holds nonsense"
+  differences:
+  - "trigger7.test/trigger7-99.1#16.1 file af6de6cf6a"
+  - "trigger7.test/trigger7-99.1#16.1 result 2cf190c711"
+  - "trigger7.test/trigger7-99.1#16.1 rows 638d432b53"
+- issue: 407
+  cause: "row 5: ATTACH of a file whose trigger names another database"
+  differences:
+  - "triggerupfrom.test/triggerupfrom-2.4#13 expected b999012fef"
+  - "triggerupfrom.test/triggerupfrom-2.4#13.1 result 2c94dede3c"
+- issue: 407
+  cause: "row 6: DELETE of a row with a stale index entry"
+  differences:
+  - "delete4.test/delete4-7.2.1#42 expected 23e5703ee4"
+  - "delete4.test/delete4-7.2.1#42.1 result f3864a1dd1"
+  - "delete4.test/delete4-7.2.1#42.1 rows 83c61aaad1"
+- issue: 409
+  cause: "a table named excluded in an upsert"
+  differences:
+  - "upsert3.test/upsert3-200#7 expected 4d0a73a765"
+  - "upsert3.test/upsert3-200#7.3 file b2eb5f8b03"
+  - "upsert3.test/upsert3-200#7.3 result 3616c6f943"
+  - "upsert3.test/upsert3-200#7.3 rows a30e73f35e"
+  - "upsert4.test/upsert4-8.1.1#185 expected 2ecbd68460"
+  - "upsert4.test/upsert4-8.1.1#185.1 result b557b0fd47"
+  - "upsert4.test/upsert4-8.2.1#195 expected 2ecbd68460"
+  - "upsert4.test/upsert4-8.2.1#195.1 result b557b0fd47"
+- issue: 409
+  cause: "an upsert target that is an expression, has a WHERE its index lacks, or names no column"
+  differences:
+  - "upsert1.test/upsert1-110#5 expected 62415a06ae"
+  - "upsert1.test/upsert1-110#5.1 result 1e331ba132"
+  - "upsert1.test/upsert1-200#9 expected 63345b6c92"
+  - "upsert1.test/upsert1-200#9.4 file b494e9910a"
+  - "upsert1.test/upsert1-200#9.4 result 6df73403c9"
+  - "upsert1.test/upsert1-200#9.4 rows 473a91ed29"
+  - "upsert1.test/upsert1-200#9.5 result 6df73403c9"
+  - "upsert4.test/upsert4-2.1.2.6#51 expected 63345b6c92"
+  - "upsert4.test/upsert4-2.1.2.6#51.1 result 6df73403c9"
+  - "upsert4.test/upsert4-2.1.2.9#54 expected 63345b6c92"
+  - "upsert4.test/upsert4-2.1.2.9#54.1 result 6df73403c9"
+  - "upsert4.test/upsert4-2.2.2.6#66 expected 63345b6c92"
+  - "upsert4.test/upsert4-2.2.2.6#66.1 result 6df73403c9"
+  - "upsert4.test/upsert4-2.2.2.9#69 expected 63345b6c92"
+  - "upsert4.test/upsert4-2.2.2.9#69.1 result 6df73403c9"
+  - "upsert4.test/upsert4-2.3.2.6#81 expected 63345b6c92"
+  - "upsert4.test/upsert4-2.3.2.6#81.1 result 6df73403c9"
+  - "upsert4.test/upsert4-2.3.2.9#84 expected 63345b6c92"
+  - "upsert4.test/upsert4-2.3.2.9#84.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.1.2.2#92 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.1.2.2#92.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.1.2.3#93 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.1.2.3#93.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.1.2.6#96 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.1.2.6#96.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.2.2.2#104 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.2.2.2#104.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.2.2.3#105 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.2.2.3#105.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.2.2.6#108 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.2.2.6#108.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.3.2.2#116 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.3.2.2#116.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.3.2.3#117 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.3.2.3#117.1 result 6df73403c9"
+  - "upsert4.test/upsert4-3.3.2.6#120 expected 63345b6c92"
+  - "upsert4.test/upsert4-3.3.2.6#120.1 result 6df73403c9"
+  - "upsert4.test/upsert4-8.1.5#189 expected 8922b87517"
+  - "upsert4.test/upsert4-8.1.5#189.1 result f715ab3da8"
+  - "upsert4.test/upsert4-8.2.5#199 expected 8922b87517"
+  - "upsert4.test/upsert4-8.2.5#199.1 result f715ab3da8"
+  - "upsert5.test/upsert5-2.1#258 expected 4f50e56440"
+  - "upsert5.test/upsert5-2.1#258.1 result 63305bb7db"
+refused:
+  "EXPLAIN without QUERY PLAN (VDBE bytecode)":
+  - "delete.test/delete-3.1.4#14.1"
+  - "insert.test/insert-5.3#56.1"
+  - "insert.test/insert-5.7#60.1"
+  - "insert2.test/insert2-1.1.1#25.1"
+  - "insert5.test/insert5-2.1#5.1"
+  - "insert5.test/insert5-2.2#6.1"
+  - "insert5.test/insert5-2.3#7.1"
+  - "insert5.test/insert5-2.4#8.1"
+  - "insert5.test/insert5-2.5#9.1"
+  - "insert5.test/insert5-2.6#10.1"
+  - "insert5.test/insert5-2.7#11.1"
+  - "insert5.test/insert5-2.8#12.1"
+  - "trigger7.test/trigger7-2.1#6.1"
+  - "trigger7.test/trigger7-2.2#7.1"
+  - "trigger7.test/trigger7-2.3#8.1"
+  - "trigger7.test/trigger7-2.4#9.1"
+  - "trigger7.test/trigger7-2.5#10.1"
+  - "trigger7.test/trigger7-2.6#11.1"
+  - "trigger9.test/trigger9-1.2.3#4.1"
+  - "trigger9.test/trigger9-1.3.2#7.1"
+  - "trigger9.test/trigger9-1.4.2#10.1"
+  - "trigger9.test/trigger9-1.5.2#13.1"
+  - "trigger9.test/trigger9-1.6.2#16.1"
+  - "trigger9.test/trigger9-1.7.2#19.1"
+  - "update2.test/update2-5.2#36.1"
+  "PRAGMA auto_vacuum=full on an empty database":
+  - "savepoint.test/savepoint-11.1#157.1"
+  "PRAGMA auto_vacuum=incremental on an empty database":
+  - "savepoint.test/savepoint-6.1#78.1"
+  - "savepoint.test/savepoint-7.1#97.1"
+  - "savepoint.test/savepoint-7.4.1#109.1"
+  - "savepoint6.test/savepoint6-1.1#2.1"
+  - "savepoint6.test/savepoint6-1.2#61.1"
+  - "savepointfault.test/savepointfault-4#21.1"
+  "TEMP views (the temp schema)":
+  - "triggerB.test/triggerB-1.1#2.4"
+  "UPDATE ... FROM on a view":
+  - "triggerupfrom.test/triggerupfrom-4.3#25.4"
+  "row-value subquery in a SET clause":
+  - "upsert4.test/upsert4-1.1.7#13.1"
+  - "upsert4.test/upsert4-1.2.7#26.1"
+  - "upsert4.test/upsert4-1.3.7#39.1"
+  "virtual tables (CREATE VIRTUAL TABLE)":
+  - "fkey2.test/fkey-2.14.4.3#1138.1"
+  "window function sum()":
+  - "trigger1.test/trigger1-22.10#109.4"
+  "writing sqlite_master under PRAGMA writable_schema":
+  - "delete4.test/delete4-7.2.0#39.10"
+  - "trigger7.test/trigger7-99.1#13.2"
+  - "triggerE.test/triggerE-2.1#33.2"
+  - "triggerE.test/triggerE-2.1#33.3"
+  "writing sqlite_schema under PRAGMA writable_schema":
+  - "fkey1.test/fkey1-8.2#33.5"

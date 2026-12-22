@@ -30,3 +30,6 @@ bin
 
 # kcov output of scripts/coverage.sh.
 /coverage/
+
+# Scratch and reports of scripts/sqlite_engine_public_tests.sh.
+/tmp/
