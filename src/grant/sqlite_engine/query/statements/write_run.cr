@@ -950,6 +950,7 @@ module Grant::SQLiteEngine::Query
     # *proposed* at *proposed_rowid* (nil in a WITHOUT ROWID table).
     private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed_rowid : Int64?, proposed : Array(Value),
                               clause : UpsertClause, constraint : UInt16) : CheckResult
+      list_of_positions = clause.assignments.list_of_positions
       program = clause.program(@session, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
@@ -960,15 +961,15 @@ module Grant::SQLiteEngine::Query
       return {InsertResult::Ignored, target[0], target[1], false} unless values
       new_row = target[1].dup
       explicit_rowid = nil.as(Value)
-      clause.list_of_positions.each_with_index do |position, index|
+      list_of_positions.each_with_index do |position, index|
         if position < 0
           explicit_rowid = values[index]
         else
           new_row[position] = values[index]
         end
       end
-      updated = update_row(table, target[0], target[1], new_row, explicit_rowid, ConflictAction::Abort, clause.list_of_positions,
-        unchecked: unchecked_new_parent(table, constraint))
+      updated = update_row(table, target[0], target[1], new_row, explicit_rowid, ConflictAction::Abort, list_of_positions,
+        clause.list_of_changed_names, unchecked: unchecked_new_parent(table, constraint))
       return {InsertResult::Ignored, target[0], target[1], false} unless updated
       {InsertResult::Upserted, updated[0], updated[1], false}
     end

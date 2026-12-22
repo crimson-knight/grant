@@ -181,7 +181,7 @@ module Grant::SQLiteEngine::Query
       if clause
         return unless clause.do_update?
         upsert_site = site.for_upsert(WriteRun.upsert_constraint(table, rule))
-        code_update_order(upsert_site, table, ConflictAction::Abort, clause.list_of_positions, nil, false)
+        code_update_order(upsert_site, table, ConflictAction::Abort, clause.assignments.list_of_positions, clause.list_of_changed_names, false)
       elsif (override.default? ? conflict : override).replace?
         code_row_delete_order(table, ConflictAction::Replace, @session.recursive_triggers?)
       end

@@ -272,15 +272,19 @@ module Grant::SQLiteEngine::Query
     end
 
     # sqlite3UpsertDoUpdate: an UPDATE of the conflicting row with OE_Abort.
+    # One whose SET list cannot run is left to `UpsertClause#prepare`, which
+    # refuses the statement.
+    # collar: none, only the constraint checks call it; late_programs_differential_spec.cr covers it through SQL
     private def upsert_update(table : WriteTable, clause : UpsertClause, rule : IndexRule?) : Nil
+      assignments = clause.assignments? || return
       # A WITHOUT ROWID row found through another index halts as corrupt
       # when the table does not hold it.
       @may_abort = true if rule && table.without_rowid?
       with_readable(table, nil) do
-        clause.assignments.try(&.list_of_expressions.each { |value| expression(value) })
+        assignments.list_of_expressions.each { |value| expression(value) }
         clause.where.try { |where| expression(where) }
       end
-      with_late_programs { update_rows(table, ConflictAction::Abort, clause.list_of_positions, nil, one_row: true) }
+      with_late_programs { update_rows(table, ConflictAction::Abort, assignments.list_of_positions, clause.list_of_changed_names, one_row: true) }
     end
 
     private def not_null_checks(table : WriteTable, override : ConflictAction, changes : UpdateChanges?) : Nil

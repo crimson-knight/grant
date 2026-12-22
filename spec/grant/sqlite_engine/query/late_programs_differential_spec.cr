@@ -59,6 +59,15 @@ describe "SQLite engine: an upsert is compiled whole when it is prepared" do
     "INSERT INTO t(c) VALUES (9) ON CONFLICT(b) DO UPDATE SET b = nosuch", "INSERT INTO t(nocol) VALUES (9) ON CONFLICT(c) DO UPDATE SET b = nosuch", "INSERT INTO t(c) VALUES (nosrc) ON CONFLICT(c) DO UPDATE SET b = nosuch",
     "INSERT INTO t(c) SELECT 9 WHERE 0 ON CONFLICT(c) DO UPDATE SET b = nosuch", "INSERT OR IGNORE INTO t(c) VALUES (9) ON CONFLICT(c) DO UPDATE SET b = nosuch", "INSERT INTO t(c) VALUES (9) ON CONFLICT(c) DO UPDATE SET b = 1 ON CONFLICT DO UPDATE SET b = nosuch",
   }
+  # Grant does not run window functions; what C refuses beside one is refused.
+  window = "(SELECT row_number() OVER () FROM u)"
+  setup = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE, g AS (b + 1))", "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)", "CREATE TABLE u(x INTEGER PRIMARY KEY, y)", "INSERT INTO u VALUES (1, 1), (2, 2)"]
+  {1, 9}.each do |key|
+    each_matches_c "refuses an invalid SET list or WHERE beside a value Grant cannot run", setup, {
+      "b = 7, nocol = #{window}", "b = #{window}, nocol = 1", "b = 7, g = #{window}", "b = #{window}, g = 1", "nocol = #{window}, b = 7", "b = #{window}, c = nosuch", "b = nosuch, nocol = #{window}",
+      "b = #{window} WHERE nosuch", "b = 1, c = #{window} WHERE count(*)",
+    }.map { |list| "INSERT INTO t(c) VALUES (#{key}) ON CONFLICT(c) DO UPDATE SET #{list}" }
+  end
   each_matches_c "accepts a wrong name in a clause no constraint check reaches", TABLE, {
     "INSERT INTO t(c) VALUES (9) ON CONFLICT(a) DO UPDATE SET b = nosuch", "INSERT INTO t(c) VALUES (9) ON CONFLICT(a) DO UPDATE SET nocol = 1", "INSERT INTO t(c) VALUES (9) ON CONFLICT(c) DO UPDATE SET b = 1 ON CONFLICT(c) DO UPDATE SET b = nosuch",
   }
@@ -72,6 +81,14 @@ describe "SQLite engine: triggers a write can fire are compiled when it is prepa
   write = "INSERT INTO t(c) VALUES (9) ON CONFLICT(c) DO UPDATE SET b = "
   {"AFTER UPDATE", "BEFORE UPDATE", "AFTER UPDATE OF b"}.each { |fires| each_matches_c "refuses #{fires} fired by a DO UPDATE", TABLE + [broken("g", fires)], {write + "1", write + "nosuch"} }
   each_matches_c "accepts one the DO UPDATE does not fire", TABLE + [broken("g", "AFTER UPDATE OF d")], {write + "1"}
+  # C matches UPDATE OF against the names as the SET list writes them.
+  log = ["CREATE TABLE log(n)", "CREATE TRIGGER g AFTER UPDATE OF a ON t BEGIN INSERT INTO log VALUES ('a'); END", "CREATE TRIGGER h BEFORE UPDATE OF rowid ON t BEGIN INSERT INTO log VALUES ('rowid'); END"]
+  {"a", "rowid", "_rowid_", "A", "ROWID"}.each do |name|
+    upsert = "INSERT INTO t(c) VALUES (1) ON CONFLICT(c) DO UPDATE SET #{name} = 5"
+    each_matches_c "compiles UPDATE OF a only for a SET list that writes it", TABLE + [broken("g", "AFTER UPDATE OF a")], {upsert, "UPDATE t SET #{name} = 5 WHERE c = 1"}
+    each_matches_c "compiles UPDATE OF rowid only for a SET list that writes it", TABLE + [broken("g", "AFTER UPDATE OF rowid")], {upsert, "UPDATE t SET #{name} = 5 WHERE c = 1"}
+    each_matches_c "fires the one whose name is written", TABLE + log, {upsert, "UPDATE t SET #{name} = 5 WHERE c = 1"}, table: "log"
+  end
   each_matches_c "refuses the first error: a DO UPDATE before AFTER INSERT", TABLE + [broken("g", "AFTER INSERT")], {write + "1", write + "nosuch", "INSERT INTO t(c) VALUES (9) RETURNING noret"}
   each_matches_c "refuses the first error: BEFORE INSERT before a DO UPDATE", TABLE + [broken("g", "BEFORE INSERT"), broken("h", "AFTER INSERT")], {write + "1", write + "nosuch", "INSERT INTO t(c) VALUES (9) RETURNING noret"}
   each_matches_c "refuses the first error: UPDATE triggers before RETURNING", TABLE + [broken("g", "BEFORE UPDATE"), broken("h", "AFTER UPDATE")], {write + "1 RETURNING noret", "UPDATE t SET c = 5 WHERE a = 1 RETURNING noret"}

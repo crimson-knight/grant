@@ -109,13 +109,12 @@ module Grant::SQLiteEngine::Query
 
   # A SET list names a column it cannot assign. sqlite3Update resolves each
   # value before it looks its column up, so a wrong name in
-  # *list_of_expressions*, the values up to that column, is reported first.
+  # *list_of_values*, the values up to that column, is reported first. It
+  # says nothing about where they would go, so none of them can be stored.
   class AssignmentError < SQLError
-    getter assignments : AssignmentList
-    getter list_of_expressions : Array(SQL::Expression)
+    getter list_of_values : Array(SQL::Expression)
 
-    def initialize(message : String, @assignments : AssignmentList, value : SQL::Expression)
-      @list_of_expressions = @assignments.list_of_expressions + [value]
+    def initialize(message : String, @list_of_values : Array(SQL::Expression))
       super(message)
     end
   end
@@ -154,12 +153,12 @@ module Grant::SQLiteEngine::Query
           position = table.column_index(column.value)
           if position.nil?
             if !RowidName.rowid?(table, column.value) || table.without_rowid?
-              raise AssignmentError.new("no such column: #{column.value}", new(positions, expressions), values[offset])
+              raise AssignmentError.new("no such column: #{column.value}", expressions + [values[offset]])
             end
             position = table.rowid_alias || -1
           end
           if generated.includes?(position)
-            raise AssignmentError.new(%(cannot UPDATE generated column "#{table.list_of_column_names[position]}"), new(positions, expressions), values[offset])
+            raise AssignmentError.new(%(cannot UPDATE generated column "#{table.list_of_column_names[position]}"), expressions + [values[offset]])
           end
           if existing = positions.index(position)
             positions.delete_at(existing)
@@ -270,15 +269,14 @@ module Grant::SQLiteEngine::Query
             raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint") unless rule
           end
         end
-        refused = nil.as(AssignmentError?)
-        assignments = upsert.assignments.try do |list|
+        list_of_names = upsert.assignments.try(&.flat_map(&.columns).map(&.value)) || [] of String
+        update = upsert.assignments.try do |list|
           AssignmentList.compile(info, list, generated)
         rescue error : AssignmentError
           # C looks at the SET list only of a clause it codes.
-          refused = error
-          error.assignments
+          error
         end
-        UpsertClause.new(targets.nil?, rowid_target, rule, assignments, upsert.where, target_name, refused)
+        UpsertClause.new(targets.nil?, rowid_target, rule, update, upsert.where, target_name, list_of_names)
       end
       new(clauses)
     end
@@ -304,24 +302,47 @@ module Grant::SQLiteEngine::Query
     getter? untargeted : Bool
     getter? targets_rowid : Bool
     getter index_rule : IndexRule?
-    getter assignments : AssignmentList?
     getter where : SQL::Expression?
+    # The SET list's names as written, which UPDATE OF triggers match.
+    getter list_of_changed_names : Array(String)
 
     @program : RowProgram? = nil
     # NEW and OLD when the INSERT is a trigger step, for a program that
     # `prepare` leaves to its first use.
     property trigger_scope : TriggerScope? = nil
 
-    def initialize(@untargeted : Bool, @targets_rowid : Bool, @index_rule : IndexRule?, @assignments : AssignmentList?,
-                   @where : SQL::Expression?, @target_name : String, @refused : AssignmentError? = nil)
+    # *update* is the DO UPDATE's SET list, or why it cannot run; nil for
+    # DO NOTHING.
+    # collar: none, only UpsertPlan.compile calls it; late_programs_differential_spec.cr covers it through SQL
+    def initialize(@untargeted : Bool, @targets_rowid : Bool, @index_rule : IndexRule?, @update : AssignmentList | AssignmentError | Nil,
+                   @where : SQL::Expression?, @target_name : String, @list_of_changed_names : Array(String))
     end
 
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers it through SQL
     def do_update? : Bool
-      !@assignments.nil?
+      !@update.nil?
     end
 
+    # The SET list, or nil for DO NOTHING and for one that cannot run.
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers it through SQL
+    def assignments? : AssignmentList?
+      @update.as?(AssignmentList)
+    end
+
+    # The SET list; raises C's error for one that cannot run.
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers it through SQL
+    def assignments : AssignmentList
+      case update = @update
+      in AssignmentList  then update
+      in AssignmentError then raise update
+      in Nil             then raise Error.new("DO NOTHING has no assignments")
+      end
+    end
+
+    # The positions the SET list assigns; none for one that cannot run.
+    # collar: none, only the write plans call it; late_programs_differential_spec.cr covers it through SQL
     def list_of_positions : Array(Int32)
-      @assignments.try(&.list_of_positions) || [] of Int32
+      assignments?.try(&.list_of_positions) || [] of Int32
     end
 
     # The frame of the current run of the INSERT, made on first use.
@@ -337,21 +358,40 @@ module Grant::SQLiteEngine::Query
 
     # Compiles the DO UPDATE's SET list and WHERE (sqlite3UpsertDoUpdate
     # codes them with the constraint check), raising C's error for them.
-    # What only Grant cannot run is left to the first conflict.
+    # What only Grant cannot run is left to the first conflict, but not the
+    # errors C finds beside it.
     # collar: none, only InsertPlan calls it; late_programs_differential_spec.cr covers it through SQL
     def prepare(session : Session, table : WriteTable) : Nil
-      return unless do_update?
-      if refused = @refused
-        compile(session, table, refused.list_of_expressions, nil)
-        raise refused
+      case update = @update
+      when AssignmentError
+        begin
+          compile(session, table, update.list_of_values, nil)
+        rescue UnsupportedSQL
+          compile_apart(session, table, update.list_of_values, nil)
+        end
+        raise update
+      when AssignmentList
+        begin
+          program(session, table)
+        rescue UnsupportedSQL
+          compile_apart(session, table, update.list_of_expressions, @where)
+        end
       end
-      program(session, table)
-    rescue UnsupportedSQL
+    end
+
+    # Compiles each expression by itself, for the errors of those beside one
+    # that Grant cannot run.
+    # collar: none, only #prepare calls it; late_programs_differential_spec.cr covers it through SQL
+    private def compile_apart(session : Session, table : WriteTable, list_of_expressions : Array(SQL::Expression), where : SQL::Expression?) : Nil
+      (list_of_expressions + [where].compact).each do |expression|
+        compile(session, table, [expression], nil)
+      rescue UnsupportedSQL
+      end
     end
 
     # collar: none, only the upsert of a write calls it; upsert_excluded_differential_spec.cr covers it through SQL
     def program(session : Session, table : WriteTable) : RowProgram
-      @program ||= compile(session, table, (@assignments || raise Error.new("DO NOTHING has no assignments")).list_of_expressions, @where)
+      @program ||= compile(session, table, assignments.list_of_expressions, @where)
     end
 
     # collar: none, only #prepare and #program call it; late_programs_differential_spec.cr covers it through SQL
