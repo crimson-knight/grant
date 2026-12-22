@@ -1216,8 +1216,8 @@ module Grant::SQLiteEngine
     end
 
     # The number of open savepoint levels.
-    def savepoint_depth : Int32
-      @list_of_savepoint_levels.size
+    def savepoint_depth : UInt32
+      @list_of_savepoint_levels.size.to_u32
     end
 
     # Marks the innermost level as one C's pager does not count as a

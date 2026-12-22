@@ -28,6 +28,7 @@ module Grant::SQLiteEngine::Query
 
     # The files that the triggers of the foreign key actions of a DROP TABLE
     # write: sqlite3FkDropTable codes them with the DELETE of the table's rows.
+    # collar: none, only #list_of_files_written calls it; write_locks_differential_spec.cr covers it through SQL
     private def files_of_dropped_rows : Array(Database)
       statement = @statement
       return PreparedQuery::NO_FILES unless statement.is_a?(SQL::Drop) && statement.kind.table? && @session.foreign_keys?

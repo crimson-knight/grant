@@ -37,7 +37,7 @@ private module DropTableTriggerFixture
   # Runs the block on p as DROP TABLE does, with p's own triggers off.
   def self.dropping(session : Engine::Query::Session, & : Engine::Query::WriteRun, Engine::Query::WriteTable ->) : Nil
     parent = table(session, "p")
-    session.run_write(NO_VALUES) do |run|
+    session.run_write([session.database], NO_VALUES) do |run|
       run.triggers_disabled = true
       begin
         yield run, parent
@@ -61,7 +61,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     it "finds the triggers of a table" do
       session = fixture.session
       parent = fixture.table(session, "p")
-      session.run_write(DropTableTriggerFixture::NO_VALUES) do |run|
+      session.run_write([session.database], DropTableTriggerFixture::NO_VALUES) do |run|
         run.triggers_for?(parent, delete).should be_true
         run.triggers_for?(parent, Grant::SQLiteEngine::SQL::TriggerEvent::Update).should be_false
       end
@@ -86,7 +86,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     it "finds the triggers of a table for their time" do
       session = fixture.session
       parent = fixture.table(session, "p")
-      session.run_write(DropTableTriggerFixture::NO_VALUES) do |run|
+      session.run_write([session.database], DropTableTriggerFixture::NO_VALUES) do |run|
         run.triggers_fire?(parent, delete, before: false).should be_true
         run.triggers_fire?(parent, delete, before: true).should be_false
       end

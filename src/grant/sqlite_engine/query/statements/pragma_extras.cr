@@ -77,6 +77,8 @@ module Grant::SQLiteEngine::Query
       pragma_name = name.lchop("pragma_")
       if pragma_name == "foreign_key_check"
         return session.rows_of_foreign_key_check(argument.empty? ? nil : argument)
+      elsif pragma_name == "optimize"
+        return PragmaOptimize.new(session, nil, argument.empty? ? nil : argument).rows
       end
       statement = SQL::Parser.parse_schema("PRAGMA #{pragma_name}").as?(SQL::Pragma)
       return [] of Array(Value) unless statement

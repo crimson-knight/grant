@@ -149,7 +149,7 @@ module Grant::SQLiteEngine::Query
     # undoes all it wrote.
 
     # The savepoints open in each file in the write.
-    @savepoint_depth = 0
+    @savepoint_depth = 0_u32
 
     private def each_file_in_write(& : Database ->) : Nil
       yield @database if @database.pager.in_write_transaction?
@@ -182,18 +182,18 @@ module Grant::SQLiteEngine::Query
 
     private def open_savepoint_everywhere : Int32
       each_file_in_write(&.pager.open_savepoint)
-      @savepoint_depth += 1
+      (@savepoint_depth += 1).to_i32
     end
 
     private def release_savepoint_everywhere(depth : Int32) : Nil
       each_file_in_write(&.pager.release_savepoint(depth))
-      @savepoint_depth = depth - 1
+      @savepoint_depth = (depth - 1).to_u32
     end
 
     private def rollback_to_savepoint_everywhere(depth : Int32) : Nil
       save_positions_of_open_reads if writing?
       each_file_in_write(&.pager.rollback_to_savepoint(depth))
-      @savepoint_depth = depth
+      @savepoint_depth = depth.to_u32
     end
 
     # vdbeCommit. First every file takes the lock its commit needs: COMMIT
@@ -221,7 +221,7 @@ module Grant::SQLiteEngine::Query
       rescue error : IO::Error
         raise storage_error(error, list_of_committed)
       end
-      @savepoint_depth = 0
+      @savepoint_depth = 0_u32
     end
 
     # SQLITE_FULL and SQLITE_IOERR.
@@ -244,7 +244,7 @@ module Grant::SQLiteEngine::Query
     private def rollback_everywhere : Nil
       save_positions_of_open_reads
       each_file_in_write(&.pager.rollback)
-      @savepoint_depth = 0
+      @savepoint_depth = 0_u32
     end
 
     # Starts the write of each file in *list_of_files*, for the open
@@ -364,7 +364,7 @@ module Grant::SQLiteEngine::Query
     @open_statement_reads = 0
 
     # Those of them that read the main database.
-    @open_main_reads = 0
+    @open_main_reads = 0_u32
 
     # The queries among them, whose cursors a write by another statement
     # must leave able to go on (BtShared.pCursor).
@@ -570,7 +570,7 @@ module Grant::SQLiteEngine::Query
       @transaction_snapshot_pinned = false
       @opened_by_savepoint = false
       @list_of_savepoints.clear
-      @savepoint_depth = 0
+      @savepoint_depth = 0_u32
       forget_lost_parents
       if @holds_transaction_read_lock
         @holds_transaction_read_lock = false
@@ -796,6 +796,7 @@ module Grant::SQLiteEngine::Query
     # for a delete the same row can still take back. C's pager has none here,
     # so it does not count as one (`Pager#uncount_statement`).
     def open_undo_point : Int32
+      raise Error.new("no write transaction is open") unless writing?
       depth = open_savepoint_everywhere
       uncount_statement
       depth

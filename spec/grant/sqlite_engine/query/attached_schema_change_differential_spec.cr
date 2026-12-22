@@ -182,7 +182,7 @@ describe "SQLite engine: a statement on an attached file after another connectio
   statistics_readers = [
     "SELECT * FROM main.z WHERE a = 't'", "SELECT * FROM aux.t WHERE a = 1", "SELECT * FROM main.z, aux.t WHERE z.a = t.b", "UPDATE main.z SET a = 5 WHERE a = 't'", "UPDATE aux.t SET b = 5 WHERE a = 1",
     "INSERT INTO main.z SELECT b FROM aux.t WHERE a > 1", "ANALYZE", "ANALYZE aux.t", "ANALYZE main.z", "REINDEX", "PRAGMA optimize", "PRAGMA aux.optimize", "PRAGMA main.optimize", "PRAGMA optimize(-1)", "PRAGMA optimize(0x10003)", "PRAGMA optimize(1)",
-    "SELECT * FROM pragma_optimize", "SELECT z.a, f.* FROM main.z, pragma_foreign_key_check(z.a) AS f WHERE z.a = 't'", "SELECT f.* FROM pragma_foreign_key_check('t') AS f", "SELECT z.a, i.* FROM main.z, pragma_table_info(z.a) AS i", "VACUUM aux",
+    "SELECT * FROM pragma_optimize", "SELECT * FROM pragma_optimize('1')", "SELECT * FROM pragma_optimize('2')", "SELECT z.a, f.* FROM main.z, pragma_foreign_key_check(z.a) AS f WHERE z.a = 't'", "SELECT f.* FROM pragma_foreign_key_check('t') AS f", "SELECT z.a, i.* FROM main.z, pragma_table_info(z.a) AS i", "VACUUM aux",
   ]
   {"a rollback journal" => SETUP, "WAL mode" => SETUP + ["other: PRAGMA journal_mode = WAL"]}.each do |mode, setup|
     statistics_readers.each do |sql|
@@ -202,7 +202,8 @@ describe "SQLite engine: a statement on an attached file after another connectio
     {"a column" => "z.a", "an expression" => "z.a || ''", "a constant expression" => "'ch' || 'ild'", "a bound value" => "?"}.each do |kind, argument|
       {"" => argument, " and a schema" => "#{argument}, 'aux'"}.each do |with_schema, arguments|
         reader = ["prepare: SELECT z.a, f.* FROM main.z, pragma_foreign_key_check(#{arguments}) AS f WHERE z.a = 'child'", "bind: child", "run"]
-        changes = ["other: INSERT INTO child VALUES (78)", "run", "other: CREATE TABLE later(b)", "other: INSERT INTO child VALUES (79)", "run"]
+        changes = ["other: INSERT INTO child VALUES (78)", "run", "other: CREATE TABLE later(b)", "other: INSERT INTO child VALUES (79)", "run"] +
+                  ["other: DROP TABLE child", "other: CREATE TABLE on_its_page(b)", "other: CREATE TABLE child(b, a REFERENCES t(a))", "other: INSERT INTO child VALUES (1, 80)", "run"]
         matches_c "#{mode}, checks the foreign keys of a table named by #{kind}#{with_schema}", setup + broken + reader + changes
         matches_c "#{mode}, checks them in a transaction, named by #{kind}#{with_schema}", setup + broken + ["BEGIN"] + reader + ["other: INSERT INTO child VALUES (78)", "COMMIT"] + changes
       end
@@ -307,6 +308,26 @@ private def with_two_files(statements : Array(String), & : Grant::SQLite3::Engin
   yield database, folder
 ensure
   FileUtils.rm_rf(folder) if folder
+end
+
+describe "SQLite engine: a foreign key check whose table is found in another file under the lock" do
+  it "locks the file that has the table after another connection dropped the first one" do
+    setup = ["a", "b"].flat_map { |name| ["CREATE TABLE #{name}.child(x REFERENCES gone)", "INSERT INTO #{name}.child VALUES (1)"] }
+    with_two_files(setup + ["CREATE TABLE main.named(n)", "INSERT INTO main.named VALUES ('child')"]) do |database, folder|
+      engine = Grant::SQLite3::Engine::GrantEngine.new
+      by_another = ->(name : String, sql : String) do
+        _, other = engine.open(File.join(folder, "#{name}.db"))
+        AttachedSchemaChange.run(other, sql).should start_with("101")
+        other.close
+      end
+      {"a", "b"}.each { |name| by_another.call(name, "PRAGMA journal_mode = WAL") }
+      check = "SELECT f.rowid FROM main.named, pragma_foreign_key_check(n) AS f"
+      {"SELECT * FROM a.child", "SELECT * FROM b.child", check}.each { |sql| AttachedSchemaChange.run(database, sql).should eq("101  [\"1\"]") }
+      by_another.call("a", "DROP TABLE child")
+      by_another.call("b", "INSERT INTO child VALUES (2)")
+      AttachedSchemaChange.run(database, check).should eq("101  [\"1\", \"2\"]")
+    end
+  end
 end
 
 # The operating system's files, on a disk that can get full.

@@ -65,7 +65,7 @@ module ParentLookupFixture
     child_table = session.write_table(child) || raise "no table #{child}"
     rule = child_table.list_of_foreign_keys.first
     parent = session.write_table(rule.parent_table) || raise "no table #{rule.parent_table}"
-    session.run_write([] of Grant::SQLiteEngine::Value) do |run|
+    session.run_write([session.database], [] of Grant::SQLiteEngine::Value) do |run|
       yield run, rule, parent
     end
   end

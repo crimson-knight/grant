@@ -127,15 +127,20 @@ describe Grant::SQLiteEngine::Query::Session do
       session
     end
 
-    {"main", "aux"}.each do |schema|
-      it "refuses while a child in #{schema} is left without its parent, and commits once it is deleted" do
-        session = failed.call(2, schema)
-        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
-        SessionLostParentsFixture.run(session, "DROP TRIGGER z")
-        SessionLostParentsFixture.run(session, "DELETE FROM c WHERE id = 2")
-        session.commit_transaction
-        session.in_transaction?.should be_false
-      end
+    commits_once_the_child_is_gone = ->(session : Grant::SQLiteEngine::Query::Session) do
+      expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
+      SessionLostParentsFixture.run(session, "DROP TRIGGER z")
+      SessionLostParentsFixture.run(session, "DELETE FROM c WHERE id = 2")
+      session.commit_transaction
+      !session.in_transaction?
+    end
+
+    it "refuses while a child is left without its parent, and commits once it is deleted" do
+      commits_once_the_child_is_gone.call(failed.call(2, "main")).should be_true
+    end
+
+    it "does the same when only an attached file is written" do
+      commits_once_the_child_is_gone.call(failed.call(2, "aux")).should be_true
     end
 
     context "at the boundary: it failed on the first child of the last parent" do
