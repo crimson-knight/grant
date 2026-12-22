@@ -4,10 +4,11 @@
 # rows, the change counters, and C's integrity_check and foreign_key_check of
 # both files are compared.
 #
-#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [mixed|focused|upserts|cascades]
+#   crystal-alpha run scripts/sqlite_engine_replace_differential.cr -- [COUNT] [SEED] [mixed|focused|upserts|cascades|selfrefs]
 #
 # The workloads are those of `ReplaceWorkload.statements` (mixed), `.focused`,
-# `.upserts` or `.cascades`.
+# `.upserts` or `.cascades`, or of `SelfReferenceWorkload` (selfrefs), which are
+# judged by foreign_key_check too (`ForeignKeyTruth`).
 #
 # Workload number N runs on SEED + N, so `-- 1 SEED+N` repeats one. A workload
 # that differs is reduced to a short script and printed. Exits 1 when any
@@ -28,6 +29,7 @@
 #   triggers, UPDATE OF triggers;
 # - AUTOINCREMENT, generated columns, STRICT, collations, DESC keys, and keys of
 #   text, blobs or mixed types.
+require "../spec/support/sqlite_engine/foreign_key_truth"
 require "../spec/support/sqlite_engine/replace_workload"
 
 unless SQLiteEngineReferenceLibrary.linked?
@@ -47,8 +49,13 @@ unsound_count = 0_u64
 seeds_by_name = {} of ReplaceDifferential::Named => Array(UInt64)
 miscount_count = 0_u32
 list_of_failures = [] of UInt64
+untrue_count = 0_u32
 count.times do |number|
   statements = ReplaceWorkload.of_kind(kind, seed + number)
+  if kind == "selfrefs" && (fault = ForeignKeyTruth.check(statements))
+    untrue_count += 1
+    puts "\nseed #{seed + number}: #{fault}" if untrue_count <= PRINTED
+  end
   result = ReplaceDifferential.run(statements)
   statement_count += statements.size
   error_count += result.error_count
@@ -68,4 +75,5 @@ puts "\n#{count} workloads, #{statement_count} statements, #{error_count} failed
      "total_changes() (#376), #{list_of_failures.size} workloads differ with no name"
 seeds_by_name.each { |named, seeds| puts "#{named}: #{seeds.size} workloads, seeds #{seeds.join(", ")}" }
 puts "differ: seeds #{list_of_failures.join(", ")}" unless list_of_failures.empty?
-exit 1 unless list_of_failures.empty?
+puts "#{untrue_count} workloads judged wrongly by foreign_key_check" if kind == "selfrefs"
+exit 1 unless list_of_failures.empty? && untrue_count == 0

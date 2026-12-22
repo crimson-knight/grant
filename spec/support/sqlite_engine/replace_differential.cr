@@ -51,8 +51,13 @@ module ReplaceDifferential
     # index entries gone; the engine keeps the row (#382).
     CLostTheRowOfASkippedInsert
     # The engine refused a row whose missing parent C overlooks after ON
-    # DELETE SET NULL work; C's own foreign_key_check reports it (#399).
+    # DELETE SET NULL work (#399), or because it counts the row an UPDATE
+    # changes as a child that found its parent again, which hides one that lost
+    # its own (#382); C's own foreign_key_check reports it.
     CKeptAnOrphan
+    # The other side of that count: C refused a statement or a COMMIT for a
+    # foreign key though no row is left without its parent (#471, #382).
+    CRefusedAValidKey
     # Both refuse the statement for a foreign key, and C, which gave it no
     # statement journal, keeps what it had done with its orphans; the engine
     # undoes all of it (#382, section 4).
@@ -293,10 +298,26 @@ module ReplaceDifferential
                                      (engine_refuses_a_later_key?(pair, sql, c_error, engine_error) || engine_passes_the_checks?(pair, sql)) && engine_commits_a_sound_file?(pair)
     elsif engine_error.nil? && c_error && c_error.starts_with?(unique) && updates_t?(pair, sql)
       Named::CRefusedAValidUpdate if c_refuses_in_its_recheck?(pair, sql, c_error) && engine_commits_a_sound_file?(pair)
+    elsif c_error == "FOREIGN KEY constraint failed" && engine_error.nil?
+      Named::CRefusedAValidKey if c_leaves_no_orphan_either?(pair, sql) && engine_commits_a_sound_file?(pair) && foreign_key_violations(pair.engine_path).empty?
     elsif !in_transaction && c_error == "FOREIGN KEY constraint failed" && engine_error && engine_error != c_error
       return if foreign_key_violations(pair.engine_path).empty? || !foreign_key_violations(pair.c_path).empty?
       Named::EngineCommittedADeferredViolation
     end
+  end
+
+  # Whether *sql*, which C refused for a foreign key, leaves C with the engine's
+  # rows and no orphan once the check is put off. For a COMMIT, C's rows are
+  # there already.
+  private def self.c_leaves_no_orphan_either?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
+    connection = pair.c_connection
+    connection.query("SAVEPOINT put_off")
+    connection.query("PRAGMA defer_foreign_keys = ON")
+    return false if sql != "COMMIT" && connection.query(sql).error
+    live_difference(pair).nil? && connection.query("PRAGMA foreign_key_check").list_of_rows.empty?
+  ensure
+    pair.c_connection.query("ROLLBACK TO put_off")
+    pair.c_connection.query("RELEASE put_off")
   end
 
   # The name of the difference an UPDATE of several rows makes in the first

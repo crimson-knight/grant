@@ -130,11 +130,13 @@ module Grant::SQLiteEngine::Query
   # makes every other row one. The rowid is NULL for a WITHOUT ROWID table,
   # and fkid is the key's id in `PRAGMA foreign_key_list`.
   class ForeignKeyCheck
-    @list_of_checks = [] of {WriteTable, Array({ForeignKeyRule, ParentLookup?})}
+    @list_of_checks = [] of {WriteTable, Array({ForeignKeyRule, ParentLookup | ParentRows | Nil})}
 
     # pragma.c locates the keys during preparation. Without a schema,
     # a named check searches temp first, but a whole-schema check walks main.
-    def initialize(@session : Session, table_name : String?, schema : String? = nil)
+    # A foreign key whose parent columns are no key raises C's mismatch; with
+    # *compares_rows* its rows are compared with the parent table's instead.
+    def initialize(@session : Session, table_name : String?, schema : String? = nil, *, @compares_rows : Bool = false)
       @run = WriteRun.new(@session, [] of Value)
       if table_name
         prepare_named_table(table_name, schema)
@@ -194,9 +196,16 @@ module Grant::SQLiteEngine::Query
       return if table.list_of_foreign_keys.empty?
       # C numbers a table's keys from the last one declared.
       checks = table.list_of_foreign_keys.reverse.map do |rule|
-        {rule, ParentLookup.for_child(@run, rule, table)}
+        {rule, parent_of(rule, table).as(ParentLookup | ParentRows | Nil)}
       end
       @list_of_checks << {table, checks}
+    end
+
+    private def parent_of(rule : ForeignKeyRule, table : WriteTable) : ParentLookup | ParentRows | Nil
+      ParentLookup.for_child(@run, rule, table)
+    rescue mismatch : ForeignKeyMismatch
+      raise mismatch unless @compares_rows
+      ParentRows.for_child(@run, rule, table)
     end
   end
 

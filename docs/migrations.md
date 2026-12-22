@@ -194,8 +194,8 @@ column issued_at : Time, precision: 3, default_sql: "CURRENT_TIMESTAMP"
 Invoice.migrator.create(if_not_exists: true, comment: "Invoices")
 ```
 
-Known limits: `change_column_default` and a `NOT NULL` `add_timestamps` without
-a default raise `UnsupportedOperation` on SQLite (they need a table rebuild);
+Known limits: a `NOT NULL` `add_timestamps` without a default fails on a SQLite
+table that has rows;
 column comments are skipped on SQLite; Grant models cannot yet hold `Int8`,
 `Int16`, `BigDecimal`, `JSON::Any` or `Bytes` values, so those types are mapped
 for the DSL and the type catalog but not exercised through model persistence
@@ -203,6 +203,40 @@ for the DSL and the type catalog but not exercised through model persistence
 `precision:`/`scale:` on a model column apply to `Time` precision today).
 An enum column maps to the `T` of its `Grant::Converters::Enum(E, T)`
 converter, `String` by default.
+
+### Rebuilding a SQLite table with your own SQL
+
+Some changes to a SQLite table need a rebuild: create a new table, copy the rows, `DROP` the old table,
+rename. If `foreign_keys` is on, the `DROP` also acts on the rows that refer to the table, without an
+error: `ON DELETE SET NULL` sets those references to NULL, and `ON DELETE CASCADE` deletes those rows.
+C SQLite does the same. So turn the keys off first:
+
+- **When Grant rebuilds a table itself**, as for `change_column` or `remove_column`, it does this for you.
+- **A `Grant::Schema` migration** also does it for your own SQL and for `drop_table`. It opens the transaction itself, so
+  leave out `BEGIN` and `COMMIT`.
+- **A migration without a transaction** (`disable_ddl_transaction!`, or `-- +micrate NoTransaction` in a
+  SQL file that Grant runs) does not do it for your own SQL or for `drop_table`. Write it yourself, as below.
+- **`bin/micrate`** runs every file in a transaction, where the `PRAGMA` does nothing. Leave
+  `foreign_keys` out of its `DATABASE_URL` while such a file runs; the keys are then off.
+
+```sql
+PRAGMA foreign_keys = OFF;
+BEGIN;
+CREATE TABLE new_posts(id INTEGER PRIMARY KEY, title VARCHAR(50));
+INSERT INTO new_posts SELECT id, title FROM posts;
+DROP TABLE posts;
+ALTER TABLE new_posts RENAME TO posts;
+COMMIT;
+PRAGMA foreign_keys = ON;
+```
+
+Put the `PRAGMA` before `BEGIN`: inside a transaction it does nothing.
+
+`DROP TABLE` also removes the table's indexes and triggers. Create them again before `COMMIT`. When Grant
+rebuilds a table itself, it creates the indexes again, but not the triggers.
+
+Then run `PRAGMA foreign_key_check`. With the keys off, nothing else reports a row whose parent was not
+copied.
 
 ### Cost
 

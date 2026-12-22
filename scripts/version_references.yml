@@ -31,7 +31,7 @@ scan:
 
 # History stays as written: whole files, and a version right after one of
 # these words.
-history_files: [docs/parity/*.md]
+history_files: [docs/parity/*.md, docs/migration/check-and-repair-sqlite-files.md]
 history_words: [since, before, until, added in, changed in, fixed in, new in]
 
 # Sentences, as {path, text}, whose numbers stay as written: another
