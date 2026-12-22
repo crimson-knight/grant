@@ -18,9 +18,11 @@ module OwnResult
   # A row is moved onto its own parent, which REPLACE deletes.
   OWN_PARENT    = "#422"
   VALID_REFUSED = "a valid statement is refused, which the last release accepts"
-  # The same, but the last release refuses it too once the old rows without a
-  # parent are cleaned. It fails the set like the other: each is read by hand.
-  NEW_FOR_OLD = VALID_REFUSED + ", but not once the old rows without a parent are cleaned"
+  # What holds for a refusal the last release does not make. Each is told from
+  # VALID_REFUSED by the whole rows, not by the values without a parent alone.
+  NEW_ROW    = "refused rightly: a new or changed row has no parent, and takes the place of an old one in the count"
+  OLD_WRITES = "#382, section 8.8: UPDATE OR REPLACE writes a key column of a row that had no parent"
+  BELOW_ZERO = "#491: a COMMIT of sound rows, whose new parent ends more waiting rows than were counted"
   # A refusal that is not new, by what the last release does from the same rows.
   REFUSED_BEFORE   = "a refusal the last release makes too"
   STOPPED_BEFORE   = "refused; the last release stops with an error of its own"
@@ -33,7 +35,7 @@ module OwnResult
   # No step back, but not clean either: each form of it needs an issue.
   STORED_TOO = "stored by the last release too, no name yet"
   # The causes of a refusal that is right, or as it was in the last release.
-  REFUSALS = {WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE}
+  REFUSALS = {WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, NEW_ROW, OLD_WRITES, BELOW_ZERO}
   # RAISE(IGNORE) in a trigger on the child keeps the key's own action from
   # changing it, so the child names a parent that is gone.
   IGNORED   = "as C: RAISE(IGNORE) stops the key's action"
@@ -49,9 +51,9 @@ module OwnResult
     # the last release leaves it too.
     def expected? : Bool
       case cause
-      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, OLD_ORPHAN, STORED_TOO then true
-      when TRIGGER                                                                                                                           then released != REFUSED && !released.empty?
-      else                                                                                                                                        (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
+      when WRONG_IN_C, WRONG_IN_PATCHED, UNDECIDED, PARENT_TAKEN_BACK, REFUSED_BEFORE, STOPPED_BEFORE, STORED_BEFORE, NEW_ROW, OLD_WRITES, BELOW_ZERO, OLD_ORPHAN, STORED_TOO then true
+      when TRIGGER                                                                                                                                                            then released != REFUSED && !released.empty?
+      else                                                                                                                                                                         (cause == IGNORED || cause.starts_with?(OWN_PARENT)) && stored_by_the_release?
       end
     end
 
@@ -240,22 +242,95 @@ module OwnResult
   # only when the last release accepts it from the same rows.
   private def self.valid_refused(list_of_statements : Array(String), first : Int32, last : Int32) : String
     answer = again(list_of_statements, first, last, by: Judge::Release)
-    return refused_when_clean?(list_of_statements, first, last) ? NEW_FOR_OLD : VALID_REFUSED if answer.empty?
+    return right_by_the_rows(list_of_statements, first, last) || VALID_REFUSED if answer.empty?
     return REFUSED_BEFORE if answer == REFUSED
     answer.includes?('|') && !answer.includes?("malformed") ? STORED_BEFORE : STOPPED_BEFORE
   end
 
-  # Whether there were old rows without a parent, and the last release refuses
-  # the same statement for a foreign key once they are cleaned.
-  private def self.refused_when_clean?(list : Array(String), first : Int32, last : Int32) : Bool
+  # Why a refusal is right, or named, that the last release does not make.
+  private def self.right_by_the_rows(list : Array(String), first : Int32, last : Int32) : String?
+    sql, by_value = list[last], check
+    if sql.starts_with?(/COMMIT|RELEASE/)
+      return BELOW_ZERO if commits_when_clean?(list, first, last)
+      return changed_rows_of_transaction(list, first, last).empty? ? nil : NEW_ROW
+    end
+    self.check = check_by_row(list)
+    changed = again(list, first, last, by: Judge::Release)
+    return unless changed.includes?('|')
+    return NEW_ROW unless sql.starts_with?("UPDATE")
+    # The row's id says which row it was, so an UPDATE of id is read by hand.
+    return if names_set(sql).includes?("id")
+    old = [] of String
+    path = File.tempname("old", ".db")
+    copy_before(list, first, last, path)
+    connection = SQLiteQueryOracle::Connection.new(path)
+    old = violations_in(connection)
+    same = ->(line : String, other : String) { line.split('|').first(3) == other.split('|').first(3) }
+    return NEW_ROW unless changed.split("; ").all? { |line| old.any? { |other| same.call(line, other) } }
+    OLD_WRITES if sql.starts_with?("UPDATE OR REPLACE t SET") && list.any?(/\ACREATE TABLE t\(.* d [^,]*REFERENCES t\(\w+\) ON DELETE SET NULL/) &&
+                  old.any? { |line| again(list[0...last] + [plain_update(sql, line.split('|')[1])], first, last, by: Judge::Release) == REFUSED }
+  ensure
+    self.check = by_value if by_value
+    connection.try(&.close)
+    File.delete?(path) if path
+  end
+
+  # The columns *sql* sets.
+  def self.names_set(sql : String) : Array(String)
+    sql[%r( SET (.*?)( WHERE .*)?\z), 1].split(", ").map(&.split(" = ").first)
+  end
+
+  # The UPDATE of the same columns without OR REPLACE, of one row, to values no
+  # other row has. The row keeps its own key to its parent.
+  def self.plain_update(sql : String, id : String) : String
+    sets = names_set(sql).map_with_index { |name, offset| "#{name} = #{name == "d" ? "d" : 9001 + offset}" }
+    "UPDATE t SET #{sets.join(", ")} WHERE id = #{id}"
+  end
+
+  # A query for the whole rows without a parent: table and column, the first
+  # column (id), the value, then every column.
+  def self.check_by_row(list_of_statements : Array(String)) : String
+    parts = list_of_statements.flat_map do |sql|
+      next [] of String unless table = sql[/\ACREATE TABLE (\w+)\(/, 1]?
+      columns = {"t" => ["id", "a", "b", "d"], "c" => ["x", "y"]}[table]? || next [] of String
+      columns = columns.select { |name| sql.matches?(/[(,] ?#{name}\b/) }
+      sql.scan(/(?:\(|, )(\w+)[^,()]* REFERENCES (\w+)\((\w+)\)/).map do |key|
+        "SELECT '#{table}.#{key[1]}', quote(#{columns.first}), quote(#{key[1]}), #{columns.join(" || ',' || ") { |name| "quote(#{name})" }} FROM #{table} NOT INDEXED WHERE #{key[1]} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM #{key[2]} AS p NOT INDEXED WHERE +p.#{key[3]} = +#{table}.#{key[1]})"
+      end
+    end
+    parts.empty? ? CHECK : parts.join(" UNION ALL ")
+  end
+
+  # The rows without a parent in the engine's transaction just before *last* that
+  # were not there, whole, before it began.
+  private def self.changed_rows_of_transaction(list : Array(String), first : Int32, last : Int32) : Array(String)
+    ReplaceDifferential.with_pair do |pair|
+      read = -> { violations(SQLiteQueryOracle.engine_query(pair.session, check_by_row(list))) }
+      list[0...first].each { |sql| ReplaceDifferential.engine_step(pair, sql) }
+      before = read.call
+      list[first...last].each { |sql| ReplaceDifferential.engine_step(pair, sql) }
+      new_ones(read.call, before)
+    end
+  end
+
+  # The three conditions of #491's refused COMMIT: every row is sound (the
+  # caller's), C refuses it from the same rows, and with the old rows without a
+  # parent cleaned first the engine accepts it.
+  private def self.commits_when_clean?(list : Array(String), first : Int32, last : Int32) : Bool
+    return false unless changed_rows_of_transaction(list, first, last).empty?
+    return false unless again(list, first, last, by: Judge::C) == REFUSED
     path = File.tempname("clean", ".db")
     copy_before(list, first, first, path)
     connection = SQLiteQueryOracle::Connection.new(path)
     return false if violations_in(connection).empty?
     clean(connection)
     connection.close
+    session = SQLiteWriteOracle::Pair.open_session(path)
     settings = list[0...first].select { |sql| sql.starts_with?("PRAGMA") && !sql.starts_with?("PRAGMA defer") }
-    answers_of([ENV["RELEASED"]], path, settings + list[first..last]).last.first.try(&.includes?("FOREIGN KEY")) || false
+    answer = (settings + list[first..last]).map { |sql| SQLiteQueryOracle.engine_query(session, sql).error }.last
+    SQLiteQueryOracle.engine_query(session, "ROLLBACK") if session.in_transaction?
+    session.database.close
+    answer.nil?
   ensure
     connection.try(&.close)
     File.delete?(path) if path
@@ -288,7 +363,7 @@ module OwnResult
             next
           end
           # What ends a transaction answers for every row since it began.
-          known = committed if !open && sql.starts_with?(/COMMIT|RELEASE/)
+          known = committed if !open && sql.starts_with?(/COMMIT|RELEASE|ROLLBACK/)
           if (always || pair.session.foreign_keys?) && !(added = new_ones(found, known)).empty?
             text = "rows without a parent: #{added.join("; ")}"
             why = if hidden_by_an_old_orphan?(list_of_statements, started, position, found)
@@ -312,8 +387,9 @@ module OwnResult
             return Fault.new(sql, text, NOT_KNOWN)
           end
         end
+        # Undone, the rows are those from before the transaction, old ones included.
         ReplaceDifferential.engine_step(pair, "ROLLBACK") if pair.session.in_transaction?
-        reader.try { |connection| orphan_at_the_end(connection, known) || fault_of_file(connection, list_of_statements) }
+        reader.try { |connection| orphan_at_the_end(connection, committed) || fault_of_file(connection, list_of_statements) }
       ensure
         reader.try(&.close)
       end
