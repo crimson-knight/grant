@@ -19,6 +19,10 @@ if [ "$1" = bytes ]; then
   git worktree add -q --detach "$WORK/src-new" "$(cut -d' ' -f1 "$H/heads.txt" | head -1)" && build merged "$WORK/src-new"
   for t in held546 four three; do python3 "$H/$t.py" "${programs[@]}" 2>&1; done | tee out/small.txt
   ONLY="ORDER BY" python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/order.txt
+elif [ "$1" = planb ]; then
+  for v in v0.32.1 v0.32.2; do git worktree add -q --detach "$WORK/src-$v" $v && build $v "$WORK/src-$v"; done
+  git worktree add -q --detach "$WORK/src-new" "$(cut -d' ' -f1 "$H/heads.txt" | head -1)" && build merged "$WORK/src-new"
+  python3 "$H/planb_checks.py" "${programs[@]}" 2>&1 | tee out/planb.txt
 elif [ "$1" = restore ]; then
   git worktree add -q --detach "$WORK/src-now" v0.32.2; git worktree add -q --detach "$WORK/src-new" "$(cut -d' ' -f1 "$H/heads.txt" | head -1)"
   for v in now:Grant-0.32.2: new:Grant-new-head: now:C-library:-Dc_library; do
