@@ -1,5 +1,5 @@
 require "spec"
-require "../../../../src/grant/sqlite_engine/query"
+require "../../../../src/grant/sqlite_engine"
 
 private module LostParentsFixture
   alias Query = Grant::SQLiteEngine::Query
