@@ -52,6 +52,35 @@ module Grant::SQLiteEngine::Query
       @list_of_rowids.fill(nil)
       @list_of_aggregate_values.fill(nil)
       @list_of_pending.fill(nil)
+      # Writes since the last run may have changed the pages under a cursor
+      # it left on an entry.
+      @list_of_table_sources.try &.each(&.forget_position)
+    end
+
+    # The sources whose cursors read tables for this frame, each added
+    # when it makes its cursor.
+    @list_of_table_sources : Array(TableSource)? = nil
+
+    def add_table_source(source : TableSource) : Nil
+      (@list_of_table_sources ||= [] of TableSource) << source
+    end
+
+    # Before a write by another statement of the connection, while this
+    # frame's query waits between two rows (saveAllCursors).
+    def save_positions : Nil
+      @list_of_table_sources.try &.each(&.save_position)
+    end
+
+    # After a rollback undid a schema change (sqlite3BtreeTripAllCursors).
+    def abort_positions : Nil
+      @list_of_table_sources.try &.each(&.abort_position)
+    end
+
+    # Reads the current row of every table again after `save_positions`:
+    # each opcode of C that reads a column after OP_ResultRow decodes it
+    # again from the restored cursor.
+    def restore_rows : Nil
+      @list_of_table_sources.try &.each(&.restore_row(self))
     end
 
     # Runs the block with this owner's frame, started for a new run, or

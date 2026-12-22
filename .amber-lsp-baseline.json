@@ -496,7 +496,7 @@
       "library/public-return-type": 4
     },
     "src/grant/connection_manager.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/connection_pool.cr": {
       "library/public-method-has-spec": 2
@@ -696,7 +696,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/migrator.cr": {
-      "library/public-method-has-spec": 3,
+      "library/public-method-has-spec": 2,
       "library/public-return-type": 6
     },
     "src/grant/model_name.cr": {
@@ -1123,10 +1123,10 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/database_row_access.cr": {
-      "library/public-method-has-spec": 18
+      "library/public-method-has-spec": 17
     },
     "src/grant/sqlite_engine/database_writer.cr": {
-      "library/public-method-has-spec": 2
+      "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/dump.cr": {
       "library/public-method-has-spec": 2
@@ -1172,7 +1172,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/query/btree_cursor.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 6
     },
     "src/grant/sqlite_engine/query/catalog.cr": {
       "library/public-method-has-spec": 5
@@ -1210,7 +1210,7 @@
       "library/swallowed-rescue": 1
     },
     "src/grant/sqlite_engine/query/from_compiler.cr": {
-      "library/public-method-has-spec": 2,
+      "library/public-method-has-spec": 1,
       "library/unchecked-cast": 8
     },
     "src/grant/sqlite_engine/query/json.cr": {
@@ -1259,7 +1259,7 @@
       "library/public-method-has-spec": 16
     },
     "src/grant/sqlite_engine/query/row_sources.cr": {
-      "library/public-method-has-spec": 15
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/row_width.cr": {
       "library/public-method-has-spec": 3
@@ -1298,7 +1298,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/statements/row_program.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/schema_alteration.cr": {
@@ -1309,7 +1309,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/statements/session_writes.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/statements/statement_compiler.cr": {
       "library/public-method-has-spec": 1
@@ -1341,10 +1341,10 @@
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/without_rowid_scan.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/statements/write_run.cr": {
-      "library/public-method-has-spec": 17,
+      "library/public-method-has-spec": 14,
       "library/unchecked-cast": 6
     },
     "src/grant/sqlite_engine/query/statements/write_table.cr": {
@@ -1437,7 +1437,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/tasks/database.cr": {
-      "library/public-method-has-spec": 10,
+      "library/public-method-has-spec": 9,
       "library/unchecked-cast": 2
     },
     "src/grant/test_fixtures.cr": {

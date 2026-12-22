@@ -103,8 +103,10 @@ module Grant::SQLiteEngine
     # *list_of_entries* pairs each index that holds the row with its entry.
     # The index entries go in before the row, as sqlite3CompleteInsertion
     # codes OP_IdxInsert ahead of OP_Insert, so pages a split needs come
-    # from the freelist (or the end of the file) in C's order.
-    def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+    # from the freelist (or the end of the file) in C's order. For WITHOUT ROWID,
+    # *primary_slot* counts the secondary entries preceding the primary key.
+    def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)}),
+                  *, primary_slot : UInt32 = 0_u32) : Nil
       writer = btree_writer
       if rowid
         list_of_entries.each do |index, entry|
@@ -121,23 +123,34 @@ module Grant::SQLiteEngine
         writer.table_insert(layout.entry.root_page, rowid, record)
       else
         comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
-        writer.index_insert(layout.entry.root_page, layout.list_of_stored_positions.map { |position| row[position] }, comparator)
-        list_of_entries.each do |index, entry|
-          writer.index_insert(index.entry.root_page, entry, index.comparator)
+        write_in_index_order(writer, list_of_entries, primary_slot) do
+          writer.index_insert(layout.entry.root_page, layout.list_of_stored_positions.map { |position| row[position] }, comparator)
         end
       end
     end
 
-    # Writes *row* over *old_row*, the stored row of *layout*'s table with
-    # the same *rowid* (nil: the WITHOUT ROWID row with the same primary
-    # key), and adds *list_of_entries* to their indexes, as an UPDATE that
+    # sqlite3CompleteInsertion emits one IdxInsert per participating
+    # index, including the table itself for WITHOUT ROWID.
+    private def write_in_index_order(writer : BTreeWriter, list_of_entries : Array({IndexLayout, Array(Value)}),
+                                     primary_slot : UInt32, & : ->) : Nil
+      list_of_entries.each_with_index do |(index, entry), slot|
+        yield if slot == primary_slot
+        writer.index_insert(index.entry.root_page, entry, index.comparator)
+      end
+      yield if primary_slot >= list_of_entries.size
+    end
+
+    # Writes *row* over the stored row of *layout*'s table with the same
+    # *rowid* (nil: the WITHOUT ROWID row with the same primary key), and
+    # adds *list_of_entries* to their indexes, as an UPDATE that
     # keeps the row's key does, in `#write_row`'s order (C's
     # sqlite3CompleteInsertion: a rowid table's index entries before its
-    # record, a WITHOUT ROWID table's primary key entry first). A record of the old size is written over
+    # record, a WITHOUT ROWID table's primary key at *primary_slot*).
+    # A record of the old size is written over
     # the old one and leaves every page whose bytes do not change clean
     # (`BTreeWriter#table_overwrite`, `BTreeWriter#index_overwrite`).
-    def overwrite_row(layout : TableLayout, rowid : Int64?, old_row : Array(Value), row : Array(Value),
-                      list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+    def overwrite_row(layout : TableLayout, rowid : Int64?, row : Array(Value),
+                      list_of_entries : Array({IndexLayout, Array(Value)}), *, primary_slot : UInt32 = 0_u32) : Nil
       writer = btree_writer
       if rowid
         list_of_entries.each do |index, entry|
@@ -154,17 +167,11 @@ module Grant::SQLiteEngine
         end
       else
         comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
-        key = layout.list_of_stored_positions.map { |position| row[position] }
-        unless writer.index_overwrite(layout.entry.root_page, key, comparator)
-          # A record of another size replaces the entry.
-          old_key = layout.list_of_stored_positions.map { |position| old_row[position] }
-          unless writer.index_delete(layout.entry.root_page, old_key, comparator)
+        write_in_index_order(writer, list_of_entries, primary_slot) do
+          key = layout.list_of_stored_positions.map { |position| row[position] }
+          unless writer.index_overwrite(layout.entry.root_page, key, comparator)
             raise CorruptDatabase.new("table #{layout.table_name} has no row to update", layout.entry.root_page)
           end
-          writer.index_insert(layout.entry.root_page, key, comparator)
-        end
-        list_of_entries.each do |index, entry|
-          writer.index_insert(index.entry.root_page, entry, index.comparator)
         end
       end
     end
@@ -245,18 +252,12 @@ module Grant::SQLiteEngine
       @schema = nil
     end
 
-    # Empties the b-tree at *root*, keeping the root page (OP_Clear).
-    def clear_tree(root : UInt32, table : Bool) : Nil
-      writer = btree_writer
-      writer.free_tree(root)
-      fresh = writer.create_tree(table: table)
-      return if fresh == root
-      # free_tree released the root too; the new tree took a page from the
-      # freelist. Move its (empty) content back to the original root.
-      buffer = @pager.page_for_write(root)
-      buffer.fill(0_u8)
-      PageEditor.new(buffer, root, @pager.usable_size).initialize_page(table ? PageType::LeafTable : PageType::LeafIndex)
-      @pager.free_page(fresh)
+    # Empties *root* in place (OP_Clear). The root retains its table or
+    # index type. The existing *table* keyword remains accepted, but the
+    # stored page type decides the leaf flags, as in clearDatabasePage.
+    # Returns the number of entries removed.
+    def clear_tree(root : UInt32, table : Bool) : UInt64
+      btree_writer.clear_tree(root)
     end
 
     # Writes header field *offset* (user_version, application_id).
@@ -336,9 +337,12 @@ module Grant::SQLiteEngine
     # index given two equal keys fails with *unique_message*.
     private def insert_index_entries(writer : BTreeWriter, root : UInt32, layout : IndexLayout, unique_message : String,
                                      list_of_entries : Array(Array(Value))) : Nil
+      # sqlite3RefillIndex feeds the bulk cursor in key order, including
+      # the rowid or primary-key suffix that breaks ties.
+      list_of_entries.sort! { |left, right| layout.comparator.compare(left, right) }
       list_of_entries.each do |entry|
         raise Query::ConstraintError.new(unique_message) if layout.unique? && index_entry_matching(layout, entry)
-        writer.index_insert(root, entry, layout.comparator)
+        writer.index_insert(root, entry, layout.comparator, bulk: true)
       end
     end
   end

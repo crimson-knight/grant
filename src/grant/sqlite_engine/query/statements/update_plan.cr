@@ -351,7 +351,11 @@ module Grant::SQLiteEngine::Query
         if program = @returning
           run.returning = ReturningRows.new(program, list_of_parameters, returned)
         end
-        write_returning_rows(run, list_of_parameters, in_rowid_order)
+        if can_clear?
+          run.changes = clear_trees.to_i64
+        else
+          write_returning_rows(run, list_of_parameters, in_rowid_order)
+        end
       end
       returned
     end
@@ -362,6 +366,32 @@ module Grant::SQLiteEngine::Query
 
     def code_set_null_order(run : WriteRun, site : CheckSite) : Nil
       run.code_delete_order(@table)
+    end
+
+    # sqlite3DeleteFrom uses OP_Clear only when no row-level work is
+    # required. RETURNING, triggers and foreign keys still see each row.
+    private def can_clear? : Bool
+      return false if @statement.where || @returning
+      return false if @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete)
+      return true unless @session.foreign_keys?
+      @table.list_of_foreign_keys.empty? && @session.list_of_child_tables(@table.name).empty?
+    end
+
+    # A rowid table is cleared first. A WITHOUT ROWID primary key is
+    # cleared at its slot in the index list. Only the table contributes
+    # to changes(), including its promoted WITHOUT ROWID entries.
+    private def clear_trees : UInt64
+      database = @table.database
+      root = @table.layout.entry.root_page
+      rows = @table.without_rowid? ? 0_u64 : database.clear_tree(root, table: true)
+      @table.list_of_rules_in_check_order.each do |rule|
+        if rule
+          database.clear_tree(rule.layout.entry.root_page, table: false)
+        else
+          rows = database.clear_tree(root, table: false)
+        end
+      end
+      rows
     end
 
     # The statement journal and whether rows go in rowid order.
