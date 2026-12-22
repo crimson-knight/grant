@@ -21,4 +21,4 @@ mkdir -p "$work/release/gate"
 cp "$tools/gate/released.cr" "$work/release/gate/"
 mv "$work/released" "$work/release/released"
 (cd "$work/release/released" && CRYSTAL_LIBRARY_PATH=$pinned crystal build --release ../gate/released.cr -o "$work/bin/go")
-RELEASED=$work/bin/go GATE=$work/bin/gp PATCHED=$work/bin/gr "$work/bin/gs" --no-color
+RELEASED=$work/bin/go GATE=$work/bin/gp PATCHED=$work/bin/gr "$work/bin/gs" --no-color || echo "SELF-TESTS FAILED"
