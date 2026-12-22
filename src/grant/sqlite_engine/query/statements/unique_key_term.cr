@@ -164,8 +164,8 @@ module Grant::SQLiteEngine::Query
       # The plain tables *from* reads, or nil when it reads something else.
       private def inner_tables(from : SQL::From?) : Array(InnerTable)?
         list = [] of InnerTable
-        from.try &.items.each do |item|
-          source = item.source
+        from.try &.items.each do |source_item|
+          source = source_item.source
           return unless source.is_a?(SQL::TableReference)
           return if @with_clause.try(&.tables.any?(&.name.same?(source.name.value)))
           table_info = @session.table(source.name.value, source.schema.try(&.value))
