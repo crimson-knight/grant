@@ -199,7 +199,7 @@ DAY=['PRAGMA journal_mode = WAL','PRAGMA foreign_keys = ON','CREATE TABLE IF NOT
 templates={}
 for mode in ('wal','delete'):
     d=f'{root}/t-{mode}'; os.mkdir(d); templates[mode]=d
-    for f,t in (('main.db','m'),('aux.db','a')): lib.look(f'{d}/{f}',f'PRAGMA journal_mode = {mode};'+TABLES.format(t))
+    for f,t in (('main.db','m'),('aux.db','a')): lib.look(f'{d}/{f}',f"PRAGMA encoding = '{os.environ.get('PLAIN_ENCODING','UTF-8')}'; PRAGMA journal_mode = {mode};"+TABLES.format(t))
 count=0
 def one(program,mode,script,shared,attach=True):
     global count; count+=1; d=f'{root}/{count}'; shutil.copytree(templates[mode],d) if attach else os.mkdir(d)

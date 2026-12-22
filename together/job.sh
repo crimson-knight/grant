@@ -27,8 +27,10 @@ else
   [ $ok = yes ] && { git -C "$WORK/merged" rev-parse 'HEAD^{tree}'; build merged "$WORK/merged"; }
   if [ -s "$H/trial.txt" ]; then git worktree add -q --detach "$WORK/src-trial" "$(cat "$H/trial.txt")" && build trial "$WORK/src-trial"; fi
   python3 "$H/single.py" "${programs[@]}" 2>&1 | tee out/single.txt; python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt; python3 "$H/json538.py" "${programs[@]}" 2>&1 | tee out/json538.txt
+  python3 "$H/utf16_more.py" "${programs[@]}" 2>&1 | tee out/utf16more.txt
   python3 "$H/notes_checks.py" "${programs[@]}" 2>&1 | tee out/notes.txt
   [ $ok = yes ] && python3 "$H/plain.py" "${programs[@]}" 2>&1 | tee out/plain.txt
+  [ $ok = yes ] && echo "PLAIN IN UTF-16" && PLAIN_ENCODING=UTF-16le python3 "$H/plain.py" "${programs[@]}" 2>&1 | sed "s/^== /=16= /" | cut -c1-900 | tee out/plain16.txt
 fi
 for w in "$WORK"/src-* "$WORK"/merged; do [ -d "$w" ] && git worktree remove --force "$w"; done
 exit 0
