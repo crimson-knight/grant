@@ -77,13 +77,9 @@ module Grant::SQLiteEngine::Query
     # C's limit on attached databases (SQLITE_MAX_ATTACHED).
     MAX_ATTACHED = 10
 
-    # The temp database, created on first use. Inside an open write
-    # transaction it joins that transaction, so ROLLBACK undoes its
-    # changes with the main file's.
+    # The temp database, created on first use.
     def temp_database! : Database
-      database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
-      join_secondary_writes if @database.pager.in_write_transaction?
-      database
+      @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:")).tap(&.written_by_session = true)
     end
 
     # The database a schema name means: "main", "temp", an attached name,
@@ -129,10 +125,10 @@ module Grant::SQLiteEngine::Query
                      raise SQLError.new("unable to open database: #{file}")
                    end
                  end
+      database.written_by_session = true
       DurabilityPragmas.share_with(self, database.pager)
       # attachFunc gives the new database main's secure_delete mode.
       database.pager.secure_delete = @database.pager.secure_delete
-      join_one_write(database) if @database.pager.in_write_transaction?
       @list_of_attached << {name, database}
       @attach_count &+= 1
       reset_schema

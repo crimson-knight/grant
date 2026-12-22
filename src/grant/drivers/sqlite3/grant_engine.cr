@@ -93,7 +93,7 @@ module Grant::SQLite3
         !SQLiteEngine::Query::PragmaFileAccess.compile_reads_schema?(pragma_name)
       end
 
-      # Compiles *sql*. Its schema read waits on the connection's busy
+      # Compiles *sql*. A schema not read yet waits on the connection's busy
       # handler as the last step left it (a PRAGMA starts it over first, as
       # C's SQLITE_FCNTL_PRAGMA call does), and the handler starts over at
       # the end, as sqlite3_prepare sets nBusy to 0.
@@ -104,11 +104,11 @@ module Grant::SQLite3
                   @session.database.pager.start_busy_handler if SQLiteEngine::Query::PragmaFileAccess.name_in(sql)
                   # Compiling reads the schema only; it leaves the open
                   # transaction's snapshot unpinned, as C does.
-                  @session.begin_statement_read(for_transaction: false)
+                  reading = @session.begin_schema_read
                   begin
                     @session.prepare(sql)
                   ensure
-                    @session.end_statement_read
+                    @session.end_statement_read if reading
                   end
                 end
         succeed
@@ -116,6 +116,8 @@ module Grant::SQLite3
         {Engine::OK_CODE, PreparedStatement.new(self, query).as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::SQLError
         {fail(error.result_code, error.message || "SQL error", error.extended_result_code), FailedStatement.new.as(Engine::PreparedStatement)}
+      rescue error : SQLiteEngine::Busy
+        {fail_with(error), FailedStatement.new.as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::Error
         {fail(Engine::ERROR_CODE, error.message || "SQL error"), FailedStatement.new.as(Engine::PreparedStatement)}
       ensure
@@ -289,7 +291,7 @@ module Grant::SQLite3
         session = @database.session
         session.database.pager.start_busy_handler
         if !@reading && @query.reads_database?
-          session.begin_statement_read
+          session.begin_statement_read(@query)
           session.add_open_read(@query)
           @reading = true
         end
@@ -309,7 +311,7 @@ module Grant::SQLite3
         return unless @reading
         @reading = false
         @database.session.forget_open_read(@query)
-        @database.session.end_statement_read
+        @database.session.end_statement_read(@query)
       end
 
       def column_count : Int32

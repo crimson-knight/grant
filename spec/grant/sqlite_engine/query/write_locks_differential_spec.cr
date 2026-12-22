@@ -104,7 +104,7 @@ private SETUP = [
   "CREATE TABLE aux.t(id INTEGER PRIMARY KEY, q)", "INSERT INTO aux.t VALUES (1, 10)", "CREATE TABLE aux.fires(a)",
   "CREATE TABLE aux.parent(id INTEGER PRIMARY KEY)", "CREATE TABLE aux.child(a REFERENCES parent ON DELETE CASCADE)",
   "CREATE TEMP TABLE scratch(a)",
-  "aux: CREATE VIEW shown AS SELECT * FROM t", "aux: CREATE TRIGGER instead INSTEAD OF INSERT ON shown BEGIN INSERT INTO t VALUES (new.id, new.q); END",
+  "main: CREATE VIEW shown AS SELECT * FROM t", "main: CREATE TRIGGER instead INSTEAD OF INSERT ON shown BEGIN INSERT INTO t VALUES (new.id, new.q); END",
   "CREATE TEMP TRIGGER across AFTER INSERT ON aux.fires BEGIN INSERT INTO main.fired VALUES (new.a); END",
 ]
 private JOURNAL_MODES = {
@@ -118,7 +118,7 @@ private WRITES = [
   "INSERT INTO FILE.t SELECT id + 5, q FROM main.t UNION ALL SELECT id + 6, q FROM aux.t",
 ]
 private WRITES_ELSEWHERE = [
-  "INSERT INTO temp.scratch VALUES (1)", "CREATE TEMP TABLE made(a)", "INSERT INTO aux.fires VALUES (3)", "INSERT INTO aux.shown VALUES (4, 40)",
+  "INSERT INTO temp.scratch VALUES (1)", "CREATE TEMP TABLE made(a)", "INSERT INTO aux.fires VALUES (3)", "INSERT INTO main.shown VALUES (4, 40)",
   "DELETE FROM aux.parent", "ANALYZE", "REINDEX", "SAVEPOINT s", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "PRAGMA main.user_version = 3",
 ]
 
@@ -150,6 +150,43 @@ describe "SQLite engine: the files a write statement locks" do
       end
       begin_first = sql.starts_with?("BEGIN") ? [] of String : ["BEGIN"]
       matches_c "#{mode}, other connections write after it: #{sql}", SETUP + set_mode + begin_first + [sql, "main: UPDATE t SET q = 100", "aux: UPDATE t SET q = 100", "COMMIT"]
+    end
+  end
+end
+
+describe "SQLite engine: which files count as read by a transaction or by an open statement" do
+  JOURNAL_MODES.each do |mode, set_mode|
+    {"main" => "aux", "aux" => "main"}.each do |file, other|
+      theirs = "#{file}: UPDATE t SET q = 100"
+      write = "UPDATE #{file}.t SET q = q + 1"
+      # Each runs before the other connection's write. Some of them read *file*
+      # and some do not.
+      {
+        "the other file"                       => "SELECT * FROM #{other}.t",
+        "no table"                             => "SELECT 1",
+        "a table-valued function"              => "SELECT value FROM json_each('[1]')",
+        "a PRAGMA function"                    => "SELECT name FROM pragma_table_info('t')",
+        "a PRAGMA of a table"                  => "PRAGMA table_info(t)",
+        "the schema table"                     => "SELECT count(*) > 0 FROM #{file}.sqlite_schema",
+        "an INSERT that reads it"              => "INSERT INTO #{other}.t SELECT id + 5, q FROM #{file}.t",
+        "an INSERT that fails after it"        => "INSERT INTO #{other}.t SELECT id, q FROM #{file}.t",
+        "a TEMP trigger that reads it"         => "INSERT INTO #{file == "aux" ? "main.fired" : "aux.fires"} VALUES (5)",
+        "a TEMP trigger that does not fire"    => "DELETE FROM #{file == "aux" ? "main.fired" : "aux.fires"}",
+        "an INSERT into TEMP that reads it"    => "INSERT INTO temp.scratch SELECT q FROM #{file}.t",
+        "an UPDATE of it that changes nothing" => "UPDATE #{file}.t SET q = 1 WHERE 0",
+      }.each do |what, first|
+        triggers = ["CREATE TEMP TRIGGER reads_aux AFTER INSERT ON main.fired BEGIN INSERT INTO scratch SELECT count(*) FROM aux.t; END",
+                    "CREATE TEMP TRIGGER reads_main AFTER INSERT ON aux.fires BEGIN INSERT INTO scratch SELECT count(*) FROM main.t; END"]
+        matches_c "#{mode}, #{file} written after #{what}", SETUP + triggers + set_mode + ["BEGIN", first, theirs, write, "SELECT * FROM #{file}.t", "COMMIT"]
+      end
+      matches_c "#{mode}, #{file} written while a statement reads the other file", SETUP + set_mode + ["step: SELECT * FROM #{other}.t", theirs, write, "reset"]
+      matches_c "#{mode}, #{file} written while a statement reads no table", SETUP + set_mode + ["step: VALUES (1), (2)", theirs, write, "reset"]
+      {"BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"}.each do |begin_theirs|
+        hold = ["hold #{file}: #{begin_theirs}"]
+        matches_c "#{mode}, #{begin_theirs} of #{file} elsewhere while only the other file is used", SETUP + set_mode + hold + ["SELECT * FROM #{other}.t", "UPDATE #{other}.t SET q = 5", "BEGIN", "SELECT * FROM #{other}.t", "INSERT INTO #{other}.t VALUES (9, 9)", "COMMIT", "free"]
+        matches_c "#{mode}, #{begin_theirs} of #{file} elsewhere refuses a write that reads the other file, which is written later", SETUP + set_mode + ["BEGIN"] + hold + ["INSERT INTO #{file}.t SELECT id + 5, q FROM #{other}.t", "#{other}: UPDATE t SET q = 100", "UPDATE #{other}.t SET q = q + 1", "free", write, "COMMIT"]
+      end
+      matches_c "#{mode}, #{file} locked elsewhere: BEGIN IMMEDIATE leaves no lock behind", SETUP + set_mode + ["hold #{file}: BEGIN IMMEDIATE", "BEGIN IMMEDIATE", "#{other}: UPDATE t SET q = 100", "free", "BEGIN EXCLUSIVE", "#{file}: UPDATE t SET q = 100", "#{file}: SELECT * FROM t", "COMMIT"]
     end
   end
 end

@@ -118,7 +118,7 @@ module Grant::SQLiteEngine::Query
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
-      @session.run_write(list_of_parameters, counts_changes: counts) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
         when SQL::CreateTable   then create_table(statement, run)
@@ -134,6 +134,8 @@ module Grant::SQLiteEngine::Query
         raise ConstraintError.new(error.message || "constraint failed")
       end
       @session.reset_schema
+      # C's schema changes in memory with the file (OP_ParseSchema).
+      @session.load_schemas
       [] of Array(Value)
     end
 

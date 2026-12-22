@@ -594,6 +594,9 @@ module Grant::SQLiteEngine
       @read_lock_yielded = true
     end
 
+    # The reads open: one for each `#acquire_read_lock` not given back.
+    getter read_depth : Int32
+
     # Whether a read is open, such as a statement between two rows.
     # collar: none, only Session#detach calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def reading? : Bool

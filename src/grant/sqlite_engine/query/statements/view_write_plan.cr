@@ -191,7 +191,7 @@ module Grant::SQLiteEngine::Query
       _, journal, _ = journal_choices(@session) do
         {true, StatementJournal.for_view_write(@session, @view, @statement, @override), false}
       end
-      @session.run_write(list_of_parameters) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters) do |run|
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
         write_rows(run, list_of_parameters)

@@ -216,7 +216,7 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
-      @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = update_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs
@@ -363,7 +363,7 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
-      @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, returning: !@returning.nil?) do |run|
         journal, _, in_rowid_order = delete_choices
         run.statement_journal = journal
         run.trigger_programs = @trigger_programs

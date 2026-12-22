@@ -201,20 +201,20 @@ module Grant::SQLiteEngine::Query
       false
     end
 
-    private def join_secondary_writes : Nil
-      each_secondary_database { |database| join_one_write(database) }
-    end
-
-    private def join_one_write(database : Database) : Nil
-      return if database.pager.in_write_transaction?
-      database.pager.begin_write
-      open_missing_savepoints(database.pager)
-    end
-
     private def open_missing_savepoints(pager : Pager) : Nil
       while pager.savepoint_depth < @savepoint_depth
         pager.open_savepoint
       end
+    end
+
+    # collar: none, only #run_write, #open_undo_point and WriteRun call it; freed_page_bytes_differential_spec.cr covers it through SQL
+    protected def uncount_statement : Nil
+      each_file_in_write(&.pager.uncount_statement)
+    end
+
+    # collar: none, only WriteRun calls it; statement_journal_spec.cr covers it
+    protected def skip_savepoint_images : Nil
+      each_file_in_write(&.pager.skip_savepoint_images)
     end
 
     private def open_savepoint_everywhere : Int32
@@ -237,8 +237,9 @@ module Grant::SQLiteEngine::Query
     # database to finish (pager_wait_on_lock); still refused, the
     # transaction stays open and COMMIT can be tried again.
     private def commit_everywhere(handler : BusyWait::Handler? = nil) : Nil
-      wait_while_busy(handler: handler) { @database.pager.commit } if @database.pager.in_write_transaction?
-      each_file_in_write(&.pager.commit)
+      each_file_in_write do |database|
+        wait_while_busy(handler: handler) { database.pager.commit }
+      end
       @savepoint_depth = 0
     end
 
@@ -248,33 +249,53 @@ module Grant::SQLiteEngine::Query
       @savepoint_depth = 0
     end
 
-    # Takes the write lock for the open transaction or for one statement,
-    # waiting up to busy_timeout for another connection to finish. The
-    # SAVEPOINTs of a deferred transaction declared before its first write
-    # open in the pager here.
+    # Starts the write of each file in *list_of_files*, for the open
+    # transaction or for one statement, and of no other file
+    # (sqlite3BeginWriteOperation). A file whose write cannot start fails the
+    # statement. In a transaction the files before it stay in the write, as in C.
     #
-    # A transaction that already read keeps its snapshot (in WAL mode) or
-    # its SHARED lock (with a rollback journal), and so does a connection
-    # with another statement still reading: a busy write lock or a newer
-    # commit fails at once ("database is locked"), as C skips the busy
-    # handler once a read transaction is open (sqlite3BtreeBeginTrans). A
-    # statement that starts a write otherwise waits, holding no lock
-    # between tries, and moves to the newest snapshot; when that changed
-    # the schema, the statement fails with SQLITE_SCHEMA rather than run a
-    # plan compiled for the old one.
-    #
-    # *exclusive* is BEGIN EXCLUSIVE: with a rollback journal the
-    # transaction also takes the EXCLUSIVE lock.
-    def begin_write_transaction(exclusive : Bool = false) : Nil
+    # *exclusive* is BEGIN EXCLUSIVE: with a rollback journal each file also
+    # takes the EXCLUSIVE lock. *compiled* is false for a BEGIN, whose program
+    # depends on no schema.
+    def begin_write_transaction(list_of_files : Array(Database), exclusive : Bool = false, compiled : Bool = true) : Nil
       # A write while PRAGMA query_only is on fails before it changes
       # anything, inside a transaction too.
       begin_write_check
-      pager = @database.pager
-      if pager.in_write_transaction?
-        join_secondary_writes
-        return
+      list_of_files_read = @in_transaction ? files_read_by_writer : PreparedQuery::NO_FILES
+      if list_of_files_read.empty?
+        list_of_files.each { |file| start_write(file, exclusive, compiled) }
+      else
+        # OP_Transaction of each file the statement uses, by number: a write,
+        # or a read that the transaction keeps.
+        in_schema_order(list_of_files + list_of_files_read).each do |file|
+          if list_of_files.any?(&.same?(file))
+            start_write(file, exclusive, compiled)
+          else
+            hold_read_lock(file)
+          end
+        end
       end
-      if @transaction_snapshot_pinned || @open_statement_reads > 1
+    rescue error
+      rollback_everywhere if !@in_transaction && writing?
+      raise error
+    end
+
+    # Takes the write lock of *file*, waiting up to busy_timeout for another
+    # connection to finish. The SAVEPOINTs declared before it open in its
+    # pager here.
+    #
+    # A file the transaction has read keeps its snapshot (in WAL mode) or its
+    # SHARED lock (with a rollback journal), and so does one another statement
+    # still reads: a busy write lock or a newer commit fails at once
+    # ("database is locked"), as C skips the busy handler once a read
+    # transaction is open (sqlite3BtreeBeginTrans). Otherwise the statement
+    # waits, holding no lock on the file between tries, and moves to the newest
+    # snapshot; when that changed the schema, it fails with SQLITE_SCHEMA rather
+    # than run a plan compiled for the old one.
+    private def start_write(file : Database, exclusive : Bool, compiled : Bool) : Nil
+      pager = file.pager
+      return if pager.in_write_transaction?
+      if keeps_its_snapshot?(file)
         begin
           pager.begin_write(refresh_snapshot: false, exclusive: exclusive)
         rescue error : Busy
@@ -282,38 +303,48 @@ module Grant::SQLiteEngine::Query
         end
       else
         generation = pager.generation
-        cookie = @database.header.try(&.schema_cookie)
+        cookie = file.header.try(&.schema_cookie)
         begin
           # On the statement's busy handler, which its SHARED wait drew
           # from already: one budget per step, as C's nBusy (#216).
-          wait_while_busy(yielding_reads: true, handler: pager.busy_handler) { pager.begin_write(exclusive: exclusive) }
+          wait_while_busy(yielding: pager, handler: @database.pager.busy_handler) { pager.begin_write(exclusive: exclusive) }
         rescue error : SQLError
-          forget_unpinned_transaction_read
+          forget_unpinned_transaction_read if file.same?(@database)
           raise error
         end
-        if pager.generation != generation && @database.header.try(&.schema_cookie) != cookie
-          pager.rollback
+        if pager.generation != generation && file.header.try(&.schema_cookie) != cookie
           reset_schema
-          raise SQLError.new("database schema has changed", 17)
+          if compiled
+            pager.rollback
+            raise SQLError.new("database schema has changed", 17)
+          end
         end
       end
       open_missing_savepoints(pager)
-      join_secondary_writes
-      refresh_after_other_connections
+      refresh_after_other_connections if file.same?(@database)
+    end
+
+    # Whether a read transaction of C's is open on *file*: the open
+    # transaction read it in an earlier statement, or another statement reads
+    # it now.
+    private def keeps_its_snapshot?(file : Database) : Bool
+      return @transaction_snapshot_pinned || @open_main_reads > 1 if file.same?(@database)
+      return true if @list_of_files_held.any?(&.same?(file))
+      file.pager.read_depth > (@running_query.try(&.locks?(file)) ? 1 : 0)
     end
 
     # Runs *block* until it stops raising Busy, sleeping between tries as
     # C's busy handler does for up to busy_timeout milliseconds
-    # (sqlite3_busy_timeout), then raises "database is locked". With
-    # *yielding_reads* the connection's reads give up their lock before
-    # each sleep (`Pager#yield_read_lock`). *handler* is a busy handler
+    # (sqlite3_busy_timeout), then raises "database is locked". The
+    # reads of *yielding* give up their lock before each sleep
+    # (`Pager#yield_read_lock`). *handler* is a busy handler
     # whose earlier waits count (nil: a new one).
-    private def wait_while_busy(yielding_reads : Bool = false, handler : BusyWait::Handler? = nil, & : ->) : Nil
+    private def wait_while_busy(yielding : Pager? = nil, handler : BusyWait::Handler? = nil, & : ->) : Nil
       loop do
         yield
         return
       rescue Busy
-        @database.pager.yield_read_lock if yielding_reads
+        yielding.try(&.yield_read_lock)
         handler ||= BusyWait::Handler.new(@busy_timeout.milliseconds)
         raise SQLError.new("database is locked", 5) unless handler.waited_for_another_try?
       end
@@ -332,6 +363,9 @@ module Grant::SQLiteEngine::Query
     # The statements reading now (stepped and not yet finished), this
     # connection's own read transactions in C's terms.
     @open_statement_reads = 0
+
+    # Those of them that read the main database.
+    @open_main_reads = 0
 
     # The queries among them, whose cursors a write by another statement
     # must leave able to go on (BtShared.pCursor).
@@ -383,24 +417,76 @@ module Grant::SQLiteEngine::Query
     # dropped first. The wait for SHARED draws from the statement's busy
     # handler (`Pager#busy_handler`), as C's pager_wait_on_lock does.
     #
+    # A *query* that does not use main only looks whether its schema changed,
+    # when no other connection has main locked.
+    def begin_statement_read(query : PreparedQuery? = nil) : Nil
+      if query.nil? || query.uses_main?
+        begin_main_read
+        query.try(&.main_read = MainRead::Held)
+      else
+        begin
+          @database.pager.with_read_lock { }
+        rescue Busy
+        end
+        query.main_read = MainRead::Skipped
+      end
+      @open_statement_reads += 1
+      refresh_after_other_connections
+    end
+
+    # The read of the schema that preparing a statement needs. A main database
+    # that another connection has locked is waited for only when its schema was
+    # not read yet (sqlite3ReadSchema): false then, and the caller ends no read.
+    # collar: none, only the driver's prepare calls it; write_locks_differential_spec.cr covers it through SQL
+    def begin_schema_read : Bool
+      holds_schema = @database.holds_schema?
+      begin
+        @database.pager.acquire_read_lock
+      rescue Busy
+        return false if holds_schema
+        begin_main_read(for_transaction: false)
+      else
+        @open_main_reads += 1
+      end
+      @open_statement_reads += 1
+      refresh_after_other_connections
+      load_schemas
+      true
+    end
+
+    # sqlite3Init: the schema of every file comes into memory with the first
+    # that is needed, so a file locked later is still known.
+    # collar: none, only #begin_schema_read and SchemaPlan call it; write_locks_differential_spec.cr covers it through SQL
+    protected def load_schemas : Nil
+      @database.schema unless @database.holds_schema?
+      @list_of_attached.each do |(_, file)|
+        file.schema unless file.holds_schema?
+      rescue Busy
+      end
+    end
+
+    # collar: none, only #begin_statement_read and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
+    #
     # With *for_transaction* false (preparing a statement, which reads only
     # the schema) the open transaction keeps no read of its own, as C's
     # schema load opens and closes its own read transaction
     # (sqlite3InitOne): a deferred transaction's first write can then still
     # wait for the write lock and move to the newest snapshot.
-    def begin_statement_read(for_transaction : Bool = true) : Nil
+    protected def begin_main_read(for_transaction : Bool = true) : Nil
       pager = @database.pager
       wait_while_busy(handler: pager.busy_handler) { pager.acquire_read_lock }
-      @open_statement_reads += 1
-      if for_transaction && @in_transaction && !@holds_transaction_read_lock
-        pager.acquire_read_lock
-        @holds_transaction_read_lock = true
-      end
-      refresh_after_other_connections
+      @open_main_reads += 1
+      return unless for_transaction && @in_transaction && !@holds_transaction_read_lock
+      pager.acquire_read_lock
+      @holds_transaction_read_lock = true
     end
 
-    def end_statement_read : Nil
+    def end_statement_read(query : PreparedQuery? = nil) : Nil
       @open_statement_reads -= 1
+      held = query.nil? || query.main_read.held?
+      query.try(&.main_read = MainRead::None)
+      return unless held
+      @open_main_reads -= 1
       @database.pager.release_read_lock
       @transaction_snapshot_pinned = true if @holds_transaction_read_lock
     end
@@ -423,7 +509,7 @@ module Grant::SQLiteEngine::Query
     # that only read never wait for one another.
     def begin_transaction(immediate : Bool = false, exclusive : Bool = false) : Nil
       raise SQLError.new("cannot start a transaction within a transaction") if @in_transaction
-      begin_write_transaction(exclusive) if immediate
+      begin_write_transaction(in_schema_order(list_of_databases).select(&.pager.writable?), exclusive, compiled: false) if immediate
       @in_transaction = true
       @opened_by_savepoint = false
       forget_schema_cookie_writes
@@ -453,13 +539,13 @@ module Grant::SQLiteEngine::Query
       @deferred_violations.refuse_commit? && (!@deferred_violations.rows_decide || holds_an_orphan?)
     end
 
-    # Whether a row in any database of the session has no parent, from before the
-    # transaction or not.
+    # Whether a row in any database the transaction writes has no parent, from
+    # before the transaction or not.
     private def holds_an_orphan? : Bool
-      database_list_rows.any? do |row|
-        schema_name = row[1]
-        schema_name.is_a?(String) && !ForeignKeyCheck.new(self, nil, schema_name, compares_rows: true).rows.empty?
+      each_file_in_write do |database|
+        return true unless ForeignKeyCheck.new(self, nil, schema_name_of(database), compares_rows: true).rows.empty?
       end
+      false
     end
 
     # ROLLBACK of the whole transaction. The schema caches go only when the
@@ -536,8 +622,8 @@ module Grant::SQLiteEngine::Query
       reset_schema
     end
 
-    # Runs one write statement: in the open transaction under a statement
-    # journal, or in a transaction of its own. A failure undoes the
+    # Runs one write statement, which writes *list_of_files* and no other
+    # database: in the open transaction under a statement journal, or in a transaction of its own. A failure undoes the
     # statement (ABORT), keeps its earlier changes (FAIL) or ends the
     # transaction (ROLLBACK); changes() and total_changes() count the rows
     # of a statement that finished.
@@ -545,20 +631,21 @@ module Grant::SQLiteEngine::Query
     # With *returning*, an autocommit statement that returned rows keeps
     # its transaction open until those rows are read (or the statement is
     # reset), as C commits at OP_Halt: `finish_pending_commit`.
-    def run_write(list_of_parameters : Array(Value), counts_changes : Bool = true, returning : Bool = false, & : WriteRun -> T) : T forall T
+    def run_write(list_of_files : Array(Database), list_of_parameters : Array(Value), counts_changes : Bool = true, returning : Bool = false, & : WriteRun -> T) : T forall T
       finish_pending_commit
       autocommit = !@in_transaction
-      begin_write_transaction
+      begin_write_transaction(list_of_files)
       save_positions_of_open_reads
       depth = open_savepoint_everywhere
       # OP_Transaction opens a statement journal only inside a transaction
       # (db->autoCommit==0): an autocommit statement is no savepoint of C's
       # pager.
-      @database.pager.uncount_statement if autocommit
+      uncount_statement if autocommit
       saved_deferred = @deferred_violations
       run = take_write_run(list_of_parameters)
       run.autocommit = autocommit
       hold = false
+      @database.written_by_session = true
       begin
         result = yield run
         run.finish_autoincrement
@@ -612,6 +699,8 @@ module Grant::SQLiteEngine::Query
         end
         record_changes(0_i64) if counts_changes
         raise error
+      ensure
+        @database.written_by_session = false
       end
       release_savepoint_everywhere(depth)
       record_changes(run.changes) if counts_changes
@@ -697,7 +786,7 @@ module Grant::SQLiteEngine::Query
     # so it does not count as one (`Pager#uncount_statement`).
     def open_undo_point : Int32
       depth = open_savepoint_everywhere
-      @database.pager.uncount_statement
+      uncount_statement
       depth
     end
 

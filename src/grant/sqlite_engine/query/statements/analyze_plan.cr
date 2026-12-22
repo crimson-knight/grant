@@ -89,7 +89,7 @@ module Grant::SQLiteEngine::Query
       # leaves without rows.
       session.statistics
       begin
-        session.run_write(list_of_parameters, counts_changes: false) do |run|
+        session.run_write(files_of(session, list_of_targets), list_of_parameters, counts_changes: false) do |run|
           list_of_targets.each { |target| GatherStatisticsForAnalyze.new(session, run, target, limit).perform }
         end
       ensure

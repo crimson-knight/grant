@@ -492,6 +492,8 @@ module Grant::SQLiteEngine::Query
     # collar: none, only this class calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def catalog_source(display_name : String, alias_name : String, arguments : Array(Expr)) : {FromEntry, RowSource}
       name = display_name.downcase
+      # C counts every table-valued function as a table of main.
+      @session.note_main_read
       note_function_read(name.lchop("pragma_"), arguments) if name.starts_with?("pragma_")
       if name.in?("json_each", "json_tree")
         if arguments.size > 2

@@ -145,7 +145,7 @@ module Grant::SQLiteEngine::Query
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       prepare_foreign_keys(@session)
       returned = @returning ? [] of Array(Value) : NO_ROWS
-      @session.run_write(list_of_parameters, returning: !@returning.nil?) do |run|
+      @session.run_write(list_of_files_written, list_of_parameters, returning: !@returning.nil?) do |run|
         # A single-row INSERT (no SELECT, one VALUES row, no RETURNING
         # trigger, no REPLACE that deletes rows) raises an immediate foreign
         # key at once (fkLookupParent's !isMultiWrite case).
