@@ -35,6 +35,21 @@ private def updates_match_c(description : String, *queries : String) : Nil
   matches_c description, queries.to_a.flat_map { |query| ["UPDATE t SET b = (#{query})", "SELECT b FROM t", "UPDATE t SET b = 0"] }
 end
 
+# *queries* as the value of a one-row UPDATE, an upsert and an UPDATE of every row.
+private def each_write_matches_c(description : String, *queries : String) : Nil
+  matches_c description, queries.to_a.flat_map { |query|
+    ["UPDATE t SET b = (#{query}) WHERE a = 4", "SELECT * FROM t", "UPDATE t SET b = 0",
+     "INSERT INTO t(a, c) VALUES (9, 2) ON CONFLICT(c) DO UPDATE SET b = (#{query})", "SELECT * FROM t",
+     "UPDATE t SET b = (#{query})", "SELECT * FROM t", "UPDATE t SET b = 0"]
+  }
+end
+
+# *queries* refused as the value of a one-row UPDATE and an UPDATE of every row
+# (a refused upsert resets changes() here: #452).
+private def each_update_matches_c(description : String, *queries : String) : Nil
+  matches_c description, queries.to_a.flat_map { |query| ["UPDATE t SET b = (#{query}) WHERE a = 4", "UPDATE t SET b = (#{query})", "SELECT * FROM t"] }
+end
+
 describe "SQLite engine: an aggregate over the written row under a FROM subquery" do
   {"count(t.a) FROM v1 GROUP BY s", "count(t.a) FROM (SELECT x FROM u) GROUP BY x", "sum(t.a) FROM v1 GROUP BY y ORDER BY y"}.each do |query|
     value = "(SELECT #{query})"
@@ -64,6 +79,25 @@ describe "SQLite engine: an aggregate over the written row under a FROM subquery
     "SELECT sum(s) + count(t.a) FROM (SELECT x AS s FROM u ORDER BY x), u"
   updates_match_c "keeps a subquery's ORDER BY only for its reader's own order-sensitive aggregate", "SELECT max(s) + count(t.a) FROM (SELECT x AS s FROM u ORDER BY x), u",
     "SELECT sum(t.a) FROM (SELECT x AS s FROM u ORDER BY x), u GROUP BY s"
+end
+
+describe "SQLite engine: an aggregate over the written row read over a subquery with another" do
+  each_write_matches_c "is computed when the subquery's aggregate is over the written row too",
+    "SELECT count(t.a) FROM (SELECT count(t.b) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT sum(b) AS k, x FROM u) GROUP BY x",
+    "SELECT sum(t.a) FROM (SELECT count((SELECT t.b)) AS k, x FROM u) GROUP BY x", "SELECT sum(t.a) FROM (SELECT count(b) AS k, s FROM v1) GROUP BY s",
+    "SELECT count(t.a) FROM (SELECT sum(t.b) AS k, x FROM (SELECT count(t.c) AS j, x FROM u)) GROUP BY x", "SELECT sum(t.a) FROM (SELECT max(t.c) AS k, * FROM (SELECT * FROM u)) GROUP BY x",
+    "SELECT sum(t.a) FROM (WITH w(z) AS (SELECT x FROM u) SELECT count(t.b) AS k, z FROM w) GROUP BY z"
+  each_write_matches_c "is computed when a later aggregate makes the query between an aggregate one",
+    "SELECT (SELECT sum(t.a) + max(v1.s) FROM u) FROM v1", "SELECT (SELECT sum(t.a) FROM u) + max(v1.s) FROM v1", "SELECT (SELECT 1 FROM u GROUP BY y HAVING sum(t.a) < max(v1.s)) FROM v1",
+    "SELECT EXISTS(SELECT count(u.x) FROM u WHERE sum(t.a) < max(v1.s) GROUP BY u.y) FROM v1", "SELECT (SELECT sum(t.a) FROM u) || EXISTS(SELECT max(v1.s) FROM u) FROM v1"
+  each_update_matches_c "at the boundary: stays refused when the aggregate is the subquery's own",
+    "SELECT count(t.a) FROM (SELECT count(x) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT count(*) AS k, x FROM u) GROUP BY x",
+    "SELECT count(t.a) FROM (SELECT count(rowid) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT count(oid) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT sum(t.b + x) AS k, x FROM u) GROUP BY x",
+    "SELECT count(t.a) FROM (SELECT count((SELECT u.x)) AS k, x FROM u) GROUP BY x", "SELECT count(t.a) FROM (SELECT sum(s) AS k, s FROM v1) GROUP BY s",
+    "SELECT count(t.a) FROM (SELECT count(z) AS k, z FROM (SELECT x AS z FROM u)) GROUP BY z", "SELECT count(t.a) FROM (WITH w(z) AS (SELECT x FROM u) SELECT count(z) AS k, z FROM w) GROUP BY z",
+    "SELECT count(t.a) FROM (SELECT count(j.x) AS k, x FROM (SELECT * FROM u) AS j) GROUP BY x", "SELECT count(t.a) + k FROM (SELECT count(t.b) AS k, x FROM u) GROUP BY x"
+  each_update_matches_c "just past the boundary: stays refused when no query between aggregates",
+    "SELECT (SELECT sum(t.a) FROM u) FROM v1", "SELECT (SELECT sum(t.a) FROM u) + s FROM v1 ORDER BY s"
 end
 
 describe "SQLite engine: an aggregate over the written row in a FROM subquery's result columns" do
