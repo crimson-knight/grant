@@ -419,7 +419,7 @@ module Grant::SQLiteEngine::Query
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
       begin
-        rows.each { |rowid, row| run.delete_row(table, rowid, row) }
+        rows.each { |rowid, row| run.delete_stored_row(table, rowid, row) }
       ensure
         run.triggers_disabled = false
       end
