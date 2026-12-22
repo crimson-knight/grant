@@ -14,25 +14,27 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 
 ### What to do
 
-1. Move to Grant 0.32.2: pin it, run `minecart update grant` and build the app.
-2. **Before the app starts on the new version**, look for an index written as `ON users('email')`,
-   with the column in single quotes, and run `REINDEX` on it. Grant's `add_index :users, :email`
-   never writes one; your own SQL can.
-   - Run `REINDEX` with 0.32.2 or the `sqlite3` program. In 0.27.0 through 0.32.1 it does nothing and
-     gives no error.
-   - An old index on a column that does not exist, such as `ON users('zz')`, needs `DROP INDEX`. Until
-     then `REINDEX` and every write to that table fail with "no such column: zz".
-3. Check each file with the `sqlite3` program, on a copy:
+1. **Stop the app and copy each database file**, with any `-wal` and `-journal` file beside it. Keep
+   the original, and work on the copy.
+2. Move to Grant 0.32.2: pin it, run `minecart update grant` and build the app, but do not start it.
+3. Check the copy with the `sqlite3` program:
 
    ```sh
    sqlite3 copy.db "PRAGMA integrity_check; PRAGMA foreign_key_check;"
    ```
 
    Use that program, because Grant's own `PRAGMA integrity_check` misses some of this damage until
-   the next release (#384).
-4. If the check prints anything but `ok`, follow [Check and repair a SQLite file](docs/migration/check-and-repair-sqlite-files.md).
-   It has the steps for each message, and for step 2. A clean check does not prove that no row was
-   lost, so read its section 6 too.
+   the next release (#384). A clean check does not prove that no row was lost.
+4. Look for an index written as `ON users('email')`, with the column in single quotes. It needs
+   `REINDEX` before the app starts on the new version. Grant's `add_index :users, :email` never
+   writes one; your own SQL can.
+   - Run `REINDEX` with 0.32.2 or the `sqlite3` program. In 0.27.0 through 0.32.1 it does nothing and
+     gives no error.
+   - An old index on a column that does not exist, such as `ON users('zz')`, needs `DROP INDEX`. Until
+     then `REINDEX` and every write to that table fail with "no such column: zz".
+5. If the check printed anything but `ok`, use the tested repair steps in the
+   [release notes](https://github.com/crimson-knight/grant/releases/tag/v0.32.2). Do that before you
+   run `REINDEX`, which can erase the last trace of a lost row.
 
 **An exception to step 3:** for an index made by `add_index :users, "email COLLATE NOCASE"`, the
 `sqlite3` program reports errors such as `row 1 missing from index idx_email`. Your rows are not
@@ -108,11 +110,15 @@ They are in this release and planned for a later one.
 - **Nested JSON from a subquery is stored as quoted text (#447).** Where the value is always JSON,
   wrap it in `json(...)`:
   `json_set(doc, '$.tags', json((SELECT json_group_array(name) FROM tags)))`.
-- **`rename_column` can change another table's column in a view (#448).** After the rename, drop and
-  create again each view that also reads another table's column of the same name.
-- **`rename_table` leaves the old name in a constraint or partial index (#430).** Before the
-  rename, leave the table name out of `check_constraint` and `where:`: write `b > 0`, not
-  `orders.b > 0`.
+- **`rename_column` can break a view or change what it reads (#448).** It also renames another table's
+  column of the same name, or the table itself: `SELECT status FROM status` becomes
+  `SELECT state FROM state`. After the rename, drop and recreate each view that names the table whose
+  column you renamed.
+- **`rename_table` leaves the old name in a constraint, partial index or trigger that names its table
+  (#430).** C SQLite then cannot open the file. After `check_constraint("orders.a < orders.b")` or
+  `where: "orders.b > 0"`, inserts into the renamed table fail as well. A trigger made with `execute`
+  as `ON main.orders` goes on working in Grant. Before the rename, leave the name out: `a < b`,
+  `b > 0`, `ON orders`.
 - **An UPDATE that reads rows it has just changed can store other values than C (#379).** This is a SET
   list with a subquery over the same table, or an `UPDATE OR REPLACE` that moves keys. Run one
   UPDATE per row, in key order.
