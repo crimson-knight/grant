@@ -1196,13 +1196,25 @@ module Grant::SQLiteEngine::Query
         lookup = parent_lookup(rule, table)
         next unless lookup
         next if lookup.child_key_has_a_null?(row)
-        values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
+        values = child_key_values(table, rule, row)
         next if lookup.self_reference?(row, values)
         next if lookup.parent_exists?(values)
         if @single_row && @nested == 0 && !rule.deferred? && !@session.defer_foreign_keys? && !updating
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
         count_violation(rule, 1)
+      end
+    end
+
+    # The values of *rule* in *row*, in the rule's order. A new row holds a whole
+    # number of a REAL column as the integer its record stores. SQLite reads it as
+    # a real (OP_RealAffinity), so under a TEXT parent column it is '5.0', not '5'.
+    private def child_key_values(table : WriteTable, rule : ForeignKeyRule, row : Array(Value)) : Array(Value)
+      affinities = table.table_info.list_of_affinities
+      positions = rule.list_of_child_positions
+      Array(Value).new(positions.size) do |offset|
+        value = row[positions[offset]]
+        value.is_a?(Int64) && affinities[positions[offset]].real? ? value.to_f64 : value
       end
     end
 
@@ -1213,7 +1225,7 @@ module Grant::SQLiteEngine::Query
         lookup = parent_lookup(rule, table)
         next unless lookup
         next if lookup.child_key_has_a_null?(row)
-        values = rule.list_of_child_positions.map { |position| row[position].as(Value) }
+        values = child_key_values(table, rule, row)
         next if no_violations_counted?(rule)
         count_violation(rule, -1) unless lookup.parent_exists?(values)
       end
@@ -1268,20 +1280,22 @@ module Grant::SQLiteEngine::Query
 
     # Whether the child row *child_row* at *child_rowid* is the parent row
     # at *rowid* whose key is *key*: by rowid, or for a WITHOUT ROWID table
-    # by the parent key columns (`NOT($current_a==a AND ...)`).
+    # by the parent key columns (`NOT($current_a==a AND ...)`). They compare as
+    # numbers: *child_row* holds a whole number of a REAL column as a real, and a
+    # row being written holds it as the integer its record stores.
     private def same_parent_row?(table : WriteTable, rowid : Int64?, key : Array(Value), parent_positions : Array(Int32),
                                  child_rowid : Int64?, child_row : Array(Value)) : Bool
       return child_rowid == rowid if rowid
-      parent_positions.each_with_index.all? { |position, offset| WriteRun.same_value?(child_row[position], key[offset]) }
+      parent_positions.each_with_index.all? { |position, offset| ValueSemantics.compare(child_row[position], key[offset]) == 0 }
     end
 
     # Whether the stored row *stored* of *table* at *stored_rowid* is the one
     # *row* at *rowid* takes the place of: the same rowid, or the same PRIMARY
-    # KEY in a WITHOUT ROWID table. An UPDATE that changes either has deleted the
-    # old row by now.
+    # KEY in a WITHOUT ROWID table, compared as `same_parent_row?` does. An UPDATE
+    # that changes either has deleted the old row by now.
     private def stored_as?(table : WriteTable, rowid : Int64?, row : Array(Value), stored_rowid : Int64?, stored : Array(Value)) : Bool
       return stored_rowid == rowid if rowid
-      table.layout.list_of_primary_key_positions.all? { |position| WriteRun.same_value?(stored[position], row[position]) }
+      table.layout.list_of_primary_key_positions.all? { |position| ValueSemantics.compare(stored[position], row[position]) == 0 }
     end
 
     # fkActionTrigger makes a program for every action but NO ACTION, and
