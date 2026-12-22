@@ -475,12 +475,13 @@ module Grant::SQLiteEngine::Query
 
     # The files `pragma_table_info('t')` and its kind read. Which one an
     # argument leads to is known here for a constant; any other argument
-    # stands for all files.
+    # stands for all files. For a foreign_key_check the run finds out
+    # (`Session#rows_of_foreign_key_check`).
     # collar: none, only #catalog_source calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def note_function_read(name : String, arguments : Array(Expr)) : Nil
       argument, schema = {0, 1}.map { |position| arguments[position]?.as?(ConstantExpr).try(&.value.as?(String)) }
       if name == "foreign_key_check"
-        ForeignKeyCheck.new(@session, argument, schema).note_files_read
+        ForeignKeyCheck.new(@session, argument, schema).note_files_read if arguments.empty? || argument
       elsif arguments.empty? || argument
         @session.note_pragma_read(name, argument, schema)
       else

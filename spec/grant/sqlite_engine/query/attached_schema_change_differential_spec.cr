@@ -17,8 +17,8 @@ private module AttachedSchemaChange
 
   # A line is SQL for the first connection, or: `other: SQL` for a second
   # connection to o.db that closes again, `hold: SQL` for one that stays open
-  # until `free`, `prepare: SQL`, `run` and `step` for one prepared statement,
-  # `reset` for its end.
+  # until `free`, `prepare: SQL`, `bind: TEXT`, `run` and `step` for one prepared
+  # statement, `reset` for its end.
   def self.outcome(engine : Engine, directory : String, list_of_lines : Array(String)) : Array(String)
     FileUtils.mkdir_p(directory)
     _, database = engine.open(File.join(directory, "main.db"))
@@ -45,6 +45,7 @@ private module AttachedSchemaChange
         code, statement = database.prepare(sql)
         prepared = statement
         code == Engine::OK_CODE ? "prepared" : "#{code} #{database.error_message}"
+      when "bind"  then prepared.try(&.bind_text(1, sql)).to_s
       when "run"   then prepared.try { |statement| rows_of(database, statement) } || "none"
       when "step"  then prepared.try { |statement| "#{statement.step} #{row_of(statement)}" } || "none"
       when "reset" then prepared.try(&.reset).to_s
@@ -174,6 +175,40 @@ describe "SQLite engine: a statement on an attached file after another connectio
   {"PRAGMA integrity_check", "PRAGMA quick_check", "PRAGMA aux.integrity_check", "PRAGMA aux.quick_check"}.each do |sql|
     matches_c "#{sql} holds the file from its first row to its end", SETUP + ["prepare: #{sql}", "step", "other: INSERT INTO t VALUES (3, 3)", "step", "other: INSERT INTO t VALUES (3, 3)", "reset", "run"]
     matches_c "#{sql} waits for a file another connection writes", SETUP + ["prepare: #{sql}", "hold: BEGIN EXCLUSIVE", "run", "free", "run"]
+  end
+  # The planner's statistics and PRAGMA optimize read files that the statement
+  # does not name. The file is attached anew, so nothing of it is cached.
+  analyzed = ["CREATE INDEX aux.i ON t(a)", "CREATE INDEX main.j ON z(a)", "INSERT INTO main.z VALUES ('t'), ('nosuch')", "ANALYZE"]
+  statistics_readers = [
+    "SELECT * FROM main.z WHERE a = 't'", "SELECT * FROM aux.t WHERE a = 1", "SELECT * FROM main.z, aux.t WHERE z.a = t.b", "UPDATE main.z SET a = 5 WHERE a = 't'", "UPDATE aux.t SET b = 5 WHERE a = 1",
+    "INSERT INTO main.z SELECT b FROM aux.t WHERE a > 1", "ANALYZE", "ANALYZE aux.t", "ANALYZE main.z", "REINDEX", "PRAGMA optimize", "PRAGMA aux.optimize", "PRAGMA main.optimize", "PRAGMA optimize(-1)", "PRAGMA optimize(0x10003)", "PRAGMA optimize(1)",
+    "SELECT * FROM pragma_optimize", "SELECT z.a, f.* FROM main.z, pragma_foreign_key_check(z.a) AS f WHERE z.a = 't'", "SELECT f.* FROM pragma_foreign_key_check('t') AS f", "SELECT z.a, i.* FROM main.z, pragma_table_info(z.a) AS i", "VACUUM aux",
+  ]
+  {"a rollback journal" => SETUP, "WAL mode" => SETUP + ["other: PRAGMA journal_mode = WAL"]}.each do |mode, setup|
+    statistics_readers.each do |sql|
+      grown = "other: INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i + 1 FROM n WHERE i < 99) SELECT i, i FROM n"
+      anew = ["DETACH aux", "ATTACH 'o.db' AS aux"]
+      after = ["SELECT * FROM aux.sqlite_stat1", "SELECT * FROM main.sqlite_stat1"]
+      matches_c "#{mode}, statistics in each file: #{sql}", setup + analyzed + anew + [sql, grown, sql] + after
+      # A write here locks files it does not change (#506), a file must be free
+      # to look a foreign key up, VACUUM has nothing to do here and is not
+      # refused, and C locks a file for writing just to list what to analyze.
+      next if sql.starts_with?(/UPDATE main|INSERT|ANALYZE main|VACUUM|PRAGMA optimize\((-1|0x10003)/)
+      matches_c "#{mode}, statistics in each file, in a transaction: #{sql}", setup + analyzed + anew + ["BEGIN", sql, grown, sql, "COMMIT"] + after
+      next if sql.includes?("foreign_key_check")
+      matches_c "#{mode}, statistics in each file, another connection has it locked: #{sql}", setup + analyzed + ["SELECT * FROM aux.t WHERE a = 1", "hold: BEGIN EXCLUSIVE", sql, "free", sql] + after
+    end
+    broken = ["CREATE TABLE aux.child(a REFERENCES t(a))", "INSERT INTO aux.child VALUES (77)", "CREATE UNIQUE INDEX aux.k ON t(a)", "INSERT INTO main.z VALUES ('child')", "DETACH aux", "ATTACH 'o.db' AS aux"]
+    matches_c "#{mode}, checks the foreign keys of a table that a column names", setup + broken + ["SELECT z.a, f.* FROM main.z, pragma_foreign_key_check(z.a) AS f", "other: INSERT INTO child VALUES (78)", "SELECT z.a, f.* FROM main.z, pragma_foreign_key_check(z.a) AS f"]
+    # An argument that only the run knows, with and without the schema.
+    {"a column" => "z.a", "an expression" => "z.a || ''", "a constant expression" => "'ch' || 'ild'", "a bound value" => "?"}.each do |kind, argument|
+      {"" => argument, " and a schema" => "#{argument}, 'aux'"}.each do |with_schema, arguments|
+        reader = ["prepare: SELECT z.a, f.* FROM main.z, pragma_foreign_key_check(#{arguments}) AS f WHERE z.a = 'child'", "bind: child", "run"]
+        changes = ["other: INSERT INTO child VALUES (78)", "run", "other: CREATE TABLE later(b)", "other: INSERT INTO child VALUES (79)", "run"]
+        matches_c "#{mode}, checks the foreign keys of a table named by #{kind}#{with_schema}", setup + broken + reader + changes
+        matches_c "#{mode}, checks them in a transaction, named by #{kind}#{with_schema}", setup + broken + ["BEGIN"] + reader + ["other: INSERT INTO child VALUES (78)", "COMMIT"] + changes
+      end
+    end
   end
   # In a transaction the lock stays until COMMIT, where C took one.
   {
@@ -351,6 +386,97 @@ describe "SQLite engine: closing a connection with attached files" do
       {"a", "b"}.each { |name| AttachedSchemaChange.run(database, "INSERT INTO #{name}.t VALUES (1)").should start_with("101") }
       statement.finalize_statement
       database.close.should eq(0)
+    end
+  end
+end
+
+# The operating system's files, where one read of a page raises what the
+# pager's guard against a read without a lock raises.
+private class FaultyReads < Grant::SQLiteEngine::PosixFileSystem
+  # The reads until the one that raises; nil for none.
+  property reads_left : UInt32? = nil
+
+  def open(path : String) : Grant::SQLiteEngine::DatabaseFile
+    FileWithFaultyReads.new(path, self)
+  end
+
+  def read : Nil
+    return unless left = @reads_left
+    @reads_left = left > 0 ? left - 1 : nil
+    raise Grant::SQLiteEngine::Error.new("internal error. #{Grant::SQLiteEngine::Pager::REPORT_FAULT}") if left == 0
+  end
+end
+
+private class FileWithFaultyReads < Grant::SQLiteEngine::PosixFile
+  def initialize(path : String, @file_system : FaultyReads)
+    super(path)
+  end
+
+  def read_at(offset : Int64, buffer : Bytes) : Int32
+    @file_system.read
+    super
+  end
+end
+
+# The guard's message says that the statement changed no data. Here it is
+# raised when a write has changed rows of two files already.
+describe "SQLite engine: an internal error in the middle of a write to several files" do
+  {"a rollback journal" => "DELETE", "WAL mode" => "WAL"}.each do |mode, journal|
+    {"in autocommit" => false, "in a transaction" => true}.each do |moment, in_transaction|
+      ["INSERT INTO a.t VALUES (1), (2), (3), (4), (5), (6)", "INSERT INTO a.t SELECT id FROM temp.six", "UPDATE a.t SET x = x + 100", "DELETE FROM a.t"].each do |sql|
+        it "undoes the statement alone, #{mode}, #{moment}: #{sql}" do
+          with_two_files([] of String) do |database, folder|
+            raise "expected Grant's engine" unless database.is_a?(Grant::SQLite3::Engine::GrantEngine::Database)
+            path = File.join(folder, "source.db")
+            _, maker = Grant::SQLite3::Engine::GrantEngine.new.open(path)
+            ["CREATE TABLE big(id INTEGER PRIMARY KEY, x)", "INSERT INTO big WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 700) SELECT i, zeroblob(900) FROM n"].each { |line| AttachedSchemaChange.run(maker, line).should start_with("101") }
+            maker.close
+            file_system = FaultyReads.new
+            source = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(file_system, path), path)
+            database.session.list_of_attached << {"source", source}
+            database.session.reset_schema
+            fired = 0
+            database.create_function("fired", 0) { |_| (fired += 1).to_i64.as(Grant::SQLite3::Engine::Value) }
+            programs = {"INSERT" => "new.x", "UPDATE" => "old.x", "DELETE" => "old.x"}.map do |event, value|
+              "CREATE TEMP TRIGGER on_#{event} AFTER #{event} ON a.t BEGIN INSERT INTO seen SELECT id FROM source.big WHERE id = #{value} * 100; UPDATE counted SET x = fired(); END"
+            end
+            {"a", "b", "main"}.each do |name|
+              _, other = Grant::SQLite3::Engine::GrantEngine.new.open(File.join(folder, "#{name}.db"))
+              AttachedSchemaChange.run(other, "PRAGMA journal_mode = #{journal}").should eq("101  [\"#{journal.downcase}\"]")
+              other.close
+            end
+            setup = ["CREATE TABLE b.seen(x)", "CREATE TABLE main.counted(x)", "INSERT INTO main.counted VALUES (0)", "CREATE TEMP TABLE six(id)", "INSERT INTO six VALUES (1), (2), (3), (4), (5), (6)"]
+            setup << "INSERT INTO a.t VALUES (1), (2), (3), (4), (5), (6)" unless sql.starts_with?("INSERT")
+            (setup + programs).each { |line| AttachedSchemaChange.run(database, line).should start_with("101") }
+            {"BEGIN", "INSERT INTO b.seen VALUES ('kept')"}.each { |line| AttachedSchemaChange.run(database, line).should start_with("101") } if in_transaction
+            tables = ["SELECT * FROM a.t", "SELECT * FROM b.seen", "SELECT * FROM main.counted"]
+            before = tables.map { |line| AttachedSchemaChange.run(database, line) }
+
+            # Each read of a page of the source fails once.
+            changed_rows = false
+            (0_u32..).each do |reads|
+              fired = 0
+              file_system.reads_left = reads
+              answer = AttachedSchemaChange.run(database, sql)
+              break if answer.starts_with?("101")
+              answer.should start_with("1 internal error. This statement changed no data.")
+              changed_rows ||= fired > 1
+              {reads, tables.map { |line| AttachedSchemaChange.run(database, line) }}.should eq({reads, before})
+            end
+            file_system.reads_left = nil
+            # Two rows at least had changed all three files before an error.
+            changed_rows.should be_true
+            AttachedSchemaChange.run(database, "COMMIT").should eq(in_transaction ? "101  []" : "1 cannot commit - no transaction is active []")
+            AttachedSchemaChange.run(database, "SELECT count(*) FROM b.seen").should eq("101  [\"#{in_transaction ? 7 : 6}\"]")
+            database.close.should eq(0)
+            {"a", "b", "main"}.each do |name|
+              _, reader = Grant::SQLite3::Engine::GrantEngine.new.open(File.join(folder, "#{name}.db"))
+              AttachedSchemaChange.run(reader, "PRAGMA integrity_check").should eq("101  [\"ok\"]")
+              reader.close
+            end
+          end
+        end
+      end
     end
   end
 end

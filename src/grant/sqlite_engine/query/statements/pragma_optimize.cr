@@ -30,9 +30,17 @@ module Grant::SQLiteEngine::Query
 
     record Candidate, database : Database, schema_name : String, table : WriteTable, threshold : Int32
 
+    # collar: none, only the PRAGMA makes one; attached_schema_change_differential_spec.cr covers it through SQL
     def initialize(@session : Session, @schema : String?, value : String?)
       @mask = value ? PragmaOptimize.integer_prefix(value) : DEFAULT_MASK
-      @runs = value.nil? || (@mask & 0x02) != 0
+      @runs = value.nil? || PragmaOptimize.runs?(value)
+    end
+
+    # Whether mask bit 0x02, ANALYZE, is set in *value*. Without it C reads no
+    # table.
+    # collar: none, only this class and Session call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def self.runs?(value : String) : Bool
+      (integer_prefix(value) & 0x02) != 0
     end
 
     def rows : Array(Array(Value))

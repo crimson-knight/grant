@@ -489,6 +489,9 @@ module Grant::SQLiteEngine
       buffer
     end
 
+    # What an app can do about a fault of the engine.
+    REPORT_FAULT = "This statement changed no data. It is a fault in Grant: please report it with the statement at https://github.com/crimson-knight/grant/issues"
+
     # The bytes of *page_number* as the WAL or the database file holds them.
     # Outside a read the WAL does not say which pages it holds. The file's
     # copy can then be an old one, and in the cache it would outlive the next
@@ -498,7 +501,7 @@ module Grant::SQLiteEngine
       buffer = Bytes.new(@page_size)
       wal = @wal
       log = @wal_log
-      raise Error.new("internal error: page #{page_number} read in WAL mode outside a read") if log && !log.reading?
+      raise Error.new("internal error: page #{page_number} read in WAL mode outside a read. #{REPORT_FAULT}") if log && !log.reading?
       unless (log && log.read_page(page_number, buffer)) || (wal && wal.read_page(page_number, buffer))
         offset = (page_number.to_i64 - 1) * @page_size
         read = @main.read_at(offset, buffer)
