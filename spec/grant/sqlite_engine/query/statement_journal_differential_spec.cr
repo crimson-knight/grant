@@ -405,6 +405,23 @@ describe "The statement journal of a write, next to C" do
       "INSERT OR FAIL INTO u SELECT v FROM t")
   end
 
+  describe "a trigger step that writes a table called old or new" do
+    {"old", "NEW"}.each do |name|
+      {
+        "in its WHERE"              => "DELETE FROM #{name} WHERE #{name}.v = 77;",
+        "in an EXISTS of its WHERE" => "DELETE FROM #{name} WHERE EXISTS (SELECT 1 WHERE #{name}.v = 77);",
+        "in the WHERE of an UPDATE" => "UPDATE #{name} SET b = 2 WHERE #{name}.v = 77;",
+        "in a CHECK an INSERT runs" => "INSERT OR IGNORE INTO #{name} (a, b) VALUES (3, 3);",
+      }.each do |place, step|
+        Scenario.check("undoes a DELETE that reads #{name}'s virtual column #{place}",
+          [Scenario::PROBE, "CREATE TABLE #{name} (a, b, v AS (abs(a)), CHECK (#{name}.v <> 78))", "INSERT INTO #{name} VALUES (1, 1)",
+           "CREATE TABLE t (a INTEGER PRIMARY KEY, b)", "INSERT INTO t VALUES (1, 1), (3, 'x')",
+           "CREATE TRIGGER d AFTER DELETE ON t BEGIN #{step} INSERT OR IGNORE INTO probe VALUES (old.b); END"],
+          "DELETE FROM t WHERE a = 3")
+      end
+    end
+  end
+
   describe "a call C codes without mayAbort" do
     {
       "json_group_array" => "SELECT json_group_array(old.v)", "jsonb_group_array" => "SELECT jsonb_group_array(old.v)",

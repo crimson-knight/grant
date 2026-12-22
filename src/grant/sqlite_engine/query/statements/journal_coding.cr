@@ -59,8 +59,8 @@ module Grant::SQLiteEngine::Query
     @list_of_with_clauses = [] of Array(SQL::CommonTableExpression)
     # The WITH tables being walked, so a recursive one ends.
     @list_of_open_common_tables = [] of SQL::CommonTableExpression
-    # Whether a FROM of the program being coded calls a table "old" or
-    # "new", which hides the trigger's row of that name there.
+    # Whether the program being coded reads or writes a table called "old"
+    # or "new", which hides the trigger's row of that name there.
     @hides_trigger_row : Bool = false
     # The views being walked, so a view that reads itself ends.
     @list_of_open_views = [] of String
@@ -687,6 +687,10 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    private def hide_trigger_row(name : String) : Nil
+      @hides_trigger_row = true if name.downcase.in?("old", "new")
+    end
+
     private def virtual_column(column : ColumnRule) : Nil
       return if column.generated_stored?
       column.generated_expression.try { |generated| expression(generated) }
@@ -770,7 +774,8 @@ module Grant::SQLiteEngine::Query
       when SQL::TableReference
         name = source.name.value
         schema = source.schema.try(&.value)
-        @hides_trigger_row = true if {source.name, source.alias_name}.any? { |own| own && (own.same?("old") || own.same?("new")) }
+        hide_trigger_row(name)
+        source.alias_name.try { |alias_name| hide_trigger_row(alias_name.value) }
         return if schema.nil? && common_table?(name)
         if @session.table(name, schema).try(&.has_virtual_columns?)
           @session.write_table(name, schema).try { |table| @list_of_readable_tables << table }
@@ -819,6 +824,7 @@ module Grant::SQLiteEngine::Query
     # reach.
     private def with_readable(table : WriteTable, with_clause : SQL::WithClause?, & : ->) : Nil
       return if @may_abort
+      hide_trigger_row(table.name)
       count = @list_of_readable_tables.size
       @list_of_readable_tables << table if table.has_virtual_columns?
       with_clause_tables(with_clause) { yield }
