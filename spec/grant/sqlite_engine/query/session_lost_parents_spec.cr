@@ -25,6 +25,35 @@ end
 describe Grant::SQLiteEngine::Query::Session do
   new_orphan = "INSERT INTO s VALUES (3, 99)"
 
+  describe "#foreign_keys=" do
+    it "makes prepared statements compile again" do
+      session = SessionLostParentsFixture.session
+      before = session.schema_stamp
+      session.foreign_keys = false
+      session.foreign_keys?.should be_false
+      session.schema_stamp.should_not eq(before)
+    end
+
+    context "at the boundary: the setting it has" do
+      it "leaves them as they are" do
+        session = SessionLostParentsFixture.session
+        before = session.schema_stamp
+        session.foreign_keys = true
+        session.schema_stamp.should eq(before)
+      end
+    end
+
+    context "just past the boundary: turned on after the statement was prepared" do
+      it "refuses the row the statement would have stored" do
+        session = SessionLostParentsFixture.session
+        session.foreign_keys = false
+        query = session.prepare(new_orphan)
+        session.foreign_keys = true
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { query.step }
+      end
+    end
+  end
+
   describe "#begin_transaction" do
     it "starts with no row" do
       session = SessionLostParentsFixture.session

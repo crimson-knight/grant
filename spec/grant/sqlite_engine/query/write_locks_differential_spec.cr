@@ -289,25 +289,6 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
 end
 
 describe Grant::SQLiteEngine::Query::Session do
-  describe "#foreign_keys=" do
-    it "makes prepared statements compile again" do
-      session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")))
-      before = session.schema_stamp
-      session.foreign_keys = true
-      session.foreign_keys?.should be_true
-      session.schema_stamp.should_not eq(before)
-    end
-
-    context "just past the boundary: the setting it has" do
-      it "leaves them as they are" do
-        session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")))
-        before = session.schema_stamp
-        session.foreign_keys = false
-        session.schema_stamp.should eq(before)
-      end
-    end
-  end
-
   describe "#end_statement_read" do
     with_session = ->(block : Proc(Grant::SQLiteEngine::Query::Session, Grant::SQLiteEngine::Query::PreparedQuery, Nil)) do
       path = File.join(Dir.tempdir, "grant-statement-read-#{Random::Secure.hex(6)}.db")
