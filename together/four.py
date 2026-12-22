@@ -19,6 +19,9 @@ M='CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 2); CREATE INDEX ti ON t(a); CR
 V=M+'CREATE VIEW v AS SELECT x FROM far;'; G=M+'CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO far VALUES(new.z); END;'
 all_=['SELECT * FROM v','PRAGMA table_list','PRAGMA integrity_check','ANALYZE','PRAGMA optimize','REINDEX','CREATE INDEX i2 ON t(b)','DROP INDEX i2','CREATE TABLE n(x)','ALTER TABLE n RENAME TO n2','DROP TABLE n2','CREATE VIEW v2 AS SELECT * FROM v','VACUUM','INSERT INTO u VALUES(3)','SELECT name FROM sqlite_schema ORDER BY name']
 case('view v on far: other statements',V,F,[at]+[('A',x) for x in all_])
+for v in ('far','aux.far'):
+    for alter in ('ALTER TABLE t RENAME TO t2','ALTER TABLE t RENAME COLUMN a TO c','ALTER TABLE t DROP COLUMN b','ALTER TABLE aux.far RENAME TO far2','ALTER TABLE aux.far RENAME COLUMN x TO y'):
+        for mode in ('delete','wal'): case(f'view in the attached file on {v}, {mode}: {alter}',M,F+f'CREATE VIEW v AS SELECT x FROM far;' if v=='far' else F,[at]+([] if v=='far' else [('A','CREATE VIEW aux.v AS SELECT x FROM aux.far')])+[('A',alter),('LOOK','main: SELECT sql FROM sqlite_schema'),('LOOK','q: SELECT sql FROM sqlite_schema')],mode)
 case('trigger on far: ALTER and the rest',G,F,[at,('A','ALTER TABLE t RENAME TO t2'),('A','ALTER TABLE t RENAME COLUMN a TO c'),('A','ALTER TABLE t DROP COLUMN b'),('A','INSERT INTO u VALUES(3)'),('LOOK','q: SELECT * FROM far')])
 case('view on a TEMP table',M+'CREATE VIEW v AS SELECT x FROM only_temp;',F,[('A','CREATE TEMP TABLE only_temp(x)'),('A','ALTER TABLE t RENAME TO t2')])
 case('view v on far: DETACH, ALTER',V,F,[at,('A','DETACH aux'),('A','ALTER TABLE t RENAME TO t2')])

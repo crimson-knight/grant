@@ -17,7 +17,8 @@ git fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tag
 if [ "$1" = bytes ]; then
   git worktree add -q --detach "$WORK/src-now" v0.32.2 && build v0.32.2 "$WORK/src-now"
   git worktree add -q --detach "$WORK/src-new" "$(cut -d' ' -f1 "$H/heads.txt" | head -1)" && build merged "$WORK/src-new"
-  python3 "$H/four.py" "${programs[@]}" 2>&1 | tee out/four.txt
+  for t in held546 four three; do python3 "$H/$t.py" "${programs[@]}" 2>&1; done | tee out/small.txt
+  ONLY="ORDER BY" python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/order.txt
 elif [ "$1" = old ]; then
   for v in v0.27.0 v0.28.0 v0.28.1 v0.28.2 v0.29.0 v0.30.0 v0.31.0 v0.31.1 v0.31.2 v0.31.3 v0.32.0 v0.32.1 v0.32.2; do git worktree add -q --detach "$WORK/src-$v" $v && build $v "$WORK/src-$v"; done
   python3 "$H/attached.py" "${programs[@]}" 2>&1 | tee out/attached.txt; python3 "$H/utf16.py" "${programs[@]}" 2>&1 | tee out/utf16.txt; python3 "$H/json538.py" "${programs[@]}" 2>&1 | tee out/json538.txt
