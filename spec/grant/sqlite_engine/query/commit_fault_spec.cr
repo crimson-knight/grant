@@ -255,7 +255,7 @@ describe "SQLite engine: a COMMIT of two files with a fault at each of its write
 end
 
 {% unless flag?(:win32) %}
-  # C's VFS, to put a function of the spec in the place of its `write`.
+  # C's VFS, to put a function of the spec in the place of its `pwrite`.
   private lib LibReferenceFiles
     struct Vfs
       version : Int32
@@ -272,6 +272,7 @@ end
 
     fun vfs_find = sqlite3_vfs_find(name : UInt8*) : Vfs*
     fun dup(descriptor : Int32) : Int32
+    fun pwrite(descriptor : Int32, data : Void*, size : LibC::SizeT, offset : LibC::OffT) : LibC::SSizeT
   end
 
   # Makes the sync after C's write number *n* fail: that write goes to the
@@ -281,8 +282,8 @@ end
     class_property last_write : UInt32? = nil
     class_property swapped : {Int32, Int32}? = nil
 
-    WRITE = ->(descriptor : Int32, data : UInt8*, size : LibC::SizeT) do
-      written = LibC.write(descriptor, data.as(Void*), size)
+    WRITE = ->(descriptor : Int32, data : Void*, size : LibC::SizeT, offset : LibC::OffT) do
+      written = LibReferenceFiles.pwrite(descriptor, data, size, offset)
       FailingSync.writes += 1
       if FailingSync.writes == FailingSync.last_write
         FailingSync.swapped = {descriptor, LibReferenceFiles.dup(descriptor)}
@@ -299,11 +300,11 @@ end
     def self.after(last_write : UInt32?, & : ->) : UInt32
       vfs = LibReferenceFiles.vfs_find(nil)
       self.writes, self.last_write = 0_u32, last_write
-      vfs.value.set_system_call.call(vfs, "write".to_unsafe, WRITE.pointer).should eq(0)
+      vfs.value.set_system_call.call(vfs, "pwrite".to_unsafe, WRITE.pointer).should eq(0)
       begin
         yield
       ensure
-        vfs.value.set_system_call.call(vfs, "write".to_unsafe, Pointer(Void).null)
+        vfs.value.set_system_call.call(vfs, "pwrite".to_unsafe, Pointer(Void).null)
         if swapped = self.swapped
           LibC.dup2(swapped[1], swapped[0])
           LibC.close(swapped[1])
@@ -348,6 +349,7 @@ end
             answers = outcome.call(database, folder, ->(commit : Proc(String)) do
               answer = ""
               count = FailingSync.after(round == 0 ? nil : count) { answer = commit.call }
+              count.should be > 0
               answer
             end)
             database.close

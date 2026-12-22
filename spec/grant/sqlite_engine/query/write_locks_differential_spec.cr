@@ -204,9 +204,7 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
       it "is two files once the TEMP trigger names another one" do
         list_of_files.call(["CREATE TEMP TRIGGER far AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.id); END"], "INSERT INTO t VALUES (1, 2)").should eq(["main", "aux"])
       end
-    end
-    context "just past the boundary: a table that is not there" do
-      it "names no file, as the statement does not compile" do
+      it "names no file for a statement that does not compile" do
         expect_raises(Grant::SQLiteEngine::SQLError, "no such table: nosuch") { list_of_files.call([] of String, "INSERT INTO nosuch VALUES (1)") }
       end
     end
