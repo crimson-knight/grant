@@ -26,9 +26,10 @@ private module LostParentFixture
 
   # Registers one example. Every statement before the last is accepted, and the
   # last ends as *outcome* says, on C as *outcome_in_c* says. *list_of_orphans* is
-  # nil where foreign_key_check itself reports a parent table without the key.
+  # nil where foreign_key_check itself reports a parent table without the key. Without
+  # *beside_c*, C's answer depends on the pair and is not stated.
   def self.check(description : String, outcome : Outcome, list_of_statements : Array(String), list_of_orphans : Array(String)? = [] of String,
-                 outcome_in_c : Outcome = outcome) : Nil
+                 outcome_in_c : Outcome = outcome, beside_c : Bool = true) : Nil
     it "#{outcome.to_s.downcase}: #{description}" do
       pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
       session = Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
@@ -36,7 +37,7 @@ private module LostParentFixture
       error = error_of(session, list_of_statements.last)
       orphans(session).should eq(list_of_orphans) if list_of_orphans
       error.should eq(message(outcome))
-      if SQLiteEngineReferenceLibrary.linked?
+      if beside_c && SQLiteEngineReferenceLibrary.linked?
         ReplaceDifferential.last_errors(list_of_statements).first.should eq(message(outcome_in_c))
       end
     end
@@ -243,6 +244,41 @@ describe "a row that loses its parent beside one that never had any (#491)" do
                                                       on, "BEGIN", "INSERT INTO main.t VALUES (1, 5)", "INSERT INTO temp.t VALUES (1, 5)", "INSERT INTO temp.p VALUES (5)", "COMMIT"], ["t|1"])
     LostParentFixture.check("a statement of its own returns rows", refused,
       LostParentFixture.parent_and_child(deferred) + [on, "INSERT INTO t VALUES (1, 5) RETURNING id"])
+  end
+
+  # C finds a child by the types of both columns, and a parent by the parent's
+  # alone. The engine uses the second rule both ways, as foreign_key_check does.
+  describe "when text and numbers are paired (#413)" do
+    pairs = [
+      {"TEXT", "", "'1042'", "1042"}, {"TEXT", "REAL", "'5.0'", "5"}, {"REAL", "TEXT", "5", "'5'"}, {"INTEGER", "", "2", "'2'"},
+      {"TEXT", "INTEGER", "'1042'", "1042"}, {"INTEGER", "TEXT", "1042", "'01042'"}, {"REAL", "INTEGER", "9007199254740992", "9007199254740993"},
+    ]
+    pairs.each do |parent_type, child_type, parent, child|
+      name = "#{parent} in a #{parent_type} key and #{child} in a #{child_type.presence || "typeless"} child"
+      rows = ["CREATE TABLE p(a #{parent_type} UNIQUE)", "CREATE TABLE c(x #{child_type} REFERENCES p(a)%s)", on, "INSERT INTO p VALUES (#{parent})", "INSERT INTO c VALUES (#{child})"]
+      {"" => refused, " ON DELETE CASCADE" => accepted, " ON DELETE SET NULL" => accepted}.each do |action, outcome|
+        LostParentFixture.check("DELETE of the parent#{action}: #{name}", outcome, rows.map(&.sub("%s", action)) + ["DELETE FROM p"], beside_c: false)
+        LostParentFixture.check("DROP TABLE of the parent#{action}: #{name}", outcome, rows.map(&.sub("%s", action)) + ["DROP TABLE p"], beside_c: false)
+      end
+      LostParentFixture.check("at the boundary: another parent goes: #{name}", accepted,
+        rows.map(&.sub("%s", "")) + ["INSERT INTO p VALUES (77)", "DELETE FROM p WHERE a = 77"], beside_c: false)
+    end
+
+    # Only C's search for children pairs these, so no parent holds them.
+    { {"TEXT", "INTEGER", "'2.0'", "2"}, {"TEXT", "NUMERIC", "'02'", "2"}, {"TEXT", "REAL", "'2'", "2"}, {"", "INTEGER", "'2'", "2"} }.each do |parent_type, child_type, parent, child|
+      LostParentFixture.check("just past the boundary: #{parent} is no parent of #{child} (#{parent_type.presence || "typeless"}, #{child_type}), and may go", accepted,
+        ["CREATE TABLE p(a #{parent_type} UNIQUE)", "CREATE TABLE c(x #{child_type} REFERENCES p(a) ON DELETE CASCADE)", "INSERT INTO c VALUES (#{child})", on,
+         "INSERT INTO p VALUES (#{parent})", "DELETE FROM p"], ["c|1"], beside_c: false)
+    end
+  end
+
+  describe "when the key's index has another collation than its column (#413)" do
+    LostParentFixture.check("the index ignores case, and the parent goes", refused,
+      ["CREATE TABLE p(a TEXT, PRIMARY KEY(a COLLATE NOCASE))", "CREATE TABLE c(x TEXT REFERENCES p)", on, "INSERT INTO p VALUES ('A')", "INSERT INTO c VALUES ('a')", "DELETE FROM p"],
+      outcome_in_c: accepted)
+    LostParentFixture.check("the column ignores case, and another parent comes", refused,
+      ["CREATE TABLE p(a TEXT COLLATE NOCASE, PRIMARY KEY(a COLLATE BINARY))", "CREATE TABLE c(x TEXT REFERENCES p#{LostParentFixture::DEFERRED})", on,
+       "INSERT INTO p VALUES ('a')", "INSERT INTO c VALUES ('a')", "BEGIN", "INSERT INTO c VALUES ('q')", "INSERT INTO p VALUES ('A')", "COMMIT"], ["c|2"], outcome_in_c: accepted)
   end
 
   describe "when '2' and 2 are in one key column without a type" do

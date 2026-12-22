@@ -1238,7 +1238,7 @@ module Grant::SQLiteEngine::Query
         # fkScanChildren leaves out the row being changed itself when the
         # child table is the parent table.
         own_table = same_table?(child_table.name, table.name) && child_table.database.same?(table.database)
-        matching_children(child_table, lookup, table, key).each do |child_rowid, child_row|
+        matching_children(child_table, lookup, key).each do |child_rowid, child_row|
           next if own_table && same_parent_row?(table, rowid, key, parent_positions, child_rowid, child_row)
           lose_parent(child_table, rule, row_name(child_table, child_rowid, child_row))
         end
@@ -1288,7 +1288,7 @@ module Grant::SQLiteEngine::Query
         # runs only when the key changes under each parent column's
         # collation.
         next if new_row && same_parent_key?(table, parent_positions, key, new_row)
-        children = matching_children(child_table, lookup, table, key)
+        children = matching_children(child_table, lookup, key)
         next if children.empty?
         if action == "RESTRICT"
           raise ConstraintError.new("FOREIGN KEY constraint failed")
@@ -1382,30 +1382,13 @@ module Grant::SQLiteEngine::Query
       list.reverse!
     end
 
-    # The child rows whose key equals *key*, compared as fkScanChildren
-    # does: the parent column's affinity and collation.
-    private def matching_children(child : WriteTable, lookup : ParentLookup, parent : WriteTable,
-                                  key : Array(Value)) : Array({Int64?, Array(Value)})
+    # The child rows of the parent whose key is *key*, by the comparison that
+    # finds a parent (`ParentLookup#child_of?`). C compares with the types of
+    # both columns here (fkScanChildren), so a text and a number can be parent and
+    # child in one direction alone: a named difference (#382).
+    private def matching_children(child : WriteTable, lookup : ParentLookup, key : Array(Value)) : Array({Int64?, Array(Value)})
       found = [] of {Int64?, Array(Value)}
-      parent_positions = lookup.list_of_parent_positions
-      child_positions = lookup.list_of_child_positions
-      parent_info = parent.table_info
-      affinities = parent_positions.map { |position| parent_info.list_of_affinities[position] }
-      collations = parent_positions.map { |position| parent_info.list_of_collations[position] }
-      child_info = child.table_info
-      cursor_rows(child) do |rowid, row|
-        matched = child_positions.each_with_index.all? do |position, offset|
-          value = row[position]
-          next false if value.nil?
-          child_affinity = child_info.list_of_affinities[position]
-          affinity = ValueSemantics.comparison_affinity(affinities[offset], child_affinity)
-          either_text = value.is_a?(String) || key[offset].is_a?(String)
-          left = ValueSemantics.prepare_for_comparison(key[offset], affinity, either_text)
-          right = ValueSemantics.prepare_for_comparison(value, affinity, either_text)
-          ValueSemantics.compare(left, right, collations[offset]) == 0
-        end
-        found << {rowid, row} if matched
-      end
+      cursor_rows(child) { |rowid, row| found << {rowid, row} if lookup.child_of?(row, key) }
       found
     end
 
@@ -1577,6 +1560,23 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # The collation each key term compares by: that of the key's own index.
+    private getter(list_of_collations : Array(Collation)) do
+      comparator = @index.try(&.comparator) || (@key.primary_key? ? @parent.layout.comparator : nil)
+      Array(Collation).new(@list_of_parent_positions.size) { |term| comparator ? comparator.list_of_key_columns[term].collation : Collation::Binary }
+    end
+
+    # Whether the stored child row *row* has the parent whose key is *key* (one
+    # value for each key term): what `parent_exists?` finds, seen from the parent.
+    def child_of?(row : Array(Value), key : Array(Value)) : Bool
+      affinities = @parent.table_info.list_of_affinities
+      @list_of_child_positions.each_with_index.all? do |position, term|
+        value = row[position]
+        next false if value.nil?
+        ValueSemantics.compare(ValueSemantics.apply_record_affinity(value, affinities[@list_of_parent_positions[term]]), key[term], list_of_collations[term]) == 0
+      end
+    end
+
     # Whether a child row holds a NULL in its key, which then needs no
     # parent row. Like fkLookupParent, it reads only the paired columns: a
     # NULL in a column no index term pairs with leaves the key enforced
@@ -1612,12 +1612,11 @@ module Grant::SQLiteEngine::Query
       # index), C compares the stored values as they are (OP_Ne) and refuses a
       # row that is its own parent only by the key's type or collation. The
       # engine compares as `parent_exists?` does for any other row (#382).
-      collations = @parent.table_info.list_of_collations
       keys = key_values(values)
       @list_of_parent_positions.each_with_index.all? do |position, term|
         child = keys[term]
         parent = row[position]
-        !child.nil? && !parent.nil? && ValueSemantics.compare(child, parent, collations[position]) == 0
+        !child.nil? && !parent.nil? && ValueSemantics.compare(child, parent, list_of_collations[term]) == 0
       end
     end
   end
