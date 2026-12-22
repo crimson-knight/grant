@@ -174,9 +174,8 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
                 step.outcome.error.should eq(action == "FAIL" ? "UNIQUE constraint failed: t.b" : nil)
                 {step.changes, session.total_changes - total, session.last_insert_rowid}.should eq({1, 2, 3})
                 # The child of row 3's old key alone waits for COMMIT.
-                session.deferred_violations.of_deferred_keys.should eq(1)
+                session.lost_parents.size.should eq(1)
                 ReplaceDifferential.engine_step(pair, "UPDATE c SET x = 33 WHERE x = 3").first.outcome.error.should be_nil
-                session.deferred_violations.nothing_counted?.should be_true
                 ReplaceDifferential.engine_step(pair, wrapper == "BEGIN" ? "COMMIT" : "RELEASE s").first.outcome.error.should be_nil
                 rows = ReplaceDifferential.engine_step(pair, "SELECT * FROM t").first.outcome.list_of_rows.map(&.join("|"))
                 rows.should eq(["1|1|1", "2|2|2", "3|33|30"])

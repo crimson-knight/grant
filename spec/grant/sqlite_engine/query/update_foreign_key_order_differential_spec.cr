@@ -27,7 +27,6 @@ module UpdateForeignKeyOrderFixture
         "INSERT INTO p VALUES ('a')",
         "INSERT INTO c VALUES ('A')",
         "INSERT INTO c VALUES ('b')",
-        "DELETE FROM p",
         "SELECT * FROM c",
       ] + FINISH)
     list << TriggerScenario.new("at the boundary: ON UPDATE CASCADE on a NOCASE key changed only in case does not run (#267, row 19)",

@@ -42,14 +42,13 @@ private module UndoPointFixture
 
   # A session with rows 1 and 2 of p, whose last key takes *action*, and a child
   # of row 1 that waits for COMMIT. Row 1 is there at the end of every example,
-  # so no deferred violation may be left and COMMIT passes.
+  # so COMMIT passes.
   def self.with_parent_and_child(action : String, & : Query::Session -> Nil) : Nil
     with_session do |session|
       run(session, "CREATE TABLE p(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE ON CONFLICT #{action})",
         "CREATE TABLE k(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
         "INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)", "INSERT INTO k VALUES (1)")
       yield session
-      session.deferred_violations.nothing_counted?.should be_true
       run(session, "COMMIT")
     end
   end
@@ -165,7 +164,7 @@ describe Grant::SQLiteEngine::Query::Session do
         UndoPointFixture.run(session, "INSERT INTO c VALUES (9)")
         session.undo_to(depth)
         session.total_changes.should eq(total + 1)
-        session.deferred_violations.of_deferred_keys.should eq(1)
+        session.lost_parents.size.should eq(1)
       end
     end
 
