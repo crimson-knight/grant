@@ -33,14 +33,24 @@ private def own_copy : Array(String)
    "CREATE TABLE c(x REFERENCES t(b), y)", "INSERT INTO t VALUES (2, 2, 2, 2)", "INSERT INTO c VALUES (2, 2)", "UPDATE t SET a = 2, b = 7 WHERE id = 2"]
 end
 
+# Whether the tested commit leaves a row without its parent after *statements*.
+# A commit with #421 or #422 solved does not, and then no cause is due.
+private def stores?(statements : Array(String)) : Bool
+  ReplaceDifferential.with_pair do |pair|
+    statements.each { |sql| ReplaceDifferential.engine_step(pair, sql) }
+    !ReplaceGate.checks_of(pair.engine_path)[:violations].empty?
+  end
+end
+
+private def should_name(statements : Array(String), cause : String) : Nil
+  OwnResult.fault(statements).try(&.cause).should eq(stores?(statements) ? cause : nil)
+end
+
 describe OwnResult do
   # The tested commit may have the fault or not; the check must say what
   # foreign_key_check finds in the file.
   it "finds a row without its parent that C stores too, and names the cause" do
-    stored = ReplaceDifferential.with_pair do |pair|
-      own_copy.each { |sql| ReplaceDifferential.engine_step(pair, sql) }
-      !ReplaceGate.checks_of(pair.engine_path)[:violations].empty?
-    end
+    stored = stores?(own_copy)
     [own_copy, own_copy[0..-2] + ["BEGIN", own_copy.last, "COMMIT"]].each do |statements|
       OwnResult.fault(statements).try(&.cause).should eq(stored ? OwnResult::OWN_COPY : nil)
       SelfReferences.fault(statements).nil?.should eq(!stored)
@@ -51,15 +61,144 @@ describe OwnResult do
     OwnResult.fault(["PRAGMA foreign_keys = OFF"] + own_copy[1..]).should be_nil
   end
 
-  it "puts a row that REPLACE and ON DELETE SET NULL left alone down to #421 and #422" do
-    fault = OwnResult.fault(["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)",
-                             "INSERT INTO t VALUES (1, 1, NULL), (2, 2, NULL)", "UPDATE t SET d = 2 WHERE id = 1", "UPDATE OR REPLACE t SET id = 2 WHERE id = 1"])
-    fault.try(&.cause).should eq(OwnResult::SET_NULL)
+  own_key = "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, d REFERENCES t(a) ON DELETE SET NULL)"
+
+  it "puts a row whose parent its own REPLACE deleted down to #422, and one whose check was left out down to #421" do
+    on = ["PRAGMA foreign_keys = ON", own_key]
+    should_name(on + ["INSERT INTO t(id, a, d) VALUES (1, 1, NULL), (2, 2, NULL)", "UPDATE t SET d = 2 WHERE id = 1", "UPDATE OR REPLACE t SET id = 2 WHERE id = 1"], "#422, REPLACE in the statement")
+    should_name(on + ["INSERT OR REPLACE INTO t(id, a, d) VALUES (1, 1, 7)"], "#421, REPLACE in the statement")
+  end
+
+  it "names the same cause inside a transaction, where another key still waits" do
+    tables = ["PRAGMA foreign_keys = ON", own_key, "CREATE TABLE c(x REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED, y)"]
+    write = "INSERT OR REPLACE INTO t(id, a, d) VALUES (1, 1, 7)"
+    cause = OwnResult.fault(tables + ["BEGIN", "INSERT INTO c VALUES (8, 1)", write]).try(&.cause)
+    cause.should eq(stores?(tables + [write]) ? "#421, REPLACE in the statement" : nil)
+  end
+
+  # C's connection is opened after CREATE TABLE log, and the row is written by
+  # C's own rules: foreign_keys OFF, then ON.
+  it "reports a row without its parent in a table created after C's connection was opened" do
+    ReplaceDifferential.with_pair do |pair|
+      ReplaceDifferential.engine_step(pair, "CREATE TABLE log(x)")
+      reader = SQLiteQueryOracle::Connection.new(pair.engine_path)
+      OwnResult.violations_in(reader).should be_empty
+      [own_key, "INSERT INTO t(id, a, d) VALUES (1, 1, 7)"].each { |sql| ReplaceDifferential.engine_step(pair, sql) }
+      OwnResult.violations_in(reader).should eq(["t|1|t|0"])
+      reader.close
+    end
+  end
+
+  it "names a trigger that changes t under the statement, and only one that does" do
+    tables = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id UNIQUE, a UNIQUE, b, d)", "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE, y)",
+              "INSERT INTO t(id, a) VALUES (1, 1), (3, 3)", "INSERT INTO c VALUES (1, 1), (3, 3)"]
+    write = "UPDATE OR REPLACE t SET a = 3, b = 2 WHERE id = 1"
+    should_name(tables + ["CREATE TRIGGER r0 BEFORE DELETE ON c BEGIN UPDATE t SET a = 5 WHERE id = 1; END", write], OwnResult::TRIGGER)
+    OwnResult.fault(tables + ["CREATE TRIGGER r0 BEFORE DELETE ON c BEGIN SELECT 1; END", write]).should be_nil
+    OwnResult.changes_t_in_a_trigger?(["CREATE TRIGGER r0 AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (1); END", write]).should be_false
+  end
+
+  it "asks the last release about each row without its parent" do
+    key = "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE %s)"
+    rows = ["INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2)", "UPDATE OR REPLACE t SET id = 2 WHERE id = 1"]
+    default = ["PRAGMA foreign_keys = ON", key % "SET DEFAULT"] + rows
+    OwnResult.again(default, 3, 3, by: OwnResult::Judge::Release).should eq(OwnResult::REFUSED)
+    OwnResult.again(["PRAGMA foreign_keys = ON", key % "SET NULL"] + rows, 3, 3, by: OwnResult::Judge::Release).should eq("t|2|t|0")
+    OwnResult.again(default[0..1] + ["INSERT INTO t VALUES (2, 2, 2)"], 2, 2, by: OwnResult::Judge::Release).should eq("")
+  end
+
+  it "expects only a row of an open issue that the last release leaves too" do
+    fault = ->(cause : String, released : String) { OwnResult::Fault.new("UPDATE", "rows", cause, released, 1).expected? }
+    fault.call("#{OwnResult::OWN_PARENT}, REPLACE in the statement", "t|2|t|0").should be_true
+    fault.call("#{OwnResult::OWN_PARENT}, REPLACE in the statement", OwnResult::REFUSED).should be_false
+    fault.call("#{OwnResult::OWN_PARENT}, REPLACE in the statement", "").should be_false
+    fault.call("#{OwnResult::SKIPPED_CHECK}, REPLACE in the statement", "t|2|t|0").should be_false
+    fault.call(OwnResult::NOT_KNOWN, "t|2|t|0").should be_false
+    fault.call(OwnResult::TRIGGER, "database disk image is malformed").should be_true
+    fault.call(OwnResult::TRIGGER, OwnResult::REFUSED).should be_false
+    fault.call(OwnResult::IGNORED, "c|1|t|0").should be_true
+    fault.call(OwnResult::IGNORED, OwnResult::REFUSED).should be_false
+    fault.call(OwnResult::WRONG_IN_C, "").should be_true
+    fault.call(OwnResult::VALID_REFUSED, "").should be_false
+  end
+
+  it "goes on behind a row without its parent" do
+    insert = "INSERT OR REPLACE INTO t(id, a, d) VALUES (%d, %d, %d)"
+    list = ["PRAGMA foreign_keys = ON", own_key, insert % [1, 1, 7], "BEGIN", insert % [2, 2, 8], "COMMIT", insert % [3, 3, 3]]
+    stored = stores?(list[0, 3])
+    list_of_faults = OwnResult.faults(list).reject { |fault| fault.cause == OwnResult::WRONG_IN_C }
+    list_of_faults.map(&.statement).should eq(stored ? [list[2], list[4]] : [] of String)
+  end
+
+  it "makes every script of KeyForms once, and refuses a number past the last" do
+    KeyForms.form(0).should eq(KeyForms::DIMENSIONS.map(&.first))
+    KeyForms.form(KeyForms::SIZE - 1).should eq(KeyForms::DIMENSIONS.map(&.last))
+    Array.new(5000) { |number| KeyForms.form(number) }.uniq!.size.should eq(5000)
+    expect_raises(ArgumentError) { KeyForms.form(KeyForms::SIZE) }
+    # Each script must reach its last statement: the rows go in without an error.
+    (0...KeyForms::SIZE).step(997) do |number|
+      ReplaceDifferential.with_pair do |pair|
+        KeyForms.statements(number)[0..-2].each { |sql| pair.c_connection.query(sql).error.should be_nil }
+      end
+    end
+  end
+
+  it "holds a refusal against the rows C leaves" do
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a))", "INSERT INTO t VALUES (1, 1, 7)", "BEGIN", "INSERT INTO t VALUES (2, 2, 8)", "COMMIT"]
+    OwnResult.wrong_refusals(list).should be_empty
+    cascade = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES t(id) ON DELETE CASCADE)", "INSERT INTO t VALUES (3, 3), (1, 3)"]
+    judge = ->(sql : String, defers : Bool) { OwnResult.again(cascade + [sql], 3, 3, by: OwnResult::Judge::C, defers: defers) }
+    # The CASCADE deletes row 1, the parent of the new row: refusing it is right.
+    judge.call("INSERT OR REPLACE INTO t VALUES (3, 1)", true).should eq("t|3|t|0")
+    judge.call("INSERT OR REPLACE INTO t VALUES (3, 1)", false).should eq(OwnResult::REFUSED)
+    judge.call("INSERT OR REPLACE INTO t VALUES (3, 3)", true).should eq("")
+    judge.call("INSERT INTO t VALUES (3, 3)", true).should contain("UNIQUE constraint failed")
+  end
+
+  # The trigger puts the parent back, so every row has its parent at the end; a
+  # RESTRICT key refuses the DELETE all the same.
+  it "lets a RESTRICT key refuse at once" do
+    ["RESTRICT", "NO ACTION"].each do |action|
+      list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d)", "CREATE TABLE c(x REFERENCES t(id) ON DELETE #{action}, y)", "INSERT INTO t VALUES (2, 2, NULL)", "INSERT INTO c VALUES (2, 5)",
+              "CREATE TRIGGER r0 AFTER DELETE ON t BEGIN INSERT INTO t VALUES (old.id, 3, NULL); END", "DELETE FROM t"]
+      OwnResult.again(list, 6, 6, by: OwnResult::Judge::C, defers: true).should eq("")
+      OwnResult.again(list, 6, 6, by: OwnResult::Judge::C).should eq(action == "RESTRICT" ? OwnResult::REFUSED : "")
+      OwnResult.wrong_refusals(list).should be_empty
+    end
+  end
+
+  it "names a trigger that stops the key's own action, and calls the row an orphan" do
+    ignored = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d)", "CREATE TABLE c(x REFERENCES t(id) ON DELETE SET NULL, y)", "INSERT INTO t VALUES (2, 2, NULL)", "INSERT INTO c VALUES (2, 5)",
+               "CREATE TRIGGER r0 BEFORE UPDATE ON c BEGIN SELECT RAISE(IGNORE); END", "DELETE FROM t"]
+    OwnResult.again(ignored, 6, 6, by: OwnResult::Judge::C, defers: true).should eq("c|1|t|0")
+    should_name(ignored, OwnResult::IGNORED)
   end
 
   it "lets a deferred key wait for COMMIT" do
     tables = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)", "CREATE TABLE c(x REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED, y)"]
     OwnResult.fault(tables + ["BEGIN", "INSERT INTO c VALUES (5, 1)", "INSERT INTO t VALUES (5, 5, 5)", "COMMIT"]).should be_nil
+  end
+
+  it "gives #421's name only to a REPLACE on a table that names itself with SET NULL" do
+    tables = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, d REFERENCES t(a) ON DELETE SET NULL)"]
+    OwnResult.replace_form(tables, "UPDATE OR REPLACE t SET a = 1").should eq("REPLACE in the statement")
+    OwnResult.replace_form(tables, "INSERT INTO t VALUES (1, 1, 1)").should eq("REPLACE by a column's clause")
+    OwnResult.replace_form(tables, "UPDATE OR IGNORE t SET a = 1").should be_nil
+    OwnResult.replace_form(tables, "DELETE FROM t").should be_nil
+    OwnResult.replace_form(tables + ["CREATE TRIGGER r AFTER DELETE ON c BEGIN INSERT OR REPLACE INTO t VALUES (1, 1, 1); END"], "DELETE FROM c").should eq("REPLACE in a trigger")
+    OwnResult.replace_form(["CREATE TABLE t(id, a UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)"], "UPDATE t SET a = 1").should be_nil
+    OwnResult.replace_form(["CREATE TABLE t(id, a UNIQUE, d REFERENCES t(a) ON DELETE CASCADE)"], "REPLACE INTO t VALUES (1, 1, 1)").should be_nil
+  end
+
+  it "judges a transaction with deferred keys by the rows at COMMIT" do
+    tables = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(a))", "CREATE TABLE c(x REFERENCES t(b) DEFERRABLE INITIALLY DEFERRED, y)", "INSERT INTO t VALUES (1, 1, 1, NULL)"]
+    [["BEGIN", "INSERT INTO c VALUES (5, 1)", "COMMIT", "ROLLBACK"],
+     ["BEGIN", "INSERT INTO c VALUES (5, 1)", "UPDATE t SET b = 5", "COMMIT"],
+     ["BEGIN", "SAVEPOINT s", "INSERT INTO c VALUES (5, 1)", "ROLLBACK TO s", "RELEASE s", "COMMIT"],
+     ["BEGIN", "UPDATE t SET d = 7", "COMMIT"],
+     ["BEGIN", "PRAGMA defer_foreign_keys = ON", "UPDATE t SET d = 7", "UPDATE t SET a = 7", "COMMIT", "UPDATE t SET d = 8"],
+     ["BEGIN", "PRAGMA defer_foreign_keys = ON", "UPDATE t SET d = 7", "UPDATE t SET d = 1", "PRAGMA defer_foreign_keys = OFF", "UPDATE t SET d = 8", "COMMIT"],
+    ].each { |transaction| SelfReferences.fault(tables + transaction).should be_nil }
   end
 
   it "reads the keys of every kind of t, and agrees with the number of rows REPLACE leaves" do
@@ -77,8 +216,8 @@ describe ReplaceGate do
   end
 
   it "keeps the other issues apart and asks patched C nothing about them" do
-    ReplaceGate.causes(answer(["total_changes", "CKeptAnOrphan"]), -> { raise "asked" }) { raise "asked" }.should eq(["#376", "#399"])
-    causes(answer(difference: "error"), answer(["CKeptAnOrphan"])).should eq(["#399, named with patched C alone"])
+    ReplaceGate.causes(answer(["total_changes", "CKeptAnOrphan"]), -> { raise "asked" }) { raise "asked" }.should eq(["#376", ReplaceGate::OTHER_ISSUES["CKeptAnOrphan"]])
+    causes(answer(difference: "error"), answer(["CKeptAnOrphan"])).should eq(["#{ReplaceGate::OTHER_ISSUES["CKeptAnOrphan"]}, named with patched C alone"])
     causes(answer(["total_changes", "CStoredADuplicate"]), answer(["total_changes"])).should eq(["#376", "#382"])
     causes(answer(difference: "error"), answer(["total_changes"])).should eq(["#376, named with patched C alone", "#382"])
   end
@@ -130,7 +269,7 @@ describe ReplaceGate do
     ["UPDATE t SET b = 7 WHERE id = 2", "UPDATE t SET d = 9 WHERE id = 2", "INSERT INTO t VALUES (3, 3, 3, 3)"].each do |write|
       SelfReferences.fault(own_copy[0, 4] + [write]).should be_nil
     end
-    SelfReferences.statements(1_u64).should eq(SelfReferences.statements(1_u64))
+    ["selfrefs", "deferred", "actions"].each { |kind| SelfReferences.of_kind(kind, 1_u64).should eq(SelfReferences.of_kind(kind, 1_u64)) }
   end
 
   it "names an index C damaged in both builds" do

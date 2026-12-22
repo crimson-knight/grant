@@ -30,7 +30,8 @@ module ReplaceGate
     "total_changes"                     => "#376",
     "EngineCommittedADeferredViolation" => "#381",
     "CKeptPartOfARefusedStatement"      => "#382, section 4",
-    "CKeptAnOrphan"                     => "#399",
+    "CKeptAnOrphan"                     => "#399 or #382, C stored a row without its parent",
+    "CRefusedAValidKey"                 => "#382 and #471, C refused a valid key",
     "CLostTheRowOfASkippedInsert"       => "#382, section 5",
     "CDamagedAnIndex"                   => "#382, C damaged an index",
   }

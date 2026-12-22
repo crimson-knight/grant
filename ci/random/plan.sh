@@ -24,8 +24,15 @@ case $KIND in
     add upserts 90000 2000
     add cascades 130900 1
     add selfrefs 4710000 10000
+    add deferred 4720000 10000
+    add actions 4730000 10000
+    # Every script of KeyForms, 43848 in all.
+    add forms 0 10962
+    add forms 10962 10962
+    add forms 21924 10962
+    add forms 32886 10962
     ;;
-  cascades | mixed | focused | upserts | selfrefs)
+  cascades | mixed | focused | upserts | selfrefs | deferred | actions | forms)
     number "the first seed" "$FIRST_SEED"
     number "the number of workloads" "$WORKLOADS"
     number "the number of parallel jobs" "$PARALLEL_JOBS"
@@ -39,7 +46,7 @@ case $KIND in
       seed=$((seed + count))
     done
     ;;
-  *) fail "the set must be all, cascades, mixed, focused, upserts or selfrefs" ;;
+  *) fail "the set must be all, cascades, mixed, focused, upserts, selfrefs, deferred, actions or forms" ;;
 esac
 
 matrix=$(IFS=,; echo "{\"set\":[${rows[*]}]}")

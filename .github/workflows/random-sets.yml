@@ -19,7 +19,7 @@ on:
         description: Kind of workload; "all" runs the standing sets and ignores the next three
         required: true
         type: choice
-        options: [all, cascades, mixed, focused, upserts, selfrefs]
+        options: [all, cascades, mixed, focused, upserts, selfrefs, deferred, actions, forms]
       first_seed:
         description: First seed
         type: string
@@ -43,6 +43,8 @@ concurrency:
 env:
   DEFAULT_COMMIT: 7c0719b0d4f407a26238ffa518b112ef02a2831b
   CRYSTAL_VERSION: 1.21.0
+  # v0.32.1, the last release: a row it refused must stay refused.
+  RELEASED_COMMIT: e21c0f83aceda9734ce3b99479f42d94ca881454
 
 jobs:
   build:
@@ -72,6 +74,12 @@ jobs:
           ref: ${{ steps.plan.outputs.commit }}
           path: work/grant
           persist-credentials: false
+      - name: Download the last release
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.RELEASED_COMMIT }}
+          path: work/released
+          persist-credentials: false
       - name: Refresh apt package index
         run: sudo apt-get update
       - name: Install Crystal
@@ -80,6 +88,9 @@ jobs:
           crystal: ${{ env.CRYSTAL_VERSION }}
       - name: Install shards
         working-directory: work/grant
+        run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Install the last release's shards
+        working-directory: work/released
         run: shards install --frozen --skip-postinstall --skip-executables
       - name: Build both programs and run the deciding program's specs
         run: ci/random/build.sh
@@ -114,15 +125,15 @@ jobs:
           SEED: ${{ matrix.set.seed }}
           COUNT: ${{ matrix.set.count }}
         run: |
-          chmod +x bin/gp bin/gr
+          chmod +x bin/gp bin/gr bin/go
           ulimit -n 65536
           mkdir -p result
           file="result/$KIND-$SEED-$COUNT.txt"
           echo "commit $COMMIT" > "$file"
           code=0
-          ./bin/gp "$COUNT" "$SEED" ./bin/gr "$KIND" >> "$file" 2>&1 || code=$?
+          RELEASED=./bin/go ./bin/gp "$COUNT" "$SEED" ./bin/gr "$KIND" >> "$file" 2>&1 || code=$?
           echo "exit $code" >> "$file"
-          grep -E '^(commit|seed|exit|#)' "$file" | cut -c1-300 | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^(commit|result|seed|exit|#)' "$file" | cut -c1-300 | tee -a "$GITHUB_STEP_SUMMARY"
           grep -A40 '^NOT EXPLAINED' "$file" | head -200 || true
           exit "$code"
       - name: Keep the result

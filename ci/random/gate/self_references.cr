@@ -1,4 +1,5 @@
 require "../grant/spec/support/sqlite_engine/replace_workload"
+require "./key_forms"
 
 # Rows that refer to themselves, beside a second table that refers to another
 # key of the same row (#471): UPDATEs and upserts that set a key to the value it
@@ -14,17 +15,29 @@ class SelfReferences
   FOREIGN_KEY_ERROR = "FOREIGN KEY constraint failed"
   TABLES            = ["SELECT id, a, b, d FROM t ORDER BY id", "SELECT x, y FROM c ORDER BY y, x"]
 
+  # The workload of *seed* of any set: this class's own, `KeyForms`' or `ReplaceWorkload`'s.
+  def self.workload(kind : String, seed : UInt64) : Array(String)
+    return KeyForms.statements(seed) if kind == "forms"
+    kind.in?("selfrefs", "deferred", "actions") ? of_kind(kind, seed) : ReplaceWorkload.of_kind(kind, seed)
+  end
+
   # The workload of *seed*, the same on every machine.
-  def self.statements(seed : UInt64) : Array(String)
-    new(Random::PCG32.new(seed)).statements
+  def self.of_kind(kind : String, seed : UInt64) : Array(String)
+    workload = new(Random::PCG32.new(seed))
+    case kind
+    when "deferred" then workload.deferred
+    when "actions"  then workload.actions
+    else                 workload.statements
+    end
   end
 
   # Runs the workload on both sides and returns the first statement the engine
   # answers wrongly, or nil.
   def self.fault(list_of_statements : Array(String)) : String?
+    judge = Judge.new(list_of_statements)
     ReplaceDifferential.with_pair do |pair|
       list_of_statements.each do |sql|
-        expected = right_answer(pair, sql)
+        expected = judge.right_answer(pair.c_connection, sql)
         actual = ReplaceDifferential.engine_step(pair, sql).first.outcome.error
         return "#{sql}: #{actual || "accepted"}, but right is #{expected || "to accept it"}" unless actual == expected
         next unless pair.session.table("c")
@@ -37,20 +50,64 @@ class SelfReferences
     end
   end
 
-  # The error the statement must have, or nil; C's file then holds the rows
-  # that must be there.
-  private def self.right_answer(pair : SQLiteWriteOracle::Pair, sql : String) : String?
-    connection = pair.c_connection
-    return if sql.starts_with?("PRAGMA")
-    return connection.query(sql).error unless sql.starts_with?("UPDATE") || sql.starts_with?("INSERT")
-    connection.query("SAVEPOINT one")
-    error = connection.query(sql).error
-    unless error || connection.query("PRAGMA foreign_key_check").list_of_rows.empty?
-      connection.query("ROLLBACK TO one")
-      error = FOREIGN_KEY_ERROR
+  # Gives each statement its right answer from the rows alone, with C's
+  # foreign_keys OFF. In a transaction a deferred key's violations wait for
+  # COMMIT, and so do all of them under defer_foreign_keys, which COMMIT and
+  # ROLLBACK turn off.
+  private class Judge
+    @in_transaction = false
+    @defers_all = false
+    @list_of_deferred : Array(String)
+
+    def initialize(list_of_statements : Array(String))
+      @list_of_deferred = list_of_statements.compact_map { |sql| sql[/\ACREATE TABLE (\w+)\(.*DEFERRABLE INITIALLY DEFERRED/, 1]? }
     end
-    connection.query("RELEASE one")
-    error
+
+    # The error the statement must have, or nil; C's file then holds the rows
+    # that must be there.
+    def right_answer(connection : SQLiteQueryOracle::Connection, sql : String) : String?
+      case sql
+      when .starts_with?("PRAGMA defer") then @defers_all = sql.ends_with?("ON")
+      when .starts_with?("PRAGMA")
+      when "COMMIT", "ROLLBACK"       then return end_of_transaction(connection, sql)
+      when /\A(UPDATE|INSERT|DELETE)/ then return write(connection, sql)
+      else
+        error = connection.query(sql).error
+        @in_transaction ||= sql == "BEGIN"
+        return error
+      end
+      nil
+    end
+
+    private def end_of_transaction(connection : SQLiteQueryOracle::Connection, sql : String) : String?
+      return FOREIGN_KEY_ERROR if sql == "COMMIT" && @in_transaction && !tables_with_violations(connection).empty?
+      @in_transaction = @defers_all = false
+      connection.query(sql).error
+    end
+
+    # An immediate key refuses a statement that leaves more rows without their
+    # parent than there were, for defer_foreign_keys = OFF can leave some behind.
+    private def write(connection : SQLiteQueryOracle::Connection, sql : String) : String?
+      before = tables_with_violations(connection)
+      connection.query("SAVEPOINT one")
+      error = connection.query(sql).error
+      found = tables_with_violations(connection)
+      if @in_transaction
+        before, found = [before, found].map { |tables| tables.reject { |table| @defers_all || @list_of_deferred.includes?(table) } }
+      end
+      unless error || found.size <= before.size
+        connection.query("ROLLBACK TO one")
+        error = FOREIGN_KEY_ERROR
+      end
+      connection.query("RELEASE one")
+      error
+    end
+
+    private def tables_with_violations(connection : SQLiteQueryOracle::Connection) : Array(String)
+      check = connection.query("PRAGMA foreign_key_check")
+      check.error.try { |error| raise error }
+      check.list_of_rows.map(&.first.to_s)
+    end
   end
 
   @own_key : String
@@ -78,6 +135,101 @@ class SelfReferences
       list.concat(@random.rand(5) == 0 ? ["BEGIN", write, write, ["COMMIT", "ROLLBACK"].sample(@random)] : [write])
     end
     list
+  end
+
+  # Upserts, REPLACE and UPDATEs on a t that names itself with actions on DELETE
+  # and UPDATE, some fired from a trigger. C runs them with its foreign keys ON.
+  def actions : Array(String)
+    parent = ["id", "a", "b"].sample(@random)
+    other = ["id", "a", "b"].sample(@random)
+    list_of_actions = ["", " SET NULL", " SET DEFAULT", " CASCADE", " SET NULL"]
+    on_delete, on_update = list_of_actions.sample(@random), list_of_actions.sample(@random)
+    keys = "#{" ON DELETE#{on_delete}" unless on_delete.empty?}#{" ON UPDATE#{on_update}" unless on_update.empty?}"
+    kind = ["INTEGER PRIMARY KEY", "INTEGER PRIMARY KEY", "PRIMARY KEY"].sample(@random)
+    without_rowid = " WITHOUT ROWID" if @random.rand(4) == 0
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE log(x)",
+            "CREATE TABLE t(id #{kind}, a UNIQUE#{conflict_clause}, b UNIQUE, d REFERENCES t(#{parent})#{keys}#{" DEFERRABLE INITIALLY DEFERRED" if @random.rand(4) == 0})#{without_rowid}",
+            "CREATE TABLE c(x REFERENCES t(#{other})#{[" ON DELETE CASCADE ON UPDATE CASCADE", " ON DELETE SET NULL", ""].sample(@random)}, y)"]
+    list.concat(indexes)
+    list << "INSERT INTO t(id, a, b, d) VALUES (1, 1, 1, #{["NULL", "1"].sample(@random)}), (2, 2, 2, #{["NULL", "1", "2"].sample(@random)}), (3, 3, 3, #{["NULL", "1", "2"].sample(@random)})"
+    list << "INSERT INTO c VALUES (#{1 + @random.rand(3)}, 0)" if @random.rand(2) == 0
+    if @random.rand(4) == 0
+      body = ["UPDATE t SET a = old.a WHERE id = 1", "DELETE FROM t WHERE id = 2", "UPDATE t SET #{parent} = 9 WHERE id = 3", "INSERT INTO t(id, a, b, d) VALUES (7, 7, 7, 1) ON CONFLICT DO NOTHING"].sample(@random)
+      list << "CREATE TRIGGER r0 #{["BEFORE", "AFTER"].sample(@random)} #{["DELETE", "UPDATE"].sample(@random)} ON t WHEN (SELECT count(*) FROM log) < 12 BEGIN INSERT INTO log VALUES ('r0'); #{body}; END"
+    end
+    (3 + @random.rand(5)).times do
+      list.concat(@random.rand(5) == 0 ? ["BEGIN", write_with_action, write_with_action, "COMMIT", "ROLLBACK"] : [write_with_action])
+    end
+    list
+  end
+
+  private def write_with_action : String
+    row = number
+    replace = ["", "", " OR REPLACE"].sample(@random)
+    set = ["id", "a", "b", "d", "d"].sample(1 + @random.rand(2), @random).uniq!.join(", ") { |name| "#{name} = #{value}" }
+    case @random.rand(8)
+    when 0, 1, 2 then "INSERT#{replace} INTO t(id, a, b, d) VALUES (#{value}, #{value}, #{value}, #{value}) ON CONFLICT(#{["id", "a", "b"].sample(@random)}) DO UPDATE SET #{set}"
+    when 3       then "INSERT OR REPLACE INTO t(id, a, b, d) VALUES (#{value}, #{value}, #{value}, #{value})"
+    when 4       then "INSERT INTO t(id, a, b, d) VALUES (#{row + 40}, #{row + 40}, #{row + 40}, #{value})"
+    when 5       then "UPDATE#{replace} t SET #{set}"
+    when 6       then "UPDATE#{replace} t SET #{set} WHERE id = #{row}"
+    else              ["DELETE FROM t WHERE id = #{row}", "UPDATE c SET x = #{row}"].sample(@random)
+    end
+  end
+
+  # Most often a key some row has.
+  private def value : UInt8
+    @random.rand(4) == 0 ? 5_u8 + @random.rand(5).to_u8 : 1_u8 + @random.rand(3).to_u8
+  end
+
+  # Transactions of one to three statements over deferred keys that refer to the
+  # own row and to another key of it, in the form of the 1,490 transactions that
+  # were used to review #462. Added to it: keys that only defer_foreign_keys
+  # defers, and savepoints. A COMMIT that must fail leaves the transaction open,
+  # and the ROLLBACK after it ends it.
+  def deferred : Array(String)
+    own_key, other_key = ["id", "a", "b"].sample(@random), ["id", "a", "b"].sample(@random)
+    own_clause, other_clause = deferred_clause, deferred_clause
+    index = ["", "", "(d)", "(d, b)", "(b, d)", "(a, d)"].sample(@random)
+    list = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, n, d REFERENCES t(#{own_key})#{own_clause})"]
+    list << "CREATE INDEX x ON t#{index}" unless index.empty?
+    list << "CREATE TABLE c(x REFERENCES t(#{other_key})#{other_clause}, y)" << "INSERT INTO t(id, a, b, n) VALUES (1, 1, 1, 0), (2, 2, 2, 0), (3, 3, 3, 0)"
+    (1..3).each do |row|
+      parent = [nil, row, 1 + @random.rand(3)].sample(@random)
+      list << "UPDATE t SET d = #{parent} WHERE id = #{row}" if parent
+    end
+    list << "INSERT INTO c VALUES (#{1 + @random.rand(3)}, 0)"
+    (1 + @random.rand(2)).times { |number| list.concat(transaction(number)) }
+    list
+  end
+
+  private def transaction(number : Int32) : Array(String)
+    writes = Array.new(1 + @random.rand(3)) { |position| write_in_transaction(10 * number + position + 1) }
+    if @random.rand(3) == 0
+      undone = [write_in_transaction(10 * number + 8), write_in_transaction(10 * number + 9)].first(1 + @random.rand(2))
+      writes.insert_all(@random.rand(writes.size + 1), ["SAVEPOINT s"] + undone + (@random.rand(4) == 0 ? [] of String : ["ROLLBACK TO s"]) + ["RELEASE s"])
+    end
+    return ["BEGIN"] + writes + ["COMMIT", "ROLLBACK"] unless @random.rand(3) == 0
+    writes.insert(1 + @random.rand(writes.size), "PRAGMA defer_foreign_keys = OFF") if @random.rand(3) == 0
+    start = ["BEGIN", "PRAGMA defer_foreign_keys = ON"]
+    start + writes + ["COMMIT", "ROLLBACK"]
+  end
+
+  private def write_in_transaction(number : Int32) : String
+    row = 1 + @random.rand(3)
+    case @random.rand(8)
+    when 0 then "INSERT INTO c VALUES (#{1 + @random.rand(9)}, #{number})"
+    when 1 then "DELETE FROM t WHERE id = #{row}"
+    when 2 then "UPDATE t SET a = a, n = 1"
+    when 3 then ["DELETE FROM c WHERE x = #{row}", "UPDATE c SET x = #{row}", "UPDATE t SET d = #{row} WHERE id = #{1 + @random.rand(3)}"].sample(@random)
+    else
+      names = ["a", "b", "n"].sample(1 + @random.rand(3), @random)
+      "UPDATE t SET #{names.join(", ") { |name| "#{name} = #{@random.rand(10) < 6 ? row : ["7", "8", "NULL"].sample(@random)}" }} WHERE id = #{row}"
+    end
+  end
+
+  private def deferred_clause : String
+    @random.rand(4) == 0 ? "" : " DEFERRABLE INITIALLY DEFERRED"
   end
 
   private def number : UInt8
