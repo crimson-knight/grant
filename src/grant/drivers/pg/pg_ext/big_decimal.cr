@@ -9,7 +9,7 @@ module Grant::PG
 
       ten_k = BigInt.new(10_000)
       num = digits.reduce(BigInt.new(0)) { |a, i| a*ten_k + BigInt.new(i) }
-      scale = 4 * (ndigits - 1 - weight)
+      scale = 4 * (ndigits.to_i32 - 1 - weight)
       quot = BigDecimal.new(num, scale)
       neg? ? -quot : quot
     end

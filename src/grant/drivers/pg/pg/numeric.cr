@@ -14,8 +14,8 @@ module Grant::PG
       Nan = -0x4000
     end
 
-    # size of digits array
-    getter ndigits : Int16
+    # The size of `#digits`. PostgreSQL's largest numeric takes 36,864.
+    getter ndigits : UInt16
 
     # location of decimal point in digits array
     # can be negative for small numbers such as 0.0000001
@@ -32,7 +32,7 @@ module Grant::PG
     # (not an array of individual digits!)
     getter digits : Array(Int16)
 
-    def initialize(@ndigits : Int16, @weight : Int16, sign, @dscale : Int16, @digits : Array(Int16))
+    def initialize(@ndigits : UInt16, @weight : Int16, sign, @dscale : Int16, @digits : Array(Int16))
       @sign = Sign.from_value(sign)
     end
 
@@ -56,20 +56,44 @@ module Grant::PG
       to_f64
     end
 
-    # ditto
+    # The most base-10,000 digits, and the largest power of 10,000 either way,
+    # whose Float64 arithmetic stays inside the type's range.
+    LARGEST_FLOAT_POWER = 70
+
+    # :ditto:
+    #
+    # A value above `Float64::MAX` is infinity and one too small for a
+    # `Float64` is zero.
     def to_f64 : Float64
       return Float64::NAN if nan?
+
+      exponent = ndigits.to_i32 - 1 - weight
+      return text_to_f64 if ndigits > LARGEST_FLOAT_POWER || exponent.abs > LARGEST_FLOAT_POWER
+
       # simple numerator calculation:
       #   num = digits.reduce(0_f64) { |a, n| a*10_000_f64 + n }
       # however reverse and add the smaller digits first to try and not lose as much precision
       num = digits.reverse.each_with_index.reduce(0_f64) { |a, (n, idx)| a + (n * (10_000_f64**idx)) }
-      den = 10_000_f64**(ndigits - 1 - weight)
+      den = 10_000_f64**exponent
       quot = num / den
 
       # this alternate implementation introduces more error in the tests
       # quot = digits.map_with_index { |n, idx| 10_000_f64**(weight - idx) * n }.reduce(0_f64) { |a, n| a + n }
 
       neg? ? -quot : quot
+    end
+
+    # Converts through the decimal text. The powers of 10,000 of a long numeric
+    # leave the range of Float64 even when its value does not.
+    private def text_to_f64 : Float64
+      if weight > LARGEST_FLOAT_POWER + 10
+        magnitude = Float64::INFINITY
+      elsif weight < -LARGEST_FLOAT_POWER - 20
+        magnitude = 0.0
+      else
+        magnitude = to_s.lchop('-').to_f64? || (weight < 0 ? 0.0 : Float64::INFINITY)
+      end
+      neg? ? -magnitude : magnitude
     end
 
     def inspect(io : IO)

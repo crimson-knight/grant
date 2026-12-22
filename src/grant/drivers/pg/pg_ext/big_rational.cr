@@ -9,7 +9,7 @@ module Grant::PG
 
       ten_k = BigInt.new(10_000)
       num = digits.reduce(BigInt.new(0)) { |a, i| a*ten_k + BigInt.new(i) }
-      den = ten_k**(ndigits - 1 - weight)
+      den = ten_k**(ndigits.to_i32 - 1 - weight)
       quot = BigRational.new(num, den)
       neg? ? -quot : quot
     end

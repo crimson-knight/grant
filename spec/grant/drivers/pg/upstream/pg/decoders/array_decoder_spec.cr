@@ -107,7 +107,7 @@ describe Grant::PG::Decoders do
   test_pg_driver_decode "float4 array", "$${1.1,2.2}$$::float4[]", [1.1_f32, 2.2_f32]
   test_pg_driver_decode "float8 array", "$${1.1,2.2}$$::float8[]", [1.1_f64, 2.2_f64]
   test_pg_driver_decode "date array", "array[to_date('20170103', 'YYYYMMDD')]", [Time.utc(2017, 1, 3)]
-  test_pg_driver_decode "numeric array", "array[1::numeric]", [Grant::PG::Numeric.new(ndigits: 1, weight: 0, sign: Grant::PG::Numeric::Sign::Pos.value, dscale: 0, digits: [1] of Int16)]
+  test_pg_driver_decode "numeric array", "array[1::numeric]", [Grant::PG::Numeric.new(ndigits: 1_u16, weight: 0, sign: Grant::PG::Numeric::Sign::Pos.value, dscale: 0, digits: [1] of Int16)]
   test_pg_driver_decode "time array", "array[to_date('20170103', 'YYYYMMDD')::timestamp]", [Time.utc(2017, 1, 3)]
   test_pg_driver_decode "uuid array", "array['f0c66172-f617-4bb4-95f4-5677a093cedb']::uuid[]", [UUID.new("f0c66172-f617-4bb4-95f4-5677a093cedb")]
 
