@@ -71,12 +71,12 @@ module Grant::SQLiteEngine::Query
     end
 
     # The rows of `pragma_NAME` read as a table.
-    # collar: none, only the FROM compiler calls it; integrity_check_differential_spec.cr covers it through pragma_integrity_check
+    # collar: none, only Catalog calls it; integrity_check_differential_spec.cr and attached_schema_change_differential_spec.cr cover it through SQL
     def self.table_valued_rows(name : String, argument : String, session : Session) : Array(Array(Value))
       return [] of Array(Value) unless TABLE_VALUED.has_key?(name)
       pragma_name = name.lchop("pragma_")
       if pragma_name == "foreign_key_check"
-        return ForeignKeyCheck.new(session, argument.empty? ? nil : argument).rows
+        return session.rows_of_foreign_key_check(argument.empty? ? nil : argument)
       end
       # pragmaVtabFilter writes the argument as a text, so it is always a name.
       value = "('#{argument.gsub("'", "''")}')" if !argument.empty? && pragma_name.in?("integrity_check", "quick_check")
@@ -159,6 +159,12 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
+    end
+
+    # The databases whose rows the check reads.
+    # collar: none, only Session and #note_files_read call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def list_of_files_read : Array(Database)
+      @list_of_checks.map { |(table, _)| table.table_info.database }.uniq!(&.object_id)
     end
 
     # Has the statement being compiled read the file of each table that has a

@@ -153,6 +153,8 @@ module Grant::SQLiteEngine::Query
         note_schema_read(schema) if argument
       when "table_list", "integrity_check", "quick_check"
         note_schema_read(schema)
+      when "optimize"
+        note_schema_read(schema) if argument.nil? || PragmaOptimize.runs?(argument)
       when "index_list"
         table(argument, schema) if argument
       when "index_info", "index_xinfo"
@@ -207,6 +209,32 @@ module Grant::SQLiteEngine::Query
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     protected def wait_for_read_lock(file : Database) : Nil
       wait_while_busy(handler: @database.pager.busy_handler) { file.pager.acquire_read_lock }
+    end
+
+    # The rows of `pragma_foreign_key_check(table)`. A column can name another
+    # table for each row of the statement, and C runs the PRAGMA for each. So
+    # the files are locked here, and by a transaction until it ends.
+    # collar: none, only PragmaExtras calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def rows_of_foreign_key_check(table_name : String?) : Array(Array(Value))
+      check = ForeignKeyCheck.new(self, table_name)
+      list_of_files = check.list_of_files_read.select { |file| attached?(file) }
+      return check.rows if list_of_files.empty?
+      list_of_locked = [] of Database
+      begin
+        stamp = schema_stamp
+        list_of_files.each do |file|
+          wait_for_read_lock(file)
+          list_of_locked << file
+          hold_read_lock(file)
+        end
+        if schema_stamp != stamp
+          reset_schema
+          check = ForeignKeyCheck.new(self, table_name)
+        end
+        check.rows
+      ensure
+        list_of_locked.each(&.pager.release_read_lock)
+      end
     end
 
     # The attached files a SELECT of the open transaction read. Their SHARED
