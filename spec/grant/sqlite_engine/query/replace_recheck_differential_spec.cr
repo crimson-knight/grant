@@ -557,6 +557,33 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
     end
   end
 
+  # The trigger's own write fails, after the REPLACE's delete.
+  describe "a write by the replaced row's DELETE trigger that fails, in a transaction" do
+    failing = "json_extract(v, '$')"
+    ["", " WITHOUT ROWID"].each do |without_rowid|
+      {
+        "an index"              => {"v", "CREATE INDEX iv ON u(#{failing})"},
+        "a partial index"       => {"v", "CREATE INDEX iv ON u(k) WHERE #{failing} > 0"},
+        "a CHECK"               => {"v CHECK (#{failing} IS NOT 9)", nil},
+        "a STORED column"       => {"v, g AS (#{failing}) STORED", nil},
+        "an indexed generation" => {"v, g AS (#{failing}) VIRTUAL", "CREATE INDEX iv ON u(g)"},
+      }.each do |description, (columns, index)|
+        {"INSERT INTO u(k, v) VALUES (9, '{bad')", "UPDATE u SET v = '{bad' WHERE k = 1", "DELETE FROM u WHERE k = json_extract('{bad', '$')"}.each do |write|
+          {"INSERT OR REPLACE INTO t VALUES (9, 1)", "UPDATE OR REPLACE t SET a = 1 WHERE id = 2"}.each do |statement|
+            ReplaceDifferential.check("in #{description}#{without_rowid} keeps the rows: #{write}; #{statement}", [
+              "PRAGMA recursive_triggers = ON",
+              "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)#{without_rowid}",
+              "CREATE TABLE u(k INTEGER PRIMARY KEY, #{columns})#{without_rowid}", index,
+              "INSERT INTO t VALUES (1, 1), (2, 2)", "INSERT INTO u(k, v) VALUES (1, '1'), (2, '2')",
+              "CREATE TRIGGER d AFTER DELETE ON t BEGIN #{write}; END",
+              "BEGIN", statement, "SELECT * FROM t", "SELECT k, v FROM u", "COMMIT",
+            ].compact)
+          end
+        end
+      end
+    end
+  end
+
   # C's pinned cursor refuses a write only while it stands on a row, and the
   # delete of the last row leaves it on none.
   describe "a write by the DELETE trigger of the row UPDATE OR REPLACE found by an index" do

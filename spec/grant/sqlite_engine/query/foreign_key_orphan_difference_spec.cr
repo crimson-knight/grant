@@ -1,0 +1,62 @@
+require "spec"
+require "../../../support/sqlite_engine/replace_differential"
+
+# The two statements after which C SQLite 3.51.0 keeps a row without its
+# parent and Grant does not (#382, section 4; #399): each example states both
+# results.
+module ForeignKeyOrphanFixture
+  # What one side is left with: the error of the statement, the rows of t and
+  # c after COMMIT, and how many rows foreign_key_check reports.
+  record Outcome, error : String?, rows_of_t : Array(String), rows_of_c : Array(String), violation_count : Int32
+
+  # Runs *list_of_statements*, then COMMIT, and returns what C and the engine
+  # are left with; the last statement is the one whose error counts.
+  def self.outcomes(list_of_statements : Array(String)) : {Outcome, Outcome}
+    ReplaceDifferential.with_pair do |pair|
+      errors = {nil.as(String?), nil.as(String?)}
+      list_of_statements.each { |sql| errors = {pair.c_step(sql).outcome.error, pair.engine_step(sql).outcome.error} }
+      {pair.c_step("COMMIT"), pair.engine_step("COMMIT")}.each(&.outcome.error.should be_nil)
+      {outcome(errors[0], pair.c_path), outcome(errors[1], pair.engine_path)}
+    end
+  end
+
+  private def self.outcome(error : String?, path : String) : Outcome
+    connection = SQLiteQueryOracle::Connection.new(path)
+    rows = ["SELECT * FROM t", "SELECT * FROM c", "PRAGMA foreign_key_check"].map do |sql|
+      connection.query(sql).list_of_rows.map { |row| row.map(&.to_s).join("|") }
+    end
+    Outcome.new(error, rows[0], rows[1], rows[2].size)
+  ensure
+    connection.try(&.close)
+  end
+end
+
+describe "a statement after which C SQLite 3.51.0 keeps an orphan (#382)" do
+  refused = "FOREIGN KEY constraint failed"
+  if SQLiteEngineReferenceLibrary.linked?
+    it "undoes a DELETE that RAISE(FAIL) ends in its cascade" do
+      of_c, of_engine = ForeignKeyOrphanFixture.outcomes([
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a)",
+        "CREATE TABLE c(x REFERENCES t(id) ON DELETE CASCADE, y)",
+        "INSERT INTO t VALUES (2, 2)", "INSERT INTO c VALUES (2, 2)",
+        "CREATE TRIGGER r BEFORE DELETE ON c BEGIN SELECT RAISE(FAIL, 'x'); END",
+        "BEGIN", "DELETE FROM t WHERE id = 2",
+      ])
+      of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|2"], ["2|2"], 0))
+      of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, [] of String, ["2|2"], 1))
+    end
+
+    it "refuses UPDATE OR REPLACE of a WITHOUT ROWID row whose parent is missing (#399)" do
+      of_c, of_engine = ForeignKeyOrphanFixture.outcomes([
+        "CREATE TABLE t(id INT PRIMARY KEY, d REFERENCES t(id) ON DELETE SET NULL) WITHOUT ROWID",
+        "CREATE TABLE c(x)", "INSERT INTO t VALUES (2, 6)",
+        "PRAGMA foreign_keys = ON", "BEGIN", "UPDATE OR REPLACE t SET id = 5",
+      ])
+      of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|6"], [] of String, 1))
+      of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, ["5|6"], [] of String, 1))
+    end
+  else
+    pending SQLiteEngineReferenceLibrary.pending_reason("a statement after which C keeps an orphan")
+  end
+end
