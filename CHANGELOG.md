@@ -15,6 +15,12 @@
   names. Previously only `main` was checked, and a TEMP table with the name of
   a table in `main` was checked in its place: a sound database could be
   reported as damaged, and a damaged one as sound.
+- #285: `PRAGMA integrity_check(1)` reports at most that many faults, and
+  `PRAGMA integrity_check(orders)` checks that table alone, as in C SQLite.
+  Previously the argument was ignored. The order of several faults can still
+  differ from C's.
+- #384: Grant's SQLite engine now has the SQL function `unistr()`, as C SQLite
+  has since 3.50.0. A CHECK that calls it made `integrity_check` stop.
 - #384: `PRAGMA ignore_check_constraints` now works as in C: while it is on,
   writes and `integrity_check` leave out CHECK constraints. Previously it was
   accepted and did nothing.
@@ -34,6 +40,23 @@
   aggregates are covered. Previously the bytes were read as UTF-8, so an index
   over such an expression got other keys than in C, and C's `integrity_check`
   reported the file. UTF-8 databases behave as before.
+- #489, #498, #361, #505: On Grant's SQLite engine, a prepared statement on a table of an
+  attached file is prepared again when another connection has changed that
+  file's schema. Before, it ran its old plan once: it could write or empty
+  another table, or leave a new index without the row, with no error. The
+  same holds for a statement prepared before the file was detached and
+  attached again.
+  A SELECT on an attached file could also keep returning the rows from
+  before another connection's write. In WAL mode, a write after such a SELECT
+  could then lose rows and damage an index, with no schema change at all. The
+  SELECT now reads the current rows. It keeps
+  its read lock on the file until its last row or its reset, and in a
+  transaction until that ends, as in C. Closing a connection now closes its
+  attached files at once and gives back their locks, also when one of them
+  cannot be closed cleanly. `PRAGMA table_info`, `integrity_check` and the
+  others that read a schema lock the attached files they read, as in C, and a
+  statement prepared while another connection holds the file waits for the
+  busy timeout and then fails with `database is locked` (code 5, not 1).
 
 ## 0.32.2 (2026-12-22)
 

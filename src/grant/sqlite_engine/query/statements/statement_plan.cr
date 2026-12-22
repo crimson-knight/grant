@@ -19,6 +19,22 @@ module Grant::SQLiteEngine::Query
     # step after the last row raises it, as C's does.
     getter error_after_rows : SQLError? = nil
 
+    # Whether a run takes the write lock of every attached file.
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      false
+    end
+
+    # A table as C's errors name it (printf's %S): the alias, or the name and
+    # its schema as they are written.
+    # collar: none, only the plans of INSERT call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def written_name_of(table : SQL::QualifiedTable) : String
+      if alias_name = table.alias_name
+        return alias_name.value
+      end
+      [table.schema.try(&.value), table.name.value].compact.join('.')
+    end
+
     # Writes the statement's rows inside *run*, as one step of a trigger
     # body: no statement journal, savepoint or RETURNING of its own.
     def write_rows(run : WriteRun, list_of_parameters : Array(Value)) : Nil

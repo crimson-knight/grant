@@ -46,6 +46,11 @@ module Grant::SQLiteEngine::Query
   # when the schema lacks it, the rows of the analyzed objects are replaced
   # and the new rows are appended in the order C writes them.
   class AnalyzePlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
     STATISTICS_TABLE     = "sqlite_stat1"
     STATISTICS_TABLE_SQL = "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
 

@@ -44,6 +44,11 @@ module Grant::SQLiteEngine::Query
   # unknown schema or name is refused. C codes a write only for an index
   # it rebuilds, so PRAGMA query_only refuses REINDEX only then.
   class ReindexPlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
     COLLATIONS = {"BINARY" => SQLiteEngine::Collation::Binary, "NOCASE" => SQLiteEngine::Collation::NoCase, "RTRIM" => SQLiteEngine::Collation::RTrim}
 
     # One index C rebuilds: its table, and its schema row (nil for a
@@ -250,6 +255,11 @@ module Grant::SQLiteEngine::Query
 
     def list_of_column_names : Array(String)
       @plan.list_of_column_names
+    end
+
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      @plan.writes_files?
     end
   end
 end

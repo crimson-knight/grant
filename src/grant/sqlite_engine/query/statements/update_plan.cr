@@ -142,6 +142,11 @@ module Grant::SQLiteEngine::Query
 
   # UPDATE (lang_update.html), with FROM, conflict clauses and RETURNING.
   class UpdatePlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
     @table : WriteTable
     @assignments : AssignmentList
     @targets : TargetRows
@@ -310,6 +315,11 @@ module Grant::SQLiteEngine::Query
 
   # DELETE (lang_delete.html), with RETURNING.
   class DeletePlan < StatementPlan
+    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    def writes_files? : Bool
+      true
+    end
+
     @table : WriteTable
     @targets : TargetRows
     @returning : RowProgram?

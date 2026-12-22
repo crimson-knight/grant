@@ -11,7 +11,8 @@ module Grant::SQLiteEngine::Query
     @list_of_cursors : Array(IndexCursor)
     @list_of_layouts : Array(IndexLayout)
 
-    def initialize(@session : Session, @table : WriteTable, @quick : Bool, @list_of_problems : Array(String))
+    def initialize(@session : Session, @table : WriteTable, @quick : Bool, @list_of_problems : Array(String),
+                   @maximum_problems : UInt32 = IntegrityCheck::MAXIMUM_PROBLEMS)
       @run = WriteRun.new(@session, [] of Value)
       @list_of_layouts = @table.list_of_index_layouts
       @list_of_cursors = @list_of_layouts.map do |index|
@@ -46,7 +47,7 @@ module Grant::SQLiteEngine::Query
           @list_of_counts[offset] += 1
           check_entry(index, @list_of_cursors[offset], row, rowid) unless @quick
         end
-        return if @list_of_problems.size >= IntegrityCheck::MAXIMUM_PROBLEMS
+        return if @list_of_problems.size >= @maximum_problems
       end
       @list_of_layouts.each_with_index do |index, offset|
         next if index.partial?
