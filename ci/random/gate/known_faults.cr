@@ -1,0 +1,26 @@
+# The faults of the standing sets that are known and not fixed yet, so that a red
+# set means a new one. `known_faults.txt` has one line for each: its issue, the
+# set, the seed, and the start of the gate's text. A fix takes its lines out: a
+# listed fault the set no longer has is printed as "fixed".
+module KnownFaults
+  record Known, issue : String, kind : String, seed : UInt64, text : String
+
+  LIST = parse({{ read_file("#{__DIR__}/known_faults.txt") }})
+
+  # Reads lines such as `#497 rebuild 4760073: pinned [] error`.
+  def self.parse(lines : String) : Array(Known)
+    list_of_known = [] of Known
+    lines.each_line.with_index(1) do |line, number|
+      next if line.empty? || line.starts_with?("# ")
+      match = line.match(/\A(#\d+) (\w+) (\d+): (.+)\z/)
+      raise ArgumentError.new("line #{number} is not ISSUE SET SEED: TEXT") unless match
+      list_of_known << Known.new(match[1], match[2], match[3].to_u64, match[4])
+    end
+    list_of_known
+  end
+
+  # The issue of *fault*, a text of the gate that starts with its seed, or nil.
+  def self.issue_of(list : Array(Known), kind : String, fault : String) : String?
+    list.find { |known| known.kind == kind && fault.starts_with?(/seed #{known.seed}\b/) && fault.includes?(known.text) }.try(&.issue)
+  end
+end

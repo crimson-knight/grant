@@ -1,0 +1,149 @@
+name: random sets
+# Generated REPLACE workloads on Grant's SQLite engine, against C SQLite 3.51.0
+# and a patched build of it (#382's rule). A set passes when every difference
+# has a cause the deciding program (ci/random/gate) knows, and Grant's own file
+# holds no row without its parent, no two rows with one key and no damage. Faults
+# with an open issue are listed in ci/random/gate/known_faults.txt, so a red set
+# is a new finding.
+#
+# Every Sunday all standing sets run on main. A pull request that changes the
+# gate runs a small part of each kind. By hand: any set on any commit.
+on:
+  schedule:
+    - cron: "0 7 * * 0"
+  pull_request:
+    branches: [main]
+    paths:
+      - ci/random/**
+      - scripts/build_reference_sqlite.sh
+      - .github/workflows/random-sets.yml
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit to test, all 40 digits; empty for the branch chosen above
+        type: string
+      set:
+        description: Kind of workload; "full", "keys", "restrict" and "check" run their standing sets and ignore the next three
+        required: true
+        type: choice
+        options: [full, keys, restrict, check, cascades, mixed, focused, upserts, selfrefs, deferred, actions, differences, orphans, rebuild, forms]
+      first_seed:
+        description: First seed
+        type: string
+        default: "110000"
+      workloads:
+        description: Number of workloads, one per seed
+        type: string
+        default: "2000"
+      parallel_jobs:
+        description: Number of jobs the workloads are split over (6 run at once)
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: random-sets-${{ github.event_name }}-${{ github.ref }}-${{ inputs.commit }}-${{ inputs.set }}-${{ inputs.first_seed }}
+  cancel-in-progress: true
+
+env:
+  CRYSTAL_VERSION: 1.21.0
+
+jobs:
+  build:
+    name: plan and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - name: Download the workflow's scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check the inputs and plan the jobs
+        id: plan
+        env:
+          COMMIT: ${{ inputs.commit || github.sha }}
+          KIND: ${{ inputs.set || (github.event_name == 'schedule' && 'full' || 'check') }}
+          FIRST_SEED: ${{ inputs.first_seed }}
+          WORKLOADS: ${{ inputs.workloads }}
+          PARALLEL_JOBS: ${{ inputs.parallel_jobs }}
+        run: ci/random/plan.sh
+      - name: Download the commit to test
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.plan.outputs.commit }}
+          path: work/grant
+          persist-credentials: false
+      - name: Download the last release
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.plan.outputs.released }}
+          path: work/released
+          persist-credentials: false
+      - name: Refresh apt package index
+        run: sudo apt-get update
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: ${{ env.CRYSTAL_VERSION }}
+      - name: Install shards
+        working-directory: work/grant
+        run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Install the last release's shards
+        working-directory: work/released
+        run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Build both programs and run the deciding program's specs
+        run: ci/random/build.sh
+      - name: Keep the programs for the sets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: work/bin
+          if-no-files-found: error
+          retention-days: 3
+
+  set:
+    name: ${{ matrix.set.kind }} ${{ matrix.set.seed }}, ${{ matrix.set.count }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      # Pull request checks share the account's runners and go first.
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - name: Get the programs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+          path: bin
+      - name: Run the set
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          KIND: ${{ matrix.set.kind }}
+          SEED: ${{ matrix.set.seed }}
+          COUNT: ${{ matrix.set.count }}
+        run: |
+          chmod +x bin/gp bin/gr bin/go
+          ulimit -n 65536
+          mkdir -p result
+          file="result/$KIND-$SEED-$COUNT.txt"
+          echo "commit $COMMIT" > "$file"
+          code=0
+          RELEASED=./bin/go ./bin/gp "$COUNT" "$SEED" ./bin/gr "$KIND" >> "$file" 2>&1 || code=$?
+          echo "exit $code" >> "$file"
+          grep -E '^(commit|result|seed|exit|#)' "$file" | cut -c1-300 | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -A40 '^NOT EXPLAINED' "$file" | head -200 || true
+          exit "$code"
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.set.kind }}-${{ matrix.set.seed }}-${{ matrix.set.count }}
+          path: result
+          retention-days: 14

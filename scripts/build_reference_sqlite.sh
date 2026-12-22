@@ -10,9 +10,21 @@
 #
 #   export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh /tmp/sqlite-3510000)
 #   crystal-alpha spec spec/grant/sqlite_engine/query/select_spec.cr
+#
+# With --recheck-rule after DESTINATION it builds "patched C" instead: the same
+# source with ci/random/sqlite_recheck_rule.patch, whose recheck after a REPLACE
+# follows #382's rule. Only the random sets (ci/random) use it, and it needs a
+# DESTINATION of its own. The source is checked before the patch goes in and after.
 set -euo pipefail
 
-destination=${1:?usage: scripts/build_reference_sqlite.sh DESTINATION}
+usage="usage: scripts/build_reference_sqlite.sh DESTINATION [--recheck-rule]"
+destination=${1:?$usage}
+option=${2:-}
+if test -n "$option" && test "$option" != --recheck-rule; then
+  echo "$usage" >&2
+  exit 2
+fi
+patch_file=$(cd "$(dirname "$0")/../ci/random" && pwd)/sqlite_recheck_rule.patch
 name=sqlite-amalgamation-3510000
 url=https://www.sqlite.org/2025/$name.zip
 sha256=1caf7116f2910600d04473ad69d37ec538fa62fa36adccd37b5e0e43647c98be
@@ -20,21 +32,31 @@ sha256=1caf7116f2910600d04473ad69d37ec538fa62fa36adccd37b5e0e43647c98be
 mkdir -p "$destination"
 zip=$destination/$name.zip
 test -f "$zip" || curl --fail --silent --show-error --location --user-agent "Grant-CI/1.0" --output "$zip" "$url"
-if command -v sha256sum >/dev/null; then
-  actual=$(sha256sum "$zip" | cut -d' ' -f1)
-else
-  actual=$(shasum -a 256 "$zip" | cut -d' ' -f1)
-fi
-if test "$actual" != "$sha256"; then
-  echo "$name.zip has sha256 $actual, expected $sha256" >&2
-  exit 1
-fi
-echo "$name.zip sha256 $actual (pinned)" >&2
+check() {
+  local actual
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "$1" | cut -d' ' -f1)
+  else
+    actual=$(shasum -a 256 "$1" | cut -d' ' -f1)
+  fi
+  if test "$actual" != "$2"; then
+    echo "$(basename "$1") has sha256 $actual, expected $2" >&2
+    exit 1
+  fi
+  echo "$(basename "$1") sha256 $actual (pinned)" >&2
+}
+check "$zip" "$sha256"
 
 unzip -q -o "$zip" -d "$destination"
 source=$destination/$name
 (
   cd "$source"
+  if test "$option" = --recheck-rule; then
+    check sqlite3.c dc58f0b5b74e8416cc29b49163a00d6b8bf08a24dd4127652beaaae307bd1839
+    check "$patch_file" 81f62d5d6caa2fc5d03866011bf6285eaa69b49f3729e0c9e26492f471262704
+    patch -p1 <"$patch_file" >&2
+    check sqlite3.c f880afbde4dee816299aa8299278dbeac4d9817bfc16b54982fd9ebdb2ef8fd4
+  fi
   cc -O2 -c sqlite3.c -o sqlite3.o
   ar rcs libsqlite3.a sqlite3.o
   if test "$(uname)" = Linux; then

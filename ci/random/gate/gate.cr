@@ -1,0 +1,111 @@
+# Compares Grant's SQLite engine with C SQLite 3.51.0 on generated REPLACE
+# workloads and decides by itself. It exits 0 only when every difference has a
+# cause `ReplaceGate` knows, the engine's own result has no fault (`OwnResult`)
+# but those of an open issue that the last release has too, and any other is in
+# `known_faults.txt`. The sets `selfrefs` and `deferred` are judged without C's
+# foreign key code (`SelfReferences`).
+#
+#   gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|forms]
+#
+# Build it twice: linked to the pinned library (the program to run) and to the
+# patched one (PATCHED_PROGRAM, which this program asks about each difference).
+# RELEASED names a third program, built from the last release (`released.cr`).
+require "./known_faults"
+require "./own_result"
+require "./replace_gate"
+require "./self_references"
+
+unless SQLiteEngineReferenceLibrary.linked?
+  abort "link the pinned C SQLite 3.51.0, or its patched build"
+end
+if ARGV[0]? == "answer"
+  puts ReplaceGate.answer(Array(String).from_json(STDIN.gets_to_end)).to_json
+  exit 0
+end
+
+if ARGV[0]? == "run"
+  # The judge `OwnResult::Judge::Patched`: statements on a file.
+  puts OwnResult.answers_of_c(ARGV[1], Array(String).from_json(STDIN.gets_to_end), with: ARGV[2]).to_json
+  exit 0
+end
+
+abort "RELEASED names no program built from released.cr" unless ENV["RELEASED"]?.try { |path| File.exists?(path) }
+abort "usage: gate COUNT SEED PATCHED_PROGRAM [mixed|focused|upserts|cascades|selfrefs|deferred|actions|differences|orphans|rebuild|forms]" unless ARGV.size.in?(3..4) && ARGV[0].to_u32 > 0
+count, seed, program = ARGV[0].to_u32, ARGV[1].to_u64, ARGV[2]
+ENV["PATCHED"] = program
+kind = ARGV[3]? || "mixed"
+seeds_by_cause = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
+seeds_by_name = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
+seeds_by_own_fault = Hash(String, Array(UInt64)).new { |hash, key| hash[key] = [] of UInt64 }
+list_of_faults = [] of String
+by_the_rows = kind.in?("selfrefs", "deferred")
+orphans = named = stored_too = valid_refused = regressions = 0
+
+# The causes of what *pinned* says of *statements*, and what has none.
+def causes_of(statements : Array(String), pinned : ReplaceGate::Answer, program : String) : {Array(String), String?}
+  return {[] of String, nil} if pinned.list_of_names.empty? && pinned.difference.nil?
+  patched = nil.as(ReplaceGate::Answer?)
+  fault = nil.as(String?)
+  found = ReplaceGate.causes(pinned, -> { fault = ReplaceGate.fault_of_engine(statements) }) { patched = ReplaceGate.patched_answer(program, statements) }
+  return {found, nil} if found
+  {[] of String, "pinned #{pinned.list_of_names} #{pinned.difference}\n  patched #{patched.try(&.list_of_names)} #{patched.try(&.difference)}\n  engine's file: #{fault || "sound, or not checked"}"}
+end
+
+count.times do |number|
+  current = seed + number
+  statements = SelfReferences.workload(kind, current)
+  causes = [] of String
+  if by_the_rows
+    wrong = SelfReferences.fault(statements)
+    list_of_faults << "seed #{current}: #{wrong}" if wrong
+  else
+    pinned = ReplaceGate.answer(statements)
+    pinned.list_of_names.each { |name| seeds_by_name[name] << current }
+    seeds_by_name["no name"] << current if pinned.difference
+    causes, unexplained = causes_of(statements, pinned, program)
+    # A difference the engine makes on purpose is taken out of the workload, and
+    # the rest must be explained without it.
+    if unexplained && !(intended = OwnResult.judging(statements) { OwnResult.intended_differences(statements) }).empty?
+      rest = OwnResult.without(statements, intended)
+      causes, unexplained = causes_of(rest, ReplaceGate.answer(rest), program)
+      causes.concat(intended.values)
+    end
+    causes.uniq.each { |cause| seeds_by_cause[cause] << current }
+    list_of_faults << "seed #{current}: #{unexplained}" if unexplained
+  end
+  OwnResult.judging(statements) { OwnResult.faults(statements) }.each do |fault|
+    # #381's difference is named above.
+    is_381 = causes.includes?("#381") && fault.cause.in?(OwnResult::NOT_KNOWN, OwnResult::C_REFUSES) && fault.released != OwnResult::REFUSED
+    name = is_381 ? "#381" : fault.cause
+    name += "; the last release: #{fault.stored_by_the_release? ? "the same" : fault.released.presence || "no such row"}" if !OwnResult::REFUSALS.includes?(fault.cause) && fault.cause != OwnResult::VALID_REFUSED && fault.position >= 0
+    seeds_by_own_fault[name] << current
+    if fault.cause.starts_with?(OwnResult::VALID_REFUSED)
+      valid_refused += 1
+    elsif fault.position >= 0 && !OwnResult::REFUSALS.includes?(fault.cause)
+      case fault.cause
+      when OwnResult::OLD_ORPHAN then named += 1
+      when OwnResult::STORED_TOO then stored_too += 1
+      else                            orphans += 1
+      end
+      regressions += 1 unless fault.stored_by_the_release? || fault.cause == OwnResult::OLD_ORPHAN
+    end
+    next if is_381 || fault.expected?
+    list_of_faults << "seed #{current}, the engine's own result: #{fault.text}\n  after #{fault.statement}\n  cause: #{name}"
+  end
+rescue error
+  # One workload the gate cannot judge is a finding, and the set goes on.
+  list_of_faults << "seed #{seed + number}: the gate stopped: #{error.message}\n  #{error.backtrace.first(4).join("\n  ")}"
+end
+list_of_known, list_of_faults = list_of_faults.partition { |fault| KnownFaults.issue_of(KnownFaults::LIST, kind, fault) }
+list_of_fixed = KnownFaults::LIST.select { |known| known.kind == kind && (seed...seed + count).includes?(known.seed) && list_of_known.none? { |fault| KnownFaults.issue_of([known], kind, fault) } }
+puts "seed #{seed}, #{count} #{kind} workloads, #{list_of_faults.size} not explained, #{list_of_known.size} of known_faults.txt"
+list_of_fixed.each { |known| puts "fixed, take it out of known_faults.txt: #{known.issue} #{known.kind} #{known.seed}" }
+puts "result: #{count} #{kind} workloads run, #{orphans} rows without a parent stored (and #{named} of #491, #{stored_too} the last release stores too without a name), #{valid_refused} valid statements refused, #{regressions} regressions against the last release"
+seeds_by_cause.each { |cause, seeds| puts "#{cause}: #{seeds.size} workloads, seeds #{seeds.join(" ")}" }
+puts "faults in the engine's own result, whatever C did:"
+seeds_by_own_fault.each { |cause, seeds| puts "  #{cause}: #{seeds.size} workloads, seeds #{seeds.join(" ")}" }
+seeds_by_own_fault.each { |name, seeds| puts "FORMS #{name}: #{seeds.size}\n#{KeyForms.summary(seeds)}" } if kind == "forms"
+puts "the workloads that differ from C, by the harness's names:"
+seeds_by_name.each { |name, seeds| puts "  #{name}: #{seeds.size} workloads, seeds #{seeds.join(" ")}" }
+list_of_faults.each { |fault| puts "NOT EXPLAINED #{fault}" }
+exit list_of_faults.empty? ? 0 : 1
