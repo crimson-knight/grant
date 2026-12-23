@@ -112,6 +112,9 @@ describe "Grant::Encryption transparent same-name columns" do
   it "refuses range and LIKE comparisons on deterministic encrypted attributes" do
     expect_raises(ArgumentError, /only equality/) { TransparentEncUser.where(:email, :like, "%ada%").count }
     expect_raises(ArgumentError, /only equality/) { TransparentEncUser.where(:email, :gt, "a").count }
+    expect_raises(ArgumentError, /only equality and IN comparisons, not :in_one_array/) do
+      TransparentEncUser.where(:email, :in_one_array, ["ada@example.com"]).count
+    end
     TransparentEncUser.where(:email, :neq, "ada@example.com").count.should eq(0)
   end
 

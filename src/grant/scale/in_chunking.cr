@@ -90,6 +90,13 @@ class Grant::Query::Builder(Model)
   # this many values instead of the global default.
   @in_chunk_size : UInt32? = nil
 
+  # The list that PostgreSQL gets as one array, set by `one_array_query` on the
+  # copy it returns and nowhere else. The predicate stays an ordinary `:in`, so
+  # every reader of `where_fields` sees the condition the caller wrote.
+  #
+  # :nodoc:
+  protected property one_array : Grant::Query::OneArray? = nil
+
   # Overrides the IN-list chunk size for this query, returning `self` to chain.
   #
   # When a `where(col: array)` carries more values than *size*, Grant
@@ -249,11 +256,6 @@ class Grant::Query::Builder(Model)
     !values.is_a?(Array(Int16) | Array(Int32) | Array(Int64)) || numeric_kind(field[:field]) != :integer
   end
 
-  # The lists PostgreSQL gets as one array bind. The driver writes these
-  # elements into an array exactly as it binds them alone; it would cut a
-  # timestamp to whole seconds there.
-  private alias OneArray = Array(Int16) | Array(Int32) | Array(Int64) | Array(String) | Array(UUID)
-
   # The whole list in one statement. *reserved_binds* are binds the caller's
   # statement adds; they count toward the adapter limit.
   protected def database_chunk_query(reserved_binds : UInt32 = 0_u32) : Grant::Query::Builder(Model)
@@ -269,17 +271,18 @@ class Grant::Query::Builder(Model)
   end
 
   # On PostgreSQL the list travels as one array, `= ANY($1)`: one bind at any
-  # length, with the rows of `IN (...)`. Returns nil when the database or the
-  # type of the values needs one bind for each value.
+  # length, with the rows of `IN (...)`. Returns nil when the database, the
+  # column or the type of the values needs one bind for each value.
   private def one_array_query(index : UInt32) : Grant::Query::Builder(Model)?
     return unless db_type.pg?
     field = @where_fields[index]
     return unless field.is_a?(InField)
     values = field[:value]
-    return unless values.is_a?(OneArray)
-    array : Grant::Columns::Type = values.uniq
+    return unless values.is_a?(Grant::Query::OneArray)
+    list = values.uniq
     copy = chain_copy
-    copy.own_where_fields[index] = {join: field[:join], field: field[:field], operator: :in_one_array, value: array}
+    copy.own_where_fields[index] = {join: field[:join], field: field[:field], operator: :in, value: list.as(Grant::Columns::Type)}
+    copy.one_array = list
     copy
   end
 
