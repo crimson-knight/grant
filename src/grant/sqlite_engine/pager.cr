@@ -271,11 +271,10 @@ module Grant::SQLiteEngine
         rescue error
           begin
             opened.try &.close_log
-          rescue
+          ensure
+            file.unlock(LockLevel::None)
             raise error # The first error is the one to report.
           end
-          file.unlock(LockLevel::None)
-          raise error
         end
         # WAL mode holds SHARED on the database file until the connection closes.
         file.unlock(LockLevel::None) unless pager.wal_mode?

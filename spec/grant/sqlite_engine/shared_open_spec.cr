@@ -205,9 +205,14 @@ private def with_journal_database(& : String ->) : Nil
   end
 end
 
-# Cuts the last *count* bytes off the file at *path*.
-private def cut_off(path : String, count : Int32) : Nil
-  File.open(path, "r+b") { |file| file.truncate(file.size - count) }
+# The end of the first frame of a log with 4,096-byte pages: the header of the
+# log, the header of the frame, the page (fileformat2.html §4.1 and §4.2).
+FIRST_FRAME_END = 32_u16 + 24_u16 + 4_096_u16
+
+# Cuts the log at *path* one byte before the end of its first frame.
+private def cut_first_frame(path : String) : Nil
+  File.size(path).should be > FIRST_FRAME_END
+  File.open(path, "r+b", &.truncate(FIRST_FRAME_END - 1))
 end
 
 describe Grant::SQLiteEngine::WriteAheadLog do
@@ -296,12 +301,12 @@ describe Grant::SQLiteEngine::WriteAheadLog do
       end
     end
 
-    context "just past the boundary: a log one byte too short to copy" do
+    context "just past the boundary: a log whose first frame lacks one byte" do
       it "raises, and keeps the log for the next open" do
         with_wal_database do |path|
           connection = SharedOpen.connect(path)
           SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
-          cut_off("#{path}-wal", 1)
+          cut_first_frame("#{path}-wal")
           expect_raises(Grant::SQLiteEngine::CorruptDatabase, "is truncated") { connection.close }
           File.exists?("#{path}-wal").should be_true
           SQLiteFileCheck.expect_sound(path, {1})
@@ -400,11 +405,11 @@ describe Grant::SQLiteEngine::Pager do
         end
       end
 
-      it "reports a log one byte too short to copy, and writes on with what the log still holds" do
+      it "reports a log whose first frame lacks one byte, and writes on without it" do
         with_wal_database do |path|
           connection = SharedOpen.connect(path)
           SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
-          cut_off("#{path}-wal", 1)
+          cut_first_frame("#{path}-wal")
           SharedOpen.answer(connection, "PRAGMA journal_mode = DELETE").first.should contain("is truncated")
           SharedOpen.answer(connection, "SELECT a FROM t").should eq(["1"])
           SharedOpen.answer(connection, "INSERT INTO t VALUES (3)").should be_empty
@@ -471,24 +476,24 @@ describe Grant::SQLiteEngine::Pager do
       end
     end
 
-    context "at the boundary: a log whose last frame is whole" do
+    context "at the boundary: a log whose first frame is whole" do
       it "copies it into the database" do
         with_wal_database do |path|
           connection = SharedOpen.connect(path)
           SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
-          cut_off("#{path}-wal", 0)
+          File.size("#{path}-wal").should be > FIRST_FRAME_END
           connection.close
           SQLiteFileCheck.expect_sound(path, {1, 2})
         end
       end
     end
 
-    context "just past the boundary: a log whose last frame lacks one byte" do
+    context "just past the boundary: a log whose first frame lacks one byte" do
       it "raises, and lets go of the database all the same" do
         with_wal_database do |path|
           connection = SharedOpen.connect(path)
           SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
-          cut_off("#{path}-wal", 1)
+          cut_first_frame("#{path}-wal")
           expect_raises(Grant::SQLiteEngine::CorruptDatabase, "is truncated") { connection.close }
           # Leaving WAL mode needs the lock no other connection may share.
           shell = SQLiteEngineShell.new(path)
@@ -502,12 +507,6 @@ describe Grant::SQLiteEngine::Pager do
 end
 
 describe Grant::SQLiteEngine::FileSystem do
-  describe "#full_path" do
-    it "keeps the name of a file the engine holds in memory" do
-      Grant::SQLiteEngine::MemoryFileSystem.new.full_path("notes.db").should eq("notes.db")
-    end
-  end
-
   describe ".holds_something?" do
     it "is true for a file with content" do
       SharedOpen.with_folder do |folder|

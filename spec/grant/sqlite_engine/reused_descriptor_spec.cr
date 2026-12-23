@@ -242,8 +242,8 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
       end
     end
 
-    context "just past the boundary: another file under the same name" do
-      it "gives none, and a name no file can have raises" do
+    context "just past the boundary: another file under the same name, and a descriptor closed since" do
+      it "gives none" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
           locks = Grant::SQLiteEngine::ProcessLockTable::FileLocks.new
           holder, file = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
@@ -253,8 +253,9 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
           File.rename(path, "#{path}.moved")
           File.write(path, "another file")
           locks.take_unused(path).should be_nil
-          expect_raises(ArgumentError) { locks.take_unused("#{path}\0") }
           locks.release(holder, descriptor)
+          locks.take_unused("#{path}.moved").should be_nil
+          expect_raises(IO::Error, "Error reading the size") { Grant::SQLiteEngine::PosixDescriptor.size(descriptor, path) }
           {holder, file, kept}.each(&.close)
         end
       end

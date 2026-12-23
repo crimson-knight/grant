@@ -1,3 +1,5 @@
+{% skip_file if flag?(:win32) %}
+
 require "spec"
 require "file_utils"
 require "../../../src/grant/sqlite_engine"
@@ -47,107 +49,109 @@ private module LinkedDatabase
   end
 end
 
-{% unless flag?(:win32) %}
-  describe Grant::SQLiteEngine::PosixFileSystem do
-    describe "#full_path" do
-      it "names the file a link leads to" do
+describe Grant::SQLiteEngine::PosixFileSystem do
+  describe "#full_path" do
+    it "keeps the name of a file the engine holds in memory" do
+      Grant::SQLiteEngine::MemoryFileSystem.new.full_path("notes.db").should eq("notes.db")
+    end
+
+    it "names the file a link leads to" do
+      LinkedDatabase.with_a_link("DELETE") do |path, link|
+        Grant::SQLiteEngine::PosixFileSystem.new.full_path(link).should eq(path)
+        Grant::SQLiteEngine::PosixFileSystem.new.full_path(path).should eq(path)
+      end
+    end
+
+    context "at the boundary: 30 links in a row, to a file and to none yet" do
+      it "follows them all" do
         LinkedDatabase.with_a_link("DELETE") do |path, link|
+          last = LinkedDatabase.chain_of_links(link, 29)
+          Grant::SQLiteEngine::PosixFileSystem.new.full_path(last).should eq(path)
+          File.delete(path)
+          Grant::SQLiteEngine::PosixFileSystem.new.full_path(last).should eq(path)
+        end
+      end
+    end
+
+    context "just past the boundary: more links than the system follows, and a circle" do
+      it "raises" do
+        LinkedDatabase.with_a_link("DELETE") do |path, link|
+          last = LinkedDatabase.chain_of_links(link, 60)
+          expect_raises(File::Error) { Grant::SQLiteEngine::PosixFileSystem.new.full_path(last) }
+          File.delete(path)
+          File.symlink(link, path)
+          expect_raises(File::Error) { Grant::SQLiteEngine::PosixFileSystem.new.full_path(link) }
+        end
+      end
+
+      it "raises for an older version's log of one byte beside the link, and leaves an empty one" do
+        LinkedDatabase.with_a_link("DELETE") do |path, link|
+          File.write("#{link}-wal", "")
           Grant::SQLiteEngine::PosixFileSystem.new.full_path(link).should eq(path)
-          Grant::SQLiteEngine::PosixFileSystem.new.full_path(path).should eq(path)
-        end
-      end
-
-      context "at the boundary: 30 links in a row, to a file and to none yet" do
-        it "follows them all" do
-          LinkedDatabase.with_a_link("DELETE") do |path, link|
-            last = LinkedDatabase.chain_of_links(link, 29)
-            Grant::SQLiteEngine::PosixFileSystem.new.full_path(last).should eq(path)
-            File.delete(path)
-            Grant::SQLiteEngine::PosixFileSystem.new.full_path(last).should eq(path)
-          end
-        end
-      end
-
-      context "just past the boundary: more links than the system follows, and a circle" do
-        it "raises" do
-          LinkedDatabase.with_a_link("DELETE") do |path, link|
-            last = LinkedDatabase.chain_of_links(link, 60)
-            expect_raises(File::Error) { Grant::SQLiteEngine::PosixFileSystem.new.full_path(last) }
-            File.delete(path)
-            File.symlink(link, path)
-            expect_raises(File::Error) { Grant::SQLiteEngine::PosixFileSystem.new.full_path(link) }
-          end
-        end
-
-        it "raises for an older version's log of one byte beside the link, and leaves an empty one" do
-          LinkedDatabase.with_a_link("DELETE") do |path, link|
-            File.write("#{link}-wal", "")
-            Grant::SQLiteEngine::PosixFileSystem.new.full_path(link).should eq(path)
-            File.write("#{link}-wal", "w")
-            expect_raises(Grant::SQLiteEngine::Error, "unable to open database file") do
-              Grant::SQLiteEngine::PosixFileSystem.new.full_path(link)
-            end
+          File.write("#{link}-wal", "w")
+          expect_raises(Grant::SQLiteEngine::Error, "unable to open database file") do
+            Grant::SQLiteEngine::PosixFileSystem.new.full_path(link)
           end
         end
       end
     end
   end
+end
 
-  describe "A database opened through a link" do
-    it "shares the log with a program that opens the file itself" do
-      LinkedDatabase.with_a_link("WAL") do |path, link|
+describe "A database opened through a link" do
+  it "shares the log with a program that opens the file itself" do
+    LinkedDatabase.with_a_link("WAL") do |path, link|
+      connection = LinkedDatabase.connect(link)
+      connection.exec("INSERT INTO t VALUES (1)").should eq(0)
+      File.exists?("#{path}-wal").should be_true
+      File.exists?("#{link}-wal").should be_false
+      shell = SQLiteEngineShell.new(path)
+      shell.run("SELECT a FROM t; INSERT INTO t VALUES (2);").should eq(["1"])
+      connection.exec("INSERT INTO t VALUES (3)").should eq(0)
+      shell.run("SELECT count(*) FROM t;").should eq(["3"])
+      connection.close
+      shell.close
+      SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+    end
+  end
+
+  it "keeps its rollback journal beside the file" do
+    LinkedDatabase.with_a_link("DELETE") do |path, link|
+      connection = LinkedDatabase.connect(link)
+      connection.exec("BEGIN; INSERT INTO t VALUES (1)").should eq(0)
+      File.exists?("#{path}-journal").should be_true
+      File.exists?("#{link}-journal").should be_false
+      connection.exec("COMMIT").should eq(0)
+      connection.close
+      SQLiteFileCheck.expect_sound(path, {1})
+    end
+  end
+
+  it "is created where a link to no file yet points" do
+    LinkedDatabase.with_a_link("DELETE") do |path, link|
+      File.delete(path)
+      connection = LinkedDatabase.connect(link)
+      connection.exec("CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (1)").should eq(0)
+      connection.close
+      File.symlink?(link).should be_true
+      SQLiteFileCheck.expect_sound(path, {1})
+    end
+  end
+
+  {"-wal", "-journal"}.each do |suffix|
+    it "refuses to open while an older version's #{suffix} file lies beside the link, and names both files" do
+      LinkedDatabase.with_a_link("DELETE") do |path, link|
+        File.write("#{link}#{suffix}", "saved rows")
+        code, connection = Grant::SQLite3::Engine::GrantEngine.new.open(link)
+        code.should eq(14)
+        connection.error_message.should contain("#{link} is a link to #{path}, and #{link}#{suffix} beside the link")
+        File.read("#{link}#{suffix}").should eq("saved rows")
+        File.write("#{link}#{suffix}", "")
         connection = LinkedDatabase.connect(link)
         connection.exec("INSERT INTO t VALUES (1)").should eq(0)
-        File.exists?("#{path}-wal").should be_true
-        File.exists?("#{link}-wal").should be_false
-        shell = SQLiteEngineShell.new(path)
-        shell.run("SELECT a FROM t; INSERT INTO t VALUES (2);").should eq(["1"])
-        connection.exec("INSERT INTO t VALUES (3)").should eq(0)
-        shell.run("SELECT count(*) FROM t;").should eq(["3"])
-        connection.close
-        shell.close
-        SQLiteFileCheck.expect_sound(path, {1, 2, 3})
-      end
-    end
-
-    it "keeps its rollback journal beside the file" do
-      LinkedDatabase.with_a_link("DELETE") do |path, link|
-        connection = LinkedDatabase.connect(link)
-        connection.exec("BEGIN; INSERT INTO t VALUES (1)").should eq(0)
-        File.exists?("#{path}-journal").should be_true
-        File.exists?("#{link}-journal").should be_false
-        connection.exec("COMMIT").should eq(0)
         connection.close
         SQLiteFileCheck.expect_sound(path, {1})
-      end
-    end
-
-    it "is created where a link to no file yet points" do
-      LinkedDatabase.with_a_link("DELETE") do |path, link|
-        File.delete(path)
-        connection = LinkedDatabase.connect(link)
-        connection.exec("CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (1)").should eq(0)
-        connection.close
-        File.symlink?(link).should be_true
-        SQLiteFileCheck.expect_sound(path, {1})
-      end
-    end
-
-    {"-wal", "-journal"}.each do |suffix|
-      it "refuses to open while an older version's #{suffix} file lies beside the link, and names both files" do
-        LinkedDatabase.with_a_link("DELETE") do |path, link|
-          File.write("#{link}#{suffix}", "saved rows")
-          code, connection = Grant::SQLite3::Engine::GrantEngine.new.open(link)
-          code.should eq(14)
-          connection.error_message.should contain("#{link} is a link to #{path}, and #{link}#{suffix} beside the link")
-          File.read("#{link}#{suffix}").should eq("saved rows")
-          File.write("#{link}#{suffix}", "")
-          connection = LinkedDatabase.connect(link)
-          connection.exec("INSERT INTO t VALUES (1)").should eq(0)
-          connection.close
-          SQLiteFileCheck.expect_sound(path, {1})
-        end
       end
     end
   end
-{% end %}
+end

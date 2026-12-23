@@ -101,15 +101,18 @@ describe "Grant::SQLiteEngine lock waits between processes" do
       4.times do |round|
         LockWaitProcesses.with_database("WAL") do |path|
           writer = LockWaitProcesses.start_helper("writer_to_kill", :grant, path)
+          writer.output.gets.should eq("saved")
           sleep 400.milliseconds
           # SIGKILL on POSIX systems, TerminateProcess on Windows.
           writer.terminate(graceful: false)
+          saved_count = 1 + writer.output.gets_to_end.scan("saved\n").size
           writer.wait
           list_of_readers = Array.new(4) { LockWaitProcesses.start_helper("reader", engine, path) }
           LockWaitProcesses.answers_of(list_of_readers).each do |answer|
             {engine, round, answer.starts_with?("rows ") ? "rows" : answer}.should eq({engine, round, "rows"})
           end
-          LockWaitProcesses.row_count(path).should be > 0
+          # Every row it reported, and at most the one it had no time to.
+          (0..1).should contain(LockWaitProcesses.row_count(path) - saved_count)
         end
       end
     end

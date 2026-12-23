@@ -5,7 +5,8 @@
 #
 #   lock_wait_helper ROLE ENGINE PATH
 #
-# ROLE: writer_to_kill (inserts until killed), reader (counts the rows),
+# ROLE: writer_to_kill (inserts until killed, and prints a line for each
+# row it saved), reader (counts the rows),
 # inserter (INSERTS_EACH single-row transactions), wal_switcher (turns the
 # database to WAL, then inserts one row), session (runs each line it reads
 # and prints one line for it, until "close"). ENGINE: grant or libsqlite3.
@@ -107,7 +108,10 @@ module LockWaitHelper
     when "writer_to_kill"
       number = 0
       loop do
-        database.exec("BEGIN IMMEDIATE; INSERT INTO entries (label, filler) VALUES ('row #{number}', randomblob(2000)); COMMIT;")
+        code = database.exec("BEGIN IMMEDIATE; INSERT INTO entries (label, filler) VALUES ('row #{number}', randomblob(2000)); COMMIT;")
+        leave("insert #{number}: #{code} #{database.error_message}", database: database) unless code == Engine::OK_CODE
+        STDOUT.puts "saved"
+        STDOUT.flush
         number += 1
       end
     when "inserter"

@@ -72,10 +72,9 @@ class Grant::SQLite3::Connection < DB::Connection
         # A code with a handle, as SQLite gives for a file it cannot open,
         # needs the close as well (sqlite3_open_v2).
         engine_database.close
-      rescue
+      ensure
         raise error # The first error is the one to report.
       end
-      raise error
     end
     engine_database
   rescue error
