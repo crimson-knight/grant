@@ -73,10 +73,8 @@ module Grant::SQLiteEngine::Query
         schema = statement.table_schema.try(&.value)
         # C looks the table up in the schema it holds and takes no lock on its
         # file: no row of it is read, and the trigger is stored in TEMP.
-        table = @session.without_noting_files { @session.table(name, schema) }
-        return {table, nil} if table
-        return {nil, nil} if schema && @session.database_named(schema) != @session.database
-        return {nil, @session.view(name)}
+        found = @session.without_noting_files { @session.named_source(name, schema) }
+        return found.is_a?(ViewInfo) ? {nil, found} : {found, nil}
       end
       table = @session.table(name, @session.schema_name_of(database))
       return {table, nil} if table

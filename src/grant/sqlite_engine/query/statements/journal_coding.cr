@@ -553,10 +553,9 @@ module Grant::SQLiteEngine::Query
     # view.
     private def write_target(reference : SQL::QualifiedTable, statement : SQL::Statement,
                              override : ConflictAction, & : WriteTable ->) : Nil
-      if table = @session.write_table(reference.name.value, reference.schema.try(&.value))
-        yield table
-      elsif view = @session.view(reference.name.value)
-        view_write(view, statement, override)
+      case found = @session.named_source(reference.name.value, reference.schema.try(&.value))
+      when TableInfo then yield @session.write_table(found)
+      when ViewInfo  then view_write(found, statement, override)
       end
     end
 
@@ -842,11 +841,10 @@ module Grant::SQLiteEngine::Query
         hide_trigger_row(name)
         source.alias_name.try { |alias_name| hide_trigger_row(alias_name.value) }
         return if schema.nil? && common_table?(name)
-        schema = @session.schema_of_table(name, schema)
-        if @session.table(name, schema).try(&.has_virtual_columns?)
-          @session.write_table(name, schema).try { |table| @list_of_readable_tables << table }
+        case found = @session.named_source(name, schema)
+        when TableInfo then @list_of_readable_tables << @session.write_table(found) if found.has_virtual_columns?
+        when ViewInfo  then view_query(found)
         end
-        @session.view_of_source(name, schema).try { |view| view_query(view) }
       end
     end
 
@@ -878,7 +876,7 @@ module Grant::SQLiteEngine::Query
     # (With.bView). A view that reads itself was added before its walk.
     private def view_query(view : ViewInfo) : Nil
       return unless @walked_views.add?(view.name.downcase)
-      apart_from_statement([] of WriteTable) { query(view.query) }
+      apart_from_statement([] of WriteTable) { @session.within_view { query(view.query) } }
     end
 
     # Runs the block with *table*'s columns and *with_clause*'s tables in

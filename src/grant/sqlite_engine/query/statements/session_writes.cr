@@ -78,7 +78,7 @@ module Grant::SQLiteEngine::Query
     # savepoint commits it.
     @opened_by_savepoint = false
 
-    @write_tables = {} of String => WriteTable?
+    @write_tables = {} of {UInt64, String} => WriteTable
     # The children of one parent, in schema order, with one entry per table.
     private alias ChildTables = Array(WriteTable)
 
@@ -95,9 +95,13 @@ module Grant::SQLiteEngine::Query
     # The rules for writing rows of *name*, or nil when there is no such
     # table.
     def write_table(name : String, schema : String? = nil) : WriteTable?
-      info = table(name, schema)
-      return unless info
-      key = "#{schema.try(&.downcase)}\0#{name.downcase}"
+      table(name, schema).try { |info| write_table(info) }
+    end
+
+    # The rules for writing rows of the table *info*.
+    # collar: none, only #write_table and the lookups of a write call it; named_source_differential_spec.cr covers it through SQL
+    protected def write_table(info : TableInfo) : WriteTable
+      key = {info.database.object_id, info.name.downcase}
       cached = @write_tables[key]?
       return cached if cached && cached.table_info.same?(info)
       info.check_readable

@@ -185,7 +185,7 @@ module Grant::SQLiteEngine::Query
           source = source_item.source
           return unless source.is_a?(SQL::TableReference)
           return if @with_clause.try(&.tables.any?(&.name.same?(source.name.value)))
-          table_info = @session.table(source.name.value, @session.schema_of_table(source.name.value, source.schema.try(&.value)))
+          table_info = @session.named_source(source.name.value, source.schema.try(&.value)).as?(TableInfo)
           return unless table_info
           list << InnerTable.new(source.alias_name.try(&.value) || source.name.value, table_info)
         end

@@ -131,31 +131,10 @@ module Grant::SQLiteEngine::Query
       saved = @trigger_scope
       @trigger_scope = scope
       begin
-        yield
+        with_names_of(scope.try(&.own_file)) { yield }
       ensure
         @trigger_scope = saved
       end
-    end
-
-    # The schema in which to look for the table that a FROM names as
-    # *table_name*, or as *schema*.*table_name*. sqlite3FixSelect: a name
-    # without a schema in a trigger outside TEMP means a table of the
-    # trigger's own file. C refuses the trigger when that file has none; the
-    # name is then looked for in every file (nil), as outside a trigger.
-    # collar: none, only the compiler and the journal rules call it; trigger_names_differential_spec.cr covers it through SQL
-    protected def schema_of_table(table_name : String, schema : String?) : String?
-      return schema if schema
-      return unless own_file = @trigger_scope.try(&.own_file)
-      own_schema = schema_name_of(own_file)
-      own_schema if without_noting_files { table(table_name, own_schema) }
-    end
-
-    # The view that a FROM names as *view_name*, with the schema that
-    # #schema_of_table gives, or nil. Views are in main, so any other file's
-    # schema names a table, which can share a view's name.
-    # collar: none, only the compiler and the journal rules call it; trigger_names_differential_spec.cr covers it through SQL
-    protected def view_of_source(view_name : String, schema : String?) : ViewInfo?
-      view(view_name) if schema.nil? || schema.compare("main", case_insensitive: true).zero?
     end
   end
 

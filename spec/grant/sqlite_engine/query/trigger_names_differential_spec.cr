@@ -190,7 +190,16 @@ describe "SQLite engine: a table of another file with the name of a view of main
     READS_BESIDE_A_VIEW.each do |name, sql|
       {"aux", "temp", "main"}.each do |file|
         read = sql.gsub("FILE", file)
+        # main.single is a view over aux.near as well.
+        reads_aux_through_main = file == "main" && (name == "IN file.table" || view.ends_with?("near"))
         JOURNAL_MODES.each do |mode, set_mode|
+          # #356: C keeps a view in the file that it names and finds only the
+          # tables of that file. Grant keeps every view in main.
+          if reads_aux_through_main
+            answer = name == "a folded aggregate" ? "1 misuse of aggregate: count()" : "101 "
+            TwoFileScenarios.refused_only_by_c "#356, #{mode}: #{view_name} read by #{name}", setup + [view] + set_mode, read, "no such table: main.near", answer
+            next
+          end
           matches_c "#{mode}: #{view_name}, #{file} read by #{name}", setup + [view] + set_mode + [read, "SELECT * FROM main.log"]
           matches_c "#{mode}: #{view_name}, #{file} read by #{name} while aux is locked", setup + [view] + set_mode + ["hold aux: BEGIN EXCLUSIVE", read, "free", "SELECT * FROM main.log"] if file == "temp"
         end

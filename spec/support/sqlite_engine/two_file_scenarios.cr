@@ -124,4 +124,24 @@ module TwoFileScenarios
       end
     end
   end
+
+  # An example of a known difference: C refuses *sql*, which runs after
+  # *list_of_lines*, with *message*, and Grant's engine gives *answer*, its
+  # code and message.
+  def self.refused_only_by_c(description : String, list_of_lines : Array(String), sql : String, message : String, answer : String) : Nil
+    unless SQLiteEngineReferenceLibrary.linked?
+      pending SQLiteEngineReferenceLibrary.pending_reason(description)
+      return
+    end
+    it description do
+      work = File.join(Dir.tempdir, "grant-write-locks-#{Random::Secure.hex(6)}")
+      begin
+        lines = list_of_lines + [sql]
+        outcome(Grant::SQLite3::Engine::LibSQLite3Engine.new, File.join(work, "c"), lines)[list_of_lines.size].should eq("#{sql} -> #{Engine::ERROR_CODE} #{message} []")
+        outcome(Grant::SQLite3::Engine::GrantEngine.new, File.join(work, "grant"), lines)[list_of_lines.size].should start_with("#{sql} -> #{answer} [")
+      ensure
+        FileUtils.rm_rf(work)
+      end
+    end
+  end
 end

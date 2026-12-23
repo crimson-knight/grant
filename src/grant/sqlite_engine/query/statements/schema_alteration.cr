@@ -35,7 +35,7 @@ module Grant::SQLiteEngine::Query
       @database = if schema
                     @session.database_named(schema) || raise SQLError.new("unknown database #{schema}")
                   else
-                    @session.table(@statement.table.value).try(&.database) || @session.database
+                    @session.file_of_source(@statement.table.value) || @session.database
                   end
       @schema_name = @session.schema_name_of(@database)
     end
@@ -48,7 +48,7 @@ module Grant::SQLiteEngine::Query
       name = @statement.table.value
       entry = database.page_count == 0 ? nil : database.schema.list_of_entries.find { |candidate| candidate.object_name.compare(name, case_insensitive: true) == 0 }
       if entry && entry.object_type == "view"
-        raise SQLError.new("view #{entry.object_name} may not be altered")
+        raise SQLError.new(refusal_of_view(entry.object_name))
       end
       if schema_table = Session.schema_table_name(name, @schema_name)
         raise SQLError.new("table #{schema_table} may not be altered")
@@ -72,6 +72,17 @@ module Grant::SQLiteEngine::Query
       end
       @session.reset_schema
       renumber_lost_parents(entry.object_name, action, list_of_old_keys) if list_of_old_keys
+    end
+
+    # What C says of each change to a view (isRealTable for the columns).
+    # collar: none, only #perform calls it; named_source_differential_spec.cr covers it through SQL
+    private def refusal_of_view(name : String) : String
+      case @statement.action
+      when SQL::AddColumn    then "Cannot add a column to a view"
+      when SQL::RenameColumn then %(cannot rename columns of view "#{name}")
+      when SQL::DropColumn   then %(cannot drop column from view "#{name}")
+      else                        "view #{name} may not be altered"
+      end
     end
 
     # ADD COLUMN puts the foreign key of its column before those the table

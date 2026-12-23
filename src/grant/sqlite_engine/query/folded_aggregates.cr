@@ -151,7 +151,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def rowid_table?(source : SQL::TableSource, ctes : CteScope?) : Bool
       return false unless source.is_a?(SQL::TableReference) && subquery_of(source, ctes).first.nil?
-      table = @session.table(source.name.value, @session.schema_of_table(source.name.value, source.schema.try(&.value)))
+      table = @session.named_source(source.name.value, source.schema.try(&.value)).as?(TableInfo)
       !table.nil? && !table.without_rowid?
     end
 
@@ -169,11 +169,17 @@ module Grant::SQLiteEngine::Query
         if source.schema.nil? && (definition = ctes.try(&.find(name)))
           return definition.list_of_column_names || result_names_of(definition.query, cte_scope(definition.query.with_clause, definition.enclosing), depth)
         end
-        schema = @session.schema_of_table(name, source.schema.try(&.value))
-        if view = @session.view_of_source(name, schema)
-          return view.list_of_column_names || result_names_of(view.query, cte_scope(view.query.with_clause, nil), depth)
+        case found = @session.named_source(name, source.schema.try(&.value))
+        when TableInfo then found.list_of_column_names
+        when ViewInfo
+          names = found.list_of_column_names
+          return names if names
+          @session.within_view do
+            names = result_names_of(found.query, cte_scope(found.query.with_clause, nil), depth)
+            nil # the methods call each other, so the block's type is written here
+          end
+          names
         end
-        @session.table(name, schema).try(&.list_of_column_names)
       end
     end
 
@@ -364,7 +370,7 @@ module Grant::SQLiteEngine::Query
           fence = definition.materialized? || recursive_split(definition.query, definition.name)
           return {fence ? nil : definition.query, cte_scope(definition.query.with_clause, definition.enclosing)}
         end
-        query = @session.view_of_source(name, @session.schema_of_table(name, source.schema.try(&.value))).try(&.query)
+        query = @session.named_source(name, source.schema.try(&.value)).as?(ViewInfo).try(&.query)
         {query, cte_scope(query.try(&.with_clause), nil)}
       else
         {nil, nil}

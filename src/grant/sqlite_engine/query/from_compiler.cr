@@ -211,8 +211,8 @@ module Grant::SQLiteEngine::Query
       if schema && !@session.schema?(schema)
         raise SQLError.new("no such table: #{schema}.#{name}")
       end
-      schema = @session.schema_of_table(name, schema)
-      if view = @session.view_of_source(name, schema)
+      named = @session.named_source(name, schema)
+      if view = named.as?(ViewInfo)
         # sqlite3IndexedByLookup finds no index on a view.
         if indexed_by = reference.indexed_by
           raise SQLError.new("no such index: #{indexed_by.value}")
@@ -223,7 +223,7 @@ module Grant::SQLiteEngine::Query
           database: @session.database)
         return {entry, MaterializedSource.new(slot, plan.producer, false).as(RowSource)}
       end
-      table = @session.table(name, schema)
+      table = named.as?(TableInfo)
       # An eponymous table-valued function (pragma_database_list) named
       # without arguments reads as a table.
       if table.nil? && (Catalog.known?(name.downcase) || name.downcase.in?("json_each", "json_tree"))
@@ -449,7 +449,7 @@ module Grant::SQLiteEngine::Query
       @view_depth += 1
       begin
         # A view's names are not the trigger's that reads it.
-        @session.with_trigger_scope(nil) { compile_query(view.query, nil, nil) }
+        @session.within_view { compile_query(view.query, nil, nil) }
       ensure
         @view_depth -= 1
       end
@@ -463,7 +463,7 @@ module Grant::SQLiteEngine::Query
       schema = source.schema.try(&.value)
       in_main = schema.nil? || schema.compare("main", case_insensitive: true).zero?
       cte = schema.nil? && context.ctes.try(&.find(name))
-      if cte || (in_main && (@session.view(name) || @session.table(name)))
+      if cte || (in_main && @session.named_source(name, schema))
         raise SQLError.new("'#{name}' is not a function")
       end
       lower = name.downcase

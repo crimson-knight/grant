@@ -101,10 +101,10 @@ module Grant::SQLiteEngine::Query
       when SQL::CreateTable
         @target = statement.temporary ? @session.temp_database! : @session.database
       when SQL::CreateIndex
-        @target = @session.table(statement.table.value).try(&.database)
+        @target = @session.file_of_source(statement.table.value)
       when SQL::CreateView    then @target = @session.database
       when SQL::CreateTrigger then @target = trigger_database(statement)
-      when SQL::AlterTable    then @target = @session.table(statement.table.value).try(&.database)
+      when SQL::AlterTable    then @target = @session.file_of_source(statement.table.value)
       when SQL::Drop
         name = statement.name.value
         @target = @session.list_of_databases.find do |candidate|
@@ -345,10 +345,8 @@ module Grant::SQLiteEngine::Query
     private def create_index(statement : SQL::CreateIndex, run : WriteRun) : Nil
       name = statement.name.value
       table_name = statement.table.value
-      if @session.view(table_name)
-        raise SQLError.new("views may not be indexed")
-      end
-      info = @session.table(table_name, statement.schema.try(&.value)) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
+      info = @session.named_source(table_name, statement.schema.try(&.value)) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
+      raise SQLError.new("views may not be indexed") if info.is_a?(ViewInfo)
       if table_name.downcase.starts_with?("sqlite_")
         raise SQLError.new("table #{table_name} may not be indexed")
       end

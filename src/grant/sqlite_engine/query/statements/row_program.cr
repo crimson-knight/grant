@@ -110,7 +110,7 @@ module Grant::SQLiteEngine::Query
       from.items.any? do |item|
         source = item.source
         next false unless source.is_a?(SQL::TableReference)
-        found = @session.table(source.name.value, source.schema.try(&.value))
+        found = @session.named_source(source.name.value, source.schema.try(&.value)).as?(TableInfo)
         !found.nil? && found.name.compare(table.name, case_insensitive: true) == 0 && found.database.same?(table.database)
       end
     end

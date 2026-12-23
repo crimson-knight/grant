@@ -96,8 +96,7 @@ module Grant::SQLiteEngine::Query
       if schema = trigger.statement.table_schema
         return existing_database_named(schema.value)
       end
-      return table(name).try(&.database) if table(name)
-      view(name) ? @database : nil
+      with_names_of(nil) { file_of_source(name) }
     end
 
     private def read_triggers : Array(TriggerDefinition)

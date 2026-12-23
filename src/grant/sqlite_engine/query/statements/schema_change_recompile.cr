@@ -258,7 +258,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, only #table calls it; attached_schema_change_differential_spec.cr covers it through SQL
     protected def note_file_read(info : TableInfo?) : Nil
       return unless info
-      return check_lock_of_run(info) unless @noting_files
+      return check_lock_of_run(info.database, info.name) unless @noting_files
       if info.database.same?(@database)
         @main_noted = true
       elsif info.database.same?(@temp_database)
@@ -268,20 +268,26 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # A view is part of main's schema, even when its rows come from no file.
+    # collar: none, only #named_source calls it; named_source_differential_spec.cr covers it through SQL
+    private def note_view_read(view : ViewInfo) : Nil
+      return @main_noted = true if @noting_files
+      check_lock_of_run(@database, view.name)
+    end
+
     # A run looks tables up only in the files that its own statement has locked
     # or that are being written. Any other file was not noted when the
     # statement was compiled, so its rows could be of two states.
-    # collar: none, only #note_file_read calls it; write_locks_differential_spec.cr covers it
-    private def check_lock_of_run(info : TableInfo) : Nil
-      file = info.database
+    # collar: none, only #note_file_read and #note_view_read call it; write_locks_differential_spec.cr covers it
+    private def check_lock_of_run(file : Database, name : String) : Nil
       return unless query = @running_query
       return if file.same?(@temp_database) || file.pager.in_write_transaction?
       return if file.same?(@database) ? !query.main_read.skipped? : (query.locks?(file) || !attached?(file))
       # A trigger that is compiled as it fires names a table its own file lacks.
       if own_file = @trigger_scope.try(&.own_file)
-        raise SQLError.new("no such table: #{schema_name_of(own_file)}.#{info.name}") unless own_file.same?(file)
+        raise SQLError.new("no such table: #{schema_name_of(own_file)}.#{name}") unless own_file.same?(file)
       end
-      raise Error.new("internal error: table #{info.name} read in a file its statement has not locked. #{Pager::REPORT_FAULT}")
+      raise Error.new("internal error: table #{name} read in a file its statement has not locked. #{Pager::REPORT_FAULT}")
     end
 
     # collar: none, only the compiler of FROM calls it; write_locks_differential_spec.cr covers it through SQL

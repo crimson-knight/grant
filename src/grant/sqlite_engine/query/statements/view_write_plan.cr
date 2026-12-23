@@ -60,12 +60,7 @@ module Grant::SQLiteEngine::Query
     # *event*, or nil.
     def self.view_with_triggers(session : Session, reference : SQL::QualifiedTable, event : SQL::TriggerEvent,
                                 list_of_changed_names : Array(String)? = nil) : ViewInfo?
-      if schema = reference.schema
-        return unless session.database_named(schema.value).same?(session.database)
-      end
-      name = reference.name.value
-      return if session.table(name)
-      view = session.view(name)
+      view = session.named_source(reference.name.value, reference.schema.try(&.value)).as?(ViewInfo)
       return unless view
       list = session.list_of_triggers_on(view.name, session.database)
       list.any? { |trigger| trigger.event == event && trigger.fires_for?(list_of_changed_names) } ? view : nil
@@ -172,11 +167,12 @@ module Grant::SQLiteEngine::Query
       @rows = view_rows(statement.table, columns, statement.where, statement.with_clause)
     end
 
-    # sqlite3MaterializeView: the view's rows the WHERE selects.
+    # sqlite3MaterializeView: the view's rows the WHERE selects. The FROM names
+    # the view with its file, so a TEMP or WITH table of that name is not read.
     # collar: none, only ViewWritePlan.new calls it; write_list_aggregates_differential_spec.cr covers it through a view
     private def view_rows(reference : SQL::QualifiedTable, columns : Array(SQL::ResultColumn), where : SQL::Expression?,
                           with_clause : SQL::WithClause?) : CompiledSelect
-      source = SQL::TableReference.new(nil, reference.name, reference.alias_name, nil, false)
+      source = SQL::TableReference.new(SQL::Name.bare("main"), reference.name, reference.alias_name, nil, false)
       columns = [SQL::AllColumns.new(nil).as(SQL::ResultColumn)] if columns.empty?
       core = SQL::SelectClause.new(SQL::DistinctMode::None, columns, SQL::From.new([SQL::FromItem.new(nil, source, nil, nil)]),
         where, [] of SQL::Expression, nil, [] of SQL::WindowDefinition)

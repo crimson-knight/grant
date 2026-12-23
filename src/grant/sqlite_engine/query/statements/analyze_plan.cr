@@ -133,9 +133,9 @@ module Grant::SQLiteEngine::Query
         next unless index
         return [Target.new(database, @session.schema_name_of(database), index.table_name, index.object_name)]
       end
-      table_info = @session.table(name.value, schema.try(&.value))
+      table_info = @session.named_source(name.value, schema.try(&.value))
       # A view is found and carries no statistics.
-      if table_info.nil? && @session.view(name.value)
+      if table_info.is_a?(ViewInfo)
         return [Target.new(@session.database, @session.schema_name_of(@session.database), name.value, nil)]
       end
       unless table_info

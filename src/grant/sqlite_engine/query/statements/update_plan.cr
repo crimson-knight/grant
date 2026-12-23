@@ -129,14 +129,15 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("no such table: #{schema.value}.#{table_name}")
       end
       schema_text = schema.try(&.value)
-      if session.view(table_name)
+      found = session.named_source(table_name, schema_text)
+      if found.is_a?(ViewInfo)
         raise SQLError.new("cannot modify #{table_name} because it is a view")
       end
       if Session::MASTER_NAMES.includes?(table_name.downcase) || Session::TEMP_MASTER_NAMES.includes?(table_name.downcase)
         raise UnsupportedSQL.new("writing #{table_name} under PRAGMA writable_schema") if session.writable_schema?
         raise SQLError.new("table #{table_name} may not be modified")
       end
-      session.write_table(table_name, schema_text) || raise SQLError.new("no such table: #{schema_text ? "#{schema_text}." : ""}#{table_name}")
+      found ? session.write_table(found) : raise SQLError.new("no such table: #{schema_text ? "#{schema_text}." : ""}#{table_name}")
     end
   end
 

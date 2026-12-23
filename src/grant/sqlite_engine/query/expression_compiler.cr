@@ -664,7 +664,7 @@ module Grant::SQLiteEngine::Query
       source = from.items[0].source
       return false unless source.is_a?(SQL::TableReference)
       return false if context.ctes.try(&.find(source.name.value))
-      table = @session.table(source.name.value, @session.schema_of_table(source.name.value, source.schema.try(&.value)))
+      table = @session.named_source(source.name.value, source.schema.try(&.value)).as?(TableInfo)
       return false unless table
       column = plan.list_of_first_core_columns[0]?
       return false unless column.is_a?(ColumnExpr)
