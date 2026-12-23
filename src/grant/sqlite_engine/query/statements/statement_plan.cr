@@ -68,14 +68,21 @@ module Grant::SQLiteEngine::Query
 
     # *database* and the files that the statement's triggers and actions
     # change, which the block walks. Only a TEMP trigger leaves the database
-    # of its table, so without one nothing is walked.
+    # of its table, so without one they are walked only for the views that
+    # they read.
     # collar: none, only the plans of INSERT, UPDATE, DELETE and DROP call it; write_locks_differential_spec.cr covers it through SQL
     protected def files_written_with(session : Session, database : Database, & : JournalCoding ->) : Array(Database)
-      return session.only_file(database) unless session.has_temp_triggers?
+      temp_triggers = session.has_temp_triggers?
+      return session.only_file(database) unless temp_triggers || session.actions_can_read_a_view?
       @list_of_files_with_programs ||= begin
         coding = JournalCoding.new(session)
-        yield coding
-        session.in_schema_order(coding.list_of_files_written)
+        if temp_triggers
+          yield coding
+          session.in_schema_order(coding.list_of_files_written)
+        else
+          session.noting_files_of_views { yield coding }
+          session.only_file(database)
+        end
       end
     end
 

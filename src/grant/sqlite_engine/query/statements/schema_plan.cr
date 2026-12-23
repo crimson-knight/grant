@@ -426,6 +426,8 @@ module Grant::SQLiteEngine::Query
       database.pager.set_unset_schema_format(database.text_encoding)
       database.add_schema_row("view", name, name, 0_u32, "CREATE VIEW #{SchemaPlan.text_from_name(@text, statement.name)}")
       database.note_schema_change
+      file = statement.schema.try { |schema| @session.database_named(schema.value) }
+      file.count_schema_change if file && @session.attached?(file)
     end
 
     # The statement text from the object's (unqualified) name on, as

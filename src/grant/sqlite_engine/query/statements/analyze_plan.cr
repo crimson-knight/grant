@@ -138,7 +138,7 @@ module Grant::SQLiteEngine::Query
         return [Target.new(database, @session.schema_name_of(database), index.table_name, index.object_name)]
       end
       table_info = @session.target_source(name.value, schema.try(&.value))
-      # A view is found and carries no statistics; its file gets sqlite_stat1.
+      # A view is found and carries no statistics; its file is written.
       if table_info.is_a?(ViewInfo)
         file = list_of_candidates.first if schema
         file ||= @session.database
@@ -162,12 +162,23 @@ module Grant::SQLiteEngine::Query
       # C lists the tables when it compiles the statement, before the
       # statement adds sqlite_stat1 to the schema.
       list_of_names = list_of_table_names
+      return if list_of_names.empty? && view_of_main?
       statistics_table = open_statistics_table
       list_of_names.each do |name|
         table = @session.write_table(name, @target.schema_name)
         next unless table
         analyze_table(statistics_table, table)
       end
+    end
+
+    # Whether the target is a view that only main has, although another file was
+    # named. It can be one made in that file (#356), where C adds an empty
+    # sqlite_stat1, or main's own, which C refuses: nothing is written.
+    # collar: none, only #perform calls it; named_source_differential_spec.cr covers it through SQL
+    private def view_of_main? : Bool
+      name = @target.table_name
+      return false if name.nil? || @target.database.same?(@session.database) || name.downcase.starts_with?("sqlite_")
+      @target.database.schema.list_of_tables.none?(&.object_name.compare(name, case_insensitive: true).zero?)
     end
 
     # openStatTable: creates sqlite_stat1, or removes the rows of the

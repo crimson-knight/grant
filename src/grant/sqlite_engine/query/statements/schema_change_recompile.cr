@@ -39,6 +39,7 @@ module Grant::SQLiteEngine::Query
     # has found its file. The PRAGMAs look through every file.
     # collar: none, only #keeps_its_plan? calls it; used_files_recompile_differential_spec.cr covers it through SQL
     private def depends_on_its_files_only? : Bool
+      return false if @names_a_missing_table
       @names_its_files || @compiled.producer.as?(PlanProducer).try(&.found_its_file?) || false
     end
 
@@ -46,6 +47,8 @@ module Grant::SQLiteEngine::Query
     # when it was compiled. DDL changes that as it runs.
     # collar: none, Session#named_source reads it; used_files_recompile_differential_spec.cr covers it through SQL
     protected getter? names_its_files = false
+    # collar: none, only Session#compile_query sets it; named_source_differential_spec.cr covers it through SQL
+    protected setter names_a_missing_table = false
     # What the names meant when the statement was compiled, by the file they
     # were bound to, the name and the schema: C's program has the tables in it.
     # Kept while a file is attached, since a name can then mean another file.
@@ -303,6 +306,8 @@ module Grant::SQLiteEngine::Query
     @main_noted = false
     # Whether it reads a table of TEMP.
     @temp_noted = false
+    # Whether #noting_files_of_views has come to a view.
+    @view_noted = false
 
     # Compiles *sql*. A schema that has to be read from a file another
     # connection holds is waited for on the busy handler, as in C
@@ -341,6 +346,7 @@ module Grant::SQLiteEngine::Query
     private def compile_query(sql : String) : PreparedQuery
       @main_noted = false
       @temp_noted = false
+      @name_is_missing = false
       files = @list_of_attached.empty? ? PreparedQuery::NO_FILES : [] of Database
       outer_sources = @sources_of_names
       @sources_of_names = sources = @list_of_attached.empty? ? nil : SourcesOfNames.new
@@ -354,6 +360,7 @@ module Grant::SQLiteEngine::Query
         @sources_of_names = outer_sources
       end
       query.sources_of_names = sources
+      query.names_a_missing_table = @name_is_missing
       query.note_files_used(@main_noted, files, @temp_noted)
       query
     end
@@ -398,10 +405,30 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Whether a trigger that a foreign key action fires can read a view. Such a
+    # trigger is compiled as it fires, and a view is stored in main, also one
+    # made in an attached file (#356), which the statement need not use otherwise.
+    # collar: none, only StatementPlan calls it; named_source_differential_spec.cr covers it through SQL
+    protected def actions_can_read_a_view? : Bool
+      @noting_files && @foreign_keys && !@list_of_attached.empty? && @database.schema.list_of_entries.any? { |entry| entry.object_type == "view" }
+    end
+
+    # Notes the files that the block looks tables up in when it reads a view,
+    # and none otherwise.
+    # collar: none, only StatementPlan calls it; named_source_differential_spec.cr covers it through SQL
+    protected def noting_files_of_views(& : ->) : Nil
+      files, main_noted, temp_noted = @list_of_files_read.dup, @main_noted, @temp_noted
+      @view_noted = false
+      yield
+      return if @view_noted
+      @list_of_files_read.try(&.replace(files || PreparedQuery::NO_FILES))
+      @main_noted, @temp_noted = main_noted, temp_noted
+    end
+
     # A view is part of main's schema, even when its rows come from no file.
     # collar: none, only #named_source calls it; named_source_differential_spec.cr covers it through SQL
     private def note_view_read(view : ViewInfo) : Nil
-      return @main_noted = true if @noting_files
+      return @main_noted = @view_noted = true if @noting_files
       check_lock_of_run(@database, view.name)
     end
 

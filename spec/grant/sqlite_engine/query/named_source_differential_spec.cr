@@ -187,7 +187,44 @@ describe "SQLite engine: a statement on a view made in an attached file" do
       end
     end
     answers_as_c "#{mode}: CREATE INDEX", tables + shown + set_mode + ["CREATE INDEX aux.made ON shown(c)", "CREATE INDEX aux.made ON nobody(c)", "SELECT * FROM aux.far"]
-    answers_as_c "#{mode}: the locks of ANALYZE", tables + shown + set_mode + ["SELECT count(*) FROM aux.far", "hold main: BEGIN IMMEDIATE", "ANALYZE aux.shown", "free", "SELECT count(*) FROM aux.sqlite_stat1"]
+    answers_as_c "#{mode}: the locks of ANALYZE", tables + shown + set_mode + ["SELECT count(*) FROM aux.far", "hold main: BEGIN IMMEDIATE", "ANALYZE aux.shown", "free", "hold aux: BEGIN IMMEDIATE", "ANALYZE aux.shown", "free"]
+    # A trigger that a foreign key action fires is compiled as it fires. TEMP can
+    # have a table of the view's name, which a trigger of aux does not mean.
+    family = ["PRAGMA foreign_keys = ON", "CREATE TABLE aux.parent(id INTEGER PRIMARY KEY)", "CREATE TABLE aux.child(id INTEGER PRIMARY KEY, x REFERENCES parent(id) ON DELETE CASCADE)",
+              "CREATE TABLE aux.counted(n)", "INSERT INTO aux.parent VALUES (1), (2)", "INSERT INTO aux.child VALUES (1, 1), (2, 2)"]
+    {"shown" => "SELECT count(*) FROM shown", "a join" => "SELECT count(*) FROM far JOIN shown USING (a)", "an IN" => "SELECT a FROM far WHERE a IN (SELECT a FROM shown)"}.each do |kind, query|
+      {"nothing else" => [] of String, "a table of TEMP" => ["CREATE TEMP TABLE shown(a, c)", "INSERT INTO temp.shown VALUES (1, 'temp')"]}.each do |beside, more|
+        fires = ["CREATE TRIGGER aux.fires AFTER DELETE ON child BEGIN INSERT INTO counted #{query}; END"]
+        answers_as_c "#{mode}: a cascade fires a trigger that reads #{kind} beside #{beside}", tables + more + shown + family + set_mode + fires +
+                                                                                               ["DELETE FROM aux.parent WHERE id = 1", "prepare: DELETE FROM aux.parent", "run", "SELECT * FROM aux.counted", "SELECT * FROM aux.child"]
+      end
+    end
+    answers_as_c "#{mode}: a statement prepared before the view is made", tables + ["ATTACH ':memory:' AS third", "CREATE TABLE third.shown(a, c)", "INSERT INTO third.shown VALUES (1, 'third')"] + set_mode +
+                                                                          ["prepare: SELECT far.a, shown.c FROM aux.far JOIN shown USING (a)", "run"] + shown + ["run"]
+    # C refuses to prepare it while no file has the table; Grant refuses its run.
+    {"a table" => ["CREATE TABLE main.later(a)", "INSERT INTO main.later VALUES (7)"], "a view" => ["CREATE VIEW main.later AS SELECT 7 AS a"]}.each do |kind, made|
+      it "#{mode}: an upsert prepared before #{kind} of main is made reads it" do
+        work = File.join(Dir.tempdir, "grant-made-view-#{Random::Secure.hex(6)}")
+        begin
+          lines = tables + set_mode + ["prepare: INSERT INTO aux.far VALUES (1, 2) ON CONFLICT(a) DO UPDATE SET c = (SELECT max(a) FROM later)", "run"] + made + ["run", "SELECT * FROM aux.far"]
+          answers = TwoFileScenarios.outcome(Grant::SQLite3::Engine::GrantEngine.new, work, lines)
+          answers[tables.size + set_mode.size + 1].should eq("run -> 1 no such table: later []")
+          answers[lines.size - 1].should eq(%(SELECT * FROM aux.far -> 101  ["1|7", "2|aux"]))
+        ensure
+          FileUtils.rm_rf(work)
+        end
+      end
+    end
+    # main's own view is not one of aux: nothing is made in aux for it.
+    it "#{mode}: ANALYZE of main's own view under the name of aux makes no table in aux" do
+      work = File.join(Dir.tempdir, "grant-made-view-#{Random::Secure.hex(6)}")
+      begin
+        lines = tables + set_mode + ["CREATE VIEW own AS SELECT 1 AS a", "ANALYZE aux.own", "SELECT count(*) FROM aux.sqlite_stat1"]
+        TwoFileScenarios.outcome(Grant::SQLite3::Engine::GrantEngine.new, work, lines)[lines.size - 1].should eq("SELECT count(*) FROM aux.sqlite_stat1 -> 1 no such table: aux.sqlite_stat1 []")
+      ensure
+        FileUtils.rm_rf(work)
+      end
+    end
     answers_as_c "#{mode}: a trigger that writes it", tables + shown + set_mode + ["CREATE TRIGGER aux.fires AFTER INSERT ON far BEGIN INSERT INTO shown VALUES (5, 6); END", "INSERT INTO aux.far VALUES (9, 'new')", "SELECT * FROM aux.far"]
   end
 end

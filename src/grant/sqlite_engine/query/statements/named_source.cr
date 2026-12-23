@@ -14,6 +14,10 @@ module Grant::SQLiteEngine::Query
     # compiled, or no file is attached.
     @sources_of_names : SourcesOfNames? = nil
 
+    # Whether the statement being compiled names a table that no file has, as an
+    # upsert can until it runs. The table can be made in any file.
+    @name_is_missing = false
+
     # Runs the block with the names without a schema bound to *file*.
     # collar: none, only #with_trigger_scope and the readers of a view's body call it; named_source_differential_spec.cr covers it through SQL
     protected def with_names_of(file : Database?, & : -> T) : T forall T
@@ -48,6 +52,8 @@ module Grant::SQLiteEngine::Query
         found = query.sources_of_names.try(&.[{bound, name, schema}]?)
       end
       found ||= source_in(name, schema_name_of(bound)) if bound
+      # A view made in the bound file is stored in main (#356).
+      found ||= view(name) if bound
       found ||= source_in(name, schema)
       if found && (sources = @sources_of_names)
         sources[{bound, name, schema}] = found
@@ -55,6 +61,7 @@ module Grant::SQLiteEngine::Query
       case found
       when TableInfo then note_file_read(found)
       when ViewInfo  then note_view_read(found)
+      else                @name_is_missing = true
       end
       found
     end
