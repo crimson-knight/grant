@@ -63,6 +63,7 @@ module Grant::SQLiteEngine::Query
       end
       raise SQLError.new("not an error: empty statement") unless prepared
       statement = prepared.statement
+      @names_its_files = statement.is_a?(SQL::SelectStatement | SQL::Insert | SQL::Update | SQL::Delete)
       select_statement = statement.as?(SQL::SelectStatement)
       unless select_statement
         # Every other statement runs through its plan (G4b), when the

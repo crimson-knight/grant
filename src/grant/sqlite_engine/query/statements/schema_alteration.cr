@@ -30,13 +30,7 @@ module Grant::SQLiteEngine::Query
     # The column DROP COLUMN takes out.
     @dropped_position : Int32? = nil
 
-    def initialize(@session : Session, @run : WriteRun, @statement : SQL::AlterTable, @text : String)
-      schema = @statement.schema.try(&.value)
-      @database = if schema
-                    @session.database_named(schema) || raise SQLError.new("unknown database #{schema}")
-                  else
-                    @session.file_of_source(@statement.table.value) || @session.database
-                  end
+    def initialize(@session : Session, @run : WriteRun, @statement : SQL::AlterTable, @text : String, @database : Database)
       @schema_name = @session.schema_name_of(@database)
     end
 

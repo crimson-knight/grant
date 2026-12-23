@@ -112,7 +112,16 @@ module Grant::SQLiteEngine::Query
     # nil when none has it. A view goes to main.
     @target : Database? = nil
 
+    # C's program has the file that was found when it was compiled: a name that
+    # another file gets later does not lead a DROP or an ALTER there.
+    # collar: none, only PreparedQuery calls it; used_files_recompile_differential_spec.cr covers it through SQL
+    def found_its_file? : Bool
+      return false if @target.nil?
+      @statement.is_a?(SQL::Drop | SQL::AlterTable | SQL::CreateIndex)
+    end
+
     private def choose_target(statement : SQL::Statement) : Nil
+      return if found_its_file?
       schema = case statement
                when SQL::CreateTable, SQL::CreateIndex, SQL::Drop, SQL::AlterTable then statement.schema.try(&.value)
                end
@@ -172,14 +181,13 @@ module Grant::SQLiteEngine::Query
         when SQL::CreateView    then create_view(statement)
         when SQL::CreateTrigger then create_trigger(statement)
         when SQL::Drop          then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
-        when SQL::AlterTable    then SchemaAlteration.new(@session, run, statement, @text).perform
+        when SQL::AlterTable    then SchemaAlteration.new(@session, run, statement, @text, database).perform
         end
       rescue error : SchemaError
         raise SQLError.new(error.message || "schema error")
       rescue error : ConstraintViolation
         raise ConstraintError.new(error.message || "constraint failed")
       end
-      @session.count_schema_change
       @session.reset_schema
       # C's schema changes in memory with the file (OP_ParseSchema).
       @session.load_schemas
@@ -387,7 +395,7 @@ module Grant::SQLiteEngine::Query
     private def create_index(statement : SQL::CreateIndex, run : WriteRun) : Nil
       name = statement.name.value
       table_name = statement.table.value
-      info = @session.named_source(table_name, statement.schema.try(&.value)) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
+      info = @session.named_source(table_name, schema_name) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
       raise SQLError.new("views may not be indexed") if info.is_a?(ViewInfo)
       if table_name.downcase.starts_with?("sqlite_")
         raise SQLError.new("table #{table_name} may not be indexed")

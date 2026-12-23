@@ -2,15 +2,18 @@ module Grant::SQLiteEngine::Query
   # A view: its column names (when the CREATE VIEW lists them) and query.
   record ViewInfo, name : String, list_of_column_names : Array(String)?, query : SQL::SelectStatement
 
-  # The schema cookies of a connection's databases: main, temp (nil until
-  # it exists), and the attached ones in attach order (nil with none
-  # attached, so the common stamp allocates nothing). The cookies do not tell
-  # everything, so *change_count* counts what they leave out: ATTACH and DETACH
-  # (a file attached again has its old cookie and is another `Database`), and
-  # the connection's own schema changes, whose cookie is only read at COMMIT,
-  # with the rollbacks that undo them. Statements and the session's schema
+  # What tells the schema of one file apart: its cookie, and how often this
+  # connection has written it, which the cookie shows only after COMMIT.
+  record FileStamp, cookie : UInt32?, own_changes : UInt32
+
+  # The schemas of a connection's databases: main, temp (nil until it exists),
+  # and the attached ones in attach order (nil with none attached, so the
+  # common stamp allocates nothing). *change_count* counts what no file tells:
+  # ATTACH and DETACH (a file attached again has its old cookie and is another
+  # `Database`), the settings that decide what a statement fires, and the
+  # rollbacks that undo a schema change. Statements and the session's schema
   # cache compare stamps to see a schema change.
-  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?, change_count : UInt32
+  record SchemaStamp, main : FileStamp, temp : FileStamp?, list_of_attached : Array(FileStamp)?, change_count : UInt32
 
   # A connection to one database for running SQL: the schema as the
   # compiler sees it, the functions the application registered, and the
@@ -227,10 +230,15 @@ module Grant::SQLiteEngine::Query
     # under other cookies compiles again.
     # collar: none, only PreparedQuery and the session's caches compare it; attached_schema_change_differential_spec.cr covers it through SQL
     def schema_stamp : SchemaStamp
-      main = @database.header.try(&.schema_cookie)
-      temp = @temp_database.try(&.header).try(&.schema_cookie)
+      main = stamp_of(@database)
+      temp = @temp_database.try { |database| stamp_of(database) }
       return SchemaStamp.new(main, temp, nil, @change_count) if @list_of_attached.empty?
-      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) }, @change_count)
+      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| stamp_of(database) }, @change_count)
+    end
+
+    # collar: none, only #schema_stamp and #moved_since? call it; used_files_recompile_differential_spec.cr covers it through SQL
+    private def stamp_of(database : Database) : FileStamp
+      FileStamp.new(database.header.try(&.schema_cookie), database.own_schema_changes)
     end
 
     def initialize(@database : Database)

@@ -419,7 +419,14 @@ module Grant::SQLiteEngine
     # (DBFLAG_SchemaChange): rolling back ends the SELECTs still open.
     property? schema_cookie_written : Bool = false
 
+    # How often this connection has written the schema cookie. The cookie of an
+    # open transaction is only read again at COMMIT, so a statement compares
+    # both (`Query::FileStamp`).
+    # collar: none, only Session#stamp_of reads it; used_files_recompile_differential_spec.cr covers it through SQL
+    getter own_schema_changes = 0_u32
+
     private def schema_changed : Nil
+      @own_schema_changes &+= 1
       cookie = @pager.header_field(Pager::SCHEMA_COOKIE_OFFSET)
       @pager.set_header_field(Pager::SCHEMA_COOKIE_OFFSET, cookie &+ 1)
       @schema_cookie_written = true

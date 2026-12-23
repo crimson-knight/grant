@@ -33,6 +33,24 @@ module Grant::SQLiteEngine::Query
     # it changes, so a change of the schema can hide which file that was.
     # collar: none, Session#start_files_of_old_plan reads it; old_plan_locks_differential_spec.cr covers it through SQL
     protected getter list_of_files_to_write : Array(Database) = NO_FILES
+
+    # Whether another schema than those of the files it uses can change
+    # nothing in the statement: a SELECT, INSERT, UPDATE or DELETE, or DDL that
+    # has found its file. The PRAGMAs look through every file.
+    # collar: none, only #keeps_its_plan? calls it; used_files_recompile_differential_spec.cr covers it through SQL
+    private def depends_on_its_files_only? : Bool
+      @names_its_files || @compiled.producer.as?(PlanProducer).try(&.found_its_file?) || false
+    end
+
+    # A SELECT, INSERT, UPDATE or DELETE: its run finds what its names meant
+    # when it was compiled. DDL changes that as it runs.
+    # collar: none, Session#named_source reads it; used_files_recompile_differential_spec.cr covers it through SQL
+    protected getter? names_its_files = false
+    # What the names meant when the statement was compiled, by the file they
+    # were bound to, the name and the schema: C's program has the tables in it.
+    # Kept while a file is attached, since a name can then mean another file.
+    # collar: none, only Session calls it; used_files_recompile_differential_spec.cr covers it through SQL
+    protected property sources_of_names : Session::SourcesOfNames? = nil
     # The files whose SHARED lock this run holds.
     @list_of_locked_files = NO_FILES
 
@@ -103,7 +121,7 @@ module Grant::SQLiteEngine::Query
           raise error
         end
         cookie = @session.schema_stamp
-        return if cookie == @compiled_schema_cookie
+        return if cookie == @compiled_schema_cookie || keeps_its_plan?(cookie)
         @session.start_files_of_old_plan(self) if list_of_files_used.any? { |file| moved?(file) }
         fresh = @session.prepare(@sql)
         @compiled = fresh.@compiled
@@ -112,6 +130,7 @@ module Grant::SQLiteEngine::Query
         @list_of_column_names = fresh.list_of_column_names
         @list_of_attached_files = fresh.list_of_attached_files
         @list_of_files_used = fresh.list_of_files_used
+        @sources_of_names = fresh.sources_of_names
         @list_of_files_to_write = fresh.list_of_files_to_write
         @compiled_schema_cookie = fresh.@compiled_schema_cookie
         @uses_main = fresh.uses_main?
@@ -138,6 +157,19 @@ module Grant::SQLiteEngine::Query
         end
         return if moved?(file)
       end
+    end
+
+    # Whether *stamp* differs only in files that the statement does not use:
+    # OP_Transaction compares the cookies of its own files alone. A change of
+    # TEMP is one for every statement (OP_SetCookie).
+    # collar: none, only #recompile_after_schema_change calls it; used_files_recompile_differential_spec.cr covers it through SQL
+    private def keeps_its_plan?(stamp : SchemaStamp) : Bool
+      compiled = @compiled_schema_cookie
+      return false unless compiled && depends_on_its_files_only?
+      return false unless stamp.change_count == compiled.change_count && stamp.temp == compiled.temp
+      return false if list_of_files_used.any? { |file| moved?(file) }
+      @compiled.producer.as?(PlanProducer).try(&.keep_plan)
+      true
     end
 
     # Whether the schema of *file* is not the one the statement was compiled
@@ -258,11 +290,18 @@ module Grant::SQLiteEngine::Query
       @main_noted = false
       @temp_noted = false
       files = @list_of_attached.empty? ? PreparedQuery::NO_FILES : [] of Database
-      query = noting_files_in(files) do
-        compiled = PreparedQuery.new(self, sql)
-        compiled.list_of_files_written if compiled.writes_files? && (has_temp_triggers? || !@list_of_attached.empty?)
-        compiled
+      outer_sources = @sources_of_names
+      @sources_of_names = sources = @list_of_attached.empty? ? nil : SourcesOfNames.new
+      query = begin
+        noting_files_in(files) do
+          compiled = PreparedQuery.new(self, sql)
+          compiled.list_of_files_written if compiled.writes_files? && (has_temp_triggers? || !@list_of_attached.empty?)
+          compiled
+        end
+      ensure
+        @sources_of_names = outer_sources
       end
+      query.sources_of_names = sources
       query.note_files_used(@main_noted, files, @temp_noted)
       query
     end
@@ -337,14 +376,14 @@ module Grant::SQLiteEngine::Query
     # Whether the schema cookie of *file* is another one than in *stamp*.
     # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
     protected def moved_since?(stamp : SchemaStamp, file : Database) : Bool
-      cookie = file.header.try(&.schema_cookie)
-      return cookie != stamp.main if file.same?(@database)
-      return cookie != stamp.temp if file.same?(@temp_database)
+      now = stamp_of(file)
+      return now != stamp.main if file.same?(@database)
+      return now != stamp.temp if file.same?(@temp_database)
       position = @list_of_attached.index { |(_, attached)| attached.same?(file) }
-      cookies = stamp.list_of_attached
+      list = stamp.list_of_attached
       # A file that was attached or detached since.
-      return true unless position && cookies && position < cookies.size
-      cookie != cookies[position]
+      return true unless position && list && position < list.size
+      now != list[position]
     end
 
     # What C's program does before it finds that a schema has changed, or that

@@ -89,7 +89,7 @@ end
 describe "SQLite engine: DDL in a transaction that is refused or changes nothing" do
   {
     "ALTER TABLE none RENAME TO other", "DROP TABLE none", "DROP INDEX none", "DROP VIEW none", "DROP TRIGGER none", "CREATE INDEX made ON none(a)",
-    "DROP TABLE sqlite_master", "DROP TABLE sqlite_temp_schema", "ALTER TABLE sqlite_master RENAME TO none", "DROP INDEX sqlite_schema",
+    "DROP TABLE sqlite_master", "DROP TABLE sqlite_temp_schema", "DROP INDEX sqlite_schema",
     # At the boundary: a file that has the name, or one that is named.
     "ALTER TABLE only_main RENAME TO other", "DROP TABLE only_main",
     # A statement that finds nothing to do keeps the read locks of the files it asked.

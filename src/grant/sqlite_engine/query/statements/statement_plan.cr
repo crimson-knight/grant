@@ -21,6 +21,13 @@ module Grant::SQLiteEngine::Query
       false
     end
 
+    # Whether the plan has chosen the one file it changes, which it keeps until
+    # the schema of that file changes.
+    # collar: none, only PreparedQuery calls it; used_files_recompile_differential_spec.cr covers it through SQL
+    def found_its_file? : Bool
+      false
+    end
+
     # Whether C's program starts a read of main for the plan, beside the files
     # noted as it was compiled.
     # collar: none, only PreparedQuery calls it; open_read_locks_differential_spec.cr covers it through SQL

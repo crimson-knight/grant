@@ -8,6 +8,12 @@ module Grant::SQLiteEngine::Query
     # (sqlite3FixSelect). nil outside of both.
     @file_of_names : Database? = nil
 
+    alias SourcesOfNames = Hash({Database?, String, String?}, TableInfo | ViewInfo)
+
+    # What the names of the statement being compiled mean; nil while none is
+    # compiled, or no file is attached.
+    @sources_of_names : SourcesOfNames? = nil
+
     # Runs the block with the names without a schema bound to *file*.
     # collar: none, only #with_trigger_scope and the readers of a view's body call it; named_source_differential_spec.cr covers it through SQL
     protected def with_names_of(file : Database?, & : -> T) : T forall T
@@ -33,12 +39,19 @@ module Grant::SQLiteEngine::Query
     #
     # C refuses a trigger or a view when the bound file lacks the name; it is
     # then looked for in every file, as outside of them.
+    #
+    # The run of a statement finds what its compilation found.
     # collar: none, only the compiler, the journal rules and the write plans call it; named_source_differential_spec.cr covers it through SQL
     protected def named_source(name : String, schema : String?) : TableInfo | ViewInfo | Nil
-      if schema.nil? && (bound = @file_of_names)
-        found = source_in(name, schema_name_of(bound))
+      bound = schema.nil? ? @file_of_names : nil
+      if (query = @running_query) && query.names_its_files?
+        found = query.sources_of_names.try(&.[{bound, name, schema}]?)
       end
+      found ||= source_in(name, schema_name_of(bound)) if bound
       found ||= source_in(name, schema)
+      if found && (sources = @sources_of_names)
+        sources[{bound, name, schema}] = found
+      end
       case found
       when TableInfo then note_file_read(found)
       when ViewInfo  then note_view_read(found)

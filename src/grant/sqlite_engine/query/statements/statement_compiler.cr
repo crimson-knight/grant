@@ -263,6 +263,18 @@ module Grant::SQLiteEngine::Query
       @plan.list_of_column_names
     end
 
+    # collar: none, only PreparedQuery calls it; used_files_recompile_differential_spec.cr covers it through SQL
+    def found_its_file? : Bool
+      @plan.found_its_file?
+    end
+
+    # The plan stays the statement's, though the session has read its schemas
+    # again: no file that the statement uses has another one.
+    # collar: none, only PreparedQuery calls it; used_files_recompile_differential_spec.cr covers it through SQL
+    protected def keep_plan : Nil
+      @plan.schema_generation = @session.schema_epoch
+    end
+
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
       @plan.writes_files?
