@@ -277,10 +277,10 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
   end
 
   # C refuses every statement on a connection whose encoding changed until it is
-  # opened again. Grant answers, with what a new connection of C reads.
+  # opened again. Grant answers, with what a new connection reads.
   {"UTF-16le", "UTF-16be"}.each do |encoding|
     ["SELECT count(*) FROM a WHERE x >= 'Zoe'", "SELECT group_concat(x) FROM (SELECT x FROM a ORDER BY x)", "SELECT min(x), max(x) FROM a", "DELETE FROM a WHERE x >= 'Zoe'"].each do |sql|
-      it "runs #{sql} by the order of #{encoding} after a restore into a UTF-8 connection" do
+      it "runs #{sql} on #{encoding} text after a restore into a UTF-8 connection" do
         KeptStatement.with_folder do |folder|
           source_path, target_path, reference_path = {"source", "target", "reference"}.map { |name| File.join(folder, "#{name}.db") }
           texts = "CREATE TABLE a(x TEXT); CREATE TABLE b(x); INSERT INTO a VALUES ('Zoe'), ('\u{141}'), ('z'), ('\u{101}'), ('\u{FFFD}'), ('\u{1F600}')"
@@ -293,7 +293,7 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
           answer = KeptStatement.run(target, statement)
           statement.finalize_statement
           [source, target].each(&.close)
-          reference = KeptStatement.open(KeptStatement::C, reference_path)
+          reference = KeptStatement.open(KeptStatement::GRANT, reference_path)
           KeptStatement.run(reference, sql).split(" (").first.should eq(answer.split(" (").first)
           reference.close
           KeptStatement.content(target_path).should eq(KeptStatement.content(reference_path))

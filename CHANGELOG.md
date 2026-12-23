@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- #550: On Grant's SQLite engine, restoring a backup into an open database
+  (`Connection#dump`) no longer leaves other connections with the old contents.
+  With a rollback journal, a connection that stayed open could keep its old
+  pages, and its next write put old rows back over the restored ones, with no
+  error and a clean `integrity_check`. In every journal mode, a statement
+  prepared before the restore could use another table or column. The restored
+  file now counts on from its own change counter and schema cookie, as in C. A
+  restore into a connection that has a SELECT open between two rows is now
+  refused with "destination database is in use", as in C; before, it went ahead.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
