@@ -73,7 +73,7 @@ class Grant::SQLite3::Connection < DB::Connection
         # needs the close as well (sqlite3_open_v2).
         engine_database.close
       rescue
-        # The first error is the one to report.
+        raise error # The first error is the one to report.
       end
       raise error
     end

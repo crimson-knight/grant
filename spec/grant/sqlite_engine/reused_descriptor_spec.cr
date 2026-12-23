@@ -8,6 +8,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../support/sqlite_engine/file_check"
+require "../../support/sqlite_engine/sqlite3_shell"
 
 # Closing a descriptor drops every POSIX lock the program holds on its file,
 # so while another connection of the program has the database open, the
@@ -63,6 +64,42 @@ end
 
 describe Grant::SQLiteEngine::PosixFile do
   describe "#close" do
+    context "at the boundary: one connection of the program still has the file" do
+      it "leaves that one's lock in place for other programs" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          code, reading = kept.prepare("SELECT a FROM t")
+          code.should eq(0)
+          reading.step.should eq(100)
+          ReusedDescriptor.connect(path).close
+          shell = SQLiteEngineShell.new(path)
+          shell.run("PRAGMA busy_timeout = 0; INSERT INTO t VALUES (1);").join('\n').should contain("database is locked")
+          reading.finalize_statement
+          shell.run("INSERT INTO t VALUES (2);").should be_empty
+          shell.close
+          kept.close
+          SQLiteFileCheck.expect_sound(path, {0, 2})
+        end
+      end
+    end
+
+    context "just past the boundary: the last connection of the program" do
+      it "closes every descriptor, and the closed file raises" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          kept.close
+          before = ReusedDescriptor.open_descriptor_count
+          first = Grant::SQLiteEngine::PosixFile.new(path)
+          first.lock(Grant::SQLiteEngine::LockLevel::Shared).should be_true
+          second = Grant::SQLiteEngine::PosixFile.new(path)
+          second.lock(Grant::SQLiteEngine::LockLevel::Shared).should be_true
+          first.close
+          ReusedDescriptor.open_descriptor_count.should eq(before + 2)
+          second.close
+          ReusedDescriptor.open_descriptor_count.should eq(before)
+          expect_raises(IO::Error, "Error reading the size") { second.size }
+        end
+      end
+    end
+
     {"DELETE", "WAL"}.each do |journal_mode|
       it "leaves a descriptor another connection saves rows through, beside one that reads and writes, in #{journal_mode} mode" do
         ReusedDescriptor.with_a_kept_connection(journal_mode) do |path, kept|
@@ -121,6 +158,108 @@ describe Grant::SQLiteEngine::PosixFile do
         kept.close
         other.close
         SQLiteFileCheck.expect_sound(path, {7, 8})
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
+  alias FileLocks = Grant::SQLiteEngine::ProcessLockTable::FileLocks
+  alias PosixDescriptor = Grant::SQLiteEngine::PosixDescriptor
+
+  describe "#release" do
+    it "keeps the descriptor while another connection has the file" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        locks = FileLocks.new
+        first, second = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
+        locks.set(first, Grant::SQLiteEngine::LockLevel::None)
+        locks.set(second, Grant::SQLiteEngine::LockLevel::None)
+        descriptor = PosixDescriptor.open(path)
+        locks.release(first, descriptor)
+        PosixDescriptor.size(descriptor, path).should eq(File.size(path))
+        locks.take_unused(path).should eq(descriptor)
+        locks.release(second, descriptor)
+        {first, second, kept}.each(&.close)
+      end
+    end
+
+    context "at the boundary: the last connection but one" do
+      it "closes nothing yet" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          before = ReusedDescriptor.open_descriptor_count
+          other = ReusedDescriptor.connect(path)
+          other.close
+          ReusedDescriptor.open_descriptor_count.should eq(before + 1)
+          kept.close
+          ReusedDescriptor.open_descriptor_count.should eq(before - 1)
+        end
+      end
+    end
+
+    context "just past the boundary: the last connection" do
+      it "closes the descriptor, which then raises" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          locks = FileLocks.new
+          file = Grant::SQLiteEngine::PosixFile.new(path)
+          locks.set(file, Grant::SQLiteEngine::LockLevel::None)
+          descriptor = PosixDescriptor.open(path)
+          locks.release(file, descriptor)
+          expect_raises(IO::Error, "Error reading the size") { PosixDescriptor.size(descriptor, path) }
+          locks.take_unused(path).should be_nil
+          file.close
+          kept.close
+        end
+      end
+    end
+  end
+
+  describe "#take_unused" do
+    it "gives each descriptor to one connection only" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        locks = FileLocks.new
+        holder, file = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
+        locks.set(holder, Grant::SQLiteEngine::LockLevel::None)
+        descriptor = PosixDescriptor.open(path)
+        locks.release(file, descriptor)
+        locks.take_unused(path).should eq(descriptor)
+        locks.take_unused(path).should be_nil
+        locks.release(holder, descriptor)
+        {holder, file, kept}.each(&.close)
+      end
+    end
+
+    context "at the boundary: the same file under a new name" do
+      it "gives its descriptor" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          locks = FileLocks.new
+          holder, file = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
+          locks.set(holder, Grant::SQLiteEngine::LockLevel::None)
+          descriptor = PosixDescriptor.open(path)
+          locks.release(file, descriptor)
+          File.rename(path, "#{path}.moved")
+          locks.take_unused(path).should be_nil
+          locks.take_unused("#{path}.moved").should eq(descriptor)
+          locks.release(holder, descriptor)
+          {holder, file, kept}.each(&.close)
+        end
+      end
+    end
+
+    context "just past the boundary: another file under the same name" do
+      it "gives none, and a name no file can have raises" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          locks = FileLocks.new
+          holder, file = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
+          locks.set(holder, Grant::SQLiteEngine::LockLevel::None)
+          descriptor = PosixDescriptor.open(path)
+          locks.release(file, descriptor)
+          File.rename(path, "#{path}.moved")
+          File.write(path, "another file")
+          locks.take_unused(path).should be_nil
+          expect_raises(ArgumentError) { locks.take_unused("#{path}\0") }
+          locks.release(holder, descriptor)
+          {holder, file, kept}.each(&.close)
+        end
       end
     end
   end

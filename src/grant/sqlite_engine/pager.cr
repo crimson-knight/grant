@@ -271,7 +271,8 @@ module Grant::SQLiteEngine
         rescue error
           begin
             opened.try &.close_log
-          rescue Error
+          rescue
+            raise error # The first error is the one to report.
           end
           file.unlock(LockLevel::None)
           raise error

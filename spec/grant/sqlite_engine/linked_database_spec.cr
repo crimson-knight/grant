@@ -31,6 +31,15 @@ private module LinkedDatabase
     FileUtils.rm_rf(folder) if folder
   end
 
+  # *count* more links, each to the one before, beginning with *link*. Gives
+  # the last.
+  def self.chain_of_links(link : String, count : Int32) : String
+    (1..count).reduce(link) do |target, number|
+      File.symlink(target, "#{link}.#{number}")
+      "#{link}.#{number}"
+    end
+  end
+
   def self.connect(path : String) : Engine::Database
     code, connection = Engine::GrantEngine.new.open(path)
     raise "open failed: #{connection.error_message}" unless code == Engine::OK_CODE
@@ -39,6 +48,51 @@ private module LinkedDatabase
 end
 
 {% unless flag?(:win32) %}
+  describe Grant::SQLiteEngine::PosixFileSystem do
+    describe "#full_path" do
+      it "names the file a link leads to" do
+        LinkedDatabase.with_a_link("DELETE") do |path, link|
+          Grant::SQLiteEngine::PosixFileSystem.new.full_path(link).should eq(path)
+          Grant::SQLiteEngine::PosixFileSystem.new.full_path(path).should eq(path)
+        end
+      end
+
+      context "at the boundary: 30 links in a row, to a file and to none yet" do
+        it "follows them all" do
+          LinkedDatabase.with_a_link("DELETE") do |path, link|
+            last = LinkedDatabase.chain_of_links(link, 29)
+            Grant::SQLiteEngine::PosixFileSystem.new.full_path(last).should eq(path)
+            File.delete(path)
+            Grant::SQLiteEngine::PosixFileSystem.new.full_path(last).should eq(path)
+          end
+        end
+      end
+
+      context "just past the boundary: more links than the system follows, and a circle" do
+        it "raises" do
+          LinkedDatabase.with_a_link("DELETE") do |path, link|
+            last = LinkedDatabase.chain_of_links(link, 60)
+            expect_raises(File::Error) { Grant::SQLiteEngine::PosixFileSystem.new.full_path(last) }
+            File.delete(path)
+            File.symlink(link, path)
+            expect_raises(File::Error) { Grant::SQLiteEngine::PosixFileSystem.new.full_path(link) }
+          end
+        end
+
+        it "raises for an older version's log of one byte beside the link, and leaves an empty one" do
+          LinkedDatabase.with_a_link("DELETE") do |path, link|
+            File.write("#{link}-wal", "")
+            Grant::SQLiteEngine::PosixFileSystem.new.full_path(link).should eq(path)
+            File.write("#{link}-wal", "w")
+            expect_raises(Grant::SQLiteEngine::Error, "unable to open database file") do
+              Grant::SQLiteEngine::PosixFileSystem.new.full_path(link)
+            end
+          end
+        end
+      end
+    end
+  end
+
   describe "A database opened through a link" do
     it "shares the log with a program that opens the file itself" do
       LinkedDatabase.with_a_link("WAL") do |path, link|

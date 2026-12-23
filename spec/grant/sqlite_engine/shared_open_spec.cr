@@ -187,26 +187,125 @@ describe "Opening a file that another connection has just made" do
   end
 end
 
+# A WAL database at *path* that C made, holding the row 1.
+private def with_wal_database(& : String ->) : Nil
+  SharedOpen.with_folder do |folder|
+    path = File.join(folder, "shared.db")
+    SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"]).should eq(["wal"])
+    yield path
+  end
+end
+
+# The same with a rollback journal.
+private def with_journal_database(& : String ->) : Nil
+  SharedOpen.with_folder do |folder|
+    path = File.join(folder, "shared.db")
+    SharedOpen.read_with_c(path, ["CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"])
+    yield path
+  end
+end
+
+# Cuts the last *count* bytes off the file at *path*.
+private def cut_off(path : String, count : Int32) : Nil
+  File.open(path, "r+b") { |file| file.truncate(file.size - count) }
+end
+
 describe Grant::SQLiteEngine::WriteAheadLog do
   describe "#begin_read" do
-    it "tells the next read of a change that a refused one had already seen" do
-      SharedOpen.with_folder do |folder|
-        path = File.join(folder, "shared.db")
-        SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"]).should eq(["wal"])
-        file_system = SharedOpen::InterruptedFileSystem.new
-        reader = SharedOpen.connect(path, file_system)
+    it "shows a commit of another connection" do
+      with_wal_database do |path|
+        reader = SharedOpen.connect(path)
         writer = SharedOpen.connect(path)
         SharedOpen.answer(writer, "INSERT INTO t VALUES (2)").should be_empty
         SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2"])
-        SharedOpen.answer(writer, "INSERT INTO t VALUES (3)").should be_empty
-        memory = file_system.memory || raise "no wal-index was opened"
-        memory.refusing = true
-        SharedOpen.answer(reader, "SELECT a FROM t").first.should start_with("5 ")
-        memory.refusing = false
-        SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2", "3"])
         writer.close
         reader.close
-        SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+        SQLiteFileCheck.expect_sound(path, {1, 2})
+      end
+    end
+
+    context "at the boundary: a refused read with no commit before it" do
+      it "leaves the next read the rows as they were" do
+        with_wal_database do |path|
+          file_system = SharedOpen::InterruptedFileSystem.new
+          reader = SharedOpen.connect(path, file_system)
+          writer = SharedOpen.connect(path)
+          SharedOpen.answer(writer, "INSERT INTO t VALUES (2)").should be_empty
+          SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2"])
+          memory = file_system.memory || raise "no wal-index was opened"
+          memory.refusing = true
+          SharedOpen.answer(reader, "SELECT a FROM t").first.should start_with("5 ")
+          memory.refusing = false
+          SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2"])
+          writer.close
+          reader.close
+          SQLiteFileCheck.expect_sound(path, {1, 2})
+        end
+      end
+    end
+
+    context "just past the boundary: a refused read that has already seen one commit" do
+      it "tells the next read of it" do
+        with_wal_database do |path|
+          file_system = SharedOpen::InterruptedFileSystem.new
+          reader = SharedOpen.connect(path, file_system)
+          writer = SharedOpen.connect(path)
+          SharedOpen.answer(writer, "INSERT INTO t VALUES (2)").should be_empty
+          SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2"])
+          SharedOpen.answer(writer, "INSERT INTO t VALUES (3)").should be_empty
+          memory = file_system.memory || raise "no wal-index was opened"
+          memory.refusing = true
+          SharedOpen.answer(reader, "SELECT a FROM t").first.should start_with("5 ")
+          memory.refusing = false
+          SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2", "3"])
+          writer.close
+          reader.close
+          SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+        end
+      end
+    end
+  end
+
+  describe "#close" do
+    it "copies the log into the database and removes both files, as the last connection" do
+      with_wal_database do |path|
+        connection = SharedOpen.connect(path)
+        SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+        connection.close
+        File.exists?("#{path}-wal").should be_false
+        File.exists?("#{path}-shm").should be_false
+        SQLiteFileCheck.expect_sound(path, {1, 2})
+      end
+    end
+
+    context "at the boundary: one other connection has the database open" do
+      it "leaves both files to it" do
+        with_wal_database do |path|
+          first = SharedOpen.connect(path)
+          last = SharedOpen.connect(path)
+          SharedOpen.answer(first, "INSERT INTO t VALUES (2)").should be_empty
+          SharedOpen.answer(last, "SELECT a FROM t").should eq(["1", "2"])
+          first.close
+          File.exists?("#{path}-wal").should be_true
+          File.exists?("#{path}-shm").should be_true
+          SharedOpen.answer(last, "INSERT INTO t VALUES (3)").should be_empty
+          last.close
+          File.exists?("#{path}-wal").should be_false
+          SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+        end
+      end
+    end
+
+    context "just past the boundary: a log one byte too short to copy" do
+      it "raises, and keeps the log for the next open" do
+        with_wal_database do |path|
+          connection = SharedOpen.connect(path)
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+          cut_off("#{path}-wal", 1)
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "is truncated") { connection.close }
+          File.exists?("#{path}-wal").should be_true
+          SQLiteFileCheck.expect_sound(path, {1})
+        end
       end
     end
   end
@@ -214,57 +313,266 @@ end
 
 describe Grant::SQLiteEngine::Pager do
   describe "#begin_write" do
-    it "takes an empty log beside a rollback-journal database for none, as C does" do
-      SharedOpen.with_folder do |folder|
-        path = File.join(folder, "shared.db")
-        SharedOpen.read_with_c(path, ["CREATE TABLE t(a)", "CREATE INDEX i ON t(a)"])
-        File.write("#{path}-wal", "")
+    it "writes through the rollback journal of a database without a log" do
+      with_journal_database do |path|
         connection = SharedOpen.connect(path)
-        SharedOpen.answer(connection, "INSERT INTO t VALUES (1)").should be_empty
-        SharedOpen.answer(connection, "PRAGMA journal_mode").should eq(["delete"])
-        shell = SQLiteEngineShell.new(path)
-        shell.run("INSERT INTO t VALUES (2); PRAGMA journal_mode;").should eq(["delete"])
-        shell.close
+        SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
         connection.close
         SQLiteFileCheck.expect_sound(path, {1, 2})
       end
     end
 
-    it "refuses to write around a log that appears beside the database, before it writes anything" do
-      SharedOpen.with_folder do |folder|
-        path = File.join(folder, "shared.db")
-        SharedOpen.read_with_c(path, ["CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"])
-        connection = SharedOpen.connect(path)
-        SharedOpen.answer(connection, "BEGIN").should be_empty
-        SharedOpen.answer(connection, "SELECT a FROM t").should eq(["1"])
-        before = File.read(path)
-        File.write("#{path}-wal", "a log")
-        SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").first.should start_with("1 refused to write around the write-ahead log")
-        File.read(path).should eq(before)
-        File.exists?("#{path}-journal").should be_false
-        File.delete("#{path}-wal")
-        SharedOpen.answer(connection, "ROLLBACK").should be_empty
-        SharedOpen.answer(connection, "INSERT INTO t VALUES (3)").should be_empty
-        connection.close
-        SQLiteFileCheck.expect_sound(path, {1, 3})
+    context "at the boundary: an empty log beside the database" do
+      it "takes it for none, as C does" do
+        with_journal_database do |path|
+          File.write("#{path}-wal", "")
+          connection = SharedOpen.connect(path)
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+          SharedOpen.answer(connection, "PRAGMA journal_mode").should eq(["delete"])
+          shell = SQLiteEngineShell.new(path)
+          shell.run("INSERT INTO t VALUES (3); PRAGMA journal_mode;").should eq(["delete"])
+          shell.close
+          connection.close
+          SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+        end
+      end
+    end
+
+    context "just past the boundary: a log of one byte that appears after the read" do
+      it "refuses to write around it, before it writes anything" do
+        with_journal_database do |path|
+          connection = SharedOpen.connect(path)
+          SharedOpen.answer(connection, "BEGIN").should be_empty
+          SharedOpen.answer(connection, "SELECT a FROM t").should eq(["1"])
+          before = File.read(path)
+          File.write("#{path}-wal", "w")
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").first.should start_with("1 refused to write around the write-ahead log")
+          File.read(path).should eq(before)
+          File.exists?("#{path}-journal").should be_false
+          File.delete("#{path}-wal")
+          SharedOpen.answer(connection, "ROLLBACK").should be_empty
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (3)").should be_empty
+          connection.close
+          SQLiteFileCheck.expect_sound(path, {1, 3})
+        end
+      end
+    end
+  end
+
+  describe "#leave_wal_mode" do
+    it "copies the log into the database and removes it" do
+      with_wal_database do |path|
+        pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path)
+        pager.leave_wal_mode
+        pager.wal_mode?.should be_false
+        File.exists?("#{path}-wal").should be_false
+        pager.close
+        SQLiteFileCheck.expect_sound(path, {1})
+      end
+    end
+
+    context "at the boundary: another connection has just closed" do
+      it "leaves with every row in the database" do
+        with_wal_database do |path|
+          connection = SharedOpen.connect(path)
+          other = SharedOpen.connect(path)
+          SharedOpen.answer(other, "INSERT INTO t VALUES (2)").should be_empty
+          other.close
+          SharedOpen.answer(connection, "PRAGMA journal_mode = DELETE").should eq(["delete"])
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (3)").should be_empty
+          connection.close
+          SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+        end
+      end
+    end
+
+    context "just past the boundary: another connection is open" do
+      it "raises Busy, and both write on through the log" do
+        with_wal_database do |path|
+          pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path)
+          connection = SharedOpen.connect(path)
+          expect_raises(Grant::SQLiteEngine::Busy) { pager.leave_wal_mode }
+          pager.wal_mode?.should be_true
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+          pager.close
+          connection.close
+          SQLiteFileCheck.expect_sound(path, {1, 2})
+        end
+      end
+
+      it "reports a log one byte too short to copy, and writes on with what the log still holds" do
+        with_wal_database do |path|
+          connection = SharedOpen.connect(path)
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+          cut_off("#{path}-wal", 1)
+          SharedOpen.answer(connection, "PRAGMA journal_mode = DELETE").first.should contain("is truncated")
+          SharedOpen.answer(connection, "SELECT a FROM t").should eq(["1"])
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (3)").should be_empty
+          connection.close
+          SQLiteFileCheck.expect_sound(path, {1, 3})
+        end
+      end
+    end
+  end
+
+  describe "#replace_contents_with" do
+    it "gives a database the rows of another" do
+      with_journal_database do |path|
+        target = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, "#{path}.copy")
+        source = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path)
+        target.replace_contents_with(source)
+        source.close
+        target.close
+        SQLiteFileCheck.expect_sound("#{path}.copy", {1})
+      end
+    end
+
+    context "at the boundary: the first copy of a database in WAL mode" do
+      it "turns the copy to WAL mode, and it writes on through its log" do
+        with_wal_database do |path|
+          target = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, "#{path}.copy")
+          source = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path)
+          target.wal_mode?.should be_false
+          target.replace_contents_with(source)
+          target.wal_mode?.should be_true
+          other = SharedOpen.connect("#{path}.copy")
+          SharedOpen.answer(other, "INSERT INTO t VALUES (2)").should be_empty
+          other.close
+          source.close
+          target.close
+          SQLiteFileCheck.expect_sound("#{path}.copy", {1, 2})
+        end
+      end
+    end
+
+    context "just past the boundary: the database itself" do
+      it "raises, and the database keeps its rows" do
+        with_wal_database do |path|
+          pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path)
+          expect_raises(Grant::SQLiteEngine::Error, "source and destination must be distinct") { pager.replace_contents_with(pager) }
+          pager.close
+          SQLiteFileCheck.expect_sound(path, {1})
+        end
       end
     end
   end
 
   describe "#close" do
-    it "lets go of the database when the closing checkpoint raises" do
-      SharedOpen.with_folder do |folder|
-        path = File.join(folder, "shared.db")
-        SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"]).should eq(["wal"])
+    it "rolls back an open transaction and lets go of the database" do
+      with_wal_database do |path|
         connection = SharedOpen.connect(path)
+        SharedOpen.answer(connection, "BEGIN").should be_empty
         SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
-        File.open("#{path}-wal", "r+b", &.truncate(100))
-        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "is truncated") { connection.close }
-        # Leaving WAL mode needs the lock no other connection may share.
+        connection.close
         shell = SQLiteEngineShell.new(path)
         shell.run("PRAGMA journal_mode = DELETE;").should eq(["delete"])
         shell.close
         SQLiteFileCheck.expect_sound(path, {1})
+      end
+    end
+
+    context "at the boundary: a log whose last frame is whole" do
+      it "copies it into the database" do
+        with_wal_database do |path|
+          connection = SharedOpen.connect(path)
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+          cut_off("#{path}-wal", 0)
+          connection.close
+          SQLiteFileCheck.expect_sound(path, {1, 2})
+        end
+      end
+    end
+
+    context "just past the boundary: a log whose last frame lacks one byte" do
+      it "raises, and lets go of the database all the same" do
+        with_wal_database do |path|
+          connection = SharedOpen.connect(path)
+          SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+          cut_off("#{path}-wal", 1)
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "is truncated") { connection.close }
+          # Leaving WAL mode needs the lock no other connection may share.
+          shell = SQLiteEngineShell.new(path)
+          shell.run("PRAGMA journal_mode = DELETE;").should eq(["delete"])
+          shell.close
+          SQLiteFileCheck.expect_sound(path, {1})
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::FileSystem do
+  describe "#full_path" do
+    it "keeps the name of a file the engine holds in memory" do
+      Grant::SQLiteEngine::MemoryFileSystem.new.full_path("notes.db").should eq("notes.db")
+    end
+  end
+
+  describe ".holds_something?" do
+    it "is true for a file with content" do
+      SharedOpen.with_folder do |folder|
+        path = File.join(folder, "log")
+        File.write(path, "a log")
+        Grant::SQLiteEngine::FileSystem.holds_something?(path).should be_true
+      end
+    end
+
+    context "at the boundary: one byte" do
+      it "is true" do
+        SharedOpen.with_folder do |folder|
+          path = File.join(folder, "log")
+          File.write(path, "a")
+          Grant::SQLiteEngine::FileSystem.holds_something?(path).should be_true
+        end
+      end
+    end
+
+    context "just past the boundary: no byte, no file, and a name no file can have" do
+      it "is false for an empty file and for none, and raises for the name" do
+        SharedOpen.with_folder do |folder|
+          path = File.join(folder, "log")
+          Grant::SQLiteEngine::FileSystem.holds_something?(path).should be_false
+          File.write(path, "")
+          Grant::SQLiteEngine::FileSystem.holds_something?(path).should be_false
+          expect_raises(ArgumentError) { Grant::SQLiteEngine::FileSystem.holds_something?("#{path}\0") }
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Database do
+  describe ".open" do
+    it "reads a database together with its log" do
+      with_wal_database do |path|
+        connection = SharedOpen.connect(path)
+        SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+        File.copy(path, "#{path}.copy")
+        File.copy("#{path}-wal", "#{path}.copy-wal")
+        connection.close
+        database = Grant::SQLiteEngine::Database.open("#{path}.copy")
+        database.rows("t").map(&.values.first).should eq([1_i64, 2_i64])
+        database.close
+      end
+    end
+
+    context "at the boundary: a database without a log" do
+      it "reads the file alone" do
+        with_journal_database do |path|
+          database = Grant::SQLiteEngine::Database.open(path)
+          database.rows("t").map(&.values.first).should eq([1_i64])
+          database.close
+        end
+      end
+    end
+
+    context "just past the boundary: no database" do
+      it "raises, and makes no file" do
+        SharedOpen.with_folder do |folder|
+          path = File.join(folder, "none.db")
+          expect_raises(File::NotFoundError) { Grant::SQLiteEngine::Database.open(path) }
+          File.exists?(path).should be_false
+        end
       end
     end
   end

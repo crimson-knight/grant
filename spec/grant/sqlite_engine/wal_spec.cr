@@ -205,6 +205,39 @@ describe "Grant::SQLiteEngine WAL mode" do
       database.close
       SQLiteFileCheck.expect_sound(path, {1, 2})
     end
+
+    context "at the boundary: a transaction that has only read" do
+      it "copies every frame and reads on" do
+        path = wal_database("ckpt_in_read")
+        database = open_wal(path, wal_autocheckpoint: 0)
+        database.create_table("CREATE TABLE t(a)")
+        database.create_index("CREATE INDEX i ON t(a)")
+        database.insert("t", nil, values(1_i64))
+        database.pager.with_read_lock do
+          result = database.checkpoint
+          result.busy.should be_false
+          result.checkpointed_frames.should eq(result.log_frames)
+          database.rows("t").size.should eq(1)
+        end
+        database.close
+        SQLiteFileCheck.expect_sound(path, {1})
+      end
+    end
+
+    context "just past the boundary: a transaction that has written" do
+      it "is refused, and the transaction still commits" do
+        path = wal_database("ckpt_in_write")
+        database = open_wal(path, wal_autocheckpoint: 0)
+        database.create_table("CREATE TABLE t(a)")
+        database.create_index("CREATE INDEX i ON t(a)")
+        database.transaction do
+          database.insert("t", nil, values(1_i64))
+          expect_raises(Engine::Error, "database table is locked") { database.checkpoint }
+        end
+        database.close
+        SQLiteFileCheck.expect_sound(path, {1})
+      end
+    end
   end
 
   describe "locks shared with C" do

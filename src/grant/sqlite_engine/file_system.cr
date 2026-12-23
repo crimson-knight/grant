@@ -96,9 +96,9 @@ module Grant::SQLiteEngine
     abstract def exists?(path : String) : Bool
     abstract def delete(path : String) : Nil
 
-    protected def self.holds_something?(path : String) : Bool
-      info = File.info?(path)
-      !info.nil? && (!info.file? || info.size > 0)
+    def self.holds_something?(path : String) : Bool
+      found = File.info?(path)
+      !found.nil? && (!found.file? || found.size > 0)
     end
 
     # Opens (creating) the wal-index file *path* for one connection. File
@@ -121,7 +121,9 @@ module Grant::SQLiteEngine
       {% end %}
     end
 
-    # As many links as C follows (SQLITE_MAX_SYMLINK).
+    # Steps on the way to a database not made yet, each past one link. The
+    # system refuses a longer chain or a circle itself (ELOOP, 32 links on
+    # macOS and 40 on Linux), as it does for the open of any file.
     LINK_LIMIT = 200_u8
 
     # unixFullPathname: the absolute path with every link followed, so that a
@@ -159,7 +161,7 @@ module Grant::SQLiteEngine
     private def refuse_files_left_beside(path : String, full : String) : Nil
       return if path == full || !File.symlink?(path)
       {WriteAheadLog.path_for(path), RollbackJournal.path_for(path)}.each do |left|
-        next unless (info = File.info?(left)) && info.size > 0
+        next unless FileSystem.holds_something?(left)
         suffix = left[path.size..]
         next if File.exists?("#{full}#{suffix}") && File.same?(left, "#{full}#{suffix}")
         raise Error.new("unable to open database file: #{path} is a link to #{full}, and #{left} beside the link " \
