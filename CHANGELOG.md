@@ -13,12 +13,16 @@ around each.
 Minimum Crystal: 1.19.0
 
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
-  again before it deletes it, as C SQLite does. Previously a table rebuilt by
-  hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
-  could commit with its references set to NULL, or with a row without its parent
-  that was open before the rebuild; C refuses both. And `DROP TABLE` could fail
-  with a false `database disk image is malformed` when the key has
-  `ON DELETE CASCADE`; the file was sound.
+  again before it deletes it, as C SQLite does. Previously, when such a table was
+  rebuilt by hand in a transaction with `foreign_keys` ON (new table, copy,
+  `DROP`, rename), a reference that the `DROP` had set to NULL could hide another
+  row that still waited for its parent, and COMMIT succeeded. Now COMMIT is
+  refused while a row waits, as in C. The `DROP` itself still sets references to
+  NULL or deletes rows, copied ones too, and COMMIT succeeds when no row waits:
+  turn the keys off before `BEGIN`. And `DROP TABLE` could fail with a false
+  `database disk image is malformed` when the key has `ON DELETE CASCADE`; the
+  file was sound. Now it runs, and with the keys on it deletes the copied rows of
+  such a rebuild too, as in C.
 - #353, #465, #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of
   the rows its foreign key actions delete or update in other tables, as C SQLite
   does. It fired none. So a child table's trigger that raises, or that names a
@@ -35,16 +39,17 @@ Minimum Crystal: 1.19.0
   does, and each repaired row hid a new one. Now it remembers the rows
   themselves and looks up their parents when the statement or the transaction
   ends. The same goes for a DELETE that fails halfway through its `ON DELETE
-  CASCADE` inside a transaction (#490, still open): after the error it still
-  keeps what it had done, as in C, but COMMIT is now refused while that leaves a
-  row without its parent.
+  CASCADE` with a runtime error in a trigger, inside a transaction (#490, still
+  open): it can keep what it had done, as in C, but COMMIT is now refused while
+  that leaves a row without its parent. Roll back after such an error.
   - **What can change for your app:** a COMMIT that only repaired old rows now
     succeeds, where 0.32.2 refused it. A DELETE or UPDATE of a parent finds its
     children by the same rule as an INSERT finds the parent. If the two columns
-    have different types, or the index of the parent's key has another collation
-    than its column, it can therefore act on other children than C does, also
-    when both columns are TEXT. If only the key's index ignores case, a row can
-    now name its own key in another case. An `ON UPDATE` action compares
+    have different types, it can therefore act on other children than C does. So
+    it can for a child written as `REFERENCES p`, without a column, if the index
+    of p's primary key has another collation than its column, as in
+    `CREATE TABLE p(a TEXT, PRIMARY KEY(a COLLATE NOCASE))`. If only that index
+    ignores case, a row can now name its own key in another case. An `ON UPDATE` action compares
     the old and the new key by the collation of the key's index as well. If only
     the parent's column ignores case, changing the case of a key now runs the
     action, where C stores a row without its parent.
@@ -67,14 +72,23 @@ Minimum Crystal: 1.19.0
     60 MB more, inserted 1,000 at a time, and about 200 MB more as one statement or
     after a SAVEPOINT. Long keys take more. Load parents before their children to
     avoid it.
-  - **Drops and COMMITs that now succeed or count differently:** with the checks put off (`PRAGMA
-    defer_foreign_keys = ON`, or keys that are `INITIALLY DEFERRED`), you can drop a parent table and then its child
-    table in one transaction. After a rebuild by hand, COMMIT succeeds if you write the missing parent key after the
-    RENAME, or if you delete, empty or change the reference that waits. After `PRAGMA defer_foreign_keys = OFF` in
-    the transaction, an old row without a parent no longer refuses the COMMIT. The RELEASE of a SAVEPOINT that
-    opened the transaction follows the same rules as COMMIT. `DROP TABLE` of a table with a deferred key counts its
-    rows in `changes()` while a new row waits for its parent, also if an old one was deleted before, where 0.32.2 and
-    C count 0 (#382, section 9.10).
+  - **While checks are put off** (keys that are `INITIALLY DEFERRED`, or `PRAGMA
+    defer_foreign_keys = ON`), for keys with the default `NO ACTION`:
+    - You can drop a parent table and then its child table in one transaction.
+      0.32.2 failed with `no such table`.
+    - After a rebuild by hand, COMMIT succeeds once no row waits any more: each one
+      was deleted, or its reference was set to NULL or to a parent that exists. C
+      and 0.32.2 refuse that.
+    - After `PRAGMA defer_foreign_keys = OFF` in the transaction, COMMIT succeeds
+      when every new row has its parent, though an old row without one is left.
+      0.32.2 refused it.
+    - The RELEASE of the SAVEPOINT that began a transaction makes the same check as
+      COMMIT.
+  - **Counts:** if a new row waits for its parent and an old row without one was
+    deleted in the same transaction, `DROP TABLE` of a table with a deferred key,
+    to which no table refers, now counts its rows. In the example of #382, section
+    9.10, `changes()` is 2 and `total_changes()` is 7. In 0.32.2 and C they are 0
+    and 5.
 
 ## 0.32.2 (2026-12-22)
 
@@ -279,7 +293,10 @@ They are in this release and planned for a later one.
 - **An index on `"email COLLATE NOCASE"` sorts by case (#455).** For a new index, run your own SQL
   with `execute`: `CREATE UNIQUE INDEX idx_email ON users("email" COLLATE NOCASE)`. Leave an
   existing index as it is. A schema dump and `rename_index` drop the COLLATE of the new one without
-  an error (#457), so run your SQL again after either.
+  an error (#457). Save what `SELECT name, sql FROM sqlite_schema` prints before a `rename_index`, `rename_table` or
+  `rename_column`, and compare it afterward, before the app writes. If an index has changed, drop it and run its saved SQL
+  again, with nothing changed but the new names; keep `UNIQUE` only where it was. In place of a schema dump, use the SQL
+  structure file (`Grant::Schema.format = :sql`).
 - **If another program made your database with UTF-16 text, open it with Grant only through the adapter
   on the C library** (`require "grant/adapter/sqlite"`), or after moving the data into a UTF-8 file
   ([#469](https://github.com/crimson-knight/grant/issues/469)). On Grant's own engine, in 0.32.1 and
@@ -313,6 +330,10 @@ They are in this release and planned for a later one.
   for `change_column` or `remove_column`, it turns the keys off for you. A Grant migration also does it
   for your SQL and for `drop_table`, unless it runs without a transaction (`disable_ddl_transaction!` or
   `-- +micrate NoTransaction`): there, write the two PRAGMA lines yourself.
+  **Always safe:** stop every program, keep the old file, and rebuild on a copy. Before you put the copy in place, compare
+  its rows and its `SELECT name, sql FROM sqlite_schema` with the old file, and read what `PRAGMA foreign_key_check`
+  prints: each line is a row without its parent, and the PRAGMA gives no error for it. In a Grant migration, code has to
+  read those lines at the end of `up` and `raise` if there are any.
 - **On SQLite, `change_column`, `remove_column`, `change_column_default`, `add_foreign_key` and other
   changes for which Grant rebuilds the table leave the table's triggers out, without an error (#500).**
   0.32.1 does the same, on both SQLite engines. If the table has triggers, list them before the change
@@ -324,7 +345,11 @@ They are in this release and planned for a later one.
   file's tables or indexes, a statement you have run before can write to another table, delete its rows,
   or damage an index. The main database file is not affected. So open such a file in a connection of its
   own instead of attaching it. If you must attach it, put every read and write of it in a transaction
-  that starts with `BEGIN IMMEDIATE`; a plain `BEGIN` is not enough. Do not rely on `DETACH` and a new
+  that starts with `BEGIN IMMEDIATE`; a plain `BEGIN` is not enough. If the end of a transaction that changed several
+  files is refused (COMMIT, END, or RELEASE of the savepoint that began it), repeat neither the end nor the transaction: the
+  main file can already be stored and the others not (#513). A second COMMIT can answer with success while the other
+  changes are lost, and a second run changes the main file twice. Run ROLLBACK, compare every file you changed on new
+  connections, and correct them by hand. Do not rely on `DETACH` and a new
   `ATTACH`: a SELECT you have run before can then fail with `Bad file descriptor` (#505).
 
 ### Differences from C SQLite
