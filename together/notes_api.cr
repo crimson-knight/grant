@@ -183,10 +183,10 @@ puts "   #500 search: #{rows(a, triggers)} with COLLATE NOCASE: #{rows(a, "SELEC
 a = fresh("chk", "CREATE TABLE t(id INTEGER PRIMARY KEY, channel TEXT)", "CREATE INDEX i ON t(channel)", "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END")
 Grant::Schema::AdapterStatements.new(a).add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"
 puts "   #475 after add_check_constraint: #{rows(a, "SELECT type, name FROM sqlite_schema")}"
-a = fresh("vw", "CREATE TABLE status(id INTEGER PRIMARY KEY, status TEXT)", "CREATE VIEW v AS SELECT status FROM status", "CREATE TRIGGER vg INSTEAD OF INSERT ON v BEGIN INSERT INTO status(status) VALUES (new.status); END")
+a = fresh("vw", "CREATE TABLE status(id INTEGER PRIMARY KEY, status TEXT)", "CREATE VIEW v AS SELECT status FROM status", "CREATE TRIGGER vg INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.status); END", "CREATE TABLE log(x)")
 s = Grant::Schema::AdapterStatements.new(a)
 try("#448 rename_column") { s.rename_column(:status, :status, :state) }
 puts "      #{rows(a, SCHEMA)}"
-try("#448 view and trigger again") { s.execute("DROP VIEW v"); puts "      left #{rows(a, "SELECT name FROM sqlite_schema")}"; s.execute("CREATE VIEW v AS SELECT state AS status FROM status"); s.execute("CREATE TRIGGER vg INSTEAD OF INSERT ON v BEGIN INSERT INTO status(state) VALUES (new.status); END") }
+try("#448 view and trigger again") { s.execute("DROP VIEW v"); puts "      left #{rows(a, "SELECT name FROM sqlite_schema")}"; s.execute("CREATE VIEW v AS SELECT state AS status FROM status"); s.execute("CREATE TRIGGER vg INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.status); END") }
 try("#448 use them") { a.open(&.exec("INSERT INTO v(status) VALUES ('new')")) }
-puts "      #{rows(a, "SELECT * FROM v")}"
+puts "      log #{rows(a, "SELECT * FROM log")} view #{rows(a, "SELECT * FROM v")}"

@@ -85,14 +85,14 @@ These can change what a working app does:
 
 ### Known bugs, with a way around each
 
-They are in this release and planned for a later one. Most are in 0.32.2 too, whose page names them.
+All of them are in 0.32.2 too, and planned for a later release.
 
 **The safe way to change a table or an index.** Use it to rebuild or rename anything, to drop a column and to repair an index,
-by hand or with a migration tool. It works for the main file and for a file that your app attaches.
+by hand or with a migration tool, in the main file or in one that your app attaches.
 
 1. Stop every program that uses the file, and copy it as in step 1 of "What to do".
-2. Open the copy by itself, not attached, on a new connection without TEMP tables. The SQL in the entries below looks only at
-   the main file.
+2. Open the copy by itself, not attached, on a new connection without TEMP tables; point a migration tool's
+   database URL at it. The SQL in the entries below looks only at the main file.
 3. Turn the foreign keys off with `PRAGMA foreign_keys = OFF` before `BEGIN`; after it, the PRAGMA does nothing. A
    `Grant::Schema` migration and the SQL files it runs do this for you, except without a transaction
    (`disable_ddl_transaction!`, `-- +micrate NoTransaction`). For `bin/micrate`, leave `foreign_keys` out of its
@@ -109,8 +109,8 @@ unchanged.** Otherwise put the copy in place as in step 5 there.
   an error (#550).** `dump` copies one open database over another: `backup.dump(app)`. This is in 0.27.0 through this
   release, on Grant's own engine; the adapter on the C library is not affected. Restore in these steps:
 
-  1. End every transaction and close every connection to the file, in every process; for a pool, close the whole `DB`. A connection that has the
-     file attached must `DETACH` it first, because closing alone can leave it open (#361).
+  1. End every transaction and close every connection to the file, in every process; for a pool, close the whole `DB`.
+     A connection that has the file attached must `DETACH` it first, because closing alone can leave it open (#361).
   2. Restore through one new connection.
   3. Close that connection.
   4. Compare the rows with the backup, and only then let programs open the file. If a step fails, start again at 1.
@@ -135,12 +135,12 @@ unchanged.** Otherwise put the copy in place as in step 5 there.
   statement in a transaction, run ROLLBACK and start again. **If the end is refused, or a statement outside a transaction,
   and it changes several files, do not repeat it: see the next entry.**
 - **The end of a transaction over several files can store only some of them (#513).** If another program is reading an attached
-  file, or a file cannot be written, the main file can be stored and the others not. The end is COMMIT, END, or RELEASE of the savepoint that began the transaction; a single
-  statement that changes several files through a TEMP trigger counts too. **After an error there, repeat nothing:** a second
-  COMMIT can answer with success while the other files' changes are lost, and a second run changes the main file twice.
-  Run ROLLBACK; the answer `cannot rollback - no transaction is active` is harmless. Then compare every file you changed on
-  new connections, and correct them by hand. Better, keep changes that
-  belong together in one file.
+  file, or a file cannot be written, the main file can be stored and the others not.
+  The end is COMMIT, END, or RELEASE of the savepoint that began the transaction; a single statement that changes several
+  files through a TEMP trigger counts too. **After an error there, repeat nothing:** a second COMMIT can answer with
+  success while the other files' changes are lost, and a second run changes the main file twice. Run ROLLBACK; the answer
+  `cannot rollback - no transaction is active` is harmless. Then compare every file you changed on new connections, and
+  correct them by hand. Better, keep changes that belong together in one file.
 - **If another program made your database with UTF-16 text, open it with Grant only through the adapter on the C
   library** (`require "grant/adapter/sqlite"`), or after moving the data into a UTF-8 file (#469, #521). On Grant's own
   engine, searches, joins, `EXISTS`, sorting and writes that look rows up by text can miss rows or pick the wrong ones,
@@ -171,12 +171,12 @@ unchanged.** Otherwise put the copy in place as in step 5 there.
   on the main file with `malformed database schema (w) - view w cannot reference objects in database aux`. A trigger
   with a subquery on `aux.far` in its `WHEN` does the same. C refuses to create both; Grant accepts them and goes on using the file.
   No row is damaged. To repair the file, drop the view or the trigger with Grant: `DROP VIEW main.w`, `DROP TRIGGER main.g`. C
-  then reads the file again. Run the view's SELECT yourself instead. This is in 0.32.2 too.
+  then reads the file again. Run the view's SELECT yourself instead.
 - **PRAGMAs with the name of an attached file can answer for another file (#263, #357).** If two files have a table of the
-  same name, Grant looks at TEMP tables first, then at the main file, then at the attached ones. This is in 0.32.2 too.
+  same name, Grant looks at TEMP tables first, then at the main file, then at the attached ones.
 
   - `PRAGMA aux.table_info(orders)`, `table_xinfo`, `index_list`, `index_info`, `index_xinfo` and `foreign_key_list` do
-    this, and so do the functions, such as `pragma_table_info('orders', 'aux')`. No file is changed.
+    this, and so do the functions, such as `pragma_table_info('orders', 'aux')`.
   - `pragma_foreign_key_check('orders', 'aux')` can answer with no rows while `aux` has rows without a parent. The
     statement `PRAGMA aux.foreign_key_check(orders)` checks the file you name.
   - `PRAGMA aux.user_version`, `application_id` and `journal_mode` read and **change the main file**, without an error:
@@ -186,8 +186,7 @@ unchanged.** Otherwise put the copy in place as in step 5 there.
   Ask and set these on a new connection without TEMP tables that has the file open as its main file, and attach it
   after that.
 - **`PRAGMA table_info` gives no rows for a view (#547).** `table_xinfo` and the functions `pragma_table_info('v')` and
-  `pragma_table_xinfo('v')` do the same, without an error, so a tool or a generator can take a view for one without
-  columns. Tables are not affected. This is in 0.32.2 too; a fix is planned for 0.32.4. To get the column names, but
+  `pragma_table_xinfo('v')` do the same, without an error. To get the column names, but
   not their types, run a query that returns no row:
   `db.query("SELECT * FROM v LIMIT 0") { |result| result.column_names }`. For a view in an attached file, open that
   file in a connection of its own. TEMP views cannot be read this way.
@@ -208,7 +207,7 @@ unchanged.** Otherwise put the copy in place as in step 5 there.
   - text in double quotes that equals the **new** name: `WHERE kind <> "mail"` then means the new column, and a UNIQUE
     index covers other rows. This one is on both SQLite adapters, the others on Grant's own engine.
 
-  After that, writes to the table can fail, or C cannot open the file. This is in 0.32.2 too. Before a
+  After that, writes to the table can fail, or C cannot open the file. Before a
   rename, look for both names, here `email` and `mail`:
 
   ```sql
@@ -280,36 +279,34 @@ unchanged.** Otherwise put the copy in place as in step 5 there.
   alone is consistent with itself. In a file that both write or read, C's `PRAGMA integrity_check` reports
   missing rows, a query in C through the index misses rows, and a DELETE by Grant can stop with "database
   disk image is malformed". The same goes for an indexed VIRTUAL column with such an expression, and a
-  partial index with one in its WHERE can hold other rows. This is in 0.32.2 too. Put `json(...)` around
+  partial index with one in its WHERE can hold other rows. Put `json(...)` around
   the part that passes the JSON on, here `json_array(json(nullif(json(doc), 'x')))`, in the index and in
   your queries. The value must be valid JSON.
 - **`PRAGMA wal_checkpoint` while a SELECT of the same connection is still open (#540).** If your app runs a
   checkpoint itself, outside a transaction, before it has read a query to its end, and another connection
   has written in between, the rest of that query can come from the newer state. The result then mixes old
   and new rows, without an error. C SQLite refuses the checkpoint. No change is lost and the file stays
-  sound. This is in 0.32.2 too; a fix is planned for 0.32.4. Run a checkpoint only when no query of that
+  sound. Run a checkpoint only when no query of that
   connection is open, for example after the block of `DB#query`. The automatic checkpoint waits for open
   queries by itself.
 - **Views and attached files (#542, #356).** A view stored in an attached file cannot be read; the error is `no such
-  table`. And `CREATE VIEW aux.v` stores the view in the main file, without an error. This is in 0.32.2 too. Create
+  table`. And `CREATE VIEW aux.v` stores the view in the main file, without an error. Create
   and read such a view on a connection that has that file open as its main file. To find a misplaced one, run
   `SELECT name, sql FROM main.sqlite_schema WHERE type = 'view'`.
 - **Two tables of the same name: a trigger in an attached file can use the wrong one (#401).** When the main file
   has a table with the name of one that the trigger reads, the trigger reads the main file's rows, without an
-  error. In our test a trigger that deletes removed the wrong rows. This is in 0.32.2 too; a fix is planned for
-  0.32.4. Keep such names different, or write to that table on a connection that has the file open as its
+  error. Keep such names different, or write to that table on a connection that has the file open as its
   main file. The same happens in a single file: a view or a trigger reads a TEMP table that has the name of a
   real one, so it can show or change the wrong rows. Give TEMP tables names of their own.
 - **`IN` over several SELECTs joined by `UNION`, `UNION ALL`, `EXCEPT` or `INTERSECT` can give the wrong answer
   (#544).** This happens when the first and the last of those SELECTs return text with different collations, for
   example one `NOCASE` column and one plain column, and either the value before `IN` is not a
   column, or a SELECT names its collation with `COLLATE`. Grant compares
-  with the collation of the first one, C with that of the last. This is in 0.32.2 too; a fix is planned for
-  0.32.4. Name the collation before `IN`:
+  with the collation of the first one, C with that of the last. Name the collation before `IN`:
   `? COLLATE NOCASE IN (SELECT word FROM words UNION ALL SELECT folded FROM words)`.
 - **Right after another program changed the tables or indexes of an attached file (#545),** `CREATE TEMP TRIGGER`
   and `REINDEX` can give another answer than C SQLite, and `PRAGMA optimize` can analyze a table that C leaves
-  alone. No data is lost and no rows are wrong. This is in 0.32.2 too. Run them on a new
+  alone. No rows are wrong. Run them on a new
   connection, once the other program is done.
 
 ### Differences from C SQLite
