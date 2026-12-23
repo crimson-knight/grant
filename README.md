@@ -1,5 +1,5 @@
 > [!WARNING]
-> A SQLite file can be damaged, and saved rows lost, when two programs share it through Grant's own SQLite engine (0.27.0 to 0.32.2). What to do today: https://github.com/crimson-knight/grant/issues/571
+> With Grant's own SQLite engine (0.27.0 to 0.32.2), a database file can be damaged, and saved rows lost, when a second program uses the same file or when your app is built with `-Dpreview_mt`. This is your app if it has `require "grant/adapter/sqlite/grant_engine"`. What to do today: https://github.com/crimson-knight/grant/issues/571
 
 <a href="#install">
 <picture>
