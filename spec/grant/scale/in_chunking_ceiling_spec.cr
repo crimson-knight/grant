@@ -2,10 +2,11 @@ require "../../spec_helper"
 
 # Every caller that runs an oversized IN list through the shared chunking
 # path, at the adapter's bind ceiling (`bulk_bind_limit`) and one value past
-# it (#212). A text key list, or an integer list under GROUP BY, is combined
-# into one statement, so one value past the ceiling raises `ArgumentError`
-# before any statement runs. A DELETE runs one statement per partition, so it
-# keeps working past the ceiling.
+# it (#212). A text key list, or an integer list under GROUP BY or ordered by a
+# time, stays in one statement. SQLite and MySQL bind each value, so one value
+# past the ceiling raises `ArgumentError` before any statement runs. PostgreSQL
+# gets the list as one array and answers at any length (#552). A DELETE runs one
+# statement per partition, so it keeps working past the ceiling.
 class InChunkCeilingParent < Grant::Base
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
   table in_chunk_ceiling_parents
@@ -13,6 +14,7 @@ class InChunkCeilingParent < Grant::Base
   column code : String
   column score : Int64?
   column label : String?
+  column seen_at : Time?
   has_many :in_chunk_ceiling_items, class_name: InChunkCeilingItem, foreign_key: :parent_code, primary_key: :code
 end
 
@@ -29,6 +31,34 @@ private CEILING_ERROR = "This chunked IN statement needs one database statement 
 # The bind ceiling of the adapter the specs run on.
 private def bind_ceiling : Int32
   InChunkCeilingParent.adapter.bulk_bind_limit
+end
+
+private def on_postgresql? : Bool
+  InChunkCeilingParent.where(id: 1_i64).db_type.pg?
+end
+
+# What the query comes to: its answer, or the words it is refused with.
+private def answer_or_refusal(& : -> T) : T | String forall T
+  yield
+rescue refusal : ArgumentError
+  refusal.message.to_s
+end
+
+# What a query one value past the ceiling has to come to: *answer* on
+# PostgreSQL, from one array bind, and the refusal elsewhere.
+private def past_the_ceiling(answer : T) : T | String forall T
+  on_postgresql? ? answer : CEILING_ERROR
+end
+
+# Seeds the ids 1, 2 and *count*, where 1 was seen last and the other two at the
+# same moment, and returns the query for *count* integer keys in the order of
+# time.
+private def seen_in_order(count : Int32) : Grant::Query::Builder(InChunkCeilingParent)
+  moment = Time.utc(2026, 12, 22, 19, 30, 0)
+  {1_i64 => moment + 1.hour, 2_i64 => moment, count.to_i64 => moment}.each do |id, seen_at|
+    InChunkCeilingParent.create!(id: id, code: "k#{id}", seen_at: seen_at)
+  end
+  InChunkCeilingParent.where(id: integer_keys(count)).order(seen_at: :asc).order(id: :asc)
 end
 
 # *count* distinct text keys; the first three name the seeded rows.
@@ -76,12 +106,46 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary of the bind ceiling, by one text key" do
-      it "raises ArgumentError before reading" do
+      it "reads every matching row on PostgreSQL and raises ArgumentError before reading elsewhere" do
         seed_parents(3)
-        expect_raises(ArgumentError, CEILING_ERROR) do
-          InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).to_a
+        query = InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).order(:id)
+        answer_or_refusal { query.map(&.code) }.should eq(past_the_ceiling(["k0", "k1", "k2"]))
+      end
+    end
+
+    context "at the boundary of integer keys in the order of time: the chunk size, one more, and the ceiling" do
+      it "keeps the order of time, and the order of ids where two times are equal" do
+        {Grant.settings.in_clause_limit, Grant.settings.in_clause_limit + 1, bind_ceiling}.each do |count|
+          InChunkCeilingParent.clear
+          query = seen_in_order(count)
+          query.map(&.id).should eq([2_i64, count.to_i64, 1_i64])
+          query.offset(1).limit(1).map(&.id).should eq([count.to_i64])
+          query.pluck(:id).should eq([[2_i64], [count.to_i64], [1_i64]])
         end
       end
+    end
+
+    context "just past the boundary of integer keys in the order of time, by one key" do
+      it "keeps the order and the page on PostgreSQL and raises ArgumentError elsewhere" do
+        last = bind_ceiling.to_i64 + 1
+        query = seen_in_order(bind_ceiling + 1)
+        answer_or_refusal { query.map(&.id) }.should eq(past_the_ceiling([2_i64, last, 1_i64]))
+        answer_or_refusal { query.offset(1).limit(1).map(&.id) }.should eq(past_the_ceiling([last]))
+        answer_or_refusal { query.distinct.count }.should eq(past_the_ceiling(3_i64))
+      end
+    end
+
+    it "matches texts that mean something inside an array literal" do
+      codes = ["a,b", "{x}", "say \"hi\"", "back\\slash", "", "NULL", " padded ", "é ✓", "it's"]
+      codes.each_with_index { |code, position| InChunkCeilingParent.create!(id: position.to_i64 + 1, code: code) }
+      InChunkCeilingParent.create!(id: 99_i64, code: "somebody else's")
+      InChunkCeilingParent.where(code: codes).in_chunks(of: 1_u32).order(:id).map(&.code).should eq(codes)
+    end
+
+    it "refuses a list of times past the ceiling on every database, because an array would cut them to seconds" do
+      moment = Time.utc(2026, 12, 22)
+      times = Array(Time).new(bind_ceiling + 1) { |position| moment + position.microseconds }
+      expect_raises(ArgumentError, CEILING_ERROR) { InChunkCeilingParent.where(seen_at: times).to_a }
     end
   end
 
@@ -99,11 +163,10 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary of the bind ceiling, by one text key" do
-      it "raises ArgumentError" do
+      it "sums on PostgreSQL and raises ArgumentError elsewhere" do
         seed_parents(3)
-        expect_raises(ArgumentError, CEILING_ERROR) do
-          InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).sum(:score)
-        end
+        query = InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1))
+        answer_or_refusal { query.sum(:score) }.should eq(past_the_ceiling(60_i64))
       end
     end
   end
@@ -122,11 +185,10 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary of the bind ceiling, by one text key" do
-      it "raises ArgumentError" do
+      it "averages on PostgreSQL and raises ArgumentError elsewhere" do
         seed_parents(3)
-        expect_raises(ArgumentError, CEILING_ERROR) do
-          InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).avg(:score)
-        end
+        query = InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1))
+        answer_or_refusal { query.avg(:score) }.should eq(past_the_ceiling(20.0))
       end
     end
   end
@@ -145,11 +207,10 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary of the bind ceiling, grouped, by one integer key" do
-      it "raises ArgumentError" do
+      it "counts each group on PostgreSQL and raises ArgumentError elsewhere" do
         seed_parents(3)
-        expect_raises(ArgumentError, CEILING_ERROR) do
-          InChunkCeilingParent.where(id: integer_keys(bind_ceiling + 1)).group(:label).count
-        end
+        query = InChunkCeilingParent.where(id: integer_keys(bind_ceiling + 1)).group(:label)
+        answer_or_refusal { query.count }.should eq(past_the_ceiling({"even" => 1_i64, "odd" => 2_i64}))
       end
     end
   end
@@ -170,12 +231,11 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary of the bind ceiling: a text key list at it, and the SET value" do
-      it "raises ArgumentError and changes no row" do
+      it "updates every matching row on PostgreSQL; elsewhere it raises ArgumentError and changes no row" do
         seed_parents(3)
-        expect_raises(ArgumentError, CEILING_ERROR) do
-          InChunkCeilingParent.where(code: text_keys(bind_ceiling)).update_all(score: 7_i64)
-        end
-        InChunkCeilingParent.order(:id).map(&.score).should eq([10_i64, 20_i64, 30_i64])
+        query = InChunkCeilingParent.where(code: text_keys(bind_ceiling))
+        answer_or_refusal { query.update_all(score: 7_i64) }.should eq(past_the_ceiling(3_i64))
+        InChunkCeilingParent.order(:id).map(&.score).should eq(on_postgresql? ? [7_i64, 7_i64, 7_i64] : [10_i64, 20_i64, 30_i64])
       end
     end
   end
@@ -261,11 +321,12 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary of the bind ceiling, by one parent" do
-      it "raises ArgumentError while preloading" do
+      it "preloads on PostgreSQL and raises ArgumentError elsewhere" do
         seed_parents(bind_ceiling + 1)
-        expect_raises(ArgumentError, CEILING_ERROR) do
-          InChunkCeilingParent.order(:id).includes(:in_chunk_ceiling_items).to_a
-        end
+        InChunkCeilingItem.create!(id: 1_i64, parent_code: "k#{bind_ceiling}", title: "last")
+        query = InChunkCeilingParent.order(:id).includes(:in_chunk_ceiling_items)
+        titles = answer_or_refusal { query.to_a.last.in_chunk_ceiling_items.map(&.title) }
+        titles.should eq(past_the_ceiling(["last"] of String?))
       end
     end
   end

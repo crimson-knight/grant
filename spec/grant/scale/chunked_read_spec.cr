@@ -432,12 +432,20 @@ describe Grant::Query::Builder do
   end
 
   describe "database comparison and grouping" do
-    it "accepts the adapter bind ceiling and rejects one extra surrounding predicate" do
+    it "accepts the adapter bind ceiling and, with a bind for each key, rejects one extra surrounding predicate" do
       limit = ChunkedReadItem.adapter.bulk_bind_limit
       keys = Array(Int64).new(limit, &.to_i64)
       probe = ChunkProbe.new(ordered_items.db_type)
       probe.where!(id: keys)
       query = probe.in_chunks(of: 1000)
+      if ordered_items.db_type.pg?
+        # One array holds all the keys, so neither one more key nor another
+        # predicate comes near the ceiling.
+        query.partition_binds.should eq([keys])
+        query.where!(:score, :gt, 0_i64)
+        query.partition_binds.should eq([keys, 0_i64])
+        next
+      end
       query.partition_binds.should eq(keys)
       query.where!(:score, :gt, 0_i64)
       expect_raises(ArgumentError, /exceeds the adapter limit/) { query.partition_binds }
@@ -453,7 +461,8 @@ describe Grant::Query::Builder do
       probe.where!(id: [5_i64, 1_i64, 4_i64, 2_i64, 3_i64])
       probe.where!(:score, :lt, 60_i64)
       query = probe.in_chunks(of: 1)
-      query.partition_binds.should eq([0_i64, 5_i64, 1_i64, 4_i64, 2_i64, 3_i64, 60_i64])
+      one_array = [0_i64, [5_i64, 1_i64, 4_i64, 2_i64, 3_i64], 60_i64]
+      query.partition_binds.should eq(ordered_items.db_type.pg? ? one_array : one_array.flatten)
       query.order(:label).order(:id).ids.should eq(probe.order(:label).order(:id).ids)
     end
 

@@ -83,6 +83,7 @@ describe "Grant::Encryption transparent same-name columns" do
 
     TransparentEncUser.where(email: "ada@example.com").select.map(&.id).should eq([ada.id])
     TransparentEncUser.where(email: ["ada@example.com", "bob@example.com"]).count.should eq(2)
+    TransparentEncUser.where(email: ["ada@example.com", "bob@example.com"]).in_chunks(of: 1_u32).count.should eq(2)
     TransparentEncUser.where(email: "nobody@example.com").count.should eq(0)
     TransparentEncUser.where(email: nil).count.should eq(0)
     TransparentEncUser.find_by_email("ada@example.com").not_nil!.id.should eq(ada.id)

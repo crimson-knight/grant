@@ -9,7 +9,7 @@ class Grant::Query::Assembler::PredicateRenderer
   # Equality-style operators are the only ones that mean anything on
   # ciphertext; a range or LIKE would compare encrypted bytes and silently
   # match the wrong rows.
-  ENCRYPTED_QUERY_OPERATORS = {:eq, :neq, :ltgt, :in, :nin}
+  ENCRYPTED_QUERY_OPERATORS = {:eq, :neq, :ltgt, :in, :nin, :in_one_array}
 
   # True while a grouped condition renders (see `Assembler::Base#where_group_sql`).
   property rendering_where_group : Bool = false
@@ -79,6 +79,9 @@ class Grant::Query::Assembler::PredicateRenderer
               array = value.as(Array)
               if array.empty?
                 sql << (operator == :nin ? "1=1" : "1=0")
+              elsif operator == :in_one_array
+                # Set by `Builder#database_chunk_query` alone, on PostgreSQL.
+                sql << "#{field} = ANY(#{@bind_parameter.call(value)})"
               else
                 placeholders = array.map { |item| @bind_parameter.call(item.as(Grant::Columns::Type)) }
                 sql << "#{field} #{sql_operator(operator)} (#{placeholders.join(",")})"

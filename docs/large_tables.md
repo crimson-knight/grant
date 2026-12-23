@@ -223,18 +223,23 @@ predicates of at most that size. A per-query override takes precedence.
   applies to `ids`, `pluck`, `pluck_as` and `count`. Unordered reads can stop
   as soon as the page fills. Supply an explicit unique final ordering column
   for deterministic pages.
-- **Database-wide operations** combine the partition predicates with
-  parenthesized `OR` in one statement. This keeps adapter value conversion, text collation, grouped
-  projections, computed expressions, overlapping conditions and `DISTINCT`
-  under the database's own rules. The total binds in that statement,
-  including surrounding conditions, must fit the adapter's
-  `bulk_bind_limit`. A larger total raises `ArgumentError` before execution.
-  For larger inputs, load the keys into a table and join it.
-  The callers that combine are: reads, `count`, `sum`, `avg`, `ids` and
-  `pluck` over a text, UUID, timestamp or other non-integer key list (or a
-  query with `OR` branches); any grouped, `HAVING` or `DISTINCT` read,
-  integer keys included; association preloads over such keys; and
-  `update_all` over such keys, whose `SET` values count toward the limit.
+- **Database-wide operations** run one statement over the whole list. This
+  keeps adapter value conversion, text collation, grouped projections, computed
+  expressions, overlapping conditions and `DISTINCT` under the database's own
+  rules. The callers are: reads, `count`, `sum`, `avg`, `ids` and `pluck` over a
+  text, UUID, timestamp or other non-integer key list (or a query with `OR`
+  branches); a read or `pluck` ordered by a column that is not a number, such as
+  `created_at`, integer keys included; any grouped, `HAVING` or `DISTINCT` read,
+  integer keys included; association preloads over such keys; and `update_all`
+  over such keys.
+  - **PostgreSQL** gets a list of integers, texts or UUIDs as one array,
+    `"id" = ANY($1)`. That is one bind, so the list can have any length.
+  - **SQLite and MySQL**, and PostgreSQL for a list of any other type, get the
+    partition predicates combined with parenthesized `OR`. The total binds in
+    that statement, including surrounding conditions and the `SET` values of an
+    `update_all`, must fit the adapter's `bulk_bind_limit` (32,767 on
+    PostgreSQL). A larger total raises `ArgumentError` before execution. For
+    larger inputs, load the keys into a table and join it.
 - **Writes** (`update_all` and `delete_all`) use a single transaction and
   return the sum of the affected rows. `delete_all` always runs one `DELETE`
   per partition, whatever the key type, so it has no bind ceiling: together

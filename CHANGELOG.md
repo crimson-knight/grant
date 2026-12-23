@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
+  in one statement now travels as one array, `"id" = ANY($1)`. Reads ordered by a
+  column that is not a number (`where(id: ids).order(created_at: :desc)`),
+  grouped and `DISTINCT` reads, `count`, `sum`, `avg`, `pluck`, `update_all` and
+  preloads over text or UUID keys work with a list of any length. Since 0.32.0
+  they raised `ArgumentError` above 32,767 values. SQLite and MySQL keep their
+  limits, and so does a list of timestamps, decimals, floats or booleans on
+  PostgreSQL.
+  - **What can change for your app:** a `rescue ArgumentError` around such a query
+    is no longer reached on PostgreSQL.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
