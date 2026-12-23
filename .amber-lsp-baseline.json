@@ -852,7 +852,7 @@
       "library/public-return-type": 25
     },
     "src/grant/query/where_composition.cr": {
-      "library/public-method-has-spec": 21,
+      "library/public-method-has-spec": 19,
       "library/public-return-type": 1,
       "library/unchecked-cast": 4
     },

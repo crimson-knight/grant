@@ -1,4 +1,5 @@
 require "../../spec_helper"
+require "../../support/relation_sql_capture"
 require "../../../src/grant/encryption"
 
 class TransparentEncUser < Grant::Base
@@ -93,6 +94,21 @@ describe "Grant::Encryption transparent same-name columns" do
     sql = TransparentEncUser.where(email: "ada@example.com").to_sql
     sql.should contain("email")
     sql.should_not contain("ada@example.com")
+  end
+
+  it "compares a list that stays in one statement by its ciphertexts, on PostgreSQL as one array" do
+    ada = TransparentEncUser.create!(email: "ada@example.com", legacy_note: "first")
+    TransparentEncUser.create!(email: "eve@example.com", legacy_note: "second")
+
+    {
+      TransparentEncUser.where(email: ["ada@example.com", "bob@example.com"]),
+      TransparentEncUser.where(legacy_note: ["first", "third"]),
+    }.each do |query|
+      statements = capture_sql { query.in_chunks(of: 1_u32).map(&.id).should eq([ada.id]) }
+      statements.size.should eq(1)
+      statements.first.includes?("= ANY($1)").should eq(CURRENT_ADAPTER == "pg")
+      statements.first.should_not contain("ada@example.com")
+    end
   end
 
   it "computes one ciphertext per format per lookup, not per row" do

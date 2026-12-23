@@ -278,12 +278,27 @@ class Grant::Query::Builder(Model)
     field = @where_fields[index]
     return unless field.is_a?(InField)
     values = field[:value]
-    return unless values.is_a?(Grant::Query::OneArray)
+    return unless values.is_a?(Grant::Query::OneArray) && comparable_with_one_array?(field[:field])
     list = values.uniq
+    value : Grant::Columns::Type = list
     copy = chain_copy
-    copy.own_where_fields[index] = {join: field[:join], field: field[:field], operator: :in, value: list.as(Grant::Columns::Type)}
+    copy.own_where_fields[index] = {join: field[:join], field: field[:field], operator: :in, value: value}
     copy.one_array = list
     copy
+  end
+
+  # Whether *field* names a column that PostgreSQL can compare with one array.
+  # An encrypted attribute is stored as text. The model of a joined table answers
+  # for its columns; a joined table without a model answers false.
+  @[TypeOnce]
+  private def comparable_with_one_array?(field : String) : Bool
+    qualifier, _, column = field.rpartition('.')
+    if qualifier.empty? || qualifier == Model.table_name
+      Model.__comparable_with_one_array?(column) || !Grant::Encryption::EncryptedAttributeRegistry.lookup(Model.name, column).nil?
+    else
+      model = Grant::Query::JoinedColumns.model_for(Model.name, qualifier)
+      !model.nil? && model.__comparable_with_one_array?(column)
+    end
   end
 
   # Each predicate is rendered through the ordinary adapter so qualification,

@@ -89,6 +89,37 @@ module Grant::Columns
       {% end %}
     end
 
+    # Whether PostgreSQL can compare the column *name* with a list sent as one
+    # array (`= ANY($1)`), as its declaration tells: the column holds one whole
+    # number, text or UUID, plain or through one of Grant's own converters. An
+    # array column compares whole arrays, and a converter of the application can
+    # store anything, so both answer false.
+    #
+    # :nodoc:
+    # collar: none, Builder#one_array_query alone asks it; comparable_with_one_array_spec.cr reads the answer for a column of every kind
+    def __comparable_with_one_array?(name : String) : Bool
+      {% begin %}
+        case name
+        {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
+          {% ann = column.annotation(Grant::Column) %}
+          {% converter = ann[:converter] %}
+          {% family = converter.is_a?(Generic) ? converter.name.stringify : "" %}
+          {% stored = column.type.union_types.reject { |type| type == Nil }.first %}
+          {% stored = converter.type_vars.last.resolve if ["Grant::Converters::Enum", "Grant::Converters::Uuid"].includes?(family) %}
+          {% known = !converter || ["Grant::Converters::SmallInteger", "Grant::Converters::Enum", "Grant::Converters::Uuid"].includes?(family) %}
+          # PostgreSQL spells the type of an array column `text[]` or `text ARRAY`.
+          {% array = ["[", "ARRAY"].any? { |mark| ann[:column_type].stringify.upcase.includes?(mark) } %}
+          {% if !array && known && (stored <= Int || stored == String || stored == UUID) %}
+            when {{column.name.stringify}}
+              true
+          {% end %}
+        {% end %}
+        else
+          false
+        end
+      {% end %}
+    end
+
     # Maps the columns of *result* to this model's columns once, so hydrating
     # many rows from one result set does not repeat the work per row.
     #

@@ -1,4 +1,5 @@
 require "../../spec_helper"
+require "../../support/relation_sql_capture"
 
 class PgArrayTypeDoc < Grant::Base
   connection {{ env("CURRENT_ADAPTER") || "sqlite" }}
@@ -84,6 +85,25 @@ describe "PostgreSQL array columns" do
         assembler.select.raw_sql.should_not contain("$2")
         assembler.numbered_parameters.size.should eq 1
         PgArrayTypeDoc.where.array_overlaps(:tags, many).select.should be_empty
+      end
+
+      # `= ANY` compares one element with one value, and an array column holds
+      # whole arrays, so a list for it stays a list of literals at any length.
+      it "compares whole arrays with an IN list, also with one that stays in one statement" do
+        reference = PgArrayTypeDoc.create!(title: "five", scores: [2], refs: [UUID.new("00000000-0000-4000-8000-000000000005")])
+        {
+          :tags   => ["{crystal,orm}", "{ruby,rails}", "{crystal}"],
+          :scores => ["{1,2}", "{3}", "{2,1}"],
+          :refs   => ["{00000000-0000-4000-8000-000000000005}", "{00000000-0000-4000-8000-000000000006}"],
+        }.each do |column, literals|
+          query = PgArrayTypeDoc.where(column, :in, literals).order(:title)
+          expected = column == :refs ? [reference.title] : ["one", "two"]
+          query.map(&.title).should eq expected
+          statements = capture_sql { query.in_chunks(of: 1_u32).map(&.title).should eq expected }
+          statements.size.should eq 1
+          statements.first.should contain %("#{column}" IN ($1)) + " OR "
+          statements.first.should_not contain "ANY("
+        end
       end
 
       it "composes with other conditions and leaves the receiver untouched" do
