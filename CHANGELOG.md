@@ -13,7 +13,9 @@
   floats, booleans or `BigDecimal`s, for a list of decimals over a column you name
   with its table (`"items.price"`), and for any list over an array column, over an
   encrypted attribute of a joined table, over a column with a converter of your
-  own, or over a joined table without a model.
+  own, or over a joined table without a model. A sharded model does the same on
+  its PostgreSQL shards, where its `ids` raised a syntax error for a list above
+  `Grant.settings.in_clause_limit`.
   - **What can change for your app:** a `rescue ArgumentError` around such a query
     is no longer reached on PostgreSQL.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row

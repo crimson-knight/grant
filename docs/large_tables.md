@@ -289,7 +289,8 @@ IN list taken as one array for Todo.id: 10000 values in one bind
   Other conditions remain in place, with one bind for each value. `NOT IN` uses a
   single predicate.
 - A sharded model runs `count`, `sum`, `avg`, `min` and `max` this way on each
-  shard. Its reads and `pluck` send a list as it is, with one bind for each value.
+  shard, and `ids`, `pluck_as` and `update_all(name: value)` on the active one.
+  Its reads and `pluck` send a list as it is, with one bind for each value.
 
 ### What to expect / EXPLAIN / index
 

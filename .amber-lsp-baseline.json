@@ -510,9 +510,6 @@
       "library/public-return-type": 1,
       "library/swallowed-rescue": 5
     },
-    "src/grant/convenience_methods.cr": {
-      "library/typed-raise": 1
-    },
     "src/grant/converters.cr": {
       "library/public-method-has-spec": 4
     },

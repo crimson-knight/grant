@@ -233,7 +233,7 @@ class Grant::Query::Builder(Model)
   end
 
   private def chunk_page : ChunkPage
-    ChunkPage.new(chunk_order, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
+    ChunkPage.new(chunk_order, Model.adapter.postgres?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
   end
 
   # The database owns collation, duplicate elimination and grouping. Keep
