@@ -6,8 +6,9 @@
 
 This release repairs a fault that can damage a SQLite file and lose saved rows when two programs share it
 through Grant's own SQLite engine (#571). It also fixes faults in foreign keys on that engine, which could
-store a row without its parent, or change references when a table is dropped, without an error. Apps on the
-C SQLite library, PostgreSQL or MySQL are not affected. 0.32.3 was never published.
+store a row without its parent, or change references when a table is dropped, without an error. Apps on
+PostgreSQL or MySQL, and SQLite files that only programs with the C SQLite library use, are not affected.
+0.32.3 was never published.
 In this text, "C" is the original SQLite library, which is written
 in C. The release notes on GitHub list what to check before the upgrade, and the known bugs with a way
 around each.
