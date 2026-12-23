@@ -1,0 +1,44 @@
+name: evidence 539
+# Temporary, for the review of #539.
+on:
+  push:
+    branches: [evidence/539-time]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        place: [disk, memory]
+    env:
+      CRYSTAL: crystal
+      SPEC_GROUP_INCREMENTAL: "0"
+      SPEC_GROUP_MAX_RSS_GB: "13"
+      CURRENT_ADAPTER: sqlite
+      SQLITE_DATABASE_URL: sqlite3:./grant.db
+      SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
+      GRANT_SQLITE_ENGINE: grant
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+      - run: |
+          export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh "$PWD/ref")
+          if [ ${{ matrix.place }} = memory ]; then export TMPDIR=$(mktemp -d /dev/shm/specs.XXXX); fi
+          P=spec/grant/sqlite_engine/query; df -h "${TMPDIR:-/tmp}" | tail -1
+          for f in attached_schema_change_differential attached_wal_reads_differential commit_failure_differential named_source_differential old_plan_locks_differential open_read_locks_differential used_files_recompile_differential write_locks_differential backup; do
+            crystal build --no-color $P/${f}_spec.cr -o one || exit 1
+            s=$(date +%s); ./one --no-color > out.txt 2>&1; c=$?; echo "TIME ${{ matrix.place }} $f $(( $(date +%s) - s )) s, exit $c, $(grep -E '^[0-9]+ examples' out.txt)"
+          done
+      - run: |
+          export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh "$PWD/ref")
+          if [ ${{ matrix.place }} = memory ]; then export TMPDIR=$(mktemp -d /dev/shm/specs.XXXX); fi
+          scripts/spec-groups.sh --only spec/grant/sqlite_engine/query sqlite
