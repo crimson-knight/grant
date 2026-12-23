@@ -237,15 +237,16 @@ remaining values are sent. A per-query override of the limit takes precedence.
   of two forms:
   - **One array**, `"id" = ANY($1)`: on PostgreSQL, a list of integers, texts or
     UUIDs for a column that holds one such value, as its model declares it. That
-    is an integer, `String`, `UUID` or enum column, an encrypted attribute, or a
-    `Grant::Decimal128` or `Grant::Money` column, whose list Grant has written as
-    exact text. The array is one bind, so the list can have any length.
+    is an integer, `String`, `UUID` or enum column, an encrypted attribute of the
+    model you query, or a `Grant::Decimal128` or `Grant::Money` column, whose list
+    Grant has written as exact text. The array is one bind, so the list can have
+    any length.
   - **One bind for each value**, in the same partitions, combined with
     parenthesized `OR`: every list on SQLite and MySQL. On PostgreSQL, a list of
     times, floats, booleans or `BigDecimal`s; a list of decimals for a column you
-    name with its table (`"items.price"`); and any list for an array column, for a
-    column with a converter of your own, or for a joined table that Grant knows no
-    model of.
+    name with its table (`"items.price"`); and any list for an array column, for an
+    encrypted attribute of a joined table, for a column with a converter of your
+    own, or for a joined table that Grant knows no model of.
 
   The total binds in that statement, including surrounding conditions and the
   `SET` values of an `update_all`, must fit the adapter's `bulk_bind_limit`
@@ -287,6 +288,8 @@ IN list taken as one array for Todo.id: 10000 values in one bind
 - Only the first oversized positive IN list is partitioned or sent as one array.
   Other conditions remain in place, with one bind for each value. `NOT IN` uses a
   single predicate.
+- A sharded model runs `count`, `sum`, `avg`, `min` and `max` this way on each
+  shard. Its reads and `pluck` send a list as it is, with one bind for each value.
 
 ### What to expect / EXPLAIN / index
 

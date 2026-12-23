@@ -10,8 +10,10 @@
   `update_all(name: value)` and preloads over text or UUID keys work with a list
   of any length. Since 0.32.0 they raised `ArgumentError` above 32,767 values.
   SQLite and MySQL keep their limits. So does PostgreSQL for a list of times,
-  floats, booleans or `BigDecimal`s, and for any list over an array column, over a
-  column with a converter of your own, or over a joined table without a model.
+  floats, booleans or `BigDecimal`s, for a list of decimals over a column you name
+  with its table (`"items.price"`), and for any list over an array column, over an
+  encrypted attribute of a joined table, over a column with a converter of your
+  own, or over a joined table without a model.
   - **What can change for your app:** a `rescue ArgumentError` around such a query
     is no longer reached on PostgreSQL.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
