@@ -13,13 +13,15 @@ module Grant::SQLiteEngine
     # connection to this file, in any process, tells by them that its pages and
     # its statements are old, and the source's can be the ones it knows.
     #
-    # The copy is one transaction on this database. Raises `Busy` when
+    # The copy is one transaction on this database. Raises `Error` while this
+    # connection reads or writes it, such as for a statement between two rows
+    # (checkReadTransaction in sqlite3_backup_init), `Busy` when
     # another connection holds a lock it needs or *source* has a write
     # transaction open (sqlite3_backup_step's rule), and `ReadOnlyDatabase` for a
     # WAL-mode database whose page size differs from the source's, as C does.
     def replace_contents_with(source : Pager, *, counts_on : Bool = false) : Nil
       raise Error.new("source and destination must be distinct") if same?(source)
-      raise Error.new("destination database is in use") if @in_write_transaction
+      raise Error.new("destination database is in use") if @in_write_transaction || @read_depth > 0
       raise Busy.new if source.in_write_transaction?
       source.with_read_lock do
         if source.page_count == 0
