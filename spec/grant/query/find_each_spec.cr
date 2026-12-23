@@ -379,11 +379,11 @@ describe "find_each and find_in_batches" do
         end
       end
 
-      it "raises OverflowError one past Int64::MAX" do
+      it "refuses one past Int64::MAX, as offset does" do
         seed_items(1)
         one_past = Int64::MAX.to_u64 + 1_u64
-        expect_raises(OverflowError, /\AArithmetic overflow\z/) { FindEachItem.find_each(offset: one_past) }
-        expect_raises(OverflowError, /\AArithmetic overflow\z/) { FindEachItem.find_in_batches(offset: one_past) }
+        expect_raises(ArgumentError, /\Aoffset must be an integer between 0 and 9223372036854775807\z/) { FindEachItem.find_each(offset: one_past) }
+        expect_raises(ArgumentError, /\Aoffset must be an integer between 0 and 9223372036854775807\z/) { FindEachItem.find_in_batches(offset: one_past) }
       end
 
       it "reads every row, as for 0" do
