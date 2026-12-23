@@ -15,8 +15,11 @@ class OneArrayOwner < Grant::Base
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
   table one_array_owners
   column token : UUID, primary: true, auto: false
+  column number : Int64?
   column label : String?
   has_many :one_array_items, class_name: OneArrayItem, foreign_key: :owner_token, primary_key: :token
+  has_many :items_by_code, -> { order("lower(code)") }, class_name: OneArrayItem, foreign_key: :owner_token, primary_key: :token
+  has_many :numbered_items, class_name: OneArrayItem, foreign_key: :owner_number, primary_key: :number
 end
 
 class OneArrayItem < Grant::Base
@@ -30,6 +33,7 @@ class OneArrayItem < Grant::Base
   column code : String?, limit: 20
   column shelf : OneArrayShelf?, converter: Grant::Converters::Enum(OneArrayShelf, String)
   column seen_at : Time?
+  column owner_number : Int64?
   belongs_to :one_array_owner, class_name: OneArrayOwner, foreign_key: owner_token : UUID?, primary_key: :token, optional: true
 end
 
@@ -93,6 +97,17 @@ private def ids_in_one_statement(query : ItemQuery) : Array(Int64)
     statements.first.should_not contain("$2")
   end
   ids
+end
+
+# Two owners with a UUID and a number each. The first owns the items 1 and 2, the
+# second the items 3 and 4, by both keys.
+private def seed_owners : Nil
+  tokens(2_u32).each_with_index(1) do |token, number|
+    OneArrayOwner.create!(token: token, number: number.to_i64, label: "owner #{number}")
+  end
+  {"a" => 1_i64, "other" => 1_i64, "another" => 2_i64, "B" => 2_i64}.each_with_index(1) do |(code, number), id|
+    OneArrayItem.create!(id: id.to_i64, code: code, owner_token: tokens(2_u32)[number - 1], owner_number: number)
+  end
 end
 
 # Runs the block with an IN limit of one value, so that a preload, which has no
@@ -185,6 +200,39 @@ describe "A long list for a column that holds one value" do
         statements.first.includes?("= ANY($1)").should eq(one_array)
       end
     end
+  end
+
+  describe "a filter on an eager-loaded association" do
+    it "loads the rows in the order of the association's scope, an expression, as for a short list" do
+      seed_owners
+      query = OneArrayOwner.eager_load(:items_by_code).where(number: 2_i64, one_array_items: {id: [3_i64, 4_i64]})
+      query.all.map(&.items_by_code.map(&.code)).should eq([["another", "B"]])
+      with_in_limit_of_one do
+        query.all.map(&.items_by_code.map(&.code)).should eq([["another", "B"]])
+      end
+    end
+
+    {% if env("CURRENT_ADAPTER") == "pg" %}
+      it "splits the owners' keys as it does without the filter: numbers in parts, UUIDs as one array" do
+        seed_owners
+        filter = {code: ["a", "B"]}
+        with_in_limit_of_one do
+          statements = capture_sql do
+            read = OneArrayOwner.eager_load(:numbered_items).where(one_array_items: filter).order(:label).to_a
+            read.map(&.numbered_items.map(&.code)).should eq([["a"], ["B"]])
+          end
+          statements.size.should eq(3)
+          statements.last(2).each(&.should(contain(%("code" = ANY($1) AND "owner_number" IN ($2)))))
+
+          statements = capture_sql do
+            read = OneArrayOwner.eager_load(:one_array_items).where(one_array_items: filter).order(:label).to_a
+            read.map(&.one_array_items.map(&.code)).should eq([["a"], ["B"]])
+          end
+          statements.size.should eq(2)
+          statements.last.should contain(%("code" = ANY($1) AND "owner_token" = ANY($2)))
+        end
+      end
+    {% end %}
   end
 
   describe "a preload by UUID keys" do

@@ -92,7 +92,9 @@ class Grant::Query::Builder(Model)
 
   # The list that PostgreSQL gets as one array, set by `one_array_query` on the
   # copy it returns and nowhere else. The predicate stays an ordinary `:in`, so
-  # every reader of `where_fields` sees the condition the caller wrote.
+  # every reader of `where_fields` sees the condition the caller wrote. A query
+  # that repeats the condition has no such mark, so it gets the statement that
+  # `one_array_statement` writes.
   #
   # :nodoc:
   protected property one_array : Grant::Query::OneArray? = nil
@@ -311,19 +313,40 @@ class Grant::Query::Builder(Model)
     end
   end
 
-  # Each predicate is rendered through the ordinary adapter so qualification,
-  # encryption and placeholder numbering follow the single-query path.
-  private def combined_partitions_query(index : UInt32, maximum : UInt32) : Grant::Query::Builder(Model)
-    # The outer assembler assigns the final placeholder numbers once. Use
-    # ordinary WHERE qualification, since the source may be a CTE or alias.
+  # The condition *field* as the statement it becomes, `"items"."id" = ANY(?)`
+  # with the list as its one value, when it holds the list this query sends as
+  # one array; nil for every other condition.
+  # collar: none, #where_fields_for_table alone calls it; in_one_array_spec.cr covers it through eager_load
+  private def one_array_statement(field : WhereField) : NamedTuple(join: Symbol, stmt: String, values: Array(Grant::Columns::Type))?
+    list = one_array
+    return unless list && field.is_a?(InField)
+    values = field[:value]
+    return unless values.is_a?(Array) && list.same?(values)
     parameters = [] of Grant::Columns::Type
+    renderer = statement_renderer(parameters)
+    renderer.one_array = list
+    {join: field[:join], stmt: renderer.render_where_fields([field] of WhereField), values: parameters}
+  end
+
+  # Renders conditions into a statement of its own: each value goes to
+  # *parameters* and leaves a `?`, so that the outer assembler assigns the final
+  # placeholder numbers once. It uses ordinary WHERE qualification, since the
+  # source may be a CTE or alias.
+  private def statement_renderer(parameters : Array(Grant::Columns::Type)) : Grant::Query::Assembler::PredicateRenderer
     quote = Grant::Query::Assembler::PredicateRenderer::QuoteIdentifier.new { |column| Model.quote(column) }
     bind = Grant::Query::Assembler::PredicateRenderer::BindParameter.new do |value|
       parameters << value
       "?"
     end
     record = Grant::Query::Assembler::PredicateRenderer::RecordField.new { |_| nil }
-    renderer = Grant::Query::Assembler::PredicateRenderer.new(Model.name, Model.table_name, Model.fields, quote, bind, record, @join_clauses)
+    Grant::Query::Assembler::PredicateRenderer.new(Model.name, Model.table_name, Model.fields, quote, bind, record, @join_clauses)
+  end
+
+  # Each predicate is rendered through the ordinary adapter so qualification,
+  # encryption and placeholder numbering follow the single-query path.
+  private def combined_partitions_query(index : UInt32, maximum : UInt32) : Grant::Query::Builder(Model)
+    parameters = [] of Grant::Columns::Type
+    renderer = statement_renderer(parameters)
     parts = [] of String
     each_partition do |chunk|
       parts << renderer.render_where_fields([chunk.where_fields[index]] of WhereField)
