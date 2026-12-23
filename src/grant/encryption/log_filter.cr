@@ -96,6 +96,7 @@ module Grant::Encryption
 
     # Maps each bind position to the column it is compared with or inserted
     # into, for the statement shapes Grant writes.
+    # collar: none, .redact calls it; filter_spec.cr covers it through the SQL log
     private def self.bound_columns(query : String) : Hash(Int32, String)
       bound = {} of Int32 => String
       question_marks = [] of Int32
@@ -103,6 +104,13 @@ module Grant::Encryption
 
       # `column <op> ?` / `column <op> $1`
       Grant::TextMatching.comparison_binds(query).each do |comparison|
+        if index = placeholder_index(comparison.placeholder, question_marks)
+          bound[index] = comparison.column
+        end
+      end
+
+      # `column = ANY($1)`: the whole list is one bind
+      Grant::TextMatching.any_array_binds(query).each do |comparison|
         if index = placeholder_index(comparison.placeholder, question_marks)
           bound[index] = comparison.column
         end
