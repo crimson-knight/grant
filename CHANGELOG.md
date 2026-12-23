@@ -60,12 +60,13 @@ Minimum Crystal: 1.19.0
     same through `INSERT OR REPLACE`, or through an `UPDATE OR REPLACE` of
     another row that takes its place; and to give it another missing reference.
     An UPDATE that writes back the same missing reference is accepted now, where
-    0.32.2 refused it. `PRAGMA foreign_key_check` lists these rows.
+    0.32.2 refused it. `PRAGMA foreign_key_check` lists these rows of the main
+    file.
   - **If you rebuild a table by hand in a transaction with `foreign_keys` on** (new
     table, copy, `DROP`, rename) while its child rows wait for COMMIT, COMMIT can
     now be refused where 0.32.2 accepted it: the RENAME by itself gives the
-    waiting rows no parent. Run `PRAGMA foreign_keys = OFF` before `BEGIN` and
-    turn it on again after COMMIT, as Grant's own rebuilds do.
+    waiting rows no parent. Turn the keys off before `BEGIN`; the release
+    notes describe a safe way.
   - **Memory:** rows that wait for their parent until COMMIT (`DEFERRABLE
     INITIALLY DEFERRED`, or `PRAGMA defer_foreign_keys = ON`) now take memory,
     once for each foreign key. In our Linux test, a million of them took about
@@ -79,9 +80,9 @@ Minimum Crystal: 1.19.0
     - After a rebuild by hand, COMMIT succeeds once no row waits any more: each one
       was deleted, or its reference was set to NULL or to a parent that exists. C
       and 0.32.2 refuse that.
-    - After `PRAGMA defer_foreign_keys = OFF` in the transaction, COMMIT succeeds
-      when every new row has its parent, though an old row without one is left.
-      0.32.2 refused it.
+    - After `PRAGMA defer_foreign_keys = OFF`, COMMIT is refused only for a row that
+      this transaction left without its parent. An older one that it did not
+      change no longer counts; in 0.32.2 it could.
     - The RELEASE of the SAVEPOINT that began a transaction makes the same check as
       COMMIT.
   - **Counts:** if a new row waits for its parent and an old row without one was
@@ -111,7 +112,7 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 3. Check the copy with the `sqlite3` program. Here the folder is `check`:
 
    ```sh
-   sqlite3 check/app.db "PRAGMA integrity_check(1000000); PRAGMA foreign_key_check;"
+   ls -l check/app.db && sqlite3 check/app.db "PRAGMA integrity_check(1000000); PRAGMA foreign_key_check;"
    ```
 
    Keep the number: without it the check stops after 100 lines and can leave out the one that matters.
@@ -237,51 +238,66 @@ These can change what a working app does:
 
 They are in this release and planned for a later one.
 
+**The safe way to change a table or an index.** Use it to rebuild or rename anything, to drop a column and to repair an index,
+by hand or with a migration tool, in the main file or in one that your app attaches.
+
+1. Stop every program that uses the file, and copy it as in step 1 of "What to do".
+2. Open the copy by itself, not attached, on a new connection without TEMP tables; point a migration tool's
+   database URL at it. The SQL in the entries below looks only at the main file.
+3. Turn the foreign keys off with `PRAGMA foreign_keys = OFF` before `BEGIN`; after it, the PRAGMA does nothing. A
+   `Grant::Schema` migration and the SQL files it runs do this for you, except without a transaction
+   (`disable_ddl_transaction!`, `-- +micrate NoTransaction`). For `bin/micrate`, leave `foreign_keys` out of its
+   `DATABASE_URL` (#501).
+4. Make the change, and create again each index and trigger that it removed.
+5. Close the connection and open the copy by itself again. Compare the rows of every table and `SELECT name, sql FROM
+   sqlite_schema` with the original. Run `PRAGMA foreign_key_check`: each line is a row without its parent. It gives no
+   error, so a migration does not stop for it.
+
+**If a step fails, or you find a line or a difference that you did not intend, throw the copy away. The original is
+unchanged.** Otherwise put the copy in place as in step 6 there.
+
 - **Nested JSON from a subquery is stored as quoted text (#447).** Where the value is always JSON,
   wrap it in `json(...)`:
   `json_set(doc, '$.tags', json((SELECT json_group_array(name) FROM tags)))`.
 - **`rename_column` can break a view or change what it reads (#448).** It also renames another table's
   column of the same name, or the table itself: `SELECT status FROM status` becomes
-  `SELECT state FROM state`. After the rename, drop and recreate each view that names the table whose
-  column you renamed.
-- **`rename_column` also renames text in single quotes that equals the old column name, without an
-  error (#450).** In a table with a column `email` and `CHECK(channel IN ('email', 'sms'))`,
-  `rename_column(:t, :email, :mail)` turns the CHECK into `channel IN ("mail", 'sms')`, which refuses
-  `'email'`. The same happens in defaults in parentheses, generated columns, views, and partial and
-  expression indexes. With the name in a default in parentheses, inserts into the table fail after the
-  rename. This is in 0.27.0 through this release. Before a rename, look for the column's name in single
-  quotes, here `email`:
+  `SELECT state FROM state`. Rename in the safe way. Drop each view that has changed, and create it and its triggers again
+  from their old SQL, with only the intended names changed.
+- **`rename_column` can change more than the column, without an error (#450, #474, #519).** In CHECKs, defaults in
+  parentheses, generated columns, views, and partial and expression indexes, it also changes:
+
+  - text in single quotes that equals the old name: with `CHECK(channel IN ('email', 'sms'))`,
+    `rename_column(:t, :email, :mail)` makes it `channel IN ("mail", 'sms')`, which compares with the column `mail`;
+  - a table's name, an operator or a type that equals the old name, such as `status.b` in a table `status` with a
+    column `status`;
+  - text in double quotes that equals the **new** name: `WHERE kind <> "mail"` then means the new column, and a UNIQUE
+    index covers other rows. This one is on both SQLite adapters, the others on Grant's own engine.
+
+  After that, writes to the table can fail, or C cannot open the file. Before a
+  rename, look for both names, here `email` and `mail`:
 
   ```sql
-  SELECT name, sql FROM sqlite_schema WHERE sql LIKE '%''email''%';
+  SELECT name, sql FROM sqlite_schema WHERE sql LIKE '%email%' OR sql LIKE '%"mail"%';
   ```
 
-  If the SQL of the table, or of a view or an index that uses it, shows the name that way, postpone
-  the rename until the next release.
+  If the SQL shows one of them in such a place, postpone the rename until this is fixed.
 - **Dropping a column that another column's CHECK uses**
-  ([#473](https://github.com/crimson-knight/grant/issues/473)). This is in 0.32.1 and this release. With
+  ([#473](https://github.com/crimson-knight/grant/issues/473)). This is in 0.32.1 through this release. With
   `b INT CHECK(b > a)`, Grant's own SQLite engine lets you drop `a`: with
   `ALTER TABLE t DROP COLUMN a`, or with `remove_column` while the table is empty. After that, INSERTs
   into the table and UPDATEs of its rows fail with `no such column: a`, and the `sqlite3` program cannot
-  open the file. The other rows and tables are still there. To get the table working again, add the
-  column back in Grant with `add_column :t, :a, :integer`. The values that were in `a` are gone unless
-  you have a backup. Before you drop a column, look for its name in the CHECKs of the table's other
-  columns.
+  open the file. Before you drop a column, look for its name in the CHECKs of the table's other columns, and postpone
+  the drop if it is there. If it is dropped already, add it back in Grant with `add_column :t, :a, :integer`; its old
+  values are only in a backup.
 - **`remove_column` on SQLite also drops a CHECK or an index that holds the column's name only as text**
   ([#475](https://github.com/crimson-knight/grant/issues/475)). This is on both SQLite adapters, and
   there is no error. In a table with `CONSTRAINT ck CHECK(channel IN ('email', 'sms'))`,
   `remove_column :t, :email` drops that CHECK, and the table then accepts any `channel`. An index such
-  as `ON t(channel) WHERE channel <> 'email'` goes too. A CHECK written on a column itself stays. To
-  notice it, run this before and after the migration, and compare:
-
-  ```sql
-  SELECT name, sql FROM sqlite_schema WHERE tbl_name = 't';
-  ```
-
-  To put the rules back, first find the rows that were stored without the CHECK, and correct them:
-  `SELECT * FROM t WHERE NOT (channel IN ('email', 'sms'));`. Then add the CHECK in a migration with
-  `add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"`, and run the index's old SQL
-  again with `execute`.
+  as `ON t(channel) WHERE channel <> 'email'` goes too. A CHECK written on a column itself stays. The comparison in the
+  safe way shows what is gone. To put the CHECK back, correct the rows that it refuses,
+  `SELECT * FROM t WHERE NOT (channel IN ('email', 'sms'))`, and run
+  `add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"`. That rebuilds the table, so create its triggers
+  again after it. Run the index's old SQL again.
 - **`rename_table` leaves the old name in a constraint, partial index or trigger that names its table
   (#430).** C SQLite then cannot open the file. After `check_constraint("orders.a < orders.b")` or
   `where: "orders.b > 0"`, inserts into the renamed table fail as well. A trigger made with `execute`
@@ -289,14 +305,16 @@ They are in this release and planned for a later one.
   `b > 0`, `ON orders`.
 - **An UPDATE that reads rows it has just changed can store other values than C (#379).** This is a SET
   list with a subquery over the same table, or an `UPDATE OR REPLACE` that moves keys. Run one
-  UPDATE per row, in key order.
+  UPDATE per row, in key order, in one transaction.
 - **An index on `"email COLLATE NOCASE"` sorts by case (#455).** For a new index, run your own SQL
   with `execute`: `CREATE UNIQUE INDEX idx_email ON users("email" COLLATE NOCASE)`. Leave an
-  existing index as it is. A schema dump and `rename_index` drop the COLLATE of the new one without
-  an error (#457). Save what `SELECT name, sql FROM sqlite_schema` prints before a `rename_index`, `rename_table` or
-  `rename_column`, and compare it afterward, before the app writes. If an index has changed, drop it and run its saved SQL
-  again, with nothing changed but the new names; keep `UNIQUE` only where it was. In place of a schema dump, use the SQL
-  structure file (`Grant::Schema.format = :sql`).
+  existing index as it is.
+- **A rename or a schema dump can change an index, without an error (#457, #476, #477).** `rename_index` makes the index again
+  without its COLLATE and DESC, and can lose it if a column's name needs quotes. `rename_table` and `rename_column` do the
+  same to an index that has Grant's default name. A schema dump leaves out the COLLATE of indexes and columns. A UNIQUE
+  index can then accept `Bob@x` beside `BOB@x`. Rename in the safe way. If an index is missing or has changed, run
+  `DROP INDEX IF EXISTS` for it and then its old SQL, with only the intended names changed. In place of a schema dump, use
+  the SQL structure file (`Grant::Schema.format = :sql`).
 - **If another program made your database with UTF-16 text, open it with Grant only through the adapter
   on the C library** (`require "grant/adapter/sqlite"`), or after moving the data into a UTF-8 file
   ([#469](https://github.com/crimson-knight/grant/issues/469)). On Grant's own engine, in 0.32.1 and
@@ -306,7 +324,7 @@ They are in this release and planned for a later one.
   own PRAGMA always answers UTF-8:
 
   ```sh
-  sqlite3 check/app.db "PRAGMA encoding;"
+  ls -l check/app.db && sqlite3 check/app.db "PRAGMA encoding;"
   ```
 
   `UTF-16le` and `UTF-16be` are the affected ones. If you move the data, compare every row: the
@@ -324,32 +342,26 @@ They are in this release and planned for a later one.
   deletes those rows, without an error. The copied rows are included if the table refers to itself. C
   SQLite does the same, but refuses the COMMIT in some of these cases where Grant accepts it (#497).
   0.32.2 refuses the COMMIT of some rebuilds that 0.32.1 accepted, as C does: in some of them 0.32.1 had
-  set references to NULL, in others the rows were right. Run `PRAGMA foreign_keys = OFF` before `BEGIN`,
-  because inside a transaction it does nothing, and turn it on again after `COMMIT`. The DROP also
-  removes the table's indexes and triggers, so create them again. When Grant rebuilds a table itself, as
-  for `change_column` or `remove_column`, it turns the keys off for you. A Grant migration also does it
-  for your SQL and for `drop_table`, unless it runs without a transaction (`disable_ddl_transaction!` or
-  `-- +micrate NoTransaction`): there, write the two PRAGMA lines yourself.
-  **Always safe:** stop every program, keep the old file, and rebuild on a copy. Before you put the copy in place, compare
-  its rows and its `SELECT name, sql FROM sqlite_schema` with the old file, and read what `PRAGMA foreign_key_check`
-  prints: each line is a row without its parent, and the PRAGMA gives no error for it. In a Grant migration, code has to
-  read those lines at the end of `up` and `raise` if there are any.
+  set references to NULL, in others the rows were right. The DROP also
+  removes the table's indexes and triggers. Rebuild in the safe way.
 - **On SQLite, `change_column`, `remove_column`, `change_column_default`, `add_foreign_key` and other
-  changes for which Grant rebuilds the table leave the table's triggers out, without an error (#500).**
-  0.32.1 does the same, on both SQLite engines. If the table has triggers, list them before the change
-  with `SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'posts'`, and create them
-  again after it, for example with `execute` in the same migration.
+  changes for which Grant rebuilds the table lose the table's triggers, without an error (#500).**
+  0.32.1 does the same, on both SQLite engines. Save their SQL first, with `SELECT sql FROM sqlite_schema WHERE type =
+  'trigger' AND tbl_name = 'posts' COLLATE NOCASE`. Make the change in the safe way, and create them again there. Beside a
+  TEMP table of the same name, a new trigger is gone after the connection closes (#466).
 - **An attached database file (`ATTACH`) that another connection changes can give old rows (#498) or
   take a wrong write (#489), without an error.** 0.32.1 does the same. After another connection has
   written to the file, a SELECT on it can return the old rows. After another connection has changed the
   file's tables or indexes, a statement you have run before can write to another table, delete its rows,
   or damage an index. The main database file is not affected. So open such a file in a connection of its
   own instead of attaching it. If you must attach it, put every read and write of it in a transaction
-  that starts with `BEGIN IMMEDIATE`; a plain `BEGIN` is not enough. If the end of a transaction that changed several
-  files is refused (COMMIT, END, or RELEASE of the savepoint that began it), repeat neither the end nor the transaction: the
-  main file can already be stored and the others not (#513). A second COMMIT can answer with success while the other
-  changes are lost, and a second run changes the main file twice. Run ROLLBACK, compare every file you changed on new
-  connections, and correct them by hand. Do not rely on `DETACH` and a new
+  that starts with `BEGIN IMMEDIATE`; a plain `BEGIN` is not enough. The end of a transaction over several
+  files can store only the main file (#513).
+  The end is COMMIT, END, or RELEASE of the savepoint that began the transaction; a single statement that changes several
+  files through a TEMP trigger counts too. **After an error there, repeat nothing:** a second COMMIT can answer with
+  success while the other files' changes are lost, and a second run changes the main file twice. Run ROLLBACK; the answer
+  `cannot rollback - no transaction is active` is harmless. Then compare every file you changed on new connections, and
+  correct them by hand. Do not rely on `DETACH` and a new
   `ATTACH`: a SELECT you have run before can then fail with `Bad file descriptor` (#505).
 
 ### Differences from C SQLite
