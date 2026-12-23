@@ -504,10 +504,17 @@ module Grant::SQLiteEngine::Query
       @open_statement_reads -= 1
       held = query.nil? || query.main_read.held?
       query.try(&.main_read = MainRead::None)
-      return unless held
-      @open_main_reads -= 1
-      @database.pager.release_read_lock
-      @transaction_snapshot_pinned = true if @holds_transaction_read_lock
+      if held
+        @open_main_reads -= 1
+        if query && query.keeps_main? && !@holds_transaction_read_lock && !@in_transaction && other_statement_reads_a_file?(query)
+          # The lock stays, for the statement that is still open.
+          @holds_transaction_read_lock = true
+        else
+          @database.pager.release_read_lock
+        end
+        @transaction_snapshot_pinned = true if @holds_transaction_read_lock
+      end
+      release_held_files if query && !@in_transaction
     end
 
     # A statement of the open transaction finished under its read lock, so
@@ -530,6 +537,7 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("cannot start a transaction within a transaction") if @in_transaction
       begin_write_transaction(in_schema_order(list_of_databases).select(&.pager.writable?), exclusive, compiled: false) if immediate
       @in_transaction = true
+      hold_main_of_open_reads
       @opened_by_savepoint = false
       forget_schema_cookie_writes
       forget_lost_parents
@@ -540,7 +548,10 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("cannot commit - no transaction is active") unless @in_transaction
       raise ConstraintError.new("FOREIGN KEY constraint failed") if commit_refused?
       begin
-        commit_everywhere if writing?
+        if writing?
+          hold_files_in_write
+          commit_everywhere
+        end
       rescue error
         # sqlite3VdbeHalt: any failure but SQLITE_BUSY ends the transaction.
         end_failed_transaction unless error.is_a?(SQLError) && error.result_code == 5
@@ -574,6 +585,7 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("cannot rollback - no transaction is active") unless @in_transaction
       list_of_pagers = [@database.pager] + list_of_secondary_databases.map(&.pager)
       list_of_generations = list_of_pagers.map(&.generation)
+      hold_files_in_write
       rollback_everywhere
       abort_open_reads_after_schema_change
       end_transaction
@@ -586,15 +598,10 @@ module Grant::SQLiteEngine::Query
     private def end_transaction : Nil
       @defer_foreign_keys = false
       @in_transaction = false
-      @transaction_snapshot_pinned = false
       @opened_by_savepoint = false
       @list_of_savepoints.clear
       @savepoint_depth = 0_u32
       forget_lost_parents
-      if @holds_transaction_read_lock
-        @holds_transaction_read_lock = false
-        @database.pager.release_read_lock
-      end
       release_held_files
     end
 
@@ -792,6 +799,7 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3RollbackAll for an error that ends the whole transaction.
     private def end_failed_transaction(autocommit : Bool = false) : Nil
+      hold_files_in_write
       rollback_everywhere
       abort_open_reads_after_schema_change unless autocommit
       end_transaction

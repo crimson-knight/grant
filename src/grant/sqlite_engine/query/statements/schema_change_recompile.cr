@@ -41,6 +41,10 @@ module Grant::SQLiteEngine::Query
     getter? uses_main = true
     # collar: none, the session sets it; write_locks_differential_spec.cr covers it through SQL
     protected property main_read = MainRead::None
+    # Whether another open statement keeps main's lock when this one ends: not
+    # for a PRAGMA on another file, whose read of main C does not do.
+    # collar: none, Session#end_statement_read reads it; open_read_locks_differential_spec.cr covers it through SQL
+    protected getter? keeps_main = false
 
     # A statement on main alone shares this list; nothing adds to it.
     NO_FILES = [] of Database
@@ -111,6 +115,7 @@ module Grant::SQLiteEngine::Query
         @list_of_files_to_write = fresh.list_of_files_to_write
         @compiled_schema_cookie = fresh.@compiled_schema_cookie
         @uses_main = fresh.uses_main?
+        @keeps_main = fresh.keeps_main?
         @reads_temp = fresh.reads_temp?
         if @uses_main && @main_read.skipped?
           @session.begin_main_read
@@ -175,6 +180,7 @@ module Grant::SQLiteEngine::Query
                    else
                      reads_main || (@runs_a_plan && !@compiled.producer.as?(PlanProducer).try(&.reads_only_noted_files?))
                    end
+      @keeps_main = reads_main || @list_of_files_to_write.any?(&.same?(@session.database)) || @compiled.producer.as?(PlanProducer).try(&.keeps_main?) || false
       used = @list_of_attached_files
       used = @list_of_files_to_write | used unless @list_of_files_to_write.empty?
       used = @session.only_main | used if @uses_main
@@ -194,8 +200,9 @@ module Grant::SQLiteEngine::Query
       return if @list_of_locked_files.empty?
       file = @list_of_locked_files.pop
       begin
-        # A transaction that began while this SELECT ran keeps its lock.
-        @session.hold_read_lock(file) unless writes_files?
+        # A transaction that began while this SELECT ran keeps its lock, and
+        # without one another open statement does.
+        @session.hold_read_lock(file, self) unless writes_files? && @session.in_transaction?
       ensure
         # A file that fails here leaves no other one locked.
         file.pager.release_read_lock
@@ -240,8 +247,8 @@ module Grant::SQLiteEngine::Query
     # Whether a SELECT that is open beside the running statement reads a file
     # (`db->nVdbeRead > 1`).
     # collar: none, only PRAGMA journal_mode calls it; write_locks_differential_spec.cr covers it through SQL
-    def other_statement_reads_a_file? : Bool
-      @list_of_open_reads.any? { |query| !query.same?(@running_query) && query.reads_a_file? }
+    def other_statement_reads_a_file?(query : PreparedQuery? = @running_query) : Bool
+      @list_of_open_reads.any? { |open| !open.same?(query) && open.reads_a_file? }
     end
 
     # Compiles *sql* and notes the files whose tables it looked up, for a
@@ -365,7 +372,6 @@ module Grant::SQLiteEngine::Query
     # named *schema*, or of every file without a name.
     # collar: none, only SchemaPlan calls it; old_plan_locks_differential_spec.cr covers it through SQL
     protected def note_schema_check(schema : String?) : Nil
-      @main_noted = true if schema.nil? || schema.compare("main", case_insensitive: true).zero?
       note_schema_read(schema)
     end
 
@@ -416,7 +422,7 @@ module Grant::SQLiteEngine::Query
     # named *schema*, or of every one without a name.
     # collar: none, only #note_pragma_read calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def note_schema_read(schema : String?) : Nil
-      @main_noted = true if schema.nil?
+      @main_noted = true if schema.nil? || schema.compare("main", case_insensitive: true).zero?
       files = @list_of_files_read
       return unless files
       @list_of_attached.each do |(name, file)|
@@ -496,13 +502,18 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # The attached files a SELECT of the open transaction read. Their SHARED
-    # locks stay until it ends, as C's do.
+    # The attached files whose SHARED locks outlive the statement that took
+    # them: until the transaction ends, or without one until no open statement
+    # reads a file. In C btreeEndTransaction leaves every file in its read
+    # transaction while another statement reads, whichever file that one reads.
     @list_of_files_held = [] of Database
 
-    # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
-    protected def hold_read_lock(file : Database) : Nil
-      return if !@in_transaction || !attached?(file) || @list_of_files_held.any?(&.same?(file))
+    # Keeps the SHARED lock of *file* past the statement: in a transaction, or
+    # beside an open statement other than *query*, which ends.
+    # collar: none, only this class and PreparedQuery call it; attached_schema_change_differential_spec.cr covers it through SQL
+    protected def hold_read_lock(file : Database, query : PreparedQuery? = nil) : Nil
+      return if !attached?(file) || @list_of_files_held.any?(&.same?(file))
+      return unless @in_transaction || (query && other_statement_reads_a_file?(query))
       file.pager.acquire_read_lock
       @list_of_files_held << file
     rescue Busy
@@ -510,8 +521,40 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("database is locked", 5)
     end
 
-    # collar: none, only the end of a transaction calls it; attached_schema_change_differential_spec.cr covers it through SQL
+    # Keeps a SHARED lock of each file in the write that is about to end, when
+    # another open statement reads.
+    # collar: none, only the end of a transaction calls it; open_read_locks_differential_spec.cr covers it through SQL
+    private def hold_files_in_write : Nil
+      return unless other_statement_reads_a_file?
+      each_file_in_write do |file|
+        next hold_read_lock(file) unless file.same?(@database)
+        next if @holds_transaction_read_lock
+        file.pager.acquire_read_lock
+        @holds_transaction_read_lock = true
+      end
+    end
+
+    # A SELECT that is open as a transaction begins gives its lock on main to
+    # the transaction, whichever of them ends first.
+    # collar: none, only #begin_transaction calls it; open_read_locks_differential_spec.cr covers it through SQL
+    private def hold_main_of_open_reads : Nil
+      return if @holds_transaction_read_lock
+      return unless @list_of_open_reads.any? { |query| !query.same?(@running_query) && query.main_read.held? }
+      @database.pager.acquire_read_lock
+      @holds_transaction_read_lock = true
+      @transaction_snapshot_pinned = true
+    end
+
+    # Gives back the locks that outlived their statements, main's too, unless
+    # another open statement reads.
+    # collar: none, only the end of a transaction and #end_statement_read call it; attached_schema_change_differential_spec.cr covers it through SQL
     private def release_held_files : Nil
+      return if other_statement_reads_a_file?
+      @transaction_snapshot_pinned = false
+      if @holds_transaction_read_lock
+        @holds_transaction_read_lock = false
+        @database.pager.release_read_lock
+      end
       @list_of_files_held.each(&.pager.release_read_lock)
       @list_of_files_held.clear
     end

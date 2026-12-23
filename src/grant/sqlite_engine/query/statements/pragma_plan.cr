@@ -32,6 +32,23 @@ module Grant::SQLiteEngine::Query
     # PRAGMAs whose setting returns the new value as a row.
     SETTING_RETURNS_ROW = %w[busy_timeout wal_autocheckpoint mmap_size threads]
 
+    # PRAGMAs whose program starts a read of the file they are for, main when
+    # they name none (pragma.c: OP_Transaction or sqlite3CodeVerifySchema).
+    LIST_OF_PRAGMAS_STARTING_A_READ = %w[
+      application_id data_version foreign_key_check freelist_count incremental_vacuum integrity_check max_page_count
+      page_count quick_check schema_version user_version
+    ]
+
+    # Those that look up a table or list the schema note the files themselves
+    # while one is attached.
+    # collar: none, only PreparedQuery calls it; open_read_locks_differential_spec.cr covers it through SQL
+    def keeps_main? : Bool
+      return true if @session.list_of_attached.empty?
+      schema = @statement.schema
+      return false if schema && !schema.value.compare("main", case_insensitive: true).zero?
+      LIST_OF_PRAGMAS_STARTING_A_READ.includes?(@statement.name.value.downcase)
+    end
+
     @foreign_key_check : ForeignKeyCheck?
 
     def initialize(@session : Session, @statement : SQL::Pragma)

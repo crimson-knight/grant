@@ -21,6 +21,13 @@ module Grant::SQLiteEngine::Query
       false
     end
 
+    # Whether C's program starts a read of main for the plan, beside the files
+    # noted as it was compiled.
+    # collar: none, only PreparedQuery calls it; open_read_locks_differential_spec.cr covers it through SQL
+    def keeps_main? : Bool
+      false
+    end
+
     # Whether the plan, no write, uses only the files noted as it was compiled.
     # Any other plan counts as a read of main.
     # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL

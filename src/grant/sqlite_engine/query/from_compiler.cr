@@ -482,7 +482,7 @@ module Grant::SQLiteEngine::Query
     # (`Session#rows_of_foreign_key_check`).
     # collar: none, only #catalog_source calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def note_function_read(name : String, arguments : Array(Expr)) : Nil
-      argument, schema = {0, 1}.map { |position| arguments[position]?.as?(ConstantExpr).try(&.value.as?(String)) }
+      argument, schema = {0, 1}.map { |position| arguments[position]?.as?(ConstantExpr).try(&.value.as?(String | Int64)).try(&.to_s) }
       if name == "foreign_key_check"
         ForeignKeyCheck.new(@session, argument, schema).note_files_read if arguments.empty? || argument
       elsif arguments.empty? || argument

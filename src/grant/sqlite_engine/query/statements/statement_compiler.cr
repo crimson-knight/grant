@@ -273,6 +273,11 @@ module Grant::SQLiteEngine::Query
       @plan.list_of_files_written
     end
 
+    # collar: none, only PreparedQuery calls it; open_read_locks_differential_spec.cr covers it through SQL
+    def keeps_main? : Bool
+      @plan.keeps_main?
+    end
+
     # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
     def reads_only_noted_files? : Bool
       @plan.reads_only_noted_files?
