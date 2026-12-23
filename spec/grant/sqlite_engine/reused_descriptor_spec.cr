@@ -164,19 +164,16 @@ describe Grant::SQLiteEngine::PosixFile do
 end
 
 describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
-  alias FileLocks = Grant::SQLiteEngine::ProcessLockTable::FileLocks
-  alias PosixDescriptor = Grant::SQLiteEngine::PosixDescriptor
-
   describe "#release" do
     it "keeps the descriptor while another connection has the file" do
       ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
-        locks = FileLocks.new
+        locks = Grant::SQLiteEngine::ProcessLockTable::FileLocks.new
         first, second = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
         locks.set(first, Grant::SQLiteEngine::LockLevel::None)
         locks.set(second, Grant::SQLiteEngine::LockLevel::None)
-        descriptor = PosixDescriptor.open(path)
+        descriptor = Grant::SQLiteEngine::PosixDescriptor.open(path)
         locks.release(first, descriptor)
-        PosixDescriptor.size(descriptor, path).should eq(File.size(path))
+        Grant::SQLiteEngine::PosixDescriptor.size(descriptor, path).should eq(File.size(path))
         locks.take_unused(path).should eq(descriptor)
         locks.release(second, descriptor)
         {first, second, kept}.each(&.close)
@@ -199,12 +196,12 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
     context "just past the boundary: the last connection" do
       it "closes the descriptor, which then raises" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
-          locks = FileLocks.new
+          locks = Grant::SQLiteEngine::ProcessLockTable::FileLocks.new
           file = Grant::SQLiteEngine::PosixFile.new(path)
           locks.set(file, Grant::SQLiteEngine::LockLevel::None)
-          descriptor = PosixDescriptor.open(path)
+          descriptor = Grant::SQLiteEngine::PosixDescriptor.open(path)
           locks.release(file, descriptor)
-          expect_raises(IO::Error, "Error reading the size") { PosixDescriptor.size(descriptor, path) }
+          expect_raises(IO::Error, "Error reading the size") { Grant::SQLiteEngine::PosixDescriptor.size(descriptor, path) }
           locks.take_unused(path).should be_nil
           file.close
           kept.close
@@ -216,10 +213,10 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
   describe "#take_unused" do
     it "gives each descriptor to one connection only" do
       ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
-        locks = FileLocks.new
+        locks = Grant::SQLiteEngine::ProcessLockTable::FileLocks.new
         holder, file = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
         locks.set(holder, Grant::SQLiteEngine::LockLevel::None)
-        descriptor = PosixDescriptor.open(path)
+        descriptor = Grant::SQLiteEngine::PosixDescriptor.open(path)
         locks.release(file, descriptor)
         locks.take_unused(path).should eq(descriptor)
         locks.take_unused(path).should be_nil
@@ -231,10 +228,10 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
     context "at the boundary: the same file under a new name" do
       it "gives its descriptor" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
-          locks = FileLocks.new
+          locks = Grant::SQLiteEngine::ProcessLockTable::FileLocks.new
           holder, file = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
           locks.set(holder, Grant::SQLiteEngine::LockLevel::None)
-          descriptor = PosixDescriptor.open(path)
+          descriptor = Grant::SQLiteEngine::PosixDescriptor.open(path)
           locks.release(file, descriptor)
           File.rename(path, "#{path}.moved")
           locks.take_unused(path).should be_nil
@@ -248,10 +245,10 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
     context "just past the boundary: another file under the same name" do
       it "gives none, and a name no file can have raises" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
-          locks = FileLocks.new
+          locks = Grant::SQLiteEngine::ProcessLockTable::FileLocks.new
           holder, file = Grant::SQLiteEngine::PosixFile.new(path), Grant::SQLiteEngine::PosixFile.new(path)
           locks.set(holder, Grant::SQLiteEngine::LockLevel::None)
-          descriptor = PosixDescriptor.open(path)
+          descriptor = Grant::SQLiteEngine::PosixDescriptor.open(path)
           locks.release(file, descriptor)
           File.rename(path, "#{path}.moved")
           File.write(path, "another file")
