@@ -7,7 +7,8 @@
 #
 # ROLE: writer_to_kill (inserts until killed), reader (counts the rows),
 # inserter (INSERTS_EACH single-row transactions), wal_switcher (turns the
-# database to WAL, then inserts one row). ENGINE: grant or libsqlite3.
+# database to WAL, then inserts one row), session (runs each line it reads
+# and prints one line for it, until "close"). ENGINE: grant or libsqlite3.
 require "../../../src/grant/drivers/sqlite3/sqlite3/type"
 require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
@@ -66,10 +67,33 @@ module LockWaitHelper
     (Time.instant - started).total_milliseconds.to_u32
   end
 
+  # Runs the statement on each line of the input and prints its result code,
+  # then the first column of its rows or its error. The spec beside it decides
+  # what other programs hold between two lines.
+  def self.answer_lines(database : Engine::Database) : NoReturn
+    STDOUT.puts "open"
+    STDOUT.flush
+    while (sql = STDIN.gets) && sql != "close"
+      code, statement = database.prepare(sql)
+      list_of_values = [] of String
+      if code == Engine::OK_CODE
+        while (code = statement.step) == Engine::ROW_CODE
+          list_of_values << statement.column_text(0)
+        end
+      end
+      message = code == Engine::DONE_CODE ? list_of_values.join(", ") : database.error_message
+      statement.finalize_statement
+      STDOUT.puts "#{code} #{message}".rstrip
+      STDOUT.flush
+    end
+    leave("closed", 0, database)
+  end
+
   def self.perform(role : String, engine_name : String, path : String) : NoReturn
     engine = engine_name == "grant" ? Engine::GrantEngine.new : Engine::LibSQLite3Engine.new
     code, database = engine.open(path)
     leave("open #{code} #{database.error_message}") unless code == Engine::OK_CODE
+    answer_lines(database) if role == "session"
     started = Time.instant
     code = database.exec(pragmas_for(role))
     unless code == Engine::OK_CODE

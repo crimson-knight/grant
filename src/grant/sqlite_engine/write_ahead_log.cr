@@ -833,13 +833,18 @@ module Grant::SQLiteEngine
       end_write
       end_read
       delete = false
-      if exclusive
-        result = checkpoint(CheckpointMode::Passive, database, nil)
-        delete = !result.busy && backfilled_frames_after_close_check
+      begin
+        if exclusive
+          result = checkpoint(CheckpointMode::Passive, database, nil)
+          delete = !result.busy && backfilled_frames_after_close_check
+        end
+      ensure
+        # Also when the checkpoint raised: it changed nothing a later open
+        # cannot repeat, and both files stay.
+        @index.close(delete)
+        @log.close
+        @file_system.delete(@log_path) if delete
       end
-      @index.close(delete)
-      @log.close
-      @file_system.delete(@log_path) if delete
     end
 
     # A passive checkpoint run alone copies every frame; the files go only

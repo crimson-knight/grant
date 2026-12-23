@@ -118,7 +118,8 @@ module Grant::SQLiteEngine
       # The mapping, descriptor and lock counts every connection of this
       # process shares for one `-shm` file (unixShmNode).
       class Node
-        getter file : File
+        getter path : String
+        getter descriptor : Int32
         getter list_of_regions = [] of Pointer(UInt8)
         # Per slot: the number of connections of this process holding it
         # shared, or -1 when one holds it exclusively.
@@ -126,11 +127,7 @@ module Grant::SQLiteEngine
         getter mutex = Mutex.new(:reentrant)
         property reference_count = 0
 
-        def initialize(@path : String, @file : File)
-        end
-
-        def fd : Int32
-          @file.fd
+        def initialize(@path : String, @descriptor : Int32)
         end
 
         def unmap : Nil
@@ -156,18 +153,14 @@ module Grant::SQLiteEngine
       # switch exclusively (it is truncating the file).
       def initialize(path : String)
         @node = @@nodes_mutex.synchronize do
-          File.touch(path) unless File.exists?(path)
-          key = File.realpath(path)
+          key = MappedSharedMemory.real_path_of(path)
           node = @@nodes[key]?
           unless node
-            file = File.open(key, "r+b")
-            file.read_buffering = false
-            file.sync = true
-            node = Node.new(key, file)
+            node = Node.new(key, PosixDescriptor.open(key))
             begin
               take_dead_man_switch(node)
             rescue error
-              file.close
+              LibC.close(node.descriptor)
               raise error
             end
             @@nodes[key] = node
@@ -177,19 +170,29 @@ module Grant::SQLiteEngine
         end
       end
 
+      # The path the connections of this process share a node by. A file not
+      # made yet has no real path of its own; its folder has. The descriptor
+      # is opened only when no node has one: closing a second one would drop
+      # the locks the process holds on the file.
+      protected def self.real_path_of(path : String) : String
+        File.realpath(path)
+      rescue File::NotFoundError
+        File.join(File.realpath(File.dirname(path)), File.basename(path))
+      end
+
       # unixLockSharedMemory.
       private def take_dead_man_switch(node : Node) : Nil
-        holder = MappedSharedMemory.lock_holder(node.fd, DEAD_MAN_BYTE)
+        holder = MappedSharedMemory.lock_holder(node.descriptor, DEAD_MAN_BYTE)
         if holder == LibFileLock::F_UNLCK
-          if MappedSharedMemory.set_lock(node.fd, LibFileLock::F_WRLCK, DEAD_MAN_BYTE, 1)
-            if LibC.ftruncate(node.fd, TRUNCATED_SIZE) != 0
+          if MappedSharedMemory.set_lock(node.descriptor, LibFileLock::F_WRLCK, DEAD_MAN_BYTE, 1)
+            if LibC.ftruncate(node.descriptor, TRUNCATED_SIZE) != 0
               raise Error.new("could not truncate the wal-index file")
             end
           end
         elsif holder == LibFileLock::F_WRLCK
           raise Busy.new
         end
-        raise Busy.new unless MappedSharedMemory.set_lock(node.fd, LibFileLock::F_RDLCK, DEAD_MAN_BYTE, 1)
+        raise Busy.new unless MappedSharedMemory.set_lock(node.descriptor, LibFileLock::F_RDLCK, DEAD_MAN_BYTE, 1)
       end
 
       def map_region(index : Int32, grow : Bool) : Bool
@@ -201,13 +204,13 @@ module Grant::SQLiteEngine
             return true
           end
           needed = (index.to_i64 + 1) * REGION_SIZE
-          if node.file.info.size < needed
+          if PosixDescriptor.size(node.descriptor, node.path) < needed
             return false unless grow
-            raise Error.new("could not extend the wal-index file") if LibC.ftruncate(node.fd, needed) != 0
+            raise Error.new("could not extend the wal-index file") if LibC.ftruncate(node.descriptor, needed) != 0
           end
           while node.list_of_regions.size <= index
             offset = node.list_of_regions.size.to_i64 * REGION_SIZE
-            address = LibC.mmap(Pointer(Void).null, REGION_SIZE, LibC::PROT_READ | LibC::PROT_WRITE, LibC::MAP_SHARED, node.fd, offset)
+            address = LibC.mmap(Pointer(Void).null, REGION_SIZE, LibC::PROT_READ | LibC::PROT_WRITE, LibC::MAP_SHARED, node.descriptor, offset)
             raise Error.new("could not map the wal-index file") if address == LibC::MAP_FAILED
             node.list_of_regions << address.as(UInt8*)
           end
@@ -234,7 +237,7 @@ module Grant::SQLiteEngine
           counts = node.slot_counts
           return false if counts[slot] < 0
           if counts[slot] == 0
-            return false unless MappedSharedMemory.set_lock(node.fd, LibFileLock::F_RDLCK, LOCK_BASE + slot, 1)
+            return false unless MappedSharedMemory.set_lock(node.descriptor, LibFileLock::F_RDLCK, LOCK_BASE + slot, 1)
           end
           counts[slot] += 1
           @shared_mask |= mask
@@ -250,7 +253,7 @@ module Grant::SQLiteEngine
           slot.upto(slot + count - 1) do |index|
             return false if @exclusive_mask & (1 << index) == 0 && counts[index] != 0
           end
-          return false unless MappedSharedMemory.set_lock(node.fd, LibFileLock::F_WRLCK, LOCK_BASE + slot, count)
+          return false unless MappedSharedMemory.set_lock(node.descriptor, LibFileLock::F_WRLCK, LOCK_BASE + slot, count)
           slot.upto(slot + count - 1) do |index|
             counts[index] = -1
             @exclusive_mask |= 1 << index
@@ -272,7 +275,7 @@ module Grant::SQLiteEngine
             release = false if counts[index] > (@shared_mask & (1 << index) != 0 ? 1 : 0)
           end
           if release
-            MappedSharedMemory.set_lock(node.fd, LibFileLock::F_UNLCK, LOCK_BASE + slot, count)
+            MappedSharedMemory.set_lock(node.descriptor, LibFileLock::F_UNLCK, LOCK_BASE + slot, count)
             slot.upto(slot + count - 1) { |index| counts[index] = 0 }
           else
             counts[slot] -= 1
@@ -293,16 +296,12 @@ module Grant::SQLiteEngine
           node = @node
           node.reference_count -= 1
           if node.reference_count == 0
-            File.delete?(path_of(node)) if delete
+            File.delete?(node.path) if delete
             node.unmap
-            node.file.close
-            @@nodes.delete(path_of(node))
+            LibC.close(node.descriptor)
+            @@nodes.delete(node.path)
           end
         end
-      end
-
-      private def path_of(node : Node) : String
-        node.file.path
       end
 
       protected def self.set_lock(fd : Int32, type : Int32, start : Int64, length : Int64) : Bool

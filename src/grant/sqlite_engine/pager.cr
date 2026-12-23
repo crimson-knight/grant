@@ -256,9 +256,8 @@ module Grant::SQLiteEngine
           # back with the strongest sync: a C connection that sets
           # fullfsync before its first read rolls back the same way.
           roll_back_hot_journal(file_system, path, file, SyncMode::Full)
-          # pagerOpenWalIfPresent: a WAL beside an empty database is stale.
           wal_path = WriteAheadLog.path_for(path)
-          file_system.delete(wal_path) if file.size == 0 && file_system.exists?(wal_path)
+          delete_stale_log(file_system, path, file)
           opened = new(file, nil, log_pending: file_system.exists?(wal_path))
           opened.attach_writer(file_system, path, file, page_size, text_encoding, cache_pages)
           opened.synchronous = synchronous
@@ -279,6 +278,14 @@ module Grant::SQLiteEngine
         file.close
         raise error
       end
+    end
+
+    # pagerOpenWalIfPresent: a `-wal` beside a database with no page is stale.
+    # Called with SHARED on *file*.
+    protected def self.delete_stale_log(file_system : FileSystem, path : String, file : DatabaseFile) : Nil
+      return if file.size > 0
+      log_path = WriteAheadLog.path_for(path)
+      file_system.delete(log_path) if file_system.exists?(log_path)
     end
 
     protected def attach_writer(@file_system : FileSystem, @path : String, @file : DatabaseFile, @new_page_size : Int32,
@@ -418,10 +425,14 @@ module Grant::SQLiteEngine
       @wal_log
     end
 
-    # lockBtree: a header whose read version is 2 asks for WAL mode, and
-    # so does a `-wal` file left beside the database.
+    # lockBtree and pagerOpenWalIfPresent: a header whose read version is 2
+    # asks for WAL mode, and so does a `-wal` file left beside a database
+    # that has pages. Asked with SHARED held and page 1 as the file has it,
+    # each time: what a connection remembers from an earlier lock says
+    # nothing about now.
     protected def wal_wanted? : Bool
       return false if @leaving_wal || @path.empty? || writer_file_system.is_a?(MemoryFileSystem)
+      return false if @page_count == 0
       return true if @header.try(&.read_format_version) == 2
       writer_file_system.exists?(WriteAheadLog.path_for(@path))
     end
@@ -440,7 +451,7 @@ module Grant::SQLiteEngine
       log = @wal_log
       return unless log
       begin
-        reload if log.begin_read
+        begin_log_read(log)
         log.end_read
       rescue Busy
       end
@@ -521,20 +532,28 @@ module Grant::SQLiteEngine
 
     # Closes the files. In WAL mode the last connection to the database (the
     # one that gets its EXCLUSIVE lock) checkpoints the WAL and removes the
-    # `-wal` and `-shm` files, as sqlite3WalClose does.
+    # `-wal` and `-shm` files, as sqlite3WalClose does. The locks and the
+    # files go whatever the rollback or that checkpoint raises
+    # (sqlite3PagerClose).
     def close : Nil
       rollback if @in_write_transaction
-      if file = @file
-        if log = @wal_log
-          log.end_read
-          log.close(file, exclusive: file.lock(LockLevel::Exclusive))
-          @wal_log = nil
-        end
-        file.unlock(LockLevel::None)
+    ensure
+      begin
+        close_log
+      ensure
+        @file.try &.unlock(LockLevel::None)
+        @main.close
+        @wal.try &.close
+        @cache.clear
       end
-      @main.close
-      @wal.try &.close
-      @cache.clear
+    end
+
+    private def close_log : Nil
+      file, log = @file, @wal_log
+      return unless file && log
+      @wal_log = nil
+      log.end_read
+      log.close(file, exclusive: file.lock(LockLevel::Exclusive))
     end
 
     # --- Reading under a SHARED lock -----------------------------------
@@ -594,11 +613,13 @@ module Grant::SQLiteEngine
     # In WAL mode a read takes a read mark on the WAL snapshot (the SHARED
     # lock on the database file is held from open to close); otherwise it
     # takes the SHARED lock. Cached pages go when another connection
-    # committed. A rollback-journal database whose header says WAL after
-    # another connection's commit switches to WAL mode here.
+    # committed. A connection without a log asks each time, under its new
+    # SHARED lock, whether the database is in WAL mode now
+    # (`#wal_wanted?`), and then keeps the log and the SHARED lock, also
+    # when this read is refused.
     private def begin_read(file : DatabaseFile) : Nil
       if log = @wal_log
-        reload if log.begin_read
+        begin_log_read(log)
         return
       end
       unless file.lock(LockLevel::Shared)
@@ -607,30 +628,55 @@ module Grant::SQLiteEngine
       end
       @read_lock_yielded = false
       begin
-        reloaded = false
         if Pager.roll_back_hot_journal(writer_file_system, @path, file, @synchronous.off? ? nil : sync_mode) || changed_on_disk?(file)
           reload
-          reloaded = true
         end
-        if reloaded && wal_wanted?
+        if @page_count == 0
+          Pager.delete_stale_log(writer_file_system, @path, file)
+        elsif wal_wanted?
           open_log
-          log = @wal_log
-          reload if log && log.begin_read
         end
       rescue error
-        @wal_log.try &.close(file, exclusive: false)
-        @wal_log = nil
         file.unlock(LockLevel::None)
         @read_lock_yielded = @read_depth > 0
         raise error
       end
+      if log = @wal_log
+        begin_log_read(log)
+      end
     end
+
+    # pagerBeginReadTransaction: takes a read mark, loading the database
+    # again when another connection committed. When it raises, the log stays
+    # and only the mark goes; what the cache holds may be older than the
+    # header the log has read by then, so the next read loads all of it.
+    private def begin_log_read(log : WriteAheadLog) : Nil
+      reload if log.begin_read || @pages_unknown
+      @read_lock_yielded = false
+    rescue error
+      log.end_read
+      forget_pages
+      @read_lock_yielded = @read_depth > 0
+      raise error
+    end
+
+    # pager_reset after an error: drops the cached pages, and the next read
+    # starts from page 1 of the file or its log.
+    private def forget_pages : Nil
+      @cache.clear
+      @rightmost_path_hint = nil
+      @pages_unknown = true
+    end
+
+    # Set from an error of the log until page 1 is loaded again.
+    @pages_unknown = false
 
     # Ends a read: the read mark in WAL mode, then a checkpoint the last
     # commit made due; the SHARED lock otherwise.
     private def end_read(file : DatabaseFile) : Nil
       if log = @wal_log
         log.end_read
+        @read_lock_yielded = false
         run_due_checkpoint
       else
         file.unlock(LockLevel::None)
@@ -661,7 +707,7 @@ module Grant::SQLiteEngine
       begin
         log.checkpoint(mode, writer_file, mode.passive? ? nil : @busy_timeout)
       ensure
-        reload if was_reading && log.begin_read
+        begin_log_read(log) if was_reading
       end
     end
 
@@ -690,7 +736,7 @@ module Grant::SQLiteEngine
       # Several connections starting the WAL at once take turns building
       # its index (SQLITE_BUSY_RECOVERY goes through the busy handler).
       began = BusyWait.attempt(@busy_handler) do
-        reload if log.begin_read
+        begin_log_read(log)
         true
       rescue Busy
         false
@@ -712,11 +758,19 @@ module Grant::SQLiteEngine
       was_reading = log.reading?
       log.end_read
       unless file.lock(LockLevel::Exclusive)
-        reload if was_reading && log.begin_read
+        begin_log_read(log) if was_reading
         raise Busy.new
       end
-      log.close(file, exclusive: true)
+      # sqlite3PagerCloseWal: the log is gone also when its checkpoint fails,
+      # and the next read finds it again.
       @wal_log = nil
+      begin
+        log.close(file, exclusive: true)
+      rescue error
+        forget_pages
+        file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
+        raise error
+      end
       @leaving_wal = true
       begin
         reload
@@ -795,16 +849,21 @@ module Grant::SQLiteEngine
 
     # SQLite compares header bytes 24..39 (the change counter and the page
     # count among them) with its cached copy to tell whether another
-    # connection committed.
+    # connection committed. The two format versions at 18 and 19, which say
+    # whether the database is in WAL mode, are read and compared with them.
     private def changed_on_disk?(file : DatabaseFile) : Bool
-      on_disk = Bytes.new(16)
-      read = file.read_at(CHANGE_COUNTER_OFFSET.to_i64, on_disk)
+      on_disk = Bytes.new(WATCHED_HEADER_SIZE)
+      read = file.read_at(FORMAT_VERSIONS_OFFSET.to_i64, on_disk)
       return read > 0 if @page_count == 0
-      return true if read < 16
+      return true if read < WATCHED_HEADER_SIZE || @pages_unknown
       cached = @cache[1_u32]?
       return true unless cached
-      cached[CHANGE_COUNTER_OFFSET, 16] != on_disk
+      cached[FORMAT_VERSIONS_OFFSET, WATCHED_HEADER_SIZE] != on_disk
     end
+
+    # Header bytes 18 to 39.
+    FORMAT_VERSIONS_OFFSET = 18
+    WATCHED_HEADER_SIZE    = 22
 
     private def reload : Nil
       @generation += 1
@@ -814,6 +873,7 @@ module Grant::SQLiteEngine
       @page_count = 0_u32
       @header = nil
       load_first_page
+      @pages_unknown = false
     end
 
     # Rolls back the journal of *path* when it is hot, under an EXCLUSIVE
@@ -862,6 +922,10 @@ module Grant::SQLiteEngine
         begin
           reload if log.begin_write(refresh_snapshot)
         rescue error
+          # A write lock that is only taken by another connection, or a
+          # newer snapshot, leaves this connection's own snapshot whole.
+          forget_pages unless log.reading? && !log.writing?
+          log.end_write
           end_read(file) if @read_depth == 0
           raise error
         end
@@ -879,12 +943,25 @@ module Grant::SQLiteEngine
         file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
         raise Busy.new
       end
+      check_no_log_beside { file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None) }
       check_writable_header { file.unlock(LockLevel::None) if @read_depth == 0 }
       # A journal left behind that was not hot (empty, or zeroed) is stale:
       # the commit's `FileSystem#create_journal` cuts it to nothing.
       @in_write_transaction = true
       @original_page_count = @page_count
       create_first_page if @page_count == 0
+    end
+
+    # Yields (to release the locks just taken) and raises when a write
+    # through the rollback journal would go around a write-ahead log: a
+    # frame of the log hides the pages such a write changes, and the next
+    # checkpoint copies over them. `#begin_read` attaches the log of every
+    # database that has one, so this raises only when that fails, before
+    # anything is written.
+    private def check_no_log_beside(&) : Nil
+      return unless wal_wanted?
+      yield
+      raise Error.new("refused to write around the write-ahead log: this connection has not joined it")
     end
 
     # Yields (to release the locks just taken) and raises for a header the

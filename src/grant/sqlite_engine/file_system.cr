@@ -271,8 +271,37 @@ module Grant::SQLiteEngine
     end
   end
 
-  # A file opened read-write (created 0644, masked by the umask, when it
-  # does not exist), locked the way os_unix.c locks it: the PENDING byte at
+  # Descriptors opened with open(2) alone, as os_unix.c's robust_open does.
+  # A number has no finalizer: the garbage collector never closes one, and
+  # so never drops the POSIX locks the process holds on its file.
+  module PosixDescriptor
+    # One open(2), read-write, that creates the file (0644, masked by the
+    # umask) when it does not exist and leaves the bytes of one that does.
+    # Asking first whether the file exists would leave a moment in which
+    # another connection makes it and commits. Raises the errno's own
+    # `File::Error` (`File::AccessDeniedError` for a folder that takes no
+    # new file), as `File.open` does, which the driver turns into C's
+    # result code.
+    def self.open(path : String, extra_flags : Int32 = 0) : Int32
+      loop do
+        descriptor = LibC.open(path, LibC::O_RDWR | LibC::O_CREAT | LibC::O_CLOEXEC | extra_flags, 0o644)
+        return descriptor if descriptor >= 0
+        raise File::Error.from_errno("Error opening file", file: path) unless Errno.value == Errno::EINTR
+      end
+    end
+
+    def self.size(descriptor : Int32, path : String) : Int64
+      raise IO::Error.from_errno("Error reading the size of #{path}") if LibC.fstat(descriptor, out status) != 0
+      status.st_size.to_i64
+    end
+
+    def self.truncate(descriptor : Int32, size : Int64, path : String) : Nil
+      raise IO::Error.from_errno("Error truncating #{path}") if LibC.ftruncate(descriptor, size) != 0
+    end
+  end
+
+  # A file opened read-write (created when it does not exist, see
+  # `PosixDescriptor.open`), locked the way os_unix.c locks it: the PENDING byte at
   # 2^30, the RESERVED byte after it and the 510-byte SHARED range after that.
   class PosixFile < DatabaseFile
     PENDING_BYTE  = Pager::PENDING_BYTE_OFFSET
@@ -288,27 +317,27 @@ module Grant::SQLiteEngine
     # does.
     @shared_locks : ProcessLockTable::FileLocks
 
-    def initialize(path : String)
-      @file = File.open(path, File.exists?(path) ? "r+b" : "w+b")
-      @file.read_buffering = false
-      @file.sync = true
-      @shared_locks = ProcessLockTable.for(File.realpath(path))
+    @descriptor : Int32
+
+    def initialize(@path : String)
+      @descriptor = PosixDescriptor.open(@path)
+      @shared_locks = ProcessLockTable.for(File.realpath(@path))
     end
 
     def size : Int64
-      @file.info.size.to_i64
+      PosixDescriptor.size(@descriptor, @path)
     end
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
-      PositionedIO.read_at(@file.fd, offset, buffer, @file.path)
+      PositionedIO.read_at(@descriptor, offset, buffer, @path)
     end
 
     def write_at(offset : Int64, bytes_to_write : Bytes) : Nil
-      PositionedIO.write_at(@file.fd, offset, bytes_to_write, @file.path)
+      PositionedIO.write_at(@descriptor, offset, bytes_to_write, @path)
     end
 
     def write_run_at(offset : Int64, list_of_buffers : Indexable(Bytes)) : Nil
-      PositionedIO.write_run_at(@file.fd, offset, list_of_buffers, @file.path)
+      PositionedIO.write_run_at(@descriptor, offset, list_of_buffers, @path)
     end
 
     def sync : Nil
@@ -322,7 +351,7 @@ module Grant::SQLiteEngine
     # data and the metadata needed to read it back (the file size), and
     # leaves out the timestamps. Elsewhere it is fsync.
     def sync(mode : SyncMode) : Nil
-      PositionedIO.sync(@file.fd, mode, @file.path)
+      PositionedIO.sync(@descriptor, mode, @path)
     end
 
     # True where a sync is fsync (every metadata field); false on Linux,
@@ -346,7 +375,7 @@ module Grant::SQLiteEngine
     end
 
     def truncate(size : Int64) : Nil
-      @file.truncate(size)
+      PosixDescriptor.truncate(@descriptor, size, @path)
     end
 
     # Closing a descriptor drops every POSIX lock the process holds on the
@@ -355,7 +384,9 @@ module Grant::SQLiteEngine
     # with the last one.
     def close : Nil
       unlock(LockLevel::None)
-      @shared_locks.release(self, @file)
+      return if @descriptor < 0
+      @shared_locks.release(self, @descriptor)
+      @descriptor = -1
     end
 
     def lock(level : LockLevel) : Bool
@@ -434,7 +465,7 @@ module Grant::SQLiteEngine
       request.l_whence = IO::Seek::Set.value.to_i16
       request.l_start = RESERVED_BYTE
       request.l_len = 1_i64
-      return false if LibFileLock.fcntl(@file.fd, LibFileLock::F_GETLK, pointerof(request)) != 0
+      return false if LibFileLock.fcntl(@descriptor, LibFileLock::F_GETLK, pointerof(request)) != 0
       request.l_type != LibFileLock::F_UNLCK
     end
 
@@ -444,7 +475,7 @@ module Grant::SQLiteEngine
       request.l_whence = IO::Seek::Set.value.to_i16
       request.l_start = start
       request.l_len = length
-      LibFileLock.fcntl(@file.fd, LibFileLock::F_SETLK, pointerof(request)) == 0
+      LibFileLock.fcntl(@descriptor, LibFileLock::F_SETLK, pointerof(request)) == 0
     end
   end
 
@@ -462,11 +493,7 @@ module Grant::SQLiteEngine
     # so only a stale one left behind has bytes to cut, and the fstat(2)
     # that finds them is the one C makes after its open (robust_open).
     def initialize(@path : String)
-      @descriptor = LibC.open(@path, LibC::O_RDWR | LibC::O_CREAT | LibC::O_NOFOLLOW | LibC::O_CLOEXEC, 0o644)
-      # The errno's own `File::Error` (File::AccessDeniedError for a folder
-      # that takes no new file), as `File.open` raises, which the driver
-      # turns into C's result code.
-      raise File::Error.from_errno("Error opening file", file: @path) if @descriptor < 0
+      @descriptor = PosixDescriptor.open(@path, LibC::O_NOFOLLOW)
       begin
         truncate(0) if size > 0
       rescue error
@@ -476,8 +503,7 @@ module Grant::SQLiteEngine
     end
 
     def size : Int64
-      raise IO::Error.from_errno("Error reading the size of #{@path}") if LibC.fstat(@descriptor, out status) != 0
-      status.st_size.to_i64
+      PosixDescriptor.size(@descriptor, @path)
     end
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
@@ -506,7 +532,7 @@ module Grant::SQLiteEngine
     end
 
     def truncate(size : Int64) : Nil
-      raise IO::Error.from_errno("Error truncating #{@path}") if LibC.ftruncate(@descriptor, size) != 0
+      PosixDescriptor.truncate(@descriptor, size, @path)
     end
 
     def close : Nil
@@ -549,19 +575,19 @@ module Grant::SQLiteEngine
         @levels[file.object_id] = level
       end
 
-      @list_of_unused_files = [] of File
+      @list_of_unused_descriptors = [] of Int32
 
       # Forgets *file*'s lock and closes *descriptor*, or keeps it open
       # while another connection of the process still uses the file.
-      def release(file : DatabaseFile, descriptor : File) : Nil
+      def release(file : DatabaseFile, descriptor : Int32) : Nil
         synchronize do
           @levels.delete(file.object_id)
           if @levels.empty?
-            @list_of_unused_files.each(&.close)
-            @list_of_unused_files.clear
-            descriptor.close
+            @list_of_unused_descriptors.each { |unused| LibC.close(unused) }
+            @list_of_unused_descriptors.clear
+            LibC.close(descriptor)
           else
-            @list_of_unused_files << descriptor
+            @list_of_unused_descriptors << descriptor
           end
         end
       end
