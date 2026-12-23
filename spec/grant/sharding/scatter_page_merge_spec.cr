@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../support/real_sqlite_shards"
+require "../../support/statement_recorder"
 
 # Rows 1..10 live in two real SQLite files: odd ids (tenant 1) in :one, even
 # ids (tenant 2) in :two. The examples prove that count, pluck and exists?
@@ -36,9 +37,61 @@ describe "Scatter-gather pages for count, pluck and exists?" do
     S02_PAGE_MERGE_FIXTURE.tear_down
   end
 
+  describe "#execute" do
+    it "orders projected models by a hidden key" do
+      page = S02PageMergeThing.order(:label, :asc, nulls: :last).select(:id)
+      page.select.map(&.id!).last.should eq(4_i64)
+    end
+
+    context "at the boundary of a zero limit" do
+      it "skips the entire shard fetch even for the maximum offset" do
+        page = S02PageMergeThing.order(:id).limit(0).offset(Int64::MAX)
+        StatementRecorder.statements do
+          page.select.should be_empty
+          page.count.should eq(0_i64)
+          page.pluck(:id).should be_empty
+          page.exists?.should be_false
+          page.last.should be_nil
+        end.should be_empty
+      end
+    end
+
+    context "just past the boundary of the merged rows" do
+      it "returns an empty page before narrowing a large index" do
+        S02PageMergeThing.order(:id).offset(2147483648_i64).select.should be_empty
+      end
+    end
+  end
+
+  describe "#select_without_routing" do
+    it "keeps the shard of each projected record" do
+      page = S02PageMergeThing.order(:id).select(:id).limit(2)
+      page.select.map(&.current_shard).should eq([:one, :two])
+    end
+
+    context "at the boundary of a pinned shard" do
+      it "keeps the last matching record" do
+        page = S02PageMergeThing.on_shard(:one).all.order(:id).offset(4)
+        page.last.try(&.id).should eq(9_i64)
+      end
+    end
+
+    context "just past the boundary of a pinned shard" do
+      it "keeps the request on its own shard" do
+        S02PageMergeThing.on_shard(:one).all.order(:id).offset(5).last.should be_nil
+      end
+    end
+  end
+
   describe "#count" do
     it "counts a limited relation once, not once per shard" do
       S02PageMergeThing.order(id: :asc).limit(3).count.should eq 3_i64
+    end
+
+    context "at the boundary of the final row" do
+      it "counts a page with an oversized limit" do
+        S02PageMergeThing.order(:id).offset(9).limit(Int64::MAX).count.should eq(1_i64)
+      end
     end
 
     it "counts what is left after a global offset" do
@@ -47,9 +100,11 @@ describe "Scatter-gather pages for count, pluck and exists?" do
       S02PageMergeThing.order(id: :asc).limit(5).offset(20).count.should eq 0_i64
     end
 
-    it "refuses a grouped count with LIMIT that spans shards" do
-      expect_raises(Grant::Sharding::ScatterAggregateError) do
-        S02PageMergeThing.group(:tenant_id).limit(1).count
+    context "just past the boundary of a mergeable count" do
+      it "refuses a grouped count with LIMIT that spans shards" do
+        expect_raises(Grant::Sharding::ScatterAggregateError) do
+          S02PageMergeThing.group(:tenant_id).limit(1).count
+        end
       end
     end
   end
@@ -72,7 +127,7 @@ describe "Scatter-gather pages for count, pluck and exists?" do
     end
   end
 
-  describe "#pluck with several columns" do
+  describe "#pluck_rows" do
     it "merges, orders and pages the rows across shards" do
       S02PageMergeThing.order(id: :desc).limit(3).offset(1).pluck(:id, :tenant_id).should eq [
         [9_i64, 1_i64].map(&.as(Grant::Columns::Type)),
@@ -86,12 +141,37 @@ describe "Scatter-gather pages for count, pluck and exists?" do
       S02PageMergeThing.order(id: :asc).offset(1).pick(:id, :label).should eq [2_i64, "row 2"].map(&.as(Grant::Columns::Type))
     end
 
-    it "keeps NULL values in multi-column rows" do
-      S02PageMergeThing.order(id: :asc).limit(1).offset(3).pluck(:id, :label).should eq [[4_i64, nil].map(&.as(Grant::Columns::Type))]
+    context "just past the boundary of the last projected row" do
+      it "returns no tuples for a maximum offset" do
+        S02PageMergeThing.order(:id).offset(Int64::MAX).pluck(:id, :label).should be_empty
+      end
+    end
+
+    context "at the boundary of a NULL order key" do
+      it "keeps NULL values in multi-column rows" do
+        S02PageMergeThing.order(id: :asc).limit(1).offset(3).pluck(:id, :label).should eq [[4_i64, nil].map(&.as(Grant::Columns::Type))]
+      end
     end
   end
 
   describe "#exists?" do
+    it "finds a page on a single shard with two groups" do
+      page = S02PageMergeThing.on_shard(:two).all.group(:label).offset(1)
+      page.exists?.should be_true
+    end
+
+    context "at the boundary of the final row" do
+      it "finds the row on its own shard" do
+        S02PageMergeThing.on_shard(:one).all.offset(4).exists?.should be_true
+      end
+    end
+
+    context "just past the boundary of the pinned rows" do
+      it "refuses to count rows on another shard" do
+        S02PageMergeThing.on_shard(:one).all.offset(5).exists?.should be_false
+      end
+    end
+
     it "honors a global offset" do
       S02PageMergeThing.order(id: :asc).offset(9).exists?.should be_true
       S02PageMergeThing.order(id: :asc).offset(10).exists?.should be_false

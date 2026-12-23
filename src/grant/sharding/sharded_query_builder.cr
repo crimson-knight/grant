@@ -110,8 +110,21 @@ module Grant::Sharding
     # Internal method to select without routing (avoids infinite recursion).
     # Each record remembers the shard it was read from.
     def select_without_routing : Array(Model)
-      records = assembler.select.run
+      finish_shard_selection(assembler.select.run)
+    end
 
+    # Reads the database's sort keys before callbacks can change the record.
+    # The trailing keys stay separate from the requested projection. Called
+    # on the private copy each shard executes.
+    def select_without_routing(fields : Array(String), keys : Array(Array(Grant::Columns::Type))) : Array(Model)
+      return select_without_routing if fields.empty?
+
+      self.select_columns = (select_columns || Model.fields) + fields
+      records = assembler.select.run_with_order_keys(fields.size.to_u32, keys)
+      finish_shard_selection(records)
+    end
+
+    private def finish_shard_selection(records : Array(Model)) : Array(Model)
       # Apply eager loading if any associations are specified
       all_associations = @includes_associations + @preload_associations + @eager_load_associations
       unless all_associations.empty?
@@ -235,17 +248,6 @@ module Grant::Sharding
       execution.pluck_rows(field_names)
     end
 
-    # Override first to use routing
-    def first : Model?
-      limit(1).select.first?
-    end
-
-    # The last record: the first of the reversed order, taken across the
-    # targeted shards. With no ORDER BY the primary key decides.
-    def last : Model?
-      reverse_order.limit(1).select.first?
-    end
-
     # Override find to use routing with shard key optimization
     def find(id)
       # If we can determine shard from ID, route directly
@@ -261,35 +263,6 @@ module Grant::Sharding
     # Override find! to use routing
     def find!(id)
       find(id) || raise Grant::RecordNotFound.new("Couldn't find #{Model.name} with id=#{id}")
-    end
-
-    private def reverse_order
-      # Create a new builder with reversed order
-      new_builder = self.class.new(@db_type, @boolean_operator)
-
-      # Copy all fields
-      new_builder.own_where_fields.concat(@where_fields)
-      new_builder.own_group_fields.concat(@group_fields)
-      new_builder.offset = @offset
-      new_builder.limit = @limit
-
-      # Reverse order fields
-      @order_fields.each do |order|
-        new_builder.own_order_fields << Grant::Query::OrderSupport.reverse(order)
-      end
-      if new_builder.order_fields.empty?
-        new_builder.own_order_fields << {field: Model.primary_name, direction: Grant::Query::Builder::Sort::Descending}
-      end
-
-      # Preserve shard settings
-      new_builder.force_shard = @force_shard
-
-      new_builder
-    end
-
-    # Allow access to force_shard for reverse_order
-    protected def force_shard=(shard : Symbol?)
-      @force_shard = shard
     end
 
     # The shard a query runs on because the caller chose it: a

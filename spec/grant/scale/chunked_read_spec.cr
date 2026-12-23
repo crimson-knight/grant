@@ -473,12 +473,14 @@ describe Grant::Query::Builder do
     it "rejects negative limits and offsets before executing any statement" do
       base = ordered_items.in_chunks(of: 2)
       StatementRecorder.statements do
-        [base.offset(-1), base.limit(-1)].each do |query|
-          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.select }
-          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.count }
-          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.ids }
-          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.pluck(:label) }
-          expect_raises(ArgumentError, /chunked IN .* must be nonnegative/) { query.pluck_as(label: String) }
+        {:offset, :limit}.each do |field|
+          invalid = -> { field == :offset ? base.offset(-1) : base.limit(-1) }
+          message = "#{field} must be an integer between 0 and 9223372036854775807"
+          expect_raises(ArgumentError) { invalid.call.select }.message.should eq(message)
+          expect_raises(ArgumentError) { invalid.call.count }.message.should eq(message)
+          expect_raises(ArgumentError) { invalid.call.ids }.message.should eq(message)
+          expect_raises(ArgumentError) { invalid.call.pluck(:label) }.message.should eq(message)
+          expect_raises(ArgumentError) { invalid.call.pluck_as(label: String) }.message.should eq(message)
         end
       end.should be_empty
     end

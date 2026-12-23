@@ -114,6 +114,23 @@ User.on_all_shards do
 end
 ```
 
+### Ordered pages
+
+Grant merges shard results in the requested order and applies the offset and
+limit once. For example, over IDs 1 through 8,
+`User.order(:id).offset(2).limit(3)` returns IDs 3, 4 and 5. Its `last`
+is user 5. On an empty page, `count` returns zero, `exists?` returns false
+and `last` returns `nil`.
+
+Use `order(:score, :asc, nulls: :last).order(:id)` to place missing scores
+last and break ties by ID. Explicit NULL placement applies even when the score
+is omitted from the projection. With ascending order PostgreSQL puts NULLs
+last by default, while SQLite and MySQL put them first. Descending order
+reverses those defaults. Complete ties retain shard order.
+
+Each shard fetches at most the offset plus the limit, capped at `Int64::MAX`.
+An offset alone can require reading every matching row on every shard.
+
 ## Important Limitations
 
 ### 1. No Distributed Transactions
