@@ -38,14 +38,21 @@ describe "A refused SQLite connection" do
     it "keeps no lock, so the next one opens once the other connection has closed, on #{engine}" do
       RefusedConnection.with_a_held_database(engine) do |path, holder|
         50.times do
-          error = expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{path}?journal_mode=delete") }
-          error.cause.try(&.message).should eq("database is locked")
+          expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{path}?journal_mode=delete") }
         end
         holder.close
         connection = DB.connect("sqlite3:#{path}?journal_mode=delete")
         connection.scalar("PRAGMA journal_mode").should eq("delete")
         connection.exec "INSERT INTO t VALUES (2)"
         connection.close
+      end
+    end
+
+    it "says why, on #{engine}" do
+      RefusedConnection.with_a_held_database(engine) do |path, holder|
+        holder.exec "INSERT INTO t VALUES (2)"
+        error = expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{path}?journal_mode=delete") }
+        error.cause.try(&.message).should eq("database is locked")
       end
     end
 

@@ -365,7 +365,8 @@ module Grant::SQLiteEngine
 
     # Whether *descriptor* is still the file at *path*, by device and inode.
     def self.open_on?(descriptor : Int32, path : String) : Bool
-      return false if LibC.fstat(descriptor, out opened) != 0 || LibC.stat(path, out there) != 0
+      return false if LibC.fstat(descriptor, out opened) != 0
+      return false if LibC.stat(path, out there) != 0
       opened.st_dev == there.st_dev && opened.st_ino == there.st_ino
     end
 
