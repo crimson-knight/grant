@@ -50,6 +50,16 @@ module Grant::Validators
     number.is_a?(Int64) || raw.is_a?(Int)
   end
 
+  # True when *value* is text holding an integer of any size: an optional
+  # sign and digits, with surrounding whitespace. Such text that a column
+  # could not hold is out of range, even past `Int64` or `Float64` (#330).
+  #
+  # :nodoc:
+  # collar: none, only the block validates_numericality_of generates calls it; its boundary specs are the "an Int32 column given text it cannot hold" describe in w6_numericality_raw_value_spec.cr.
+  def self.integer_text?(value : Grant::Columns::Type) : Bool
+    value.is_a?(String) && value.strip.matches?(/\A[+-]?\d+\z/)
+  end
+
   # The error type for an input that was not stored because it does not fit the
   # column (`"1.5"` for an Int32 column, `"99999999999"` for an Int32): text
   # that parses as a number but not as an integer is `:not_an_integer`, any
@@ -124,7 +134,10 @@ module Grant::Validators
             next true if Grant::Validators.blank?(%input)
           {% end %}
           %typed = {% if options[:only_numeric] %}nil.as(Int64 | Float64 | Nil){% else %}Grant::Validators.numeric_value(%input){% end %}
-          if %typed.nil?
+          if {% if options[:only_numeric] %}false{% else %}Grant::Validators.integer_text?(%input){% end %}
+            # An integer of any size that the column could not hold (#330).
+            record.errors.add({{field.id.stringify}}, :out_of_range, message: %message, value: %input)
+          elsif %typed.nil?
             record.errors.add({{field.id.stringify}}, :not_a_number, message: %message, value: %input)
           else
             record.errors.add({{field.id.stringify}}, Grant::Validators.unstorable_type(%typed), message: %message, value: %input)
