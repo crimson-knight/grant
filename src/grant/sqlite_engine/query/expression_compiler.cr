@@ -457,6 +457,9 @@ module Grant::SQLiteEngine::Query
         definition = ScalarFunctions.lookup(operator.extract? ? "->" : "->>", 2) || raise Error.new("JSON operator missing")
         return FunctionExpr.new(definition, [compile_expression(expression.left, context), compile_expression(expression.right, context)] of Expr)
       end
+      if !context.in_left_join_condition? && ExpressionWalker.always_true?(expression)
+        return compile_true_condition(expression, context)
+      end
       null_test = null_comparison?(expression)
       left = null_test ? compile_null_test_operand(expression.left, context) : compile_expression(expression.left, context)
       right_syntax = expression.right
@@ -555,6 +558,17 @@ module Grant::SQLiteEngine::Query
       rescue ResolveAbort
       end
       ConstantExpr.new(nil)
+    end
+
+    # sqlite3ExprSimplifiedAndOr: `x OR 1` is coded as its constant. The names in
+    # x are looked up, and nothing of it is read or computed.
+    # collar: none, only #compile_binary calls it; false_conditions_differential_spec.cr covers it through SQL
+    private def compile_true_condition(expression : SQL::BinaryOperation, context : QueryContext) : Expr
+      {expression.left, expression.right}.each do |operand|
+        @session.without_noting_files { compile_expression(operand, context) }
+      end
+      constant = TrueFalseExpr.new(true)
+      LogicalExpr.new(false, constant, constant)
     end
 
     private def compile_like_call(expression : SQL::LikeOperation, context : QueryContext) : Expr

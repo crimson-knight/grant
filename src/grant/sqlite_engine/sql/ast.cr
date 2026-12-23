@@ -91,6 +91,17 @@ module Grant::SQLiteEngine::SQL
   # number its digit separators).
   define_node Literal, Expression, kind : LiteralKind, text : String
 
+  class Literal
+    # The value of an integer that fits 32 bits (sqlite3GetInt32), which the
+    # parser knows as true or false; nil for any other literal.
+    # collar: none, only the parser and ExpressionWalker call it; false_conditions_differential_spec.cr covers it through SQL
+    def small_integer : Int32?
+      return unless kind.integer?
+      hex = text.size > 2 && text[1].in?('x', 'X')
+      hex ? text[2..].to_i32?(16) : text.to_i32?
+    end
+  end
+
   # A bound parameter: `?`, `?NNN`, `:name`, `@name` or `$name`. `number` is
   # the parameter index SQLite assigns (sqlite3ExprAssignVarNumber).
   define_node Parameter, Expression, text : String, number : Int32

@@ -155,6 +155,9 @@ module Grant::SQLiteEngine::Query
     # Errors of generating code for the result columns of a FROM subquery;
     # nil for none.
     property list_of_column_errors : Array(ColumnError)? = nil
+    # EP_OuterON: true while the ON of a LEFT JOIN is resolved, where `x OR 1`
+    # reads x.
+    property? in_left_join_condition = false
     # True while the terms of GROUP BY are resolved.
     property? resolves_group_by = false
     # For a SELECT in another query's FROM, that query; *parent* is then the

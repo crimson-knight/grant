@@ -653,7 +653,7 @@ module Grant::SQLiteEngine::Query
         return changes.changes_rowid? if position.nil? || position == table.rowid_alias
         return changes.list_of_changed.includes?(position)
       end
-      ParameterScan::Walker.children(value).any? { |child| reads_changed?(table, child, changes) }
+      ExpressionWalker.children(value).any? { |child| reads_changed?(table, child, changes) }
     end
 
     # ------------------------------------------------------------ expressions
@@ -670,8 +670,11 @@ module Grant::SQLiteEngine::Query
         @may_abort = true if calls_function?(value)
         value.order_by.each { |term| expression(term.expression) }
         value.over.try { |over| window(over) }
-      when SQL::LikeOperation   then @may_abort = true
-      when SQL::BinaryOperation then @may_abort = true if value.operator.extract? || value.operator.extract_text?
+      when SQL::LikeOperation then @may_abort = true
+      when SQL::BinaryOperation
+        # `x OR 1` is its constant: nothing computes x, but in a LEFT JOIN's ON.
+        return if !@in_left_join_condition && ExpressionWalker.always_true?(value)
+        @may_abort = true if value.operator.extract? || value.operator.extract_text?
       when SQL::Literal
         @may_abort = true if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
       when SQL::Raise           then @may_abort = true if value.action.abort?
@@ -686,7 +689,7 @@ module Grant::SQLiteEngine::Query
         # `x IN ()` is a constant: nothing computes x.
         return if value.values.empty?
       end
-      ParameterScan::Walker.each_child(value) { |child| expression(child) }
+      ExpressionWalker.each_child(value) { |child| expression(child) }
     end
 
     # The terms of an OVER or WINDOW clause.
@@ -782,6 +785,8 @@ module Grant::SQLiteEngine::Query
     private def query(statement : SQL::SelectStatement) : Nil
       return if @may_abort
       readable = @list_of_readable_tables.size
+      outer_condition = @in_left_join_condition
+      @in_left_join_condition = false
       with_clause_tables(statement.with_clause) do
         statement.cores.each do |core|
           case core
@@ -803,7 +808,11 @@ module Grant::SQLiteEngine::Query
         end
       end
       @list_of_readable_tables.truncate(0, readable)
+      @in_left_join_condition = outer_condition
     end
+
+    # Whether the ON of a LEFT JOIN is walked, outside its subqueries.
+    @in_left_join_condition = false
 
     # Every table of *from* first: a term of a join can name a later one.
     private def sources(from : SQL::From) : Nil
@@ -819,7 +828,10 @@ module Grant::SQLiteEngine::Query
         when SQL::NestedJoin    then join_terms(source.from)
         end
         joined_columns(from_item)
-        from_item.on.try { |condition| expression(condition) }
+        next unless condition = from_item.on
+        @in_left_join_condition = from_item.join.try(&.keywords.any?(&.compare("LEFT", case_insensitive: true).zero?)) || false
+        expression(condition)
+        @in_left_join_condition = false
       end
     end
 

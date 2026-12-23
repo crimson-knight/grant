@@ -103,7 +103,24 @@ module Grant::SQLiteEngine::SQL
       else
         advance
         right = parse_expression(level + 1)
+        # sqlite3ExprAnd: the other operand of a zero is dropped, unread,
+        # unless one of them calls a function. Its parameters keep their numbers.
+        if token.kind.and? && (false_when_parsed?(left) || false_when_parsed?(right)) &&
+           !Query::ExpressionWalker.calls_function?(left) && !Query::ExpressionWalker.calls_function?(right)
+          return Literal.new(LiteralKind::Integer, "0")
+        end
         measured(BinaryOperation.new(binary_operator(token), left, right), left.height, right.height)
+      end
+    end
+
+    # EP_IsFalse as the parser sets it: an integer zero, or `x IN ()`. The word
+    # FALSE is a name until names are resolved.
+    # collar: none, only #parse_infix calls it; false_conditions_differential_spec.cr covers it through SQL
+    private def false_when_parsed?(expression : Expression) : Bool
+      case expression
+      when Literal then expression.small_integer == 0
+      when InList  then expression.values.empty? && !expression.negated
+      else              false
       end
     end
 

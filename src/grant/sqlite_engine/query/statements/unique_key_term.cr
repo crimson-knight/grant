@@ -143,9 +143,10 @@ module Grant::SQLiteEngine::Query
         when SQL::Exists          then return query_reads_row?(value.query, list_of_inner)
         when SQL::ScalarSubquery  then return query_reads_row?(value.query, list_of_inner)
         when SQL::InSelect        then return true if query_reads_row?(value.query, list_of_inner)
-        when SQL::InList          then return false if value.values.empty? # The parser drops x of `x IN ()`.
+        when SQL::InList          then return false if value.values.empty?                 # The parser drops x of `x IN ()`.
+        when SQL::BinaryOperation then return true if ExpressionWalker.always_true?(value) # `x OR 1` reads no file of x; the journal it gets is one too many.
         end
-        ParameterScan::Walker.children(value).any? { |child| reads_row?(child, list_of_inner) }
+        ExpressionWalker.children(value).any? { |child| reads_row?(child, list_of_inner) }
       end
 
       private def inner?(value : SQL::ColumnReference, list_of_inner : Array(InnerTable)) : Bool
@@ -202,13 +203,13 @@ module Grant::SQLiteEngine::Query
         when SQL::FunctionCall, SQL::LikeOperation, SQL::Raise, SQL::Exists, SQL::ScalarSubquery, SQL::InSelect, SQL::InTable
           return false
         end
-        ParameterScan::Walker.children(value).all? { |child| constant?(child) }
+        ExpressionWalker.children(value).all? { |child| constant?(child) }
       end
 
       # The COLLATE operator that decides *value*'s collation (EP_Collate).
       private def explicit_collation(value : SQL::Expression) : String?
         return value.collation.value if value.is_a?(SQL::Collate)
-        ParameterScan::Walker.children(value).each do |child|
+        ExpressionWalker.children(value).each do |child|
           explicit_collation(child).try { |collation| return collation }
         end
         nil

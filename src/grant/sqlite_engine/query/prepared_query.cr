@@ -82,7 +82,9 @@ module Grant::SQLiteEngine::Query
         @runs_a_plan = true
         return
       end
-      @parameter_count, @parameter_numbers = ParameterScan.scan(select_statement)
+      # The parser counts them: an operand that it drops has its own too.
+      @parameter_count = prepared.parameter_count
+      @parameter_numbers = prepared.parameter_numbers
       if @parameter_count > SQL::Limits::MAX_VARIABLE_NUMBER
         raise SQLError.new("too many SQL variables")
       end
@@ -261,90 +263,41 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # Finds the parameters of a statement: the highest number SQLite
-  # assigned, and the numbers of named parameters.
-  module ParameterScan
-    def self.scan(statement : SQL::SelectStatement) : {Int32, Hash(String, Int32)}
-      names : Hash(String, Int32)? = nil
-      highest = 0
-      visit_select(statement) do |parameter|
-        highest = Math.max(highest, parameter.number)
-        text = parameter.text
-        unless text == "?"
-          # The block captures *names*, so a local holds the narrowed table.
-          table = names
-          names = table = {} of String => Int32 if table.nil?
-          table[text] = parameter.number
-        end
-      end
-      found = names
-      {highest, found || PreparedQuery::NO_PARAMETER_NAMES}
+  # The children an expression has outside subqueries.
+  module ExpressionWalker
+    extend ExpressionCompiler
+
+    def self.children(expression : SQL::Expression) : Array(SQL::Expression)
+      children_of(expression)
     end
 
-    private def self.visit_select(statement : SQL::SelectStatement, &block : SQL::Parameter ->) : Nil
-      if with_clause = statement.with_clause
-        with_clause.tables.each { |table| visit_select(table.query, &block) }
-      end
-      statement.cores.each do |core|
-        case core
-        when SQL::SelectClause
-          core.columns.each do |column|
-            visit_expression(column.expression, &block) if column.is_a?(SQL::ExpressionColumn)
-          end
-          if from = core.from
-            visit_from(from, &block)
-          end
-          core.where.try { |expression| visit_expression(expression, &block) }
-          core.group_by.each { |expression| visit_expression(expression, &block) }
-          core.having.try { |expression| visit_expression(expression, &block) }
-        when SQL::ValuesClause
-          core.rows.each(&.each { |expression| visit_expression(expression, &block) })
-        end
-      end
-      statement.order_by.each { |term| visit_expression(term.expression, &block) }
-      if limit = statement.limit
-        visit_expression(limit.count, &block)
-        limit.offset.try { |expression| visit_expression(expression, &block) }
-      end
+    def self.each_child(expression : SQL::Expression, & : SQL::Expression ->) : Nil
+      each_child_of(expression) { |child| yield child }
     end
 
-    private def self.visit_from(from : SQL::From, &block : SQL::Parameter ->) : Nil
-      from.items.each do |item|
-        case source = item.source
-        when SQL::TableFunction  then source.arguments.each { |argument| visit_expression(argument, &block) }
-        when SQL::SubquerySource then visit_select(source.query, &block)
-        when SQL::NestedJoin     then visit_from(source.from, &block)
-        end
-        item.on.try { |expression| visit_expression(expression, &block) }
-      end
-    end
-
-    private def self.visit_expression(expression : SQL::Expression, &block : SQL::Parameter ->) : Nil
+    # EP_HasFunc: a function, or an operator that is one, outside subqueries.
+    # collar: none, only the parser calls it; false_conditions_differential_spec.cr covers it through SQL
+    def self.calls_function?(expression : SQL::Expression) : Bool
       case expression
-      when SQL::Parameter      then block.call(expression)
-      when SQL::Exists         then visit_select(expression.query, &block)
-      when SQL::ScalarSubquery then visit_select(expression.query, &block)
-      when SQL::InSelect
-        visit_expression(expression.operand, &block)
-        visit_select(expression.query, &block)
-      when SQL::InTable
-        visit_expression(expression.operand, &block)
-        expression.arguments.try(&.each { |argument| visit_expression(argument, &block) })
-      else
-        Walker.each_child(expression) { |child| visit_expression(child, &block) }
+      when SQL::FunctionCall, SQL::LikeOperation then return true
+      when SQL::Literal                          then return expression.kind.current_time? || expression.kind.current_date? || expression.kind.current_timestamp?
+      when SQL::BinaryOperation                  then return true if expression.operator.extract? || expression.operator.extract_text?
       end
+      each_child(expression) { |child| return true if calls_function?(child) }
+      false
     end
 
-    # The children an expression has outside subqueries.
-    module Walker
-      extend ExpressionCompiler
-
-      def self.children(expression : SQL::Expression) : Array(SQL::Expression)
-        children_of(expression)
-      end
-
-      def self.each_child(expression : SQL::Expression, & : SQL::Expression ->) : Nil
-        each_child_of(expression) { |child| yield child }
+    # ExprAlwaysTrue: an integer but zero, `x NOT IN ()`, or an OR with one of
+    # them. The word TRUE can be a column, so it is not one here.
+    # collar: none, only the compiler and the journal rules call it; false_conditions_differential_spec.cr covers it through SQL
+    def self.always_true?(expression : SQL::Expression) : Bool
+      case expression
+      when SQL::Literal
+        number = expression.small_integer
+        !number.nil? && number != 0
+      when SQL::InList          then expression.values.empty? && expression.negated
+      when SQL::BinaryOperation then expression.operator.or? && (always_true?(expression.left) || always_true?(expression.right))
+      else                           false
       end
     end
   end

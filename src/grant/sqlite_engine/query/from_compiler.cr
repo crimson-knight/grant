@@ -116,7 +116,12 @@ module Grant::SQLiteEngine::Query
       steps.each_with_index do |step, index|
         syntax = step.on_syntax
         next unless syntax
-        compiled = resolve_expression(syntax, context)
+        context.in_left_join_condition = step.left_join?
+        compiled = begin
+          resolve_expression(syntax, context)
+        ensure
+          context.in_left_join_condition = false
+        end
         later = steps[(index + 1)..].map(&.entry.slot).to_set
         if step.left_join? && !(ExpressionWalk.slots(compiled) & later).empty?
           reaches_right = true

@@ -218,7 +218,7 @@ module Grant::SQLiteEngine::Query
         visit_expression(expression.operand, &block)
         expression.schema.try { |schema| block.call(schema.value) }
       else
-        ParameterScan::Walker.children(expression).each { |child| visit_expression(child, &block) }
+        ExpressionWalker.children(expression).each { |child| visit_expression(child, &block) }
       end
     end
   end
