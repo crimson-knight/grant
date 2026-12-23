@@ -125,7 +125,7 @@ private module SharedOpen
 
   # A connection as a Grant app's driver has it.
   def self.connect(path : String, file_system : Engine::FileSystem = Engine::FileSystem.native) : C::Database
-    C::GrantEngine::Database.new(Engine::Database.new(Engine::Pager.open_read_write(file_system, path)))
+    C::GrantEngine::Database.new(Engine::Database.new(Engine::Pager.open_read_write(file_system, path), path))
   end
 
   # The first column of each row of *sql*, or its result code and error.
