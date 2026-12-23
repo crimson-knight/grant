@@ -47,6 +47,12 @@ Minimum Crystal: 1.19.0
   - In WAL mode, a write whose rows were saved answered with an error when the automatic
     checkpoint after it failed, for example on a full disk, so an app that tried again
     saved them twice. It now answers that they are saved.
+  - In WAL mode, when one connection checkpointed at the moment another started the log
+    over, later checkpoints could leave out part of the new log, and rows were lost. It
+    takes a very rare moment. C SQLite has the same fault through 3.51.2
+    ([the WAL-reset bug](https://sqlite.org/wal.html#walresetbug)). Grant now has the
+    check C got in 3.51.3. A program with an older libsqlite3 on the same file can still
+    cause it.
   - These entries name the storage errors they repair, and no others. On a disk that is
     full or failing, other faults may be left: keep a backup on another disk.
   - On macOS and Linux, a database opened through a symbolic link to the file kept

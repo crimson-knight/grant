@@ -784,6 +784,13 @@ module Grant::SQLiteEngine
         backfilled = backfilled_frames
         if backfilled < safe_frame && lock_waiting(WalIndexLayout.read_lock(0), 1, handler)
           begin
+            # With this lock held no writer can start the log over. One that did
+            # since the header was read had every frame of the old log in the
+            # database already, so nothing is left to copy, and the frames
+            # counted here are not those of the new log. C has this check from
+            # 3.51.3 on (https://sqlite.org/wal.html#walresetbug); the version
+            # the engine follows elsewhere, 3.51.0, lacks it.
+            return mode.passive? if live_header.salt_bytes != @header.salt_bytes
             @index.write_u32(BACKFILL_ATTEMPTED, safe_frame)
             @log.sync(@checkpoint_sync_mode) unless @synchronous.off?
             needed = max_page.to_i64 * page_size
