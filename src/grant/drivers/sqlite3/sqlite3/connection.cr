@@ -60,9 +60,29 @@ class Grant::SQLite3::Connection < DB::Connection
   #
   # Opens *sqlite3_options*' file with the selected engine, registers the
   # `REGEXP` function when the app requires it, and runs the URL's PRAGMA
-  # string. Any failure refuses the connection.
+  # string. Any failure refuses the connection, which then holds nothing:
+  # an engine database left open would keep its lock, and nobody could close
+  # it any more.
   def self.open_engine_database(sqlite3_options : Options) : Engine::Database
     open_code, engine_database = Engine.selected.open(sqlite3_options.filename)
+    begin
+      set_up_engine_database(engine_database, open_code, sqlite3_options)
+    rescue error
+      begin
+        # A code with a handle, as SQLite gives for a file it cannot open,
+        # needs the close as well (sqlite3_open_v2).
+        engine_database.close
+      rescue
+        # The first error is the one to report.
+      end
+      raise error
+    end
+    engine_database
+  rescue error
+    raise DB::ConnectionRefused.new(cause: error)
+  end
+
+  private def self.set_up_engine_database(engine_database : Engine::Database, open_code : Int32, sqlite3_options : Options) : Nil
     check(engine_database, open_code)
     # The `REGEXP` SQL function is opt-in: `require "grant/regex"` defines
     # `RegexpFunction`, and only then does every connection register it.
@@ -76,9 +96,6 @@ class Grant::SQLite3::Connection < DB::Connection
     if pragma_statement = sqlite3_options.pragma_statement
       check(engine_database, engine_database.exec(pragma_statement))
     end
-    engine_database
-  rescue
-    raise DB::ConnectionRefused.new
   end
 
   private def self.check(engine_database : Engine::Database, code : Int32) : Nil

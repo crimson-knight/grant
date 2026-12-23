@@ -354,6 +354,21 @@ module Grant::SQLiteEngine
       end
     end
 
+    # The path that names the file *path* for every connection of this
+    # process. A file not made yet has no real path of its own; its folder
+    # has one.
+    def self.real_path_of(path : String) : String
+      File.realpath(path)
+    rescue File::NotFoundError
+      File.join(File.realpath(File.dirname(path)), File.basename(path))
+    end
+
+    # Whether *descriptor* is still the file at *path*, by device and inode.
+    def self.open_on?(descriptor : Int32, path : String) : Bool
+      return false if LibC.fstat(descriptor, out opened) != 0 || LibC.stat(path, out there) != 0
+      opened.st_dev == there.st_dev && opened.st_ino == there.st_ino
+    end
+
     def self.size(descriptor : Int32, path : String) : Int64
       raise IO::Error.from_errno("Error reading the size of #{path}") if LibC.fstat(descriptor, out status) != 0
       status.st_size.to_i64
@@ -384,8 +399,8 @@ module Grant::SQLiteEngine
     @descriptor : Int32
 
     def initialize(@path : String)
-      @descriptor = PosixDescriptor.open(@path)
-      @shared_locks = ProcessLockTable.for(File.realpath(@path))
+      @shared_locks = ProcessLockTable.for(PosixDescriptor.real_path_of(@path))
+      @descriptor = @shared_locks.take_unused(@path) || PosixDescriptor.open(@path)
     end
 
     def size : Int64
@@ -444,8 +459,8 @@ module Grant::SQLiteEngine
 
     # Closing a descriptor drops every POSIX lock the process holds on the
     # file, so while other connections of this process still have it open
-    # the descriptor is kept (as os_unix.c's unused list does) and closed
-    # with the last one.
+    # the descriptor is kept (as os_unix.c's unused list does), for the next
+    # connection to take or closed with the last one.
     def close : Nil
       unlock(LockLevel::None)
       return if @descriptor < 0
@@ -653,6 +668,16 @@ module Grant::SQLiteEngine
           else
             @list_of_unused_descriptors << descriptor
           end
+        end
+      end
+
+      # A descriptor a closed connection left, for a new one to the same file
+      # (findReusableFd): so a program that keeps one connection and opens
+      # and closes others holds no more descriptors than connections.
+      def take_unused(path : String) : Int32?
+        synchronize do
+          index = @list_of_unused_descriptors.index { |unused| PosixDescriptor.open_on?(unused, path) }
+          index ? @list_of_unused_descriptors.delete_at(index) : nil
         end
       end
 

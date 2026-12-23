@@ -269,6 +269,10 @@ module Grant::SQLiteEngine
           end
           opened
         rescue error
+          begin
+            opened.try &.close_log
+          rescue Error
+          end
           file.unlock(LockLevel::None)
           raise error
         end
@@ -549,7 +553,7 @@ module Grant::SQLiteEngine
       end
     end
 
-    private def close_log : Nil
+    protected def close_log : Nil
       file, log = @file, @wal_log
       return unless file && log
       @wal_log = nil

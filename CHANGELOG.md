@@ -31,6 +31,12 @@
   - Closing a connection releases its lock also when the last copy of the log into
     the file fails. Before, every other program got "database is locked" until this
     one ended.
+  - A connection that is refused, for example because `journal_mode=delete` in its
+    URL meets a file that another connection has open, now lets go of the file. It
+    kept its lock, so an app could shut itself out until it was restarted. The error
+    also says why: `Could not connect to ...: database is locked`.
+  - A program that keeps one connection open while others open and close no longer
+    collects open files until it gets "Too many open files".
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)

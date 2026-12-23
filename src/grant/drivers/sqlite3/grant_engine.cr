@@ -21,7 +21,12 @@ module Grant::SQLite3
         engine_database = SQLiteEngine::Database.new(pager)
       else
         pager = SQLiteEngine::Pager.open_read_write(SQLiteEngine::FileSystem.native, filename)
-        engine_database = SQLiteEngine::Database.new(pager, File.realpath(filename))
+        begin
+          engine_database = SQLiteEngine::Database.new(pager, File.realpath(filename))
+        rescue error
+          pager.close
+          raise error
+        end
       end
       {Engine::OK_CODE, Database.new(engine_database)}
     rescue error : SQLiteEngine::Error | File::Error

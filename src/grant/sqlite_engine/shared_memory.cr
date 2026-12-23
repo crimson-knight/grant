@@ -153,7 +153,9 @@ module Grant::SQLiteEngine
       # switch exclusively (it is truncating the file).
       def initialize(path : String)
         @node = @@nodes_mutex.synchronize do
-          key = MappedSharedMemory.real_path_of(path)
+          # The descriptor is opened only when no node has one: closing a
+          # second one would drop the locks the process holds on the file.
+          key = PosixDescriptor.real_path_of(path)
           node = @@nodes[key]?
           unless node
             node = Node.new(key, PosixDescriptor.open(key))
@@ -168,16 +170,6 @@ module Grant::SQLiteEngine
           node.reference_count += 1
           node
         end
-      end
-
-      # The path the connections of this process share a node by. A file not
-      # made yet has no real path of its own; its folder has. The descriptor
-      # is opened only when no node has one: closing a second one would drop
-      # the locks the process holds on the file.
-      protected def self.real_path_of(path : String) : String
-        File.realpath(path)
-      rescue File::NotFoundError
-        File.join(File.realpath(File.dirname(path)), File.basename(path))
       end
 
       # unixLockSharedMemory.
