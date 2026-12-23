@@ -212,6 +212,17 @@ describe "A long list for a column that holds one value" do
       end
     end
 
+    it "loads the owners of the items with one statement, also beside a list of numbers" do
+      seed_owners
+      with_in_limit_of_one do
+        statements = capture_sql do
+          items = OneArrayItem.eager_load(:one_array_owner).where(one_array_owners: {number: [1_i64, 2_i64]}).order(:id).to_a
+          items.map(&.one_array_owner.try(&.label)).should eq(["owner 1", "owner 1", "owner 2", "owner 2"])
+        end
+        statements.size.should eq(2)
+      end
+    end
+
     {% if env("CURRENT_ADAPTER") == "pg" %}
       it "splits the owners' keys as it does without the filter: numbers in parts, UUIDs as one array" do
         seed_owners
