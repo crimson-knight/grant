@@ -9,6 +9,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../support/sqlite_engine/file_check"
 require "../../support/sqlite_engine/sqlite3_shell"
+require "../../support/sqlite_engine/open_files"
 
 # Closing a descriptor drops every POSIX lock the program holds on its file,
 # so while another connection of the program has the database open, the
@@ -56,10 +57,6 @@ private module ReusedDescriptor
     run(connection, "INSERT INTO t VALUES (#{row})")
     connection.close
   end
-
-  def self.open_descriptor_count : Int32
-    Dir.children("/dev/fd").size
-  end
 end
 
 describe Grant::SQLiteEngine::FileByteSource do
@@ -68,9 +65,9 @@ describe Grant::SQLiteEngine::FileByteSource do
       ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
         File.symlink(path, "#{path}.link")
         Grant::SQLiteEngine::FileByteSource.new("#{path}.link").close
-        before = ReusedDescriptor.open_descriptor_count
+        before = OpenFiles.count
         source = Grant::SQLiteEngine::FileByteSource.new(path)
-        ReusedDescriptor.open_descriptor_count.should eq(before)
+        OpenFiles.count.should eq(before)
         source.size.should eq(File.size(path))
         source.close
         kept.close
@@ -143,9 +140,9 @@ describe Grant::SQLiteEngine::FileByteSource do
     it "leaves the file to the next source while a connection has it open" do
       ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
         Grant::SQLiteEngine::FileByteSource.new(path).close
-        before = ReusedDescriptor.open_descriptor_count
+        before = OpenFiles.count
         10.times { Grant::SQLiteEngine::FileByteSource.new(path).close }
-        ReusedDescriptor.open_descriptor_count.should eq(before)
+        OpenFiles.count.should eq(before)
         kept.close
       end
     end
@@ -167,11 +164,11 @@ describe Grant::SQLiteEngine::FileByteSource do
     context "just past the boundary: the last connection has closed" do
       it "has closed the file, so a read raises" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
-          before = ReusedDescriptor.open_descriptor_count
+          before = OpenFiles.count
           source = Grant::SQLiteEngine::FileByteSource.new(path)
           source.close
           kept.close
-          ReusedDescriptor.open_descriptor_count.should eq(before - 1)
+          OpenFiles.count.should eq(before - 1)
           expect_raises(IO::Error, "Closed stream") { source.read_at(0_i64, Bytes.new(16)) }
         end
       end
@@ -203,15 +200,15 @@ describe Grant::SQLiteEngine::PosixFile do
       it "closes every descriptor, and the closed file raises" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
           kept.close
-          before = ReusedDescriptor.open_descriptor_count
+          before = OpenFiles.count
           first = Grant::SQLiteEngine::PosixFile.new(path)
           first.lock(Grant::SQLiteEngine::LockLevel::Shared).should be_true
           second = Grant::SQLiteEngine::PosixFile.new(path)
           second.lock(Grant::SQLiteEngine::LockLevel::Shared).should be_true
           first.close
-          ReusedDescriptor.open_descriptor_count.should eq(before + 2)
+          OpenFiles.count.should eq(before + 2)
           second.close
-          ReusedDescriptor.open_descriptor_count.should eq(before)
+          OpenFiles.count.should eq(before)
           expect_raises(IO::Error, "Error reading the size") { second.size }
         end
       end
@@ -251,9 +248,9 @@ describe Grant::SQLiteEngine::PosixFile do
             other = ReusedDescriptor.connect(path)
             ReusedDescriptor.run(other, "SELECT count(*) FROM t").should eq(["1"])
             other.close
-            open_count = ReusedDescriptor.open_descriptor_count if round == 0
+            open_count = OpenFiles.count if round == 0
           end
-          ReusedDescriptor.open_descriptor_count.should eq(open_count)
+          OpenFiles.count.should eq(open_count)
           kept.close
           SQLiteFileCheck.expect_sound(path, {0})
         end
@@ -300,12 +297,12 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
     context "at the boundary: the last connection but one" do
       it "closes nothing yet" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
-          before = ReusedDescriptor.open_descriptor_count
+          before = OpenFiles.count
           other = ReusedDescriptor.connect(path)
           other.close
-          ReusedDescriptor.open_descriptor_count.should eq(before + 1)
+          OpenFiles.count.should eq(before + 1)
           kept.close
-          ReusedDescriptor.open_descriptor_count.should eq(before - 1)
+          OpenFiles.count.should eq(before - 1)
         end
       end
     end
@@ -331,11 +328,11 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
     it "keeps a file opened for reading while a connection has it" do
       ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
         source = Grant::SQLiteEngine::FileByteSource.new(path)
-        before = ReusedDescriptor.open_descriptor_count
+        before = OpenFiles.count
         source.close
-        ReusedDescriptor.open_descriptor_count.should eq(before)
+        OpenFiles.count.should eq(before)
         kept.close
-        ReusedDescriptor.open_descriptor_count.should eq(before - 2)
+        OpenFiles.count.should eq(before - 2)
       end
     end
 
@@ -343,11 +340,11 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
       it "closes it at once" do
         ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
           kept.close
-          before = ReusedDescriptor.open_descriptor_count
+          before = OpenFiles.count
           source = Grant::SQLiteEngine::FileByteSource.new(path)
           source.close
           source.close
-          ReusedDescriptor.open_descriptor_count.should eq(before)
+          OpenFiles.count.should eq(before)
         end
       end
     end
@@ -368,7 +365,7 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
     it "serves 2,000 readers beside a connection with one descriptor, each from the start and to the present end" do
       ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
         Grant::SQLiteEngine::Database.open(path).close
-        before = ReusedDescriptor.open_descriptor_count
+        before = OpenFiles.count
         2_000.times do |number|
           if number % 500 == 0
             ReusedDescriptor.run(kept, "INSERT INTO t WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 500) SELECT x + #{number} FROM n")
@@ -381,9 +378,9 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
           source.read_at(source.size - 1, magic).should eq(1)
           source.close
         end
-        ReusedDescriptor.open_descriptor_count.should eq(before)
+        OpenFiles.count.should eq(before)
         kept.close
-        ReusedDescriptor.open_descriptor_count.should eq(before - 2)
+        OpenFiles.count.should eq(before - 2)
         SQLiteFileCheck.expect_sound(path, 0..2_000)
       end
     end
@@ -393,10 +390,10 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
         File.chmod(path, 0o444)
         copy = ReusedDescriptor.connect(":memory:")
         copy.restore_from_file(path).should eq(0)
-        before = ReusedDescriptor.open_descriptor_count
+        before = OpenFiles.count
         ReusedDescriptor.run(kept, "BEGIN IMMEDIATE")
         100.times { copy.restore_from_file(path).should eq(0) }
-        ReusedDescriptor.open_descriptor_count.should eq(before)
+        OpenFiles.count.should eq(before)
         ReusedDescriptor.run(copy, "SELECT count(*) FROM t").should eq(["1"])
         File.chmod(path, 0o644)
         shell = SQLiteEngineShell.new(path)

@@ -680,7 +680,8 @@ module Grant::SQLiteEngine
       @pages_unknown = true
     end
 
-    # Set from an error of the log until page 1 is loaded again.
+    # Set from an error of the log, or the start of a reload, until page 1 is
+    # loaded again.
     @pages_unknown = false
 
     # Ends a read: the read mark in WAL mode, then a checkpoint the last
@@ -703,7 +704,7 @@ module Grant::SQLiteEngine
       @checkpoint_due = false
       begin
         checkpoint(CheckpointMode::Passive)
-      rescue Error
+      rescue Error | IO::Error
       end
     end
 
@@ -866,8 +867,9 @@ module Grant::SQLiteEngine
     private def changed_on_disk?(file : DatabaseFile) : Bool
       on_disk = Bytes.new(WATCHED_HEADER_SIZE)
       read = file.read_at(FORMAT_VERSIONS_OFFSET.to_i64, on_disk)
+      return true if @pages_unknown
       return read > 0 if @page_count == 0
-      return true if read < WATCHED_HEADER_SIZE || @pages_unknown
+      return true if read < WATCHED_HEADER_SIZE
       cached = @cache[1_u32]?
       return true unless cached
       cached[FORMAT_VERSIONS_OFFSET, WATCHED_HEADER_SIZE] != on_disk
@@ -877,7 +879,10 @@ module Grant::SQLiteEngine
     FORMAT_VERSIONS_OFFSET = 18
     WATCHED_HEADER_SIZE    = 22
 
+    # Until page 1 is read the pages count as unknown, so that a reload that
+    # raises never passes for a database without a page.
     private def reload : Nil
+      @pages_unknown = true
       @generation += 1
       @cache.clear
       @page_size = 0
@@ -938,14 +943,15 @@ module Grant::SQLiteEngine
           # newer snapshot, leaves this connection's own snapshot whole, and
           # its read mark tells: every other error took the mark away
           # (`WriteAheadLog#begin_read`) or came from the reload.
-          forget_pages unless log.reading? && !log.writing?
-          @read_lock_yielded = true if @read_depth > 0 && !log.reading?
-          log.end_write
-          end_read(file) if @read_depth == 0
+          if log.reading? && !log.writing?
+            end_read(file) if @read_depth == 0
+          else
+            drop_unfinished_snapshot(file)
+          end
           raise error
         end
         check_writable_header { log.end_write; end_read(file) if @read_depth == 0 }
-        open_write_transaction
+        open_write_transaction(file)
         return
       end
       unless file.lock(LockLevel::Reserved)
@@ -960,12 +966,27 @@ module Grant::SQLiteEngine
       check_writable_header { file.unlock(LockLevel::None) if @read_depth == 0 }
       # A journal left behind that was not hot (empty, or zeroed) is stale:
       # the commit's `FileSystem#create_journal` cuts it to nothing.
-      open_write_transaction
+      open_write_transaction(file)
+    end
+
+    # The pages are not those of the snapshot the log or the lock stands for:
+    # gives both back, so that the next statement, in an open transaction too,
+    # takes a new one and reads page 1 again.
+    private def drop_unfinished_snapshot(file : DatabaseFile) : Nil
+      if log = @wal_log
+        log.end_write
+        log.end_read
+      else
+        file.unlock(LockLevel::None)
+      end
+      forget_pages
+      @read_lock_yielded = @read_depth > 0
     end
 
     # The locks are held: an empty database gets its first page. When its
     # journal cannot be written, the transaction ends again and the locks go.
-    private def open_write_transaction : Nil
+    private def open_write_transaction(file : DatabaseFile) : Nil
+      check_pages_are_known(file)
       @in_write_transaction = true
       @original_page_count = @page_count
       return if @page_count > 0
@@ -978,6 +999,15 @@ module Grant::SQLiteEngine
           raise error
         end
       end
+    end
+
+    # Raises before anything is written when page 1 was not read, or when the
+    # pager counts no page and the file or its log holds one: a new first page
+    # would replace the whole database.
+    private def check_pages_are_known(file : DatabaseFile) : Nil
+      return if !@pages_unknown && (@page_count > 0 || (file.size == 0 && (@wal_log.try(&.frame_count) || 0) == 0))
+      drop_unfinished_snapshot(file)
+      raise Error.new("refused to write: the first page of the database has not been read")
     end
 
     # Yields (to release the locks just taken) and raises when a write

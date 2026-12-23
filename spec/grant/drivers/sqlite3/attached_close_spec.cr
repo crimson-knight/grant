@@ -7,6 +7,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../support/sqlite_engine/file_check"
 require "../../../support/sqlite_engine/sqlite3_shell"
+require "../../../support/sqlite_engine/open_files"
 
 # Files attached to a connection that closes without DETACH: sqlite3_close
 # closes them with it.
@@ -61,11 +62,6 @@ private module AttachedClose
     code = connection.close
     raise "#{code} #{connection.error_message}" unless code == Engine::OK_CODE
   end
-
-  # The descriptors this process has open; Windows has no list of them.
-  def self.open_descriptor_count : Int32
-    {% if flag?(:win32) %} 0 {% else %} Dir.children("/dev/fd").size {% end %}
-  end
 end
 
 describe Grant::SQLite3::Engine::GrantEngine::Database do
@@ -73,14 +69,14 @@ describe Grant::SQLite3::Engine::GrantEngine::Database do
     {"DELETE", "WAL"}.each do |journal_mode|
       it "closes the attached files too, 200 times over, in #{journal_mode} mode" do
         AttachedClose.with_three_files(journal_mode) do |main, first, second|
-          before = AttachedClose.open_descriptor_count
+          before = OpenFiles.count
           (1..200).each do |number|
             connection = AttachedClose.connect_with_both(main, first, second)
             AttachedClose.run(connection, "INSERT INTO f.t VALUES (#{number})")
             AttachedClose.run(connection, "SELECT count(*) FROM s.t").should eq(["1"])
             connection.close.should eq(0)
           end
-          AttachedClose.open_descriptor_count.should eq(before)
+          OpenFiles.count.should eq(before)
           File.exists?("#{first}-wal").should be_false
           SQLiteFileCheck.expect_sound(main, {0})
           SQLiteFileCheck.expect_sound(first, 0..200)
@@ -171,7 +167,7 @@ describe Grant::SQLiteEngine::Query::Session do
     context "just past the boundary: a file whose log is cut short" do
       it "raises, and closes the other files all the same" do
         AttachedClose.with_three_files("WAL") do |main, first, second|
-          before = AttachedClose.open_descriptor_count
+          before = OpenFiles.count
           session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(main, read_write: true))
           session.attach(first, "f")
           session.attach(second, "s")
@@ -180,7 +176,7 @@ describe Grant::SQLiteEngine::Query::Session do
           expect_raises(Grant::SQLiteEngine::CorruptDatabase, "is truncated") { session.close_attached }
           session.list_of_attached.should be_empty
           session.database.close
-          AttachedClose.open_descriptor_count.should eq(before)
+          OpenFiles.count.should eq(before)
           SQLiteFileCheck.expect_sound(first, {0})
           SQLiteFileCheck.expect_sound(second, {0})
         end
@@ -210,9 +206,9 @@ describe Grant::SQLiteEngine::Query::Session do
           open_count = 0
           50.times do |round|
             expect_raises(Exception, "database is locked") { AttachedClose.run(connection, "ATTACH '#{first}' AS f") }
-            open_count = AttachedClose.open_descriptor_count if round == 0
+            open_count = OpenFiles.count if round == 0
           end
-          AttachedClose.open_descriptor_count.should eq(open_count)
+          OpenFiles.count.should eq(open_count)
           AttachedClose.run(connection, "ROLLBACK")
           AttachedClose.run(writer, "INSERT INTO t VALUES (1)")
           AttachedClose.run(writer, "COMMIT")
@@ -233,11 +229,11 @@ describe Grant::SQLiteEngine::Query::Session do
         AttachedClose.with_three_files("DELETE") do |main, first, second|
           File.write("#{main}.txt", "no database " * 100)
           connection = AttachedClose.connect(main)
-          before = AttachedClose.open_descriptor_count
+          before = OpenFiles.count
           50.times do
             expect_raises(Exception, "unable to open database") { AttachedClose.run(connection, "ATTACH '#{main}.txt' AS f") }
           end
-          AttachedClose.open_descriptor_count.should eq(before)
+          OpenFiles.count.should eq(before)
           connection.close.should eq(0)
         end
       end
@@ -248,9 +244,9 @@ describe Grant::SQLiteEngine::Query::Session do
         AttachedClose.with_three_files("DELETE") do |main, first, second|
           connection = AttachedClose.connect(main)
           10.times { |number| AttachedClose.run(connection, "ATTACH ':memory:' AS m#{number}") }
-          before = AttachedClose.open_descriptor_count
+          before = OpenFiles.count
           expect_raises(Exception, "too many attached databases - max 10") { AttachedClose.run(connection, "ATTACH '#{first}' AS f") }
-          AttachedClose.open_descriptor_count.should eq(before)
+          OpenFiles.count.should eq(before)
           connection.close.should eq(0)
         end
       end
@@ -261,11 +257,11 @@ describe Grant::SQLiteEngine::Query::Session do
     it "closes the file and forgets its tables" do
       AttachedClose.with_three_files("WAL") do |main, first, second|
         connection = AttachedClose.connect(main)
-        before = AttachedClose.open_descriptor_count
+        before = OpenFiles.count
         AttachedClose.run(connection, "ATTACH '#{first}' AS f")
         AttachedClose.run(connection, "SELECT a FROM f.t").should eq(["0"])
         AttachedClose.run(connection, "DETACH f")
-        AttachedClose.open_descriptor_count.should eq(before)
+        OpenFiles.count.should eq(before)
         expect_raises(Exception, "no such table: f.t") { AttachedClose.run(connection, "SELECT a FROM f.t") }
         connection.close.should eq(0)
       end
@@ -322,9 +318,9 @@ describe Grant::SQLiteEngine::Database do
       it "raises and leaves nothing open" do
         AttachedClose.with_three_files("DELETE") do |main, first, second|
           Dir.mkdir("#{main}-wal")
-          before = AttachedClose.open_descriptor_count
+          before = OpenFiles.count
           50.times { expect_raises(IO::Error) { Grant::SQLiteEngine::Database.open(main) } }
-          AttachedClose.open_descriptor_count.should eq(before)
+          OpenFiles.count.should eq(before)
         end
       end
     end

@@ -1,5 +1,6 @@
 require "../../../spec_helper"
 require "../../../support/sqlite_engine/file_check"
+require "../../../support/sqlite_engine/open_files"
 
 # A connection whose URL cannot be carried out is refused with
 # `DB::ConnectionRefused`. The app never gets it, so nobody else can close
@@ -26,10 +27,6 @@ private module RefusedConnection
   ensure
     Grant.settings.sqlite_engine = before if before
     FileUtils.rm_rf(folder) if folder
-  end
-
-  def self.open_descriptor_count : Int32
-    Dir.children("/dev/fd").size
   end
 
   # Yields the path of a database with a rollback journal in a folder that
@@ -132,9 +129,9 @@ end
             statement.step.should eq(100)
             database.close.should eq(5)
             database.close_unfinished
-            open_count = RefusedConnection.open_descriptor_count if round == 0
+            open_count = OpenFiles.count if round == 0
           end
-          RefusedConnection.open_descriptor_count.should eq(open_count)
+          OpenFiles.count.should eq(open_count)
           holder.scalar("PRAGMA journal_mode=delete").should eq("delete")
           holder.exec "INSERT INTO t VALUES (2)"
         end
@@ -176,9 +173,9 @@ describe "A refused SQLite connection" do
               error = expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{file}?journal_mode=wal") }
               error.cause.try(&.message).should eq("attempt to write a readonly database")
             end
-            open_count = RefusedConnection.open_descriptor_count if round == 0
+            open_count = OpenFiles.count if round == 0
           end
-          RefusedConnection.open_descriptor_count.should eq(open_count)
+          OpenFiles.count.should eq(open_count)
           let_it_take_files.call
           connection = DB.connect("sqlite3:#{path}?journal_mode=wal")
           connection.scalar("PRAGMA journal_mode").should eq("wal")
@@ -198,9 +195,9 @@ describe "A refused SQLite connection" do
           20.times do |round|
             expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{path}?journal_mode=delete") }
             expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{File.dirname(path)}") }
-            open_count = RefusedConnection.open_descriptor_count if round == 1
+            open_count = OpenFiles.count if round == 1
           end
-          RefusedConnection.open_descriptor_count.should eq(open_count)
+          OpenFiles.count.should eq(open_count)
         end
       end
 
@@ -212,9 +209,9 @@ describe "A refused SQLite connection" do
             connection = DB.connect("sqlite3:#{path}")
             connection.scalar("SELECT count(*) FROM t").should eq(2)
             connection.close
-            open_count = RefusedConnection.open_descriptor_count if round == 1
+            open_count = OpenFiles.count if round == 1
           end
-          RefusedConnection.open_descriptor_count.should eq(open_count)
+          OpenFiles.count.should eq(open_count)
         end
       end
     {% end %}

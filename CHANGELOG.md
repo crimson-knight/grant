@@ -40,6 +40,15 @@ Minimum Crystal: 1.19.0
   - After a read that was refused with "database is locked", or a write that could not
     map the log's index, a connection could go on with old rows and write over a row
     another one had saved. It now reads the database again.
+  - In WAL mode, when a write in a transaction found that another connection had saved
+    and then could not read the first page again, the connection took the database for
+    empty: `CREATE TABLE` and COMMIT in that transaction replaced the whole database.
+    It now reads the page again, and makes a first page only in a file that is empty.
+  - In WAL mode, a write whose rows were saved answered with an error when the automatic
+    checkpoint after it failed, for example on a full disk, so an app that tried again
+    saved them twice. It now answers that they are saved.
+  - These entries name the storage errors they repair, and no others. On a disk that is
+    full or failing, other faults may be left: keep a backup on another disk.
   - On macOS and Linux, a database opened through a symbolic link to the file kept
     its `-wal` and `-journal` files beside the link, so a program that opened the
     file itself did not see them, and rows were lost. Both now lie beside the file,
@@ -65,15 +74,24 @@ Minimum Crystal: 1.19.0
   - Closing a connection releases its lock also when the last copy of the log into
     the file fails. Before, every other program got "database is locked" until this
     one ended.
-  - A connection that is refused, for example because `journal_mode=delete` in its
-    URL meets a file that another connection has open, or because the disk is full or
-    the folder takes no new file, now lets go of the file. It kept its lock, so an
+  - A connection that is refused because `journal_mode=delete` in its URL meets a file
+    that another connection has open, because the disk is full, or because the folder
+    takes no new file, now lets go of the file. It kept its lock, so an
     app could shut itself out until it was restarted. The error also says why:
     `Could not connect to ...: database is locked`.
-  - A statement on Grant's engine that meets a file error now fails with the code and
-    message C SQLite gives (`database or disk is full`, `disk I/O error`, `attempt to
-    write a readonly database`, `unable to open database file`), as a
-    `Grant::SQLite3::Exception`. It raised an `IO::Error` or a `File::Error`.
+  - **What can change for your app after a file error:** a statement on Grant's engine
+    that meets a full disk, a failed read or write, a file that takes no writes or one
+    that cannot be opened now fails with the code and message C SQLite gives
+    (`database or disk is full`, `disk I/O error`, `attempt to write a readonly
+    database`, `unable to open database file`).
+    Code that uses `DB` directly gets a `Grant::SQLite3::Exception`, where it got an
+    `IO::Error` or a `File::Error`. Through a model or the adapter, an app got the same
+    two inside a transaction, and `Grant::ConnectionFailed` outside one. It now gets
+    `Grant::StatementInvalid` for the first two, `Grant::Transaction::ReadOnlyError`
+    for the third and `Grant::NoDatabaseError` for the fourth, and a plain read is not
+    tried a second time. If your app rescues the old class, change its rescue.
+    One error differs from C: when the log's index cannot be mapped or extended, the
+    code is 1, where C gives 10.
   - A program that keeps one connection open while others open and close no longer
     collects open files until it gets "Too many open files".
   - #361: Closing a connection also closes the files it had attached with `ATTACH`,
