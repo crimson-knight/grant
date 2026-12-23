@@ -935,16 +935,17 @@ module Grant::SQLiteEngine
           reload if log.begin_write(refresh_snapshot)
         rescue error
           # A write lock that is only taken by another connection, or a
-          # newer snapshot, leaves this connection's own snapshot whole.
+          # newer snapshot, leaves this connection's own snapshot whole, and
+          # its read mark tells: every other error took the mark away
+          # (`WriteAheadLog#begin_read`) or came from the reload.
           forget_pages unless log.reading? && !log.writing?
+          @read_lock_yielded = true if @read_depth > 0 && !log.reading?
           log.end_write
           end_read(file) if @read_depth == 0
           raise error
         end
         check_writable_header { log.end_write; end_read(file) if @read_depth == 0 }
-        @in_write_transaction = true
-        @original_page_count = @page_count
-        create_first_page if @page_count == 0
+        open_write_transaction
         return
       end
       unless file.lock(LockLevel::Reserved)
@@ -959,9 +960,24 @@ module Grant::SQLiteEngine
       check_writable_header { file.unlock(LockLevel::None) if @read_depth == 0 }
       # A journal left behind that was not hot (empty, or zeroed) is stale:
       # the commit's `FileSystem#create_journal` cuts it to nothing.
+      open_write_transaction
+    end
+
+    # The locks are held: an empty database gets its first page. When its
+    # journal cannot be written, the transaction ends again and the locks go.
+    private def open_write_transaction : Nil
       @in_write_transaction = true
       @original_page_count = @page_count
-      create_first_page if @page_count == 0
+      return if @page_count > 0
+      begin
+        create_first_page
+      rescue error
+        begin
+          rollback
+        ensure
+          raise error
+        end
+      end
     end
 
     # Yields (to release the locks just taken) and raises when a write

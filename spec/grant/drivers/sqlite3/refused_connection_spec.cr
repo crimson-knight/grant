@@ -34,6 +34,7 @@ private module RefusedConnection
 
   # Yields the path of a database with a rollback journal in a folder that
   # takes no new file, and with it a proc that lets the folder take them again.
+  # An empty file lies beside it, with ".empty" after the same name.
   def self.with_a_folder_that_takes_no_file(engine : Symbol, & : String, Proc(Nil) ->) : Nil
     before = Grant.settings.sqlite_engine
     folder = File.tempname("grant_refused_by_the_folder")
@@ -45,6 +46,7 @@ private module RefusedConnection
     first.exec "CREATE INDEX i ON t(a)"
     first.exec "INSERT INTO t VALUES (1)"
     first.close
+    File.write("#{path}.empty", "")
     File.chmod(folder, 0o555)
     yield path, -> { File.chmod(folder, 0o755) }
   ensure
@@ -88,7 +90,7 @@ end
           {Errno::ENOSPC => {13, "database or disk is full"}, Errno::EIO => {10, "disk I/O error"}}.each do |error_number, (code, message)|
             20.times do
               file_system = FileSystemWithoutRoom.new(error_number)
-              database = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.open(path, read_write: true, file_system: file_system))
+              database = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(file_system, path), path))
               database.exec("PRAGMA journal_mode=wal").should eq(code)
               database.error_message.should eq(message)
               database.exec("INSERT INTO t VALUES (3)").should eq(code)
@@ -97,6 +99,25 @@ end
           end
           holder.exec "PRAGMA journal_mode=wal" # Needs the file for itself.
           holder.exec "INSERT INTO t VALUES (2)"
+        end
+      end
+    end
+
+    describe "#exec on a new file" do
+      it "lets go of the file when its first page cannot be written" do
+        RefusedConnection.with_a_held_database(:grant) do |path, holder|
+          holder.exec "INSERT INTO t VALUES (2)"
+          empty = "#{path}.empty"
+          database = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(FileSystemWithoutRoom.new(Errno::ENOSPC), empty), empty))
+          3.times do
+            database.exec("CREATE TABLE t(a)").should eq(13)
+            database.error_message.should eq("database or disk is full")
+          end
+          other = DB.connect("sqlite3:#{empty}?journal_mode=delete")
+          other.exec "CREATE TABLE t(a)"
+          other.exec "INSERT INTO t VALUES (1)"
+          other.close
+          database.close.should eq(0)
         end
       end
     end
@@ -151,8 +172,10 @@ describe "A refused SQLite connection" do
         RefusedConnection.with_a_folder_that_takes_no_file(engine) do |path, let_it_take_files|
           open_count = 0
           50.times do |round|
-            error = expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{path}?journal_mode=wal") }
-            error.cause.try(&.message).should eq("attempt to write a readonly database")
+            {path, "#{path}.empty"}.each do |file|
+              error = expect_raises(DB::ConnectionRefused) { DB.connect("sqlite3:#{file}?journal_mode=wal") }
+              error.cause.try(&.message).should eq("attempt to write a readonly database")
+            end
             open_count = RefusedConnection.open_descriptor_count if round == 0
           end
           RefusedConnection.open_descriptor_count.should eq(open_count)
@@ -162,6 +185,9 @@ describe "A refused SQLite connection" do
           connection.exec "INSERT INTO t VALUES (2)"
           connection.close
           SQLiteFileCheck.expect_sound(path, {1, 2})
+          connection = DB.connect("sqlite3:#{path}.empty?journal_mode=wal")
+          connection.exec "CREATE TABLE t(a)"
+          connection.close
         end
       end
 

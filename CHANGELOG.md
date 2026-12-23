@@ -37,8 +37,9 @@ Minimum Crystal: 1.19.0
   - Opening a file that another connection had created a moment before could empty
     it: the database, its `-wal` file or a journal. The engine now opens a file in one
     step that creates it or leaves its content alone.
-  - After a read that was refused with "database is locked", a connection could go on
-    with old rows. It now reads the database again.
+  - After a read that was refused with "database is locked", or a write that could not
+    map the log's index, a connection could go on with old rows and write over a row
+    another one had saved. It now reads the database again.
   - On macOS and Linux, a database opened through a symbolic link to the file kept
     its `-wal` and `-journal` files beside the link, so a program that opened the
     file itself did not see them, and rows were lost. Both now lie beside the file,
@@ -59,6 +60,8 @@ Minimum Crystal: 1.19.0
     not copy or open the file of a running app: a plain copy can hold half a
     transaction, and with `journal_mode=delete` it lets another program write in the
     middle of the app's transaction, as with C SQLite.
+    A file with two names (a hard link) stays unsafe in every journal mode, as in
+    0.32.2: use one path for it in every program.
   - Closing a connection releases its lock also when the last copy of the log into
     the file fails. Before, every other program got "database is locked" until this
     one ended.

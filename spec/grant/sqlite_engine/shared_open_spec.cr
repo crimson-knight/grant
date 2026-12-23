@@ -27,12 +27,20 @@ private module SharedOpen
   # mark fails and then finds another connection rebuilding the index.
   class InterruptedMemory < Engine::SharedMemory
     property? refusing = false
+    # While this is set, the first region asked for after a read mark is taken
+    # cannot be mapped, once.
+    property? losing_a_region = false
     @rebuilding = false
+    @mark_taken = false
 
     def initialize(@memory : Engine::SharedMemory)
     end
 
     def map_region(index : Int32, grow : Bool) : Bool
+      if losing_a_region? && @mark_taken
+        @losing_a_region = @mark_taken = false
+        raise Engine::Error.new("could not map the wal-index file")
+      end
       @memory.map_region(index, grow)
     end
 
@@ -82,6 +90,7 @@ private module SharedOpen
     end
 
     def lock_shared(slot : Int32) : Bool
+      @mark_taken = true if losing_a_region?
       return @memory.lock_shared(slot) unless refusing?
       @rebuilding = true
       false
@@ -149,6 +158,72 @@ private module SharedOpen
     answers = list_of_statements.flat_map { |sql| answer(connection, sql) }
     connection.close
     answers
+  end
+end
+
+# Yields a connection that has read the row 1 and reads on, another that
+# has saved the row 2 since, and the wal-index of the first.
+private def with_a_newer_commit(& : String, SharedOpen::C::Database, SharedOpen::C::Database, SharedOpen::InterruptedMemory, Grant::SQLiteEngine::Pager ->) : Nil
+  SharedOpen.with_folder do |folder|
+    path = File.join(folder, "shared.db")
+    file_system = SharedOpen::InterruptedFileSystem.new
+    pager = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
+    reader = SharedOpen::C::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(pager, path))
+    SharedOpen.answer(reader, "PRAGMA journal_mode = WAL").should eq(["wal"])
+    {"CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"}.each { |sql| SharedOpen.answer(reader, sql).should be_empty }
+    SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1"])
+    writer = SharedOpen.connect(path)
+    pager.acquire_read_lock
+    SharedOpen.answer(writer, "INSERT INTO t VALUES (2)").should be_empty
+    memory = file_system.memory || raise "no wal-index was opened"
+    yield path, reader, writer, memory, pager
+    writer.close
+    reader.close
+    SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+  end
+end
+
+describe "A write that needs a newer snapshot" do
+  it "takes it and keeps the other connection's row" do
+    with_a_newer_commit do |path, reader, writer, memory, pager|
+      pager.begin_write
+      pager.rollback
+      pager.release_read_lock
+      SharedOpen.answer(reader, "INSERT INTO t VALUES (3)").should be_empty
+    end
+  end
+
+  it "reads everything again after the wal-index could not be mapped, and keeps the other connection's row" do
+    with_a_newer_commit do |path, reader, writer, memory, pager|
+      memory.losing_a_region = true
+      expect_raises(Grant::SQLiteEngine::Error, "could not map the wal-index file") { pager.begin_write }
+      memory.losing_a_region?.should be_false
+      pager.release_read_lock
+      SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2"])
+      SharedOpen.answer(reader, "INSERT INTO t VALUES (3)").should be_empty
+    end
+  end
+
+  it "can be tried again under the same read" do
+    with_a_newer_commit do |path, reader, writer, memory, pager|
+      memory.losing_a_region = true
+      expect_raises(Grant::SQLiteEngine::Error, "could not map the wal-index file") { pager.begin_write }
+      pager.begin_write
+      pager.rollback
+      pager.release_read_lock
+      SharedOpen.answer(reader, "INSERT INTO t VALUES (3)").should be_empty
+    end
+  end
+
+  it "keeps its own snapshot when another connection is writing" do
+    with_a_newer_commit do |path, reader, writer, memory, pager|
+      SharedOpen.answer(writer, "BEGIN IMMEDIATE").should be_empty
+      expect_raises(Grant::SQLiteEngine::Busy, "database is locked") { pager.begin_write }
+      SharedOpen.answer(writer, "INSERT INTO t VALUES (3)").should be_empty
+      SharedOpen.answer(writer, "COMMIT").should be_empty
+      pager.release_read_lock
+      SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2", "3"])
+    end
   end
 end
 

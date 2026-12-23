@@ -62,6 +62,123 @@ private module ReusedDescriptor
   end
 end
 
+describe Grant::SQLiteEngine::FileByteSource do
+  describe ".new" do
+    it "opens the file a link leads to, by the name the connections use" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        File.symlink(path, "#{path}.link")
+        Grant::SQLiteEngine::FileByteSource.new("#{path}.link").close
+        before = ReusedDescriptor.open_descriptor_count
+        source = Grant::SQLiteEngine::FileByteSource.new(path)
+        ReusedDescriptor.open_descriptor_count.should eq(before)
+        source.size.should eq(File.size(path))
+        source.close
+        kept.close
+      end
+    end
+
+    context "at the boundary: an empty file" do
+      it "has no byte to read" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          File.write("#{path}.empty", "")
+          source = Grant::SQLiteEngine::FileByteSource.new("#{path}.empty")
+          source.size.should eq(0)
+          source.read_at(0_i64, Bytes.new(1)).should eq(0)
+          source.close
+          kept.close
+        end
+      end
+    end
+
+    context "just past the boundary: no file" do
+      it "raises and makes none" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          expect_raises(File::NotFoundError) { Grant::SQLiteEngine::FileByteSource.new("#{path}.missing") }
+          File.exists?("#{path}.missing").should be_false
+          kept.close
+        end
+      end
+    end
+  end
+
+  describe "#read_at" do
+    it "reads from the place it is given" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        source = Grant::SQLiteEngine::FileByteSource.new(path)
+        magic = Bytes.new(6)
+        source.read_at(0_i64, magic).should eq(6)
+        String.new(magic).should eq("SQLite")
+        source.close
+        kept.close
+      end
+    end
+
+    context "at the boundary: the last byte of the file" do
+      it "gives what there is" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.read_at(source.size - 1, Bytes.new(6)).should eq(1)
+          source.read_at(source.size, Bytes.new(6)).should eq(0)
+          source.close
+          kept.close
+        end
+      end
+    end
+
+    context "just past the boundary: a source that is closed" do
+      it "raises, also while another source reads the same file" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.close
+          other = Grant::SQLiteEngine::FileByteSource.new(path)
+          expect_raises(IO::Error, "Closed stream") { source.read_at(0_i64, Bytes.new(16)) }
+          other.close
+          kept.close
+        end
+      end
+    end
+  end
+
+  describe "#close" do
+    it "leaves the file to the next source while a connection has it open" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        Grant::SQLiteEngine::FileByteSource.new(path).close
+        before = ReusedDescriptor.open_descriptor_count
+        10.times { Grant::SQLiteEngine::FileByteSource.new(path).close }
+        ReusedDescriptor.open_descriptor_count.should eq(before)
+        kept.close
+      end
+    end
+
+    context "at the boundary: closed twice" do
+      it "does nothing the second time" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.close
+          other = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.close
+          other.read_at(0_i64, Bytes.new(6)).should eq(6)
+          other.close
+          kept.close
+        end
+      end
+    end
+
+    context "just past the boundary: the last connection has closed" do
+      it "has closed the file, so a read raises" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          before = ReusedDescriptor.open_descriptor_count
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.close
+          kept.close
+          ReusedDescriptor.open_descriptor_count.should eq(before - 1)
+          expect_raises(IO::Error, "Closed stream") { source.read_at(0_i64, Bytes.new(16)) }
+        end
+      end
+    end
+  end
+end
+
 describe Grant::SQLiteEngine::PosixFile do
   describe "#close" do
     context "at the boundary: one connection of the program still has the file" do
@@ -242,6 +359,86 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
           source = Grant::SQLiteEngine::FileByteSource.new(path)
           source.close
           expect_raises(IO::Error, "Closed stream") { source.read_at(0_i64, Bytes.new(16)) }
+        end
+      end
+    end
+  end
+
+  describe "#take_waiting_file" do
+    it "serves 2,000 readers beside a connection with one descriptor, each from the start and to the present end" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        Grant::SQLiteEngine::Database.open(path).close
+        before = ReusedDescriptor.open_descriptor_count
+        2_000.times do |number|
+          if number % 500 == 0
+            ReusedDescriptor.run(kept, "INSERT INTO t WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 500) SELECT x + #{number} FROM n")
+          end
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.size.should eq(File.size(path))
+          magic = Bytes.new(15)
+          source.read_at(0_i64, magic).should eq(15)
+          String.new(magic).should eq("SQLite format 3")
+          source.read_at(source.size - 1, magic).should eq(1)
+          source.close
+        end
+        ReusedDescriptor.open_descriptor_count.should eq(before)
+        kept.close
+        ReusedDescriptor.open_descriptor_count.should eq(before - 2)
+        SQLiteFileCheck.expect_sound(path, 0..2_000)
+      end
+    end
+
+    it "keeps the connection's locks and its descriptors when a program restores from a file it may only read" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        File.chmod(path, 0o444)
+        copy = ReusedDescriptor.connect(":memory:")
+        copy.restore_from_file(path).should eq(0)
+        before = ReusedDescriptor.open_descriptor_count
+        ReusedDescriptor.run(kept, "BEGIN IMMEDIATE")
+        100.times { copy.restore_from_file(path).should eq(0) }
+        ReusedDescriptor.open_descriptor_count.should eq(before)
+        ReusedDescriptor.run(copy, "SELECT count(*) FROM t").should eq(["1"])
+        File.chmod(path, 0o644)
+        shell = SQLiteEngineShell.new(path)
+        SQLiteEngineShell.busy?(shell.run("INSERT INTO t VALUES (9);")).should be_true
+        ReusedDescriptor.run(kept, "ROLLBACK")
+        shell.run("INSERT INTO t VALUES (1);").should be_empty
+        shell.close
+        copy.close
+        kept.close
+        SQLiteFileCheck.expect_sound(path, {0, 1})
+      end
+    end
+
+    context "at the boundary: two readers at once, and one closed twice" do
+      it "gives the file to one of them only" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          first = Grant::SQLiteEngine::FileByteSource.new(path)
+          first.close
+          first.close
+          second, third = Grant::SQLiteEngine::FileByteSource.new(path), Grant::SQLiteEngine::FileByteSource.new(path)
+          first.close
+          Grant::SQLiteEngine::ProcessLockTable.for(File.realpath(path)).take_waiting_file(path).should be_nil
+          byte = Bytes.new(1)
+          {second, third}.each { |source| source.read_at(0_i64, byte).should eq(1) }
+          {second, third}.each(&.close)
+          kept.close
+        end
+      end
+    end
+
+    context "just past the boundary: another file under the same name, and a source that is closed" do
+      it "gives none, and the closed one raises" do
+        ReusedDescriptor.with_a_kept_connection("DELETE", row: 5) do |path, kept|
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.close
+          File.rename(path, "#{path}.moved")
+          File.write(path, "another file")
+          other = Grant::SQLiteEngine::FileByteSource.new(path)
+          other.size.should eq(12)
+          other.close
+          expect_raises(IO::Error, "Closed stream") { source.read_at(0_i64, Bytes.new(16)) }
+          kept.close
         end
       end
     end

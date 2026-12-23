@@ -685,6 +685,17 @@ module Grant::SQLiteEngine
         synchronize { @levels.empty? ? file.close : @list_of_files_to_close << file }
       end
 
+      # A file `#close_with_the_last` had to keep, for the next one that only
+      # reads the same file. On Windows none is kept.
+      def take_waiting_file(path : String) : File?
+        {% unless flag?(:win32) %}
+          synchronize do
+            index = @list_of_files_to_close.index { |file| PosixDescriptor.open_on?(file.fd, path) }
+            index ? @list_of_files_to_close.delete_at(index) : nil
+          end
+        {% end %}
+      end
+
       # A descriptor a closed connection left, for a new one to the same file
       # (findReusableFd): so a program that keeps one connection and opens
       # and closes others holds no more descriptors than connections.

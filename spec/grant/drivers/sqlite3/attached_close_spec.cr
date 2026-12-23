@@ -191,6 +191,15 @@ end
 
 describe Grant::SQLiteEngine::Query::Session do
   describe "#attach" do
+    it "opens a file whose tables the connection then reads" do
+      AttachedClose.with_three_files("DELETE") do |main, first, second|
+        connection = AttachedClose.connect(main)
+        AttachedClose.run(connection, "ATTACH '#{first}' AS f")
+        AttachedClose.run(connection, "SELECT a FROM f.t").should eq(["0"])
+        connection.close.should eq(0)
+      end
+    end
+
     {"DELETE", "WAL"}.each do |journal_mode|
       it "closes a file it could not join to the open transaction, in #{journal_mode} mode" do
         AttachedClose.with_three_files(journal_mode) do |main, first, second|
@@ -233,17 +242,90 @@ describe Grant::SQLiteEngine::Query::Session do
         end
       end
     end
+
+    context "just past the boundary: an eleventh file" do
+      it "is refused before it is opened" do
+        AttachedClose.with_three_files("DELETE") do |main, first, second|
+          connection = AttachedClose.connect(main)
+          10.times { |number| AttachedClose.run(connection, "ATTACH ':memory:' AS m#{number}") }
+          before = AttachedClose.open_descriptor_count
+          expect_raises(Exception, "too many attached databases - max 10") { AttachedClose.run(connection, "ATTACH '#{first}' AS f") }
+          AttachedClose.open_descriptor_count.should eq(before)
+          connection.close.should eq(0)
+        end
+      end
+    end
+  end
+
+  describe "#detach" do
+    it "closes the file and forgets its tables" do
+      AttachedClose.with_three_files("WAL") do |main, first, second|
+        connection = AttachedClose.connect(main)
+        before = AttachedClose.open_descriptor_count
+        AttachedClose.run(connection, "ATTACH '#{first}' AS f")
+        AttachedClose.run(connection, "SELECT a FROM f.t").should eq(["0"])
+        AttachedClose.run(connection, "DETACH f")
+        AttachedClose.open_descriptor_count.should eq(before)
+        expect_raises(Exception, "no such table: f.t") { AttachedClose.run(connection, "SELECT a FROM f.t") }
+        connection.close.should eq(0)
+      end
+    end
+
+    context "at the boundary: a transaction that has written" do
+      it "is refused until the transaction ends" do
+        AttachedClose.with_three_files("DELETE") do |main, first, second|
+          connection = AttachedClose.connect(main)
+          AttachedClose.run(connection, "ATTACH '#{first}' AS f")
+          AttachedClose.run(connection, "BEGIN IMMEDIATE")
+          expect_raises(Exception, "database f is locked") { AttachedClose.run(connection, "DETACH f") }
+          AttachedClose.run(connection, "COMMIT")
+          AttachedClose.run(connection, "DETACH f")
+          connection.close.should eq(0)
+        end
+      end
+    end
+
+    context "just past the boundary: a name that is not attached" do
+      it "raises" do
+        AttachedClose.with_three_files("DELETE") do |main, first, second|
+          connection = AttachedClose.connect(main)
+          expect_raises(Exception, "no such database: f") { AttachedClose.run(connection, "DETACH f") }
+          connection.close.should eq(0)
+        end
+      end
+    end
   end
 end
 
 describe Grant::SQLiteEngine::Database do
   describe ".open" do
-    it "leaves nothing open when it cannot read the log" do
+    it "reads a database" do
       AttachedClose.with_three_files("DELETE") do |main, first, second|
-        Dir.mkdir("#{main}-wal")
-        before = AttachedClose.open_descriptor_count
-        50.times { expect_raises(IO::Error) { Grant::SQLiteEngine::Database.open(main) } }
-        AttachedClose.open_descriptor_count.should eq(before)
+        database = Grant::SQLiteEngine::Database.open(main)
+        database.page_count.should eq(3)
+        database.close
+      end
+    end
+
+    context "at the boundary: an empty log" do
+      it "reads the database without it" do
+        AttachedClose.with_three_files("DELETE") do |main, first, second|
+          File.write("#{main}-wal", "")
+          database = Grant::SQLiteEngine::Database.open(main)
+          database.page_count.should eq(3)
+          database.close
+        end
+      end
+    end
+
+    context "just past the boundary: a log that cannot be read" do
+      it "raises and leaves nothing open" do
+        AttachedClose.with_three_files("DELETE") do |main, first, second|
+          Dir.mkdir("#{main}-wal")
+          before = AttachedClose.open_descriptor_count
+          50.times { expect_raises(IO::Error) { Grant::SQLiteEngine::Database.open(main) } }
+          AttachedClose.open_descriptor_count.should eq(before)
+        end
       end
     end
   end

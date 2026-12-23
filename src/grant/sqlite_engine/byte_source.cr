@@ -18,16 +18,24 @@ module Grant::SQLiteEngine
   class FileByteSource < ByteSource
     getter size : Int64
     @shared_locks : ProcessLockTable::FileLocks
+    @file : File
+    @closed = false
 
+    # Takes over the file an earlier source of the same database had to
+    # leave open (see `#close`), so that a program that opens and closes
+    # sources beside a connection holds no more descriptors each time
+    # (findReusableFd).
     def initialize(path : String | Path)
-      @shared_locks = ProcessLockTable.for(File.realpath(path))
-      @file = File.open(path, "rb")
+      path = File.realpath(path)
+      @shared_locks = ProcessLockTable.for(path)
+      @file = @shared_locks.take_waiting_file(path) || File.open(path, "rb")
       @file.close_on_finalize = false
       @file.read_buffering = false
       @size = @file.size.to_i64
     end
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
+      raise IO::Error.new("Closed stream") if @closed
       return 0 if offset >= @size
       @file.pos = offset
       total = 0
@@ -41,12 +49,15 @@ module Grant::SQLiteEngine
 
     # POSIX drops every lock this process holds on a file with the first
     # descriptor of it that closes, so this one waits for the connections
-    # that have the file open. Windows keeps the locks of each handle apart.
+    # that have the file open, or serves the next source. Windows keeps the
+    # locks of each handle apart.
     def close : Nil
+      return if @closed
+      @closed = true # Another source may read the file from here on.
       {% if flag?(:win32) %}
         @file.close
       {% else %}
-        @shared_locks.close_with_the_last(@file) unless @file.closed?
+        @shared_locks.close_with_the_last(@file)
       {% end %}
     end
   end

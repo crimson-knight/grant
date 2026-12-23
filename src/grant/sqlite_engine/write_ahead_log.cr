@@ -223,7 +223,8 @@ module Grant::SQLiteEngine
     # recovery when it is missing or damaged) and takes a read mark.
     # Returns true when the snapshot differs from the previous one, so
     # cached pages are stale. Raises `Busy` while another connection runs
-    # recovery.
+    # recovery. Whatever it raises, no read mark stays: the header may be a
+    # newer one by then, so the caller's pages are not of this snapshot.
     def begin_read : Bool
       raise Error.new("a WAL read is already open") if reading?
       @changed = false
@@ -231,7 +232,12 @@ module Grant::SQLiteEngine
       until try_begin_read(use_wal: false, attempt: attempt)
         attempt += 1
       end
-      update_frame_map if @read_lock_index > 0
+      begin
+        update_frame_map if @read_lock_index > 0
+      rescue error
+        end_read
+        raise error
+      end
       @changed
     end
 
