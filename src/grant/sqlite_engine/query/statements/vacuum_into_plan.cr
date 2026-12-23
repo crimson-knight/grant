@@ -58,8 +58,11 @@ module Grant::SQLiteEngine::Query
       # unixFileSize reports a one-byte file as empty, so C writes over it.
       if File.exists?(file) && File.size(file) == 1
         one_byte = FileSystem.native.open(file)
-        one_byte.truncate(0)
-        one_byte.close
+        begin
+          one_byte.truncate(0)
+        ensure
+          one_byte.close
+        end
       end
       target = begin
         Pager.open_read_write(FileSystem.native, file)

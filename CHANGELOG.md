@@ -39,9 +39,11 @@ Minimum Crystal: 1.19.0
     step that creates it or leaves its content alone.
   - After a read that was refused with "database is locked", a connection could go on
     with old rows. It now reads the database again.
-  - A database opened through a symbolic link to the file kept its `-wal` and
-    `-journal` files beside the link, so a program that opened the file itself did
-    not see them, and rows were lost. Both now lie beside the file, as with C SQLite.
+  - On macOS and Linux, a database opened through a symbolic link to the file kept
+    its `-wal` and `-journal` files beside the link, so a program that opened the
+    file itself did not see them, and rows were lost. Both now lie beside the file,
+    as with C SQLite. On Windows neither Grant nor C SQLite follows the link: open
+    the database by the same path in every program there.
     **If an older version left such a file beside a link,** Grant refuses to open the
     database, names both files and says how to bring the rows over. A program that is
     started with the path of the file itself cannot see that leftover: look for
@@ -61,12 +63,18 @@ Minimum Crystal: 1.19.0
     the file fails. Before, every other program got "database is locked" until this
     one ended.
   - A connection that is refused, for example because `journal_mode=delete` in its
-    URL meets a file that another connection has open, now lets go of the file. It
-    kept its lock, so an app could shut itself out until it was restarted. The error
-    also says why: `Could not connect to ...: database is locked`.
+    URL meets a file that another connection has open, or because the disk is full or
+    the folder takes no new file, now lets go of the file. It kept its lock, so an
+    app could shut itself out until it was restarted. The error also says why:
+    `Could not connect to ...: database is locked`.
+  - A statement on Grant's engine that meets a file error now fails with the code and
+    message C SQLite gives (`database or disk is full`, `disk I/O error`, `attempt to
+    write a readonly database`, `unable to open database file`), as a
+    `Grant::SQLite3::Exception`. It raised an `IO::Error` or a `File::Error`.
   - A program that keeps one connection open while others open and close no longer
     collects open files until it gets "Too many open files".
-  - #361: Closing a connection also closes the files it had attached with `ATTACH`.
+  - #361: Closing a connection also closes the files it had attached with `ATTACH`,
+    and an `ATTACH` that is refused closes its file at once.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously, when such a table was
   rebuilt by hand in a transaction with `foreign_keys` ON (new table, copy,
