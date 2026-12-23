@@ -514,38 +514,16 @@ describe Grant::Query::Builder do
       end
     end
 
-    context "just past the boundary: -1 and Int64::MIN for each, and one past Int64::MAX" do
-      it "refuses a negative limit with its own message, before executing any statement" do
-        base = ordered_items.in_chunks(of: 2)
-        StatementRecorder.statements do
-          [base.limit(-1), base.limit(Int64::MIN)].each do |query|
-            expect_raises(ArgumentError, /\Achunked IN limit must be nonnegative\z/) { query.select }
-            expect_raises(ArgumentError, /\Achunked IN limit must be nonnegative\z/) { query.count }
-            expect_raises(ArgumentError, /\Achunked IN limit must be nonnegative\z/) { query.ids }
-            expect_raises(ArgumentError, /\Achunked IN limit must be nonnegative\z/) { query.pluck(:label) }
-            expect_raises(ArgumentError, /\Achunked IN limit must be nonnegative\z/) { query.pluck_as(label: String) }
-          end
-        end.should be_empty
-      end
-
-      it "refuses a negative offset with its own message, before executing any statement" do
-        base = ordered_items.in_chunks(of: 2)
-        StatementRecorder.statements do
-          [base.offset(-1), base.offset(Int64::MIN)].each do |query|
-            expect_raises(ArgumentError, /\Achunked IN offset must be nonnegative\z/) { query.select }
-            expect_raises(ArgumentError, /\Achunked IN offset must be nonnegative\z/) { query.count }
-            expect_raises(ArgumentError, /\Achunked IN offset must be nonnegative\z/) { query.ids }
-            expect_raises(ArgumentError, /\Achunked IN offset must be nonnegative\z/) { query.pluck(:label) }
-            expect_raises(ArgumentError, /\Achunked IN offset must be nonnegative\z/) { query.pluck_as(label: String) }
-          end
-        end.should be_empty
-      end
-
-      it "raises OverflowError for one past Int64::MAX, as the plain builder does" do
+    context "just past the boundary: -1, Int64::MIN and one past Int64::MAX for each" do
+      it "refuses the window when it is set, before executing any statement" do
         base = ordered_items.in_chunks(of: 2)
         one_past = Int64::MAX.to_u64 + 1_u64
-        expect_raises(OverflowError, /\AArithmetic overflow\z/) { base.limit(one_past) }
-        expect_raises(OverflowError, /\AArithmetic overflow\z/) { base.offset(one_past) }
+        StatementRecorder.statements do
+          {-1, Int64::MIN, one_past}.each do |count|
+            expect_raises(ArgumentError, /\Alimit must be an integer between 0 and 9223372036854775807\z/) { base.limit(count) }
+            expect_raises(ArgumentError, /\Aoffset must be an integer between 0 and 9223372036854775807\z/) { base.offset(count) }
+          end
+        end.should be_empty
       end
     end
   end
