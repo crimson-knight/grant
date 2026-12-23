@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        place: [disk, memory]
+        place: [disk, disk2, disk3, memory]
     env:
       CRYSTAL: crystal
       SPEC_GROUP_INCREMENTAL: "0"
@@ -34,7 +34,7 @@ jobs:
           export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh "$PWD/ref")
           if [ ${{ matrix.place }} = memory ]; then export TMPDIR=$(mktemp -d /dev/shm/specs.XXXX); fi
           P=spec/grant/sqlite_engine/query; df -h "${TMPDIR:-/tmp}" | tail -1
-          for f in attached_schema_change_differential attached_wal_reads_differential commit_failure_differential named_source_differential old_plan_locks_differential open_read_locks_differential used_files_recompile_differential write_locks_differential backup; do
+          for f in attached_schema_change_differential commit_failure_differential named_source_differential old_plan_locks_differential open_read_locks_differential used_files_recompile_differential write_locks_differential; do
             crystal build --no-color $P/${f}_spec.cr -o one || exit 1
             s=$(date +%s); ./one --no-color > out.txt 2>&1; c=$?; echo "TIME ${{ matrix.place }} $f $(( $(date +%s) - s )) s, exit $c, $(grep -E '^[0-9]+ examples' out.txt)"
           done
