@@ -432,27 +432,39 @@ describe Grant::Query::Builder do
   end
 
   describe "database comparison and grouping" do
-    it "accepts the adapter bind ceiling and, with a bind for each key, rejects one extra surrounding predicate" do
+    it "accepts the adapter bind ceiling and rejects one extra surrounding predicate" do
+      limit = ChunkedReadItem.adapter.bulk_bind_limit
+      # Every database binds each time of a list on its own.
+      moment = Time.utc(2026, 12, 22)
+      times = Array(Time).new(limit) { |position| moment + position.seconds }
+      probe = ChunkProbe.new(ordered_items.db_type)
+      probe.where!(recorded_at: times)
+      query = probe.in_chunks(of: 1000)
+      query.partition_binds.should eq(times)
+      query.where!(:score, :gt, 0_i64)
+      expect_raises(ArgumentError, /exceeds the adapter limit/) { query.partition_binds }
+      times << moment + limit.seconds
+      overflow = ChunkProbe.new(ordered_items.db_type)
+      overflow.where!(recorded_at: times)
+      expect_raises(ArgumentError, /exceeds the adapter limit/) { overflow.in_chunks(of: 1000).partition_binds }
+    end
+
+    it "binds integer keys one by one up to that ceiling, and on PostgreSQL once, beside as many other binds" do
       limit = ChunkedReadItem.adapter.bulk_bind_limit
       keys = Array(Int64).new(limit, &.to_i64)
       probe = ChunkProbe.new(ordered_items.db_type)
       probe.where!(id: keys)
       query = probe.in_chunks(of: 1000)
       if ordered_items.db_type.pg?
-        # One array holds all the keys, so neither one more key nor another
-        # predicate comes near the ceiling.
         query.partition_binds.should eq([keys])
-        query.where!(:score, :gt, 0_i64)
-        query.partition_binds.should eq([keys, 0_i64])
-        next
+        others = Array(Int64).new(limit - 1) { |position| -1_i64 - position }
+        query.where!(:score, :nin, others)
+        query.partition_binds.should eq([keys] + others)
+      else
+        query.partition_binds.should eq(keys)
       end
-      query.partition_binds.should eq(keys)
       query.where!(:score, :gt, 0_i64)
       expect_raises(ArgumentError, /exceeds the adapter limit/) { query.partition_binds }
-      keys << limit.to_i64
-      overflow = ChunkProbe.new(ordered_items.db_type)
-      overflow.where!(id: keys)
-      expect_raises(ArgumentError, /exceeds the adapter limit/) { overflow.in_chunks(of: 1000).partition_binds }
     end
 
     it "keeps binds in order across an odd number of levels" do

@@ -1,12 +1,15 @@
 require "../../spec_helper"
+require "../../support/statement_recorder"
 
 # Every caller that runs an oversized IN list through the shared chunking
 # path, at the adapter's bind ceiling (`bulk_bind_limit`) and one value past
 # it (#212). A text key list, or an integer list under GROUP BY or ordered by a
 # time, stays in one statement. SQLite and MySQL bind each value, so one value
 # past the ceiling raises `ArgumentError` before any statement runs. PostgreSQL
-# gets the list as one array and answers at any length (#552). A DELETE runs one
-# statement per partition, so it keeps working past the ceiling.
+# gets the list as one array and answers at any length (#552). A list of times
+# keeps one bind for each value on every database. The ceiling counts all binds
+# of the statement: the list, the other conditions and the SET values. A DELETE
+# runs one statement per partition, so it keeps working past the ceiling.
 class InChunkCeilingParent < Grant::Base
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
   table in_chunk_ceiling_parents
@@ -28,6 +31,8 @@ end
 
 private CEILING_ERROR = "This chunked IN statement needs one database statement and exceeds the adapter limit of #{InChunkCeilingParent.adapter.bulk_bind_limit} binds"
 
+private MOMENT = Time.utc(2026, 12, 22, 19, 30, 0)
+
 # The bind ceiling of the adapter the specs run on.
 private def bind_ceiling : UInt32
   InChunkCeilingParent.adapter.bulk_bind_limit.to_u32
@@ -43,8 +48,7 @@ end
 # same moment, and returns the query for *count* integer keys in the order of
 # time.
 private def seen_in_order(count : UInt32) : Grant::Query::Builder(InChunkCeilingParent)
-  moment = Time.utc(2026, 12, 22, 19, 30, 0)
-  {1_i64 => moment + 1.hour, 2_i64 => moment, count.to_i64 => moment}.each do |id, seen_at|
+  {1_i64 => MOMENT + 1.hour, 2_i64 => MOMENT, count.to_i64 => MOMENT}.each do |id, seen_at|
     InChunkCeilingParent.create!(id: id, code: "k#{id}", seen_at: seen_at)
   end
   InChunkCeilingParent.where(id: integer_keys(count)).order(seen_at: :asc).order(id: :asc)
@@ -58,6 +62,51 @@ end
 # *count* distinct integer keys; 1 to 3 name the seeded rows.
 private def integer_keys(count : UInt32) : Array(Int64)
   Array(Int64).new(count) { |position| position.to_i64 + 1 }
+end
+
+# *count* distinct times, a second apart: a list with one bind for each value on
+# every database.
+private def times(count : UInt32) : Array(Time)
+  Array(Time).new(count) { |position| MOMENT + position.seconds }
+end
+
+# Seeds the ids 1 to 3 with the first, the second and the last of *count* times,
+# id 4 with a time in no list, and scores of ten times the id.
+private def seed_seen_parents(count : UInt32) : Nil
+  seen = times(count)
+  [seen[0], seen[1], seen[-1], MOMENT - 1.day].each_with_index(1) do |seen_at, id|
+    InChunkCeilingParent.create!(id: id.to_i64, code: "k#{id - 1}", score: id.to_i64 * 10, seen_at: seen_at)
+  end
+end
+
+# The rows of three text keys, less *others* ids from 2 on. The keys take one bind
+# on PostgreSQL and three elsewhere, in one statement; each id takes one more.
+private def beside_other_binds(others : UInt32) : Grant::Query::Builder(InChunkCeilingParent)
+  excluded = Array(Int64).new(others) { |position| position.to_i64 + 2 }
+  InChunkCeilingParent.where(code: text_keys(3_u32)).in_chunks(of: 1_u32).where(:id, :nin, excluded)
+end
+
+# The binds those three keys take.
+private def key_binds : UInt32
+  on_postgresql? ? 1_u32 : 3_u32
+end
+
+# How many binds the statement has that the block sends for the parents, the only
+# one that names them.
+private def binds_sent(& : ->) : UInt32
+  statements = StatementRecorder.statements { yield }.select(&.includes?("in_chunk_ceiling_parents"))
+  statements.size.should eq(1)
+  statements.first.count(on_postgresql? ? '$' : '?').to_u32
+end
+
+# The ceiling refuses what the block runs, with its message and before a
+# statement for the parents. An update has opened its transaction by then.
+private def expect_refusal(& : ->) : Nil
+  statements = StatementRecorder.statements do
+    error = expect_raises(ArgumentError) { yield }
+    error.message.should eq(CEILING_ERROR)
+  end
+  statements.select(&.includes?("in_chunk_ceiling_parents")).should be_empty
 end
 
 # Inserts parents k0 to k(count - 1) with ids 1 to count, scores 10, 20, 30
@@ -142,10 +191,39 @@ describe Grant::Query::Builder do
       InChunkCeilingParent.where(code: codes).in_chunks(of: 1_u32).order(:id).map(&.code).should eq(codes)
     end
 
-    it "refuses a list of times past the ceiling on every database, because an array would cut them to seconds" do
-      moment = Time.utc(2026, 12, 22)
-      times = Array(Time).new(bind_ceiling + 1) { |position| moment + position.microseconds }
-      expect_raises(ArgumentError, CEILING_ERROR) { InChunkCeilingParent.where(seen_at: times).to_a }
+    # An array would cut a time to whole seconds, so times keep their binds.
+    context "at the boundary of the bind ceiling: a list of times at it, and one short of it beside one condition" do
+      it "reads the matching rows on every database" do
+        seed_seen_parents(bind_ceiling)
+        query = InChunkCeilingParent.where(seen_at: times(bind_ceiling)).order(:id)
+        binds_sent { query.map(&.id).should eq([1_i64, 2_i64, 3_i64]) }.should eq(bind_ceiling)
+
+        InChunkCeilingParent.clear
+        seed_seen_parents(bind_ceiling - 1)
+        query = InChunkCeilingParent.where(seen_at: times(bind_ceiling - 1)).where(:id, :gt, 1_i64).order(:id)
+        binds_sent { query.map(&.id).should eq([2_i64, 3_i64]) }.should eq(bind_ceiling)
+      end
+    end
+
+    context "just past the boundary of the bind ceiling: a list of times past it, and one at it beside one condition" do
+      it "raises ArgumentError before reading on every database" do
+        expect_refusal { InChunkCeilingParent.where(seen_at: times(bind_ceiling + 1)).to_a }
+        expect_refusal { InChunkCeilingParent.where(seen_at: times(bind_ceiling)).where(:id, :gt, 1_i64).to_a }
+      end
+    end
+
+    context "at the boundary of the bind ceiling: text keys beside enough other binds" do
+      it "reads the matching rows on every database" do
+        seed_parents(3_u32)
+        query = beside_other_binds(bind_ceiling - key_binds)
+        binds_sent { query.map(&.id).should eq([1_i64]) }.should eq(bind_ceiling)
+      end
+    end
+
+    context "just past the boundary of the bind ceiling: text keys beside one bind too many" do
+      it "raises ArgumentError before reading on every database, one array on PostgreSQL included" do
+        expect_refusal { beside_other_binds(bind_ceiling - key_binds + 1).to_a }
+      end
     end
   end
 
@@ -252,6 +330,40 @@ describe Grant::Query::Builder do
           expect_raises(ArgumentError, CEILING_ERROR) { query.update_all(score: 7_i64) }
         end
         InChunkCeilingParent.order(:id).map(&.score).should eq(on_postgresql? ? [7_i64, 7_i64, 7_i64] : [10_i64, 20_i64, 30_i64])
+      end
+    end
+
+    context "at the boundary of the bind ceiling: a list of times one short of it, and the SET value" do
+      it "updates every matching row on every database" do
+        seed_seen_parents(bind_ceiling - 1)
+        query = InChunkCeilingParent.where(seen_at: times(bind_ceiling - 1))
+        binds_sent { query.update_all(score: 7_i64).should eq(3_i64) }.should eq(bind_ceiling)
+        InChunkCeilingParent.order(:id).map(&.score).should eq([7_i64, 7_i64, 7_i64, 40_i64])
+      end
+    end
+
+    context "just past the boundary of the bind ceiling: a list of times at it, and the SET value" do
+      it "raises ArgumentError and changes no row on every database" do
+        seed_seen_parents(bind_ceiling)
+        expect_refusal { InChunkCeilingParent.where(seen_at: times(bind_ceiling)).update_all(score: 7_i64) }
+        InChunkCeilingParent.order(:id).map(&.score).should eq([10_i64, 20_i64, 30_i64, 40_i64])
+      end
+    end
+
+    context "at the boundary of the bind ceiling: text keys beside enough other binds, and the SET value" do
+      it "updates every matching row on every database" do
+        seed_parents(3_u32)
+        query = beside_other_binds(bind_ceiling - key_binds - 1)
+        binds_sent { query.update_all(score: 7_i64).should eq(1_i64) }.should eq(bind_ceiling)
+        InChunkCeilingParent.order(:id).map(&.score).should eq([7_i64, 20_i64, 30_i64])
+      end
+    end
+
+    context "just past the boundary of the bind ceiling: text keys beside one bind too many, and the SET value" do
+      it "raises ArgumentError and changes no row on every database, one array on PostgreSQL included" do
+        seed_parents(3_u32)
+        expect_refusal { beside_other_binds(bind_ceiling - key_binds).update_all(score: 7_i64) }
+        InChunkCeilingParent.order(:id).map(&.score).should eq([10_i64, 20_i64, 30_i64])
       end
     end
   end
