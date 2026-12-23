@@ -54,7 +54,9 @@ module Grant::Query
 
   # The lists PostgreSQL can take as one array bind. The driver writes these
   # elements into an array exactly as it binds them alone; it would cut a
-  # timestamp to whole seconds there.
+  # timestamp to whole seconds there. A `Grant::Decimal128` or `Grant::Money`
+  # column has turned its list into texts by then, and PostgreSQL reads them
+  # as `numeric`, digit by digit.
   #
   # :nodoc:
   alias OneArray = Array(Int16) | Array(Int32) | Array(Int64) | Array(String) | Array(UUID)

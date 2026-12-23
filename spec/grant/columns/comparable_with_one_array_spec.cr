@@ -18,8 +18,9 @@ module OneArrayColumnConverter
   end
 end
 
-# One column of every kind that a list of integers, texts or UUIDs can meet. The
-# table is never created: the declaration alone decides.
+# One column of every kind that a list of integers, texts or UUIDs can meet: first
+# those that hold one such value or an exact decimal, then the others. The table
+# is never created: the declaration alone decides.
 class OneArrayColumnProbe < Grant::Base
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
   table one_array_column_probes
@@ -35,6 +36,8 @@ class OneArrayColumnProbe < Grant::Base
   column token_text : UUID?, converter: Grant::Converters::Uuid(String), column_type: "TEXT"
   column state : OneArrayColumnState?, converter: Grant::Converters::Enum(OneArrayColumnState, String)
   column state_number : OneArrayColumnState?, converter: Grant::Converters::Enum(OneArrayColumnState, Int32)
+  column price : Grant::Decimal128?, precision: 12, scale: 2
+  column total : Grant::Money?
 
   column tags : Array(String)?
   column scores : Array(Int32)?
@@ -54,9 +57,10 @@ end
 
 describe Grant::Columns::ClassMethods do
   describe "the columns PostgreSQL can compare with one array" do
-    it "accepts the columns that hold one whole number, text or UUID, and no other" do
+    it "accepts the columns that hold one whole number, text, UUID or exact decimal, and no other" do
       OneArrayColumnProbe.fields.select { |name| OneArrayColumnProbe.__comparable_with_one_array?(name) }.should eq(
-        ["id", "tiny", "small", "plain", "limited", "code", "country", "token", "token_text", "state", "state_number"])
+        ["id", "tiny", "small", "plain", "limited", "code", "country", "token", "token_text", "state", "state_number",
+         "price", "total", "total_currency"])
     end
 
     it "refuses a name that is no column" do

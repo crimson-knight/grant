@@ -3,13 +3,15 @@
 ## Unreleased
 
 - #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
-  in one statement now travels as one array, `"id" = ANY($1)`. Reads ordered by a
+  in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
+  for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a
   column that is not a number (`where(id: ids).order(created_at: :desc)`),
-  grouped and `DISTINCT` reads, `count`, `sum`, `avg`, `pluck`, `update_all` and
-  preloads over text or UUID keys work with a list of any length. Since 0.32.0
-  they raised `ArgumentError` above 32,767 values. SQLite and MySQL keep their
-  limits, and so does a list of timestamps, decimals, floats or booleans on
-  PostgreSQL.
+  grouped and `DISTINCT` reads, `count`, `sum`, `avg`, `min`, `max`, `pluck`,
+  `update_all(name: value)` and preloads over text or UUID keys work with a list
+  of any length. Since 0.32.0 they raised `ArgumentError` above 32,767 values.
+  SQLite and MySQL keep their limits. So does PostgreSQL for a list of times,
+  floats, booleans or `BigDecimal`s, and for any list over an array column, over a
+  column with a converter of your own, or over a joined table without a model.
   - **What can change for your app:** a `rescue ArgumentError` around such a query
     is no longer reached on PostgreSQL.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row

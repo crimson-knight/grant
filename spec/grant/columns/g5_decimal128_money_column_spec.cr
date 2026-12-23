@@ -1,4 +1,5 @@
 require "../../support/test_connection"
+require "../../support/relation_sql_capture"
 
 class G5PriceRow < Grant::Base
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
@@ -177,6 +178,52 @@ describe "Grant::Decimal128 and Grant::Money columns on #{CURRENT_ADAPTER}" do
     G5PriceRow.where(label: "zzz").sum(:price).to_s.should eq "0.00"
     G5PriceRow.where("1 = 1").sum(:price, as: Grant::Decimal128).should eq decimal("60.09")
   end
+
+  # The list reaches PostgreSQL as one array of texts, which it reads as numeric.
+  it "matches a list of decimals or amounts exactly when it stays in one statement" do
+    listed = ["1234567890123456789012345678.0123456789", "-0.0000000001"]
+    neighbors = ["1234567890123456789012345678.0123456788", "0.0000000001"]
+    (listed + neighbors).each_with_index do |text, position|
+      G5PriceRow.create!(id: position.to_i64 + 1, price: decimal("19.99") + Grant::Decimal128.new(position, 2), wide: decimal(text))
+    end
+    G5LedgerEntry.create!(id: 1_i64, total: Grant::Money.new(decimal("12.3"), "EUR"))
+    G5LedgerEntry.create!(id: 2_i64, total: Grant::Money.new(decimal("12.3001"), "EUR"))
+
+    {
+      "wide"  => G5PriceRow.where(wide: listed.map { |text| decimal(text) } << decimal("7")).order(:id),
+      "price" => G5PriceRow.where(price: [decimal("19.990"), decimal("20"), decimal("7")]).order(:id),
+    }.each do |column, query|
+      query.map(&.id).should eq [1_i64, 2_i64]
+      statements = capture_sql { query.in_chunks(of: 1_u32).map(&.id).should eq [1_i64, 2_i64] }
+      statements.size.should eq 1
+      statements.first.includes?(%("#{column}" = ANY($1))).should eq(CURRENT_ADAPTER == "pg")
+    end
+    amounts = G5LedgerEntry.where(total: [Grant::Money.new(decimal("12.30"), "EUR"), Grant::Money.new(decimal("7"), "EUR")])
+    statements = capture_sql { amounts.in_chunks(of: 1_u32).map(&.id).should eq [1_i64] }
+    statements.first.includes?(%("total" = ANY($1))).should eq(CURRENT_ADAPTER == "pg")
+  end
+
+  {% if env("CURRENT_ADAPTER") == "pg" %}
+    it "matches a list of decimals one longer than the bind ceiling exactly" do
+      count = G5PriceRow.adapter.bulk_bind_limit + 1
+      # 0.00, 0.01 and on, in cents: the list ends one cent before the outsider.
+      cents = Array(Grant::Decimal128).new(count) { |position| Grant::Decimal128.new(position, 2) }
+      [cents.first, cents[1], cents.last, Grant::Decimal128.new(count, 2), decimal("-0.01")].each_with_index do |price, position|
+        G5PriceRow.create!(id: position.to_i64 + 1, price: price)
+      end
+      G5PriceRow.where(price: cents).order(:id).map(&.id).should eq [1_i64, 2_i64, 3_i64]
+      G5PriceRow.where(price: cents).order(:id).offset(2).map(&.id).should eq [3_i64]
+      G5PriceRow.where(price: cents).sum(:price).should eq(cents[1] + cents.last)
+    end
+
+    it "keeps one bind for each value of decimals it has not turned into text: the column named with its table" do
+      G5PriceRow.create!(id: 1_i64, price: decimal("19.99"))
+      G5PriceRow.create!(id: 2_i64, price: decimal("19.98"))
+      query = G5PriceRow.where("g5_price_rows.price": [decimal("19.99"), decimal("7")]).in_chunks(of: 1_u32)
+      statements = capture_sql { query.map(&.id).should eq [1_i64] }
+      statements.first.should contain(%("g5_price_rows"."price" IN ($1) OR "g5_price_rows"."price" IN ($2)))
+    end
+  {% end %}
 
   it "sums 38-digit values exactly" do
     G5PriceRow.create!(price: decimal("1"), wide: decimal("1234567890123456789012345678.0123456789"))
