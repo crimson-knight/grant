@@ -57,6 +57,11 @@ private module AttachedClose
     list_of_values
   end
 
+  def self.close(connection : Engine::Database) : Nil
+    code = connection.close
+    raise "#{code} #{connection.error_message}" unless code == Engine::OK_CODE
+  end
+
   # The descriptors this process has open; Windows has no list of them.
   def self.open_descriptor_count : Int32
     {% if flag?(:win32) %} 0 {% else %} Dir.children("/dev/fd").size {% end %}
@@ -123,8 +128,7 @@ describe Grant::SQLite3::Engine::GrantEngine::Database do
           code, reading = connection.prepare("SELECT a FROM f.t")
           code.should eq(0)
           reading.step.should eq(100)
-          connection.close.should eq(5)
-          connection.error_message.should contain("unable to close due to unfinalized statements")
+          expect_raises(Exception, "5 unable to close due to unfinalized statements") { AttachedClose.close(connection) }
           reading.finalize_statement
           AttachedClose.run(connection, "INSERT INTO f.t VALUES (1)")
           AttachedClose.run(connection, "INSERT INTO s.t VALUES (2)")
