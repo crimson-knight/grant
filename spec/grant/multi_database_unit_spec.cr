@@ -465,6 +465,21 @@ describe Grant::ConnectionRegistry::ConnectionSpec do
         end
       end
 
+      it "refuses each in the Hash form and for replicas, and registers nothing" do
+        {0, -1, Int32::MIN}.each do |size|
+          expect_raises(ArgumentError, /\Apool_size must be at least 1 \(got #{size}\)\z/) do
+            Grant::ConnectionRegistry.establish_connections({
+              "pool_forms" => {adapter: Grant::Adapter::Sqlite, writer: "sqlite3:./pool.db", pool: {max_pool_size: size}},
+            })
+          end
+          expect_raises(ArgumentError, /\Apool_size must be at least 1 \(got #{size}\)\z/) do
+            Grant::ConnectionRegistry.establish_replicas("pool_forms", Grant::Adapter::Sqlite, ["sqlite3:./pool.db"], pool_size: size)
+          end
+        end
+        Grant::ConnectionRegistry.connection_exists?("pool_forms", :writing).should be_false
+        Grant::ConnectionRegistry.connection_exists?("pool_forms", :reading).should be_false
+      end
+
       it "refuses each in establish_connection, eager or lazy, and registers nothing (#311)" do
         {0, -1, Int32::MIN}.each do |size|
           expect_raises(ArgumentError, /\Apool_size must be at least 1 \(got #{size}\)\z/) do
@@ -541,6 +556,12 @@ describe Grant::ConnectionRegistry::ConnectionSpec do
         expect_raises(ArgumentError, /\Ainitial_pool_size must not be negative \(got -1\)\z/) { spec.initial_pool_size = -1 }
         spec.initial_pool_size.should eq(2)
         written_pool_parameter(spec, "initial_pool_size").should eq("2")
+      end
+
+      it "keeps the URL's count when an assignment is refused on a spec that took its count from the URL" do
+        spec = pool_spec(url: "sqlite3:./pool.db?initial_pool_size=5")
+        expect_raises(ArgumentError, /\Ainitial_pool_size must not be negative \(got -1\)\z/) { spec.initial_pool_size = -1 }
+        written_pool_parameter(spec, "initial_pool_size").should eq("5")
       end
 
       it "refuses a negative initial pool in the lazy constructor and in establish_connection, registering nothing (#311)" do

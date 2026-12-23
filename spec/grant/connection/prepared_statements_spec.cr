@@ -73,6 +73,16 @@ describe "prepared statements" do
         end
         Grant::ConnectionRegistry.connection_exists?("c02_prepared", :writing).should be_false
       end
+
+      it "refuses each on an adapter built by hand, and keeps the limit set before" do
+        adapter = Grant::Adapter::Sqlite.new(name: "c02_by_hand", url: "sqlite3::memory:")
+        {0, 1, Int32::MAX}.each { |limit| (adapter.statement_limit = limit).should eq limit }
+        adapter.statement_limit = 7
+        {-1, Int32::MIN}.each do |limit|
+          expect_raises(ArgumentError, /\Astatement_limit must not be negative \(got #{limit}\)\z/) { adapter.statement_limit = limit }
+        end
+        adapter.statement_limit.should eq 7
+      end
     end
   end
 

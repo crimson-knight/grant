@@ -51,8 +51,8 @@ private module CipherLimits
   end
 
   # The key lists a refused `Config.primary_keys=` or `deterministic_keys=`
-  # must leave as they were: a valid new key followed by a bad one, a bad
-  # first key followed by a valid one, and an empty key.
+  # must leave as they were: each bad key before a valid one, an empty key
+  # alone, and each bad key after a valid one.
   def self.refused_key_lists : Array(Array(String))
     valid = encoded_key(32_u32, 3_u8)
     [
@@ -60,8 +60,11 @@ private module CipherLimits
       [encoded_key(33_u32), valid],
       ["not*base64", valid],
       [""],
+      ["", valid],
       [valid, encoded_key(31_u32)],
+      [valid, encoded_key(33_u32)],
       [valid, "not*base64"],
+      [valid, ""],
     ]
   end
 end
@@ -349,8 +352,11 @@ describe Grant::Encryption::Config do
           /\AInvalid key size: expected 32 bytes, got 33\z/,
           /\AInvalid base64-encoded key: Unexpected byte 0x2a at 3\z/,
           /\AInvalid key size: expected 32 bytes, got 0\z/,
+          /\AInvalid key size: expected 32 bytes, got 0\z/,
           /\AInvalid key size: expected 32 bytes, got 31\z/,
+          /\AInvalid key size: expected 32 bytes, got 33\z/,
           /\AInvalid base64-encoded key: Unexpected byte 0x2a at 3\z/,
+          /\AInvalid key size: expected 32 bytes, got 0\z/,
         ]
         CipherLimits.keeping_keys do
           Grant::Encryption::Config.primary_keys = [CipherLimits.encoded_key(32_u32, 1_u8), CipherLimits.encoded_key(32_u32, 2_u8)]
@@ -434,8 +440,11 @@ describe Grant::Encryption::Config do
           /\AInvalid key size: expected 32 bytes, got 33\z/,
           /\AInvalid base64-encoded key: Unexpected byte 0x2a at 3\z/,
           /\AInvalid key size: expected 32 bytes, got 0\z/,
+          /\AInvalid key size: expected 32 bytes, got 0\z/,
           /\AInvalid key size: expected 32 bytes, got 31\z/,
+          /\AInvalid key size: expected 32 bytes, got 33\z/,
           /\AInvalid base64-encoded key: Unexpected byte 0x2a at 3\z/,
+          /\AInvalid key size: expected 32 bytes, got 0\z/,
         ]
         CipherLimits.keeping_keys do
           Grant::Encryption::Config.deterministic_keys = [CipherLimits.encoded_key(32_u32, 1_u8), CipherLimits.encoded_key(32_u32, 2_u8)]
