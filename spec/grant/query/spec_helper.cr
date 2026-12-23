@@ -2,9 +2,6 @@ require "spec"
 require "db"
 require "../../../src/grant/drivers/pg/pg"
 require "../../../src/grant/drivers/sqlite3/sqlite3"
-# BigDecimal support has to come before Grant. The main spec helper loads it, and
-# a group of spec files compiles as one program, whichever file is its first.
-require "../../../src/grant/big_decimal"
 require "../../../src/grant"
 require "../../../src/adapter/**"
 require "../../../src/grant/locking"
