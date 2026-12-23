@@ -52,6 +52,17 @@
     once for each foreign key. A million of them, inserted 1,000 at a time, took
     about 60 MB, and about 200 MB as one statement or after a SAVEPOINT. Load
     parents before their children to use none.
+- #299, #301, #311, #327: Connection settings that cannot work are refused when
+  they are set. `pool_size` below 1, a negative `initial_pool_size` and a
+  negative `statement_limit` raise `ArgumentError`; before, the pool had no cap
+  or never connected, and the statement cache had no bound. A negative pool size
+  in a connection URL now falls back to Grant's default. Replica weights may add
+  up to more than `Int32::MAX`.
+  - **What can change for your app:** an app that set `pool_size: 0` for a pool
+    without a cap, or a negative `statement_limit`, stops at startup with that
+    message. Give a real size, or `statement_limit: 0` to turn the cache off.
+- #310: A refused list of encryption keys leaves the keys in use as they were.
+  Before, the older keys were already replaced.
 
 ## 0.32.2 (2026-12-22)
 
