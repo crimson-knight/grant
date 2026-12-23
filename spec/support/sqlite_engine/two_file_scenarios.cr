@@ -29,7 +29,8 @@ module TwoFileScenarios
   # `FILE: SQL` for a second connection to that file that closes again,
   # `hold FILE: SQL` for one that stays open until `free`, for the
   # next `hold` too. `attach: NAME` attaches the file `aux` again. `step: SQL`
-  # reads one row of a statement that stays open until `reset`. `limit: N`
+  # reads one row of a statement that stays open until `reset`. `prepare: SQL`
+  # prepares a statement that `run` runs to its end, again and again. `limit: N`
   # makes every write past the first N bytes of a file fail until `unlimited`.
   def self.outcome(engine : Engine, directory : String, list_of_lines : Array(String)) : Array(String)
     FileUtils.mkdir_p(directory)
@@ -38,6 +39,7 @@ module TwoFileScenarios
     run(database, "ATTACH '#{files["aux"]}' AS aux")
     open_read = nil.as(Engine::PreparedStatement?)
     holder = nil.as(Engine::Database?)
+    prepared = nil.as(Engine::PreparedStatement?)
     answers = list_of_lines.map do |line|
       verb, _, sql = line.partition(": ")
       case verb
@@ -59,6 +61,14 @@ module TwoFileScenarios
         _, statement = database.prepare(sql)
         open_read = statement
         "#{line} -> #{statement.step}"
+      when "prepare"
+        code, statement = database.prepare(sql)
+        prepared = code == Engine::OK_CODE ? statement : nil
+        "#{line} -> #{code} #{database.error_message}"
+      when "run"
+        answer = prepared.try { |statement| rows_of(database, code: Engine::OK_CODE, statement: statement) }
+        prepared.try(&.reset)
+        "#{line} -> #{answer}"
       when "limit"
         limit_file_size(sql.to_u64)
         line
@@ -70,6 +80,7 @@ module TwoFileScenarios
       end
     end
     open_read.try(&.finalize_statement)
+    prepared.try(&.finalize_statement)
     holder.try(&.close)
     database.close
     answers + files.values.flat_map { |file| contents_of(file) }
@@ -97,6 +108,13 @@ module TwoFileScenarios
   # The result code, message and rows of *sql*.
   def self.run(database : Engine::Database, sql : String) : String
     code, statement = database.prepare(sql)
+    answer = rows_of(database, code, statement)
+    statement.finalize_statement
+    answer
+  end
+
+  # The result code, message and rows of *statement*, prepared with *code*.
+  private def self.rows_of(database : Engine::Database, code : Int32, statement : Engine::PreparedStatement) : String
     rows = [] of String
     if code == Engine::OK_CODE
       while (code = statement.step) == Engine::ROW_CODE
@@ -104,7 +122,6 @@ module TwoFileScenarios
       end
     end
     message = code == Engine::DONE_CODE ? "" : "#{database.error_message.sub(STORED, "")}#{" (snapshot)" if database.extended_error_code == BUSY_SNAPSHOT}"
-    statement.finalize_statement
     "#{code} #{message} #{rows}"
   end
 

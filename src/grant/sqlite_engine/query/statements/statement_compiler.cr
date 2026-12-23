@@ -272,5 +272,10 @@ module Grant::SQLiteEngine::Query
     def list_of_files_written : Array(Database)
       @plan.list_of_files_written
     end
+
+    # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    def reads_only_noted_files? : Bool
+      @plan.reads_only_noted_files?
+    end
   end
 end

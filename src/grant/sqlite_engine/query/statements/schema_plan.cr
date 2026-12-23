@@ -15,11 +15,20 @@ module Grant::SQLiteEngine::Query
   class SchemaPlan < StatementPlan
     # collar: none, only PreparedQuery calls it; attached_schema_change_differential_spec.cr covers it through SQL
     def writes_files? : Bool
-      true
+      !@changes_nothing
+    end
+
+    # Whether the statement was compiled to nothing (`changes_nothing?`).
+    @changes_nothing = false
+
+    # collar: none, PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    def reads_only_noted_files? : Bool
+      @changes_nothing
     end
 
     # collar: none, only #run and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL
     def list_of_files_written : Array(Database)
+      return PreparedQuery::NO_FILES if @changes_nothing
       choose_target(@statement)
       # The TEMP schema holds triggers on every other database's tables,
       # which a RENAME or a DROP changes.
@@ -65,6 +74,20 @@ module Grant::SQLiteEngine::Query
         check_schema_name(statement.schema)
       when SQL::CreateVirtualTable
         raise UnsupportedSQL.new("virtual tables (CREATE VIRTUAL TABLE)")
+      end
+      note_files_checked(statement) if @changes_nothing = changes_nothing?
+    end
+
+    # The files whose schema tells that nothing is to do, which C's program
+    # reads (sqlite3CodeVerifySchema): the one that has the object, or for a
+    # DROP the one it names, or every file.
+    # collar: none, only the constructor calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    private def note_files_checked(statement : SQL::Statement) : Nil
+      if statement.is_a?(SQL::Drop)
+        @session.note_schema_check(statement.schema.try(&.value))
+      else
+        choose_target(statement)
+        @session.note_schema_check(schema_name)
       end
     end
 
@@ -133,13 +156,15 @@ module Grant::SQLiteEngine::Query
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
       return [] of Array(Value) if @drops_nothing
-      return [] of Array(Value) if changes_nothing?
+      return [] of Array(Value) if @changes_nothing
       statement = @statement
       # sqlite3FkDropTable codes a DELETE first, which sets changes().
       counts = statement.is_a?(SQL::Drop) && statement.kind.table? &&
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
-      @session.run_write(list_of_files_written, list_of_parameters, counts_changes: counts) do |run|
+      files = list_of_files_written
+      refuse_missing_name if @target.nil?
+      @session.run_write(files, list_of_parameters, counts_changes: counts) do |run|
         choose_target(statement)
         case statement
         when SQL::CreateTable   then create_table(statement, run)
@@ -159,6 +184,23 @@ module Grant::SQLiteEngine::Query
       # C's schema changes in memory with the file (OP_ParseSchema).
       @session.load_schemas
       [] of Array(Value)
+    end
+
+    # C refuses a name that no file has when it compiles the statement, so no
+    # file is locked for it.
+    # collar: none, only #run calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    private def refuse_missing_name : Nil
+      statement = @statement
+      case statement
+      when SQL::AlterTable  then raise SQLError.new("no such table: #{statement.table.value}")
+      when SQL::CreateIndex then raise SQLError.new("no such table: main.#{statement.table.value}")
+      when SQL::Drop
+        name = statement.name.value
+        if statement.kind.table? && (schema_table = Session.schema_table_name(name, "main"))
+          raise SQLError.new("table #{schema_table} may not be dropped")
+        end
+        raise SQLError.new("no such #{statement.kind.to_s.downcase}: #{name}")
+      end
     end
 
     private def database : Database

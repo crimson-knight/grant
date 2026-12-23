@@ -24,6 +24,15 @@ module Grant::SQLiteEngine::Query
     # The attached files the statement reads, its trigger programs included.
     # collar: none, only Session#compile_query and #lock_attached_files call it; attached_schema_change_differential_spec.cr covers it through SQL
     protected property list_of_attached_files : Array(Database) = NO_FILES
+    # The files the statement reads or writes, by number, as OP_Transaction
+    # comes to them: main when it uses main, TEMP when it writes it, and the
+    # attached ones.
+    # collar: none, Session#start_files_of_old_plan reads it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected getter list_of_files_used : Array(Database) = NO_FILES
+    # Those of them that it writes. A DDL statement finds its file by the name
+    # it changes, so a change of the schema can hide which file that was.
+    # collar: none, Session#start_files_of_old_plan reads it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected getter list_of_files_to_write : Array(Database) = NO_FILES
     # The files whose SHARED lock this run holds.
     @list_of_locked_files = NO_FILES
 
@@ -77,18 +86,29 @@ module Grant::SQLiteEngine::Query
     # changed in OP_Transaction after that step's lock waits, so its
     # re-prepare (which starts nBusy over) comes after every wait. A new
     # plan may read a file the old one did not, which is then checked too.
+    #
+    # In a transaction the locks of the old plan stay until it ends, also when
+    # the statement does not compile again or a file is locked.
     # collar: none, only #step_on_started_busy_handler calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def recompile_after_schema_change : Nil
       loop do
-        lock_attached_files
+        begin
+          lock_attached_files
+        rescue error : SQLError
+          @session.start_files_of_old_plan(self)
+          raise error
+        end
         cookie = @session.schema_stamp
         return if cookie == @compiled_schema_cookie
+        @session.start_files_of_old_plan(self) if list_of_files_used.any? { |file| moved?(file) }
         fresh = @session.prepare(@sql)
         @compiled = fresh.@compiled
         # The kept frame has the old plan's slots.
         @select_frame = nil
         @list_of_column_names = fresh.list_of_column_names
         @list_of_attached_files = fresh.list_of_attached_files
+        @list_of_files_used = fresh.list_of_files_used
+        @list_of_files_to_write = fresh.list_of_files_to_write
         @compiled_schema_cookie = fresh.@compiled_schema_cookie
         @uses_main = fresh.uses_main?
         @reads_temp = fresh.reads_temp?
@@ -99,21 +119,28 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Locks the attached files up to the first file whose schema has changed,
+    # where C's program stops.
     # collar: none, only #recompile_after_schema_change calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def lock_attached_files : Nil
       return if @session.list_of_attached.empty?
-      if writes_files?
-        # The transaction keeps the locks of the files read as the writes
-        # start (`Session#begin_write_transaction`). The list itself comes from
-        # the schema: it is what the locks below are taken for.
-        @session.without_noting_files { list_of_files_written }.each { |file| lock_attached_file(file) }
-        @list_of_attached_files.each { |file| lock_attached_file(file) }
-      else
-        @list_of_attached_files.each do |file|
+      @list_of_files_used.each do |file|
+        if @session.attached?(file)
           lock_attached_file(file)
-          @session.hold_read_lock(file)
+          # The transaction keeps the locks of the files that a write reads as
+          # its writes start (`Session#begin_write_transaction`).
+          @session.hold_read_lock(file) unless writes_files?
         end
+        return if moved?(file)
       end
+    end
+
+    # Whether the schema of *file* is not the one the statement was compiled
+    # with.
+    # collar: none, only this class and Session#start_files_of_old_plan call it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def moved?(file : Database) : Bool
+      stamp = @compiled_schema_cookie
+      stamp.nil? || @session.moved_since?(stamp, file)
     end
 
     # collar: none, only this class and Session call it; write_locks_differential_spec.cr covers it through SQL
@@ -142,11 +169,16 @@ module Grant::SQLiteEngine::Query
     # files its compilation looked tables up in, and TEMP.
     # collar: none, only Session#compile_query calls it; write_locks_differential_spec.cr covers it through SQL
     protected def note_files_used(reads_main : Bool, @list_of_attached_files : Array(Database), @reads_temp : Bool) : Nil
+      @list_of_files_to_write = writes_files? ? list_of_files_written : NO_FILES
       @uses_main = if writes_files?
-                     reads_main || list_of_files_written.any?(&.same?(@session.database))
+                     reads_main || @list_of_files_to_write.any?(&.same?(@session.database))
                    else
-                     reads_main || @runs_a_plan
+                     reads_main || (@runs_a_plan && !@compiled.producer.as?(PlanProducer).try(&.reads_only_noted_files?))
                    end
+      used = @list_of_attached_files
+      used = @list_of_files_to_write | used unless @list_of_files_to_write.empty?
+      used = @session.only_main | used if @uses_main
+      @list_of_files_used = used.size > 1 ? @session.in_schema_order(used) : used
     end
 
     # collar: none, only #lock_attached_files calls it; attached_schema_change_differential_spec.cr covers it through SQL
@@ -293,6 +325,48 @@ module Grant::SQLiteEngine::Query
     # collar: none, only the compiler of FROM calls it; write_locks_differential_spec.cr covers it through SQL
     protected def note_main_read : Nil
       @main_noted = true
+    end
+
+    # Whether the schema cookie of *file* is another one than in *stamp*.
+    # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def moved_since?(stamp : SchemaStamp, file : Database) : Bool
+      cookie = file.header.try(&.schema_cookie)
+      return cookie != stamp.main if file.same?(@database)
+      return cookie != stamp.temp if file.same?(@temp_database)
+      position = @list_of_attached.index { |(_, attached)| attached.same?(file) }
+      cookies = stamp.list_of_attached
+      # A file that was attached or detached since.
+      return true unless position && cookies && position < cookies.size
+      cookie != cookies[position]
+    end
+
+    # What C's program does before it finds that a schema has changed, or that
+    # a file is locked: OP_Transaction of each file by number, a write or a
+    # read, up to the first file that moved. A transaction keeps those locks,
+    # whatever becomes of the statement; without one they end with it.
+    # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def start_files_of_old_plan(query : PreparedQuery) : Nil
+      return unless @in_transaction
+      begin_write_check unless query.list_of_files_to_write.empty?
+      while_running(query) do
+        query.list_of_files_used.each do |file|
+          if query.list_of_files_to_write.any?(&.same?(file))
+            start_write(file, exclusive: false, compiled: false)
+          else
+            hold_read_lock(file)
+          end
+          break if query.moved?(file)
+        end
+        nil
+      end
+    end
+
+    # A DDL statement that finds nothing to do has read the schema of the file
+    # named *schema*, or of every file without a name.
+    # collar: none, only SchemaPlan calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def note_schema_check(schema : String?) : Nil
+      @main_noted = true if schema.nil? || schema.compare("main", case_insensitive: true).zero?
+      note_schema_read(schema)
     end
 
     # The attached files that the running statement, a write, reads.

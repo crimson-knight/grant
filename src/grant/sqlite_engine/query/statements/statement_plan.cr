@@ -21,6 +21,13 @@ module Grant::SQLiteEngine::Query
       false
     end
 
+    # Whether the plan, no write, uses only the files noted as it was compiled.
+    # Any other plan counts as a read of main.
+    # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    def reads_only_noted_files? : Bool
+      false
+    end
+
     # A table as C's errors name it (printf's %S): the alias, or the name and
     # its schema as they are written. In a trigger, where the schema is added to
     # the statement and nobody wrote it, the name alone.
