@@ -33,21 +33,10 @@ private def bind_ceiling : Int32
   InChunkCeilingParent.adapter.bulk_bind_limit
 end
 
+# One value past the ceiling, PostgreSQL answers from one array bind and the other
+# databases refuse the statement.
 private def on_postgresql? : Bool
   InChunkCeilingParent.where(id: 1_i64).db_type.pg?
-end
-
-# What the query comes to: its answer, or the words it is refused with.
-private def answer_or_refusal(& : -> T) : T | String forall T
-  yield
-rescue refusal : ArgumentError
-  refusal.message.to_s
-end
-
-# What a query one value past the ceiling has to come to: *answer* on
-# PostgreSQL, from one array bind, and the refusal elsewhere.
-private def past_the_ceiling(answer : T) : T | String forall T
-  on_postgresql? ? answer : CEILING_ERROR
 end
 
 # Seeds the ids 1, 2 and *count*, where 1 was seen last and the other two at the
@@ -109,7 +98,11 @@ describe Grant::Query::Builder do
       it "reads every matching row on PostgreSQL and raises ArgumentError before reading elsewhere" do
         seed_parents(3)
         query = InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1)).order(:id)
-        answer_or_refusal { query.map(&.code) }.should eq(past_the_ceiling(["k0", "k1", "k2"]))
+        if on_postgresql?
+          query.map(&.code).should eq(["k0", "k1", "k2"])
+        else
+          expect_raises(ArgumentError, CEILING_ERROR) { query.map(&.code) }
+        end
       end
     end
 
@@ -129,9 +122,15 @@ describe Grant::Query::Builder do
       it "keeps the order and the page on PostgreSQL and raises ArgumentError elsewhere" do
         last = bind_ceiling.to_i64 + 1
         query = seen_in_order(bind_ceiling + 1)
-        answer_or_refusal { query.map(&.id) }.should eq(past_the_ceiling([2_i64, last, 1_i64]))
-        answer_or_refusal { query.offset(1).limit(1).map(&.id) }.should eq(past_the_ceiling([last]))
-        answer_or_refusal { query.distinct.count }.should eq(past_the_ceiling(3_i64))
+        if on_postgresql?
+          query.map(&.id).should eq([2_i64, last, 1_i64])
+          query.offset(1).limit(1).map(&.id).should eq([last])
+          query.distinct.count.should eq(3_i64)
+        else
+          expect_raises(ArgumentError, CEILING_ERROR) { query.map(&.id) }
+          expect_raises(ArgumentError, CEILING_ERROR) { query.offset(1).limit(1).map(&.id) }
+          expect_raises(ArgumentError, CEILING_ERROR) { query.distinct.count }
+        end
       end
     end
 
@@ -166,7 +165,11 @@ describe Grant::Query::Builder do
       it "sums on PostgreSQL and raises ArgumentError elsewhere" do
         seed_parents(3)
         query = InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1))
-        answer_or_refusal { query.sum(:score) }.should eq(past_the_ceiling(60_i64))
+        if on_postgresql?
+          query.sum(:score).should eq(60_i64)
+        else
+          expect_raises(ArgumentError, CEILING_ERROR) { query.sum(:score) }
+        end
       end
     end
   end
@@ -188,7 +191,11 @@ describe Grant::Query::Builder do
       it "averages on PostgreSQL and raises ArgumentError elsewhere" do
         seed_parents(3)
         query = InChunkCeilingParent.where(code: text_keys(bind_ceiling + 1))
-        answer_or_refusal { query.avg(:score) }.should eq(past_the_ceiling(20.0))
+        if on_postgresql?
+          query.avg(:score).should eq(20.0)
+        else
+          expect_raises(ArgumentError, CEILING_ERROR) { query.avg(:score) }
+        end
       end
     end
   end
@@ -210,7 +217,11 @@ describe Grant::Query::Builder do
       it "counts each group on PostgreSQL and raises ArgumentError elsewhere" do
         seed_parents(3)
         query = InChunkCeilingParent.where(id: integer_keys(bind_ceiling + 1)).group(:label)
-        answer_or_refusal { query.count }.should eq(past_the_ceiling({"even" => 1_i64, "odd" => 2_i64}))
+        if on_postgresql?
+          query.count.should eq({"even" => 1_i64, "odd" => 2_i64})
+        else
+          expect_raises(ArgumentError, CEILING_ERROR) { query.count }
+        end
       end
     end
   end
@@ -234,7 +245,11 @@ describe Grant::Query::Builder do
       it "updates every matching row on PostgreSQL; elsewhere it raises ArgumentError and changes no row" do
         seed_parents(3)
         query = InChunkCeilingParent.where(code: text_keys(bind_ceiling))
-        answer_or_refusal { query.update_all(score: 7_i64) }.should eq(past_the_ceiling(3_i64))
+        if on_postgresql?
+          query.update_all(score: 7_i64).should eq(3_i64)
+        else
+          expect_raises(ArgumentError, CEILING_ERROR) { query.update_all(score: 7_i64) }
+        end
         InChunkCeilingParent.order(:id).map(&.score).should eq(on_postgresql? ? [7_i64, 7_i64, 7_i64] : [10_i64, 20_i64, 30_i64])
       end
     end
@@ -325,8 +340,11 @@ describe Grant::Query::Builder do
         seed_parents(bind_ceiling + 1)
         InChunkCeilingItem.create!(id: 1_i64, parent_code: "k#{bind_ceiling}", title: "last")
         query = InChunkCeilingParent.order(:id).includes(:in_chunk_ceiling_items)
-        titles = answer_or_refusal { query.to_a.last.in_chunk_ceiling_items.map(&.title) }
-        titles.should eq(past_the_ceiling(["last"] of String?))
+        if on_postgresql?
+          query.to_a.last.in_chunk_ceiling_items.map(&.title).should eq(["last"])
+        else
+          expect_raises(ArgumentError, CEILING_ERROR) { query.to_a }
+        end
       end
     end
   end

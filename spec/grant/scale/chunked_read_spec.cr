@@ -480,7 +480,8 @@ describe Grant::Query::Builder do
         statements.size.should eq(1)
         statements.first.should contain("COUNT(*)")
         statements.first.should contain("SELECT DISTINCT")
-        statements.first.should contain(" OR ")
+        # One array on PostgreSQL, partitions joined by OR elsewhere.
+        statements.first.should contain(ordered_items.db_type.pg? ? %("id" = ANY($1)) : " OR ")
       ensure
         subscription.unsubscribe
       end
