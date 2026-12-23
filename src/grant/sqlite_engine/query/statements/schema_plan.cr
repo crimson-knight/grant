@@ -417,6 +417,7 @@ module Grant::SQLiteEngine::Query
       end
       return unless check_new_object(name, statement.name.text, statement.if_not_exists, "index")
       database.create_index_from(@text, run)
+      @session.count_schema_change
     end
 
     private def create_view(statement : SQL::CreateView) : Nil

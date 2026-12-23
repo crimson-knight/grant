@@ -25,6 +25,11 @@ module Grant::SQLiteEngine::Query
       "writable_schema"           => {0_i64, "writable_schema"},
     }
 
+    # The PRAGMAs that are a flag in C (PragTyp_FLAG): setting one, also to the
+    # value it has, expires every prepared statement.
+    FLAGS = %w[automatic_index cell_size_check defer_foreign_keys foreign_keys legacy_alter_table query_only
+      recursive_triggers reverse_unordered_selects trusted_schema writable_schema]
+
     # PRAGMAs that answer with one row named after themselves.
     KNOWN_QUERIES = %w[foreign_keys defer_foreign_keys journal_mode user_version application_id schema_version
       page_size page_count freelist_count encoding]
@@ -97,6 +102,7 @@ module Grant::SQLiteEngine::Query
       # C codes these as writes (sqlite3BeginWriteOperation, OP_SetCookie)
       # whether or not they change anything.
       @session.begin_write_check if name == "incremental_vacuum" || (name == "schema_version" && value)
+      @session.count_schema_change if value && FLAGS.includes?(name)
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
         return [] of Array(Value) unless value
@@ -182,7 +188,6 @@ module Grant::SQLiteEngine::Query
                        PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
                      end
             @session.pragma_values[name] = number
-            @session.count_schema_change if name == "recursive_triggers"
             apply_to_pager(name, number)
             return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
           end

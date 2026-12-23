@@ -53,6 +53,8 @@ module Grant::SQLiteEngine::Query
     protected property sources_of_names : Session::SourcesOfNames? = nil
     # The files whose SHARED lock this run holds.
     @list_of_locked_files = NO_FILES
+    # The attached files that were there when it was compiled, with their names.
+    @list_of_attached_then = PreparedQuery::NONE_ATTACHED
 
     # Whether the statement reads or writes the main database.
     # collar: none, the session reads it; write_locks_differential_spec.cr covers it through SQL
@@ -65,7 +67,8 @@ module Grant::SQLiteEngine::Query
     protected getter? keeps_main = false
 
     # A statement on main alone shares this list; nothing adds to it.
-    NO_FILES = [] of Database
+    NO_FILES      = [] of Database
+    NONE_ATTACHED = [] of {String, Database}
 
     # The cookies are those from before the compilation: it can start with
     # tables the session remembers and then read a file that another
@@ -110,19 +113,32 @@ module Grant::SQLiteEngine::Query
     # plan may read a file the old one did not, which is then checked too.
     #
     # In a transaction the locks of the old plan stay until it ends, also when
-    # the statement does not compile again or a file is locked.
+    # the statement does not compile again or a file is locked. One that has
+    # expired compiles again in any case, and locks nothing before that when a
+    # name it uses is gone, or when the schemas are read again.
     # collar: none, only #step_on_started_busy_handler calls it; attached_schema_change_differential_spec.cr covers it through SQL
     private def recompile_after_schema_change : Nil
       loop do
-        begin
-          lock_attached_files
-        rescue error : SQLError
-          @session.start_files_of_old_plan(self)
-          raise error
+        has_expired = expired?
+        if !has_expired || (!@session.schemas_forgotten? && follow_names)
+          begin
+            lock_attached_files
+          rescue error : SQLError
+            @session.start_files_of_old_plan(self)
+            raise error
+          end
+          unless has_expired
+            cookie = @session.schema_stamp
+            if cookie == @compiled_schema_cookie || keeps_its_plan?(cookie)
+              @session.remember_schemas_of(list_of_files_used)
+              return
+            end
+          end
+          if moved_file = list_of_files_used.find { |file| moved?(file) }
+            @session.start_files_of_old_plan(self)
+            @session.remember_schemas_of([moved_file])
+          end
         end
-        cookie = @session.schema_stamp
-        return if cookie == @compiled_schema_cookie || keeps_its_plan?(cookie)
-        @session.start_files_of_old_plan(self) if list_of_files_used.any? { |file| moved?(file) }
         fresh = @session.prepare(@sql)
         @compiled = fresh.@compiled
         # The kept frame has the old plan's slots.
@@ -130,6 +146,7 @@ module Grant::SQLiteEngine::Query
         @list_of_column_names = fresh.list_of_column_names
         @list_of_attached_files = fresh.list_of_attached_files
         @list_of_files_used = fresh.list_of_files_used
+        @list_of_attached_then = fresh.@list_of_attached_then
         @sources_of_names = fresh.sources_of_names
         @list_of_files_to_write = fresh.list_of_files_to_write
         @compiled_schema_cookie = fresh.@compiled_schema_cookie
@@ -140,6 +157,39 @@ module Grant::SQLiteEngine::Query
           @session.begin_main_read
           @main_read = MainRead::Held
         end
+      end
+    end
+
+    # Whether C has marked the statement expired (sqlite3ExpirePreparedStatements):
+    # what `SchemaStamp#change_count` counts, or a change of TEMP (OP_SetCookie).
+    # ATTACH expires only itself (codeAttach).
+    # collar: none, only #recompile_after_schema_change and #moved? call it; old_plan_locks_differential_spec.cr covers it through SQL
+    private def expired? : Bool
+      stamp = @compiled_schema_cookie
+      stamp.nil? || @session.expired_since?(stamp)
+    end
+
+    # Takes the files that now have the names of the detached ones, and tells
+    # whether every name still has a file.
+    # collar: none, only #recompile_after_schema_change calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    private def follow_names : Bool
+      return true if @list_of_files_used.none? { |file| @session.detached?(file) }
+      list_of_files_to_write = files_named_as(@list_of_files_to_write)
+      list_of_files_used = files_named_as(@list_of_files_used)
+      return false unless list_of_files_to_write && list_of_files_used
+      @list_of_files_to_write = list_of_files_to_write
+      @list_of_files_used = @session.in_schema_order(list_of_files_used)
+      true
+    end
+
+    # *files* with each detached one replaced by the file of its name, or nil
+    # when a name has none.
+    # collar: none, only #follow_names calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    private def files_named_as(files : Array(Database)) : Array(Database)?
+      files.map do |file|
+        next file unless @session.detached?(file)
+        name = @list_of_attached_then.find(&.[1].same?(file)).try(&.[0]) || return
+        @session.database_named(name) || return
       end
     end
 
@@ -160,24 +210,25 @@ module Grant::SQLiteEngine::Query
     end
 
     # Whether *stamp* differs only in files that the statement does not use:
-    # OP_Transaction compares the cookies of its own files alone. A change of
-    # TEMP is one for every statement (OP_SetCookie).
+    # OP_Transaction compares the cookies of its own files alone. After ATTACH a
+    # name can mean another file, so the statement compiles again.
     # collar: none, only #recompile_after_schema_change calls it; used_files_recompile_differential_spec.cr covers it through SQL
     private def keeps_its_plan?(stamp : SchemaStamp) : Bool
       compiled = @compiled_schema_cookie
       return false unless compiled && depends_on_its_files_only?
-      return false unless stamp.change_count == compiled.change_count && stamp.temp == compiled.temp
+      return false unless stamp.list_of_attached.try(&.size) == compiled.list_of_attached.try(&.size)
       return false if list_of_files_used.any? { |file| moved?(file) }
       @compiled.producer.as?(PlanProducer).try(&.keep_plan)
       true
     end
 
     # Whether the schema of *file* is not the one the statement was compiled
-    # with.
+    # with, or for one that has expired, not the one the session read last.
     # collar: none, only this class and Session#start_files_of_old_plan call it; old_plan_locks_differential_spec.cr covers it through SQL
     protected def moved?(file : Database) : Bool
       stamp = @compiled_schema_cookie
-      stamp.nil? || @session.moved_since?(stamp, file)
+      return @session.moved_since_read?(file) if stamp.nil? || expired?
+      @session.moved_since?(stamp, file)
     end
 
     # collar: none, only this class and Session call it; write_locks_differential_spec.cr covers it through SQL
@@ -217,6 +268,7 @@ module Grant::SQLiteEngine::Query
       used = @list_of_files_to_write | used unless @list_of_files_to_write.empty?
       used = @session.only_main | used if @uses_main
       @list_of_files_used = used.size > 1 ? @session.in_schema_order(used) : used
+      @list_of_attached_then = @session.list_of_attached.dup unless @session.list_of_attached.empty?
     end
 
     # collar: none, only #lock_attached_files calls it; attached_schema_change_differential_spec.cr covers it through SQL
@@ -384,6 +436,18 @@ module Grant::SQLiteEngine::Query
       # A file that was attached or detached since.
       return true unless position && list && position < list.size
       now != list[position]
+    end
+
+    # Whether every statement compiled under *stamp* has expired in C.
+    # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def expired_since?(stamp : SchemaStamp) : Bool
+      stamp.change_count != @change_count || stamp.temp != @temp_database.try { |database| stamp_of(database) }
+    end
+
+    # Whether *file* was attached to this connection and is no longer.
+    # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def detached?(file : Database) : Bool
+      !file.same?(@database) && !file.same?(@temp_database) && !attached?(file)
     end
 
     # What C's program does before it finds that a schema has changed, or that

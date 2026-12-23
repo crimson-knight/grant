@@ -8,10 +8,11 @@ module Grant::SQLiteEngine::Query
 
   # The schemas of a connection's databases: main, temp (nil until it exists),
   # and the attached ones in attach order (nil with none attached, so the
-  # common stamp allocates nothing). *change_count* counts what no file tells:
-  # ATTACH and DETACH (a file attached again has its old cookie and is another
-  # `Database`), the settings that decide what a statement fires, and the
-  # rollbacks that undo a schema change. Statements and the session's schema
+  # common stamp allocates nothing). *change_count* counts what no file tells and
+  # what makes C expire every prepared statement: DETACH (a file attached again
+  # has its old cookie and is another `Database`), CREATE INDEX, ANALYZE, a
+  # setting, and the rollbacks that undo a schema change. ATTACH shows in the
+  # number of attached files. Statements and the session's schema
   # cache compare stamps to see a schema change.
   record SchemaStamp, main : FileStamp, temp : FileStamp?, list_of_attached : Array(FileStamp)?, change_count : UInt32
 
@@ -141,7 +142,7 @@ module Grant::SQLiteEngine::Query
       database.pager.secure_delete = @database.pager.secure_delete
       read_schema_to_attach(database)
       @list_of_attached << {name, database}
-      @change_count &+= 1
+      @remembered_stamps[database] = stamp_of(database)
       reset_schema
     end
 
@@ -173,6 +174,7 @@ module Grant::SQLiteEngine::Query
       @list_of_attached.delete_at(position)
       @change_count &+= 1
       @lists_of_one_file.delete(database)
+      @remembered_stamps.delete(database)
       database.close
       reset_schema
     end
@@ -328,6 +330,7 @@ module Grant::SQLiteEngine::Query
         # when its schema was an old one (sqlite3LockAndPrepare). Such an
         # error can come from a table that is remembered and gone.
         raise error if error.is_a?(Busy) || !attached_schema_moved?(stamp)
+        remember_schemas_of(list_of_databases)
         compile_when_free(sql)
       end
     end
@@ -415,11 +418,67 @@ module Grant::SQLiteEngine::Query
       @views.clear
     end
 
+    # collar: none, only the lookups and #load_schemas call it; old_plan_locks_differential_spec.cr covers it through SQL
     private def check_schema : Nil
+      read_schemas_again if @schemas_forgotten && @noting_files
       stamp = schema_stamp
       return if stamp == @schema_stamp
-      @schema_stamp = stamp
+      @schema_stamp = stamp unless @schemas_forgotten
+      remember_own_changes unless @schemas_forgotten
       reset_schema
+    end
+
+    # The schemas that C has in memory: it learns of its own changes at once,
+    # and of one by another connection as a statement starts the file. A
+    # statement that has expired compiles again with these.
+    @remembered_stamps = {} of Database => FileStamp
+
+    # collar: none, only #check_schema calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    private def remember_own_changes : Nil
+      each_database_in_search_order do |database|
+        stamp = stamp_of(database)
+        remembered = @remembered_stamps[database]?
+        @remembered_stamps[database] = stamp if remembered.nil? || remembered.own_changes != stamp.own_changes
+      end
+    end
+
+    # Notes that a statement has started *files* and so knows their schemas.
+    # collar: none, only PreparedQuery and #prepare call it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def remember_schemas_of(files : Array(Database)) : Nil
+      return if @list_of_attached.empty? || @schemas_forgotten
+      files.each { |file| @remembered_stamps[file] = stamp_of(file) }
+    end
+
+    # collar: none, only PreparedQuery reads it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected getter? schemas_forgotten = false
+
+    # Whether another connection has changed the schema of *file* since a statement
+    # of this one started it.
+    # collar: none, only PreparedQuery calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def moved_since_read?(file : Database) : Bool
+      remembered = @remembered_stamps[file]?
+      !remembered.nil? && remembered != stamp_of(file)
+    end
+
+    # A rollback of DDL and VACUUM make C forget the schemas of all files
+    # (sqlite3ResetAllSchemasOfConnection). The next one compiled reads them again.
+    # collar: none, only a rollback and VacuumPlan call it; old_plan_locks_differential_spec.cr covers it through SQL
+    protected def forget_schemas : Nil
+      @remembered_stamps.clear
+      @schema_stamp = nil
+      @schemas_forgotten = true
+      each_database_in_search_order(&.count_schema_change)
+    end
+
+    # C refuses the statement while one of the files is locked; here it goes on
+    # with the schema that was read last.
+    # collar: none, only #check_schema calls it; old_plan_locks_differential_spec.cr covers it through SQL
+    private def read_schemas_again : Nil
+      @schemas_forgotten = false
+      each_database_in_search_order do |database|
+        database.pager.with_read_lock { }
+      rescue Busy
+      end
     end
 
     # *qualified*: the statement named the schema.

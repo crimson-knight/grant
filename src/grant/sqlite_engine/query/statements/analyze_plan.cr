@@ -98,7 +98,10 @@ module Grant::SQLiteEngine::Query
         session.total_changes = total_changes
         session.last_insert_rowid = last_insert_rowid
         session.reset_schema
+        session.count_schema_change
       end
+      # C has a new sqlite_stat1 in memory with the file (OP_ParseSchema).
+      session.load_schemas
     end
 
     # sqlite3Analyze: no name analyzes every schema but temp; a lone name
@@ -154,6 +157,7 @@ module Grant::SQLiteEngine::Query
     def initialize(@session : Session, @run : WriteRun, @target : AnalyzePlan::Target, @limit : Int64)
     end
 
+    # collar: none, only AnalyzePlan calls it; named_source_differential_spec.cr covers it through SQL
     def perform : Nil
       # C lists the tables when it compiles the statement, before the
       # statement adds sqlite_stat1 to the schema.

@@ -69,6 +69,44 @@ describe "SQLite engine: the locks of a statement whose schema another connectio
   end
 end
 
+# C compiles an expired statement again before it starts a file, with the
+# schemas it remembers (#506). It finds a file that has moved by starting it. A
+# name that no file has is refused before that, and a rollback of DDL or VACUUM
+# makes it forget the schemas.
+private EXPIRING = {
+  "DETACH"                             => ["DETACH aux"],
+  "DETACH and ATTACH"                  => ["DETACH aux", "attach: aux"],
+  "ATTACH"                             => ["ATTACH ':memory:' AS third"],
+  "ATTACH and DETACH of another file"  => ["ATTACH ':memory:' AS third", "DETACH third"],
+  "a change of TEMP"                   => ["CREATE TEMP TABLE noted(a)"],
+  "PRAGMA foreign_keys"                => ["PRAGMA foreign_keys = ON"],
+  "PRAGMA foreign_keys and back"       => ["PRAGMA foreign_keys = ON", "PRAGMA foreign_keys = OFF"],
+  "PRAGMA recursive_triggers with OFF" => ["PRAGMA recursive_triggers = OFF"],
+  "PRAGMA recursive_triggers and back" => ["PRAGMA recursive_triggers = ON", "PRAGMA recursive_triggers = OFF"],
+  "CREATE INDEX"                       => ["CREATE INDEX main.i ON only_main(c)"],
+  "VACUUM"                             => ["VACUUM"],
+  "ROLLBACK of a CREATE TABLE"         => ["BEGIN", "CREATE TABLE main.undone(a)", "ROLLBACK"],
+  "ROLLBACK TO before a CREATE TABLE"  => ["SAVEPOINT s", "CREATE TABLE main.undone(a)", "ROLLBACK TO s", "RELEASE s"],
+  "ROLLBACK of a row"                  => ["BEGIN", "INSERT INTO main.log VALUES (0, 0)", "ROLLBACK"],
+}
+
+describe "SQLite engine: the locks of a statement that has expired" do
+  JOURNAL_MODES.each do |mode, set_mode|
+    STATEMENTS.each do |kind, sql|
+      EXPIRING.each do |event, lines|
+        {"nothing changed", "aux lost the table"}.each do |change|
+          # Left out, each as in 0.32.2: a statement that reads main has its read
+          # lock before it is refused, and Grant refuses DDL as it runs (#271).
+          forgotten = change == "aux lost the table" && (event.includes?("CREATE TABLE") || event == "VACUUM")
+          next if (event == "DETACH" || (forgotten && event != "VACUUM")) && kind.in?("a SELECT of both files", "INSERT from aux into main", "INSERT from main into aux", "CREATE TABLE AS")
+          next if forgotten && kind.in?("ALTER TABLE RENAME", "ALTER TABLE with its file", "CREATE INDEX")
+          matches_c "#{mode}: #{kind} after #{event}, #{change}", SETUP + set_mode + ["prepare: #{sql}"] + lines + [CHANGES[change], "BEGIN", "run"] + PROBES
+        end
+      end
+    end
+  end
+end
+
 # The first file is locked by the time the second one refuses.
 describe "SQLite engine: the locks of a statement that finds a file locked" do
   JOURNAL_MODES.each do |mode, set_mode|

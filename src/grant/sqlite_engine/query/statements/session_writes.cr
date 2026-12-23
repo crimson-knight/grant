@@ -403,6 +403,7 @@ module Grant::SQLiteEngine::Query
       each_secondary_database { |database| changed ||= database.schema_cookie_written? }
       return unless changed
       count_schema_change
+      forget_schemas
       @list_of_open_reads.each(&.abort_position)
     end
 
@@ -481,6 +482,7 @@ module Grant::SQLiteEngine::Query
         file.schema unless file.holds_schema?
       rescue Busy
       end
+      check_schema
     end
 
     # collar: none, only #begin_statement_read and PreparedQuery call it; write_locks_differential_spec.cr covers it through SQL

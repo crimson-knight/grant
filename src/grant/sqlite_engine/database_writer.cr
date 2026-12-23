@@ -425,6 +425,14 @@ module Grant::SQLiteEngine
     # collar: none, only Session#stamp_of reads it; used_files_recompile_differential_spec.cr covers it through SQL
     getter own_schema_changes = 0_u32
 
+    # Makes the schema another one for the statements of this connection, although
+    # the file keeps its cookie: `CREATE VIEW aux.v` stores the view in main
+    # (#356), and VACUUM gives every schema a new generation in C.
+    # collar: none, only SchemaPlan and Session#forget_schemas call it; old_plan_locks_differential_spec.cr covers it through SQL
+    def count_schema_change : Nil
+      @own_schema_changes &+= 1
+    end
+
     private def schema_changed : Nil
       @own_schema_changes &+= 1
       cookie = @pager.header_field(Pager::SCHEMA_COOKIE_OFFSET)
