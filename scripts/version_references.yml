@@ -49,3 +49,5 @@ allowed_text:
   - {path: docs/getting-started/installation.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
   - {path: docs/getting-started/quick-start.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
   - {path: docs/advanced/data-management/migrations.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
+  # The versions with the fault of #571, whatever the current release is.
+  - {path: README.md, text: "Grant's own SQLite engine (0.27.0 to 0.32.2)"}

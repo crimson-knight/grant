@@ -1,3 +1,6 @@
+> [!WARNING]
+> A SQLite file can be damaged, and saved rows lost, when two programs share it through Grant's own SQLite engine (0.27.0 to 0.32.2). What to do today: https://github.com/crimson-knight/grant/issues/571
+
 <a href="#install">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/hero-dark.svg">
