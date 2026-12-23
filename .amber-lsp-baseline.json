@@ -1152,9 +1152,6 @@
     "src/grant/sqlite_engine/pager.cr": {
       "library/public-method-has-spec": 11
     },
-    "src/grant/sqlite_engine/pager_copy.cr": {
-      "library/public-method-has-spec": 1
-    },
     "src/grant/sqlite_engine/payload_reader.cr": {
       "library/public-method-has-spec": 1
     },
