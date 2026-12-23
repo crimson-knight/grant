@@ -103,6 +103,7 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3Analyze: no name analyzes every schema but temp; a lone name
     # is a schema when one has it, else an index, else a table.
+    # collar: none, only the plan itself calls it; write_locks_differential_spec.cr covers it through SQL
     private def list_of_targets : Array(Target)
       name = @statement.name
       schema = @statement.schema

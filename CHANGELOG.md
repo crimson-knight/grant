@@ -39,8 +39,31 @@
   - A trigger that names a table its own file lacks is refused by C. Grant still
     runs it when the statement itself fires it. When an upsert's UPDATE, a
     REPLACE or a foreign key action fires it, the statement now fails with C's
-    `no such table: file.name` and changes nothing. Name a table of the trigger's
-    own file, or make it a TEMP trigger with the file written out (`file.name`).
+    `no such table: file.name` and changes nothing, unless the transaction has
+    already written that other file or the statement reads it: then the trigger
+    still runs. Name a table of the trigger's own file, or make it a TEMP trigger
+    with the file written out (`file.name`).
+- #506: On Grant's SQLite engine, a table name now finds what it finds in C when
+  the main file has a view of that name. A TEMP table hides the view: before,
+  SELECT read the view, and INSERT, UPDATE and DELETE stored what they computed
+  from it, with no error. INSERT, UPDATE, DELETE and CREATE INDEX on `file.name`
+  are no longer refused because main has a view `name`. A name in the body of a
+  view in main means main's table first.
+  - **What to check:** if you make a TEMP table with the name of a view, check
+    what was written while it existed.
+- #506: On Grant's SQLite engine, a transaction keeps the locks of a statement
+  that failed because another connection had changed the schema or held a lock,
+  and an attached file stays locked while any SELECT is open, as in C. Two
+  SELECTs that overlap now see one state of the file; end or reset each SELECT
+  so that other connections can write.
+- #506: On Grant's SQLite engine, a prepared SELECT, INSERT, UPDATE or DELETE
+  keeps the table it was prepared for when another connection makes one of the
+  same name in a file the statement does not use. Before, it moved to that table.
+  - A prepared ALTER TABLE that runs again still changes the new table, as in
+    0.32.2 (#555). Write the file's name: `ALTER TABLE file.name`.
+- #506, #478: On Grant's SQLite engine, the other side of `x AND 0` is not looked
+  up, and `x OR 1` reads nothing, as in C. Before, a file named there was locked,
+  and a missing table there was an error.
 - #513: A COMMIT over several files stores all of them or none when one cannot be
   written because of a full disk, an I/O error or a reader that does not finish.
   Before, the main file could be stored without the attached one. With two or

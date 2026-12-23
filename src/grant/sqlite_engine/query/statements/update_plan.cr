@@ -122,6 +122,7 @@ module Grant::SQLiteEngine::Query
 
   # Checks shared by UPDATE and DELETE: the target must be a writable table.
   module WritableTarget
+    # collar: none, only the UPDATE and DELETE plans call it; named_source_differential_spec.cr covers it through SQL
     def self.check(session : Session, reference : SQL::QualifiedTable) : WriteTable
       table_name = reference.name.value
       schema = reference.schema

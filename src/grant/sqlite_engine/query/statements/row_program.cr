@@ -102,6 +102,7 @@ module Grant::SQLiteEngine::Query
 
     # Whether the FROM of *query*'s last SELECT (the top Select of a
     # compound) names *table* itself.
+    # collar: none, only this class calls it; named_source_differential_spec.cr covers it through SQL
     private def names_table_in_from?(query : SQL::SelectStatement, table : TableInfo) : Bool
       core = query.cores.last
       return false unless core.is_a?(SQL::SelectClause)

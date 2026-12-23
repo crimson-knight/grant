@@ -279,7 +279,7 @@ module Grant::SQLiteEngine::Query
     # Whether a SELECT that is open beside the running statement reads a file
     # (`db->nVdbeRead > 1`).
     # collar: none, only PRAGMA journal_mode calls it; write_locks_differential_spec.cr covers it through SQL
-    def other_statement_reads_a_file?(query : PreparedQuery? = @running_query) : Bool
+    protected def other_statement_reads_a_file?(query : PreparedQuery? = @running_query) : Bool
       @list_of_open_reads.any? { |open| !open.same?(query) && open.reads_a_file? }
     end
 

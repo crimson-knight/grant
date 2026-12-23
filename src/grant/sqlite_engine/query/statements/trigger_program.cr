@@ -127,6 +127,7 @@ module Grant::SQLiteEngine::Query
     property trigger_compilation : TriggerProgramCache? = nil
 
     # Runs the block with *scope* as the compile-time NEW and OLD.
+    # collar: none, only the trigger programs and the readers of a view's body call it; trigger_names_differential_spec.cr covers it through SQL
     def with_trigger_scope(scope : TriggerScope?, & : -> T) : T forall T
       saved = @trigger_scope
       @trigger_scope = scope

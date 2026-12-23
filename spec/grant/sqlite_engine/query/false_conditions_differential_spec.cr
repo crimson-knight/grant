@@ -92,3 +92,102 @@ describe "SQLite engine: a constant condition elsewhere" do
     database.close
   end
 end
+
+# The expression of `SELECT text`.
+private def expression_of(text : String) : Grant::SQLiteEngine::SQL::Expression
+  statement = Grant::SQLiteEngine::SQL::Parser.parse("SELECT #{text}").as(Grant::SQLiteEngine::SQL::SelectStatement)
+  statement.cores.first.as(Grant::SQLiteEngine::SQL::SelectClause).columns.first.as(Grant::SQLiteEngine::SQL::ExpressionColumn).expression
+end
+
+describe Grant::SQLiteEngine::Query::ExpressionWalker do
+  walker = Grant::SQLiteEngine::Query::ExpressionWalker
+
+  describe ".always_true?" do
+    context "a constant" do
+      it "takes an integer, an empty NOT IN, and an OR with one of them" do
+        ["1", "x NOT IN ()", "x OR 1", "1 OR x", "x OR (y OR 1)"].each { |text| walker.always_true?(expression_of(text)).should be_true }
+      end
+    end
+
+    context "at the boundary" do
+      it "takes the largest 32-bit integer" do
+        ["2147483647", "0x7fffffff"].each { |text| walker.always_true?(expression_of(text)).should be_true }
+      end
+    end
+
+    context "just past the boundary" do
+      it "takes no zero, larger integer, sign, real, text, NULL or word" do
+        ["0", "2147483648", "-1", "1.0", "'1'", "NULL", "TRUE", "x IN ()", "x NOT IN (1)", "x OR 0", "x + 1"].each { |text| walker.always_true?(expression_of(text)).should be_false }
+      end
+    end
+  end
+
+  describe ".calls_function?" do
+    context "an expression" do
+      it "finds a function, LIKE, -> and the current time" do
+        ["abs(x)", "x LIKE 'a'", "x -> 'a'", "x ->> 'a'", "CURRENT_TIME"].each { |text| walker.calls_function?(expression_of(text)).should be_true }
+      end
+    end
+
+    context "at the boundary" do
+      it "finds one below other operators" do
+        ["1 + abs(x)", "-(1 + (2 + abs(x)))"].each { |text| walker.calls_function?(expression_of(text)).should be_true }
+      end
+    end
+
+    context "just past the boundary" do
+      it "finds none in a subquery or a plain expression" do
+        ["(SELECT abs(x))", "x", "1", "x + 1"].each { |text| walker.calls_function?(expression_of(text)).should be_false }
+      end
+    end
+  end
+
+  describe ".children" do
+    context "an operator" do
+      it "gives its operands" do
+        walker.children(expression_of("x + 1")).size.should eq(2)
+      end
+    end
+
+    context "at the boundary" do
+      it "gives the one operand of a sign" do
+        walker.children(expression_of("-x")).size.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "gives none for a name or a subquery" do
+        ["x", "(SELECT x)"].each { |text| walker.children(expression_of(text)).should be_empty }
+      end
+    end
+  end
+
+  describe ".each_child" do
+    context "an operator" do
+      it "yields what .children gives for two operands" do
+        expression = expression_of("x + 1")
+        list = [] of Grant::SQLiteEngine::SQL::Expression
+        walker.each_child(expression) { |child| list << child }
+        list.should eq(walker.children(expression))
+      end
+    end
+
+    context "at the boundary" do
+      it "yields what .children gives for one operand" do
+        expression = expression_of("-x")
+        list = [] of Grant::SQLiteEngine::SQL::Expression
+        walker.each_child(expression) { |child| list << child }
+        list.should eq(walker.children(expression))
+      end
+    end
+
+    context "just past the boundary" do
+      it "yields nothing for a name" do
+        expression = expression_of("x")
+        list = [] of Grant::SQLiteEngine::SQL::Expression
+        walker.each_child(expression) { |child| list << child }
+        list.should be_empty
+      end
+    end
+  end
+end

@@ -61,6 +61,7 @@ module Grant::SQLiteEngine::SQL
       end
     end
 
+    # collar: none, only the expression parser calls it; false_conditions_differential_spec.cr covers it through SQL
     private def parse_infix(left : Expression, level : Int32) : Expression
       token = peek
       case token.kind

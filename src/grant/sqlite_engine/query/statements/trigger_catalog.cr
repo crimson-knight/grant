@@ -90,6 +90,7 @@ module Grant::SQLiteEngine::Query
     # The database of the table a trigger fires on (pTabSchema): its own,
     # except that a TEMP trigger may name a table of any database, by a
     # qualified name or by the search order (temp, main, attached).
+    # collar: none, only the session's trigger lists call it; trigger_names_differential_spec.cr covers it through SQL
     def table_database_of(trigger : TriggerDefinition) : Database?
       return trigger.database unless trigger.database.same?(@temp_database)
       name = trigger.table_name

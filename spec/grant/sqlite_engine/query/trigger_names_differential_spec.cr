@@ -102,25 +102,30 @@ describe "SQLite engine: the file of a table name without a schema in a trigger"
   end
 
   # C refuses the statement: "no such table: aux.only". 0.32.2 ran it, and it
-  # still runs where the trigger fires at once. Fired late, the file is not
-  # locked: the statement fails with C's message and changes nothing.
+  # still runs where the trigger fires at once, or where the transaction has
+  # already written main. Fired late with main not locked, the statement fails
+  # with C's message and changes nothing.
   FIRINGS.each do |firing, (event, table, list_of_lines)|
-    it "#{firing == "an INSERT" ? "reads" : "refuses"} a table that only main has in a trigger of the attached file fired by #{firing}" do
-      directory = File.tempname("trigger_names")
-      begin
-        create = trigger("aux", false, event, table, "INSERT INTO seen SELECT count(*) FROM only;")
-        lines = tables("aux") + ["CREATE TABLE main.only(a)", "INSERT INTO main.only VALUES (1), (2), (3), (4)", create] + list_of_lines.map(&.gsub("FILE", "aux")) + ["SELECT * FROM aux.seen"]
-        answers = TwoFileScenarios.outcome(TwoFileScenarios::Engine::GrantEngine.new, directory, lines).first(lines.size)
-        fired, seen = answers.last(2).map(&.partition(" -> ").last)
-        if firing == "an INSERT"
-          fired.should eq("101  []")
-          seen.should eq(%(101  ["4"]))
-        else
-          fired.should eq("1 no such table: aux.only []")
-          seen.should eq("101  []")
+    [false, true].each do |main_written|
+      runs = main_written || firing == "an INSERT"
+      it "#{runs ? "reads" : "refuses"} a table that only main has in a trigger of the attached file fired by #{firing}#{", main written before" if main_written}" do
+        directory = File.tempname("trigger_names")
+        begin
+          fire = list_of_lines.map(&.gsub("FILE", "aux"))
+          rows = ["SELECT * FROM aux.src", "SELECT * FROM aux.kid", "SELECT * FROM aux.mark"]
+          lines = tables("aux") + ["CREATE TABLE main.only(a)", "INSERT INTO main.only VALUES (1), (2), (3), (4)", trigger("aux", false, event, table, "INSERT INTO seen SELECT count(*) FROM only;")] + fire[0...-1] + rows
+          lines += ["BEGIN", "INSERT INTO main.only VALUES (5)"] if main_written
+          lines << fire.last
+          lines << "COMMIT" if main_written
+          lines += rows + ["SELECT * FROM aux.seen", "aux: SELECT * FROM seen"]
+          answers = TwoFileScenarios.outcome(TwoFileScenarios::Engine::GrantEngine.new, directory, lines).first(lines.size).map(&.partition(" -> ").last)
+          answers.last(2).should eq(runs ? [%(101  ["#{main_written ? 5 : 4}"])] * 2 : ["101  []"] * 2)
+          before = lines.index!(rows.first)
+          answers[lines.size - 5, 3].should eq(answers[before, 3]) unless runs
+          answers[lines.rindex!(fire.last)].should eq(runs ? "101  []" : "1 no such table: aux.only []")
+        ensure
+          FileUtils.rm_rf(directory)
         end
-      ensure
-        FileUtils.rm_rf(directory)
       end
     end
   end

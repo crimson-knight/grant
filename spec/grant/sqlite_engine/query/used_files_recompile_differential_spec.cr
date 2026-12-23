@@ -58,9 +58,9 @@ describe "SQLite engine: a prepared statement after a change of a file it does n
           ending = begin_line.empty? ? [] of String : ["COMMIT"]
           before = begin_line.empty? ? "alone" : "in a transaction"
           after = ["SELECT * FROM aux.log", "SELECT * FROM main.kept", "SELECT * FROM aux.item", "SELECT * FROM main.item"]
-          # Left out, a known fault: an ALTER changes its own file, so a second run
-          # compiles again. C still finds aux.item and refuses it; Grant finds the
-          # new table of main and alters that one, as 0.32.2 does in its first run.
+          # Left out, a known fault (#555): an ALTER changes its own file, so a
+          # second run compiles again. C still finds aux.item and refuses it; Grant
+          # finds main's new table and alters that one, as 0.32.2 does.
           once = kind == "ALTER TABLE" && change.in?("main got a table of the name", "main got a view of the name")
           matches_c "#{mode}: #{kind} #{before}, #{change}", SETUP + set_mode + transaction + ["prepare: #{sql}"] + list_of_lines + ["run"] * (once ? 1 : 2) + ending + after
           next if once

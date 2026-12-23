@@ -58,6 +58,7 @@ module Grant::SQLiteEngine::Query
 
     # The view *reference* names when it has an INSTEAD OF trigger for
     # *event*, or nil.
+    # collar: none, only the statement compiler calls it; named_source_differential_spec.cr covers it through SQL
     def self.view_with_triggers(session : Session, reference : SQL::QualifiedTable, event : SQL::TriggerEvent,
                                 list_of_changed_names : Array(String)? = nil) : ViewInfo?
       view = session.named_source(reference.name.value, reference.schema.try(&.value)).as?(ViewInfo)

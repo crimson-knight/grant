@@ -40,6 +40,7 @@ module Grant::SQLiteEngine::Query
     # is shared, so the name travels in the frame.
     @savepoint_name : String? = nil
 
+    # collar: none, only Session#prepare calls it; used_files_recompile_differential_spec.cr covers it through SQL
     def initialize(@session : Session, sql : String)
       # SAVEPOINT and RELEASE of a bare name skip the parser: an ORM sends a
       # new name around every row it writes in a transaction.

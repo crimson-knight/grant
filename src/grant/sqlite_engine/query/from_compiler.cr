@@ -111,6 +111,7 @@ module Grant::SQLiteEngine::Query
     # Compiles each step's ON clause as the tail of WHERE: every FROM entry
     # is visible. True when a LEFT JOIN ON names a table to its right, an
     # error C reports after the whole SELECT resolves.
+    # collar: none, only the FROM compiler calls it; false_conditions_differential_spec.cr covers it through SQL
     private def compile_join_conditions(steps : Array(JoinStep), context : QueryContext) : Bool
       reaches_right = false
       steps.each_with_index do |step, index|
@@ -463,6 +464,7 @@ module Grant::SQLiteEngine::Query
     # selectExpander finds the table of `name(arguments)` before any name
     # in the arguments resolves: a table or view takes no arguments, and
     # an unknown name is reported as written, with its schema.
+    # collar: none, only the FROM compiler calls it; named_source_differential_spec.cr covers it through SQL
     private def compile_table_function(source : SQL::TableFunction, context : QueryContext) : {FromEntry, RowSource}
       name = source.name.value
       schema = source.schema.try(&.value)

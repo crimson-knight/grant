@@ -207,6 +207,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only .each_schema and its helpers call it; trigger_names_differential_spec.cr covers it through SQL
     private def self.visit_expression(expression : SQL::Expression, &block : String ->) : Nil
       case expression
       when SQL::Exists         then visit_select(expression.query, &block)
