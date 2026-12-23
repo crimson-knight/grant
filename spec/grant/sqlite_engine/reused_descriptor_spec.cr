@@ -210,6 +210,43 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
     end
   end
 
+  describe "#close_with_the_last" do
+    it "keeps a file opened for reading while a connection has it" do
+      ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+        source = Grant::SQLiteEngine::FileByteSource.new(path)
+        before = ReusedDescriptor.open_descriptor_count
+        source.close
+        ReusedDescriptor.open_descriptor_count.should eq(before)
+        kept.close
+        ReusedDescriptor.open_descriptor_count.should eq(before - 2)
+      end
+    end
+
+    context "at the boundary: no connection has it" do
+      it "closes it at once" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          kept.close
+          before = ReusedDescriptor.open_descriptor_count
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.close
+          source.close
+          ReusedDescriptor.open_descriptor_count.should eq(before)
+        end
+      end
+    end
+
+    context "just past the boundary: a file that is closed" do
+      it "raises when it is read" do
+        ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|
+          kept.close
+          source = Grant::SQLiteEngine::FileByteSource.new(path)
+          source.close
+          expect_raises(IO::Error, "Closed stream") { source.read_at(0_i64, Bytes.new(16)) }
+        end
+      end
+    end
+  end
+
   describe "#take_unused" do
     it "gives each descriptor to one connection only" do
       ReusedDescriptor.with_a_kept_connection("DELETE") do |path, kept|

@@ -201,6 +201,12 @@ module Grant::SQLiteEngine
       @read_lock_index >= 0
     end
 
+    # Whether another connection uses this log, whatever the locks on the
+    # database file say (`SharedMemory#shared_elsewhere?`).
+    def shared_elsewhere? : Bool
+      @index.shared_elsewhere?
+    end
+
     # The number of frames in the WAL as of this connection's snapshot.
     def frame_count : UInt32
       @header.max_frame

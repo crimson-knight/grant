@@ -17,7 +17,10 @@ Minimum Crystal: 1.19.0
 
 - #571: **Saved rows could be lost and the database file damaged** when two or
   more connections or programs used one SQLite file through Grant's own engine.
-  By the code, 0.27.0 through 0.32.2 have the fault. This release ends the causes
+  Several processes of one app count as several programs (Amber starts them when
+  `server.process_count` is above 1). So do several threads of one program, built
+  with `-Dpreview_mt` or, from Crystal 1.21 on, using a parallel
+  `Fiber::ExecutionContext`. By the code, 0.27.0 through 0.32.2 have the fault. This release ends the causes
   found below. **Stop every program that uses the file, move them all to this
   release, and only then start them again:** an older version beside it can still
   damage the file. Check each database file with the `PRAGMA integrity_check` of
@@ -43,6 +46,17 @@ Minimum Crystal: 1.19.0
     database, names both files and says how to bring the rows over. A program that is
     started with the path of the file itself cannot see that leftover: look for
     `-wal` and `-journal` files beside your links before you update.
+  - An app that opened the database file by itself while it also had it open through
+    Grant, for example to copy it for a backup, lost its locks on the file without
+    notice (a rule of POSIX, so on macOS and Linux). A second Grant program that closed
+    then deleted the log under the app, and rows were lost. In this and later versions a
+    closing connection also asks for the lock on the `-shm` file, as C SQLite does since
+    3.51.0, and leaves the log to the app. An older version of Grant beside it, or a
+    program with an older libsqlite3, still takes the log away.
+    Grant's own `restore_from_file` no longer drops the app's locks. Still, do
+    not copy or open the file of a running app: a plain copy can hold half a
+    transaction, and with `journal_mode=delete` it lets another program write in the
+    middle of the app's transaction, as with C SQLite.
   - Closing a connection releases its lock also when the last copy of the log into
     the file fails. Before, every other program got "database is locked" until this
     one ended.

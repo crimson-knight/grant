@@ -668,10 +668,21 @@ module Grant::SQLiteEngine
             @list_of_unused_descriptors.each { |unused| LibC.close(unused) }
             @list_of_unused_descriptors.clear
             LibC.close(descriptor)
+            @list_of_files_to_close.each(&.close)
+            @list_of_files_to_close.clear
           else
             @list_of_unused_descriptors << descriptor
           end
         end
+      end
+
+      @list_of_files_to_close = [] of File
+
+      # Closes *file*, opened for reading alone, now or with the last
+      # connection of the process: closing it would drop the locks of the
+      # others.
+      def close_with_the_last(file : File) : Nil
+        synchronize { @levels.empty? ? file.close : @list_of_files_to_close << file }
       end
 
       # A descriptor a closed connection left, for a new one to the same file

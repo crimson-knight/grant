@@ -17,9 +17,12 @@ module Grant::SQLiteEngine
   # A file opened read-only. Nothing is ever written through it.
   class FileByteSource < ByteSource
     getter size : Int64
+    @shared_locks : ProcessLockTable::FileLocks
 
     def initialize(path : String | Path)
+      @shared_locks = ProcessLockTable.for(File.realpath(path))
       @file = File.open(path, "rb")
+      @file.close_on_finalize = false
       @file.read_buffering = false
       @size = @file.size.to_i64
     end
@@ -36,8 +39,15 @@ module Grant::SQLiteEngine
       total
     end
 
+    # POSIX drops every lock this process holds on a file with the first
+    # descriptor of it that closes, so this one waits for the connections
+    # that have the file open. Windows keeps the locks of each handle apart.
     def close : Nil
-      @file.close
+      {% if flag?(:win32) %}
+        @file.close
+      {% else %}
+        @shared_locks.close_with_the_last(@file) unless @file.closed?
+      {% end %}
     end
   end
 

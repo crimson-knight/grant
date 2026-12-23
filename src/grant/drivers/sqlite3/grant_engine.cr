@@ -166,7 +166,11 @@ module Grant::SQLite3
       end
 
       def restore_from_file(path : String) : Int32
-        source = SQLiteEngine::Database.open(path)
+        # A connection like any other, as in C, so that it takes the file's
+        # locks and leaves those this process already holds. A copy that
+        # cannot be written, or whose folder cannot, is only read.
+        can_be_written = File::Info.writable?(path) && File::Info.writable?(File.dirname(path))
+        source = SQLiteEngine::Database.open(path, read_write: can_be_written)
         begin
           restore_from(source.pager)
         ensure

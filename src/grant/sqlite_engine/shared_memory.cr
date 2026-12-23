@@ -61,6 +61,16 @@ module Grant::SQLiteEngine
     # Releases this connection's locks on slots *slot* to *slot* + *count* - 1.
     abstract def unlock(slot : Int32, count : Int32 = 1) : Nil
 
+    # Whether another connection, of this process or another, has the
+    # wal-index open too (unixIsSharingShmNode). A process that opens and
+    # closes the database file by itself, to copy it for example, drops its
+    # own POSIX locks on it unawares; its lock on this file remains, and
+    # says that the log is still in use. False where locks belong to each
+    # handle and so cannot go that way (Windows).
+    def shared_elsewhere? : Bool
+      false
+    end
+
     # Releases every lock and the file. With *delete*, the file is removed
     # when this was the last connection of the process to use it.
     abstract def close(delete : Bool) : Nil
@@ -274,6 +284,12 @@ module Grant::SQLiteEngine
           end
           @shared_mask &= ~mask
           @exclusive_mask &= ~mask
+        end
+      end
+
+      def shared_elsewhere? : Bool
+        @@nodes_mutex.synchronize do
+          @node.reference_count > 1 || MappedSharedMemory.lock_holder(@node.descriptor, DEAD_MAN_BYTE) != LibFileLock::F_UNLCK
         end
       end
 

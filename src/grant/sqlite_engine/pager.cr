@@ -558,7 +558,14 @@ module Grant::SQLiteEngine
       return unless file && log
       @wal_log = nil
       log.end_read
-      log.close(file, exclusive: file.lock(LockLevel::Exclusive))
+      log.close(file, exclusive: lock_alone(file, log))
+    end
+
+    # Takes EXCLUSIVE when no other connection has the database or its log
+    # open. Both are asked, as unixLock does: see
+    # `SharedMemory#shared_elsewhere?`.
+    private def lock_alone(file : DatabaseFile, log : WriteAheadLog) : Bool
+      !log.shared_elsewhere? && file.lock(LockLevel::Exclusive)
     end
 
     # --- Reading under a SHARED lock -----------------------------------
@@ -762,7 +769,7 @@ module Grant::SQLiteEngine
       file = writer_file
       was_reading = log.reading?
       log.end_read
-      unless file.lock(LockLevel::Exclusive)
+      unless lock_alone(file, log)
         begin_log_read(log) if was_reading
         raise Busy.new
       end
