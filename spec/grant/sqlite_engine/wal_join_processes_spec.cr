@@ -6,6 +6,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../support/crystal_compiler"
+require "../../support/sqlite_engine/file_check"
 
 # A program whose first look at a WAL database is refused because another
 # program is rebuilding the log's index, next to C SQLite. Its next statement
@@ -110,20 +111,21 @@ describe "A program that was refused while another rebuilt the log's index" do
 
   WalJoin::LIST_OF_ENGINES.each do |engine|
     it "keeps the row it saves next, with #{engine}" do
-      WalJoin.with_a_log(["CREATE TABLE t(id INTEGER PRIMARY KEY, a)"], "INSERT INTO t(a) VALUES ('in the log')") do |path|
+      WalJoin.with_a_log(["CREATE TABLE t(id INTEGER PRIMARY KEY, a)", "CREATE INDEX i ON t(a)"], "INSERT INTO t(a) VALUES ('in the log')") do |path|
         WalJoin.with_a_refused_program(engine, path) do |ask|
           ask.call("INSERT INTO t(a) VALUES ('saved after it')").should eq("101")
         end
-        WalJoin.run_with_c(path, ["SELECT a FROM t ORDER BY id"]).should eq(["in the log", "saved after it"])
+        SQLiteFileCheck.expect_sound(path, {"in the log", "saved after it"})
       end
     end
 
     it "reads the commits that are only in the log, with #{engine}" do
-      WalJoin.with_a_log(["CREATE TABLE t(id INTEGER PRIMARY KEY, a)", "INSERT INTO t(a) VALUES ('in the file')"], "INSERT INTO t(a) VALUES ('in the log')") do |path|
+      WalJoin.with_a_log(["CREATE TABLE t(id INTEGER PRIMARY KEY, a)", "CREATE INDEX i ON t(a)", "INSERT INTO t(a) VALUES ('in the file')"], "INSERT INTO t(a) VALUES ('in the log')") do |path|
         WalJoin.with_a_refused_program(engine, path) do |ask|
           ask.call("SELECT a FROM t ORDER BY id").should eq("101 in the file, in the log")
           ask.call("SELECT count(*) FROM t").should eq("101 2")
         end
+        SQLiteFileCheck.expect_sound(path, {"in the file", "in the log"})
       end
     end
 
@@ -133,7 +135,8 @@ describe "A program that was refused while another rebuilt the log's index" do
         WalJoin.with_a_refused_program(engine, path) do |ask|
           ask.call("INSERT INTO t VALUES (2, 'two', 0)").should eq("101")
         end
-        WalJoin.run_with_c(path, ["PRAGMA integrity_check", "SELECT a || b FROM t ORDER BY id"]).should eq(["ok", "one1", "two0"])
+        WalJoin.run_with_c(path, ["SELECT a || b FROM t ORDER BY id"]).should eq(["one1", "two0"])
+        SQLiteFileCheck.expect_sound(path, {"one", "two"})
       end
     end
 
@@ -143,7 +146,20 @@ describe "A program that was refused while another rebuilt the log's index" do
         WalJoin.with_a_refused_program(engine, path) do |ask|
           ask.call("WITH RECURSIVE n(i) AS (VALUES (2) UNION ALL SELECT i + 1 FROM n WHERE i < 61) INSERT INTO t SELECT i, hex(zeroblob(90)) || i, 0 FROM n").should eq("101")
         end
-        WalJoin.run_with_c(path, ["PRAGMA integrity_check", "SELECT count(*) FROM t"]).should eq(["ok", "61"])
+        SQLiteFileCheck.expect_sound(path, ["one"] + (2..61).map { |i| "#{"0" * 180}#{i}" })
+      end
+    end
+
+    # The database file says how many pages it has on its first page. A log
+    # whose commit adds no page does not hold that page, and a checkpoint
+    # cuts the file to the size the log knows.
+    it "leaves a file that opens when it adds pages and the log adds none, with #{engine}" do
+      in_the_file = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1, 'one', 0)"]
+      WalJoin.with_a_log(in_the_file, "UPDATE t SET b = 1") do |path|
+        WalJoin.with_a_refused_program(engine, path) do |ask|
+          ask.call("WITH RECURSIVE n(i) AS (VALUES (2) UNION ALL SELECT i + 1 FROM n WHERE i < 61) INSERT INTO t SELECT i, i, hex(zeroblob(90)) FROM n").should eq("101")
+        end
+        SQLiteFileCheck.expect_sound(path, ["one"] + (2..61).to_a)
       end
     end
   end

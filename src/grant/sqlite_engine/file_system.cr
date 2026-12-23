@@ -74,6 +74,14 @@ module Grant::SQLiteEngine
 
     abstract def open(path : String) : DatabaseFile
 
+    # The one name every connection gives the database *path*
+    # (sqlite3_vfs.xFullPathname): its journal, log and wal-index lie beside
+    # that name. A file system the engine provides knows each file by one
+    # name only.
+    def full_path(path : String) : String
+      path
+    end
+
     # Opens the rollback journal *path* for a commit to write, empty: created
     # when it does not exist, cut to nothing when it does.
     def create_journal(path : String) : DatabaseFile
@@ -103,6 +111,54 @@ module Grant::SQLiteEngine
       {% else %}
         PosixFile.new(path)
       {% end %}
+    end
+
+    # As many links as C follows (SQLITE_MAX_SYMLINK).
+    LINK_LIMIT = 200_u8
+
+    # unixFullPathname: the absolute path with every link followed, so that a
+    # program that opens the database through a link and one that opens the
+    # file itself use the same journal and log. Raises when an older version
+    # left either of them beside the link.
+    def full_path(path : String) : String
+      full = follow_links(path)
+      refuse_files_left_beside(path, full)
+      full
+    end
+
+    # A database not made yet has no real path; its folder has one, and its
+    # name may be a link to where the database will be.
+    private def follow_links(path : String) : String
+      LINK_LIMIT.times do
+        return File.realpath(path)
+      rescue File::NotFoundError
+        directory = File.dirname(path)
+        return path unless Dir.exists?(directory)
+        directory = File.realpath(directory)
+        path = File.join(directory, File.basename(path))
+        return path unless File.symlink?(path)
+        target = File.readlink(path)
+        path = target.starts_with?('/') ? target : File.join(directory, target)
+      end
+      raise File::Error.new("Too many links", file: path)
+    end
+
+    # Grant 0.32.3 and older kept the journal and the log beside the name the
+    # app gave, also when that is a link to the file. After a crash they can
+    # hold saved rows no other connection has seen, or the pages that undo
+    # half a transaction. Which of them is newer than the database cannot be
+    # told from the files, so a person decides.
+    private def refuse_files_left_beside(path : String, full : String) : Nil
+      return if path == full || !File.symlink?(path)
+      {WriteAheadLog.path_for(path), RollbackJournal.path_for(path)}.each do |left|
+        next unless (info = File.info?(left)) && info.size > 0
+        suffix = left[path.size..]
+        next if File.same?(left, "#{full}#{suffix}")
+        raise Error.new("unable to open database file: #{path} is a link to #{full}, and #{left} beside the link " \
+                        "may hold rows that an older version of Grant saved there. To keep them: stop every program that uses " \
+                        "the database; copy #{full} and #{left} into a new folder, named copy.db and copy.db#{suffix}; open copy.db " \
+                        "and bring the rows the database lacks over from it; then move #{left} away")
+      end
     end
 
     # C's unixOpen of a journal: one open(2) with C's flags, creating the

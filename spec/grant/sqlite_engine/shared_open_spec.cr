@@ -6,6 +6,8 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../support/sqlite_engine/file_check"
+require "../../support/sqlite_engine/sqlite3_shell"
 
 # Answers for the file at `not_seen_path` as it was before another connection
 # made it, which is what a connection knows that looked for it just before.
@@ -154,7 +156,7 @@ describe "Opening a file that another connection has just made" do
   it "keeps the commits in its -wal file" do
     SharedOpen.with_folder do |folder|
       path = File.join(folder, "shared.db")
-      SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)"]).should eq(["wal"])
+      SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)"]).should eq(["wal"])
       first = SharedOpen.connect(path)
       SharedOpen.answer(first, "INSERT INTO t VALUES ('saved first')").should be_empty
       File.not_seen_path = "#{path}-wal"
@@ -163,7 +165,7 @@ describe "Opening a file that another connection has just made" do
       SharedOpen.answer(second, "INSERT INTO t VALUES ('saved second')").should be_empty
       second.close
       first.close
-      SharedOpen.read_with_c(path, ["PRAGMA integrity_check", "SELECT a FROM t"]).should eq(["ok", "saved first", "saved second"])
+      SQLiteFileCheck.expect_sound(path, {"saved first", "saved second"})
     end
   end
 
@@ -172,6 +174,7 @@ describe "Opening a file that another connection has just made" do
       path = File.join(folder, "new.db")
       first = SharedOpen.connect(path)
       SharedOpen.answer(first, "CREATE TABLE t(a)").should be_empty
+      SharedOpen.answer(first, "CREATE INDEX i ON t(a)").should be_empty
       SharedOpen.answer(first, "INSERT INTO t VALUES ('saved first')").should be_empty
       File.not_seen_path = path
       second = SharedOpen.connect(path)
@@ -179,7 +182,7 @@ describe "Opening a file that another connection has just made" do
       SharedOpen.answer(second, "SELECT a FROM t").should eq(["saved first"])
       second.close
       first.close
-      SharedOpen.read_with_c(path, ["PRAGMA integrity_check", "SELECT a FROM t"]).should eq(["ok", "saved first"])
+      SQLiteFileCheck.expect_sound(path, {"saved first"})
     end
   end
 end
@@ -189,7 +192,7 @@ describe Grant::SQLiteEngine::WriteAheadLog do
     it "tells the next read of a change that a refused one had already seen" do
       SharedOpen.with_folder do |folder|
         path = File.join(folder, "shared.db")
-        SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"]).should eq(["wal"])
+        SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"]).should eq(["wal"])
         file_system = SharedOpen::InterruptedFileSystem.new
         reader = SharedOpen.connect(path, file_system)
         writer = SharedOpen.connect(path)
@@ -203,6 +206,49 @@ describe Grant::SQLiteEngine::WriteAheadLog do
         SharedOpen.answer(reader, "SELECT a FROM t").should eq(["1", "2", "3"])
         writer.close
         reader.close
+        SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Pager do
+  describe "#begin_write" do
+    it "refuses to write around a log that appears beside the database, before it writes anything" do
+      SharedOpen.with_folder do |folder|
+        path = File.join(folder, "shared.db")
+        SharedOpen.read_with_c(path, ["CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"])
+        connection = SharedOpen.connect(path)
+        SharedOpen.answer(connection, "BEGIN").should be_empty
+        SharedOpen.answer(connection, "SELECT a FROM t").should eq(["1"])
+        before = File.read(path)
+        File.write("#{path}-wal", "a log")
+        SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").first.should start_with("1 refused to write around the write-ahead log")
+        File.read(path).should eq(before)
+        File.exists?("#{path}-journal").should be_false
+        File.delete("#{path}-wal")
+        SharedOpen.answer(connection, "ROLLBACK").should be_empty
+        SharedOpen.answer(connection, "INSERT INTO t VALUES (3)").should be_empty
+        connection.close
+        SQLiteFileCheck.expect_sound(path, {1, 3})
+      end
+    end
+  end
+
+  describe "#close" do
+    it "lets go of the database when the closing checkpoint raises" do
+      SharedOpen.with_folder do |folder|
+        path = File.join(folder, "shared.db")
+        SharedOpen.read_with_c(path, ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES (1)"]).should eq(["wal"])
+        connection = SharedOpen.connect(path)
+        SharedOpen.answer(connection, "INSERT INTO t VALUES (2)").should be_empty
+        File.open("#{path}-wal", "r+b", &.truncate(100))
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "is truncated") { connection.close }
+        # Leaving WAL mode needs the lock no other connection may share.
+        shell = SQLiteEngineShell.new(path)
+        shell.run("PRAGMA journal_mode = DELETE;").should eq(["delete"])
+        shell.close
+        SQLiteFileCheck.expect_sound(path, {1})
       end
     end
   end

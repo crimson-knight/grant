@@ -242,6 +242,7 @@ module Grant::SQLiteEngine
                              wal_autocheckpoint : Int32 = DEFAULT_WAL_AUTOCHECKPOINT) : Pager
       valid_size = page_size >= Limits::MIN_PAGE_SIZE && page_size <= Limits::MAX_PAGE_SIZE && (page_size & (page_size - 1)) == 0
       raise ArgumentError.new("page_size #{page_size} is not a power of two from 512 to 65536") unless valid_size
+      path = file_system.full_path(path)
       file = file_system.open(path)
       begin
         unless file.lock(LockLevel::Shared)
