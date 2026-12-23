@@ -52,6 +52,23 @@
     once for each foreign key. A million of them, inserted 1,000 at a time, took
     about 60 MB, and about 200 MB as one statement or after a SAVEPOINT. Load
     parents before their children to use none.
+- #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
+  column alone when its input does not convert. Before, the column could take the
+  value of the column before it. The error on the record is the same.
+- #309, #313, #328, #329: `RangeResolver` and `TimeRangeResolver` refuse an empty
+  list of ranges, and `RangeResolver` also a range that starts after it ends or
+  mixes text with integers. A key goes only to ranges of its own type; before,
+  a text key could go to some shard of integer ranges.
+  - **What can change for your app:** such ranges raise `ArgumentError` at
+    startup, and such a key raises `ShardNotFoundError`.
+- #325, #326, #331, #332: Query limits are checked before any SQL runs:
+  `batch_size` on a `none` relation, the names in `cursor:`, and an
+  `in_clause_limit` below 1 for `where_tuples`. `second`, `third` and the other
+  ordinal finders return nil past the largest offset instead of failing.
+- #330: Integer text too large for its column is reported as `:out_of_range`, also
+  past `Int64`. Before, it was `:not_an_integer` or `:not_a_number`.
+- #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
+  file and label.
 
 ## 0.32.2 (2026-12-22)
 
