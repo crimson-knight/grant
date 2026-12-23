@@ -465,9 +465,9 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
         Fixture.run(second, "CREATE TABLE gone (a)")
         Fixture.error_of(first, delete).should be_nil
         Fixture.run(second, "CREATE INDEX gone_a ON gone(a)")
-        Fixture.run(second, "INSERT INTO gone VALUES (1)")
+        Fixture.run(second, "INSERT INTO gone VALUES (2)")
         list_of_sessions.each(&.database.close)
-        SQLiteFileCheck.expect_sound(path, {1}, "gone")
+        SQLiteFileCheck.expect_sound(path, {1, 2}, "gone")
       ensure
         FileUtils.rm_rf(directory)
       end
