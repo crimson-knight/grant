@@ -278,9 +278,6 @@
     "spec/grant/tasks/seeds_spec.cr": {
       "library/collared-spec": 4
     },
-    "spec/grant/test_fixtures_spec.cr": {
-      "library/collared-spec": 4
-    },
     "spec/grant/transaction_spec.cr": {
       "library/collared-spec": 2
     },
@@ -460,7 +457,7 @@
       "library/public-return-type": 1
     },
     "src/grant/columns.cr": {
-      "library/public-method-has-spec": 9,
+      "library/public-method-has-spec": 8,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
@@ -836,7 +833,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/query/tuple_conditions.cr": {
-      "library/public-method-has-spec": 16,
+      "library/public-method-has-spec": 15,
       "library/public-return-type": 5,
       "library/unchecked-cast": 4
     },
@@ -1036,13 +1033,13 @@
       "library/public-return-type": 8
     },
     "src/grant/sharding.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/public-return-type": 6,
       "library/swallowed-rescue": 2,
       "library/typed-raise": 2
     },
     "src/grant/sharding/geo_resolver.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/public-return-type": 2,
       "library/typed-raise": 1,
       "library/unsynchronized-class-variable": 1
@@ -1058,17 +1055,14 @@
       "library/unchecked-cast": 4
     },
     "src/grant/sharding/range_resolver.cr": {
-      "library/public-method-has-spec": 6,
-      "library/unchecked-cast": 24
+      "library/public-method-has-spec": 5,
+      "library/unchecked-cast": 20
     },
     "src/grant/sharding/resolvers/hash_resolver.cr": {
-      "library/public-method-has-spec": 2
-    },
-    "src/grant/sharding/resolvers/lookup_resolver.cr": {
       "library/public-method-has-spec": 1
     },
     "src/grant/sharding/resolvers/time_range_resolver.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sharding/scatter_gather.cr": {
       "library/public-method-has-spec": 4,
