@@ -201,6 +201,12 @@ module Grant::SQLiteEngine
       @read_lock_index >= 0
     end
 
+    # Whether another connection uses this log, whatever the locks on the
+    # database file say (`SharedMemory#shared_elsewhere?`).
+    def shared_elsewhere? : Bool
+      @index.shared_elsewhere?
+    end
+
     # The number of frames in the WAL as of this connection's snapshot.
     def frame_count : UInt32
       @header.max_frame
@@ -217,7 +223,8 @@ module Grant::SQLiteEngine
     # recovery when it is missing or damaged) and takes a read mark.
     # Returns true when the snapshot differs from the previous one, so
     # cached pages are stale. Raises `Busy` while another connection runs
-    # recovery.
+    # recovery. Whatever it raises, no read mark stays: the header may be a
+    # newer one by then, so the caller's pages are not of this snapshot.
     def begin_read : Bool
       raise Error.new("a WAL read is already open") if reading?
       @changed = false
@@ -225,7 +232,12 @@ module Grant::SQLiteEngine
       until try_begin_read(use_wal: false, attempt: attempt)
         attempt += 1
       end
-      update_frame_map if @read_lock_index > 0
+      begin
+        update_frame_map if @read_lock_index > 0
+      rescue error
+        end_read
+        raise error
+      end
       @changed
     end
 
@@ -772,6 +784,13 @@ module Grant::SQLiteEngine
         backfilled = backfilled_frames
         if backfilled < safe_frame && lock_waiting(WalIndexLayout.read_lock(0), 1, handler)
           begin
+            # With this lock held no writer can start the log over. One that did
+            # since the header was read had every frame of the old log in the
+            # database already, so nothing is left to copy, and the frames
+            # counted here are not those of the new log. C has this check from
+            # 3.51.3 on (https://sqlite.org/wal.html#walresetbug); the version
+            # the engine follows elsewhere, 3.51.0, lacks it.
+            return mode.passive? if live_header.salt_bytes != @header.salt_bytes
             @index.write_u32(BACKFILL_ATTEMPTED, safe_frame)
             @log.sync(@checkpoint_sync_mode) unless @synchronous.off?
             needed = max_page.to_i64 * page_size
@@ -833,13 +852,18 @@ module Grant::SQLiteEngine
       end_write
       end_read
       delete = false
-      if exclusive
-        result = checkpoint(CheckpointMode::Passive, database, nil)
-        delete = !result.busy && backfilled_frames_after_close_check
+      begin
+        if exclusive
+          result = checkpoint(CheckpointMode::Passive, database, nil)
+          delete = !result.busy && backfilled_frames_after_close_check
+        end
+      ensure
+        # Also when the checkpoint raised: it changed nothing a later open
+        # cannot repeat, and both files stay.
+        @index.close(delete)
+        @log.close
+        @file_system.delete(@log_path) if delete
       end
-      @index.close(delete)
-      @log.close
-      @file_system.delete(@log_path) if delete
     end
 
     # A passive checkpoint run alone copies every frame; the files go only

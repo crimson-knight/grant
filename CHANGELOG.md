@@ -2,17 +2,130 @@
 
 ## Unreleased
 
+## 0.32.4 (2026-12-23)
+
+This release repairs a fault that can damage a SQLite file and lose saved rows when two programs share it
+through Grant's own SQLite engine (#571). It also fixes faults in foreign keys on that engine, which could
+store a row without its parent, or change references when a table is dropped, without an error. Apps on
+PostgreSQL or MySQL, and SQLite files that only programs with the C SQLite library use, are not affected,
+apart from the WAL-reset bug below, which C SQLite has itself: update libsqlite3 to 3.51.3 or later for
+that one.
+0.32.3 was never published.
+In this text, "C" is the original SQLite library, which is written
+in C. The release notes on GitHub list what to check before the upgrade, and the known bugs with a way
+around each.
+
+Minimum Crystal: 1.19.0
+
+- #571: **Saved rows could be lost and the database file damaged** when two or
+  more connections or programs used one SQLite file through Grant's own engine.
+  Several processes of one app count as several programs (Amber starts them when
+  `server.process_count` is above 1). So do several threads of one program, built
+  with `-Dpreview_mt` or, from Crystal 1.21 on, using a parallel
+  `Fiber::ExecutionContext`. By the code, 0.27.0 through 0.32.2 have the fault. This release ends the causes
+  found below. **Stop every program that uses the file, move them all to this
+  release, and only then start them again:** an older version beside it can still
+  damage the file. Check each database file with the `PRAGMA integrity_check` of
+  the `sqlite3` program. Rows lost before do not come back, and `ok` does not
+  prove that every row is there, so compare with what your app knows as well.
+  - In WAL mode, a connection that opened while another one was closing and one was
+    rebuilding the log's index could go on without the log. Its rows went into the
+    database file behind the log's back, the log then hid them, and the next
+    checkpoint copied over them. Rows went missing, an index no longer matched its
+    table, or the file could no longer be opened at all. Such a connection could also
+    miss rows that others had saved. Now a connection asks at every read whether the
+    database has a log and stays with it, as C SQLite does, and a write that would go
+    around a log is refused before it changes anything.
+  - Opening a file that another connection had created a moment before could empty
+    it: the database, its `-wal` file or a journal. The engine now opens a file in one
+    step that creates it or leaves its content alone.
+  - After a read that was refused with "database is locked", or a write that could not
+    map the log's index, a connection could go on with old rows and write over a row
+    another one had saved. It now reads the database again.
+  - In WAL mode, when a write in a transaction found that another connection had saved
+    and then could not read the first page again, the connection took the database for
+    empty: `CREATE TABLE` and COMMIT in that transaction replaced the whole database.
+    It now reads the page again, and makes a first page only in a file that is empty.
+  - In WAL mode, a write whose rows were saved answered with an error when the automatic
+    checkpoint after it failed, for example on a full disk, so an app that tried again
+    saved them twice. It now answers that they are saved.
+  - These entries name the storage errors they repair, and no others. On a disk that is
+    full or failing, other faults may be left: keep a backup on another disk.
+  - In WAL mode, when one connection checkpointed at the moment another started the log
+    over, later checkpoints could leave out part of the new log, and rows were lost. It
+    takes a very rare moment. C SQLite has the same fault through 3.51.2
+    ([the WAL-reset bug](https://sqlite.org/wal.html#walresetbug)). Grant now has the
+    check C got in 3.51.3. A program with an older libsqlite3 on the same file can still
+    cause it.
+  - In WAL mode, a program built with several threads could crash with "Invalid memory
+    access", or read a wrong value from the log's index, once the log grew long (about
+    12,000 pages): one connection read the list of the index's mapped parts while
+    another one, on another thread, made that list longer.
+    Each connection now keeps a list of its own.
+  - On macOS and Linux, a database opened through a symbolic link to the file kept
+    its `-wal` and `-journal` files beside the link, so a program that opened the
+    file itself did not see them, and rows were lost. Both now lie beside the file,
+    as with C SQLite. On Windows neither Grant nor C SQLite follows the link: open
+    the database by the same path in every program there.
+    **If an older version left such a file beside a link,** Grant refuses to open the
+    database, names both files and says how to bring the rows over. A program that is
+    started with the path of the file itself cannot see that leftover: look for
+    `-wal` and `-journal` files beside your links before you update.
+  - An app that opened the database file by itself while it also had it open through
+    Grant, for example to copy it for a backup, lost its locks on the file without
+    notice (a rule of POSIX, so on macOS and Linux). A second Grant program that closed
+    then deleted the log under the app, and rows were lost. In this and later versions a
+    closing connection also asks for the lock on the `-shm` file, as C SQLite does since
+    3.51.0, and leaves the log to the app. An older version of Grant beside it, or a
+    program with an older libsqlite3, still takes the log away.
+    Grant's own `restore_from_file` no longer drops the app's locks. Still, do
+    not copy or open the file of a running app: a plain copy can hold half a
+    transaction, and with `journal_mode=delete` it lets another program write in the
+    middle of the app's transaction, as with C SQLite.
+    A file with two names (a hard link) stays unsafe in every journal mode, as in
+    0.32.2: use one path for it in every program.
+  - Closing a connection releases its lock also when the last copy of the log into
+    the file fails. Before, every other program got "database is locked" until this
+    one ended.
+  - A connection that is refused because `journal_mode=delete` in its URL meets a file
+    that another connection has open, because the disk is full, or because the folder
+    takes no new file, now lets go of the file. It kept its lock, so an
+    app could shut itself out until it was restarted. The error also says why:
+    `Could not connect to ...: database is locked`.
+  - **What can change for your app after a file error:** a statement on Grant's engine
+    that meets a full disk, a failed read or write, a file that takes no writes or one
+    that cannot be opened now fails with the code and message C SQLite gives
+    (`database or disk is full`, `disk I/O error`, `attempt to write a readonly
+    database`, `unable to open database file`).
+    Code that uses `DB` directly gets a `Grant::SQLite3::Exception`, where it got an
+    `IO::Error` or a `File::Error`. Through a model or the adapter, an app got the same
+    two inside a transaction, and `Grant::ConnectionFailed` outside one. It now gets
+    `Grant::StatementInvalid` for the first two, `Grant::Transaction::ReadOnlyError`
+    for the third and `Grant::NoDatabaseError` for the fourth, and a plain read is not
+    tried a second time. If your app rescues the old class, change its rescue.
+    One error differs from C: when the log's index cannot be mapped or extended, the
+    code is 1, where C gives 10.
+  - A program that keeps one connection open while others open and close no longer
+    collects open files until it gets "Too many open files".
+  - #361: Closing a connection also closes the files it had attached with `ATTACH`,
+    and an `ATTACH` that is refused closes its file at once.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
-  again before it deletes it, as C SQLite does. Previously a table rebuilt by
-  hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
-  could commit with its references set to NULL, or with a row without its parent
-  that was open before the rebuild; C refuses both. And `DROP TABLE` could fail
-  with a false `database disk image is malformed` when the key has
-  `ON DELETE CASCADE`; the file was sound.
+  again before it deletes it, as C SQLite does. Previously, when such a table was
+  rebuilt by hand in a transaction with `foreign_keys` ON (new table, copy,
+  `DROP`, rename), a reference that the `DROP` had set to NULL could hide another
+  row that still waited for its parent, and COMMIT succeeded. Now COMMIT is
+  refused while a row waits, as in C. The `DROP` itself still sets references to
+  NULL or deletes rows, copied ones too, and COMMIT succeeds when no row waits:
+  turn the keys off before `BEGIN`. And `DROP TABLE` could fail with a false
+  `database disk image is malformed` when the key has `ON DELETE CASCADE`; the
+  file was sound. Now it runs, and with the keys on it deletes the copied rows of
+  such a rebuild too, as in C.
 - #353, #465, #355: `DROP TABLE` with `foreign_keys` ON now fires the triggers of
   the rows its foreign key actions delete or update in other tables, as C SQLite
   does. It fired none. So a child table's trigger that raises, or that names a
-  missing table, can now refuse the `DROP`, and then nothing is dropped. The
+  missing table, can now refuse the `DROP`, and then nothing is dropped. (If no
+  child row refers to the table, a trigger that names a missing table still does
+  not refuse it, where C does: #465 stays open for that.) The
   triggers of the dropped table itself still do not fire for the rows `DROP TABLE`
   deletes. A `Grant::Schema` migration runs with the keys off, so nothing changes
   there. The keys can be on in a migration with `disable_ddl_transaction!`, or in
@@ -23,14 +136,17 @@
   does, and each repaired row hid a new one. Now it remembers the rows
   themselves and looks up their parents when the statement or the transaction
   ends. The same goes for a DELETE that fails halfway through its `ON DELETE
-  CASCADE` inside a transaction (#490, still open): after the error it still
-  keeps what it had done, as in C, but COMMIT is now refused while that leaves a
-  row without its parent.
+  CASCADE` with a runtime error in a trigger, inside a transaction (#490, still
+  open): it can keep what it had done, as in C, but COMMIT is now refused while
+  that leaves a row without its parent. Roll back after such an error.
   - **What can change for your app:** a COMMIT that only repaired old rows now
     succeeds, where 0.32.2 refused it. A DELETE or UPDATE of a parent finds its
-    children by the same rule as an INSERT finds the parent. With a foreign key
-    whose column has another type or collation than the parent's key, it can
-    therefore act on other children than C does. An `ON UPDATE` action compares
+    children by the same rule as an INSERT finds the parent. If the two columns
+    have different types, it can therefore act on other children than C does. So
+    it can for a child written as `REFERENCES p`, without a column, if the index
+    of p's primary key has another collation than its column, as in
+    `CREATE TABLE p(a TEXT, PRIMARY KEY(a COLLATE NOCASE))`. If only that index
+    ignores case, a row can now name its own key in another case. An `ON UPDATE` action compares
     the old and the new key by the collation of the key's index as well. If only
     the parent's column ignores case, changing the case of a key now runs the
     action, where C stores a row without its parent.
@@ -41,17 +157,37 @@
     same through `INSERT OR REPLACE`, or through an `UPDATE OR REPLACE` of
     another row that takes its place; and to give it another missing reference.
     An UPDATE that writes back the same missing reference is accepted now, where
-    0.32.2 refused it. `PRAGMA foreign_key_check` lists these rows.
+    0.32.2 refused it. `PRAGMA foreign_key_check` lists these rows of the main
+    file.
   - **If you rebuild a table by hand in a transaction with `foreign_keys` on** (new
     table, copy, `DROP`, rename) while its child rows wait for COMMIT, COMMIT can
     now be refused where 0.32.2 accepted it: the RENAME by itself gives the
-    waiting rows no parent. Run `PRAGMA foreign_keys = OFF` before `BEGIN` and
-    turn it on again after COMMIT, as Grant's own rebuilds do.
+    waiting rows no parent. Turn the keys off before `BEGIN`; the release
+    notes describe a safe way.
   - **Memory:** rows that wait for their parent until COMMIT (`DEFERRABLE
     INITIALLY DEFERRED`, or `PRAGMA defer_foreign_keys = ON`) now take memory,
-    once for each foreign key. A million of them, inserted 1,000 at a time, took
-    about 60 MB, and about 200 MB as one statement or after a SAVEPOINT. Load
-    parents before their children to use none.
+    once for each foreign key. In our Linux test, a million of them took about
+    60 MB more, inserted 1,000 at a time, and about 200 MB more as one statement or
+    after a SAVEPOINT. Long keys take more. Load parents before their children to
+    avoid it.
+  - **While checks are put off** (keys that are `INITIALLY DEFERRED`, or `PRAGMA
+    defer_foreign_keys = ON`), for keys with the default `NO ACTION`:
+    - You can drop a parent table and then its child table in one transaction.
+      0.32.2 failed with `no such table`.
+    - After a rebuild by hand, COMMIT succeeds once no row waits any more: each one
+      was deleted, or its reference was set to NULL or to a parent that exists. C
+      and 0.32.2 refuse that.
+    - After `PRAGMA defer_foreign_keys = OFF`, COMMIT is refused only for a row that
+      this transaction left without its parent, also one that was there before.
+      A row that had no parent before the transaction, and that it left as it
+      was, no longer counts; in 0.32.2 it could.
+    - The RELEASE of the SAVEPOINT that began a transaction makes the same check as
+      COMMIT.
+  - **Counts:** if a new row waits for its parent and an old row without one was
+    deleted in the same transaction, `DROP TABLE` of a table with a deferred key,
+    to which no table refers, now counts its rows. In the example of #382, section
+    9.10, `changes()` is 2 and `total_changes()` is 7. In 0.32.2 and C they are 0
+    and 5.
 
 ## 0.32.2 (2026-12-22)
 
@@ -74,12 +210,12 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 3. Check the copy with the `sqlite3` program. Here the folder is `check`:
 
    ```sh
-   sqlite3 check/app.db "PRAGMA integrity_check(1000000); PRAGMA foreign_key_check;"
+   ls -l check/app.db && sqlite3 check/app.db "PRAGMA integrity_check(1000000); PRAGMA foreign_key_check;"
    ```
 
    Keep the number: without it the check stops after 100 lines and can leave out the one that matters.
-   Use that program, because Grant's own `PRAGMA integrity_check` misses some of this damage until
-   the next release (#384). A clean check does not prove that no row was lost.
+   Use that program, because Grant's own `PRAGMA integrity_check` misses some of this damage
+   (#384, still open). A clean check does not prove that no row was lost.
 4. If the check printed anything but `ok`, use the tested repair steps in
    [Check and repair a SQLite file](docs/migration/check-and-repair-sqlite-files.md). The
    [release notes](https://github.com/crimson-knight/grant/releases/tag/v0.32.2) have them too. Do that
@@ -106,7 +242,7 @@ by amber_cli 2.0.19 to 2.0.28 do, in `config/database.cr`. Apps on the C SQLite 
 **An exception to step 3:** for an index made by `add_index :users, "email COLLATE NOCASE"`, the
 `sqlite3` program reports errors such as `row 1 missing from index idx_email`. Your rows are not
 damaged. Do not run the `sqlite3` program's `REINDEX` on such a file while Grant uses it: a DELETE
-in Grant can then fail with "database disk image is malformed". The next release settles this
+in Grant can then fail with "database disk image is malformed". This is still open
 (#455).
 
 ### Lost or duplicated rows
@@ -188,56 +324,78 @@ These can change what a working app does:
   The check in step 3 lists the rows that are already in your file. Give both columns the same type.
   That also avoids `ON DELETE` and `ON UPDATE` actions between such columns, which can still differ from
   C (#413).
+- Under `ON DELETE RESTRICT`, a REPLACE that removes a parent row together with the row that refers to it
+  can now be refused, as in C; 0.32.1 accepted it in some cases. With the default, `NO ACTION`, it is still
+  accepted.
+- Under `ON DELETE RESTRICT`, an INSERT with an upsert clause that conflicts with one key declared
+  `ON CONFLICT REPLACE` and another declared `ON CONFLICT IGNORE` can now be refused, as in C, where 0.32.1
+  skipped the row. With `PRAGMA recursive_triggers = ON`, the same goes for a REPLACE when a `BEFORE DELETE`
+  trigger with `RAISE(IGNORE)` keeps another row that it would remove.
 
 ### Known bugs, with a way around each
 
 They are in this release and planned for a later one.
+
+**The safe way to change a table or an index.** Use it to rebuild or rename anything, to drop a column and to repair an index,
+by hand or with a migration tool, in the main file or in one that your app attaches.
+
+1. Stop every program that uses the file, and copy it as in step 1 of "What to do".
+2. Open the copy by itself, not attached, on a new connection without TEMP tables; point a migration tool's
+   database URL at it. The SQL in the entries below looks only at the main file.
+3. Turn the foreign keys off with `PRAGMA foreign_keys = OFF` before `BEGIN`; after it, the PRAGMA does nothing. A
+   `Grant::Schema` migration and the SQL files it runs do this for you, except without a transaction
+   (`disable_ddl_transaction!`, `-- +micrate NoTransaction`). For `bin/micrate`, leave `foreign_keys` out of its
+   `DATABASE_URL` (#501).
+4. Make the change, and create again each index and trigger that it removed.
+5. Close the connection and open the copy by itself again. Compare the rows of every table and `SELECT name, sql FROM
+   sqlite_schema` with the original. Run `PRAGMA foreign_key_check`: each line is a row without its parent. It gives no
+   error, so a migration does not stop for it.
+
+**If a step fails, or you find a line or a difference that you did not intend, throw the copy away. The original is
+unchanged.** Otherwise put the copy in place as in step 6 there.
 
 - **Nested JSON from a subquery is stored as quoted text (#447).** Where the value is always JSON,
   wrap it in `json(...)`:
   `json_set(doc, '$.tags', json((SELECT json_group_array(name) FROM tags)))`.
 - **`rename_column` can break a view or change what it reads (#448).** It also renames another table's
   column of the same name, or the table itself: `SELECT status FROM status` becomes
-  `SELECT state FROM state`. After the rename, drop and recreate each view that names the table whose
-  column you renamed.
-- **`rename_column` also renames text in single quotes that equals the old column name, without an
-  error (#450).** In a table with a column `email` and `CHECK(channel IN ('email', 'sms'))`,
-  `rename_column(:t, :email, :mail)` turns the CHECK into `channel IN ("mail", 'sms')`, which refuses
-  `'email'`. The same happens in defaults in parentheses, generated columns, views, and partial and
-  expression indexes. With the name in a default in parentheses, inserts into the table fail after the
-  rename. This is in 0.27.0 through this release. Before a rename, look for the column's name in single
-  quotes, here `email`:
+  `SELECT state FROM state`. Rename in the safe way. Drop each view that has changed, and create it and its triggers again
+  from their old SQL, with only the intended names changed.
+- **`rename_column` can change more than the column, without an error (#450, #474, #519).** In CHECKs, defaults in
+  parentheses, generated columns, views, and partial and expression indexes, it also changes:
+
+  - text in single quotes that equals the old name: with `CHECK(channel IN ('email', 'sms'))`,
+    `rename_column(:t, :email, :mail)` makes it `channel IN ("mail", 'sms')`, which compares with the column `mail`;
+  - a table's name, an operator or a type that equals the old name, such as `status.b` in a table `status` with a
+    column `status`;
+  - text in double quotes that equals the **new** name: `WHERE kind <> "mail"` then means the new column, and a UNIQUE
+    index covers other rows. This one is on both SQLite adapters, the others on Grant's own engine.
+
+  After that, writes to the table can fail, or C cannot open the file. Before a
+  rename, look for both names, here `email` and `mail`:
 
   ```sql
-  SELECT name, sql FROM sqlite_schema WHERE sql LIKE '%''email''%';
+  SELECT name, sql FROM sqlite_schema WHERE sql LIKE '%email%' OR sql LIKE '%"mail"%';
   ```
 
-  If the SQL of the table, or of a view or an index that uses it, shows the name that way, postpone
-  the rename until the next release.
+  If the SQL shows one of them in such a place, postpone the rename until this is fixed.
 - **Dropping a column that another column's CHECK uses**
-  ([#473](https://github.com/crimson-knight/grant/issues/473)). This is in 0.32.1 and this release. With
+  ([#473](https://github.com/crimson-knight/grant/issues/473)). This is in 0.32.1 through this release. With
   `b INT CHECK(b > a)`, Grant's own SQLite engine lets you drop `a`: with
   `ALTER TABLE t DROP COLUMN a`, or with `remove_column` while the table is empty. After that, INSERTs
   into the table and UPDATEs of its rows fail with `no such column: a`, and the `sqlite3` program cannot
-  open the file. The other rows and tables are still there. To get the table working again, add the
-  column back in Grant with `add_column :t, :a, :integer`. The values that were in `a` are gone unless
-  you have a backup. Before you drop a column, look for its name in the CHECKs of the table's other
-  columns.
+  open the file. Before you drop a column, look for its name in the CHECKs of the table's other columns, and postpone
+  the drop if it is there. If it is dropped already, add it back in Grant with `add_column :t, :a, :integer`; its old
+  values are only in a backup.
 - **`remove_column` on SQLite also drops a CHECK or an index that holds the column's name only as text**
   ([#475](https://github.com/crimson-knight/grant/issues/475)). This is on both SQLite adapters, and
   there is no error. In a table with `CONSTRAINT ck CHECK(channel IN ('email', 'sms'))`,
   `remove_column :t, :email` drops that CHECK, and the table then accepts any `channel`. An index such
-  as `ON t(channel) WHERE channel <> 'email'` goes too. A CHECK written on a column itself stays. To
-  notice it, run this before and after the migration, and compare:
-
-  ```sql
-  SELECT name, sql FROM sqlite_schema WHERE tbl_name = 't';
-  ```
-
-  To put the rules back, first find the rows that were stored without the CHECK, and correct them:
-  `SELECT * FROM t WHERE NOT (channel IN ('email', 'sms'));`. Then add the CHECK in a migration with
-  `add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"`, and run the index's old SQL
-  again with `execute`.
+  as `ON t(channel) WHERE channel <> 'email'` goes too. A CHECK written on a column itself stays. The comparison in the
+  safe way shows what is gone. To put the CHECK back, correct the rows that it refuses,
+  `SELECT * FROM t WHERE NOT (channel IN ('email', 'sms'))`, and run
+  `add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"`. That rebuilds the table, so create its triggers
+  again after it. Run the index's old SQL again.
 - **`rename_table` leaves the old name in a constraint, partial index or trigger that names its table
   (#430).** C SQLite then cannot open the file. After `check_constraint("orders.a < orders.b")` or
   `where: "orders.b > 0"`, inserts into the renamed table fail as well. A trigger made with `execute`
@@ -245,11 +403,16 @@ They are in this release and planned for a later one.
   `b > 0`, `ON orders`.
 - **An UPDATE that reads rows it has just changed can store other values than C (#379).** This is a SET
   list with a subquery over the same table, or an `UPDATE OR REPLACE` that moves keys. Run one
-  UPDATE per row, in key order.
+  UPDATE per row, in key order, in one transaction.
 - **An index on `"email COLLATE NOCASE"` sorts by case (#455).** For a new index, run your own SQL
   with `execute`: `CREATE UNIQUE INDEX idx_email ON users("email" COLLATE NOCASE)`. Leave an
-  existing index as it is. A schema dump and `rename_index` drop the COLLATE of the new one without
-  an error (#457), so run your SQL again after either.
+  existing index as it is.
+- **A rename or a schema dump can change an index, without an error (#457, #476, #477).** `rename_index` makes the index again
+  without its COLLATE and DESC, and can lose it if a column's name needs quotes. `rename_table` and `rename_column` do the
+  same to an index that has Grant's default name. A schema dump leaves out the COLLATE of indexes and columns. A UNIQUE
+  index can then accept `Bob@x` beside `BOB@x`. Rename in the safe way. If an index is missing or has changed, run
+  `DROP INDEX IF EXISTS` for it and then its old SQL, with only the intended names changed. In place of a schema dump, use
+  the SQL structure file (`Grant::Schema.format = :sql`).
 - **If another program made your database with UTF-16 text, open it with Grant only through the adapter
   on the C library** (`require "grant/adapter/sqlite"`), or after moving the data into a UTF-8 file
   ([#469](https://github.com/crimson-knight/grant/issues/469)). On Grant's own engine, in 0.32.1 and
@@ -259,7 +422,7 @@ They are in this release and planned for a later one.
   own PRAGMA always answers UTF-8:
 
   ```sh
-  sqlite3 check/app.db "PRAGMA encoding;"
+  ls -l check/app.db && sqlite3 check/app.db "PRAGMA encoding;"
   ```
 
   `UTF-16le` and `UTF-16be` are the affected ones. If you move the data, compare every row: the
@@ -277,24 +440,26 @@ They are in this release and planned for a later one.
   deletes those rows, without an error. The copied rows are included if the table refers to itself. C
   SQLite does the same, but refuses the COMMIT in some of these cases where Grant accepts it (#497).
   0.32.2 refuses the COMMIT of some rebuilds that 0.32.1 accepted, as C does: in some of them 0.32.1 had
-  set references to NULL, in others the rows were right. Run `PRAGMA foreign_keys = OFF` before `BEGIN`,
-  because inside a transaction it does nothing, and turn it on again after `COMMIT`. The DROP also
-  removes the table's indexes and triggers, so create them again. When Grant rebuilds a table itself, as
-  for `change_column` or `remove_column`, it turns the keys off for you. A Grant migration also does it
-  for your SQL and for `drop_table`, unless it runs without a transaction (`disable_ddl_transaction!` or
-  `-- +micrate NoTransaction`): there, write the two PRAGMA lines yourself.
+  set references to NULL, in others the rows were right. The DROP also
+  removes the table's indexes and triggers. Rebuild in the safe way.
 - **On SQLite, `change_column`, `remove_column`, `change_column_default`, `add_foreign_key` and other
-  changes for which Grant rebuilds the table leave the table's triggers out, without an error (#500).**
-  0.32.1 does the same, on both SQLite engines. If the table has triggers, list them before the change
-  with `SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'posts'`, and create them
-  again after it, for example with `execute` in the same migration.
+  changes for which Grant rebuilds the table lose the table's triggers, without an error (#500).**
+  0.32.1 does the same, on both SQLite engines. Save their SQL first, with `SELECT sql FROM sqlite_schema WHERE type =
+  'trigger' AND tbl_name = 'posts' COLLATE NOCASE`. Make the change in the safe way, and create them again there. Beside a
+  TEMP table of the same name, a new trigger is gone after the connection closes (#466).
 - **An attached database file (`ATTACH`) that another connection changes can give old rows (#498) or
   take a wrong write (#489), without an error.** 0.32.1 does the same. After another connection has
   written to the file, a SELECT on it can return the old rows. After another connection has changed the
   file's tables or indexes, a statement you have run before can write to another table, delete its rows,
   or damage an index. The main database file is not affected. So open such a file in a connection of its
   own instead of attaching it. If you must attach it, put every read and write of it in a transaction
-  that starts with `BEGIN IMMEDIATE`; a plain `BEGIN` is not enough. Do not rely on `DETACH` and a new
+  that starts with `BEGIN IMMEDIATE`; a plain `BEGIN` is not enough. The end of a transaction over several
+  files can store only the main file (#513).
+  The end is COMMIT, END, or RELEASE of the savepoint that began the transaction; a single statement that changes several
+  files through a TEMP trigger counts too. **After an error there, repeat nothing:** a second COMMIT can answer with
+  success while the other files' changes are lost, and a second run changes the main file twice. Run ROLLBACK; the answer
+  `cannot rollback - no transaction is active` is harmless. Then compare every file you changed on new connections, and
+  correct them by hand. Do not rely on `DETACH` and a new
   `ATTACH`: a SELECT you have run before can then fail with `Bad file descriptor` (#505).
 
 ### Differences from C SQLite
@@ -311,6 +476,8 @@ They are in this release and planned for a later one.
   aggregate" where C answers. Nothing is stored. #459 has an example under "Known differences".
 
 Dependencies and the minimum Crystal version are unchanged.
+- Under a REAL parent key, Grant accepts an integer above 2^53 that only rounds to the parent's value; C
+  refuses it. 0.32.1 does the same (#504).
 
 ### Every change
 
