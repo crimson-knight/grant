@@ -80,6 +80,24 @@ describe Grant::Query::Builder do
       plain.loaded?.should be_false
     end
 
+    it "logs at debug level which way an oversized list goes: in chunks, or on PostgreSQL as one array" do
+      backend = Log::MemoryBackend.new
+      Log.builder.bind("grant.query", Log::Severity::Debug, backend)
+      begin
+        ChunkedReadItem.where(id: [1_i64, 2_i64, 9_i64]).in_chunks(of: 2).count.should eq(2_i64)
+        ChunkedReadItem.where(label: ["low", "top", "none"]).in_chunks(of: 2).count.should eq(2_i64)
+        ChunkedReadItem.where(label: ["low", "top"]).in_chunks(of: 2).count.should eq(2_i64)
+      ensure
+        Log.builder.unbind("grant.query", Log::Severity::Debug, backend)
+      end
+      by_label = if ordered_items.db_type.pg?
+                   "IN list taken as one array for ChunkedReadItem.label: 3 values in one bind"
+                 else
+                   "IN-list chunking engaged for ChunkedReadItem.label: 3 values in chunks of 2"
+                 end
+      backend.entries.map(&.message).should eq(["IN-list chunking engaged for ChunkedReadItem.id: 3 values in chunks of 2", by_label])
+    end
+
     it "returns the issue's exact score projection without loading IDs" do
       plain = ordered_items.offset(1).limit(2)
       query = plain.in_chunks(of: 2)

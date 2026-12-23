@@ -99,14 +99,21 @@ class Grant::Query::Builder(Model)
 
   # Overrides the IN-list chunk size for this query, returning `self` to chain.
   #
-  # When a `where(col: array)` carries more values than *size*, Grant
-  # splits its values into predicates of at most *size* entries. Independent
-  # reads use one statement per partition. A database-wide operation such as
-  # DISTINCT, GROUP BY or collated ordering joins the partitions with OR in
-  # one statement. Grant raises `ArgumentError` if its binds exceed the
-  # adapter limit. Without this call the global
-  # `Grant.settings.in_clause_limit` is used. Raises `ArgumentError` if *size*
-  # falls outside 1 through Int32::MAX, the Array size bound.
+  # When a `where(col: array)` carries more values than *size*, an independent
+  # read runs one statement for each partition of at most *size* values. A
+  # database-wide operation such as DISTINCT, GROUP BY or collated ordering
+  # needs the whole list in one statement, in one of two forms:
+  #
+  # - On PostgreSQL a list of integers, texts, UUIDs or decimals, for a column
+  #   that holds one such value, is one array (`= ANY($1)`): one bind for any
+  #   number of values.
+  # - Every other list keeps one bind for each value, in partitions joined with
+  #   OR.
+  #
+  # Grant raises `ArgumentError` if the binds of that statement exceed the
+  # adapter limit. Without this call the global `Grant.settings.in_clause_limit`
+  # is used. Raises `ArgumentError` if *size* falls outside 1 through
+  # Int32::MAX, the Array size bound.
   #
   # ```
   # # split a 10_000-element IN list into queries of 500 values each
@@ -279,6 +286,9 @@ class Grant::Query::Builder(Model)
     return unless field.is_a?(InField)
     values = field[:value]
     return unless values.is_a?(Grant::Query::OneArray) && comparable_with_one_array?(field[:field])
+    Grant::Logs::Query.debug do
+      "IN list taken as one array for #{Model.name}.#{field[:field]}: #{values.size} values in one bind"
+    end
     list = values.uniq
     value : Grant::Columns::Type = list
     copy = chain_copy
