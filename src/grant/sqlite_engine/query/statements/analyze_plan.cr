@@ -134,10 +134,12 @@ module Grant::SQLiteEngine::Query
         next unless index
         return [Target.new(database, @session.schema_name_of(database), index.table_name, index.object_name)]
       end
-      table_info = @session.named_source(name.value, schema.try(&.value))
-      # A view is found and carries no statistics.
+      table_info = @session.target_source(name.value, schema.try(&.value))
+      # A view is found and carries no statistics; its file gets sqlite_stat1.
       if table_info.is_a?(ViewInfo)
-        return [Target.new(@session.database, @session.schema_name_of(@session.database), name.value, nil)]
+        file = list_of_candidates.first if schema
+        file ||= @session.database
+        return [Target.new(file, @session.schema_name_of(file), name.value, nil)]
       end
       unless table_info
         raise SQLError.new("no such table: #{schema ? "#{schema.value}." : ""}#{name.value}")

@@ -59,6 +59,18 @@ module Grant::SQLiteEngine::Query
       found
     end
 
+    # The table or view that a statement writes, measures or indexes: what
+    # #named_source finds, or the view of main with this *name* when the
+    # attached file *schema* has neither. `CREATE VIEW aux.v` stores its view in
+    # main (#356), so `aux.v` can mean that one, and is no unknown name. C has
+    # it in aux and leaves main alone, so main does not count as read.
+    # collar: none, only the plans of a write, ANALYZE and CREATE INDEX call it; named_source_differential_spec.cr covers it through SQL
+    protected def target_source(name : String, schema : String?) : TableInfo | ViewInfo | Nil
+      found = named_source(name, schema)
+      return found if found || schema.nil? || schema.compare("temp", case_insensitive: true).zero?
+      view(name)
+    end
+
     # The file of the table or view that *name* means, or nil.
     # collar: none, only SchemaPlan, SchemaAlteration and the TEMP triggers call it; named_source_differential_spec.cr covers it through SQL
     protected def file_of_source(name : String) : Database?

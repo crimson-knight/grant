@@ -130,7 +130,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("no such table: #{schema.value}.#{table_name}")
       end
       schema_text = schema.try(&.value)
-      found = session.named_source(table_name, schema_text)
+      found = session.target_source(table_name, schema_text)
       if found.is_a?(ViewInfo)
         raise SQLError.new("cannot modify #{table_name} because it is a view")
       end

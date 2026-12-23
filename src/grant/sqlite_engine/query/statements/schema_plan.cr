@@ -395,7 +395,7 @@ module Grant::SQLiteEngine::Query
     private def create_index(statement : SQL::CreateIndex, run : WriteRun) : Nil
       name = statement.name.value
       table_name = statement.table.value
-      info = @session.named_source(table_name, schema_name) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
+      info = @session.target_source(table_name, schema_name) || raise SQLError.new("no such table: #{schema_name}.#{table_name}")
       raise SQLError.new("views may not be indexed") if info.is_a?(ViewInfo)
       if table_name.downcase.starts_with?("sqlite_")
         raise SQLError.new("table #{table_name} may not be indexed")

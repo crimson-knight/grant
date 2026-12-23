@@ -144,3 +144,50 @@ describe "SQLite engine: a view of main that reads no table" do
     end
   end
 end
+
+# Compares the answers alone: CREATE VIEW aux.shown stores its view in main
+# (#356), so the lists of names in the two files differ.
+private def answers_as_c(description : String, list_of_lines : Array(String)) : Nil
+  return pending SQLiteEngineReferenceLibrary.pending_reason(description) unless SQLiteEngineReferenceLibrary.linked?
+  it description do
+    work = File.join(Dir.tempdir, "grant-made-view-#{Random::Secure.hex(6)}")
+    begin
+      expected, actual = {Grant::SQLite3::Engine::LibSQLite3Engine.new, Grant::SQLite3::Engine::GrantEngine.new}.map_with_index do |engine, index|
+        TwoFileScenarios.outcome(engine, File.join(work, index.to_s), list_of_lines).reject(&.includes?("FROM sqlite_schema"))
+      end
+      actual.should eq(expected)
+    ensure
+      FileUtils.rm_rf(work)
+    end
+  end
+end
+
+# A statement that writes, measures or indexes aux.shown finds the view in main;
+# without a view the name is unknown.
+describe "SQLite engine: a statement on a view made in an attached file" do
+  targets = {
+    "INSERT"         => "INSERT INTO TARGET VALUES (9, 'new')",
+    "INSERT SELECT"  => "INSERT INTO TARGET SELECT 1, 2",
+    "DEFAULT VALUES" => "INSERT INTO TARGET DEFAULT VALUES",
+    "REPLACE"        => "REPLACE INTO TARGET VALUES (1, 'new')",
+    "an upsert"      => "INSERT INTO TARGET VALUES (1, 'new') ON CONFLICT DO NOTHING",
+    "RETURNING"      => "INSERT INTO TARGET VALUES (9, 'new') RETURNING a",
+    "UPDATE"         => "UPDATE TARGET SET c = 'new'",
+    "DELETE"         => "DELETE FROM TARGET WHERE a = 1",
+    "ANALYZE"        => "ANALYZE TARGET",
+  }
+  tables = SETUP + ["CREATE TABLE aux.far(a INTEGER PRIMARY KEY, c)", "INSERT INTO aux.far VALUES (1, 'aux'), (2, 'aux')"]
+  shown = ["CREATE VIEW aux.shown AS SELECT a, c FROM far"]
+  JOURNAL_MODES.each do |mode, set_mode|
+    targets.each do |kind, sql|
+      answers_as_c "#{mode}: #{kind}", tables + shown + set_mode + [sql.sub("TARGET", "aux.shown"), "SELECT * FROM aux.far"]
+      # Just past the boundary: a name that no file has, in aux and in TEMP.
+      {"aux.nobody", "temp.shown", "main.nobody"}.each do |name|
+        answers_as_c "#{mode}: #{kind} of #{name}", tables + shown + set_mode + [sql.sub("TARGET", name), "SELECT * FROM aux.far"]
+      end
+    end
+    answers_as_c "#{mode}: CREATE INDEX", tables + shown + set_mode + ["CREATE INDEX aux.made ON shown(c)", "CREATE INDEX aux.made ON nobody(c)", "SELECT * FROM aux.far"]
+    answers_as_c "#{mode}: the locks of ANALYZE", tables + shown + set_mode + ["SELECT count(*) FROM aux.far", "hold main: BEGIN IMMEDIATE", "ANALYZE aux.shown", "free", "SELECT count(*) FROM aux.sqlite_stat1"]
+    answers_as_c "#{mode}: a trigger that writes it", tables + shown + set_mode + ["CREATE TRIGGER aux.fires AFTER INSERT ON far BEGIN INSERT INTO shown VALUES (5, 6); END", "INSERT INTO aux.far VALUES (9, 'new')", "SELECT * FROM aux.far"]
+  end
+end
