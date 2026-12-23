@@ -223,7 +223,11 @@ module Grant::SQLite3
         if @open_statement_count > 0
           return fail(5, "unable to close due to unfinalized statements or unfinished backups")
         end
-        @engine_database.close
+        begin
+          @session.close_attached
+        ensure
+          @engine_database.close
+        end
         Engine::OK_CODE
       end
 

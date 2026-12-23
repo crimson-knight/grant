@@ -153,7 +153,7 @@ module Grant::SQLiteEngine
       raise File::Error.new("Too many links", file: path)
     end
 
-    # Grant 0.32.3 and older kept the journal and the log beside the name the
+    # Grant 0.32.2 and older kept the journal and the log beside the name the
     # app gave, also when that is a link to the file. After a crash they can
     # hold saved rows no other connection has seen, or the pages that undo
     # half a transaction. Which of them is newer than the database cannot be

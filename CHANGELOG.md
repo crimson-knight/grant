@@ -4,7 +4,7 @@
 
 - **Saved rows could be lost and the database file damaged** when two or more
   connections or programs used one SQLite file through Grant's own engine. This
-  release ends the causes found below; every version with the engine up to 0.32.3
+  release ends the causes found below; every version with the engine up to 0.32.2
   has them. Update, and check each database file afterward with
   `PRAGMA integrity_check`. A lost row leaves no trace there, so compare with what
   your app knows as well.
@@ -37,6 +37,7 @@
     also says why: `Could not connect to ...: database is locked`.
   - A program that keeps one connection open while others open and close no longer
     collects open files until it gets "Too many open files".
+  - #361: Closing a connection also closes the files it had attached with `ATTACH`.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)

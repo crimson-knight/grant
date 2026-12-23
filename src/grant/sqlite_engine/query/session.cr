@@ -151,6 +151,17 @@ module Grant::SQLiteEngine::Query
       reset_schema
     end
 
+    # Closes every attached database with the connection (sqlite3_close), the
+    # rest also when one of them raises.
+    def close_attached : Nil
+      return unless attached = @list_of_attached.pop?
+      begin
+        attached[1].close
+      ensure
+        close_attached
+      end
+    end
+
     # PRAGMA database_list: main, temp once it exists, then each attached
     # database at its index (C numbers attached databases from 2).
     def database_list_rows : Array(Array(Value))
