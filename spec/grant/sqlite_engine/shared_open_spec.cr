@@ -214,6 +214,22 @@ end
 
 describe Grant::SQLiteEngine::Pager do
   describe "#begin_write" do
+    it "takes an empty log beside a rollback-journal database for none, as C does" do
+      SharedOpen.with_folder do |folder|
+        path = File.join(folder, "shared.db")
+        SharedOpen.read_with_c(path, ["CREATE TABLE t(a)", "CREATE INDEX i ON t(a)"])
+        File.write("#{path}-wal", "")
+        connection = SharedOpen.connect(path)
+        SharedOpen.answer(connection, "INSERT INTO t VALUES (1)").should be_empty
+        SharedOpen.answer(connection, "PRAGMA journal_mode").should eq(["delete"])
+        shell = SQLiteEngineShell.new(path)
+        shell.run("INSERT INTO t VALUES (2); PRAGMA journal_mode;").should eq(["delete"])
+        shell.close
+        connection.close
+        SQLiteFileCheck.expect_sound(path, {1, 2})
+      end
+    end
+
     it "refuses to write around a log that appears beside the database, before it writes anything" do
       SharedOpen.with_folder do |folder|
         path = File.join(folder, "shared.db")

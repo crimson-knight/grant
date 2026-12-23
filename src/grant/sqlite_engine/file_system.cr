@@ -90,8 +90,16 @@ module Grant::SQLiteEngine
       journal
     end
 
+    # Whether *path* is there with something in it: as in C, an empty file
+    # counts as none, so that both agree on whether a log lies beside a
+    # database (unixAccess and winAccess with SQLITE_ACCESS_EXISTS).
     abstract def exists?(path : String) : Bool
     abstract def delete(path : String) : Nil
+
+    protected def self.holds_something?(path : String) : Bool
+      info = File.info?(path)
+      !info.nil? && (!info.file? || info.size > 0)
+    end
 
     # Opens (creating) the wal-index file *path* for one connection. File
     # systems the engine provides keep it as an ordinary file of theirs.
@@ -172,7 +180,7 @@ module Grant::SQLiteEngine
     end
 
     def exists?(path : String) : Bool
-      File.exists?(path)
+      FileSystem.holds_something?(path)
     end
 
     def delete(path : String) : Nil

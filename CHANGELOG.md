@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Saved rows could be lost and the database file damaged** when two or more
+  connections or programs used one SQLite file through Grant's own engine. This
+  release ends the causes found below; every version with the engine up to 0.32.3
+  has them. Update, and check each database file afterward with
+  `PRAGMA integrity_check`. A lost row leaves no trace there, so compare with what
+  your app knows as well.
+  - In WAL mode, a connection that opened while another one was closing and one was
+    rebuilding the log's index could go on without the log. Its rows went into the
+    database file behind the log's back, the log then hid them, and the next
+    checkpoint copied over them. Rows went missing, an index no longer matched its
+    table, or the file could no longer be opened at all. Such a connection could also
+    miss rows that others had saved. Now a connection asks at every read whether the
+    database has a log and stays with it, as C SQLite does, and a write that would go
+    around a log is refused before it changes anything.
+  - Opening a file that another connection had created a moment before could empty
+    it: the database, its `-wal` file or a journal. The engine now opens a file in one
+    step that creates it or leaves its content alone.
+  - After a read that was refused with "database is locked", a connection could go on
+    with old rows. It now reads the database again.
+  - A database opened through a symbolic link to the file kept its `-wal` and
+    `-journal` files beside the link, so a program that opened the file itself did
+    not see them, and rows were lost. Both now lie beside the file, as with C SQLite.
+    **If an older version left such a file beside a link,** Grant refuses to open the
+    database, names both files and says how to bring the rows over. A program that is
+    started with the path of the file itself cannot see that leftover: look for
+    `-wal` and `-journal` files beside your links before you update.
+  - Closing a connection releases its lock also when the last copy of the log into
+    the file fails. Before, every other program got "database is locked" until this
+    one ended.
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously a table rebuilt by
   hand in a transaction with `foreign_keys` ON (new table, copy, `DROP`, rename)
