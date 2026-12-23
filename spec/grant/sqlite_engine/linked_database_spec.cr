@@ -30,7 +30,13 @@ private module LinkedDatabase
     File.symlink(path, link)
     yield path, link
   ensure
-    FileUtils.rm_rf(folder) if folder
+    if folder
+      # The links first, by name: up to Crystal 1.22.0, `rm_rf` follows a link
+      # to see if it is a folder, and stops without a word at a circle.
+      release = File.join(folder, "release")
+      Dir.children(release).each { |name| File.delete(File.join(release, name)) } if Dir.exists?(release)
+      FileUtils.rm_rf(folder)
+    end
   end
 
   # *count* more links, each to the one before, beginning with *link*. Gives
