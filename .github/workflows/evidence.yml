@@ -1,0 +1,149 @@
+name: evidence 539
+# Temporary, for the review of #539.
+on:
+  push:
+    branches: [evidence/539-bc925386]
+permissions:
+  contents: read
+env:
+  SPEC_GROUP_INCREMENTAL: "0"
+  SPEC_GROUP_MAX_RSS_GB: "13"
+  CURRENT_ADAPTER: sqlite
+  SQLITE_DATABASE_URL: sqlite3:./grant.db
+  SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
+  GRANT_SQLITE_ENGINE: grant
+  PYTHONUTF8: "1"
+jobs:
+  part:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        part: [round3, decide, late, guard, together, panel, plain, objects, own, trig, after, files]
+    env:
+      CRYSTAL: crystal
+      HEAD_SHA: bc925386f7aee0936f6c5bc531f1343bca4ce94d
+      PREV_SHA: 27ab0d238e68bd8dc48002f16d1c9f67508331fb
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+      - run: bash rv/hosted.sh ${{ matrix.part }} 2>&1 | tee result.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: result-${{ matrix.part }}
+          path: |
+            result.txt
+            out/*.txt
+            out/*.log
+          retention-days: 7
+  linux-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        sets: ["extra more", "m0 m8", "m1 m9", "m2 m10", "m3 m11", "m4 m12", "m5 m13", "m6 m14", "m7 m15", "t0 t1", "t2 t3"]
+    env:
+      CRYSTAL: crystal
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+      - run: |
+          export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh "$PWD/ref") TMPDIR=$(mktemp -d /dev/shm/g539.XXXX)
+          bash mx/run.sh ${{ matrix.sets }} 2>&1 | tee result.txt
+          grep -q FINISHED result.txt
+      - run: echo "NAME=linux-$(echo '${{ matrix.sets }}' | tr ' ' '-')" >> "$GITHUB_ENV"
+        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            result.txt
+            out/*.txt
+            out/*.err
+          retention-days: 7
+  windows-specs:
+    runs-on: windows-2025
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        spec: [named_source_differential, old_plan_locks_differential, open_read_locks_differential, used_files_recompile_differential, false_conditions_differential, trigger_names_differential, write_locks_differential, attached_schema_change_differential]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+      - run: scripts/windows/build_sqlite.ps1 "$env:RUNNER_TEMP\sqlite"
+      - run: |
+          crystal build --no-color spec/grant/sqlite_engine/query/${{ matrix.spec }}_spec.cr -o one.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Bad = 0
+          for ($Run = 1; $Run -le 2; $Run++) {
+            Write-Output "Run $Run"
+            ./one.exe --no-color *>&1 | Tee-Object "run$Run.txt" | Select-Object -Last 400
+            if ($LASTEXITCODE -ne 0) { $Bad++ }
+          }
+          if ($Bad -gt 0) { throw "$Bad of 2 runs failed" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: win-${{ matrix.spec }}
+          path: run*.txt
+          retention-days: 7
+  windows-matrix:
+    runs-on: windows-2025
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        sets: ["extra", "more", "m0", "m5", "m10", "m15"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - run: shards install --frozen --skip-postinstall --skip-executables
+      - run: scripts/windows/build_sqlite.ps1 "$env:RUNNER_TEMP\sqlite"
+        shell: pwsh
+      - run: |
+          bash mx/run.sh ${{ matrix.sets }} 2>&1 | tee result.txt
+          grep -q FINISHED result.txt
+        shell: bash
+        timeout-minutes: 150
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: win-${{ matrix.sets }}
+          path: |
+            result.txt
+            out/*.txt
+            out/*.err
+          retention-days: 7
