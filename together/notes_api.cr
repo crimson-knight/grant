@@ -16,6 +16,22 @@ class Rebuild < Grant::Schema::Migration
   end
 end
 
+class InTransaction < Grant::Schema::Migration
+  migration_version 20261223000002
+  class_property body : Proc(Grant::Schema::Migration, Nil) = ->(m : Grant::Schema::Migration) { nil }
+  def up
+    InTransaction.body.call(self)
+  end
+end
+
+class Without < Grant::Schema::Migration
+  migration_version 20261223000003
+  disable_ddl_transaction!
+  def up
+    InTransaction.body.call(self)
+  end
+end
+
 def fresh(name, *sql)
   name += Dir.glob("*.db").size.to_s unless name == "x"
   a = Grant::Adapter::Sqlite.new(name: name, url: "sqlite3:./#{name}.db?foreign_keys=1")
@@ -36,6 +52,7 @@ end
 
 SCHEMA = "SELECT name, sql FROM sqlite_schema"
 puts "=api"
+puts "   the raise recipe is no longer in the notes; kept here as a control"
 {false, true}.each do |skip|
   a = fresh("m", "CREATE TABLE posts(id INTEGER PRIMARY KEY, title VARCHAR(50))", "CREATE TABLE comments(post_id REFERENCES posts(id) ON DELETE CASCADE)", "INSERT INTO posts VALUES (1, 'a'), (2, 'b')", "INSERT INTO comments VALUES (1), (2)")
   Rebuild.skip = skip
@@ -104,3 +121,72 @@ puts "   triggers now #{rows(a, triggers).size}"
 a = fresh("x", "CREATE TABLE posts(id INTEGER PRIMARY KEY)", "CREATE TABLE log(x)")
 DB.connect("sqlite3:./x.db") { |c| c.exec "CREATE TEMP TABLE posts(id)"; c.exec "CREATE TRIGGER g AFTER INSERT ON main.posts BEGIN INSERT INTO log VALUES (new.id); END" }
 puts "   #466 beside a TEMP table of the name, after reopening: #{rows(a, triggers).size} trigger"
+
+puts "=round3"
+def migrate(a, klass, &block : Grant::Schema::Migration ->)
+  InTransaction.body = ->(m : Grant::Schema::Migration) { block.call(m); nil }
+  Grant::Schema::MigrationContext.for(a, klass, verbose: false).migrate
+end
+def again(name) # the finished file, opened by itself
+  DB.connect("sqlite3:./#{name}.db") { |c| yield ->(sql : String) { r = [] of String; c.query(sql) { |x| x.each { r << Array.new(x.column_count) { x.read.to_s }.join("|") } }; r } }
+end
+CHECK = "PRAGMA foreign_key_check"
+FAMILY = {"CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(x REFERENCES p(id) ON DELETE SET NULL)", "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1)"}
+STEPS = ->(which : String) { ["CREATE TABLE np(id INTEGER PRIMARY KEY)", "INSERT INTO np SELECT id FROM p #{which}", "DROP TABLE p", "ALTER TABLE np RENAME TO p"] }
+{"WHERE id = 2", ""}.each_with_index do |which, i|
+  a = fresh("two#{i}x", *FAMILY)
+  first = last = nil
+  try("r1 the check first and last in one up, #{which.presence || "all copied"}") { migrate(a, InTransaction) { |m| first = rows(m.adapter, CHECK); STEPS.call(which).each { |q| m.execute q }; last = rows(m.adapter, CHECK) } }
+  file = Dir.glob("two#{i}x*.db").first.rchop(".db")
+  again(file) { |q| puts "      first #{first} last #{last} opened again #{q.call(CHECK)} c #{q.call("SELECT * FROM c")}" }
+end
+{InTransaction, Without}.each_with_index do |klass, i|
+  {false, true}.each do |off|
+    a = fresh("un#{i}#{off}x", *FAMILY)
+    try("r1 #{klass}#{off ? ", PRAGMA foreign_keys = OFF first" : ""}") { migrate(a, klass) { |m| m.execute("PRAGMA foreign_keys = OFF") if off; STEPS.call("").each { |q| m.execute q } } }
+    again(Dir.glob("un#{i}#{off}x*.db").first.rchop(".db")) { |q| puts "      c #{q.call("SELECT x IS NULL FROM c")} (1 = the reference was cleared) check #{q.call(CHECK)}" }
+  end
+end
+{"" => "", "-- +micrate NoTransaction\n" => "", "-- +micrate NoTransaction\n " => "PRAGMA foreign_keys = OFF;\n"}.each_with_index do |(mode, first), i|
+  {"WHERE id = 2", ""}.each_with_index do |which, k|
+    a = fresh("sql#{i}#{k}x", *FAMILY)
+    Dir.mkdir_p("m#{i}#{k}")
+    File.write("m#{i}#{k}/20261223000009_rebuild.sql", "-- +micrate Up\n#{mode.strip}\n#{first}#{STEPS.call(which).map { |q| q.strip + ";\n" }.join}#{CHECK};\n")
+    try("r1 SQL file #{mode.strip} #{first.strip} #{which.presence || "all copied"}") { Grant::Schema::MigrationContext.new(a, paths: ["m#{i}#{k}"], verbose: false).migrate }
+    again(Dir.glob("sql#{i}#{k}x*.db").first.rchop(".db")) { |q| puts "      c cleared #{q.call("SELECT x IS NULL FROM c")} opened again #{q.call(CHECK)}" }
+  end
+end
+{"?foreign_keys=1", ""}.each_with_index do |url, i| # what bin/micrate does: the driver, one transaction a file
+  name = "mic#{i}"
+  DB.connect("sqlite3:./#{name}.db") { |c| FAMILY.each { |q| c.exec q } }
+  try("r1 like bin/micrate, DATABASE_URL #{url.presence || "without foreign_keys"}") { DB.connect("sqlite3:./#{name}.db#{url}") { |c| (["BEGIN", "PRAGMA defer_foreign_keys = ON"] + STEPS.call("") + ["COMMIT"]).each { |q| c.exec q } } }
+  again(name) { |q| puts "      c cleared #{q.call("SELECT x IS NULL FROM c")} check #{q.call(CHECK)}" }
+end
+QUOTED = {"CREATE TABLE t(id INTEGER PRIMARY KEY, \"first name\" TEXT)", "CREATE UNIQUE INDEX i ON t(\"first name\")", "CREATE INDEX taken ON t(id)"}
+NAMES = "SELECT name FROM sqlite_schema WHERE type = 'index'"
+a = fresh("ren", *QUOTED)
+s = Grant::Schema::AdapterStatements.new(a)
+try("r3 rename_index, a column whose name needs quotes, no transaction") { s.rename_index(:t, "i", "j") }
+puts "      #{rows(a, NAMES)}"
+2.times { |k| try("r3 DROP INDEX IF EXISTS, then the old SQL with the new name (#{k + 1}. time)") { a.open(&.exec(%(DROP INDEX IF EXISTS j))); a.open(&.exec(%(CREATE UNIQUE INDEX j ON t("first name")))) } }
+try("r3 a duplicate") { a.open(&.exec(%(INSERT INTO t("first name") VALUES ('a'), ('a')))) }
+a = fresh("rent", *QUOTED)
+try("r3 the same rename in a migration's transaction") { migrate(a, InTransaction) { |m| m.rename_index(:t, "i", "j") } }
+puts "      #{rows(a, NAMES)}"
+{InTransaction, Without}.each do |klass|
+  a = fresh("tak", "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT)", index % {"old_email", "users"}, "CREATE INDEX taken ON users(id)")
+  try("r3 rename to a name that exists, #{klass}") { migrate(a, klass) { |m| m.rename_index(:users, "old_email", "taken") } }
+  puts "      #{rows(a, NAMES)}"
+end
+a = fresh("trg", "CREATE TABLE posts(id INTEGER PRIMARY KEY)", "CREATE TRIGGER g AFTER INSERT ON Posts BEGIN SELECT 1; END")
+puts "   #500 search: #{rows(a, triggers)} with COLLATE NOCASE: #{rows(a, "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'posts' COLLATE NOCASE").size}"
+a = fresh("chk", "CREATE TABLE t(id INTEGER PRIMARY KEY, channel TEXT)", "CREATE INDEX i ON t(channel)", "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END")
+Grant::Schema::AdapterStatements.new(a).add_check_constraint :t, "channel IN ('email', 'sms')", name: "ck"
+puts "   #475 after add_check_constraint: #{rows(a, "SELECT type, name FROM sqlite_schema")}"
+a = fresh("vw", "CREATE TABLE status(id INTEGER PRIMARY KEY, status TEXT)", "CREATE VIEW v AS SELECT status FROM status", "CREATE TRIGGER vg INSTEAD OF INSERT ON v BEGIN INSERT INTO status(status) VALUES (new.status); END")
+s = Grant::Schema::AdapterStatements.new(a)
+try("#448 rename_column") { s.rename_column(:status, :status, :state) }
+puts "      #{rows(a, SCHEMA)}"
+try("#448 view and trigger again") { s.execute("DROP VIEW v"); puts "      left #{rows(a, "SELECT name FROM sqlite_schema")}"; s.execute("CREATE VIEW v AS SELECT state AS status FROM status"); s.execute("CREATE TRIGGER vg INSTEAD OF INSERT ON v BEGIN INSERT INTO status(state) VALUES (new.status); END") }
+try("#448 use them") { a.open(&.exec("INSERT INTO v(status) VALUES ('new')")) }
+puts "      #{rows(a, "SELECT * FROM v")}"
