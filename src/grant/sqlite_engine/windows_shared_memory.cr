@@ -71,6 +71,11 @@
       @@nodes_mutex = Mutex.new
 
       @node : Node
+      # The first byte of each region this connection has mapped, copied from
+      # the node under its mutex: another thread may be adding a region to the
+      # node's own list, which moves that list, so no read goes there. A node
+      # unmaps only when its last connection closes.
+      @list_of_regions = [] of Pointer(UInt8)
       @lock_handle : LibC::HANDLE
       @shared_mask = 0
       @exclusive_mask = 0
@@ -134,28 +139,29 @@
       end
 
       def map_region(index : Int32, grow : Bool) : Bool
+        return true if index < @list_of_regions.size
         node = @node
         node.mutex.synchronize do
-          return true if index < node.list_of_regions.size
           needed = (index.to_i64 + 1) * REGION_SIZE
-          if WindowsHandle.size(node.handle) < needed
+          if index >= node.list_of_regions.size && WindowsHandle.size(node.handle) < needed
             return false unless grow
             WindowsHandle.truncate(node.handle, needed)
           end
           while node.list_of_regions.size <= index
             node.map_next_region(needed)
           end
+          @list_of_regions = node.list_of_regions.dup
           true
         end
       end
 
       def mapped_region_count : Int32
-        @node.list_of_regions.size
+        @list_of_regions.size
       end
 
       # The first byte of mapped region *index*.
       def region_address(index : Int32) : UInt8*
-        @node.list_of_regions.unsafe_fetch(index)
+        @list_of_regions.unsafe_fetch(index)
       end
 
       # winShmLock, shared branch. A slot this connection holds exclusively

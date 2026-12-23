@@ -178,7 +178,7 @@
       end
 
       def exists?(path : String) : Bool
-        File.exists?(path)
+        FileSystem.holds_something?(path)
       end
 
       def delete(path : String) : Nil

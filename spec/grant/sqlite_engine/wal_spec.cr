@@ -1,6 +1,7 @@
 require "spec"
 require "file_utils"
 require "../../support/sqlite_engine/crash_file"
+require "../../support/sqlite_engine/file_check"
 require "../../support/sqlite_engine/sqlite3_shell"
 
 private alias Engine = Grant::SQLiteEngine
@@ -119,6 +120,7 @@ describe "Grant::SQLiteEngine WAL mode" do
       path = wal_database("frames")
       database = open_wal(path, wal_autocheckpoint: 0)
       database.create_table("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)")
+      database.create_index("CREATE INDEX i ON t(b)")
       database.transaction do |writer|
         200.times { |number| writer.insert("t", nil, values(nil, "row #{number}" * 20)) }
       end
@@ -127,13 +129,14 @@ describe "Grant::SQLiteEngine WAL mode" do
       sqlite3(path, "PRAGMA integrity_check; SELECT count(*), sum(a) FROM t;").should eq("ok\n200|20100\n")
       database.close
       File.exists?("#{path}-wal").should be_false
-      sqlite3(path, "SELECT count(*) FROM t;").should eq("200\n")
+      SQLiteFileCheck.expect_sound(path, (0...200).map { |number| "row #{number}" * 20 }, column: "b")
     end
 
     it "reads what C commits to the WAL while the engine holds the database open" do
       path = wal_database("c_frames")
       database = open_wal(path)
       database.create_table("CREATE TABLE t(a)")
+      database.create_index("CREATE INDEX i ON t(a)")
       sqlite3(path, "INSERT INTO t VALUES (1), (2); INSERT INTO t VALUES (3);")
       # The engine's SHARED lock kept C from checkpointing and deleting the WAL.
       File.size("#{path}-wal").should be > 32
@@ -141,12 +144,14 @@ describe "Grant::SQLiteEngine WAL mode" do
       database.insert("t", nil, values(4_i64))
       sqlite3(path, "SELECT group_concat(a) FROM t;").should eq("1,2,3,4\n")
       database.close
+      SQLiteFileCheck.expect_sound(path, {1, 2, 3, 4})
     end
 
     it "keeps a reader on one snapshot while another connection commits" do
       path = wal_database("snapshot")
       writer = open_wal(path)
       writer.create_table("CREATE TABLE t(a)")
+      writer.create_index("CREATE INDEX i ON t(a)")
       writer.insert("t", nil, values(1_i64))
       reader = Engine::Database.open(path, read_write: true)
       reader.pager.with_read_lock do
@@ -158,6 +163,7 @@ describe "Grant::SQLiteEngine WAL mode" do
       reader.rows("t").size.should eq(3)
       reader.close
       writer.close
+      SQLiteFileCheck.expect_sound(path, {1, 2, 3})
     end
   end
 
@@ -183,6 +189,7 @@ describe "Grant::SQLiteEngine WAL mode" do
       path = wal_database("ckpt_reader")
       database = open_wal(path, wal_autocheckpoint: 0)
       database.create_table("CREATE TABLE t(a)")
+      database.create_index("CREATE INDEX i ON t(a)")
       database.insert("t", nil, values(1_i64))
       shell = SQLiteEngineShell.new(path)
       shell.run("BEGIN; SELECT count(*) FROM t;").should eq(["1"])
@@ -196,6 +203,40 @@ describe "Grant::SQLiteEngine WAL mode" do
       result.checkpointed_frames.should eq(result.log_frames)
       shell.close
       database.close
+      SQLiteFileCheck.expect_sound(path, {1, 2})
+    end
+
+    context "at the boundary: a transaction that has only read" do
+      it "copies every frame and reads on" do
+        path = wal_database("ckpt_in_read")
+        database = open_wal(path, wal_autocheckpoint: 0)
+        database.create_table("CREATE TABLE t(a)")
+        database.create_index("CREATE INDEX i ON t(a)")
+        database.insert("t", nil, values(1_i64))
+        database.pager.with_read_lock do
+          result = database.checkpoint
+          result.busy.should be_false
+          result.checkpointed_frames.should eq(result.log_frames)
+          database.rows("t").size.should eq(1)
+        end
+        database.close
+        SQLiteFileCheck.expect_sound(path, {1})
+      end
+    end
+
+    context "just past the boundary: a transaction that has written" do
+      it "is refused, and the transaction still commits" do
+        path = wal_database("ckpt_in_write")
+        database = open_wal(path, wal_autocheckpoint: 0)
+        database.create_table("CREATE TABLE t(a)")
+        database.create_index("CREATE INDEX i ON t(a)")
+        database.transaction do
+          database.insert("t", nil, values(1_i64))
+          expect_raises(Engine::Error, "database table is locked") { database.checkpoint }
+        end
+        database.close
+        SQLiteFileCheck.expect_sound(path, {1})
+      end
     end
   end
 
@@ -204,6 +245,7 @@ describe "Grant::SQLiteEngine WAL mode" do
       path = wal_database("write_lock")
       database = open_wal(path)
       database.create_table("CREATE TABLE t(a)")
+      database.create_index("CREATE INDEX i ON t(a)")
       shell = SQLiteEngineShell.new(path)
       shell.run("BEGIN IMMEDIATE; INSERT INTO t VALUES (1);").should be_empty
       expect_raises(Engine::Busy) { database.insert("t", nil, values(2_i64)) }
@@ -212,12 +254,14 @@ describe "Grant::SQLiteEngine WAL mode" do
       engine_rows(database, "t").should eq([values(1_i64), values(2_i64)])
       shell.close
       database.close
+      SQLiteFileCheck.expect_sound(path, {1, 2})
     end
 
     it "makes C wait for the engine's write transaction, as two C connections would" do
       path = wal_database("engine_writes")
       database = open_wal(path)
       database.create_table("CREATE TABLE t(a)")
+      database.create_index("CREATE INDEX i ON t(a)")
       shell = SQLiteEngineShell.new(path)
       database.pager.begin_write
       SQLiteEngineShell.busy?(shell.run("INSERT INTO t VALUES (1);")).should be_true
@@ -226,12 +270,14 @@ describe "Grant::SQLiteEngine WAL mode" do
       shell.run("INSERT INTO t VALUES (1);").should be_empty
       shell.close
       database.close
+      SQLiteFileCheck.expect_sound(path, {1})
     end
 
     it "answers a stale snapshot's write with busy, as C's SQLITE_BUSY_SNAPSHOT" do
       path = wal_database("stale")
       database = open_wal(path)
       database.create_table("CREATE TABLE t(a)")
+      database.create_index("CREATE INDEX i ON t(a)")
       database.pager.acquire_read_lock
       database.rows("t")
       sqlite3(path, "INSERT INTO t VALUES (1);")
@@ -239,12 +285,14 @@ describe "Grant::SQLiteEngine WAL mode" do
       database.pager.release_read_lock
       database.insert("t", nil, values(2_i64))
       database.close
+      SQLiteFileCheck.expect_sound(path, {1, 2})
     end
 
     it "refuses to leave WAL mode while C has the database open" do
       path = wal_database("leave_busy")
       database = open_wal(path)
       database.create_table("CREATE TABLE t(a)")
+      database.create_index("CREATE INDEX i ON t(a)")
       shell = SQLiteEngineShell.new(path)
       shell.run("SELECT count(*) FROM t;").should eq(["0"])
       expect_raises(Engine::Busy) { database.journal_mode = Engine::JournalMode::Delete }
@@ -252,6 +300,7 @@ describe "Grant::SQLiteEngine WAL mode" do
       shell.close
       database.journal_mode = Engine::JournalMode::Delete
       database.close
+      SQLiteFileCheck.expect_sound(path, [] of Int64)
     end
   end
 
@@ -279,6 +328,7 @@ describe "Grant::SQLiteEngine WAL mode" do
       path = wal_database("two")
       first = open_wal(path)
       first.create_table("CREATE TABLE t(a)")
+      first.create_index("CREATE INDEX i ON t(a)")
       second = Engine::Database.open(path, read_write: true)
       second.insert("t", nil, values(1_i64))
       first.insert("t", nil, values(2_i64))
@@ -290,7 +340,7 @@ describe "Grant::SQLiteEngine WAL mode" do
       SQLiteEngineShell.busy?(shell.run("PRAGMA journal_mode=DELETE;")).should be_true
       shell.close
       first.close
-      sqlite3(path, "SELECT count(*) FROM t;").should eq("2\n")
+      SQLiteFileCheck.expect_sound(path, {1, 2})
     end
   end
 end
