@@ -19,6 +19,7 @@ module Grant::SQLiteEngine
     # another connection holds a lock it needs or *source* has a write
     # transaction open (sqlite3_backup_step's rule), and `ReadOnlyDatabase` for a
     # WAL-mode database whose page size differs from the source's, as C does.
+    # collar: none, only Backup.copy and VacuumIntoPlan call it; restore_places_differential_spec.cr covers it through SQL
     def replace_contents_with(source : Pager, *, counts_on : Bool = false) : Nil
       raise Error.new("source and destination must be distinct") if same?(source)
       raise Error.new("destination database is in use") if @in_write_transaction || @read_depth > 0

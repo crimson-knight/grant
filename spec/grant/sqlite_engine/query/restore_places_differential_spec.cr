@@ -182,7 +182,7 @@ describe "a restore into an open database" do
         end
       end
 
-      # An attached file is read again only since #489 and #505 are repaired.
+      # They need the repairs of #489 and #505, with which all of them pass.
       attached_scripts.each do |name, steps|
         pending "does what C does with the file attached in another connection, #{name} (#{mode}, a backup #{backup_name})" do
           RestoreScript.run(RestoreScript::GRANT, mode, backup, steps).should eq(RestoreScript.run(RestoreScript::C, mode, backup, steps))

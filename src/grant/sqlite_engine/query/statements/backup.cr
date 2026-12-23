@@ -12,6 +12,7 @@ module Grant::SQLiteEngine::Query
     # Raises `SQLError` "destination database is in use" while *target* has
     # a transaction open (sqlite3_backup_init's check), and what
     # `Pager#replace_contents_with` raises.
+    # collar: none, only the driver's engine calls it; restore_places_differential_spec.cr covers it through the driver
     def self.copy(source : Pager, target : Session) : Nil
       target_pager = target.database.pager
       if target.in_transaction? || target_pager.in_write_transaction?
