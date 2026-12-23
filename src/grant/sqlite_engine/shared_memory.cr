@@ -23,7 +23,7 @@ module Grant::SQLiteEngine
     # *grow* is not set.
     abstract def map_region(index : Int32, grow : Bool) : Bool
 
-    # The number of regions mapped so far.
+    # The number of regions this connection has mapped so far.
     abstract def mapped_region_count : Int32
 
     abstract def read_u32(offset : Int32) : UInt32
@@ -150,9 +150,12 @@ module Grant::SQLiteEngine
       @@nodes_mutex = Mutex.new
 
       @node : Node
-      # The regions this connection has seen mapped. A node unmaps only when
-      # its last connection closes, so they stay mapped while this one is open.
-      @known_region_count = 0
+      # The first byte of each region this connection has mapped, copied from
+      # the node under its mutex (walIndexPage's apWiData): another thread may
+      # be adding a region to the node's own list, which moves that list, so no
+      # read goes there. A node unmaps only when its last connection closes, so
+      # the regions stay mapped while this one is open.
+      @list_of_regions = [] of Pointer(UInt8)
       @shared_mask = 0
       @exclusive_mask = 0
       @closed = false
@@ -198,15 +201,11 @@ module Grant::SQLiteEngine
       end
 
       def map_region(index : Int32, grow : Bool) : Bool
-        return true if index < @known_region_count
+        return true if index < @list_of_regions.size
         node = @node
         node.mutex.synchronize do
-          if index < node.list_of_regions.size
-            @known_region_count = node.list_of_regions.size
-            return true
-          end
           needed = (index.to_i64 + 1) * REGION_SIZE
-          if PosixDescriptor.size(node.descriptor, node.path) < needed
+          if index >= node.list_of_regions.size && PosixDescriptor.size(node.descriptor, node.path) < needed
             return false unless grow
             raise Error.new("could not extend the wal-index file") if LibC.ftruncate(node.descriptor, needed) != 0
           end
@@ -216,18 +215,18 @@ module Grant::SQLiteEngine
             raise Error.new("could not map the wal-index file") if address == LibC::MAP_FAILED
             node.list_of_regions << address.as(UInt8*)
           end
-          @known_region_count = node.list_of_regions.size
+          @list_of_regions = node.list_of_regions.dup
           true
         end
       end
 
       def mapped_region_count : Int32
-        @node.list_of_regions.size
+        @list_of_regions.size
       end
 
       # The first byte of mapped region *index*.
       def region_address(index : Int32) : UInt8*
-        @node.list_of_regions.unsafe_fetch(index)
+        @list_of_regions.unsafe_fetch(index)
       end
 
       # unixShmLock, shared branch.

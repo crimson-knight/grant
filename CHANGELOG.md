@@ -7,7 +7,9 @@
 This release repairs a fault that can damage a SQLite file and lose saved rows when two programs share it
 through Grant's own SQLite engine (#571). It also fixes faults in foreign keys on that engine, which could
 store a row without its parent, or change references when a table is dropped, without an error. Apps on
-PostgreSQL or MySQL, and SQLite files that only programs with the C SQLite library use, are not affected.
+PostgreSQL or MySQL, and SQLite files that only programs with the C SQLite library use, are not affected,
+apart from the WAL-reset bug below, which C SQLite has itself: update libsqlite3 to 3.51.3 or later for
+that one.
 0.32.3 was never published.
 In this text, "C" is the original SQLite library, which is written
 in C. The release notes on GitHub list what to check before the upgrade, and the known bugs with a way
@@ -47,14 +49,19 @@ Minimum Crystal: 1.19.0
   - In WAL mode, a write whose rows were saved answered with an error when the automatic
     checkpoint after it failed, for example on a full disk, so an app that tried again
     saved them twice. It now answers that they are saved.
+  - These entries name the storage errors they repair, and no others. On a disk that is
+    full or failing, other faults may be left: keep a backup on another disk.
   - In WAL mode, when one connection checkpointed at the moment another started the log
     over, later checkpoints could leave out part of the new log, and rows were lost. It
     takes a very rare moment. C SQLite has the same fault through 3.51.2
     ([the WAL-reset bug](https://sqlite.org/wal.html#walresetbug)). Grant now has the
     check C got in 3.51.3. A program with an older libsqlite3 on the same file can still
     cause it.
-  - These entries name the storage errors they repair, and no others. On a disk that is
-    full or failing, other faults may be left: keep a backup on another disk.
+  - In WAL mode, a program built with several threads could crash with "Invalid memory
+    access", or read a wrong value from the log's index, once the log grew long (about
+    12,000 pages): one connection read the list of the index's mapped parts while
+    another one, on another thread, made that list longer.
+    Each connection now keeps a list of its own.
   - On macOS and Linux, a database opened through a symbolic link to the file kept
     its `-wal` and `-journal` files beside the link, so a program that opened the
     file itself did not see them, and rows were lost. Both now lie beside the file,
