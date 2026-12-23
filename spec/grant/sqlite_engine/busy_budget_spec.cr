@@ -6,6 +6,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../support/sqlite_engine/sqlite3_shell"
+require "../../support/sqlite_engine/file_check"
 
 # C SQLite gives one statement one busy budget: sqlite3VdbeExec sets
 # db->busyHandler.nBusy to 0 as each step starts, and every lock wait of
@@ -104,7 +105,7 @@ module BusyBudget
     {path, "#{path}-journal", "#{path}-wal", "#{path}-shm"}.each { |file| File.delete?(file) }
     code, database = Engine.named(engine).open(path)
     raise "open #{code}" unless code == Engine::OK_CODE
-    exec(database, "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); " \
+    exec(database, "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX i ON t(v); " \
                    "PRAGMA busy_timeout=#{BUSY_TIMEOUT_MILLISECONDS}")
     code, statement = database.prepare(sql)
     raise "prepare #{code} #{database.error_message}" unless code == Engine::OK_CODE
@@ -127,7 +128,17 @@ module BusyBudget
     ensure
       shell.close
       database.close
+      check_file(path)
     end
+  end
+
+  # Which rows there are depends on which hold was in time; the file is
+  # sound, and its index has them, each time.
+  private def self.check_file(path : String) : Nil
+    shell = SQLiteEngineShell.new(path)
+    list_of_rows = shell.run("SELECT v FROM t NOT INDEXED;")
+    shell.close
+    SQLiteFileCheck.expect_sound(path, list_of_rows, column: "v")
   end
 
   INSERT = "INSERT INTO t (v) VALUES ('waiter')"
@@ -181,7 +192,7 @@ module BusyBudget
     {path, "#{path}-journal", "#{path}-wal", "#{path}-shm"}.each { |file| File.delete?(file) }
     code, database = Engine.named(:libsqlite3).open(path)
     raise "open #{code}" unless code == Engine::OK_CODE
-    exec(database, "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+    exec(database, "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX i ON t(v)")
     database.close
   end
 
@@ -251,6 +262,7 @@ module BusyBudget
       database.close
       shell.run("COMMIT;")
       shell.close
+      check_file(path)
     end
   end
 

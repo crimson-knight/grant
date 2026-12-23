@@ -1,6 +1,7 @@
 {% skip_file unless (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" %}
 
 require "../../../spec_helper"
+require "../../../support/sqlite_engine/file_check"
 
 # Where a connection waits for another connection's lock (its busy handler,
 # sqlite3_busy_timeout) and where it fails at once: the same on Grant's
@@ -60,6 +61,18 @@ module EngineLockWaitSpec
     Outcome.new(code, elapsed >= WAITED, list_of_rows)
   end
 
+  # The rows the connection itself sees at the end.
+  private def self.labels_of(database : Engine::Database) : Array(String)
+    code, statement = database.prepare("SELECT label FROM entries NOT INDEXED")
+    raise "reading failed (#{code}): #{database.error_message}" unless code == Engine::OK_CODE
+    list_of_labels = [] of String
+    while statement.step == Engine::ROW_CODE
+      list_of_labels << statement.column_text(0)
+    end
+    statement.finalize_statement
+    list_of_labels
+  end
+
   # Yields a holder and a waiter connection (busy_timeout TIMEOUT) to one
   # database in *journal_mode*, once per engine.
   def self.each_pair(journal_mode : String, & : Engine::Database, Engine::Database, Symbol ->) : Nil
@@ -69,15 +82,17 @@ module EngineLockWaitSpec
       waiter = open(engine, path)
       begin
         run(holder, "PRAGMA journal_mode=#{journal_mode}")
-        run(holder, "CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO entries (label) VALUES ('first')")
+        run(holder, "CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT); CREATE INDEX entries_label ON entries(label); INSERT INTO entries (label) VALUES ('first')")
         run(waiter, "PRAGMA busy_timeout=#{TIMEOUT_MS}")
         run(waiter, "SELECT count(*) FROM entries")
         yield holder, waiter, engine
       ensure
         waiter.exec("ROLLBACK")
         holder.exec("ROLLBACK")
+        list_of_labels = labels_of(holder)
         waiter.close
         holder.close
+        SQLiteFileCheck.expect_sound(path, list_of_labels, "entries", "label")
         {path, "#{path}-wal", "#{path}-shm", "#{path}-journal"}.each { |file| File.delete(file) if File.exists?(file) }
       end
     end

@@ -153,7 +153,7 @@ module Grant::SQLiteEngine
       {WriteAheadLog.path_for(path), RollbackJournal.path_for(path)}.each do |left|
         next unless (info = File.info?(left)) && info.size > 0
         suffix = left[path.size..]
-        next if File.same?(left, "#{full}#{suffix}")
+        next if File.exists?("#{full}#{suffix}") && File.same?(left, "#{full}#{suffix}")
         raise Error.new("unable to open database file: #{path} is a link to #{full}, and #{left} beside the link " \
                         "may hold rows that an older version of Grant saved there. To keep them: stop every program that uses " \
                         "the database; copy #{full} and #{left} into a new folder, named copy.db and copy.db#{suffix}; open copy.db " \

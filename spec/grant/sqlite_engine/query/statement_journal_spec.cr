@@ -1,6 +1,7 @@
 require "spec"
 require "file_utils"
 require "../../../../src/grant/sqlite_engine"
+require "../../../support/sqlite_engine/file_check"
 
 # C's two flags for one statement, read from sqlite3.c 3.51.0. A journal
 # costs a write page images, so a write C runs without one must report
@@ -463,8 +464,11 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
         Fixture.error_of(first, delete).should eq("no such table: main.gone")
         Fixture.run(second, "CREATE TABLE gone (a)")
         Fixture.error_of(first, delete).should be_nil
-      ensure
+        Fixture.run(second, "CREATE INDEX gone_a ON gone(a)")
+        Fixture.run(second, "INSERT INTO gone VALUES (1)")
         list_of_sessions.each(&.database.close)
+        SQLiteFileCheck.expect_sound(path, {1}, "gone")
+      ensure
         FileUtils.rm_rf(directory)
       end
     end
