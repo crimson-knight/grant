@@ -283,7 +283,9 @@ class Grant::Query::Builder(Model)
   # length, with the rows of `IN (...)`. Returns nil when the database, the
   # column or the type of the values needs one bind for each value.
   private def one_array_query(index : UInt32) : Grant::Query::Builder(Model)?
-    return unless db_type.pg?
+    # The adapter decides, as for the ceiling: the query of a sharded model has
+    # its `db_type` before the shard is known.
+    return unless Model.adapter.postgres?
     field = @where_fields[index]
     return unless field.is_a?(InField)
     values = field[:value]

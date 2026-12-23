@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../support/w6_c04_support"
+require "../../support/relation_sql_capture"
 require "../../../src/grant/sharding"
 
 # Four shard databases, each a real PostgreSQL database (or SQLite file when
@@ -92,6 +93,18 @@ describe "sharding integration on #{CURRENT_ADAPTER}" do
         W6IntHashAccount.where(account_id: account).first!.label.should eq "account #{account}"
       end
       W6IntHashAccount.count.should eq 3
+    end
+  end
+
+  describe "a list too long for one chunk" do
+    it "counts and sums over the shards, each with one statement and, on PostgreSQL, the list as one array" do
+      query = W6IntHashAccount.where(label: ["account 1", "account 2"]).in_chunks(of: 1_u32)
+      statements = capture_sql do
+        query.count.should eq 2_i64
+        query.sum(:account_id).should eq 3_i64
+      end
+      statements.size.should eq 2 * W6_INT_SHARDS.size
+      statements.each(&.includes?(" = ANY($1)").should(eq(W6C04.pg?)))
     end
   end
 
