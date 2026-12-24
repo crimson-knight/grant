@@ -16,6 +16,14 @@
     transaction is active` from a ROLLBACK after such an error, and can start the next transaction at once.
   - Two cases remain: a crash or a storage error in the last step of a COMMIT over several files (#515), and
     a rollback that fails as well (#580).
+- #592: **On PostgreSQL a transaction could report success and store nothing.** When a statement failed inside
+  a transaction and the app rescued its error, PostgreSQL had already given up the transaction, but the block
+  (or `commit` on a manual transaction) returned normally and `after_commit` callbacks ran. It now rolls back,
+  runs the `after_rollback` callbacks and raises the new `Grant::Transaction::AbortedError`. A `save` whose own
+  callback rescues a failed statement raises it as well, and so does a transaction or a `destroy_all` in which
+  `destroy` returned `false` because the database refused a statement. To keep the other work, run a statement
+  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. MySQL and SQLite
+  are unchanged.
 
 ## 0.32.5 (2026-12-25)
 

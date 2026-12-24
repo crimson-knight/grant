@@ -131,6 +131,15 @@ abstract class Grant::Adapter::Base
     false
   end
 
+  # Whether the database has given up the transaction open on *connection*, so
+  # that it can only be rolled back. Sends nothing. `false` here; PostgreSQL
+  # gives up a transaction when a statement in it fails.
+  #
+  # :nodoc:
+  def transaction_aborted?(connection : DB::Connection) : Bool
+    false
+  end
+
   def sqlite? : Bool
     false
   end
