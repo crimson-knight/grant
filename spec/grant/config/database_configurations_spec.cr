@@ -147,7 +147,7 @@ describe Grant::DatabaseConfigurations do
     config.redacted_url.should_not contain "hunter2"
   end
 
-  describe "establishing connections" do
+  describe "#establish_connections" do
     it "registers primaries as writing and replicas as reading, and exposes the model's db_config" do
       yaml = <<-YAML
         test:
