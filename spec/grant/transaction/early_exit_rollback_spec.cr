@@ -23,7 +23,6 @@ end
   end
 
   private def lock_{{ way.id }}(steps : Array(Symbol)) : Symbol?
-    EarlyExitNote.add("inside")
     EarlyExitNote.first!.with_lock do
       raise_rollback_after_commit
       {{ leave.id }}
@@ -94,6 +93,9 @@ describe "Rollback raised after the end of a transaction block" do
       it "reaches the caller from an after_commit callback of a {{ block.id }} block, with {{ way.id }}" do
         EarlyExitDatabase.prepare do
           steps = [] of Symbol
+          {% if block == "lock" %}
+            EarlyExitNote.add("inside")
+          {% end %}
           should_get_the_rollback(steps) { {{ block.id }}_{{ way.id }}(steps) }
         end
       end
@@ -110,7 +112,8 @@ describe "Rollback raised after the end of a transaction block" do
           end.should be_nil
         end
         steps.should be_empty
-        statements.count(&.starts_with?("RELEASE SAVEPOINT")).should eq(1)
+        # The save has a savepoint of its own.
+        statements.count(&.starts_with?("RELEASE SAVEPOINT")).should eq(2)
         statements.count(&.starts_with?("ROLLBACK TO")).should eq(0)
         statements.count("ROLLBACK").should eq(1)
         EarlyExitDatabase.stored.should be_empty
