@@ -507,9 +507,6 @@
       "library/public-return-type": 1,
       "library/swallowed-rescue": 5
     },
-    "src/grant/convenience_methods.cr": {
-      "library/typed-raise": 1
-    },
     "src/grant/converters.cr": {
       "library/public-method-has-spec": 4
     },
@@ -725,7 +722,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/query/assembler/predicate_renderer.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/unchecked-cast": 4
     },
     "src/grant/query/assembler/where.cr": {
@@ -849,7 +846,7 @@
       "library/public-return-type": 25
     },
     "src/grant/query/where_composition.cr": {
-      "library/public-method-has-spec": 21,
+      "library/public-method-has-spec": 19,
       "library/public-return-type": 1,
       "library/unchecked-cast": 4
     },

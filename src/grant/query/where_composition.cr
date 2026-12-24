@@ -7,33 +7,31 @@ require "./type_name_rooting"
 # column against the model behind the table when the association registry
 # knows one.
 module Grant::Query::JoinedColumns
+  # The model behind *qualifier* (an association name or a table name), or nil
+  # when no association of *owner_name* points at one (a raw joined table).
+  @[TypeOnce]
+  def self.model_for(owner_name : String, qualifier : String) : (Grant::Base.class)?
+    Grant::AssociationRegistry.reflections_for(owner_name).each do |reflection|
+      next if reflection.polymorphic?
+      return reflection.klass if reflection.name == qualifier || reflection.klass.table_name == qualifier
+    end
+
+    nil
+  end
+
   # True or false when *qualifier* (an association name or a table name) maps
   # to a model declared as an association of *owner_name*; nil when the
   # registry knows no model for it (a raw joined table).
   @[TypeOnce]
   def self.known_column?(owner_name : String, qualifier : String, column : String) : Bool?
-    Grant::AssociationRegistry.reflections_for(owner_name).each do |reflection|
-      next if reflection.polymorphic?
-      if reflection.name == qualifier || reflection.klass.table_name == qualifier
-        return reflection.klass.fields.includes?(column)
-      end
-    end
-
-    nil
+    model_for(owner_name, qualifier).try(&.fields.includes?(column))
   end
 
   # The table name behind *qualifier* (an association name or a table name),
   # or nil when no association of *owner_name* points at it.
   @[TypeOnce]
   def self.table_for(owner_name : String, qualifier : String) : String?
-    Grant::AssociationRegistry.reflections_for(owner_name).each do |reflection|
-      next if reflection.polymorphic?
-      if reflection.name == qualifier || reflection.klass.table_name == qualifier
-        return reflection.klass.table_name
-      end
-    end
-
-    nil
+    model_for(owner_name, qualifier).try(&.table_name)
   end
 end
 
