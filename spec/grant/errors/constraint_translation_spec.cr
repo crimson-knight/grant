@@ -163,6 +163,38 @@ describe "Grant constraint and lock error translation" do
     end
   end
 
+  describe "#translate_exception" do
+    mysql = Grant::Adapter::Mysql.new(name: "g01_mysql_numbers", url: "mysql://localhost/unused")
+
+    it "goes by the number of a MySQL server error" do
+      packet_error = MySql::Connection::PacketError.new("Error 1213: some text", 1213_u16)
+      mysql.translate_exception(packet_error).class.should eq(Grant::Deadlocked)
+    end
+
+    context "at the boundary" do
+      it "translates 1062 and 1290 with a read-only option" do
+        duplicate = MySql::Connection::PacketError.new("Error 1062: some text", 1062_u16)
+        mysql.translate_exception(duplicate).class.should eq(Grant::RecordNotUnique)
+
+        {"--read-only", "--super-read-only"}.each do |option|
+          refused = MySql::Connection::PacketError.new("Error 1290: The MySQL server is running with the #{option} option", 1290_u16)
+          mysql.translate_exception(refused).class.should eq(Grant::ReadOnlyError)
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "raises a plain StatementInvalid for the numbers beside them" do
+        {1061_u16, 1063_u16, 1289_u16, 1291_u16}.each do |code|
+          error = expect_raises(Grant::StatementInvalid, "Error #{code}: some text") do
+            raise mysql.translate_exception(MySql::Connection::PacketError.new("Error #{code}: some text", code))
+          end
+          error.class.should eq(Grant::StatementInvalid)
+        end
+      end
+    end
+  end
+
   describe "#translate_exception outside a transaction" do
     pg = Grant::Adapter::Pg.new(name: "g01_pg_translate", url: "postgres://localhost/unused")
     mysql = Grant::Adapter::Mysql.new(name: "g01_mysql_translate", url: "mysql://localhost/unused")

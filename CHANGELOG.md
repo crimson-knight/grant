@@ -10,7 +10,7 @@ crystal-mysql 0.22.1.
 
 **On MySQL, update Grant to 0.32.5 before crystal-mysql to 0.22.1, or both together.** An older Grant with
 crystal-mysql 0.22.1 raises a plain `Grant::StatementInvalid` for a duplicate key, a deadlock and every
-other error in this list, so a `rescue Grant::RecordNotUnique` is no longer reached.
+other MySQL error it used to tell apart, so a `rescue Grant::RecordNotUnique` is no longer reached.
 
 Minimum Crystal: 1.19.0
 
