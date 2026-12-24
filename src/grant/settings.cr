@@ -30,11 +30,11 @@ module Grant
     # Per-query override: `.in_chunks(of: n)`. See `docs/large_tables.md`.
     property in_clause_limit : Int32 = 1000
 
-    # `in_clause_limit` for a list of key tuples, refused below 1 before the
-    # list is cut into chunks of that size (#332).
+    # `in_clause_limit` for a query that is about to use it, refused below 1
+    # (#332).
     #
     # :nodoc:
-    # collar: none, where_tuples, the finders by a list of keys and the composite preloads call it; its boundary specs are the "tuple and column counts" context in find_where_spec.cr and the in_clause_limit examples in composite/associations_spec.cr.
+    # collar: none, where_tuples, the finders by a list of keys, the composite preloads and the chunked reads call it; its boundary specs are the "tuple and column counts" context in find_where_spec.cr and the in_clause_limit examples in composite/associations_spec.cr.
     def positive_in_clause_limit : Int32
       limit = @in_clause_limit
       raise ArgumentError.new("in_clause_limit must be positive") if limit <= 0
