@@ -118,6 +118,17 @@ private def in_outer_transaction(& : ->) : Nil
   end
 end
 
+# The caller gets the error that the block saw. A lost connection is the one
+# exception: MySQL's driver raises `IO::Error` inside the block, and outside it
+# every lost connection is a `Grant::ConnectionFailed`, early exit or not.
+private def should_reach_caller(raised : Exception, seen : Exception) : Nil
+  if seen.is_a?(IO::Error)
+    raised.should be_a(Grant::ConnectionFailed)
+  else
+    raised.should be(seen)
+  end
+end
+
 private def should_have_failed_once(statements : Array(String), end_name : String) : Nil
   commit = end_name == "commit"
   statements.count("RELEASE SAVEPOINT mark").should eq(commit ? 0 : 1)
@@ -144,7 +155,7 @@ describe "A failed end of a transaction block left early" do
               end
             end
             seen.size.should eq(1)
-            raised.should be(seen.first)
+            should_reach_caller(raised, seen.first)
           end
           should_have_failed_once(statements, {{ end_name }})
         end
@@ -176,7 +187,7 @@ describe "A failed end of a transaction block left early" do
               end
             end
             seen.size.should eq(1)
-            raised.should be(seen.first)
+            should_reach_caller(raised, seen.first)
           end
           should_have_failed_once(statements, {{ end_name }})
         end
