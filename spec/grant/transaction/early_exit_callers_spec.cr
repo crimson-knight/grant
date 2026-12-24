@@ -235,3 +235,73 @@ end
     {% end %}
   end
 {% end %}
+
+{% for way in %w(value return break) %}
+  private def migration_lock_with_{{ way.id }}(context : Grant::Schema::MigrationContext) : Symbol
+    context.with_migration_lock do
+      EarlyExitNote.add("migrated")
+      {{ way == "value" ? ":left".id : "#{way.id} :left".id }}
+    end
+  end
+{% end %}
+
+# Takes the lock once more without waiting, on another fiber and on a
+# connection that did not hold it: PostgreSQL and MySQL give a lock to the
+# session that has it a second time.
+private def should_be_free(tenant : String?) : Nil
+  adapter = EarlyExitNote.adapter
+  answer = Channel(Exception | Symbol).new
+  adapter.with_connection do |_|
+    spawn do
+      context = Grant::Schema::MigrationContext.new(adapter, lock_timeout: Time::Span.zero, verbose: false, tenant: tenant)
+      answer.send(context.with_migration_lock { :taken })
+    rescue error
+      answer.send(error)
+    end
+    answer.receive.should eq(:taken)
+  end
+end
+
+private def leave_migration_lock(tenant : String?, & : Grant::Schema::MigrationContext -> Symbol) : Nil
+  adapter = EarlyExitNote.adapter
+  context = Grant::Schema::MigrationContext.new(adapter, verbose: false, tenant: tenant)
+  yield(context).should eq(:left)
+  adapter.active_checkouts.should eq(0)
+  adapter.pinned_connection?.should be_nil
+  should_be_free(tenant)
+  adapter.active_checkouts.should eq(0)
+end
+
+describe "Leaving a block that holds the migration lock" do
+  {% for way in %w(value return break) %}
+    it "frees the lock and the connection, with {{ way.id }}" do
+      EarlyExitDatabase.prepare do
+        leave_migration_lock(nil) { |context| migration_lock_with_{{ way.id }}(context) }
+        EarlyExitDatabase.stored.should eq(["migrated"])
+        EarlyExitDatabase.should_be_settled
+      ensure
+        EarlyExitNote.adapter.open("DROP TABLE IF EXISTS schema_migrations", &.exec("DROP TABLE IF EXISTS schema_migrations"))
+      end
+    end
+
+    if CURRENT_ADAPTER == "pg"
+      it "frees them in a tenant's schema and resets the search path, with {{ way.id }}" do
+        schema = "early_exit_migration_tenant"
+        EarlyExitDatabase.prepare do
+          adapter = EarlyExitNote.adapter
+          Grant::SchemaTenant.drop_schema(schema, adapter: adapter, cascade: true)
+          Grant::SchemaTenant.create_schema(schema, adapter: adapter)
+          begin
+            Grant::SchemaTenant.create_tables(schema, EarlyExitNote)
+            leave_migration_lock(schema) { |context| migration_lock_with_{{ way.id }}(context) }
+            Grant::SchemaTenant.active?.should be_false
+            EarlyExitDatabase.stored("#{schema}.early_exit_notes").should eq(["migrated"])
+            EarlyExitDatabase.should_be_settled
+          ensure
+            EarlyExitDatabase.with_second_connection(&.exec("DROP SCHEMA IF EXISTS #{schema} CASCADE"))
+          end
+        end
+      end
+    end
+  {% end %}
+end
