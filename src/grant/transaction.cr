@@ -603,8 +603,11 @@ module Grant::Transaction
       begin
         execute_control(state.connection, state.adapter, "RELEASE SAVEPOINT #{savepoint.name}")
       rescue release_error
-        undo_after_failure("RELEASE SAVEPOINT") { undo_savepoint(state, savepoint) }
-        raise release_error
+        begin
+          log_failed_rollback("RELEASE SAVEPOINT") { undo_savepoint(state, savepoint) }
+        ensure
+          raise release_error
+        end
       end
       publish_transaction_end(state, outcome, savepoint.started_at, savepoint.name)
       callbacks.concat(take_released_savepoint_callbacks(state, savepoint.marks)) unless previous_joinable
@@ -632,12 +635,13 @@ module Grant::Transaction
     due.each(&.call)
   end
 
-  # Runs the rollback that follows a failed *statement*. The caller raises that
-  # statement's error, so an error of the rollback is logged instead.
-  private def self.undo_after_failure(statement : String, & : ->) : Nil
+  # Runs the rollback that follows a failed *statement*. Its own error is logged,
+  # because the caller then raises the error of *statement* in its place.
+  private def self.log_failed_rollback(statement : String, & : ->) : Nil
     yield
   rescue ex
     Grant::Log.warn(exception: ex) { "Rollback after a failed #{statement} failed" }
+    raise ex
   end
 
   # Treats the release of a savepoint under a non-joinable level as that
@@ -742,10 +746,14 @@ module Grant::Transaction
     rescue Rollback
       outcome = Grant::Events::TransactionOutcome::Rollback
       nil
-    rescue ex
+    rescue ex : IO::Error
       outcome = Grant::Events::TransactionOutcome::Rollback
       # Only the block's own I/O error: one from COMMIT is a lost connection.
-      raise !settled && ex.is_a?(IO::Error) ? PreservedIOError.new(ex) : ex
+      raise PreservedIOError.new(ex) unless settled
+      raise ex
+    rescue ex
+      outcome = Grant::Events::TransactionOutcome::Rollback
+      raise ex
     ensure
       # Every way out passes here: the block's value, `next`, a `return` or
       # `break` out of the block, and an exception. After `return` or `break` an
@@ -780,8 +788,11 @@ module Grant::Transaction
         # nothing to commit.
         execute_control(state.raw_connection, state.adapter, "COMMIT") unless state.begin_pending?
       rescue commit_error
-        undo_after_failure("COMMIT") { abort_real(state, callbacks) }
-        raise commit_error
+        begin
+          log_failed_rollback("COMMIT") { abort_real(state, callbacks) }
+        ensure
+          raise commit_error
+        end
       end
       callbacks.concat(finalize_commit(state))
     else

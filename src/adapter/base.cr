@@ -426,16 +426,16 @@ abstract class Grant::Adapter::Base
   def open_pool_connection(sql : String? = nil, binds = nil, &)
     lost_retries = Grant::Adapter::PoolSupport.idempotent_read?(sql) ? Math.min(@retry_attempts, 1) : 0
     attempt = 0
-    loop do
-      return checked_out(sql, binds) { |conn| yield conn }
-    rescue ex : ::DB::ConnectionLost
-      raise ex if lost_retries == 0
-      lost_retries -= 1
-      sleep Grant::Adapter::PoolSupport.backoff(@retry_delay, attempt)
-      attempt += 1
+    translating_errors(sql, binds) do
+      loop do
+        return checked_out(sql, binds) { |conn| yield conn }
+      rescue ex : ::DB::ConnectionLost
+        raise ex if lost_retries == 0
+        lost_retries -= 1
+        sleep Grant::Adapter::PoolSupport.backoff(@retry_delay, attempt)
+        attempt += 1
+      end
     end
-  rescue ex : ::Exception
-    raise translate_exception(ex, sql, binds)
   end
 
   # Checks out a connection of its own for a transaction. Nothing is retried once
@@ -444,9 +444,15 @@ abstract class Grant::Adapter::Base
   #
   # :nodoc:
   def open_transaction_connection(& : DB::Connection -> T) : T forall T
-    checked_out { |connection| yield connection }
+    translating_errors(nil, nil) do
+      checked_out { |connection| yield connection }
+    end
+  end
+
+  private def translating_errors(sql : String?, binds, &)
+    yield
   rescue ex : ::Exception
-    raise translate_exception(ex, nil, nil)
+    raise translate_exception(ex, sql, binds)
   end
 
   private def checked_out(sql : String? = nil, binds = nil, &)
