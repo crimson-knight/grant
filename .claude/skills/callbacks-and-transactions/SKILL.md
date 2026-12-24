@@ -241,29 +241,38 @@ end
 User.transaction do
   user.save!
 
-  # Nested transaction uses a savepoint
-  User.transaction do
+  # `requires_new` opens a savepoint
+  User.transaction(requires_new: true) do
     audit_log.save!
-    raise Grant::Transaction::Rollback.new  # Only rolls back nested
+    raise Grant::Transaction::Rollback.new  # Undoes audit_log only
   end
 
   # user.save! is still committed
 end
 ```
 
-### True Nested Transactions
+Without `requires_new` the inner block joins the outer transaction, and `Rollback` in it undoes nothing.
+
+### Independent Transactions
 
 ```crystal
 User.transaction do
-  outer_record.save!
-
-  User.transaction(requires_new: true) do
-    independent_record.save!  # Separate transaction
+  User.transaction(independent: true) do
+    independent_record.save!  # Separate transaction, stays saved
   end
 
+  outer_record.save!
   raise "Error!"  # Only outer rolls back
 end
 ```
+
+SQLite allows one writer at a time, so there the independent block can write only before the outer block
+has written; after that its write fails with a busy or locked error.
+
+One case in nested blocks needs `next`: when an inner block that is `independent: true` or on another
+database sits directly in another transaction block whose value has the same type, Crystal 1.22.3 skips
+the inner block's cleanup after `break`, or after `return` from a method that yields. The inner
+transaction then stays open.
 
 ## Isolation Levels
 

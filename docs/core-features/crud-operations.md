@@ -526,13 +526,13 @@ Grant::Base.transaction do
   account = Account.create!(user: user)
 end
 
-# Nested transactions (savepoints)
+# Nested transactions: `requires_new` opens a savepoint, a plain block joins the outer transaction
 User.transaction do
   user1 = User.create!(name: "User 1")
   
-  User.transaction do
+  User.transaction(requires_new: true) do
     user2 = User.create!(name: "User 2")
-    # Inner transaction can roll back independently
+    # Raising Grant::Transaction::Rollback here undoes user2 only
   end
 end
 ```

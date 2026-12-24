@@ -59,36 +59,50 @@ end
 
 ### Nested Transactions
 
-Grant supports nested transactions using savepoints:
+A plain nested block joins the transaction that is already open. `Grant::Transaction::Rollback` ends
+the inner block and undoes nothing; any other exception rolls back everything once it leaves the outer
+block:
 
 ```crystal
 User.transaction do
   user.save!
   
-  # Nested transaction with savepoint
+  # Joins the outer transaction
   User.transaction do
     audit_log.save!
-    raise Grant::Transaction::Rollback.new  # Only rolls back the nested transaction
+    raise Grant::Transaction::Rollback.new  # Ends this block; audit_log stays saved
   end
   
-  # user.save! is still committed
+  # user and audit_log are both committed
 end
 ```
 
-For true nested transactions, use `requires_new`:
+To undo only the inner work, use `requires_new`. It opens a savepoint:
 
 ```crystal
 User.transaction do
   outer_record.save!
   
   User.transaction(requires_new: true) do
-    # This runs in a completely separate transaction
-    independent_record.save!
+    inner_record.save!
+    raise Grant::Transaction::Rollback.new  # Undoes inner_record only
   end
   
-  raise "Error!"  # Only outer transaction rolls back
+  # outer_record is committed. An exception here would undo both records.
 end
 ```
+
+For work that stays saved when the outer transaction rolls back, use `independent: true`. It opens a
+separate transaction on a connection of its own. On a pinned connection or in a schema tenant block it
+is a savepoint instead.
+
+SQLite allows one writer at a time, so there the independent block can write only before the outer block
+has written; after that its write fails with a busy or locked error.
+
+One case in nested blocks needs `next`: when an inner block that is `independent: true` or on another
+database sits directly in another transaction block whose value has the same type, Crystal 1.22.3 skips
+the inner block's cleanup after `break`, or after `return` from a method that yields. The inner
+transaction then stays open.
 
 ### Isolation Levels
 
