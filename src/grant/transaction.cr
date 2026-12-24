@@ -482,12 +482,16 @@ module Grant::Transaction
   #   SAVEPOINT, rolled back independently and along with the outer transaction.
   # - Otherwise the block joins the enclosing transaction (a `Rollback` is
   #   swallowed without undoing anything, as in ActiveRecord).
+  #
+  # The methods here that yield have no `return` of their own: when such calls
+  # nest, Crystal 1.22.3 runs every `ensure` around the outer call at its
+  # `return`, up to those of the method that called it.
   def self.run(adapter : Grant::Adapter::Base, options : Options, & : -> T) : T? forall T
     state = current_state_for?(adapter)
-    return run_real(adapter, options) { yield } unless state
-
     stack = fiber_stack
-    if state.same?(stack.last?)
+    if state.nil?
+      run_real(adapter, options) { yield }
+    elsif state.same?(stack.last?)
       run_nested(state, adapter, options) { yield }
     else
       # The open transaction on *adapter* has a transaction on another database
@@ -495,10 +499,16 @@ module Grant::Transaction
       # enlist their callbacks and record snapshots with it, not with the
       # other database's transaction.
       stack.push(state)
+      removed = false
       begin
         run_nested(state, adapter, options) { yield }
       ensure
-        stack.pop if stack.last?.same?(state)
+        # Once only: when an error passes here again after `return` or `break`,
+        # the last entry can be the open transaction itself.
+        unless removed
+          removed = true
+          stack.pop if stack.last?.same?(state)
+        end
       end
     end
   end
@@ -516,72 +526,152 @@ module Grant::Transaction
   end
 
   private def self.run_nested(state : TransactionState, adapter : Grant::Adapter::Base, options : Options, & : -> T) : T? forall T
-    if options.independent
-      if Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?
-        # A schema-tenant or pinned-connection block owns one physical
-        # connection; a second one would lose its session state, so nest with
-        # a savepoint instead.
-        return run_savepoint(state, options.joinable, nil) { yield }
-      end
-      return run_real(adapter, options) { yield }
-    end
-
-    if options.isolation
+    # A schema-tenant or pinned-connection block owns one physical connection; a
+    # second one would lose its session state, so an independent transaction
+    # nests with a savepoint there.
+    owns_connection = options.independent && (Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?)
+    if options.isolation && !options.independent
       raise Grant::TransactionIsolationError.new
     end
 
-    if options.requires_new || !state.joinable?
+    if options.independent && !owns_connection
+      run_real(adapter, options) { yield }
+    elsif options.independent || options.requires_new || !state.joinable?
       run_savepoint(state, options.joinable, nil) { yield }
     else
       run_joined { yield }
     end
   end
 
+  # A `Rollback` raised by the block ends the block only. After `return` or
+  # `break` the end of the transaction around it runs while this `rescue` is
+  # still active; a `Rollback` raised out there is not this block's to take. The
+  # `ensure` tells them apart: it has run once already by then.
   private def self.run_joined(& : -> T) : T? forall T
-    yield
-  rescue Rollback
-    nil
+    left = false
+    raised_outside = false
+    begin
+      begin
+        yield
+      ensure
+        raised_outside = left
+        left = true
+      end
+    rescue ex : Rollback
+      raise ex if raised_outside
+      nil
+    end
   end
 
   # A savepoint opened directly under a non-joinable level (for example the
   # `Grant::Spec` wrapper) settles its own after_commit callbacks when it is
   # released, as ActiveRecord does (`run_commit_callbacks: !joinable`). Those
-  # callbacks run after the release, outside the database-error rescue.
+  # callbacks run after the release, outside the database-error rescue, also
+  # when the block was left with `return` or `break`.
   private def self.run_savepoint(state : TransactionState, joinable : Bool, name : String?, & : -> T) : T? forall T
-    outcome = run_savepoint_body(state, joinable, name) { yield }
-    if callbacks = outcome[0]
-      callbacks.each(&.call)
+    callbacks = [] of Proc(Nil)
+    begin
+      run_savepoint_body(state, joinable, name, callbacks) { yield }
+    ensure
+      run_due_callbacks(callbacks)
     end
-    outcome[1]
   end
 
-  private def self.run_savepoint_body(state : TransactionState, joinable : Bool, name : String?, & : -> T) : {Array(Proc(Nil))?, T?} forall T
-    savepoint_name = name || state.next_savepoint_name
-    marks = savepoint_marks(state)
+  private def self.run_savepoint_body(state : TransactionState, joinable : Bool, name : String?, callbacks : Array(Proc(Nil)), & : -> T) : T? forall T
+    savepoint = open_savepoint(state, name)
     previous_joinable = state.joinable?
     state.joinable = joinable
-    started_at = Time.instant
+    outcome = Grant::Events::TransactionOutcome::Commit
+    settled = false
+    settle_error = nil.as(::Exception?)
+    raised = false
 
     begin
-      execute_control(state.connection, state.adapter, "SAVEPOINT #{savepoint_name}")
-      publish_transaction_start(state, savepoint_name)
-      value = yield
-      execute_control(state.connection, state.adapter, "RELEASE SAVEPOINT #{savepoint_name}")
-      publish_transaction_end(state, Grant::Events::TransactionOutcome::Commit, started_at, savepoint_name)
-      {previous_joinable ? nil : take_released_savepoint_callbacks(state, marks), value}
-    rescue Rollback
-      rollback_to_savepoint(state, savepoint_name, marks)
-      publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, started_at, savepoint_name)
-      {nil, nil}
+      yield
+    rescue ex : Rollback
+      # The savepoint has ended already (see `run_real_on`).
+      raise ex if settled
+      outcome = Grant::Events::TransactionOutcome::Rollback
+      nil
     rescue ex
-      rollback_to_savepoint(state, savepoint_name, marks)
-      publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, started_at, savepoint_name)
+      outcome = Grant::Events::TransactionOutcome::Rollback
+      raised = true
       raise ex
     ensure
-      state.joinable = previous_joinable
+      # Every way out passes here, and the savepoint is settled the first time
+      # (see `run_real_on`).
+      if settled
+        raise settle_error if settle_error && !raised
+      else
+        settled = true
+        begin
+          settle_savepoint(state, savepoint, outcome, previous_joinable, callbacks)
+        rescue error
+          settle_error = error
+          raise error
+        end
+      end
     end
   rescue ex : DB::Error
     handle_transaction_error(state.adapter, ex)
+  end
+
+  @[TypeOnce]
+  private def self.open_savepoint(state : TransactionState, name : String?) : SavepointMarker
+    savepoint = SavepointMarker.new(name || state.next_savepoint_name, savepoint_marks(state))
+    execute_control(state.connection, state.adapter, "SAVEPOINT #{savepoint.name}")
+    publish_transaction_start(state, savepoint.name)
+    savepoint
+  end
+
+  # Releases *savepoint*, or undoes its work when *outcome* is a rollback or the
+  # release fails. A failed release reaches the caller. Adds the after_commit
+  # callbacks that are due now to *callbacks*.
+  @[TypeOnce]
+  private def self.settle_savepoint(state : TransactionState, savepoint : SavepointMarker, outcome : Grant::Events::TransactionOutcome, previous_joinable : Bool, callbacks : Array(Proc(Nil))) : Nil
+    if outcome.commit?
+      begin
+        execute_control(state.connection, state.adapter, "RELEASE SAVEPOINT #{savepoint.name}")
+      rescue release_error
+        begin
+          log_failed_rollback("RELEASE SAVEPOINT") { undo_savepoint(state, savepoint) }
+        ensure
+          raise release_error
+        end
+      end
+      publish_transaction_end(state, outcome, savepoint.started_at, savepoint.name)
+      callbacks.concat(take_released_savepoint_callbacks(state, savepoint.marks)) unless previous_joinable
+    else
+      undo_savepoint(state, savepoint)
+    end
+  ensure
+    state.joinable = previous_joinable
+  end
+
+  @[TypeOnce]
+  private def self.undo_savepoint(state : TransactionState, savepoint : SavepointMarker) : Nil
+    rollback_to_savepoint(state, savepoint.name, savepoint.marks)
+    publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+  end
+
+  # Empties *callbacks* before it runs them, so an error raised by one of them
+  # cannot run them a second time.
+  @[TypeOnce]
+  private def self.run_due_callbacks(callbacks : Array(Proc(Nil))) : Nil
+    return if callbacks.empty?
+
+    due = callbacks.dup
+    callbacks.clear
+    due.each(&.call)
+  end
+
+  # Runs the rollback that follows a failed *statement*. Its own error is logged,
+  # because the caller then raises the error of *statement* in its place.
+  private def self.log_failed_rollback(statement : String, & : ->) : Nil
+    yield
+  rescue ex
+    Grant::Log.warn(exception: ex) { "Rollback after a failed #{statement} failed" }
+    raise ex
   end
 
   # Treats the release of a savepoint under a non-joinable level as that
@@ -649,72 +739,120 @@ module Grant::Transaction
   end
 
   private def self.run_real(adapter : Grant::Adapter::Base, options : Options, & : -> T) : T? forall T
-    outcome = begin
-      if conn = Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?
-        run_real_on(conn, adapter, options) { yield }
-      else
-        # Use a dedicated pool checkout outside schema tenancy. Inside a schema
-        # block the same already-pinned connection must carry BEGIN through
-        # COMMIT so every statement sees the active search_path.
-        adapter.open_pool_connection do |pooled|
-          run_real_on(pooled, adapter, options) { yield }
-        end
-      end
-    rescue ex : DB::Error
-      handle_transaction_error(adapter, ex)
-    rescue ex : PreservedIOError
-      raise ex.original
-    end
-
-    # Commit callbacks run after the transaction leaves the fiber stack. Run
-    # them outside the database-error rescue so their exceptions are preserved.
-    outcome[0].each(&.call)
-    outcome[1]
-  end
-
-  private def self.run_real_on(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, & : -> T) : {Array(Proc(Nil)), T?} forall T
-    if options.lazy_begin
-      state = TransactionState.new(conn, options, adapter)
-      state.defer_begin!
-      fiber_stack.push(state)
-    else
-      execute_begin(conn, adapter, options)
-      state = TransactionState.new(conn, options, adapter)
-      fiber_stack.push(state)
-      publish_transaction_start(state, nil)
-    end
-    value : T? = nil
-
+    callbacks = [] of Proc(Nil)
     begin
       begin
-        value = yield
-      rescue ex : IO::Error
-        raise PreservedIOError.new(ex)
+        if conn = Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?
+          run_real_on(conn, adapter, options, callbacks) { yield }
+        else
+          # Use a dedicated pool checkout outside schema tenancy. Inside a schema
+          # block the same already-pinned connection must carry BEGIN through
+          # COMMIT so every statement sees the active search_path.
+          adapter.open_transaction_connection do |pooled|
+            run_real_on(pooled, adapter, options, callbacks) { yield }
+          end
+        end
+      rescue ex : DB::Error
+        handle_transaction_error(adapter, ex)
+      rescue ex : PreservedIOError
+        raise ex.original
       end
-      # A deferred BEGIN that never went out means no statement ran: there is
-      # nothing to commit.
-      execute_control(conn, adapter, "COMMIT") unless state.begin_pending?
-    rescue Rollback
-      return {abort_real(state), nil}
-    rescue ex
-      abort_real(state).each(&.call)
-      raise ex
+    ensure
+      # Callbacks run after the transaction leaves the fiber stack and its
+      # connection is back in the pool, also when the block was left with
+      # `return` or `break`. They stay outside the database-error rescue so
+      # their exceptions are preserved.
+      run_due_callbacks(callbacks)
     end
-
-    {finalize_commit(state), value}
   end
 
-  # Issues ROLLBACK and settles the state. The state leaves the stack even if
-  # ROLLBACK itself fails. Returns the rollback callbacks to run.
-  @[TypeOnce]
-  private def self.abort_real(state : TransactionState) : Array(Proc(Nil))
+  private def self.run_real_on(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, callbacks : Array(Proc(Nil)), & : -> T) : T? forall T
+    state = open_real(conn, adapter, options)
+    outcome = Grant::Events::TransactionOutcome::Commit
+    settled = false
+    settle_error = nil.as(::Exception?)
+    raised = false
+
     begin
-      execute_control(state.raw_connection, state.adapter, "ROLLBACK") unless state.begin_pending?
+      yield
+    rescue ex : Rollback
+      # Raised after the end, by a callback or an `ensure` further out: there is
+      # nothing left to undo here, and the caller gets it as any other error.
+      raise ex if settled
+      outcome = Grant::Events::TransactionOutcome::Rollback
+      nil
+    rescue ex : IO::Error
+      outcome = Grant::Events::TransactionOutcome::Rollback
+      raised = true
+      # An I/O error from COMMIT is a lost connection; any other is the caller's.
+      raise ex if ex.same?(settle_error)
+      raise PreservedIOError.new(ex)
     rescue ex
-      finalize_rollback(state).each(&.call)
+      outcome = Grant::Events::TransactionOutcome::Rollback
+      raised = true
       raise ex
+    ensure
+      # Every way out passes here: the block's value, `next`, a `return` or
+      # `break` out of the block, and an exception. Crystal runs this at the
+      # `return` or `break` itself, where the block's own `rescue` and `ensure`
+      # are still active: an error raised here goes to them first, and then this
+      # is reached a second time. *settled* keeps the end to one time. When the
+      # block's `rescue` took the error of a failed COMMIT, it is raised again,
+      # so the caller learns that nothing was stored.
+      if settled
+        raise settle_error if settle_error && !raised
+      else
+        settled = true
+        begin
+          settle_real(state, outcome, callbacks)
+        rescue error
+          settle_error = error
+          raise error
+        end
+      end
     end
-    finalize_rollback(state)
+  end
+
+  @[TypeOnce]
+  private def self.open_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options) : TransactionState
+    execute_begin(conn, adapter, options) unless options.lazy_begin
+    state = TransactionState.new(conn, options, adapter)
+    state.defer_begin! if options.lazy_begin
+    fiber_stack.push(state)
+    publish_transaction_start(state, nil) unless options.lazy_begin
+    state
+  end
+
+  # Ends a real transaction: COMMIT, or ROLLBACK when *outcome* is a rollback or
+  # the COMMIT fails. The state leaves the stack whatever the database answers,
+  # and a failed statement reaches the caller. Adds the callbacks that are due
+  # to *callbacks*, for the caller to run.
+  @[TypeOnce]
+  private def self.settle_real(state : TransactionState, outcome : Grant::Events::TransactionOutcome, callbacks : Array(Proc(Nil))) : Nil
+    if outcome.commit?
+      begin
+        # A deferred BEGIN that never went out means no statement ran: there is
+        # nothing to commit.
+        execute_control(state.raw_connection, state.adapter, "COMMIT") unless state.begin_pending?
+      rescue commit_error
+        begin
+          log_failed_rollback("COMMIT") { abort_real(state, callbacks) }
+        ensure
+          raise commit_error
+        end
+      end
+      callbacks.concat(finalize_commit(state))
+    else
+      abort_real(state, callbacks)
+    end
+  end
+
+  # Issues ROLLBACK and settles the state, also when ROLLBACK itself fails.
+  @[TypeOnce]
+  private def self.abort_real(state : TransactionState, callbacks : Array(Proc(Nil))) : Nil
+    execute_control(state.raw_connection, state.adapter, "ROLLBACK") unless state.begin_pending?
+  ensure
+    callbacks.concat(finalize_rollback(state))
   end
 
   @[TypeOnce]
@@ -907,16 +1045,7 @@ module Grant::Transaction
     end
 
     raise NotOpenError.new("Transaction was not opened with begin_transaction") unless state.manual?
-    callbacks = begin
-      execute_control(state.connection, state.adapter, "COMMIT")
-      finalize_commit(state)
-    rescue ex
-      abort_real(state).each(&.call) if state.open?
-      raise ex
-    ensure
-      release_manual(state)
-    end
-    callbacks.each(&.call)
+    settle_manual(state, Grant::Events::TransactionOutcome::Commit)
   end
 
   # :nodoc:
@@ -934,12 +1063,23 @@ module Grant::Transaction
     end
 
     raise NotOpenError.new("Transaction was not opened with begin_transaction") unless state.manual?
-    callbacks = begin
-      abort_real(state)
+    settle_manual(state, Grant::Events::TransactionOutcome::Rollback)
+  end
+
+  # Settles a manual transaction, gives its connection back and runs the
+  # callbacks that are due.
+  @[TypeOnce]
+  private def self.settle_manual(state : TransactionState, outcome : Grant::Events::TransactionOutcome) : Nil
+    callbacks = [] of Proc(Nil)
+    begin
+      begin
+        settle_real(state, outcome, callbacks)
+      ensure
+        release_manual(state)
+      end
     ensure
-      release_manual(state)
+      run_due_callbacks(callbacks)
     end
-    callbacks.each(&.call)
   end
 
   @[TypeOnce]
@@ -965,7 +1105,9 @@ module Grant::Transaction
     # returns the block's value (`nil` if the block raised `Rollback`). Every
     # `save`/`update`/`destroy` performed in the block is committed atomically
     # when the block returns; any uncaught exception (or
-    # `Grant::Transaction::Rollback`) rolls the whole thing back.
+    # `Grant::Transaction::Rollback`) rolls the whole thing back. Leaving the
+    # block with `next`, `return` or `break` is a normal end and commits, as in
+    # crystal-db's own `transaction`.
     #
     # Called inside an open transaction, a plain block **joins** it (no SAVEPOINT
     # round trip); `Rollback` in a joined block is swallowed without undoing

@@ -318,7 +318,7 @@
       "library/collared-spec": 10
     },
     "src/adapter/base.cr": {
-      "library/public-method-has-spec": 31,
+      "library/public-method-has-spec": 30,
       "library/public-return-type": 11,
       "library/swallowed-rescue": 8,
       "library/typed-raise": 1
@@ -357,7 +357,7 @@
       "library/public-method-has-spec": 12
     },
     "src/grant/advisory_lock.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 5
     },
     "src/grant/aggregations.cr": {
       "library/public-method-has-spec": 7,
@@ -793,7 +793,7 @@
       "library/public-method-has-spec": 8
     },
     "src/grant/query/from_and_with.cr": {
-      "library/public-method-has-spec": 23,
+      "library/public-method-has-spec": 19,
       "library/public-return-type": 13
     },
     "src/grant/query/grouping.cr": {
@@ -813,9 +813,6 @@
     },
     "src/grant/query/readonly.cr": {
       "library/public-method-has-spec": 2
-    },
-    "src/grant/query/relation_merging.cr": {
-      "library/public-method-has-spec": 1
     },
     "src/grant/query/relation_rewrites.cr": {
       "library/public-method-has-spec": 8
@@ -906,13 +903,10 @@
       "library/public-method-has-spec": 6
     },
     "src/grant/scale/schema_tenant.cr": {
-      "library/public-method-has-spec": 5
+      "library/public-method-has-spec": 4
     },
     "src/grant/scale/streaming.cr": {
       "library/public-method-has-spec": 2
-    },
-    "src/grant/scale/tenant.cr": {
-      "library/public-method-has-spec": 1
     },
     "src/grant/schema/alter_table.cr": {
       "library/public-method-has-spec": 76,
@@ -1036,7 +1030,7 @@
       "library/typed-raise": 2
     },
     "src/grant/sharding/geo_resolver.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/public-return-type": 2,
       "library/typed-raise": 1,
       "library/unsynchronized-class-variable": 1
@@ -1120,7 +1114,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/file_system.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/sqlite_engine/freelist.cr": {
       "library/public-method-has-spec": 1
@@ -1438,7 +1432,7 @@
       "library/typed-raise": 1
     },
     "src/grant/transaction.cr": {
-      "library/public-method-has-spec": 15,
+      "library/public-method-has-spec": 12,
       "library/swallowed-rescue": 1,
       "library/typed-raise": 1
     },

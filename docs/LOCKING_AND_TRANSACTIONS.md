@@ -42,38 +42,87 @@ User.transaction do
 end
 ```
 
+Leaving the block early with `next`, `return` or `break` is a normal end: the transaction commits,
+and then its `after_commit` callbacks run. This is what crystal-db's own `transaction` does, and Active
+Record since 7.1. To leave early and undo the work, raise `Grant::Transaction::Rollback.new`.
+
+```crystal
+def register(email : String) : User?
+  User.transaction do
+    user = User.create!(email: email)
+    return user if user.invited?  # Commits the new user
+    Profile.create!(user_id: user.id)
+    user
+  end
+end
+```
+
+With `return` or `break` the commit happens at that line. When it fails, the caller gets the error and
+nothing is stored, but a `rescue` or `ensure` around that line in the block runs after the failed commit,
+outside the transaction: a save there is stored on its own.
+
 ### Nested Transactions
 
-Grant supports nested transactions using savepoints:
+A plain nested block joins the transaction that is already open. `Grant::Transaction::Rollback` ends
+the inner block and undoes nothing; any other exception rolls back everything once it leaves the outer
+block:
 
 ```crystal
 User.transaction do
   user.save!
   
-  # Nested transaction with savepoint
+  # Joins the outer transaction
   User.transaction do
     audit_log.save!
-    raise Grant::Transaction::Rollback.new  # Only rolls back the nested transaction
+    raise Grant::Transaction::Rollback.new  # Ends this block; audit_log stays saved
   end
   
-  # user.save! is still committed
+  # user and audit_log are both committed
 end
 ```
 
-For true nested transactions, use `requires_new`:
+To undo only the inner work, use `requires_new`. It opens a savepoint:
 
 ```crystal
 User.transaction do
   outer_record.save!
   
   User.transaction(requires_new: true) do
-    # This runs in a completely separate transaction
-    independent_record.save!
+    inner_record.save!
+    raise Grant::Transaction::Rollback.new  # Undoes inner_record only
   end
   
-  raise "Error!"  # Only outer transaction rolls back
+  # outer_record is committed. An exception here would undo both records.
 end
 ```
+
+For work that stays saved when the outer transaction rolls back, use `independent: true`. It opens a
+separate transaction on a connection of its own. On a pinned connection or in a schema tenant block it
+is a savepoint instead.
+
+SQLite allows one writer at a time, so there the independent block can write only before the outer block
+has written; after that its write fails with a busy or locked error.
+
+A block that holds a transaction, a savepoint, a connection or an advisory lock can stand inside another
+such block, also with a loop or a yielding method in between. Leave the inner one with `next`. This goes for
+`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock` and `SchemaTenant.with`:
+
+```crystal
+User.transaction do
+  users.each do |user|
+    User.transaction(independent: true) do
+      next if user.visited?  # Ends this transaction, then takes the next user
+      user.update!(visited: true)
+    end
+  end
+end
+```
+
+This is a fault in Crystal 1.22.3: after `break` or `return` the inner block can stay open. Later saves on
+that fiber are then lost, or the connection or the advisory lock stays taken.
+
+Leave a `disable_referential_integrity` block with `next` as well, nested or not. After `return` or `break`
+the checks stay off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
 
 ### Isolation Levels
 
@@ -190,7 +239,8 @@ end
 options `requires_new:` (a savepoint inside an open transaction) and
 `isolation:` (outermost transaction only). A block that raises
 `Grant::Transaction::Rollback` undoes its work and raises `Rollback` again, since
-there is no value to return.
+there is no value to return. Leaving the block with `next`, `return` or `break` commits, as in
+`transaction`.
 
 ## Optimistic Locking
 

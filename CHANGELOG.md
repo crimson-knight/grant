@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- #589: **Saved rows could be lost after `return` or `break`.** Leaving a `transaction` or `with_lock`
+  block with `return` or `break` left the transaction open: nothing was committed, later saves on the same
+  fiber went into that transaction as well, and all of them were undone when its connection closed. Leaving
+  the block this way now commits, runs the `after_commit` callbacks and gives the connection back, the
+  same as reaching the end of the block or leaving it with `next`. crystal-db's own `transaction` and Active
+  Record since 7.1 do the same. An exception still rolls back, also one raised by an `ensure` in the block
+  after `return` or `break`. To leave early and undo the work, raise `Grant::Transaction::Rollback.new`.
+  One case remains, a fault in Crystal 1.22.3, for a block that holds a transaction, a savepoint, a
+  connection or an advisory lock (`transaction`, `with_lock`, `savepoint`, `with_connection`,
+  `with_advisory_lock`, `SchemaTenant.with`). Inside another such block, also with a loop or a yielding
+  method in between, leave the inner one with `next`. After `break` or `return` it can stay open: later saves
+  on that fiber are then lost, or its connection or lock stays taken.
+- A single block (not one inside another) left with `return` or `break` gives its connection back once, also when an `after_commit` callback
+  or an `ensure` further out raises. It was given back twice, so two fibers could share one connection. The
+  same repair is in `with_connection`, `Grant::AdvisoryLock.synchronize`, `Grant::SchemaTenant.with` and the
+  SQLite table rebuild of a schema change.
+- After `return` or `break`, a failed COMMIT or RELEASE SAVEPOINT reaches the caller also when a `rescue` in
+  the block takes the error. After a failed COMMIT that `rescue`, and any `ensure` in the block, runs outside
+  the transaction.
+- `Grant::Transaction::Rollback` raised by an `after_commit` callback reaches the caller after `return` or
+  `break` too, as it does at the end of the block.
+- Leave a `disable_referential_integrity` block with `next`, not `return` or `break`: after those the checks
+  stay off, on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
+- An `ensure` in a method with nested transaction blocks could run too early, before the code after the
+  outer block, and then a second time. It now runs once, at the end.
+- When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
+  error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
+  connection is back in the pool, like `after_commit` callbacks.
 - #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
   in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
   for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a
