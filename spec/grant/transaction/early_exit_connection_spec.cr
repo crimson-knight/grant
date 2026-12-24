@@ -283,14 +283,20 @@ end
     end
   end
 
+  # Crystal runs this ensure again for the error it raises, so the block runs
+  # the first time only.
   private def tenant_ensure(& : ->) : Symbol
+    yielded = false
     begin
       Grant::SchemaTenant.with(FIRST_TENANT, adapter: adapter) do
         EarlyExitNote.add("first tenant")
         return :left
       end
     ensure
-      yield
+      unless yielded
+        yielded = true
+        yield
+      end
     end
   end
 

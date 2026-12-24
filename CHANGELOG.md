@@ -9,10 +9,17 @@
   same as reaching the end of the block or leaving it with `next`. crystal-db's own `transaction` and Active
   Record since 7.1 do the same. An exception still rolls back, also one raised by an `ensure` in the block
   after `return` or `break`. To leave early and undo the work, raise `Grant::Transaction::Rollback.new`.
-  One case remains, a fault in Crystal 1.22.3: when a block is left with `break`, or with `return` from a
-  method that yields, and it is nested directly in another transaction block whose value has the same type,
-  Crystal skips the inner block's cleanup. An inner `requires_new` block then commits with the outer one,
-  but an inner `independent` transaction, or one on another database, stays open. Use `next` there.
+  One case remains, a fault in Crystal 1.22.3. Inside any other transaction or `with_lock` block, also with
+  a loop or a yielding method in between, leave an inner `independent`, other-database, `requires_new` or
+  `with_lock` block with `next`. After `break` or `return` the inner transaction can stay open, and later
+  saves on that fiber are then lost.
+- A block left with `return` or `break` gives its connection back once, also when an `after_commit` callback
+  or an `ensure` further out raises. It was given back twice, so two fibers could share one connection. The
+  same repair is in `with_connection`, `Grant::AdvisoryLock.synchronize`, `Grant::SchemaTenant.with` and the
+  SQLite table rebuild of a schema change.
+- After `return` or `break`, a failed COMMIT or RELEASE SAVEPOINT reaches the caller also when a `rescue` in
+  the block takes the error. After a failed COMMIT that `rescue`, and any `ensure` in the block, runs outside
+  the transaction.
 - An `ensure` in a method with nested transaction blocks could run too early, before the code after the
   outer block, and then a second time. It now runs once, at the end.
 - When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first

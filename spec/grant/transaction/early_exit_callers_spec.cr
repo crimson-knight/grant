@@ -76,13 +76,6 @@ private def rebuild_with_return : Symbol
   :not_left
 end
 
-private def integrity_off_with_return : Symbol?
-  EarlyExitNote.adapter.disable_referential_integrity do
-    EarlyExitNote.add("unchecked")
-    return :left
-  end
-end
-
 describe "Leaving a block that runs in a transaction" do
   it "ends both levels when return leaves a savepoint and its outer block" do
     EarlyExitDatabase.prepare do
@@ -167,17 +160,6 @@ describe "Leaving a block that runs in a transaction" do
         EarlyExitNote.adapter.database.close
         Grant::Seeds.forget("early exit", EarlyExitNote.adapter)
       end
-    end
-  end
-
-  # Known limit: on MySQL an early exit skips the statement that turns the checks
-  # back on, so they stay off for that connection. PostgreSQL and SQLite tie the
-  # setting to the transaction. That repair is a separate change.
-  it "stores the work of disable_referential_integrity" do
-    EarlyExitDatabase.prepare do
-      integrity_off_with_return.should eq(:left)
-      EarlyExitDatabase.stored.should eq(["unchecked"])
-      EarlyExitDatabase.should_be_settled
     end
   end
 

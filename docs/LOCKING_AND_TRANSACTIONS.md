@@ -57,6 +57,10 @@ def register(email : String) : User?
 end
 ```
 
+With `return` or `break` the commit happens at that line. When it fails, the caller gets the error and
+nothing is stored, but a `rescue` or `ensure` around that line in the block runs after the failed commit,
+outside the transaction: a save there is stored on its own.
+
 ### Nested Transactions
 
 A plain nested block joins the transaction that is already open. `Grant::Transaction::Rollback` ends
@@ -99,10 +103,22 @@ is a savepoint instead.
 SQLite allows one writer at a time, so there the independent block can write only before the outer block
 has written; after that its write fails with a busy or locked error.
 
-One case in nested blocks needs `next`: when an inner block that is `independent: true` or on another
-database sits directly in another transaction block whose value has the same type, Crystal 1.22.3 skips
-the inner block's cleanup after `break`, or after `return` from a method that yields. The inner
-transaction then stays open.
+Inside any other transaction or `with_lock` block, also with a loop or a yielding method in between, leave
+an inner `independent`, other-database, `requires_new` or `with_lock` block with `next`:
+
+```crystal
+User.transaction do
+  users.each do |user|
+    User.transaction(independent: true) do
+      next if user.visited?  # Ends this transaction; `break` could leave it open
+      user.update!(visited: true)
+    end
+  end
+end
+```
+
+This is a fault in Crystal 1.22.3: after `break` or `return` the inner transaction can stay open, and later
+saves on that fiber are then lost.
 
 ### Isolation Levels
 
