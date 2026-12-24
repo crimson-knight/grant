@@ -109,6 +109,64 @@ describe "composite key finders and tuple conditions" do
     end
   end
 
+  describe "#find_keys" do
+    it "returns the rows of the keys in the order of the keys, skipping a missing one" do
+      CkFindItem.all.find_keys([{3_i64, 1_i64}, {9_i64, 9_i64}, {1_i64, 2_i64}]).map(&.label).should eq ["s3o1", "s1o2"]
+    end
+
+    context "at the boundary: no keys, and exactly in_clause_limit keys" do
+      it "returns nothing for no keys and reads the others with one statement" do
+        with_in_clause_limit(2) do
+          CkFindItem.all.find_keys([] of Tuple(Int64, Int64)).should be_empty
+          statements = capture_statements { CkFindItem.all.find_keys([{1_i64, 1_i64}, {1_i64, 2_i64}]).size.should eq 2 }
+          statements.count(&.starts_with?("SELECT")).should eq 1
+        end
+      end
+    end
+
+    context "just past the boundary: one key more than in_clause_limit, and an in_clause_limit below 1" do
+      it "reads one key more with a second statement, and refuses the limit (#332)" do
+        with_in_clause_limit(2) do
+          statements = capture_statements { CkFindItem.all.find_keys([{1_i64, 1_i64}, {1_i64, 2_i64}, {1_i64, 3_i64}]).size.should eq 3 }
+          statements.count(&.starts_with?("SELECT")).should eq 2
+        end
+        {0, -1, Int32::MIN}.each do |limit|
+          with_in_clause_limit(limit) do
+            expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkFindItem.all.find_keys([{1_i64, 1_i64}]) }
+          end
+        end
+      end
+    end
+  end
+
+  describe "#find_keys!" do
+    it "returns the rows of the keys in the order of the keys" do
+      CkFindItem.all.find_keys!([{3_i64, 1_i64}, {1_i64, 2_i64}]).map(&.label).should eq ["s3o1", "s1o2"]
+    end
+
+    context "at the boundary: no keys, and exactly in_clause_limit keys" do
+      it "returns nothing for no keys and every row of the others" do
+        with_in_clause_limit(2) do
+          CkFindItem.all.find_keys!([] of Tuple(Int64, Int64)).should be_empty
+          CkFindItem.all.find_keys!([{1_i64, 1_i64}, {1_i64, 2_i64}]).size.should eq 2
+        end
+      end
+    end
+
+    context "just past the boundary: one missing key, and an in_clause_limit below 1" do
+      it "names the missing key, and refuses the limit (#332)" do
+        expect_raises(Grant::Querying::NotFound, /: \(9, 9\) \(found 1 results, but was looking for 2\)\z/) do
+          CkFindItem.all.find_keys!([{1_i64, 1_i64}, {9_i64, 9_i64}])
+        end
+        {0, -1, Int32::MIN}.each do |limit|
+          with_in_clause_limit(limit) do
+            expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkFindItem.all.find_keys!([{1_i64, 1_i64}]) }
+          end
+        end
+      end
+    end
+  end
+
   describe "row-value IN" do
     it "writes (a, b) IN (...) and returns the matching rows" do
       relation = CkFindItem.where_tuples([:shop_id, :order_id], [{1_i64, 1_i64}, {2_i64, 3_i64}])
@@ -198,15 +256,6 @@ describe "composite key finders and tuple conditions" do
                 end
               end
               base.count.should eq 3
-            end
-          end
-        end
-
-        it "refuses a list of keys the same way, before the list is cut (#332)" do
-          {0, -1, Int32::MIN}.each do |limit|
-            with_in_clause_limit(limit) do
-              expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkFindItem.find([{1_i64, 1_i64}, {2_i64, 2_i64}]) }
-              expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkFindItem.find!([{1_i64, 1_i64}]) }
             end
           end
         end

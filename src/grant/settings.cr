@@ -34,7 +34,7 @@ module Grant
     # (#332).
     #
     # :nodoc:
-    # collar: none, where_tuples, the finders by a list of keys, the composite preloads and the chunked reads call it; its boundary specs are the "tuple and column counts" context in find_where_spec.cr and the in_clause_limit examples in composite/associations_spec.cr.
+    # collar: none, where_tuples, the finders by a list of keys, the composite preloads and the chunked reads call it; its boundary specs are those of #where_tuples and #find_keys in composite/find_where_spec.cr and of the preloads in composite/associations_spec.cr.
     def positive_in_clause_limit : Int32
       limit = @in_clause_limit
       raise ArgumentError.new("in_clause_limit must be positive") if limit <= 0
