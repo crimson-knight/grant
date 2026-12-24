@@ -61,7 +61,7 @@ private def selects_within(limit : Int32, table : String, &block : -> Nil) : Int
   original = Grant.settings.in_clause_limit
   begin
     Grant.settings.in_clause_limit = limit
-    capture_statements(&block).count { |sql| sql.starts_with?("SELECT") && sql.includes?("FROM #{table}") }
+    capture_statements(&block).count { |sql| sql.starts_with?("SELECT") && sql.includes?(table) }
   ensure
     Grant.settings.in_clause_limit = original
   end
