@@ -601,6 +601,10 @@ abstract class Grant::Adapter::Base
   # may be inserted in any order as long as the set is consistent when the
   # transaction ends. MySQL switches `FOREIGN_KEY_CHECKS` off for the session.
   #
+  # Leave the block early with `next`. After `return` or `break` the checks stay
+  # off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for
+  # that connection.
+  #
   # ```
   # adapter.disable_referential_integrity do
   #   Post.create!(author_id: 99) # author 99 is loaded next, or not at all on PG/MySQL

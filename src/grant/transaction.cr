@@ -543,10 +543,24 @@ module Grant::Transaction
     end
   end
 
+  # A `Rollback` raised by the block ends the block only. After `return` or
+  # `break` the end of the transaction around it runs while this `rescue` is
+  # still active; a `Rollback` raised out there is not this block's to take. The
+  # `ensure` tells them apart: it has run once already by then.
   private def self.run_joined(& : -> T) : T? forall T
-    yield
-  rescue Rollback
-    nil
+    left = false
+    raised_outside = false
+    begin
+      begin
+        yield
+      ensure
+        raised_outside = left
+        left = true
+      end
+    rescue ex : Rollback
+      raise ex if raised_outside
+      nil
+    end
   end
 
   # A savepoint opened directly under a non-joinable level (for example the
@@ -574,7 +588,9 @@ module Grant::Transaction
 
     begin
       yield
-    rescue Rollback
+    rescue ex : Rollback
+      # The savepoint has ended already (see `run_real_on`).
+      raise ex if settled
       outcome = Grant::Events::TransactionOutcome::Rollback
       nil
     rescue ex
@@ -759,7 +775,10 @@ module Grant::Transaction
 
     begin
       yield
-    rescue Rollback
+    rescue ex : Rollback
+      # Raised after the end, by a callback or an `ensure` further out: there is
+      # nothing left to undo here, and the caller gets it as any other error.
+      raise ex if settled
       outcome = Grant::Events::TransactionOutcome::Rollback
       nil
     rescue ex : IO::Error

@@ -103,3 +103,6 @@ end
 Every Grant statement of the fiber on that adapter, and any transaction opened
 inside the block, uses the pinned connection. The block holds a pool connection
 for its whole run: keep slow non-database work out of it.
+
+Inside another block that holds a connection, a transaction or a lock, leave this one with `next`, not
+`break` or `return`; see [Nested Transactions](LOCKING_AND_TRANSACTIONS.md#nested-transactions).

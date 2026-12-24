@@ -271,8 +271,9 @@ end
 SQLite allows one writer at a time, so there the independent block can write only before the outer block
 has written; after that its write fails with a busy or locked error.
 
-Inside any other transaction or `with_lock` block, also with a loop or a yielding method in between, leave
-an inner `independent`, other-database, `requires_new` or `with_lock` block with `next`:
+A block that holds a transaction, a savepoint, a connection or an advisory lock can stand inside another
+such block, also with a loop or a yielding method in between. Leave the inner one with `next`. This goes for
+`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock` and `SchemaTenant.with`:
 
 ```crystal
 User.transaction do
@@ -285,8 +286,11 @@ User.transaction do
 end
 ```
 
-This is a fault in Crystal 1.22.3: after `break` or `return` the inner transaction can stay open, and later
-saves on that fiber are then lost.
+This is a fault in Crystal 1.22.3: after `break` or `return` the inner block can stay open. Later saves on
+that fiber are then lost, or the connection or the advisory lock stays taken.
+
+Leave a `disable_referential_integrity` block with `next` as well, nested or not. After `return` or `break`
+the checks stay off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
 
 ## Isolation Levels
 
