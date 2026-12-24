@@ -64,9 +64,7 @@ Minimum Crystal: 1.19.0
   `NoDatabaseError`, also on a server that answers in another language. With crystal-mysql 0.22.0 they work as
   before.
   - **What can change for your app with crystal-mysql 0.22.1:** an error's `message` has the number in front.
-    A write that a server refuses because it runs with `--read-only` raises `Grant::ReadOnlyError`, where it
-    raised `Grant::StatementInvalid`. A query that the server ends partway through its rows now raises, where
-    the read waited forever.
+    A query that the server ends partway through its rows now raises, where the read waited forever.
 
 ## 0.32.4 (2026-12-23)
 

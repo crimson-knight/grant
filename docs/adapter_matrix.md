@@ -91,7 +91,7 @@ noted for MySQL and SQLite below.
 | `Grant::LockWaitTimeout` | `55P03` | 1205, 3572 | `SQLITE_BUSY` (5), `SQLITE_LOCKED` (6) |
 | `Grant::StatementTimeout` | `57014` with a statement timeout message | 3024 | none |
 | `Grant::QueryCanceled` | `57014` | 1317 | `SQLITE_INTERRUPT` (9) |
-| `Grant::ReadOnlyError` | `25006` | 1290, 1792 | `SQLITE_READONLY` (8) |
+| `Grant::ReadOnlyError` | `25006` | 1792 | `SQLITE_READONLY` (8) |
 | `Grant::NoDatabaseError` | `3D000` | 1049 | `SQLITE_CANTOPEN` (14) |
 
 `Grant::Deadlocked` and `Grant::SerializationFailure` are
@@ -100,8 +100,8 @@ cancel and `statement_timeout`; the server's message is the only difference,
 so it is checked for that one code.
 
 crystal-mysql 0.22.1 and later give the errno of a server error, and Grant goes by it. Its message
-starts with the number too: `Error 1062: Duplicate entry ...`. Error 1290 names the server option that
-refused the statement, so it is translated only when that is a read-only option. With an older
+starts with the number too: `Error 1062: Duplicate entry ...`. Error 1290, with which a server
+that runs with `--read-only` refuses a write, is a plain `Grant::StatementInvalid`. With an older
 crystal-mysql, which keeps the message but drops the number, Grant recovers the errno from the
 server's fixed English message prefix; on a server with a non-English `lc_messages` such an error is a
 plain `Grant::StatementInvalid`. SQLite's driver reports only the primary result code, so the constraint

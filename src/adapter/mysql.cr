@@ -364,12 +364,12 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
   end
 
   # The errno of a server error. crystal-mysql 0.22.1 gives it as `code`; an
-  # older driver only has the server's message. Error 1290 names the server
-  # option that refused the statement, and only a read-only one is translated.
+  # older driver only has the server's message. Error 1290 (refused by a
+  # server option such as `--read-only`) stays untranslated with both.
   private def errno(ex : MySql::Connection::PacketError) : Int32?
     code = ex.responds_to?(:code) ? ex.code : nil
     return Mysql.errno_for_message(ex.message) unless code
-    return if code == 1290 && !ex.message.try(&.includes?("read-only"))
+    return if code == 1290
 
     code.to_i32
   end

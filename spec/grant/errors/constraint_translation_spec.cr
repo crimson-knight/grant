@@ -172,20 +172,17 @@ describe "Grant constraint and lock error translation" do
     end
 
     context "at the boundary" do
-      it "translates 1062 and 1290 with a read-only option" do
-        duplicate = MySql::Connection::PacketError.new("Error 1062: some text", 1062_u16)
-        mysql.translate_exception(duplicate).class.should eq(Grant::RecordNotUnique)
-
-        {"--read-only", "--super-read-only"}.each do |option|
-          refused = MySql::Connection::PacketError.new("Error 1290: The MySQL server is running with the #{option} option", 1290_u16)
-          mysql.translate_exception(refused).class.should eq(Grant::ReadOnlyError)
-        end
+      it "translates the lowest number, 1048, and the highest, 3572" do
+        lowest = MySql::Connection::PacketError.new("Error 1048: some text", 1048_u16)
+        mysql.translate_exception(lowest).class.should eq(Grant::NotNullViolation)
+        highest = MySql::Connection::PacketError.new("Error 3572: some text", 3572_u16)
+        mysql.translate_exception(highest).class.should eq(Grant::LockWaitTimeout)
       end
     end
 
     context "just past the boundary" do
       it "raises a plain StatementInvalid for the numbers beside them" do
-        {1061_u16, 1063_u16, 1289_u16, 1291_u16}.each do |code|
+        {1047_u16, 1061_u16, 1063_u16, 3571_u16, 3573_u16}.each do |code|
           error = expect_raises(Grant::StatementInvalid, "Error #{code}: some text") do
             raise mysql.translate_exception(MySql::Connection::PacketError.new("Error #{code}: some text", code))
           end
@@ -258,7 +255,6 @@ describe "Grant constraint and lock error translation" do
       {3024, "Query execution was interrupted, maximum statement execution time exceeded", Grant::StatementTimeout},
       {1317, "Query execution was interrupted", Grant::QueryCanceled},
       {1792, "Cannot execute statement in a READ ONLY transaction.", Grant::ReadOnlyError},
-      {1290, "The MySQL server is running with the --read-only option so it cannot execute this statement", Grant::ReadOnlyError},
       {1049, "Unknown database 'nope'", Grant::NoDatabaseError},
     }.each do |(code, text, error_class)|
       it "turns MySQL error #{code} into #{error_class} by its number" do
@@ -277,10 +273,11 @@ describe "Grant constraint and lock error translation" do
       mysql.translate_exception(packet_error).should be_a(Grant::RecordNotUnique)
     end
 
-    it "wraps MySQL error 1290 for another server option as StatementInvalid" do
-      packet_error = MySql::Connection::PacketError.new(
-        "Error 1290: The MySQL server is running with the --secure-file-priv option so it cannot execute this statement", 1290_u16)
-      mysql.translate_exception(packet_error).class.should eq(Grant::StatementInvalid)
+    it "leaves MySQL error 1290, a server option's refusal, a StatementInvalid with a number and without" do
+      text = "The MySQL server is running with the --read-only option so it cannot execute this statement"
+      numbered = MySql::Connection::PacketError.new("Error 1290: #{text}", 1290_u16)
+      mysql.translate_exception(numbered).class.should eq(Grant::StatementInvalid)
+      mysql.translate_exception(MySql::Connection::PacketError.new(text)).class.should eq(Grant::StatementInvalid)
     end
 
     it "wraps a MySQL number it does not translate as StatementInvalid" do
