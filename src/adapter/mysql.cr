@@ -363,10 +363,20 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
     true
   end
 
-  # crystal-mysql reports a server error as a `PacketError` that keeps the
-  # server's message but drops the numeric error code. The server's English
-  # message prefixes are fixed per error, so they stand in for the code until
-  # the driver exposes it. Returns nil for messages Grant does not translate.
+  # The errno of a server error. crystal-mysql 0.22.1 gives it as `code`; an
+  # older driver only has the server's message. Error 1290 names the server
+  # option that refused the statement, and only a read-only one is translated.
+  private def errno(ex : MySql::Connection::PacketError) : Int32?
+    code = ex.responds_to?(:code) ? ex.code : nil
+    return Mysql.errno_for_message(ex.message) unless code
+    return if code == 1290 && !ex.message.try(&.includes?("read-only"))
+
+    code.to_i32
+  end
+
+  # The errno for the message of a `PacketError` without a `code`. The server's
+  # English message prefixes are fixed per error, so they stand in for the
+  # number. Returns nil for messages Grant does not translate.
   def self.errno_for_message(message : String?) : Int32?
     return unless message
 
@@ -418,7 +428,7 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
 
   def translate_exception(ex : ::Exception, sql : String? = nil, binds = nil) : ::Exception
     if ex.is_a?(MySql::Connection::PacketError)
-      if kind = Mysql.error_kind(Mysql.errno_for_message(ex.message))
+      if kind = Mysql.error_kind(errno(ex))
         return Grant::Adapter::ErrorTranslator.build(kind, ex.message, sql, binds, ex)
       end
       return Grant::StatementInvalid.new(ex.message, sql, binds, ex)
