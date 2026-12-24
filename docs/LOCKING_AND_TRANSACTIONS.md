@@ -110,7 +110,7 @@ an inner `independent`, other-database, `requires_new` or `with_lock` block with
 User.transaction do
   users.each do |user|
     User.transaction(independent: true) do
-      next if user.visited?  # Ends this transaction; `break` could leave it open
+      next if user.visited?  # Ends this transaction, then takes the next user
       user.update!(visited: true)
     end
   end
