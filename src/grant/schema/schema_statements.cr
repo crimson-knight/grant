@@ -339,10 +339,16 @@ module Grant::Schema
         @adapter.with_connection do |_|
           enforced = @adapter.open { |db| db.scalar("PRAGMA foreign_keys").as(Int).to_i64 != 0 }
           @adapter.open(&.exec("PRAGMA foreign_keys = OFF"))
+          restored = false
           begin
             run_in_transaction(true) { yield self }
           ensure
-            @adapter.open { |db| db.exec "PRAGMA foreign_keys = #{enforced ? "ON" : "OFF"}" }
+            # Once only: an error raised after `return` or `break` passes here
+            # again, when this would set another connection.
+            unless restored
+              restored = true
+              @adapter.open { |db| db.exec "PRAGMA foreign_keys = #{enforced ? "ON" : "OFF"}" }
+            end
           end
         end
       else

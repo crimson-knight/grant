@@ -455,15 +455,21 @@ abstract class Grant::Adapter::Base
     raise translate_exception(ex, sql, binds)
   end
 
+  # Gives the connection back once. After `return` or `break` out of the block,
+  # an error raised further out (by an `ensure` or an `after_commit` callback)
+  # passes here again, when another fiber may already use the connection.
   private def checked_out(sql : String? = nil, binds = nil, &)
     connection = checkout_connection
+    returned = false
     @active_checkouts.add(1)
     @last_used_ticks.set(Grant::Adapter::PoolSupport.ticks)
     begin
       yield connection
-    rescue IO::Error
+    rescue ex : IO::Error
+      raise ex if returned
       raise ::DB::ConnectionLost.new(connection)
     rescue ex : ::Exception
+      raise ex if returned
       if ex.message.try(&.includes?("client was disconnected"))
         raise ::DB::ConnectionLost.new(connection)
       elsif sql.nil?
@@ -473,10 +479,13 @@ abstract class Grant::Adapter::Base
         raise ex
       end
     ensure
-      @active_checkouts.sub(1)
-      connection.close if aged?(connection)
-      connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
-      connection.release
+      unless returned
+        returned = true
+        @active_checkouts.sub(1)
+        connection.close if aged?(connection)
+        connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
+        connection.release
+      end
     end
   end
 

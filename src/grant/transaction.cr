@@ -499,10 +499,16 @@ module Grant::Transaction
       # enlist their callbacks and record snapshots with it, not with the
       # other database's transaction.
       stack.push(state)
+      removed = false
       begin
         run_nested(state, adapter, options) { yield }
       ensure
-        stack.pop if stack.last?.same?(state)
+        # Once only: when an error passes here again after `return` or `break`,
+        # the last entry can be the open transaction itself.
+        unless removed
+          removed = true
+          stack.pop if stack.last?.same?(state)
+        end
       end
     end
   end
@@ -563,6 +569,8 @@ module Grant::Transaction
     state.joinable = joinable
     outcome = Grant::Events::TransactionOutcome::Commit
     settled = false
+    settle_error = nil.as(::Exception?)
+    raised = false
 
     begin
       yield
@@ -571,15 +579,21 @@ module Grant::Transaction
       nil
     rescue ex
       outcome = Grant::Events::TransactionOutcome::Rollback
+      raised = true
       raise ex
     ensure
-      # Every way out passes here: the block's value, `next`, a `return` or
-      # `break` out of the block, and an exception. After `return` or `break` an
-      # error raised here also reaches the rescue above and comes back, so
-      # *settled* keeps this to one time.
-      unless settled
+      # Every way out passes here, and the savepoint is settled the first time
+      # (see `run_real_on`).
+      if settled
+        raise settle_error if settle_error && !raised
+      else
         settled = true
-        settle_savepoint(state, savepoint, outcome, previous_joinable, callbacks)
+        begin
+          settle_savepoint(state, savepoint, outcome, previous_joinable, callbacks)
+        rescue error
+          settle_error = error
+          raise error
+        end
       end
     end
   rescue ex : DB::Error
@@ -740,6 +754,8 @@ module Grant::Transaction
     state = open_real(conn, adapter, options)
     outcome = Grant::Events::TransactionOutcome::Commit
     settled = false
+    settle_error = nil.as(::Exception?)
+    raised = false
 
     begin
       yield
@@ -748,20 +764,32 @@ module Grant::Transaction
       nil
     rescue ex : IO::Error
       outcome = Grant::Events::TransactionOutcome::Rollback
-      # Only the block's own I/O error: one from COMMIT is a lost connection.
-      raise PreservedIOError.new(ex) unless settled
-      raise ex
+      raised = true
+      # An I/O error from COMMIT is a lost connection; any other is the caller's.
+      raise ex if ex.same?(settle_error)
+      raise PreservedIOError.new(ex)
     rescue ex
       outcome = Grant::Events::TransactionOutcome::Rollback
+      raised = true
       raise ex
     ensure
       # Every way out passes here: the block's value, `next`, a `return` or
-      # `break` out of the block, and an exception. After `return` or `break` an
-      # error raised here also reaches the rescue above and comes back, so
-      # *settled* keeps this to one time.
-      unless settled
+      # `break` out of the block, and an exception. Crystal runs this at the
+      # `return` or `break` itself, where the block's own `rescue` and `ensure`
+      # are still active: an error raised here goes to them first, and then this
+      # is reached a second time. *settled* keeps the end to one time. When the
+      # block's `rescue` took the error of a failed COMMIT, it is raised again,
+      # so the caller learns that nothing was stored.
+      if settled
+        raise settle_error if settle_error && !raised
+      else
         settled = true
-        settle_real(state, outcome, callbacks)
+        begin
+          settle_real(state, outcome, callbacks)
+        rescue error
+          settle_error = error
+          raise error
+        end
       end
     end
   end
