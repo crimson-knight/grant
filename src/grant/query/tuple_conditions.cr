@@ -52,9 +52,8 @@ class Grant::Query::Builder(Model)
       return and_single_column_in(columns.first, tuples.map(&.first), negated)
     end
 
-    limit = Grant.settings.in_clause_limit
-    # The same refusal chunked reads give (#332).
-    raise ArgumentError.new("in_clause_limit must be positive") if limit <= 0
+    # Refused below 1 as chunked reads refuse it (#332).
+    limit = Grant.settings.positive_in_clause_limit
     if tuples.size > limit
       raise ArgumentError.new("#{tuples.size} key tuples exceed in_clause_limit (#{limit}); query them in chunks")
     end
@@ -262,7 +261,7 @@ class Grant::Query::Builder(Model)
     columns = lookup_key_columns
     wanted = keys.map { |key| tuple_values(key) }
     by_key = {} of String => Model
-    chunk_size = Grant.settings.in_clause_limit
+    chunk_size = Grant.settings.positive_in_clause_limit
     wanted.each_slice(chunk_size) do |chunk|
       chain_copy.where_tuples!(columns, chunk).select.each do |record|
         by_key[tuple_identity(columns.map { |column| record.read_attribute(column) })] = record

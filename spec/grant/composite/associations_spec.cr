@@ -250,6 +250,21 @@ describe "composite foreign keys on associations" do
       end
     end
 
+    it "refuses an in_clause_limit below 1, for has_many, has_one and belongs_to (#332)" do
+      seed_shared_ids
+      original = Grant.settings.in_clause_limit
+      begin
+        {0, -1, Int32::MIN}.each do |limit|
+          Grant.settings.in_clause_limit = limit
+          expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkAsOrder.includes(:items).to_a }
+          expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkAsOrder.includes(:receipt).to_a }
+          expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkAsItem.includes(:order).to_a }
+        end
+      ensure
+        Grant.settings.in_clause_limit = original
+      end
+    end
+
     it "sets the inverse, so the child's parent is not queried again" do
       seed_shared_ids
       orders = CkAsOrder.includes(:items).to_a

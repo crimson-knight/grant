@@ -890,7 +890,7 @@ module Grant::Columns
   # Hash path.
   #
   # :nodoc:
-  # collar: none, both forms of Base.new (with and without a block) reach this keyword path; #assign_attributes takes the Hash path in #set_attributes; its boundary specs are the "an Int32 column given text" describe in w6_numericality_raw_value_spec.cr.
+  # collar: none, both forms of Base.new (with and without a block) reach this keyword path; attributes with an association object among them, and those that #assign_attributes, #update and .create take, go to #set_attributes; its boundary specs are the "an Int32 column given text" describe in w6_numericality_raw_value_spec.cr.
   def __set_named_attributes(args : T) : Nil forall T
     {% begin %}
       {% assignable = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && (!ann[:primary] || (ann[:primary] && ann[:auto] == false)) } %}

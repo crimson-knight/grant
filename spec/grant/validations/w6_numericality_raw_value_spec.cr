@@ -19,11 +19,36 @@ require "../../spec_helper"
     validates_numericality_of :discount, only_integer: true, allow_blank: true
     validates_numericality_of :code, only_numeric: true, allow_nil: true
   end
+
+  class W6NrCustomer < Grant::Base
+    connection {{ adapter_literal }}
+    table w6_nr_customers
+
+    column id : Int64, primary: true
+    column name : String?
+  end
+
+  # An association object among the attributes sends them all through
+  # Columns#set_attributes, which reads them from one Hash.
+  class W6NrPurchase < Grant::Base
+    connection {{ adapter_literal }}
+    table w6_nr_purchases
+
+    column id : Int64, primary: true
+    column quantity : Int32
+    column discount : Int32?
+
+    belongs_to :customer, class_name: W6NrCustomer, foreign_key: customer_id : Int64?
+
+    validates_numericality_of :discount, only_integer: true, allow_nil: true
+  end
 {% end %}
 
 describe "validates_numericality_of with the raw value" do
   before_all do
     W6NrOrder.migrator.drop_and_create
+    W6NrCustomer.migrator.drop_and_create
+    W6NrPurchase.migrator.drop_and_create
   end
 
   it "adds :not_a_number instead of raising when text is assigned to an Int32 column" do
@@ -132,6 +157,33 @@ describe "validates_numericality_of with the raw value" do
       end
     end
 
+    context "bytes that are not UTF-8, and digits that are not 0 to 9" do
+      it "reports :not_a_number on both paths, without raising" do
+        {"\xff", "12\xff", "\xff12", "\u0663", "12\u0663", "\uff13", "+", "-", "+-1", "1 2"}.each do |text|
+          keyword = W6NrOrder.new(quantity: 1, discount: text)
+          keyword.discount.should be_nil
+          keyword.valid?.should be_false
+          keyword.errors.map(&.type).should eq([:not_a_number])
+
+          hash = W6NrOrder.new
+          hash.set_attributes({"quantity" => "1", "discount" => text} of String | Symbol => String)
+          hash.discount.should be_nil
+          hash.valid?.should be_false
+          hash.errors.map(&.type).should eq([:not_a_number])
+        end
+      end
+    end
+
+    context "a sign or surrounding whitespace around digits that do not fit" do
+      it "reports :out_of_range" do
+        {"+2147483648", " 2147483648", "2147483648\n"}.each do |text|
+          order = W6NrOrder.new(quantity: 1, discount: text)
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+        end
+      end
+    end
+
     context "fractions, non-numeric text and special values after a column that converted" do
       it "reports a fraction as :not_an_integer and the rest as :not_a_number, storing nothing" do
         {"2.5" => :not_an_integer, "abc" => :not_a_number, "NaN" => :not_a_number,
@@ -232,6 +284,51 @@ describe "validates_numericality_of with the raw value" do
           order.errors[:discount].should eq(["is out of range"])
         end
       end
+    end
+  end
+
+  describe "attributes with an association object among them" do
+    it "assigns text that converts, through every entry point" do
+      customer = W6NrCustomer.create!(name: "Ada")
+      built = W6NrPurchase.new(quantity: 1, discount: "15", customer: customer)
+      {built.quantity, built.discount, built.customer_id}.should eq({1, 15, customer.id})
+      created = W6NrPurchase.create(quantity: 1, discount: "15", customer: customer)
+      created.persisted?.should be_true
+      created.discount.should eq(15)
+      created.update(quantity: 2, discount: "16", customer: customer).should be_true
+      created.discount.should eq(16)
+      created.assign_attributes(quantity: 3, discount: "17", customer: customer)
+      created.discount.should eq(17)
+    end
+
+    it "leaves an empty column empty when its text does not convert, after a column that did (#315)" do
+      customer = W6NrCustomer.create!(name: "Ada")
+      {"abc" => :not_a_number, "2147483648" => :out_of_range}.each do |text, type|
+        built = W6NrPurchase.new(quantity: 1, discount: text, customer: customer)
+        created = W6NrPurchase.create(quantity: 1, discount: text, customer: customer)
+        updated = W6NrPurchase.create!(quantity: 7, customer: customer)
+        updated.update(quantity: 1, discount: text, customer: customer).should be_false
+        assigned = W6NrPurchase.new
+        assigned.assign_attributes(quantity: 1, discount: text, customer: customer)
+        {built, created, updated, assigned}.each do |purchase|
+          purchase.quantity.should eq(1)
+          purchase.discount.should be_nil
+          purchase.customer_id.should eq(customer.id)
+          purchase.valid?.should be_false
+          purchase.errors.map(&.type).should eq([type])
+        end
+      end
+    end
+
+    it "keeps the value a column held when its new text does not convert" do
+      customer = W6NrCustomer.create!(name: "Ada")
+      purchase = W6NrPurchase.create!(quantity: 7, discount: 5, customer: customer)
+      purchase.update(quantity: 1, discount: "abc", customer: customer).should be_false
+      purchase.discount.should eq(5)
+      purchase.assign_attributes(quantity: 2, discount: "2147483648", customer: customer)
+      purchase.discount.should eq(5)
+      purchase.quantity.should eq(2)
+      W6NrPurchase.find!(purchase.id!).discount.should eq(5)
     end
   end
 

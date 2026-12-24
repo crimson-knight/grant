@@ -202,6 +202,15 @@ describe "composite key finders and tuple conditions" do
           end
         end
 
+        it "refuses a list of keys the same way, before the list is cut (#332)" do
+          {0, -1, Int32::MIN}.each do |limit|
+            with_in_clause_limit(limit) do
+              expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkFindItem.find([{1_i64, 1_i64}, {2_i64, 2_i64}]) }
+              expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { CkFindItem.find!([{1_i64, 1_i64}]) }
+            end
+          end
+        end
+
         it "refuses no columns, with or without tuples" do
           expect_raises(ArgumentError, /\Awhere_tuples needs at least one column\z/) do
             CkFindItem.where_tuples([] of String, [] of Array(Grant::Columns::Type))

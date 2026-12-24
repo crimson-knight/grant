@@ -51,13 +51,18 @@ module Grant::Validators
   end
 
   # True when *value* is text holding an integer of any size: an optional
-  # sign and digits, with surrounding whitespace. Such text that a column
-  # could not hold is out of range, even past `Int64` or `Float64` (#330).
+  # sign and the digits 0 to 9, with surrounding whitespace. Such text that a
+  # column could not hold is out of range, even past `Int64` or `Float64`
+  # (#330). It reads bytes, because the text comes from outside and need not be
+  # valid UTF-8, which a `Regex` refuses with an exception.
   #
   # :nodoc:
   # collar: none, only the block validates_numericality_of generates calls it; its boundary specs are the "an Int32 column given text it cannot hold" describe in w6_numericality_raw_value_spec.cr.
   def self.integer_text?(value : Grant::Columns::Type) : Bool
-    value.is_a?(String) && value.strip.matches?(/\A[+-]?\d+\z/)
+    return false unless value.is_a?(String)
+    digits = value.strip.to_slice
+    digits += 1 if digits.first?.in?('+'.ord, '-'.ord)
+    !digits.empty? && digits.all?(&.in?('0'.ord..'9'.ord))
   end
 
   # The error type for an input that was not stored because it does not fit the
