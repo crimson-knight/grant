@@ -99,13 +99,13 @@ noted for MySQL and SQLite below.
 cancel and `statement_timeout`; the server's message is the only difference,
 so it is checked for that one code.
 
-crystal-mysql raises server errors as a `PacketError` that keeps the message
-but drops the error number, and SQLite's driver reports only the primary result
-code. Grant recovers the MySQL errno from the server's fixed English message
-prefix and the SQLite constraint type from SQLite's message prefix. This is
-the one place text is matched; it moves to the numeric code once the drivers
-expose it. A server running with a non-English `lc_messages` will fall through
-to a plain `Grant::StatementInvalid`.
+crystal-mysql 0.22.1 and later give the errno of a server error, and Grant goes by it. Its message
+starts with the number too: `Error 1062: Duplicate entry ...`. Error 1290 names the server option that
+refused the statement, so it is translated only when that is a read-only option. With an older
+crystal-mysql, which keeps the message but drops the number, Grant recovers the errno from the
+server's fixed English message prefix; on a server with a non-English `lc_messages` such an error is a
+plain `Grant::StatementInvalid`. SQLite's driver reports only the primary result code, so the constraint
+type comes from SQLite's message prefix.
 
 Errors raised by crystal-db itself are translated for every adapter:
 

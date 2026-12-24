@@ -44,7 +44,7 @@ development_dependencies:
     version: "0.22.1"
     # crystal-db 0.15 (driver_name, server_name, server_version) on Beryl 0.2.10,
     # the same crystal-db and Beryl releases Grant depends on. The v0.22.1 tag's
-    # commit (crystal-mysql#15's merge).
+    # commit (crystal-mysql#22's merge).
     commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
 
 ai_docs:

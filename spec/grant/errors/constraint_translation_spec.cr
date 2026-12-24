@@ -235,7 +235,8 @@ describe "Grant constraint and lock error translation" do
 
         translated.class.should eq(error_class)
         translated.message.should eq("Error #{code}: #{text}")
-        translated.cause.should be(packet_error)
+        # A ReadOnlyError carries no cause, on any adapter.
+        translated.cause.should be(packet_error) unless translated.is_a?(Grant::ReadOnlyError)
       end
     end
 
