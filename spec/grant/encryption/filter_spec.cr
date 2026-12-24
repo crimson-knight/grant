@@ -37,6 +37,16 @@ def filter_enc_capture(& : ->) : String
   backend.entries.map(&.message).join("\n")
 end
 
+# What the log says of *query*, which matches one row and has more values than
+# one chunk holds. Texts stay in one statement: on PostgreSQL their list is one
+# array, elsewhere the chunks are joined with OR.
+private def log_of_one_long_list(query : Grant::Query::Builder(Model)) : String forall Model
+  log = filter_enc_capture { query.in_chunks(of: 1_u32).select.size.should eq(1) }
+  log.should contain(query.db_type.pg? ? " = ANY($1)" : " OR ")
+  log.should contain("[FILTERED]")
+  log
+end
+
 describe "Grant::Encryption SQL log and inspect filtering" do
   after_all do
     Grant::Encryption::KeyProvider.primary_key = nil
@@ -109,6 +119,35 @@ describe "Grant::Encryption SQL log and inspect filtering" do
     end
     log.should_not contain("pin-987654")
     log.should contain("Grace")
+  end
+
+  context "with a list too long for one chunk, kept in one statement" do
+    it "redacts every value of a column named in filter_attributes" do
+      pin_codes = ["pin-111111", "pin-222222"]
+      FilterEncPlainCard.create!(holder: "Grace", pin_code: pin_codes.last)
+
+      log = log_of_one_long_list(FilterEncPlainCard.where(pin_code: pin_codes))
+      pin_codes.each { |pin_code| log.should_not contain(pin_code) }
+    end
+
+    it "redacts every value of an encrypted column, ciphertexts included" do
+      emails = ["ada@example.com", "bob@example.com"]
+      FilterEncAccount.create!(name: "Ada", email: emails.first)
+      ciphertexts = emails.flat_map { |email| FilterEncAccount.email_encrypted_attribute.query_values(email) }
+
+      log = log_of_one_long_list(FilterEncAccount.where(email: emails))
+      (emails + ciphertexts).each { |value| log.should_not contain(value) }
+    end
+
+    it "redacts every value of an encrypted column inside without_encryption" do
+      emails = ["ada@example.com", "bob@example.com"]
+      Grant::Encryption.without_encryption do
+        FilterEncAccount.create!(name: "Ada", email: emails.first)
+
+        log = log_of_one_long_list(FilterEncAccount.where(email: emails))
+        emails.each { |email| log.should_not contain(email) }
+      end
+    end
   end
 
   it "precomputes the filtered column set instead of matching per bind" do

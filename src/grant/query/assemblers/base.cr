@@ -206,7 +206,13 @@ module Grant::Query::Assembler
         @query.join_clauses)
       renderer.join_clauses = @query.join_clauses
       renderer.rendering_where_group = @rendering_where_group
+      renderer.one_array = one_array
       renderer
+    end
+
+    # The list the query sends as one array bind. PostgreSQL alone has arrays, so
+    # its assembler alone names one (see `Pg#one_array`).
+    private def one_array : Grant::Query::OneArray?
     end
 
     private def render_where_fields(fields : Array(Grant::Query::WhereField)) : String

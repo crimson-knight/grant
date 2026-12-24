@@ -25,6 +25,22 @@
 - When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
   error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
   connection is back in the pool, like `after_commit` callbacks.
+- #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
+  in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
+  for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a
+  column that is not a number (`where(id: ids).order(created_at: :desc)`),
+  grouped and `DISTINCT` reads, `count`, `sum`, `avg`, `min`, `max`, `pluck`,
+  `update_all(name: value)` and preloads over text or UUID keys work with a list
+  of any length. Since 0.32.0 they raised `ArgumentError` above 32,767 values.
+  SQLite and MySQL keep their limits. So does PostgreSQL for a list of times,
+  floats, booleans or `BigDecimal`s, for a list of decimals over a column you name
+  with its table (`"items.price"`), and for any list over an array column, over an
+  encrypted attribute of a joined table, over a column with a converter of your
+  own, or over a joined table without a model. A sharded model does the same on
+  its PostgreSQL shards, where its `ids` raised a syntax error for a list above
+  `Grant.settings.in_clause_limit`.
+  - **What can change for your app:** a `rescue ArgumentError` around such a query
+    is no longer reached on PostgreSQL.
 
 ## 0.32.4 (2026-12-23)
 
@@ -133,6 +149,7 @@ Minimum Crystal: 1.19.0
     collects open files until it gets "Too many open files".
   - #361: Closing a connection also closes the files it had attached with `ATTACH`,
     and an `ATTACH` that is refused closes its file at once.
+
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously, when such a table was
   rebuilt by hand in a transaction with `foreign_keys` ON (new table, copy,

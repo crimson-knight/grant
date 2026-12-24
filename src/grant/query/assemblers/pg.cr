@@ -12,6 +12,11 @@ module Grant::Query::Assembler
       "$#{@numbered_parameters.size}"
     end
 
+    # The list `Builder#one_array_query` chose for this query, if any.
+    private def one_array : Grant::Query::OneArray?
+      @query.one_array
+    end
+
     protected def select_field_sql(field : String) : String
       sql_field = super
       column_name = field.split('.').last
