@@ -438,6 +438,17 @@ abstract class Grant::Adapter::Base
     raise translate_exception(ex, sql, binds)
   end
 
+  # Checks out a connection of its own for a transaction. Nothing is retried once
+  # the block has started, and there is no `return` around the block (see
+  # `Grant::Transaction.run`).
+  #
+  # :nodoc:
+  def open_transaction_connection(& : DB::Connection -> T) : T forall T
+    checked_out { |connection| yield connection }
+  rescue ex : ::Exception
+    raise translate_exception(ex, nil, nil)
+  end
+
   private def checked_out(sql : String? = nil, binds = nil, &)
     connection = checkout_connection
     @active_checkouts.add(1)

@@ -520,7 +520,7 @@ Grant::Base.transaction do
   user = User.create!(name: "Jane")
   
   if user.email.blank?
-    raise Grant::Rollback.new
+    raise Grant::Transaction::Rollback.new
   end
   
   account = Account.create!(user: user)

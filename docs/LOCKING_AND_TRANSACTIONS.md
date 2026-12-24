@@ -42,6 +42,21 @@ User.transaction do
 end
 ```
 
+Leaving the block early with `next`, `return` or `break` is a normal end: the transaction commits,
+and then its `after_commit` callbacks run. This is what crystal-db's own `transaction` does, and Active
+Record since 7.1. To leave early and undo the work, raise `Grant::Transaction::Rollback.new`.
+
+```crystal
+def register(email : String) : User?
+  User.transaction do
+    user = User.create!(email: email)
+    return user if user.invited?  # Commits the new user
+    Profile.create!(user_id: user.id)
+    user
+  end
+end
+```
+
 ### Nested Transactions
 
 Grant supports nested transactions using savepoints:
@@ -190,7 +205,8 @@ end
 options `requires_new:` (a savepoint inside an open transaction) and
 `isolation:` (outermost transaction only). A block that raises
 `Grant::Transaction::Rollback` undoes its work and raises `Rollback` again, since
-there is no value to return.
+there is no value to return. Leaving the block with `next`, `return` or `break` commits, as in
+`transaction`.
 
 ## Optimistic Locking
 

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- #589: **Saved rows could be lost after `return` or `break`.** Leaving a `transaction` or `with_lock`
+  block with `return` or `break` left the transaction open: nothing was committed, later saves on the same
+  fiber went into that transaction as well, and all of them were undone when its connection closed. Leaving
+  the block this way now commits, runs the `after_commit` callbacks and gives the connection back, the
+  same as reaching the end of the block or leaving it with `next`. crystal-db's own `transaction` and Active
+  Record since 7.1 do the same. An exception still rolls back, also one raised by an `ensure` in the block
+  after `return` or `break`. To leave early and undo the work, raise `Grant::Transaction::Rollback.new`.
+  One case remains, a fault in Crystal 1.22.3: when a block is left with `break`, or with `return` from a
+  method that yields, and it is nested directly in another transaction block whose value has the same type,
+  Crystal skips the inner block's cleanup. An inner `requires_new` block then commits with the outer one,
+  but an inner `independent` transaction, or one on another database, stays open. Use `next` there.
+- An `ensure` in a method with nested transaction blocks could run too early, before the code after the
+  outer block, and then a second time. It now runs once, at the end.
+- When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
+  error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
+  connection is back in the pool, like `after_commit` callbacks.
+
 ## 0.32.4 (2026-12-23)
 
 This release repairs a fault that can damage a SQLite file and lose saved rows when two programs share it

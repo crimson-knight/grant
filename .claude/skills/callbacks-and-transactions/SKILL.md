@@ -222,13 +222,15 @@ User.transaction do
 end
 ```
 
+Leaving the block early with `next`, `return` or `break` commits, as in crystal-db and Active Record since 7.1.
+
 ### Manual Rollback
 
 ```crystal
 Grant::Base.transaction do
   user = User.create!(name: "Jane")
   if user.email.blank?
-    raise Grant::Rollback.new  # Rolls back without propagating exception
+    raise Grant::Transaction::Rollback.new  # Rolls back without propagating exception
   end
 end
 ```
