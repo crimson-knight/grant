@@ -32,7 +32,7 @@ dependencies:
     commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
+    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
 ```
 
 Then install:

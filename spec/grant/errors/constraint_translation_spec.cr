@@ -112,7 +112,7 @@ describe "Grant constraint and lock error translation" do
       Grant::Adapter::Mysql.error_kind(nil).should be_nil
     end
 
-    it "recovers the errno from the server message because crystal-mysql drops the code" do
+    it "recovers the errno from the message of a driver that drops the code (crystal-mysql before 0.22.1)" do
       {
         "Duplicate entry 'a@b.c' for key 'g01_accounts.email'"                                             => 1062,
         "Cannot add or update a child row: a foreign key constraint fails (`db`.`n`, CONSTRAINT `fk`)"     => 1452,
@@ -209,6 +209,52 @@ describe "Grant constraint and lock error translation" do
       translated = mysql.translate_exception(packet_error, "UPDATE t SET a = 1")
       translated.should be_a(Grant::Deadlocked)
       translated.cause.should be(packet_error)
+    end
+
+    # crystal-mysql 0.22.1 starts each server message with its number and gives the number as `code`.
+    {
+      {1062, "Duplicate entry 'a@b.c' for key 'accounts.email'", Grant::RecordNotUnique},
+      {1586, "Duplicate entry 'a@b.c' for key 'accounts.email'", Grant::RecordNotUnique},
+      {1452, "Cannot add or update a child row: a foreign key constraint fails", Grant::InvalidForeignKey},
+      {1451, "Cannot delete or update a parent row: a foreign key constraint fails", Grant::InvalidForeignKey},
+      {1048, "Column 'email' cannot be null", Grant::NotNullViolation},
+      {1364, "Field 'email' doesn't have a default value", Grant::NotNullViolation},
+      {1406, "Data too long for column 'code' at row 1", Grant::ValueTooLong},
+      {1213, "Deadlock found when trying to get lock; try restarting transaction", Grant::Deadlocked},
+      {1205, "Lock wait timeout exceeded; try restarting transaction", Grant::LockWaitTimeout},
+      {3572, "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.", Grant::LockWaitTimeout},
+      {3024, "Query execution was interrupted, maximum statement execution time exceeded", Grant::StatementTimeout},
+      {1317, "Query execution was interrupted", Grant::QueryCanceled},
+      {1792, "Cannot execute statement in a READ ONLY transaction.", Grant::ReadOnlyError},
+      {1290, "The MySQL server is running with the --read-only option so it cannot execute this statement", Grant::ReadOnlyError},
+      {1049, "Unknown database 'nope'", Grant::NoDatabaseError},
+    }.each do |(code, text, error_class)|
+      it "turns MySQL error #{code} into #{error_class} by its number" do
+        packet_error = MySql::Connection::PacketError.new("Error #{code}: #{text}", code.to_u16)
+        translated = mysql.translate_exception(packet_error, "UPDATE t SET a = 1")
+
+        translated.class.should eq(error_class)
+        translated.message.should eq("Error #{code}: #{text}")
+        translated.cause.should be(packet_error)
+      end
+    end
+
+    it "goes by the number also when the server answers in another language" do
+      packet_error = MySql::Connection::PacketError.new("Error 1062: Doppelter Eintrag 'a' für Schlüssel 'b'", 1062_u16)
+      mysql.translate_exception(packet_error).should be_a(Grant::RecordNotUnique)
+    end
+
+    it "wraps MySQL error 1290 for another server option as StatementInvalid" do
+      packet_error = MySql::Connection::PacketError.new(
+        "Error 1290: The MySQL server is running with the --secure-file-priv option so it cannot execute this statement", 1290_u16)
+      mysql.translate_exception(packet_error).class.should eq(Grant::StatementInvalid)
+    end
+
+    it "wraps a MySQL number it does not translate as StatementInvalid" do
+      {0_u16, 1061_u16, 1063_u16, 1064_u16, UInt16::MAX}.each do |code|
+        packet_error = MySql::Connection::PacketError.new("Error #{code}: some text", code)
+        mysql.translate_exception(packet_error).class.should eq(Grant::StatementInvalid)
+      end
     end
 
     it "wraps an unclassified MySQL error as StatementInvalid" do
