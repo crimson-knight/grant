@@ -20,7 +20,7 @@ dependencies:
   # Only MySQL needs a driver shard; PostgreSQL and SQLite drivers ship inside Grant.
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
+    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
 ```
 
 `minecart install` writes `shard.lock` with each dependency's version and

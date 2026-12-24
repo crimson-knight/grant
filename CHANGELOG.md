@@ -62,9 +62,11 @@ Minimum Crystal: 1.19.0
   and Grant now goes by that number: `Grant::RecordNotUnique`, `InvalidForeignKey`, `NotNullViolation`,
   `ValueTooLong`, `Deadlocked`, `LockWaitTimeout`, `StatementTimeout`, `QueryCanceled`, `ReadOnlyError` and
   `NoDatabaseError`, also on a server that answers in another language. With crystal-mysql 0.22.0 they work as
-  before.
+  before. Grant's CI runs with 0.22.1 only; the error translation with 0.22.0 was tested by hand.
   - **What can change for your app with crystal-mysql 0.22.1:** an error's `message` has the number in front.
     A query that the server ends partway through its rows now raises, where the read waited forever.
+    A row whose first byte is `0xFE` is read as data, where it ended the results early, so a query may now
+    return rows that 0.22.0 dropped.
 
 ## 0.32.4 (2026-12-23)
 
