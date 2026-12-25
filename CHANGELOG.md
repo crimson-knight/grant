@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
+  servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
+  every connection established after it (one with a `url_provider` reads the setting when it is first
+  used), and `health_check: false` on `establish_connection`, or in the hash
+  of `establish_connections`, for one connection. Both are on by default. `verify!` and the pool reaper work
+  as before. See [Background health checks](docs/connection_pooling.md#background-health-checks). Thanks to
+  @renich.
+- `Grant::ConnectionRegistry.establish_connections` raises `Grant::DatabaseConfigurationError` for a value of
+  the wrong type and establishes none of the hash's connections.
+  - **What can change for your app:** such a value, for example `pool: {max_pool_size: "25"}`, was ignored
+    until now, and the default was used. The error names the database and the key. A `nil` still counts as
+    left out. A wrong or `nil` `adapter:` raised `TypeCastError` before when another entry had a right one,
+    and did not compile when none had; both raise the new error now.
 - #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
   column alone when its input does not convert. Before, the column could take the
   value of the column before it, and a nilable column could lose the value it
