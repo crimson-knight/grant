@@ -129,16 +129,28 @@ the checks stay off: on SQLite and PostgreSQL until the open transaction ends, o
 
 On PostgreSQL a failed statement ends the whole transaction, even when your code rescues its error: the
 server then accepts only a rollback. Grant rolls back at the end of the block (or at `commit` of a manual
-transaction), runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`. MySQL and
-SQLite undo only the failed statement and commit the rest.
+transaction), runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`.
 
-After `return` or `break` the error is raised at that line, like the error of any
+MySQL and SQLite undo only the failed statement and commit the rest, with these exceptions:
+
+- **A deadlock on MySQL** rolls back the whole transaction, savepoints included. Grant does not notice that
+  yet ([#627](https://github.com/crimson-knight/grant/issues/627)): when you rescue the error inside the
+  block, the end of the block reports success although the earlier rows are not stored, and each later
+  statement is stored on its own. Rescue the error outside the outermost transaction, then run the whole
+  transaction again. It is `Grant::Deadlocked` from a raw statement, `Grant::StatementInvalid` (the savepoint
+  "does not exist") from `save`, `update!` or a `requires_new` block, and `Grant::RecordNotDestroyed` from
+  `destroy!`; `destroy` only returns `false`. A lock wait timeout ends the transaction the same way when the
+  server runs with `innodb_rollback_on_timeout=ON`; it is `OFF` by default.
+- **`INSERT OR ROLLBACK` on SQLite** also ends the whole transaction, and the end of the block then raises
+  `Grant::StatementInvalid`.
+
+After `return` or `break`, `AbortedError` is raised at that line, like the error of any
 [failed commit](#basic-transactions): a `rescue` or `ensure` around that line in the block runs outside the
 transaction, and the caller gets the error also when that `rescue` takes it. `Grant::Transaction::Rollback`
 raised in the block before its end undoes the work quietly, as always.
 
-Run a statement that may fail in a savepoint, and rescue its error outside that block. This works the same
-on every database:
+Run a statement that may fail in a savepoint, and rescue its error outside that block. Apart from those
+exceptions, this works the same on every database:
 
 ```crystal
 User.transaction do
@@ -157,6 +169,10 @@ end # Commits the first Ada
 `save`, `create` and `create!` open such a savepoint themselves, so their errors can be rescued directly.
 `destroy` opens none: when the database refuses its statement, `destroy` returns `false` and the transaction
 around it ends as described above. `destroy!` in a `requires_new` block undoes only itself.
+
+Outside a transaction, `destroy` on a model with a `dependent: :destroy` association opens one of its own.
+When a callback of that record rescues a failed statement, `destroy` itself raises `AbortedError` on
+PostgreSQL and the record stays stored.
 
 When a `requires_new` block rescues the error inside itself, its savepoint cannot be released on PostgreSQL:
 the block undoes its own work and raises `Grant::StatementInvalid`. Rescue that outside the block and the

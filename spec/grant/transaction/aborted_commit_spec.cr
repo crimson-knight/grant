@@ -4,8 +4,8 @@ require "./sql_recorder"
 
 # A statement in the transaction fails and the app rescues its error (#592).
 # PostgreSQL has then given up the transaction and answers COMMIT with a
-# rollback, so Grant raises. MySQL and SQLite undo that statement alone and
-# commit the rest. Every example reads the rows through a second connection.
+# rollback, so Grant raises. MySQL and SQLite undo the refused INSERT or DELETE
+# alone and commit the rest. Every example reads the rows through a second connection.
 class AbortedCommitNote < Grant::Base
   connection early_exit
   table early_exit_notes
