@@ -168,13 +168,22 @@ If the first line answers that it does not know `.recover`, use the program from
 Without it, such a row is dropped without a message.
 
 **Look at what came back before you go on.** A new file that lacks rows, or whole tables, can still
-pass every check.
+pass every check. Steps 1 and 3 can ask you to insert rows by hand. Do that in one `sqlite3 check/new.db`
+session that starts with `.dbconfig enable_trigger off`, so that no trigger of the table runs.
 
 1. Read what the third line printed. `defensive off` is normal. `UNIQUE constraint failed: users.email` with
    `near line 15` means that the row in line 15 of `check/load.sql` is **not** in the new file, because
-   another row with the same value was loaded before it. The one left out can be the older one. Decide which
-   of the two is right, and change the new file if it holds the wrong one. Any other error with a line number
-   names a line of that file that was not carried out.
+   another row with the same value was loaded before it. Any other error with a line number names a line of
+   that file that was not carried out.
+
+   For each row that was left out, run section 1's list on `check/new.db` to see which index refused it:
+
+   - **An index of section 8:** both rows are right, because Grant stores `A@x` and `a@x` as two values. Write
+     down the index's SQL, run `DROP INDEX idx_email;` in the session, and then the `INSERT` of each line that
+     was named. When the new file has its name, below, run the index's SQL in Grant, with that release
+     ([how](#running-a-statement-in-grant)).
+   - **Any other index, or a `UNIQUE` in the table itself:** the one left out can be the older one. Decide which
+     of the two is right, and change the new file if it holds the wrong one.
 2. List the tables, and count the rows of each one:
 
    ```sh
@@ -187,7 +196,8 @@ pass every check.
 3. If the list has a table `lost_and_found`, it holds what found no place: rows whose table could not be
    told, and entries of a damaged index. The columns `c0`, `c1` and so on are the values in their old order,
    and `id` is the row's number: an `INTEGER PRIMARY KEY` such as `id` stands there, and its own column is
-   empty. Copy the rows you miss into their table, then drop `lost_and_found`.
+   empty. It can also hold rows that your app deleted on purpose, because `.recover` reads unused pages too.
+   Copy back only the rows that your backup or the app shows are missing, then drop `lost_and_found`.
 
 Then put the damaged file into a folder of its own, and give the new file its name:
 
@@ -197,9 +207,9 @@ mkdir check/damaged && mv check/app.db* check/damaged/ && mv check/new.db check/
 
 Do sections 1 and 2 again on the new `check/app.db`. Keep `check/damaged` as long as you keep the original.
 
-If section 1 lists an index of section 8, run its `REINDEX` in Grant, with that release
-([how](#running-a-statement-in-grant)): `.recover` builds that index in the order of C SQLite, and a DELETE
-in Grant then fails with "database disk image is malformed".
+If you dropped an index of section 8 in step 1, run its SQL in Grant now. If section 1 lists one, run its
+`REINDEX` in Grant, with that release ([how](#running-a-statement-in-grant)): `.recover` builds that index in
+the order of C SQLite, and a DELETE in Grant then fails with "database disk image is malformed".
 
 ## 3. Duplicates in a UNIQUE column
 
