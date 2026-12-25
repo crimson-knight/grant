@@ -30,6 +30,8 @@ old pool.
 | `idle_timeout`, `min_connections`, `keepalive`, `max_age`, `reaping_frequency` | off | Opt-in reaper (see below) |
 | `prepared_statements` | `true` | Postgres parses each statement once per connection and reuses it; `false` for PgBouncer in transaction mode sends every statement unnamed (SQLite always prepares) |
 | `statement_limit` | 1000 | Prepared statements cached per connection; 0 disables the cache |
+| `health_check` | `true` | `false` turns off the background health checks of this connection (see below) |
+| `health_check_interval`, `health_check_timeout` | 30 s, 5 s | How often a background health check runs, and how long it waits for an answer |
 
 A `pool_size` below 1, or a negative `initial_pool_size` or `statement_limit`,
 raises `ArgumentError` when it is set. A `pool:` below 1 in a database file raises
@@ -61,9 +63,82 @@ Grant::ConnectionRegistry.disconnect_all!  # close every pool; each reopens on n
 `stat` reads the driver pool's counters and atomics and takes no lock. Pools are
 always closed after the registry lock is released.
 
+Closing a pool closes its idle connections at once. A connection that is in use
+finishes its work, also an open transaction, and closes when it is released. A
+call that was waiting for a connection of the closed pool gets a new one, which
+closes when the call is done. When a connection fails to close, the others are
+still closed, and then the first error is raised.
+
 `Adapter#active?`, `#verify!` (raises `Grant::ConnectionFailed`) and
 `#reconnect!` are the liveness API; `Grant::ConnectionRegistry.verify!` also
 updates the health monitor, so a recovered connection is used again at once.
+
+## Background health checks
+
+Grant sends `SELECT 1` to every connection each `health_check_interval` and marks
+one that does not answer as unhealthy. An app with a local SQLite file, or one
+whose servers are watched by another tool, can turn this off.
+
+For one connection:
+
+```crystal
+Grant::ConnectionRegistry.establish_connection(
+  database: "local",
+  adapter: Grant::Adapter::Sqlite,
+  url: "sqlite3:./local.db",
+  health_check: false,
+)
+```
+
+For every connection, before the first one is established:
+
+```crystal
+Grant.settings.health_checks_enabled = false
+```
+
+A connection is checked in the background only when both switches are on, so
+`health_check: true` does not override the setting. The setting is read when a
+connection is established or its interval changes; a check that is already
+running keeps running. A connection with a `url_provider` reads the setting when
+it is first used, because Grant builds it then.
+
+With the background checks off:
+
+* `Grant::ConnectionRegistry.verify!` still asks the database when you call it.
+  A connection it finds unhealthy stays so until a later `verify!` succeeds.
+* Grant does not notice by itself that a server went away, so it does not route
+  around it (see [Replicas](#replicas)).
+* The reaper and the check of a connection that sat idle (`verify_idle_after`)
+  work as before.
+
+`establish_connections` takes the same switch per database, alone or with the
+other health settings:
+
+```crystal
+Grant::ConnectionRegistry.establish_connections({
+  "local" => {
+    adapter:      Grant::Adapter::Sqlite,
+    url:          "sqlite3:./local.db",
+    health_check: false,
+  },
+  "reports" => {
+    adapter:      Grant::Adapter::Sqlite,
+    url:          "sqlite3:./reports.db",
+    health_check: {enabled: true, interval: 60.seconds, timeout: 2.seconds},
+  },
+})
+```
+
+In this hash a key that is left out or `nil` keeps its default. A value of the
+wrong type, such as `health_check: "false"`, raises
+`Grant::DatabaseConfigurationError` before any connection of the hash is
+established:
+
+```
+Database "local": health_check must be a Bool or a NamedTuple (got String)
+```
+
+A `database.yml` file has no key for health checks; use the setting.
 
 ## Reaper
 
