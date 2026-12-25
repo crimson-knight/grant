@@ -3,8 +3,8 @@ on:
   # Branch pushes are checked through their pull request.
   push:
     branches: [main, master]
+  # Every base: a pull request on top of another one is checked too.
   pull_request:
-    branches: [main, master]
   schedule:
     - cron: "0 6 * * 6" # Every Saturday 6 AM
 
