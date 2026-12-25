@@ -1021,7 +1021,7 @@
       "library/typed-raise": 2
     },
     "src/grant/sharding/geo_resolver.cr": {
-      "library/public-method-has-spec": 2,
+      "library/public-method-has-spec": 1,
       "library/public-return-type": 2,
       "library/typed-raise": 1,
       "library/unsynchronized-class-variable": 1
