@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.32.5 (2026-12-25)
+
+This release repairs `return` and `break` in transaction blocks, which could lose saved rows on every
+database (#589), lets PostgreSQL take lists of any length in more queries (#552), and works with
+crystal-mysql 0.22.1.
+
+**On MySQL, update Grant to 0.32.5 before crystal-mysql to 0.22.1, or both together.** An older Grant with
+crystal-mysql 0.22.1 raises a plain `Grant::StatementInvalid` for a duplicate key, a deadlock and every
+other MySQL error it used to tell apart, so a `rescue Grant::RecordNotUnique` is no longer reached.
+
+Minimum Crystal: 1.19.0
+
 - #589: **Saved rows could be lost after `return` or `break`.** Leaving a `transaction` or `with_lock`
   block with `return` or `break` left the transaction open: nothing was committed, later saves on the same
   fiber went into that transaction as well, and all of them were undone when its connection closed. Leaving
@@ -46,6 +58,15 @@
   `Grant.settings.in_clause_limit`.
   - **What can change for your app:** a `rescue ArgumentError` around such a query
     is no longer reached on PostgreSQL.
+- **crystal-mysql 0.22.1.** Its server messages start with their number (`Error 1062: Duplicate entry ...`),
+  and Grant now goes by that number: `Grant::RecordNotUnique`, `InvalidForeignKey`, `NotNullViolation`,
+  `ValueTooLong`, `Deadlocked`, `LockWaitTimeout`, `StatementTimeout`, `QueryCanceled`, `ReadOnlyError` and
+  `NoDatabaseError`, also on a server that answers in another language. With crystal-mysql 0.22.0 they work as
+  before. Grant's CI runs with 0.22.1 only; the error translation with 0.22.0 was tested by hand.
+  - **What can change for your app with crystal-mysql 0.22.1:** an error's `message` has the number in front.
+    A query that the server ends partway through its rows now raises, where the read waited forever.
+    A row whose first byte is `0xFE` is read as data, where it ended the results early, so a query may now
+    return rows that 0.22.0 dropped.
 
 ## 0.32.4 (2026-12-23)
 
@@ -154,7 +175,6 @@ Minimum Crystal: 1.19.0
     collects open files until it gets "Too many open files".
   - #361: Closing a connection also closes the files it had attached with `ATTACH`,
     and an `ATTACH` that is refused closes its file at once.
-
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously, when such a table was
   rebuilt by hand in a transaction with `foreign_keys` ON (new table, copy,
