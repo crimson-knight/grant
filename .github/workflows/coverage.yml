@@ -6,7 +6,9 @@ name: Coverage
 # floor in the same change. The suite runs on the SQLite adapter (the
 # sqlite-spec job's settings in spec.yml), built in the groups that
 # scripts/coverage-groups.sh prints, since the whole suite is too large to
-# compile as one program.
+# compile as one program. The groups are measured in shares on several runners
+# side by side, and the last job, "Line coverage (kcov, Linux)", merges the
+# shares and checks the floor. That job is the check to require.
 on:
   pull_request:
   push:
@@ -23,27 +25,31 @@ permissions:
 # Supply-chain policy: actions are pinned to a full commit SHA; Crystal and
 # kcov are exact releases checked against a sha256 before they run. kcov's
 # build dependencies come from Ubuntu's signed package archive.
+env:
+  CRYSTAL_VERSION: 1.21.0
+  # The tarball crystal-lang/install-crystal installs for spec.yml (not the
+  # -bundled one): it links the system's PCRE2, as the spec jobs do, so the
+  # PCRE2-dependent specs in spec/grant/text behave as they do there.
+  CRYSTAL_TARBALL: crystal-1.21.0-1-linux-x86_64.tar.gz
+  CRYSTAL_SHA256: 744561ee3cee1b06d106cf9ae99b8064b4e017518ac414d6dd23cfafe36560c9
+  KCOV_VERSION: "44"
+  KCOV_SHA256: b3842b5d918699e2ce428be4c8e8232dc4083e2b28a16bf3ecb1d226e25fdb85
+
 jobs:
-  coverage:
-    name: Line coverage (kcov, Linux)
+  scripts:
+    name: Coverage scripts
     runs-on: ubuntu-24.04
-    # The measured job took about 105 minutes (97 groups); this is about 1.5 times that.
-    timeout-minutes: 160
-    env:
-      CRYSTAL_VERSION: 1.21.0
-      # The tarball crystal-lang/install-crystal installs for spec.yml (not the
-      # -bundled one): it links the system's PCRE2, as the spec jobs do, so the
-      # PCRE2-dependent specs in spec/grant/text behave as they do there.
-      CRYSTAL_TARBALL: crystal-1.21.0-1-linux-x86_64.tar.gz
-      CRYSTAL_SHA256: 744561ee3cee1b06d106cf9ae99b8064b4e017518ac414d6dd23cfafe36560c9
-      KCOV_VERSION: "44"
-      KCOV_SHA256: b3842b5d918699e2ce428be4c8e8232dc4083e2b28a16bf3ecb1d226e25fdb85
+    # About 1.5 times the 3.6 minutes measured in run 51717179315, with 2 more for
+    # a slow kcov build.
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Crystal ${{ env.CRYSTAL_VERSION }} (sha256-verified)
+      - &install-crystal
+        name: Install Crystal ${{ env.CRYSTAL_VERSION }} (sha256-verified)
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/$CRYSTAL_TARBALL"
@@ -53,7 +59,11 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/crystal-$CRYSTAL_VERSION-1/bin" >> "$GITHUB_PATH"
 
-      - name: Build kcov ${{ env.KCOV_VERSION }} (sha256-verified source) and install the spec libraries
+      # Each job builds kcov itself: 33 to 50 seconds in seven of the eight jobs of
+      # run 51717179315 and 157 in the other. A job of its own would make every
+      # share wait for one more runner. The scripts job needs only the libraries.
+      - &build-kcov
+        name: Build kcov ${{ env.KCOV_VERSION }} (sha256-verified source) and install the spec libraries
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -74,9 +84,6 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/kcov-build/src/kcov" /usr/local/bin/kcov
           kcov --version
 
-      - name: Install shards
-        run: shards install --frozen --skip-postinstall --skip-executables
-
       - name: Check the coverage scripts' formatting
         run: crystal tool format --check scripts/coverage_report.cr
 
@@ -86,10 +93,35 @@ jobs:
       - name: Test the coverage groups
         run: scripts/coverage-groups_test.sh
 
-      - name: Measure line coverage and check the floor
+  measure:
+    name: Coverage share ${{ matrix.share }}/${{ strategy.job-total }}
+    runs-on: ubuntu-24.04
+    # About 1.5 times the longest share: 27 minutes measured in run 51717179315,
+    # and about 30 expected on the slowest runner (see the matrix).
+    timeout-minutes: 45
+    strategy:
+      # Every share runs to its end, so one run shows every failing spec.
+      fail-fast: false
+      matrix:
+        # Run one after another, the 104 groups took 154 minutes on the slowest
+        # runner seen (job 159803414575) and 105 on a fast one. Dealt into 6
+        # shares, those group times give 23 to 29 minutes a share on the slow one.
+        # For another number of shares, change only this list: the last job
+        # fails unless the shares hold every group exactly once.
+        share: [1, 2, 3, 4, 5, 6]
+    steps:
+      - *checkout
+      - *install-crystal
+      - *build-kcov
+
+      - name: Install shards
+        run: shards install --frozen --skip-postinstall --skip-executables
+
+      - name: Measure the share
         run: scripts/coverage.sh
         env:
-          COVERAGE_GROUPS_COMMAND: scripts/coverage-groups.sh
+          COVERAGE_SHARE_ONLY: "1"
+          COVERAGE_GROUPS_COMMAND: scripts/coverage-groups.sh --share ${{ matrix.share }}/${{ strategy.job-total }}
           # GNU ld overflows the symbol version table on Grant's larger spec
           # programs unless their symbols stay unexported (scripts/spec-groups.sh).
           COVERAGE_BUILD_FLAGS: --link-flags=-Wl,--no-export-dynamic
@@ -99,3 +131,42 @@ jobs:
           CURRENT_ADAPTER: sqlite
           SQLITE_DATABASE_URL: sqlite3:./grant.db
           SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
+
+      # Also after a failing spec, so the last job still shows the coverage.
+      - name: Upload the share
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-share-${{ matrix.share }}
+          path: coverage/share
+          if-no-files-found: error
+          # A rerun of a failed share replaces its earlier upload.
+          overwrite: true
+          retention-days: 7
+
+  coverage:
+    name: Line coverage (kcov, Linux)
+    needs: [scripts, measure]
+    # Runs after a failed or canceled job too, and then fails: without this it
+    # would be skipped, and a skipped check counts as passed.
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    # 1 minute in run 51717179315, and 3 with its slowest kcov build: 1.5 times that.
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *install-crystal
+      - *build-kcov
+
+      - name: Download the shares
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-share-*
+          path: coverage-shares
+
+      - name: Merge the shares and check the floor
+        run: scripts/coverage.sh
+        env:
+          COVERAGE_MERGE_SHARES: coverage-shares
+          COVERAGE_SHARE_JOBS: ${{ needs.scripts.result }} ${{ needs.measure.result }}
+          COVERAGE_GROUPS_COMMAND: scripts/coverage-groups.sh
