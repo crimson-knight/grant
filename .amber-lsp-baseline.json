@@ -327,12 +327,12 @@
       "library/public-method-has-spec": 2
     },
     "src/adapter/mysql.cr": {
-      "library/public-method-has-spec": 14,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 8,
       "library/unchecked-cast": 5
     },
     "src/adapter/pg.cr": {
-      "library/public-method-has-spec": 14,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 6,
       "library/unchecked-cast": 4
     },
@@ -349,7 +349,7 @@
       "library/public-method-has-spec": 1
     },
     "src/adapter/sqlite/adapter.cr": {
-      "library/public-method-has-spec": 20,
+      "library/public-method-has-spec": 19,
       "library/public-return-type": 6,
       "library/unchecked-cast": 6
     },

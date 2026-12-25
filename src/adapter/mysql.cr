@@ -410,19 +410,21 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
   end
 
   # Classifies a MySQL server error number, or returns nil for numbers Grant
-  # does not translate.
+  # does not translate. Every number whose English message
+  # `errno_for_message` recognizes is here, so an error gets the same class
+  # with a driver that gives the number and with one that does not.
   def self.error_kind(errno : Int32?) : Kind?
     case errno
-    when 1062, 1586 then Kind::Unique
-    when 1451, 1452 then Kind::ForeignKey
-    when 1048, 1364 then Kind::NotNull
-    when 1406       then Kind::ValueTooLong
-    when 1213       then Kind::Deadlock
-    when 1205, 3572 then Kind::LockWaitTimeout
-    when 3024       then Kind::StatementTimeout
-    when 1317       then Kind::QueryCanceled
-    when 1290, 1792 then Kind::ReadOnly
-    when 1049       then Kind::NoDatabase
+    when 1062, 1586, 1859, 3026 then Kind::Unique
+    when 1216, 1217, 1451, 1452 then Kind::ForeignKey
+    when 1048, 1364, 3673       then Kind::NotNull
+    when 1406                   then Kind::ValueTooLong
+    when 1213, 3132             then Kind::Deadlock
+    when 1205, 3572             then Kind::LockWaitTimeout
+    when 3024                   then Kind::StatementTimeout
+    when 1317                   then Kind::QueryCanceled
+    when 1290, 1792             then Kind::ReadOnly
+    when 1049                   then Kind::NoDatabase
     end
   end
 

@@ -135,6 +135,26 @@ describe "Grant constraint and lock error translation" do
     end
   end
 
+  describe ".error_kind" do
+    it "gives the kind of a number between its neighbors" do
+      Grant::Adapter::Mysql.error_kind(1213).should eq(G01Kind::Deadlock)
+    end
+
+    context "at the boundary" do
+      it "gives a kind for the lowest number, 1048, and the highest, 3673" do
+        Grant::Adapter::Mysql.error_kind(1048).should eq(G01Kind::NotNull)
+        Grant::Adapter::Mysql.error_kind(3673).should eq(G01Kind::NotNull)
+      end
+    end
+
+    context "just past the boundary" do
+      it "gives nil for the numbers beside them" do
+        Grant::Adapter::Mysql.error_kind(1047).should be_nil
+        Grant::Adapter::Mysql.error_kind(3674).should be_nil
+      end
+    end
+  end
+
   describe "SQLite result code classification" do
     it "classifies constraints by their message" do
       Grant::Adapter::Sqlite.error_kind(19, "UNIQUE constraint failed: t.email").should eq(G01Kind::Unique)
@@ -172,17 +192,18 @@ describe "Grant constraint and lock error translation" do
     end
 
     context "at the boundary" do
-      it "translates the lowest number, 1048, and the highest, 3572" do
+      it "translates the lowest number, 1048, and the highest, 3673" do
         lowest = MySql::Connection::PacketError.new("Error 1048: some text", 1048_u16)
         mysql.translate_exception(lowest).class.should eq(Grant::NotNullViolation)
-        highest = MySql::Connection::PacketError.new("Error 3572: some text", 3572_u16)
-        mysql.translate_exception(highest).class.should eq(Grant::LockWaitTimeout)
+        highest = MySql::Connection::PacketError.new("Error 3673: some text", 3673_u16)
+        mysql.translate_exception(highest).class.should eq(Grant::NotNullViolation)
       end
     end
 
     context "just past the boundary" do
       it "raises a plain StatementInvalid for the numbers beside them" do
-        {1047_u16, 1061_u16, 1063_u16, 3571_u16, 3573_u16}.each do |code|
+        {1047_u16, 1061_u16, 1063_u16, 1215_u16, 1218_u16, 1858_u16, 1860_u16, 3025_u16, 3027_u16,
+         3131_u16, 3133_u16, 3571_u16, 3573_u16, 3672_u16, 3674_u16}.each do |code|
           error = expect_raises(Grant::StatementInvalid, "Error #{code}: some text") do
             raise mysql.translate_exception(MySql::Connection::PacketError.new("Error #{code}: some text", code))
           end
@@ -244,12 +265,18 @@ describe "Grant constraint and lock error translation" do
     {
       {1062, "Duplicate entry 'a@b.c' for key 'accounts.email'", Grant::RecordNotUnique},
       {1586, "Duplicate entry 'a@b.c' for key 'accounts.email'", Grant::RecordNotUnique},
+      {1859, "Duplicate entry for key 'accounts.email'", Grant::RecordNotUnique},
+      {3026, "Duplicate entry 'a@b.c'.", Grant::RecordNotUnique},
+      {1216, "Cannot add or update a child row: a foreign key constraint fails", Grant::InvalidForeignKey},
+      {1217, "Cannot delete or update a parent row: a foreign key constraint fails", Grant::InvalidForeignKey},
       {1452, "Cannot add or update a child row: a foreign key constraint fails", Grant::InvalidForeignKey},
       {1451, "Cannot delete or update a parent row: a foreign key constraint fails", Grant::InvalidForeignKey},
       {1048, "Column 'email' cannot be null", Grant::NotNullViolation},
+      {3673, "Column 'position' cannot be null", Grant::NotNullViolation},
       {1364, "Field 'email' doesn't have a default value", Grant::NotNullViolation},
       {1406, "Data too long for column 'code' at row 1", Grant::ValueTooLong},
       {1213, "Deadlock found when trying to get lock; try restarting transaction", Grant::Deadlocked},
+      {3132, "Deadlock found when trying to get locking service lock; try releasing locks and restarting lock acquisition.", Grant::Deadlocked},
       {1205, "Lock wait timeout exceeded; try restarting transaction", Grant::LockWaitTimeout},
       {3572, "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.", Grant::LockWaitTimeout},
       {3024, "Query execution was interrupted, maximum statement execution time exceeded", Grant::StatementTimeout},
@@ -265,6 +292,10 @@ describe "Grant constraint and lock error translation" do
         translated.message.should eq("Error #{code}: #{text}")
         # A ReadOnlyError carries no cause, on any adapter.
         translated.cause.should be(packet_error) unless translated.is_a?(Grant::ReadOnlyError)
+      end
+
+      it "gives #{error_class} for the text of MySQL error #{code} without its number too" do
+        mysql.translate_exception(MySql::Connection::PacketError.new(text)).class.should eq(error_class)
       end
     end
 

@@ -82,11 +82,11 @@ noted for MySQL and SQLite below.
 
 | Grant error | PostgreSQL SQLSTATE | MySQL errno | SQLite |
 | --- | --- | --- | --- |
-| `Grant::RecordNotUnique` | `23505` | 1062, 1586 | `UNIQUE constraint failed` (19), extended 2067, 1555 |
-| `Grant::InvalidForeignKey` | `23503` | 1451, 1452 | `FOREIGN KEY constraint failed` (19), extended 787 |
-| `Grant::NotNullViolation` | `23502` | 1048, 1364 | `NOT NULL constraint failed` (19), extended 1299 |
+| `Grant::RecordNotUnique` | `23505` | 1062, 1586, 1859, 3026 | `UNIQUE constraint failed` (19), extended 2067, 1555 |
+| `Grant::InvalidForeignKey` | `23503` | 1216, 1217, 1451, 1452 | `FOREIGN KEY constraint failed` (19), extended 787 |
+| `Grant::NotNullViolation` | `23502` | 1048, 1364, 3673 | `NOT NULL constraint failed` (19), extended 1299 |
 | `Grant::ValueTooLong` | `22001` | 1406 | `SQLITE_TOOBIG` (18) |
-| `Grant::Deadlocked` | `40P01` | 1213 | none |
+| `Grant::Deadlocked` | `40P01` | 1213, 3132 | none |
 | `Grant::SerializationFailure` | `40001` | none | none |
 | `Grant::LockWaitTimeout` | `55P03` | 1205, 3572 | `SQLITE_BUSY` (5), `SQLITE_LOCKED` (6) |
 | `Grant::StatementTimeout` | `57014` with a statement timeout message | 3024 | none |

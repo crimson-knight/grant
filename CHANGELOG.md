@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.32.5 (2026-12-24)
+## 0.32.5 (2026-12-25)
 
 This release repairs `return` and `break` in transaction blocks, which could lose saved rows on every
 database (#589), lets PostgreSQL take lists of any length in more queries (#552), and works with
