@@ -205,17 +205,30 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def commit_secondaries : Nil
-      each_secondary_in_write(&.pager.commit)
-      @secondary_marks.clear
+    # Main, temp, then the attached databases, those in the write.
+    private def each_database_in_write(& : Database ->) : Nil
+      yield @database if @database.pager.in_write_transaction?
+      each_secondary_in_write { |database| yield database }
     end
 
-    # COMMIT waits up to busy_timeout for the readers of a rollback-journal
-    # database to finish (pager_wait_on_lock); still refused, the
-    # transaction stays open and COMMIT can be tried again.
+    # vdbeCommit: every changed file is locked before one is written, and
+    # every one is written before one becomes permanent, so the commit keeps
+    # all of the transaction or none of it. The locks wait for the readers of
+    # a rollback-journal database on the statement's one busy handler, which
+    # its cache spills may have used already (pager_wait_on_lock); still
+    # refused (code 5), nothing is written and the transaction is whole.
+    #
+    # A WAL can still fail to take its frames, so the WALs come before the
+    # rollback journals, whose end writes nothing.
     private def commit_everywhere : Nil
-      wait_while_busy { @database.pager.commit }
-      commit_secondaries
+      handler = @database.pager.busy_handler
+      each_database_in_write do |database|
+        wait_while_busy(handler) { database.pager.lock_for_commit }
+      end
+      each_database_in_write(&.pager.write_for_commit)
+      each_database_in_write { |database| database.pager.finish_commit if database.pager.wal_mode? }
+      each_database_in_write(&.pager.finish_commit)
+      @secondary_marks.clear
     end
 
     private def rollback_everywhere : Nil
@@ -263,7 +276,7 @@ module Grant::SQLiteEngine::Query
         begin
           # On the statement's busy handler, which its SHARED wait drew
           # from already: one budget per step, as C's nBusy (#216).
-          wait_while_busy(yielding_reads: true, handler: pager.busy_handler) { pager.begin_write(exclusive: exclusive) }
+          wait_while_busy(pager.busy_handler, yielding_reads: true) { pager.begin_write(exclusive: exclusive) }
         rescue error : SQLError
           forget_unpinned_transaction_read
           raise error
@@ -284,18 +297,16 @@ module Grant::SQLiteEngine::Query
 
     # Runs *block* until it stops raising Busy, sleeping between tries as
     # C's busy handler does for up to busy_timeout milliseconds
-    # (sqlite3_busy_timeout), then raises "database is locked". With
-    # *yielding_reads* the connection's reads give up their lock before
-    # each sleep (`Pager#yield_read_lock`). *handler* is a busy handler
-    # whose earlier waits count (nil: a new one).
-    private def wait_while_busy(yielding_reads : Bool = false, handler : BusyWait::Handler? = nil, & : ->) : Nil
+    # (sqlite3_busy_timeout), then raises "database is locked". The earlier
+    # waits of *handler* count. With *yielding_reads* the connection's reads
+    # give up their lock before each sleep (`Pager#yield_read_lock`).
+    private def wait_while_busy(handler : BusyWait::Handler, yielding_reads : Bool = false, & : ->) : Nil
       loop do
         yield
         return
       rescue Busy
         @database.pager.yield_read_lock if yielding_reads
-        handler ||= BusyWait::Handler.new(@busy_timeout.milliseconds)
-        raise SQLError.new("database is locked", 5) unless handler.waited_for_another_try?
+        raise SQLError.new("database is locked", SQLError::BUSY) unless handler.waited_for_another_try?
       end
     end
 
@@ -370,7 +381,7 @@ module Grant::SQLiteEngine::Query
     # wait for the write lock and move to the newest snapshot.
     def begin_statement_read(for_transaction : Bool = true) : Nil
       pager = @database.pager
-      wait_while_busy(handler: pager.busy_handler) { pager.acquire_read_lock }
+      wait_while_busy(pager.busy_handler) { pager.acquire_read_lock }
       @open_statement_reads += 1
       if for_transaction && @in_transaction && !@holds_transaction_read_lock
         pager.acquire_read_lock
@@ -410,12 +421,32 @@ module Grant::SQLiteEngine::Query
       forget_lost_parents
     end
 
-    # COMMIT / END: deferred foreign keys must hold.
-    def commit_transaction : Nil
+    # COMMIT / END: deferred foreign keys must hold. Refused by a reader
+    # (code 5), the transaction stays open with every change, for another
+    # COMMIT or a ROLLBACK; any other failure rolls all of it back
+    # (sqlite3VdbeHalt). With *releasing*, the outermost RELEASE commits.
+    def commit_transaction(releasing : Bool = false) : Nil
       raise SQLError.new("cannot commit - no transaction is active") unless @in_transaction
       raise ConstraintError.new("FOREIGN KEY constraint failed") if commit_refused?
-      commit_everywhere if @database.pager.in_write_transaction?
+      begin
+        commit_everywhere
+      rescue error
+        roll_back_failed_commit(releasing) unless error.is_a?(SQLError) && error.result_code == SQLError::BUSY
+        raise error
+      end
       end_transaction
+    end
+
+    # A failed COMMIT ends the transaction. A failed RELEASE leaves it open
+    # and empty, its savepoints too (OP_Savepoint sets autoCommit back to 0).
+    # Open queries read on, also after a schema change: sqlite3VdbeHalt rolls
+    # back with SQLITE_OK, where ROLLBACK gives SQLITE_ABORT_ROLLBACK.
+    private def roll_back_failed_commit(releasing : Bool) : Nil
+      rollback_everywhere
+      list_of_names = @list_of_savepoints.map(&.savepoint_name)
+      end_transaction
+      reset_schema
+      list_of_names.each { |name| savepoint(name) } if releasing
     end
 
     # PRAGMA defer_foreign_keys = ON or OFF. The rows that wait go on waiting.
@@ -487,7 +518,7 @@ module Grant::SQLiteEngine::Query
     def release(name : String) : Nil
       position = savepoint_position(name)
       if position == 0 && @opened_by_savepoint
-        commit_transaction
+        commit_transaction(releasing: true)
         return
       end
       mark = @list_of_savepoints[position]
@@ -639,16 +670,13 @@ module Grant::SQLiteEngine::Query
       commit_statement_transaction
     end
 
-    # Commits one autocommit statement's transaction, waiting for readers
-    # on the statement's busy handler, which the statement's cache spills
-    # may have used already (vdbeCommit's sqlite3PagerExclusiveLock); a
-    # commit still refused rolls back.
+    # Commits one autocommit statement's transaction; a commit still
+    # refused undoes the statement in every file.
     private def commit_statement_transaction : Nil
       forget_lost_parents
       @defer_foreign_keys = false
       begin
-        wait_while_busy(handler: @database.pager.busy_handler) { @database.pager.commit }
-        commit_secondaries
+        commit_everywhere
       rescue error
         rollback_everywhere
         reset_schema
