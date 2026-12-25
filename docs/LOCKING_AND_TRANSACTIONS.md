@@ -7,6 +7,7 @@ Grant provides comprehensive support for database transactions and both optimist
 - [Transactions](#transactions)
   - [Basic Transactions](#basic-transactions)
   - [Nested Transactions](#nested-transactions)
+  - [Rescuing a Failed Statement](#rescuing-a-failed-statement)
   - [Isolation Levels](#isolation-levels)
   - [Read-Only Transactions](#read-only-transactions)
 - [Pessimistic Locking](#pessimistic-locking)
@@ -124,6 +125,59 @@ that fiber are then lost, or the connection or the advisory lock stays taken.
 Leave a `disable_referential_integrity` block with `next` as well, nested or not. After `return` or `break`
 the checks stay off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
 
+### Rescuing a Failed Statement
+
+On PostgreSQL a failed statement ends the whole transaction, even when your code rescues its error: the
+server then accepts only a rollback. Grant rolls back at the end of the block (or at `commit` of a manual
+transaction), runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`.
+
+MySQL and SQLite undo only the failed statement and commit the rest, with these exceptions:
+
+- **A deadlock on MySQL** rolls back the whole transaction, savepoints included. Grant does not notice that
+  yet ([#627](https://github.com/crimson-knight/grant/issues/627)): when you rescue the error inside the
+  block, the end of the block reports success although the earlier rows are not stored, and each later
+  statement is stored on its own. Rescue the error outside the outermost transaction, then run the whole
+  transaction again. It is `Grant::Deadlocked` from a raw statement, `Grant::StatementInvalid` (the savepoint
+  "does not exist") from `save`, `update!` or a `requires_new` block, and `Grant::RecordNotDestroyed` from
+  `destroy!`; `destroy` only returns `false`. A lock wait timeout ends the transaction the same way when the
+  server runs with `innodb_rollback_on_timeout=ON`; it is `OFF` by default.
+- **`INSERT OR ROLLBACK` on SQLite** also ends the whole transaction, and the end of the block then raises
+  `Grant::StatementInvalid`.
+
+After `return` or `break`, `AbortedError` is raised at that line, like the error of any
+[failed commit](#basic-transactions): a `rescue` or `ensure` around that line in the block runs outside the
+transaction, and the caller gets the error also when that `rescue` takes it. `Grant::Transaction::Rollback`
+raised in the block before its end undoes the work quietly, as always.
+
+Run a statement that may fail in a savepoint, and rescue its error outside that block. Apart from those
+exceptions, this works the same on every database:
+
+```crystal
+User.transaction do
+  User.create!(name: "Ada")
+
+  begin
+    User.transaction(requires_new: true) do
+      User.connection.execute("INSERT INTO users (name) VALUES ('Ada')")
+    end
+  rescue Grant::RecordNotUnique
+    # Only the INSERT is undone
+  end
+end # Commits the first Ada
+```
+
+`save`, `create` and `create!` open such a savepoint themselves, so their errors can be rescued directly.
+`destroy` opens none: when the database refuses its statement, `destroy` returns `false` and the transaction
+around it ends as described above. `destroy!` in a `requires_new` block undoes only itself.
+
+Outside a transaction, `destroy` on a model with a `dependent: :destroy` association opens one of its own.
+When a callback of that record rescues a failed statement, `destroy` itself raises `AbortedError` on
+PostgreSQL and the record stays stored.
+
+When a `requires_new` block rescues the error inside itself, its savepoint cannot be released on PostgreSQL:
+the block undoes its own work and raises `Grant::StatementInvalid`. Rescue that outside the block and the
+outer transaction goes on.
+
 ### Isolation Levels
 
 Control transaction isolation to prevent various concurrency issues:
@@ -200,7 +254,9 @@ User.lock.unlock          # or lock(false): clears a lock a scope added
 ### Waiting and not waiting
 
 `UpdateNoWait` raises `Grant::LockWaitTimeout` (also named
-`Grant::Locking::LockWaitTimeoutError`) when another transaction holds the row.
+`Grant::Locking::LockWaitTimeoutError`) when another transaction holds the row. On PostgreSQL that is a
+[failed statement](#rescuing-a-failed-statement): rescue it outside the transaction or outside a
+`requires_new` block.
 `UpdateSkipLocked` returns only the rows nobody holds. Row locks are only useful
 inside a transaction: `lock!` and `reload_with_lock` raise
 `Grant::Locking::TransactionRequiredError` on adapters with real row locks when
