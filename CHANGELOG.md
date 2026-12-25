@@ -19,9 +19,11 @@
   table only under a binary collation (see `docs/SHARDING.md`).
   - **What can change for your app:** over several shards, `order` with an SQL
     expression raises `Grant::Sharding::ScatterAggregateError` for records,
-    `pluck` and `last`, and so does a `distinct` query ordered by a column it
-    does not select. Order by columns, and select the ones a `distinct` query
-    orders by.
+    `pluck` and `last`. So does a `distinct` query for records that is ordered by
+    a column it does not select, or that has a `limit` or `offset` and does not
+    select the shard key. Order by columns, and select those columns and the
+    shard key. Without a `limit` or `offset`, a `distinct` query still returns a
+    row that two shards hold twice.
 - #257: A `merge` that a sharded relation refuses leaves that relation as it was.
 - #337, #338: Counter updates take the smallest `Int32` and `Int64` change
   without overflowing, and a typed sum over a list cut into several statements

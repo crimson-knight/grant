@@ -46,6 +46,7 @@ module Grant::Query::Executor
     # Reads the trailing ORDER BY values into *keys* separately from the
     # requested model projection. The query cache stores both together.
     def run_with_order_keys(width : UInt32, keys : Array(Array(Grant::Columns::Type))) : Array(Model)
+      log @sql, @args
       start_time = Time.instant
       adapter = Model.adapter
       copy = Proc(Tuple(Array(Model), OrderKeys), Tuple(Array(Model), OrderKeys)).new do |batch|
@@ -68,6 +69,9 @@ module Grant::Query::Executor
       keys.concat(order_values)
       log_query_with_timing(@sql, @args, Time.instant - start_time, records.size, Model.name)
       records
+    rescue e
+      Grant::Logs::SQL.error { "Query failed - #{@sql} [#{Model.name}] - #{e.message}" }
+      raise e
     end
 
     delegate :[], :first?, :first, :each, :group_by, to: :run

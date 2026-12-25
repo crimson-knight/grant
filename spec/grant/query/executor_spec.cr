@@ -63,6 +63,19 @@ describe Grant::Query::Executor::Pluck do
       end
     end
 
+    it "writes a failing statement to the log" do
+      backend = Log::MemoryBackend.new
+      Log.builder.bind("grant.sql", :error, backend)
+      begin
+        keys = [] of Array(Grant::Columns::Type)
+        expect_raises(Exception) { Grant::Query::Executor::Pluck(Parent).new("SELECT missing FROM parents", fields: ["missing"]).run_with_order_keys(0_u32, keys) }
+        expect_raises(Exception) { Grant::Query::Executor::List(Parent).new("SELECT missing FROM parents").run_with_order_keys(0_u32, keys) }
+      ensure
+        Log.builder.unbind("grant.sql", :error, backend)
+      end
+      backend.entries.count(&.message.includes?("SELECT missing FROM parents")).should eq(2)
+    end
+
     it "gives the same rows and keys again from the query cache" do
       id = Parent.create!(name: "a").id!
       Grant::QueryCache.cache do

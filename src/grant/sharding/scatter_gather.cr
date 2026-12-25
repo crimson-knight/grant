@@ -10,16 +10,7 @@ module Grant::Sharding
   # Orders two non-nil column values: numbers by value, times and strings
   # naturally, anything else by its text.
   def self.compare_column_values(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
-    ordering = if left.is_a?(Number) && right.is_a?(Number)
-                 left <=> right
-               elsif left.is_a?(String) && right.is_a?(String)
-                 left <=> right
-               elsif left.is_a?(Time) && right.is_a?(Time)
-                 left <=> right
-               else
-                 left.to_s <=> right.to_s
-               end
-    ordering || 0
+    Grant::Query::MergedPage.compare(left, right)
   end
 
   # Runs a query on several shards and merges what comes back.
@@ -57,6 +48,7 @@ module Grant::Sharding
       guard_order_mergeable!
       guard_distinct_order!
       page = merged_page
+      guard_distinct_page!(page)
       fetch = shard_fetch_query(page)
       # Each fiber owns its keys. Publish them in shard order together with
       # their records, so scheduling cannot change the winner of a tie.
@@ -242,6 +234,23 @@ module Grant::Sharding
       return unless term
 
       raise ScatterAggregateError.new("#{Model.name}: DISTINCT rows ordered by #{term[:field]} across #{@shards.size} shards cannot be merged; select that column too")
+    end
+
+    # Each shard removes its own equal rows, so a row that two shards hold
+    # would take two places in the page. Rows that carry the shard key differ
+    # between shards, and a page of the first row alone cannot repeat one.
+    private def guard_distinct_page!(page : Grant::Query::MergedPage) : Nil
+      return unless @query.distinct? && paged_across_shards?
+      return if page.prefix == 1 && !@query.offset
+
+      projected = (@query.select_columns || Model.fields).map { |name| own_column(name) }
+      return if projected.includes?("*")
+      config = Grant::ShardManager.shard_config(Model.name)
+      return unless config
+      missing = config.key_columns.map(&.to_s) - projected
+      return if missing.empty?
+
+      raise ScatterAggregateError.new("#{Model.name}: DISTINCT rows with LIMIT or OFFSET across #{@shards.size} shards cannot be merged; select the shard key (#{missing.join(", ")}) too, or read one shard with on_shard")
     end
 
     # *name* without the model's own table in front.

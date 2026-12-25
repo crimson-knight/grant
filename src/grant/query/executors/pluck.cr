@@ -74,6 +74,9 @@ module Grant::Query::Executor
       keys.concat(order_values)
       log_query_with_timing(@sql, @args, Time.instant - start_time, rows.size, Model.name)
       rows
+    rescue e
+      Grant::Logs::SQL.error { "Pluck query failed - #{@sql} [#{Model.name}] [fields: #{@fields.join(", ")}] - #{e.message}" }
+      raise e
     end
   end
 end

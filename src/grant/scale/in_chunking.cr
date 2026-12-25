@@ -17,17 +17,22 @@ end
 # too: SQLite's BINARY, PostgreSQL's "C", a `_bin` collation on MySQL.
 class Grant::Query::MergedPage
   # Compares non-null values in their native precision for both ORDER and extrema.
+  # NaN is equal to itself and above every number, as PostgreSQL sorts it.
   def self.compare(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
     if left.is_a?(Grant::Decimal128) && right.is_a?(Grant::Decimal128)
       return left <=> right
     end
     if left.is_a?(Number) && right.is_a?(Number)
-      return (left <=> right) || 0
+      return (left <=> right) || nan_rank(left) <=> nan_rank(right)
     end
     if left.is_a?(Time) && right.is_a?(Time)
       return left <=> right
     end
     left.to_s <=> right.to_s
+  end
+
+  private def self.nan_rank(value : Number) : UInt8
+    value.is_a?(Float) && value.nan? ? 1_u8 : 0_u8
   end
 
   alias Value = Grant::Columns::Type

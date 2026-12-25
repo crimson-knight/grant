@@ -17,6 +17,8 @@ class ScatterPageRow < Grant::Base
   column tenant_id : Int64
   column score : Int64?
   column price : BigDecimal?
+  column rate : BigDecimal?
+  column ratio : Float64?
 end
 
 {% begin %}
@@ -28,6 +30,8 @@ end
     column tenant_id : Int64
     column score : Int64?
     column price : BigDecimal?
+    column rate : BigDecimal?
+    column ratio : Float64?
   end
 {% end %}
 
@@ -37,15 +41,20 @@ private def with_page_shards(&) : Nil
       Grant::ConnectionRegistry.establish_connection("scatter_page", one.url, :primary, :one)
       Grant::ConnectionRegistry.establish_connection("scatter_page", two.url, :primary, :two)
       {one, two, M03Fixture.adapter}.each do |target|
-        target.open(&.exec("CREATE TABLE scatter_page_rows (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, score BIGINT, price NUMERIC(30,2))"))
+        target.open(&.exec("CREATE TABLE scatter_page_rows (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, score BIGINT, price NUMERIC(30,2), rate NUMERIC(20,6), ratio DOUBLE PRECISION)"))
       end
       # The two large prices differ past the digits of a Float64.
       prices = {"9.00", "10.00", "100.00", "NULL", "-5.00", "90071992547409931.01", "90071992547409931.02", "-20.00"}
+      # Six decimal places, of which the last ones are zeros.
+      rates = {"0.1234", "0.1211", "0.1299", "NULL", "0.125", "12.5678", "12.5611", "-0.0007"}
+      # Only PostgreSQL stores NaN, on both shards here.
+      nan = M03Fixture.adapter.postgres? ? "'NaN'" : "9"
+      ratios = {"1", nan, "3", "-2", nan, "NULL", "2", "3"}
       # Each score occurs on both shards. The id breaks ties across them.
       {"NULL", "1", "2", "NULL", "1", "2", "1", "2"}.each_with_index do |score, index|
         id = index + 1
         target = id.odd? ? one : two
-        sql = "INSERT INTO scatter_page_rows VALUES (#{id}, #{id.odd? ? 1 : 2}, #{score}, #{prices[index]})"
+        sql = "INSERT INTO scatter_page_rows VALUES (#{id}, #{id.odd? ? 1 : 2}, #{score}, #{prices[index]}, #{rates[index]}, #{ratios[index]})"
         target.open(&.exec(sql))
         M03Fixture.adapter.open(&.exec(sql))
       end
@@ -103,6 +112,57 @@ describe "Sharded pages against the same rows on one table" do
             page.select(:id).select.map(&.id!).should eq(ids)
             page.last.try(&.id).should eq(ids.last)
           end
+        end
+      end
+    end
+  end
+
+  it "orders by decimals with six places, and puts NaN above every number" do
+    with_page_shards do
+      split = ScatterPageRow.where(:id, :gt, 0_i64)
+      plain = SinglePageRow.where(:id, :gt, 0_i64)
+      split.order(:rate, :asc, nulls: :last).order(:id).limit(4).select.map(&.id!).should eq([8_i64, 2_i64, 1_i64, 5_i64])
+      split.order(:ratio, :desc, nulls: :last).order(:id).limit(4).select.map(&.id!).should eq([2_i64, 5_i64, 3_i64, 8_i64])
+      [:rate, :ratio].each do |column|
+        [:asc, :desc].each do |direction|
+          [{nil, nil}, {3_i64, nil}, {3_i64, 2_i64}].each do |limit, offset|
+            page = split.order(column, direction).order(:id).limit(limit).offset(offset)
+            ids = plain.order(column, direction).order(:id).limit(limit).offset(offset).select.map(&.id!)
+            page.select.map(&.id!).should eq(ids)
+            page.pluck(:id).should eq(ids)
+          end
+        end
+      end
+    end
+  end
+
+  it "takes the largest and smallest of a column with NaN as one table does" do
+    with_page_shards do
+      ScatterPageRow.max(:ratio).to_s.should eq(SinglePageRow.max(:ratio).to_s)
+      ScatterPageRow.min(:ratio).to_s.should eq(SinglePageRow.min(:ratio).to_s)
+    end
+  end
+
+  context "a DISTINCT page whose values occur on both shards" do
+    it "gives the rows of one table when the shard key is selected, or for the first row" do
+      with_page_shards do
+        split = ScatterPageRow.where(:id, :gt, 0_i64).distinct
+        plain = SinglePageRow.where(:id, :gt, 0_i64).distinct
+        [{3_i64, nil}, {3_i64, 1_i64}, {nil, 2_i64}].each do |limit, offset|
+          rows = split.select(:score, :tenant_id).order(:score).order(:tenant_id).limit(limit).offset(offset).select
+          control = plain.select(:score, :tenant_id).order(:score).order(:tenant_id).limit(limit).offset(offset).select
+          rows.map { |row| {row.score, row.tenant_id} }.should eq(control.map { |row| {row.score, row.tenant_id} })
+        end
+        split.select(:score).order(:score, :desc).limit(1).select.map(&.score).should eq([2_i64])
+        split.select(:score).order(:score).last.try(&.score).should eq(plain.select(:score).order(:score).last.try(&.score))
+      end
+    end
+
+    it "refuses the page of values without the shard key" do
+      with_page_shards do
+        values = ScatterPageRow.where(:id, :gt, 0_i64).select(:score).distinct.order(:score)
+        [values.limit(2), values.limit(1).offset(1), values.offset(1)].each do |refused|
+          expect_raises(Grant::Sharding::ScatterAggregateError, /select the shard key \(tenant_id\) too/) { refused.select }
         end
       end
     end
