@@ -47,6 +47,22 @@
   `:not_a_number`.
 - #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
   file and label.
+- #513: **A transaction over two SQLite files could lose half of its changes.** On Grant's own SQLite engine,
+  a COMMIT that changed the main file and an attached one stored the main file first. When another program
+  was reading the attached file, COMMIT answered `database is locked`; a second COMMIT then reported success
+  without the attached file's changes, and a ROLLBACK kept the main file's. Now COMMIT waits for the readers
+  of every changed file, for one `busy_timeout` in all, before it writes any of them (in WAL mode there is
+  nothing to wait for). Refused, it changes no file, and the next COMMIT or ROLLBACK acts on all of them. A
+  single statement that changes both files, through a trigger, does the same. Attached files in WAL mode were
+  not affected.
+  - **What can change for your app:** after a COMMIT that fails because a file cannot be written (a full disk,
+    `disk I/O error`), the transaction is over and undone, as with the C library. It stayed open before.
+    `Model.transaction` needs no change. Code that sends `COMMIT` itself gets `cannot rollback - no
+    transaction is active` from a ROLLBACK after such an error, and can start the next transaction at once.
+    With two files in WAL mode whose second one cannot be written, the first one's change stays stored
+    (#515), so running the whole transaction again applies that change twice.
+  - Two cases remain: a crash or a storage error in the last step of a COMMIT over several files (#515), and
+    a rollback that fails as well (#580).
 - #299, #301, #311, #327: Connection settings that cannot work are refused when
   they are set. `pool_size` below 1, a negative `initial_pool_size` and a
   negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no
