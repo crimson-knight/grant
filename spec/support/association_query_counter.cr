@@ -1,4 +1,5 @@
 require "log/spec"
+require "./relation_sql_capture"
 
 # Records the SQL Grant logs while a block runs, so association specs can
 # assert how many queries loading N owners costs.
@@ -13,7 +14,7 @@ module AssociationQueryCounter
       Log.builder.unbind("grant.sql", Log::Severity::Debug, backend)
     end
     # Grant logs each statement three times (SQL, binds, result); keep the result line.
-    backend.entries.map(&.message).select(&.starts_with?("Query executed"))
+    backend.entries.map(&.message).select(&.matches?(RelationSqlCapture::FINISHED))
   end
 
   # How many SELECT statements ran while the block did.
