@@ -67,6 +67,16 @@ private def selects_within(limit : Int32, table : String, &block : -> Nil) : Int
   end
 end
 
+# The SELECTs of the block, run with an IN limit of two: the key tuples of two
+# records are one batch, and a filter with three values is too long for a chunk.
+private def selects_with_in_limit_of_two(& : ->) : Array(String)
+  original = Grant.settings.in_clause_limit
+  Grant.settings.in_clause_limit = 2
+  capture_statements { yield }.select(&.starts_with?("SELECT"))
+ensure
+  Grant.settings.in_clause_limit = original if original
+end
+
 describe "composite foreign keys on associations" do
   before_all do
     CkAsOrder.migrator.drop_and_create
@@ -258,6 +268,41 @@ describe "composite foreign keys on associations" do
         statements.count { |sql| sql.starts_with?("SELECT") && sql.includes?("ck_as_items") }.should eq 3
       ensure
         Grant.settings.in_clause_limit = original
+      end
+    end
+
+    context "beside a filter too long for one chunk" do
+      it "loads has_many with one query" do
+        seed_shared_ids
+        item_ids = CkAsItem.order(:sku).map(&.id!)
+        orders = [] of CkAsOrder
+        selects = selects_with_in_limit_of_two do
+          orders = CkAsOrder.eager_load(:items).where(ck_as_items: {id: item_ids}).order(:shop_id).to_a
+        end
+        selects.size.should eq 2
+        orders.map(&.items.to_a.map(&.sku.to_s).sort!).should eq [["a1", "a2"], ["b1"]]
+      end
+
+      it "loads has_one with one query" do
+        seed_shared_ids
+        CkAsReceipt.create!(shop_id: 1_i64, order_id: 5_i64, total: 10)
+        CkAsReceipt.create!(shop_id: 2_i64, order_id: 5_i64, total: 20)
+        orders = [] of CkAsOrder
+        selects = selects_with_in_limit_of_two do
+          orders = CkAsOrder.eager_load(:receipt).where(ck_as_receipts: {total: [10, 20, 30]}).order(:shop_id).to_a
+        end
+        selects.size.should eq 2
+        orders.map(&.receipt.not_nil!.total).should eq [10, 20]
+      end
+
+      it "loads belongs_to with one query" do
+        seed_shared_ids
+        items = [] of CkAsItem
+        selects = selects_with_in_limit_of_two do
+          items = CkAsItem.eager_load(:order).where(ck_as_orders: {id: [5_i64, 6_i64, 7_i64]}).order(:sku).to_a
+        end
+        selects.size.should eq 2
+        items.map(&.order.not_nil!.shop_id).should eq [1_i64, 1_i64, 2_i64]
       end
     end
 

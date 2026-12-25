@@ -74,6 +74,14 @@ module Grant::SQLiteEngine
 
     abstract def open(path : String) : DatabaseFile
 
+    # The one name every connection gives the database *path*
+    # (sqlite3_vfs.xFullPathname): its journal, log and wal-index lie beside
+    # that name. A file system the engine provides knows each file by one
+    # name only.
+    def full_path(path : String) : String
+      path
+    end
+
     # Opens the rollback journal *path* for a commit to write, empty: created
     # when it does not exist, cut to nothing when it does.
     def create_journal(path : String) : DatabaseFile
@@ -82,8 +90,16 @@ module Grant::SQLiteEngine
       journal
     end
 
+    # Whether *path* is there with something in it: as in C, an empty file
+    # counts as none, so that both agree on whether a log lies beside a
+    # database (unixAccess and winAccess with SQLITE_ACCESS_EXISTS).
     abstract def exists?(path : String) : Bool
     abstract def delete(path : String) : Nil
+
+    def self.holds_something?(path : String) : Bool
+      found = File.info?(path)
+      !found.nil? && (!found.file? || found.size > 0)
+    end
 
     # Opens (creating) the wal-index file *path* for one connection. File
     # systems the engine provides keep it as an ordinary file of theirs.
@@ -105,6 +121,56 @@ module Grant::SQLiteEngine
       {% end %}
     end
 
+    # Steps on the way to a database not made yet, each past one link. The
+    # system refuses a longer chain or a circle itself (ELOOP, 32 links on
+    # macOS and 40 on Linux), as it does for the open of any file.
+    LINK_LIMIT = 200_u8
+
+    # unixFullPathname: the absolute path with every link followed, so that a
+    # program that opens the database through a link and one that opens the
+    # file itself use the same journal and log. Raises when an older version
+    # left either of them beside the link.
+    def full_path(path : String) : String
+      full = follow_links(path)
+      refuse_files_left_beside(path, full)
+      full
+    end
+
+    # A database not made yet has no real path; its folder has one, and its
+    # name may be a link to where the database will be.
+    private def follow_links(path : String) : String
+      LINK_LIMIT.times do
+        return File.realpath(path)
+      rescue File::NotFoundError
+        directory = File.dirname(path)
+        return path unless Dir.exists?(directory)
+        directory = File.realpath(directory)
+        path = File.join(directory, File.basename(path))
+        return path unless File.symlink?(path)
+        target = File.readlink(path)
+        path = target.starts_with?('/') ? target : File.join(directory, target)
+      end
+      raise File::Error.new("Too many links", file: path)
+    end
+
+    # Grant 0.32.2 and older kept the journal and the log beside the name the
+    # app gave, also when that is a link to the file. After a crash they can
+    # hold saved rows no other connection has seen, or the pages that undo
+    # half a transaction. Which of them is newer than the database cannot be
+    # told from the files, so a person decides.
+    private def refuse_files_left_beside(path : String, full : String) : Nil
+      return if path == full || !File.symlink?(path)
+      {WriteAheadLog.path_for(path), RollbackJournal.path_for(path)}.each do |left|
+        next unless FileSystem.holds_something?(left)
+        suffix = left[path.size..]
+        next if File.exists?("#{full}#{suffix}") && File.same?(left, "#{full}#{suffix}")
+        raise Error.new("unable to open database file: #{path} is a link to #{full}, and #{left} beside the link " \
+                        "may hold rows that an older version of Grant saved there. To keep them: stop every program that uses " \
+                        "the database; copy #{full} and #{left} into a new folder, named copy.db and copy.db#{suffix}; open copy.db " \
+                        "and bring the rows the database lacks over from it; then move #{left} away")
+      end
+    end
+
     # C's unixOpen of a journal: one open(2) with C's flags, creating the
     # file, and no lock. A stale journal left behind is cut to nothing.
     def create_journal(path : String) : DatabaseFile
@@ -116,7 +182,7 @@ module Grant::SQLiteEngine
     end
 
     def exists?(path : String) : Bool
-      File.exists?(path)
+      FileSystem.holds_something?(path)
     end
 
     def delete(path : String) : Nil
@@ -271,8 +337,53 @@ module Grant::SQLiteEngine
     end
   end
 
-  # A file opened read-write (created 0644, masked by the umask, when it
-  # does not exist), locked the way os_unix.c locks it: the PENDING byte at
+  # Descriptors opened with open(2) alone, as os_unix.c's robust_open does.
+  # A number has no finalizer: the garbage collector never closes one, and
+  # so never drops the POSIX locks the process holds on its file.
+  module PosixDescriptor
+    # One open(2), read-write, that creates the file (0644, masked by the
+    # umask) when it does not exist and leaves the bytes of one that does.
+    # Asking first whether the file exists would leave a moment in which
+    # another connection makes it and commits. Raises the errno's own
+    # `File::Error` (`File::AccessDeniedError` for a folder that takes no
+    # new file), as `File.open` does, which the driver turns into C's
+    # result code.
+    def self.open(path : String, extra_flags : Int32 = 0) : Int32
+      loop do
+        descriptor = LibC.open(path, LibC::O_RDWR | LibC::O_CREAT | LibC::O_CLOEXEC | extra_flags, 0o644)
+        return descriptor if descriptor >= 0
+        raise File::Error.from_errno("Error opening file", file: path) unless Errno.value == Errno::EINTR
+      end
+    end
+
+    # The path that names the file *path* for every connection of this
+    # process. A file not made yet has no real path of its own; its folder
+    # has one.
+    def self.real_path_of(path : String) : String
+      File.realpath(path)
+    rescue File::NotFoundError
+      File.join(File.realpath(File.dirname(path)), File.basename(path))
+    end
+
+    # Whether *descriptor* is still the file at *path*, by device and inode.
+    def self.open_on?(descriptor : Int32, path : String) : Bool
+      return false if LibC.fstat(descriptor, out opened) != 0
+      return false if LibC.stat(path, out there) != 0
+      opened.st_dev == there.st_dev && opened.st_ino == there.st_ino
+    end
+
+    def self.size(descriptor : Int32, path : String) : Int64
+      raise IO::Error.from_errno("Error reading the size of #{path}") if LibC.fstat(descriptor, out status) != 0
+      status.st_size.to_i64
+    end
+
+    def self.truncate(descriptor : Int32, size : Int64, path : String) : Nil
+      raise IO::Error.from_errno("Error truncating #{path}") if LibC.ftruncate(descriptor, size) != 0
+    end
+  end
+
+  # A file opened read-write (created when it does not exist, see
+  # `PosixDescriptor.open`), locked the way os_unix.c locks it: the PENDING byte at
   # 2^30, the RESERVED byte after it and the 510-byte SHARED range after that.
   class PosixFile < DatabaseFile
     PENDING_BYTE  = Pager::PENDING_BYTE_OFFSET
@@ -288,27 +399,27 @@ module Grant::SQLiteEngine
     # does.
     @shared_locks : ProcessLockTable::FileLocks
 
-    def initialize(path : String)
-      @file = File.open(path, File.exists?(path) ? "r+b" : "w+b")
-      @file.read_buffering = false
-      @file.sync = true
-      @shared_locks = ProcessLockTable.for(File.realpath(path))
+    @descriptor : Int32
+
+    def initialize(@path : String)
+      @shared_locks = ProcessLockTable.for(PosixDescriptor.real_path_of(@path))
+      @descriptor = @shared_locks.take_unused(@path) || PosixDescriptor.open(@path)
     end
 
     def size : Int64
-      @file.info.size.to_i64
+      PosixDescriptor.size(@descriptor, @path)
     end
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
-      PositionedIO.read_at(@file.fd, offset, buffer, @file.path)
+      PositionedIO.read_at(@descriptor, offset, buffer, @path)
     end
 
     def write_at(offset : Int64, bytes_to_write : Bytes) : Nil
-      PositionedIO.write_at(@file.fd, offset, bytes_to_write, @file.path)
+      PositionedIO.write_at(@descriptor, offset, bytes_to_write, @path)
     end
 
     def write_run_at(offset : Int64, list_of_buffers : Indexable(Bytes)) : Nil
-      PositionedIO.write_run_at(@file.fd, offset, list_of_buffers, @file.path)
+      PositionedIO.write_run_at(@descriptor, offset, list_of_buffers, @path)
     end
 
     def sync : Nil
@@ -322,7 +433,7 @@ module Grant::SQLiteEngine
     # data and the metadata needed to read it back (the file size), and
     # leaves out the timestamps. Elsewhere it is fsync.
     def sync(mode : SyncMode) : Nil
-      PositionedIO.sync(@file.fd, mode, @file.path)
+      PositionedIO.sync(@descriptor, mode, @path)
     end
 
     # True where a sync is fsync (every metadata field); false on Linux,
@@ -346,16 +457,18 @@ module Grant::SQLiteEngine
     end
 
     def truncate(size : Int64) : Nil
-      @file.truncate(size)
+      PosixDescriptor.truncate(@descriptor, size, @path)
     end
 
     # Closing a descriptor drops every POSIX lock the process holds on the
     # file, so while other connections of this process still have it open
-    # the descriptor is kept (as os_unix.c's unused list does) and closed
-    # with the last one.
+    # the descriptor is kept (as os_unix.c's unused list does), for the next
+    # connection to take or closed with the last one.
     def close : Nil
       unlock(LockLevel::None)
-      @shared_locks.release(self, @file)
+      return if @descriptor < 0
+      @shared_locks.release(self, @descriptor)
+      @descriptor = -1
     end
 
     def lock(level : LockLevel) : Bool
@@ -434,7 +547,7 @@ module Grant::SQLiteEngine
       request.l_whence = IO::Seek::Set.value.to_i16
       request.l_start = RESERVED_BYTE
       request.l_len = 1_i64
-      return false if LibFileLock.fcntl(@file.fd, LibFileLock::F_GETLK, pointerof(request)) != 0
+      return false if LibFileLock.fcntl(@descriptor, LibFileLock::F_GETLK, pointerof(request)) != 0
       request.l_type != LibFileLock::F_UNLCK
     end
 
@@ -444,7 +557,7 @@ module Grant::SQLiteEngine
       request.l_whence = IO::Seek::Set.value.to_i16
       request.l_start = start
       request.l_len = length
-      LibFileLock.fcntl(@file.fd, LibFileLock::F_SETLK, pointerof(request)) == 0
+      LibFileLock.fcntl(@descriptor, LibFileLock::F_SETLK, pointerof(request)) == 0
     end
   end
 
@@ -462,11 +575,7 @@ module Grant::SQLiteEngine
     # so only a stale one left behind has bytes to cut, and the fstat(2)
     # that finds them is the one C makes after its open (robust_open).
     def initialize(@path : String)
-      @descriptor = LibC.open(@path, LibC::O_RDWR | LibC::O_CREAT | LibC::O_NOFOLLOW | LibC::O_CLOEXEC, 0o644)
-      # The errno's own `File::Error` (File::AccessDeniedError for a folder
-      # that takes no new file), as `File.open` raises, which the driver
-      # turns into C's result code.
-      raise File::Error.from_errno("Error opening file", file: @path) if @descriptor < 0
+      @descriptor = PosixDescriptor.open(@path, LibC::O_NOFOLLOW)
       begin
         truncate(0) if size > 0
       rescue error
@@ -476,8 +585,7 @@ module Grant::SQLiteEngine
     end
 
     def size : Int64
-      raise IO::Error.from_errno("Error reading the size of #{@path}") if LibC.fstat(@descriptor, out status) != 0
-      status.st_size.to_i64
+      PosixDescriptor.size(@descriptor, @path)
     end
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
@@ -506,7 +614,7 @@ module Grant::SQLiteEngine
     end
 
     def truncate(size : Int64) : Nil
-      raise IO::Error.from_errno("Error truncating #{@path}") if LibC.ftruncate(@descriptor, size) != 0
+      PosixDescriptor.truncate(@descriptor, size, @path)
     end
 
     def close : Nil
@@ -549,20 +657,52 @@ module Grant::SQLiteEngine
         @levels[file.object_id] = level
       end
 
-      @list_of_unused_files = [] of File
+      @list_of_unused_descriptors = [] of Int32
 
       # Forgets *file*'s lock and closes *descriptor*, or keeps it open
       # while another connection of the process still uses the file.
-      def release(file : DatabaseFile, descriptor : File) : Nil
+      def release(file : DatabaseFile, descriptor : Int32) : Nil
         synchronize do
           @levels.delete(file.object_id)
           if @levels.empty?
-            @list_of_unused_files.each(&.close)
-            @list_of_unused_files.clear
-            descriptor.close
+            @list_of_unused_descriptors.each { |unused| LibC.close(unused) }
+            @list_of_unused_descriptors.clear
+            LibC.close(descriptor)
+            @list_of_files_to_close.each(&.close)
+            @list_of_files_to_close.clear
           else
-            @list_of_unused_files << descriptor
+            @list_of_unused_descriptors << descriptor
           end
+        end
+      end
+
+      @list_of_files_to_close = [] of File
+
+      # Closes *file*, opened for reading alone, now or with the last
+      # connection of the process: closing it would drop the locks of the
+      # others.
+      def close_with_the_last(file : File) : Nil
+        synchronize { @levels.empty? ? file.close : @list_of_files_to_close << file }
+      end
+
+      # A file `#close_with_the_last` had to keep, for the next one that only
+      # reads the same file. On Windows none is kept.
+      def take_waiting_file(path : String) : File?
+        {% unless flag?(:win32) %}
+          synchronize do
+            index = @list_of_files_to_close.index { |file| PosixDescriptor.open_on?(file.fd, path) }
+            index ? @list_of_files_to_close.delete_at(index) : nil
+          end
+        {% end %}
+      end
+
+      # A descriptor a closed connection left, for a new one to the same file
+      # (findReusableFd): so a program that keeps one connection and opens
+      # and closes others holds no more descriptors than connections.
+      def take_unused(path : String) : Int32?
+        synchronize do
+          index = @list_of_unused_descriptors.index { |unused| PosixDescriptor.open_on?(unused, path) }
+          index ? @list_of_unused_descriptors.delete_at(index) : nil
         end
       end
 

@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../support/w6_c04_support"
+require "../../support/relation_sql_capture"
 require "../../../src/grant/sharding"
 
 # Four shard databases, each a real PostgreSQL database (or SQLite file when
@@ -13,6 +14,7 @@ class W6IntHashAccount < Grant::Base
   column id : Int64, primary: true
   column account_id : Int64
   column label : String?
+  column seats : Int32?
 
   shards_by :account_id, strategy: :hash, count: 4
 end
@@ -57,7 +59,7 @@ end
 describe "sharding integration on #{CURRENT_ADAPTER}" do
   before_all do
     ddl = %w[w6_int_hash_accounts w6_int_lookup_accounts w6_int_range_accounts].map do |table|
-      "CREATE TABLE #{table} (#{W6C04.id_column}, account_id BIGINT NOT NULL, label TEXT)"
+      "CREATE TABLE #{table} (#{W6C04.id_column}, account_id BIGINT NOT NULL, label TEXT, seats INTEGER)"
     end
     W6_INT_SHARDS.each do |shard|
       W6C04.provision(w6_int_db(shard), ddl)
@@ -92,6 +94,33 @@ describe "sharding integration on #{CURRENT_ADAPTER}" do
         W6IntHashAccount.where(account_id: account).first!.label.should eq "account #{account}"
       end
       W6IntHashAccount.count.should eq 3
+    end
+  end
+
+  describe "a list too long for one chunk" do
+    it "counts and sums over the shards, each with one statement and, on PostgreSQL, the list as one array" do
+      query = W6IntHashAccount.where(label: ["account 1", "account 2"]).in_chunks(of: 1_u32)
+      statements = capture_sql do
+        query.count.should eq 2_i64
+        query.sum(:account_id).should eq 3_i64
+      end
+      statements.size.should eq 2 * W6_INT_SHARDS.size
+      statements.each(&.includes?(" = ANY($1)").should(eq(W6C04.pg?)))
+    end
+
+    it "reads the ids on the active shard in the order of a short list, with NULL among the sort keys" do
+      Grant::ShardManager.with_shard(:shard_3) do
+        W6IntHashAccount.where(account_id: 42_i64).update_all(seats: 5).should eq 1
+        numbers = W6IntHashAccount.where(account_id: [2_i64, 42_i64]).order(:seats)
+        texts = W6IntHashAccount.where(label: ["account 2", "account 42"]).order(:seats)
+        ids = numbers.ids
+        ids.size.should eq 2
+        texts.ids.should eq ids
+
+        numbers.in_chunks(of: 1_u32).ids.should eq ids
+        statements = capture_sql { texts.in_chunks(of: 1_u32).ids.should eq ids }
+        statements.map(&.includes?(" = ANY($1)")).should eq [W6C04.pg?]
+      end
     end
   end
 

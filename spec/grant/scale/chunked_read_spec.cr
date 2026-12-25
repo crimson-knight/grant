@@ -80,6 +80,24 @@ describe Grant::Query::Builder do
       plain.loaded?.should be_false
     end
 
+    it "logs at debug level which way an oversized list goes: in chunks, or on PostgreSQL as one array" do
+      backend = Log::MemoryBackend.new
+      Log.builder.bind("grant.query", Log::Severity::Debug, backend)
+      begin
+        ChunkedReadItem.where(id: [1_i64, 2_i64, 9_i64]).in_chunks(of: 2).count.should eq(2_i64)
+        ChunkedReadItem.where(label: ["low", "top", "none"]).in_chunks(of: 2).count.should eq(2_i64)
+        ChunkedReadItem.where(label: ["low", "top"]).in_chunks(of: 2).count.should eq(2_i64)
+      ensure
+        Log.builder.unbind("grant.query", Log::Severity::Debug, backend)
+      end
+      by_label = if ordered_items.db_type.pg?
+                   "IN list taken as one array for ChunkedReadItem.label: 3 values in one bind"
+                 else
+                   "IN-list chunking engaged for ChunkedReadItem.label: 3 values in chunks of 2"
+                 end
+      backend.entries.map(&.message).should eq(["IN-list chunking engaged for ChunkedReadItem.id: 3 values in chunks of 2", by_label])
+    end
+
     it "returns the issue's exact score projection without loading IDs" do
       plain = ordered_items.offset(1).limit(2)
       query = plain.in_chunks(of: 2)
@@ -551,17 +569,37 @@ describe Grant::Query::Builder do
   describe "database comparison and grouping" do
     it "accepts the adapter bind ceiling and rejects one extra surrounding predicate" do
       limit = ChunkedReadItem.adapter.bulk_bind_limit
+      # Every database binds each time of a list on its own.
+      moment = Time.utc(2026, 12, 22)
+      times = Array(Time).new(limit) { |position| moment + position.seconds }
+      probe = ChunkProbe.new(ordered_items.db_type)
+      probe.where!(recorded_at: times)
+      query = probe.in_chunks(of: 1000)
+      query.partition_binds.should eq(times)
+      query.where!(:score, :gt, 0_i64)
+      expect_raises(ArgumentError, /exceeds the adapter limit/) { query.partition_binds }
+      times << moment + limit.seconds
+      overflow = ChunkProbe.new(ordered_items.db_type)
+      overflow.where!(recorded_at: times)
+      expect_raises(ArgumentError, /exceeds the adapter limit/) { overflow.in_chunks(of: 1000).partition_binds }
+    end
+
+    it "binds integer keys one by one up to that ceiling, and on PostgreSQL once, beside as many other binds" do
+      limit = ChunkedReadItem.adapter.bulk_bind_limit
       keys = Array(Int64).new(limit, &.to_i64)
       probe = ChunkProbe.new(ordered_items.db_type)
       probe.where!(id: keys)
       query = probe.in_chunks(of: 1000)
-      query.partition_binds.should eq(keys)
+      if ordered_items.db_type.pg?
+        query.partition_binds.should eq([keys])
+        others = Array(Int64).new(limit - 1) { |position| -1_i64 - position }
+        query.where!(:score, :nin, others)
+        query.partition_binds.should eq([keys] + others)
+      else
+        query.partition_binds.should eq(keys)
+      end
       query.where!(:score, :gt, 0_i64)
       expect_raises(ArgumentError, /exceeds the adapter limit/) { query.partition_binds }
-      keys << limit.to_i64
-      overflow = ChunkProbe.new(ordered_items.db_type)
-      overflow.where!(id: keys)
-      expect_raises(ArgumentError, /exceeds the adapter limit/) { overflow.in_chunks(of: 1000).partition_binds }
     end
 
     it "keeps binds in order across an odd number of levels" do
@@ -570,7 +608,8 @@ describe Grant::Query::Builder do
       probe.where!(id: [5_i64, 1_i64, 4_i64, 2_i64, 3_i64])
       probe.where!(:score, :lt, 60_i64)
       query = probe.in_chunks(of: 1)
-      query.partition_binds.should eq([0_i64, 5_i64, 1_i64, 4_i64, 2_i64, 3_i64, 60_i64])
+      one_array = [0_i64, [5_i64, 1_i64, 4_i64, 2_i64, 3_i64], 60_i64]
+      query.partition_binds.should eq(ordered_items.db_type.pg? ? one_array : one_array.flatten)
       query.order(:label).order(:id).ids.should eq(probe.order(:label).order(:id).ids)
     end
 
@@ -588,7 +627,8 @@ describe Grant::Query::Builder do
         statements.size.should eq(1)
         statements.first.should contain("COUNT(*)")
         statements.first.should contain("SELECT DISTINCT")
-        statements.first.should contain(" OR ")
+        # One array on PostgreSQL, partitions joined by OR elsewhere.
+        statements.first.should contain(ordered_items.db_type.pg? ? %("id" = ANY($1)) : " OR ")
       ensure
         subscription.unsubscribe
       end

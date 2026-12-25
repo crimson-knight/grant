@@ -6,6 +6,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../../support/sqlite_engine/reference_library"
+require "../../../support/sqlite_engine/file_check"
 
 # The settings a new connection starts with on Grant's engine: upstream C
 # SQLite 3.51.0's defaults on every platform, macOS included (#270). Each
@@ -55,9 +56,12 @@ private module ConnectionDefaults
       path = File.join(directory, "shared.db")
       first = open(engine, path)
       begin
+        line(first, "CREATE TABLE t(a)")
+        line(first, "CREATE INDEX i ON t(a)")
+        line(first, "INSERT INTO t VALUES (1)")
         list_of_settings.each { |sql| line(first, sql) }
         second = open(engine, path)
-        begin
+        lines = begin
           list_of_reads.map { |sql| "first: #{line(first, sql)}" } + list_of_reads.map { |sql| "second: #{line(second, sql)}" }
         ensure
           second.close
@@ -65,6 +69,8 @@ private module ConnectionDefaults
       ensure
         first.close
       end
+      SQLiteFileCheck.expect_sound(path, {1})
+      lines
     end
   end
 

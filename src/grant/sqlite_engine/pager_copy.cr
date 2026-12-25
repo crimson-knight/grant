@@ -162,8 +162,11 @@ module Grant::SQLiteEngine
         end
         @dirty.clear
         @rightmost_path_hint = nil
-        reload
-        finish_transaction(file)
+        begin
+          reload
+        ensure
+          finish_transaction(file)
+        end
       end
     end
   end

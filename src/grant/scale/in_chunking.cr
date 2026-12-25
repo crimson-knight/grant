@@ -90,16 +90,32 @@ class Grant::Query::Builder(Model)
   # this many values instead of the global default.
   @in_chunk_size : UInt32? = nil
 
+  # The list that PostgreSQL gets as one array, set by `one_array_query` on the
+  # copy it returns and nowhere else. The predicate stays an ordinary `:in`, so
+  # every reader of `where_fields` sees the condition the caller wrote. A query
+  # that repeats the condition has no such mark, so it gets the statement that
+  # `one_array_statement` writes.
+  #
+  # :nodoc:
+  protected property one_array : Grant::Query::OneArray? = nil
+
   # Overrides the IN-list chunk size for this query, returning `self` to chain.
   #
-  # When a `where(col: array)` carries more values than *size*, Grant
-  # splits its values into predicates of at most *size* entries. Independent
-  # reads use one statement per partition. A database-wide operation such as
-  # DISTINCT, GROUP BY or collated ordering joins the partitions with OR in
-  # one statement. Grant raises `ArgumentError` if its binds exceed the
-  # adapter limit. Without this call the global
-  # `Grant.settings.in_clause_limit` is used. Raises `ArgumentError` if *size*
-  # falls outside 1 through Int32::MAX, the Array size bound.
+  # When a `where(col: array)` carries more values than *size*, an independent
+  # read runs one statement for each partition of at most *size* values. A
+  # database-wide operation such as DISTINCT, GROUP BY or collated ordering
+  # needs the whole list in one statement, in one of two forms:
+  #
+  # - On PostgreSQL a list of integers, texts, UUIDs or decimals, for a column
+  #   that holds one such value, is one array (`= ANY($1)`): one bind for any
+  #   number of values.
+  # - Every other list keeps one bind for each value, in partitions joined with
+  #   OR.
+  #
+  # Grant raises `ArgumentError` if the binds of that statement exceed the
+  # adapter limit. Without this call the global `Grant.settings.in_clause_limit`
+  # is used. Raises `ArgumentError` if *size* falls outside 1 through
+  # Int32::MAX, the Array size bound.
   #
   # ```
   # # split a 10_000-element IN list into queries of 500 values each
@@ -215,7 +231,7 @@ class Grant::Query::Builder(Model)
   end
 
   private def chunk_page : ChunkPage
-    ChunkPage.new(chunk_order, db_type.pg?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
+    ChunkPage.new(chunk_order, Model.adapter.postgres?, (@offset || 0_i64).to_u64, @limit.try(&.to_u64))
   end
 
   # The database owns collation, duplicate elimination and grouping. Keep
@@ -247,25 +263,91 @@ class Grant::Query::Builder(Model)
     !values.is_a?(Array(Int16) | Array(Int32) | Array(Int64)) || numeric_kind(field[:field]) != :integer
   end
 
-  # Each predicate is rendered through the ordinary adapter so qualification,
-  # encryption and placeholder numbering follow the single-query path.
-  # *reserved_binds* are binds the caller's statement adds; they count toward
-  # the adapter limit.
+  # The whole list in one statement. *reserved_binds* are binds the caller's
+  # statement adds; they count toward the adapter limit.
   protected def database_chunk_query(reserved_binds : UInt32 = 0_u32) : Grant::Query::Builder(Model)
     index = oversized_in_index
     raise ArgumentError.new("Expected an oversized IN predicate") unless index
-    # The outer assembler assigns the final placeholder numbers once. Use
-    # ordinary WHERE qualification, since the source may be a CTE or alias.
+    maximum = Model.adapter.bulk_bind_limit.to_u32
+    copy = one_array_query(index) || combined_partitions_query(index, maximum)
+    copy.limit!(Int64::MAX) if @offset && !@limit
+    check = copy.assembler
+    check.select
+    check_chunk_binds(check.numbered_parameters.size.to_u32 + reserved_binds, maximum)
+    copy
+  end
+
+  # On PostgreSQL the list travels as one array, `= ANY($1)`: one bind at any
+  # length, with the rows of `IN (...)`. Returns nil when the database, the
+  # column or the type of the values needs one bind for each value.
+  private def one_array_query(index : UInt32) : Grant::Query::Builder(Model)?
+    # The adapter decides, as for the ceiling: the query of a sharded model has
+    # its `db_type` before the shard is known.
+    return unless Model.adapter.postgres?
+    field = @where_fields[index]
+    return unless field.is_a?(InField)
+    values = field[:value]
+    return unless values.is_a?(Grant::Query::OneArray) && comparable_with_one_array?(field[:field])
+    Grant::Logs::Query.debug do
+      "IN list taken as one array for #{Model.name}.#{field[:field]}: #{values.size} values in one bind"
+    end
+    list = values.uniq
+    value : Grant::Columns::Type = list
+    copy = chain_copy
+    copy.own_where_fields[index] = {join: field[:join], field: field[:field], operator: :in, value: value}
+    copy.one_array = list
+    copy
+  end
+
+  # Whether *field* names a column that PostgreSQL can compare with one array.
+  # An encrypted attribute is stored as text. The model of a joined table answers
+  # for its columns; a joined table without a model answers false.
+  @[TypeOnce]
+  private def comparable_with_one_array?(field : String) : Bool
+    qualifier, _, column = field.rpartition('.')
+    if qualifier.empty? || qualifier == Model.table_name
+      Model.__comparable_with_one_array?(column) || !Grant::Encryption::EncryptedAttributeRegistry.lookup(Model.name, column).nil?
+    else
+      model = Grant::Query::JoinedColumns.model_for(Model.name, qualifier)
+      !model.nil? && model.__comparable_with_one_array?(column)
+    end
+  end
+
+  # The condition *field* as the statement it becomes, `"items"."id" = ANY(?)`
+  # with the list as its one value, when it holds the list this query sends as
+  # one array; nil for every other condition.
+  # collar: none, #where_fields_for_table alone calls it; in_one_array_spec.cr covers it through eager_load
+  private def one_array_statement(field : WhereField) : NamedTuple(join: Symbol, stmt: String, values: Array(Grant::Columns::Type))?
+    list = one_array
+    return unless list && field.is_a?(InField)
+    values = field[:value]
+    return unless values.is_a?(Array) && list.same?(values)
     parameters = [] of Grant::Columns::Type
+    renderer = statement_renderer(parameters)
+    renderer.one_array = list
+    {join: field[:join], stmt: renderer.render_where_fields([field] of WhereField), values: parameters}
+  end
+
+  # Renders conditions into a statement of its own: each value goes to
+  # *parameters* and leaves a `?`, so that the outer assembler assigns the final
+  # placeholder numbers once. It uses ordinary WHERE qualification, since the
+  # source may be a CTE or alias.
+  private def statement_renderer(parameters : Array(Grant::Columns::Type)) : Grant::Query::Assembler::PredicateRenderer
     quote = Grant::Query::Assembler::PredicateRenderer::QuoteIdentifier.new { |column| Model.quote(column) }
     bind = Grant::Query::Assembler::PredicateRenderer::BindParameter.new do |value|
       parameters << value
       "?"
     end
     record = Grant::Query::Assembler::PredicateRenderer::RecordField.new { |_| nil }
-    renderer = Grant::Query::Assembler::PredicateRenderer.new(Model.name, Model.table_name, Model.fields, quote, bind, record, @join_clauses)
+    Grant::Query::Assembler::PredicateRenderer.new(Model.name, Model.table_name, Model.fields, quote, bind, record, @join_clauses)
+  end
+
+  # Each predicate is rendered through the ordinary adapter so qualification,
+  # encryption and placeholder numbering follow the single-query path.
+  private def combined_partitions_query(index : UInt32, maximum : UInt32) : Grant::Query::Builder(Model)
+    parameters = [] of Grant::Columns::Type
+    renderer = statement_renderer(parameters)
     parts = [] of String
-    maximum = Model.adapter.bulk_bind_limit.to_u32
     each_partition do |chunk|
       parts << renderer.render_where_fields([chunk.where_fields[index]] of WhereField)
       check_chunk_binds(parameters.size.to_u32, maximum)
@@ -279,10 +361,6 @@ class Grant::Query::Builder(Model)
     end
     copy = chain_copy
     copy.own_where_fields[index] = {join: @where_fields[index][:join], stmt: parts.first, values: parameters}
-    copy.limit!(Int64::MAX) if @offset && !@limit
-    check = copy.assembler
-    check.select
-    check_chunk_binds(check.numbered_parameters.size.to_u32 + reserved_binds, maximum)
     copy
   end
 
