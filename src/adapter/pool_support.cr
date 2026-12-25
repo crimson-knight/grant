@@ -122,11 +122,23 @@ end
 # connection takes itself off that list, so the walk skips every other one and
 # leaves it open, and the first error ends it.
 #
-# This reopens `DB::Pool` on purpose; when the db shard is upgraded, compare
-# `DB::Pool#close` and `DB::Pool#release`.
+# This reopens `DB::Pool` on purpose. It was written against crystal-db 0.15.0;
+# when the db shard is upgraded, compare `DB::Pool#close` and `DB::Pool#release`,
+# then name the new version here and in `pool_close_spec.cr`.
 class DB::Pool(T)
   # Connections that were checked out when the pool was closed.
   @closing_on_release = Set(T).new
+
+  # Set by `#retire`.
+  @retired = false
+
+  # Says that the owner of the pool drops it, so nobody can close it later. From
+  # now on every connection closes when it is released, also one that the pool
+  # opens afterward for a checkout that still waits. The idle connections stay
+  # open until `#close`, which the owner calls next.
+  def retire : Nil
+    sync { @retired = true }
+  end
 
   # Closes every connection of the pool: the idle ones now, and one that is
   # checked out when it is released, so the work on it can finish. The pool
@@ -135,7 +147,8 @@ class DB::Pool(T)
   # When closing a connection raises, the others are still closed. The first
   # error is raised at the end and any further one is logged. A connection that
   # stays open after its error stays in the pool, so another `close` tries it
-  # again.
+  # again. The owner that called `#retire` makes no such call: there, only a
+  # checkout that still waits can take that connection and release it again.
   def close : Nil
     # The idle connections are closed without the pool's lock: a closing
     # connection calls back into the pool, and the lock cannot be taken twice.
@@ -154,13 +167,16 @@ class DB::Pool(T)
     close_each(closing)
   end
 
-  # crystal-db's version, with the first branch added.
+  # crystal-db's version, with the first two branches added.
   def release(resource : T) : Nil
     idle_pushed = false
     outlived_its_pool = false
 
     sync do
       if @closing_on_release.delete(resource)
+        outlived_its_pool = true
+      elsif @retired
+        @total.delete(resource)
         outlived_its_pool = true
       elsif resource.responds_to?(:closed?) && resource.closed?
         @total.delete(resource)
@@ -177,7 +193,12 @@ class DB::Pool(T)
     end
 
     if outlived_its_pool
-      close_or_put_back(resource)
+      begin
+        close_or_put_back(resource)
+      ensure
+        # The connection made room, and more checkouts than `#close` woke may wait.
+        wake_waiting_checkout if @retired
+      end
     elsif idle_pushed
       select
       when @availability_channel.send(nil)

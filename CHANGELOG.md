@@ -50,7 +50,9 @@
   the pool were closed at once, also in the middle of a transaction, and the others stayed open. To
   end work that hangs, close its connection yourself; closing the pool leaves it open.
 - Code that waits for a connection of a full pool gets a new one as soon as the pool is closed. Before, it
-  could wait until the checkout timeout although there was room.
+  could wait until the checkout timeout although there was room. After any of the calls above except `close`
+  on your own `DB::Database`, that connection closes when it is released; your own `DB::Database` keeps it for
+  later use.
 - When closing one connection raises, the others are now closed first, and then the first error is raised.
   Before, the error ended the close and the rest stayed open.
 

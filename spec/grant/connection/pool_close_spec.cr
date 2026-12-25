@@ -47,6 +47,9 @@ private class PoolCloseFixture
   getter list_of_connections = [] of PoolCloseConnection
   getter database : DB::Database
 
+  # Runs while a connection is being opened, before the pool has it.
+  property during_open : Proc(Nil)?
+
   def initialize(open : Int32, max_open : Int32 = 0)
     options = DB::Connection::Options.new
     opened = @list_of_connections
@@ -54,6 +57,7 @@ private class PoolCloseFixture
       options, DB::Pool::Options.new(initial_pool_size: open, max_pool_size: max_open, max_idle_pool_size: 10)) do
       connection = PoolCloseConnection.new(options)
       opened << connection
+      @during_open.try(&.call)
       connection.as(DB::Connection)
     end
   end
@@ -108,7 +112,7 @@ private def live_sessions(observer : Grant::Adapter::Base, session_ids : Array(I
 end
 
 # The server notices a closed socket a moment later.
-private def wait_for_live_sessions(observer : Grant::Adapter::Base, session_ids : Array(Int64), expected : Int32) : Nil
+private def wait_for_live_sessions(observer : Grant::Adapter::Base, session_ids : Array(Int64), expected : UInt8) : Nil
   deadline = Time.instant + 5.seconds
   until (live = live_sessions(observer, session_ids)) == expected
     fail "#{live} sessions are open on the server, expected #{expected}" if Time.instant > deadline
@@ -127,7 +131,23 @@ private def next_served(served : Channel(DB::Connection)) : DB::Connection?
   end
 end
 
+# Runs *block* on a connection of *adapter*, taken for a statement or for a
+# transaction.
+private def run_on_a_connection(adapter : Grant::Adapter::Base, in_a_transaction : Bool, &block : DB::Connection -> Nil) : Nil
+  if in_a_transaction
+    Grant::Transaction.run(adapter, Grant::Transaction::Options.new) { adapter.open { |connection| block.call(connection) } }
+  else
+    adapter.open { |connection| block.call(connection) }
+  end
+end
+
 describe DB::Pool do
+  # Grant replaces two methods of this version. After an upgrade, compare
+  # `DB::Pool#close` and `DB::Pool#release` with src/adapter/pool_support.cr.
+  it "is the crystal-db version that Grant's own close and release were written against" do
+    DB::VERSION.should eq "0.15.0"
+  end
+
   describe "#close" do
     {0, 1, 2, 4, 5}.each do |open|
       it "closes #{open} idle connections once each" do
@@ -147,7 +167,7 @@ describe DB::Pool do
 
     it "holds no lock while a connection closes" do
       fixture = PoolCloseFixture.new(2)
-      locked = 0
+      locked = 0_u8
       # each_resource takes the pool's lock, which one fiber cannot take twice.
       fixture.list_of_connections.each(&.during_close=(-> { fixture.pool.each_resource { }; locked += 1; nil }))
 
@@ -374,11 +394,127 @@ describe DB::Pool do
   end
 end
 
+describe DB::Pool do
+  describe "#retire" do
+    it "keeps idle connections until the close, and closes one released before it" do
+      fixture = PoolCloseFixture.new(2)
+      checked_out = fixture.pool.checkout
+
+      fixture.pool.retire
+      fixture.close_counts.should eq([0_u8, 0_u8])
+      checked_out.release
+      fixture.close_counts.should eq([1_u8, 0_u8])
+      fixture.counts.should eq({1, 1})
+
+      fixture.pool.close
+      fixture.close_counts.should eq([1_u8, 1_u8])
+      fixture.counts.should eq({0, 0})
+    end
+
+    it "closes a connection opened after the close when it is released" do
+      fixture = PoolCloseFixture.new(1)
+      fixture.pool.retire
+      fixture.pool.close
+
+      late = fixture.pool.checkout
+      late.closed?.should be_false
+      fixture.counts.should eq({1, 0})
+      late.release
+
+      fixture.close_counts.should eq([1_u8, 1_u8])
+      fixture.counts.should eq({0, 0})
+    end
+
+    context "at the boundary: a connection being opened, or checkouts waiting, during the close" do
+      it "closes a connection that was being opened during the close when it is released" do
+        fixture = PoolCloseFixture.new(0)
+        fixture.during_open = -> { fixture.pool.retire; fixture.pool.close; nil }
+
+        late = fixture.pool.checkout
+        late.closed?.should be_false
+        late.release
+
+        fixture.close_counts.should eq([1_u8])
+        fixture.counts.should eq({0, 0})
+      end
+
+      {1, 2}.each do |max_open|
+        it "serves 5 checkouts that wait for a pool limited to #{max_open}, and closes each connection on release" do
+          fixture = PoolCloseFixture.new(max_open, max_open)
+          list_of_checked_out = Array.new(max_open) { fixture.pool.checkout }
+          served = Channel(DB::Connection).new(5)
+          5.times { spawn { served.send(fixture.pool.checkout) } }
+          sleep 50.milliseconds
+
+          fixture.pool.retire
+          fixture.pool.close
+
+          list_of_served = [] of DB::Connection
+          5.times do
+            connection = next_served(served)
+            fail "a waiting checkout got no connection" unless connection
+            connection.closed?.should be_false
+            fixture.pool.stats.open_connections.should be <= max_open
+            list_of_served << connection
+            connection.release
+            connection.closed?.should be_true
+          end
+
+          list_of_served.uniq.size.should eq 5
+          (list_of_served & list_of_checked_out).should be_empty
+          fixture.counts.should eq({0, 0})
+          list_of_checked_out.each(&.release)
+          fixture.close_counts.should eq(Array.new(5 + max_open, 1_u8))
+          fixture.counts.should eq({0, 0})
+        end
+      end
+    end
+
+    context "just past the boundary: a connection that refuses to close" do
+      it "serves the next waiting checkout also when closing a released connection raises" do
+        fixture = PoolCloseFixture.new(1, 1)
+        checked_out = fixture.pool.checkout
+        served = Channel(DB::Connection).new(2)
+        2.times { spawn { served.send(fixture.pool.checkout) } }
+        sleep 50.milliseconds
+        fixture.pool.retire
+        fixture.pool.close
+        next_served(served).should be(fixture.list_of_connections[1])
+        refusing = fixture.list_of_connections[1]
+        refusing.refusal = DB::Error.new("still busy")
+
+        expect_raises(DB::Error, "still busy") { refusing.release }
+
+        next_served(served).should be(refusing)
+        refusing.refusal = nil
+        refusing.release
+        checked_out.release
+        fixture.list_of_connections.all?(&.closed?).should be_true
+        fixture.counts.should eq({0, 0})
+      end
+    end
+  end
+end
+
 describe "closing the pool of a database connection" do
   after_each { Grant::ConnectionRegistry.clear_all }
   after_all { C02Support.cleanup }
 
-  describe "with the database under test" do
+  describe "#disconnect!" do
+    it "disconnect! leaves the adapter ready: the next call opens a new pool, which keeps its connection" do
+      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 1))
+      retired = adapter.database.pool
+      adapter.disconnect!
+
+      adapter.open(&.scalar("SELECT 1")).should eq 1
+
+      adapter.database.pool.should_not be(retired)
+      stats = adapter.database.pool.stats
+      {stats.open_connections, stats.idle_connections}.should eq({1, 1})
+    ensure
+      adapter.try(&.disconnect!)
+    end
+
     {0, 1, 2, 4, 5}.each do |open|
       it "disconnect! closes #{open} idle database connections" do
         adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", open))
@@ -392,71 +528,120 @@ describe "closing the pool of a database connection" do
       end
     end
 
-    it "disconnect! lets statements on 2 connections in use finish, then closes both" do
-      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 2))
-      retired = adapter.database.pool
-      list_of_connections = idle_connections(adapter)
+    context "at the boundary: every connection in use" do
+      it "disconnect! lets statements on 2 connections in use finish, then closes both" do
+        adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 2))
+        retired = adapter.database.pool
+        list_of_connections = idle_connections(adapter)
 
-      adapter.open do |outer|
-        adapter.open do |inner|
-          {retired.stats.open_connections, retired.stats.idle_connections}.should eq({2, 0})
+        adapter.open do |outer|
+          adapter.open do |inner|
+            {retired.stats.open_connections, retired.stats.idle_connections}.should eq({2, 0})
+            adapter.disconnect!
+            list_of_connections.map(&.closed?).should eq([false, false])
+            {outer.scalar("SELECT 1"), inner.scalar("SELECT 2")}.should eq({1, 2})
+          end
+        end
+
+        list_of_connections.map(&.closed?).should eq([true, true])
+        {retired.stats.open_connections, retired.stats.idle_connections}.should eq({0, 0})
+        adapter.open(&.scalar("SELECT 1")).should eq 1
+      ensure
+        adapter.try(&.disconnect!)
+      end
+
+      it "disconnect! lets a result that is being read finish" do
+        adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 1))
+        reading = idle_connections(adapter).first
+
+        adapter.open do |_|
+          adapter.pool_stat.busy.should eq 1
+          result = reading.query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+          result.move_next.should be_true
           adapter.disconnect!
-          list_of_connections.map(&.closed?).should eq([false, false])
-          {outer.scalar("SELECT 1"), inner.scalar("SELECT 2")}.should eq({1, 2})
+          reading.closed?.should be_false
+          rows_after_the_close = 0_u8
+          while result.move_next
+            rows_after_the_close += 1
+          end
+          rows_after_the_close.should eq 2
+          result.close
         end
+
+        reading.closed?.should be_true
+      ensure
+        adapter.try(&.disconnect!)
       end
 
-      list_of_connections.map(&.closed?).should eq([true, true])
-      {retired.stats.open_connections, retired.stats.idle_connections}.should eq({0, 0})
-      adapter.open(&.scalar("SELECT 1")).should eq 1
-    ensure
-      adapter.try(&.disconnect!)
-    end
+      it "disconnect! lets an open transaction commit" do
+        adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 1))
+        adapter.open(&.exec("DROP TABLE IF EXISTS pool_close_rows"))
+        adapter.open(&.exec("CREATE TABLE pool_close_rows (id INTEGER)"))
+        writing = idle_connections(adapter).first
 
-    it "disconnect! lets a result that is being read finish" do
-      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 1))
-      reading = idle_connections(adapter).first
-
-      adapter.open do |_|
-        adapter.pool_stat.busy.should eq 1
-        result = reading.query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
-        result.move_next.should be_true
-        adapter.disconnect!
-        reading.closed?.should be_false
-        rows_after_the_close = 0
-        while result.move_next
-          rows_after_the_close += 1
+        adapter.open do |_|
+          adapter.pool_stat.busy.should eq 1
+          writing.transaction do
+            writing.exec("INSERT INTO pool_close_rows (id) VALUES (1)")
+            adapter.disconnect!
+            writing.exec("INSERT INTO pool_close_rows (id) VALUES (2)")
+          end
         end
-        rows_after_the_close.should eq 2
-        result.close
-      end
 
-      reading.closed?.should be_true
-    ensure
-      adapter.try(&.disconnect!)
+        adapter.open(&.scalar("SELECT COUNT(*) FROM pool_close_rows")).should eq 2
+      ensure
+        adapter.try(&.open(&.exec("DROP TABLE IF EXISTS pool_close_rows")))
+        adapter.try(&.disconnect!)
+      end
     end
 
-    it "disconnect! lets an open transaction commit" do
-      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 1))
-      adapter.open(&.exec("DROP TABLE IF EXISTS pool_close_rows"))
-      adapter.open(&.exec("CREATE TABLE pool_close_rows (id INTEGER)"))
-      writing = idle_connections(adapter).first
+    context "just past the boundary: more calls than connections" do
+      {false, true}.each do |in_a_transaction|
+        it "disconnect! serves 2 #{in_a_transaction ? "transactions" : "statements"} that wait for a pool of 1, and closes their connections" do
+          adapter = C02Support.adapter_class.new("pool_close:primary", "#{pool_close_url("pool_close", 1)}&max_pool_size=1")
+          retired = adapter.database.pool
+          served = Channel(DB::Connection).new(2)
+          go_on = Channel(Nil).new(2)
+          finished = Channel(Nil).new(2)
 
-      adapter.open do |_|
-        adapter.pool_stat.busy.should eq 1
-        writing.transaction do
-          writing.exec("INSERT INTO pool_close_rows (id) VALUES (1)")
-          adapter.disconnect!
-          writing.exec("INSERT INTO pool_close_rows (id) VALUES (2)")
+          adapter.open do |_|
+            2.times do
+              spawn do
+                run_on_a_connection(adapter, in_a_transaction) do |connection|
+                  connection.scalar("SELECT 1")
+                  served.send(connection)
+                  go_on.receive
+                end
+                finished.send(nil)
+              end
+            end
+            sleep 50.milliseconds
+            adapter.disconnect!
+
+            list_of_served = [] of DB::Connection
+            2.times do
+              connection = next_served(served)
+              fail "a waiting call got no connection" unless connection
+              connection.closed?.should be_false
+              {retired.stats.open_connections, retired.stats.idle_connections}.should eq({1, 0})
+              list_of_served << connection
+              go_on.send(nil)
+              finished.receive
+              connection.closed?.should be_true
+            end
+            list_of_served.uniq.size.should eq 2
+          end
+
+          {retired.stats.open_connections, retired.stats.idle_connections}.should eq({0, 0})
+          adapter.connected?.should be_false
+        ensure
+          adapter.try(&.disconnect!)
         end
       end
-
-      adapter.open(&.scalar("SELECT COUNT(*) FROM pool_close_rows")).should eq 2
-    ensure
-      adapter.try(&.open(&.exec("DROP TABLE IF EXISTS pool_close_rows")))
-      adapter.try(&.disconnect!)
     end
+  end
 
+  describe "with the database under test" do
     it "reconnect! closes every connection of the old pool" do
       adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 4))
       list_of_connections = idle_connections(adapter)
@@ -521,11 +706,32 @@ describe "closing the pool of a database connection" do
         live_sessions(observer, session_ids).should eq 4
 
         adapter.disconnect!
-        wait_for_live_sessions(observer, session_ids, 2)
+        wait_for_live_sessions(observer, session_ids, 2_u8)
 
         list_of_connections.each(&.scalar("SELECT 1").should(eq(1)))
         list_of_connections.each(&.release)
-        wait_for_live_sessions(observer, session_ids, 0)
+        wait_for_live_sessions(observer, session_ids, 0_u8)
+      ensure
+        adapter.try(&.disconnect!)
+        observer.try(&.disconnect!)
+      end
+
+      it "the server ends the session of a call that waited for the closed pool" do
+        adapter = C02Support.adapter_class.new("pool_close:primary", "#{pool_close_url("pool_close", 1)}&max_pool_size=1")
+        observer = C02Support.adapter_class.new("pool_close_observer:primary", pool_close_url("pool_close", 1))
+        waited = Channel(Int64).new(1)
+
+        adapter.open do |_|
+          spawn { waited.send(adapter.open { |connection| session_id(connection) }) }
+          sleep 50.milliseconds
+          adapter.disconnect!
+          select
+          when session = waited.receive
+            wait_for_live_sessions(observer, [session], 0_u8)
+          when timeout(1.second)
+            fail "the waiting call got no connection"
+          end
+        end
       ensure
         adapter.try(&.disconnect!)
         observer.try(&.disconnect!)
