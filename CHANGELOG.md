@@ -75,6 +75,24 @@
     Grant's default of 2. Write `initial_pool_size=0` to open none.
 - #310: A refused list of encryption keys leaves the keys in use as they were.
   Before, the older keys were already replaced.
+- #621: **Closing a connection pool now closes every connection in it.** Of the connections in a pool, every
+  other one stayed open on the server, or kept its SQLite file open: of 4, only 2 were closed. This
+  happened in every Grant release up to 0.32.5, on SQLite, PostgreSQL and MySQL, whenever a pool held 2
+  connections or more at that moment:
+  - `disconnect!` and `reconnect!` on an adapter or a `Grant::ConnectionPool`, and `disconnect!` on a model;
+  - `Grant::ConnectionRegistry.remove_connection`, `disconnect_all!` and `clear_all`, `remove_connection` on
+    a model, and `establish_connection` for a connection that exists already;
+  - `close` on a `DB::Database` your app opened itself. This one is crystal-db's, also in 0.15.0.
+- **What can change for your app:** a connection that is in use while its pool is closed now finishes its work,
+  also an open transaction, and closes when it is released. Before, the first, third and fifth connection of
+  the pool were closed at once, also in the middle of a transaction, and the others stayed open. To
+  end work that hangs, close its connection yourself; closing the pool leaves it open.
+- Code that waits for a connection of a full pool gets a new one as soon as the pool is closed. Before, it
+  could wait until the checkout timeout although there was room. After any of the calls above except `close`
+  on your own `DB::Database`, that connection closes when it is released; your own `DB::Database` keeps it for
+  later use.
+- When closing one connection raises, the others are now closed first, and then the first error is raised.
+  Before, the error ended the close and the rest stayed open.
 
 ## 0.32.5 (2026-12-25)
 
