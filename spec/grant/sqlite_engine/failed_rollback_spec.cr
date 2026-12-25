@@ -157,7 +157,10 @@ private module FailedRollback
           statement == "close" ? files.other.close : files.close
           return journals_left
         end
-        journals_left += 1 if files.journal_left?
+        if files.journal_left?
+          journals_left += 1
+          files.list_of_calls.count({Call::Close, "app.db-journal"}).should eq(1)
+        end
         yield files, code, first
       end
       first += 1
@@ -304,6 +307,75 @@ describe Grant::SQLiteEngine::Pager do
       journals_left.should be > 5
     end
 
+    # What each statement changed in the attached file's schema before its
+    # ROLLBACK, with a statement that reads that schema, then the INSERT after
+    # it with its error, and the saved rows of `t`.
+    {
+      "a CREATE TABLE"                    => {["CREATE TABLE aux.made(a, b)", "INSERT INTO aux.made VALUES (5, 6)"], "made(a) VALUES (2)", "no such table: aux.made", [1]},
+      "a DROP TABLE"                      => {["DROP TABLE aux.t", "SELECT count(*) FROM aux.sqlite_schema"], "t(a) VALUES (2)", nil, [1, 2]},
+      "a table made again, other columns" => {["DROP TABLE aux.t", "CREATE TABLE aux.t(b, a)", "INSERT INTO aux.t VALUES (5, 6)"], "t(a) VALUES (2)", nil, [1, 2]},
+      "a CREATE INDEX"                    => {["CREATE INDEX aux.j ON t(b)", "INSERT INTO aux.t VALUES (5, 6)"], "t(a) VALUES (2)", nil, [1, 2]},
+      "a DROP INDEX"                      => {["DROP INDEX aux.i", "INSERT INTO aux.t VALUES (5, 6)"], "t(a) VALUES (2)", nil, [1, 2]},
+    }.each do |name, (list_of_changes, insert, expected_error, saved)|
+      {false, true}.each do |page_used_by_another|
+        it "undoes #{name} in an attached file at a refused ROLLBACK#{", and another program uses its page" if page_used_by_another}" do
+          FailedRollback.with_files do |files|
+            files.attach_aux
+            connection = files.connection
+            (["BEGIN"] + list_of_changes).each { |sql| FailedRollback.run(connection, sql) }
+            files.refuse { |call, file| call.delete? && file == "aux.db-journal" }
+            FailedRollback.run(connection, "ROLLBACK")
+            files.work_again
+            File.exists?("#{files.aux_path}-journal").should be_true
+            if page_used_by_another
+              shell = SQLiteEngineShell.new(files.aux_path)
+              shell.run("CREATE TABLE z(a, b); CREATE INDEX zi ON z(a); INSERT INTO z VALUES (9, 'z');").should be_empty
+              shell.close
+            end
+            if expected_error
+              FailedRollback.answer(connection, "INSERT INTO aux.#{insert}")[0].should eq(FailedRollback::ERROR)
+              connection.error_message.should eq(expected_error)
+            else
+              FailedRollback.run(connection, "INSERT INTO aux.#{insert}")
+            end
+            files.expect_both_to_go_on([1], other_first: true)
+            SQLiteFileCheck.expect_sound(files.aux_path, saved)
+            SQLiteFileCheck.expect_sound(files.aux_path, {9}, table: "z") if page_used_by_another
+          end
+        end
+      end
+    end
+
+    # The file is as it was, so C reads on, and page 1 is not read again.
+    {
+      "an UPDATE without a journal"      => {nil, "UPDATE t SET a = a + 100", FailedRollback::IO_ERROR},
+      "a CREATE TABLE without a journal" => {nil, "CREATE TABLE made(a)", FailedRollback::IO_ERROR},
+      "a ROLLBACK that has no change"    => {"BEGIN IMMEDIATE", "ROLLBACK", FailedRollback::C::DONE_CODE},
+    }.each do |name, (before, statement, expected_code)|
+      it "lets an open SELECT read on after #{name}" do
+        FailedRollback.with_files(FailedRollback::MANY_ROWS) do |files|
+          all_rows = (1..FailedRollback::MANY_ROWS.to_i).to_a
+          FailedRollback.run(files.connection, before) if before
+          reading = FailedRollback.start_reading(files.connection, "SELECT a, b FROM t NOT INDEXED")
+          is_away = before ? true : false
+          files.refuse do |call, _|
+            is_away ||= call.create_journal?
+            is_away
+          end
+          FailedRollback.answer(files.connection, statement)[0].should eq(expected_code)
+          files.work_again
+          list_of_values = [reading.column_text(0)]
+          while (code = reading.step) == FailedRollback::C::ROW_CODE
+            list_of_values << reading.column_text(0)
+          end
+          code.should eq(FailedRollback::C::DONE_CODE)
+          list_of_values.should eq(all_rows.map(&.to_s))
+          reading.finalize_statement
+          files.expect_both_to_go_on(all_rows, other_first: true)
+        end
+      end
+    end
+
     it "keeps the write lock until an open SELECT ends when the journal was never written" do
       FailedRollback.with_files do |files|
         FailedRollback.run(files.connection, "BEGIN")
@@ -417,7 +489,7 @@ describe Grant::SQLiteEngine::Pager do
       # A WAL is not part of #580: the error is raised and the transaction stays.
       it "is raised as before in WAL mode" do
         FailedRollback.with_files(journal_mode: "WAL") do |files|
-          {"BEGIN", "INSERT INTO t(a) VALUES (2)"}.each { |sql| FailedRollback.run(files.connection, sql) }
+          {"BEGIN", "INSERT INTO t(a) VALUES (2)", "CREATE TABLE u(a)"}.each { |sql| FailedRollback.run(files.connection, sql) }
           files.refuse { |call, _| call.read? }
           FailedRollback.answer(files.connection, "ROLLBACK")[0].should eq(FailedRollback::IO_ERROR)
           expect_raises(IO::Error, "Error using") { files.connection.engine_database.pager.rollback }

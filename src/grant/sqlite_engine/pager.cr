@@ -1224,6 +1224,8 @@ module Grant::SQLiteEngine
       end
       @refused_rollback = error if @read_depth > 0
       forget_pages
+      # The schema may be that of the undone transaction (pager_reset).
+      @generation += 1
       finish_transaction(file)
     end
 
@@ -1260,7 +1262,7 @@ module Grant::SQLiteEngine
         @cache.clear
         @generation += 1
       else
-        restored_first_page = read_page_after_rollback(1_u32)
+        restored_first_page = read_page(1_u32)
         @header = DatabaseHeader.parse(restored_first_page)
         # The schema caches go only when the transaction changed the schema
         # (C resets the schema on rollback only after DBFLAG_SchemaChange);
@@ -1325,11 +1327,6 @@ module Grant::SQLiteEngine
       elsif @refused_rollback.nil?
         file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
       end
-    end
-
-    private def read_page_after_rollback(page_number : UInt32) : Bytes
-      @cache.delete(page_number)
-      read_page(page_number)
     end
 
     # Starts a statement inside the write transaction: a failed statement
