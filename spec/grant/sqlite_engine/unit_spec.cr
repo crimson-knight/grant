@@ -253,6 +253,10 @@ describe Grant::SQLiteEngine::Query::BTreeCount do
       count_rows_of_t(database_with_chained_root(3)).should eq(0_i64)
     end
 
+    it "counts the rows of a tree of one leaf page, the smallest depth" do
+      count_rows_of_t(database_with_chained_root(0)).should eq(0_i64)
+    end
+
     it "raises CorruptDatabase for a child already on the path from the root" do
       expect_raises(Grant::SQLiteEngine::CorruptDatabase, /reaches the page twice/) do
         count_rows_of_t(database_with_chained_root(3, last_child: 3_u32))

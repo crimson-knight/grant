@@ -13,6 +13,12 @@ class Grant::Query::Assembler::PredicateRenderer
 
   # True while a grouped condition renders (see `Assembler::Base#where_group_sql`).
   property rendering_where_group : Bool = false
+
+  # The list of the one `:in` predicate that is bound as one PostgreSQL array,
+  # recognized by identity. `Builder#one_array_query` chooses it. The form has no
+  # operator of its own, so no condition a caller writes can ask for it.
+  property one_array : Grant::Query::OneArray? = nil
+
   property join_clauses : Array(NamedTuple(type: Symbol, table: String, on: String))
 
   # Binds one value and returns its placeholder (`?`, `$1`), like the
@@ -79,6 +85,8 @@ class Grant::Query::Assembler::PredicateRenderer
               array = value.as(Array)
               if array.empty?
                 sql << (operator == :nin ? "1=1" : "1=0")
+              elsif operator == :in && one_array?(expr[:value])
+                sql << "#{field} = ANY(#{@bind_parameter.call(value)})"
               else
                 placeholders = array.map { |item| @bind_parameter.call(item.as(Grant::Columns::Type)) }
                 sql << "#{field} #{sql_operator(operator)} (#{placeholders.join(",")})"
@@ -132,6 +140,12 @@ class Grant::Query::Assembler::PredicateRenderer
     else
       @quote_identifier.call(column_name)
     end
+  end
+
+  # Whether *values*, as the condition holds them, are the list to bind once.
+  private def one_array?(values : Grant::Columns::Type) : Bool
+    list = @one_array
+    !list.nil? && values.is_a?(Array) && list.same?(values)
   end
 
   private def encrypted_query_value(field : String, operator : Symbol, value : Grant::Columns::Type) : Grant::Columns::Type

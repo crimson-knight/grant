@@ -114,7 +114,8 @@ module Grant::Query::Batches(Model)
   # or, for an unordered relation, the model's implicit order columns. Pass
   # *cursor* to page by other columns (they must together identify a row);
   # the relation's ORDER BY is then ignored, and `error_on_ignore: true` raises
-  # `Grant::BatchOptionIgnoredError` instead of ignoring it. *start* and
+  # `Grant::BatchOptionIgnoredError` instead of ignoring it. A name may carry
+  # the model's own table (`:"users.id"`). *start* and
   # *finish* are inclusive bounds on the primary key (or the first cursor
   # column when the primary key is not part of the cursor). *order* is the
   # direction of *cursor* and of an unordered relation. The relation's LIMIT
@@ -126,9 +127,11 @@ module Grant::Query::Batches(Model)
   # end
   # ```
   def find_in_batches(batch_size : Int32 = DEFAULT_BATCH_SIZE, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, & : Array(Model) ->) : Nil
+    # The arguments are checked first, so a none relation refuses the same
+    # ones as the iterator form (#326); batch_plan runs no statement.
+    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     return if is_none?
 
-    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     position = Grant::Query::BatchPosition.new(plan)
     while batch = next_batch_records(plan, position)
       yield batch
@@ -179,9 +182,11 @@ module Grant::Query::Batches(Model)
   # end
   # ```
   def in_batches(of batch_size : Int32 = DEFAULT_BATCH_SIZE, start : Grant::Columns::Type = nil, finish : Grant::Columns::Type = nil, load : Bool = false, cursor : Array(Symbol)? = nil, order : Symbol = :asc, error_on_ignore : Bool = false, & : Grant::Query::Builder(Model) ->) : Nil
+    # The arguments are checked first, so a none relation refuses the same
+    # ones as the iterator form (#326); batch_plan runs no statement.
+    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     return if is_none?
 
-    plan = batch_plan(batch_size, start, finish, cursor, order, error_on_ignore)
     position = Grant::Query::BatchPosition.new(plan)
     while batch = next_batch_relation(plan, position, load)
       yield batch
@@ -199,7 +204,9 @@ module Grant::Query::Batches(Model)
   # batches of 1000 and each batch is destroyed in one transaction; a
   # `dependent: :restrict` record aborts its own destroy and is skipped, while
   # an exception (such as `restrict_with_exception`) rolls back the batch in
-  # progress and propagates. Returns the records that were destroyed.
+  # progress and propagates. On PostgreSQL a statement that the database refuses
+  # for one record also rolls back the batch, and raises
+  # `Grant::Transaction::AbortedError`. Returns the records that were destroyed.
   #
   # ```
   # User.where(active: false).destroy_all_records # => [#<User ...>, ...]
@@ -328,7 +335,15 @@ module Grant::Query::Batches(Model)
         raise Grant::BatchOptionIgnoredError.new("cursor: overrides the ORDER BY of this #{Model.name} relation")
       end
       requested.each do |column|
-        fields << column.to_s
+        name = column.to_s
+        # Checked here, before any SQL is sent, by the rule of where and order (#331).
+        structured_field_sql(name)
+        # The cursor's values are read from the model's records, so a joined
+        # table's column cannot be one.
+        if name.includes?('.') && !name.starts_with?("#{Model.table_name}.")
+          raise ArgumentError.new("cursor must name columns of #{Model.name}, got #{name.inspect}")
+        end
+        fields << name
         ascending << !descending
       end
     elsif !order_fields.empty?

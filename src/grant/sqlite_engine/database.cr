@@ -23,12 +23,14 @@ module Grant::SQLiteEngine
     # Opens the file at *path* read-only, with its `-wal` file when one
     # exists. Neither file, nor any `-shm` file, is written.
     def self.open(path : String | Path) : Database
+      path = FileSystem.native.full_path(path.to_s)
       main = FileByteSource.new(path)
-      wal_path = "#{path}-wal"
-      wal = File.exists?(wal_path) ? FileByteSource.new(wal_path) : nil
+      wal = nil
       begin
+        wal_path = "#{path}-wal"
+        wal = FileByteSource.new(wal_path) if File.exists?(wal_path)
         new(Pager.new(main, wal), File.realpath(path))
-      rescue error : Error
+      rescue error
         main.close
         wal.try &.close
         raise error

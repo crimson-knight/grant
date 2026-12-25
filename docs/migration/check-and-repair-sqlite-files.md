@@ -5,10 +5,21 @@ For apps that use SQLite through Grant's own engine:
 "C SQLite" on this page is the original library, and `sqlite3` is its command-line program.
 Apps on C SQLite (`require "grant/adapter/sqlite"`), PostgreSQL or MySQL have nothing to do.
 
-Grant 0.32.2 fixes several faults in that engine. It changes nothing that is already in
-your file, and the known bugs in its [changelog](../../CHANGELOG.md), such as
-[#491](https://github.com/crimson-knight/grant/issues/491), are still there. This page finds and
-repairs what an earlier version left there.
+Grant 0.32.2 fixed several faults in that engine, and 0.32.4 fixed the one that damages a file when
+a second program uses it ([#571](https://github.com/crimson-knight/grant/issues/571)). Use
+[the newest release (0.32.5 or later)](https://github.com/crimson-knight/grant/releases/latest) for every
+step here. This page calls it "that release". Moving to it does not repair what is already in your file:
+this page finds and repairs what an earlier version left there. Known bugs can still be open in that
+release, such as [#384](https://github.com/crimson-knight/grant/issues/384): see the
+[changelog](../../CHANGELOG.md).
+
+0.32.5 also repaired `return` and `break` in a transaction block, which could lose saved rows
+([#589](https://github.com/crimson-knight/grant/issues/589)). One case remains, a fault in Crystal
+1.22.3, for a block that holds a transaction, a savepoint, a connection or an advisory lock
+(`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock`, `SchemaTenant.with`).
+Inside another such block, also with a loop or a yielding method in between, **leave the inner one with
+`next`**. After `break` or `return` it can stay open: later saves on that fiber are then lost, or its
+connection or lock stays taken. The [changelog](../../CHANGELOG.md) has the details under 0.32.5.
 
 - [Before you start](#before-you-start)
 - [How every repair ends](#how-every-repair-ends)
@@ -32,27 +43,59 @@ repairs what an earlier version left there.
    `check`:
 
    ```sh
-   if [ -e app.db ] && mkdir check; then
+   if [ -L app.db ]; then
+     echo "Nothing copied: app.db is a symbolic link. Run this on the file it points to."
+   elif [ -e app.db ] && mkdir check; then
+     failed=""
      for end in "" -wal -journal; do
-       if [ -e "app.db$end" ]; then cp "app.db$end" check/; fi
+       if [ -e "app.db$end" ]; then
+         cp "app.db$end" check/ || { failed="app.db$end"; break; }
+       fi
      done
+     if [ -z "$failed" ]; then
+       echo "The copy is complete."
+     else
+       echo "Stopped: $failed could not be copied. The copy is not complete."
+     fi
    else
-     echo "Nothing copied: app.db is not here, or the folder check is already there."
+     echo "Nothing copied: app.db is not here, or the folder check is already there or could not be made."
    fi
    ```
+
+   Go on only when it says that the copy is complete. If it stopped at a file, delete the folder `check`,
+   remove the cause that `cp` printed, and run the block again.
+
+   If it says that `app.db` is a symbolic link, see [A symbolic link](#a-symbolic-link) first.
 
    Do every step of this page on the copy in that folder, and keep the original until the app has
    run on the repaired file.
 
-3. Build the app with Grant 0.32.2, but do not start it yet.
+3. Move **every program that uses the file** to that release, and start none of them before all have moved
+   and the repaired file is in place. An older version beside it can still damage the file (#571). In each
+   program, set the commit pin from the [installation page](../getting-started/installation.md#installation)
+   in `shard.yml`, run `minecart update grant`, and build. Programs on C SQLite can stay as they are.
 4. Open the copy with `sqlite3 check/app.db` and use that program for every step, except where a step
-   says to use Grant. Grant's own `PRAGMA integrity_check` misses some of this damage until the next
-   release ([#384](https://github.com/crimson-knight/grant/issues/384)), and `REINDEX` in Grant 0.27.0
-   through 0.32.1 does nothing and gives no error. Run it with 0.32.2 or the `sqlite3` program.
+   says to use Grant. Grant's own `PRAGMA integrity_check` misses some of this damage while
+   [#384](https://github.com/crimson-knight/grant/issues/384) is open, and `REINDEX` in Grant 0.27.0
+   through 0.32.1 does nothing and gives no error. Run it with the release of step 3 or the `sqlite3`
+   program.
 5. Keep `REINDEX` for the step that names it. Run too early, it can erase the last trace of a
    lost row (section 5).
 
-Table, column and index names below are examples: use your own.
+File, table, column and index names on this page are examples: use your own.
+
+### A symbolic link
+
+If `ls -l app.db` shows an arrow, as in `app.db -> /data/app.db`, then `app.db` is only a link to the
+database. Repair the file it points to. A repaired copy put in place of the link would leave the old file
+to every program that opens it by its own path.
+
+1. Keep every program stopped, and look for `app.db-wal` and `app.db-journal` **beside the link**. On macOS
+   and Linux, Grant through 0.32.2 kept them there, and they can hold saved rows that the database lacks. If
+   there is one, read "A database opened through a link" in the
+   [notes of 0.32.4](https://github.com/crimson-knight/grant/releases/tag/v0.32.4) before you go on.
+2. Go to the folder of the file itself, here `/data`. Do every step of this page there, with that file's
+   name.
 
 ## How every repair ends
 
@@ -83,7 +126,7 @@ The list can hold harmless indexes too, so read the SQL:
 
 | The index's SQL | What to do |
 |---|---|
-| `ON users('email')`: the column in **single quotes** | Go through section 2, then do section 7 **before the app starts on 0.32.2** |
+| `ON users('email')`: the column in **single quotes** | Go through section 2, then do section 7 **before the app starts on that release** |
 | `ON "users" ((email COLLATE NOCASE))`: COLLATE inside a **second pair of parentheses**, as `add_index :users, "email COLLATE NOCASE"` writes it | Leave it as it is, and read section 8 before you repair anything in its table |
 | Anything else, such as `(email)`, `("email")`, `("email" COLLATE NOCASE)` or `(lower(email))` | Nothing: these were always right |
 
@@ -99,14 +142,74 @@ the whole list, because harmless lines can stand in front of that one.
 | Result | Meaning | Go to |
 |---|---|---|
 | `ok` and nothing else | No damage these checks can see | Section 6 has the exception |
+| `database disk image is malformed`, `file is not a database`, or a line such as `Tree 2 page 20: ...`, `Freelist: ...` or `Page 3: never used`, whatever else the list shows | The structure of the file is damaged ([#571](https://github.com/crimson-knight/grant/issues/571) is one cause) | [A damaged file](#a-damaged-file) |
 | `non-unique entry in index ...` | Duplicate values in a UNIQUE column ([#352](https://github.com/crimson-knight/grant/issues/352)) | Section 3 |
 | `row not in PRIMARY KEY order for ...` | Duplicate keys in a WITHOUT ROWID table (#352) | Section 4 |
-| `wrong # of entries in index ...` | A row may have been overwritten (#352) | Section 5 |
+| `wrong # of entries in index ...` | A row may have been overwritten (#352) or lost (#571) | Section 5 |
 | A line such as `settings\|20\|teams\|0` | Row 20 of `settings` points to a `teams` row that is not there: it was lost ([#351](https://github.com/crimson-knight/grant/issues/351)), or a REPLACE stored row 20 without its parent ([#421](https://github.com/crimson-knight/grant/issues/421), [#422](https://github.com/crimson-knight/grant/issues/422)) | Section 6 |
 | `row 1 missing from index ...`, for an index section 1 found | The index was written the wrong way | Section 7 or 8 |
 | `malformed database schema (idx_zz) - no such column: zz` | An index names a column that does not exist | Section 7 |
 
 Every line about an index of section 8 is expected. It says nothing about your rows.
+
+### A damaged file
+
+The `.recover` command of the `sqlite3` program reads the rows that can still be read. Build a new file from
+them:
+
+```sh
+sqlite3 check/app.db ".recover" > check/recovered.sql
+LC_ALL=C sed "s/^INSERT OR IGNORE INTO/INSERT INTO/" check/recovered.sql > check/load.sql
+sqlite3 check/new.db < check/load.sql
+```
+
+If the first line answers that it does not know `.recover`, use the program from
+[sqlite.org](https://sqlite.org/download.html). The second line makes `sqlite3` name each row it leaves out.
+Without it, such a row is dropped without a message.
+
+**Look at what came back before you go on.** A new file that lacks rows, or whole tables, can still
+pass every check. Steps 1 and 3 can ask you to insert rows by hand. Do that in one `sqlite3 check/new.db`
+session that starts with `.dbconfig enable_trigger off`, so that no trigger of the table runs.
+
+1. Read what the third line printed. `defensive off` is normal. `UNIQUE constraint failed: users.email` with
+   `near line 15` means that the row in line 15 of `check/load.sql` is **not** in the new file, because
+   another row with the same value was loaded before it. Any other error with a line number names a line of
+   that file that was not carried out.
+
+   For each row that was left out, run section 1's list on `check/new.db` to see which index refused it:
+
+   - **An index of section 8:** both rows are right, because Grant stores `A@x` and `a@x` as two values. Write
+     down the index's SQL, run `DROP INDEX idx_email;` in the session, and then the `INSERT` of each line that
+     was named. When the new file has its name, below, run the index's SQL in Grant, with that release
+     ([how](#running-a-statement-in-grant)).
+   - **Any other index, or a `UNIQUE` in the table itself:** the one left out can be the older one. Decide which
+     of the two is right, and change the new file if it holds the wrong one.
+2. List the tables, and count the rows of each one:
+
+   ```sh
+   sqlite3 check/new.db "SELECT name FROM sqlite_schema WHERE type = 'table';"
+   sqlite3 check/new.db "SELECT count(*) FROM users;"
+   ```
+
+   Compare with your last backup, or with what the app should hold. If tables are missing, or none is
+   listed, restore the backup instead.
+3. If the list has a table `lost_and_found`, it holds what found no place: rows whose table could not be
+   told, and entries of a damaged index. The columns `c0`, `c1` and so on are the values in their old order,
+   and `id` is the row's number: an `INTEGER PRIMARY KEY` such as `id` stands there, and its own column is
+   empty. It can also hold rows that your app deleted on purpose, because `.recover` reads unused pages too.
+   Copy back only the rows that your backup or the app shows are missing, then drop `lost_and_found`.
+
+Then put the damaged file into a folder of its own, and give the new file its name:
+
+```sh
+mkdir check/damaged && mv check/app.db* check/damaged/ && mv check/new.db check/app.db
+```
+
+Do sections 1 and 2 again on the new `check/app.db`. Keep `check/damaged` as long as you keep the original.
+
+If you dropped an index of section 8 in step 1, run its SQL in Grant now. If section 1 lists one, run its
+`REINDEX` in Grant, with that release ([how](#running-a-statement-in-grant)): `.recover` builds that index in
+the order of C SQLite, and a DELETE in Grant then fails with "database disk image is malformed".
 
 ## 3. Duplicates in a UNIQUE column
 
@@ -369,7 +472,7 @@ In the repair, name that row by its PRIMARY KEY, here `k`, in both places:
 
 The engine read the quoted name as a piece of text, so every entry of the index held the word
 `email` ([#428](https://github.com/crimson-knight/grant/issues/428)). Repair the index before the
-app starts on 0.32.2. Until you do, 0.32.2 can miss rows when it searches through that index, without
+app starts on that release. Until you do, Grant can miss rows when it searches through that index, without
 an error. In our test on a file from 0.32.1, a SELECT and an UPDATE by email found no row, a list sorted
 by email showed the word `email` in every row, and a DELETE failed with "database disk image is
 malformed".
@@ -443,7 +546,7 @@ the index.
 
 ### The index names a column that does not exist
 
-C SQLite refuses to open such a file. In Grant 0.32.2, `REINDEX` and every write to that table fail
+C SQLite refuses to open such a file. Since Grant 0.32.2, `REINDEX` and every write to that table fail
 with `no such column: zz` until the index is dropped. With the `sqlite3` program:
 
 ```
@@ -476,17 +579,18 @@ made a **UNIQUE** index this way. Every row counted as a duplicate of the first 
 ## 8. An index made as "email COLLATE NOCASE"
 
 `add_index :users, "email COLLATE NOCASE"` makes an index that Grant sorts by upper and lower
-case and C SQLite does not. Grant 0.32.2 keeps that, so your app works as before. The next
-release changes it ([#455](https://github.com/crimson-knight/grant/issues/455)).
+case and C SQLite does not. Grant keeps that while
+[#455](https://github.com/crimson-knight/grant/issues/455) is open, so your app works as before. A later
+release will change it.
 
 - **The `sqlite3` program's `integrity_check` reports errors** for this index, such as
   `row 1 missing from index idx_email`, when values have mixed case. Your rows are not damaged.
 - **Do not run the `sqlite3` program's `REINDEX` on this index, or a plain `REINDEX;` on its
   file, while Grant uses the file.** It makes the index right for C SQLite and wrong for Grant: a
   DELETE then fails with "database disk image is malformed". If it has happened, run
-  `REINDEX idx_email` in Grant 0.32.2 ([how](#running-a-statement-in-grant)).
-- **With `unique: true`, `A@x` and `a@x` are both stored.** C SQLite would refuse the second. The
-  next release will need such pairs resolved. List them with this, and add the index's `WHERE` if it
+  `REINDEX idx_email` in Grant, with that release ([how](#running-a-statement-in-grant)).
+- **With `unique: true`, `A@x` and `a@x` are both stored.** C SQLite would refuse the second. That
+  later release will need such pairs resolved. List them with this, and add the index's `WHERE` if it
   has one:
 
 ```sql
@@ -495,7 +599,8 @@ WHERE email IS NOT NULL GROUP BY email COLLATE NOCASE HAVING count(*) > 1;
 ```
 
 If you must repair the same table by section 3, 4, 5 or 7, write down this index's SQL and run
-`DROP INDEX idx_email;` on the copy first. After the repair, run its SQL again in Grant 0.32.2.
+`DROP INDEX idx_email;` on the copy first. After the repair, run its SQL again in Grant, with that release
+([how](#running-a-statement-in-grant)).
 
 ## 9. Values an upsert stored through excluded
 
@@ -515,20 +620,42 @@ stopped, move the original away **together with its `-wal`, `-shm` and `-journal
 `-wal` file left behind would be read into the repaired file:
 
 ```sh
-if [ -e check/app.db ] && mkdir before-repair; then
+if [ -L app.db ]; then
+  echo "Nothing moved: app.db is a symbolic link. Run this on the file it points to."
+elif [ -e check/app.db ] && mkdir before-repair; then
+  failed=""
   for end in "" -wal -shm -journal; do
-    if [ -e "app.db$end" ]; then mv "app.db$end" before-repair/; fi
+    if [ -e "app.db$end" ]; then
+      mv "app.db$end" before-repair/ || { failed="app.db$end"; break; }
+    fi
   done
-  for end in "" -wal -journal; do
-    if [ -e "check/app.db$end" ]; then mv "check/app.db$end" .; fi
-  done
-  echo "The repaired copy is in place."
+  if [ -z "$failed" ]; then
+    for end in "" -wal -journal; do
+      if [ -e "check/app.db$end" ]; then
+        mv "check/app.db$end" . || { failed="check/app.db$end"; break; }
+      fi
+    done
+  fi
+  if [ -z "$failed" ]; then
+    echo "The repaired copy is in place."
+  else
+    echo "Stopped: $failed could not be moved. Do not start any program yet."
+  fi
 else
-  echo "Nothing moved: check/app.db is missing, or the folder before-repair is already there."
+  echo "Nothing moved: check/app.db is missing, or the folder before-repair is already there or could not be made."
 fi
 ```
 
-When it says that the copy is in place, start the app on Grant 0.32.2.
+When it says that the copy is in place, start your programs, all of them built with that release.
+
+If it says that `app.db` is a symbolic link, see [A symbolic link](#a-symbolic-link).
+
+If it stopped at a file, keep every program stopped and go back to where you were:
+
+1. If the file it names is in `check`, every `app.db` file that is already here again belongs to the repaired
+   copy. Move those back to `check`.
+2. Move the files in `before-repair` back here, and delete that folder, which is now empty.
+3. Remove the cause that `mv` printed, and run the block again.
 
 ## Running a statement in Grant
 
@@ -551,6 +678,8 @@ through 0.32.1, except where the table says otherwise:
 
 | Fault | Releases |
 |---|---|
+| Rows lost or the file damaged when several programs, processes or threads use it ([#571](https://github.com/crimson-knight/grant/issues/571)), sections 2 and 5 | 0.27.0 through 0.32.2 by the code; 0.32.2 was measured |
+| Saved rows lost after `return` or `break` in a transaction block ([#589](https://github.com/crimson-knight/grant/issues/589)), on every database | Seen on 0.32.4; repaired in 0.32.5, except for the case at the top of this page |
 | Rows lost by a failed DELETE (#351), section 6 | 0.27.0 through 0.32.1 |
 | A row stored without its parent (#421, #422), section 6 | 0.32.1; earlier releases were not tested |
 | Duplicate or overwritten rows (#352), sections 3 to 5 | 0.27.0 through 0.32.1 |

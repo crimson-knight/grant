@@ -21,10 +21,15 @@ module Grant::SQLite3
         engine_database = SQLiteEngine::Database.new(pager)
       else
         pager = SQLiteEngine::Pager.open_read_write(SQLiteEngine::FileSystem.native, filename)
-        engine_database = SQLiteEngine::Database.new(pager, File.realpath(filename))
+        begin
+          engine_database = SQLiteEngine::Database.new(pager, File.realpath(filename))
+        rescue error
+          pager.close
+          raise error
+        end
       end
       {Engine::OK_CODE, Database.new(engine_database)}
-    rescue error : SQLiteEngine::Error | File::Error
+    rescue error : SQLiteEngine::Error | IO::Error
       {14, FailedDatabase.new(error.message || "unable to open database file")}
     end
 
@@ -40,19 +45,21 @@ module Grant::SQLite3
       end
 
       # Runs each statement of *sql*, reading and discarding the rows of a
-      # SELECT.
+      # SELECT. Each one is finalized whatever its steps raise, so that
+      # nothing of it keeps the database open (sqlite3_exec).
       def exec(sql : String) : Int32
         SQLiteEngine::SQL::Parser.parse_each_prepared(sql).each do |statement|
           code, prepared = prepare(statement.text)
           return code unless code == Engine::OK_CODE
-          loop do
-            step_code = prepared.step
-            break if step_code == Engine::DONE_CODE
-            next if step_code == Engine::ROW_CODE
+          step_code = Engine::ROW_CODE
+          begin
+            while step_code == Engine::ROW_CODE
+              step_code = prepared.step
+            end
+          ensure
             prepared.finalize_statement
-            return step_code
           end
-          prepared.finalize_statement
+          return step_code unless step_code == Engine::DONE_CODE
         end
         succeed
       rescue error : SQLiteEngine::SQL::ParseError
@@ -118,6 +125,9 @@ module Grant::SQLite3
         {fail(error.result_code, error.message || "SQL error", error.extended_result_code), FailedStatement.new.as(Engine::PreparedStatement)}
       rescue error : SQLiteEngine::Error
         {fail(Engine::ERROR_CODE, error.message || "SQL error"), FailedStatement.new.as(Engine::PreparedStatement)}
+      rescue error : IO::Error
+        failed_statement : Engine::PreparedStatement = FailedStatement.new
+        {fail_with_file_error(error), failed_statement}
       ensure
         @session.database.pager.start_busy_handler
       end
@@ -161,13 +171,17 @@ module Grant::SQLite3
       end
 
       def restore_from_file(path : String) : Int32
-        source = SQLiteEngine::Database.open(path)
+        # A connection like any other, as in C, so that it takes the file's
+        # locks and leaves those this process already holds. A copy that
+        # cannot be written, or whose folder cannot, is only read.
+        can_be_written = File::Info.writable?(path) && File::Info.writable?(File.dirname(path))
+        source = SQLiteEngine::Database.open(path, read_write: can_be_written)
         begin
           restore_from(source.pager)
         ensure
           source.close
         end
-      rescue error : SQLiteEngine::Error | File::Error
+      rescue error : SQLiteEngine::Error | IO::Error
         fail_with(error)
       end
 
@@ -175,13 +189,15 @@ module Grant::SQLite3
       protected def restore_from(source : SQLiteEngine::Pager) : Int32
         SQLiteEngine::Query::Backup.copy(source, @session)
         succeed
-      rescue error : SQLiteEngine::Error | File::Error
+      rescue error : SQLiteEngine::Error | IO::Error
         fail_with(error)
       end
 
       BUSY_CODE        =  5
       READ_ONLY_CODE   =  8
+      IO_ERROR_CODE    = 10
       CORRUPT_CODE     = 11
+      FULL_CODE        = 13
       CANNOT_OPEN_CODE = 14
       # SQLITE_READONLY_DIRECTORY: the folder takes no journal file.
       READ_ONLY_DIRECTORY_CODE = 1544
@@ -198,11 +214,38 @@ module Grant::SQLite3
           fail(CORRUPT_CODE, "database disk image is malformed")
         elsif error.is_a?(File::AccessDeniedError)
           fail(READ_ONLY_DIRECTORY_CODE, "attempt to write a readonly database")
-        elsif error.is_a?(File::Error)
-          fail(CANNOT_OPEN_CODE, "unable to open database file")
+        elsif error.is_a?(IO::Error)
+          fail_with_file_error(error)
         else
           fail(Engine::ERROR_CODE, error.message || "SQL error")
         end
+      end
+
+      # :nodoc:
+      #
+      # Records *error* of the file system with the code a statement of C
+      # gives: a journal the folder refuses (unixOpen), another file that
+      # does not open, a disk without room for a write (unixWrite), and any
+      # other read, write or sync.
+      protected def fail_with_file_error(error : IO::Error) : Int32
+        if error.is_a?(File::AccessDeniedError) && error.file.ends_with?("-journal")
+          fail(READ_ONLY_CODE, "attempt to write a readonly database", READ_ONLY_DIRECTORY_CODE)
+        elsif error.is_a?(File::Error)
+          fail(CANNOT_OPEN_CODE, "unable to open database file")
+        elsif disk_full?(error)
+          fail(FULL_CODE, "database or disk is full")
+        else
+          fail(IO_ERROR_CODE, "disk I/O error")
+        end
+      end
+
+      # Whether the system refused a write for want of room.
+      private def disk_full?(error : IO::Error) : Bool
+        {% if flag?(:win32) %}
+          error.os_error.in?(WinError::ERROR_DISK_FULL, WinError::ERROR_HANDLE_DISK_FULL)
+        {% else %}
+          error.os_error == Errno::ENOSPC
+        {% end %}
       end
 
       # Statements prepared and not yet finalized.
@@ -218,8 +261,17 @@ module Grant::SQLite3
         if @open_statement_count > 0
           return fail(5, "unable to close due to unfinalized statements or unfinished backups")
         end
-        @engine_database.close
+        begin
+          @session.close_attached
+        ensure
+          @engine_database.close
+        end
         Engine::OK_CODE
+      end
+
+      def close_unfinished : Nil
+        @open_statement_count = 0
+        close
       end
 
       # :nodoc:
@@ -298,6 +350,12 @@ module Grant::SQLite3
       rescue error : SQLiteEngine::Error
         finish_reading
         @last_code = @database.fail(Engine::ERROR_CODE, error.message || "SQL error")
+      rescue error : IO::Error
+        finish_reading
+        @last_code = @database.fail_with_file_error(error)
+      rescue error
+        finish_reading
+        raise error
       end
 
       private def finish_reading : Nil
@@ -353,6 +411,9 @@ module Grant::SQLite3
         rescue error : SQLiteEngine::SQLError
           @last_code = Engine::OK_CODE
           return @database.fail(error.result_code, error.message || "SQL error", error.extended_result_code)
+        rescue error : IO::Error
+          @last_code = Engine::OK_CODE
+          return @database.fail_with_file_error(error)
         end
         code = @last_code
         @last_code = Engine::OK_CODE
@@ -366,11 +427,13 @@ module Grant::SQLite3
       # so a repeated call leaves the query alone.
       def finalize_statement : Int32
         return Engine::OK_CODE if @finalized
-        code = reset
-        @finalized = true
-        @database.statement_finalized
-        @database.session.take_back_finalized(@query)
-        code
+        begin
+          reset
+        ensure
+          @finalized = true
+          @database.statement_finalized
+          @database.session.take_back_finalized(@query)
+        end
       end
 
       private def value(index : Int32) : SQLiteEngine::Value

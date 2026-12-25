@@ -118,6 +118,56 @@ describe "common table expressions" do
     it "rejects a name that is not an identifier" do
       expect_raises(ArgumentError, /not a valid identifier/) { CteNode.with("x; DROP TABLE y", CteNode.all) }
     end
+
+    describe "name" do
+      it "accepts a typical name" do
+        cte_labels(CteNode.with(:root_rows, CteNode.where(label: "root")).from(:root_rows)).should eq(["root"])
+      end
+
+      context "at the boundary: one character, a lone underscore, and a leading underscore" do
+        it "accepts a one-character name, a lone underscore and a name that starts with an underscore" do
+          cte_labels(CteNode.with(:a, CteNode.where(label: "root")).from(:a)).should eq(["root"])
+          cte_labels(CteNode.with("_", CteNode.where(label: "root")).from("_")).should eq(["root"])
+          cte_labels(CteNode.with("_x9", CteNode.where(label: "root")).from("_x9")).should eq(["root"])
+        end
+
+        it "accepts the same names in with_recursive, guarded and unguarded" do
+          {"a", "_", "_x9"}.each do |name|
+            CteNode.with_recursive(name, CteNode.where(label: "root"), cte_tree_step).common_tables.map(&.name).should eq([name])
+            CteNode.with_recursive(name, "SELECT 1", unguarded: true).common_tables.map(&.name).should eq([name])
+          end
+        end
+      end
+
+      context "no upper bound: Grant sets no length cap before the database's own identifier limit" do
+        it "accepts a 63-character name" do
+          long = "n" * 63
+          cte_labels(CteNode.with(long, CteNode.where(label: "root")).from(long)).should eq(["root"])
+          CteNode.with_recursive(long, CteNode.where(label: "root"), cte_tree_step).common_tables.map(&.name).should eq([long])
+        end
+      end
+
+      context "just past the boundary: an empty name, a leading digit, punctuation, spaces, control and non-ASCII characters" do
+        it "refuses each in with, with_recursive and with_recursive unguarded, with the name in the message" do
+          {"", "9x", "a-b", "a b", "a\0b", "café", "é", "a\n", "a\"b", "x; DROP TABLE y"}.each do |name|
+            message = /\Awith: #{Regex.escape(name.inspect)} is not a valid identifier\z/
+            expect_raises(ArgumentError, message) { CteNode.with(name, CteNode.all) }
+            expect_raises(ArgumentError, message) { CteNode.with_recursive(name, CteNode.where(label: "root"), cte_tree_step) }
+            expect_raises(ArgumentError, message) { CteNode.with_recursive(name, "SELECT 1", unguarded: true) }
+          end
+        end
+
+        it "leaves the common tables of the receiver as they were when with! or with_recursive! refuses a name" do
+          relation = CteNode.with(:kept, CteNode.where(label: "root"))
+          {"", "9x", "a\0b", "café"}.each do |name|
+            expect_raises(ArgumentError, /is not a valid identifier\z/) { relation.with!(name, CteNode.all) }
+            expect_raises(ArgumentError, /is not a valid identifier\z/) { relation.with_recursive!(name, CteNode.where(label: "root"), cte_tree_step) }
+            expect_raises(ArgumentError, /is not a valid identifier\z/) { relation.with_recursive!(name, "SELECT 1", unguarded: true) }
+            relation.common_tables.map(&.name).should eq(["kept"])
+          end
+        end
+      end
+    end
   end
 
   describe "with_recursive" do
@@ -159,6 +209,54 @@ describe "common table expressions" do
       # anchor is depth 1; four levels in all, alternating b, a, b.
       relation.select.map(&.label).should eq(["cycle_a", "cycle_b", "cycle_a", "cycle_b"])
       relation.to_sql.should contain("grant_depth < 4")
+    end
+
+    describe "max_depth" do
+      it "stops after two levels for 2" do
+        relation = CteNode.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: 2).from(:cte_tree)
+        cte_labels(relation).should eq(["root", "left", "right"])
+      end
+
+      context "at the boundary: 1 and Int32::MAX (max_depth is an Int32, so no larger depth exists)" do
+        it "returns only the anchor rows for 1" do
+          relation = CteNode.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: 1).from(:cte_tree)
+          cte_labels(relation).should eq(["root"])
+          relation.to_sql.should contain("grant_depth < 1")
+        end
+
+        it "returns no rows for 1 when the anchor matches none" do
+          relation = CteNode.with_recursive(:cte_tree, CteNode.where(label: "missing"), cte_tree_step, max_depth: 1).from(:cte_tree)
+          cte_labels(relation).should be_empty
+        end
+
+        it "walks the whole tree with Int32::MAX" do
+          relation = CteNode.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: Int32::MAX).from(:cte_tree)
+          cte_labels(relation).should eq(["root", "left", "leaf", "right"])
+          relation.to_sql.should contain("grant_depth < #{Int32::MAX}")
+        end
+      end
+
+      context "just past the boundary: 0, -1 and Int32::MIN" do
+        it "refuses each before building the relation, leaving the source relation without a CTE" do
+          base = CteNode.where(label: "root")
+          {0, -1, Int32::MIN}.each do |depth|
+            expect_raises(ArgumentError, /\Awith_recursive: max_depth must be positive\z/) do
+              base.with_recursive(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: depth)
+            end
+          end
+          base.common_tables.should be_empty
+        end
+
+        it "refuses each in with_recursive! and leaves the receiver's common tables as they were" do
+          relation = CteNode.with(:kept, CteNode.where(label: "root"))
+          {0, -1, Int32::MIN}.each do |depth|
+            expect_raises(ArgumentError, /\Awith_recursive: max_depth must be positive\z/) do
+              relation.with_recursive!(:cte_tree, CteNode.where(label: "root"), cte_tree_step, max_depth: depth)
+            end
+            relation.common_tables.map(&.name).should eq(["kept"])
+          end
+        end
+      end
     end
 
     it "applies a default depth guard" do
