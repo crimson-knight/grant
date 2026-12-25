@@ -1,13 +1,15 @@
 require "../../../src/grant/sqlite_engine"
 
-# The operating system's files, with a block that sees each read, write and
-# sync before it happens. The block raises to stand for storage that refuses
-# the call: a full disk, or a read that fails.
+# The operating system's files, with a block that sees each read, write,
+# sync, lock and deletion before it happens. The block raises to stand for
+# storage that refuses the call: a full disk, or a read that fails.
 class WatchedFileSystem < Grant::SQLiteEngine::FileSystem
   enum Call
     Read
     Write
     Sync
+    Lock
+    Delete
   end
 
   alias Watcher = Proc(Call, String, Nil)
@@ -33,6 +35,7 @@ class WatchedFileSystem < Grant::SQLiteEngine::FileSystem
   end
 
   def delete(path : String) : Nil
+    @watcher.call(Call::Delete, path)
     @native.delete(path)
   end
 
@@ -78,6 +81,7 @@ class WatchedFile < Grant::SQLiteEngine::DatabaseFile
   end
 
   def lock(level : Grant::SQLiteEngine::LockLevel) : Bool
+    @file_system.watcher.call(WatchedFileSystem::Call::Lock, @path)
     @file.lock(level)
   end
 

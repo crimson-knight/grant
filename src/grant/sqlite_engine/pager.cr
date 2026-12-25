@@ -1043,21 +1043,33 @@ module Grant::SQLiteEngine
     # synchronous=OFF leaves the syncs out, and fullfsync makes each one a
     # `SyncMode::Full` sync. In WAL mode it appends the changed pages to
     # the WAL instead.
+    #
+    # A transaction over several files takes each of the three steps for all
+    # of them before the next step (`Session#commit_everywhere`).
     def commit : Nil
-      file = writer_file
-      raise Error.new("no write transaction is open") unless @in_write_transaction
-      if @dirty.empty? && @spilled.empty?
-        end_journal
-        finish_transaction(file)
-        return
-      end
-      if log = @wal_log
-        commit_to_log(log, file)
-        return
-      end
-      # The EXCLUSIVE lock first, so a commit refused while another
-      # connection reads can be tried again unchanged.
+      lock_for_commit
+      write_for_commit
+      finish_commit
+    end
+
+    # sqlite3PagerExclusiveLock: the lock the commit needs, taken before
+    # anything is written, so a commit refused with `Busy` while another
+    # connection reads can be tried again unchanged. In WAL mode, and
+    # without changed pages, readers stop nothing.
+    def lock_for_commit : Nil
+      file = file_in_transaction
+      return unless writes_database_file?
       raise Busy.new unless file.lock(LockLevel::Exclusive)
+    end
+
+    # sqlite3PagerCommitPhaseOne with a rollback journal: writes and syncs
+    # the journal and the changed pages. `#rollback` can still put the file
+    # back, and after a crash the journal does. In WAL mode the frames are
+    # the commit, so `#finish_commit` writes them.
+    def write_for_commit : Nil
+      file = file_in_transaction
+      return unless writes_database_file?
+      raise Error.new("the file is not locked for the commit") unless file.lock_level.exclusive?
       page_one = page_for_write(1_u32)
       counter = get_u32(page_one, CHANGE_COUNTER_OFFSET) &+ 1
       put_u32(page_one, CHANGE_COUNTER_OFFSET, counter)
@@ -1099,14 +1111,42 @@ module Grant::SQLiteEngine
       write_page_runs(file, list_of_pages)
       extend_to_page_count(file)
       file.sync(sync_mode) unless @synchronous.off?
-      end_journal
       list_of_pages.clear
+    end
+
+    # sqlite3PagerCommitPhaseTwo: makes the transaction permanent and ends
+    # it. The journal goes, or the WAL gets the changed pages.
+    def finish_commit : Nil
+      file = file_in_transaction
+      if @dirty.empty? && @spilled.empty?
+        end_journal
+        finish_transaction(file)
+        return
+      end
+      if log = @wal_log
+        commit_to_log(log, file)
+        return
+      end
+      raise Error.new("the changed pages are not written") unless @database_file_changed
+      end_journal
       # The changed pages stay in the clean cache; a page a spill took
       # stays only where a read cached it, as when the spill wrote it, so
       # the next transaction fetches (and spills) where C's does.
       @dirty.each { |page_number, buffer| @cache[page_number] = buffer }
-      @header = DatabaseHeader.parse(page_one)
+      @header = DatabaseHeader.parse(read_page(1_u32))
       finish_transaction(file)
+    end
+
+    # Whether the commit writes the database file itself: pages changed, and
+    # they do not go to a WAL.
+    private def writes_database_file? : Bool
+      @wal_log.nil? && !(@dirty.empty? && @spilled.empty?)
+    end
+
+    private def file_in_transaction : DatabaseFile
+      file = writer_file
+      raise Error.new("no write transaction is open") unless @in_write_transaction
+      file
     end
 
     # Writes *list_of_pages* (in page order) to the database file: each run
