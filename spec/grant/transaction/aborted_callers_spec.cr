@@ -22,6 +22,18 @@ class AbortedCallerChild < Grant::Base
   end
 end
 
+# An `after_destroy` that rescues the error of a refused statement.
+module AbortedCallerRescuesAfterDestroy
+  macro included
+    after_destroy :rescue_a_failed_statement
+  end
+
+  def rescue_a_failed_statement : Nil
+    self.class.connection.execute("DELETE FROM early_exit_missing")
+  rescue Grant::StatementInvalid
+  end
+end
+
 class AbortedCallerOwner < Grant::Base
   connection early_exit
   table aborted_caller_owners
@@ -34,6 +46,45 @@ class AbortedCallerOwner < Grant::Base
   has_many :children, class_name: AbortedCallerChild, foreign_key: :owner_id, autosave: true
   accepts_nested_attributes_for children : AbortedCallerChild, allow_destroy: true
   enable_nested_saves
+
+  include AbortedCallerRescuesAfterDestroy
+end
+
+# The same table with a scoped association, whose `dependent:` has code of its own.
+class AbortedCallerScopedOwner < Grant::Base
+  connection early_exit
+  table aborted_caller_owners
+
+  column id : Int64, primary: true
+  column body : String
+
+  has_many :children, -> { where(body: "scoped") }, class_name: AbortedCallerChild, foreign_key: :owner_id, dependent: :destroy
+
+  include AbortedCallerRescuesAfterDestroy
+end
+
+# The same table with a foreign key of two columns: again code of its own.
+class AbortedCallerCompositeOwner < Grant::Base
+  connection early_exit
+  table aborted_caller_owners
+
+  column id : Int64, primary: true
+  column body : String
+
+  has_many :children, class_name: AbortedCallerChild, foreign_key: [:owner_id, :body], primary_key: [:id, :body], dependent: :destroy
+
+  include AbortedCallerRescuesAfterDestroy
+end
+
+# No `dependent: :destroy`, so `destroy` opens no transaction.
+class AbortedCallerPlainOwner < Grant::Base
+  connection early_exit
+  table aborted_caller_owners
+
+  column id : Int64, primary: true
+  column body : String
+
+  include AbortedCallerRescuesAfterDestroy
 end
 
 private ABORTS = CURRENT_ADAPTER == "pg"
@@ -133,6 +184,23 @@ describe "Grant's own transactions after a failed statement in them was rescued"
       end
     end
   {% end %}
+
+  {% for model in [AbortedCallerOwner, AbortedCallerScopedOwner, AbortedCallerCompositeOwner] %}
+    it "raises from the destroy of a record with dependent: :destroy whose callback rescued: {{ model }}" do
+      prepare do |_, _|
+        record = {{ model }}.create!(body: "alone")
+        end_by_database { record.destroy.should be_true }
+        stored_bodies.should eq(ABORTS ? ["old", "alone", "stays"] : ["old", "stays"])
+      end
+    end
+  {% end %}
+
+  it "returns true from the destroy of a record without dependent: whose callback rescued" do
+    prepare do |_, _|
+      AbortedCallerPlainOwner.create!(body: "alone").destroy.should be_true
+      stored_bodies.should eq(["old", "stays"])
+    end
+  end
 
   it "raises from a seed and leaves it unrecorded" do
     EarlyExitDatabase.prepare do
