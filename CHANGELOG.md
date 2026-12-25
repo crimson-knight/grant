@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- #513: **A transaction over two SQLite files could lose half of its changes.** On Grant's own SQLite engine,
+  a COMMIT that changed the main file and an attached one stored the main file first. When another program
+  was reading the attached file, COMMIT answered `database is locked`; a second COMMIT then reported success
+  without the attached file's changes, and a ROLLBACK kept the main file's. Now COMMIT waits for the readers
+  of every changed file, for one `busy_timeout` in all, before it writes any of them (in WAL mode there is
+  nothing to wait for). Refused, it changes no file, and the next COMMIT or ROLLBACK acts on all of them. A
+  single statement that changes both files, through a trigger, does the same. Attached files in WAL mode were
+  not affected.
+  - **What can change for your app:** after a COMMIT that fails because a file cannot be written (a full disk,
+    `disk I/O error`), the transaction is over and undone, as with the C library. It stayed open before.
+    `Model.transaction` needs no change. Code that sends `COMMIT` itself gets `cannot rollback - no
+    transaction is active` from a ROLLBACK after such an error, and can start the next transaction at once.
+  - Two cases remain: a crash or a storage error in the last step of a COMMIT over several files (#515), and
+    a rollback that fails as well (#580).
 - #589: **Saved rows could be lost after `return` or `break`.** Leaving a `transaction` or `with_lock`
   block with `return` or `break` left the transaction open: nothing was committed, later saves on the same
   fiber went into that transaction as well, and all of them were undone when its connection closed. Leaving
