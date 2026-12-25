@@ -61,6 +61,11 @@ Grant::ConnectionRegistry.disconnect_all!  # close every pool; each reopens on n
 `stat` reads the driver pool's counters and atomics and takes no lock. Pools are
 always closed after the registry lock is released.
 
+Closing a pool closes its idle connections at once. A connection that is in use
+finishes its work, also an open transaction, and closes when it is released. When
+a connection fails to close, the others are still closed, and then the first
+error is raised.
+
 `Adapter#active?`, `#verify!` (raises `Grant::ConnectionFailed`) and
 `#reconnect!` are the liveness API; `Grant::ConnectionRegistry.verify!` also
 updates the health monitor, so a recovered connection is used again at once.

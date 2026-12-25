@@ -118,6 +118,112 @@ class DB::StringKeyCache(T)
   end
 end
 
+# crystal-db closes a pool by walking its list of connections. A closing
+# connection takes itself off that list, so the walk skips every other one and
+# leaves it open, and the first error ends it.
+#
+# This reopens `DB::Pool` on purpose; when the db shard is upgraded, compare
+# `DB::Pool#close` and `DB::Pool#release`.
+class DB::Pool(T)
+  # Connections that were checked out when the pool was closed.
+  @closing_on_release = Set(T).new
+
+  # Closes every connection of the pool: the idle ones now, and one that is
+  # checked out when it is released, so the work on it can finish. The pool
+  # stops counting all of them at once and opens new ones for later checkouts.
+  #
+  # When closing a connection raises, the others are still closed. The first
+  # error is raised at the end and any further one is logged. A connection that
+  # stays open after its error stays in the pool, so another `close` tries it
+  # again.
+  def close : Nil
+    # The idle connections are closed without the pool's lock: a closing
+    # connection calls back into the pool, and the lock cannot be taken twice.
+    closing = sync do
+      idle = @idle.to_a
+      @total.each { |resource| @closing_on_release << resource unless @idle.includes?(resource) }
+      @total.clear
+      @idle.clear
+      idle
+    end
+
+    # A checkout that waits for a full pool has room now. More than
+    # @max_pool_size of them would only wait again.
+    @max_pool_size.times { break unless wake_waiting_checkout }
+
+    close_each(closing)
+  end
+
+  # crystal-db's version, with the first branch added.
+  def release(resource : T) : Nil
+    idle_pushed = false
+    outlived_its_pool = false
+
+    sync do
+      if @closing_on_release.delete(resource)
+        outlived_its_pool = true
+      elsif resource.responds_to?(:closed?) && resource.closed?
+        @total.delete(resource)
+      elsif can_increase_idle_pool
+        @idle << resource
+        if resource.responds_to?(:after_release)
+          resource.after_release
+        end
+        idle_pushed = true
+      else
+        resource.close
+        @total.delete(resource)
+      end
+    end
+
+    if outlived_its_pool
+      close_or_put_back(resource)
+    elsif idle_pushed
+      select
+      when @availability_channel.send(nil)
+      else
+      end
+    end
+  end
+
+  # Tells one checkout that waits for a connection to look again. Returns
+  # `false` when none is waiting.
+  private def wake_waiting_checkout : Bool
+    select
+    when @availability_channel.send(nil)
+      true
+    else
+      false
+    end
+  end
+
+  # Closes every resource of *closing*, also after one raised. The first error is
+  # raised at the end; a later one, with *first* false, is logged.
+  private def close_each(closing : Array(T), first : Bool = true) : Nil
+    while resource = closing.shift?
+      close_or_put_back(resource)
+    end
+  rescue error : ::Exception
+    close_each(closing, first: false)
+    raise error if first
+    Grant::Log.warn(exception: error) { "Closing another connection of the same pool failed" }
+  end
+
+  # Closes *resource*, which is on no list of the pool. When that raises and
+  # leaves it open, it goes back into the pool as an idle connection.
+  private def close_or_put_back(resource : T) : Nil
+    resource.close
+  rescue error : ::Exception
+    unless resource.responds_to?(:closed?) && resource.closed?
+      sync do
+        @total << resource
+        @idle << resource
+      end
+    end
+    raise error
+  end
+end
+
 abstract class DB::Connection
   # When this connection was opened, on `Grant::Adapter::PoolSupport.ticks`.
   # :nodoc:

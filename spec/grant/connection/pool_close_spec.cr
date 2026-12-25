@@ -1,0 +1,552 @@
+require "./pool_spec_support"
+require "log/spec"
+
+# A connection without a database behind it. It counts its closes, can run a
+# step in the middle of one, and can fail one the way a driver does.
+class PoolCloseConnection < DB::Connection
+  getter close_count : UInt8 = 0_u8
+
+  # Runs while the connection closes, before the pool is told.
+  property during_close : Proc(Nil)?
+
+  # Raised by the close, which leaves the connection open.
+  property refusal : Exception?
+
+  # Raised by the close once the connection is closed, like the error of a
+  # SQLite statement that failed while its connection closed.
+  property late_error : Exception?
+
+  def build_prepared_statement(query) : DB::Statement
+    raise DB::Error.new("no database behind this connection")
+  end
+
+  def build_unprepared_statement(query) : DB::Statement
+    raise DB::Error.new("no database behind this connection")
+  end
+
+  def driver_name : String
+    "pool_close"
+  end
+
+  protected def do_close
+    @close_count += 1
+    @during_close.try(&.call)
+    if refused = @refusal
+      raise refused
+    end
+    super
+    if failed = @late_error
+      @closed = true
+      raise failed
+    end
+  end
+end
+
+# A pool, and every connection it has opened, in order.
+private class PoolCloseFixture
+  getter list_of_connections = [] of PoolCloseConnection
+  getter database : DB::Database
+
+  def initialize(open : Int32, max_open : Int32 = 0)
+    options = DB::Connection::Options.new
+    opened = @list_of_connections
+    @database = DB::Database.new(
+      options, DB::Pool::Options.new(initial_pool_size: open, max_pool_size: max_open, max_idle_pool_size: 10)) do
+      connection = PoolCloseConnection.new(options)
+      opened << connection
+      connection.as(DB::Connection)
+    end
+  end
+
+  def pool : DB::Pool(DB::Connection)
+    @database.pool
+  end
+
+  # Open and idle connections, as the pool counts them.
+  def counts : Tuple(Int32, Int32)
+    {pool.stats.open_connections, pool.stats.idle_connections}
+  end
+
+  def close_counts : Array(UInt8)
+    @list_of_connections.map(&.close_count)
+  end
+end
+
+private def pool_close_url(name : String, open : Int32) : String
+  url = C02Support.url(name)
+  separator = url.includes?('?') ? '&' : '?'
+  "#{url}#{separator}initial_pool_size=#{open}&max_idle_pool_size=10"
+end
+
+private def idle_connections(adapter : Grant::Adapter::Base) : Array(DB::Connection)
+  list_of_connections = [] of DB::Connection
+  adapter.database.pool.each_resource { |connection| list_of_connections << connection }
+  list_of_connections
+end
+
+private def establish_with_four(name : String, role : Symbol = :writing) : Tuple(Grant::Adapter::Base, Array(DB::Connection))
+  adapter = C02Support.establish(name, role, pool_size: 5, initial_pool_size: 4, max_idle_pool_size: 5)
+  list_of_connections = idle_connections(adapter)
+  list_of_connections.size.should eq 4
+  {adapter, list_of_connections}
+end
+
+# The server's own number for the session behind *connection*.
+private def session_id(connection : DB::Connection) : Int64
+  query = CURRENT_ADAPTER == "pg" ? "SELECT pg_backend_pid()::bigint" : "SELECT CAST(connection_id() AS SIGNED)"
+  connection.query_one(query, as: Int64)
+end
+
+private def live_sessions(observer : Grant::Adapter::Base, session_ids : Array(Int64)) : Int64
+  list = session_ids.join(", ")
+  query = if CURRENT_ADAPTER == "pg"
+            "SELECT count(*) FROM pg_stat_activity WHERE pid IN (#{list})"
+          else
+            "SELECT count(*) FROM information_schema.processlist WHERE id IN (#{list})"
+          end
+  observer.database.query_one(query, as: Int64)
+end
+
+# The server notices a closed socket a moment later.
+private def wait_for_live_sessions(observer : Grant::Adapter::Base, session_ids : Array(Int64), expected : Int32) : Nil
+  deadline = Time.instant + 5.seconds
+  until (live = live_sessions(observer, session_ids)) == expected
+    fail "#{live} sessions are open on the server, expected #{expected}" if Time.instant > deadline
+    sleep 20.milliseconds
+  end
+end
+
+# The next connection a waiting checkout got, or nil after a second. That is
+# well before the pool's own checkout timeout of 5 seconds.
+private def next_served(served : Channel(DB::Connection)) : DB::Connection?
+  select
+  when connection = served.receive
+    connection
+  when timeout(1.second)
+    nil
+  end
+end
+
+describe DB::Pool do
+  describe "#close" do
+    {0, 1, 2, 4, 5}.each do |open|
+      it "closes #{open} idle connections once each" do
+        fixture = PoolCloseFixture.new(open)
+        fixture.counts.should eq({open, open})
+        seen_during_close = [] of Tuple(Int32, Int32)
+        fixture.list_of_connections.each(&.during_close=(-> { seen_during_close << fixture.counts; nil }))
+
+        fixture.pool.close
+
+        seen_during_close.should eq(Array.new(open, {0, 0}))
+        fixture.close_counts.should eq(Array.new(open, 1_u8))
+        fixture.list_of_connections.all?(&.closed?).should be_true
+        fixture.counts.should eq({0, 0})
+      end
+    end
+
+    it "holds no lock while a connection closes" do
+      fixture = PoolCloseFixture.new(2)
+      locked = 0
+      # each_resource takes the pool's lock, which one fiber cannot take twice.
+      fixture.list_of_connections.each(&.during_close=(-> { fixture.pool.each_resource { }; locked += 1; nil }))
+
+      fixture.pool.close
+
+      locked.should eq 2
+      fixture.list_of_connections.all?(&.closed?).should be_true
+    end
+
+    it "gives a checkout during the close a new connection and keeps that one" do
+      fixture = PoolCloseFixture.new(2)
+      first, second = fixture.list_of_connections
+      late = nil
+      first.during_close = -> { late = fixture.pool.checkout; nil }
+
+      fixture.pool.close
+
+      fixture.list_of_connections.size.should eq 3
+      late.should be(fixture.list_of_connections.last)
+      {first.closed?, second.closed?}.should eq({true, true})
+      fixture.list_of_connections.last.closed?.should be_false
+      fixture.counts.should eq({1, 0})
+      fixture.list_of_connections.last.release
+      fixture.counts.should eq({1, 1})
+    end
+
+    it "opens a new connection after the close, and a second close closes that one" do
+      fixture = PoolCloseFixture.new(4)
+      fixture.pool.close
+      fixture.pool.close
+      fixture.close_counts.should eq(Array.new(4, 1_u8))
+
+      fixture.pool.checkout.release
+      fixture.counts.should eq({1, 1})
+
+      fixture.pool.close
+      fixture.close_counts.should eq(Array.new(5, 1_u8))
+      fixture.counts.should eq({0, 0})
+    end
+
+    context "at the boundary: connections in use" do
+      {0, 1, 2, 4, 5}.each do |open|
+        it "leaves #{open} checked-out connections open until each is released" do
+          fixture = PoolCloseFixture.new(open)
+          list_of_checked_out = Array.new(open) { fixture.pool.checkout }
+          fixture.counts.should eq({open, 0})
+
+          fixture.pool.close
+
+          list_of_checked_out.none?(&.closed?).should be_true
+          fixture.counts.should eq({0, 0})
+
+          list_of_checked_out.each_with_index(1) do |connection, released|
+            connection.release
+            list_of_checked_out.count(&.closed?).should eq released
+            fixture.counts.should eq({0, 0})
+          end
+          fixture.close_counts.should eq(Array.new(open, 1_u8))
+          fixture.counts.should eq({0, 0})
+        end
+      end
+
+      it "closes 3 idle connections at once and 2 checked-out ones on release" do
+        fixture = PoolCloseFixture.new(5)
+        list_of_checked_out = Array.new(2) { fixture.pool.checkout }
+        fixture.counts.should eq({5, 3})
+
+        fixture.pool.close
+        fixture.list_of_connections.reject(&.closed?).should eq(list_of_checked_out)
+        list_of_checked_out.each(&.release)
+
+        fixture.close_counts.should eq(Array.new(5, 1_u8))
+        fixture.counts.should eq({0, 0})
+      end
+    end
+
+    {1, 2}.each do |max_open|
+      it "serves #{max_open} waiting checkouts of a pool limited to #{max_open} at once, and one more after a release" do
+        fixture = PoolCloseFixture.new(max_open, max_open)
+        list_of_checked_out = Array.new(max_open) { fixture.pool.checkout }
+        served = Channel(DB::Connection).new(max_open + 1)
+        (max_open + 1).times { spawn { served.send(fixture.pool.checkout) } }
+        sleep 50.milliseconds
+        fixture.list_of_connections.size.should eq max_open
+
+        fixture.pool.close
+
+        list_of_served = Array.new(max_open) { next_served(served) }.compact
+        list_of_served.size.should eq max_open
+        (list_of_served & list_of_checked_out).should be_empty
+        fixture.counts.should eq({max_open, 0})
+        list_of_checked_out.none?(&.closed?).should be_true
+
+        list_of_served.first.release
+        next_served(served).should be(list_of_served.first)
+        fixture.counts.should eq({max_open, 0})
+        list_of_checked_out.each(&.release)
+        list_of_checked_out.all?(&.closed?).should be_true
+        fixture.counts.should eq({max_open, 0})
+      end
+    end
+
+    context "just past the boundary: a connection that refuses to close" do
+      {0, 2, 4}.each do |position|
+        it "closes the others and raises when connection #{position + 1} of 5 refuses to close" do
+          fixture = PoolCloseFixture.new(5)
+          refusing = fixture.list_of_connections[position]
+          refusing.refusal = DB::Error.new("still busy")
+
+          expect_raises(DB::Error, "still busy") { fixture.pool.close }
+
+          fixture.close_counts.should eq(Array.new(5, 1_u8))
+          fixture.list_of_connections.reject(&.closed?).should eq([refusing])
+          fixture.counts.should eq({1, 1})
+
+          refusing.refusal = nil
+          fixture.pool.close
+          refusing.closed?.should be_true
+          fixture.counts.should eq({0, 0})
+        end
+      end
+
+      it "forgets a connection that raises once it is closed" do
+        fixture = PoolCloseFixture.new(3)
+        fixture.list_of_connections[1].late_error = DB::Error.new("a statement failed")
+
+        expect_raises(DB::Error, "a statement failed") { fixture.pool.close }
+
+        fixture.close_counts.should eq(Array.new(3, 1_u8))
+        fixture.list_of_connections.all?(&.closed?).should be_true
+        fixture.counts.should eq({0, 0})
+      end
+
+      it "raises the first error and logs the second" do
+        fixture = PoolCloseFixture.new(4)
+        fixture.list_of_connections[1].refusal = DB::Error.new("first refusal")
+        fixture.list_of_connections[2].refusal = DB::Error.new("second refusal")
+
+        Log.capture("grant") do |logs|
+          expect_raises(DB::Error, "first refusal") { fixture.pool.close }
+          entry = logs.check(:warn, /another connection of the same pool/).entry
+          entry.exception.try(&.message).should eq "second refusal"
+          logs.empty
+        end
+
+        fixture.list_of_connections.map(&.closed?).should eq([true, false, false, true])
+        fixture.counts.should eq({2, 2})
+      end
+    end
+  end
+
+  describe "#release" do
+    it "puts a connection back into an open pool, and closes the one over the idle limit" do
+      fixture = PoolCloseFixture.new(11)
+      list_of_checked_out = Array.new(11) { fixture.pool.checkout }
+
+      list_of_checked_out.first(10).each(&.release)
+      fixture.counts.should eq({11, 10})
+      fixture.list_of_connections.none?(&.closed?).should be_true
+
+      list_of_checked_out.last.release
+      fixture.counts.should eq({10, 10})
+      fixture.list_of_connections.select(&.closed?).should eq([list_of_checked_out.last])
+    end
+
+    it "holds no lock while a released connection closes" do
+      fixture = PoolCloseFixture.new(1)
+      checked_out = fixture.pool.checkout
+      locked = false
+      fixture.list_of_connections.first.during_close = -> { fixture.pool.each_resource { }; locked = true; nil }
+
+      fixture.pool.close
+      checked_out.release
+
+      locked.should be_true
+      checked_out.closed?.should be_true
+    end
+
+    context "at the boundary: a release during the close, or after its user closed the connection" do
+      it "closes a connection released during the close" do
+        fixture = PoolCloseFixture.new(3)
+        checked_out = fixture.pool.checkout
+        fixture.list_of_connections[1].during_close = -> { checked_out.release }
+
+        fixture.pool.close
+
+        fixture.close_counts.should eq(Array.new(3, 1_u8))
+        fixture.counts.should eq({0, 0})
+      end
+
+      it "closes a checked-out connection once when its user closes it before the release" do
+        fixture = PoolCloseFixture.new(1)
+        checked_out = fixture.pool.checkout
+        fixture.pool.close
+
+        checked_out.close
+        checked_out.release
+
+        fixture.close_counts.should eq([1_u8])
+        fixture.counts.should eq({0, 0})
+      end
+    end
+
+    context "just past the boundary: a connection that refuses to close" do
+      it "keeps a connection that refuses to close on release, and closes it next time" do
+        fixture = PoolCloseFixture.new(2)
+        checked_out = fixture.pool.checkout
+        refusing = fixture.list_of_connections.first
+        checked_out.should be(refusing)
+        refusing.refusal = DB::Error.new("still busy")
+
+        fixture.pool.close
+        fixture.counts.should eq({0, 0})
+        expect_raises(DB::Error, "still busy") { checked_out.release }
+        fixture.counts.should eq({1, 1})
+
+        refusing.refusal = nil
+        fixture.pool.close
+        fixture.close_counts.should eq([2_u8, 1_u8])
+        fixture.list_of_connections.all?(&.closed?).should be_true
+        fixture.counts.should eq({0, 0})
+      end
+    end
+  end
+end
+
+describe "closing the pool of a database connection" do
+  after_each { Grant::ConnectionRegistry.clear_all }
+  after_all { C02Support.cleanup }
+
+  describe "with the database under test" do
+    {0, 1, 2, 4, 5}.each do |open|
+      it "disconnect! closes #{open} idle database connections" do
+        adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", open))
+        list_of_connections = idle_connections(adapter)
+        list_of_connections.size.should eq open
+
+        adapter.disconnect!
+
+        list_of_connections.count(&.closed?).should eq open
+        adapter.connected?.should be_false
+      end
+    end
+
+    it "disconnect! lets statements on 2 connections in use finish, then closes both" do
+      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 2))
+      retired = adapter.database.pool
+      list_of_connections = idle_connections(adapter)
+
+      adapter.open do |outer|
+        adapter.open do |inner|
+          {retired.stats.open_connections, retired.stats.idle_connections}.should eq({2, 0})
+          adapter.disconnect!
+          list_of_connections.map(&.closed?).should eq([false, false])
+          {outer.scalar("SELECT 1"), inner.scalar("SELECT 2")}.should eq({1, 2})
+        end
+      end
+
+      list_of_connections.map(&.closed?).should eq([true, true])
+      {retired.stats.open_connections, retired.stats.idle_connections}.should eq({0, 0})
+      adapter.open(&.scalar("SELECT 1")).should eq 1
+    ensure
+      adapter.try(&.disconnect!)
+    end
+
+    it "disconnect! lets a result that is being read finish" do
+      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 1))
+      reading = idle_connections(adapter).first
+
+      adapter.open do |_|
+        adapter.pool_stat.busy.should eq 1
+        result = reading.query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+        result.move_next.should be_true
+        adapter.disconnect!
+        reading.closed?.should be_false
+        rows_after_the_close = 0
+        while result.move_next
+          rows_after_the_close += 1
+        end
+        rows_after_the_close.should eq 2
+        result.close
+      end
+
+      reading.closed?.should be_true
+    ensure
+      adapter.try(&.disconnect!)
+    end
+
+    it "disconnect! lets an open transaction commit" do
+      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 1))
+      adapter.open(&.exec("DROP TABLE IF EXISTS pool_close_rows"))
+      adapter.open(&.exec("CREATE TABLE pool_close_rows (id INTEGER)"))
+      writing = idle_connections(adapter).first
+
+      adapter.open do |_|
+        adapter.pool_stat.busy.should eq 1
+        writing.transaction do
+          writing.exec("INSERT INTO pool_close_rows (id) VALUES (1)")
+          adapter.disconnect!
+          writing.exec("INSERT INTO pool_close_rows (id) VALUES (2)")
+        end
+      end
+
+      adapter.open(&.scalar("SELECT COUNT(*) FROM pool_close_rows")).should eq 2
+    ensure
+      adapter.try(&.open(&.exec("DROP TABLE IF EXISTS pool_close_rows")))
+      adapter.try(&.disconnect!)
+    end
+
+    it "reconnect! closes every connection of the old pool" do
+      adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 4))
+      list_of_connections = idle_connections(adapter)
+
+      adapter.reconnect!
+
+      list_of_connections.count(&.closed?).should eq 4
+      adapter.connected?.should be_true
+    ensure
+      adapter.try(&.disconnect!)
+    end
+
+    it "replacing a registered connection closes every connection of the old one" do
+      _, list_of_connections = establish_with_four("pool_close")
+      establish_with_four("pool_close")
+      list_of_connections.count(&.closed?).should eq 4
+    end
+
+    it "remove_connection closes every connection" do
+      _, list_of_connections = establish_with_four("pool_close")
+      Grant::ConnectionRegistry.remove_connection("pool_close", :writing).should be_true
+      list_of_connections.count(&.closed?).should eq 4
+    end
+
+    it "disconnect_all! closes every connection of every pool" do
+      _, list_of_writer_connections = establish_with_four("pool_close")
+      _, list_of_reader_connections = establish_with_four("pool_close", :reading)
+      Grant::ConnectionRegistry.disconnect_all!
+      list_of_writer_connections.count(&.closed?).should eq 4
+      list_of_reader_connections.count(&.closed?).should eq 4
+    end
+
+    it "clear_all closes every connection of every pool" do
+      _, list_of_writer_connections = establish_with_four("pool_close")
+      _, list_of_reader_connections = establish_with_four("pool_close", :reading)
+      Grant::ConnectionRegistry.clear_all
+      list_of_writer_connections.count(&.closed?).should eq 4
+      list_of_reader_connections.count(&.closed?).should eq 4
+    end
+
+    it "closing a DB::Database the app opened itself closes every connection" do
+      database = DB.open(pool_close_url("pool_close", 4))
+      list_of_connections = [] of DB::Connection
+      database.pool.each_resource { |connection| list_of_connections << connection }
+      list_of_connections.size.should eq 4
+
+      database.close
+
+      list_of_connections.count(&.closed?).should eq 4
+    end
+
+    {% if %w[pg mysql].includes?(env("CURRENT_ADAPTER") || "sqlite") %}
+      it "the server ends the sessions of idle connections, and the others after their release" do
+        adapter = C02Support.adapter_class.new("pool_close:primary", pool_close_url("pool_close", 4))
+        observer = C02Support.adapter_class.new("pool_close_observer:primary", pool_close_url("pool_close", 1))
+        # Database#checkout, because one taken from the pool itself goes back
+        # after its first query.
+        database = adapter.database
+        list_of_connections = Array.new(4) { database.checkout }
+        session_ids = list_of_connections.map { |connection| session_id(connection) }
+        list_of_connections.pop(2).each(&.release)
+        live_sessions(observer, session_ids).should eq 4
+
+        adapter.disconnect!
+        wait_for_live_sessions(observer, session_ids, 2)
+
+        list_of_connections.each(&.scalar("SELECT 1").should(eq(1)))
+        list_of_connections.each(&.release)
+        wait_for_live_sessions(observer, session_ids, 0)
+      ensure
+        adapter.try(&.disconnect!)
+        observer.try(&.disconnect!)
+      end
+    {% else %}
+      it "keeps a SQLite connection with an open statement in the pool, and closes the other three" do
+        database = DB.open(pool_close_url("pool_close", 4))
+        list_of_connections = [] of DB::Connection
+        database.pool.each_resource { |connection| list_of_connections << connection }
+        busy = list_of_connections[1]
+        statement = busy.build_prepared_statement("SELECT 1")
+
+        expect_raises(Exception) { database.close }
+        list_of_connections.reject(&.closed?).should eq([busy])
+        database.pool.stats.open_connections.should eq 1
+
+        statement.close
+        database.close
+        busy.closed?.should be_true
+        database.pool.stats.open_connections.should eq 0
+      end
+    {% end %}
+  end
+end

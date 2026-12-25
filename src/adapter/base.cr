@@ -192,9 +192,10 @@ abstract class Grant::Adapter::Base
     !@_database.nil?
   end
 
-  # Closes the pool and every connection in it. The adapter opens a fresh pool
-  # the next time something needs a connection, so a reference that outlives
-  # this call keeps working instead of failing.
+  # Closes the pool and every connection in it; one that is in use closes when it
+  # is released. The adapter opens a fresh pool the next time something needs a
+  # connection, so a reference that outlives this call keeps working instead of
+  # failing.
   def disconnect! : Nil
     closing = @database_mutex.synchronize do
       current = @_database
