@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
+  column alone when its input does not convert. Before, the column could take the
+  value of the column before it, and a nilable column could lose the value it
+  held. A column without a numericality validator now always gives the
+  conversion's own message (`Invalid Int32: "abc"`); after a column of another
+  type it was `Expected ... to be ... but got ...`.
+- #309, #313, #328, #329: `RangeResolver` and `TimeRangeResolver` refuse an empty
+  list of ranges, and `RangeResolver` also a range that starts after it ends or
+  mixes text with integers. A key goes only to ranges of its own type; before,
+  a text key could go to some shard of integer ranges.
+  - **What can change for your app:** such ranges raise `ArgumentError` at
+    startup, and such a key raises `ShardNotFoundError` when a record is saved.
+    That includes integer keys against bounds written as text (`min: "1", max:
+    "1000"`), which worked until now: write the bounds as `1_i64` and
+    `1000_i64`. A query by such a key asks every shard.
+- #325, #326, #331, #332: Query limits are checked before any SQL runs:
+  every batch argument on a `none` relation, the names in `cursor:`, and an
+  `in_clause_limit` below 1 for lists of key tuples. `second`, `third` and the
+  other ordinal finders return nil past the largest offset instead of failing.
+  - **What can change for your app:** the batch methods and `destroy_all` on a
+    `none` relation raise `ArgumentError` for a raw ORDER BY such as
+    `order("lower(name)")`, as they do on any other relation. Before, they did
+    nothing.
+- #330: Integer text too large for an integer column is reported as
+  `:out_of_range`, also past `Int64`. Before, it was `:not_an_integer` or
+  `:not_a_number`.
+- #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
+  file and label.
 - #513: **A transaction over two SQLite files could lose half of its changes.** On Grant's own SQLite engine,
   a COMMIT that changed the main file and an attached one stored the main file first. When another program
   was reading the attached file, COMMIT answered `database is locked`; a second COMMIT then reported success
@@ -18,6 +46,16 @@
     (#515), so running the whole transaction again applies that change twice.
   - Two cases remain: a crash or a storage error in the last step of a COMMIT over several files (#515), and
     a rollback that fails as well (#580).
+- #592: **On PostgreSQL a transaction could report success and store nothing.** When a statement failed inside
+  a transaction and the app rescued its error, PostgreSQL had already given up the transaction, but the block
+  (or `commit` on a manual transaction) returned normally and `after_commit` callbacks ran. It now rolls back,
+  runs the `after_rollback` callbacks and raises the new `Grant::Transaction::AbortedError`. A `save` whose own
+  callback rescues a failed statement raises it as well, and so do a `destroy` of a record with a
+  `dependent: :destroy` association whose callback does that, and a transaction or a `destroy_all` in which
+  `destroy` returned `false` because the database refused a statement. To keep the other work, run a statement
+  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. MySQL and SQLite
+  are unchanged: on MySQL a deadlock still ends the whole transaction without this error (#627), so rescue
+  its error outside the outermost transaction.
 - #299, #301, #311, #327: Connection settings that cannot work are refused when
   they are set. `pool_size` below 1, a negative `initial_pool_size` and a
   negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no
@@ -37,6 +75,24 @@
     Grant's default of 2. Write `initial_pool_size=0` to open none.
 - #310: A refused list of encryption keys leaves the keys in use as they were.
   Before, the older keys were already replaced.
+- #621: **Closing a connection pool now closes every connection in it.** Of the connections in a pool, every
+  other one stayed open on the server, or kept its SQLite file open: of 4, only 2 were closed. This
+  happened in every Grant release up to 0.32.5, on SQLite, PostgreSQL and MySQL, whenever a pool held 2
+  connections or more at that moment:
+  - `disconnect!` and `reconnect!` on an adapter or a `Grant::ConnectionPool`, and `disconnect!` on a model;
+  - `Grant::ConnectionRegistry.remove_connection`, `disconnect_all!` and `clear_all`, `remove_connection` on
+    a model, and `establish_connection` for a connection that exists already;
+  - `close` on a `DB::Database` your app opened itself. This one is crystal-db's, also in 0.15.0.
+- **What can change for your app:** a connection that is in use while its pool is closed now finishes its work,
+  also an open transaction, and closes when it is released. Before, the first, third and fifth connection of
+  the pool were closed at once, also in the middle of a transaction, and the others stayed open. To
+  end work that hangs, close its connection yourself; closing the pool leaves it open.
+- Code that waits for a connection of a full pool gets a new one as soon as the pool is closed. Before, it
+  could wait until the checkout timeout although there was room. After any of the calls above except `close`
+  on your own `DB::Database`, that connection closes when it is released; your own `DB::Database` keeps it for
+  later use.
+- When closing one connection raises, the others are now closed first, and then the first error is raised.
+  Before, the error ended the close and the rest stayed open.
 
 ## 0.32.5 (2026-12-25)
 

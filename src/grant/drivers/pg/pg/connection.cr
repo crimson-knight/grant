@@ -52,6 +52,13 @@ module Grant::PG
       @connection.server_parameters["server_version"]?
     end
 
+    # Whether an error has aborted the open transaction, by the state the server
+    # sent with its latest answer. Sends nothing. Such a transaction accepts only
+    # a rollback, to its start or to a savepoint.
+    def transaction_aborted? : Bool
+      @connection.transaction_status.error?
+    end
+
     # :nodoc:
     def closed? : Bool
       super || @connection.soc.closed?

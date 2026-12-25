@@ -140,6 +140,16 @@ abstract class Grant::Adapter::Base
     false
   end
 
+  # Whether the database has given up the transaction open on *connection*, so
+  # that it can only be rolled back. Sends nothing. `false` here; PostgreSQL
+  # gives up a transaction when a statement in it fails. MySQL rolls one back at
+  # a deadlock, which this does not report (#627).
+  #
+  # :nodoc:
+  def transaction_aborted?(connection : DB::Connection) : Bool
+    false
+  end
+
   def sqlite? : Bool
     false
   end
@@ -192,16 +202,20 @@ abstract class Grant::Adapter::Base
     !@_database.nil?
   end
 
-  # Closes the pool and every connection in it. The adapter opens a fresh pool
-  # the next time something needs a connection, so a reference that outlives
-  # this call keeps working instead of failing.
+  # Closes the pool and every connection in it; one that is in use closes when it
+  # is released, and so does one opened for a call that was waiting for the pool.
+  # The adapter opens a fresh pool the next time something needs a connection, so
+  # a reference that outlives this call keeps working instead of failing.
   def disconnect! : Nil
     closing = @database_mutex.synchronize do
       current = @_database
       @_database = nil
       current
     end
-    closing.try(&.close)
+    return unless closing
+
+    closing.pool.retire
+    closing.close
   end
 
   # Drops the pool and opens a new one, then checks it can reach the server.

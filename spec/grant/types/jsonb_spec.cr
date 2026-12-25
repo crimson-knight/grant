@@ -65,6 +65,42 @@ describe "JSON document columns" do
       jsonb_titles(JsonbTypeDoc.where.json_contains(:settings, {theme: "missing"})).should be_empty
     end
 
+    context "json_path segments" do
+      it "compares the value two keys deep" do
+        jsonb_titles(JsonbTypeDoc.where.json_path(:settings, %w[ui lang], "de")).should eq ["light"]
+      end
+
+      context "at the boundary: one key, as an array or a string" do
+        it "accepts a one-key path" do
+          jsonb_titles(JsonbTypeDoc.where.json_path(:settings, %w[theme], "dark")).should eq ["dark"]
+          jsonb_titles(JsonbTypeDoc.where.json_path(:settings, "theme", "dark")).should eq ["dark"]
+        end
+      end
+
+      context "just past the boundary: no keys, an empty key, or a quote in a key" do
+        it "refuses an empty path, an empty array and an empty key in any place with its message, leaving the receiver usable" do
+          base = JsonbTypeDoc.where(title: "dark")
+          {"", ".", "ui..lang", "ui.", ".ui", [] of String, [""], ["", "ui"], ["ui", ""], ["ui", "", "lang"]}.each do |path|
+            expect_raises(ArgumentError, /\Ajson_path needs at least one path segment\z/) do
+              base.where.json_path(:settings, path, "dark")
+            end
+          end
+          jsonb_titles(base).should eq ["dark"]
+        end
+
+        it "refuses a quote in a key on SQLite and MySQL, as an array or a dotted string" do
+          if CURRENT_ADAPTER.in?("sqlite", "mysql")
+            expect_raises(ArgumentError, /\AInvalid JSON path segment "a\\"b"\z/) do
+              JsonbTypeDoc.where.json_path(:settings, ["a\"b"], "x")
+            end
+            expect_raises(ArgumentError, /\AInvalid JSON path segment "a\\"b"\z/) do
+              JsonbTypeDoc.where.json_path(:settings, "ui.a\"b", "x")
+            end
+          end
+        end
+      end
+    end
+
     it "json_path compares the value at a path" do
       jsonb_titles(JsonbTypeDoc.where.json_path(:settings, "theme", "dark")).should eq ["dark"]
       jsonb_titles(JsonbTypeDoc.where.json_path(:settings, %w[ui lang], "de")).should eq ["light"]
@@ -83,14 +119,6 @@ describe "JSON document columns" do
       base = JsonbTypeDoc.where.json_has_key(:settings, "theme")
       jsonb_titles(base.where(title: "light")).should eq ["light"]
       jsonb_titles(base).should eq ["dark", "light"]
-    end
-
-    it "rejects a path segment that could break out of the SQLite path" do
-      if CURRENT_ADAPTER == "sqlite"
-        expect_raises(ArgumentError, /Invalid JSON path segment/) do
-          JsonbTypeDoc.where.json_path(:settings, ["a\"b"], "x")
-        end
-      end
     end
 
     it "uses indexable operators" do
