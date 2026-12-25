@@ -5,9 +5,9 @@
 # scripts/version_references.yml repeats them under `allowed_text` until
 # Mica's script has a `pins` key (amberframework/mica#82).
 pins:
-  - {path: docs/quick_start.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
-  - {path: docs/readme.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
-  - {path: docs/monorepo_cross_device.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
-  - {path: docs/getting-started/installation.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
-  - {path: docs/getting-started/quick-start.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
-  - {path: docs/advanced/data-management/migrations.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
+  - {path: docs/quick_start.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/readme.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/monorepo_cross_device.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/getting-started/installation.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/getting-started/quick-start.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/advanced/data-management/migrations.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}

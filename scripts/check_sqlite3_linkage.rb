@@ -43,12 +43,26 @@ C_ONLY_LINES = [
   "seed ran: true",
   "advisory lock taken: true",
   %(grant engine refused: sqlite_engine :grant needs Grant's own SQLite engine: require "grant/adapter/sqlite/grant_engine"),
+  "sqlite_engine after the grant request: libsqlite3",
+]
+
+# Lines a build without the C engine prints: it refuses :libsqlite3 and keeps :grant.
+NO_C_ENGINE_LINES = [
+  %(libsqlite3 engine refused: sqlite_engine :libsqlite3 needs the C SQLite engine: require "grant/adapter/sqlite" ) +
+    %{(or "grant/adapter/sqlite/libsqlite3"), in a program built without -Dgrant_without_libsqlite3},
+  "sqlite_engine after the libsqlite3 request: grant",
+]
+
+# Lines the control build prints: :libsqlite3 is accepted and kept.
+CONTROL_LINES = [
+  "libsqlite3 engine: accepted",
+  "sqlite_engine after the libsqlite3 request: libsqlite3",
 ]
 
 BUILDS = [
-  Build.new("grant_engine require, no flags", GRANT_ENGINE_PROBE, [], false),
-  Build.new("-Dgrant_without_libsqlite3", DEFAULT_PROBE, ["-Dgrant_without_libsqlite3"], false),
-  Build.new("control (libsqlite3)", DEFAULT_PROBE, [], true),
+  Build.new("grant_engine require, no flags", GRANT_ENGINE_PROBE, [], false, NO_C_ENGINE_LINES),
+  Build.new("-Dgrant_without_libsqlite3", DEFAULT_PROBE, ["-Dgrant_without_libsqlite3"], false, NO_C_ENGINE_LINES),
+  Build.new("control (libsqlite3)", DEFAULT_PROBE, [], true, CONTROL_LINES),
   Build.new("C only (grant/adapter/sqlite)", C_ONLY_PROBE, [], true, C_ONLY_LINES, true),
 ]
 # A symbol of the engine itself (its pager, queries, database), not TextScan.
