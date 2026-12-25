@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
+  column alone when its input does not convert. Before, the column could take the
+  value of the column before it, and a nilable column could lose the value it
+  held. A column without a numericality validator now always gives the
+  conversion's own message (`Invalid Int32: "abc"`); after a column of another
+  type it was `Expected ... to be ... but got ...`.
+- #309, #313, #328, #329: `RangeResolver` and `TimeRangeResolver` refuse an empty
+  list of ranges, and `RangeResolver` also a range that starts after it ends or
+  mixes text with integers. A key goes only to ranges of its own type; before,
+  a text key could go to some shard of integer ranges.
+  - **What can change for your app:** such ranges raise `ArgumentError` at
+    startup, and such a key raises `ShardNotFoundError` when a record is saved.
+    That includes integer keys against bounds written as text (`min: "1", max:
+    "1000"`), which worked until now: write the bounds as `1_i64` and
+    `1000_i64`. A query by such a key asks every shard.
+- #325, #326, #331, #332: Query limits are checked before any SQL runs:
+  every batch argument on a `none` relation, the names in `cursor:`, and an
+  `in_clause_limit` below 1 for lists of key tuples. `second`, `third` and the
+  other ordinal finders return nil past the largest offset instead of failing.
+  - **What can change for your app:** the batch methods and `destroy_all` on a
+    `none` relation raise `ArgumentError` for a raw ORDER BY such as
+    `order("lower(name)")`, as they do on any other relation. Before, they did
+    nothing.
+- #330: Integer text too large for an integer column is reported as
+  `:out_of_range`, also past `Int64`. Before, it was `:not_an_integer` or
+  `:not_a_number`.
+- #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
+  file and label.
 - #513: **A transaction over two SQLite files could lose half of its changes.** On Grant's own SQLite engine,
   a COMMIT that changed the main file and an attached one stored the main file first. When another program
   was reading the attached file, COMMIT answered `database is locked`; a second COMMIT then reported success
