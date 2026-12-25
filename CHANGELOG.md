@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- #238: `limit` and `offset` take a whole number, or text of decimal digits,
+  from 0 through `Int64::MAX`. Anything else raises `ArgumentError` when the
+  relation is built, and a loaded relation keeps its rows. An offset without a
+  limit now works on SQLite and MySQL.
+  - **What can change for your app:** a negative limit or offset and a float
+    now raise. Before, SQLite read `limit(-1)` as "no limit", and `limit(2.7)`
+    became 2. A number past `Int64::MAX` raises `ArgumentError`, no longer
+    `OverflowError`. `first`, `take` and `last` raise `ArgumentError` for a
+    negative count on every relation.
+- #237: A query over several shards returns the page that one table would
+  return: `nulls:` and the database's own place for NULL are followed, `limit`
+  and `offset` also hold for `count`, `exists?` and `last`, and rows that tie
+  keep the order of the shards.
+- #257: A `merge` that a sharded relation refuses leaves that relation as it was.
+- #337, #338: Counter updates take the smallest `Int32` and `Int64` change
+  without overflowing, and a typed sum over a list cut into several statements
+  returns every `Int64` total.
 - #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
   column alone when its input does not convert. Before, the column could take the
   value of the column before it, and a nilable column could lose the value it
