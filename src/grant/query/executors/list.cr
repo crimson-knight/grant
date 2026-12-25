@@ -45,6 +45,7 @@ module Grant::Query::Executor
     # :nodoc:
     # Reads the trailing ORDER BY values into *keys* separately from the
     # requested model projection. The query cache stores both together.
+    # collar: none, a merged read over shards or IN chunks calls it; executor_spec.cr covers the log, sharded_page_parity_spec.cr and chunked_read_spec.cr the rows and keys.
     def run_with_order_keys(width : UInt32, keys : Array(Array(Grant::Columns::Type))) : Array(Model)
       log @sql, @args
       start_time = Time.instant

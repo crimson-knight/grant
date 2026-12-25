@@ -18,6 +18,7 @@ end
 class Grant::Query::MergedPage
   # Compares non-null values in their native precision for both ORDER and extrema.
   # NaN is equal to itself and above every number, as PostgreSQL sorts it.
+  # collar: none, ScatterGatherExecution#execute, #pluck_rows and #extremum call it; sharded_page_parity_spec.cr covers numbers, decimals and NaN.
   def self.compare(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
     if left.is_a?(Grant::Decimal128) && right.is_a?(Grant::Decimal128)
       return left <=> right
@@ -31,6 +32,7 @@ class Grant::Query::MergedPage
     left.to_s <=> right.to_s
   end
 
+  # collar: none, only .compare calls it; sharded_page_parity_spec.cr covers NaN in both directions.
   private def self.nan_rank(value : Number) : UInt8
     value.is_a?(Float) && value.nan? ? 1_u8 : 0_u8
   end

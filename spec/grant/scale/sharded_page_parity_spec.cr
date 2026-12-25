@@ -153,7 +153,7 @@ describe "Sharded pages against the same rows on one table" do
           control = plain.select(:score, :tenant_id).order(:score).order(:tenant_id).limit(limit).offset(offset).select
           rows.map { |row| {row.score, row.tenant_id} }.should eq(control.map { |row| {row.score, row.tenant_id} })
         end
-        split.select(:score).order(:score, :desc).limit(1).select.map(&.score).should eq([2_i64])
+        split.select(:score).order(:score, :desc).limit(1).select.map(&.score).should eq(plain.select(:score).order(:score, :desc).limit(1).select.map(&.score))
         split.select(:score).order(:score).last.try(&.score).should eq(plain.select(:score).order(:score).last.try(&.score))
       end
     end
