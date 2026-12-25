@@ -1,12 +1,14 @@
 require "../../spec_helper"
 
-# The key of the one value that *sql* selects, read once through a prepared
-# statement and once through a plain one. MySQL has a result set for each.
+# The key of the one value that *sql* selects, read twice: through a prepared
+# statement, then through a plain one where the driver has them. MySQL has a
+# result set for each.
 private def order_keys(sql : String) : Array(Grant::Columns::Type)
   keys = [] of Grant::Columns::Type
   Parent.adapter.open do |db|
     db.query(sql) { |result| result.each { keys << Grant::Query::OrderKey.read(result) } }
-    db.unprepared.query(sql) { |result| result.each { keys << Grant::Query::OrderKey.read(result) } }
+    again = Parent.adapter.sqlite? ? db : db.unprepared
+    again.query(sql) { |result| result.each { keys << Grant::Query::OrderKey.read(result) } }
   end
   keys
 end
