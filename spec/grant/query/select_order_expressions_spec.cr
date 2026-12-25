@@ -199,10 +199,45 @@ describe "select and order expressions" do
       seen.should eq(ids[1..])
     end
 
-    it "validates the placement and direction" do
-      expect_raises(ArgumentError, /nulls must be :first or :last/) { SoPlayer.order(:name, nulls: :middle) }
-      expect_raises(ArgumentError, /direction must be :asc or :desc/) { SoPlayer.order(:name, :sideways) }
-      expect_raises(ArgumentError, /column name/) { SoPlayer.order("lower(name)", :asc, nulls: :last) }
+    describe "order(field, direction, nulls:) arguments" do
+      it "orders a column descending" do
+        names(SoPlayer.order(:score, :desc)).should eq(["Alpha", nil, "beta", "gamma"])
+      end
+
+      context "at the boundary: :asc and :desc, each with nil, :first and :last" do
+        it "accepts every combination" do
+          names(SoPlayer.order(:score, :asc)).should eq(["gamma", "beta", nil, "Alpha"])
+          names(SoPlayer.order(:score, :asc, nulls: nil)).should eq(["gamma", "beta", nil, "Alpha"])
+          names(SoPlayer.order(:score, :desc, nulls: nil)).should eq(["Alpha", nil, "beta", "gamma"])
+          {:asc, :desc}.each do |direction|
+            names(SoPlayer.order(:name, direction, nulls: :first)).first.should be_nil
+            names(SoPlayer.order(:name, direction, nulls: :last)).last.should be_nil
+          end
+        end
+
+        it "reads nulls: without regard to case, as an order string's NULLS FIRST does" do
+          names(SoPlayer.order(:name, :asc, nulls: :FIRST)).first.should be_nil
+          names(SoPlayer.order(:name, :desc, nulls: :Last)).last.should be_nil
+        end
+      end
+
+      context "just past the boundary: other directions and placements, and fields that are not columns" do
+        it "refuses each with its message, leaving the relation it was called on usable" do
+          base = SoPlayer.where(position: "guard")
+          expect_raises(ArgumentError, /\Anulls must be :first or :last \(got "middle"\)\z/) { base.order(:name, nulls: :middle) }
+          {:sideways, :ASC, :DESC}.each do |direction|
+            expect_raises(ArgumentError, /\Aorder direction must be :asc or :desc \(got :#{direction}\)\z/) { base.order(:name, direction) }
+          end
+          expect_raises(ArgumentError, /\Aorder with a direction takes a column name; write the direction inside the SQL for "lower\(name\)"\z/) do
+            base.order("lower(name)", :asc, nulls: :last)
+          end
+          expect_raises(ArgumentError, /\AORDER BY expression cannot be blank\z/) { base.order("", :asc) }
+          expect_raises(ArgumentError, /\AORDER BY expression cannot contain a statement separator: "id; DROP TABLE so_players"\z/) do
+            base.order("id; DROP TABLE so_players", :asc)
+          end
+          names(base.order(:score)).should eq(["beta", "Alpha"])
+        end
+      end
     end
   end
 end

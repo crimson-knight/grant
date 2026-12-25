@@ -1646,8 +1646,13 @@ class Grant::Query::Builder(Model)
     end
     return [] of Model if effective <= 0
 
+    # A position past Int64::MAX holds no row, so it answers without a
+    # statement instead of overflowing the offset (#325).
+    base = @offset || 0_i64
+    return [] of Model if base > Int64::MAX - index
+
     copy = ordered_copy
-    copy.offset!((@offset || 0_i64) + index) unless index.zero?
+    copy.offset!(base + index) unless index.zero?
     copy.limit!(effective).select
   end
 

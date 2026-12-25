@@ -50,6 +50,8 @@ module Grant::Sharding
     @time_ranges : Array(TimeRange)
 
     def initialize(@key_columns : Array(Symbol), time_ranges : Array(NamedTuple(from: Time, to: Time, shard: Symbol)))
+      raise ArgumentError.new("TimeRangeResolver needs at least one range") if time_ranges.empty?
+
       @time_ranges = time_ranges.map do |range|
         unless range[:from] < range[:to]
           raise ArgumentError.new("Time range for #{range[:shard]} must start before it ends: #{range[:from]} >= #{range[:to]}")
