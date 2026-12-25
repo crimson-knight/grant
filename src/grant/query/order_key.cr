@@ -20,7 +20,7 @@ module Grant::Query::OrderKey
   end
 
   # The next column of *result* as a value the merge can compare.
-  # collar: none, only the merging executors call it; order_key_spec.cr (.read) covers it with both limits.
+  # collar: none, only the merging executors call it; order_key_spec.cr (reading the key of a row) covers it with both limits.
   def self.read(result : ::DB::ResultSet) : Grant::Columns::Type
     value = result.responds_to?(:read_with_exact_decimal) ? result.read_with_exact_decimal : result.read
     return value if value.is_a?(Grant::Columns::Type)

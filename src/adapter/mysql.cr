@@ -629,7 +629,7 @@ class MySql::ResultSet
 
   # Reads a DECIMAL as an exact number and every other column as `read` does.
   # :nodoc:
-  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (.read) and sharded_page_parity_spec.cr cover it on MySQL.
+  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (reading the key of a row) and sharded_page_parity_spec.cr cover it on MySQL.
   def read_with_exact_decimal
     mysql_read do |row_packet, column|
       if column.column_type == MySql::Type::NewDecimal
@@ -656,7 +656,7 @@ class MySql::TextResultSet
   end
 
   # :nodoc:
-  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (.read) and sharded_page_parity_spec.cr cover it on MySQL.
+  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (reading the key of a row) and sharded_page_parity_spec.cr cover it on MySQL.
   def read_with_exact_decimal
     mysql_read do |row_packet, column, length|
       text = row_packet.read_string(length)

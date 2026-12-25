@@ -14,7 +14,7 @@ private def order_keys(sql : String) : Array(Grant::Columns::Type)
 end
 
 describe Grant::Query::OrderKey do
-  describe ".read" do
+  describe "reading the key of a row" do
     it "reads a number, a text and NULL as they are" do
       order_keys("SELECT 7").should eq([7, 7])
       order_keys("SELECT 'seven'").should eq(["seven", "seven"])

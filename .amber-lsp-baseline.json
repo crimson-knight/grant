@@ -227,9 +227,6 @@
     "spec/grant/scoping/scoping_spec.cr": {
       "library/spec-without-assertion": 1
     },
-    "spec/grant/sharding/scatter_page_merge_spec.cr": {
-      "library/collared-spec": 2
-    },
     "spec/grant/spec_support/assert_queries_spec.cr": {
       "library/collared-spec": 8
     },
