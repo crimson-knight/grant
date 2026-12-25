@@ -155,8 +155,10 @@ jobs:
     timeout-minutes: 5
     steps:
       # A newer push cancels the run, and always() starts this job all the same.
-      - name: Stop when the run was canceled
-        if: ${{ cancelled() }}
+      # cancelled() is false in a job that starts after the cancel, so this asks
+      # the jobs before it.
+      - name: Stop when a job before this one was canceled
+        if: ${{ contains(needs.*.result, 'cancelled') }}
         run: exit 1
 
       - *checkout
