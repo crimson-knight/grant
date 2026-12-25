@@ -123,8 +123,9 @@ end
 # leaves it open, and the first error ends it.
 #
 # This reopens `DB::Pool` on purpose. It was written against crystal-db 0.15.0;
-# when the db shard is upgraded, compare `DB::Pool#close`, `#release` and `#delete`,
-# then name the new version here and in `pool_close_spec.cr`.
+# when the db shard is upgraded, compare `DB::Pool#close`, `#release`, `#delete`
+# and `#build_resource`, then name the new version here and in
+# `pool_close_spec.cr`.
 class DB::Pool(T)
   # Connections that were checked out when the pool was closed.
   @closing_on_release = Set(T).new
@@ -218,6 +219,19 @@ class DB::Pool(T)
   def delete(resource : T) : Nil
     return if resource.responds_to?(:grant_out_of_pool?) && resource.grant_out_of_pool?
     previous_def
+  end
+
+  # crystal-db's version, which also lists a connection opened for a checkout as
+  # idle until that checkout takes it. It belongs to the checkout from the start,
+  # so a `#close` in between leaves it open until its release. `@inflight` counts
+  # the checkouts that are opening one; it is 0 only while a new pool fills up.
+  private def build_resource : T
+    resource = @factory.call
+    sync do
+      @total << resource
+      @idle << resource if @inflight == 0
+    end
+    resource
   end
 
   private def mark_out_of_pool(resource : T, out_of_pool : Bool) : Nil

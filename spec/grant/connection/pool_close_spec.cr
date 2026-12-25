@@ -145,9 +145,10 @@ private def run_on_a_connection(adapter : Grant::Adapter::Base, in_a_transaction
 end
 
 describe DB::Pool do
-  # Grant replaces three methods of this version. After an upgrade, compare
-  # `DB::Pool#close`, `#release` and `#delete` with src/adapter/pool_support.cr.
-  it "is the crystal-db version that Grant's own close, release and delete were written against" do
+  # Grant replaces four methods of this version. After an upgrade, compare
+  # `DB::Pool#close`, `#release`, `#delete` and `#build_resource` with
+  # src/adapter/pool_support.cr.
+  it "is the crystal-db version that Grant's own pool methods were written against" do
     DB::VERSION.should eq "0.15.0"
   end
 
@@ -769,7 +770,7 @@ describe "closing the pool of a database connection" do
         waited = Channel(Int64).new(1)
 
         adapter.open do |_|
-          spawn { waited.send(adapter.open { |connection| session_id(connection) }) }
+          spawn { adapter.open { |connection| waited.send(session_id(connection)) if connection.is_a?(DB::Connection) } }
           sleep 50.milliseconds
           adapter.disconnect!
           select
