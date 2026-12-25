@@ -22,14 +22,19 @@ old pool.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `pool_size` | 25 | Most connections the pool opens |
-| `initial_pool_size` | 2 | Connections opened up front (capped at `pool_size`) |
+| `pool_size` | 25 | Most connections the pool opens, 1 or more |
+| `initial_pool_size` | 2 | Connections opened up front, 0 or more (capped at `pool_size`) |
 | `max_idle_pool_size` | `pool_size` for PostgreSQL and MySQL, driver default (1) for SQLite | Idle connections kept; a burst reuses them instead of reconnecting |
 | `checkout_timeout` | 5 s | How long a fiber waits for a connection before `Grant::ConnectionTimeoutError` |
 | `retry_attempts` / `retry_delay` | 1 / 0.2 s | Retries of a refused connection, and of one lost read, with exponential backoff capped at 5 s |
 | `idle_timeout`, `min_connections`, `keepalive`, `max_age`, `reaping_frequency` | off | Opt-in reaper (see below) |
 | `prepared_statements` | `true` | Postgres parses each statement once per connection and reuses it; `false` for PgBouncer in transaction mode sends every statement unnamed (SQLite always prepares) |
 | `statement_limit` | 1000 | Prepared statements cached per connection; 0 disables the cache |
+
+A `pool_size` below 1, or a negative `initial_pool_size` or `statement_limit`,
+raises `ArgumentError` when it is set. A `pool:` below 1 in a database file raises
+`Grant::DatabaseConfigurationError` with the name of the entry, and none of the
+file's connections is registered.
 
 A SQLite `:memory:` database always gets a pool of one connection, because a
 second connection would be a different, empty database.

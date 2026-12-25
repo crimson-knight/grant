@@ -3,8 +3,8 @@ on:
   # Branch pushes are checked through their pull request.
   push:
     branches: [main, master]
+  # Every base: a pull request on top of another one is checked too.
   pull_request:
-    branches: [main, master]
   schedule:
     - cron: "0 6 * * 6" # Every Saturday 6 AM
 
@@ -195,6 +195,8 @@ jobs:
             spec/grant/sqlite_engine/structure_spec.cr `
             spec/grant/sqlite_engine/write_spec.cr `
             spec/grant/sqlite_engine/wal_spec.cr `
+            spec/grant/sqlite_engine/commit_steps_spec.cr `
+            spec/grant/sqlite_engine/query/commit_several_files_differential_spec.cr `
             spec/grant/sqlite_engine/crash_recovery_spec.cr `
             spec/grant/sqlite_engine/lock_wait_processes_spec.cr `
             spec/grant/sqlite_engine/shared_log_processes_spec.cr
