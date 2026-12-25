@@ -30,6 +30,17 @@
   `:not_a_number`.
 - #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
   file and label.
+- #584: **A write refused because of one SQLite file kept the others locked.** On Grant's own SQLite engine, with a
+  second file attached, a single write, `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` that failed with `database is locked`
+  because the attached file was busy left the main file locked. Other programs could not write to it until the same
+  connection wrote again or closed. Now the refused statement gives back every lock it took, as the C library does.
+  Inside a transaction the locks still belong to the transaction and stay until it ends.
+  - **What can change for your app:** `busy_timeout` now also counts for an attached file: a write waits for it
+    instead of failing at once, unless the transaction or another open statement has already read or written.
+    `BEGIN EXCLUSIVE` now locks attached files as fully as the main one: with a rollback journal (not in WAL mode),
+    it is refused while another program reads one of them, and keeps readers out while it is open. A `BEGIN IMMEDIATE`
+    or `BEGIN EXCLUSIVE` that waited while another program changed the schema now succeeds. It failed with `database
+    schema has changed` before.
 - #513: **A transaction over two SQLite files could lose half of its changes.** On Grant's own SQLite engine,
   a COMMIT that changed the main file and an attached one stored the main file first. When another program
   was reading the attached file, COMMIT answered `database is locked`; a second COMMIT then reported success

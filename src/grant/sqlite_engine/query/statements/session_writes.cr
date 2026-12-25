@@ -151,12 +151,42 @@ module Grant::SQLiteEngine::Query
 
     @secondary_marks = {} of Database => Hash(Int32, Int32)
 
-    private def join_secondary_writes : Nil
-      each_secondary_database { |database| join_one_write(database) }
+    # A file that refuses its write fails the statement, or the BEGIN. Outside
+    # a transaction the files before it, main among them, give their locks back
+    # (sqlite3VdbeHalt, sqlite3BtreeRollback); inside one they stay in it.
+    #
+    # A busy file is waited for only if *waits*: nothing has read yet, neither
+    # the transaction nor another open statement (sqlite3BtreeBeginTrans).
+    private def join_secondary_writes(exclusive : Bool, waits : Bool) : Nil
+      each_secondary_database { |database| join_one_write(database, exclusive, waits) }
+    rescue error
+      begin
+        rollback_everywhere unless @in_transaction
+      ensure
+        raise error
+      end
     end
 
-    private def join_one_write(database : Database) : Nil
-      database.pager.begin_write unless database.pager.in_write_transaction?
+    private def join_one_write(database : Database, exclusive : Bool = false, waits : Bool = false) : Nil
+      pager = database.pager
+      return if pager.in_write_transaction?
+      cookie = database.header.try(&.schema_cookie)
+      begin
+        pager.begin_write(exclusive: exclusive)
+      rescue error : Busy
+        handler = @database.pager.busy_handler
+        raise error unless waits && handler.waited_for_another_try?
+        wait_while_busy(handler) { pager.begin_write(exclusive: exclusive) }
+        refuse_changed_schema(database) unless database.header.try(&.schema_cookie) == cookie
+      end
+    end
+
+    # The statement was compiled for the schema *database* had before the wait
+    # for its write lock (OP_Transaction): it ends without a change.
+    private def refuse_changed_schema(database : Database) : NoReturn
+      database.pager.rollback
+      reset_schema
+      raise SQLError.new("database schema has changed", SQLError::SCHEMA)
     end
 
     private def forget_secondary_marks(database : Database) : Nil
@@ -253,18 +283,22 @@ module Grant::SQLiteEngine::Query
     # the schema, the statement fails with SQLITE_SCHEMA rather than run a
     # plan compiled for the old one.
     #
-    # *exclusive* is BEGIN EXCLUSIVE: with a rollback journal the
-    # transaction also takes the EXCLUSIVE lock.
+    # The attached files follow main by the same rules, on the same busy
+    # handler.
+    #
+    # *exclusive* is BEGIN EXCLUSIVE: the transaction also takes the EXCLUSIVE
+    # lock of each file with a rollback journal.
     def begin_write_transaction(exclusive : Bool = false) : Nil
       # A write while PRAGMA query_only is on fails before it changes
       # anything, inside a transaction too.
       begin_write_check
       pager = @database.pager
+      has_read = @transaction_snapshot_pinned || @open_statement_reads > 1
       if pager.in_write_transaction?
-        join_secondary_writes
+        join_secondary_writes(exclusive, waits: !has_read)
         return
       end
-      if @transaction_snapshot_pinned || @open_statement_reads > 1
+      if has_read
         begin
           pager.begin_write(refresh_snapshot: false, exclusive: exclusive)
         rescue error : Busy
@@ -282,12 +316,10 @@ module Grant::SQLiteEngine::Query
           raise error
         end
         if pager.generation != generation && @database.header.try(&.schema_cookie) != cookie
-          pager.rollback
-          reset_schema
-          raise SQLError.new("database schema has changed", 17)
+          refuse_changed_schema(@database)
         end
       end
-      join_secondary_writes
+      join_secondary_writes(exclusive, waits: !has_read)
       refresh_after_other_connections
       @list_of_savepoints.each_with_index do |mark, position|
         next unless mark.depth < 0
@@ -414,11 +446,21 @@ module Grant::SQLiteEngine::Query
     # that only read never wait for one another.
     def begin_transaction(immediate : Bool = false, exclusive : Bool = false) : Nil
       raise SQLError.new("cannot start a transaction within a transaction") if @in_transaction
-      begin_write_transaction(exclusive) if immediate
+      begin_immediately(exclusive) if immediate
       @in_transaction = true
       @opened_by_savepoint = false
       forget_schema_cookie_writes
       forget_lost_parents
+    end
+
+    # A BEGIN has no plan that a new schema could make wrong, so one that
+    # waited while the schema changed starts over (sqlite3BeginTransaction
+    # codes its OP_Transaction without the schema check).
+    private def begin_immediately(exclusive : Bool) : Nil
+      begin_write_transaction(exclusive)
+    rescue error : SQLError
+      raise error unless error.result_code == SQLError::SCHEMA
+      begin_write_transaction(exclusive)
     end
 
     # COMMIT / END: deferred foreign keys must hold. Refused by a reader
