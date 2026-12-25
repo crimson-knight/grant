@@ -1,5 +1,5 @@
 > [!WARNING]
-> With Grant's own SQLite engine (0.27.0 to 0.32.2), a database file can be damaged, and saved rows lost, when a second program uses the same file (a worker, a cron job, the `sqlite3` tool, or the old version of your app during a deploy), or when your app runs as several processes or on several threads. [Grant 0.32.4](https://github.com/crimson-knight/grant/releases/tag/v0.32.4) repairs this: stop every program that uses the file, move them all to 0.32.4, and only then start them again. Which apps use this engine, and how to check your file: https://github.com/crimson-knight/grant/issues/571
+> With Grant's own SQLite engine (0.27.0 to 0.32.2), a database file can be damaged, and saved rows lost, when a second program uses the same file (a worker, a cron job, the `sqlite3` tool, or the old version of your app during a deploy), or when your app runs as several processes or on several threads. [Grant 0.32.4](https://github.com/crimson-knight/grant/releases/tag/v0.32.4) and every later release repair this: stop every program that uses the file, move them all to the [newest release](https://github.com/crimson-knight/grant/releases/latest), and only then start them again. Which apps use this engine, and how to check your file: https://github.com/crimson-knight/grant/issues/571
 
 <a href="#install">
 <picture>
