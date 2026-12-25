@@ -140,8 +140,8 @@ Order by columns when several shards take part. An expression such as
 `order("lower(label) DESC")` raises `Grant::Sharding::ScatterAggregateError`,
 for `select`, `pluck` and `last`; it works on one shard with `on_shard`.
 
-`distinct` removes equal rows on each shard. The same row on two shards comes
-back twice. Select every column that a `distinct` query orders by; otherwise it
+For records, `distinct` removes equal rows on each shard, and a row that two
+shards hold comes back twice. Select every column that a `distinct` query orders by; otherwise it
 raises `ScatterAggregateError`.
 
 Each shard fetches at most the offset plus the limit, capped at `Int64::MAX`.

@@ -11,7 +11,7 @@ require "../../support/statement_recorder"
     column name : String?
     has_many :w6r_posts, class_name: W6rPost, foreign_key: :w6r_user_id
     has_many :w6r_published_posts, -> { where(active: true) }, class_name: W6rPost, foreign_key: :w6r_user_id
-    has_many :w6r_later_posts, -> { order(:id).offset(1) }, class_name: W6rPost, foreign_key: :w6r_user_id
+    has_many :w6r_later_posts, ->(q : Grant::Query::Builder(W6rPost)) { q.order(:id).offset(1) }, class_name: W6rPost, foreign_key: :w6r_user_id
     has_many :w6r_links, class_name: W6rLink, foreign_key: :w6r_user_id
     has_many :w6r_tags, class_name: W6rTag, through: :w6r_links
   end
