@@ -7,6 +7,9 @@ require "log/spec"
 class PoolCloseConnection < DB::Connection
   getter close_count : UInt8 = 0_u8
 
+  # How often the pool said that this connection went back into it.
+  getter release_count : UInt8 = 0_u8
+
   # Runs while the connection closes, before the pool is told.
   property during_close : Proc(Nil)?
 
@@ -29,6 +32,11 @@ class PoolCloseConnection < DB::Connection
     "pool_close"
   end
 
+  # Public, since the pool calls it.
+  def after_release : Nil
+    @release_count += 1
+  end
+
   protected def do_close
     @close_count += 1
     @during_close.try(&.call)
@@ -40,6 +48,16 @@ class PoolCloseConnection < DB::Connection
       @closed = true
       raise failed
     end
+  end
+end
+
+# Something a pool can hold that never tells the pool about its close, unlike a
+# connection.
+private class PoolCloseSilentResource
+  getter? closed = false
+
+  def close : Nil
+    @closed = true
   end
 end
 
@@ -331,10 +349,27 @@ describe DB::Pool do
       list_of_checked_out.first(10).each(&.release)
       fixture.counts.should eq({11, 10})
       fixture.list_of_connections.none?(&.closed?).should be_true
+      fixture.list_of_connections.count { |connection| connection.release_count == 1 }.should eq 10
 
       list_of_checked_out.last.release
       fixture.counts.should eq({10, 10})
       fixture.list_of_connections.select(&.closed?).should eq([list_of_checked_out.last])
+    end
+
+    it "stops counting a closed resource that does not tell the pool about its close" do
+      pool = DB::Pool.new(DB::Pool::Options.new(initial_pool_size: 3, max_idle_pool_size: 1)) { PoolCloseSilentResource.new }
+      closed_by_its_user, kept, over_the_limit = Array.new(3) { pool.checkout }
+
+      closed_by_its_user.close
+      pool.release(closed_by_its_user)
+      pool.stats.open_connections.should eq 2
+      pool.release(kept)
+      pool.stats.open_connections.should eq 2
+      pool.release(over_the_limit)
+      pool.stats.open_connections.should eq 1
+
+      over_the_limit.closed?.should be_true
+      kept.closed?.should be_false
     end
 
     it "holds no lock while a released connection closes" do
@@ -372,6 +407,30 @@ describe DB::Pool do
 
         fixture.close_counts.should eq([1_u8])
         fixture.counts.should eq({0, 0})
+      end
+
+      it "lets a checkout wait on when a pool that stays in use closes an older connection" do
+        fixture = PoolCloseFixture.new(1, 1)
+        older = fixture.pool.checkout
+        fixture.pool.close
+        newer = fixture.pool.checkout
+        served = Channel(DB::Connection).new(1)
+        spawn { served.send(fixture.pool.checkout) }
+        sleep 50.milliseconds
+
+        older.release
+        # A send finds the checkout only while it still waits.
+        availability = fixture.pool.@availability_channel
+        still_waiting = select
+        when availability.send(nil)
+          true
+        else
+          false
+        end
+        still_waiting.should be_true
+
+        newer.release
+        next_served(served).should be(newer)
       end
     end
 
@@ -417,6 +476,22 @@ describe DB::Pool do
 
         checked_out.release
         fixture.counts.should eq({1, 1})
+      end
+
+      it "counts a connection opened while a checkout is opening one as in use, not idle" do
+        fixture = PoolCloseFixture.new(0)
+        nested = false
+        fixture.during_open = -> do
+          unless nested
+            nested = true
+            fixture.pool.build_resource
+          end
+          nil
+        end
+
+        fixture.pool.checkout
+
+        fixture.counts.should eq({2, 0})
       end
     end
 
@@ -478,6 +553,16 @@ describe DB::Pool do
         fixture.counts.should eq({1, 1})
         after_the_close.closed?.should be_false
       end
+
+      it "leaves the lists alone for a connection that Grant took off them" do
+        fixture = PoolCloseFixture.new(1)
+        connection = fixture.list_of_connections.first
+        connection.grant_out_of_pool = true
+
+        fixture.pool.delete(connection)
+
+        fixture.counts.should eq({1, 1})
+      end
     end
   end
 
@@ -491,10 +576,12 @@ describe DB::Pool do
       checked_out.release
       fixture.close_counts.should eq([1_u8, 0_u8])
       fixture.counts.should eq({1, 1})
+      fixture.list_of_connections.map(&.grant_out_of_pool?).should eq([true, false])
 
       fixture.pool.close
       fixture.close_counts.should eq([1_u8, 1_u8])
       fixture.counts.should eq({0, 0})
+      fixture.list_of_connections.map(&.grant_out_of_pool?).should eq([true, true])
     end
 
     it "closes a connection opened after the close when it is released" do
