@@ -255,6 +255,13 @@ end
 
 Without `requires_new` the inner block joins the outer transaction, and `Rollback` in it undoes nothing.
 
+On PostgreSQL a failed statement ends the whole transaction, even when its error is rescued: the end of the
+block, or its `return` or `break`, rolls back and raises `Grant::Transaction::AbortedError`. Run a statement
+that may fail in `transaction(requires_new: true)` and rescue its error outside that block. `save` and
+`create!` do this themselves; `destroy` does not, and returns `false` when the database refuses its statement.
+On MySQL a deadlock ends the whole transaction and Grant does not notice it yet (#627): let the
+error leave the outermost transaction, rescue it there and run the whole transaction again.
+
 ### Independent Transactions
 
 ```crystal

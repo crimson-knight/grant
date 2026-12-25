@@ -357,6 +357,17 @@ fresh_shares
 rm -r "$shares/1/kcov/specs-2"
 reseal 1
 expect_merge "a group that loads nothing from src/ may leave no kcov data" 0
+# An uploaded artifact holds files only, so a share whose groups all load
+# nothing from src/ comes back without its kcov folder.
+fresh_shares
+rm -r "$shares/2/kcov/"*
+reseal 2
+rmdir "$shares/2/kcov"
+expect_merge "a share that lost its empty kcov folder passes" 0
+fresh_shares
+rm -r "$shares/2/kcov"
+expect_merge "a share that lost its kcov data fails" 2
+expect_output "a share that lost its kcov data is named" "coverage: share 2 is incomplete or damaged"
 
 fresh_shares
 measure_share 2 5 "$last_share" STUB_KCOV_STATUS_1=5
@@ -367,6 +378,24 @@ expect_output "a failing spec in one share still shows the coverage" "543 of 100
 rm -rf "$shares"
 measure_share whole 0 scripts/groups "STUB_GROUP_JSON_3=$half"
 expect_merge "a single share with every group passes" 0
+# What actions/download-artifact leaves when it finds one artifact: the share's
+# files straight in shares/.
+mv "$shares/whole" "$scratch/away"
+rm -rf "$shares"
+mv "$scratch/away" "$shares"
+expect_merge "a single share without a folder of its own passes" 0
+expect_output "a single share without a folder of its own is reported" "543 of 1000 lines"
+echo "changed" >> "$shares/groups"
+expect_merge "a changed single share without a folder of its own fails" 2
+expect_output "a changed single share without a folder of its own is named" "coverage: share shares is incomplete or damaged"
+fresh_shares
+mv "$shares/1" "$scratch/away"
+rm -rf "$shares"
+mv "$scratch/away" "$shares"
+expect_merge "a single share that lacks a group fails" 2 "COVERAGE_SHARE_JOBS=success failure"
+expect_output "a single share that lacks a group: the refusal names its reason" "coverage: no share holds these groups"
+expect_output "a single share that lacks a group names it" "spec/three_spec.cr"
+expect_no_report "a single share that lacks a group"
 rm -rf "$shares"
 expect "a group for which kcov wrote nothing fails its share" 2 COVERAGE_SHARE_ONLY=1 COVERAGE_GROUPS_COMMAND=scripts/groups STUB_KCOV_WRITES_NOTHING=1
 expect_output "a group for which kcov wrote nothing is named" "coverage: kcov left no result for group 1"

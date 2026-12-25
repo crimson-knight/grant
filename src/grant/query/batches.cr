@@ -204,7 +204,9 @@ module Grant::Query::Batches(Model)
   # batches of 1000 and each batch is destroyed in one transaction; a
   # `dependent: :restrict` record aborts its own destroy and is skipped, while
   # an exception (such as `restrict_with_exception`) rolls back the batch in
-  # progress and propagates. Returns the records that were destroyed.
+  # progress and propagates. On PostgreSQL a statement that the database refuses
+  # for one record also rolls back the batch, and raises
+  # `Grant::Transaction::AbortedError`. Returns the records that were destroyed.
   #
   # ```
   # User.where(active: false).destroy_all_records # => [#<User ...>, ...]
