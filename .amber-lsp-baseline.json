@@ -1129,7 +1129,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/pager.cr": {
-      "library/public-method-has-spec": 11
+      "library/public-method-has-spec": 10
     },
     "src/grant/sqlite_engine/payload_reader.cr": {
       "library/public-method-has-spec": 1
@@ -1385,10 +1385,10 @@
       "library/public-method-has-spec": 14
     },
     "src/grant/sqlite_engine/wal_reader.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/write_ahead_log.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_version_check.cr": {
       "library/public-return-type": 1,
