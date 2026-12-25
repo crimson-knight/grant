@@ -54,10 +54,12 @@ private class PoolCloseFixture
   def initialize(open : Int32, max_open : Int32 = 0)
     options = DB::Connection::Options.new
     opened = @list_of_connections
+    # Waiting checkouts open their connections in threads of their own.
+    opening = Mutex.new
     @database = DB::Database.new(
       options, DB::Pool::Options.new(initial_pool_size: open, max_pool_size: max_open, max_idle_pool_size: 10)) do
       connection = PoolCloseConnection.new(options)
-      opened << connection
+      opening.synchronize { opened << connection }
       @during_open.try(&.call)
       connection.as(DB::Connection)
     end
@@ -136,16 +138,16 @@ end
 # transaction.
 private def run_on_a_connection(adapter : Grant::Adapter::Base, in_a_transaction : Bool, &block : DB::Connection -> Nil) : Nil
   if in_a_transaction
-    Grant::Transaction.run(adapter, Grant::Transaction::Options.new) { adapter.open { |connection| block.call(connection) } }
+    Grant::Transaction.run(adapter, Grant::Transaction::Options.new) { adapter.open { |connection| block.call(connection) if connection.is_a?(DB::Connection) } }
   else
-    adapter.open { |connection| block.call(connection) }
+    adapter.open { |connection| block.call(connection) if connection.is_a?(DB::Connection) }
   end
 end
 
 describe DB::Pool do
-  # Grant replaces two methods of this version. After an upgrade, compare
-  # `DB::Pool#close` and `DB::Pool#release` with src/adapter/pool_support.cr.
-  it "is the crystal-db version that Grant's own close and release were written against" do
+  # Grant replaces three methods of this version. After an upgrade, compare
+  # `DB::Pool#close`, `#release` and `#delete` with src/adapter/pool_support.cr.
+  it "is the crystal-db version that Grant's own close, release and delete were written against" do
     DB::VERSION.should eq "0.15.0"
   end
 
@@ -396,6 +398,50 @@ describe DB::Pool do
 end
 
 describe DB::Pool do
+  describe "#delete" do
+    it "forgets an idle connection that its user closes" do
+      fixture = PoolCloseFixture.new(2)
+
+      fixture.list_of_connections.first.close
+
+      fixture.counts.should eq({1, 1})
+    end
+
+    context "at the boundary: a connection that went back into the pool" do
+      it "forgets a connection that refused to close once its user closes it" do
+        fixture = PoolCloseFixture.new(1)
+        checked_out = fixture.pool.checkout
+        refusing = fixture.list_of_connections.first
+        refusing.refusal = DB::Error.new("still busy")
+        fixture.pool.close
+        expect_raises(DB::Error, "still busy") { checked_out.release }
+        fixture.counts.should eq({1, 1})
+
+        refusing.refusal = nil
+        refusing.close
+
+        fixture.counts.should eq({0, 0})
+      end
+    end
+
+    context "just past the boundary: a connection that left the pool" do
+      it "keeps the pool's new connection when one from before the close is closed by its user" do
+        fixture = PoolCloseFixture.new(1)
+        before_the_close = fixture.pool.checkout
+        fixture.pool.close
+        after_the_close = fixture.pool.checkout
+
+        before_the_close.close
+
+        fixture.counts.should eq({1, 0})
+        after_the_close.release
+        before_the_close.release
+        fixture.counts.should eq({1, 1})
+        after_the_close.closed?.should be_false
+      end
+    end
+  end
+
   describe "#retire" do
     it "keeps idle connections until the close, and closes one released before it" do
       fixture = PoolCloseFixture.new(2)

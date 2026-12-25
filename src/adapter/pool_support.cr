@@ -123,7 +123,7 @@ end
 # leaves it open, and the first error ends it.
 #
 # This reopens `DB::Pool` on purpose. It was written against crystal-db 0.15.0;
-# when the db shard is upgraded, compare `DB::Pool#close` and `DB::Pool#release`,
+# when the db shard is upgraded, compare `DB::Pool#close`, `#release` and `#delete`,
 # then name the new version here and in `pool_close_spec.cr`.
 class DB::Pool(T)
   # Connections that were checked out when the pool was closed.
@@ -154,7 +154,10 @@ class DB::Pool(T)
     # connection calls back into the pool, and the lock cannot be taken twice.
     closing = sync do
       idle = @idle.to_a
-      @total.each { |resource| @closing_on_release << resource unless @idle.includes?(resource) }
+      @total.each do |resource|
+        @closing_on_release << resource unless @idle.includes?(resource)
+        mark_out_of_pool(resource, true)
+      end
       @total.clear
       @idle.clear
       idle
@@ -177,6 +180,7 @@ class DB::Pool(T)
         outlived_its_pool = true
       elsif @retired
         @total.delete(resource)
+        mark_out_of_pool(resource, true)
         outlived_its_pool = true
       elsif resource.responds_to?(:closed?) && resource.closed?
         @total.delete(resource)
@@ -205,6 +209,19 @@ class DB::Pool(T)
       else
       end
     end
+  end
+
+  # crystal-db's version, for a resource that is still on the pool's lists. A
+  # closing connection calls this without the pool's lock. Once Grant took it off
+  # the lists there is nothing left to do, and another thread may be changing them
+  # for a new connection at that moment.
+  def delete(resource : T) : Nil
+    return if resource.responds_to?(:grant_out_of_pool?) && resource.grant_out_of_pool?
+    previous_def
+  end
+
+  private def mark_out_of_pool(resource : T, out_of_pool : Bool) : Nil
+    resource.grant_out_of_pool = out_of_pool if resource.responds_to?(:grant_out_of_pool=)
   end
 
   # Tells one checkout that waits for a connection to look again. Returns
@@ -237,6 +254,7 @@ class DB::Pool(T)
   rescue error : ::Exception
     unless resource.responds_to?(:closed?) && resource.closed?
       sync do
+        mark_out_of_pool(resource, false)
         @total << resource
         @idle << resource
       end
@@ -246,6 +264,11 @@ class DB::Pool(T)
 end
 
 abstract class DB::Connection
+  # True from the moment Grant takes this connection off its pool's lists to
+  # close it. `DB::Pool#delete` reads it.
+  # :nodoc:
+  property? grant_out_of_pool : Bool = false
+
   # When this connection was opened, on `Grant::Adapter::PoolSupport.ticks`.
   # :nodoc:
   getter grant_opened_ticks : Int64 = Grant::Adapter::PoolSupport.ticks
