@@ -30,6 +30,17 @@ module Grant
     # Per-query override: `.in_chunks(of: n)`. See `docs/large_tables.md`.
     property in_clause_limit : Int32 = 1000
 
+    # `in_clause_limit` for a query that is about to use it, refused below 1
+    # (#332).
+    #
+    # :nodoc:
+    # collar: none, where_tuples, the finders by a list of keys, the composite preloads and the chunked reads call it; its boundary specs are those of #where_tuples and #find_keys in composite/find_where_spec.cr and of the preloads in composite/associations_spec.cr.
+    def positive_in_clause_limit : Int32
+      limit = @in_clause_limit
+      raise ArgumentError.new("in_clause_limit must be positive") if limit <= 0
+      limit
+    end
+
     # When true, `Grant::StatementInvalid#binds` holds each bind value (cut to
     # 64 characters, at most 20 kept) instead of `[FILTERED]`. Leave it off in
     # production so an exception message or log line cannot leak a secret;
