@@ -93,6 +93,29 @@ module Grant::Transaction
     end
   end
 
+  # Raised in place of COMMIT when the database has already given up the
+  # transaction. PostgreSQL does that when a statement in it fails, also when the
+  # app rescues the error or `destroy` returns `false` for it: it answers COMMIT
+  # with a rollback. The work is undone and the `after_rollback` callbacks run,
+  # as after any rollback.
+  #
+  # Put a statement that may fail in a savepoint, and rescue outside it:
+  #
+  # ```
+  # User.transaction do
+  #   User.create!(name: "Ada")
+  #   begin
+  #     User.transaction(requires_new: true) { User.connection.execute(sql) }
+  #   rescue Grant::RecordNotUnique
+  #   end
+  # end # commits Ada
+  # ```
+  class AbortedError < Grant::ErrorBase
+    def initialize(message : String = "The transaction was rolled back: a statement in it failed, its error was rescued (`destroy` rescues its own and returns false), and the database accepts no commit after that. Run a statement that may fail in `transaction(requires_new: true)` and rescue its error outside that block.")
+      super(message)
+    end
+  end
+
   # Raised when a savepoint name is not a safe SQL identifier.
   class InvalidSavepointNameError < Grant::ErrorBase
   end
@@ -823,17 +846,17 @@ module Grant::Transaction
     state
   end
 
-  # Ends a real transaction: COMMIT, or ROLLBACK when *outcome* is a rollback or
-  # the COMMIT fails. The state leaves the stack whatever the database answers,
-  # and a failed statement reaches the caller. Adds the callbacks that are due
-  # to *callbacks*, for the caller to run.
+  # Ends a real transaction: COMMIT, or ROLLBACK when *outcome* is a rollback, the
+  # database has given up the transaction or the COMMIT fails. The state leaves
+  # the stack whatever the database answers, and a failed statement reaches the
+  # caller. Adds the callbacks that are due to *callbacks*, for the caller to run.
   @[TypeOnce]
   private def self.settle_real(state : TransactionState, outcome : Grant::Events::TransactionOutcome, callbacks : Array(Proc(Nil))) : Nil
     if outcome.commit?
       begin
         # A deferred BEGIN that never went out means no statement ran: there is
         # nothing to commit.
-        execute_control(state.raw_connection, state.adapter, "COMMIT") unless state.begin_pending?
+        send_commit(state) unless state.begin_pending?
       rescue commit_error
         begin
           log_failed_rollback("COMMIT") { abort_real(state, callbacks) }
@@ -845,6 +868,14 @@ module Grant::Transaction
     else
       abort_real(state, callbacks)
     end
+  end
+
+  # A database that has given up the transaction answers COMMIT with a rollback
+  # and no error, so that is asked first.
+  @[TypeOnce]
+  private def self.send_commit(state : TransactionState) : Nil
+    raise AbortedError.new if state.adapter.transaction_aborted?(state.raw_connection)
+    execute_control(state.raw_connection, state.adapter, "COMMIT")
   end
 
   # Issues ROLLBACK and settles the state, also when ROLLBACK itself fails.
@@ -1108,6 +1139,9 @@ module Grant::Transaction
     # `Grant::Transaction::Rollback`) rolls the whole thing back. Leaving the
     # block with `next`, `return` or `break` is a normal end and commits, as in
     # crystal-db's own `transaction`.
+    #
+    # On PostgreSQL a block in which a statement failed cannot commit, even when
+    # its error was rescued: it rolls back and raises `AbortedError`.
     #
     # Called inside an open transaction, a plain block **joins** it (no SAVEPOINT
     # round trip); `Rollback` in a joined block is swallowed without undoing

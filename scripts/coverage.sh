@@ -30,7 +30,8 @@
 #   COVERAGE_MERGE_SHARES         a folder that holds one such share folder per entry:
 #                                 nothing is built, the shares are merged and reported.
 #                                 The groups are given as for a whole run, and each has
-#                                 to be in exactly one share. The checkout has the same
+#                                 to be in exactly one share. A folder that is itself
+#                                 a share counts as the only one. The checkout has the same
 #                                 commit and the same path as the measuring ones, since
 #                                 kcov leaves out a source file it does not find unchanged
 #   COVERAGE_SHARE_JOBS           with COVERAGE_MERGE_SHARES: the results of the CI jobs
@@ -133,13 +134,16 @@ source_folder="$(pwd -P)/src"
 #   groups      its groups, one per line, as this script reads them
 #   status      the status of its spec run
 #   sources     the checksum of every Crystal file under src/, with its full path
-#   kcov/       the metadata folder kcov wrote for each group, which kcov --merge reads
+#   kcov/       the metadata folder kcov wrote for each group, which kcov --merge reads;
+#               a copy that leaves out empty folders has none when every group is empty
 #   sha256sums  the checksums of all of the above
 checksums_of_sources() {
   find "$source_folder" -type f -name '*.cr' -exec sha256sum {} + | LC_ALL=C sort
 }
 checksums_of_share() {
-  (cd "$1" && find groups status sources kcov -type f -exec sha256sum {} + | LC_ALL=C sort)
+  local list_of_parts=(groups status sources)
+  if [ -d "$1/kcov" ]; then list_of_parts+=(kcov); fi
+  (cd "$1" && find "${list_of_parts[@]}" -type f -exec sha256sum {} + | LC_ALL=C sort)
 }
 
 # Checks every share folder before anything is merged: it is as it was written,
@@ -148,7 +152,11 @@ checksums_of_share() {
 read_shares() {
   local share checksums sources found_groups="" missing_groups surplus_groups share_status kcov_folder
   sources="$(checksums_of_sources)"
-  for share in "$shares_folder"/*; do
+  # actions/download-artifact puts a single artifact straight into its folder,
+  # and each of several into a folder of its own.
+  local list_of_shares=("$shares_folder"/*)
+  if [ -f "$shares_folder/sha256sums" ]; then list_of_shares=("$shares_folder"); fi
+  for share in "${list_of_shares[@]}"; do
     [ -d "$share" ] || continue
     checksums="$(checksums_of_share "$share" 2>/dev/null)" && [ -f "$share/sha256sums" ] && [ "$checksums" = "$(cat "$share/sha256sums")" ] \
       || { echo "coverage: share $(basename "$share") is incomplete or damaged" >&2; exit 2; }
