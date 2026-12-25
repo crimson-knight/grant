@@ -135,6 +135,7 @@ private def restore_default_spec_runtime_state
   Grant.settings.sqlite_statement_capture = GRANT_SQL_CAPTURE_IO
   Grant::Tenant.clear
   Grant::HealthMonitor.test_mode = true
+  Grant.settings.health_checks_enabled = true
 
   # Drop every class's contexts (connected_to leftovers and connecting_to that
   # a failed example never reset), not only those Grant::Base owns.

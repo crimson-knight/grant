@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
+  servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
+  every connection established after it (one with a `url_provider` reads the setting when it is first
+  used), and `health_check: false` on `establish_connection`, or in the hash
+  of `establish_connections`, for one connection. Both are on by default. `verify!` and the pool reaper work
+  as before. See [Background health checks](docs/connection_pooling.md#background-health-checks). Thanks to
+  @renich.
+- `Grant::ConnectionRegistry.establish_connections` raises `Grant::DatabaseConfigurationError` for a value of
+  the wrong type and establishes none of the hash's connections.
+  - **What can change for your app:** such a value, for example `pool: {max_pool_size: "25"}`, was ignored
+    until now, and the default was used. The error names the database and the key. A `nil` still counts as
+    left out. A wrong or `nil` `adapter:` raised `TypeCastError` before when another entry had a right one,
+    and did not compile when none had; both raise the new error now.
+- #633: **A PostgreSQL decimal column could lose digits when it was read.** With 5, 6 or 7 decimal places (or any
+  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`
+  and `Grant::Decimal128` columns. The stored value was right, and is now read in full.
+  - **What to check in your app:** a number that was read this way and then saved, here or in another column,
+    may be stored shortened.
 - #238: `limit` and `offset` take a whole number, or text of decimal digits,
   from 0 through `Int64::MAX`. Anything else raises `ArgumentError` when the
   relation is built, and a loaded relation keeps its rows. An offset without a
@@ -28,11 +46,6 @@
 - #337, #338: Counter updates take the smallest `Int32` and `Int64` change
   without overflowing, and a typed sum over a list cut into several statements
   returns every `Int64` total.
-- #633: **A PostgreSQL decimal column could lose digits when it was read.** With 5, 6 or 7 decimal places (or any
-  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`
-  and `Grant::Decimal128` columns. The stored value was right, and is now read in full.
-  - **What to check in your app:** a number that was read this way and then saved, here or in another column,
-    may be stored shortened.
 - #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
   column alone when its input does not convert. Before, the column could take the
   value of the column before it, and a nilable column could lose the value it
@@ -106,6 +119,24 @@
     Grant's default of 2. Write `initial_pool_size=0` to open none.
 - #310: A refused list of encryption keys leaves the keys in use as they were.
   Before, the older keys were already replaced.
+- #621: **Closing a connection pool now closes every connection in it.** Of the connections in a pool, every
+  other one stayed open on the server, or kept its SQLite file open: of 4, only 2 were closed. This
+  happened in every Grant release up to 0.32.5, on SQLite, PostgreSQL and MySQL, whenever a pool held 2
+  connections or more at that moment:
+  - `disconnect!` and `reconnect!` on an adapter or a `Grant::ConnectionPool`, and `disconnect!` on a model;
+  - `Grant::ConnectionRegistry.remove_connection`, `disconnect_all!` and `clear_all`, `remove_connection` on
+    a model, and `establish_connection` for a connection that exists already;
+  - `close` on a `DB::Database` your app opened itself. This one is crystal-db's, also in 0.15.0.
+- **What can change for your app:** a connection that is in use while its pool is closed now finishes its work,
+  also an open transaction, and closes when it is released. Before, the first, third and fifth connection of
+  the pool were closed at once, also in the middle of a transaction, and the others stayed open. To
+  end work that hangs, close its connection yourself; closing the pool leaves it open.
+- Code that waits for a connection of a full pool gets a new one as soon as the pool is closed. Before, it
+  could wait until the checkout timeout although there was room. After any of the calls above except `close`
+  on your own `DB::Database`, that connection closes when it is released; your own `DB::Database` keeps it for
+  later use.
+- When closing one connection raises, the others are now closed first, and then the first error is raised.
+  Before, the error ended the close and the rest stayed open.
 
 ## 0.32.5 (2026-12-25)
 

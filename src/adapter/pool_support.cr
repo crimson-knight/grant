@@ -118,7 +118,172 @@ class DB::StringKeyCache(T)
   end
 end
 
+# crystal-db closes a pool by walking its list of connections. A closing
+# connection takes itself off that list, so the walk skips every other one and
+# leaves it open, and the first error ends it.
+#
+# This reopens `DB::Pool` on purpose. It was written against crystal-db 0.15.0;
+# when the db shard is upgraded, compare `DB::Pool#close`, `#release`, `#delete`
+# and `#build_resource`, then name the new version here and in
+# `pool_close_spec.cr`.
+class DB::Pool(T)
+  # Connections that were checked out when the pool was closed.
+  @closing_on_release = Set(T).new
+
+  # Set by `#retire`.
+  @retired = false
+
+  # Says that the owner of the pool drops it, so nobody can close it later. From
+  # now on every connection closes when it is released, also one that the pool
+  # opens afterward for a checkout that still waits. The idle connections stay
+  # open until `#close`, which the owner calls next.
+  def retire : Nil
+    sync { @retired = true }
+  end
+
+  # Closes every connection of the pool: the idle ones now, and one that is
+  # checked out when it is released, so the work on it can finish. The pool
+  # stops counting all of them at once and opens new ones for later checkouts.
+  #
+  # When closing a connection raises, the others are still closed. The first
+  # error is raised at the end and any further one is logged. A connection that
+  # stays open after its error stays in the pool, so another `close` tries it
+  # again. The owner that called `#retire` makes no such call: there, only a
+  # checkout that still waits can take that connection and release it again.
+  def close : Nil
+    # The idle connections are closed without the pool's lock: a closing
+    # connection calls back into the pool, and the lock cannot be taken twice.
+    closing = sync do
+      idle = @idle.to_a
+      @total.each do |resource|
+        @closing_on_release << resource unless @idle.includes?(resource)
+        mark_out_of_pool(resource, true)
+      end
+      @total.clear
+      @idle.clear
+      idle
+    end
+
+    # A checkout that waits for a full pool has room now. More than
+    # @max_pool_size of them would only wait again.
+    @max_pool_size.times { break unless wake_waiting_checkout }
+
+    close_each(closing)
+  end
+
+  # crystal-db's version, with the first two branches added.
+  def release(resource : T) : Nil
+    idle_pushed = false
+    outlived_its_pool = false
+
+    sync do
+      if @closing_on_release.delete(resource)
+        outlived_its_pool = true
+      elsif @retired
+        @total.delete(resource)
+        mark_out_of_pool(resource, true)
+        outlived_its_pool = true
+      elsif resource.responds_to?(:closed?) && resource.closed?
+        @total.delete(resource)
+      elsif can_increase_idle_pool
+        @idle << resource
+        if resource.responds_to?(:after_release)
+          resource.after_release
+        end
+        idle_pushed = true
+      else
+        resource.close
+        @total.delete(resource)
+      end
+    end
+
+    if outlived_its_pool
+      begin
+        close_or_put_back(resource)
+      ensure
+        # The connection made room, and more checkouts than `#close` woke may wait.
+        wake_waiting_checkout if @retired
+      end
+    elsif idle_pushed
+      select
+      when @availability_channel.send(nil)
+      else
+      end
+    end
+  end
+
+  # crystal-db's version, for a resource that is still on the pool's lists. A
+  # closing connection calls this without the pool's lock. Once Grant took it off
+  # the lists there is nothing left to do, and another thread may be changing them
+  # for a new connection at that moment.
+  def delete(resource : T) : Nil
+    return if resource.responds_to?(:grant_out_of_pool?) && resource.grant_out_of_pool?
+    previous_def
+  end
+
+  # Opens a connection for this pool. crystal-db's version also lists one that is
+  # opened for a checkout as idle, until that checkout takes it. Here it belongs
+  # to the checkout from the start, so a `#close` in between leaves it open until
+  # its release. `@inflight` counts the checkouts that are opening one; it is 0
+  # while a new pool fills up. Public like `#delete`, for the examples.
+  def build_resource : T
+    resource = @factory.call
+    sync do
+      @total << resource
+      @idle << resource if @inflight == 0
+    end
+    resource
+  end
+
+  private def mark_out_of_pool(resource : T, out_of_pool : Bool) : Nil
+    resource.grant_out_of_pool = out_of_pool if resource.responds_to?(:grant_out_of_pool=)
+  end
+
+  # Tells one checkout that waits for a connection to look again. Returns
+  # `false` when none is waiting.
+  private def wake_waiting_checkout : Bool
+    select
+    when @availability_channel.send(nil)
+      true
+    else
+      false
+    end
+  end
+
+  # Closes every resource of *closing*, also after one raised. The first error is
+  # raised at the end; a later one, with *first* false, is logged.
+  private def close_each(closing : Array(T), first : Bool = true) : Nil
+    while resource = closing.shift?
+      close_or_put_back(resource)
+    end
+  rescue error : ::Exception
+    close_each(closing, first: false)
+    raise error if first
+    Grant::Log.warn(exception: error) { "Closing another connection of the same pool failed" }
+  end
+
+  # Closes *resource*, which is on no list of the pool. When that raises and
+  # leaves it open, it goes back into the pool as an idle connection.
+  private def close_or_put_back(resource : T) : Nil
+    resource.close
+  rescue error : ::Exception
+    unless resource.responds_to?(:closed?) && resource.closed?
+      sync do
+        mark_out_of_pool(resource, false)
+        @total << resource
+        @idle << resource
+      end
+    end
+    raise error
+  end
+end
+
 abstract class DB::Connection
+  # True from the moment Grant takes this connection off its pool's lists to
+  # close it. `DB::Pool#delete` reads it.
+  # :nodoc:
+  property? grant_out_of_pool : Bool = false
+
   # When this connection was opened, on `Grant::Adapter::PoolSupport.ticks`.
   # :nodoc:
   getter grant_opened_ticks : Int64 = Grant::Adapter::PoolSupport.ticks
