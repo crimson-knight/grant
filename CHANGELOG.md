@@ -28,6 +28,11 @@
 - #337, #338: Counter updates take the smallest `Int32` and `Int64` change
   without overflowing, and a typed sum over a list cut into several statements
   returns every `Int64` total.
+- #633: **A PostgreSQL decimal column could lose digits when it was read.** With 5, 6 or 7 decimal places (or any
+  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`
+  and `Grant::Decimal128` columns. The stored value was right, and is now read in full.
+  - **What to check in your app:** a number that was read this way and then saved, here or in another column,
+    may be stored shortened.
 - #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
   column alone when its input does not convert. Before, the column could take the
   value of the column before it, and a nilable column could lose the value it
