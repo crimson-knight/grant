@@ -155,4 +155,112 @@ describe "multi database migrations" do
       end
     end
   end
+
+  describe "#migrate and #rollback parallelism" do
+    it "migrates and rolls back both targets with a parallelism of 2" do
+      M03Fixture.with_second_adapter do |second|
+        migrator = Grant::Schema::MultiDatabaseMigrator.new({
+          "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+          "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+        })
+        migrator.migrate(parallelism: 2).succeeded?.should be_true
+        M03Fixture.versions.should eq [20240601000001_i64]
+        M03Fixture.versions(second).should eq [20240601000001_i64]
+        migrator.rollback(parallelism: 2).succeeded?.should be_true
+        M03Fixture.versions.should be_empty
+        M03Fixture.versions(second).should be_empty
+      end
+    end
+
+    context "at the boundary: 1, the default, and Int32::MAX (an Int32, so no larger value exists)" do
+      it "migrates and rolls back every target for 1 and for the default" do
+        M03Fixture.with_second_adapter do |second|
+          migrator = Grant::Schema::MultiDatabaseMigrator.new({
+            "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+            "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+          })
+          migrator.migrate(parallelism: 1).succeeded?.should be_true
+          M03Fixture.versions.should eq [20240601000001_i64]
+          M03Fixture.versions(second).should eq [20240601000001_i64]
+          migrator.rollback(parallelism: 1).succeeded?.should be_true
+          M03Fixture.versions.should be_empty
+          M03Fixture.versions(second).should be_empty
+          migrator.migrate.succeeded?.should be_true
+          M03Fixture.versions(second).should eq [20240601000001_i64]
+          migrator.rollback.succeeded?.should be_true
+          M03Fixture.versions(second).should be_empty
+        end
+      end
+
+      it "migrates and rolls back every target at once for Int32::MAX" do
+        M03Fixture.with_second_adapter do |second|
+          migrator = Grant::Schema::MultiDatabaseMigrator.new({
+            "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+            "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+          })
+          migrator.migrate(parallelism: Int32::MAX).succeeded?.should be_true
+          M03Fixture.versions.should eq [20240601000001_i64]
+          M03Fixture.versions(second).should eq [20240601000001_i64]
+          migrator.rollback(parallelism: Int32::MAX).succeeded?.should be_true
+          M03Fixture.versions.should be_empty
+          M03Fixture.versions(second).should be_empty
+        end
+      end
+
+      it "reports success with no results for no targets, at 1 and Int32::MAX" do
+        migrator = Grant::Schema::MultiDatabaseMigrator.new({} of String => Grant::Schema::MigrationContext)
+        {1, Int32::MAX}.each do |parallelism|
+          report = migrator.migrate(parallelism: parallelism)
+          report.succeeded?.should be_true
+          report.results.should be_empty
+          migrator.rollback(parallelism: parallelism).results.should be_empty
+        end
+      end
+    end
+
+    context "just past the boundary: 0, -1 and Int32::MIN" do
+      it "refuses each before touching any target, whether the targets are empty or migrated" do
+        M03Fixture.with_second_adapter do |second|
+          migrator = Grant::Schema::MultiDatabaseMigrator.new({
+            "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+            "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+          })
+          {0, -1, Int32::MIN}.each do |parallelism|
+            expect_raises(ArgumentError, /\Aparallelism must be at least 1\z/) { migrator.migrate(parallelism: parallelism) }
+          end
+          M03Fixture.versions.should be_empty
+          M03Fixture.versions(second).should be_empty
+          migrator.migrate.succeeded?.should be_true
+          {0, -1, Int32::MIN}.each do |parallelism|
+            expect_raises(ArgumentError, /\Aparallelism must be at least 1\z/) { migrator.rollback(parallelism: parallelism) }
+          end
+          M03Fixture.versions.should eq [20240601000001_i64]
+          M03Fixture.versions(second).should eq [20240601000001_i64]
+        end
+      end
+
+      it "refuses each for no targets too" do
+        migrator = Grant::Schema::MultiDatabaseMigrator.new({} of String => Grant::Schema::MigrationContext)
+        {0, -1, Int32::MIN}.each do |parallelism|
+          expect_raises(ArgumentError, /\Aparallelism must be at least 1\z/) { migrator.migrate(parallelism: parallelism) }
+          expect_raises(ArgumentError, /\Aparallelism must be at least 1\z/) { migrator.rollback(parallelism: parallelism) }
+        end
+      end
+
+      it "reports a negative rollback step as each target's error, rolling nothing back" do
+        M03Fixture.with_second_adapter do |second|
+          migrator = Grant::Schema::MultiDatabaseMigrator.new({
+            "primary"   => Grant::Schema::MigrationContext.for(M03Fixture.adapter, M03MultiA, verbose: false),
+            "secondary" => Grant::Schema::MigrationContext.for(second, M03MultiA, verbose: false),
+          })
+          migrator.migrate.succeeded?.should be_true
+          report = migrator.rollback(step: -1)
+          report.succeeded?.should be_false
+          report.results.map(&.error.try(&.message)).should eq ["Negative count: -1", "Negative count: -1"]
+          M03Fixture.versions.should eq [20240601000001_i64]
+          M03Fixture.versions(second).should eq [20240601000001_i64]
+        end
+      end
+    end
+  end
 end
