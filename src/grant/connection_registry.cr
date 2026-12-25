@@ -47,8 +47,8 @@ module Grant
       DEFAULT_RETRY_ATTEMPTS    = 1
       DEFAULT_RETRY_DELAY       = 0.2.seconds
 
-      property pool_size : Int32 = DEFAULT_POOL_SIZE
-      property initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
+      getter pool_size : Int32 = DEFAULT_POOL_SIZE
+      getter initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
       property checkout_timeout : Time::Span = DEFAULT_CHECKOUT_TIMEOUT
       property retry_attempts : Int32 = DEFAULT_RETRY_ATTEMPTS
       property retry_delay : Time::Span = DEFAULT_RETRY_DELAY
@@ -56,14 +56,23 @@ module Grant
       # The crystal-db parameter names of the pool settings given explicitly.
       @given_pool_parameters = Set(String).new
 
-      def pool_size=(@pool_size : Int32) : Int32
+      # Sets the most connections the pool opens, 1 or more. crystal-db reads
+      # a `max_pool_size` of 0 as no cap and a negative one as a pool that
+      # never connects, so both raise `ArgumentError` and keep the size set
+      # before.
+      def pool_size=(pool_size : Int32) : Int32
+        raise ArgumentError.new("pool_size must be at least 1 (got #{pool_size})") if pool_size < 1
         @given_pool_parameters << "max_pool_size"
-        @pool_size
+        @pool_size = pool_size
       end
 
-      def initial_pool_size=(@initial_pool_size : Int32) : Int32
+      # Sets the connections the pool opens up front, 0 or more (`build_pool_url`
+      # writes at most `pool_size`). A negative count raises `ArgumentError` and
+      # keeps the count set before.
+      def initial_pool_size=(initial_pool_size : Int32) : Int32
+        raise ArgumentError.new("initial_pool_size must not be negative (got #{initial_pool_size})") if initial_pool_size < 0
         @given_pool_parameters << "initial_pool_size"
-        @initial_pool_size
+        @initial_pool_size = initial_pool_size
       end
 
       def checkout_timeout=(@checkout_timeout : Time::Span) : Time::Span
@@ -107,7 +116,16 @@ module Grant
       # transaction mode (SQLite always prepares). `statement_limit` bounds
       # the prepared statements cached per connection; 0 turns the cache off.
       property prepared_statements : Bool = true
-      property statement_limit : Int32 = 1000
+      getter statement_limit : Int32 = 1000
+
+      # Sets the most prepared statements cached per connection: 0 turns the
+      # cache off, 1 and up bound it. A negative limit would leave the cache
+      # on and unbounded, so it raises `ArgumentError` and keeps the limit set
+      # before.
+      def statement_limit=(statement_limit : Int32) : Int32
+        raise ArgumentError.new("statement_limit must not be negative (got #{statement_limit})") if statement_limit < 0
+        @statement_limit = statement_limit
+      end
 
       # Which read replica of a database/shard this connection is, and how many
       # reads a weighted strategy sends it. Only used by the `:reading` role.
@@ -125,10 +143,11 @@ module Grant
                      @health_check_timeout = 5.seconds, *,
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
-                     @prepared_statements = true, @statement_limit = 1000,
+                     @prepared_statements = true, statement_limit : Int32 = 1000,
                      @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
         @url = url
         @url_provider = nil
+        self.statement_limit = statement_limit
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
       end
 
@@ -141,10 +160,11 @@ module Grant
                      @health_check_timeout = 5.seconds,
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
-                     @prepared_statements = true, @statement_limit = 1000,
+                     @prepared_statements = true, statement_limit : Int32 = 1000,
                      @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
         @url = nil
         @url_provider = url_provider
+        self.statement_limit = statement_limit
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
       end
 
@@ -237,14 +257,16 @@ module Grant
         uri.to_s
       end
 
-      # The given setting, else a whole number the URL already carries, else
-      # Grant's default.
+      # The given setting, else a whole number from 0 to `Int32::MAX` the URL
+      # already carries, else Grant's default. A negative count in the URL
+      # would give crystal-db a pool that never connects, so it falls back too
+      # (#327).
       private def chosen_count(params : URI::Params, name : String, value : Int32) : Int32
         return value if @given_pool_parameters.includes?(name)
 
         if written = params[name]?
           if count = written.to_i?
-            return count
+            return count if count >= 0
           end
         end
         value
