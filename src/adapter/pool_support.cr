@@ -221,11 +221,12 @@ class DB::Pool(T)
     previous_def
   end
 
-  # crystal-db's version, which also lists a connection opened for a checkout as
-  # idle until that checkout takes it. It belongs to the checkout from the start,
-  # so a `#close` in between leaves it open until its release. `@inflight` counts
-  # the checkouts that are opening one; it is 0 only while a new pool fills up.
-  private def build_resource : T
+  # Opens a connection for this pool. crystal-db's version also lists one that is
+  # opened for a checkout as idle, until that checkout takes it. Here it belongs
+  # to the checkout from the start, so a `#close` in between leaves it open until
+  # its release. `@inflight` counts the checkouts that are opening one; it is 0
+  # while a new pool fills up. Public like `#delete`, for the examples.
+  def build_resource : T
     resource = @factory.call
     sync do
       @total << resource

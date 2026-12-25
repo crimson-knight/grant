@@ -399,6 +399,44 @@ describe DB::Pool do
 end
 
 describe DB::Pool do
+  describe "#build_resource" do
+    it "lists a connection that no checkout asked for as idle, like those of a new pool" do
+      fixture = PoolCloseFixture.new(2)
+      fixture.counts.should eq({2, 2})
+
+      fixture.pool.build_resource.should be(fixture.list_of_connections.last)
+      fixture.counts.should eq({3, 3})
+    end
+
+    context "at the boundary: a checkout that opens the last connection the pool may have" do
+      it "counts that connection as in use, and as idle after its release" do
+        fixture = PoolCloseFixture.new(0, 1)
+
+        checked_out = fixture.pool.checkout
+        fixture.counts.should eq({1, 0})
+
+        checked_out.release
+        fixture.counts.should eq({1, 1})
+      end
+    end
+
+    context "just past the boundary: a checkout that finds the pool full" do
+      it "opens no connection and raises after the checkout timeout" do
+        options = DB::Connection::Options.new
+        opened = 0_u8
+        pool = DB::Pool(DB::Connection).new(DB::Pool::Options.new(initial_pool_size: 1, max_pool_size: 1, checkout_timeout: 0.05)) do
+          opened += 1
+          PoolCloseConnection.new(options).as(DB::Connection)
+        end
+        pool.checkout
+
+        expect_raises(DB::PoolTimeout) { pool.checkout }
+
+        opened.should eq 1
+      end
+    end
+  end
+
   describe "#delete" do
     it "forgets an idle connection that its user closes" do
       fixture = PoolCloseFixture.new(2)
