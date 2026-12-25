@@ -474,7 +474,8 @@ module Grant::SQLiteEngine
     def lock(level : LockLevel) : Bool
       return true if level <= @lock_level
       @shared_locks.synchronize do
-          return false if @shared_locks.refuses?(self, level)
+        return false if level.exclusive? && @lock_level.reserved? && !hold_pending_lock
+        return false if @shared_locks.refuses?(self, level)
         held = @shared_locks.process_level
         if level > held
           unless process_lock(level, held)
@@ -499,6 +500,18 @@ module Grant::SQLiteEngine
         after = @shared_locks.process_level
         process_unlock(after) if after < before
       end
+    end
+
+    # unixLock on the way from RESERVED to EXCLUSIVE: takes the PENDING byte
+    # and keeps it when readers refuse the rest, so those readers finish and
+    # no new one starts, in this process or in another. Returns false, with
+    # RESERVED kept, while a new reader of another process holds the byte for
+    # the moment its own lock takes.
+    private def hold_pending_lock : Bool
+      return false unless set_lock(LibFileLock::F_WRLCK, PENDING_BYTE, 1)
+      @lock_level = LockLevel::Pending
+      @shared_locks.set(self, LockLevel::Pending)
+      true
     end
 
     # Moves the process's POSIX locks from *held* up to *level*.
