@@ -160,7 +160,7 @@ module Grant::CompositeAssociation
                               primary_keys : Array(String), loader : TupleLoader) : Nil
     tuples = distinct_tuples(records, foreign_keys)
     lookup = {} of String => Grant::Base
-    tuples.each_slice(Grant.settings.in_clause_limit) do |chunk|
+    tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
         lookup[identity(primary_keys.map { |column| target.read_attribute(column) })] = target
       end
@@ -182,7 +182,7 @@ module Grant::CompositeAssociation
                        primary_keys : Array(String), loader : TupleLoader, collection : Bool) : Nil
     tuples = distinct_tuples(records, primary_keys)
     grouped = {} of String => Array(Grant::Base)
-    tuples.each_slice(Grant.settings.in_clause_limit) do |chunk|
+    tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
         (grouped[identity(foreign_keys.map { |column| target.read_attribute(column) })] ||= [] of Grant::Base) << target
       end

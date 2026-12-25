@@ -60,7 +60,8 @@ module Grant::TestFixtures
   class Error < Grant::ErrorBase
   end
 
-  # The largest id `identify` returns.
+  # The modulus of the ids `identify` returns: they run from 0 to
+  # `MAX_ID - 1`, so `MAX_ID` itself is never returned.
   MAX_ID = 2_i64**30 - 1
 
   # Namespace of the v5 UUIDs derived from labels.
@@ -114,7 +115,8 @@ module Grant::TestFixtures
     @@registrations[name] = Registration.new(name, model_name, table, primary_key, uuid_key, columns, adapter)
   end
 
-  # The id `label` gets: the CRC32 of the label modulo `MAX_ID`.
+  # The id `label` gets: the CRC32 of the label modulo `MAX_ID`, from 0 (the
+  # empty label) to `MAX_ID - 1`.
   def self.identify(label : Symbol | String) : Int64
     ::Mica::Deflate::CRC32.update(0_u32, label.to_s.to_slice).to_i64 % MAX_ID
   end
@@ -176,7 +178,10 @@ module Grant::TestFixtures
       unless values.has_key?(registration.primary_key)
         values[registration.primary_key] = registration.uuid_key ? identify_uuid(label) : identify(label)
       end
-      id = values[registration.primary_key].as(Int64 | UUID)
+      id = values[registration.primary_key]
+      unless id.is_a?(Int64) || id.is_a?(UUID)
+        raise Error.new("#{path}: fixture #{label} has the id #{id.inspect}, which is not an Int64 or a UUID")
+      end
       if other = seen_ids[id]?
         raise Error.new("#{path}: fixtures #{other} and #{label} hash to the same id #{id}")
       end

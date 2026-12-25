@@ -20,6 +20,7 @@ require "../../spec_helper"
     column label : String?
     column optional : Int32?
     column ratio : Float64?
+    column fraction : Float64?
 
     validates_numericality_of :price, greater_than: 0, message: "must be positive", if: :check_price?
     validates_numericality_of :quantity, only_integer: true, greater_than: 0, odd: true, if: :check_quantity?
@@ -32,10 +33,11 @@ require "../../spec_helper"
     validates_numericality_of :label, if: :check_label?
     validates_numericality_of :ratio, only_integer: true, greater_than: 5, if: :check_ratio?
     validates_numericality_of :optional, greater_than: 0, allow_nil: true
+    validates_numericality_of :fraction, in: 0.0..1.0, if: :check_fraction?
 
     property mode : Symbol = :none
 
-    {% for name in %w[price quantity bounds ceiling score level exact other label ratio] %}
+    {% for name in %w[price quantity bounds ceiling score level exact other label ratio fraction] %}
       def check_{{name.id}}?
         mode == :{{name.id}}
       end
@@ -146,6 +148,84 @@ describe "validates_numericality_of constraints" do
       v02n_order(:level, level: 4).errors.should be_empty
       order = v02n_order(:level, level: 5)
       order.errors.details["level"].should eq([{:error => :less_than, :count => 5, :value => 5}])
+    end
+
+    describe "in: boundaries" do
+      it "accepts a typical value inside each range" do
+        v02n_order(:score, score: 5).errors.should be_empty
+        v02n_order(:level, level: 3).errors.should be_empty
+        v02n_order(:fraction, fraction: 0.5).errors.should be_empty
+      end
+
+      context "at the boundary: each range's start, its end, and one below an excluded end" do
+        it "accepts each" do
+          {1, 10}.each { |score| v02n_order(:score, score: score).errors.should be_empty }
+          {1, 4}.each { |level| v02n_order(:level, level: level).errors.should be_empty }
+          {0.0, 1.0}.each { |fraction| v02n_order(:fraction, fraction: fraction).errors.should be_empty }
+        end
+      end
+
+      context "just past the boundary: one step outside either end, and each type's extremes" do
+        it "refuses below the start with :greater_than_or_equal_to and its message" do
+          {0, Int32::MIN}.each do |score|
+            order = v02n_order(:score, score: score)
+            order.errors.details["score"].should eq([{:error => :greater_than_or_equal_to, :count => 1, :value => score}])
+            order.errors[:score].should eq(["must be greater than or equal to 1"])
+          end
+          order = v02n_order(:level, level: 0)
+          order.errors.details["level"].should eq([{:error => :greater_than_or_equal_to, :count => 1, :value => 0}])
+          order.errors[:level].should eq(["must be greater than or equal to 1"])
+          {0.0.prev_float, -Float64::MAX}.each do |fraction|
+            order = v02n_order(:fraction, fraction: fraction)
+            order.errors.details["fraction"].should eq([{:error => :greater_than_or_equal_to, :count => 0.0, :value => fraction}])
+            order.errors[:fraction].should eq(["must be greater than or equal to 0.0"])
+          end
+        end
+
+        it "refuses past the end with :less_than_or_equal_to, or :less_than for an excluded end, and its message" do
+          {11, Int32::MAX}.each do |score|
+            order = v02n_order(:score, score: score)
+            order.errors.details["score"].should eq([{:error => :less_than_or_equal_to, :count => 10, :value => score}])
+            order.errors[:score].should eq(["must be less than or equal to 10"])
+          end
+          {5, Int32::MAX}.each do |level|
+            order = v02n_order(:level, level: level)
+            order.errors.details["level"].should eq([{:error => :less_than, :count => 5, :value => level}])
+            order.errors[:level].should eq(["must be less than 5"])
+          end
+          {1.0.next_float, Float64::MAX}.each do |fraction|
+            order = v02n_order(:fraction, fraction: fraction)
+            order.errors.details["fraction"].should eq([{:error => :less_than_or_equal_to, :count => 1.0, :value => fraction}])
+            order.errors[:fraction].should eq(["must be less than or equal to 1.0"])
+          end
+        end
+      end
+
+      context "empty, missing and operation-breaking input" do
+        it "reports nil as :not_a_number" do
+          {"score", "level"}.each do |field|
+            order = field == "score" ? v02n_order(:score, score: nil) : v02n_order(:level, level: nil)
+            order.errors.details[field].should eq([{:error => :not_a_number, :value => nil}])
+            order.errors[field].should eq(["is not a number"])
+          end
+        end
+
+        it "refuses empty and non-numeric text through the conversion error, as :invalid, under a conditional validator" do
+          {"", "abc"}.each do |text|
+            order = v02n_order(:score, score: text)
+            order.valid?.should be_false
+            order.errors.details["score"].should eq([{:error => :invalid}])
+          end
+        end
+
+        it "reports NaN and both infinities as :not_a_number" do
+          {Float64::NAN, Float64::INFINITY, -Float64::INFINITY}.each do |fraction|
+            order = v02n_order(:fraction, fraction: fraction)
+            order.errors.map(&.type).should eq([:not_a_number])
+            order.errors[:fraction].should eq(["is not a number"])
+          end
+        end
+      end
     end
 
     it "reports a nil value as not_a_number and skips it with allow_nil" do

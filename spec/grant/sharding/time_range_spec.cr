@@ -140,3 +140,124 @@ describe Grant::Sharding::TimeRangeResolver do
     resolver.resolve(TimeRangeShardedEvent.new(created_at: Time.utc(2024, 9, 9))).should eq(:shard_2024_h2)
   end
 end
+
+private alias TimeRangeBounds = NamedTuple(from: Time, to: Time, shard: Symbol)
+
+# The composite-ID key of the millisecond *milliseconds* since the epoch.
+private def composite_key(milliseconds : Int64) : String
+  "#{Time.unix_ms(milliseconds).to_s("%Y_%m_%d")}_#{milliseconds.to_s.rjust(13, '0')}_ab"
+end
+
+private def not_found(value : Time | String) : Regex
+  /\A#{Regex.escape("Value #{value} not in any defined range")}\z/
+end
+
+describe "TimeRangeResolver boundaries" do
+  describe "#resolve_for_values" do
+    it "routes a time inside a range to its shard" do
+      build_resolver.resolve_for_values([Time.utc(2024, 3, 15)]).should eq(:shard_2024_h1)
+    end
+
+    context "at the boundary: from, 1 ns before to, the millisecond of from and the one before to" do
+      it "includes from and the last nanosecond before to, on the first and the last range" do
+        resolver = build_resolver
+        resolver.resolve_for_values([Time.utc(2024, 1, 1)]).should eq(:shard_2024_h1)
+        resolver.resolve_for_values([Time.utc(2025, 12, 31, 23, 59, 59, nanosecond: 999_999_999)]).should eq(:shard_current)
+      end
+
+      it "routes composite IDs of the first millisecond of the first range and the last before the last range's to" do
+        resolver = build_resolver
+        resolver.resolve_for_values([composite_key(Time.utc(2024, 1, 1).to_unix_ms)]).should eq(:shard_2024_h1)
+        resolver.resolve_for_values([composite_key(Time.utc(2026, 1, 1).to_unix_ms - 1)]).should eq(:shard_current)
+      end
+
+      it "rounds bounds inside a millisecond: an ID counts once its millisecond starts at or after from and before to" do
+        from = Time.unix_ms(1_704_067_200_000) + 500.microseconds
+        to = Time.unix_ms(1_704_067_200_010) + 500.microseconds
+        resolver = Grant::Sharding::TimeRangeResolver.new([:created_at], [{from: from, to: to, shard: :inside}])
+        resolver.resolve_for_values([composite_key(1_704_067_200_001)]).should eq(:inside)
+        resolver.resolve_for_values([composite_key(1_704_067_200_010)]).should eq(:inside)
+        expect_raises(Grant::Sharding::ShardNotFoundError) { resolver.resolve_for_values([composite_key(1_704_067_200_000)]) }
+        expect_raises(Grant::Sharding::ShardNotFoundError) { resolver.resolve_for_values([composite_key(1_704_067_200_011)]) }
+      end
+    end
+
+    context "just past the boundary: 1 ns before the first from, the last to, keys of other types" do
+      it "refuses the nanosecond before the first range and the last range's to, naming the time" do
+        resolver = build_resolver
+        {Time.utc(2023, 12, 31, 23, 59, 59, nanosecond: 999_999_999), Time.utc(2026, 1, 1)}.each do |time|
+          expect_raises(Grant::Sharding::ShardNotFoundError, not_found(time)) { resolver.resolve_for_values([time]) }
+        end
+      end
+
+      it "refuses composite IDs 1 ms before the first range and at the last range's to" do
+        resolver = build_resolver
+        {composite_key(Time.utc(2024, 1, 1).to_unix_ms - 1), composite_key(Time.utc(2026, 1, 1).to_unix_ms)}.each do |key|
+          expect_raises(Grant::Sharding::ShardNotFoundError, not_found(key)) { resolver.resolve_for_values([key]) }
+        end
+      end
+
+      it "refuses a missing key, an Int64, a date string and empty text, each with its message" do
+        resolver = build_resolver
+        expect_raises(Grant::Sharding::ShardKeyMissingError, /\AMissing shard key: created_at\z/) { resolver.resolve_for_values([nil]) }
+        expect_raises(Grant::Sharding::ShardKeyMissingError, /\AMissing shard key: created_at\z/) { resolver.resolve_for_values([] of Time) }
+        expect_raises(Grant::Sharding::ShardNotFoundError, /\ATime range sharding needs a Time or composite-ID String key, got Int64: 42\z/) do
+          resolver.resolve_for_values([42_i64])
+        end
+        {"2024-03-01", ""}.each do |key|
+          expect_raises(Grant::Sharding::ShardNotFoundError, /\ATime range sharding needs a Time or composite-ID String key, got String: #{key}\z/) do
+            resolver.resolve_for_values([key])
+          end
+        end
+      end
+    end
+  end
+
+  describe ".new" do
+    it "builds a resolver with three ranges" do
+      build_resolver.all_shards.size.should eq(3)
+    end
+
+    context "at the boundary: one range, a range 1 ns wide, and ranges that meet" do
+      it "accepts one range 1 ns wide, holding only its from" do
+        from = Time.utc(2024, 1, 1)
+        resolver = Grant::Sharding::TimeRangeResolver.new([:created_at], [{from: from, to: from + 1.nanosecond, shard: :instant}])
+        resolver.all_shards.should eq([:instant])
+        resolver.resolve_for_values([from]).should eq(:instant)
+        expect_raises(Grant::Sharding::ShardNotFoundError, not_found(from + 1.nanosecond)) do
+          resolver.resolve_for_values([from + 1.nanosecond])
+        end
+      end
+    end
+
+    context "just past the boundary: no ranges, from equal to or 1 ns after to, ranges sharing 1 ns" do
+      it "refuses an empty range list (#329)" do
+        expect_raises(ArgumentError, /\ATimeRangeResolver needs at least one range\z/) do
+          Grant::Sharding::TimeRangeResolver.new([:created_at], [] of TimeRangeBounds)
+        end
+      end
+
+      it "refuses a range whose from equals its to or follows it by 1 ns, naming both" do
+        from = Time.utc(2024, 7, 1)
+        {from, from - 1.nanosecond}.each do |to|
+          message = /\A#{Regex.escape("Time range for a must start before it ends: #{from} >= #{to}")}\z/
+          expect_raises(ArgumentError, message) do
+            Grant::Sharding::TimeRangeResolver.new([:created_at], [{from: from, to: to, shard: :a}])
+          end
+        end
+      end
+
+      it "refuses ranges that share 1 ns, naming both" do
+        first_to = Time.utc(2024, 7, 1, nanosecond: 1)
+        second_from = Time.utc(2024, 7, 1)
+        message = /\A#{Regex.escape("Overlapping ranges: #{Time.utc(2024, 1, 1)}...#{first_to} and #{second_from}...#{Time.utc(2025, 1, 1)}")}\z/
+        expect_raises(ArgumentError, message) do
+          Grant::Sharding::TimeRangeResolver.new([:created_at], [
+            {from: Time.utc(2024, 1, 1), to: first_to, shard: :a},
+            {from: second_from, to: Time.utc(2025, 1, 1), shard: :b},
+          ])
+        end
+      end
+    end
+  end
+end

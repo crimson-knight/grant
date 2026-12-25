@@ -56,6 +56,17 @@ private def seed_shared_ids
   {order_one, order_two}
 end
 
+# The SELECTs on *table* that the block runs while `in_clause_limit` is *limit*.
+private def selects_within(limit : Int32, table : String, &block : -> Nil) : Int32
+  original = Grant.settings.in_clause_limit
+  begin
+    Grant.settings.in_clause_limit = limit
+    capture_statements(&block).count { |sql| sql.starts_with?("SELECT") && sql.includes?(table) }
+  ensure
+    Grant.settings.in_clause_limit = original
+  end
+end
+
 # The SELECTs of the block, run with an IN limit of two: the key tuples of two
 # records are one batch, and a filter with three values is too long for a chunk.
 private def selects_with_in_limit_of_two(& : ->) : Array(String)
@@ -308,6 +319,63 @@ describe "composite foreign keys on associations" do
       order.items.to_a
       CkAsItem.create!(shop_id: 1_i64, order_id: 5_i64, sku: "a3")
       order.reload_items.size.should eq 3
+    end
+  end
+
+  describe Grant::CompositeAssociation do
+    describe ".preload_has" do
+      it "gives every owner its own rows, for has_many and has_one" do
+        seed_shared_ids
+        CkAsReceipt.create!(shop_id: 2_i64, order_id: 5_i64, total: 20)
+        orders = CkAsOrder.includes(:items, :receipt).order(:shop_id).to_a
+        orders.map(&.items.to_a.map(&.sku)).should eq [["a1", "a2"], ["b1"]]
+        orders.map(&.receipt.try(&.total)).should eq [nil, 20]
+      end
+
+      context "at the boundary: no owners, and exactly in_clause_limit owners" do
+        it "runs no statement for no owners and one for the others" do
+          selects_within(2, "ck_as_items") { CkAsOrder.includes(:items).to_a }.should eq 0
+          seed_shared_ids
+          selects_within(2, "ck_as_items") { CkAsOrder.includes(:items).to_a }.should eq 1
+          selects_within(2, "ck_as_receipts") { CkAsOrder.includes(:receipt).to_a }.should eq 1
+        end
+      end
+
+      context "just past the boundary: one owner more than in_clause_limit, and an in_clause_limit below 1" do
+        it "runs a second statement, and refuses the limit (#332)" do
+          seed_shared_ids
+          selects_within(1, "ck_as_items") { CkAsOrder.includes(:items).to_a }.should eq 2
+          {0, -1, Int32::MIN}.each do |limit|
+            expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { selects_within(limit, "ck_as_items") { CkAsOrder.includes(:items).to_a } }
+            expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { selects_within(limit, "ck_as_receipts") { CkAsOrder.includes(:receipt).to_a } }
+          end
+        end
+      end
+    end
+
+    describe ".preload_belongs_to" do
+      it "gives every child its own parent" do
+        seed_shared_ids
+        CkAsItem.includes(:order).order(:id).to_a.map(&.order.not_nil!.title).should eq ["o1-5", "o1-5", "o2-5"]
+      end
+
+      context "at the boundary: no children, and exactly in_clause_limit different parents" do
+        it "runs no statement for no children and one for the others" do
+          selects_within(2, "ck_as_orders") { CkAsItem.includes(:order).to_a }.should eq 0
+          seed_shared_ids
+          selects_within(2, "ck_as_orders") { CkAsItem.includes(:order).to_a }.should eq 1
+        end
+      end
+
+      context "just past the boundary: one parent more than in_clause_limit, and an in_clause_limit below 1" do
+        it "runs a second statement, and refuses the limit (#332)" do
+          seed_shared_ids
+          selects_within(1, "ck_as_orders") { CkAsItem.includes(:order).to_a }.should eq 2
+          {0, -1, Int32::MIN}.each do |limit|
+            expect_raises(ArgumentError, /\Ain_clause_limit must be positive\z/) { selects_within(limit, "ck_as_orders") { CkAsItem.includes(:order).to_a } }
+          end
+        end
+      end
     end
   end
 
