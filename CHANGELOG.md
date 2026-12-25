@@ -47,6 +47,25 @@
   `:not_a_number`.
 - #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
   file and label.
+- #299, #301, #311, #327: Connection settings that cannot work are refused when
+  they are set. `pool_size` below 1, a negative `initial_pool_size` and a
+  negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no
+  cap, a negative one never connected, and a negative `statement_limit` left the
+  statement cache without a bound. A negative `max_pool_size` or
+  `initial_pool_size` in a connection URL now falls back to Grant's default.
+  Replica weights may add up to more than `Int32::MAX`.
+  - **What can change for your app:** these settings stop it at startup now, with
+    a message that names the setting: `pool_size: 0`, also for an in-memory
+    database, where it had no effect; `max_pool_size: 0` in the `pool:` of
+    `establish_connections`; `initial_pool_size: -1`, which opened no connection
+    up front; and a negative `statement_limit`. In a database file, `pool: 0` or
+    a negative `pool:` raises `Grant::DatabaseConfigurationError` with the name
+    of the entry. Give a real pool size, `initial_pool_size: 0` to open none up
+    front, or `statement_limit: 0` to turn the cache off.
+  - `initial_pool_size=-1` in a URL opened no connection up front; now it opens
+    Grant's default of 2. Write `initial_pool_size=0` to open none.
+- #310: A refused list of encryption keys leaves the keys in use as they were.
+  Before, the older keys were already replaced.
 
 ## 0.32.5 (2026-12-25)
 

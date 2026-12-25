@@ -154,11 +154,12 @@ module Grant
     end
 
     def pick(entries : Array(ReplicaEntry)) : ReplicaEntry?
-      total_weight = 0
+      # Int64, so weights up to Int32::MAX each can be added without overflow.
+      total_weight = 0_i64
       entries.each { |entry| total_weight += entry.weight if entry.healthy? }
       return if total_weight == 0
 
-      slot = ((@cursor.add(1) &+ 1) % total_weight).to_i32
+      slot = (@cursor.add(1) &+ 1) % total_weight
       entries.each do |entry|
         next unless entry.healthy?
         return entry if slot < entry.weight

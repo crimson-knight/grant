@@ -23,6 +23,18 @@ def c03_env(values : Hash(String, String)) : Proc(String, String?)
   ->(key : String) { values[key]? }
 end
 
+# Two databases: `c03cfg_first`, then `c03cfg_pool` with *line* in its entry.
+private def c03_pool_configurations(line : String) : Grant::DatabaseConfigurations
+  Grant::DatabaseConfigurations.parse(<<-YAML, "test", c03_env({} of String => String))
+    test:
+      c03cfg_first:
+        url: "sqlite3::memory:"
+      c03cfg_pool:
+        url: "sqlite3:./c03cfg_pool.db"
+        #{line}
+    YAML
+end
+
 describe Grant::DatabaseConfigurations do
   it "lists every configuration of an environment with typed values" do
     configs = Grant::DatabaseConfigurations.parse(C03_CONFIG_YAML, "production", c03_env({} of String => String))
@@ -135,7 +147,7 @@ describe Grant::DatabaseConfigurations do
     config.redacted_url.should_not contain "hunter2"
   end
 
-  describe "establishing connections" do
+  describe "#establish_connections" do
     it "registers primaries as writing and replicas as reading, and exposes the model's db_config" do
       yaml = <<-YAML
         test:
@@ -159,6 +171,54 @@ describe Grant::DatabaseConfigurations do
         Grant.configurations = previous
         Grant::ConnectionRegistry.remove_connection("c03cfg_db", :writing)
         Grant::ConnectionRegistry.remove_connection("c03cfg_db", :reading)
+      end
+    end
+
+    context "at the boundary: a pool of 1 and Int32::MAX, and none given" do
+      it "registers each connection with the size of the file, else 25" do
+        {"pool: 1" => 1, "pool: 2147483647" => Int32::MAX, "database_tasks: true" => 25}.each do |line, size|
+          begin
+            c03_pool_configurations(line).establish_connections.size.should eq 2
+            adapter = Grant::ConnectionRegistry.get_adapter("c03cfg_pool", :writing)
+            URI.parse(adapter.url).query_params["max_pool_size"].should eq size.to_s
+          ensure
+            Grant::ConnectionRegistry.remove_connection("c03cfg_first", :writing)
+            Grant::ConnectionRegistry.remove_connection("c03cfg_pool", :writing)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: a pool of 0, -1 and Int32::MIN" do
+      it "names the entry and registers none of the file's connections" do
+        {0, -1, Int32::MIN}.each do |size|
+          configs = c03_pool_configurations("pool: #{size}")
+          expect_raises(Grant::DatabaseConfigurationError, /\ADatabase "c03cfg_pool" in "test": pool must be at least 1 \(got #{size}\)\z/) do
+            configs.establish_connections
+          end
+          Grant::ConnectionRegistry.connection_exists?("c03cfg_first", :writing).should be_false
+          Grant::ConnectionRegistry.connection_exists?("c03cfg_pool", :writing).should be_false
+        end
+      end
+
+      it "leaves an entry of another environment alone" do
+        yaml = "test:\n  c03cfg_first:\n    url: \"sqlite3::memory:\"\nproduction:\n  primary:\n    url: \"sqlite3::memory:\"\n    pool: 0\n"
+        begin
+          Grant::DatabaseConfigurations.parse(yaml, "test", c03_env({} of String => String)).establish_connections.map(&.name).should eq ["c03cfg_first"]
+        ensure
+          Grant::ConnectionRegistry.remove_connection("c03cfg_first", :writing)
+        end
+      end
+    end
+
+    context "outside Int32: a pool of 2147483648 and -2147483649" do
+      it "refuses the file while reading it" do
+        {"2147483648", "-2147483649"}.each do |size|
+          expect_raises(Grant::DatabaseConfigurationError, /\AInvalid database configuration: Can't read Int32 at line \d+, column \d+/) do
+            c03_pool_configurations("pool: #{size}")
+          end
+          Grant::ConnectionRegistry.connection_exists?("c03cfg_first", :writing).should be_false
+        end
       end
     end
   end
