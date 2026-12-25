@@ -168,6 +168,23 @@ describe "Scatter-gather pages for count, pluck and exists?" do
     it "skips NULL values after the page is cut, as a single database does" do
       S02PageMergeThing.order(id: :asc).limit(3).offset(2).pluck(:label).should eq ["row 3", "row 5"].map(&.as(Grant::Columns::Type))
     end
+
+    context "at the boundary: a limit of 0 and Int64::MAX, an offset of the last row and one past it" do
+      it "cuts the page of one table" do
+        rows = S02PageMergeThing.order(id: :asc)
+        rows.limit(0).pluck(:id).should be_empty
+        rows.limit(Int64::MAX).pluck(:id).size.should eq(10)
+        rows.offset(9).pluck(:id).should eq [10_i64.as(Grant::Columns::Type)]
+        rows.offset(10).pluck(:id).should be_empty
+      end
+    end
+
+    context "just past the boundary: a limit and an offset of -1" do
+      it "raises" do
+        expect_raises(ArgumentError, "limit must be") { S02PageMergeThing.order(id: :asc).limit(-1).pluck(:id) }
+        expect_raises(ArgumentError, "offset must be") { S02PageMergeThing.order(id: :asc).offset(-1).pluck(:id) }
+      end
+    end
   end
 
   describe "#pluck_rows" do

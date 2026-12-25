@@ -1,6 +1,50 @@
 require "../../spec_helper"
 
+# The key of the one value that *sql* selects, read once through a prepared
+# statement and once through a plain one. MySQL has a result set for each.
+private def order_keys(sql : String) : Array(Grant::Columns::Type)
+  keys = [] of Grant::Columns::Type
+  Parent.adapter.open do |db|
+    db.query(sql) { |result| result.each { keys << Grant::Query::OrderKey.read(result) } }
+    db.unprepared.query(sql) { |result| result.each { keys << Grant::Query::OrderKey.read(result) } }
+  end
+  keys
+end
+
 describe Grant::Query::OrderKey do
+  describe ".read" do
+    it "reads a number, a text and NULL as they are" do
+      order_keys("SELECT 7").should eq([7, 7])
+      order_keys("SELECT 'seven'").should eq(["seven", "seven"])
+      order_keys("SELECT NULL").should eq([nil, nil])
+    end
+
+    context "at the boundary: the largest and the smallest decimal of 38 digits" do
+      it "keeps every digit" do
+        # SQLite stores no decimal of its own.
+        unless Parent.adapter.sqlite?
+          {"9" * 38, "-" + "9" * 38, "90071992547409931.02"}.each do |text|
+            scale = text.includes?('.') ? 2 : 0
+            order_keys("SELECT CAST('#{text}' AS DECIMAL(38,#{scale}))").should eq([Grant::Query::OrderKey.decimal(text)] * 2)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: a value that no column type of Grant holds" do
+      it "refuses a duration, and reads the bytes of SQLite" do
+        if Parent.adapter.sqlite?
+          order_keys("SELECT x'01'").should eq([Bytes[1], Bytes[1]])
+        else
+          sql = Parent.adapter.postgres? ? "SELECT INTERVAL '1 hour'" : "SELECT CAST('01:00:00' AS TIME)"
+          expect_raises(Grant::Query::OrderKey::UnsupportedValueError, "order by a number, text, time, boolean or UUID column") do
+            order_keys(sql)
+          end
+        end
+      end
+    end
+  end
+
   describe ".decimal" do
     it "keeps every digit and compares as a number" do
       Grant::Query::OrderKey.decimal("9").should be < Grant::Query::OrderKey.decimal("10.00")
