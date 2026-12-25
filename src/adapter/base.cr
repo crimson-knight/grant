@@ -426,27 +426,50 @@ abstract class Grant::Adapter::Base
   def open_pool_connection(sql : String? = nil, binds = nil, &)
     lost_retries = Grant::Adapter::PoolSupport.idempotent_read?(sql) ? Math.min(@retry_attempts, 1) : 0
     attempt = 0
-    loop do
-      return checked_out(sql, binds) { |conn| yield conn }
-    rescue ex : ::DB::ConnectionLost
-      raise ex if lost_retries == 0
-      lost_retries -= 1
-      sleep Grant::Adapter::PoolSupport.backoff(@retry_delay, attempt)
-      attempt += 1
+    translating_errors(sql, binds) do
+      loop do
+        return checked_out(sql, binds) { |conn| yield conn }
+      rescue ex : ::DB::ConnectionLost
+        raise ex if lost_retries == 0
+        lost_retries -= 1
+        sleep Grant::Adapter::PoolSupport.backoff(@retry_delay, attempt)
+        attempt += 1
+      end
     end
+  end
+
+  # Checks out a connection of its own for a transaction. Nothing is retried once
+  # the block has started, and there is no `return` around the block (see
+  # `Grant::Transaction.run`).
+  #
+  # :nodoc:
+  def open_transaction_connection(& : DB::Connection -> T) : T forall T
+    translating_errors(nil, nil) do
+      checked_out { |connection| yield connection }
+    end
+  end
+
+  private def translating_errors(sql : String?, binds, &)
+    yield
   rescue ex : ::Exception
     raise translate_exception(ex, sql, binds)
   end
 
+  # Gives the connection back once. After `return` or `break` out of the block,
+  # an error raised further out (by an `ensure` or an `after_commit` callback)
+  # passes here again, when another fiber may already use the connection.
   private def checked_out(sql : String? = nil, binds = nil, &)
     connection = checkout_connection
+    returned = false
     @active_checkouts.add(1)
     @last_used_ticks.set(Grant::Adapter::PoolSupport.ticks)
     begin
       yield connection
-    rescue IO::Error
+    rescue ex : IO::Error
+      raise ex if returned
       raise ::DB::ConnectionLost.new(connection)
     rescue ex : ::Exception
+      raise ex if returned
       if ex.message.try(&.includes?("client was disconnected"))
         raise ::DB::ConnectionLost.new(connection)
       elsif sql.nil?
@@ -456,10 +479,13 @@ abstract class Grant::Adapter::Base
         raise ex
       end
     ensure
-      @active_checkouts.sub(1)
-      connection.close if aged?(connection)
-      connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
-      connection.release
+      unless returned
+        returned = true
+        @active_checkouts.sub(1)
+        connection.close if aged?(connection)
+        connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
+        connection.release
+      end
     end
   end
 
@@ -574,6 +600,10 @@ abstract class Grant::Adapter::Base
   # superuser or a granted privilege). SQLite defers them to the commit, so rows
   # may be inserted in any order as long as the set is consistent when the
   # transaction ends. MySQL switches `FOREIGN_KEY_CHECKS` off for the session.
+  #
+  # Leave the block early with `next`. After `return` or `break` the checks stay
+  # off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for
+  # that connection.
   #
   # ```
   # adapter.disable_referential_integrity do

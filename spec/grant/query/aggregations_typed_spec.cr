@@ -1,4 +1,5 @@
 require "../../spec_helper"
+require "../../support/relation_sql_capture"
 require "../../support/statement_recorder"
 
 {% begin %}
@@ -12,6 +13,8 @@ require "../../support/statement_recorder"
     column cents : Int64
     column ratio : Float64
     column note : String?
+    column tip : Int64?
+    column price : Grant::Decimal128?, precision: 12, scale: 2
   end
 {% end %}
 
@@ -442,6 +445,61 @@ describe "typed aggregations" do
       chunked.avg(:cents).should eq(50.0 / 3)
       chunked.min(:cents).should eq(10_i64)
       chunked.max(:cents).should eq(30_i64)
+    end
+  end
+
+  describe "over a list of texts that stays in one statement" do
+    before_each do
+      AtLedger.clear
+      AtLedger.create!(kind: "a", cents: 10_i64, ratio: 0.5, note: "x", tip: 5_i64, price: Grant::Decimal128.parse("0.10"))
+      AtLedger.create!(kind: "a", cents: 10_i64, ratio: 1.25, note: "y")
+      AtLedger.create!(kind: "b", cents: 30_i64, ratio: 2.0, tip: 7_i64, price: Grant::Decimal128.parse("0.20"))
+      AtLedger.create!(kind: "c", cents: 0_i64, ratio: 0.0)
+      AtLedger.create!(kind: "outside", cents: 900_i64, ratio: 9.0, note: "zz", tip: 900_i64, price: Grant::Decimal128.parse("900"))
+    end
+
+    it "gives each aggregate the value of the short list, and leaves NULL out of it" do
+      short = AtLedger.where(kind: ["a", "b", "none"])
+      [short, short.in_chunks(of: 1_u32)].each do |query|
+        query.count(:cents).should eq(3_i64)
+        query.count(:note).should eq(2_i64)
+        query.min(:cents).should eq(10_i64)
+        query.max(:cents).should eq(30_i64)
+        query.min(:note).should eq("x")
+        query.max(:note).should eq("y")
+        query.min(:tip).should eq(5_i64)
+        query.max(:tip).should eq(7_i64)
+        query.sum(:tip).should eq(12_i64)
+        query.avg(:tip).should eq(6.0)
+        query.sum(:ratio).should eq(3.75)
+        query.sum(:cents, as: BigDecimal).should eq(BigDecimal.new(50))
+        query.sum(:price).should eq(Grant::Decimal128.parse("0.30"))
+        query.sum(:price, as: Grant::Decimal128).should eq(Grant::Decimal128.parse("0.30"))
+      end
+    end
+
+    it "gives nil, or zero for a sum, when only NULL is left" do
+      short = AtLedger.where(kind: ["c", "none"])
+      [short, short.in_chunks(of: 1_u32)].each do |query|
+        query.count(:tip).should eq(0_i64)
+        query.min(:tip).should be_nil
+        query.max(:note).should be_nil
+        query.avg(:tip).should be_nil
+        query.sum(:tip).should eq(0_i64)
+        query.sum(:price).should eq(Grant::Decimal128.parse("0.00"))
+      end
+    end
+
+    it "reads each of them in one statement, on PostgreSQL from one array" do
+      query = AtLedger.where(kind: ["a", "b", "none"]).in_chunks(of: 1_u32)
+      statements = capture_sql do
+        query.count(:note)
+        query.min(:cents)
+        query.max(:note)
+        query.sum(:price)
+      end
+      statements.size.should eq(4)
+      statements.count(&.includes?("= ANY($1)")).should eq(CURRENT_ADAPTER == "pg" ? 4 : 0)
     end
   end
 

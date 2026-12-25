@@ -20,6 +20,16 @@ require "../../support/relation_sql_capture"
     column id : Int64, primary: true
     column rank : Int64?
   end
+
+  class FindEachTag < Grant::Base
+    connection {{ adapter_literal }}
+    table find_each_tags
+
+    column id : Int64, primary: true
+    column name : String
+
+    belongs_to :item, class_name: FindEachItem, foreign_key: item_id : Int64?
+  end
 {% end %}
 
 private def seed_items(count : Int32 = 10) : Array(FindEachItem)
@@ -306,6 +316,39 @@ describe "find_each and find_in_batches" do
       end
     end
 
+    context "a name with the model's own table" do
+      it "batches by it, alone and on a joined relation, on every batch method (#331)" do
+        items = seed_items(3)
+        cursor = [:"find_each_items.id"]
+        ids = items.map(&.id!)
+        FindEachItem.all.find_each(batch_size: 2, cursor: cursor).map(&.id!).to_a.should eq(ids)
+        batches = [] of Array(Int64)
+        FindEachItem.all.find_in_batches(batch_size: 2, cursor: cursor) { |batch| batches << batch.map(&.id!) }
+        batches.should eq([ids[0..1], ids[2..]])
+        FindEachItem.all.in_batches(of: 2, cursor: cursor).map(&.count).to_a.should eq([2, 1])
+
+        FindEachTag.migrator.drop_and_create
+        tags = items.map { |item| FindEachTag.create!(name: "tag", item: item) }
+        FindEachTag.joins(:item).find_each(batch_size: 2, cursor: [:"find_each_tags.id"]).map(&.id!).to_a.should eq(tags.map(&.id!))
+      end
+
+      it "refuses an unknown column of it, another table, and a joined table's column, before any SQL runs" do
+        seed_items(1)
+        {
+          [:"find_each_items.nope"]  => /\AUnknown query field "nope" for FindEachItem\z/,
+          [:"other_table.id"]        => /\AUnknown query table "other_table" for FindEachItem\z/,
+          [:"find_each_items.id.id"] => /\AInvalid query field "find_each_items\.id\.id"\z/,
+        }.each do |cursor, message|
+          capture_sql do
+            expect_raises(ArgumentError, message) { FindEachItem.all.find_each(cursor: cursor) { |_item| } }
+          end.should be_empty
+        end
+        expect_raises(ArgumentError, /\Acursor must name columns of FindEachTag, got "find_each_items\.label"\z/) do
+          FindEachTag.joins(:item).find_each(cursor: [:"find_each_items.label"]) { |_tag| }
+        end
+      end
+    end
+
     context "just past the boundary: an empty list, a NULL in a cursor column, and names that are not columns" do
       it "refuses an empty list" do
         seed_items(1)
@@ -394,6 +437,29 @@ describe "find_each and find_in_batches" do
           FindEachItem.find_in_batches(offset: offset).to_a.flatten.map(&.id!).should eq(ids)
         end
       end
+    end
+  end
+
+  describe "a none relation with a raw ORDER BY" do
+    it "refuses it in every method that loads batches, as a relation with rows does (#326)" do
+      seed_items(2)
+      message = /\ACannot batch FindEachItem by the raw ORDER BY term "lower\(label\)"; pass cursor: with column names\z/
+      {FindEachItem.none, FindEachItem.all}.each do |base|
+        relation = base.order("lower(label)")
+        capture_sql do
+          expect_raises(ArgumentError, message) { relation.find_each { |_item| } }
+          expect_raises(ArgumentError, message) { relation.find_in_batches { |_batch| } }
+          expect_raises(ArgumentError, message) { relation.in_batches { |_batch| } }
+          expect_raises(ArgumentError, message) { relation.destroy_all }
+        end.should be_empty
+      end
+      FindEachItem.count.should eq(2)
+    end
+
+    it "destroys nothing without one" do
+      seed_items(2)
+      FindEachItem.none.order(id: :desc).destroy_all.should eq(0)
+      FindEachItem.count.should eq(2)
     end
   end
 

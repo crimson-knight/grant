@@ -5,6 +5,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../support/crystal_compiler"
+require "../../support/sqlite_engine/file_check"
 
 # Lock waits between processes, the same on Grant's engine as on C SQLite:
 # opening a WAL database a killed writer left, and writers that take turns.
@@ -63,7 +64,7 @@ module LockWaitProcesses
     begin
       code, creator = engine_named(:libsqlite3).open(path)
       raise "open failed (#{code})" unless code == Engine::OK_CODE
-      code = creator.exec("PRAGMA journal_mode=#{journal_mode}; CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT, filler BLOB)")
+      code = creator.exec("PRAGMA journal_mode=#{journal_mode}; CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT, filler BLOB); CREATE INDEX entries_label ON entries(label)")
       raise "setup failed (#{code}): #{creator.error_message}" unless code == Engine::OK_CODE
       creator.close
       yield path
@@ -72,16 +73,22 @@ module LockWaitProcesses
     end
   end
 
-  def self.row_count(path : String) : Int64
+  # The labels of the rows there are, once the file has passed
+  # `SQLiteFileCheck.expect_sound` with them. What each program saved is the
+  # count the caller compares.
+  def self.row_count(path : String) : Int32
     code, database = engine_named(:libsqlite3).open(path)
     raise "open failed (#{code})" unless code == Engine::OK_CODE
-    code, statement = database.prepare("SELECT count(*) FROM entries")
-    raise "count failed (#{code}): #{database.error_message}" unless code == Engine::OK_CODE
-    statement.step
-    count = statement.column_int64(0)
+    code, statement = database.prepare("SELECT label FROM entries NOT INDEXED")
+    raise "reading failed (#{code}): #{database.error_message}" unless code == Engine::OK_CODE
+    list_of_labels = [] of String
+    while statement.step == Engine::ROW_CODE
+      list_of_labels << statement.column_text(0)
+    end
     statement.finalize_statement
     database.close
-    count
+    SQLiteFileCheck.expect_sound(path, list_of_labels, "entries", "label")
+    list_of_labels.size
   end
 end
 
@@ -94,14 +101,18 @@ describe "Grant::SQLiteEngine lock waits between processes" do
       4.times do |round|
         LockWaitProcesses.with_database("WAL") do |path|
           writer = LockWaitProcesses.start_helper("writer_to_kill", :grant, path)
+          writer.output.gets.should eq("saved")
           sleep 400.milliseconds
           # SIGKILL on POSIX systems, TerminateProcess on Windows.
           writer.terminate(graceful: false)
+          saved_count = 1 + writer.output.gets_to_end.scan("saved\n").size
           writer.wait
           list_of_readers = Array.new(4) { LockWaitProcesses.start_helper("reader", engine, path) }
           LockWaitProcesses.answers_of(list_of_readers).each do |answer|
             {engine, round, answer.starts_with?("rows ") ? "rows" : answer}.should eq({engine, round, "rows"})
           end
+          # Every row it reported, and at most the one it had no time to.
+          (0..1).should contain(LockWaitProcesses.row_count(path) - saved_count)
         end
       end
     end

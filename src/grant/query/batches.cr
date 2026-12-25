@@ -114,7 +114,8 @@ module Grant::Query::Batches(Model)
   # or, for an unordered relation, the model's implicit order columns. Pass
   # *cursor* to page by other columns (they must together identify a row);
   # the relation's ORDER BY is then ignored, and `error_on_ignore: true` raises
-  # `Grant::BatchOptionIgnoredError` instead of ignoring it. *start* and
+  # `Grant::BatchOptionIgnoredError` instead of ignoring it. A name may carry
+  # the model's own table (`:"users.id"`). *start* and
   # *finish* are inclusive bounds on the primary key (or the first cursor
   # column when the primary key is not part of the cursor). *order* is the
   # direction of *cursor* and of an unordered relation. The relation's LIMIT
@@ -333,9 +334,13 @@ module Grant::Query::Batches(Model)
       end
       requested.each do |column|
         name = column.to_s
-        # Checked here, before any SQL is sent, as where and order check theirs (#331).
-        raise ArgumentError.new("Invalid query field #{name.inspect}") unless Grant::TextMatching.simple_identifier?(name)
-        raise ArgumentError.new("Unknown query field #{name.inspect} for #{Model.name}") unless Model.fields.includes?(name)
+        # Checked here, before any SQL is sent, by the rule of where and order (#331).
+        structured_field_sql(name)
+        # The cursor's values are read from the model's records, so a joined
+        # table's column cannot be one.
+        if name.includes?('.') && !name.starts_with?("#{Model.table_name}.")
+          raise ArgumentError.new("cursor must name columns of #{Model.name}, got #{name.inspect}")
+        end
         fields << name
         ascending << !descending
       end

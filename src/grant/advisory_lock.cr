@@ -56,13 +56,19 @@ module Grant
       raise AdvisoryLockUnsupported.new("The #{adapter.adapter_name} adapter has no advisory locks") unless adapter.supports_advisory_locks? || adapter.sqlite?
       adapter.with_connection do |connection|
         acquire(adapter, connection, key, timeout)
+        released = false
         begin
           yield
         ensure
-          begin
-            adapter.release_advisory_lock(connection, key)
-          rescue ex : DB::Error
-            Log.warn(exception: ex) { "Could not release advisory lock #{key.inspect}; the server drops it with the session" }
+          # Once only: an error raised after `return` or `break` passes here
+          # again, when the lock and the connection may be someone else's.
+          unless released
+            released = true
+            begin
+              adapter.release_advisory_lock(connection, key)
+            rescue ex : DB::Error
+              Log.warn(exception: ex) { "Could not release advisory lock #{key.inspect}; the server drops it with the session" }
+            end
           end
         end
       end

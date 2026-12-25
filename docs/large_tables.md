@@ -210,36 +210,55 @@ plan with it. If the plans are identical, the hint isn't helping — remove it.
 
 `where(col: array)` with a huge array (e.g. one million ids) would emit a single
 `IN (?, ?, ... ×1M)` and blow the driver's bind-parameter cap
-(SQLite's `SQLITE_MAX_VARIABLE_NUMBER`, etc.). Grant transparently splits it.
+(SQLite's `SQLITE_MAX_VARIABLE_NUMBER`, etc.). Grant transparently splits it, or
+on PostgreSQL sends it as one array.
 
 When an IN list exceeds `Grant.settings.in_clause_limit` (default **1000**),
-Grant removes repeated input values and partitions the remaining values into
-predicates of at most that size. A per-query override takes precedence.
+Grant removes repeated input values, and what the query asks for decides how the
+remaining values are sent. A per-query override of the limit takes precedence.
 
-- **Independent reads** run one statement per partition. A numeric order and
+- **Independent reads** partition the values into predicates of at most that size
+  and run one statement per partition. A numeric order and
   a page of `offset(10).limit(5)` require up to 15 rows from each partition.
   Grant sorts the candidates, skips ten once and returns up to five. A
   projected record still contains only the requested fields. The same page
   applies to `ids`, `pluck`, `pluck_as` and `count`. Unordered reads can stop
   as soon as the page fills. Supply an explicit unique final ordering column
   for deterministic pages.
-- **Database-wide operations** combine the partition predicates with
-  parenthesized `OR` in one statement. This keeps adapter value conversion, text collation, grouped
-  projections, computed expressions, overlapping conditions and `DISTINCT`
-  under the database's own rules. The total binds in that statement,
-  including surrounding conditions, must fit the adapter's
-  `bulk_bind_limit`. A larger total raises `ArgumentError` before execution.
+- **Database-wide operations** run one statement over the whole list. This
+  keeps adapter value conversion, text collation, grouped projections, computed
+  expressions, overlapping conditions and `DISTINCT` under the database's own
+  rules. The callers are: reads, `count`, `sum`, `avg`, `min`, `max`, `ids` and
+  `pluck` over a text, UUID, timestamp or other non-integer key list (or a query
+  with `OR` branches); a read or `pluck` ordered by a column that is not a
+  number, such as `created_at`, integer keys included; any grouped, `HAVING` or
+  `DISTINCT` read, integer keys included; association preloads over such keys;
+  and `update_all(name: value)` over such keys. The statement has the list in one
+  of two forms:
+  - **One array**, `"id" = ANY($1)`: on PostgreSQL, a list of integers, texts or
+    UUIDs for a column that holds one such value, as its model declares it. That
+    is an integer, `String`, `UUID` or enum column, an encrypted attribute of the
+    model you query, or a `Grant::Decimal128` or `Grant::Money` column, whose list
+    Grant has written as exact text. The array is one bind, so the list can have
+    any length.
+  - **One bind for each value**, in the same partitions, combined with
+    parenthesized `OR`: every list on SQLite and MySQL. On PostgreSQL, a list of
+    times, floats, booleans or `BigDecimal`s; a list of decimals for a column you
+    name with its table (`"items.price"`); and any list for an array column, for an
+    encrypted attribute of a joined table, for a column with a converter of your
+    own, or for a joined table that Grant knows no model of.
+
+  The total binds in that statement, including surrounding conditions and the
+  `SET` values of an `update_all`, must fit the adapter's `bulk_bind_limit`
+  (32,767 on PostgreSQL). A larger total raises `ArgumentError` before execution.
   For larger inputs, load the keys into a table and join it.
-  The callers that combine are: reads, `count`, `sum`, `avg`, `ids` and
-  `pluck` over a text, UUID, timestamp or other non-integer key list (or a
-  query with `OR` branches); any grouped, `HAVING` or `DISTINCT` read,
-  integer keys included; association preloads over such keys; and
-  `update_all` over such keys, whose `SET` values count toward the limit.
-- **Writes** (`update_all` and `delete_all`) use a single transaction and
-  return the sum of the affected rows. `delete_all` always runs one `DELETE`
-  per partition, whatever the key type, so it has no bind ceiling: together
-  the partitions match exactly the rows the whole list matches, and a row
-  two partitions match is deleted and counted once.
+- **Writes** (`update_all(name: value)` and `delete_all`) use a single
+  transaction and return the sum of the affected rows. `delete_all` always runs
+  one `DELETE` per partition, whatever the key type, so it has no bind ceiling:
+  together the partitions match exactly the rows the whole list matches, and a
+  row two partitions match is deleted and counted once. An `update_all` with a
+  SQL fragment, such as `update_all("score = score + 1")`, sends the list as it
+  is: one statement with one bind for each value.
 
 Override the chunk size per query, or globally:
 
@@ -248,8 +267,13 @@ Todo.where(id: huge_id_array).in_chunks(of: 500).to_a
 Grant.settings.in_clause_limit = 2000
 ```
 
-Chunking logs at **debug** (`grant.query`) when it engages, including the column,
-total value count, and chunk size.
+Grant logs at **debug** (`grant.query`) which way an oversized list goes, with its
+column and its number of values:
+
+```
+IN-list chunking engaged for Todo.id: 10000 values in chunks of 500
+IN list taken as one array for Todo.id: 10000 values in one bind
+```
 
 ### Caveats
 
@@ -261,8 +285,12 @@ total value count, and chunk size.
 - Use column orders for independent reads. Grant rejects raw ORDER expressions
   it cannot merge. Numeric keys retain their native precision. NULL placement
   follows the adapter default unless the query specifies `nulls:`.
-- Only the first oversized positive IN list is partitioned. Other conditions
-  remain in place. `NOT IN` uses a single predicate.
+- Only the first oversized positive IN list is partitioned or sent as one array.
+  Other conditions remain in place, with one bind for each value. `NOT IN` uses a
+  single predicate.
+- A sharded model runs `count`, `sum`, `avg`, `min` and `max` this way on each
+  shard, and `ids`, `pluck_as` and `update_all(name: value)` on the active one.
+  Its reads and `pluck` send a list as it is, with one bind for each value.
 
 ### What to expect / EXPLAIN / index
 

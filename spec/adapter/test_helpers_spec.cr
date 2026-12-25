@@ -1,5 +1,6 @@
 require "../spec_helper"
 require "../../src/grant/spec_support/*"
+require "../grant/transaction/early_exit_note"
 
 private def adapter : Grant::Adapter::Base
   Parent.adapter
@@ -26,6 +27,13 @@ end
 private def insert_author(name : String) : Int64
   run "INSERT INTO o01_authors (name) VALUES ('#{name}')"
   adapter.open(&.scalar("SELECT MAX(id) FROM o01_authors")).to_s.to_i64
+end
+
+private def integrity_off_with_return : Symbol?
+  EarlyExitNote.adapter.disable_referential_integrity do
+    EarlyExitNote.add("unchecked")
+    return :left
+  end
 end
 
 describe "Adapter test helpers" do
@@ -149,6 +157,17 @@ describe "Adapter test helpers" do
       end
 
       count("o01_books").should eq(0)
+    end
+
+    # Known limit: on MySQL an early exit skips the statement that turns the
+    # checks back on, so they stay off for that connection. PostgreSQL and SQLite
+    # tie the setting to the transaction. That repair is a separate change.
+    it "stores the work of a block left with return" do
+      EarlyExitDatabase.prepare do
+        integrity_off_with_return.should eq(:left)
+        EarlyExitDatabase.stored.should eq(["unchecked"])
+        EarlyExitDatabase.should_be_settled
+      end
     end
   end
 end

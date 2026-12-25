@@ -117,21 +117,39 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("too many attached databases - max #{MAX_ATTACHED}")
       end
       raise SQLError.new("database #{name} is already in use") if schema?(name)
-      database = if file.empty? || file == ":memory:"
-                   Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
-                 else
-                   begin
-                     Database.new(Pager.open_read_write(FileSystem.native, file), File.realpath(file))
-                   rescue Error | File::Error
-                     raise SQLError.new("unable to open database: #{file}")
-                   end
-                 end
-      DurabilityPragmas.share_with(self, database.pager)
-      # attachFunc gives the new database main's secure_delete mode.
-      database.pager.secure_delete = @database.pager.secure_delete
-      join_one_write(database) if @database.pager.in_write_transaction?
+      database = open_to_attach(file)
+      begin
+        DurabilityPragmas.share_with(self, database.pager)
+        # attachFunc gives the new database main's secure_delete mode.
+        database.pager.secure_delete = @database.pager.secure_delete
+        join_one_write(database) if @database.pager.in_write_transaction?
+      rescue error
+        begin
+          database.close # It is in no list yet, so nobody else can.
+        ensure
+          raise error
+        end
+      end
       @list_of_attached << {name, database}
       reset_schema
+    end
+
+    # The database at *file* for `#attach`. Nothing stays open when it raises.
+    private def open_to_attach(file : String) : Database
+      if file.empty? || file == ":memory:"
+        return Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
+      end
+      begin
+        pager = Pager.open_read_write(FileSystem.native, file)
+        begin
+          Database.new(pager, File.realpath(file))
+        rescue error
+          pager.close
+          raise error
+        end
+      rescue Error | IO::Error
+        raise SQLError.new("unable to open database: #{file}")
+      end
     end
 
     # DETACH: closes the database attached as *name* (detachFunc).
@@ -147,8 +165,22 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction?
       @list_of_attached.delete_at(position)
       forget_secondary_marks(database)
-      database.close
-      reset_schema
+      begin
+        database.close
+      ensure
+        reset_schema
+      end
+    end
+
+    # Closes every attached database with the connection (sqlite3_close), the
+    # rest also when one of them raises.
+    def close_attached : Nil
+      return unless attached = @list_of_attached.pop?
+      begin
+        attached[1].close
+      ensure
+        close_attached
+      end
     end
 
     # PRAGMA database_list: main, temp once it exists, then each attached

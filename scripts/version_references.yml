@@ -43,9 +43,12 @@ history_words: [since, before, until, added in, changed in, fixed in, new in]
 # if they differ. They move to a `pins` key once Mica's script has one
 # (amberframework/mica#82).
 allowed_text:
-  - {path: docs/quick_start.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
-  - {path: docs/readme.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
-  - {path: docs/monorepo_cross_device.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
-  - {path: docs/getting-started/installation.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
-  - {path: docs/getting-started/quick-start.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
-  - {path: docs/advanced/data-management/migrations.md, text: "commit: db6cea351c9b2a7df5821911f035f8bbea3f7ffa # v0.32.2"}
+  - {path: docs/quick_start.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
+  - {path: docs/readme.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
+  - {path: docs/monorepo_cross_device.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
+  - {path: docs/getting-started/installation.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
+  - {path: docs/getting-started/quick-start.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
+  - {path: docs/advanced/data-management/migrations.md, text: "commit: 1fddc9ec90276841046c1018e082a76b46e933fc # v0.32.4"}
+  # The versions with the fault of #571 and the release that repaired it, whatever the current release is.
+  - {path: README.md, text: "Grant's own SQLite engine (0.27.0 to 0.32.2)"}
+  - {path: README.md, text: "[Grant 0.32.4](https://github.com/crimson-knight/grant/releases/tag/v0.32.4) repairs this: stop every program that uses the file, move them all to 0.32.4, and only then start them again."}
