@@ -23,7 +23,16 @@ abstract class Grant::Adapter::Base
   # adapter built by hand keeps these defaults.
   property retry_attempts : Int32 = 1
   property retry_delay : Time::Span = 0.2.seconds
-  property statement_limit : Int32 = 1000
+  getter statement_limit : Int32 = 1000
+
+  # Sets the most prepared statements cached per connection, read when the pool
+  # opens; 0 turns the cache off. A negative limit would leave the cache
+  # unbounded, so it raises `ArgumentError` and keeps the limit set before.
+  def statement_limit=(statement_limit : Int32) : Int32
+    raise ArgumentError.new("statement_limit must not be negative (got #{statement_limit})") if statement_limit < 0
+    @statement_limit = statement_limit
+  end
+
   property idle_timeout : Time::Span? = nil
   property min_connections : Int32 = 0
   property keepalive : Time::Span? = nil
@@ -128,6 +137,16 @@ abstract class Grant::Adapter::Base
   end
 
   def mysql? : Bool
+    false
+  end
+
+  # Whether the database has given up the transaction open on *connection*, so
+  # that it can only be rolled back. Sends nothing. `false` here; PostgreSQL
+  # gives up a transaction when a statement in it fails. MySQL rolls one back at
+  # a deadlock, which this does not report (#627).
+  #
+  # :nodoc:
+  def transaction_aborted?(connection : DB::Connection) : Bool
     false
   end
 

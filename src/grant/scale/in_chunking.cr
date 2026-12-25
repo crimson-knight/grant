@@ -147,9 +147,7 @@ class Grant::Query::Builder(Model)
     if override = @in_chunk_size
       return override
     end
-    size = Grant.settings.in_clause_limit
-    raise ArgumentError.new("in_clause_limit must be positive") if size <= 0
-    size.to_u32
+    Grant.settings.positive_in_clause_limit.to_u32
   end
 
   # Copies large-table toolkit state (currently the per-query IN-chunk override)

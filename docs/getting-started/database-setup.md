@@ -216,7 +216,7 @@ MySQL needs a driver shard beside Grant in `shard.yml`
 dependencies:
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
+    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
 ```
 
 ### Connection URLs
