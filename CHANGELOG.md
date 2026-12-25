@@ -4,7 +4,8 @@
 
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
-  every connection established after it, and `health_check: false` on `establish_connection`, or in the hash
+  every connection established after it (one with a `url_provider` reads the setting when it is first
+  used), and `health_check: false` on `establish_connection`, or in the hash
   of `establish_connections`, for one connection. Both are on by default. `verify!` and the pool reaper work
   as before. See [Background health checks](docs/connection_pooling.md#background-health-checks). Thanks to
   @renich.

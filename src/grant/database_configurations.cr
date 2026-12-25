@@ -3,7 +3,9 @@ require "../adapter/registry"
 require "./connection_registry"
 
 module Grant
-  # Raised when a database configuration file or lookup is invalid.
+  # Raised when a database configuration file or lookup is invalid, or when a
+  # value in the hash of `Grant::ConnectionRegistry.establish_connections` has
+  # the wrong type.
   class DatabaseConfigurationError < Grant::ErrorBase
   end
 

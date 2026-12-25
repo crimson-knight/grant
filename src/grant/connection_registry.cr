@@ -749,13 +749,13 @@ module Grant
       refuse_setting(database, "adapter", "an adapter class", adapter) unless adapter.is_a?(Adapter::Base.class)
       pool = settings[:pool]?
       refuse_setting(database, "pool", "a NamedTuple", pool) unless pool.nil? || pool.is_a?(NamedTuple)
-      pool = pool.as?(NamedTuple)
+      pool = pool.is_a?(NamedTuple) ? pool : nil
       health = settings[:health_check]?
       unless health.nil? || health.is_a?(Bool) || health.is_a?(NamedTuple)
         refuse_setting(database, "health_check", "a Bool or a NamedTuple", health)
       end
-      enabled = health.as?(Bool)
-      health = health.as?(NamedTuple)
+      enabled = health.is_a?(Bool) ? health : nil
+      health = health.is_a?(NamedTuple) ? health : nil
       enabled = setting(database, "health_check.enabled", health.try(&.[:enabled]?), Bool) if enabled.nil?
 
       {

@@ -84,14 +84,18 @@ private def establish_switch(database : String, **options) : Nil
     **options, database: database, adapter: HealthSwitchProbeAdapter, health_check_interval: 10.milliseconds)
 end
 
-# Registers *settings* next to a valid entry and expects the error to name the
-# field, with neither entry nor a monitor registered.
+# Registers *settings* next to a valid entry and then alone, and expects the
+# error to name the field, with no entry and no monitor registered. Alone, the
+# compiler knows only the wrong type of the value.
 private def expect_refused(message : String, settings : NamedTuple) : Nil
   expect_raises(Grant::DatabaseConfigurationError, "Database \"switch_refused\": #{message}") do
     Grant::ConnectionRegistry.establish_connections({
       "switch_valid"   => {adapter: HealthSwitchProbeAdapter, url: MEMORY_URL},
       "switch_refused" => settings,
     })
+  end
+  expect_raises(Grant::DatabaseConfigurationError, "Database \"switch_refused\": #{message}") do
+    Grant::ConnectionRegistry.establish_connections({"switch_refused" => settings})
   end
   Grant::ConnectionRegistry.databases.should be_empty
   Grant::HealthMonitorRegistry.status.should be_empty
@@ -197,6 +201,19 @@ describe Grant::Settings do
         wait_until_switch { adapter.probes >= 1 }
         adapter.probes.should be >= 1_u32
       end
+
+      it "a url_provider connection reads the setting when it is first used" do
+        Grant.settings.health_checks_enabled = false
+        establish_switch("switch_used_while_on", url_provider: -> { MEMORY_URL })
+        Grant.settings.health_checks_enabled = true
+        establish_switch("switch_used_while_off", url_provider: -> { MEMORY_URL })
+        switch_adapter("switch_used_while_on")
+        Grant.settings.health_checks_enabled = false
+        switch_adapter("switch_used_while_off")
+
+        switch_monitor("switch_used_while_on").monitoring?.should be_true
+        switch_monitor("switch_used_while_off").monitoring?.should be_false
+      end
     end
 
     context "just past the boundary" do
@@ -245,6 +262,16 @@ describe Grant::ConnectionRegistry do
 
       Grant::ConnectionRegistry.verify!("switch_local", :primary)
       local.probes.should eq 1_u32
+    end
+
+    it "checks a url_provider connection in the background when health_check is left out" do
+      establish_switch("switch_lazy_default", url_provider: -> { MEMORY_URL })
+      switch_connection("switch_lazy_default").health_check?.should be_true
+      adapter = switch_adapter("switch_lazy_default")
+
+      switch_monitor("switch_lazy_default").monitoring?.should be_true
+      wait_until_switch { adapter.probes >= 1 }
+      adapter.probes.should be >= 1_u32
     end
 
     it "without background probes a failed verify! marks the connection until a later one succeeds" do
@@ -347,15 +374,14 @@ describe Grant::ConnectionRegistry do
       pool = {max_pool_size: 9, initial_pool_size: 1, max_idle_pool_size: 3,
               checkout_timeout: 2.seconds, retry_attempts: 4, retry_delay: 0.5.seconds}
       health_check = {enabled: false, interval: 20.seconds, timeout: 3.seconds}
-      provider = -> { MEMORY_URL }
       Grant::ConnectionRegistry.establish_connections({
         "switch_full_urls" => {
-          adapter: HealthSwitchProbeAdapter, writer: MEMORY_URL, reader: MEMORY_URL, url: MEMORY_URL,
-          pool: pool, health_check: health_check,
+          adapter: HealthSwitchProbeAdapter, writer: "#{MEMORY_URL}?role=writing",
+          reader: "#{MEMORY_URL}?role=reading", url: "#{MEMORY_URL}?role=primary", pool: pool, health_check: health_check,
         },
         "switch_full_providers" => {
-          adapter: HealthSwitchProbeAdapter, writer_provider: provider, reader_provider: provider,
-          url_provider: provider, pool: pool, health_check: health_check,
+          adapter: HealthSwitchProbeAdapter, writer_provider: -> { "#{MEMORY_URL}?role=writing" },
+          reader_provider: -> { "#{MEMORY_URL}?role=reading" }, url_provider: -> { "#{MEMORY_URL}?role=primary" }, pool: pool, health_check: health_check,
         },
       })
 
@@ -363,6 +389,7 @@ describe Grant::ConnectionRegistry do
         {:writing, :reading, :primary}.each do |role|
           connection = switch_connection(database, role)
           connection.lazy?.should eq(database == "switch_full_providers")
+          connection.resolved_url.should eq "#{MEMORY_URL}?role=#{role}"
           connection.pool_size.should eq 9
           connection.initial_pool_size.should eq 1
           connection.max_idle_pool_size.should eq 3
@@ -379,6 +406,16 @@ describe Grant::ConnectionRegistry do
     end
 
     context "at the boundary" do
+      it "takes health_check: false and a pool as the only entry of the hash" do
+        Grant::ConnectionRegistry.establish_connections({
+          "switch_only" => {adapter: HealthSwitchProbeAdapter, url: MEMORY_URL, pool: {max_pool_size: 9}, health_check: false},
+        })
+
+        switch_connection("switch_only").pool_size.should eq 9
+        switch_connection("switch_only").health_check?.should be_false
+        switch_monitor("switch_only").monitoring?.should be_false
+      end
+
       it "keeps the default for a key that is left out" do
         Grant::ConnectionRegistry.establish_connections({
           "switch_bare" => {adapter: HealthSwitchProbeAdapter, url: MEMORY_URL},
@@ -460,6 +497,7 @@ describe Grant::ConnectionRegistry do
 
       it "refuses a pool value of the wrong type" do
         expect_refused_pool("pool must be a NamedTuple (got Int32)", 25)
+        expect_refused_pool("pool must be a NamedTuple (got Hash(String, Int32))", {"max_pool_size" => 9})
         expect_refused_pool("pool.max_pool_size must be of type Int32 (got String)", {max_pool_size: "25"})
         expect_refused_pool("pool.initial_pool_size must be of type Int32 (got Int64)", {initial_pool_size: 2_i64})
         expect_refused_pool("pool.max_idle_pool_size must be of type Int32 (got Bool)", {max_idle_pool_size: true})

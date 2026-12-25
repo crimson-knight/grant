@@ -63,7 +63,9 @@ module Grant
     # individual connections can also opt out via `health_check: false` on
     # `Grant::ConnectionRegistry.establish_connection`. A monitor that is already
     # running keeps running until its connection is registered again or its
-    # health check interval is changed.
+    # health check interval is changed. A connection with a `url_provider` is
+    # registered with its monitor on first use, so it takes the value of that
+    # moment.
     def health_checks_enabled=(enabled : Bool) : Bool
       @health_checks_enabled.set(enabled)
       enabled

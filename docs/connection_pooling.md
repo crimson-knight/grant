@@ -93,7 +93,8 @@ Grant.settings.health_checks_enabled = false
 A connection is checked in the background only when both switches are on, so
 `health_check: true` does not override the setting. The setting is read when a
 connection is established or its interval changes; a check that is already
-running keeps running.
+running keeps running. A connection with a `url_provider` reads the setting when
+it is first used, because Grant builds it then.
 
 With the background checks off:
 
