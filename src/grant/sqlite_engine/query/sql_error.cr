@@ -5,6 +5,7 @@ module Grant::SQLiteEngine
   class SQLError < Error
     ERROR      =  1
     ABORT      =  4
+    BUSY       =  5
     LOCKED     =  6
     INTERRUPT  =  9
     TOO_BIG    = 18

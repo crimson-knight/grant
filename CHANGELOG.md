@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+- #513: **A transaction over two SQLite files could lose half of its changes.** On Grant's own SQLite engine,
+  a COMMIT that changed the main file and an attached one stored the main file first. When another program
+  was reading the attached file, COMMIT answered `database is locked`; a second COMMIT then reported success
+  without the attached file's changes, and a ROLLBACK kept the main file's. Now COMMIT waits for the readers
+  of every changed file, for one `busy_timeout` in all, before it writes any of them (in WAL mode there is
+  nothing to wait for). Refused, it changes no file, and the next COMMIT or ROLLBACK acts on all of them. A
+  single statement that changes both files, through a trigger, does the same. Attached files in WAL mode were
+  not affected.
+  - **What can change for your app:** after a COMMIT that fails because a file cannot be written (a full disk,
+    `disk I/O error`), the transaction is over and undone, as with the C library. It stayed open before.
+    `Model.transaction` needs no change. Code that sends `COMMIT` itself gets `cannot rollback - no
+    transaction is active` from a ROLLBACK after such an error, and can start the next transaction at once.
+    With two files in WAL mode whose second one cannot be written, the first one's change stays stored
+    (#515), so running the whole transaction again applies that change twice.
+  - Two cases remain: a crash or a storage error in the last step of a COMMIT over several files (#515), and
+    a rollback that fails as well (#580).
+- #299, #301, #311, #327: Connection settings that cannot work are refused when
+  they are set. `pool_size` below 1, a negative `initial_pool_size` and a
+  negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no
+  cap, a negative one never connected, and a negative `statement_limit` left the
+  statement cache without a bound. A negative `max_pool_size` or
+  `initial_pool_size` in a connection URL now falls back to Grant's default.
+  Replica weights may add up to more than `Int32::MAX`.
+  - **What can change for your app:** these settings stop it at startup now, with
+    a message that names the setting: `pool_size: 0`, also for an in-memory
+    database, where it had no effect; `max_pool_size: 0` in the `pool:` of
+    `establish_connections`; `initial_pool_size: -1`, which opened no connection
+    up front; and a negative `statement_limit`. In a database file, `pool: 0` or
+    a negative `pool:` raises `Grant::DatabaseConfigurationError` with the name
+    of the entry. Give a real pool size, `initial_pool_size: 0` to open none up
+    front, or `statement_limit: 0` to turn the cache off.
+  - `initial_pool_size=-1` in a URL opened no connection up front; now it opens
+    Grant's default of 2. Write `initial_pool_size=0` to open none.
+- #310: A refused list of encryption keys leaves the keys in use as they were.
+  Before, the older keys were already replaced.
+
+## 0.32.5 (2026-12-25)
+
+This release repairs `return` and `break` in transaction blocks, which could lose saved rows on every
+database (#589), lets PostgreSQL take lists of any length in more queries (#552), and works with
+crystal-mysql 0.22.1.
+
+**On MySQL, update Grant to 0.32.5 before crystal-mysql to 0.22.1, or both together.** An older Grant with
+crystal-mysql 0.22.1 raises a plain `Grant::StatementInvalid` for a duplicate key, a deadlock and every
+other MySQL error it used to tell apart, so a `rescue Grant::RecordNotUnique` is no longer reached.
+
+Minimum Crystal: 1.19.0
+
 - #589: **Saved rows could be lost after `return` or `break`.** Leaving a `transaction` or `with_lock`
   block with `return` or `break` left the transaction open: nothing was committed, later saves on the same
   fiber went into that transaction as well, and all of them were undone when its connection closed. Leaving
@@ -54,6 +102,15 @@
   `Grant.settings.in_clause_limit`.
   - **What can change for your app:** a `rescue ArgumentError` around such a query
     is no longer reached on PostgreSQL.
+- **crystal-mysql 0.22.1.** Its server messages start with their number (`Error 1062: Duplicate entry ...`),
+  and Grant now goes by that number: `Grant::RecordNotUnique`, `InvalidForeignKey`, `NotNullViolation`,
+  `ValueTooLong`, `Deadlocked`, `LockWaitTimeout`, `StatementTimeout`, `QueryCanceled`, `ReadOnlyError` and
+  `NoDatabaseError`, also on a server that answers in another language. With crystal-mysql 0.22.0 they work as
+  before. Grant's CI runs with 0.22.1 only; the error translation with 0.22.0 was tested by hand.
+  - **What can change for your app with crystal-mysql 0.22.1:** an error's `message` has the number in front.
+    A query that the server ends partway through its rows now raises, where the read waited forever.
+    A row whose first byte is `0xFE` is read as data, where it ended the results early, so a query may now
+    return rows that 0.22.0 dropped.
 
 ## 0.32.4 (2026-12-23)
 
@@ -162,7 +219,6 @@ Minimum Crystal: 1.19.0
     collects open files until it gets "Too many open files".
   - #361: Closing a connection also closes the files it had attached with `ATTACH`,
     and an `ATTACH` that is refused closes its file at once.
-
 - #497, #355: `DROP TABLE` of a table that refers to itself now reads each row
   again before it deletes it, as C SQLite does. Previously, when such a table was
   rebuilt by hand in a transaction with `foreign_keys` ON (new table, copy,
