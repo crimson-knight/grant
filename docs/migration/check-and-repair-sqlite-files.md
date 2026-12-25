@@ -5,10 +5,12 @@ For apps that use SQLite through Grant's own engine:
 "C SQLite" on this page is the original library, and `sqlite3` is its command-line program.
 Apps on C SQLite (`require "grant/adapter/sqlite"`), PostgreSQL or MySQL have nothing to do.
 
-Grant 0.32.2 fixes several faults in that engine. It changes nothing that is already in
-your file, and the known bugs in its [changelog](../../CHANGELOG.md), such as
-[#491](https://github.com/crimson-knight/grant/issues/491), are still there. This page finds and
-repairs what an earlier version left there.
+Grant 0.32.2 fixed several faults in that engine, and 0.32.4 fixed the one that damages a file when
+a second program uses it ([#571](https://github.com/crimson-knight/grant/issues/571)). Use 0.32.4
+for every step here. It changes nothing that is already in your file, and some known bugs in its
+[changelog](../../CHANGELOG.md) are still open, such as
+[#384](https://github.com/crimson-knight/grant/issues/384). This page finds and repairs what an
+earlier version left there.
 
 - [Before you start](#before-you-start)
 - [How every repair ends](#how-every-repair-ends)
@@ -44,11 +46,11 @@ repairs what an earlier version left there.
    Do every step of this page on the copy in that folder, and keep the original until the app has
    run on the repaired file.
 
-3. Build the app with Grant 0.32.2, but do not start it yet.
+3. Build the app with Grant 0.32.4, but do not start it yet.
 4. Open the copy with `sqlite3 check/app.db` and use that program for every step, except where a step
-   says to use Grant. Grant's own `PRAGMA integrity_check` misses some of this damage until the next
+   says to use Grant. Grant's own `PRAGMA integrity_check` misses some of this damage until a later
    release ([#384](https://github.com/crimson-knight/grant/issues/384)), and `REINDEX` in Grant 0.27.0
-   through 0.32.1 does nothing and gives no error. Run it with 0.32.2 or the `sqlite3` program.
+   through 0.32.1 does nothing and gives no error. Run it with 0.32.4 or the `sqlite3` program.
 5. Keep `REINDEX` for the step that names it. Run too early, it can erase the last trace of a
    lost row (section 5).
 
@@ -83,7 +85,7 @@ The list can hold harmless indexes too, so read the SQL:
 
 | The index's SQL | What to do |
 |---|---|
-| `ON users('email')`: the column in **single quotes** | Go through section 2, then do section 7 **before the app starts on 0.32.2** |
+| `ON users('email')`: the column in **single quotes** | Go through section 2, then do section 7 **before the app starts on 0.32.4** |
 | `ON "users" ((email COLLATE NOCASE))`: COLLATE inside a **second pair of parentheses**, as `add_index :users, "email COLLATE NOCASE"` writes it | Leave it as it is, and read section 8 before you repair anything in its table |
 | Anything else, such as `(email)`, `("email")`, `("email" COLLATE NOCASE)` or `(lower(email))` | Nothing: these were always right |
 
@@ -369,7 +371,7 @@ In the repair, name that row by its PRIMARY KEY, here `k`, in both places:
 
 The engine read the quoted name as a piece of text, so every entry of the index held the word
 `email` ([#428](https://github.com/crimson-knight/grant/issues/428)). Repair the index before the
-app starts on 0.32.2. Until you do, 0.32.2 can miss rows when it searches through that index, without
+app starts on 0.32.4. Until you do, Grant can miss rows when it searches through that index, without
 an error. In our test on a file from 0.32.1, a SELECT and an UPDATE by email found no row, a list sorted
 by email showed the word `email` in every row, and a DELETE failed with "database disk image is
 malformed".
@@ -443,7 +445,7 @@ the index.
 
 ### The index names a column that does not exist
 
-C SQLite refuses to open such a file. In Grant 0.32.2, `REINDEX` and every write to that table fail
+C SQLite refuses to open such a file. Since Grant 0.32.2, `REINDEX` and every write to that table fail
 with `no such column: zz` until the index is dropped. With the `sqlite3` program:
 
 ```
@@ -476,7 +478,7 @@ made a **UNIQUE** index this way. Every row counted as a duplicate of the first 
 ## 8. An index made as "email COLLATE NOCASE"
 
 `add_index :users, "email COLLATE NOCASE"` makes an index that Grant sorts by upper and lower
-case and C SQLite does not. Grant 0.32.2 keeps that, so your app works as before. The next
+case and C SQLite does not. Grant 0.32.4 keeps that, so your app works as before. A later
 release changes it ([#455](https://github.com/crimson-knight/grant/issues/455)).
 
 - **The `sqlite3` program's `integrity_check` reports errors** for this index, such as
@@ -484,9 +486,9 @@ release changes it ([#455](https://github.com/crimson-knight/grant/issues/455)).
 - **Do not run the `sqlite3` program's `REINDEX` on this index, or a plain `REINDEX;` on its
   file, while Grant uses the file.** It makes the index right for C SQLite and wrong for Grant: a
   DELETE then fails with "database disk image is malformed". If it has happened, run
-  `REINDEX idx_email` in Grant 0.32.2 ([how](#running-a-statement-in-grant)).
-- **With `unique: true`, `A@x` and `a@x` are both stored.** C SQLite would refuse the second. The
-  next release will need such pairs resolved. List them with this, and add the index's `WHERE` if it
+  `REINDEX idx_email` in Grant 0.32.4 ([how](#running-a-statement-in-grant)).
+- **With `unique: true`, `A@x` and `a@x` are both stored.** C SQLite would refuse the second. That
+  later release will need such pairs resolved. List them with this, and add the index's `WHERE` if it
   has one:
 
 ```sql
@@ -495,7 +497,7 @@ WHERE email IS NOT NULL GROUP BY email COLLATE NOCASE HAVING count(*) > 1;
 ```
 
 If you must repair the same table by section 3, 4, 5 or 7, write down this index's SQL and run
-`DROP INDEX idx_email;` on the copy first. After the repair, run its SQL again in Grant 0.32.2.
+`DROP INDEX idx_email;` on the copy first. After the repair, run its SQL again in Grant 0.32.4.
 
 ## 9. Values an upsert stored through excluded
 
@@ -528,7 +530,7 @@ else
 fi
 ```
 
-When it says that the copy is in place, start the app on Grant 0.32.2.
+When it says that the copy is in place, start the app on Grant 0.32.4.
 
 ## Running a statement in Grant
 

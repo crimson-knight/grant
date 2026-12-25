@@ -1,6 +1,7 @@
 {% skip_file unless (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" %}
 
 require "../../../spec_helper"
+require "../../../support/sqlite_engine/file_check"
 
 # Opens a driver connection to a fresh database file of its own, runs the
 # block and removes the file.
@@ -89,6 +90,7 @@ describe "Grant::SQLite3 engine seam" do
     second = DB.connect("sqlite3:#{path}?journal_mode=delete").as(Grant::SQLite3::Connection)
     begin
       first.exec "CREATE TABLE counters (id INTEGER PRIMARY KEY, label TEXT)"
+      first.exec "CREATE INDEX counters_label ON counters(label)"
       first.exec "INSERT INTO counters (label) VALUES ('before')"
       second.scalar("SELECT label FROM counters WHERE id = 1").should eq "before"
       first.exec "UPDATE counters SET label = 'after' WHERE id = 1"
@@ -104,6 +106,9 @@ describe "Grant::SQLite3 engine seam" do
       first.exec "INSERT INTO counters (label) VALUES ('inside')"
       first.exec "COMMIT"
       second.scalar("SELECT count(*) FROM counters").should eq 2
+      first.close
+      second.close
+      SQLiteFileCheck.expect_sound(path, {"after", "inside"}, "counters", "label")
     ensure
       first.close
       second.close

@@ -30,7 +30,8 @@ module Grant::TextMatching
   # A bound placeholder found in SQL: its text (`?` or `$3`) and character index.
   record Placeholder, text : String, index : Int32
 
-  # The column a placeholder is compared with in a `column <op> ?` predicate.
+  # The column a placeholder is compared with in a `column <op> ?` or a
+  # `column = ANY(?)` predicate.
   record ComparisonBind, column : String, placeholder : Placeholder
 
   # A `column [NOT] IN (...)` predicate: the column and the placeholders inside
@@ -692,28 +693,21 @@ module Grant::TextMatching
 
   # Replaces scanning `/["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s*(?:=|!=|<>|<=|>=|<|>|\bLIKE|\bILIKE)\s*(\?|\$\d+)/i`:
   # every `column <op> placeholder` predicate.
+  # collar: none, LogFilter.redact calls it; text_matching_spec.cr holds it to this pattern
   def self.comparison_binds(query : String) : Array(ComparisonBind)
     return CharacterScan.comparison_binds(query) unless query.single_byte_optimizable?
     bytes = query.to_slice
-    found = [] of ComparisonBind
-    index = 0
-    while index < bytes.size
-      name_start = log_quote_byte?(bytes.unsafe_fetch(index)) ? index + 1 : index
-      name_end = ident_end(bytes, name_start)
-      if name_end > name_start
-        if placeholder = comparison_placeholder(bytes, name_end)
-          found << ComparisonBind.new(ascii_string(bytes[name_start, name_end - name_start]), placeholder)
-          index = placeholder.index + placeholder.text.bytesize
-        else
-          # Any later start inside the same name reaches the same operator
-          # position and fails the same way.
-          index = name_end
-        end
-      else
-        index += 1
-      end
-    end
-    found
+    binds_behind_names(bytes) { |name_end| comparison_placeholder(bytes, name_end) }
+  end
+
+  # Matches like scanning `/["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s*=\s*ANY\s*\(\s*(\?|\$\d+)/i`:
+  # every `column = ANY(placeholder)` predicate, whose one placeholder stands
+  # for a whole list.
+  # collar: none, LogFilter.redact calls it; text_matching_spec.cr holds it to this pattern
+  def self.any_array_binds(query : String) : Array(ComparisonBind)
+    return CharacterScan.any_array_binds(query) unless query.single_byte_optimizable?
+    bytes = query.to_slice
+    binds_behind_names(bytes) { |name_end| any_array_placeholder(bytes, name_end) }
   end
 
   # Replaces scanning `/["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s+(?:NOT\s+)?IN\s*\(([^)]*)\)/i`
@@ -1408,6 +1402,44 @@ module Grant::TextMatching
     {"on", "using", "inner", "left", "right", "full", "cross", "natural", "join"}.none? do |keyword|
       keyword_at?(bytes, index, keyword) && boundary_before?(bytes, index + keyword.bytesize)
     end
+  end
+
+  # Every name with the placeholder the block finds behind it, given the end of
+  # the name.
+  # collar: none, .comparison_binds and .any_array_binds call it; text_matching_spec.cr covers it there
+  private def self.binds_behind_names(bytes : Bytes, & : Int32 -> Placeholder?) : Array(ComparisonBind)
+    found = [] of ComparisonBind
+    index = 0
+    while index < bytes.size
+      name_start = log_quote_byte?(bytes.unsafe_fetch(index)) ? index + 1 : index
+      name_end = ident_end(bytes, name_start)
+      if name_end > name_start
+        if placeholder = yield name_end
+          found << ComparisonBind.new(ascii_string(bytes[name_start, name_end - name_start]), placeholder)
+          index = placeholder.index + placeholder.text.bytesize
+        else
+          # Any later start inside the same name reaches the same operator
+          # position and fails the same way.
+          index = name_end
+        end
+      else
+        index += 1
+      end
+    end
+    found
+  end
+
+  # `["`]?\s*=\s*ANY\s*\(\s*(\?|\$\d+)` after a name.
+  # collar: none, .any_array_binds calls it; text_matching_spec.cr covers it there
+  private def self.any_array_placeholder(bytes : Bytes, name_end : Int32) : Placeholder?
+    position = log_quote_byte?(byte_at(bytes, name_end)) ? name_end + 1 : name_end
+    operator = skip_spaces(bytes, position)
+    return unless byte_at(bytes, operator) === '='
+    keyword = skip_spaces(bytes, operator + 1)
+    return unless keyword_at?(bytes, keyword, "any")
+    open = skip_spaces(bytes, keyword + 3)
+    return unless byte_at(bytes, open) === '('
+    placeholder_at(bytes, skip_spaces(bytes, open + 1))
   end
 
   # `["`]?\s*(?:=|!=|<>|<=|>=|<|>|\bLIKE|\bILIKE)\s*(\?|\$\d+)` after a name.

@@ -233,6 +233,8 @@ module Grant
       & : -> T
     ) : T forall T
       block_exception = nil.as(::Exception?)
+      reset_error = nil.as(SchemaTenantResetError?)
+      restored = false
 
       begin
         yield
@@ -240,37 +242,46 @@ module Grant
         block_exception = ex
         raise ex
       ensure
-        begin
-          connection.exec(reset_sql)
-        rescue reset_exception : DB::Error | IO::Error
-          context.try(&.usable=(false))
+        # Once only: an error raised after `return` or `break` passes here again,
+        # when another fiber's tenant may already use the connection. A failed
+        # reset that the block rescued is raised again for the caller.
+        if restored
+          raise reset_error if reset_error && block_exception.nil?
+        else
+          restored = true
+          begin
+            connection.exec(reset_sql)
+          rescue reset_exception : DB::Error | IO::Error
+            context.try(&.usable=(false))
 
-          if close_on_failure
-            begin
-              connection.close
-            rescue close_exception : DB::Error | IO::Error
-              Grant::Log.warn(exception: close_exception) do
-                "Could not close PostgreSQL connection after search_path reset failed"
+            if close_on_failure
+              begin
+                connection.close
+              rescue close_exception : DB::Error | IO::Error
+                Grant::Log.warn(exception: close_exception) do
+                  "Could not close PostgreSQL connection after search_path reset failed"
+                end
               end
             end
-          end
 
-          reset_error = SchemaTenantResetError.new(
-            "#{message}: #{reset_exception.message}",
-            cause: reset_exception,
-            block_exception: block_exception
-          )
-          context.try(&.reset_error=(reset_error))
-          if original_exception = block_exception
-            if grant_exception = original_exception.as?(Grant::ErrorBase)
-              grant_exception.cleanup_error = reset_error
+            failure = SchemaTenantResetError.new(
+              "#{message}: #{reset_exception.message}",
+              cause: reset_exception,
+              block_exception: block_exception
+            )
+            reset_error = failure
+            context.try(&.reset_error=(failure))
+            if original_exception = block_exception
+              if grant_exception = original_exception.as?(Grant::ErrorBase)
+                grant_exception.cleanup_error = failure
+              end
+              Grant::Log.warn(exception: failure) do
+                "Preserving schema-tenant block exception #{original_exception.class} after search_path reset failed"
+              end
+              raise original_exception
+            else
+              raise failure
             end
-            Grant::Log.warn(exception: reset_error) do
-              "Preserving schema-tenant block exception #{original_exception.class} after search_path reset failed"
-            end
-            raise original_exception
-          else
-            raise reset_error
           end
         end
       end

@@ -613,25 +613,15 @@ module Grant::TextMatching::CharacterScan
   # every `column <op> placeholder` predicate.
   def self.comparison_binds(query : String) : Array(ComparisonBind)
     chars = query.chars
-    found = [] of ComparisonBind
-    index = 0
-    while index < chars.size
-      name_start = log_quote?(chars[index]) ? index + 1 : index
-      name_end = identifier_end(chars, name_start, fold: true)
-      if name_end > name_start
-        if placeholder = comparison_placeholder(chars, name_end)
-          found << ComparisonBind.new(text_of(chars, name_start, name_end), placeholder)
-          index = placeholder.index + placeholder.text.size
-        else
-          # Any later start inside the same name reaches the same operator
-          # position and fails the same way.
-          index = name_end
-        end
-      else
-        index += 1
-      end
-    end
-    found
+    binds_behind_names(chars) { |name_end| comparison_placeholder(chars, name_end) }
+  end
+
+  # Matches like scanning `/["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s*=\s*ANY\s*\(\s*(\?|\$\d+)/i`:
+  # every `column = ANY(placeholder)` predicate, whose one placeholder stands
+  # for a whole list.
+  def self.any_array_binds(query : String) : Array(ComparisonBind)
+    chars = query.chars
+    binds_behind_names(chars) { |name_end| any_array_placeholder(chars, name_end) }
   end
 
   # Replaces scanning `/["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s+(?:NOT\s+)?IN\s*\(([^)]*)\)/i`
@@ -1095,6 +1085,44 @@ module Grant::TextMatching::CharacterScan
     {"on", "using", "inner", "left", "right", "full", "cross", "natural", "join"}.none? do |keyword|
       keyword_at?(chars, index, keyword) && boundary_before?(chars, index + keyword.size)
     end
+  end
+
+  # Every name with the placeholder the block finds behind it, given the end of
+  # the name.
+  # collar: none, .comparison_binds and .any_array_binds call it; text_matching_spec.cr covers it there
+  private def self.binds_behind_names(chars : Array(Char), & : Int32 -> Placeholder?) : Array(ComparisonBind)
+    found = [] of ComparisonBind
+    index = 0
+    while index < chars.size
+      name_start = log_quote?(chars[index]) ? index + 1 : index
+      name_end = identifier_end(chars, name_start, fold: true)
+      if name_end > name_start
+        if placeholder = yield name_end
+          found << ComparisonBind.new(text_of(chars, name_start, name_end), placeholder)
+          index = placeholder.index + placeholder.text.size
+        else
+          # Any later start inside the same name reaches the same operator
+          # position and fails the same way.
+          index = name_end
+        end
+      else
+        index += 1
+      end
+    end
+    found
+  end
+
+  # `["`]?\s*=\s*ANY\s*\(\s*(\?|\$\d+)` after a name.
+  # collar: none, .any_array_binds calls it; text_matching_spec.cr covers it there
+  private def self.any_array_placeholder(chars : Array(Char), name_end : Int32) : Placeholder?
+    position = chars[name_end]?.try { |char| log_quote?(char) } ? name_end + 1 : name_end
+    operator = skip_spaces(chars, position)
+    return unless chars[operator]? == '='
+    keyword = skip_spaces(chars, operator + 1)
+    return unless keyword_at?(chars, keyword, "any")
+    open = skip_spaces(chars, keyword + 3)
+    return unless chars[open]? == '('
+    placeholder_at(chars, skip_spaces(chars, open + 1))
   end
 
   # `["`]?\s*(?:=|!=|<>|<=|>=|<|>|\bLIKE|\bILIKE)\s*(\?|\$\d+)` after a name.

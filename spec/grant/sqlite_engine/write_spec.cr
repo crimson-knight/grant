@@ -1,6 +1,7 @@
 require "spec"
 require "file_utils"
 require "../../support/sqlite_engine/crash_file"
+require "../../support/sqlite_engine/file_check"
 
 private alias Engine = Grant::SQLiteEngine
 
@@ -298,7 +299,7 @@ describe "Grant::SQLiteEngine writes" do
 
   it "reports Busy while the sqlite3 tool holds the write lock" do
     path = temporary_database("busy")
-    sqlite3(path, "CREATE TABLE t(a);")
+    sqlite3(path, "CREATE TABLE t(a); CREATE INDEX i ON t(a);")
     holder = Process.new("sqlite3", [path], input: :pipe, output: :pipe, error: :pipe)
     input = holder.input
     input.puts "BEGIN IMMEDIATE; INSERT INTO t VALUES (1); SELECT 'locked';"
@@ -313,12 +314,14 @@ describe "Grant::SQLiteEngine writes" do
     database.rows("t").map(&.values[0]).should eq(values(1_i64, 3_i64))
     database.close
     sqlite3(path, "INSERT INTO t VALUES (4); SELECT count(*) FROM t;").should eq("3\n")
+    SQLiteFileCheck.expect_sound(path, {1, 3, 4})
   end
 
   it "reads the sqlite3 tool's commits made after it opened the file" do
     path = temporary_database("interop")
     database = Engine::Database.open(path, read_write: true)
     database.create_table("CREATE TABLE t(a)")
+    database.create_index("CREATE INDEX i ON t(a)")
     database.insert("t", nil, values(1_i64))
     sqlite3(path, "INSERT INTO t VALUES (2); CREATE TABLE u(b); INSERT INTO u VALUES ('x');")
     database.rows("t").size.should eq(2)
@@ -326,6 +329,7 @@ describe "Grant::SQLiteEngine writes" do
     database.rows("u").map(&.values[0]).should eq(values("x", "y"))
     database.close
     sqlite3(path, "PRAGMA integrity_check; SELECT count(*) FROM u;").should eq("ok\n2\n")
+    SQLiteFileCheck.expect_sound(path, {1, 2})
   end
 
   it "rolls back a hot journal a crash left behind" do

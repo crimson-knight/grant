@@ -82,16 +82,16 @@ noted for MySQL and SQLite below.
 
 | Grant error | PostgreSQL SQLSTATE | MySQL errno | SQLite |
 | --- | --- | --- | --- |
-| `Grant::RecordNotUnique` | `23505` | 1062, 1586 | `UNIQUE constraint failed` (19), extended 2067, 1555 |
-| `Grant::InvalidForeignKey` | `23503` | 1451, 1452 | `FOREIGN KEY constraint failed` (19), extended 787 |
-| `Grant::NotNullViolation` | `23502` | 1048, 1364 | `NOT NULL constraint failed` (19), extended 1299 |
+| `Grant::RecordNotUnique` | `23505` | 1062, 1586, 1859, 3026 | `UNIQUE constraint failed` (19), extended 2067, 1555 |
+| `Grant::InvalidForeignKey` | `23503` | 1216, 1217, 1451, 1452 | `FOREIGN KEY constraint failed` (19), extended 787 |
+| `Grant::NotNullViolation` | `23502` | 1048, 1364, 3673 | `NOT NULL constraint failed` (19), extended 1299 |
 | `Grant::ValueTooLong` | `22001` | 1406 | `SQLITE_TOOBIG` (18) |
-| `Grant::Deadlocked` | `40P01` | 1213 | none |
+| `Grant::Deadlocked` | `40P01` | 1213, 3132 | none |
 | `Grant::SerializationFailure` | `40001` | none | none |
 | `Grant::LockWaitTimeout` | `55P03` | 1205, 3572 | `SQLITE_BUSY` (5), `SQLITE_LOCKED` (6) |
 | `Grant::StatementTimeout` | `57014` with a statement timeout message | 3024 | none |
 | `Grant::QueryCanceled` | `57014` | 1317 | `SQLITE_INTERRUPT` (9) |
-| `Grant::ReadOnlyError` | `25006` | 1290, 1792 | `SQLITE_READONLY` (8) |
+| `Grant::ReadOnlyError` | `25006` | 1792 | `SQLITE_READONLY` (8) |
 | `Grant::NoDatabaseError` | `3D000` | 1049 | `SQLITE_CANTOPEN` (14) |
 
 `Grant::Deadlocked` and `Grant::SerializationFailure` are
@@ -99,13 +99,13 @@ noted for MySQL and SQLite below.
 cancel and `statement_timeout`; the server's message is the only difference,
 so it is checked for that one code.
 
-crystal-mysql raises server errors as a `PacketError` that keeps the message
-but drops the error number, and SQLite's driver reports only the primary result
-code. Grant recovers the MySQL errno from the server's fixed English message
-prefix and the SQLite constraint type from SQLite's message prefix. This is
-the one place text is matched; it moves to the numeric code once the drivers
-expose it. A server running with a non-English `lc_messages` will fall through
-to a plain `Grant::StatementInvalid`.
+crystal-mysql 0.22.1 and later give the errno of a server error, and Grant goes by it. Its message
+starts with the number too: `Error 1062: Duplicate entry ...`. Error 1290, with which a server
+that runs with `--read-only` refuses a write, is a plain `Grant::StatementInvalid`. With an older
+crystal-mysql, which keeps the message but drops the number, Grant recovers the errno from the
+server's fixed English message prefix; on a server with a non-English `lc_messages` such an error is a
+plain `Grant::StatementInvalid`. SQLite's driver reports only the primary result code, so the constraint
+type comes from SQLite's message prefix.
 
 Errors raised by crystal-db itself are translated for every adapter:
 
