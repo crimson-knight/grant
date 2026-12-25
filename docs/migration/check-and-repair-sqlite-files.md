@@ -58,7 +58,7 @@ connection or lock stays taken. The [changelog](../../CHANGELOG.md) has the deta
        echo "Stopped: $failed could not be copied. The copy is not complete."
      fi
    else
-     echo "Nothing copied: app.db is not here, or the folder check is already there."
+     echo "Nothing copied: app.db is not here, or the folder check is already there or could not be made."
    fi
    ```
 
@@ -142,7 +142,7 @@ the whole list, because harmless lines can stand in front of that one.
 | Result | Meaning | Go to |
 |---|---|---|
 | `ok` and nothing else | No damage these checks can see | Section 6 has the exception |
-| `database disk image is malformed`, or a line such as `Tree 2 page 20: ...` or `Page 3: never used`, whatever else the list shows | The structure of the file is damaged ([#571](https://github.com/crimson-knight/grant/issues/571) is one cause) | "If your file is damaged" in [#571](https://github.com/crimson-knight/grant/issues/571), then [the end of this section](#after-recover) |
+| `database disk image is malformed`, `file is not a database`, or a line such as `Tree 2 page 20: ...`, `Freelist: ...` or `Page 3: never used`, whatever else the list shows | The structure of the file is damaged ([#571](https://github.com/crimson-knight/grant/issues/571) is one cause) | [A damaged file](#a-damaged-file) |
 | `non-unique entry in index ...` | Duplicate values in a UNIQUE column ([#352](https://github.com/crimson-knight/grant/issues/352)) | Section 3 |
 | `row not in PRIMARY KEY order for ...` | Duplicate keys in a WITHOUT ROWID table (#352) | Section 4 |
 | `wrong # of entries in index ...` | A row may have been overwritten (#352) or lost (#571) | Section 5 |
@@ -152,11 +152,50 @@ the whole list, because harmless lines can stand in front of that one.
 
 Every line about an index of section 8 is expected. It says nothing about your rows.
 
-### After .recover
+### A damaged file
 
-Run the commands of #571 in the folder `check`. They write the rows that could be read to a new file,
-`new.db`. Move `app.db` out of `check`, with any `-wal`, `-shm` and `-journal` file beside it, and keep
-them. Then give `new.db` the name `app.db`, and do sections 1 and 2 again.
+The `.recover` command of the `sqlite3` program reads the rows that can still be read. Build a new file from
+them:
+
+```sh
+sqlite3 check/app.db ".recover" > check/recovered.sql
+LC_ALL=C sed "s/^INSERT OR IGNORE INTO/INSERT INTO/" check/recovered.sql > check/load.sql
+sqlite3 check/new.db < check/load.sql
+```
+
+If the first line answers that it does not know `.recover`, use the program from
+[sqlite.org](https://sqlite.org/download.html). The second line makes `sqlite3` name each row it leaves out.
+Without it, such a row is dropped without a message.
+
+**Look at what came back before you go on.** A new file that lacks rows, or whole tables, can still
+pass every check.
+
+1. Read what the third line printed. `defensive off` is normal. `UNIQUE constraint failed: users.email` with
+   `near line 15` means that the row in line 15 of `check/load.sql` is **not** in the new file, because
+   another row with the same value was loaded before it. The one left out can be the older one. Decide which
+   of the two is right, and change the new file if it holds the wrong one. Any other error with a line number
+   names a line of that file that was not carried out.
+2. List the tables, and count the rows of each one:
+
+   ```sh
+   sqlite3 check/new.db "SELECT name FROM sqlite_schema WHERE type = 'table';"
+   sqlite3 check/new.db "SELECT count(*) FROM users;"
+   ```
+
+   Compare with your last backup, or with what the app should hold. If tables are missing, or none is
+   listed, restore the backup instead.
+3. If the list has a table `lost_and_found`, it holds what found no place: rows whose table could not be
+   told, and entries of a damaged index. The columns `c0`, `c1` and so on are the values in their old order,
+   and `id` is the row's number: an `INTEGER PRIMARY KEY` such as `id` stands there, and its own column is
+   empty. Copy the rows you miss into their table, then drop `lost_and_found`.
+
+Then put the damaged file into a folder of its own, and give the new file its name:
+
+```sh
+mkdir check/damaged && mv check/app.db* check/damaged/ && mv check/new.db check/app.db
+```
+
+Do sections 1 and 2 again on the new `check/app.db`. Keep `check/damaged` as long as you keep the original.
 
 If section 1 lists an index of section 8, run its `REINDEX` in Grant, with that release
 ([how](#running-a-statement-in-grant)): `.recover` builds that index in the order of C SQLite, and a DELETE
@@ -593,7 +632,7 @@ elif [ -e check/app.db ] && mkdir before-repair; then
     echo "Stopped: $failed could not be moved. Do not start any program yet."
   fi
 else
-  echo "Nothing moved: check/app.db is missing, or the folder before-repair is already there."
+  echo "Nothing moved: check/app.db is missing, or the folder before-repair is already there or could not be made."
 fi
 ```
 
