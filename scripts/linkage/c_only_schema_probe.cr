@@ -49,4 +49,5 @@ begin
 rescue error : ArgumentError
   puts "grant engine refused: #{error.message}"
 end
+puts "sqlite_engine after the grant request: #{Grant.settings.sqlite_engine}"
 File.delete?(path)

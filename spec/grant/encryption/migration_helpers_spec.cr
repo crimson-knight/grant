@@ -45,6 +45,11 @@ def mig_enc_capture(& : ->) : Array(String)
   statements
 end
 
+# The batch SELECTs of a helper run (not the COUNT taken first).
+def mig_enc_batch_selects(entries : Array(String)) : Array(String)
+  entries.select { |entry| entry.includes?("SELECT") && entry.includes?("ORDER BY") && !entry.includes?("COUNT") }
+end
+
 describe Grant::Encryption::MigrationHelpers do
   after_all do
     Grant::Encryption::KeyProvider.primary_key = nil
@@ -120,6 +125,101 @@ describe Grant::Encryption::MigrationHelpers do
       2.times { |i| MigEncLegacy.create!(name: "n#{i}", ssn: "kept-#{i}") }
       helpers.decrypt_column(MigEncLegacy, :ssn, target_column: :ssn, batch_size: 1, progress: false).should eq(2)
       mig_enc_raw("mig_enc_legacies", "ssn").should eq(["kept-0", "kept-1"])
+    end
+  end
+
+  describe "batch_size" do
+    old_primary = Base64.strict_encode("old_primary_key_32_bytes_long!!!".to_slice)
+    old_determ = Base64.strict_encode("old_determ_key_32_bytes_long!!!!".to_slice)
+
+    it "encrypts five rows in batches of 2" do
+      5.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }
+
+      helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: 2, progress: false).should eq(5)
+      MigEncTransparent.order(id: :asc).select.compact_map(&.ssn).size.should eq(5)
+    end
+
+    context "at the boundary: 1 and Int32::MAX (the Int32 type limit, so no larger value exists)" do
+      it "encrypts every row one batch of 1 at a time" do
+        2.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }
+
+        entries = mig_enc_capture { helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: 1, progress: false).should eq(2) }
+        mig_enc_raw("mig_enc_transparents", "ssn").compact.each(&.should_not(start_with("000-00-")))
+        MigEncTransparent.order(id: :asc).select.compact_map(&.ssn).should eq(["000-00-1000", "000-00-1001"])
+        mig_enc_batch_selects(entries).size.should eq(3) # 1 + 1, then an empty batch ends the loop
+      end
+
+      it "reads every row in one batch with Int32::MAX" do
+        3.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }
+
+        entries = mig_enc_capture { helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: Int32::MAX, progress: false).should eq(3) }
+        mig_enc_raw("mig_enc_transparents", "ssn").compact.each(&.should_not(start_with("000-00-")))
+        MigEncTransparent.order(id: :asc).select.compact_map(&.ssn).should eq(["000-00-1000", "000-00-1001", "000-00-1002"])
+        mig_enc_batch_selects(entries).size.should eq(1)
+        entries.count(&.starts_with?("UPDATE")).should eq(1)
+      end
+
+      it "decrypts every row with a batch of 1 and with Int32::MAX" do
+        {1, Int32::MAX}.each do |size|
+          mig_enc_reset
+          2.times { |row_number| MigEncTransparent.create!(name: "n#{row_number}", ssn: "secret-#{row_number}") }
+
+          entries = mig_enc_capture { helpers.decrypt_column(MigEncTransparent, :ssn, batch_size: size, progress: false).should eq(2) }
+          mig_enc_raw("mig_enc_transparents", "ssn").should eq(["secret-0", "secret-1"])
+          mig_enc_batch_selects(entries).size.should eq(size == 1 ? 3 : 1)
+        end
+      end
+
+      it "rotates every row with a batch of 1 and with Int32::MAX" do
+        {1, Int32::MAX}.each do |size|
+          mig_enc_reset
+          Grant::Encryption.with_context(primary_key: old_primary, deterministic_key: old_determ) do
+            2.times { |row_number| MigEncTransparent.create!(name: "n#{row_number}", ssn: "rot-#{row_number}") }
+          end
+
+          entries = mig_enc_capture do
+            helpers.rotate_encryption(MigEncTransparent, :ssn, old_keys: {primary: old_primary, deterministic: old_determ}, batch_size: size, progress: false).should eq(2)
+          end
+          MigEncTransparent.order(id: :asc).select.map(&.ssn).should eq(["rot-0", "rot-1"])
+          mig_enc_batch_selects(entries).size.should eq(size == 1 ? 3 : 1)
+        end
+      end
+
+      it "returns 0 and writes nothing for an empty table, for each helper" do
+        old_keys = {primary: old_primary, deterministic: old_determ}
+        {1, Int32::MAX}.each do |size|
+          entries = mig_enc_capture do
+            helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: size, progress: false).should eq(0)
+            helpers.decrypt_column(MigEncTransparent, :ssn, batch_size: size, progress: false).should eq(0)
+            helpers.rotate_encryption(MigEncTransparent, :ssn, old_keys: old_keys, batch_size: size, progress: false).should eq(0)
+          end
+          entries.none?(&.starts_with?("UPDATE")).should be_true
+        end
+        mig_enc_raw("mig_enc_transparents", "ssn").should be_empty
+      end
+    end
+
+    context "just past the boundary: 0, -1 and Int32::MIN" do
+      it "refuses each before reading any row, for each helper, and leaves the rows as they were" do
+        mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n', '000-00-1000')")
+        old_keys = {primary: old_primary, deterministic: nil}
+
+        {0, -1, Int32::MIN}.each do |size|
+          entries = mig_enc_capture do
+            expect_raises(ArgumentError, /\Abatch_size must be positive\z/) do
+              helpers.encrypt_column(MigEncTransparent, :ssn, batch_size: size, progress: false)
+            end
+            expect_raises(ArgumentError, /\Abatch_size must be positive\z/) do
+              helpers.decrypt_column(MigEncTransparent, :ssn, batch_size: size, progress: false)
+            end
+            expect_raises(ArgumentError, /\Abatch_size must be positive\z/) do
+              helpers.rotate_encryption(MigEncTransparent, :ssn, old_keys: old_keys, batch_size: size, progress: false)
+            end
+          end
+          entries.should be_empty
+        end
+        mig_enc_raw("mig_enc_transparents", "ssn").should eq(["000-00-1000"])
+      end
     end
   end
 

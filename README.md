@@ -736,7 +736,7 @@ CRYSTAL_CACHE_DIR=$PWD/.crystal-cache CURRENT_ADAPTER=mysql MYSQL_DATABASE_URL=m
 
 `make mysql-spec` starts MySQL 8 and runs the same full suite.
 
-Line coverage of `src/` is measured with kcov on Linux in CI (`scripts/coverage.sh`), running the suite on the SQLite adapter in the groups `scripts/coverage-groups.sh` prints. `.coverage-floor` holds the floor: a pull request that drops coverage below it fails, and one that raises coverage may raise the floor.
+Line coverage of `src/` is measured with kcov on Linux in CI (`scripts/coverage.sh`), running the suite on the SQLite adapter in the groups `scripts/coverage-groups.sh` prints. The `Coverage` workflow measures the groups in shares on several runners, and its last job, `Line coverage (kcov, Linux)`, merges them. To measure everything on one Linux machine, set the environment of the workflow's `Measure the share` step without `COVERAGE_SHARE_ONLY`, with `COVERAGE_GROUPS_COMMAND=scripts/coverage-groups.sh`, and run `scripts/coverage.sh`. `.coverage-floor` holds the floor: a pull request that drops coverage below it fails, and one that raises coverage may raise the floor.
 
 ### On PostgreSQL and MySQL servers that other work shares
 

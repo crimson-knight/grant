@@ -28,5 +28,6 @@ bin
 # each install, so it stays out of the repository.
 /.minecart/
 
-# kcov output of scripts/coverage.sh.
+# kcov output of scripts/coverage.sh, and the shares it merges.
 /coverage/
+/coverage-shares/
