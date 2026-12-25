@@ -82,11 +82,13 @@ private module CommitSteps
   end
 
   # Yields a session on `app.db` with `aux.db` attached, both with a change in
-  # the open transaction, the files it uses, and the two paths.
-  def self.with_changes_in_two_files(& : Engine::Query::Session, WatchedFileSystem, String, String ->) : Nil
-    with_database(:delete) do |path|
+  # the open transaction, the files it uses, and the two paths. Afterward
+  # `app.db` must hold *main_row* and `aux.db` *aux_row*: 2 is the change, 1
+  # the row before it.
+  def self.with_changes_in_two_files(journal_mode : Engine::JournalMode = :delete, main_row : UInt8 = 2_u8, aux_row : UInt8 = 2_u8, & : Engine::Query::Session, WatchedFileSystem, String, String ->) : Nil
+    with_database(journal_mode) do |path|
       aux_path = File.join(File.dirname(path), "aux.db")
-      make_database(aux_path, :delete)
+      make_database(aux_path, journal_mode)
       file_system = WatchedFileSystem.new
       database = open(path, file_system)
       session = Engine::Query::Session.new(database)
@@ -96,8 +98,44 @@ private module CommitSteps
       yield session, file_system, path, aux_path
       session.close_attached
       database.close
-      SQLiteFileCheck.expect_sound(path, {2})
-      SQLiteFileCheck.expect_sound(aux_path, {2})
+      SQLiteFileCheck.expect_sound(path, {main_row})
+      SQLiteFileCheck.expect_sound(aux_path, {aux_row})
+    end
+  end
+
+  # Yields what `with_changes_in_two_files` yields while another connection
+  # reads each file, and the list that gets the file of every try to lock.
+  # `app.db`'s reader leaves at the 5th try and `aux.db`'s at the try
+  # *aux_reader_leaves_at*.
+  #
+  # With busy_timeout 100 the handler sleeps 8 times: 1, 2, 5, 10, 15, 20, 25
+  # and the last 22 ms. Four go to `app.db` and four to `aux.db`, whose last
+  # try is the 10th of all.
+  def self.with_readers_of_two_files(aux_reader_leaves_at : UInt8, & : Engine::Query::Session, Array(String) ->) : Nil
+    with_changes_in_two_files do |session, file_system, path, aux_path|
+      main_reader = open(path)
+      aux_reader = open(aux_path)
+      {main_reader, aux_reader}.each(&.pager.acquire_read_lock)
+      list_of_tries = [] of String
+      file_system.watcher = WatchedFileSystem::Watcher.new do |call, file|
+        next unless call.lock?
+        list_of_tries << File.basename(file)
+        main_reader.close if list_of_tries.size == 5
+        aux_reader.close if list_of_tries.size == aux_reader_leaves_at
+      end
+      session.database.pager.busy_timeout = 100.milliseconds
+      yield session, list_of_tries
+    end
+  end
+
+  # From now on every sync of the file *name* fails, or only the first one.
+  def self.refuse_sync(file_system : WatchedFileSystem, name : String, once : Bool) : Nil
+    has_refused = false
+    file_system.watcher = WatchedFileSystem::Watcher.new do |call, file|
+      next unless call.sync? && File.basename(file) == name
+      next if once && has_refused
+      has_refused = true
+      raise IO::Error.new("sync of #{name} refused")
     end
   end
 
@@ -254,25 +292,77 @@ describe Grant::SQLiteEngine::Query::Session do
       end
     end
 
-    # With busy_timeout 100 the handler sleeps 8 times: 1, 2, 5, 10, 15, 20,
-    # 25 and the last 22 ms.
-    it "waits for the readers of both files on one busy_timeout" do
-      CommitSteps.with_changes_in_two_files do |session, file_system, path, aux_path|
-        main_reader = CommitSteps.open(path)
-        aux_reader = CommitSteps.open(aux_path)
-        {main_reader, aux_reader}.each(&.pager.acquire_read_lock)
-        list_of_tries = [] of String
-        file_system.watcher = WatchedFileSystem::Watcher.new do |call, file|
-          next unless call.lock?
-          list_of_tries << File.basename(file)
-          main_reader.close if list_of_tries.size == 5
+    context "at the boundary: the last reader leaves at the last try of one busy_timeout" do
+      it "stores both files" do
+        CommitSteps.with_readers_of_two_files(aux_reader_leaves_at: 10_u8) do |session, list_of_tries|
+          session.commit_transaction
+          session.in_transaction?.should be_false
+          list_of_tries.should eq(["app.db"] * 5 + ["aux.db"] * 5)
         end
-        session.database.pager.busy_timeout = 100.milliseconds
-        error = expect_raises(Grant::SQLiteEngine::SQLError, "database is locked") { session.commit_transaction }
-        error.result_code.should eq(Grant::SQLiteEngine::SQLError::BUSY)
-        list_of_tries.should eq(["app.db"] * 5 + ["aux.db"] * 5)
-        aux_reader.close
-        session.commit_transaction
+      end
+    end
+
+    context "just past the boundary: the last reader leaves after that try" do
+      it "is refused with the transaction open, and the next COMMIT stores both files" do
+        CommitSteps.with_readers_of_two_files(aux_reader_leaves_at: 11_u8) do |session, list_of_tries|
+          error = expect_raises(Grant::SQLiteEngine::SQLError, "database is locked") { session.commit_transaction }
+          error.result_code.should eq(Grant::SQLiteEngine::SQLError::BUSY)
+          list_of_tries.should eq(["app.db"] * 5 + ["aux.db"] * 5)
+          session.in_transaction?.should be_true
+          session.commit_transaction
+        end
+      end
+    end
+
+    {"app.db", "app.db-journal", "aux.db", "aux.db-journal"}.each do |name|
+      it "undoes both files when one sync of #{name} fails" do
+        CommitSteps.with_changes_in_two_files(main_row: 1_u8, aux_row: 1_u8) do |session, file_system, path, aux_path|
+          CommitSteps.refuse_sync(file_system, name, once: true)
+          expect_raises(IO::Error, "sync of #{name} refused") { session.commit_transaction }
+          session.in_transaction?.should be_false
+          {path, aux_path}.each { |file| File.exists?("#{file}-journal").should be_false }
+        end
+      end
+    end
+
+    it "undoes both files in WAL mode when one sync of the first WAL fails" do
+      CommitSteps.with_changes_in_two_files(:wal, main_row: 1_u8, aux_row: 1_u8) do |session, file_system, _, _|
+        CommitSteps.refuse_sync(file_system, "app.db-wal", once: true)
+        expect_raises(IO::Error, "sync of app.db-wal refused") { session.commit_transaction }
+        session.in_transaction?.should be_false
+      end
+    end
+
+    # Each WAL is permanent once its frames are in it (#515).
+    it "keeps the first file's change in WAL mode when one sync of the second WAL fails" do
+      CommitSteps.with_changes_in_two_files(:wal, main_row: 2_u8, aux_row: 1_u8) do |session, file_system, _, _|
+        CommitSteps.refuse_sync(file_system, "aux.db-wal", once: true)
+        expect_raises(IO::Error, "sync of aux.db-wal refused") { session.commit_transaction }
+        session.in_transaction?.should be_false
+      end
+    end
+
+    context "when the rollback of a failed COMMIT fails as well" do
+      it "keeps the transaction open, and a ROLLBACK undoes both files once the drive works" do
+        CommitSteps.with_changes_in_two_files(main_row: 1_u8, aux_row: 1_u8) do |session, file_system, _, _|
+          CommitSteps.refuse_sync(file_system, "aux.db", once: false)
+          expect_raises(IO::Error, "sync of aux.db refused") { session.commit_transaction }
+          session.in_transaction?.should be_true
+          file_system.watcher = WatchedFileSystem::Watcher.new { |_call, _file| }
+          CommitSteps.run(session, "ROLLBACK")
+          session.in_transaction?.should be_false
+        end
+      end
+
+      # The behavior #580 is to repair: a COMMIT must be refused here.
+      it "stores only the second file with another COMMIT once the drive works" do
+        CommitSteps.with_changes_in_two_files(main_row: 1_u8, aux_row: 2_u8) do |session, file_system, _, _|
+          CommitSteps.refuse_sync(file_system, "aux.db", once: false)
+          expect_raises(IO::Error, "sync of aux.db refused") { session.commit_transaction }
+          file_system.watcher = WatchedFileSystem::Watcher.new { |_call, _file| }
+          session.commit_transaction
+          session.in_transaction?.should be_false
+        end
       end
     end
 

@@ -14,6 +14,8 @@
     `disk I/O error`), the transaction is over and undone, as with the C library. It stayed open before.
     `Model.transaction` needs no change. Code that sends `COMMIT` itself gets `cannot rollback - no
     transaction is active` from a ROLLBACK after such an error, and can start the next transaction at once.
+    With two files in WAL mode whose second one cannot be written, the first one's change stays stored
+    (#515), so running the whole transaction again applies that change twice.
   - Two cases remain: a crash or a storage error in the last step of a COMMIT over several files (#515), and
     a rollback that fails as well (#580).
 
