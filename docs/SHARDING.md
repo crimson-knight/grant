@@ -128,6 +128,22 @@ is omitted from the projection. With ascending order PostgreSQL puts NULLs
 last by default, while SQLite and MySQL put them first. Descending order
 reverses those defaults. Complete ties retain shard order.
 
+Numbers, times, booleans and decimals merge by value. Text merges byte by byte,
+so "Zoe" comes before "adam". That matches one table only when the database
+orders text the same way: SQLite's default, the `C` collation on PostgreSQL or a
+`_bin` collation on MySQL. With another collation each shard cuts its own page
+in that order and the merged page can hold other rows than one table would.
+Order by a number or a time, or give the column a binary collation, when the
+page must be exact.
+
+Order by columns when several shards take part. An expression such as
+`order("lower(label) DESC")` raises `Grant::Sharding::ScatterAggregateError`,
+for `select`, `pluck` and `last`; it works on one shard with `on_shard`.
+
+`distinct` removes equal rows on each shard. The same row on two shards comes
+back twice. Select every column that a `distinct` query orders by; otherwise it
+raises `ScatterAggregateError`.
+
 Each shard fetches at most the offset plus the limit, capped at `Int64::MAX`.
 An offset alone can require reading every matching row on every shard.
 

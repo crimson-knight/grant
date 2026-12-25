@@ -63,6 +63,49 @@ describe "Scatter-gather pages for count, pluck and exists?" do
     end
   end
 
+  describe "an ORDER BY expression" do
+    it "is refused for records, projections and last over several shards" do
+      ["abs(id) DESC", "abs(id)", "lower(label) DESC"].each do |expression|
+        relation = S02PageMergeThing.order(expression).order(:id)
+        [relation, relation.limit(3), relation.offset(2)].each do |page|
+          StatementRecorder.statements do
+            expect_raises(Grant::Sharding::ScatterAggregateError, /ORDER BY .* across 2 shards cannot be merged/) { page.select }
+            expect_raises(Grant::Sharding::ScatterAggregateError, /ORDER BY/) { page.pluck(:id) }
+            expect_raises(Grant::Sharding::ScatterAggregateError, /ORDER BY/) { page.pluck(:id, :label) }
+            expect_raises(Grant::Sharding::ScatterAggregateError, /ORDER BY/) { page.last }
+          end.should be_empty
+        end
+      end
+    end
+
+    it "is accepted where no order is merged" do
+      S02PageMergeThing.on_shard(:one).all.order("abs(id) DESC").limit(2).select.map(&.id!).should eq([9_i64, 7_i64])
+      S02PageMergeThing.order("abs(id) DESC").limit(3).count.should eq(3_i64)
+      S02PageMergeThing.order("abs(id) DESC").offset(10).exists?.should be_false
+      S02PageMergeThing.order("abs(id) DESC").limit(0).select.should be_empty
+    end
+  end
+
+  describe "a DISTINCT read" do
+    it "refuses an order column outside the projection" do
+      page = S02PageMergeThing.select(:tenant_id).distinct
+      [page.order(:id), page.order(:tenant_id).order(:id).limit(2)].each do |refused|
+        expect_raises(Grant::Sharding::ScatterAggregateError, /DISTINCT rows ordered by id across 2 shards/) { refused.select }
+      end
+    end
+
+    it "keeps an order column of the projection" do
+      S02PageMergeThing.select(:tenant_id).distinct.order(:tenant_id).select.map(&.tenant_id).should eq([1_i64, 2_i64])
+      S02PageMergeThing.select(:tenant_id).distinct.order("s02_page_merge_things.tenant_id", :desc).limit(1).select.map(&.tenant_id).should eq([2_i64])
+      S02PageMergeThing.all.distinct.order(:id).limit(3).select.map(&.id!).should eq([1_i64, 2_i64, 3_i64])
+    end
+
+    it "keeps an order column outside the projection on one shard" do
+      rows = S02PageMergeThing.on_shard(:one).all.select(:tenant_id).distinct.order(:id).select
+      rows.map(&.tenant_id).should eq([1_i64])
+    end
+  end
+
   describe "#select_without_routing" do
     it "keeps the shard of each projected record" do
       page = S02PageMergeThing.order(:id).select(:id).limit(2)

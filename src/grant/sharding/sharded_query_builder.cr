@@ -173,6 +173,21 @@ module Grant::Sharding
       Grant::Query::Executor::Pluck(Model).new(sql, rows_assembler.numbered_parameters, field_names).run
     end
 
+    # The same rows, with the values of *order_fields* read into *keys*.
+    # :nodoc:
+    def pluck_rows_without_routing(field_names : Array(String), order_fields : Array(String), keys : Array(Array(Grant::Columns::Type))) : Array(Array(Grant::Columns::Type))
+      return pluck_rows_without_routing(field_names) if order_fields.empty?
+
+      field_names.each do |name|
+        Grant::Query::SqlExpression.validate!(name, "pluck expression") unless Grant::Query::SqlExpression.identifier?(name)
+      end
+
+      rows_assembler = assembler
+      selected = field_names + order_fields
+      sql = rows_assembler.pluck_sql(selected)
+      Grant::Query::Executor::Pluck(Model).new(sql, rows_assembler.numbered_parameters, selected).run_with_order_keys(order_fields.size.to_u32, keys)
+    end
+
     # Override count to use routing
     def count : Query::Builder::CountResult
       return count_without_routing if @local_execution

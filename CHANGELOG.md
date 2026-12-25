@@ -5,16 +5,23 @@
 - #238: `limit` and `offset` take a whole number, or text of decimal digits,
   from 0 through `Int64::MAX`. Anything else raises `ArgumentError` when the
   relation is built, and a loaded relation keeps its rows. An offset without a
-  limit now works on SQLite and MySQL.
+  limit now works on SQLite and MySQL, in an association's scope too.
   - **What can change for your app:** a negative limit or offset and a float
     now raise. Before, SQLite read `limit(-1)` as "no limit", and `limit(2.7)`
     became 2. A number past `Int64::MAX` raises `ArgumentError`, no longer
     `OverflowError`. `first`, `take` and `last` raise `ArgumentError` for a
     negative count on every relation.
-- #237: A query over several shards returns the page that one table would
-  return: `nulls:` and the database's own place for NULL are followed, `limit`
-  and `offset` also hold for `count`, `exists?` and `last`, and rows that tie
-  keep the order of the shards.
+- #237: A query over several shards that orders by numbers, decimals, times or
+  booleans returns the page that one table would return: `nulls:` and the
+  database's own place for NULL are followed, `limit` and `offset` also hold for
+  `count`, `exists?` and `last`, and rows that tie keep the order of the shards.
+  Text is merged byte by byte, as before, so a page ordered by text matches one
+  table only under a binary collation (see `docs/SHARDING.md`).
+  - **What can change for your app:** over several shards, `order` with an SQL
+    expression raises `Grant::Sharding::ScatterAggregateError` for records,
+    `pluck` and `last`, and so does a `distinct` query ordered by a column it
+    does not select. Order by columns, and select the ones a `distinct` query
+    orders by.
 - #257: A `merge` that a sharded relation refuses leaves that relation as it was.
 - #337, #338: Counter updates take the smallest `Int32` and `Int64` change
   without overflowing, and a typed sum over a list cut into several statements

@@ -12,7 +12,9 @@ end
 
 # :nodoc:
 # Merges sorted records or projections from IN chunks and database shards.
-# Positions break complete ties in input order.
+# Positions break complete ties in input order. Text compares byte by byte, so
+# merged text follows one table only where the database orders text that way
+# too: SQLite's BINARY, PostgreSQL's "C", a `_bin` collation on MySQL.
 class Grant::Query::MergedPage
   # Compares non-null values in their native precision for both ORDER and extrema.
   def self.compare(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32

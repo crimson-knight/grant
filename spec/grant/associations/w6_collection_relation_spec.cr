@@ -11,6 +11,7 @@ require "../../support/statement_recorder"
     column name : String?
     has_many :w6r_posts, class_name: W6rPost, foreign_key: :w6r_user_id
     has_many :w6r_published_posts, -> { where(active: true) }, class_name: W6rPost, foreign_key: :w6r_user_id
+    has_many :w6r_later_posts, -> { order(:id).offset(1) }, class_name: W6rPost, foreign_key: :w6r_user_id
     has_many :w6r_links, class_name: W6rLink, foreign_key: :w6r_user_id
     has_many :w6r_tags, class_name: W6rTag, through: :w6r_links
   end
@@ -177,6 +178,12 @@ describe "association collection as a chainable relation" do
 
     user.w6r_published_posts.order(score: :desc).pluck(:title).map(&.first).should eq(["d", "a", "b"])
     user.w6r_published_posts.sum(:score).to_s.should eq("9")
+  end
+
+  it "applies an offset of the association scope beside a raw clause" do
+    user, _ = w6r_fixture
+    user.w6r_later_posts.to_a.map(&.title).should eq(["b", "c", "d"])
+    user.w6r_later_posts.all("AND w6r_posts.score > ?", [1_i64] of Grant::Columns::Type).to_a.map(&.title).should eq(["c", "d"])
   end
 
   it "works on a has_many :through collection" do

@@ -1,4 +1,5 @@
 require "../../strict_annotations"
+require "../order_key"
 
 module Grant::Query::Executor
   @[TypeBound(Model, Grant::Base)]
@@ -58,7 +59,7 @@ module Grant::Query::Executor
           plan.ordinals.pop(width)
           result.each do
             rows << Model.from_rs(result, plan)
-            values << Array(Grant::Columns::Type).new(width) { result.read(Grant::Columns::Type) }
+            values << Array(Grant::Columns::Type).new(width) { Grant::Query::OrderKey.read(result) }
           end
         end
         adapter.run_query(@sql, @args, Model.name, reader)

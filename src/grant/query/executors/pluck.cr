@@ -1,4 +1,5 @@
 require "../../strict_annotations"
+require "../order_key"
 
 module Grant::Query::Executor
   @[TypeBound(Model, Grant::Base)]
@@ -44,6 +45,35 @@ module Grant::Query::Executor
       end
 
       results
+    end
+
+    private alias Rows = Array(Array(Grant::Columns::Type))
+
+    # Reads the last *width* columns of every row into *keys* as the ORDER BY
+    # values of a merge, and returns the rows without them.
+    # :nodoc:
+    @[TypeOnce]
+    def run_with_order_keys(width : UInt32, keys : Array(Array(Grant::Columns::Type))) : Array(Array(Grant::Columns::Type))
+      log @sql, @args
+      start_time = Time.instant
+      adapter = Model.adapter
+      plucked = @fields.size - width.to_i32
+      copy = Proc(Tuple(Rows, Rows), Tuple(Rows, Rows)).new { |batch| {batch[0].map(&.dup), batch[1].dup} }
+      rows, order_values = Grant::QueryCache.fetch(adapter, @sql, @args, Model.name, copy) do
+        batch = Rows.new
+        values = Rows.new
+        reader = Proc(DB::ResultSet, Nil).new do |result|
+          result.each do
+            batch << Array(Grant::Columns::Type).new(plucked) { result.read(Grant::Columns::Type) }
+            values << Array(Grant::Columns::Type).new(width) { Grant::Query::OrderKey.read(result) }
+          end
+        end
+        adapter.run_query(@sql, @args, Model.name, reader)
+        {batch, values}
+      end
+      keys.concat(order_values)
+      log_query_with_timing(@sql, @args, Time.instant - start_time, rows.size, Model.name)
+      rows
     end
   end
 end

@@ -16,6 +16,7 @@ class ScatterPageRow < Grant::Base
   column id : Int64, primary: true
   column tenant_id : Int64
   column score : Int64?
+  column price : BigDecimal?
 end
 
 {% begin %}
@@ -26,6 +27,7 @@ end
     column id : Int64, primary: true
     column tenant_id : Int64
     column score : Int64?
+    column price : BigDecimal?
   end
 {% end %}
 
@@ -35,13 +37,15 @@ private def with_page_shards(&) : Nil
       Grant::ConnectionRegistry.establish_connection("scatter_page", one.url, :primary, :one)
       Grant::ConnectionRegistry.establish_connection("scatter_page", two.url, :primary, :two)
       {one, two, M03Fixture.adapter}.each do |target|
-        target.open(&.exec("CREATE TABLE scatter_page_rows (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, score BIGINT)"))
+        target.open(&.exec("CREATE TABLE scatter_page_rows (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, score BIGINT, price NUMERIC(30,2))"))
       end
+      # The two large prices differ past the digits of a Float64.
+      prices = {"9.00", "10.00", "100.00", "NULL", "-5.00", "90071992547409931.01", "90071992547409931.02", "-20.00"}
       # Each score occurs on both shards. The id breaks ties across them.
       {"NULL", "1", "2", "NULL", "1", "2", "1", "2"}.each_with_index do |score, index|
         id = index + 1
         target = id.odd? ? one : two
-        sql = "INSERT INTO scatter_page_rows VALUES (#{id}, #{id.odd? ? 1 : 2}, #{score})"
+        sql = "INSERT INTO scatter_page_rows VALUES (#{id}, #{id.odd? ? 1 : 2}, #{score}, #{prices[index]})"
         target.open(&.exec(sql))
         M03Fixture.adapter.open(&.exec(sql))
       end
@@ -80,6 +84,27 @@ describe "Sharded pages against the same rows on one table" do
       split.order(:score, :asc, nulls: :first).limit(2).pluck(:id).should eq([1_i64, 4_i64])
       qualified = split.order("scatter_page_rows.score", :asc, nulls: :last).order(:id)
       qualified.select.map(&.id!).should eq([2_i64, 5_i64, 7_i64, 3_i64, 6_i64, 8_i64, 1_i64, 4_i64])
+    end
+  end
+
+  it "orders records and hidden projection keys by an exact decimal" do
+    with_page_shards do
+      split = ScatterPageRow.where(:id, :gt, 0_i64)
+      plain = SinglePageRow.where(:id, :gt, 0_i64)
+      split.order(:price, :asc, nulls: :last).order(:id).select.map(&.id!).should eq([8_i64, 5_i64, 1_i64, 2_i64, 3_i64, 6_i64, 7_i64, 4_i64])
+      [:asc, :desc].each do |direction|
+        [nil, :first, :last].each do |placement|
+          [{nil, nil}, {3_i64, nil}, {3_i64, 4_i64}].each do |limit, offset|
+            page = split.order(:price, direction, nulls: placement).order(:id).limit(limit).offset(offset)
+            ids = plain.order(:price, direction, nulls: placement).order(:id).limit(limit).offset(offset).select.map(&.id!)
+            page.select.map(&.id!).should eq(ids)
+            page.pluck(:id).should eq(ids)
+            page.pluck(:id, :score).map(&.first).should eq(ids)
+            page.select(:id).select.map(&.id!).should eq(ids)
+            page.last.try(&.id).should eq(ids.last)
+          end
+        end
+      end
     end
   end
 

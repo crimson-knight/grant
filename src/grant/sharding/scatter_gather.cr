@@ -54,6 +54,8 @@ module Grant::Sharding
       return [] of Model if @query.limit == 0
       return gather { |_| local(@query).select_without_routing }.first if @shards.size == 1
 
+      guard_order_mergeable!
+      guard_distinct_order!
       page = merged_page
       fetch = shard_fetch_query(page)
       # Each fiber owns its keys. Publish them in shard order together with
@@ -220,6 +222,33 @@ module Grant::Sharding
       raise ScatterAggregateError.new("#{Model.name}: #{operation} over a grouped or DISTINCT relation with LIMIT, OFFSET or ORDER BY across #{@shards.size} shards cannot be merged")
     end
 
+    # An ORDER BY expression has no direction or NULL placement that the merge
+    # could follow, so its rows cannot be put in order outside the database.
+    private def guard_order_mergeable! : Nil
+      term = @query.order_fields.find(&.[:direction].raw?)
+      return unless term
+
+      raise ScatterAggregateError.new("#{Model.name}: ORDER BY #{term[:field]} across #{@shards.size} shards cannot be merged; order by columns, or read one shard with on_shard")
+    end
+
+    # The merge reads each ORDER BY column beside the projection. In a DISTINCT
+    # read a column outside the projection would make equal rows differ.
+    private def guard_distinct_order! : Nil
+      return unless @query.distinct?
+
+      projected = (@query.select_columns || Model.fields).map { |name| own_column(name) }
+      return if projected.includes?("*")
+      term = @query.order_fields.find { |order| !projected.includes?(own_column(order[:field])) }
+      return unless term
+
+      raise ScatterAggregateError.new("#{Model.name}: DISTINCT rows ordered by #{term[:field]} across #{@shards.size} shards cannot be merged; select that column too")
+    end
+
+    # *name* without the model's own table in front.
+    private def own_column(name : String) : String
+      name.lchop("#{Model.table_name}.")
+    end
+
     # Counts the page without narrowing a SQL offset to an array index.
     private def page_count(page : Grant::Query::MergedPage) : Int64
       fetch = shard_fetch_query(page)
@@ -242,18 +271,20 @@ module Grant::Sharding
     # `limit + offset` rows; the rows are merge-sorted, the page is cut once,
     # and the ORDER BY columns are dropped again.
     private def paged_pluck_rows(plucked : Array(String)) : Array(Array(Grant::Columns::Type))
+      guard_order_mergeable!
       page = merged_page
-      width = plucked.size.to_u32
-      field_names = plucked + page.list_of_columns
       fetch = shard_fetch_query(page)
-      rows = [] of Array(Grant::Columns::Type)
-      gather { |_| local(fetch).pluck_rows_without_routing(field_names) }.each do |batch|
-        batch.each do |row|
-          page.list_of_keys << row[width..] unless page.list_of_columns.empty?
-          rows << row
-        end
+      batches = gather do |_|
+        keys = [] of Array(Grant::Columns::Type)
+        rows = local(fetch).pluck_rows_without_routing(plucked, page.list_of_columns, keys)
+        {rows, keys}
       end
-      page.finish(rows).map { |row| row[0, width] }
+      merged = [] of Array(Grant::Columns::Type)
+      batches.each do |rows, keys|
+        merged.concat(rows)
+        page.list_of_keys.concat(keys)
+      end
+      page.finish(merged)
     end
 
     # Runs *block* on every shard and returns the results in shard order. The

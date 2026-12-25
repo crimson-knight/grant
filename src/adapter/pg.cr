@@ -560,6 +560,15 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
   end
 end
 
+class Grant::PG::ResultSet
+  # Reads a NUMERIC as an exact number and every other column as `read` does.
+  # :nodoc:
+  def read_with_exact_decimal
+    value = read
+    value.is_a?(Grant::PG::Numeric) ? Grant::Query::OrderKey.decimal(value.to_s) : value
+  end
+end
+
 require "./pg_test_helpers"
 
 Grant::Adapter::Registry.register(Grant::Adapter::Pg, "postgres", "postgresql", "pg")
