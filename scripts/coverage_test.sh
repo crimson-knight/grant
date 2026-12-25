@@ -2,8 +2,10 @@
 # Tests scripts/coverage.sh at its edges with stand-ins for kcov and for
 # `crystal build` (the report itself runs on the real compiler): one group and
 # several, blank group lines, a failing or empty groups command, a missing,
-# met or missed floor, a second floor (COVERAGE_PART), and a failing spec.
-# CI runs it before each coverage measurement.
+# met or missed floor, a second floor (COVERAGE_PART), a failing spec, and a
+# measurement in shares (COVERAGE_SHARE_ONLY) with its merge
+# (COVERAGE_MERGE_SHARES), also with a share that is missing, empty, damaged,
+# repeated, failed or canceled. The Coverage workflow runs it.
 #
 #   scripts/coverage_test.sh
 set -euo pipefail
@@ -32,7 +34,8 @@ fi
 exec "$REAL_CRYSTAL" "$@"
 STUB
 # kcov OPTIONS OUT BINARY ... writes OUT/<binary name>/coverage.json from
-# STUB_GROUP_JSON_<n> (n from the binary name) and exits STUB_KCOV_STATUS_<n>;
+# STUB_GROUP_JSON_<n> (n from the binary name) and a metadata file beside it,
+# and exits STUB_KCOV_STATUS_<n>; with STUB_KCOV_WRITES_NOTHING it only exits;
 # kcov --merge OUT DIR... writes OUT/kcov-merged/coverage.json from
 # STUB_MERGED_JSON.
 cat > "$scratch/bin/kcov" <<'STUB'
@@ -48,7 +51,9 @@ shift
 out="$1" binary="$2"
 name="$(basename "$binary")"
 number="${name#specs-}"
-mkdir -p "$out/$name"
+[ -z "${STUB_KCOV_WRITES_NOTHING:-}" ] || exit 0
+mkdir -p "$out/$name/metadata"
+echo "lines of $name" > "$out/$name/metadata/0a1b2c3d"
 json_variable="STUB_GROUP_JSON_$number"
 status_variable="STUB_KCOV_STATUS_$number"
 printf '%s' "${!json_variable}" > "$out/$name/coverage.json"
@@ -229,7 +234,159 @@ expect "a missing kcov fails before any build" 64 "STUB_GROUP_JSON_1=$half" "PAT
 expect_output "a missing kcov fails before any build: the refusal names its reason" "coverage: kcov is not on PATH"
 expect_no_build "a missing kcov builds nothing"
 
-rm "$project/spec/a/one_spec.cr" "$project/spec/two_spec.cr"
+# Shares: three groups, measured in two shares and merged. The shares are
+# measured in the project itself, as each CI job does in its own checkout.
+rm -rf "$project/coverage"
+echo "x = 1" > "$project/src/x.cr"
+: > "$project/spec/three_spec.cr"
+printf '#!/usr/bin/env bash\necho spec/a/one_spec.cr\necho spec/two_spec.cr\necho ./spec/three_spec.cr\n' > "$project/scripts/groups"
+shares="$project/shares"
+# measure_share NAME STATUS GROUPS_COMMAND ENV... measures one share and keeps
+# it as shares/NAME, as the CI artifact does.
+measure_share() {
+  local name="$1" wanted="$2" command="$3"
+  shift 3
+  expect "share $name is measured" "$wanted" COVERAGE_SHARE_ONLY=1 "COVERAGE_GROUPS_COMMAND=$command" \
+    "STUB_GROUP_JSON_1=$half" "STUB_GROUP_JSON_2=$half" "$@"
+  mkdir -p "$shares"
+  rm -rf "${shares:?}/$name"
+  mv "$project/coverage/share" "$shares/$name"
+}
+# expect_merge NAME STATUS ENV... merges what is in shares/.
+expect_merge() {
+  local name="$1" wanted="$2"
+  shift 2
+  expect "$name" "$wanted" COVERAGE_MERGE_SHARES=shares COVERAGE_GROUPS_COMMAND=scripts/groups "STUB_MERGED_JSON=$half" "$@"
+}
+expect_no_report() { # NAME
+  if grep -q '^## Line coverage' "$scratch/out"; then list_of_failures+=("$1: a report was printed"); else passes=$((passes + 1)); fi
+}
+fresh_shares() {
+  rm -rf "$shares"
+  cp -R "$scratch/good-shares" "$shares"
+}
+first_share="head -n 2 scripts/groups | grep -o 'spec/.*'; echo spec/two_spec.cr"
+last_share="echo spec/three_spec.cr"
+
+echo "99.9" > "$project/.coverage-floor"
+measure_share 1 0 "$first_share"
+expect_output "a share is measured without the floor check" "coverage: the share of 2 groups is in coverage/share"
+expect_no_report "a share is measured without a report"
+if grep -q '^merge ' "$STUB_LOG"; then list_of_failures+=("a share is not merged"); else passes=$((passes + 1)); fi
+measure_share 2 0 "$last_share"
+echo "54.3" > "$project/.coverage-floor"
+cp -R "$shares" "$scratch/good-shares"
+
+expect_merge "two shares that hold every group pass" 0 "COVERAGE_SHARE_JOBS=success success"
+expect_output "the merged shares are reported" "543 of 1000 lines"
+expect_output "kcov merges every group of every share" \
+  "merge --merge $project/coverage/kcov-merged $shares/1/kcov/specs-1 $shares/1/kcov/specs-2 $shares/2/kcov/specs-1"
+if grep -qE '^(build|kcov) ' "$STUB_LOG"; then list_of_failures+=("a merge builds and measures nothing"); else passes=$((passes + 1)); fi
+expect_merge "the job results are optional" 0
+echo "54.4" > "$project/.coverage-floor"
+expect_merge "merged shares one tenth below the floor fail" 1 "COVERAGE_SHARE_JOBS=success success"
+expect_output "merged shares below the floor name it" "is below the floor of 54.4%"
+echo "54.3" > "$project/.coverage-floor"
+
+for result in failure cancelled skipped; do
+  expect_merge "a job that ended with $result fails the merge" 1 "COVERAGE_SHARE_JOBS=success $result"
+  expect_output "a job that ended with $result is named" "coverage: a job this merge depends on ended with \"$result\""
+  expect_output "a job that ended with $result still shows the coverage" "543 of 1000 lines"
+done
+expect_merge "job results that are blank are refused" 64 "COVERAGE_SHARE_JOBS= "
+expect_output "job results that are blank are refused: the refusal names its reason" "coverage: COVERAGE_SHARE_JOBS names no result"
+
+mv "$shares/2" "$scratch/away"
+expect_merge "a missing share fails" 2 "COVERAGE_SHARE_JOBS=success success"
+expect_output "a missing share names its groups" "coverage: no share holds these groups"
+if grep -qx "spec/three_spec.cr" "$scratch/out" && ! grep -qx "spec/two_spec.cr" "$scratch/out"; then passes=$((passes + 1)); else list_of_failures+=("a missing share: exactly its groups are named"); fi
+expect_no_report "a missing share"
+mkdir "$shares/2"
+expect_merge "an empty share folder fails" 2
+expect_output "an empty share folder is named" "coverage: share 2 is incomplete or damaged"
+expect_no_report "an empty share folder"
+rm -rf "$shares" "$scratch/away"
+expect_merge "no folder of shares fails" 2
+expect_output "no folder of shares: the refusal names its reason" "coverage: COVERAGE_MERGE_SHARES: no folder \"shares\""
+mkdir "$shares"
+expect_merge "a folder without any share fails" 2
+expect_output "a folder without any share names the groups" "coverage: no share holds these groups"
+
+for file in groups status sources sha256sums kcov/specs-2/specs-2/metadata/0a1b2c3d; do
+  fresh_shares
+  rm "$shares/1/$file"
+  expect_merge "a share without its $file fails" 2
+  expect_output "a share without its $file is named" "coverage: share 1 is incomplete or damaged"
+  fresh_shares
+  : > "$shares/1/$file"
+  expect_merge "a share whose $file is empty fails" 2
+  expect_output "a share whose $file is empty is named" "coverage: share 1 is incomplete or damaged"
+done
+fresh_shares
+cp -R "$shares/2" "$shares/3"
+expect_merge "a group in two shares fails" 2
+expect_output "a group in two shares: the refusal names its reason" "coverage: groups in more than one share"
+fresh_shares
+printf '#!/usr/bin/env bash\necho spec/a/one_spec.cr\necho spec/two_spec.cr\n' > "$scratch/two-groups"
+chmod +x "$scratch/two-groups"
+expect_merge "a share with a group outside the list fails" 2 "COVERAGE_GROUPS_COMMAND=$scratch/two-groups"
+expect_output "a share with a group outside the list: the refusal names its reason" "coverage: groups in more than one share, or not in the list of groups"
+echo "x = 2" > "$project/src/x.cr"
+expect_merge "shares measured on other sources fail" 2
+expect_output "shares measured on other sources: the refusal names its reason" "coverage: share 1 was measured on other sources"
+echo "x = 1" > "$project/src/x.cr"
+
+# reseal SHARE writes its checksums again, so that only the changed content is
+# left to refuse.
+reseal() {
+  (cd "$shares/$1" && find groups status sources kcov -type f -exec sha256sum {} + | LC_ALL=C sort > sha256sums)
+}
+fresh_shares
+echo "ok" > "$shares/1/status"
+reseal 1
+expect_merge "a share whose spec status is not a number fails" 2
+expect_output "a share whose spec status is not a number is named" "coverage: share 1 has no spec status"
+fresh_shares
+for share in 1 2; do
+  rm -r "$shares/$share/kcov/"*
+  reseal "$share"
+done
+expect_merge "shares without any kcov data fail" 2
+expect_output "shares without any kcov data: the refusal names its reason" "coverage: the shares hold no kcov data"
+fresh_shares
+rm -r "$shares/1/kcov/specs-2"
+reseal 1
+expect_merge "a group that loads nothing from src/ may leave no kcov data" 0
+
+fresh_shares
+measure_share 2 5 "$last_share" STUB_KCOV_STATUS_1=5
+expect_output "a share with a failing spec names the status" "coverage: the specs failed under kcov (status 5)"
+expect_merge "a failing spec in one share fails the merge with its status" 5 "COVERAGE_SHARE_JOBS=success failure"
+expect_output "a failing spec in one share still shows the coverage" "543 of 1000 lines"
+
+rm -rf "$shares"
+measure_share whole 0 scripts/groups "STUB_GROUP_JSON_3=$half"
+expect_merge "a single share with every group passes" 0
+rm -rf "$shares"
+expect "a group for which kcov wrote nothing fails its share" 2 COVERAGE_SHARE_ONLY=1 COVERAGE_GROUPS_COMMAND=scripts/groups STUB_KCOV_WRITES_NOTHING=1
+expect_output "a group for which kcov wrote nothing is named" "coverage: kcov left no result for group 1"
+if [ -f "$project/coverage/share/sha256sums" ]; then list_of_failures+=("a share without a kcov result stays unfinished"); else passes=$((passes + 1)); fi
+
+fresh_shares
+expect "COVERAGE_SHARE_ONLY=2 is refused" 64 COVERAGE_SHARE_ONLY=2
+expect_output "COVERAGE_SHARE_ONLY=2 is refused: the refusal names its reason" "coverage: COVERAGE_SHARE_ONLY is 1 or empty"
+expect_merge "measuring and merging at once is refused" 64 COVERAGE_SHARE_ONLY=1
+expect_output "measuring and merging at once: the refusal names its reason" "exclude each other"
+expect "job results without shares are refused" 64 COVERAGE_SHARE_JOBS=success
+expect_output "job results without shares: the refusal names its reason" "coverage: COVERAGE_SHARE_JOBS goes with COVERAGE_MERGE_SHARES"
+for output_folder in shares shares/out; do
+  expect_merge "shares that COVERAGE_DIR=$output_folder overlaps are refused" 64 "COVERAGE_DIR=$output_folder"
+  expect_output "COVERAGE_DIR=$output_folder over the shares: the refusal names its reason" "must be apart"
+done
+if [ -f "$shares/1/groups" ]; then passes=$((passes + 1)); else list_of_failures+=("refused settings leave the shares alone"); fi
+rm -rf "$shares"
+
+rm "$project/spec/a/one_spec.cr" "$project/spec/two_spec.cr" "$project/spec/three_spec.cr"
 expect "no spec files fails" 64
 expect_output "no spec files fails: the refusal names its reason" "coverage: no spec files to measure"
 expect_no_build "no spec files builds nothing"
