@@ -1,3 +1,4 @@
+require "db/version"
 require "./pool_spec_support"
 require "log/spec"
 
