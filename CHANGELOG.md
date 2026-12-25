@@ -106,6 +106,14 @@
   later use.
 - When closing one connection raises, the others are now closed first, and then the first error is raised.
   Before, the error ended the close and the rest stayed open.
+- #185: **A replaced or removed connection stays closed when a health check was at work.** The check opened
+  the old pool again, and nothing closed it. This holds for `establish_connection` over an existing
+  connection, `remove_connection` and `clear_all`. See
+  [Inspecting and tearing down](docs/connection_pooling.md#inspecting-and-tearing-down). Thanks to @renich.
+  - **What can change for your app:** when closing the old pool raises, these three methods log a warning
+    that names the connection, and go on. Before, they raised the error although the registry had already
+    changed, and `clear_all` left the pools after that one open. `disconnect!` and `disconnect_all!` still
+    raise it.
 
 ## 0.32.5 (2026-12-25)
 
