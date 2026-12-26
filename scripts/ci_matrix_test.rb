@@ -24,12 +24,18 @@ end
   [%w[src/adapter/pool_support.cr], [:sqlite, :mysql, :pg]],
   [%w[src/adapter/registry.cr], [:sqlite, :mysql, :pg]],
   [%w[src/adapter/server_version.cr], [:sqlite, :mysql, :pg]],
-  [%w[spec/adapter/base_spec.cr], [:sqlite, :mysql, :pg]],
-  [%w[spec/adapter/error_translator_spec.cr], [:sqlite, :mysql, :pg]],
-  [%w[spec/adapter/placeholder_scanner_spec.cr], [:sqlite, :mysql, :pg]],
-  [%w[spec/adapter/pool_support_spec.cr], [:sqlite, :mysql, :pg]],
-  [%w[spec/adapter/registry_spec.cr], [:sqlite, :mysql, :pg]],
-  [%w[spec/adapter/server_version_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/adapter_matrix_doc_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/adapters_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/capabilities_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/placeholder_rewrite_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/test_helpers_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/grant/schema/w6b_mysql_live_spec.cr], [:mysql]],
+  [%w[spec/grant/schema/w6b_advisory_lock_mysql_spec.cr], [:mysql]],
+  [%w[spec/grant/schema/w6b_add_timestamps_sqlite_spec.cr], [:sqlite]],
+  [%w[spec/grant/schema/w6b_change_column_default_sqlite_spec.cr], [:sqlite]],
+  [%w[spec/grant/sharding/w6_pg_shards_integration_spec.cr], [:pg]],
+  [%w[spec/grant/types/w6b_pg_array_helpers_spec.cr], [:pg]],
+  [%w[spec/grant/perf/w6_sqlite_time_parse_spec.cr], [:sqlite]],
   [%w[src/grant/query/assemblers/mysql.cr], [:mysql]],
   [%w[src/grant/query/assemblers/pg.cr], [:pg]],
   [%w[src/grant/query/assemblers/sqlite.cr], [:sqlite]],
@@ -39,25 +45,45 @@ end
   [%w[src/grant/regex/sqlite_regexp_function.cr], [:sqlite]],
   [%w[src/adapter/sqlite.cr], [:sqlite]],
   [%w[spec/adapter/sqlite_pragmas_spec.cr], [:sqlite]],
-  [%w[src/grant/drivers/sqlite3/open.cr], [:sqlite]],
-  [%w[spec/grant/drivers/sqlite3/upstream/a_spec.cr], [:sqlite]],
-  [%w[src/grant/drivers/sqlite30/a.cr], []],
+  [%w[src/grant/drivers/sqlite3/sqlite3.cr], [:sqlite]],
+  [%w[spec/grant/drivers/sqlite3/upstream/connection_spec.cr], [:sqlite]],
   [%w[src/adapter/pg.cr], [:pg]],
   [%w[spec/adapter/pg_placeholder_spec.cr], [:pg]],
   [%w[src/grant/drivers/pg/pg.cr], [:pg]],
-  [%w[spec/grant/drivers/pg/upstream/pg/a_spec.cr], [:pg]],
+  [%w[spec/grant/drivers/pg/upstream/pg/connection_spec.cr], [:pg]],
   [%w[spec/grant/converters/pg_numeric_spec.cr], [:pg]],
   [%w[src/adapter/mysql_test_helpers.cr], [:mysql]],
   [%w[spec/adapter/mysql_spec.cr], [:mysql]],
-  [%w[spec/grant/drivers/mysql/a_spec.cr], [:mysql]],
   [%w[src/adapter/sqlite.cr spec/adapter/mysql_spec.cr], [:mysql, :sqlite]],
   [%w[scripts/crystal-floor.sh], [:minimum]],
   [%w[.coverage-floor], [:coverage]],
   [%w[.github/workflows/spec.yml], CIMatrix::ALL],
   [%w[scripts/spec-groups.sh], CIMatrix::ALL],
 ].each do |paths, expected|
+  assert(paths.all? { |path| File.file?(path) }, "fixture path missing: #{paths}")
   assert(CIMatrix.for_paths(paths).sort == expected.sort, "selection for #{paths}")
 end
+%w[sqlite30 mysql2 pgsql].each do |neighbor|
+  assert(CIMatrix.for_paths(["spec/#{neighbor}_spec.cr"]).empty?, "word boundary for #{neighbor}")
+end
+
+# Check every actual shared adapter file and named database spec against
+# an independent word-boundary matcher, including names inside a filename.
+tracked, err, status = Open3.capture3("git","ls-files","-z","--","src/adapter","src/grant/drivers","src/grant/query/assemblers","spec")
+assert(status.success? && !tracked.empty?, "missing tracked paths: #{err}")
+checked = 0
+tracked.split("\0").each do |file|
+  expected = []
+  expected << :pg if file.match?(%r{[/_.](?:pg|postgres|postgresql|psql)[/_.]})
+  expected << :mysql if file.match?(%r{[/_.]mysql[/_.]})
+  expected << :sqlite if file.match?(%r{[/_.]sqlite3?[/_.]})
+  expected = %i[sqlite mysql pg] if expected.empty? && file.match?(%r{\A(?:src|spec)/adapter/[^/]+\z})
+  next if expected.empty?
+  assert(CIMatrix.for_paths([file]).sort == expected.sort, "tracked: #{file}")
+  checked += 1
+end
+assert(checked.positive?, "expected database specs")
+puts "Checked #{checked} tracked database and adapter paths"
 
 Dir.mktmpdir do |path|
   Dir.chdir(path) do
@@ -103,7 +129,10 @@ end
 end
 assert(spec.fetch("sqlite-spec").fetch("if").include?("outputs.sqlite"), "C SQLite selection")
 %w[mysql pg].each do |db|
-  list = spec.fetch(db=="mysql" ? "mysql-spec" : "psql-spec").fetch("steps")
+  job = spec.fetch(db=="mysql" ? "mysql-spec" : "psql-spec")
+  list = job.fetch("steps")
+  assert(job.fetch("timeout-minutes").include?("needs.selection.outputs.#{db} == 'true' && 55 || 30"), "job budget #{db}")
+  assert(list.map { |s| s["timeout-minutes"] }.compact == [25,25], "two suite budgets #{db}")
   assert(list.any? { |s| s.dig("env","SPEC_GROUP_PROGRAM") == "reuse" && s["if"].to_s.include?("outputs.#{db}") }, "reuse #{db}")
 end
 assert(spec.fetch("minimum-crystal").dig("with","full").include?("outputs.minimum"), "floor selection")

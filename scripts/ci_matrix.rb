@@ -19,21 +19,19 @@ module CIMatrix
       work << :mysql if path.start_with?("scripts/mysql-")
       next unless path.start_with?("src/", "spec/")
 
-      if path.match?(%r{\A(?:src|spec)/adapter/(?:base|error_translator|placeholder_scanner|pool_support|registry|server_version)(?:_spec)?\.cr\z})
-        work.concat(%i[sqlite mysql pg])
-      end
       if %w[src/grant/sqlite_engine.cr src/grant/sqlite_version_check.cr src/grant/regex/sqlite_regexp_function.cr].include?(path)
         work << :sqlite
       end
-      %i[sqlite mysql pg].each do |db|
-        driver = db == :sqlite ? "sqlite3" : db.to_s
-        adapter = path.start_with?("src/adapter/#{db}", "spec/adapter/#{db}")
-        assembler = path == "src/grant/query/assemblers/#{db}.cr"
-        named_driver = path.match?(%r{\A(?:src|spec)/grant/drivers/#{driver}(?:/|\.cr\z)})
-        named_spec = path.start_with?("spec/") && path.match?(%r{/(?:#{db}|#{driver})(?:[./_]|$)})
-        work << db if adapter || assembler || named_driver || named_spec
+      if path.start_with?("spec/", "src/adapter/", "src/grant/drivers/", "src/grant/query/assemblers/")
+        words = path.split(%r{[/_.]})
+        named = []
+        named << :sqlite unless (words & %w[sqlite sqlite3]).empty?
+        named << :pg unless (words & %w[pg postgres postgresql psql]).empty?
+        named << :mysql if words.include?("mysql")
+        # A new shared adapter entry opts into all three compatibility runs.
+        named = %i[sqlite mysql pg] if named.empty? && %w[src/adapter spec/adapter].include?(File.dirname(path))
+        work.concat(named)
       end
-      work << :pg if path.match?(%r{/(?:postgres(?:ql)?|psql)(?:[./_]|$)})
     end
     work.uniq
   end

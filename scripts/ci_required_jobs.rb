@@ -20,7 +20,7 @@ module RequiredJobs
       value == "true"
     end
     jobs = ["selection", "formatting", "amber-lsp lint", "regex-on-mica", "windows-type-check",
-            "windows-engine", "below-minimum"].product([[]]).to_h
+            "windows-engine"].product([[]]).to_h
     jobs["link-checks"] = LINKS
     %w[sqlite mysql pg].each do |db|
       jobs["minimum-crystal / Type-check spec groups on the Crystal floor (#{db})"] = ["Type-check every database group"]

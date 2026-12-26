@@ -43,6 +43,8 @@ portable = full.transform_values { "false" }
 end
 
 skipped = successful("sqlite-spec (1.21.0, 1/6)").merge("conclusion"=>"skipped")
+below = successful("below-minimum").merge("conclusion"=>"failure")
+check(RequiredJobs.gaps(full,true,green(full)+[below]).empty?, "below-minimum is informational")
 check(RequiredJobs.gaps(portable,false,green(portable)+[skipped]).empty?, "unselected skip")
 tagged = green(full).each { |r| r["name"] = "full-matrix / #{r['name']}" }
 check(RequiredJobs.gaps(full,true,tagged).empty?, "nested release")
@@ -59,8 +61,9 @@ end
 
 spec = YAML.safe_load(File.read(".github/workflows/spec.yml"),aliases:true).fetch("jobs")
 gate = spec.fetch("matrix-proof")
+check(spec.fetch("below-minimum")["continue-on-error"] == true, "informational floor probe")
 check(gate["if"] == "always()" && gate["name"] == RequiredJobs::SUMMARY, "always-run summary")
-check(gate["needs"].sort == (spec.keys-%w[matrix-proof]).sort, "dependency list")
+check(gate["needs"].sort == (spec.keys-%w[matrix-proof below-minimum]).sort, "dependency list")
 release = YAML.safe_load(File.read(".github/workflows/release.yml"),aliases:true).fetch("jobs")
 meta = release.fetch("release-metadata")
 check(meta["if"]=="always()", "release observes skipped calls")

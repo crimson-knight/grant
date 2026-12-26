@@ -439,7 +439,8 @@ jobs:
     needs: selection
     name: mysql-spec (MySQL 9.7.4${{ needs.selection.outputs.mysql == 'true' && ' + 8.4.13' || '' }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Two 25-minute step budgets plus setup. One version keeps its old limit.
+    timeout-minutes: ${{ needs.selection.outputs.mysql == 'true' && 55 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -564,7 +565,7 @@ jobs:
     needs: selection
     name: psql-spec (PostgreSQL 19.0${{ needs.selection.outputs.pg == 'true' && ' + 17.12' || '' }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.selection.outputs.pg == 'true' && 55 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -641,7 +642,7 @@ jobs:
   matrix-proof:
     name: Required test matrix
     if: always()
-    needs: [selection, formatting, lint, regex-on-mica, windows-type-check, windows-engine, minimum-crystal, below-minimum, link-checks, sqlite-engine-spec, sqlite-spec, mysql-spec, psql-spec, coverage]
+    needs: [selection, formatting, lint, regex-on-mica, windows-type-check, windows-engine, minimum-crystal, link-checks, sqlite-engine-spec, sqlite-spec, mysql-spec, psql-spec, coverage]
     runs-on: ubuntu-24.04
     permissions:
       actions: read

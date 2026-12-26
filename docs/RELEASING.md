@@ -95,9 +95,10 @@ the same job. The six shares contain different groups and stay separate.
 
 Main, release branches, tags and workflow changes run the full matrix,
 including coverage. A coverage regression on an ordinary PR can first appear
-on main. A failed push or scheduled full run at the tip of main opens or
-updates one `main-red` issue with the failed jobs and run link. The next
-passing full run at the tip closes it.
+on main. A failed push or scheduled full run opens or updates one `main-red`
+issue with the failed jobs and run link, even if main has moved on, unless
+a newer main commit already passed the full matrix. Only a passing full
+run on the current main commit closes the issue.
 
 A newer push can replace a waiting main run. Check the release commit itself:
 `Required test matrix` verifies every selected job and the individual link
