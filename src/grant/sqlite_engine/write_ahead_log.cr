@@ -164,7 +164,7 @@ module Grant::SQLiteEngine
     # *database_path*.
     def initialize(@file_system : FileSystem, database_path : String, @synchronous : Synchronous)
       @log_path = WriteAheadLog.path_for(database_path)
-      @log = @file_system.open(@log_path)
+      @log = @file_system.open_write_ahead_log(@log_path)
       @index = begin
         open_index(WriteAheadLog.index_path_for(database_path))
       rescue error

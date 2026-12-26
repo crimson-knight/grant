@@ -90,6 +90,12 @@ module Grant::SQLiteEngine
       journal
     end
 
+    # Opens (creating) the write-ahead log *path* for one connection. File
+    # systems the engine provides keep it as an ordinary file of theirs.
+    def open_write_ahead_log(path : String) : DatabaseFile
+      open(path)
+    end
+
     # Whether *path* is there with something in it: as in C, an empty file
     # counts as none, so that both agree on whether a log lies beside a
     # database (unixAccess and winAccess with SQLITE_ACCESS_EXISTS).
@@ -118,6 +124,17 @@ module Grant::SQLiteEngine
         raise UnsupportedPlatform.new("PosixFileSystem", "Windows", "WindowsFileSystem")
       {% else %}
         PosixFile.new(path)
+      {% end %}
+    end
+
+    # C's unixOpen of a `-wal` file (SQLITE_OPEN_WAL with SQLITE_OPEN_CREATE,
+    # sqlite3WalOpen): the first sync of the file this returns also syncs the
+    # folder that holds it, whether the open created the file or found it.
+    def open_write_ahead_log(path : String) : DatabaseFile
+      {% if flag?(:win32) %}
+        raise UnsupportedPlatform.new("PosixFileSystem", "Windows", "WindowsFileSystem")
+      {% else %}
+        PosixFile.new(path, folder_sync_due: true)
       {% end %}
     end
 
@@ -337,6 +354,31 @@ module Grant::SQLiteEngine
     end
   end
 
+  # The sync of the folder that holds a new journal's or log's name, which
+  # os_unix.c makes at the first sync of a file opened with UNIXFILE_DIRSYNC.
+  # It ignores every error, as C does: a folder that cannot be opened or
+  # synced is passed over.
+  module FolderSync
+    # Syncs the folder that holds *path*.
+    def self.sync_folder_of(path : String) : Nil
+      descriptor = open(File.dirname(path))
+      return if descriptor < 0
+      sync(descriptor)
+      LibC.close(descriptor)
+    end
+
+    # openDirectory: a descriptor of *folder*, or -1.
+    def self.open(folder : String) : Int32
+      LibC.open(folder, LibC::O_RDONLY | LibC::O_CLOEXEC)
+    end
+
+    # A folder's sync is a plain one (full_fsync of the directory asks no
+    # F_FULLFSYNC): fdatasync on Linux, fsync elsewhere.
+    def self.sync(descriptor : Int32) : Int32
+      PosixFile.sync_flushes_metadata? ? LibC.fsync(descriptor) : LibC.fdatasync(descriptor)
+    end
+  end
+
   # Descriptors opened with open(2) alone, as os_unix.c's robust_open does.
   # A number has no finalizer: the garbage collector never closes one, and
   # so never drops the POSIX locks the process holds on its file.
@@ -401,7 +443,9 @@ module Grant::SQLiteEngine
 
     @descriptor : Int32
 
-    def initialize(@path : String)
+    # *folder_sync_due*: the first sync also syncs the folder that holds the
+    # file (C's UNIXFILE_DIRSYNC), as for a write-ahead log.
+    def initialize(@path : String, @folder_sync_due : Bool = false)
       @shared_locks = ProcessLockTable.for(PosixDescriptor.real_path_of(@path))
       @descriptor = @shared_locks.take_unused(@path) || PosixDescriptor.open(@path)
     end
@@ -431,9 +475,13 @@ module Grant::SQLiteEngine
     # system that refuses the request. Every other sync is fdatasync on
     # Linux, as C SQLite's build there does (HAVE_FDATASYNC): it flushes the
     # data and the metadata needed to read it back (the file size), and
-    # leaves out the timestamps. Elsewhere it is fsync.
+    # leaves out the timestamps. Elsewhere it is fsync. When the folder's
+    # sync is due, the first sync that succeeds makes it (see `FolderSync`).
     def sync(mode : SyncMode) : Nil
       PositionedIO.sync(@descriptor, mode, @path)
+      return unless @folder_sync_due
+      @folder_sync_due = false
+      FolderSync.sync_folder_of(@path)
     end
 
     # True where a sync is fsync (every metadata field); false on Linux,
@@ -600,17 +648,12 @@ module Grant::SQLiteEngine
       sync(SyncMode::Normal)
     end
 
-    # unixSync: the file, then, the first time, its folder, whose sync
-    # failing is ignored as C ignores it. A folder's sync is a plain one
-    # (full_fsync of the directory asks no F_FULLFSYNC).
+    # unixSync: the file, then, the first time, its folder (see `FolderSync`).
     def sync(mode : SyncMode) : Nil
       PositionedIO.sync(@descriptor, mode, @path)
       return unless @directory_sync_due
       @directory_sync_due = false
-      directory = LibC.open(File.dirname(@path), LibC::O_RDONLY | LibC::O_CLOEXEC)
-      return if directory < 0
-      PosixFile.sync_flushes_metadata? ? LibC.fsync(directory) : LibC.fdatasync(directory)
-      LibC.close(directory)
+      FolderSync.sync_folder_of(@path)
     end
 
     def truncate(size : Int64) : Nil
