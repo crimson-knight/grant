@@ -100,6 +100,19 @@
   - **What can change for your app:** a nested `Model.transaction(requires_new: true)` that rolls back after such a
     refused write now undoes all of its changes. Code that sends its own `SAVEPOINT` and `ROLLBACK TO` gets the same.
     Apps that use one SQLite file were not affected.
+- #603: **A steady stream of readers could keep a writer waiting for good.** On Grant's own SQLite engine, with
+  a rollback journal, a COMMIT that found readers answered `database is locked`, and new readers of its own
+  process could still start. Now it keeps new readers out, as the C library does: those that are there finish,
+  and the COMMIT goes through once the last one has ended. ROLLBACK, or closing the connection, lets new
+  readers in. On macOS and Linux another program that is reading can still start more readers, as with the C
+  library.
+  `BEGIN EXCLUSIVE` keeps new readers out in the same way while it waits, and beside an open SELECT of its own
+  connection it now waits up to `busy_timeout` instead of failing at once. Files in WAL mode, the default for
+  a connection of an app, behave as before.
+  - **What can change for your app:** a query that starts while a COMMIT waits for readers now waits too, up to
+    its `busy_timeout` (5 seconds by default), and then fails with `database is locked`. Code that sends
+    `COMMIT` itself and gets `database is locked` must send COMMIT again or ROLLBACK; until then it keeps new
+    readers out. `Model.transaction` sends that ROLLBACK itself.
 - #299, #301, #311, #327: Connection settings that cannot work are refused when
   they are set. `pool_size` below 1, a negative `initial_pool_size` and a
   negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no
