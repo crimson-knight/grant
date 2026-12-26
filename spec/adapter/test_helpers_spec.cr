@@ -486,7 +486,7 @@ describe "Adapter test helpers" do
       end
 
       it "raises when the switch back fails after a block that succeeded" do
-        expect_raises(IO::Error, "Closed stream") { loader_off_value([] of DB::Connection, close: true) }
+        expect_raises(Grant::ConnectionFailed, "Could not connect to the database") { loader_off_value([] of DB::Connection, close: true) }
       end
     end
   end
