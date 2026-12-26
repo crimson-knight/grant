@@ -15,6 +15,37 @@
     until now, and the default was used. The error names the database and the key. A `nil` still counts as
     left out. A wrong or `nil` `adapter:` raised `TypeCastError` before when another entry had a right one,
     and did not compile when none had; both raise the new error now.
+- #633: **A PostgreSQL decimal column could lose digits when it was read.** With 5, 6 or 7 decimal places (or any
+  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`
+  and `Grant::Decimal128` columns. The stored value was right, and is now read in full.
+  - **What to check in your app:** a number that was read this way and then saved, here or in another column,
+    may be stored shortened.
+- #238: `limit` and `offset` take a whole number, or text of decimal digits,
+  from 0 through `Int64::MAX`. Anything else raises `ArgumentError` when the
+  relation is built, and a loaded relation keeps its rows. An offset without a
+  limit now works on SQLite and MySQL, in an association's scope too.
+  - **What can change for your app:** a negative limit or offset and a float
+    now raise. Before, SQLite read `limit(-1)` as "no limit", and `limit(2.7)`
+    became 2. A number past `Int64::MAX` raises `ArgumentError`, no longer
+    `OverflowError`. `first`, `take` and `last` raise `ArgumentError` for a
+    negative count on every relation.
+- #237: A query over several shards that orders by numbers, decimals, times or
+  booleans returns the page that one table would return: `nulls:` and the
+  database's own place for NULL are followed, `limit` and `offset` also hold for
+  `count`, `exists?` and `last`, and rows that tie keep the order of the shards.
+  Text is merged byte by byte, as before, so a page ordered by text matches one
+  table only under a binary collation (see `docs/SHARDING.md`).
+  - **What can change for your app:** over several shards, `order` with an SQL
+    expression raises `Grant::Sharding::ScatterAggregateError` for records,
+    `pluck` and `last`. So does a `distinct` query for records that is ordered by
+    a column it does not select, or that has a `limit` or `offset` and does not
+    select the shard key. Order by columns, and select those columns and the
+    shard key. Without a `limit` or `offset`, a `distinct` query still returns a
+    row that two shards hold twice.
+- #257: A `merge` that a sharded relation refuses leaves that relation as it was.
+- #337, #338: Counter updates take the smallest `Int32` and `Int64` change
+  without overflowing, and a typed sum over a list cut into several statements
+  returns every `Int64` total.
 - #315: Mass assignment (`new`, `create`, `update`, `assign_attributes`) leaves a
   column alone when its input does not convert. Before, the column could take the
   value of the column before it, and a nilable column could lose the value it
@@ -192,6 +223,16 @@ Minimum Crystal: 1.19.0
 - When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
   error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
   connection is back in the pool, like `after_commit` callbacks.
+- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
+  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
+  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
+  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
+  and created again it could return rows of another table, or "database disk image is malformed" for a sound
+  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
+  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
+  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
+  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
+  app.
 - #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
   in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
   for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a

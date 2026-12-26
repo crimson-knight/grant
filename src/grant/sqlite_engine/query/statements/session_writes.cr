@@ -249,9 +249,19 @@ module Grant::SQLiteEngine::Query
     end
 
     private def rollback_everywhere : Nil
+      count_undone_schema_changes if @in_transaction
       save_positions_of_open_reads
       @database.pager.rollback
       each_secondary_in_write(&.pager.rollback)
+    end
+
+    # A rollback of the open transaction, or to one of its savepoints, changes
+    # the schema of each database whose cookie the transaction wrote, so a
+    # statement prepared before it is prepared again (sqlite3RollbackAll and
+    # OP_Savepoint call sqlite3ExpirePreparedStatements).
+    private def count_undone_schema_changes : Nil
+      @database.count_undone_schema_change
+      each_secondary_database(&.count_undone_schema_change)
     end
 
     # Takes the write lock for the open transaction or for one statement,
@@ -549,6 +559,7 @@ module Grant::SQLiteEngine::Query
     def rollback_to(name : String) : Nil
       position = savepoint_position(name)
       mark = @list_of_savepoints[position]
+      count_undone_schema_changes
       rollback_to_savepoint_everywhere(mark.depth) if mark.depth >= 0
       abort_open_reads_after_schema_change
       @list_of_savepoints.truncate(0, position + 1)

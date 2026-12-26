@@ -10,16 +10,7 @@ module Grant::Sharding
   # Orders two non-nil column values: numbers by value, times and strings
   # naturally, anything else by its text.
   def self.compare_column_values(left : Grant::Columns::Type, right : Grant::Columns::Type) : Int32
-    ordering = if left.is_a?(Number) && right.is_a?(Number)
-                 left <=> right
-               elsif left.is_a?(String) && right.is_a?(String)
-                 left <=> right
-               elsif left.is_a?(Time) && right.is_a?(Time)
-                 left <=> right
-               else
-                 left.to_s <=> right.to_s
-               end
-    ordering || 0
+    Grant::Query::MergedPage.compare(left, right)
   end
 
   # Runs a query on several shards and merges what comes back.
@@ -51,12 +42,27 @@ module Grant::Sharding
     end
 
     def execute : Array(Model)
-      limit = @query.limit
-      offset = @query.offset || 0_i64
-      fetch = shard_fetch_query(limit, offset)
+      return [] of Model if @query.limit == 0
+      return gather { |_| local(@query).select_without_routing }.first if @shards.size == 1
 
-      results = gather { |_| local(fetch).select_without_routing }
-      merge_results(results, limit, offset)
+      guard_order_mergeable!
+      guard_distinct_order!
+      page = merged_page
+      guard_distinct_page!(page)
+      fetch = shard_fetch_query(page)
+      # Each fiber owns its keys. Publish them in shard order together with
+      # their records, so scheduling cannot change the winner of a tie.
+      batches = gather do |_|
+        keys = [] of Array(Grant::Columns::Type)
+        records = local(fetch).select_without_routing(page.list_of_columns, keys)
+        {records, keys}
+      end
+      rows = [] of Model
+      batches.each do |records, keys|
+        rows.concat(records)
+        page.list_of_keys.concat(keys)
+      end
+      page.finish(rows)
     end
 
     # COUNT(*) over the targeted shards. A LIMIT or OFFSET applies to the
@@ -65,7 +71,8 @@ module Grant::Sharding
     def count : CountResult
       if paged_across_shards?
         guard_page_mergeable!("count")
-        return page_count(@query.limit, @query.offset || 0_i64)
+        return 0_i64 if @query.limit == 0
+        return page_count(merged_page)
       end
 
       results = gather { |_| local(@query).count_without_routing }
@@ -82,11 +89,14 @@ module Grant::Sharding
     def exists? : Bool
       # An OFFSET skips rows of the merged result, so no single shard can
       # answer alone: count the first row past the offset instead.
-      offset = @query.offset || 0_i64
-      if @shards.size > 1 && offset > 0
+      return false if @query.limit == 0
+      if (@query.offset || 0_i64) > 0
+        if @shards.size == 1
+          result = gather { |_| local(@query).count_without_routing }.first
+          return result.is_a?(Int64) ? result > 0 : !result.empty?
+        end
         guard_page_mergeable!("exists?")
-        limit = @query.limit
-        return page_count(limit ? Math.min(limit, 1_i64) : 1_i64, offset) > 0
+        return page_count(merged_page(1_u64)) > 0
       end
 
       # A shard that answers yes ends the search.
@@ -129,6 +139,7 @@ module Grant::Sharding
       end
 
       guard_page_mergeable!("pluck")
+      return [] of Array(Grant::Columns::Type) if @query.limit == 0
       paged_pluck_rows(field_names)
     end
 
@@ -166,15 +177,16 @@ module Grant::Sharding
       query.as(Grant::Sharding::ShardedQueryBuilder(Model)).local_execution
     end
 
-    # The relation each shard runs: `limit + offset` rows and no OFFSET, so
-    # the offset can be applied once over the merged rows.
-    private def shard_fetch_query(limit : Int64?, offset : Int64) : Grant::Query::Builder(Model)
-      return @query if offset == 0
+    private def merged_page(limit : UInt64? = @query.limit.try(&.to_u64)) : Grant::Query::MergedPage
+      Grant::Query::MergedPage.new(@query.order_fields, Model.quoting_adapter.postgres?, (@query.offset || 0_i64).to_u64, limit)
+    end
 
-      fetch = @query.dup
-      fetch.offset!(nil)
-      fetch.limit!(limit + offset) if limit
-      fetch
+    # An offset applies once, after merging. Each shard contributes at most
+    # the bounded prefix, even when the requested end exceeds Int64::MAX.
+    private def shard_fetch_query(page : Grant::Query::MergedPage) : Grant::Query::Builder(Model)
+      return @query unless @query.offset
+
+      @query.dup.offset!(nil).limit!(page.prefix)
     end
 
     private def guard_mergeable!(operation : String, distinct : Bool) : Nil
@@ -202,16 +214,61 @@ module Grant::Sharding
       raise ScatterAggregateError.new("#{Model.name}: #{operation} over a grouped or DISTINCT relation with LIMIT, OFFSET or ORDER BY across #{@shards.size} shards cannot be merged")
     end
 
-    # The number of rows in the global page `OFFSET offset LIMIT limit`.
-    private def page_count(limit : Int64?, offset : Int64) : Int64
-      fetch = shard_fetch_query(limit, offset)
-      total = 0_i64
-      gather { |_| local(fetch).count_without_routing }.each do |result|
-        total += result if result.is_a?(Int64)
-      end
+    # An ORDER BY expression has no direction or NULL placement that the merge
+    # could follow, so its rows cannot be put in order outside the database.
+    private def guard_order_mergeable! : Nil
+      term = @query.order_fields.find(&.[:direction].raw?)
+      return unless term
 
-      remaining = Math.max(total - offset, 0_i64)
-      limit ? Math.min(remaining, limit) : remaining
+      raise ScatterAggregateError.new("#{Model.name}: ORDER BY #{term[:field]} across #{@shards.size} shards cannot be merged; order by columns, or read one shard with on_shard")
+    end
+
+    # The merge reads each ORDER BY column beside the projection. In a DISTINCT
+    # read a column outside the projection would make equal rows differ.
+    private def guard_distinct_order! : Nil
+      return unless @query.distinct?
+
+      projected = (@query.select_columns || Model.fields).map { |name| own_column(name) }
+      return if projected.includes?("*")
+      term = @query.order_fields.find { |order| !projected.includes?(own_column(order[:field])) }
+      return unless term
+
+      raise ScatterAggregateError.new("#{Model.name}: DISTINCT rows ordered by #{term[:field]} across #{@shards.size} shards cannot be merged; select that column too")
+    end
+
+    # Each shard removes its own equal rows, so a row that two shards hold
+    # would take two places in the page. Rows that carry the shard key differ
+    # between shards, and a page of the first row alone cannot repeat one.
+    private def guard_distinct_page!(page : Grant::Query::MergedPage) : Nil
+      return unless @query.distinct? && paged_across_shards?
+      return if page.prefix == 1 && !@query.offset
+
+      projected = (@query.select_columns || Model.fields).map { |name| own_column(name) }
+      return if projected.includes?("*")
+      config = Grant::ShardManager.shard_config(Model.name)
+      return unless config
+      missing = config.key_columns.map(&.to_s) - projected
+      return if missing.empty?
+
+      raise ScatterAggregateError.new("#{Model.name}: DISTINCT rows with LIMIT or OFFSET across #{@shards.size} shards cannot be merged; select the shard key (#{missing.join(", ")}) too, or read one shard with on_shard")
+    end
+
+    # *name* without the model's own table in front.
+    private def own_column(name : String) : String
+      name.lchop("#{Model.table_name}.")
+    end
+
+    # Counts the page without narrowing a SQL offset to an array index.
+    private def page_count(page : Grant::Query::MergedPage) : Int64
+      fetch = shard_fetch_query(page)
+      total = 0_u64
+      gather { |_| local(fetch).count_without_routing }.each do |result|
+        next unless result.is_a?(Int64)
+        # A capped per-shard prefix can still be smaller than the global
+        # page end. Keep counting through offset + limit across shards.
+        total += Math.min(UInt64::MAX - total, result.to_u64)
+      end
+      page.length(total).to_i64
     end
 
     # Whether plucked rows need a merge-sort and a global page cut.
@@ -223,55 +280,20 @@ module Grant::Sharding
     # `limit + offset` rows; the rows are merge-sorted, the page is cut once,
     # and the ORDER BY columns are dropped again.
     private def paged_pluck_rows(plucked : Array(String)) : Array(Array(Grant::Columns::Type))
-      order_fields = @query.order_fields
-      width = plucked.size
-      field_names = plucked + order_fields.map(&.[:field])
-      limit = @query.limit
-      offset = @query.offset || 0_i64
-      fetch = shard_fetch_query(limit, offset)
-
-      rows = [] of Array(Grant::Columns::Type)
-      gather { |_| local(fetch).pluck_rows_without_routing(field_names) }.each { |shard_rows| rows.concat(shard_rows) }
-
-      unless order_fields.empty?
-        indexed = rows.map_with_index { |row, index| {row, index} }
-        indexed.sort! do |a, b|
-          comparison = compare_rows(a[0], b[0], order_fields, width)
-          comparison == 0 ? a[1] <=> b[1] : comparison
-        end
-        rows = indexed.map(&.[0])
+      guard_order_mergeable!
+      page = merged_page
+      fetch = shard_fetch_query(page)
+      batches = gather do |_|
+        keys = [] of Array(Grant::Columns::Type)
+        rows = local(fetch).pluck_rows_without_routing(plucked, page.list_of_columns, keys)
+        {rows, keys}
       end
-
-      start = offset.to_i
-      return [] of Array(Grant::Columns::Type) if start >= rows.size
-
-      last = limit ? Math.min(start + limit.to_i, rows.size) : rows.size
-      rows[start...last].map { |row| row[0, width] }
-    end
-
-    # Orders two plucked rows by their ORDER BY values, which follow the
-    # *width* plucked columns.
-    private def compare_rows(a : Array(Grant::Columns::Type), b : Array(Grant::Columns::Type), order_fields : Array(NamedTuple(field: String, direction: Grant::Query::Builder::Sort)), width : Int32) : Int32
-      order_fields.each_with_index do |order, index|
-        comparison = compare_nullable(a[index + width], b[index + width], order[:direction])
-        return comparison if comparison != 0
+      merged = [] of Array(Grant::Columns::Type)
+      batches.each do |rows, keys|
+        merged.concat(rows)
+        page.list_of_keys.concat(keys)
       end
-      0
-    end
-
-    # NULL sorts first ascending and last descending (the SQLite and MySQL
-    # convention), matching the row merge.
-    private def compare_nullable(val_a : Grant::Columns::Type, val_b : Grant::Columns::Type, direction : Grant::Query::Builder::Sort) : Int32
-      if val_a.nil? && val_b.nil?
-        0
-      elsif val_a.nil?
-        direction.sorts_descending? ? 1 : -1
-      elsif val_b.nil?
-        direction.sorts_descending? ? -1 : 1
-      else
-        comparison = Grant::Sharding.compare_column_values(val_a, val_b)
-        direction.sorts_descending? ? -comparison : comparison
-      end
+      page.finish(merged)
     end
 
     # Runs *block* on every shard and returns the results in shard order. The
@@ -297,40 +319,6 @@ module Grant::Sharding
         end
       end
       results.values
-    end
-
-    private def merge_results(shard_results : Array(Array(Model)), limit : Int64?, offset : Int64) : Array(Model)
-      merged = shard_results.flatten
-
-      # Apply any ORDER BY from the original query. The sort is stable, so
-      # rows that tie keep their shard order.
-      order_fields = @query.order_fields
-      unless order_fields.empty?
-        indexed = merged.map_with_index { |record, index| {record, index} }
-        indexed.sort! do |a, b|
-          comparison = compare_by_order_fields(a[0], b[0], order_fields)
-          comparison == 0 ? a[1] <=> b[1] : comparison
-        end
-        merged = indexed.map(&.[0])
-      end
-
-      start = offset.to_i
-      return [] of Model if start >= merged.size
-
-      last = limit ? Math.min(start + limit.to_i, merged.size) : merged.size
-      merged[start...last]
-    end
-
-    private def compare_by_order_fields(a : Model, b : Model, order_fields : Array(NamedTuple(field: String, direction: Grant::Query::Builder::Sort))) : Int32
-      order_fields.each do |order|
-        field = order[:field]
-        direction = order[:direction]
-
-        comparison = compare_nullable(a.read_attribute(field), b.read_attribute(field), direction)
-        return comparison if comparison != 0
-      end
-
-      0 # Equal
     end
 
     private def merge_count_results(results : Array(CountResult)) : CountResult
