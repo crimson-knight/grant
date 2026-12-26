@@ -251,6 +251,14 @@ describe "Opening a rollback database after a crash (#581)" do
             list_of_children.each(&.output.gets.should(eq("ready")))
             list_of_children.each { |child| HotJournalLock.resume(child) }
             list_of_answers = list_of_children.map { |child| child.output.gets || "ended" }
+            # Even all three can exhaust their budgets if they upgrade
+            # together on every attempt. Only an exact SQLITE_BUSY can
+            # retry, once on the same connection, after all have answered.
+            list_of_children.each_with_index do |child, index|
+              next unless list_of_answers[index] == HotJournalLock::BUSY
+              HotJournalLock.resume(child)
+              list_of_answers[index] = child.output.gets || "ended"
+            end
             expected = first == "grant" ? ["read 7", "read 7", "restored 7"] : ["read 7", "read 7", "read 7"]
             list_of_answers.sort.should eq(expected)
           ensure
@@ -261,6 +269,34 @@ describe "Opening a rollback database after a crash (#581)" do
           File.exists?("#{path}-journal").should be_false
           SQLiteFileCheck.expect_sound(path, {7})
         end
+      end
+    end
+
+    it "keeps the #{first} opener alive after its entire busy budget expires" do
+      HotJournalLock.with_file do |path, journal|
+        File.write("#{path}-journal", journal)
+        reader = Grant::SQLiteEngine::FileSystem.native.open(path)
+        begin
+          reader.lock(:shared).should be_true
+          child = HotJournalLock.start("race", first, path)
+          begin
+            child.output.gets.should eq("ready")
+            HotJournalLock.resume(child)
+            child.output.gets.should eq(HotJournalLock::BUSY)
+            HotJournalLock.bytes("#{path}-journal").should eq(journal)
+            reader.unlock(:none)
+            HotJournalLock.resume(child)
+            child.output.gets.should eq(first == "grant" ? "restored 7" : "read 7")
+          ensure
+            child.input.close
+            status = child.wait
+          end
+          status.success?.should be_true
+        ensure
+          reader.close
+        end
+        File.exists?("#{path}-journal").should be_false
+        SQLiteFileCheck.expect_sound(path, {7})
       end
     end
   end
