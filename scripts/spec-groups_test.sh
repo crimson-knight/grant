@@ -111,5 +111,147 @@ expect "a group killed over the memory limit is not charged for what it left" 1 
 expect "a spec failure with nothing left still shows the log" 1 "stand-in spec failed" -- \
   "broken=fail"
 
+# Four ordered files exercise the exact association boundary. Run the
+# production selector with the same weight and number of shares as CI.
+(
+  cd "$(folder_with grant/associations= neighbor=)"
+  export CRYSTAL="$PWD/bin/crystal" TMPDIR="$PWD/temp" SPEC_GROUP_INCREMENTAL=0 SPEC_GROUP_LINK_FLAGS=""
+  dir=spec/grant/associations
+  export SPEC_GROUP_DIR_MAX_FILES="$dir=3" SPEC_GROUP_WEIGHTS="$dir=3"
+  files() { scripts/spec-groups.sh --list-files --only "$dir" "$@"; }
+  check() { if [ "$1" != "$2" ]; then printf '%s\nexpected: %s\nreceived: %s\n' "$3" "$2" "$1" >&2; exit 1; fi; }
+  first="$dir/a_spec.cr $dir/b_spec.cr"
+  second="$dir/c_spec.cr $dir/d_spec.cr"
+  touch "$dir/b_spec.cr"
+  check "$(files)" "$first" "two files"
+  touch "$dir/c_spec.cr"
+  check "$(files)" "$first $dir/c_spec.cr" "three files"
+  touch "$dir/d_spec.cr"
+  check "$(files)" "$first $dir/c_spec.cr
+$dir/d_spec.cr" "file four starts a new group"
+  touch spec/neighbor/{b,c,d}_spec.cr
+  neighbor="spec/neighbor/a_spec.cr spec/neighbor/b_spec.cr spec/neighbor/c_spec.cr spec/neighbor/d_spec.cr"
+  check "$(scripts/spec-groups.sh --list-files --only spec/neighbor)" "$neighbor" "other directory"
+  # Four ordinary files weigh less than three association files but more
+  # than one. Dropping the association weight swaps the two shares.
+  check "$(files --only spec/neighbor --shard 1/2)" "$first $dir/c_spec.cr" "heaviest first"
+  check "$(unset SPEC_GROUP_WEIGHTS; files --only spec/neighbor --shard 2/2)" "$neighbor
+$dir/d_spec.cr" "weight three by default"
+  touch "$dir"/{e,f,g}_spec.cr
+  all_six="$first $second $dir/e_spec.cr $dir/f_spec.cr"
+  check "$(unset SPEC_GROUP_DIR_MAX_FILES; files)" "$all_six
+$dir/g_spec.cr" "default at file seven"
+  touch "$dir"/{h,i,j,k,l,m,n,o,p,q,r,s}_spec.cr
+  for share in 1 2 3 4 5 6; do files --shard "$share/6"; done > shares
+  ls "$dir"/*_spec.cr > expected
+  tr ' ' '\n' < shares | sort > found
+  cmp expected found
+  check "$(wc -l < shares | tr -d ' ')" 7 "six triples and one singleton"
+  check "$(files --shard 1/6)" "$first $dir/c_spec.cr
+$dir/s_spec.cr" "last partial group goes to the first tied share"
+  echo "PASS association limit, default, neighbor, weighted shares and exact file membership"
+)
+passed=$((passed + 1))
+
+# Use a synthetic first process-tree reading in KiB. Only the first
+# reading is nonzero. A real memory split drives the saved program names
+# and replay order, using the repository's program builder and checksums.
+(
+  fixture="$(folder_with grant/associations=)"
+  cp "$scripts_folder/ci_spec_program.rb" "$fixture/scripts/"
+  cd "$fixture"
+  export PATH="$PWD/bin:$PATH" TMPDIR="$PWD/temp" CRYSTAL="$PWD/bin/compiler"
+  export SPEC_GROUP_INCREMENTAL=0 SPEC_GROUP_LINK_FLAGS="" SPEC_GROUP_MAX_RSS_GB=1
+  export SPEC_GROUP_DIR_MAX_FILES=spec/grant/associations=4
+  dir=spec/grant/associations
+  touch "$dir"/{b,c,d}_spec.cr
+  cat > bin/ps <<'PS'
+#!/bin/bash
+if [ "$1 $2 $3" = "-o rss= -p" ]; then
+  if [ -e first-kib ]; then mv first-kib read-kib; cat read-kib; else echo 0; fi
+else
+  exec /bin/ps "$@"
+fi
+PS
+  cat > bin/compiler <<'COMPILER'
+#!/bin/bash
+set -eu
+[ "$1" = build ] && [ "$2" = -o ] || exit 10
+# Record only the short fixture names, in the order compiled.
+files=$(sed -n 's|^require "\./spec/grant/associations/\([a-z]\)_spec.cr"$|\1|p' "$4" | tr -d '\n')
+case "$files" in
+  abcd)
+    [ ! -f "$SPEC_GROUP_PROGRAM_DIR/split-spec_grant_associations" ] || exit 11
+    # Keep the oversized parent alive for the first reading even on a fast host.
+    if [ "$SPEC_GROUP_PROGRAM_DIR" = "$PWD/over" ]; then exec sleep 5; fi ;;
+  ab|cd) [ -f "$SPEC_GROUP_PROGRAM_DIR/split-spec_grant_associations" ] || exit 12 ;;
+  *) exit 13 ;;
+esac
+echo "$files" >> builds
+echo "$3" > "program-$files"
+printf '%s\n' '#!/bin/bash' "echo '$files' >> runs" 'echo "1 examples, 0 failures, 0 errors, 0 pending"' > "$3"
+chmod +x "$3"
+COMPILER
+  chmod +x bin/ps bin/compiler
+  try() {
+    : > read-kib
+    echo "$1" > first-kib
+    : > builds
+    : > runs
+    SPEC_GROUP_PROGRAM="$2" scripts/spec-groups.sh --only "$dir" sqlite > result 2>&1 || {
+      cat result >&2
+      return 1
+    }
+    [ "$(cat read-kib)" = "$1" ]
+  }
+  export SPEC_GROUP_PROGRAM_DIR="$PWD/within"
+  try 1048576 save
+  [ "$(cat runs)" = abcd ] && [ "$(cat builds)" = abcd ] || exit 20
+  [ ! -e within/split-spec_grant_associations ]
+  try 1048576 reuse
+  [ ! -s builds ] && [ "$(cat runs)" = abcd ] || exit 21
+  export SPEC_GROUP_PROGRAM_DIR="$PWD/over"
+  [ ! -e over/split-spec_grant_associations ]
+  try 1048577 save
+  grep -Fq 'over the limit: splitting in two' result
+  [ -f over/split-spec_grant_associations ]
+  halves=$(printf 'ab\ncd')
+  [ "$(cat builds)" = "$halves" ] && [ "$(cat runs)" = "$halves" ] || exit 23
+  try 1048576 reuse
+  grep -Fq 'using recorded split' result
+  [ ! -s builds ] && [ "$(cat runs)" = "$halves" ] || exit 22
+  # Remove one program at a time. The intact sibling still runs once.
+  missing() {
+    local program status=0
+    program="$(cat "program-$1")"
+    mv "$program" "$program.saved"
+    : > runs
+    SPEC_GROUP_PROGRAM=reuse scripts/spec-groups.sh --only "$dir" sqlite > result 2>&1 || status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fxq '    missing or changed spec program' result ||
+       [ "$(tail -1 result)" != "  sqlite $dir.$3" ] || [ -s builds ] || [ "$(cat runs)" != "$2" ]; then
+      echo "Unexpected replay with $1 missing, exit $status" >&2
+      cat result >&2
+      exit 24
+    fi
+    mv "$program.saved" "$program"
+  }
+  missing ab cd a
+  missing cd ab b
+  try 1048576 reuse
+  [ ! -s builds ] && [ "$(cat runs)" = "$halves" ] || exit 25
+  mkdir -p spec/single
+  touch spec/single/a_spec.cr over/split-spec_single
+  status=0
+  SPEC_GROUP_PROGRAM=reuse scripts/spec-groups.sh --only spec/single sqlite > result 2>&1 || status=$?
+  if [ "$status" -ne 2 ] || ! grep -Fxq 'invalid recorded split: spec/single' result ||
+     [ -s builds ] || [ "$(cat runs)" != "$halves" ]; then
+    echo "Unexpected replay of a single file with a split, exit $status" >&2
+    cat result >&2
+    exit 26
+  fi
+  echo "PASS memory boundary, ordered split, replay, missing child and one-file refusal"
+)
+passed=$((passed + 1))
+
 echo "spec-groups_test: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]
