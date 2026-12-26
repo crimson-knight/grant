@@ -17,3 +17,6 @@ named prepared statements (`pg/statement.cr`, `pg/connection.cr`, `pq/connection
 `pq/frame.cr`), a `disable` sslmode default for a database on the same machine
 (`pq/conninfo.cr`), and TLS and SCRAM channel binding on the Beryl shard
 (TLS 1.3, no OpenSSL; `pq/connection.cr`). Beryl is the only TLS backend.
+
+`Numeric#to_s` (`pg/numeric.cr`) keeps every digit of the last group; upstream 0.30.0
+cuts digits when the scale is above 4 and not a multiple of 4.

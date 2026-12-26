@@ -117,18 +117,10 @@ module Grant::PG
         count += 4
       end
 
+      # A group is four digits. Only the last one can reach past the scale, so
+      # it is cut there; the zeros the server left out are added after it.
       (pos...ndigits).each do |idx|
-        str = digits[idx].to_s
-
-        (4 - str.size).times do
-          io << '0'
-          count += 1
-        end
-
-        if idx == ndigits - 1
-          remain = (dscale + str.size) % 4
-          str = str[0...remain] unless remain == 0
-        end
+        str = digits[idx].to_s.rjust(4, '0')[0, (dscale - count).clamp(0, 4)]
         io << str
         count += str.size
       end

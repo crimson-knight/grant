@@ -1133,7 +1133,12 @@ class Grant::AssociationCollection(Owner, Target)
       end
       modifiers << "ORDER BY #{order_fields.join(", ")}"
     end
-    modifiers << "LIMIT #{builder.limit}" if builder.limit
+    if limit = builder.limit
+      modifiers << "LIMIT #{limit}"
+    elsif builder.offset && !adapter.postgres?
+      # SQLite and MySQL require a limit alongside OFFSET.
+      modifiers << "LIMIT #{Int64::MAX}"
+    end
     modifiers << "OFFSET #{builder.offset}" if builder.offset
     {where_clause, params, modifiers.join(" ")}
   end

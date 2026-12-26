@@ -1,4 +1,5 @@
 require "../../strict_annotations"
+require "../order_key"
 
 module Grant::Query::Executor
   @[TypeBound(Model, Grant::Base)]
@@ -44,7 +45,9 @@ module Grant::Query::Executor
     # :nodoc:
     # Reads the trailing ORDER BY values into *keys* separately from the
     # requested model projection. The query cache stores both together.
+    # collar: none, a merged read over shards or IN chunks calls it; executor_spec.cr covers the log, sharded_page_parity_spec.cr and chunked_read_spec.cr the rows and keys.
     def run_with_order_keys(width : UInt32, keys : Array(Array(Grant::Columns::Type))) : Array(Model)
+      log @sql, @args
       start_time = Time.instant
       adapter = Model.adapter
       copy = Proc(Tuple(Array(Model), OrderKeys), Tuple(Array(Model), OrderKeys)).new do |batch|
@@ -58,7 +61,7 @@ module Grant::Query::Executor
           plan.ordinals.pop(width)
           result.each do
             rows << Model.from_rs(result, plan)
-            values << Array(Grant::Columns::Type).new(width) { result.read(Grant::Columns::Type) }
+            values << Array(Grant::Columns::Type).new(width) { Grant::Query::OrderKey.read(result) }
           end
         end
         adapter.run_query(@sql, @args, Model.name, reader)
@@ -67,6 +70,9 @@ module Grant::Query::Executor
       keys.concat(order_values)
       log_query_with_timing(@sql, @args, Time.instant - start_time, records.size, Model.name)
       records
+    rescue e
+      Grant::Logs::SQL.error { "Query failed - #{@sql} [#{Model.name}] - #{e.message}" }
+      raise e
     end
 
     delegate :[], :first?, :first, :each, :group_by, to: :run

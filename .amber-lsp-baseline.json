@@ -140,9 +140,6 @@
     "spec/grant/persistence/touch_options_spec.cr": {
       "library/collared-spec": 6
     },
-    "spec/grant/persistence/update_counters_spec.cr": {
-      "library/collared-spec": 2
-    },
     "spec/grant/persistence_helpers_spec.cr": {
       "library/collared-spec": 8
     },
@@ -229,9 +226,6 @@
     },
     "spec/grant/scoping/scoping_spec.cr": {
       "library/spec-without-assertion": 1
-    },
-    "spec/grant/sharding/scatter_page_merge_spec.cr": {
-      "library/collared-spec": 8
     },
     "spec/grant/spec_support/assert_queries_spec.cr": {
       "library/collared-spec": 8
@@ -376,7 +370,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/associations/collection_finders.cr": {
-      "library/public-method-has-spec": 20,
+      "library/public-method-has-spec": 18,
       "library/unchecked-cast": 1
     },
     "src/grant/associations/collection_relation.cr": {
@@ -473,7 +467,7 @@
       "library/unchecked-cast": 3
     },
     "src/grant/connection.cr": {
-      "library/public-method-has-spec": 12,
+      "library/public-method-has-spec": 11,
       "library/public-return-type": 2
     },
     "src/grant/connection_handling.cr": {
@@ -516,7 +510,7 @@
     },
     "src/grant/counters.cr": {
       "library/public-method-has-spec": 1,
-      "library/unchecked-cast": 2
+      "library/unchecked-cast": 1
     },
     "src/grant/database_configurations.cr": {
       "library/environment-read": 1,
@@ -743,7 +737,7 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/query/builder.cr": {
-      "library/public-method-has-spec": 50,
+      "library/public-method-has-spec": 46,
       "library/public-return-type": 1,
       "library/typed-raise": 1,
       "library/unchecked-cast": 15
@@ -941,7 +935,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/schema/migration.cr": {
-      "library/public-method-has-spec": 18,
+      "library/public-method-has-spec": 17,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
@@ -959,7 +953,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/schema/schema_statements.cr": {
-      "library/public-method-has-spec": 24,
+      "library/public-method-has-spec": 21,
       "library/public-return-type": 1,
       "library/unchecked-cast": 1
     },
@@ -976,7 +970,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/scoping.cr": {
-      "library/public-method-has-spec": 15,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 13
     },
     "src/grant/secure_password.cr": {
@@ -1047,7 +1041,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/sharding/scatter_gather.cr": {
-      "library/public-method-has-spec": 4,
+      "library/public-method-has-spec": 3,
       "library/unchecked-cast": 1
     },
     "src/grant/sharding/shard_manager.cr": {
@@ -1330,10 +1324,10 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/record_encoder.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/rollback_journal.cr": {
-      "library/public-method-has-spec": 8
+      "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/schema.cr": {
       "library/public-method-has-spec": 4

@@ -40,10 +40,6 @@ end
 
 private ALL_POSITIONS = [1_i64, 2_i64, 3_i64, 4_i64, 5_i64]
 
-# Today a negative count reaches the SQL: on SQLite limit(-1), take(-1) and
-# last(-1) return every row and offset(-1) skips nothing, and an unloaded
-# first(-1) returns []. The refusal and its message are decided in
-# crimson-knight/grant#238, so the pending specs below assert the class only.
 describe Grant::Query::Builder do
   before_each { seed_limit_offset_items }
 
@@ -68,23 +64,17 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary: one past Int64::MAX, text and floats that do not convert" do
-      it "raises OverflowError for one past Int64::MAX, NaN and infinity" do
-        {ONE_PAST_INT64_MAX, Float64::NAN, Float64::INFINITY}.each do |count|
-          expect_raises(OverflowError, /\AArithmetic overflow\z/) { ordered_items.limit(count) }
-        end
-      end
-
-      it "raises ArgumentError for empty, malformed and out-of-range text, naming it" do
-        {"", "abc", "9223372036854775808"}.each do |count|
-          expect_raises(ArgumentError, /\AInvalid Int64: #{Regex.escape(count.inspect)}\z/) { ordered_items.limit(count) }
+      it "refuses one past Int64::MAX, floats and text that is not a count, naming the range" do
+        {ONE_PAST_INT64_MAX, 2.0, Float64::NAN, Float64::INFINITY, "", "abc", "-1", "9223372036854775808"}.each do |count|
+          expect_raises(ArgumentError, /\Alimit must be an integer between 0 and 9223372036854775807\z/) { ordered_items.limit(count) }
         end
       end
     end
 
-    context "just past the boundary: -1 and Int64::MIN (#238)" do
-      pending "refuses limit(-1) and limit(Int64::MIN) before running a statement (#238)" do
-        expect_raises(ArgumentError) { ordered_items.limit(-1).select }
-        expect_raises(ArgumentError) { ordered_items.limit(Int64::MIN).select }
+    context "just past the boundary: -1 and Int64::MIN" do
+      it "refuses limit(-1) and limit(Int64::MIN) before running a statement" do
+        expect_raises(ArgumentError, /\Alimit must be an integer between 0 and 9223372036854775807\z/) { ordered_items.limit(-1) }
+        expect_raises(ArgumentError, /\Alimit must be an integer between 0 and 9223372036854775807\z/) { ordered_items.limit(Int64::MIN) }
       end
     end
   end
@@ -114,28 +104,21 @@ describe Grant::Query::Builder do
     end
 
     context "just past the boundary: one past Int64::MAX, text and floats that do not convert" do
-      it "raises OverflowError for one past Int64::MAX, NaN and infinity" do
-        {ONE_PAST_INT64_MAX, Float64::NAN, Float64::INFINITY}.each do |count|
-          expect_raises(OverflowError, /\AArithmetic overflow\z/) { ordered_items.offset(count) }
-        end
-      end
-
-      it "raises ArgumentError for empty, malformed and out-of-range text, naming it" do
-        {"", "abc", "9223372036854775808"}.each do |count|
-          expect_raises(ArgumentError, /\AInvalid Int64: #{Regex.escape(count.inspect)}\z/) { ordered_items.offset(count) }
+      it "refuses one past Int64::MAX, floats and text that is not a count, naming the range" do
+        {ONE_PAST_INT64_MAX, 2.0, Float64::NAN, Float64::INFINITY, "", "abc", "-1", "9223372036854775808"}.each do |count|
+          expect_raises(ArgumentError, /\Aoffset must be an integer between 0 and 9223372036854775807\z/) { ordered_items.offset(count) }
         end
       end
     end
 
-    # SQLite and MySQL reject OFFSET without LIMIT. Today the SELECT raises
-    # Grant::StatementInvalid (near "OFFSET": syntax error) on SQLite.
-    context "just past the boundary: -1, and an offset without a limit (#238)" do
-      pending "refuses offset(-1) and offset(Int64::MIN) before running a statement (#238)" do
-        expect_raises(ArgumentError) { ordered_items.offset(-1).limit(2).select }
-        expect_raises(ArgumentError) { ordered_items.offset(Int64::MIN).limit(2).select }
+    # SQLite and MySQL reject OFFSET without LIMIT, so Grant adds one.
+    context "just past the boundary: -1, and an offset without a limit" do
+      it "refuses offset(-1) and offset(Int64::MIN) before running a statement" do
+        expect_raises(ArgumentError, /\Aoffset must be an integer between 0 and 9223372036854775807\z/) { ordered_items.offset(-1) }
+        expect_raises(ArgumentError, /\Aoffset must be an integer between 0 and 9223372036854775807\z/) { ordered_items.offset(Int64::MIN) }
       end
 
-      pending "reads an offset without a limit (#238)" do
+      it "reads an offset without a limit" do
         positions(ordered_items.offset(3).select).should eq([4_i64, 5_i64])
       end
     end
@@ -174,9 +157,9 @@ describe Grant::Query::Builder do
         positions(relation.first(ITEM_COUNT)).should eq(ALL_POSITIONS)
       end
 
-      pending "refuses first(-1) and first(Int32::MIN) on a relation that is not loaded (#238)" do
-        expect_raises(ArgumentError) { ordered_items.first(-1) }
-        expect_raises(ArgumentError) { ordered_items.first(Int32::MIN) }
+      it "refuses first(-1) and first(Int32::MIN) on a relation that is not loaded" do
+        expect_raises(ArgumentError, /\ANegative count: -1\z/) { ordered_items.first(-1) }
+        expect_raises(ArgumentError, /\ANegative count: -2147483648\z/) { ordered_items.first(Int32::MIN) }
       end
     end
   end
@@ -210,9 +193,9 @@ describe Grant::Query::Builder do
         relation.take(ITEM_COUNT).size.should eq(ITEM_COUNT)
       end
 
-      pending "refuses take(-1) and take(Int32::MIN) on a relation that is not loaded (#238)" do
-        expect_raises(ArgumentError) { ordered_items.take(-1) }
-        expect_raises(ArgumentError) { ordered_items.take(Int32::MIN) }
+      it "refuses take(-1) and take(Int32::MIN) on a relation that is not loaded" do
+        expect_raises(ArgumentError, /\ANegative count: -1\z/) { ordered_items.take(-1) }
+        expect_raises(ArgumentError, /\ANegative count: -2147483648\z/) { ordered_items.take(Int32::MIN) }
       end
     end
   end
@@ -254,17 +237,16 @@ describe Grant::Query::Builder do
         expect_raises(ArgumentError, /\ANegative count: -1\z/) { ordered_items.limit(3).last(-1) }
       end
 
-      pending "refuses last(-1) and last(Int32::MIN) on a relation that is not loaded (#238)" do
-        expect_raises(ArgumentError) { ordered_items.last(-1) }
-        expect_raises(ArgumentError) { ordered_items.last(Int32::MIN) }
+      it "refuses last(-1) and last(Int32::MIN) on a relation that is not loaded" do
+        expect_raises(ArgumentError, /\ANegative count: -1\z/) { ordered_items.last(-1) }
+        expect_raises(ArgumentError, /\ANegative count: -2147483648\z/) { ordered_items.last(Int32::MIN) }
       end
 
-      # Array#last(Int32::MIN) raises OverflowError ("Arithmetic overflow")
-      # before it checks the sign, and a loaded relation passes the count
-      # straight to it. Tracked in crimson-knight/grant#238.
-      pending "refuses last(Int32::MIN) on a loaded or windowed relation with ArgumentError (#238)" do
-        expect_raises(ArgumentError) { loaded_items.last(Int32::MIN) }
-        expect_raises(ArgumentError) { ordered_items.limit(3).last(Int32::MIN) }
+      # Array#last(Int32::MIN) raises OverflowError before it checks the sign,
+      # so the relation checks the count itself.
+      it "refuses last(Int32::MIN) on a loaded or windowed relation with ArgumentError" do
+        expect_raises(ArgumentError, /\ANegative count: -2147483648\z/) { loaded_items.last(Int32::MIN) }
+        expect_raises(ArgumentError, /\ANegative count: -2147483648\z/) { ordered_items.limit(3).last(Int32::MIN) }
       end
     end
   end
