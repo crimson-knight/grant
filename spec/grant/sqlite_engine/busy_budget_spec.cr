@@ -188,6 +188,16 @@ module BusyBudget
     helper
   end
 
+  # The helper's exit code, output and errors for *timeout*, with no signal
+  # to step.
+  def self.run_helper(timeout : String) : {Int32, String, String}
+    path = File.join(scratch, "helper_arguments.db")
+    create_table_t(path)
+    output, error = IO::Memory.new, IO::Memory.new
+    status = Process.run(ensure_helper_built, ["grant", path, timeout, SELECT], output: output, error: error)
+    {status.exit_code, output.to_s, error.to_s}
+  end
+
   private def self.receive_waiter(helper : Process, done_channel : Channel(WaiterReply)) : WaiterReply
     select
     when received = done_channel.receive
@@ -510,6 +520,23 @@ describe BusyBudget do
         taken = [BusyBudget::HeldStep.new(done, 2_110_u32, true, true)] * 5
         BusyBudget.undisturbed(past) { taken.shift }.should_not eq(busy)
         taken.size.should eq(1)
+      end
+    end
+  end
+
+  # What busy_budget_helper.cr does with its third argument.
+  describe ".run_helper" do
+    context "at the boundary: the smallest and the largest busy_timeout" do
+      it "prepares the statement" do
+        {"0", "65535"}.each { |timeout| BusyBudget.run_helper(timeout).should eq({0, "ready\n", ""}) }
+      end
+    end
+
+    context "just past the boundary: a busy_timeout below 0, above 65535, or no number" do
+      it "exits with 2 and names the argument" do
+        {"-1", "65536", "soon"}.each do |timeout|
+          BusyBudget.run_helper(timeout).should eq({2, "", "invalid busy_timeout_ms: #{timeout}\n"})
+        end
       end
     end
   end
