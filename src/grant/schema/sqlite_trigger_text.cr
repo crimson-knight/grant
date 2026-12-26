@@ -29,6 +29,7 @@ module Grant::Schema
     end
 
     # The header of the trigger text *sql*, or nil when it cannot be read.
+    # collar: none, SqliteRebuildCheck alone calls it; sqlite_trigger_text_spec.cr covers it
     def self.header(sql : ::String) : Header?
       words = tokens(sql).reject { |token| token.blank? || token.starts_with?("--") || token.starts_with?("/*") }
       # CREATE TRIGGER name, and then BEFORE, AFTER or INSTEAD OF.
@@ -44,6 +45,7 @@ module Grant::Schema
 
     # *sql* with its trigger or view created in *schema*. SQLite keeps the same
     # text for it as before.
+    # collar: none, it writes a name into a text; sqlite_trigger_text_spec.cr covers it
     def self.create_in(sql : ::String, schema : ::String) : ::String
       sql.sub(/\ACREATE\s+(TRIGGER|VIEW)\s+/i) do |_, match|
         temp?(schema) ? "CREATE TEMP #{match[1]} " : "CREATE #{match[1]} #{quote(schema)}."
@@ -52,6 +54,7 @@ module Grant::Schema
 
     # The names of *columns* that *sql* writes in double quotes. SQLite reads
     # such a name as text once the column is gone, without an error.
+    # collar: none, SqliteRebuildCheck alone calls it; sqlite_trigger_text_spec.cr covers it
     def self.double_quoted(sql : ::String, columns : Array(::String)) : Array(::String)
       return [] of ::String if columns.empty?
       tokens(sql).compact_map { |token| unquote(token) if token.starts_with?('"') && among?(columns, unquote(token)) }.uniq!
@@ -59,6 +62,7 @@ module Grant::Schema
 
     # *sql* with every double-quoted name of *columns* in backquotes, which
     # SQLite reads as a name only.
+    # collar: none, SqliteRebuildCheck alone calls it; sqlite_trigger_text_spec.cr covers it
     def self.with_strict_names(sql : ::String, columns : Array(::String)) : ::String
       tokens(sql).join do |token|
         next token unless token.starts_with?('"') && among?(columns, unquote(token))

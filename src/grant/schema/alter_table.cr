@@ -975,6 +975,7 @@ module Grant::Schema
     # Turns *steps* into SQL for the dialect; see `AlterStep`.
     #
     # :nodoc:
+    # collar: none, it writes SQL text, without bounds; sqlite_rebuild_triggers_spec.cr runs every change that rebuilds
     def render_steps(table : ::String, steps : Array(AlterStep), bulk : Bool) : Array(::String)
       dialect = self.dialect
       result = [] of ::String

@@ -284,6 +284,7 @@ module Grant::Schema
     # Runs *statements* in order on one connection, then drops the cached
     # catalog. A failed SQLite table rebuild is rolled back and its
     # `PRAGMA foreign_keys` restored.
+    # collar: none, a list of statements has no bounds; sqlite_rebuild_triggers_spec.cr covers a rebuild that fails and one that does not
     def execute_batch(statements : Array(::String)) : Nil
       return if statements.empty?
       if @in_transaction && statements.any? { |sql| sql.matches?(/\A\s*CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\b/i) || sql.matches?(/\A\s*DROP\s+INDEX\s+CONCURRENTLY\b/i) }
@@ -295,16 +296,17 @@ module Grant::Schema
         end
       end
       begin
-        @adapter.open(statements.first) do |db|
-          if !dialect.sqlite? || !statements.includes?("BEGIN")
-            statements.each { |sql| db.exec sql }
-          elsif @in_transaction
+        if dialect.sqlite? && statements.includes?("BEGIN")
+          @adapter.with_connection do |_|
+            run = SqliteRebuildRun.new(@adapter, statements)
             # The surrounding transaction was opened with foreign keys already
             # off (see `#transaction`), so the rebuild commits or rolls back
             # with the rest.
-            SqliteRebuildRun.new(db, statements).join_transaction
-          else
-            SqliteRebuildRun.new(db, statements).own_transaction
+            @adapter.open(statements.first) { |_| @in_transaction ? run.join_transaction : run.own_transaction }
+          end
+        else
+          @adapter.open(statements.first) do |db|
+            statements.each { |sql| db.exec sql }
           end
         end
       ensure

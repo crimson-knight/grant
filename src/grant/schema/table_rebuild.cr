@@ -155,6 +155,7 @@ module Grant::Schema
 
     # The statements that rebuild the table, to run on one connection.
     # The first and last are `PRAGMA foreign_keys` and must always run.
+    # collar: none, it writes SQL text, without bounds; sqlite_rebuild_triggers_spec.cr runs it on both engines
     def statements : Array(::String)
       dialect = Dialect::Sqlite
       schema = Naming.schema_of(@table)

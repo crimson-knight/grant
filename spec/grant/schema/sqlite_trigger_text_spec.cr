@@ -59,21 +59,57 @@ describe Grant::Schema::SqliteTriggerText do
       text.create_in("CREATE TRIGGER tr AFTER INSERT ON p BEGIN SELECT 1; END", %(a"b)).should eq %(CREATE TRIGGER "a""b".tr AFTER INSERT ON p BEGIN SELECT 1; END)
       text.create_in("CREATE VIEW v AS SELECT 'CREATE VIEW x'", "temp").should eq "CREATE TEMP VIEW v AS SELECT 'CREATE VIEW x'"
     end
+
+    context "at the boundary: TEMP in another letter case" do
+      it "is the temporary schema" do
+        text.create_in("CREATE TRIGGER tr DELETE ON p", "TEMP").should eq "CREATE TEMP TRIGGER tr DELETE ON p"
+      end
+    end
+
+    context "just past the boundary: a text that creates something else" do
+      it "is left alone" do
+        text.create_in("CREATE TABLE tr(a)", "side").should_not contain "side"
+      end
+    end
   end
 
-  describe ".double_quoted and .with_strict_names" do
-    it "find and rewrite the given names in double quotes only" do
+  describe ".double_quoted" do
+    it "finds the given names in double quotes only" do
       sql = %(SELECT "Gone", 'gone "gone"', gone, [gone], "a`b", "other" -- "gone")
       text.double_quoted(sql, ["gone", "a`b"]).should eq ["Gone", "a`b"]
-      text.with_strict_names(sql, ["gone", "a`b"]).should eq %(SELECT `Gone`, 'gone "gone"', gone, [gone], `a``b`, "other" -- "gone")
     end
 
-    it "keep É and é apart, as SQLite does" do
-      text.double_quoted(%("É"), ["é"]).should be_empty
+    context "at the boundary: one name that differs in the case of A to Z" do
+      it "is found" do
+        text.double_quoted(%("GONé"), ["goné"]).should eq ["GONé"]
+      end
     end
 
-    it "find nothing when no column is removed" do
-      text.double_quoted(%("gone"), [] of String).should be_empty
+    context "just past the boundary: a name that differs in the case of another letter" do
+      it "is not found, as SQLite keeps É and é apart" do
+        text.double_quoted(%("É"), ["é"]).should be_empty
+        text.double_quoted(%("gone"), [] of String).should be_empty
+      end
+    end
+  end
+
+  describe ".with_strict_names" do
+    it "puts the given names in backquotes" do
+      sql = %(SELECT "Gone", 'gone "gone"', gone, [gone], "other" -- "gone")
+      text.with_strict_names(sql, ["gone"]).should eq %(SELECT `Gone`, 'gone "gone"', gone, [gone], "other" -- "gone")
+    end
+
+    context "at the boundary: a name with quotes and a backquote in it" do
+      it "keeps every character" do
+        text.with_strict_names(%("a`""b"), [%(a`"b)]).should eq %(`a``"b`)
+      end
+    end
+
+    context "just past the boundary: no such name" do
+      it "leaves the text alone" do
+        text.with_strict_names(%("other"), ["gone"]).should eq %("other")
+        text.with_strict_names(%("gone"), [] of String).should_not contain "`"
+      end
     end
   end
 end

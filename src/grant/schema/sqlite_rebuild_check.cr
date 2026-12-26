@@ -1,4 +1,3 @@
-require "db"
 require "./constraint_definition"
 require "./sqlite_trigger_text"
 
@@ -9,7 +8,7 @@ module Grant::Schema
   # creates a trigger without reading its body, so a trigger that names a
   # removed column is noticed only by the next statement that fires it.
   #
-  # `#before` tries every trigger and view of the connection while the old
+  # `#before` tries every trigger and view of the connection it is called on while the old
   # table is still there, `#after` tries them on the new table and raises for
   # each one that worked before. One that failed before for a reason of its
   # own, for example a function that only the app registers, is left alone.
@@ -32,7 +31,7 @@ module Grant::Schema
     @removed_columns = [] of ::String
     @failures_before = {} of Entry => ::String
 
-    def initialize(@connection : DB::Connection)
+    def initialize(@adapter : Grant::Adapter::Base)
     end
 
     # True when the connection has a trigger or a view.
@@ -62,11 +61,12 @@ module Grant::Schema
 
     # What does not compile, each entry tried with no other trigger there, so
     # that a reason belongs to the entry itself and not to one it fires.
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def failures : Hash(Entry, ::String)
       list = entries
       suspicious = list.any? { |entry| !double_quoted(entry).empty? || failure_of(entry) }
       return {} of Entry => ::String unless suspicious
-      @connection.exec "SAVEPOINT grant_rebuild_check"
+      execute "SAVEPOINT grant_rebuild_check"
       begin
         list.each { |entry| drop entry if entry.trigger? }
         list.each_with_object({} of Entry => ::String) do |entry, found|
@@ -74,11 +74,12 @@ module Grant::Schema
           found[entry] = reason if reason
         end
       ensure
-        @connection.exec "ROLLBACK TO grant_rebuild_check"
-        @connection.exec "RELEASE grant_rebuild_check"
+        execute "ROLLBACK TO grant_rebuild_check"
+        execute "RELEASE grant_rebuild_check"
       end
     end
 
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def reason_alone(entry : Entry) : ::String?
       drop entry unless entry.trigger?
       names = double_quoted(entry)
@@ -99,19 +100,16 @@ module Grant::Schema
     end
 
     # SQLite's message when *entry* does not compile, or nil.
+    # collar: none, #after reaches it; sqlite_rebuild_triggers_spec.cr covers both answers
     private def failure_of(entry : Entry) : ::String?
       sql = entry.trigger? ? statement_that_fires(entry) : "SELECT * FROM #{entry.full_name} LIMIT 0"
-      @connection.unprepared(sql).query(&.move_next) if sql
+      @adapter.open(&.unprepared(sql).query(&.move_next)) if sql
       nil
-    rescue error : DB::Error
-      # The connection itself failed.
-      raise error
-    rescue error : ::Exception
-      # The class of SQLite's errors is there only when an app loads the SQLite adapter.
-      error.message || error.class.name
+    rescue error : Grant::StatementInvalid
+      error.message || "it does not compile"
     end
 
-    # A statement that fires the trigger *entry*, for no row.
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def statement_that_fires(entry : Entry) : ::String?
       header = SqliteTriggerText.header(entry.sql) || return
       # A temporary trigger finds an unqualified table as any statement does.
@@ -131,23 +129,28 @@ module Grant::Schema
     end
 
     # The first column of *table* that a statement may write, quoted.
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def first_column(schema : ::String?, table : ::String) : ::String
       SqliteTriggerText.quote(column_names("PRAGMA #{"#{schema}." if schema}table_info(#{table})").first)
     end
 
     # The names in the rows of `PRAGMA table_info`.
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def column_names(sql : ::String) : Array(::String)
-      @connection.unprepared(sql).query_all do |row|
-        row.read # cid
-        row.read(::String)
+      @adapter.open do |connection|
+        connection.unprepared(sql).query_all do |row|
+          row.read # cid
+          row.read(::String)
+        end
       end
     end
 
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def read_scratch_table : Nil
       schemas.each do |schema|
         quoted = SqliteTriggerText.quote(schema)
         prefix = TableRebuild::SCRATCH_PREFIX
-        scratch = @connection.query_one?("SELECT name FROM #{quoted}.sqlite_master WHERE type = 'table' AND substr(name, 1, #{prefix.size}) = ?", prefix, as: ::String)
+        scratch = @adapter.open(&.query_one?("SELECT name FROM #{quoted}.sqlite_master WHERE type = 'table' AND substr(name, 1, #{prefix.size}) = ?", prefix, as: ::String))
         next unless scratch
         @table = scratch.lchop(prefix)
         kept = column_names("PRAGMA #{quoted}.table_xinfo(#{SqliteTriggerText.quote(scratch)})")
@@ -156,29 +159,39 @@ module Grant::Schema
       end
     end
 
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def double_quoted(entry : Entry) : Array(::String)
       SqliteTriggerText.double_quoted(entry.sql, @removed_columns)
     end
 
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def create(entry : Entry, sql : ::String) : Nil
-      @connection.exec SqliteTriggerText.create_in(sql, entry.schema)
+      execute SqliteTriggerText.create_in(sql, entry.schema)
     end
 
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
+    private def execute(sql : ::String) : Nil
+      @adapter.open(&.exec(sql))
+    end
+
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def drop(entry : Entry) : Nil
-      @connection.exec "DROP #{entry.type.upcase} #{entry.full_name}"
+      execute "DROP #{entry.type.upcase} #{entry.full_name}"
     end
 
     # The views first, because a trigger may read them.
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def entries : Array(Entry)
       %w[view trigger].flat_map do |type|
         schemas.flat_map do |schema|
-          rows = @connection.query_all("SELECT name, sql FROM #{SqliteTriggerText.quote(schema)}.sqlite_master WHERE type = ? AND sql IS NOT NULL ORDER BY rowid", type, as: {::String, ::String})
+          rows = @adapter.open(&.query_all("SELECT name, sql FROM #{SqliteTriggerText.quote(schema)}.sqlite_master WHERE type = ? AND sql IS NOT NULL ORDER BY rowid", type, as: {::String, ::String}))
           rows.map { |name, sql| Entry.new(type, schema, name, sql) }
         end
       end
     end
 
     # main, temp when the connection has one, and the attached databases.
+    # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def schemas : Array(::String)
       column_names("PRAGMA database_list")
     end

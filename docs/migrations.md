@@ -233,10 +233,33 @@ PRAGMA foreign_keys = ON;
 Put the `PRAGMA` before `BEGIN`: inside a transaction it does nothing.
 
 `DROP TABLE` also removes the table's indexes and triggers. Create them again before `COMMIT`. When Grant
-rebuilds a table itself, it creates the indexes again, but not the triggers.
+rebuilds a table itself, it does that for you: see [Triggers and views](#triggers-and-views-when-grant-rebuilds-a-sqlite-table).
 
 Then run `PRAGMA foreign_key_check`. With the keys off, nothing else reports a row whose parent was not
 copied.
+
+### Triggers and views when Grant rebuilds a SQLite table
+
+SQLite cannot change most parts of a table in place, so `change_column`, `change_column_default`,
+`remove_column`, `add_foreign_key` and similar calls make a new table and copy the rows. The table keeps
+its triggers, with the same text and in the same order, and copying the rows fires none of them. Views, and
+triggers on other tables, stay as they are.
+
+A trigger or view that cannot work on the new table, for example because it names the column you remove,
+stops the change with `Grant::Schema::InvalidDefinition`. The error names it, and the table, its rows, its
+indexes and its triggers are as they were. Drop it first and create it again afterward:
+
+```crystal
+def up
+  execute "DROP TRIGGER log_new_posts"
+  remove_column :posts, :subtitle
+  execute "CREATE TRIGGER log_new_posts AFTER INSERT ON posts BEGIN INSERT INTO log VALUES (new.title); END"
+end
+```
+
+- A trigger or view that failed before the change for a reason of its own is kept as it is.
+- SQLite reads a name in double quotes as text when no such column exists. Grant stops the change when the
+  removed column is written that way in a trigger or view. Write text in single quotes.
 
 ### Cost
 

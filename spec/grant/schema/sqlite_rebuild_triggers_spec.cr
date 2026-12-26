@@ -290,7 +290,8 @@ if CURRENT_ADAPTER == "sqlite"
 
       it "that name the removed column raise" do
         SqliteRebuildTriggers.on_table("CREATE TEMP TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.gone); END") do |database|
-          SqliteRebuildTriggers.refused(database, "tr") { database.statements.remove_column("p", "gone") }
+          error = SqliteRebuildTriggers.refused(database, "tr") { database.statements.remove_column("p", "gone") }
+          error.message.to_s.should contain %(DROP TRIGGER "temp"."tr")
         end
       end
     end
@@ -314,6 +315,17 @@ if CURRENT_ADAPTER == "sqlite"
           database.texts("SELECT v FROM p ORDER BY id").should eq %w[zwei three four]
           database.run "DELETE FROM q"
           database.log.should eq ["3"]
+        end
+      end
+
+      SqliteRebuildTriggers::CHANGES.each do |name, change|
+        it "are there after #{name}, and a view returns the same rows" do
+          SqliteRebuildTriggers.on_table("CREATE VIEW names AS SELECT v FROM p", "CREATE VIEW counted AS SELECT count(*) AS n FROM names") do |database|
+            change.call(database.statements)
+            database.texts("SELECT v FROM names ORDER BY v").should eq %w[one two]
+            database.number("SELECT n FROM counted").should eq 2
+            database.number("SELECT count(*) FROM sqlite_master WHERE type = 'view'").should eq 2
+          end
         end
       end
 
@@ -376,7 +388,8 @@ if CURRENT_ADAPTER == "sqlite"
 
       it "raises for a conflict target whose unique constraint goes" do
         SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER DELETE ON p BEGIN INSERT INTO p(gone) VALUES (1) ON CONFLICT (gone) DO NOTHING; END") do |database|
-          SqliteRebuildTriggers.refused(database, "tr") { database.statements.remove_unique_constraint("p", ["gone"]) }
+          error = SqliteRebuildTriggers.refused(database, "tr") { database.statements.remove_unique_constraint("p", ["gone"]) }
+          error.message.to_s.should contain "ON CONFLICT"
         end
       end
 
@@ -506,13 +519,41 @@ if CURRENT_ADAPTER == "sqlite"
       end
     end
 
-    it "lists the triggers among the statements of a recorded change" do
-      recorder = Grant::Schema::RecordingStatements.new(Grant::Schema::Dialect::Sqlite)
-      recorder.sqlite_tables["p"] = {"CREATE TABLE p(id INTEGER PRIMARY KEY, gone TEXT)", [] of String}
-      recorder.remove_column_statements("p", "gone").none?(&.includes?("TRIGGER")).should be_true
-      recorder.sqlite_triggers["p"] = ["CREATE TRIGGER b AFTER INSERT ON p BEGIN SELECT 1; END", "CREATE TRIGGER a AFTER INSERT ON p BEGIN SELECT 1; END"]
-      sql = recorder.remove_column_statements("p", "gone")
-      sql[-4..].should eq recorder.sqlite_triggers["p"] + ["COMMIT", "PRAGMA foreign_keys = ON"]
+    describe "#catalog_sqlite_triggers" do
+      it "gives the texts for a recorded change, which lists them after the indexes" do
+        recorder = Grant::Schema::RecordingStatements.new(Grant::Schema::Dialect::Sqlite)
+        recorder.sqlite_tables["p"] = {"CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT, gone TEXT)", ["CREATE INDEX by_v ON p (v)"]}
+        recorder.catalog_sqlite_triggers("p").should be_empty
+        recorder.remove_column_statements("p", "gone").none?(&.includes?("TRIGGER")).should be_true
+        list = ["CREATE TRIGGER b AFTER INSERT ON p BEGIN SELECT 1; END", "CREATE TRIGGER a AFTER INSERT ON p BEGIN SELECT 1; END"]
+        recorder.sqlite_triggers["p"] = list
+        recorder.remove_column_statements("p", "gone")[-5..].should eq ["CREATE INDEX by_v ON p (v)"] + list + ["COMMIT", "PRAGMA foreign_keys = ON"]
+      end
+
+      it "reads those of one table, in the order they were created" do
+        list = ["CREATE TRIGGER b AFTER INSERT ON P BEGIN SELECT 1; END", "CREATE TRIGGER a AFTER INSERT ON p BEGIN SELECT 1; END"]
+        SqliteRebuildTriggers.on_table(list[0], "CREATE TRIGGER c AFTER INSERT ON q BEGIN SELECT 1; END", list[1]) do |database|
+          database.statements.catalog_sqlite_triggers("p").should eq list
+        end
+      end
+
+      context "at the boundary: a table without a trigger" do
+        it "is empty, and the change lists none" do
+          SqliteRebuildTriggers.on_table do |database|
+            database.statements.catalog_sqlite_triggers("p").should be_empty
+            database.statements.remove_column_statements("p", "gone").none?(&.includes?("TRIGGER")).should be_true
+          end
+        end
+      end
+
+      context "just past the boundary: a table that is not there" do
+        it "is empty, and the change raises" do
+          SqliteRebuildTriggers.on_table do |database|
+            database.statements.catalog_sqlite_triggers("nowhere").should be_empty
+            expect_raises(Grant::Schema::InvalidDefinition, /does not exist/) { database.statements.remove_column("nowhere", "gone") }
+          end
+        end
+      end
     end
   end
 end
