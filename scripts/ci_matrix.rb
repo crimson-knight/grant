@@ -23,7 +23,7 @@ module CIMatrix
   # one, also when it names only one of them or none. The last line reopens the
   # base class of the three adapters.
   ASKS = /\bsupports_\w+\?|\b[Dd]ialect\b|\b(?:database|server)_version\b|
-          \.(?:sqlite|mysql|postgres|pg)\?|
+          \.(?:sqlite|mysql|postgres|pg)\?|\bDbType\b|
           \bclass\ Grant::Adapter::Base\b/x
 
   # Compiled into every suite, or the SQL, literals, types and column values that
@@ -31,6 +31,7 @@ module CIMatrix
   SHARED = %w[
     src/grant/adapter/ src/grant/query/assembler/ src/grant/query/assemblers/base.cr
     src/grant/aggregations.cr src/grant/sanitization.cr src/grant/schema/column_info.cr
+    src/grant/schema/table_definition_constraints.cr src/grant/decimal128.cr
     src/grant/columns.cr src/grant/type.cr src/grant/result.cr src/grant/serializers/jsonb.cr
     spec/spec_helper.cr spec/spec_models.cr spec/mocks/ spec/support/
   ].freeze

@@ -59,7 +59,7 @@ end
 
 # A file that asks what the database can do has an answer for each one.
 ["adapter.supports_insert_returning?", "in dialect", "Dialect", "conn.database_version", "server_version", "if adapter.mysql?",
- "in .sqlite?", "x.postgres?", "x.pg?", "abstract class Grant::Adapter::Base"].each do |line|
+ "in .sqlite?", "x.postgres?", "x.pg?", "DbType.new(1)", "abstract class Grant::Adapter::Base"].each do |line|
   assert(select.call("src/grant/new.cr", line).sort == all.sort, "asks: #{line}")
   assert(select.call("src/grant/new.cr", "# #{line}").empty?, "a comment asks nothing: #{line}")
   own = %w[sqlite postgres pg].find { |name| line.include?(".#{name}?") }
@@ -74,7 +74,8 @@ end
     spec/adapter/adapters_spec.cr spec/adapter/capabilities_spec.cr spec/adapter/placeholder_rewrite_spec.cr
     spec/adapter/test_helpers_spec.cr src/grant/query/assemblers/base.cr src/grant/adapter/schema.cr
     src/grant/columns.cr src/grant/type.cr src/grant/result.cr src/grant/aggregations.cr src/grant/sanitization.cr
-    src/grant/schema/column_info.cr src/grant/serializers/jsonb.cr spec/spec_helper.cr spec/spec_models.cr spec/support/real_sqlite_shards.cr
+    src/grant/schema/column_info.cr src/grant/schema/table_definition_constraints.cr src/grant/decimal128.cr
+    src/grant/serializers/jsonb.cr spec/spec_helper.cr spec/spec_models.cr spec/support/real_sqlite_shards.cr
   ] + Dir["src/grant/query/assembler/*.cr"] + Dir["spec/mocks/*.cr"],
   [:mysql] => %w[
     spec/grant/schema/w6b_mysql_live_spec.cr spec/grant/schema/w6b_advisory_lock_mysql_spec.cr
@@ -227,6 +228,8 @@ Dir.mktmpdir do |path|
     git.call("checkout", "-q", "--orphan", "unrelated")
     unrelated = commit.call(nil, "src/b.cr" => "B = 4\n")
     broken = commit.call(base, "shard.yml" => "name: [\n")
+    # Git alone would accept these two: a tag may have a name of 41 digits.
+    ["#{base}0", "#{head}0"].each_with_index { |name, index| git.call("tag", name, [base, head][index]) }
     [["", head], [base, ""], [base, "0" * 40], ["HEAD", head], [base[0, 39], head], ["#{base}0", head],
      [base, head[0, 39]], [base, "#{head}0"], [base, unrelated], [base, broken]].each do |a, b|
       out, err, status = run.call(a, b)
