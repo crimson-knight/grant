@@ -24,6 +24,8 @@ class DeadlockParentNote < Grant::Base
   enable_nested_saves
 end
 
+private FULL_LOCK_TABLE = "SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = 1206, MESSAGE_TEXT = 'no room for locks'"
+
 # Adds a row and then rescues a deadlock inside the open transaction.
 private def add_then_rescue_deadlock : Nil
   DeadlockRescueNote.create!(body: "before")
@@ -128,6 +130,17 @@ private def with_the_other_connection(& : ->) : Nil
   yield
 ensure
   DeadlockOtherNote.adapter.database.close
+end
+
+# Runs the block while the database has a stored procedure of this name.
+private def with_procedure(name : String, body : String, & : ->) : Nil
+  EarlyExitDatabase.with_second_connection do |database|
+    database.unprepared("DROP PROCEDURE IF EXISTS #{name}").exec
+    database.unprepared("CREATE PROCEDURE #{name}() #{body}").exec
+    yield
+  ensure
+    database.unprepared("DROP PROCEDURE IF EXISTS #{name}").exec
+  end
 end
 
 # Whether this server rolls back the whole transaction at a lock wait timeout.
@@ -683,6 +696,40 @@ if CURRENT_ADAPTER == "mysql"
         end
         DeadlockRescueDatabase.added.should eq(["later"])
         EarlyExitDatabase.should_be_settled
+      end
+    end
+  end
+
+  # InnoDB raises error 1206 when a transaction holds more locks than its buffer
+  # pool has room for. `SIGNAL` raises the same number without them.
+  describe "A rescued error 1206, a full lock table" do
+    it "leaves the transaction open when the server kept it" do
+      DeadlockRescueDatabase.prepare do
+        DeadlockRescueNote.transaction do
+          DeadlockRescueNote.create!(body: "before")
+          expect_raises(MySql::Connection::PacketError, "no room for locks") { EarlyExitDatabase.send_raw(FULL_LOCK_TABLE) }
+          DeadlockRescueNote.create!(body: "later")
+        end
+        DeadlockRescueNote.list_of_callbacks.should eq(["commit before", "commit later"])
+        DeadlockRescueDatabase.added.should eq(["before", "later"])
+        EarlyExitDatabase.should_be_settled
+      end
+    end
+
+    it "ends the transaction when the server rolled it back" do
+      DeadlockRescueDatabase.prepare do
+        with_procedure("early_exit_full_lock_table", "BEGIN ROLLBACK; #{FULL_LOCK_TABLE}; END") do
+          error = expect_raises(Grant::Transaction::AbortedError) do
+            DeadlockRescueNote.transaction do
+              DeadlockRescueNote.create!(body: "before")
+              expect_raises(MySql::Connection::PacketError, "no room for locks") { EarlyExitDatabase.send_raw("CALL early_exit_full_lock_table()") }
+              expect_raises(Grant::StatementInvalid, "already rolled back") { DeadlockRescueNote.create!(body: "later") }
+            end
+          end
+          error.cause.to_s.should contain("no room for locks")
+        end
+        DeadlockRescueNote.list_of_callbacks.should eq(["rollback before"])
+        should_have_stored_nothing
       end
     end
   end

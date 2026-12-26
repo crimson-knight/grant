@@ -1,9 +1,10 @@
 require "mysql"
 require "./pool_support"
 
-# InnoDB answers a deadlock, and with `innodb_rollback_on_timeout=ON` also a lock
-# wait timeout, by rolling back the whole transaction. The session goes on
-# without one, so the server would store every later statement on its own.
+# InnoDB answers a deadlock and a full lock table (error 1206) by rolling back
+# the whole transaction, and with `innodb_rollback_on_timeout=ON` also a lock
+# wait timeout (error 1205). The session goes on without one, so the server would
+# store every later statement on its own.
 #
 # This reopens the driver's connection on purpose: every error of the server
 # passes `handle_err_packet`, also one in the middle of a result, and every
@@ -40,14 +41,15 @@ class MySql::Connection
   end
 
   # Whether the server rolled back the whole transaction at *error*. A deadlock
-  # always does that. A lock wait timeout does it by a server setting and by the
-  # kind of lock, so the server is asked, on this error only.
+  # always does that. A lock wait timeout (1205) does it by a server setting and
+  # by the kind of lock. After it, and after a full lock table (1206), the server
+  # is asked; after no other error.
   private def grant_transaction_over?(error : PacketError) : Bool
     case Grant::Adapter::Mysql.errno(error)
     when 1213
       true
-    when 1205
-      !grant_transaction_open_on_server?
+    when 1205, 1206
+      !grant_transaction_open_on_server?(error)
     else
       false
     end
@@ -55,7 +57,7 @@ class MySql::Connection
 
   # Reads the status flags of the answer to a ping. Without a clear answer the
   # transaction counts as over, so that nothing is stored outside of it.
-  private def grant_transaction_open_on_server? : Bool
+  private def grant_transaction_open_on_server?(cause : PacketError) : Bool
     write_packet(&.write_byte(GRANT_PING_COMMAND))
     read_packet do |packet|
       return false unless packet.read_byte! == 0
@@ -65,7 +67,7 @@ class MySql::Connection
     end
     false
   rescue error : IO::Error | DB::Error
-    Grant::Log.warn(exception: error) { "No answer from MySQL after a lock wait timeout; its transaction counts as rolled back" }
+    Grant::Log.warn(exception: error) { "No answer from MySQL after error #{Grant::Adapter::Mysql.errno(cause)}; its transaction counts as rolled back" }
     false
   end
 end

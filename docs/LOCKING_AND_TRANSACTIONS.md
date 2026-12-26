@@ -211,10 +211,11 @@ A `requires_new` block, `save`, `save!`, `create!`, `update`, `update!`, `destro
 transaction all raise `Grant::Deadlocked` when the deadlock ended it. Outside a transaction they undo only
 their own work, so `save` and `destroy` return `false` for a deadlock as for any failed statement.
 
-A lock wait timeout (`Grant::LockWaitTimeout`) on MySQL ends the transaction in the same way only when the
-server rolled it back, which it does with `innodb_rollback_on_timeout=ON`. By default it undoes the one
-statement and the transaction goes on. Grant asks the server which of the two happened, after such an error
-only.
+A lock wait timeout (error 1205, `Grant::LockWaitTimeout`) on MySQL ends the transaction in the same way only
+when the server rolled it back, which it does with `innodb_rollback_on_timeout=ON`. By default it undoes the
+one statement and the transaction goes on. Error 1206 (InnoDB's lock table is full, `Grant::StatementInvalid`)
+rolls the transaction back. After these two errors, and only after them, Grant asks the server whether the
+transaction is still open.
 
 ### Isolation Levels
 

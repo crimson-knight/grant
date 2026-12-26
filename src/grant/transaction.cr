@@ -96,10 +96,10 @@ module Grant::Transaction
   # Raised in place of COMMIT when the database has already given up the
   # transaction. PostgreSQL does that when a statement in it fails, also when the
   # app rescues the error or `destroy` returns `false` for it: it answers COMMIT
-  # with a rollback. MySQL does it at a deadlock, and at a lock wait timeout when
-  # it runs with `innodb_rollback_on_timeout=ON`; the error is then the `cause`.
-  # The work is undone and the `after_rollback` callbacks run, as after any
-  # rollback.
+  # with a rollback. MySQL does it at a deadlock, when its lock table is full
+  # (error 1206), and at a lock wait timeout (error 1205) when it runs with
+  # `innodb_rollback_on_timeout=ON`; the error is then the `cause`. The work is
+  # undone and the `after_rollback` callbacks run, as after any rollback.
   #
   # After a deadlock, let the error leave the outermost block and run the whole
   # block again. Put any other statement that may fail in a savepoint, and rescue

@@ -73,7 +73,8 @@
   statement on its own, lost the earlier ones and reported success. Now every further statement of that
   transaction raises `Grant::StatementInvalid` and is not sent, and the end of the block (or `commit` on a
   manual transaction) runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`. A lock
-  wait timeout does the same when the server rolled the transaction back (`innodb_rollback_on_timeout=ON`).
+  wait timeout (error 1205) and a full lock table (error 1206) do the same when the server rolled the
+  transaction back; for the timeout that takes `innodb_rollback_on_timeout=ON`.
   Let the error leave the outermost block, then run the whole block again. See
   [Deadlocks](docs/LOCKING_AND_TRANSACTIONS.md#deadlocks).
   - **What can change for your app:** a deadlock inside `requires_new`, `save`, `update!`, `create!` or

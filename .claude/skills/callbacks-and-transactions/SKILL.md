@@ -261,7 +261,8 @@ that may fail in `transaction(requires_new: true)` and rescue its error outside 
 `create!` do this themselves; `destroy` does not, and returns `false` when the database refuses its statement.
 On MySQL a deadlock ends the whole transaction, savepoints included: let `Grant::Deadlocked` leave the
 outermost transaction, rescue it there and run the whole transaction again. When it is rescued inside, every
-further statement is refused and the end of the block raises `AbortedError`.
+further statement is refused and the end of the block raises `AbortedError`. Errors 1205 (lock wait timeout) and
+1206 (lock table full) do the same when the server rolled the transaction back.
 
 ### Independent Transactions
 
