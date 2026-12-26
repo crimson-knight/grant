@@ -127,7 +127,7 @@ The list can hold harmless indexes too, so read the SQL:
 | The index's SQL | What to do |
 |---|---|
 | `ON users('email')`: the column in **single quotes** | Go through section 2, then do section 7 **before the app starts on that release** |
-| `ON "users" ((email COLLATE NOCASE))`: COLLATE inside a **second pair of parentheses**, as `add_index :users, "email COLLATE NOCASE"` writes it | Leave it as it is, and read section 8 before you repair anything in its table |
+| `ON "users" ((email COLLATE NOCASE))`: COLLATE inside a **second pair of parentheses**, as `add_index :users, "email COLLATE NOCASE"` wrote it through 0.32.5 | Leave it as it is, and read section 8 before you repair anything in its table |
 | Anything else, such as `(email)`, `("email")`, `("email" COLLATE NOCASE)` or `(lower(email))` | Nothing: these were always right |
 
 ## 2. Check the file
@@ -578,10 +578,12 @@ made a **UNIQUE** index this way. Every row counted as a duplicate of the first 
 
 ## 8. An index made as "email COLLATE NOCASE"
 
-`add_index :users, "email COLLATE NOCASE"` makes an index that Grant sorts by upper and lower
-case and C SQLite does not. Grant keeps that while
-[#455](https://github.com/crimson-knight/grant/issues/455) is open, so your app works as before. A later
-release will change it.
+Through 0.32.5, `add_index :users, "email COLLATE NOCASE"` made an index that Grant sorts by upper and
+lower case and C SQLite does not. A later release writes a new index so that both sort it alike
+([#457](https://github.com/crimson-knight/grant/issues/457)). An index already in your file stays sorted
+as it was while [#455](https://github.com/crimson-knight/grant/issues/455) is open, so your app works as
+before. That will change in a later release too. A database made anew from your migrations or a schema
+dump gets the new kind.
 
 - **The `sqlite3` program's `integrity_check` reports errors** for this index, such as
   `row 1 missing from index idx_email`, when values have mixed case. Your rows are not damaged.

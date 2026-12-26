@@ -111,23 +111,6 @@ module Grant::TextMatching::CharacterScan
     false
   end
 
-  # Replaces `piece.sub(/\s+(?:ASC|DESC)\z/i, "")`: an index column without its
-  # trailing sort direction.
-  def self.strip_trailing_sort_direction(piece : String) : String
-    chars = piece.chars
-    word_start = if keyword_at?(chars, chars.size - 3, "asc")
-                   chars.size - 3
-                 elsif keyword_at?(chars, chars.size - 4, "desc")
-                   chars.size - 4
-                 end
-    return piece unless word_start && word_start > 0 && CC.space?(chars[word_start - 1])
-    run_start = word_start - 1
-    while run_start > 0 && CC.space?(chars[run_start - 1])
-      run_start -= 1
-    end
-    piece[0, run_start]
-  end
-
   # Replaces `text.gsub(/\$\d+/) { |match| ... }`: yields each `$<digits>`
   # placeholder and puts the block's result in its place.
   def self.replace_numbered_placeholders(text : String, & : String -> String) : String

@@ -111,6 +111,41 @@
     pair and run it again.
   - A CHECK written around the old text refuses new rows, and updates of the
     columns it reads.
+- #476: On SQLite, `rename_index`, `rename_table` and `rename_column` make the
+  index again from the text the database keeps, with only the new name of the
+  index, table or column changed.
+  Before, they put it together from parts: `DESC` and `COLLATE` were lost, and
+  for a column whose name needs quotes the old index was dropped and the new
+  one could not be made. The new index is now made before the old one is
+  dropped, and on SQLite the statements of one schema call are undone
+  together when one fails. While a rename runs, the file holds both indexes.
+  Names are compared as SQLite does, which ignores the case of A to Z alone:
+  `é` and `É` are two names. Grant's own engine still takes them for one in
+  other places (#496).
+- #519: On SQLite, `rename_column` puts a text that equals the new name, such
+  as `"mail"` in `WHERE kind <> "mail"`, in single quotes in the index it
+  makes again, as C SQLite does. Before, the text became the column. The dump
+  also keeps the order of a column named `desc`, an entry that is only
+  `(NULL)`, `(TRUE)` or `(FALSE)`, and the quotes of a collation named like a
+  word of SQL.
+- #457: On SQLite, the schema dump keeps the collation of an index column.
+  Before, a UNIQUE index on `email COLLATE NOCASE` came back as one on
+  `email`, so it began to take values that differ only in case; a rename did
+  the same. `add_index` with `"email COLLATE NOCASE"` now writes
+  `(email COLLATE NOCASE)` where it wrote `((email COLLATE NOCASE))`. C
+  SQLite reads the two alike; Grant's own engine sorts the older form by
+  BINARY and the new one by NOCASE, as C does. The dump also keeps `DESC` on
+  an expression, and can be loaded when a column's name needs quotes.
+  Upgrade note: on Grant's own engine, `index_exists?(:users, :email)` is now
+  true for such an index, as it is with C SQLite, so a migration that asks
+  can skip a step. Compare each index in your schema dump, and each one a
+  migration renamed, with the migration that made it. Loading a dump, or
+  adding the index again, on Grant's engine makes it UNIQUE without regard to
+  case, so rows that differ only in case then conflict.
+- #477: On SQLite, the schema dump has a column's own collation, as
+  `t.text "email", collation: "NOCASE"`. Before, it was left out, so a table
+  made from the dump compared the column by BINARY, and a UNIQUE index on it
+  took values that differ only in case. Upgrade note: dump the schema again.
 - #584: **A write refused because of one SQLite file kept the others locked.** On Grant's own SQLite engine, with a
   second file attached, a single write, `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` that failed with `database is locked`
   because the attached file was busy left the main file locked. Other programs could not write to it until the same

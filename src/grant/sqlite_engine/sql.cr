@@ -4,12 +4,17 @@
 module Grant::SQLiteEngine::SQL
 end
 
+# These two and this folder are all the front end needs, so the C library path
+# loads it without the rest of the engine.
+require "./errors"
+require "./limits"
 require "./sql/token"
 require "./sql/keywords"
 require "./sql/limits"
 require "./sql/parse_error"
 require "./sql/tokenizer"
 require "./sql/ast"
+require "./sql/expression_children"
 require "./sql/printer"
 require "./sql/expression_parsing"
 require "./sql/select_parsing"

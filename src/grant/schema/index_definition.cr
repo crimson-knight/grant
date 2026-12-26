@@ -1,5 +1,6 @@
 require "mica/deflate"
 require "./table_definition"
+require "./sqlite_stored_sql"
 
 module Grant::Schema
   # Names derived from table and column names, shared by the DDL statements.
@@ -79,7 +80,9 @@ module Grant::Schema
   # One index: what `add_index`, `t.index` and `IndexInfo` round trips build.
   #
   # Columns that are not plain names are expressions (`"lower(email)"`). They
-  # are emitted in parentheses and need an explicit *name*.
+  # are emitted in parentheses and need an explicit *name*. On SQLite,
+  # `"email COLLATE NOCASE"` is a column with a collation and is emitted as
+  # `"email" COLLATE NOCASE`; it needs a *name* too.
   class IndexDefinition
     getter table : ::String
     getter columns : Array(::String)
@@ -208,8 +211,13 @@ module Grant::Schema
       dialect.pg? && @algorithm == :concurrently
     end
 
+    # collar: none, #to_sql reaches it; sqlite_index_text_spec.cr covers it through add_index
     private def column_sql(dialect : Dialect, column : ::String) : ::String
-      sql = Naming.identifier?(column) ? dialect.quote(column) : "(#{column})"
+      sql = if Naming.identifier?(column)
+              dialect.quote(column)
+            else
+              (SqliteStoredSql.index_column(column) if dialect.sqlite?) || "(#{column})"
+            end
       if size = @length[column]?
         sql += "(#{size})"
       end
