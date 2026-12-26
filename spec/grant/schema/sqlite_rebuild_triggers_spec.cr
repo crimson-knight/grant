@@ -20,7 +20,7 @@ module SqliteRebuildTriggers
     "remove_unique"           => ->(on : Statements) { on.remove_unique_constraint("p", ["gone"]) },
     "add_reference"           => ->(on : Statements) { on.add_reference("p", "r", foreign_key: {to_table: "q"}) },
     "remove_reference"        => ->(on : Statements) { on.remove_reference("p", "other", foreign_key: true) },
-    "add_timestamps"          => ->(on : Statements) { on.add_timestamps("p") },
+    "add_timestamps"          => ->(on : Statements) { on.remove_timestamps("p"); on.add_timestamps("p") },
     "remove_timestamps"       => ->(on : Statements) { on.remove_timestamps("p") },
     "change_table"            => ->(on : Statements) { on.change_table("p") { |t| t.remove "gone"; t.string "made" } },
   }

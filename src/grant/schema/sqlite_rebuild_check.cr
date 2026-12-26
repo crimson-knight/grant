@@ -103,7 +103,7 @@ module Grant::Schema
     # collar: none, #after reaches it; sqlite_rebuild_triggers_spec.cr covers both answers
     private def failure_of(entry : Entry) : ::String?
       sql = entry.trigger? ? statement_that_fires(entry) : "SELECT * FROM #{entry.full_name} LIMIT 0"
-      @adapter.open(&.unprepared(sql).query(&.move_next)) if sql
+      @adapter.open(&.query(sql, &.move_next)) if sql
       nil
     rescue error : Grant::StatementInvalid
       error.message || "it does not compile"
@@ -137,14 +137,10 @@ module Grant::Schema
     # The names in the rows of `PRAGMA table_info`.
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def column_names(sql : ::String) : Array(::String)
-      names = [] of ::String
-      @adapter.open(&.unprepared(sql).query do |rows|
-        rows.each do
-          rows.read # cid
-          names << rows.read(::String)
-        end
+      @adapter.open(&.query_all(sql) do |rows|
+        rows.read # cid
+        rows.read(::String)
       end)
-      names
     end
 
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
