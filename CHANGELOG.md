@@ -80,6 +80,37 @@
   `:not_a_number`.
 - #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
   file and label.
+- #447: JSON from a scalar subquery stays JSON on Grant's SQLite engine.
+  `json_set(doc, '$.tags', (SELECT json_group_array(name) FROM tags ...))`
+  stored `{"tags":"[\"a\",\"b\"]"}`, a text in place of the array, with no
+  error; it now stores `{"tags":["a","b"]}`. The same holds for JSON that
+  passes through `nullif`, `min`, `max`, unary `+` or `CAST(... AS TEXT)`.
+  - **As C SQLite does it:** a subquery with an aggregate and no GROUP BY,
+    whatever else it holds; one that reads a single table without ORDER BY or
+    GROUP BY; one without a FROM; and UNION ALL of these.
+  - **Still text, as in 0.32.2:** a value from a subquery whose rows are sorted,
+    joined or grouped, such as the latest comment by
+    `ORDER BY created DESC LIMIT 1`. C gives JSON or text there, depending on
+    the plan it picks.
+  - **Also still text:** a value read from a table that has an index with an
+    expression, a VIRTUAL column or a function in its WHERE, and these forms
+    inside such an index or a VIRTUAL column (#538). No index needs a
+    `REINDEX` for this change.
+  - **To get JSON in every case**, put `json()` around the subquery:
+    `json_object('last', json((SELECT ... ORDER BY created DESC LIMIT 1)))`.
+    The value must be valid JSON.
+  - Rows written earlier keep the text. Find them with
+    `json_type(doc, '$.tags') = 'text'` and, where the text was meant as JSON,
+    run `UPDATE posts SET doc = json_set(doc, '$.tags', json(doc ->> '$.tags'))`
+    on those rows.
+  - A STORED column that uses one of these forms keeps the text until its row
+    is updated: `UPDATE posts SET doc = doc`, naming the column it reads,
+    refreshes all. If the column is UNIQUE, do this before the app writes to
+    the table: until then a duplicate of an old row is accepted, and the
+    `UPDATE` then stops with "UNIQUE constraint failed". Delete one row of the
+    pair and run it again.
+  - A CHECK written around the old text refuses new rows, and updates of the
+    columns it reads.
 - #584: **A write refused because of one SQLite file kept the others locked.** On Grant's own SQLite engine, with a
   second file attached, a single write, `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` that failed with `database is locked`
   because the attached file was busy left the main file locked. Other programs could not write to it until the same
