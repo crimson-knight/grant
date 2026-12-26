@@ -1,7 +1,7 @@
 name: release
 # Guards a release tag. It publishes nothing: it fails loudly when the tag,
 # shard.yml, CHANGELOG.md and the declared minimum Crystal disagree, or when
-# Grant does not build and pass the SQLite suite on that minimum.
+# any required spec, minimum-version or coverage job fails on the tag.
 # The checklist is in docs/RELEASING.md.
 on:
   push:
@@ -9,11 +9,26 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  full-matrix:
+    uses: ./.github/workflows/spec.yml
+
   release-metadata:
+    needs: [full-matrix]
+    if: always()
     runs-on: ubuntu-24.04
     steps:
+      - name: Require success and an explicit full-matrix proof
+        env:
+          RESULT: ${{ needs.full-matrix.result }}
+          VERIFIED: ${{ needs.full-matrix.outputs.verified }}
+        run: |
+          if [[ "$RESULT" != success || "$VERIFIED" != true ]]; then
+            echo "::error::release requires a successful full test matrix"
+            exit 1
+          fi
       - name: Download source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check tag, shard.yml version and CHANGELOG.md
@@ -22,6 +37,3 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: scripts/crystal-floor.sh release-check "$TAG"
-
-  minimum-crystal:
-    uses: ./.github/workflows/minimum-crystal.yml
