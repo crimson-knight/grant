@@ -206,7 +206,8 @@ module Grant::Query::Batches(Model)
   # an exception (such as `restrict_with_exception`) rolls back the batch in
   # progress and propagates. On PostgreSQL a statement that the database refuses
   # for one record also rolls back the batch, and raises
-  # `Grant::Transaction::AbortedError`. Returns the records that were destroyed.
+  # `Grant::Transaction::AbortedError`. On MySQL a deadlock does so, and raises
+  # `Grant::Deadlocked`. Returns the records that were destroyed.
   #
   # ```
   # User.where(active: false).destroy_all_records # => [#<User ...>, ...]

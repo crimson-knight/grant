@@ -23,8 +23,9 @@
     left out. A wrong or `nil` `adapter:` raised `TypeCastError` before when another entry had a right one,
     and did not compile when none had; both raise the new error now.
 - #633: **A PostgreSQL decimal column could lose digits when it was read.** With 5, 6 or 7 decimal places (or any
-  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`
-  and `Grant::Decimal128` columns. The stored value was right, and is now read in full.
+  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`,
+  `Grant::Decimal128` and `Grant::Money` columns and in raw query results (`exec_query`, `select_value`). The stored
+  value was right, and is now read in full.
   - **What to check in your app:** a number that was read this way and then saved, here or in another column,
     may be stored shortened.
 - #238: `limit` and `offset` take a whole number, or text of decimal digits,
@@ -46,9 +47,10 @@
     expression raises `Grant::Sharding::ScatterAggregateError` for records,
     `pluck` and `last`. So does a `distinct` query for records that is ordered by
     a column it does not select, or that has a `limit` or `offset` and does not
-    select the shard key. Order by columns, and select those columns and the
-    shard key. Without a `limit` or `offset`, a `distinct` query still returns a
-    row that two shards hold twice.
+    select the shard key. `find_each`, `find_in_batches` and `sole` set a limit
+    themselves, so they refuse such a `distinct` query too. Order by columns, and
+    select those columns and the shard key. Without a `limit` or `offset`, a
+    `distinct` query still returns a row that two shards hold twice.
 - #257: A `merge` that a sharded relation refuses leaves that relation as it was.
 - #337, #338: Counter updates take the smallest `Int32` and `Int64` change
   without overflowing, and a typed sum over a list cut into several statements
@@ -81,6 +83,17 @@
   `:not_a_number`.
 - #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
   file and label.
+- #584: **A write refused because of one SQLite file kept the others locked.** On Grant's own SQLite engine, with a
+  second file attached, a single write, `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` that failed with `database is locked`
+  because the attached file was busy left the main file locked. Other programs could not write to it until the same
+  connection wrote again or closed. Now the refused statement gives back every lock it took, as the C library does.
+  Inside a transaction the locks still belong to the transaction and stay until it ends.
+  - **What can change for your app:** `busy_timeout` now also counts for an attached file: a write waits for it
+    instead of failing at once, unless the transaction or another open statement has already read or written.
+    `BEGIN EXCLUSIVE` now locks attached files as fully as the main one: with a rollback journal (not in WAL mode),
+    it is refused while another program reads one of them, and keeps readers out while it is open. A `BEGIN IMMEDIATE`
+    or `BEGIN EXCLUSIVE` that waited while another program changed the schema now succeeds. It failed with `database
+    schema has changed` before.
 - #513: **A transaction over two SQLite files could lose half of its changes.** On Grant's own SQLite engine,
   a COMMIT that changed the main file and an attached one stored the main file first. When another program
   was reading the attached file, COMMIT answered `database is locked`; a second COMMIT then reported success
@@ -115,9 +128,30 @@
   callback rescues a failed statement raises it as well, and so do a `destroy` of a record with a
   `dependent: :destroy` association whose callback does that, and a transaction or a `destroy_all` in which
   `destroy` returned `false` because the database refused a statement. To keep the other work, run a statement
-  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. MySQL and SQLite
-  are unchanged: on MySQL a deadlock still ends the whole transaction without this error (#627), so rescue
-  its error outside the outermost transaction.
+  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. SQLite is
+  unchanged; for a deadlock on MySQL see #627.
+- #627: **On MySQL a transaction that rescued a deadlock went on without a transaction.** MySQL rolls back the
+  whole transaction at a deadlock, savepoints included. A block that rescued the error stored each later
+  statement on its own, lost the earlier ones and reported success. Now every further statement of that
+  transaction raises `Grant::StatementInvalid` and is not sent, and the end of the block (or `commit` on a
+  manual transaction) runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`. A lock
+  wait timeout (error 1205) and a full lock table (error 1206) do the same when the server rolled the
+  transaction back; for the timeout that takes `innodb_rollback_on_timeout=ON`.
+  Let the error leave the outermost block, then run the whole block again. See
+  [Deadlocks](docs/LOCKING_AND_TRANSACTIONS.md#deadlocks).
+  - **What can change for your app:** a deadlock inside `requires_new`, `save`, `update!`, `create!` or
+    `destroy!` now arrives as `Grant::Deadlocked`. Before, it was `Grant::StatementInvalid` with "SAVEPOINT does
+    not exist", or `Grant::RecordNotDestroyed`. `destroy` inside a transaction raises it instead of returning
+    `false`. PostgreSQL and SQLite are unchanged.
+- #643: **A rollback to a savepoint could keep changes in one SQLite file.** On Grant's own SQLite engine, with a
+  second file attached, a write inside a savepoint could be refused with `database is locked` because the attached
+  file was busy. The transaction stayed open, but `ROLLBACK TO` then kept what the later writes had changed, and
+  COMMIT stored it. Now `ROLLBACK TO` gives every file what it held when the savepoint was opened, as the C library
+  does. It also keeps the lock of every file: before, with a rollback journal, it gave up the lock of a file whose
+  first write came after the savepoint, and another program could take that file.
+  - **What can change for your app:** a nested `Model.transaction(requires_new: true)` that rolls back after such a
+    refused write now undoes all of its changes. Code that sends its own `SAVEPOINT` and `ROLLBACK TO` gets the same.
+    Apps that use one SQLite file were not affected.
 - #603: **A steady stream of readers could keep a writer waiting for good.** On Grant's own SQLite engine, with
   a rollback journal, a COMMIT that found readers answered `database is locked`, and new readers of its own
   process could still start. Now it keeps new readers out, as the C library does: those that are there finish,
@@ -130,7 +164,8 @@
   - **What can change for your app:** a query that starts while a COMMIT waits for readers now waits too, up to
     its `busy_timeout` (5 seconds by default), and then fails with `database is locked`. Code that sends
     `COMMIT` itself and gets `database is locked` must send COMMIT again or ROLLBACK; until then it keeps new
-    readers out. `Model.transaction` sends that ROLLBACK itself.
+    readers out. `Model.transaction` sends that ROLLBACK itself. A transaction that changes more pages than its
+    cache holds while others read keeps new readers out from then on, until it ends, even before its COMMIT.
 - #299, #301, #311, #327: Connection settings that cannot work are refused when
   they are set. `pool_size` below 1, a negative `initial_pool_size` and a
   negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no
