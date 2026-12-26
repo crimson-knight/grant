@@ -162,12 +162,61 @@ describe "a primary key the caller gives" do
     it "refuses a given key that is taken and keeps the stored row" do
       GivenKeyTicket.create!(id: 41_i64, title: "A")
 
-      expect_raises(Grant::RecordNotSaved) do
+      error = expect_raises(Grant::RecordNotSaved, "Could not process GivenKeyTicket: ") do
         GivenKeyTicket.create!(id: 41_i64, title: "B", status: GivenKeyStatus::Closed)
       end
+      error.statement_error.should be_a(Grant::RecordNotUnique)
       GivenKeyTicket.create(id: 41_i64, title: "C", status: GivenKeyStatus::Closed).persisted?.should be_false
 
       GivenKeyTicket.order(:id).map { |row| {row.id, row.title} }.should eq([{41_i64, "A"}])
+    end
+
+    it "refuses a copy of a stored record that keeps its key" do
+      original = GivenKeyTicket.create!(id: 41_i64, title: "A")
+
+      error = expect_raises(Grant::RecordNotSaved, "Could not process GivenKeyTicket: ") do
+        GivenKeyTicket.create!(original.to_h)
+      end
+
+      error.statement_error.should be_a(Grant::RecordNotUnique)
+      GivenKeyTicket.count.should eq(1)
+    end
+
+    it "leaves the key in a parsed JSON Hash to the database" do
+      parsed = JSON.parse(%({"id": 9001, "title": "json"})).as_h.transform_values(&.raw)
+
+      ticket = GivenKeyTicket.create!(parsed)
+
+      ticket.id.should_not eq(9001_i64)
+      stored_ticket(ticket.id!).title.should eq("json")
+      GivenKeyTicket.new(parsed).id.should be_nil
+      GivenKeyTicket.new.assign_attributes(parsed).id.should be_nil
+    end
+
+    it "leaves the key in a parsed YAML Hash to the database" do
+      parsed = YAML.parse("id: 9001\ntitle: yaml").as_h.to_h { |key, value| {key.as_s, value.raw} }
+
+      ticket = GivenKeyTicket.create!(parsed)
+
+      ticket.id.should_not eq(9001_i64)
+      stored_ticket(ticket.id!).title.should eq("yaml")
+    end
+
+    it "leaves the key in a form Hash with a nested Hash or a list of them to the database" do
+      nested = GivenKeyTicket.create!({"id" => "9001", "title" => "nested", "notes" => {"0" => "x"}})
+      listed = GivenKeyTicket.create!({"id" => "9002", "title" => "listed", "notes" => [{"body" => "x"}]})
+
+      nested.id.should_not eq(9001_i64)
+      listed.id.should_not eq(9002_i64)
+      GivenKeyTicket.order(:id).map(&.title).should eq(["nested", "listed"])
+    end
+
+    it "stores the key in a form Hash that is merged with an enum value" do
+      form = {"id" => "9001", "title" => "merged"}
+
+      GivenKeyTicket.create!(form.merge({"status" => GivenKeyStatus::Closed})).id.should eq(9001_i64)
+
+      stored_ticket(9001_i64).title.should eq("merged")
     end
 
     it "stores a given UUID key beside an enum value" do
@@ -198,6 +247,14 @@ describe "a primary key the caller gives" do
       GivenKeySession.find!({7_i64, key}).status.should eq(GivenKeyStatus::Closed)
     end
 
+    it "stores the key that update gives a new record beside an enum value" do
+      GivenKeyTicket.new.update(id: 41_i64, status: GivenKeyStatus::Closed).should be_true
+      GivenKeyTicket.new.update!(id: 52_i64, status: GivenKeyStatus::Closed).should be_true
+
+      stored_ticket(41_i64).status.should eq(GivenKeyStatus::Closed)
+      stored_ticket(52_i64).status.should eq(GivenKeyStatus::Closed)
+    end
+
     it "keeps the key of a saved record that update gets beside an enum value" do
       ticket = GivenKeyTicket.create!(id: 41_i64, title: "A")
 
@@ -226,6 +283,12 @@ describe "a primary key the caller gives" do
     end
 
     context "at the boundary" do
+      it "stores the smallest Int64 key beside an enum value" do
+        GivenKeyTicket.create!(id: Int64::MIN, status: GivenKeyStatus::Closed).id.should eq(Int64::MIN)
+
+        stored_ticket(Int64::MIN).status.should eq(GivenKeyStatus::Closed)
+      end
+
       it "stores the largest Int64 key beside an enum value" do
         GivenKeyTicket.create!(id: Int64::MAX, status: GivenKeyStatus::Closed).id.should eq(Int64::MAX)
 
@@ -234,6 +297,32 @@ describe "a primary key the caller gives" do
     end
 
     context "just past the boundary" do
+      it "refuses a key one below the smallest Int64 and stores nothing" do
+        error = expect_raises(Grant::RecordInvalid) do
+          GivenKeyTicket.create!({"id" => "-9223372036854775809", "status" => GivenKeyStatus::Closed})
+        end
+
+        error.message.should eq(%(Validation failed: Id Invalid Int64: "-9223372036854775809"))
+        GivenKeyTicket.count.should eq(0)
+      end
+
+      it "refuses an empty text as the key and stores nothing" do
+        error = expect_raises(Grant::RecordInvalid) do
+          GivenKeyTicket.create!({"id" => "", "status" => GivenKeyStatus::Closed})
+        end
+
+        error.message.should eq(%(Validation failed: Id Invalid Int64: ""))
+        GivenKeyTicket.count.should eq(0)
+      end
+
+      it "refuses an Int32 for an Int64 key and stores nothing" do
+        expect_raises(Grant::RecordInvalid, "Validation failed: Id Expected id to be Int64 but got ") do
+          GivenKeyTicket.create!(id: 41, status: GivenKeyStatus::Closed)
+        end
+
+        GivenKeyTicket.count.should eq(0)
+      end
+
       it "refuses a key one past the largest Int64 and stores nothing" do
         error = expect_raises(Grant::RecordInvalid) do
           GivenKeyTicket.create!({"id" => "9223372036854775808", "status" => GivenKeyStatus::Closed})

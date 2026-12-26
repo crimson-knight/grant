@@ -18,8 +18,8 @@ Post.create({name: "Grant Rocks!", body: "Check this out."}, skip_timestamps: tr
 ### A primary key you give
 
 A new record stores the primary key you give it. That holds for `new`, `create` and `create!`,
-with keyword arguments or a `Hash`, with and without a block, and for each record of a list, whatever
-the other values are:
+with keyword arguments or a `Hash`, with and without a block, and for each record of a list. The other
+values can be column values, enum values and associated records:
 
 ```crystal
 Ticket.create!(id: 41_i64, status: Ticket::Status::Closed) # id is 41
@@ -27,8 +27,9 @@ Ticket.create!({"id" => "42", "title" => "Copied"})        # id is 42
 Ticket.create!(title: "Next")                              # the database hands out the id
 ```
 
-A key that does not convert to the column's type, for example `"abc"` for an `Int64`, is a
-conversion error and nothing is saved.
+A key that does not convert to the column's type is a conversion error and nothing is saved. For an
+`Int64` key that is for example `"abc"`, `""`, or `41` instead of `41_i64`. A key that is taken fails
+the save. `create(other.to_h)` copies the key too, so leave the key out of a copy.
 
 A key you leave out is handed out as before: by the database for an integer key, and by Grant for a
 `UUID` key. On PostgreSQL a given integer key does not move the sequence, so a later insert without a
@@ -39,7 +40,20 @@ counter past them:
 Ticket.adapter.reset_pk_sequence!(Ticket.table_name)
 ```
 
-If the keys come from a request, pass `create` only the fields your app allows.
+Data from a request needs a decision about its `id`. Pass `create` only the fields your app allows.
+This is what happens to an `id` that you leave in:
+
+| What you pass to a new record | Its `id` |
+|---|---|
+| a `Hash` of column values, such as the text fields of a form | is stored |
+| parsed JSON or YAML with its raw values, or a form with nested Hashes | is left out; the database hands one out |
+| either of them merged with an enum value, a record or another object of your app | is stored |
+
+So take `id` out of a request's `Hash` before you merge it with a value of your own:
+
+```crystal
+Ticket.create!(form.reject("id").merge({"status" => Ticket::Status::Open}))
+```
 
 `update` and `assign_attributes` of a saved record are for its other columns: leave the primary key
 out of what you give them.
