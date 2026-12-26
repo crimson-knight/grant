@@ -69,6 +69,14 @@ call that was waiting for a connection of the closed pool gets a new one, which
 closes when the call is done. When a connection fails to close, the others are
 still closed, and then the first error is raised.
 
+`remove_connection`, `clear_all` and establishing a connection again have changed
+the registry by the time they close the old pool, so they log such an error as a
+warning that names the connection (`primary:writing`). A replacement is usable
+right away. A health check that was still at work may open the old pool once more
+and closes it when it ends. On a reference you kept to the old adapter,
+statements still work and open a new pool; call `disconnect!` on it when you are
+done.
+
 `Adapter#active?`, `#verify!` (raises `Grant::ConnectionFailed`) and
 `#reconnect!` are the liveness API; `Grant::ConnectionRegistry.verify!` also
 updates the health monitor, so a recovered connection is used again at once.
