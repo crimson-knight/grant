@@ -128,9 +128,21 @@
   callback rescues a failed statement raises it as well, and so do a `destroy` of a record with a
   `dependent: :destroy` association whose callback does that, and a transaction or a `destroy_all` in which
   `destroy` returned `false` because the database refused a statement. To keep the other work, run a statement
-  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. MySQL and SQLite
-  are unchanged: on MySQL a deadlock still ends the whole transaction without this error (#627), so rescue
-  its error outside the outermost transaction.
+  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. SQLite is
+  unchanged; for a deadlock on MySQL see #627.
+- #627: **On MySQL a transaction that rescued a deadlock went on without a transaction.** MySQL rolls back the
+  whole transaction at a deadlock, savepoints included. A block that rescued the error stored each later
+  statement on its own, lost the earlier ones and reported success. Now every further statement of that
+  transaction raises `Grant::StatementInvalid` and is not sent, and the end of the block (or `commit` on a
+  manual transaction) runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`. A lock
+  wait timeout (error 1205) and a full lock table (error 1206) do the same when the server rolled the
+  transaction back; for the timeout that takes `innodb_rollback_on_timeout=ON`.
+  Let the error leave the outermost block, then run the whole block again. See
+  [Deadlocks](docs/LOCKING_AND_TRANSACTIONS.md#deadlocks).
+  - **What can change for your app:** a deadlock inside `requires_new`, `save`, `update!`, `create!` or
+    `destroy!` now arrives as `Grant::Deadlocked`. Before, it was `Grant::StatementInvalid` with "SAVEPOINT does
+    not exist", or `Grant::RecordNotDestroyed`. `destroy` inside a transaction raises it instead of returning
+    `false`. PostgreSQL and SQLite are unchanged.
 - #643: **A rollback to a savepoint could keep changes in one SQLite file.** On Grant's own SQLite engine, with a
   second file attached, a write inside a savepoint could be refused with `database is locked` because the attached
   file was busy. The transaction stayed open, but `ROLLBACK TO` then kept what the later writes had changed, and

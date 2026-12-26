@@ -1,10 +1,12 @@
 name: minimum-crystal
-# Builds Grant and runs the SQLite suite on the minimum Crystal version that
-# shard.yml declares. Called by spec.yml (every pull request) and release.yml
-# (every tag). If code starts needing a newer Crystal, this fails: raise
-# shard.yml's crystal: floor (see docs/RELEASING.md).
+# One floor job per adapter checks its actual groups. The caller
+# selects six additional SQLite executions on a floor change or a full run.
 on:
   workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -12,32 +14,37 @@ permissions:
 # The suite runs in six slices side by side (spec-groups.sh --shard), as the
 # database jobs in spec.yml do, so no slice comes near its timeout.
 jobs:
-  minimum-crystal:
-    name: minimum-crystal (${{ matrix.shard }}/6)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  type-check:
+    name: Type-check spec groups on the Crystal floor (${{ matrix.adapter }})
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        adapter: [sqlite, mysql, pg]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
-      - name: Download source
+      - &checkout
+        name: Download source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Read the Crystal floor from shard.yml
+      - &floor
+        name: Read the Crystal floor from shard.yml
         id: floor
         run: |
           version=$(scripts/crystal-floor.sh floor)
           echo "Minimum Crystal: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Refresh apt package index
+      - &refresh
+        name: Refresh apt package index
         # install-crystal apt-installs libevent and friends without updating
         # the index first, and the runner image's index goes stale.
         run: sudo apt-get update
-      - name: Install Crystal
+      - &install
+        name: Install Crystal
         uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
         with:
           crystal: ${{ steps.floor.outputs.version }}
-      - name: Confirm the installed Crystal is the floor
+      - &verify
+        name: Confirm the installed Crystal is the floor
         env:
           FLOOR: ${{ steps.floor.outputs.version }}
         run: |
@@ -47,11 +54,35 @@ jobs:
             echo "::error::installed Crystal $installed, expected the floor $FLOOR"
             exit 1
           fi
-      - name: Install shards
+      - &dependencies
+        name: Install shards
         run: shards install --frozen --skip-postinstall --skip-executables
       - name: Type-check Grant
-        if: matrix.shard == 1
         run: crystal build --no-codegen src/grant.cr
+      - name: Type-check every database group
+        run: scripts/spec-groups.sh ${{ matrix.adapter }}
+        env:
+          CRYSTAL: crystal
+          SPEC_GROUP_PROGRAM: check
+          SPEC_GROUP_INCREMENTAL: "0"
+          SPEC_GROUP_MAX_RSS_GB: "13"
+
+  minimum-crystal:
+    if: inputs.full
+    name: minimum-crystal (${{ matrix.shard }}/6)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - *checkout
+      - *floor
+      - *refresh
+      - *install
+      - *verify
+      - *dependencies
       - name: Run tests
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
