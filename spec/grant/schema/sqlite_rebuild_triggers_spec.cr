@@ -71,6 +71,11 @@ module SqliteRebuildTriggers
       list.each { |sql| @connection.exec sql }
     end
 
+    # Runs a statement list as a rebuild with a transaction of its own.
+    def rebuild(list : Array(String)) : Nil
+      Grant::Schema::SqliteRebuildRun.new(@adapter, list).own_transaction
+    end
+
     def texts(sql : String) : Array(String)
       @connection.query_all(sql, as: String)
     end
@@ -440,7 +445,18 @@ if CURRENT_ADAPTER == "sqlite"
         end
       end
 
-      it "reports a full disk and keeps foreign keys on, when SQLite ends the trial run itself" do
+      it "reports the first error and keeps foreign keys on, when the trial run's transaction is over already" do
+        SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.v); END") do |database|
+          # SQLite can end a transaction itself after an error. The ROLLBACK in the list stands for that.
+          list = ["UPDATE p SET v = 'filled'", "BEGIN", "ROLLBACK", "DROP INDEX no_such_index", "COMMIT"]
+          before = database.picture
+          expect_raises(Grant::StatementInvalid, "no such index: no_such_index") { database.rebuild(list) }
+          database.picture.should eq before
+          database.number("PRAGMA foreign_keys").should eq 1
+        end
+      end
+
+      it "reports a full disk, changes nothing and keeps foreign keys on" do
         SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.v); END") do |database|
           change = -> { database.statements.change_column_null("p", "v", false, default: "filled") }
           before = database.picture
