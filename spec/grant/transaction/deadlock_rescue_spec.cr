@@ -8,7 +8,7 @@ if CURRENT_ADAPTER == "mysql"
   describe "Grant::Deadlocked rescued outside the outermost transaction" do
     it "reports the rollback, and the transaction stores everything when it runs again" do
       DeadlockRescueDatabase.prepare do
-        expect_raises(Grant::Deadlocked) do
+        expect_raises(Grant::Deadlocked, "Deadlock found") do
           DeadlockRescueNote.transaction do
             DeadlockRescueNote.create!(body: "attempt 1")
             DeadlockRescueDatabase.run_into_deadlock

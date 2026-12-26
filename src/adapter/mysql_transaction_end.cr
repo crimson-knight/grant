@@ -30,6 +30,8 @@ class MySql::Connection
   def handle_err_packet(packet) : NoReturn
     previous_def
   rescue error : PacketError
+    # What is left of the error's packet would be read as the answer to the ping.
+    packet.discard
     grant_end_transaction_by(error) if grant_in_transaction? && grant_transaction_over?(error)
     raise error
   end
