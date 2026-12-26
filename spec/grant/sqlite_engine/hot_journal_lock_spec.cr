@@ -20,6 +20,21 @@ private module HotJournalLock
   READ            = "SELECT a FROM t NOT INDEXED"
   WRITE           = "INSERT INTO t VALUES (8)"
 
+  # Model the Windows interval between dropping SHARED and obtaining
+  # EXCLUSIVE. The first handle still sees the journal header, but a
+  # competing opener finishes recovery before the next open.
+  class FinishedRecovery < Grant::SQLiteEngine::MemoryFileSystem
+    property? finishing = false
+
+    def open(path : String) : Grant::SQLiteEngine::DatabaseFile
+      return super unless finishing? && path.ends_with?("-journal")
+      raise "recreated a recovered journal" unless exists?(path)
+      journal = super
+      delete(path)
+      journal
+    end
+  end
+
   class_property helper = ""
 
   def self.build_helper : Nil
@@ -257,6 +272,23 @@ describe "Opening a rollback database after a crash (#581)" do
           HotJournalLock.answer(db, HotJournalLock::READ).should eq("99")
         end
         SQLiteFileCheck.expect_sound(path, {99})
+      end
+    end
+
+    it "leaves the journal gone if another opener finished before EXCLUSIVE" do
+      HotJournalLock.with_file do |path, journal|
+        files = HotJournalLock::FinishedRecovery.new
+        files.open("main").write_at(0_i64, HotJournalLock.bytes(path))
+        files.open("main-journal").write_at(0_i64, journal)
+        files.finishing = true
+        pager = Grant::SQLiteEngine::Pager.open_read_write(files, "main")
+        begin
+          files.exists?("main-journal").should be_false
+          pager.page_count.should eq(3_u32)
+          pager.lock_level.should eq(HotJournalLock::Level::None)
+        ensure
+          pager.close
+        end
       end
     end
 
