@@ -17,16 +17,16 @@ class MySql::Connection
   # `COM_PING`, which needs no privilege and changes nothing.
   private GRANT_PING_COMMAND = 0x0e_u8
 
-  # :nodoc:
-  def write_packet(seq = 0, &)
+  # Refuses to send anything in a transaction that the server has rolled back.
+  def write_packet(seq = 0, &) : Nil
     if error = grant_transaction_ended_by
       raise Grant::StatementInvalid.new("The statement was not sent: the server has already rolled back this transaction (#{error.message}). Let that error leave the outermost transaction block, then run the whole block again.", cause: error)
     end
     previous_def(seq) { |packet| yield packet }
   end
 
-  # :nodoc:
-  def handle_err_packet(packet)
+  # Raises the server's error, and keeps it when it ended the transaction.
+  def handle_err_packet(packet) : NoReturn
     previous_def
   rescue error : PacketError
     grant_end_transaction_by(error) if grant_in_transaction? && grant_transaction_over?(packet, error)
@@ -34,7 +34,7 @@ class MySql::Connection
   end
 
   # The driver says goodbye to the server first and closes the socket after it.
-  def do_close
+  def do_close : Nil
     grant_leave_transaction
     previous_def
   end

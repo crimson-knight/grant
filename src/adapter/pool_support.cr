@@ -332,8 +332,8 @@ abstract class DB::Connection
   end
 
   # Runs *block*, whose statements are sent also after the server ended the
-  # transaction: for what belongs to the session, such as a lock it holds.
-  # :nodoc:
+  # transaction: for what belongs to the session, such as a lock it holds. For
+  # Grant's own use.
   def grant_with_session_statements(& : -> T) : T forall T
     ended_by = @grant_transaction_ended_by
     @grant_transaction_ended_by = nil

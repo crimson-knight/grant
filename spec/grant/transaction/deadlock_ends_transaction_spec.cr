@@ -76,29 +76,32 @@ end
 
 # Runs the block in a transaction that holds one row and has rescued a deadlock,
 # where the block's statement has to be refused, and ends that transaction.
-private def should_refuse(& : ->) : Nil
+# Returns the cause that the refusal names.
+private def cause_of_refusal(& : ->) : String
+  cause = ""
   DeadlockRescueDatabase.prepare do
     expect_raises(Grant::Transaction::AbortedError) do
       DeadlockRescueNote.transaction do
         add_then_rescue_deadlock
-        error = expect_raises(Grant::StatementInvalid, "already rolled back") { yield }
-        error.cause.to_s.should contain("Deadlock found")
+        cause = expect_raises(Grant::StatementInvalid, "already rolled back") { yield }.cause.to_s
       end
     end
     DeadlockRescueNote.list_of_callbacks.uniq.should eq(["rollback before"])
     should_have_stored_nothing
   end
+  cause
 end
 
 # Runs the block in a transaction, where a deadlock at row 2 has to reach a
-# rescue outside the block as the error that MySQL gave.
-private def should_raise_deadlocked(& : ->) : Nil
+# rescue outside the block. Returns the message of that error.
+private def deadlock_outside(& : ->) : String
+  message = ""
   DeadlockRescueDatabase.prepare do
     expect_raises(Grant::Transaction::AbortedError) do
       DeadlockRescueNote.transaction do
         DeadlockRescueNote.create!(body: "before")
         DeadlockRescueDatabase.with_a_deadlock_at_row_2 do
-          expect_raises(Grant::Deadlocked, "Deadlock found") { yield }
+          message = expect_raises(Grant::Deadlocked) { yield }.message.to_s
         end
       end
     end
@@ -106,6 +109,7 @@ private def should_raise_deadlocked(& : ->) : Nil
     DeadlockRescueNote.list_of_callbacks.any?(&.starts_with?("commit")).should be_false
     should_have_stored_nothing
   end
+  message
 end
 
 private def row_2 : DeadlockRescueNote
@@ -133,14 +137,15 @@ end
 if CURRENT_ADAPTER == "mysql"
   describe "A statement after a rescued deadlock" do
     it "is refused when it is a raw statement" do
-      should_refuse { DeadlockRescueNote.connection.execute("INSERT INTO early_exit_notes (body) VALUES ('later')") }
+      cause_of_refusal { DeadlockRescueNote.connection.execute("INSERT INTO early_exit_notes (body) VALUES ('later')") }.should contain("Deadlock found")
     end
 
     it "is refused when it is a raw statement on the transaction's connection" do
-      should_refuse do
+      message = cause_of_refusal do
         connection = EarlyExitDatabase.open_connection
         connection.exec("INSERT INTO early_exit_notes (body) VALUES ('later')")
       end
+      message.should contain("Deadlock found")
     end
 
     it "is refused when it was prepared before the deadlock" do
@@ -158,7 +163,7 @@ if CURRENT_ADAPTER == "mysql"
     end
 
     it "is refused when it is a query" do
-      should_refuse { DeadlockRescueNote.where(body: "before").to_a }
+      cause_of_refusal { DeadlockRescueNote.where(body: "before").to_a }.should contain("Deadlock found")
     end
 
     it "is refused when the query cache held its result" do
@@ -180,31 +185,32 @@ if CURRENT_ADAPTER == "mysql"
     end
 
     it "is refused when create! sends it" do
-      should_refuse { DeadlockRescueNote.create!(body: "later") }
+      cause_of_refusal { DeadlockRescueNote.create!(body: "later") }.should contain("Deadlock found")
     end
 
     it "is refused when save sends it" do
-      should_refuse { DeadlockRescueNote.new(body: "later").save }
+      cause_of_refusal { DeadlockRescueNote.new(body: "later").save }.should contain("Deadlock found")
     end
 
     it "is refused when destroy sends it" do
       note = DeadlockRescueNote.new
-      should_refuse do
+      message = cause_of_refusal do
         note.id = 3_i64
         note.new_record = false
         note.destroy
       end
+      message.should contain("Deadlock found")
     end
 
     it "is refused when it opens a requires_new block" do
       ran = false
-      should_refuse { DeadlockRescueNote.transaction(requires_new: true) { ran = true } }
+      cause_of_refusal { DeadlockRescueNote.transaction(requires_new: true) { ran = true } }.should contain("Deadlock found")
       ran.should be_false
     end
 
     it "is refused when with_lock sends it" do
       ran = false
-      should_refuse { DeadlockRescueNote.with_lock(3_i64) { ran = true } }
+      cause_of_refusal { DeadlockRescueNote.with_lock(3_i64) { ran = true } }.should contain("Deadlock found")
       ran.should be_false
     end
 
@@ -328,65 +334,70 @@ if CURRENT_ADAPTER == "mysql"
 
   describe "A deadlock that is rescued outside" do
     it "is Grant::Deadlocked from a requires_new block" do
-      should_raise_deadlocked { DeadlockRescueNote.transaction(requires_new: true) { DeadlockRescueDatabase.lock_row(2) } }
+      deadlock_outside { DeadlockRescueNote.transaction(requires_new: true) { DeadlockRescueDatabase.lock_row(2) } }.should contain("Deadlock found")
     end
 
     it "is Grant::Deadlocked from a savepoint inside a savepoint" do
-      should_raise_deadlocked do
+      message = deadlock_outside do
         DeadlockRescueNote.transaction(requires_new: true) do
           DeadlockRescueNote.create!(body: "inside")
           DeadlockRescueNote.transaction(requires_new: true) { DeadlockRescueDatabase.lock_row(2) }
         end
       end
+      message.should contain("Deadlock found")
     end
 
     it "is Grant::Deadlocked from save" do
       note = nil.as(DeadlockRescueNote?)
-      should_raise_deadlocked do
+      message = deadlock_outside do
         note = with_id_2
         note.save
       end
+      message.should contain("Deadlock found")
       note.should_not be_nil
       note.try(&.persisted?).should be_false
     end
 
     it "is Grant::Deadlocked from save!" do
-      should_raise_deadlocked { with_id_2.save! }
+      deadlock_outside { with_id_2.save! }.should contain("Deadlock found")
     end
 
     it "is Grant::Deadlocked from create!" do
-      should_raise_deadlocked do
+      message = deadlock_outside do
         DeadlockRescueNote.after_statement = -> { DeadlockRescueDatabase.lock_row(2) }
         DeadlockRescueNote.create!(body: "mine")
       end
+      message.should contain("Deadlock found")
     end
 
     it "is Grant::Deadlocked from update and update!" do
-      should_raise_deadlocked { row_2.update(body: "mine") }
-      should_raise_deadlocked { row_2.update!(body: "mine") }
+      deadlock_outside { row_2.update(body: "mine") }.should contain("Deadlock found")
+      deadlock_outside { row_2.update!(body: "mine") }.should contain("Deadlock found")
     end
 
     it "is Grant::Deadlocked from destroy and destroy!" do
-      should_raise_deadlocked { row_2.destroy }
-      should_raise_deadlocked { row_2.destroy! }
+      deadlock_outside { row_2.destroy }.should contain("Deadlock found")
+      deadlock_outside { row_2.destroy! }.should contain("Deadlock found")
     end
 
     it "is Grant::Deadlocked from a save with nested attributes" do
-      should_raise_deadlocked do
+      message = deadlock_outside do
         parent = DeadlockParentNote.find!(2)
         parent.children_attributes = [{"id" => "2", "body" => "mine"}]
         parent.save
       end
+      message.should contain("Deadlock found")
     end
 
     it "is Grant::Deadlocked although an after_rollback callback sends a statement" do
       count = 0_i64
-      should_raise_deadlocked do
+      message = deadlock_outside do
         DeadlockRescueNote.transaction(requires_new: true) do
           DeadlockRescueNote.current_transaction.after_rollback { count = DeadlockRescueNote.count }
           DeadlockRescueDatabase.lock_row(2)
         end
       end
+      message.should contain("Deadlock found")
       count.should eq(DeadlockRescueDatabase::ROWS.size)
     end
 
@@ -410,6 +421,115 @@ if CURRENT_ADAPTER == "mysql"
         expect_raises(Grant::Transaction::AbortedError) { DeadlockRescueNote.new(body: "mine").save }
         DeadlockRescueNote.after_statement = nil
         should_have_stored_nothing
+      end
+    end
+  end
+
+  describe MySql::Connection do
+    describe "#write_packet" do
+      it "sends the statements of a transaction" do
+        DeadlockRescueDatabase.prepare do
+          DeadlockRescueNote.transaction { EarlyExitDatabase.open_connection.scalar("SELECT 1").to_s.should eq("1") }
+        end
+      end
+
+      context "at the boundary: a statement failed and the server kept the transaction" do
+        it "sends the next statement" do
+          DeadlockRescueDatabase.prepare do
+            DeadlockRescueNote.transaction do
+              expect_raises(Grant::RecordNotUnique) { DeadlockRescueNote.connection.execute("INSERT INTO early_exit_notes (id, body) VALUES (3, 'twice')") }
+              DeadlockRescueNote.create!(body: "later")
+            end
+            DeadlockRescueDatabase.added.should eq(["later"])
+          end
+        end
+      end
+
+      context "just past the boundary: the server ended the transaction" do
+        it "raises and sends nothing" do
+          DeadlockRescueDatabase.prepare do
+            handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
+            connection = EarlyExitDatabase.open_connection
+            add_then_rescue_deadlock
+            sent = "INSERT INTO early_exit_notes (body) VALUES ('later')"
+            expect_raises(Grant::StatementInvalid, "already rolled back") { connection.unprepared.exec(sent) }
+            handle.rollback
+            should_have_stored_nothing
+          end
+        end
+      end
+    end
+
+    describe "#handle_err_packet" do
+      it "leaves a connection without a transaction as it was" do
+        DeadlockRescueDatabase.prepare do
+          DeadlockRescueNote.adapter.with_connection do |connection|
+            expect_raises(MySql::Connection::PacketError) { connection.unprepared.exec("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213") }
+            connection.grant_transaction_ended_by.should be_nil
+          end
+        end
+      end
+
+      context "at the boundary: an error that keeps the transaction" do
+        it "keeps no error" do
+          DeadlockRescueDatabase.prepare do
+            DeadlockRescueNote.transaction do
+              connection = EarlyExitDatabase.open_connection
+              expect_raises(MySql::Connection::PacketError) { connection.unprepared.exec("DELETE FROM early_exit_missing") }
+              connection.grant_transaction_ended_by.should be_nil
+              DeadlockRescueNote.adapter.transaction_aborted?(connection).should be_false
+            end
+          end
+        end
+      end
+
+      context "just past the boundary: a deadlock" do
+        it "keeps the error until the transaction ends" do
+          DeadlockRescueDatabase.prepare do
+            handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
+            connection = EarlyExitDatabase.open_connection
+            expect_raises(Grant::Deadlocked) { DeadlockRescueDatabase.run_into_deadlock }
+            connection.grant_transaction_ended_by.to_s.should contain("Deadlock found")
+            DeadlockRescueNote.adapter.transaction_aborted?(connection).should be_true
+            handle.rollback
+            connection.grant_transaction_ended_by.should be_nil
+          end
+        end
+      end
+    end
+  end
+
+  describe DB::Connection do
+    describe "#grant_with_session_statements" do
+      it "returns the value of its block" do
+        DeadlockRescueDatabase.prepare do
+          DeadlockRescueNote.adapter.with_connection(&.grant_with_session_statements { 7 }).should eq(7)
+        end
+      end
+
+      context "at the boundary: inside the block, after the server ended the transaction" do
+        it "sends the statement" do
+          DeadlockRescueDatabase.prepare do
+            handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
+            connection = EarlyExitDatabase.open_connection
+            add_then_rescue_deadlock
+            connection.grant_with_session_statements { connection.scalar("SELECT 1").to_s }.should eq("1")
+            handle.rollback
+          end
+        end
+      end
+
+      context "just past the boundary: after the block" do
+        it "refuses statements again" do
+          DeadlockRescueDatabase.prepare do
+            handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
+            connection = EarlyExitDatabase.open_connection
+            add_then_rescue_deadlock
+            connection.grant_with_session_statements { }
+            expect_raises(Grant::StatementInvalid, "already rolled back") { connection.scalar("SELECT 1") }
+            handle.rollback
+          end
+        end
       end
     end
   end
@@ -510,6 +630,219 @@ if CURRENT_ADAPTER == "mysql"
         end
         DeadlockRescueDatabase.added.should eq(["later"])
         EarlyExitDatabase.should_be_settled
+      end
+    end
+  end
+end
+
+describe Grant::Adapter::Mysql do
+  describe ".errno" do
+    it "is the code that the driver gives" do
+      Grant::Adapter::Mysql.errno(MySql::Connection::PacketError.new("Deadlock found", 1213_u16)).should eq(1213)
+    end
+
+    context "at the boundary: no code, but a known message" do
+      it "is read from the message" do
+        error = MySql::Connection::PacketError.new("Deadlock found when trying to get lock; try restarting transaction")
+        Grant::Adapter::Mysql.errno(error).should eq(1213)
+      end
+    end
+
+    context "just past the boundary: no code and an unknown message" do
+      it "is nil" do
+        Grant::Adapter::Mysql.errno(MySql::Connection::PacketError.new("unknown")).should be_nil
+      end
+    end
+  end
+end
+
+# On PostgreSQL and SQLite no server ends a transaction by itself, so these
+# compare a failure that keeps the transaction with, on MySQL, a deadlock.
+describe Grant::Transaction do
+  describe ".error_that_ended?" do
+    it "is nil without a transaction" do
+      Grant::Transaction.error_that_ended?(nil, Grant::Deadlocked.new("Deadlock found")).should be_nil
+    end
+
+    context "at the boundary: the server kept the transaction" do
+      it "is nil" do
+        DeadlockRescueDatabase.prepare do
+          DeadlockRescueNote.transaction do
+            state = Grant::Transaction.current_state_for?(DeadlockRescueNote.adapter)
+            Grant::Transaction.error_that_ended?(state, Grant::StatementInvalid.new("failed")).should be_nil
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: the server ended the transaction" do
+      it "is the database error, also behind the error of a save" do
+        DeadlockRescueDatabase.prepare do
+          handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
+          state = Grant::Transaction.current_state_for?(DeadlockRescueNote.adapter)
+          deadlock = Grant::Deadlocked.new("Deadlock found")
+          EarlyExitDatabase.open_connection.grant_end_transaction_by(deadlock)
+          Grant::Transaction.error_that_ended?(state, deadlock).should be(deadlock)
+          Grant::Transaction.error_that_ended?(state, Exception.new("save failed", cause: deadlock)).should be(deadlock)
+          Grant::Transaction.error_that_ended?(state, Exception.new("other")).should be_nil
+          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { handle.commit }
+        end
+      end
+    end
+  end
+end
+
+describe Grant::Transactions do
+  describe "#save" do
+    it "stores a row inside a transaction" do
+      DeadlockRescueDatabase.prepare do
+        DeadlockRescueNote.transaction { DeadlockRescueNote.new(body: "mine").save.should be_true }
+        DeadlockRescueDatabase.added.should eq(["mine"])
+      end
+    end
+
+    context "at the boundary: its statement failed and the transaction goes on" do
+      it "returns false" do
+        DeadlockRescueDatabase.prepare do
+          DeadlockRescueNote.transaction do
+            note = DeadlockRescueNote.new(body: "twice")
+            note.id = 2_i64
+            note.save.should be_false
+            DeadlockRescueNote.create!(body: "later")
+          end
+          DeadlockRescueDatabase.added.should eq(["later"])
+        end
+      end
+    end
+
+    context "just past the boundary: the server ended the transaction around it" do
+      it "raises the database error" do
+        DeadlockRescueDatabase.prepare do
+          handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
+          connection = EarlyExitDatabase.open_connection
+          DeadlockRescueNote.after_statement = -> do
+            connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+            raise Grant::Deadlocked.new("Deadlock found")
+          end
+          expect_raises(Grant::Deadlocked, "Deadlock found") { DeadlockRescueNote.new(body: "mine").save }
+          handle.rollback
+          should_have_stored_nothing
+        end
+      end
+    end
+  end
+
+  describe "#destroy" do
+    it "deletes a row inside a transaction" do
+      DeadlockRescueDatabase.prepare do
+        DeadlockRescueNote.transaction { DeadlockRescueNote.find!(3).destroy.should be_true }
+        DeadlockRescueNote.exists?(3).should be_false
+      end
+    end
+
+    context "at the boundary: it failed and the transaction goes on" do
+      it "returns false" do
+        DeadlockRescueDatabase.prepare do
+          DeadlockRescueNote.after_statement = -> { raise "callback failed" }
+          DeadlockRescueNote.transaction { DeadlockRescueNote.find!(3).destroy.should be_false }
+        end
+      end
+    end
+
+    context "just past the boundary: the server ended the transaction around it" do
+      it "raises the database error" do
+        DeadlockRescueDatabase.prepare do
+          handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
+          connection = EarlyExitDatabase.open_connection
+          note = DeadlockRescueNote.find!(3)
+          DeadlockRescueNote.after_statement = -> do
+            connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+            raise Grant::Deadlocked.new("Deadlock found")
+          end
+          expect_raises(Grant::Deadlocked, "Deadlock found") { note.destroy }
+          handle.rollback
+          should_have_stored_nothing
+        end
+      end
+    end
+  end
+end
+
+describe Grant::AdvisoryLock do
+  describe ".release" do
+    it "lets go of the lock" do
+      DeadlockRescueDatabase.prepare do
+        adapter = DeadlockRescueNote.adapter
+        adapter.with_connection do |connection|
+          2.times do
+            Grant::AdvisoryLock.try_acquire(adapter, connection, "release").should be_true
+            Grant::AdvisoryLock.release(adapter, connection, "release")
+          end
+        end
+      end
+    end
+
+    context "at the boundary: inside a transaction" do
+      it "lets go of the lock and leaves the transaction open" do
+        DeadlockRescueDatabase.prepare do
+          DeadlockRescueNote.transaction do
+            Grant.with_advisory_lock("release", DeadlockRescueNote.adapter) { DeadlockRescueNote.create!(body: "inside") }
+            DeadlockRescueNote.create!(body: "later")
+          end
+          DeadlockRescueDatabase.added.should eq(["inside", "later"])
+        end
+      end
+    end
+
+    context "just past the boundary: the server ended the transaction" do
+      it "lets go of the lock and leaves the statements refused" do
+        DeadlockRescueDatabase.prepare do
+          adapter = DeadlockRescueNote.adapter
+          handle = Grant::Transaction.begin_manual(adapter, Grant::Transaction::Options.new)
+          connection = EarlyExitDatabase.open_connection
+          Grant::AdvisoryLock.try_acquire(adapter, connection, "release").should be_true
+          connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+          Grant::AdvisoryLock.release(adapter, connection, "release")
+          expect_raises(Grant::Transaction::AbortedError) { handle.commit }
+          should_have_stored_nothing
+        end
+      end
+    end
+  end
+end
+
+describe Grant::Adapter::Base do
+  describe "#disable_referential_integrity" do
+    it "returns after its block ran" do
+      DeadlockRescueDatabase.prepare do
+        DeadlockRescueNote.adapter.disable_referential_integrity { DeadlockRescueNote.create!(body: "inside") }
+        DeadlockRescueDatabase.added.should eq(["inside"])
+      end
+    end
+
+    context "at the boundary: a statement in the block fails" do
+      it "leaves the connection usable" do
+        DeadlockRescueDatabase.prepare do
+          expect_raises(Grant::StatementInvalid) do
+            DeadlockRescueNote.adapter.disable_referential_integrity { DeadlockRescueNote.connection.execute("DELETE FROM early_exit_missing") }
+          end
+          should_have_stored_nothing
+        end
+      end
+    end
+
+    context "just past the boundary: the server ends the transaction in the block" do
+      it "raises AbortedError and leaves the connection usable" do
+        DeadlockRescueDatabase.prepare do
+          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
+            DeadlockRescueNote.adapter.disable_referential_integrity do
+              DeadlockRescueNote.transaction do
+                EarlyExitDatabase.open_connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+              end
+            end
+          end
+          should_have_stored_nothing
+        end
       end
     end
   end
