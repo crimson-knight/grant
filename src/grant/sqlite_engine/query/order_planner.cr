@@ -40,21 +40,24 @@ module Grant::SQLiteEngine::Query
       filtering = choose_access(step, terms, available, context)
       return {filtering, false} if ordering.empty?
       best = filtering
-      best_ordered = order_satisfied?(ordering, filtering, step.entry)
+      best_order = scan_order(ordering, filtering, step.entry)
       # The share of rows the WHERE terms keep: what the best filtering
       # path expects to read, or a quarter per term, whichever is less.
       selectivity = Math.min(0.25 ** terms.size, filtering.rows / DEFAULT_TABLE_ROWS)
-      best_cost = ordered_cost(filtering, best_ordered, selectivity, limit_rows)
+      best_cost = ordered_cost(filtering, !best_order.none?, selectivity, limit_rows)
       list_of_ordered_choices(step, context, terms).each do |choice|
-        next unless order_satisfied?(ordering, choice, step.entry)
+        order = scan_order(ordering, choice, step.entry)
+        next if order.none?
         cost = ordered_cost(choice, true, selectivity, limit_rows)
         if cost < best_cost
           best = choice
-          best_ordered = true
+          best_order = order
           best_cost = cost
         end
       end
-      {best, best_ordered}
+      source = best.source
+      source.is_reverse_scan = true if best_order.backward? && source.is_a?(TableSource)
+      {best, !best_order.none?}
     end
 
     # The cost of reading through *choice* and then sorting unless
@@ -144,43 +147,55 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    private enum ScanOrder : UInt8
+      None
+      Forward
+      Backward
+    end
+
     # wherePathSatisfiesOrderBy, for the first FROM entry: the terms of
     # *ordering* follow the order *choice* delivers, skipping columns an
     # equality pins; once a unique column is matched, terms that read only
     # this entry (or nothing) are decided.
-    private def order_satisfied?(ordering : Array(OrderTerm), choice : AccessChoice, entry : FromEntry) : Bool
+    private def scan_order(ordering : Array(OrderTerm), choice : AccessChoice, entry : FromEntry) : ScanOrder
       slot = entry.slot
       position = 0
       decided = false
+      is_reverse_scan = false
       order = choice.order
       ordering.each do |term|
-        expression = term.expression
-        while expression.is_a?(CollateExpr)
-          expression = expression.operand
-        end
         if decided
           next if ExpressionWalk.constant_term?(term.expression)
           next if slots_read_by(term.expression).all? { |used_slot| used_slot == slot }
-          return false
+          return ScanOrder::None
         end
-        column = ordering_column(expression, entry)
-        if column && (fixed = column[0]) && choice.fixed.includes?(fixed)
-          next
-        end
+        column = ordering_column(term.expression, entry)
+        return ScanOrder::None unless column
+        next if (fixed = column[0]) && choice.fixed.includes?(fixed)
         element = order[position]?
-        return false unless element && column
-        return false unless element.column.nil? ? column[1] : element.column == column[0]
-        return false unless element.column.nil? || element.collation == term.collation
-        return false unless element.descending == term.descending && term.nulls_first == !term.descending
+        return ScanOrder::None unless element && matches_order_term?(element, column, term)
+        # One direction for the whole cursor, including any rowid tie-break.
+        reversed = element.descending != term.descending
+        is_reverse_scan = reversed if position == 0
+        return ScanOrder::None if reversed != is_reverse_scan
         position += 1
         decided = element.unique
       end
-      true
+      is_reverse_scan ? ScanOrder::Backward : ScanOrder::Forward
+    end
+
+    private def matches_order_term?(element : OrderElement, column : {Int32?, Bool}, term : OrderTerm) : Bool
+      return false if term.nulls_first == term.descending
+      return column[1] if element.column.nil?
+      element.column == column[0] && element.collation == term.collation
     end
 
     # The column (nil for the rowid) a term names on the entry in *slot*,
     # and whether it is the rowid; nil when it names something else.
     private def ordering_column(expression : Expr, entry : FromEntry) : {Int32?, Bool}?
+      while expression.is_a?(CollateExpr)
+        expression = expression.operand
+      end
       if expression.is_a?(RowidExpr) && expression.slot == entry.slot
         return {nil, true}
       end
