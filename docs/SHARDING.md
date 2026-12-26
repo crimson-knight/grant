@@ -114,6 +114,42 @@ User.on_all_shards do
 end
 ```
 
+### Ordered pages
+
+Grant merges shard results in the requested order and applies the offset and
+limit once. For example, over IDs 1 through 8,
+`User.order(:id).offset(2).limit(3)` returns IDs 3, 4 and 5. Its `last`
+is user 5. On an empty page, `count` returns zero, `exists?` returns false
+and `last` returns `nil`.
+
+Use `order(:score, :asc, nulls: :last).order(:id)` to place missing scores
+last and break ties by ID. Explicit NULL placement applies even when the score
+is omitted from the projection. With ascending order PostgreSQL puts NULLs
+last by default, while SQLite and MySQL put them first. Descending order
+reverses those defaults. Complete ties retain shard order.
+
+Numbers, times, booleans and decimals merge by value. Text merges byte by byte,
+so "Zoe" comes before "adam". That matches one table only when the database
+orders text the same way: SQLite's default, the `C` collation on PostgreSQL or a
+`_bin` collation on MySQL. With another collation each shard cuts its own page
+in that order and the merged page can hold other rows than one table would.
+Order by a number or a time, or give the column a binary collation, when the
+page must be exact.
+
+Order by columns when several shards take part. An expression such as
+`order("lower(label) DESC")` raises `Grant::Sharding::ScatterAggregateError`,
+for `select`, `pluck` and `last`; it works on one shard with `on_shard`.
+
+For records, `distinct` removes equal rows on each shard, and without a `limit`
+or `offset` a row that two shards hold comes back twice. With one, select the
+shard key too, so that rows of two shards differ. Select every column that a
+`distinct` query orders by as well. Otherwise the query raises
+`ScatterAggregateError`. The first row alone (`first`, `limit(1)`) needs no
+shard key.
+
+Each shard fetches at most the offset plus the limit, capped at `Int64::MAX`.
+An offset alone can require reading every matching row on every shard.
+
 ## Important Limitations
 
 ### 1. No Distributed Transactions

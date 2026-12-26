@@ -158,7 +158,7 @@ module Grant::CounterCache
 
     # Subtracts *by* (default `1`) from *column*; see `increment_counter`.
     def decrement_counter(column : Symbol | String, id : Grant::Querying::IdValue, by : Int32 = 1, touch : Bool | Symbol | Array(Symbol) = false) : Int64
-      update_counters(id, {column => -by}, touch)
+      update_counters(id, {column => -by.to_i64}, touch)
     end
 
     # The relation counter writes go through: the tenant's rows for a
