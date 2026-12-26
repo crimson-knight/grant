@@ -577,6 +577,8 @@ module Grant::Transactions
     # only its own partial writes.
     save_transaction = Grant::Transaction::Options.new(requires_new: true, lazy_begin: true)
 
+    enclosing_transaction = Grant::Transaction.current_state_for?(self.class.transaction_adapter)
+
     # Which operation a failed save's after_rollback belongs to, for `on:`.
     save_rollback_action = (@{{primary_key.name.id}} && !new_record?) ? Grant::CommitCallbacks::ACTION_UPDATE : Grant::CommitCallbacks::ACTION_CREATE
 
@@ -638,7 +640,7 @@ module Grant::Transactions
           Proc(Nil).new { },
           Proc(Nil).new { dispatch_rollback_callbacks(save_rollback_action) }
         )
-        raise Grant::Transaction::Rollback.new
+        raise Grant::Transaction.error_that_ended?(enclosing_transaction, ex) || Grant::Transaction::Rollback.new
       end
     })
 
@@ -1078,6 +1080,8 @@ module Grant::Transactions
   # longer commit: it rolls back and raises `Grant::Transaction::AbortedError`.
   # With a `dependent: :destroy` association this call opens such a transaction
   # itself, and raises when a callback rescued the error of a failed statement.
+  # On MySQL a deadlock ends the transaction around this call, which then raises
+  # `Grant::Deadlocked`.
   #
   # Raises `Grant::ReadOnlyRecordError` if the record is marked read-only. Unlike
   # `.clear`, this is callback-aware and operates on a single loaded record.
@@ -1119,6 +1123,10 @@ module Grant::Transactions
         {% end %}
       end
       run_rollback_callbacks if responds_to?(:run_rollback_callbacks)
+      enclosing_transaction = Grant::Transaction.current_state_for?(self.class.transaction_adapter)
+      if error = Grant::Transaction.error_that_ended?(enclosing_transaction, ex)
+        raise error
+      end
       return false
     end
     true

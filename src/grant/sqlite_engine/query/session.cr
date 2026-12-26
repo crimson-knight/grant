@@ -84,7 +84,7 @@ module Grant::SQLiteEngine::Query
     # changes with the main file's.
     def temp_database! : Database
       database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
-      join_secondary_writes if @database.pager.in_write_transaction?
+      join_one_write(database) if @database.pager.in_write_transaction?
       database
     end
 
@@ -169,7 +169,6 @@ module Grant::SQLiteEngine::Query
       database = @list_of_attached[position][1]
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction?
       @list_of_attached.delete_at(position)
-      forget_secondary_marks(database)
       begin
         database.close
       ensure
