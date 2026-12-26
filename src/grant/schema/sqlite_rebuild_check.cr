@@ -131,7 +131,12 @@ module Grant::Schema
     # The first column of *table* that a statement may write, quoted.
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def first_column(schema : ::String?, table : ::String) : ::String
-      SqliteTriggerText.quote(column_names("PRAGMA #{"#{schema}." if schema}table_info(#{table})").first)
+      prefix = "#{schema}." if schema
+      name = SqliteTriggerText.quote(SqliteTriggerText.unquote(table))
+      # Grant's engine lists no columns for a view, whose columns are all alike here.
+      column = column_names("PRAGMA #{prefix}table_info(#{name})").first?
+      column ||= @adapter.open(&.query("SELECT * FROM #{prefix}#{name} LIMIT 0", &.column_name(0)))
+      SqliteTriggerText.quote(column)
     end
 
     # The names in the rows of `PRAGMA table_info`.

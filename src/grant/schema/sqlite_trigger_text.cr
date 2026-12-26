@@ -84,8 +84,14 @@ module Grant::Schema
       columns.any? { |column| column.downcase(Unicode::CaseOptions::ASCII) == name.downcase(Unicode::CaseOptions::ASCII) }
     end
 
-    private def self.unquote(token : ::String) : ::String
-      token[1...-1].gsub("\"\"", "\"")
+    # The name that *token* writes, with or without quotes of any kind.
+    # collar: none, SqliteRebuildCheck alone calls it; sqlite_trigger_text_spec.cr covers it
+    def self.unquote(token : ::String) : ::String
+      case token[0]?
+      when '"', '`', '\'' then token[1...-1].gsub(token[0].to_s * 2, token[0])
+      when '['            then token[1...-1]
+      else                     token
+      end
     end
   end
 end

@@ -93,6 +93,19 @@ describe Grant::Schema::SqliteTriggerText do
     end
   end
 
+  describe ".unquote" do
+    it "gives the name in each kind of quotes" do
+      [%("a""b]"), %(`a"b]`), %('a"b]')].each { |token| Grant::Schema::SqliteTriggerText.unquote(token).should eq %(a"b]) }
+      Grant::Schema::SqliteTriggerText.unquote("[a``b]").should eq "a``b"
+    end
+
+    describe "a name without quotes" do
+      it "stays as it is" do
+        Grant::Schema::SqliteTriggerText.unquote("größe").should eq "größe"
+      end
+    end
+  end
+
   describe ".with_strict_names" do
     it "puts the given names in backquotes" do
       sql = %(SELECT "Gone", 'gone "gone"', gone, [gone], "other" -- "gone")
