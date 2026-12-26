@@ -411,7 +411,7 @@ describe "Adapter test helpers" do
     context "at the boundary: the restore fails" do
       it "raises the restore's error" do
         expect_raises(IO::Error, "restore") do
-          adapter.run_then_restore_referential_integrity(-> { raise IO::Error.new("restore") }) { 42 }
+          adapter.run_then_restore_referential_integrity(Proc(Nil).new { raise IO::Error.new("restore") }) { 42 }
         end
       end
     end
@@ -419,7 +419,7 @@ describe "Adapter test helpers" do
     context "just past the boundary: the block raised as well" do
       it "raises the block's error" do
         expect_raises(ArgumentError, "in block") do
-          adapter.run_then_restore_referential_integrity(-> { raise IO::Error.new("restore") }) { raise ArgumentError.new("in block") }
+          adapter.run_then_restore_referential_integrity(Proc(Nil).new { raise IO::Error.new("restore") }) { raise ArgumentError.new("in block") }
         end
       end
     end
