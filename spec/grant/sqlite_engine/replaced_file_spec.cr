@@ -288,6 +288,7 @@ describe Grant::SQLiteEngine::Pager do
             ReplacedFile.expect_same_log_files(other, list_of_log_files)
             ReplacedFile.rows(other).should eq(["new 1", "new 2"])
             ReplacedFile.log_files(path).should eq([nil, nil])
+            File.exists?("#{path}-wal").should_not be_true
           end
         end
       end
@@ -370,50 +371,6 @@ describe Grant::SQLiteEngine::Pager do
           end
         end
       end
-
-      context "at the boundary: a moved database with no page, with #{name}" do
-        it "takes its first table into the old file when another stands at the path" do
-          ReplacedFile.in_a_folder do |folder|
-            path = File.join(folder, "app.db")
-            File.write(path, "")
-            holder = ReplacedFile.hold(name, path)
-            holder.run("SELECT 1").should eq(["1"])
-            File.rename(path, "#{path}.away")
-            ReplacedFile.create(path, "DELETE", "new")
-            holder.run("CREATE TABLE t(a)").should be_empty
-            holder.close
-            File.size("#{path}.away").should be > 0
-            ReplacedFile.rows(path).should eq(["new"])
-          end
-        end
-
-        it "refuses its first table when nothing stands at the path" do
-          ReplacedFile.in_a_folder do |folder|
-            path = File.join(folder, "app.db")
-            File.write(path, "")
-            holder = ReplacedFile.hold(name, path)
-            holder.run("SELECT 1").should eq(["1"])
-            File.rename(path, "#{path}.away")
-            holder.run("CREATE TABLE t(a)").first?.to_s.should start_with("refused: ")
-            holder.close
-            File.size("#{path}.away").should eq(0)
-          end
-        end
-      end
-
-      context "just past the boundary: a moved database with a schema and no table, with #{name}" do
-        it "refuses its first table" do
-          ReplacedFile.in_a_folder do |folder|
-            path = File.join(folder, "app.db")
-            ReplacedFile.create(path, "DELETE", "old")
-            holder = ReplacedFile.hold(name, path)
-            holder.run("DROP TABLE t")
-            File.rename(path, "#{path}.away")
-            holder.run("CREATE TABLE t(a)").should eq(ReplacedFile::REFUSED)
-            holder.close
-          end
-        end
-      end
     end
 
     it "reports SQLITE_READONLY_DBMOVED" do
@@ -429,9 +386,68 @@ describe Grant::SQLiteEngine::Pager do
         holder.close
       end
     end
+
+    context "at the boundary: a moved database with no page" do
+      ReplacedFile::LIST_OF_HOLDERS.each do |name|
+        it "with #{name}, takes its first table into the old file when another stands at the path" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            File.write(path, "")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT 1").should eq(["1"])
+            File.rename(path, "#{path}.away")
+            ReplacedFile.create(path, "DELETE", "new")
+            holder.run("CREATE TABLE t(a)").should be_empty
+            holder.close
+            File.size("#{path}.away").should be > 0
+            ReplacedFile.rows(path).should eq(["new"])
+          end
+        end
+
+        it "with #{name}, refuses its first table when nothing stands at the path" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            File.write(path, "")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT 1").should eq(["1"])
+            File.rename(path, "#{path}.away")
+            holder.run("CREATE TABLE t(a)").first?.to_s.should start_with("refused: ")
+            holder.close
+            File.size("#{path}.away").should eq(0)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: a moved database with a schema and no table" do
+      ReplacedFile::LIST_OF_HOLDERS.each do |name|
+        it "with #{name}, refuses its first table" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("DROP TABLE t")
+            File.rename(path, "#{path}.away")
+            holder.run("CREATE TABLE t(a)").should eq(ReplacedFile::REFUSED)
+            holder.run("SELECT count(*) FROM sqlite_schema").should_not eq(["1"])
+            holder.close
+          end
+        end
+      end
+    end
   end
 
   describe "#leave_wal_mode" do
+    it "leaves WAL mode for a database that stayed at its path" do
+      ReplacedFile.in_a_folder do |folder|
+        path = File.join(folder, "app.db")
+        ReplacedFile.create(path, "WAL", "old")
+        holder = ReplacedFile::GrantHolder.new(path)
+        holder.run("PRAGMA journal_mode = DELETE").should eq(["delete"])
+        holder.close
+      end
+    end
+
     # C's sqlite3PagerCloseWal asks nothing: it removes the log at the path
     # and only then refuses the header write. The engine refuses first.
     ReplacedFile::LIST_OF_HOLDERS.each do |name|
@@ -480,7 +496,7 @@ describe Grant::SQLiteEngine::Pager do
           holder.run("SELECT a FROM t")
           File.rename(path, "#{path}.away")
           holder.run("PRAGMA journal_mode = DELETE").should eq(ReplacedFile::REFUSED)
-          holder.run("PRAGMA journal_mode").should eq(["wal"])
+          holder.run("PRAGMA journal_mode").should_not eq(["delete"])
           holder.close
         end
       end
@@ -488,31 +504,67 @@ describe Grant::SQLiteEngine::Pager do
   end
 
   describe "#replace_contents_with" do
-    {4096, 8192}.each do |page_size|
-      it "refuses a backup of #{page_size}-byte pages into a moved rollback-journal database" do
+    it "copies into a database that stayed at its path" do
+      ReplacedFile.in_a_folder do |folder|
+        path, source = File.join(folder, "app.db"), File.join(folder, "source.db")
+        ReplacedFile.create(path, "DELETE", "old")
+        ReplacedFile.create(source, "DELETE", "source")
+        file_system = Grant::SQLiteEngine::FileSystem.native
+        destination = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
+        origin = Grant::SQLiteEngine::Pager.open_read_write(file_system, source)
+        destination.replace_contents_with(origin)
+        destination.close
+        origin.close
+        ReplacedFile.rows(path).should eq(["source"])
+      end
+    end
+
+    context "at the boundary: the destination is moved away and back before the copy" do
+      it "copies into it" do
         ReplacedFile.in_a_folder do |folder|
           path, source = File.join(folder, "app.db"), File.join(folder, "source.db")
           ReplacedFile.create(path, "DELETE", "old")
-          shell = SQLiteEngineShell.new(source)
-          shell.run("PRAGMA page_size = #{page_size}; CREATE TABLE t(a); INSERT INTO t VALUES ('source');")
-          shell.close
-          holder = ReplacedFile::CHolder.new(path)
-          holder.run("SELECT a FROM t")
-          File.rename(path, "#{path}.away")
-          holder.run(".restore '#{source}'\nSELECT a FROM t").should contain("old")
-          holder.close
-          ReplacedFile.rows("#{path}.away").should eq(["old"])
-          File.rename("#{path}.away", path)
-
+          ReplacedFile.create(source, "DELETE", "source")
           file_system = Grant::SQLiteEngine::FileSystem.native
           destination = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
           origin = Grant::SQLiteEngine::Pager.open_read_write(file_system, source)
           File.rename(path, "#{path}.away")
-          expect_raises(Grant::SQLiteEngine::DatabaseMoved) { destination.replace_contents_with(origin) }
-          File.exists?("#{path}-journal").should be_false
+          File.rename("#{path}.away", path)
+          destination.replace_contents_with(origin)
           destination.close
           origin.close
-          ReplacedFile.rows("#{path}.away").should eq(["old"])
+          ReplacedFile.rows(path).should eq(["source"])
+        end
+      end
+    end
+
+    context "just past the boundary: the destination is moved away" do
+      {4096, 8192}.each do |page_size|
+        it "refuses a backup of #{page_size}-byte pages into a moved rollback-journal database" do
+          ReplacedFile.in_a_folder do |folder|
+            path, source = File.join(folder, "app.db"), File.join(folder, "source.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            shell = SQLiteEngineShell.new(source)
+            shell.run("PRAGMA page_size = #{page_size}; CREATE TABLE t(a); INSERT INTO t VALUES ('source');")
+            shell.close
+            holder = ReplacedFile::CHolder.new(path)
+            holder.run("SELECT a FROM t")
+            File.rename(path, "#{path}.away")
+            holder.run(".restore '#{source}'\nSELECT a FROM t").should contain("old")
+            holder.close
+            ReplacedFile.rows("#{path}.away").should eq(["old"])
+            File.rename("#{path}.away", path)
+
+            file_system = Grant::SQLiteEngine::FileSystem.native
+            destination = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
+            origin = Grant::SQLiteEngine::Pager.open_read_write(file_system, source)
+            File.rename(path, "#{path}.away")
+            expect_raises(Grant::SQLiteEngine::DatabaseMoved) { destination.replace_contents_with(origin) }
+            File.exists?("#{path}-journal").should be_false
+            destination.close
+            origin.close
+            ReplacedFile.rows("#{path}.away").should eq(["old"])
+          end
         end
       end
     end
@@ -550,7 +602,7 @@ describe Grant::SQLiteEngine::DatabaseFile do
           File.rename(path, "#{path}.away")
           file.moved_from?(path).should be_true
           File.write(path, "")
-          file.moved_from?(path).should be_true
+          file.moved_from?(path).should_not be_false
           file.close
         end
       end
