@@ -524,12 +524,14 @@ if CURRENT_ADAPTER == "mysql"
           handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
           connection = EarlyExitDatabase.open_connection.as(MySql::Connection)
           connection.@socket.close
-          content = "\xB5\x04#HY000Lock wait timeout exceeded".to_slice
+          # The driver reads the text up to the NUL; the rest has to go before the ping.
+          content = "\xB5\x04#HY000Lock wait timeout exceeded\0rest".to_slice
           packet = IO::Memory.new
           packet.write(Bytes[content.size, 0, 0, 1])
           packet.write(content)
           packet.rewind
           expect_raises(MySql::Connection::PacketError, "1205") { connection.handle_err_packet(MySql::ReadPacket.new(packet, connection)) }
+          packet.pos.should eq(packet.size)
           connection.grant_transaction_ended_by.to_s.should contain("Lock wait timeout exceeded")
           expect_raises(IO::Error, "Closed stream") { handle.rollback }
           DeadlockRescueNote.transaction_open?.should be_false

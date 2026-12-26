@@ -336,6 +336,7 @@ abstract class DB::Connection
   # Grant's own use.
   #
   # :nodoc:
+  # collar: none, AdvisoryLock.release, #disable_referential_integrity and the schema loader call it; "#grant_with_session_statements" in deadlock_ends_transaction_spec.cr covers its boundary.
   def grant_with_session_statements(& : -> T) : T forall T
     ended_by = @grant_transaction_ended_by
     @grant_transaction_ended_by = nil
