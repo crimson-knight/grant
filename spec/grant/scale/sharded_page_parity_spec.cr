@@ -155,6 +155,8 @@ describe "Sharded pages against the same rows on one table" do
         end
         split.select(:score).order(:score, :desc).limit(1).select.map(&.score).should eq(plain.select(:score).order(:score, :desc).limit(1).select.map(&.score))
         split.select(:score).order(:score).last.try(&.score).should eq(plain.select(:score).order(:score).last.try(&.score))
+        # An offset of 0 skips nothing, so this is the first row as well.
+        split.select(:score).order(:score).limit(1).offset(0).select.map(&.score).should eq(plain.select(:score).order(:score).limit(1).select.map(&.score))
       end
     end
 
@@ -163,6 +165,27 @@ describe "Sharded pages against the same rows on one table" do
         values = ScatterPageRow.where(:id, :gt, 0_i64).select(:score).distinct.order(:score)
         [values.limit(2), values.limit(1).offset(1), values.offset(1)].each do |refused|
           expect_raises(Grant::Sharding::ScatterAggregateError, /select the shard key \(tenant_id\) too/) { refused.select }
+        end
+      end
+    end
+
+    # Batches and `sole` set the limit themselves.
+    it "asks batches and sole for the shard key as well" do
+      with_page_shards do
+        rows = ScatterPageRow.where(:id, :gt, 0_i64)
+        ids = [] of Int64
+        rows.select(:id, :tenant_id).distinct.find_each(batch_size: 2) { |row| ids << row.id! }
+        ids.should eq(SinglePageRow.where(:id, :gt, 0_i64).order(:id).select.map(&.id!))
+        only = rows.where(id: ids.first).select(:id, :tenant_id).distinct.sole
+        only.id.should eq(ids.first)
+
+        without_the_key = rows.select(:id).distinct
+        [
+          -> { without_the_key.find_each(batch_size: 2) { |_row| }; nil },
+          -> { without_the_key.find_in_batches(batch_size: 2) { |_page| }; nil },
+          -> { without_the_key.sole; nil },
+        ].each do |read|
+          expect_raises(Grant::Sharding::ScatterAggregateError, /select the shard key \(tenant_id\) too/) { read.call }
         end
       end
     end
