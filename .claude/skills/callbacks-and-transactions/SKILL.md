@@ -298,9 +298,6 @@ end
 This is a fault in Crystal 1.22.3: after `break` or `return` the inner block can stay open. Later saves on
 that fiber are then lost, or the connection or the advisory lock stays taken.
 
-Leave a `disable_referential_integrity` block with `next` as well, nested or not. After `return` or `break`
-the checks stay off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
-
 ## Isolation Levels
 
 ```crystal

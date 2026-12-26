@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #595: **Foreign key checks could stay off.** After `return` or `break` out of a
+  `disable_referential_integrity` block, the checks were not switched on again: on SQLite and PostgreSQL
+  until the open transaction ended, on MySQL for that connection, which went back to the pool. They are now
+  switched on again, once, on every way out of the block.
+  - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
+    raised there, as after a block that reaches its end.
+- A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
+  switched on again. Before, the error of the switch took its place.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
