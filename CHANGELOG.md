@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- #617: Grant's own SQLite engine now syncs the folder of a `-wal` file at the first sync of that file,
+  as C SQLite does. Before, a power cut could leave a new `-wal` file without its name, and with it
+  lose every COMMIT stored there since it was created, also with `synchronous = FULL`. A folder that
+  cannot be opened or synced is passed over. `synchronous = OFF` syncs neither. On Windows nothing changes.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
