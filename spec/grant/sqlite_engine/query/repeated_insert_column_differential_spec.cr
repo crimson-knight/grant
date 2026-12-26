@@ -121,6 +121,10 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
         after + ["CREATE TRIGGER r AFTER INSERT ON s BEGIN #{step}; INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"],
         "BEGIN", "INSERT INTO s VALUES (5)", "SELECT * FROM s", "SELECT * FROM b"
     end
+    same "takes no statement journal for the ignored value of a view's INSERT",
+      after + ["CREATE VIEW v AS SELECT x FROM b", "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO b VALUES (new.x); END",
+               "CREATE TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO v(x, x) VALUES (1, abs(1)); INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"],
+      "BEGIN", "INSERT INTO s VALUES (5)", "SELECT * FROM s", "SELECT * FROM b"
   end
 
   describe "bound parameters" do
