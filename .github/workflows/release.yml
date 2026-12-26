@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   full-matrix:
@@ -16,8 +17,18 @@ jobs:
 
   release-metadata:
     needs: [full-matrix]
+    if: always()
     runs-on: ubuntu-24.04
     steps:
+      - name: Require success and an explicit full-matrix proof
+        env:
+          RESULT: ${{ needs.full-matrix.result }}
+          VERIFIED: ${{ needs.full-matrix.outputs.verified }}
+        run: |
+          if [[ "$RESULT" != success || "$VERIFIED" != true ]]; then
+            echo "::error::release requires a successful full test matrix"
+            exit 1
+          fi
       - name: Download source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check tag, shard.yml version and CHANGELOG.md

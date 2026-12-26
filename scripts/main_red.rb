@@ -6,6 +6,11 @@ require "open3"
 # Runs only after a main push. The caller serializes reports. A late result
 # from an older head must not close or reopen the current head's incident.
 module MainRed
+  def self.current?(source, branch, repo, source_repo, sha, current)
+    %w[push schedule].include?(source) && branch == "main" && repo == source_repo &&
+      sha.match?(/\A[0-9a-f]{40}\z/) && current == sha
+  end
+
   class GitHub
     def request(method, path, data = nil)
       args = ["gh", "api", "-X", method, "repos/#{ENV.fetch('GITHUB_REPOSITORY')}/#{path}"]
@@ -50,10 +55,9 @@ end
 
 if $PROGRAM_NAME == __FILE__
   repo = ENV.fetch("GITHUB_REPOSITORY")
-  sha = ENV.fetch("GITHUB_SHA")
-  abort "expected a push to main" unless ENV["GITHUB_EVENT_NAME"] == "push" && ENV["GITHUB_REF"] == "refs/heads/main"
+  sha = ENV.fetch("SOURCE_SHA")
   current, status = Open3.capture2("gh", "api", "repos/#{repo}/commits/main", "--jq", ".sha")
   abort "cannot confirm the main head" unless status.success? && !current.strip.empty?
-  exit if current.strip != sha
-  MainRed.report(MainRed::GitHub.new, repo, sha, ENV.fetch("GITHUB_RUN_ID"), ENV.fetch("FULL_RESULT"))
+  exit unless MainRed.current?(ENV["SOURCE_EVENT"], ENV["SOURCE_BRANCH"], repo, ENV["SOURCE_REPO"], sha, current.strip)
+  MainRed.report(MainRed::GitHub.new, repo, sha, ENV.fetch("SOURCE_ID"), ENV.fetch("FULL_RESULT"))
 end

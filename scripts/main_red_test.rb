@@ -32,6 +32,15 @@ class Desk
   end
 end
 
+sha = "a"*40
+%w[push schedule].each do |event|
+  raise unless MainRed.current?(event, "main", "o/r", "o/r", sha, sha)
+  raise if MainRed.current?(event, "main", "o/r", "o/r", sha, "b"*40)
+  raise if MainRed.current?(event, "other", "o/r", "o/r", sha, sha)
+  raise if MainRed.current?(event, "main", "o/r", "fork/r", sha, sha)
+end
+raise if MainRed.current?("pull_request", "main", "o/r", "o/r", sha, sha)
+raise if MainRed.current?(nil, "main", "o/r", "o/r", sha, sha)
 desk = Desk.new
 def report(desk,result)
   MainRed.report(desk,"owner/repo","a"*40,"73",result)

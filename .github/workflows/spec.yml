@@ -7,6 +7,9 @@ on:
     tags: ['**', '!v*']
   workflow_dispatch:
   workflow_call:
+    outputs:
+      verified:
+        value: ${{ jobs.matrix-proof.outputs.verified }}
   # Every base: a pull request on top of another one is checked too.
   pull_request:
   schedule:
@@ -38,6 +41,7 @@ jobs:
       - name: Check the matrix and the main-branch reporter
         run: |
           ruby scripts/ci_matrix_test.rb
+          ruby scripts/ci_required_jobs_test.rb
           ruby scripts/main_red_test.rb
       - name: Select suites from the pull request's merge base
         id: select
@@ -634,21 +638,23 @@ jobs:
           SPEC_GROUP_MAX_RSS_GB: "13"
           CURRENT_ADAPTER: pg
 
-  report-main:
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'crimson-knight/grant' }}
+  matrix-proof:
+    name: Required test matrix
+    if: always()
     needs: [selection, formatting, lint, regex-on-mica, windows-type-check, windows-engine, minimum-crystal, below-minimum, link-checks, sqlite-engine-spec, sqlite-spec, mysql-spec, psql-spec, coverage]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read
-      issues: write
-    concurrency: grant-main-red
+    outputs:
+      verified: ${{ steps.proof.outputs.verified }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Open, update or close the main branch incident
+      - name: Require each selected job and each paired server execution
+        id: proof
         env:
           GH_TOKEN: ${{ github.token }}
-          FULL_RESULT: ${{ contains(needs.*.result, 'failure') && 'failure' || (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) && 'cancelled' || 'success' }}
-        run: ruby scripts/main_red.rb
+          SELECTION: ${{ toJSON(needs.selection.outputs) }}
+        run: ruby scripts/ci_required_jobs.rb

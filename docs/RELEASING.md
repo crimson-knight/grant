@@ -94,9 +94,15 @@ server run. The second server version runs the same verified spec programs in
 the same job. The six shares contain different groups and stay separate.
 
 Main, release branches, tags and workflow changes run the full matrix,
-including coverage. A failed full run at the tip of main opens or updates one
-`main-red` issue with the failed jobs and run link. The next passing full run
-at the tip closes it.
+including coverage. A coverage regression on an ordinary PR can first appear
+on main. A failed push or scheduled full run at the tip of main opens or
+updates one `main-red` issue with the failed jobs and run link. The next
+passing full run at the tip closes it.
+
+A newer push can replace a waiting main run. Check the release commit itself:
+`Required test matrix` verifies every selected job and the individual link
+checks and server runs. The release workflow requires its proof output as
+well as a successful full run on the tagged commit.
 
 When code starts using a newer Crystal API, minimum-crystal fails. Then:
 

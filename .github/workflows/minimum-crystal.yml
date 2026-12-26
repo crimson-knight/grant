@@ -1,5 +1,5 @@
 name: minimum-crystal
-# One floor job checks the actual groups for all three adapters. The caller
+# One floor job per adapter checks its actual groups. The caller
 # selects six additional SQLite executions on a floor change or a full run.
 on:
   workflow_call:
@@ -15,7 +15,11 @@ permissions:
 # database jobs in spec.yml do, so no slice comes near its timeout.
 jobs:
   type-check:
-    name: Type-check spec groups on the Crystal floor
+    name: Type-check spec groups on the Crystal floor (${{ matrix.adapter }})
+    strategy:
+      fail-fast: false
+      matrix:
+        adapter: [sqlite, mysql, pg]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -56,7 +60,7 @@ jobs:
       - name: Type-check Grant
         run: crystal build --no-codegen src/grant.cr
       - name: Type-check every database group
-        run: scripts/spec-groups.sh sqlite mysql pg
+        run: scripts/spec-groups.sh ${{ matrix.adapter }}
         env:
           CRYSTAL: crystal
           SPEC_GROUP_PROGRAM: check

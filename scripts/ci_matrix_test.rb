@@ -18,6 +18,25 @@ end
 [
   [[], []],
   [%w[README.md src/grant/base.cr], []],
+  [%w[src/adapter/base.cr], [:sqlite, :mysql, :pg]],
+  [%w[src/adapter/error_translator.cr], [:sqlite, :mysql, :pg]],
+  [%w[src/adapter/placeholder_scanner.cr], [:sqlite, :mysql, :pg]],
+  [%w[src/adapter/pool_support.cr], [:sqlite, :mysql, :pg]],
+  [%w[src/adapter/registry.cr], [:sqlite, :mysql, :pg]],
+  [%w[src/adapter/server_version.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/base_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/error_translator_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/placeholder_scanner_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/pool_support_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/registry_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[spec/adapter/server_version_spec.cr], [:sqlite, :mysql, :pg]],
+  [%w[src/grant/query/assemblers/mysql.cr], [:mysql]],
+  [%w[src/grant/query/assemblers/pg.cr], [:pg]],
+  [%w[src/grant/query/assemblers/sqlite.cr], [:sqlite]],
+  [%w[src/grant/query/assemblers/base.cr], []],
+  [%w[src/grant/sqlite_engine.cr], [:sqlite]],
+  [%w[src/grant/sqlite_version_check.cr], [:sqlite]],
+  [%w[src/grant/regex/sqlite_regexp_function.cr], [:sqlite]],
   [%w[src/adapter/sqlite.cr], [:sqlite]],
   [%w[spec/adapter/sqlite_pragmas_spec.cr], [:sqlite]],
   [%w[src/grant/drivers/sqlite3/open.cr], [:sqlite]],
@@ -88,9 +107,12 @@ assert(spec.fetch("sqlite-spec").fetch("if").include?("outputs.sqlite"), "C SQLi
   assert(list.any? { |s| s.dig("env","SPEC_GROUP_PROGRAM") == "reuse" && s["if"].to_s.include?("outputs.#{db}") }, "reuse #{db}")
 end
 assert(spec.fetch("minimum-crystal").dig("with","full").include?("outputs.minimum"), "floor selection")
-assert(jobs.call("minimum-crystal").fetch("type-check").fetch("steps").any? { |s| s["run"].to_s.include?("sqlite mysql pg") }, "all databases")
+floor = jobs.call("minimum-crystal").fetch("type-check")
+assert(floor.dig("strategy","matrix","adapter") == %w[sqlite mysql pg], "all databases")
+assert(floor.fetch("steps").any? { |s| s["run"].to_s.include?("spec-groups.sh") && s["run"].include?("matrix.adapter") && s.dig("env","SPEC_GROUP_PROGRAM") == "check" }, "check each adapter")
 assert(spec.fetch("coverage").fetch("if").include?("outputs.coverage"), "coverage selection")
 assert(jobs.call("release").fetch("full-matrix").fetch("uses") == "./.github/workflows/spec.yml", "tagged matrix")
 assert(jobs.call("release").fetch("release-metadata").fetch("needs").include?("full-matrix"), "release needs verified result")
-assert(spec.select { |_,v| v.dig("permissions","issues") == "write" }.keys == ["report-main"], "one reporter")
+assert(spec.values.none? { |v| v.dig("permissions","issues") == "write" }, "read-only spec jobs")
+assert(jobs.call("main-red").select { |_,v| v.dig("permissions","issues") == "write" }.keys == ["report-main"], "one reporter")
 puts "Grant matrix, release and link checks passed"
