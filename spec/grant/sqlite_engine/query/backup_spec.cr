@@ -165,7 +165,8 @@ private module BackupDifferential
     end
   end
 
-  def self.check_restore(engine : Engine, old_size : UInt32, new_size : UInt32, *, vacuum : Bool, wal : Bool, busy : Bool = false) : Nil
+  def self.check_restore(engine : Engine, old_size : UInt32, new_size : UInt32, *, vacuum : Bool, wal : Bool, busy : Bool = false) : Array(String)
+    list_of_results = [] of String
     in_directory("restore-size") do |directory|
       path = File.join(directory, "target.db")
       source = File.join(directory, "backup.db")
@@ -209,7 +210,9 @@ private module BackupDifferential
         end
       end
       check_files(path, source, saved)
+      list_of_results = content(path)
     end
+    list_of_results
   end
 
   # One generated database: tables of random shape with random rows, some
@@ -260,9 +263,10 @@ describe "restoring after a page size change" do
     {false, true}.each do |vacuum|
       {false, true}.each do |wal|
         it "matches C after #{vacuum ? "VACUUM" : "another restore"} from #{old_size} to #{new_size} in #{wal ? "WAL" : "rollback"} mode" do
-          {"c", "grant"}.each do |label|
+          expected, actual = {"c", "grant"}.map do |label|
             BackupDifferential.check_restore(BackupDifferential::ENGINES[label], old_size, new_size, vacuum: vacuum, wal: wal)
           end
+          actual.should eq(expected)
         end
       end
     end
@@ -270,9 +274,10 @@ describe "restoring after a page size change" do
 
   {false, true}.each do |wal|
     it "matches C on a locked target and retry in #{wal ? "WAL" : "rollback"} mode" do
-      {"c", "grant"}.each do |label|
+      expected, actual = {"c", "grant"}.map do |label|
         BackupDifferential.check_restore(BackupDifferential::ENGINES[label], 1024_u32, 4096_u32, vacuum: false, wal: wal, busy: true)
       end
+      actual.should eq(expected)
     end
   end
 end

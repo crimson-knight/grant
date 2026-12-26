@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- #586: Grant's SQLite engine now checks the destination page size under the write lock
+  when restoring a backup. If another connection changed the size with a restore or
+  `VACUUM`, a rollback-journal database takes the backup's page size. A WAL database
+  refuses a different size with `SQLITE_READONLY` and keeps its contents.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
