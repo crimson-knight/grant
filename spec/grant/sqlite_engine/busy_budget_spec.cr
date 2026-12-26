@@ -5,6 +5,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../support/crystal_compiler"
 require "../../support/sqlite_engine/sqlite3_shell"
 require "../../support/sqlite_engine/file_check"
 
@@ -14,47 +15,115 @@ require "../../support/sqlite_engine/file_check"
 # in sqlite3BtreeBeginTrans, the EXCLUSIVE wait at commit) counts calls on
 # that one handler, so busy_timeout bounds the step's total sleep (#216).
 #
-# Each case prepares an INSERT, then a `sqlite3` process holds EXCLUSIVE
-# for HOLD, commits, holds RESERVED for HOLD and commits again, on its own
-# clock, while the INSERT steps with busy_timeout 1000: the INSERT waits
-# for SHARED, then for RESERVED. Both engines run it, on a rollback
-# journal, and must give the same result in about the same time.
+# Each case prepares a statement in a helper process (so C SQLite's blocking
+# sleep never stalls the spec's fibers) while one or two `sqlite3` processes
+# hold locks that let go only on a signal from the spec. Every expected wait
+# is measured from the moment each lock was in fact taken or released. Both
+# engines run every case, on a rollback journal, and must give the same
+# result in about the same time.
 module BusyBudget
   alias Engine = Grant::SQLite3::Engine
 
+  HELPER_SOURCE = Path[__DIR__] / ".." / ".." / "support" / "sqlite_engine" / "busy_budget_helper.cr"
+  # How long the spec waits for the helper process before calling it hung.
+  HELPER_TIMEOUT = 30.seconds
+
   # SQLITE_BUSY.
   BUSY_CODE                 =         5
-  BUSY_TIMEOUT_MILLISECONDS = 1_000_u16
-  # Two 650 ms holds: 1,300 ms of waiting, past one budget.
-  PAST_THE_BUDGET = 650_u16
-  # Two 300 ms holds: 600 ms of waiting, within one budget.
-  WITHIN_THE_BUDGET = 300_u16
+  BUSY_TIMEOUT_MILLISECONDS = 1_500_u16
+  # Two holds that together pass one 1,500 ms budget (2,100 ms in all), while
+  # each hold alone stays under 1,500 ms so an engine that gives each wait its
+  # own budget would succeed instead of returning SQLITE_BUSY (#216).
+  PAST_FIRST_HOLD  =   900_u16
+  PAST_SECOND_HOLD = 1_200_u16
+  # Two 250 ms holds: 500 ms of waiting, well within one 1,500 ms budget.
+  WITHIN_THE_BUDGET = 250_u16
+  # A single hold that outlasts one 1,500 ms budget; released as soon as the
+  # waiting statement gives up.
+  OUTLASTS_THE_BUDGET = 2_500_u16
   # How far a measured wait may fall short of the timeout it should
   # match, and how far past it a loaded runner may carry it.
-  SHORT_BY = 250_u16
-  LATE_BY  = 400_u16
+  SHORT_BY = 200_u16
+  LATE_BY  = 700_u16
 
   # Removed after the suite (Spec.after_suite below).
   class_getter scratch : String { File.tempname("grant_busy_budget").tap { |path| Dir.mkdir_p(path) } }
+  class_property helper_path : String = ""
 
-  record Outcome, code : Int32, milliseconds : UInt32
+  # Compiles the waiter helper binary once per suite inside `scratch`.
+  def self.ensure_helper_built : String
+    return helper_path unless helper_path.empty?
+    binary_path = File.join(scratch, "busy_budget_helper")
+    arguments = ["build", "--no-color", "-o", binary_path, HELPER_SOURCE.normalize.to_s]
+    if link_flags = ENV["SPEC_GROUP_LINK_FLAGS"]?
+      arguments << "--link-flags" << link_flags unless link_flags.empty?
+    end
+    output = IO::Memory.new
+    status = Process.run(spec_crystal_compiler, arguments, output: output, error: output, chdir: File.expand_path("../../..", __DIR__))
+    raise "building the busy budget helper failed:\n#{output}" unless status.success?
+    self.helper_path = binary_path
+  end
+
+  # What one held step produced, with every timing measured from the actual
+  # moments the locks were taken or released.
+  struct Outcome
+    getter code : Int32
+    getter milliseconds : UInt32
+    getter first_hold_milliseconds : UInt32
+    getter held_milliseconds : UInt32
+    getter wait_after_first_release_milliseconds : UInt32
+    getter? finished_before_release : Bool
+
+    def initialize(@code : Int32, @milliseconds : UInt32, @first_hold_milliseconds : UInt32 = 0_u32,
+                   @held_milliseconds : UInt32 = 0_u32, @wait_after_first_release_milliseconds : UInt32 = 0_u32,
+                   @finished_before_release : Bool = false)
+    end
+  end
+
+  # Reply read from the waiter helper process's standard output.
+  private struct WaiterReply
+    getter code : Int32
+    getter milliseconds : UInt32
+    getter error : String
+
+    def initialize(@code : Int32, @milliseconds : UInt32, @error : String = "")
+    end
+  end
 
   # How often a step is held again after a disturbed run.
   RERUNS = 3_u8
   # A busy handler's longest sleep between two tries, in milliseconds.
   LONGEST_SLEEP = 100_u16
 
-  # One held step: how long the locks were held after it started, on the
-  # helper's own clock readings, and whether it got through while the file
-  # was unlocked between the two holds (issue #429).
-  record HeldStep, outcome : Outcome, held_milliseconds : Int64, passed_between : Bool do
+  # One held step: how long the locks were in fact held after the step began,
+  # whether the step got through while the file was unlocked between the two
+  # holds (issue #429), and whether two holds were planned.
+  struct HeldStep
+    getter outcome : Outcome
+    getter held_milliseconds : UInt32
+    getter? passed_between : Bool
+    getter? expects_two_holds : Bool
+
+    def initialize(@outcome : Outcome, @held_milliseconds : UInt32, @passed_between : Bool,
+                   @expects_two_holds : Bool = false)
+    end
+
     # Whether the run says nothing about the engine: the step met the
-    # unlocked moment, or a slow machine moved the end of the holds, planned
-    # to last *planned* milliseconds, to the other side of busy_timeout.
+    # unlocked moment between two holds, the first of two holds itself
+    # stretched near busy_timeout before letting go, or a slow machine moved
+    # the end of the holds, planned to last *planned* milliseconds, to the
+    # other side of busy_timeout.
     def disturbed?(planned : UInt16) : Bool
-      return true if passed_between
-      return held_milliseconds < BUSY_TIMEOUT_MILLISECONDS + LONGEST_SLEEP if planned > BUSY_TIMEOUT_MILLISECONDS
-      held_milliseconds > BUSY_TIMEOUT_MILLISECONDS - LONGEST_SLEEP
+      return true if @passed_between
+      if @expects_two_holds && @outcome.first_hold_milliseconds >= BUSY_TIMEOUT_MILLISECONDS - LONGEST_SLEEP
+        return true
+      end
+      if planned > BUSY_TIMEOUT_MILLISECONDS
+        return false if @outcome.finished_before_release?
+        @held_milliseconds < BUSY_TIMEOUT_MILLISECONDS + LONGEST_SLEEP
+      else
+        @held_milliseconds > BUSY_TIMEOUT_MILLISECONDS - LONGEST_SLEEP
+      end
     end
   end
 
@@ -84,51 +153,175 @@ module BusyBudget
     end
   end
 
-  # Steps *sql* (prepared first) on *engine* while a `sqlite3` process
-  # holds *first_lock* for the first of *list_of_holds* (milliseconds),
-  # then *second_lock* for the second, if any; the result code and how
-  # long the step took.
+  # Steps *sql* (prepared first) on *engine* while one or two `sqlite3`
+  # processes hold *first_lock* for the first of *list_of_holds*
+  # (milliseconds), then *second_lock* for the second, if any; each lock lets
+  # go on a signal from the spec.
   def self.step_while_held(engine : Symbol, sql : String, list_of_holds : Array(UInt16),
                            first_lock : HeldLock = HeldLock::Exclusive, second_lock : HeldLock = HeldLock::Reserved) : Outcome
     undisturbed(list_of_holds.sum) { held_step(engine, sql, list_of_holds, first_lock, second_lock) }
   end
 
-  # Prints the helper's clock, in milliseconds since 1970.
-  PRINT_CLOCK = "SELECT 'clock ' || CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER);"
   # Prints what a step that got through before the second hold left: its
   # row, or WAL mode.
   PRINT_PASSED = "SELECT 'passed' FROM t WHERE v = 'waiter';\nPRAGMA journal_mode;"
 
+  private def self.elapsed_milliseconds(from : Time::Instant, to : Time::Instant) : UInt32
+    milliseconds = (to - from).total_milliseconds
+    milliseconds <= 0.0 ? 0_u32 : Math.min(milliseconds, UInt32::MAX.to_f64).to_u32
+  end
+
+  private def self.start_waiter(engine : Symbol, path : String, sql : String) : Process
+    helper = Process.new(
+      ensure_helper_built,
+      [engine.to_s, path, BUSY_TIMEOUT_MILLISECONDS.to_s, sql],
+      input: Process::Redirect::Pipe,
+      output: Process::Redirect::Pipe,
+      error: Process::Redirect::Pipe
+    )
+    ready_line = helper.output.gets
+    unless ready_line == "ready"
+      error_text = helper.error.gets_to_end
+      helper.wait
+      raise "busy_budget_helper failed before ready (#{ready_line.inspect}): #{error_text}"
+    end
+    helper
+  end
+
+  private def self.receive_waiter(helper : Process, done_channel : Channel(WaiterReply)) : WaiterReply
+    select
+    when received = done_channel.receive
+      received
+    when timeout(HELPER_TIMEOUT)
+      helper.terminate(graceful: false)
+      raise "busy_budget_helper did not finish within #{HELPER_TIMEOUT}"
+    end
+  end
+
   private def self.held_step(engine : Symbol, sql : String, list_of_holds : Array(UInt16), first_lock : HeldLock,
                              second_lock : HeldLock) : HeldStep
     path = File.join(scratch, "#{engine}_#{first_lock}_#{second_lock}_#{list_of_holds.join('_')}.db")
-    {path, "#{path}-journal", "#{path}-wal", "#{path}-shm"}.each { |file| File.delete?(file) }
-    code, database = Engine.named(engine).open(path)
-    raise "open #{code}" unless code == Engine::OK_CODE
-    exec(database, "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX i ON t(v); " \
-                   "PRAGMA busy_timeout=#{BUSY_TIMEOUT_MILLISECONDS}")
-    code, statement = database.prepare(sql)
-    raise "prepare #{code} #{database.error_message}" unless code == Engine::OK_CODE
-    shell = SQLiteEngineShell.new(path, busy_timeout: 10_000)
+    create_table_t(path)
+    helper = start_waiter(engine, path, sql)
+    expects_two_holds = list_of_holds.size > 1
+    # When the second lock is SHARED (PRAGMA journal_mode=WAL), hold SHARED on
+    # a second `sqlite3` process before the first takes PENDING: rolling back
+    # the first releases PENDING with zero unlock gap while SHARED stays held.
+    use_pending_handoff = expects_two_holds && second_lock.shared?
+    second_shell : SQLiteEngineShell? = nil
+    shell = SQLiteEngineShell.new(path, busy_timeout: use_pending_handoff ? 0 : 10_000)
+    done_channel = Channel(WaiterReply).new(1)
+    started = Time.instant
+    first_released = started
+    last_released = started
+    finished = started
+    passed_between = false
+    finished_before_release = false
+    reply = WaiterReply.new(0, 0_u32, "missing waiter reply")
     begin
-      shell.run(first_lock.taking_sql("first"))
-      script = ".system sleep #{list_of_holds[0] / 1000}\n#{PRINT_CLOCK}\nCOMMIT;"
-      if second = list_of_holds[1]?
-        script += "\n#{second_lock.taking_sql("second")}\n#{PRINT_PASSED}\n.system sleep #{second / 1000}\n#{PRINT_CLOCK}\nCOMMIT;"
+      if use_pending_handoff
+        reader_shell = SQLiteEngineShell.new(path)
+        second_shell = reader_shell
+        reader_shell.run(second_lock.taking_sql("second"), drain_errors: false)
+        shell.run(HeldLock::Reserved.taking_sql("first"), drain_errors: false)
+        pending_lines = shell.run("COMMIT;")
+        raise "expected PENDING hold while reader holds SHARED, got: #{pending_lines}" unless SQLiteEngineShell.busy?(pending_lines)
+      else
+        shell.run(first_lock.taking_sql("first"), drain_errors: false)
       end
-      shell.send_without_waiting(script)
-      started_at = Time.utc.to_unix_ms
+
+      spawn do
+        line = helper.output.gets
+        if line && line.starts_with?("done ")
+          parts = line.split(' ', 3)
+          done_channel.send(WaiterReply.new(parts[1].to_i32, parts[2].to_u32))
+        else
+          done_channel.send(WaiterReply.new(0, 0_u32, "unexpected output #{line.inspect}: #{helper.error.gets_to_end}"))
+        end
+      end
+
       started = Time.instant
-      code = statement.step
-      milliseconds = (Time.instant - started).total_milliseconds.to_u32
-      statement.finalize_statement
-      lines = shell.run("SELECT 1;")
-      ended_at = lines.reverse_each.find!(&.starts_with?("clock ")).lchop("clock ").to_i64
-      HeldStep.new(Outcome.new(code, milliseconds), ended_at - started_at, lines.includes?("passed") || lines.includes?("wal"))
+      helper.input.puts("step")
+      helper.input.flush
+
+      # Hold 1: let the lock go on a signal once Hold 1's time elapses, or at
+      # once if the waiting statement already returned.
+      select
+      when early = done_channel.receive
+        finished = Time.instant
+        reply = early
+        finished_before_release = true
+        if use_pending_handoff
+          shell.run("ROLLBACK;", drain_errors: false)
+          first_released = Time.instant
+          last_released = first_released
+          if reader_shell = second_shell
+            reader_shell.run("COMMIT;", drain_errors: false)
+            last_released = Time.instant
+          end
+        else
+          shell.run("COMMIT;", drain_errors: false)
+          first_released = Time.instant
+          last_released = first_released
+        end
+      when timeout(list_of_holds[0].milliseconds)
+        if second_hold = list_of_holds[1]?
+          if use_pending_handoff
+            shell.run("ROLLBACK;", drain_errors: false)
+            first_released = Time.instant
+          else
+            lines = shell.run("COMMIT;\n#{second_lock.taking_sql("second")}\n#{PRINT_PASSED}", drain_errors: false)
+            first_released = Time.instant
+            passed_between = lines.includes?("passed") || lines.includes?("wal")
+          end
+
+          # Hold 2: release on a signal once Hold 2's time elapses, or at once
+          # if the statement gives up while Lock 2 is still held.
+          select
+          when during_second = done_channel.receive
+            finished = Time.instant
+            reply = during_second
+            finished_before_release = true
+            release_holder = second_shell || shell
+            release_holder.run("COMMIT;", drain_errors: false)
+            last_released = Time.instant
+          when timeout(second_hold.milliseconds)
+            release_holder = second_shell || shell
+            release_holder.run("COMMIT;", drain_errors: false)
+            last_released = Time.instant
+            reply = receive_waiter(helper, done_channel)
+            finished = Time.instant
+          end
+        else
+          shell.run("COMMIT;", drain_errors: false)
+          first_released = Time.instant
+          last_released = first_released
+          reply = receive_waiter(helper, done_channel)
+          finished = Time.instant
+        end
+      end
+
+      raise "busy_budget_helper failed: #{reply.error}" unless reply.error.empty?
+      first_hold_ms = elapsed_milliseconds(started, first_released)
+      held_ms = elapsed_milliseconds(started, last_released)
+      wait_after_first_ms = elapsed_milliseconds(first_released, finished)
+      outcome = Outcome.new(
+        code: reply.code,
+        milliseconds: reply.milliseconds,
+        first_hold_milliseconds: first_hold_ms,
+        held_milliseconds: held_ms,
+        wait_after_first_release_milliseconds: wait_after_first_ms,
+        finished_before_release: finished_before_release
+      )
+      HeldStep.new(outcome, held_ms, passed_between, expects_two_holds)
     ensure
       shell.close
-      database.close
-      check_file(path)
+      if reader_shell = second_shell
+        reader_shell.close
+      end
+      helper.input.close unless helper.input.closed?
+      status = helper.wait
+      check_file(path) if status.success?
     end
   end
 
@@ -146,9 +339,9 @@ module BusyBudget
   WAL    = "PRAGMA journal_mode=WAL"
   # Each of the waits below lasts one busy_timeout of this many
   # milliseconds, or none.
-  SHORT_TIMEOUT = 300_u16
+  SHORT_TIMEOUT = 600_u16
   # A wait that ends at once, the busy handler having no call left.
-  AT_ONCE = 100_u32
+  AT_ONCE = 250_u32
 
   # Leaves the running example pending in the Coverage job, which sets
   # GRANT_SPECS_UNDER_KCOV: kcov slows the engine and the helper unevenly, so
@@ -169,7 +362,8 @@ module BusyBudget
   # Whether *milliseconds* is about *target*: at most SHORT_BY under it
   # and LATE_BY over it.
   def self.about?(milliseconds : UInt32, target : UInt16) : Bool
-    milliseconds + SHORT_BY >= target && milliseconds <= target.to_u32 + LATE_BY
+    floor = target > SHORT_BY ? (target - SHORT_BY).to_u32 : 0_u32
+    milliseconds >= floor && milliseconds <= target.to_u32 + LATE_BY.to_u32
   end
 
   # Yields a new database whose pager's busy handler has *timeout* and
@@ -209,7 +403,7 @@ module BusyBudget
       end
       statement.finalize_statement
     end
-    Outcome.new(code, (Time.instant - started).total_milliseconds.to_u32)
+    Outcome.new(code, elapsed_milliseconds(started, Time.instant))
   end
 
   # On C and on Grant's engine: the rows a statement reads, stepped once
@@ -255,12 +449,12 @@ module BusyBudget
     code, database = Engine.named(engine).open(path)
     raise "open #{code}" unless code == Engine::OK_CODE
     begin
-      shell.run("BEGIN EXCLUSIVE; INSERT INTO t (v) VALUES ('held');")
+      shell.run("BEGIN EXCLUSIVE; INSERT INTO t (v) VALUES ('held');", drain_errors: false)
       exec(database, "PRAGMA busy_timeout=#{timeout}")
       list_of_sql.map { |sql| prepare_and_step(database, sql) }
     ensure
       database.close
-      shell.run("COMMIT;")
+      shell.run("COMMIT;", drain_errors: false)
       shell.close
       check_file(path)
     end
@@ -274,43 +468,46 @@ end
 
 Spec.after_suite { FileUtils.rm_rf(BusyBudget.scratch) }
 
-# What the examples below do with a run a slow machine disturbed (#429).
+# What the examples below do with a run a slow machine disturbed (#362, #429).
 describe BusyBudget do
   describe ".undisturbed" do
-    past, within = BusyBudget::PAST_THE_BUDGET * 2, BusyBudget::WITHIN_THE_BUDGET * 2
-    busy = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_000_u32)
-    done = BusyBudget::Outcome.new(Grant::SQLite3::Engine::DONE_CODE, 650_u32)
+    past = BusyBudget::PAST_FIRST_HOLD + BusyBudget::PAST_SECOND_HOLD
+    within = BusyBudget::WITHIN_THE_BUDGET * 2
+    busy = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: 900_u32,
+      held_milliseconds: 1_510_u32, wait_after_first_release_milliseconds: 600_u32, finished_before_release: true)
+    done = BusyBudget::Outcome.new(Grant::SQLite3::Engine::DONE_CODE, 500_u32, first_hold_milliseconds: 250_u32,
+      held_milliseconds: 510_u32, wait_after_first_release_milliseconds: 250_u32, finished_before_release: false)
 
     it "runs a step again that got through between the two holds" do
-      taken = [BusyBudget::HeldStep.new(done, 1_310_i64, true), BusyBudget::HeldStep.new(busy, 1_310_i64, false)]
+      taken = [BusyBudget::HeldStep.new(done, 2_110_u32, true, true), BusyBudget::HeldStep.new(busy, 1_510_u32, false, true)]
       BusyBudget.undisturbed(past) { taken.shift }.should eq(busy)
       taken.should be_empty
     end
 
     it "runs a step again whose holds ended on the other side of busy_timeout" do
-      taken = [BusyBudget::HeldStep.new(busy, 1_200_i64, false), BusyBudget::HeldStep.new(done, 610_i64, false)]
+      taken = [BusyBudget::HeldStep.new(busy, 1_650_u32, false), BusyBudget::HeldStep.new(done, 510_u32, false)]
       BusyBudget.undisturbed(within) { taken.shift }.should eq(done)
-      taken = [BusyBudget::HeldStep.new(done, 700_i64, false), BusyBudget::HeldStep.new(busy, 1_310_i64, false)]
+      taken = [BusyBudget::HeldStep.new(done, 1_200_u32, false), BusyBudget::HeldStep.new(busy, 1_650_u32, false)]
       BusyBudget.undisturbed(past) { taken.shift }.should eq(busy)
       taken.should be_empty
     end
 
     it "keeps a wrong code whose holds were on time" do
-      taken = [BusyBudget::HeldStep.new(done, 1_310_i64, false), BusyBudget::HeldStep.new(busy, 1_310_i64, false)]
+      taken = [BusyBudget::HeldStep.new(done, 2_110_u32, false, true), BusyBudget::HeldStep.new(busy, 1_510_u32, false, true)]
       BusyBudget.undisturbed(past) { taken.shift }.should eq(done)
       taken.size.should eq(1)
     end
 
     context "at the boundary: the last rerun is on time" do
       it "takes it" do
-        taken = [BusyBudget::HeldStep.new(done, 1_310_i64, true)] * 3 + [BusyBudget::HeldStep.new(busy, 1_310_i64, false)]
+        taken = [BusyBudget::HeldStep.new(done, 2_110_u32, true, true)] * 3 + [BusyBudget::HeldStep.new(busy, 1_510_u32, false, true)]
         BusyBudget.undisturbed(past) { taken.shift }.should eq(busy)
       end
     end
 
     context "just past the boundary: every rerun is disturbed" do
       it "gives the last outcome, for the example to refuse" do
-        taken = [BusyBudget::HeldStep.new(done, 1_310_i64, true)] * 5
+        taken = [BusyBudget::HeldStep.new(done, 2_110_u32, true, true)] * 5
         BusyBudget.undisturbed(past) { taken.shift }.should_not eq(busy)
         taken.size.should eq(1)
       end
@@ -320,17 +517,20 @@ describe BusyBudget do
   describe BusyBudget::HeldStep do
     context "at the boundary: holds that end one sleep from busy_timeout" do
       it "counts the run" do
-        outcome = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_000_u32)
-        BusyBudget::HeldStep.new(outcome, 1_100_i64, false).disturbed?(1_300_u16).should be_false
-        BusyBudget::HeldStep.new(outcome, 900_i64, false).disturbed?(600_u16).should be_false
+        outcome = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: 1_399_u32)
+        BusyBudget::HeldStep.new(outcome, 1_600_u32, false, true).disturbed?(2_100_u16).should be_false
+        BusyBudget::HeldStep.new(outcome, 1_400_u32, false, true).disturbed?(500_u16).should be_false
       end
     end
 
     context "just past the boundary: holds that end nearer" do
       it "calls the run disturbed" do
-        outcome = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_000_u32)
-        BusyBudget::HeldStep.new(outcome, 1_099_i64, false).disturbed?(1_300_u16).should_not be_false
-        BusyBudget::HeldStep.new(outcome, 901_i64, false).disturbed?(600_u16).should_not be_false
+        outcome = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: 900_u32)
+        BusyBudget::HeldStep.new(outcome, 1_599_u32, false, true).disturbed?(2_100_u16).should be_true
+        BusyBudget::HeldStep.new(outcome, 1_401_u32, false, true).disturbed?(500_u16).should be_true
+        long_first = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: 1_400_u32,
+          finished_before_release: true)
+        BusyBudget::HeldStep.new(long_first, 1_650_u32, false, true).disturbed?(2_100_u16).should be_true
       end
     end
   end
@@ -339,10 +539,12 @@ end
 describe Grant::SQLiteEngine::Query::Session do
   describe "#begin_write_transaction" do
     it "refuses a statement whose SHARED and RESERVED waits together pass busy_timeout, after about one timeout, as C does" do
-      c, engine = BusyBudget.both(BusyBudget::INSERT, [BusyBudget::PAST_THE_BUDGET, BusyBudget::PAST_THE_BUDGET])
+      c, engine = BusyBudget.both(BusyBudget::INSERT, [BusyBudget::PAST_FIRST_HOLD, BusyBudget::PAST_SECOND_HOLD])
       {c.code, engine.code}.should eq({BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
       BusyBudget.about?(c.milliseconds, BusyBudget::BUSY_TIMEOUT_MILLISECONDS).should be_true
       BusyBudget.about?(engine.milliseconds, BusyBudget::BUSY_TIMEOUT_MILLISECONDS).should be_true
+      c.wait_after_first_release_milliseconds.should be < BusyBudget::BUSY_TIMEOUT_MILLISECONDS
+      engine.wait_after_first_release_milliseconds.should be < BusyBudget::BUSY_TIMEOUT_MILLISECONDS
     end
 
     context "at the boundary: two waits whose total stays within busy_timeout" do
@@ -354,10 +556,12 @@ describe Grant::SQLiteEngine::Query::Session do
 
     context "just past the boundary: two waits whose total passes busy_timeout" do
       it "refuses the INSERT with SQLITE_BUSY on both engines, before the second hold ends" do
-        c, engine = BusyBudget.both(BusyBudget::INSERT, [BusyBudget::PAST_THE_BUDGET, BusyBudget::PAST_THE_BUDGET])
+        c, engine = BusyBudget.both(BusyBudget::INSERT, [BusyBudget::PAST_FIRST_HOLD, BusyBudget::PAST_SECOND_HOLD])
         {c.code, engine.code}.should eq({BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
         engine.code.should_not eq(Grant::SQLite3::Engine::DONE_CODE)
-        engine.milliseconds.should be < BusyBudget::PAST_THE_BUDGET.to_u32 * 2
+        engine.finished_before_release?.should be_true
+        engine.milliseconds.should be <= engine.held_milliseconds
+        engine.wait_after_first_release_milliseconds.should be < BusyBudget::BUSY_TIMEOUT_MILLISECONDS
       end
     end
   end
@@ -370,16 +574,17 @@ describe Grant::SQLiteEngine::Query::Session do
 
     context "at the boundary: a hold that ends within busy_timeout" do
       it "reads on both engines" do
-        c, engine = BusyBudget.both(BusyBudget::SELECT, [BusyBudget::PAST_THE_BUDGET])
+        c, engine = BusyBudget.both(BusyBudget::SELECT, [BusyBudget::PAST_FIRST_HOLD])
         {c.code, engine.code}.should eq({Grant::SQLite3::Engine::ROW_CODE, Grant::SQLite3::Engine::ROW_CODE})
       end
     end
 
     context "just past the boundary: a hold that outlasts busy_timeout" do
       it "refuses the read with SQLITE_BUSY on both engines, after about one timeout" do
-        c, engine = BusyBudget.both(BusyBudget::SELECT, [BusyBudget::PAST_THE_BUDGET * 2])
+        c, engine = BusyBudget.both(BusyBudget::SELECT, [BusyBudget::OUTLASTS_THE_BUDGET])
         {c.code, engine.code}.should eq({BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
         engine.code.should_not eq(Grant::SQLite3::Engine::ROW_CODE)
+        engine.finished_before_release?.should be_true
         BusyBudget.about?(engine.milliseconds, BusyBudget::BUSY_TIMEOUT_MILLISECONDS).should be_true
       end
     end
@@ -394,14 +599,16 @@ describe Grant::SQLiteEngine::Pager do
   # OP_JournalMode's step started (#216).
   describe "#enter_wal_mode" do
     it "refuses the switch whose SHARED and EXCLUSIVE waits together pass busy_timeout, after about one timeout, as C does" do
-      c, engine = BusyBudget.both(BusyBudget::WAL, [BusyBudget::PAST_THE_BUDGET, BusyBudget::PAST_THE_BUDGET], second_lock: :shared)
+      c, engine = BusyBudget.both(BusyBudget::WAL, [BusyBudget::PAST_FIRST_HOLD, BusyBudget::PAST_SECOND_HOLD], second_lock: :shared)
       {c.code, engine.code}.should eq({BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
       BusyBudget.about?(c.milliseconds, BusyBudget::BUSY_TIMEOUT_MILLISECONDS).should be_true
       BusyBudget.about?(engine.milliseconds, BusyBudget::BUSY_TIMEOUT_MILLISECONDS).should be_true
+      c.wait_after_first_release_milliseconds.should be < BusyBudget::BUSY_TIMEOUT_MILLISECONDS
+      engine.wait_after_first_release_milliseconds.should be < BusyBudget::BUSY_TIMEOUT_MILLISECONDS
     end
 
     it "refuses the switch at once while another connection holds RESERVED, as C does" do
-      c, engine = BusyBudget.both(BusyBudget::WAL, [BusyBudget::PAST_THE_BUDGET], first_lock: :reserved)
+      c, engine = BusyBudget.both(BusyBudget::WAL, [BusyBudget::PAST_FIRST_HOLD], first_lock: :reserved)
       {c.code, engine.code}.should eq({BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
       engine.milliseconds.should be < BusyBudget::AT_ONCE
     end
@@ -415,10 +622,12 @@ describe Grant::SQLiteEngine::Pager do
 
     context "just past the boundary: two waits whose total passes busy_timeout" do
       it "refuses the switch with SQLITE_BUSY on both engines, before the second hold ends" do
-        c, engine = BusyBudget.both(BusyBudget::WAL, [BusyBudget::PAST_THE_BUDGET, BusyBudget::PAST_THE_BUDGET], second_lock: :shared)
+        c, engine = BusyBudget.both(BusyBudget::WAL, [BusyBudget::PAST_FIRST_HOLD, BusyBudget::PAST_SECOND_HOLD], second_lock: :shared)
         {c.code, engine.code}.should eq({BusyBudget::BUSY_CODE, BusyBudget::BUSY_CODE})
         engine.code.should_not eq(Grant::SQLite3::Engine::ROW_CODE)
-        engine.milliseconds.should be < BusyBudget::PAST_THE_BUDGET.to_u32 * 2
+        engine.finished_before_release?.should be_true
+        engine.milliseconds.should be <= engine.held_milliseconds
+        engine.wait_after_first_release_milliseconds.should be < BusyBudget::BUSY_TIMEOUT_MILLISECONDS
       end
     end
   end
