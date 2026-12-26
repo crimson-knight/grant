@@ -37,8 +37,10 @@ module EarlyExitDatabase
       yield
     ensure
       # An example that fails can leave its transaction on this fiber's stack
-      # and its locks on the connection.
+      # and its locks on the connection, for which the DROP TABLE would wait.
+      left_open = Grant::Transaction.current_connection?(EarlyExitNote.adapter)
       Grant::Transaction.clear_fiber_stack
+      left_open.close if left_open
       EarlyExitNote.adapter.database.close
       if directory
         FileUtils.rm_rf(directory)
