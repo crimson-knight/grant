@@ -44,7 +44,7 @@ require "../../support/sqlite_engine/open_files"
         end
       end
       message = connection.error_message
-      statement.finalize
+      statement.finalize_statement
       raise "#{sql}: #{message}" unless code == C::DONE_CODE || code == C::OK_CODE
       list_of_values
     end
