@@ -144,15 +144,21 @@ module Grant::SQLiteEngine::Query
       if file.empty? || file == ":memory:"
         return Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
       end
-      begin
-        pager = Pager.open_read_write(FileSystem.native, file)
-        begin
-          Database.new(pager, File.realpath(file))
-        rescue error
-          pager.close
-          raise error
-        end
+      pager = begin
+        Pager.open_read_write(FileSystem.native, file)
       rescue Error | IO::Error
+        raise SQLError.new("unable to open database: #{file}")
+      end
+      begin
+        if !@database.pager.in_write_transaction? && pager.header.nil?
+          wait_while_busy(@database.pager.busy_handler) { pager.with_read_lock { } }
+        end
+        Database.new(pager, File.realpath(file))
+      rescue error : SQLError
+        pager.close
+        raise error
+      rescue Error | IO::Error
+        pager.close
         raise SQLError.new("unable to open database: #{file}")
       end
     end

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- #581: **Opening the same SQLite file after a crash could show uncommitted rows.**
+  With a rollback journal, a program using Grant's SQLite engine could look like a
+  live writer while it was starting recovery. Another program, including one using
+  C SQLite, could then read a partly written file. Now one program restores the
+  journal. A competing statement waits up to `busy_timeout` or returns
+  `database is locked` (code 5). It can retry on the same connection.
 - #606: **A SELECT left open across ROLLBACK could return changes that were undone.**
   Grant's SQLite engine now scans a table or index backward when it supplies the requested
   order. After rollback the scan continues from its last key in the restored data.

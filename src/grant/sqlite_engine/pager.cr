@@ -245,7 +245,7 @@ module Grant::SQLiteEngine
       path = file_system.full_path(path)
       file = file_system.open(path)
       begin
-        unless file.lock(LockLevel::Shared)
+        unless lock_for_open(file_system, path, file)
           unread = new(file, nil, unread: true)
           unread.attach_writer(file_system, path, file, page_size, text_encoding, cache_pages)
           unread.synchronous = synchronous
@@ -253,10 +253,6 @@ module Grant::SQLiteEngine
           return unread
         end
         pager = begin
-          # No PRAGMA has been read yet, so a journal found here is rolled
-          # back with the strongest sync: a C connection that sets
-          # fullfsync before its first read rolls back the same way.
-          roll_back_hot_journal(file_system, path, file, SyncMode::Full)
           wal_path = WriteAheadLog.path_for(path)
           delete_stale_log(file_system, path, file)
           opened = new(file, nil, log_pending: file_system.exists?(wal_path))
@@ -283,6 +279,19 @@ module Grant::SQLiteEngine
         file.close
         raise error
       end
+    end
+
+    # A refused recovery must release SHARED so another opener can finish.
+    # Leave the pager unread in either contention case. The first statement
+    # retries under its busy handler, once busy_timeout can be set.
+    private def self.lock_for_open(file_system : FileSystem, path : String, file : DatabaseFile) : Bool
+      return false unless file.lock(LockLevel::Shared)
+      # Before the first PRAGMA use the strongest sync, as with fullfsync.
+      roll_back_hot_journal(file_system, path, file, SyncMode::Full)
+      true
+    rescue Busy
+      file.unlock(LockLevel::None)
+      false
     end
 
     # pagerOpenWalIfPresent: a `-wal` beside a database with no page is stale.
@@ -908,6 +917,10 @@ module Grant::SQLiteEngine
       held = file.lock_level
       raise Busy.new("database is locked (a hot journal needs an exclusive lock)") unless file.lock(LockLevel::Exclusive)
       begin
+        # Windows releases SHARED during the upgrade. Another opener
+        # may have finished recovery in that gap. Opening would recreate
+        # its journal, so check again under EXCLUSIVE as SQLite does.
+        return false unless file_system.exists?(journal_path)
         journal = file_system.open(journal_path)
         begin
           RollbackJournal.play_back(journal, file, sync_mode)
