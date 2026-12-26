@@ -103,7 +103,7 @@ module SqliteRebuildTriggers
     end
 
     def context_for(migration : Grant::Schema::Migration) : Grant::Schema::MigrationContext
-      entry = Grant::Schema::MigrationEntry.new(20261226000001_i64, "RebuildsTable", -> { migration })
+      entry = Grant::Schema::MigrationEntry.new(20261226000001_i64, "RebuildsTable", -> : Grant::Schema::Migration { migration })
       Grant::Schema::MigrationContext.new(@adapter, [entry], verbose: false)
     end
   end
