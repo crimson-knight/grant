@@ -241,7 +241,7 @@ module Grant::Sharding
     # between shards, and a page of the first row alone cannot repeat one.
     private def guard_distinct_page!(page : Grant::Query::MergedPage) : Nil
       return unless @query.distinct? && paged_across_shards?
-      return if page.prefix == 1 && !@query.offset
+      return if page.prefix == 1 && (@query.offset || 0_i64) == 0_i64
 
       projected = (@query.select_columns || Model.fields).map { |name| own_column(name) }
       return if projected.includes?("*")

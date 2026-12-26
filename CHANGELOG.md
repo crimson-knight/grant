@@ -16,8 +16,9 @@
     left out. A wrong or `nil` `adapter:` raised `TypeCastError` before when another entry had a right one,
     and did not compile when none had; both raise the new error now.
 - #633: **A PostgreSQL decimal column could lose digits when it was read.** With 5, 6 or 7 decimal places (or any
-  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`
-  and `Grant::Decimal128` columns. The stored value was right, and is now read in full.
+  number above 4 that is not a multiple of 4), `0.1234` in a `NUMERIC(20,6)` column read as `0.12`, in `BigDecimal`,
+  `Grant::Decimal128` and `Grant::Money` columns and in raw query results (`exec_query`, `select_value`). The stored
+  value was right, and is now read in full.
   - **What to check in your app:** a number that was read this way and then saved, here or in another column,
     may be stored shortened.
 - #238: `limit` and `offset` take a whole number, or text of decimal digits,
@@ -39,9 +40,10 @@
     expression raises `Grant::Sharding::ScatterAggregateError` for records,
     `pluck` and `last`. So does a `distinct` query for records that is ordered by
     a column it does not select, or that has a `limit` or `offset` and does not
-    select the shard key. Order by columns, and select those columns and the
-    shard key. Without a `limit` or `offset`, a `distinct` query still returns a
-    row that two shards hold twice.
+    select the shard key. `find_each`, `find_in_batches` and `sole` set a limit
+    themselves, so they refuse such a `distinct` query too. Order by columns, and
+    select those columns and the shard key. Without a `limit` or `offset`, a
+    `distinct` query still returns a row that two shards hold twice.
 - #257: A `merge` that a sharded relation refuses leaves that relation as it was.
 - #337, #338: Counter updates take the smallest `Int32` and `Int64` change
   without overflowing, and a typed sum over a list cut into several statements
