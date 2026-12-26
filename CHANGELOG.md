@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- #617: Grant's own SQLite engine now syncs the folder of a `-wal` file at the first sync of that file,
+  as C SQLite does. Before, a power cut could leave a new `-wal` file without its name, and with it
+  lose every COMMIT stored there since it was created, also with `synchronous = FULL`. A folder that
+  cannot be opened or synced is passed over. `synchronous = OFF` syncs neither. On Windows nothing changes.
 - #606: **A SELECT left open across ROLLBACK could return changes that were undone.**
   Grant's SQLite engine now scans a table or index backward when it supplies the requested
   order. After rollback the scan continues from its last key in the restored data.

@@ -1096,7 +1096,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/file_system.cr": {
-      "library/public-method-has-spec": 15
+      "library/public-method-has-spec": 14
     },
     "src/grant/sqlite_engine/freelist.cr": {
       "library/public-method-has-spec": 1
