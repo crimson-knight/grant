@@ -33,7 +33,8 @@ end
 # The adapter of the database under test. It counts the statements that switch
 # the checks on again, and can be told to send one the server rejects.
 {% begin %}
-  private class ForeignKeyProbe < Grant::Adapter::{{ {"pg" => "Pg", "mysql" => "Mysql"}[env("CURRENT_ADAPTER") || "sqlite"] || "Sqlite" }}
+  {% parent = {"pg" => "Grant::Adapter::Pg", "mysql" => "Grant::Adapter::Mysql"}[env("CURRENT_ADAPTER") || "sqlite"] || "Grant::Adapter::Sqlite" %}
+  private class ForeignKeyProbe < {{ parent.id }}
     getter restores : Int32 = 0
     property? restore_fails : Bool = false
 
