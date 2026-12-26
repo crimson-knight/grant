@@ -477,14 +477,7 @@ module Grant::SQLiteEngine
         return false if level.exclusive? && @lock_level.reserved? && !hold_pending_lock
         return false if @shared_locks.refuses?(self, level)
         held = @shared_locks.process_level
-        if level > held
-          unless process_lock(level, held)
-            # A refused EXCLUSIVE from SHARED keeps no RESERVED or PENDING
-            # byte (C's pager unlocks after a busy hot-journal or close).
-            process_unlock(held) if held == LockLevel::Shared && level.exclusive?
-            return false
-          end
-        end
+        return false if level > held && !process_lock(level, held)
         @lock_level = level
         @shared_locks.set(self, level)
         true
@@ -516,6 +509,11 @@ module Grant::SQLiteEngine
 
     # Moves the process's POSIX locks from *held* up to *level*.
     private def process_lock(level : LockLevel, held : LockLevel) : Bool
+      # unixLock upgrades SHARED in one operation. RESERVED would tell
+      # another opener that a live writer owns the hot journal (#581).
+      if held.shared? && level.exclusive?
+        return set_lock(LibFileLock::F_WRLCK, SHARED_FIRST, SHARED_SIZE)
+      end
       if held < LockLevel::Shared
         return false unless set_lock(LibFileLock::F_RDLCK, PENDING_BYTE, 1)
         acquired = set_lock(LibFileLock::F_RDLCK, SHARED_FIRST, SHARED_SIZE)
