@@ -964,7 +964,7 @@
       "library/public-method-has-spec": 8
     },
     "src/grant/schema/table_rebuild.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/schema/verify.cr": {
       "library/public-method-has-spec": 2
@@ -1077,7 +1077,7 @@
       "library/public-method-has-spec": 10
     },
     "src/grant/sqlite_engine/create_statement.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 5,
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/database.cr": {
@@ -1253,7 +1253,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/pragma_plan.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/statements/row_program.cr": {
       "library/public-method-has-spec": 3,
