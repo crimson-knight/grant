@@ -352,6 +352,9 @@ if CURRENT_ADAPTER == "sqlite"
           "v1"     => ["CREATE VIEW v1 AS SELECT gone FROM p"],
           "quoted" => [%(CREATE VIEW quoted AS SELECT "gone" FROM p)],
           "onto"   => ["CREATE VIEW all_of_p AS SELECT * FROM p", "CREATE TRIGGER onto INSTEAD OF DELETE ON all_of_p BEGIN INSERT INTO log VALUES (old.gone); END"],
+          # The first column of made is one that no INSERT may write.
+          "on_made" => ["CREATE TABLE made(twice INTEGER AS (id * 2), id INTEGER)",
+                        "CREATE TRIGGER on_made AFTER INSERT ON [made] BEGIN INSERT INTO log SELECT gone FROM p; END"],
           # tr is fine; it fires inner.
           "inner" => ["CREATE TRIGGER inner AFTER INSERT ON q BEGIN INSERT INTO log SELECT gone FROM p; END",
                       "CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO q(w) VALUES (new.v); END"],
@@ -424,6 +427,16 @@ if CURRENT_ADAPTER == "sqlite"
           change.call
           database.texts("SELECT v FROM p ORDER BY id").should eq %w[filled two]
           database.log.should eq ["filled"]
+        end
+      end
+
+      it "leaves foreign keys off while change_table fills empty values, when they were off" do
+        SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.v); END") do |database|
+          database.run "PRAGMA foreign_keys = OFF"
+          # No row of other has this id.
+          database.statements.change_column_null("p", "other_id", false, default: 99)
+          database.number("SELECT count(*) FROM p WHERE other_id = 99").should eq 2
+          database.triggers.size.should eq 1
         end
       end
 
