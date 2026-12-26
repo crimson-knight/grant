@@ -112,7 +112,8 @@
   - **What can change for your app:** a query that starts while a COMMIT waits for readers now waits too, up to
     its `busy_timeout` (5 seconds by default), and then fails with `database is locked`. Code that sends
     `COMMIT` itself and gets `database is locked` must send COMMIT again or ROLLBACK; until then it keeps new
-    readers out. `Model.transaction` sends that ROLLBACK itself.
+    readers out. `Model.transaction` sends that ROLLBACK itself. A transaction that changes more pages than its
+    cache holds while others read keeps new readers out from then on, until it ends, even before its COMMIT.
 - #299, #301, #311, #327: Connection settings that cannot work are refused when
   they are set. `pool_size` below 1, a negative `initial_pool_size` and a
   negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no
