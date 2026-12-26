@@ -98,6 +98,43 @@ describe "a cursor held across a write" do
   end
 
   describe "#advance" do
+    it "walks every leaf and interior index entry backward after the first key disappears" do
+      session = HeldCursor.session
+      HeldCursor.write(session, "BEGIN")
+      HeldCursor.write(session, "UPDATE t SET b = b + 1")
+      query = HeldCursor.paused(session, "SELECT b FROM t ORDER BY b DESC")
+      query.row.should eq([999])
+      HeldCursor.write(session, "ROLLBACK")
+      query.row.should eq([999])
+      200_u8.times do |position|
+        query.step.should be_true
+        query.row.should eq([998_i64 - position.to_i64 * 2])
+      end
+      query.step.should be_false
+    end
+
+    it "resumes at the preceding rowid and crosses table pages after rollback" do
+      session = HeldCursor.session
+      HeldCursor.write(session, "BEGIN")
+      HeldCursor.write(session, "INSERT INTO t VALUES(201, 799)")
+      query = HeldCursor.paused(session, "SELECT id FROM t WHERE id <= 201 AND id >= 4 ORDER BY id DESC")
+      query.row.should eq([201])
+      HeldCursor.write(session, "ROLLBACK")
+      99_u8.times do |position|
+        query.step.should be_true
+        query.row.should eq([200_i64 - position.to_i64 * 2])
+      end
+      query.step.should be_false
+    end
+
+    it "reads one row within 32 KiB before the rest of a descending index scan" do
+      query = HeldCursor.session.prepare("SELECT b FROM t ORDER BY b DESC")
+      before = GC.stats.total_bytes
+      query.step.should be_true
+      (GC.stats.total_bytes - before).should be < 32_768_u64
+      query.row.should eq([998])
+    end
+
     it "visits every entry in order" do
       session = HeldCursor.session
       rows = HeldCursor.rows(session)
@@ -318,6 +355,16 @@ describe "a cursor held across a write" do
 
   # The table scan, rowid lookup, rowid range and index lookup sources.
   describe "#open" do
+    it "keeps an equality prefix, the requested end of a range and the complete tie order" do
+      session = HeldCursor.session
+      HeldCursor.write(session, "CREATE TABLE p(a, b)")
+      HeldCursor.write(session, "CREATE INDEX ab ON p(a, b)")
+      HeldCursor.write(session, "INSERT INTO p VALUES(0, 42), (1, 3), (1, 5), (1, 5), (1, 7), (2, 1)")
+      HeldCursor.all(session, "SELECT rowid FROM p WHERE a=1 AND b>3 AND b<=5 ORDER BY b DESC, rowid DESC").should eq([[4], [3]])
+      HeldCursor.all(session, "SELECT rowid FROM p WHERE a=1 ORDER BY b DESC, rowid ASC").should eq([[5], [3], [4], [2]])
+      HeldCursor.all(session, "SELECT id FROM t WHERE id IN (2, 4, 6) ORDER BY id DESC").should eq([[6], [4], [2]])
+    end
+
     it "starts each source on its first row" do
       session = HeldCursor.session
       HeldCursor.all(session, "SELECT id FROM t").size.should eq(200)
