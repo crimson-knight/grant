@@ -1,0 +1,238 @@
+require "../../support/m03_fixture"
+
+class DropPostsOutsideTransaction < Grant::Schema::Migration
+  migration_version 20261222000501
+  disable_ddl_transaction!
+
+  def up : Nil
+    drop_table :posts
+  end
+end
+
+class DropPostsInTransaction < Grant::Schema::Migration
+  migration_version 20261222000502
+
+  def up : Nil
+    drop_table :posts
+  end
+end
+
+class CreatePostsOutsideTransaction < Grant::Schema::Migration
+  migration_version 20261222000503
+  disable_ddl_transaction!
+
+  def change : Nil
+    create_table(:posts) { }
+  end
+end
+
+private def with_drop_database(& : Grant::Adapter::Base, DB::Connection, Grant::Schema::AdapterStatements ->) : Nil
+  M03Fixture.with_second_adapter do |adapter|
+    adapter.with_connection do |db|
+      db.exec "PRAGMA foreign_keys = ON"
+      yield adapter, db, Grant::Schema::AdapterStatements.new(adapter)
+    end
+  end
+end
+
+private def seed_posts(db : DB::Connection, action : String = "CASCADE") : Nil
+  db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT)"
+  db.exec "INSERT INTO posts VALUES (7, 'original')"
+  db.exec "CREATE TABLE comments(id INTEGER PRIMARY KEY, post_id INTEGER REFERENCES posts(id) ON DELETE #{action})"
+  db.exec "INSERT INTO comments VALUES (1, 7), (2, NULL)"
+end
+
+private def check_comments(db : DB::Connection) : Nil
+  db.query_all("SELECT id, post_id FROM comments ORDER BY id", as: {Int64, Int64?}).should eq [{1_i64, 7_i64}, {2_i64, nil}]
+  db.scalar("PRAGMA foreign_keys").should eq 1_i64
+end
+
+private def check_refusal(action : String) : Nil
+  with_drop_database do |adapter, db, _|
+    seed_posts(db, action)
+    check_comments(db)
+    context = Grant::Schema::MigrationContext.for(adapter, DropPostsOutsideTransaction, verbose: false)
+    list_of_drops = [] of String
+    handler = ->(event : Grant::Events::SQL) { list_of_drops << event.sql if event.sql.starts_with?("DROP TABLE"); nil }
+    Grant::Notifications.subscribed(Grant::Events::SQL, handler) do
+      error = expect_raises(Grant::ErrorBase) { context.migrate }
+      error.message.should eq %(Cannot drop "main"."posts" with SQLite foreign keys on. Referencing rows in "comments" (ON DELETE #{action}). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
+    end
+    list_of_drops.should be_empty
+    db.query_all("SELECT id, title FROM posts", as: {Int64, String}).should eq [{7_i64, "original"}]
+    check_comments(db)
+    M03Fixture.versions(adapter).should be_empty
+    db.scalar("PRAGMA integrity_check").should eq "ok"
+  end
+end
+
+describe Grant::Schema::SchemaStatements do
+  describe "#drop_table" do
+    it "drops an unreferenced table in a migration without a DDL transaction" do
+      M03Fixture.with_second_adapter do |adapter|
+        adapter.with_connection do |db|
+          db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+          Grant::Schema::MigrationContext.for(adapter, DropPostsOutsideTransaction, verbose: false).migrate.should eq [20261222000501_i64]
+          db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+        end
+      end
+    end
+
+    if CURRENT_ADAPTER == "sqlite"
+      context "at the boundary with zero live external references" do
+        it "drops the parent of an empty child and skips a missing table only with if_exists" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            db.exec "DELETE FROM comments"
+            statements.drop_table(:posts)
+            statements.drop_table(:posts, if_exists: true)
+            expect_raises(Grant::StatementInvalid, /no such table/) { statements.drop_table(:posts) }
+            db.scalar("SELECT count(*) FROM comments").should eq 0_i64
+          end
+        end
+
+        it "leaves null and unmatched references alone" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            db.exec "PRAGMA foreign_keys = OFF"
+            db.exec "UPDATE comments SET post_id = 8 WHERE id = 1"
+            db.exec "PRAGMA foreign_keys = ON"
+            statements.drop_table(:posts)
+            db.query_all("SELECT post_id FROM comments ORDER BY id", as: Int64?).should eq [8_i64, nil]
+            db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+          end
+        end
+
+        it "drops a self-referencing table" do
+          with_drop_database do |_, db, statements|
+            db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES posts ON DELETE CASCADE)"
+            db.exec "INSERT INTO posts VALUES (7, 7)"
+            statements.drop_table(:posts)
+            db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+          end
+        end
+      end
+
+      context "just past the boundary with one live external reference" do
+        it "refuses CASCADE before sending the drop" do
+          check_refusal("CASCADE")
+        end
+
+        it "refuses SET NULL before sending the drop" do
+          check_refusal("SET NULL")
+        end
+
+        it "names every live action and ignores the PostgreSQL cascade flag" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            db.exec "CREATE TABLE likes(id INTEGER REFERENCES posts ON DELETE SET NULL, other INTEGER REFERENCES posts ON DELETE SET DEFAULT)"
+            db.exec "INSERT INTO likes VALUES (7, 7)"
+            db.exec "CREATE TABLE drafts(id INTEGER REFERENCES posts)"
+            db.exec "INSERT INTO drafts VALUES (NULL)"
+            error = expect_raises(Grant::ErrorBase) { statements.drop_table("POSTS", cascade: true) }
+            error.message.should eq %(Cannot drop "main"."posts" with SQLite foreign keys on. Referencing rows in "comments" (ON DELETE CASCADE), "likes" (ON DELETE SET DEFAULT), "likes" (ON DELETE SET NULL). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
+            db.query_one("SELECT * FROM likes", as: {Int64, Int64}).should eq({7_i64, 7_i64})
+            check_comments(db)
+          end
+        end
+
+        it "checks a reversed create_table and retains its applied version" do
+          with_drop_database do |adapter, db, _|
+            context = Grant::Schema::MigrationContext.for(adapter, CreatePostsOutsideTransaction, verbose: false)
+            context.migrate.should eq [20261222000503_i64]
+            db.exec "INSERT INTO posts(id) VALUES (7)"
+            db.exec "CREATE TABLE comments(id INTEGER REFERENCES posts ON DELETE CASCADE)"
+            db.exec "INSERT INTO comments VALUES (7)"
+            expect_raises(Grant::ErrorBase, /ON DELETE CASCADE/) { context.rollback }
+            M03Fixture.versions(adapter).should eq [20261222000503_i64]
+            db.scalar("SELECT id FROM comments").should eq 7_i64
+            db.scalar("SELECT id FROM posts").should eq 7_i64
+          end
+        end
+
+        it "checks the correct attached file despite shadowing and quoted mixed-case names" do
+          with_drop_database do |_, db, statements|
+            db.exec %(ATTACH DATABASE ':memory:' AS "Other DB")
+            db.exec %(CREATE TABLE "P""osts"(wrong INTEGER PRIMARY KEY))
+            db.exec %(CREATE TABLE "child.one"(wrong INTEGER))
+            db.exec %(CREATE TABLE "Other DB"."P""osts"("A" INTEGER PRIMARY KEY))
+            db.exec %(CREATE TABLE "Other DB"."child.one"("post""id" INTEGER REFERENCES "p""OSTS" ON DELETE CASCADE))
+            db.exec %(INSERT INTO "Other DB"."P""osts" VALUES (7))
+            db.exec %(INSERT INTO "Other DB"."child.one" VALUES (7))
+            error = expect_raises(Grant::ErrorBase) { statements.drop_table(%(OTHER db.p"OSTS)) }
+            error.message.to_s.should contain %("Other DB"."P""osts")
+            error.message.to_s.should contain %("child.one" (ON DELETE CASCADE))
+            statements.drop_table(%(p"osts))
+            expect_raises(Grant::ErrorBase, /CASCADE/) { statements.drop_table(%(p"osts)) }
+            db.scalar(%(SELECT * FROM "Other DB"."child.one")).should eq 7_i64
+          end
+        end
+
+        it "resolves temp before main and rolls back earlier names in a refused drop" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            db.exec "CREATE TEMP TABLE posts(id INTEGER)"
+            statements.drop_table(:posts)
+            db.exec "CREATE TABLE spare(id INTEGER)"
+            expect_raises(Grant::ErrorBase, /CASCADE/) { statements.drop_table(:spare, :posts) }
+            db.scalar("SELECT count(*) FROM spare").should eq 0_i64
+            check_comments(db)
+            statements.drop_table(:comments, :posts)
+            db.exec "CREATE TABLE posts(id INTEGER)"
+          end
+        end
+
+        it "matches implicit composite keys in primary key order with the parent's collation" do
+          with_drop_database do |_, db, statements|
+            db.exec "CREATE TABLE posts(a TEXT COLLATE NOCASE, b INTEGER, PRIMARY KEY(b, a))"
+            db.exec "INSERT INTO posts VALUES ('Key', 7)"
+            db.exec "CREATE TABLE comments(x TEXT, y TEXT, FOREIGN KEY(x,y) REFERENCES posts ON DELETE RESTRICT)"
+            db.exec "INSERT INTO comments VALUES ('07', NULL), ('07', 'KEY')"
+            expect_raises(Grant::ErrorBase, /ON DELETE RESTRICT/) { statements.drop_table(:posts) }
+            db.exec "DELETE FROM comments WHERE y IS NOT NULL"
+            statements.drop_table(:posts)
+            db.query_one("SELECT * FROM comments", as: {String, String?}).should eq({"07", nil})
+          end
+        end
+
+        it "guards the generated drops in force and drop_join_table" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            expect_raises(Grant::ErrorBase, /CASCADE/) { statements.create_table(:posts, force: true) { } }
+            expect_raises(Grant::ErrorBase, /CASCADE/) { statements.drop_join_table(:a, :b, table_name: :posts) }
+            check_comments(db)
+          end
+        end
+      end
+
+      it "keeps ordinary transactional migrations and foreign key restoration intact" do
+        with_drop_database do |adapter, db, _|
+          seed_posts(db)
+          Grant::Schema::MigrationContext.for(adapter, DropPostsInTransaction, verbose: false).migrate.should eq [20261222000502_i64]
+          check_comments(db)
+          db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+        end
+      end
+
+      it "keeps rows and restores enforcement around Grant's own table rebuild" do
+        with_drop_database do |_, db, statements|
+          seed_posts(db)
+          statements.remove_column(:posts, :title)
+          db.query_one("SELECT * FROM posts", as: Int64).should eq 7_i64
+          check_comments(db)
+        end
+      end
+
+      it "leaves the SQL in a NoTransaction file to its author" do
+        with_drop_database do |adapter, db, _|
+          seed_posts(db)
+          M03Fixture.tmpdir do |dir|
+            File.write(File.join(dir, "20261222000504_drop_posts.sql"), "-- +micrate Up\n-- +micrate NoTransaction\nDROP TABLE posts;\n")
+            Grant::Schema::MigrationContext.new(adapter, paths: [dir], verbose: false).migrate.should eq [20261222000504_i64]
+          end
+          db.query_all("SELECT id FROM comments", as: Int64).should eq [2_i64]
+        end
+      end
+    end
+  end
+end
