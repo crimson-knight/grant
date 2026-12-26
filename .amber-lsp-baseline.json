@@ -894,14 +894,14 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/schema/alter_table.cr": {
-      "library/public-method-has-spec": 75,
+      "library/public-method-has-spec": 74,
       "library/public-return-type": 12
     },
     "src/grant/schema/column_info.cr": {
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/command_recorder.cr": {
-      "library/public-method-has-spec": 100,
+      "library/public-method-has-spec": 99,
       "library/public-return-type": 66
     },
     "src/grant/schema/constraint_catalog.cr": {
