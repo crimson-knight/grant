@@ -1,0 +1,611 @@
+{% skip_file if flag?(:win32) %}
+
+require "spec"
+require "file_utils"
+require "../../../src/grant/sqlite_engine"
+require "../../../src/grant/drivers/sqlite3/sqlite3/type"
+require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
+require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
+require "../../../src/grant/drivers/sqlite3/grant_engine"
+require "../../support/sqlite_engine/sqlite3_shell"
+require "../../support/sqlite_engine/counting_file_system"
+require "../../support/sqlite_engine/file_check"
+
+# What a connection does when another file, or none, stands at its
+# database's path: C SQLite's databaseIsUnmoved (pager.c). Every scenario
+# runs twice, with a `sqlite3` process holding the connection and with
+# Grant's engine holding it, and expects one answer of both.
+#
+# macOS and Linux only. Windows asks nothing (see `DatabaseFile#moved_from?`).
+private module ReplacedFile
+  alias Engine = Grant::SQLite3::Engine
+
+  # The connection whose file is moved.
+  abstract class Holder
+    # The rows of *sql* as `sqlite3` prints them, or "refused: <message>".
+    abstract def run(sql : String) : Array(String)
+    abstract def close : Nil
+  end
+
+  class CHolder < Holder
+    @shell : SQLiteEngineShell
+
+    def initialize(path : String)
+      @shell = SQLiteEngineShell.new(path)
+    end
+
+    def run(sql : String) : Array(String)
+      @shell.run("#{sql};").map do |line|
+        next line unless line.starts_with?("error:")
+        "refused: #{line.sub(/^error: .*?(near line \d+|stepping): /, "").sub(/ \(\d+\)$/, "")}"
+      end
+    end
+
+    def close : Nil
+      @shell.close
+    end
+  end
+
+  class GrantHolder < Holder
+    getter connection : Engine::Database
+
+    def initialize(path : String)
+      code, @connection = Engine::GrantEngine.new.open(path)
+      raise "open failed: #{@connection.error_message}" unless code == Engine::OK_CODE
+    end
+
+    def run(sql : String) : Array(String)
+      code, statement = @connection.prepare(sql)
+      return ["refused: #{@connection.error_message}"] unless code == Engine::OK_CODE
+      list_of_rows = [] of String
+      while (code = statement.step) == Engine::ROW_CODE
+        list_of_rows << (0...statement.column_count).join('|') { |index| statement.column_text(index) }
+      end
+      statement.finalize_statement
+      list_of_rows << "refused: #{@connection.error_message}" unless code == Engine::DONE_CODE
+      list_of_rows
+    end
+
+    def close : Nil
+      @connection.close
+    end
+  end
+
+  LIST_OF_HOLDERS = {"C SQLite", "Grant's engine"}
+  REFUSED         = ["refused: attempt to write a readonly database"]
+
+  def self.hold(holder : String, path : String) : Holder
+    holder == "C SQLite" ? CHolder.new(path) : GrantHolder.new(path)
+  end
+
+  def self.in_a_folder(& : String ->) : Nil
+    folder = File.tempname("grant_replaced_file")
+    Dir.mkdir(folder)
+    yield File.realpath(folder)
+  ensure
+    FileUtils.rm_rf(folder) if folder
+  end
+
+  # A database in *journal_mode* holding *row* in table t, closed by the
+  # program that made it.
+  def self.create(path : String, journal_mode : String, row : String) : Nil
+    shell = SQLiteEngineShell.new(path)
+    shell.run("PRAGMA journal_mode = #{journal_mode}; CREATE TABLE t(a); CREATE INDEX t_a ON t(a); INSERT INTO t VALUES ('#{row}');")
+    shell.close
+  end
+
+  # A second program that saves *row* and leaves it in the log, as one that
+  # is stopped before it checkpoints does.
+  def self.save_in_the_log(path : String, row : String) : Nil
+    shell = SQLiteEngineShell.new(path)
+    shell.run(".dbconfig no_ckpt_on_close on")
+    shell.run("INSERT INTO t VALUES ('#{row}');")
+    shell.close
+  end
+
+  # C SQLite reads the whole database at *path*, which holds *list_of_rows*.
+  def self.expect_rows(path : String, list_of_rows : Array(String)) : Nil
+    SQLiteFileCheck.expect_sound(path, list_of_rows)
+  end
+
+  # The log and the wal-index beside *path*, by the files they are now.
+  def self.log_files(path : String) : Array(File::Info?)
+    ["#{path}-wal", "#{path}-shm"].map { |name| File.info?(name) }
+  end
+
+  def self.expect_same_log_files(path : String, list_of_before : Array(File::Info?)) : Nil
+    log_files(path).zip(list_of_before) do |after, before|
+      after.should_not be_nil
+      before.should_not be_nil
+      after.not_nil!.same_file?(before.not_nil!).should be_true
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Pager do
+  describe "#close" do
+    it "removes the log of a database that stayed at its path" do
+      ReplacedFile.in_a_folder do |folder|
+        path = File.join(folder, "app.db")
+        ReplacedFile.create(path, "WAL", "old")
+        holder = ReplacedFile::GrantHolder.new(path)
+        holder.run("INSERT INTO t VALUES ('kept')")
+        holder.close
+        ReplacedFile.log_files(path).should eq([nil, nil])
+        ReplacedFile.expect_rows(path, ["kept", "old"])
+      end
+    end
+
+    ReplacedFile::LIST_OF_HOLDERS.each do |name|
+      context "with #{name} holding a WAL database that is replaced" do
+        it "keeps every row and both log files when the new file joins the old log" do
+          ReplacedFile.in_a_folder do |folder|
+            path, incoming = File.join(folder, "app.db"), File.join(folder, "incoming.db")
+            ReplacedFile.create(path, "WAL", "old")
+            ReplacedFile.create(incoming, "WAL", "new 1")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT a FROM t").should eq(["old"])
+            File.rename(incoming, path)
+            ReplacedFile.save_in_the_log(path, "new 2")
+            list_of_log_files = ReplacedFile.log_files(path)
+            holder.close
+            ReplacedFile.expect_same_log_files(path, list_of_log_files)
+            ReplacedFile.expect_rows(path, ["new 1", "new 2"])
+          end
+        end
+
+        it "keeps the log files the new database made for itself" do
+          ReplacedFile.in_a_folder do |folder|
+            path, incoming = File.join(folder, "app.db"), File.join(folder, "incoming.db")
+            ReplacedFile.create(path, "WAL", "old")
+            ReplacedFile.create(incoming, "WAL", "new 1")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("INSERT INTO t VALUES ('old 2')")
+            {path, "#{path}-wal", "#{path}-shm"}.each { |file| File.delete(file) }
+            File.rename(incoming, path)
+            ReplacedFile.save_in_the_log(path, "new 2")
+            list_of_log_files = ReplacedFile.log_files(path)
+            holder.close
+            ReplacedFile.expect_same_log_files(path, list_of_log_files)
+            ReplacedFile.expect_rows(path, ["new 1", "new 2"])
+          end
+        end
+      end
+
+      context "with #{name} holding a WAL database that is moved" do
+        it "keeps both log files when nothing is put at the path" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            ReplacedFile.create(path, "WAL", "old")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("INSERT INTO t VALUES ('kept')")
+            list_of_log_files = ReplacedFile.log_files(path)
+            File.delete(path)
+            holder.close
+            ReplacedFile.expect_same_log_files(path, list_of_log_files)
+            File.exists?(path).should be_false
+          end
+        end
+
+        it "checkpoints and removes the log when the file is back at close" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            ReplacedFile.create(path, "WAL", "old")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT a FROM t")
+            File.rename(path, "#{path}.away")
+            holder.run("INSERT INTO t VALUES ('kept')").should be_empty
+            File.rename("#{path}.away", path)
+            holder.close
+            ReplacedFile.log_files(path).should eq([nil, nil])
+            ReplacedFile.expect_rows(path, ["kept", "old"])
+          end
+        end
+
+        {"PASSIVE", "TRUNCATE"}.each do |mode|
+          it "writes, runs a #{mode} checkpoint into the moved file and keeps the log at close" do
+            ReplacedFile.in_a_folder do |folder|
+              path = File.join(folder, "app.db")
+              ReplacedFile.create(path, "WAL", "old")
+              holder = ReplacedFile.hold(name, path)
+              holder.run("SELECT a FROM t")
+              File.rename(path, "#{path}.away")
+              holder.run("INSERT INTO t VALUES ('kept')").should be_empty
+              holder.run("SELECT a FROM t ORDER BY a").should eq(["kept", "old"])
+              holder.run("PRAGMA wal_checkpoint(#{mode})").should eq([mode == "TRUNCATE" ? "0|0|0" : "0|2|2"])
+              holder.close
+              ReplacedFile.log_files(path).compact.size.should eq(2)
+              ReplacedFile.expect_rows("#{path}.away", ["kept", "old"])
+            end
+          end
+        end
+      end
+
+      context "with #{name}, a database opened through a link" do
+        it "keeps the new log when the file the link leads to is replaced" do
+          ReplacedFile.in_a_folder do |folder|
+            path, incoming, link = File.join(folder, "app.db"), File.join(folder, "incoming.db"), File.join(folder, "link.db")
+            ReplacedFile.create(path, "WAL", "old")
+            ReplacedFile.create(incoming, "WAL", "new 1")
+            File.symlink(path, link)
+            holder = ReplacedFile.hold(name, link)
+            holder.run("SELECT a FROM t").should eq(["old"])
+            File.rename(incoming, path)
+            ReplacedFile.save_in_the_log(path, "new 2")
+            list_of_log_files = ReplacedFile.log_files(path)
+            holder.close
+            ReplacedFile.expect_same_log_files(path, list_of_log_files)
+            ReplacedFile.expect_rows(path, ["new 1", "new 2"])
+          end
+        end
+
+        it "removes its own log when only the link is led elsewhere" do
+          ReplacedFile.in_a_folder do |folder|
+            path, other, link = File.join(folder, "app.db"), File.join(folder, "other.db"), File.join(folder, "link.db")
+            ReplacedFile.create(path, "WAL", "old")
+            ReplacedFile.create(other, "WAL", "other")
+            File.symlink(path, link)
+            holder = ReplacedFile.hold(name, link)
+            holder.run("INSERT INTO t VALUES ('kept')")
+            File.delete(link)
+            File.symlink(other, link)
+            holder.close
+            ReplacedFile.log_files(path).should eq([nil, nil])
+            ReplacedFile.expect_rows(path, ["kept", "old"])
+          end
+        end
+      end
+    end
+
+    context "at the boundary: a custom file system whose database path is emptied" do
+      it "checkpoints and removes the log, as before" do
+        file_system = SQLiteEngineCountingFileSystem.new
+        database = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(file_system, "app.db"))
+        database.journal_mode = Grant::SQLiteEngine::JournalMode::Wal
+        file_system.delete("app.db")
+        database.close
+        file_system.exists?("app.db-wal").should be_false
+      end
+    end
+
+    context "just past the boundary: an attached database is replaced and the main one is not" do
+      ReplacedFile::LIST_OF_HOLDERS.each do |name|
+        it "with #{name}, keeps the attached log and removes the main one" do
+          ReplacedFile.in_a_folder do |folder|
+            path, other, incoming = File.join(folder, "app.db"), File.join(folder, "other.db"), File.join(folder, "incoming.db")
+            ReplacedFile.create(path, "WAL", "old")
+            ReplacedFile.create(other, "WAL", "attached")
+            ReplacedFile.create(incoming, "WAL", "new 1")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("ATTACH '#{other}' AS aux")
+            holder.run("INSERT INTO main.t VALUES ('kept')")
+            holder.run("SELECT a FROM aux.t").should eq(["attached"])
+            File.rename(incoming, other)
+            ReplacedFile.save_in_the_log(other, "new 2")
+            list_of_log_files = ReplacedFile.log_files(other)
+            holder.close
+            ReplacedFile.expect_same_log_files(other, list_of_log_files)
+            ReplacedFile.expect_rows(other, ["new 1", "new 2"])
+            ReplacedFile.log_files(path).should eq([nil, nil])
+            File.exists?("#{path}-wal").should_not be_true
+          end
+        end
+      end
+    end
+  end
+
+  describe "#begin_write" do
+    ReplacedFile::LIST_OF_HOLDERS.each do |name|
+      context "with #{name}, a rollback-journal database that is moved" do
+        it "refuses each write, leaves the new file alone, and writes again once the file is back" do
+          ReplacedFile.in_a_folder do |folder|
+            path, incoming = File.join(folder, "app.db"), File.join(folder, "incoming.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            ReplacedFile.create(incoming, "DELETE", "new 1")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT a FROM t").should eq(["old"])
+            File.rename(path, "#{path}.away")
+            File.rename(incoming, path)
+            holder.run("INSERT INTO t VALUES ('refused')").should eq(ReplacedFile::REFUSED)
+            holder.run("UPDATE t SET a = 'none' WHERE a = 'absent'").should be_empty
+            holder.run("BEGIN").should be_empty
+            holder.run("INSERT INTO t VALUES ('refused')").should eq(ReplacedFile::REFUSED)
+            holder.run("CREATE TABLE u(a)").should eq(ReplacedFile::REFUSED)
+            holder.run("COMMIT").should be_empty
+            holder.run("PRAGMA journal_mode = WAL").should eq(ReplacedFile::REFUSED)
+            holder.run("SELECT a FROM t").should eq(["old"])
+            File.exists?("#{path}-journal").should be_false
+            ReplacedFile.expect_rows(path, ["new 1"])
+            File.rename(path, incoming)
+            File.rename("#{path}.away", path)
+            holder.run("INSERT INTO t VALUES ('kept')").should be_empty
+            holder.close
+            ReplacedFile.expect_rows(path, ["kept", "old"])
+          end
+        end
+
+        it "refuses a write after the path is deleted" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT a FROM t")
+            File.delete(path)
+            holder.run("INSERT INTO t VALUES ('refused')").should eq(ReplacedFile::REFUSED)
+            holder.close
+            Dir.children(folder).should be_empty
+          end
+        end
+
+        it "finishes a transaction whose journal it opened before the move" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("BEGIN")
+            holder.run("INSERT INTO t VALUES ('first')")
+            File.rename(path, "#{path}.away")
+            holder.run("INSERT INTO t VALUES ('second')").should be_empty
+            holder.run("COMMIT").should be_empty
+            holder.close
+            ReplacedFile.expect_rows("#{path}.away", ["first", "old", "second"])
+          end
+        end
+
+        it "refuses a write to a replaced attached database and writes the main one" do
+          ReplacedFile.in_a_folder do |folder|
+            path, other, incoming = File.join(folder, "app.db"), File.join(folder, "other.db"), File.join(folder, "incoming.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            ReplacedFile.create(other, "DELETE", "attached")
+            ReplacedFile.create(incoming, "DELETE", "new 1")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("ATTACH '#{other}' AS aux")
+            holder.run("SELECT a FROM aux.t").should eq(["attached"])
+            File.rename(incoming, other)
+            holder.run("INSERT INTO aux.t VALUES ('refused')").should eq(ReplacedFile::REFUSED)
+            holder.run("INSERT INTO main.t VALUES ('kept')").should be_empty
+            holder.close
+            ReplacedFile.expect_rows(path, ["kept", "old"])
+            ReplacedFile.expect_rows(other, ["new 1"])
+          end
+        end
+      end
+    end
+
+    it "reports SQLITE_READONLY_DBMOVED" do
+      ReplacedFile.in_a_folder do |folder|
+        path = File.join(folder, "app.db")
+        ReplacedFile.create(path, "DELETE", "old")
+        holder = ReplacedFile::GrantHolder.new(path)
+        holder.run("SELECT a FROM t")
+        File.delete(path)
+        holder.run("INSERT INTO t VALUES ('refused')").should eq(ReplacedFile::REFUSED)
+        holder.connection.error_code.should eq(8)
+        holder.connection.extended_error_code.should eq(1032)
+        holder.close
+      end
+    end
+
+    context "at the boundary: a moved database with no page" do
+      ReplacedFile::LIST_OF_HOLDERS.each do |name|
+        it "with #{name}, takes its first table into the old file when another stands at the path" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            File.write(path, "")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT 1").should eq(["1"])
+            File.rename(path, "#{path}.away")
+            ReplacedFile.create(path, "DELETE", "new")
+            holder.run("CREATE TABLE t(a)").should be_empty
+            holder.close
+            File.size("#{path}.away").should be > 0
+            ReplacedFile.expect_rows(path, ["new"])
+          end
+        end
+
+        it "with #{name}, refuses its first table when nothing stands at the path" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            File.write(path, "")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT 1").should eq(["1"])
+            File.rename(path, "#{path}.away")
+            holder.run("CREATE TABLE t(a)").first?.to_s.should start_with("refused: ")
+            holder.close
+            File.size("#{path}.away").should eq(0)
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: a moved database with a schema and no table" do
+      ReplacedFile::LIST_OF_HOLDERS.each do |name|
+        it "with #{name}, refuses its first table" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("DROP TABLE t")
+            File.rename(path, "#{path}.away")
+            holder.run("CREATE TABLE t(a)").should eq(ReplacedFile::REFUSED)
+            holder.run("SELECT count(*) FROM sqlite_schema").should_not eq(["1"])
+            holder.close
+          end
+        end
+      end
+    end
+  end
+
+  describe "#leave_wal_mode" do
+    it "leaves WAL mode for a database that stayed at its path" do
+      ReplacedFile.in_a_folder do |folder|
+        path = File.join(folder, "app.db")
+        ReplacedFile.create(path, "WAL", "old")
+        holder = ReplacedFile::GrantHolder.new(path)
+        holder.run("PRAGMA journal_mode = DELETE").should eq(["delete"])
+        holder.close
+      end
+    end
+
+    # C's sqlite3PagerCloseWal asks nothing: it removes the log at the path
+    # and only then refuses the header write. The engine refuses first.
+    ReplacedFile::LIST_OF_HOLDERS.each do |name|
+      it "refuses journal_mode=DELETE on a replaced file with #{name}" do
+        ReplacedFile.in_a_folder do |folder|
+          path, incoming = File.join(folder, "app.db"), File.join(folder, "incoming.db")
+          ReplacedFile.create(path, "WAL", "old")
+          ReplacedFile.create(incoming, "WAL", "new 1")
+          holder = ReplacedFile.hold(name, path)
+          holder.run("SELECT a FROM t")
+          File.rename(incoming, path)
+          ReplacedFile.save_in_the_log(path, "new 2")
+          list_of_log_files = ReplacedFile.log_files(path)
+          holder.run("PRAGMA journal_mode = DELETE").should eq(ReplacedFile::REFUSED)
+          if name == "C SQLite"
+            ReplacedFile.log_files(path).should eq([nil, nil])
+          else
+            ReplacedFile.expect_same_log_files(path, list_of_log_files)
+          end
+          holder.close
+        end
+      end
+    end
+
+    context "at the boundary: the file is moved away and back before the pragma" do
+      it "leaves WAL mode" do
+        ReplacedFile.in_a_folder do |folder|
+          path = File.join(folder, "app.db")
+          ReplacedFile.create(path, "WAL", "old")
+          holder = ReplacedFile::GrantHolder.new(path)
+          holder.run("SELECT a FROM t")
+          File.rename(path, "#{path}.away")
+          File.rename("#{path}.away", path)
+          holder.run("PRAGMA journal_mode = DELETE").should eq(["delete"])
+          holder.close
+        end
+      end
+    end
+
+    context "just past the boundary: the file is moved away" do
+      it "stays in WAL mode" do
+        ReplacedFile.in_a_folder do |folder|
+          path = File.join(folder, "app.db")
+          ReplacedFile.create(path, "WAL", "old")
+          holder = ReplacedFile::GrantHolder.new(path)
+          holder.run("SELECT a FROM t")
+          File.rename(path, "#{path}.away")
+          holder.run("PRAGMA journal_mode = DELETE").should eq(ReplacedFile::REFUSED)
+          holder.connection.extended_error_code.should eq(1032)
+          holder.run("PRAGMA journal_mode").should_not eq(["delete"])
+          holder.close
+        end
+      end
+    end
+  end
+
+  describe "#replace_contents_with" do
+    it "copies into a database that stayed at its path" do
+      ReplacedFile.in_a_folder do |folder|
+        path, source = File.join(folder, "app.db"), File.join(folder, "source.db")
+        ReplacedFile.create(path, "DELETE", "old")
+        ReplacedFile.create(source, "DELETE", "source")
+        file_system = Grant::SQLiteEngine::FileSystem.native
+        destination = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
+        origin = Grant::SQLiteEngine::Pager.open_read_write(file_system, source)
+        destination.replace_contents_with(origin)
+        destination.close
+        origin.close
+        ReplacedFile.expect_rows(path, ["source"])
+      end
+    end
+
+    context "at the boundary: the destination is moved away and back before the copy" do
+      it "copies into it" do
+        ReplacedFile.in_a_folder do |folder|
+          path, source = File.join(folder, "app.db"), File.join(folder, "source.db")
+          ReplacedFile.create(path, "DELETE", "old")
+          ReplacedFile.create(source, "DELETE", "source")
+          file_system = Grant::SQLiteEngine::FileSystem.native
+          destination = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
+          origin = Grant::SQLiteEngine::Pager.open_read_write(file_system, source)
+          File.rename(path, "#{path}.away")
+          File.rename("#{path}.away", path)
+          destination.replace_contents_with(origin)
+          destination.close
+          origin.close
+          ReplacedFile.expect_rows(path, ["source"])
+        end
+      end
+    end
+
+    context "just past the boundary: the destination is moved away" do
+      {4096, 8192}.each do |page_size|
+        it "refuses a backup of #{page_size}-byte pages into a moved rollback-journal database" do
+          ReplacedFile.in_a_folder do |folder|
+            path, source = File.join(folder, "app.db"), File.join(folder, "source.db")
+            ReplacedFile.create(path, "DELETE", "old")
+            shell = SQLiteEngineShell.new(source)
+            shell.run("PRAGMA page_size = #{page_size}; CREATE TABLE t(a); INSERT INTO t VALUES ('source');")
+            shell.close
+            holder = ReplacedFile::CHolder.new(path)
+            holder.run("SELECT a FROM t")
+            File.rename(path, "#{path}.away")
+            holder.run(".restore '#{source}'\nSELECT a FROM t").should contain("old")
+            holder.close
+            ReplacedFile.expect_rows("#{path}.away", ["old"])
+            File.rename("#{path}.away", path)
+
+            file_system = Grant::SQLiteEngine::FileSystem.native
+            destination = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
+            origin = Grant::SQLiteEngine::Pager.open_read_write(file_system, source)
+            File.rename(path, "#{path}.away")
+            expect_raises(Grant::SQLiteEngine::DatabaseMoved, "attempt to write a readonly database") { destination.replace_contents_with(origin) }
+            File.exists?("#{path}-journal").should be_false
+            destination.close
+            origin.close
+            ReplacedFile.expect_rows("#{path}.away", ["old"])
+          end
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::DatabaseFile do
+  describe "#moved_from?" do
+    it "is false for a file the engine holds in memory" do
+      file_system = Grant::SQLiteEngine::MemoryFileSystem.new
+      file = file_system.open("app.db")
+      file_system.delete("app.db")
+      file.moved_from?("app.db").should be_false
+    end
+
+    context "at the boundary: the same file under its path again" do
+      it "is false for a native file" do
+        ReplacedFile.in_a_folder do |folder|
+          path = File.join(folder, "app.db")
+          file = Grant::SQLiteEngine::FileSystem.native.open(path)
+          file.moved_from?(path).should be_false
+          File.rename(path, "#{path}.away")
+          File.rename("#{path}.away", path)
+          file.moved_from?(path).should be_false
+          file.close
+        end
+      end
+    end
+
+    context "just past the boundary: no file, and another file" do
+      it "is true for a native file" do
+        ReplacedFile.in_a_folder do |folder|
+          path = File.join(folder, "app.db")
+          file = Grant::SQLiteEngine::FileSystem.native.open(path)
+          File.rename(path, "#{path}.away")
+          file.moved_from?(path).should be_true
+          File.write(path, "")
+          file.moved_from?(path).should_not be_false
+          file.close
+        end
+      end
+    end
+  end
+end

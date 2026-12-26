@@ -541,8 +541,10 @@ module Grant::SQLiteEngine
 
     # Closes the files. In WAL mode the last connection to the database (the
     # one that gets its EXCLUSIVE lock) checkpoints the WAL and removes the
-    # `-wal` and `-shm` files, as sqlite3WalClose does. The locks and the
-    # files go whatever the rollback or that checkpoint raises
+    # `-wal` and `-shm` files, as sqlite3WalClose does. A moved database
+    # (`DatabaseFile#moved_from?`, C's databaseIsUnmoved) gets no checkpoint
+    # and keeps both files, as they may be a new database's by now. The locks
+    # and the files go whatever the rollback or that checkpoint raises
     # (sqlite3PagerClose).
     def close : Nil
       rollback if @in_write_transaction
@@ -562,7 +564,7 @@ module Grant::SQLiteEngine
       return unless file && log
       @wal_log = nil
       log.end_read
-      log.close(file, exclusive: lock_alone(file, log))
+      log.close(file, exclusive: !file.moved_from?(@path) && lock_alone(file, log))
     end
 
     # Takes EXCLUSIVE when no other connection has the database or its log
@@ -773,6 +775,9 @@ module Grant::SQLiteEngine
         raise Error.new("cannot change out of wal mode from within a transaction")
       end
       file = writer_file
+      # Ahead of the close, which removes the log by its path. C asks only at
+      # the header write after it (sqlite3PagerCloseWal).
+      raise DatabaseMoved.new if file.moved_from?(@path)
       was_reading = log.reading?
       log.end_read
       unless lock_alone(file, log)
@@ -1745,9 +1750,21 @@ module Grant::SQLiteEngine
 
     # pager_open_journal, at the transaction's first changed page.
     private def start_journal : Nil
-      journal = writer_file_system.create_journal(RollbackJournal.path_for(@path))
+      journal = create_journal_file
       page_size = @page_size > 0 ? @page_size : @new_page_size
       @journal_writer.start(journal, page_size, @original_page_count, @synchronous, sync_mode)
+    end
+
+    # A new, empty rollback journal. Raises `DatabaseMoved` for a moved
+    # database, whose journal would lie beside another file. As in C, one with
+    # no page at the transaction's start counts as unmoved, unless nothing
+    # stands at the path: C fails there too, as it reads the database's mode
+    # for the journal (findCreateFileMode).
+    private def create_journal_file : DatabaseFile
+      if writer_file.moved_from?(@path) && (@original_page_count > 0 || !writer_file_system.exists?(@path))
+        raise DatabaseMoved.new
+      end
+      writer_file_system.create_journal(RollbackJournal.path_for(@path))
     end
 
     # pager_end_transaction: closes and deletes the journal, which commits
