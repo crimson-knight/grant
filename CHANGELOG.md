@@ -64,8 +64,19 @@
     transaction is active` from a ROLLBACK after such an error, and can start the next transaction at once.
     With two files in WAL mode whose second one cannot be written, the first one's change stays stored
     (#515), so running the whole transaction again applies that change twice.
-  - Two cases remain: a crash or a storage error in the last step of a COMMIT over several files (#515), and
-    a rollback that fails as well (#580).
+  - One case remains: a crash or a storage error in the last step of a COMMIT over several files (#515).
+- #580: **When storage refused a rollback, the refused rows could still be stored.** On Grant's own SQLite
+  engine, a full or failing disk can refuse a COMMIT and then the rollback that undoes it. The transaction
+  then stayed open: a second COMMIT could store the refused rows, over two files only the second file's, and
+  other connections stayed locked out. Now the transaction is over, as with the C library: the refused rows
+  are gone, another COMMIT answers `cannot commit - no transaction is active`, and other connections can
+  read and write. The rollback journal stays beside the file, and the next access, here or in another
+  program, rolls it back.
+  - **What can change for your app:** a ROLLBACK that storage refuses answers with success now, and closing
+    a connection no longer raises for it. While a SELECT on the main file is open, reading and writing that
+    file give the storage error, such as `disk I/O error`, until the SELECT ends.
+  - A rollback that storage refuses in WAL mode still raises and leaves the transaction open; a second
+    ROLLBACK ends it.
 - #592: **On PostgreSQL a transaction could report success and store nothing.** When a statement failed inside
   a transaction and the app rescued its error, PostgreSQL had already given up the transaction, but the block
   (or `commit` on a manual transaction) returned normally and `after_commit` callbacks ran. It now rolls back,
