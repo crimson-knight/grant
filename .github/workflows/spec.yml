@@ -194,6 +194,7 @@ jobs:
             spec/grant/sqlite_engine/unit_spec.cr `
             spec/grant/sqlite_engine/structure_spec.cr `
             spec/grant/sqlite_engine/pending_lock_differential_spec.cr `
+            spec/grant/sqlite_engine/hot_journal_lock_spec.cr `
             spec/grant/sqlite_engine/write_spec.cr `
             spec/grant/sqlite_engine/wal_spec.cr `
             spec/grant/sqlite_engine/commit_steps_spec.cr `
