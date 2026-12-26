@@ -105,8 +105,9 @@ describe Grant::Schema::SqliteTriggerText do
       end
     end
 
-    context "just past the boundary: a name without quotes" do
-      it "stays as it is" do
+    context "just past the boundary: no text and no quotes" do
+      it "leaves the text alone" do
+        Grant::Schema::SqliteTriggerText.unquote("").should be_empty
         Grant::Schema::SqliteTriggerText.unquote("größe").should eq "größe"
       end
     end
