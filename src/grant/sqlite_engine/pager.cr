@@ -1761,10 +1761,14 @@ module Grant::SQLiteEngine
     end
 
     # A new, empty rollback journal. Raises `DatabaseMoved` for a moved
-    # database (`#database_moved?`, by the pages it had when the transaction
-    # began), whose journal would lie beside another file.
+    # database, whose journal would lie beside another file. As in
+    # `#database_moved?` one with no page at the transaction's start counts as
+    # unmoved, unless nothing stands at the path: C fails there too, as it
+    # reads the database's mode for the journal (findCreateFileMode).
     private def create_journal_file : DatabaseFile
-      raise DatabaseMoved.new if @original_page_count > 0 && writer_file.moved_from?(@path)
+      if writer_file.moved_from?(@path) && (@original_page_count > 0 || !writer_file_system.exists?(@path))
+        raise DatabaseMoved.new
+      end
       writer_file_system.create_journal(RollbackJournal.path_for(@path))
     end
 

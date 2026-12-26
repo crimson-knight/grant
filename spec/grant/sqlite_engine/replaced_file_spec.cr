@@ -372,16 +372,31 @@ describe Grant::SQLiteEngine::Pager do
       end
 
       context "at the boundary: a moved database with no page, with #{name}" do
-        it "takes its first table" do
+        it "takes its first table into the old file when another stands at the path" do
           ReplacedFile.in_a_folder do |folder|
             path = File.join(folder, "app.db")
             File.write(path, "")
             holder = ReplacedFile.hold(name, path)
-            holder.run("SELECT count(*) FROM sqlite_schema").should eq(["0"])
+            holder.run("SELECT 1").should eq(["1"])
             File.rename(path, "#{path}.away")
+            ReplacedFile.create(path, "DELETE", "new")
             holder.run("CREATE TABLE t(a)").should be_empty
             holder.close
             File.size("#{path}.away").should be > 0
+            ReplacedFile.rows(path).should eq(["new"])
+          end
+        end
+
+        it "refuses its first table when nothing stands at the path" do
+          ReplacedFile.in_a_folder do |folder|
+            path = File.join(folder, "app.db")
+            File.write(path, "")
+            holder = ReplacedFile.hold(name, path)
+            holder.run("SELECT 1").should eq(["1"])
+            File.rename(path, "#{path}.away")
+            holder.run("CREATE TABLE t(a)").first?.to_s.should start_with("refused: ")
+            holder.close
+            File.size("#{path}.away").should eq(0)
           end
         end
       end
