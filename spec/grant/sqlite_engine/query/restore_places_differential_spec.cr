@@ -173,6 +173,19 @@ private def attached_scripts : Hash(String, Array(String))
   scripts
 end
 
+# The 54 of the 96 attached scripts that differ from C until #489 (kept and new
+# statements) and #505 (DETACH and ATTACH) are repaired. The others run.
+private def needs_an_open_repair?(mode : String, backup_name : String, name : String) : Bool
+  selects = name.includes?("SELECT")
+  if mode == "WAL"
+    backup_name != "with pages of another size" || (selects && name.starts_with?("detached"))
+  elsif name.starts_with?("detached")
+    false
+  else
+    selects || (name.starts_with?("kept") && backup_name != "with the tables in the same order")
+  end
+end
+
 describe "a restore into an open database" do
   {"DELETE", "WAL"}.each do |mode|
     LIST_OF_BACKUPS.each do |backup_name, backup|
@@ -182,10 +195,14 @@ describe "a restore into an open database" do
         end
       end
 
-      # They need the repairs of #489 and #505, which are open.
       attached_scripts.each do |name, steps|
-        pending "does what C does with the file attached in another connection, #{name} (#{mode}, a backup #{backup_name})" do
-          RestoreScript.run(RestoreScript::GRANT, mode, backup, steps).should eq(RestoreScript.run(RestoreScript::C, mode, backup, steps))
+        description = "does what C does with the file attached in another connection, #{name} (#{mode}, a backup #{backup_name})"
+        if needs_an_open_repair?(mode, backup_name, name)
+          pending description
+        else
+          it description do
+            RestoreScript.run(RestoreScript::GRANT, mode, backup, steps).should eq(RestoreScript.run(RestoreScript::C, mode, backup, steps))
+          end
         end
       end
     end
