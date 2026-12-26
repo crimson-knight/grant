@@ -1,4 +1,5 @@
 require "./constraint_definition"
+require "./sqlite_trigger_text"
 
 module Grant::Schema
   # Rewrites a SQLite table, for the changes `ALTER TABLE` cannot make: adding
@@ -10,11 +11,20 @@ module Grant::Schema
   # as text, so everything Grant does not model (collations, generated
   # columns, conflict clauses) survives. Then the statements create the new
   # table, copy the rows, drop the old table, rename the new one and recreate
-  # the indexes.
+  # the indexes and the triggers, each from the text SQLite keeps for it.
   #
   # Cost: the rewrite copies every row under a write lock, and dropping
   # indexes that mention a removed column means they are not recreated.
-  # Triggers and views on the table are not recreated.
+  #
+  # The table's triggers come back in their old order, so they fire in the
+  # same order, and none of them fires for the copy or the drop. Triggers and
+  # views elsewhere that use the table stay as they are: the RENAME runs with
+  # `legacy_alter_table` on, because at that moment the table they name is gone.
+  #
+  # `AdapterStatements` also recreates the temporary triggers of its
+  # connection, and checks that every trigger and view still works before it
+  # commits. One that does not, for example because it names a removed column,
+  # raises `InvalidDefinition` with its name, and nothing is changed.
   #
   # ```
   # rebuild = Grant::Schema::TableRebuild.new("posts", create_sql, index_sqls)
@@ -22,6 +32,9 @@ module Grant::Schema
   # rebuild.statements # => ["PRAGMA foreign_keys = OFF", "BEGIN", ...]
   # ```
   class TableRebuild
+    # What comes before the name of the table in the name of the new one, until the RENAME.
+    SCRATCH_PREFIX = "__grant_rebuild_"
+
     # One comma-separated item of the `CREATE TABLE` body.
     class Item
       getter kind : Symbol
@@ -43,7 +56,8 @@ module Grant::Schema
     @suffix : ::String
     @original_columns : Array(::String)
 
-    def initialize(@table : ::String, create_sql : ::String, @index_sqls : Array(::String) = [] of ::String)
+    def initialize(@table : ::String, create_sql : ::String, @index_sqls : Array(::String) = [] of ::String,
+                   @trigger_sqls : Array(::String) = [] of ::String)
       open = create_sql.index('(') || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
       close = Scanner.matching_paren(create_sql, open) || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
       @suffix = create_sql[(close + 1)..].strip
@@ -146,7 +160,7 @@ module Grant::Schema
       schema = Naming.schema_of(@table)
       bare = @table.rpartition('.').last
       # The scratch table lives beside the original, in the same attached database.
-      scratch = Naming.in_schema_of(@table, "__grant_rebuild_#{bare}")
+      scratch = Naming.in_schema_of(@table, "#{SCRATCH_PREFIX}#{bare}")
       kept = column_names.map(&.downcase) & @original_columns
       quoted = kept.map { |column| dialect.quote(column_case(column)) }.join(", ")
       body = @items.map(&.text).join(",\n  ")
@@ -158,11 +172,16 @@ module Grant::Schema
         create,
         "INSERT INTO #{dialect.quote(scratch)} (#{quoted}) SELECT #{quoted} FROM #{dialect.quote(@table)}",
         "DROP TABLE #{dialect.quote(@table)}",
+        "PRAGMA legacy_alter_table = ON",
         "ALTER TABLE #{dialect.quote(scratch)} RENAME TO #{dialect.quote(bare)}",
+        "PRAGMA legacy_alter_table = OFF",
       ]
       @index_sqls.each do |sql|
         next if @removed_columns.any? { |column| Scanner.mentions?(sql, column) }
         result << (schema ? qualify_index(sql, schema) : sql)
+      end
+      @trigger_sqls.each do |sql|
+        result << (schema ? SqliteTriggerText.create_in(sql, schema) : sql)
       end
       result << "COMMIT"
       result << "PRAGMA foreign_keys = ON"

@@ -201,6 +201,13 @@ module Grant::Schema
       raise UnsupportedOperation.new("Rebuilding '#{table}' on SQLite needs its definition; use AdapterStatements or RecordingStatements#sqlite_tables")
     end
 
+    # The `CREATE TRIGGER` texts of *table*, in the order they were created. A
+    # runner without a database knows of none.
+    # collar: none, a list of texts has no bounds; sqlite_rebuild_triggers_spec.cr covers tables with and without triggers
+    def catalog_sqlite_triggers(table : ::String) : Array(::String)
+      [] of ::String
+    end
+
     # What the database already has, for guards such as `if_not_exists:` and for
     # names that depend on it. A runner without a database answers nil
     # (unknown), and the statements are then emitted unguarded.
@@ -975,7 +982,7 @@ module Grant::Schema
         if steps.any?(&.rebuild?)
           steps.each { |step| result.concat step.pre }
           create_sql, index_sqls = catalog_sqlite_table(table)
-          rebuild = TableRebuild.new(table, create_sql, index_sqls)
+          rebuild = TableRebuild.new(table, create_sql, index_sqls, catalog_sqlite_triggers(table))
           steps.each do |step|
             if edit = step.edit
               edit.call(rebuild)

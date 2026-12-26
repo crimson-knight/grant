@@ -132,6 +132,14 @@ describe "Grant::SQLiteEngine PRAGMAs of milestone G6" do
     PragmaDifferential.differences(setup, list_of_queries).should be_empty
   end
 
+  it "renames a table under a view of a missing table when legacy_alter_table is on, as C does" do
+    rebuild = ["BEGIN", "CREATE TABLE new_authors(id INTEGER PRIMARY KEY)", "DROP TABLE authors", "ALTER TABLE new_authors RENAME TO authors",
+               "SELECT * FROM ids", "SELECT name, sql FROM sqlite_master WHERE type IN ('view', 'trigger') ORDER BY name", "ROLLBACK"]
+    view = "CREATE VIEW ids AS SELECT id FROM authors; CREATE TRIGGER counts AFTER INSERT ON posts BEGIN UPDATE authors SET id = id; END;"
+    PragmaDifferential.differences(setup + view, ["PRAGMA legacy_alter_table=ON"] + rebuild).should be_empty
+    PragmaDifferential.differences(setup + view, ["PRAGMA legacy_alter_table=OFF"] + rebuild).should be_empty
+  end
+
   it "lists foreign key violations as C does" do
     list_of_queries = ["PRAGMA foreign_key_check", "PRAGMA foreign_key_check(posts)", "PRAGMA foreign_key_check(authors)",
                        "PRAGMA foreign_key_check(missing)", "SELECT * FROM pragma_foreign_key_check"]
