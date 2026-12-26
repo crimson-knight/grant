@@ -118,6 +118,18 @@
     file give the storage error, such as `disk I/O error`, until the SELECT ends.
   - A rollback that storage refuses in WAL mode still raises and leaves the transaction open; a second
     ROLLBACK ends it.
+- #550: On Grant's SQLite engine, restoring a backup into an open database
+  (`Connection#dump`) no longer leaves other connections with the old contents.
+  With a rollback journal, a connection that stayed open could keep its old
+  pages, and its next write put old rows back over the restored ones, with no
+  error and a clean `integrity_check`. In every journal mode, a statement
+  prepared before the restore could use another table or column. The restored
+  file now counts on from its own change counter and schema cookie, as in C. A
+  restore into a connection that has a SELECT open between two rows is now
+  refused with "destination database is in use", as in C; before, it went ahead. A connection that
+  has the restored file attached (`ATTACH`) is not covered: it can still answer
+  old rows or write into the wrong table (#489), and a statement can fail after
+  `DETACH` and `ATTACH` (#505).
 - #592: **On PostgreSQL a transaction could report success and store nothing.** When a statement failed inside
   a transaction and the app rescued its error, PostgreSQL had already given up the transaction, but the block
   (or `commit` on a manual transaction) returned normally and `after_commit` callbacks ran. It now rolls back,
