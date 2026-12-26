@@ -1758,10 +1758,10 @@ module Grant::SQLiteEngine
     # A new, empty rollback journal. Raises `DatabaseMoved` for a moved
     # database, whose journal would lie beside another file. As in C, one with
     # no page at the transaction's start counts as unmoved, unless nothing
-    # stands at the path: C fails there too, as it reads the database's mode
-    # for the journal (findCreateFileMode).
+    # stands at the path. C reads the file mode (findCreateFileMode), so a
+    # zero-byte replacement counts here even though FileSystem#exists? skips it.
     private def create_journal_file : DatabaseFile
-      if writer_file.moved_from?(@path) && (@original_page_count > 0 || !writer_file_system.exists?(@path))
+      if writer_file.moved_from?(@path) && (@original_page_count > 0 || !File.exists?(@path))
         raise DatabaseMoved.new
       end
       writer_file_system.create_journal(RollbackJournal.path_for(@path))

@@ -5,10 +5,11 @@
 - #583: **Grant's SQLite engine no longer removes the log of a database that took the place of its own**, on macOS and
   Linux. When another file stood at the database's path, `close` deleted the `-wal` and `-shm` files by that path, and
   rows another program had saved to the new file were lost. It now asks first, as C SQLite does, and leaves both files.
-  - **What can change for your app:** a connection whose database file was moved, deleted or replaced refuses a write in
-    rollback-journal mode, leaving WAL mode, and a backup into it with "attempt to write a readonly database"
-    (extended code 1032, `SQLiteEngine::DatabaseMoved` when the engine is used on its own). Close it and open the file
-    anew. Reads, and writes and checkpoints in WAL mode, go on as before.
+  - **What can change for your app:** a moved connection refuses to leave WAL mode or start a rollback journal,
+    including for a backup or restore. It reports "attempt to write a readonly database" (extended code 1032,
+    `SQLiteEngine::DatabaseMoved` in the engine). An empty database can still write its first table if a file
+    stands at the original path, even a zero-byte file. Reads, WAL writes and checkpoints continue as before.
+    Close the connection and reopen the path to use the replacement.
   - Windows is as before.
 
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
