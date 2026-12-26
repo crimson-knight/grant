@@ -118,9 +118,12 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new(%(generated column loop on "#{table.list_of_column_names[index]}"))
       end
       virtual_columns_in_progress << key
+      outer_plain_json = plain_json?
+      self.plain_json = true
       begin
         generated = compile_row_expression(entry, table, expression)
       ensure
+        self.plain_json = outer_plain_json
         virtual_columns_in_progress.delete(key)
       end
       VirtualColumnExpr.new(plain, generated, table.definition.list_of_columns[index], table.name, table.definition.strict?)

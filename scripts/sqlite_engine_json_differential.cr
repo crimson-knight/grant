@@ -7,7 +7,7 @@
 #     paths that exist and that do not, every JSON function that builds,
 #     edits or reads JSON, the jsonb_ forms and the aggregates, with calls
 #     nested in one another so that argument subtypes and C's parse cache
-#     are exercised. Writes summary.txt and differences.txt to REPORT_DIR
+#     are exercised. SEED also picks the table's indexes. Writes summary.txt and differences.txt to REPORT_DIR
 #     and exits 1 when any statement differs.
 #
 #   crystal-alpha run scripts/sqlite_engine_json_differential.cr -- query SQL
@@ -155,7 +155,8 @@ class JsonCallGenerator
   # An SQL value for a VALUE argument.
   def value_expression(depth : Int32) : String
     roll = @random.rand(100)
-    return pick(SQL_VALUES) if depth <= 0 || roll < 55
+    return pick(SQL_VALUES) if depth <= 0 || roll < 40
+    return carried_expression(depth - 1) if roll < 55
     inner_paths = [] of String
     if roll < 85
       call(depth - 1, inner_paths, json_only: false)
@@ -167,6 +168,38 @@ class JsonCallGenerator
       "iif(#{@random.rand(2)}, #{json_expression(depth - 1, inner_paths)}, #{pick(SQL_VALUES)})"
     else
       "(#{json_expression(depth - 1, inner_paths)} || '')"
+    end
+  end
+
+  # A value that reaches its reader through a subquery, a function that
+  # returns one of its arguments, or a cast: some keep the JSON subtype. Where
+  # that depends on C's plan the engine gives ordinary text (json_mark.cr), so
+  # `|| ''` makes C's value ordinary text as well.
+  # Two things stay out: C leaves the last row's value in place of NULL when
+  # an OFFSET passes the end of a DISTINCT, and Grant runs every SELECT of a
+  # UNION ALL where C stops at the first row, so it can report a later error.
+  def carried_expression(depth : Int32) : String
+    value = chance(1, 5) ? pick(SQL_VALUES) : json_expression(depth, [] of String)
+    column = pick(["json(j)", "j", "v", "json_quote(v)", "json_array(id, v)", "j -> '$'", "iif(id % 2, json(j), j)", "nullif(json(j), v)"])
+    aggregate = pick(["json_group_array(#{column})", "max(#{column})", "min(#{column})", "json_group_object(k, #{column})", "jsonb_group_array(#{column})"])
+    where = "id #{pick(["<", ">", "="])} #{@random.rand(14)}"
+    case @random.rand(16)
+    when 0, 1 then "(SELECT #{value})"
+    when 2    then "nullif(#{value}, #{value_expression(depth)})"
+    when 3    then "max(#{value}, #{value_expression(depth)})"
+    when 4    then "min(#{value}, #{value_expression(depth)})"
+    when 5    then "CAST(#{value} AS #{pick(["TEXT", "TEXT", "BLOB", "NUMERIC", "INTEGER"])})"
+    when 6    then "+#{value}"
+    when 7    then "(SELECT #{value} UNION #{chance(2, 3) ? "ALL " : ""}SELECT #{pick(SQL_VALUES)})"
+    when 8    then "((VALUES(#{value}), (#{value_expression(depth)})) || '')"
+    when 9    then "((SELECT x FROM (SELECT #{value} AS x)) || '')"
+    when 10   then "((SELECT #{column} FROM t WHERE #{where} ORDER BY #{pick(["id", "id DESC", "k, id", "1", "v DESC, id"])}) || '')"
+    when 11   then "(SELECT #{chance(1, 3) ? "DISTINCT #{column} FROM t WHERE #{where} LIMIT 1" : "#{column} FROM t WHERE #{where} LIMIT 1 OFFSET #{@random.rand(3)}"})"
+    when 12
+      grouped = "(SELECT #{aggregate} FROM t WHERE #{where} GROUP BY #{pick(["k", "id % 3", "id"])})"
+      aggregate.starts_with?("m") ? "(#{grouped} || '')" : grouped
+    when 13 then "likely(#{value}) COLLATE nocase"
+    else         "(SELECT #{aggregate} FROM t WHERE #{where})"
     end
   end
 
@@ -303,19 +336,41 @@ module JsonDifferential
     INSERT INTO t VALUES (12, 'z', 1.0, '[1,[2,[3,[4]]]]', -7.75, x'1331');
     SQL
 
+  # Indexes the fixture table may have: none may change a result. Each seed
+  # takes some of them. An index with an expression is not among them: beside
+  # one the engine gives text where C can give JSON (#538).
+  INDEXES = ["CREATE INDEX t_k ON t(k);", "CREATE INDEX t_v ON t(v DESC);", "CREATE INDEX t_kv ON t(k, v);", "CREATE UNIQUE INDEX t_ki ON t(k, id);",
+             "CREATE INDEX t_part ON t(v) WHERE k > 'a';"]
+
   class Pair
     getter oracle : SQLiteQueryOracle::Connection
+    # C on the same table without an index, then with each of the indexes
+    # alone. Where one gives another answer, such as the first row of a query
+    # without ORDER BY, C's plan decides.
+    getter list_of_other_plans : Array(SQLiteQueryOracle::Connection)
     getter session : Grant::SQLiteEngine::Query::Session
 
-    def initialize(directory : String)
+    def initialize(directory : String, list_of_indexes : Array(String) = [] of String)
       FileUtils.mkdir_p(directory)
       path = File.join(directory, "json-differential-#{Process.pid}.db")
       File.delete?(path)
       @oracle = SQLiteQueryOracle::Connection.new(path)
-      if message = @oracle.exec(FIXTURE)
+      if message = @oracle.exec(FIXTURE + list_of_indexes.join)
         raise "fixture setup failed: #{message}"
       end
+      @list_of_other_plans = [""].concat(list_of_indexes).map do |index|
+        other = SQLiteQueryOracle::Connection.new(":memory:")
+        if message = other.exec(FIXTURE + index)
+          raise "fixture setup failed: #{message}"
+        end
+        other
+      end
       @session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(path))
+    end
+
+    # Whether *actual*, the engine's answer, is C's by another plan.
+    def same_by_another_plan?(sql : String, actual : Outcome) : Bool
+      @list_of_other_plans.any? { |other| SQLiteQueryOracle.difference(other.query(sql), actual, ordered: true).nil? }
     end
 
     def compare(sql : String) : {Outcome, Outcome, String?}
@@ -335,23 +390,29 @@ module JsonDifferential
   end
 
   def self.random(seed : UInt64, count : Int32, report_directory : String) : Bool
-    pair = Pair.new(report_directory)
     generator = JsonCallGenerator.new(seed)
+    list_of_indexes = INDEXES.select { generator.chance(1, 2) }
+    pair = Pair.new(report_directory, list_of_indexes)
     list_of_differences = [] of String
     counts = Hash(String, Int32).new(0)
     errors = 0
+    plan_decides = 0
     count.times do
       sql = generator.statement
-      expected, _actual, difference = pair.compare(sql)
+      expected, actual, difference = pair.compare(sql)
       errors += 1 if expected.error
       sql.scan(/(jsonb?(?:_[a-z_]+)?)\(|->>?/) { |match| counts[match[1]? || match[0]] += 1 }
-      if difference
+      if difference && pair.same_by_another_plan?(sql, actual)
+        plan_decides += 1
+      elsif difference
         list_of_differences << "#{sql}\n    #{difference}"
       end
     end
     summary = String.build do |io|
       io << "JSON differential against libsqlite3 " << SQLiteSQLOracle.version.split(" ").first << "\n"
       io << "seed " << seed << ", statements " << count << ", statements where C reports an error " << errors << "\n"
+      io << "indexes " << list_of_indexes.join(" ") << "\n"
+      io << "same as C only by another plan " << plan_decides << "\n"
       io << "differences " << list_of_differences.size << "\n"
       io << "calls by function:\n"
       counts.to_a.sort_by { |(name, _)| name }.each { |(name, total)| io << "  " << name << " " << total << "\n" }

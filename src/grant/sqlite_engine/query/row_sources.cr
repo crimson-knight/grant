@@ -27,6 +27,11 @@ module Grant::SQLiteEngine::Query
   # A source that reads a table's b-trees through cursors, which a write by
   # another statement can move while the query waits between two rows.
   abstract class TableSource < RowSource
+    # :nodoc:
+    # The planner sets the direction before the first open. Only the
+    # driving cursor follows it. A lookup by exact rowid always seeks forward.
+    setter is_reverse_scan : Bool = false
+
     # The cursor on the table's rows and the one on an index (or on a
     # WITHOUT ROWID table), once made.
     protected abstract def rows_cursor : TableCursor?
@@ -94,7 +99,7 @@ module Grant::SQLiteEngine::Query
         if @table.without_rowid?
           @key_cursor = IndexCursor.new(@database, @table.root_page, @table.primary_key_order)
         else
-          @table_cursor = TableCursor.new(@database, @table.root_page)
+          @table_cursor = TableCursor.new(@database, @table.root_page, @is_reverse_scan)
         end
         frame.add_table_source(self)
       end
@@ -289,6 +294,7 @@ module Grant::SQLiteEngine::Query
         keys << key if key.is_a?(Int64)
       end
       @keys = keys.to_a.sort!
+      @keys.reverse! if @is_reverse_scan
       @position = 0
       open_cursor(frame)
     end
@@ -342,13 +348,17 @@ module Grant::SQLiteEngine::Query
     def open(frame : Frame) : Nil
       @table.check_readable
       unless @cursor
-        @cursor = TableCursor.new(@database, @table.root_page)
+        @cursor = TableCursor.new(@database, @table.root_page, @is_reverse_scan)
         frame.add_table_source(self)
       end
       @started = false
       @empty = false
+      set_lower_bound(frame)
+      set_upper_bound(frame)
+    end
+
+    private def set_lower_bound(frame : Frame) : Nil
       @start = Int64::MIN
-      @high = nil
       if low = @low
         value = ValueSemantics.apply_affinity(low.evaluate(frame), ExpressionAffinity::Numeric)
         case value
@@ -357,6 +367,10 @@ module Grant::SQLiteEngine::Query
         when Float64 then @start = value <= -9.2233720368547758e18 ? Int64::MIN : (value >= 9.2233720368547758e18 ? Int64::MAX : value.floor.to_i64)
         end
       end
+    end
+
+    private def set_upper_bound(frame : Frame) : Nil
+      @high = nil
       if high = @high_expression
         value = ValueSemantics.apply_affinity(high.evaluate(frame), ExpressionAffinity::Numeric)
         case value
@@ -385,11 +399,12 @@ module Grant::SQLiteEngine::Query
       return false if @empty
       cursor = @cursor
       return false unless cursor
-      moved = @started ? cursor.advance : cursor.seek(@start)
+      start = @is_reverse_scan ? (@high || Int64::MAX) : @start
+      moved = @started ? cursor.advance : cursor.seek(start)
       @started = true
       return false unless moved
       rowid = cursor.rowid
-      if (high = @high) && rowid > high
+      if rowid < @start || ((high = @high) && rowid > high)
         @empty = true
         return false
       end
@@ -430,6 +445,12 @@ module Grant::SQLiteEngine::Query
       @table.check_readable
       @started = false
       @empty = false
+      prepare_probe(frame)
+      prepare_range(frame)
+      open_cursors(frame)
+    end
+
+    private def prepare_probe(frame : Frame) : Nil
       # The probe, seek key and cursors are kept from one open to the next
       # (an inner join opens this source once per outer row).
       probe = @probe
@@ -447,10 +468,23 @@ module Grant::SQLiteEngine::Query
           probe << converted
         end
       end
+      set_integer_probe(probe)
+    end
+
+    private def set_integer_probe(probe : Array(Value)) : Nil
+      # One integer key on an ascending column, no range: entries holding an
+      # integer key and the rowid are read without building values.
+      first_key = probe.first?
+      @integer_probe = probe.size == 1 && first_key.is_a?(Int64) && @low.nil? && @high_bound.nil? &&
+                       !@order.descending[0]? ? first_key : nil
+    end
+
+    private def prepare_range(frame : Frame) : Nil
       @strict_low = false
       seek_key = @seek_key
-      ValueBuffer.refill(seek_key, probe)
-      if low = @low
+      ValueBuffer.refill(seek_key, @probe)
+      # A reverse scan seeks from the upper bound and stops at the lower.
+      if low = @is_reverse_scan ? @high_bound : @low
         raw = low[0].evaluate(frame)
         value = ValueSemantics.apply_record_affinity(raw, low[1])
         if value.nil?
@@ -462,7 +496,7 @@ module Grant::SQLiteEngine::Query
       end
       @has_high = false
       @strict_high = false
-      if high = @high_bound
+      if high = @is_reverse_scan ? @low : @high_bound
         raw = high[0].evaluate(frame)
         value = ValueSemantics.apply_record_affinity(raw, high[1])
         if value.nil?
@@ -473,8 +507,11 @@ module Grant::SQLiteEngine::Query
           @strict_high = high[2] && unchanged?(raw, value)
         end
       end
-      index_cursor = @index_cursor ||= IndexCursor.new(@database, @root_page, @order)
-      # Not after a write either: a subquery of a SET list or RETURNING opens
+    end
+
+    private def open_cursors(frame : Frame) : Nil
+      index_cursor = @index_cursor ||= IndexCursor.new(@database, @root_page, @order, @is_reverse_scan)
+      # Start over after a write. A subquery of a SET list or RETURNING opens
       # this source between the writes of two rows, which can put an entry
       # behind the cursor (#392).
       change_count = @database.pager.change_count
@@ -492,14 +529,9 @@ module Grant::SQLiteEngine::Query
       # the first entry past its key, so when this key is larger, every
       # entry before the cursor is below it and the cursor is where the
       # seek would start (OP_SeekGE on a cursor already in place).
-      @resume = @can_resume && !@empty && !probe.empty? && @low.nil? && @high_bound.nil? &&
-                index_cursor.positioned? && probe_after_last?(probe)
+      @resume = !@is_reverse_scan && @can_resume && !@empty && !@probe.empty? && @low.nil? && @high_bound.nil? &&
+                index_cursor.positioned? && probe_after_last?(@probe)
       @can_resume = false
-      # One integer key on an ascending column, no range: entries holding an
-      # integer key and the rowid are read without building values.
-      first_key = probe.first?
-      @integer_probe = probe.size == 1 && first_key.is_a?(Int64) && @low.nil? && @high_bound.nil? &&
-                       !@order.descending[0]? ? first_key : nil
     end
 
     protected def rows_cursor : TableCursor?
@@ -636,68 +668,80 @@ module Grant::SQLiteEngine::Query
       index_cursor = @index_cursor
       table_cursor = @table_cursor
       return false unless index_cursor && table_cursor
-      loop do
-        if @resume
-          # The current entry is the first that may hold the key; one
-          # below it means the key lies further on.
-          @resume = false
-          @started = true
-          if entry_below_probe?(index_cursor)
-            return false unless index_cursor.seek(@seek_key, @strict_low, current_below: true)
-          end
-        else
-          moved = @started ? index_cursor.advance : (@seek_key.empty? ? index_cursor.first : index_cursor.seek(@seek_key, @strict_low))
-          @started = true
-          return false unless moved
-        end
+      read_next_row(frame, index_cursor, table_cursor)
+    end
+
+    private def read_next_row(frame : Frame, index_cursor : IndexCursor, table_cursor : TableCursor) : Bool
+      while move_index(index_cursor)
         if (probe_key = @integer_probe) && (pair = index_cursor.integer_pair)
           key, rowid = pair
           return stop_past_key unless key == probe_key
           @equality_verified = @key_was_integer
-          if column = integer_covering_column
-            buffer = @buffer
-            @table.clear_row(buffer) unless buffer.size == @table.list_of_column_names.size
-            buffer.unsafe_put(column, key)
-            if alias_index = @table.rowid_alias
-              buffer.unsafe_put(alias_index, rowid)
-            end
-            frame.list_of_rows[@slot] = buffer
-            frame.list_of_rowids[@slot] = rowid
-            return true
-          end
-          next unless table_cursor.seek(rowid) && table_cursor.rowid == rowid
-          table_cursor.row(@table, @use, @buffer)
-          frame.list_of_rows[@slot] = @buffer
-          frame.list_of_rowids[@slot] = rowid
-          return true
+          return true if put_integer_row?(frame, key, rowid)
+        else
+          @equality_verified = false
+          entry = index_cursor.record(@entry)
+          return false unless in_range?(entry)
+          rowid = entry.last?
+          next unless rowid.is_a?(Int64)
+          return true if put_covering_row?(frame, rowid, entry)
         end
-        @equality_verified = false
-        entry = index_cursor.record(@entry)
-        return stop_past_key unless @probe.empty? || @order.compare(entry, @probe) == 0
-        if @has_high
-          position = @probe.size
-          collation = @order.collations[position]? || Collation::Binary
-          beyond = ValueSemantics.compare(entry[position]?, @high, collation)
-          if beyond > 0 || (@strict_high && beyond == 0)
-            @empty = true
-            return false
-          end
-        end
-        rowid = entry.last?
-        next unless rowid.is_a?(Int64)
-        # A covering index (every column read is a key column) gives the
-        # row without the table (SQLite's "USING COVERING INDEX").
-        if (covering = @covering) && covering_holds?(covering)
-          frame.list_of_rows[@slot] = @table.row_from_index(rowid, entry, covering, @buffer)
-          frame.list_of_rowids[@slot] = rowid
-          return true
-        end
-        next unless table_cursor.seek(rowid) && table_cursor.rowid == rowid
-        table_cursor.row(@table, @use, @buffer)
-        frame.list_of_rows[@slot] = @buffer
-        frame.list_of_rowids[@slot] = rowid
-        return true
+        return true if read_table_row?(frame, table_cursor, rowid)
       end
+      false
+    end
+
+    private def put_covering_row?(frame : Frame, rowid : Int64, entry : Array(Value)) : Bool
+      covering = @covering
+      return false unless covering && covering_holds?(covering)
+      frame.list_of_rows[@slot] = @table.row_from_index(rowid, entry, covering, @buffer)
+      frame.list_of_rowids[@slot] = rowid
+      true
+    end
+
+    private def read_table_row?(frame : Frame, cursor : TableCursor, rowid : Int64) : Bool
+      return false unless cursor.seek(rowid) && cursor.rowid == rowid
+      cursor.row(@table, @use, @buffer)
+      frame.list_of_rows[@slot] = @buffer
+      frame.list_of_rowids[@slot] = rowid
+      true
+    end
+
+    private def move_index(cursor : IndexCursor) : Bool
+      return cursor.advance if @started
+      @started = true
+      if @resume
+        @resume = false
+        return true unless entry_below_probe?(cursor)
+        return cursor.seek(@seek_key, @strict_low, current_below: true)
+      end
+      @seek_key.empty? ? cursor.first : cursor.seek(@seek_key, @strict_low)
+    end
+
+    private def in_range?(entry : Array(Value)) : Bool
+      return stop_past_key unless @probe.empty? || @order.compare(entry, @probe) == 0
+      return true unless @has_high
+      position = @probe.size
+      collation = @order.collations[position]? || Collation::Binary
+      beyond = ValueSemantics.compare(entry[position]?, @high, collation)
+      beyond = -beyond if @is_reverse_scan
+      return true if beyond < 0 || (!@strict_high && beyond == 0)
+      @empty = true
+      false
+    end
+
+    private def put_integer_row?(frame : Frame, key : Int64, rowid : Int64) : Bool
+      column = integer_covering_column
+      return false unless column
+      buffer = @buffer
+      @table.clear_row(buffer) unless buffer.size == @table.list_of_column_names.size
+      buffer.unsafe_put(column, key)
+      if alias_index = @table.rowid_alias
+        buffer.unsafe_put(alias_index, rowid)
+      end
+      frame.list_of_rows[@slot] = buffer
+      frame.list_of_rowids[@slot] = rowid
+      true
     end
   end
 

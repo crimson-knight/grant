@@ -179,7 +179,8 @@ module Grant::SQLiteEngine::Query
 
     # The value with its subtype (sqlite3_value_subtype): 0 except where a
     # function set one (json.c's JSON_SUBTYPE) and the value reached here
-    # without passing through a column. Only subtype() asks for it.
+    # without passing through a column. Only the functions that read
+    # subtypes ask for it (`SubtypeReader`).
     def value_with_subtype(frame : Frame) : {Value, UInt8}
       {evaluate(frame), 0_u8}
     end
@@ -395,12 +396,20 @@ module Grant::SQLiteEngine::Query
 
   # Unary `+`: the operand's value with no affinity.
   class UnaryPlusExpr < Expr
+    # Whether the operand's mark is handed on (`Compiler#settle_mark`).
+    property? carries_mark = false
+
     def initialize(@operand : Expr)
       mark_collate_from({@operand})
     end
 
     def evaluate(frame : Frame) : Value
       @operand.evaluate(frame)
+    end
+
+    # The operand's value, with its subtype when the mark is handed on.
+    def value_with_subtype(frame : Frame) : {Value, UInt8}
+      carries_mark? ? @operand.value_with_subtype(frame) : {evaluate(frame), 0_u8}
     end
 
     def collation_sequence : Collation?
@@ -417,12 +426,24 @@ module Grant::SQLiteEngine::Query
   end
 
   class CastExpr < Expr
+    # Whether the operand's mark is handed on (`Compiler#settle_mark`).
+    property? carries_mark = false
+
     def initialize(@operand : Expr, @target : ValueSemantics::CastTarget, @target_affinity : ExpressionAffinity)
       mark_collate_from({@operand})
     end
 
     def evaluate(frame : Frame) : Value
       ValueSemantics.cast(@operand.evaluate(frame), @target)
+    end
+
+    # sqlite3VdbeMemCast: a cast to TEXT leaves MEM_Subtype set; every other
+    # cast sets the value's type anew, which clears it.
+    # collar: none, json_subtype_differential_spec.cr covers it against C
+    def value_with_subtype(frame : Frame) : {Value, UInt8}
+      return {evaluate(frame), 0_u8} unless carries_mark? && @target.text?
+      value, subtype = @operand.value_with_subtype(frame)
+      {ValueSemantics.cast(value, @target), subtype}
     end
 
     def affinity : ExpressionAffinity
