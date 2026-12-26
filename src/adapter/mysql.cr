@@ -19,12 +19,6 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
     true
   end
 
-  # Whether the server has rolled back the whole transaction open on
-  # *connection*, at a deadlock for example. Sends nothing.
-  def transaction_aborted?(connection : DB::Connection) : Bool
-    !connection.grant_transaction_ended_by.nil?
-  end
-
   # crystal-mysql's unprepared statements take no bind values, and Grant binds
   # every value, so a MySQL pool keeps preparing whatever
   # `prepared_statements:` says.

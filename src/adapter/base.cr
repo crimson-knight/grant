@@ -141,13 +141,13 @@ abstract class Grant::Adapter::Base
   end
 
   # Whether the database has given up the transaction open on *connection*, so
-  # that it can only be rolled back. Sends nothing. `false` here; PostgreSQL
-  # gives up a transaction when a statement in it fails, and MySQL rolls one back
-  # at a deadlock.
+  # that it can only be rolled back. Sends nothing. MySQL rolls a transaction
+  # back at a deadlock, and its connection keeps that error. PostgreSQL also
+  # gives one up when a statement in it fails.
   #
   # :nodoc:
   def transaction_aborted?(connection : DB::Connection) : Bool
-    false
+    !connection.grant_transaction_ended_by.nil?
   end
 
   def sqlite? : Bool
