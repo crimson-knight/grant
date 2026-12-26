@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #391: **Grant's SQLite engine now rolls back the transaction when a simple
+  INSERT runs out of AUTOINCREMENT keys.** Previously, a later COMMIT could
+  save earlier writes that SQLite discards. When SQLite gives the statement
+  its own journal, only that statement is undone. Both paths still report
+  `database or disk is full` (13). Direct callers of `Database#next_rowid`
+  now receive `Grant::SQLiteEngine::DatabaseFull` instead of `SQLError` at
+  this limit. See [SQLite transaction recovery](docs/getting-started/database-setup.md#when-an-autoincrement-table-is-full).
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first

@@ -37,34 +37,37 @@ private module FullAutoincrementDifferentialSpec
   end
 
   def self.compare(list_of_statements : Array(String), attached : Bool = false) : Array(String)
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("Comparing SQLITE_FULL rollback")) unless SQLiteEngineReferenceLibrary.linked?
+    expected = answers(Engine::LibSQLite3Engine.new, list_of_statements, attached)
     actual = answers(Engine::GrantEngine.new, list_of_statements, attached)
-    if SQLiteEngineReferenceLibrary.linked?
-      expected = answers(Engine::LibSQLite3Engine.new, list_of_statements, attached)
-      actual.zip?(expected).reject { |grant, reference| grant == reference }.should be_empty
-      actual.should eq(expected)
-    end
+    actual.zip?(expected).reject { |grant, reference| grant == reference }.should be_empty
+    actual.should eq(expected)
     actual
   end
 
-  def self.check(setup : Array(String), statement : String, journal : Bool, savepoint : Bool = false, attached : Bool = false, look : Array(String) = LOOK) : Nil
+  COMMITTED   = "COMMIT -> 101 []"
+  ROLLED_BACK = "COMMIT -> 1 cannot commit - no transaction is active []"
+
+  def self.outcomes(setup : Array(String), statement : String, savepoint : Bool = false, attached : Bool = false, look : Array(String) = LOOK) : Array(String)
     opening = savepoint ? "SAVEPOINT s" : "BEGIN"
     closing = savepoint ? "RELEASE s" : "COMMIT"
-    refusal = savepoint ? "1 no such savepoint: s []" : "1 cannot commit - no transaction is active []"
     before = setup + ["CREATE TABLE log(x)", opening, EARLIER]
     if attached
       before << "INSERT INTO aux.previous VALUES(1)"
       look = LOOK + ["SELECT x FROM aux.previous", "SELECT id, v FROM aux.target ORDER BY id", "SELECT seq FROM aux.sqlite_sequence"]
     end
-    list = compare(before + [statement, "SELECT changes()"] + look + [closing] + look + REUSE, attached)
+    list = compare(before + [statement, "SELECT changes()"] + look + [closing] + look + REUSE + ["PRAGMA integrity_check"], attached)
+    list.should contain(%(PRAGMA integrity_check -> 101 ["ok"]))
     list.should contain("#{EARLIER} -> 101 []")
     list.should contain("#{statement} -> #{FULL}")
     list.should contain("SELECT changes() -> 101 [\"0\"]")
-    list.should contain("#{closing} -> #{journal ? "101 []" : refusal}")
+    journal = list.includes?("#{closing} -> 101 []")
     list.should contain("#{LOG} -> 101 #{journal ? %(["earlier statement"]) : "[]"}")
     list.should contain("BEGIN IMMEDIATE -> 101 []")
     list.should contain("END -> 101 []")
     rows = journal ? %(["earlier statement", "next", "fresh"]) : %(["next", "fresh"])
     list.should contain("#{LOG} -> 101 #{rows}")
+    list
   end
 end
 
@@ -76,24 +79,7 @@ describe Grant::SQLiteEngine::Database do
     unique = [FullTable::UNIQUE, FullTable::ROOM]
 
     it "rolls back BEGIN and the earlier statement on a full AUTOINCREMENT table" do
-      FullTable.check(plain, FullTable::ONE, journal: false)
-    end
-
-    it "reports a full database at the statement floor even with an empty tree" do
-      database = Grant::SQLiteEngine::Database.open(":memory:", read_write: true, file_system: Grant::SQLiteEngine::MemoryFileSystem.new)
-      begin
-        database.create_table(FullTable::TABLE)
-        database.transaction do |writer|
-          layout = writer.write_layout("t")
-          writer.next_rowid(layout).should eq(1_i64)
-          writer.next_rowid(layout, Int64::MAX - 1_i64).should eq(Int64::MAX)
-          expect_raises(Grant::SQLiteEngine::DatabaseFull, "database or disk is full") do
-            writer.next_rowid(layout, Int64::MAX)
-          end
-        end
-      ensure
-        database.close
-      end
+      FullTable.outcomes(plain, FullTable::ONE).should contain(FullTable::ROLLED_BACK)
     end
 
     it "allocates under one MiB to reject the row and roll back a small transaction" do
@@ -125,8 +111,25 @@ describe Grant::SQLiteEngine::Database do
     end
 
     context "just past the boundary: an omitted or NULL key needs another rowid" do
+      it "reports a full database at the statement floor even with an empty tree" do
+        database = Grant::SQLiteEngine::Database.open(":memory:", read_write: true, file_system: Grant::SQLiteEngine::MemoryFileSystem.new)
+        begin
+          database.create_table(FullTable::TABLE)
+          database.transaction do |writer|
+            layout = writer.write_layout("t")
+            writer.next_rowid(layout).should eq(1_i64)
+            writer.next_rowid(layout, Int64::MAX - 1_i64).should eq(Int64::MAX)
+            expect_raises(Grant::SQLiteEngine::DatabaseFull, "database or disk is full") do
+              writer.next_rowid(layout, Int64::MAX)
+            end
+          end
+        ensure
+          database.close
+        end
+      end
+
       it "closes the outer SAVEPOINT" do
-        FullTable.check(plain, FullTable::ONE, journal: false, savepoint: true)
+        FullTable.outcomes(plain, FullTable::ONE, savepoint: true).should contain("RELEASE s -> 1 no such savepoint: s []")
       end
 
       it "closes a nested savepoint and BEGIN together" do
@@ -138,41 +141,42 @@ describe Grant::SQLiteEngine::Database do
       end
 
       it "honors the sequence even after deleting the last row" do
-        FullTable.check(plain + ["DELETE FROM t"], "INSERT INTO t VALUES(NULL, 'more')", journal: false)
+        FullTable.outcomes(plain + ["DELETE FROM t"], "INSERT INTO t VALUES(NULL, 'more')").should contain(FullTable::ROLLED_BACK)
       end
 
       it "discards a partial pair without an ABORT check" do
-        FullTable.check([FullTable::TABLE, FullTable::ROOM], FullTable::TWO, journal: false)
+        FullTable.outcomes([FullTable::TABLE, FullTable::ROOM], FullTable::TWO).should contain(FullTable::ROLLED_BACK)
       end
 
       it "undoes only the pair with a UNIQUE check in BEGIN and SAVEPOINT" do
-        FullTable.check(unique, FullTable::TWO, journal: true)
-        FullTable.check(unique, FullTable::TWO, journal: true, savepoint: true)
+        FullTable.outcomes(unique, FullTable::TWO).should contain(FullTable::COMMITTED)
+        FullTable.outcomes(unique, FullTable::TWO, savepoint: true).should contain("RELEASE s -> 101 []")
       end
 
       it "requires multiple writes as well as a UNIQUE check" do
         full = [FullTable::UNIQUE, FullTable::LAST]
-        FullTable.check(full, FullTable::ONE, journal: false)
-        FullTable.check(full, "#{FullTable::ONE} RETURNING id", journal: true)
-        FullTable.check(full, "INSERT INTO t(v) SELECT 'more'", journal: true)
+        FullTable.outcomes(full, FullTable::ONE).should contain(FullTable::ROLLED_BACK)
+        FullTable.outcomes(full, FullTable::TWO).should contain(FullTable::COMMITTED)
+        FullTable.outcomes(full, "#{FullTable::ONE} RETURNING id").should contain(FullTable::COMMITTED)
+        FullTable.outcomes(full, "INSERT INTO t(v) SELECT 'more'").should contain(FullTable::COMMITTED)
       end
 
-      {"IGNORE", "FAIL", "REPLACE"}.each do |action|
+      {"IGNORE", "FAIL", "REPLACE", "ROLLBACK"}.each do |action|
         it "rolls back the transaction for OR #{action} with no ABORT check" do
-          FullTable.check(unique, "INSERT OR #{action} INTO t(v) VALUES('last'), ('more')", journal: false)
+          FullTable.outcomes(unique, "INSERT OR #{action} INTO t(v) VALUES('last'), ('more')").should contain(FullTable::ROLLED_BACK)
         end
       end
 
       {"#{FullTable::TWO} RETURNING id", "INSERT INTO t(v) SELECT 'last' UNION ALL SELECT 'more'"}.each do |sql|
         it "needs both flags for #{sql}" do
-          FullTable.check([FullTable::TABLE, FullTable::ROOM], sql, journal: false)
-          FullTable.check(unique, sql, journal: true)
+          FullTable.outcomes([FullTable::TABLE, FullTable::ROOM], sql).should contain(FullTable::ROLLED_BACK)
+          FullTable.outcomes(unique, sql).should contain(FullTable::COMMITTED)
         end
       end
 
       it "counts the ABORT check of an UPSERT update, while DO NOTHING has none" do
-        FullTable.check(unique, "#{FullTable::TWO} ON CONFLICT(v) DO NOTHING", journal: false)
-        FullTable.check(unique, "#{FullTable::TWO} ON CONFLICT(v) DO UPDATE SET v = excluded.v", journal: true)
+        FullTable.outcomes(unique, "#{FullTable::TWO} ON CONFLICT(v) DO NOTHING").should contain(FullTable::ROLLED_BACK)
+        FullTable.outcomes(unique, "#{FullTable::TWO} ON CONFLICT(v) DO UPDATE SET v = excluded.v").should contain(FullTable::COMMITTED)
       end
 
       {"INSERT" => "INSERT INTO source VALUES(2)", "UPDATE" => "UPDATE source SET a = 2", "DELETE" => "DELETE FROM source"}.each do |event, sql|
@@ -180,23 +184,23 @@ describe Grant::SQLiteEngine::Database do
           trigger = ["CREATE TABLE source(a)", "INSERT INTO source VALUES(1)",
                      "CREATE TRIGGER fill AFTER #{event} ON source BEGIN #{FullTable::ONE}; END"]
           look = FullTable::LOOK + ["SELECT a FROM source ORDER BY a"]
-          FullTable.check(plain + trigger, sql, journal: false, look: look)
-          FullTable.check([FullTable::UNIQUE, FullTable::LAST] + trigger, sql, journal: true, look: look)
+          FullTable.outcomes(plain + trigger, sql, look: look).should contain(FullTable::ROLLED_BACK)
+          FullTable.outcomes([FullTable::UNIQUE, FullTable::LAST] + trigger, sql, look: look).should contain(FullTable::COMMITTED)
         end
       end
 
       it "uses the view write's journal for an INSTEAD OF trigger" do
         trigger = ["CREATE VIEW target AS SELECT v FROM t",
                    "CREATE TRIGGER fill INSTEAD OF INSERT ON target BEGIN #{FullTable::ONE}; END"]
-        FullTable.check(plain + trigger, "INSERT INTO target VALUES('more')", journal: false)
-        FullTable.check([FullTable::UNIQUE, FullTable::LAST] + trigger, "INSERT INTO target VALUES('more')", journal: true)
+        FullTable.outcomes(plain + trigger, "INSERT INTO target VALUES('more')").should contain(FullTable::ROLLED_BACK)
+        FullTable.outcomes([FullTable::UNIQUE, FullTable::LAST] + trigger, "INSERT INTO target VALUES('more')").should contain(FullTable::COMMITTED)
       end
 
       it "rolls back main and the attached file to the same point" do
         setup = plain + ["CREATE TABLE aux.previous(x)", "CREATE TABLE aux.target(id INTEGER PRIMARY KEY AUTOINCREMENT, v UNIQUE)",
                          "INSERT INTO aux.target VALUES(9223372036854775806, 'seed')"]
-        FullTable.check(setup, "INSERT INTO aux.target(v) VALUES('last'), ('more')", journal: true, attached: true)
-        FullTable.check(setup, "INSERT OR IGNORE INTO aux.target(v) VALUES('last'), ('more')", journal: false, attached: true)
+        FullTable.outcomes(setup, "INSERT INTO aux.target(v) VALUES('last'), ('more')", attached: true).should contain(FullTable::COMMITTED)
+        FullTable.outcomes(setup, "INSERT OR IGNORE INTO aux.target(v) VALUES('last'), ('more')", attached: true).should contain(FullTable::ROLLED_BACK)
       end
     end
   end
