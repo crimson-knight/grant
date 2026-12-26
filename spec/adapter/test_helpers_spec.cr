@@ -486,8 +486,7 @@ describe "Adapter test helpers" do
       end
 
       it "raises when the switch back fails after a block that succeeded" do
-        error = expect_raises(Exception) { loader_off_value([] of DB::Connection, close: true) }
-        error.should_not be_a(ArgumentError)
+        expect_raises(IO::Error, "Closed stream") { loader_off_value([] of DB::Connection, close: true) }
       end
     end
   end
