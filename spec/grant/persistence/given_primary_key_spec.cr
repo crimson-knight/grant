@@ -294,10 +294,13 @@ describe "a primary key the caller gives" do
     end
 
     context "at the boundary" do
-      it "stores the smallest Int64 key beside an enum value" do
-        GivenKeyTicket.create!(id: Int64::MIN, status: GivenKeyStatus::Closed).id.should eq(Int64::MIN)
+      # On MySQL the driver raises for any negative key (#658).
+      if {{ env("CURRENT_ADAPTER") != "mysql" }}
+        it "stores the smallest Int64 key beside an enum value" do
+          GivenKeyTicket.create!(id: Int64::MIN, status: GivenKeyStatus::Closed).id.should eq(Int64::MIN)
 
-        stored_ticket(Int64::MIN).status.should eq(GivenKeyStatus::Closed)
+          stored_ticket(Int64::MIN).status.should eq(GivenKeyStatus::Closed)
+        end
       end
 
       it "stores the largest Int64 key beside an enum value" do

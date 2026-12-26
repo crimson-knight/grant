@@ -30,6 +30,7 @@ Ticket.create!(title: "Next")                              # the database hands 
 A key that does not convert to the column's type is a conversion error and nothing is saved. For an
 `Int64` key that is for example `"abc"`, `""`, or `41` instead of `41_i64`. A key that is taken fails
 the save. `create(other.to_h)` copies the key too, so leave the key out of a copy.
+On MySQL a negative key fails the save as well (#658).
 
 A key you leave out is handed out as before: by the database for an integer key, and by Grant for a
 `UUID` key. On PostgreSQL a given integer key does not move the sequence, so a later insert without a
