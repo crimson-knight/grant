@@ -627,6 +627,20 @@ class MySql::ResultSet
       end
     end
   end
+
+  # Reads a DECIMAL as an exact number and every other column as `read` does.
+  # :nodoc:
+  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (reading the key of a row) and sharded_page_parity_spec.cr cover it on MySQL.
+  def read_with_exact_decimal
+    mysql_read do |row_packet, column|
+      if column.column_type == MySql::Type::NewDecimal
+        Grant::Query::OrderKey.decimal(row_packet.read_lenenc_string)
+      else
+        value = column.column_type.read(row_packet)
+        value.is_a?(Bytes) && column.character_set != 63 ? ::String.new(value) : value
+      end
+    end
+  end
 end
 
 class MySql::TextResultSet
@@ -635,6 +649,20 @@ class MySql::TextResultSet
       text = row_packet.read_string(length)
       if column.column_type == MySql::Type::NewDecimal
         text
+      else
+        value = column.column_type.parse(text)
+        value.is_a?(Bytes) && column.character_set != 63 ? ::String.new(value) : value
+      end
+    end
+  end
+
+  # :nodoc:
+  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (reading the key of a row) and sharded_page_parity_spec.cr cover it on MySQL.
+  def read_with_exact_decimal
+    mysql_read do |row_packet, column, length|
+      text = row_packet.read_string(length)
+      if column.column_type == MySql::Type::NewDecimal
+        Grant::Query::OrderKey.decimal(text)
       else
         value = column.column_type.parse(text)
         value.is_a?(Bytes) && column.character_set != 63 ? ::String.new(value) : value

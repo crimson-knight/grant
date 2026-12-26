@@ -212,9 +212,7 @@
 
       getter lock_level : LockLevel = LockLevel::None
 
-      # The locks this handle holds on the operating system. They can run
-      # ahead of `lock_level`: a refused EXCLUSIVE from RESERVED keeps the
-      # PENDING byte, as winLock does, so new readers wait for the writer.
+      # The locks this handle holds on the operating system.
       @holds_read_lock = false
       @holds_reserved_lock = false
       @holds_pending_lock = false
@@ -273,6 +271,7 @@
       def lock(level : LockLevel) : Bool
         return true if level <= @lock_level
         @shared_locks.synchronize do
+          return false if level.exclusive? && @lock_level.reserved? && !hold_pending_lock
           return false if @shared_locks.refuses?(self, level)
           return false unless take_locks(level)
           @lock_level = level
@@ -298,6 +297,17 @@
         return true unless WindowsHandle.lock(@handle, RESERVED_BYTE, 1, exclusive: false)
         WindowsHandle.unlock(@handle, RESERVED_BYTE, 1)
         false
+      end
+
+      # winLock on the way from RESERVED to EXCLUSIVE: takes the PENDING byte
+      # and keeps it when readers refuse the rest, so those readers finish and
+      # no new one starts, in this process or in another. Returns false, with
+      # RESERVED kept, when another handle holds the byte.
+      private def hold_pending_lock : Bool
+        return false unless take_locks(LockLevel::Pending)
+        @lock_level = LockLevel::Pending
+        @shared_locks.set(self, LockLevel::Pending)
+        true
       end
 
       # winLock: moves this handle's locks up from `lock_level` to *level*.

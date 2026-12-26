@@ -153,8 +153,19 @@ class Grant::Query::Builder(Model)
   getter default_scope_where_fields : Array(WhereField) = Grant::Query::EmptyClauses::DEFAULT_SCOPE_WHERE_FIELDS
   getter order_fields : Array(NamedTuple(field: String, direction: Sort)) = Grant::Query::EmptyClauses::ORDER_FIELDS
   getter group_fields : Array(NamedTuple(field: String)) = Grant::Query::EmptyClauses::GROUP_FIELDS
-  getter offset : Int64?
-  getter limit : Int64?
+  @offset : UInt64?
+  @limit : UInt64?
+
+  # Returns the number of leading rows to skip, or nil if unset.
+  def offset : Int64?
+    @offset.try(&.to_i64)
+  end
+
+  # Returns the maximum row count, or nil if unset.
+  def limit : Int64?
+    @limit.try(&.to_i64)
+  end
+
   getter eager_load_associations : Array(Grant::Includes) = Grant::Query::EmptyClauses::EAGER_LOAD_ASSOCIATIONS
   getter preload_associations : Array(Grant::Includes) = Grant::Query::EmptyClauses::PRELOAD_ASSOCIATIONS
   getter includes_associations : Array(Grant::Includes) = Grant::Query::EmptyClauses::INCLUDES_ASSOCIATIONS
@@ -1208,31 +1219,51 @@ class Grant::Query::Builder(Model)
 
   # Sets the OFFSET — the number of leading rows to skip. Returns `self`.
   #
-  # *num* is coerced to `Int64`; pass `nil` to clear a previously set offset.
+  # Accepts integers and decimal digits from zero through `Int64::MAX`.
+  # Pass `nil` to clear a previously set offset.
   # Usually combined with `limit` and `order` for pagination.
   #
   # ```
   # User.order(id: :asc).limit(10).offset(20) # rows 21..30
   # ```
-  def offset!(num) : self
+  def offset!(num : WindowInput) : self
+    value = window_value(num, :offset)
     reset_load_state
-    @offset = num.nil? ? nil : num.to_i64
+    @offset = value
 
     self
   end
 
   # Sets the LIMIT — the maximum number of rows to return. Returns `self`.
   #
-  # *num* is coerced to `Int64`; pass `nil` to clear a previously set limit.
+  # Accepts integers and decimal digits from zero through `Int64::MAX`.
+  # Pass `nil` to clear a previously set limit.
   #
   # ```
   # User.where(active: true).order(id: :desc).limit(10)
   # ```
-  def limit!(num) : self
+  def limit!(num : WindowInput) : self
+    value = window_value(num, :limit)
     reset_load_state
-    @limit = num.nil? ? nil : num.to_i64
+    @limit = value
 
     self
+  end
+
+  # Float inputs used to truncate silently. Refuse them at the same boundary
+  # as malformed text, before invalidating a loaded relation.
+  alias WindowInput = (Int::Primitive | String | Float32 | Float64)?
+
+  @[TypeOnce]
+  private def window_value(input : WindowInput, field : Symbol) : UInt64?
+    return if input.nil?
+    if input.is_a?(Int)
+      return input.to_u64 if 0 <= input <= Int64::MAX
+    elsif input.is_a?(String) && input.each_char.all?(&.ascii_number?)
+      value = input.to_u64?
+      return value if value && value <= Int64::MAX
+    end
+    raise ArgumentError.new("#{field} must be an integer between 0 and #{Int64::MAX}")
   end
 
   # Executes the query and returns the matching records as an `Array(Model)`.
@@ -1515,6 +1546,7 @@ class Grant::Query::Builder(Model)
   # User.where(active: true).order(id: :desc).first(3) # => up to 3 users
   # ```
   def first(n : Int32) : Array(Model)
+    raise ArgumentError.new("Negative count: #{n}") if n < 0
     if memoized = @records
       return memoized.first(n)
     end
@@ -1536,6 +1568,7 @@ class Grant::Query::Builder(Model)
 
   # Returns up to *n* records with no ordering applied.
   def take(n : Int32) : Array(Model)
+    raise ArgumentError.new("Negative count: #{n}") if n < 0
     if memoized = @records
       return memoized.first(n)
     end
@@ -1568,6 +1601,7 @@ class Grant::Query::Builder(Model)
   # User.order(:id).last(2) # => [user_9, user_10]
   # ```
   def last(n : Int32) : Array(Model)
+    raise ArgumentError.new("Negative count: #{n}") if n < 0
     if memoized = @records
       return memoized.last(n)
     end
@@ -1640,19 +1674,18 @@ class Grant::Query::Builder(Model)
   # `find_nth_with_limit` does): `limit(3).first(10)` returns three rows and
   # `limit(1).second` returns `nil`.
   private def first_records_from(index : Int32, count : Int32) : Array(Model)
-    effective = count.to_i64
+    effective = count.to_u64
     if window = @limit
-      effective = Math.min(window - index, effective)
+      return [] of Model if window <= index
+      effective = Math.min(window - index.to_u64, effective)
     end
-    return [] of Model if effective <= 0
-
     # A position past Int64::MAX holds no row, so it answers without a
-    # statement instead of overflowing the offset (#325).
-    base = @offset || 0_i64
-    return [] of Model if base > Int64::MAX - index
+    # statement (#325).
+    start = (@offset || 0_u64) + index.to_u64
+    return [] of Model if effective.zero? || start > Int64::MAX
 
     copy = ordered_copy
-    copy.offset!(base + index) unless index.zero?
+    copy.offset!(start) unless index.zero?
     copy.limit!(effective).select
   end
 
@@ -1721,8 +1754,8 @@ class Grant::Query::Builder(Model)
 
     probe = chain_copy
     probe.clear_order_fields
-    probe_limit = (@limit || limit.to_i64)
-    probe.limit!(Math.min(probe_limit, limit.to_i64))
+    probe_limit = @limit || limit.to_u64
+    probe.limit!(Math.min(probe_limit, limit.to_u64))
     probe.ids.size
   end
 
@@ -1883,7 +1916,6 @@ class Grant::Query::Builder(Model)
   end
 
   private def chunked_grouped_count : Hash(Array(Grant::Columns::Type), Int64)
-    validate_chunk_window
     database_chunk_query.grouped_count_single
   end
 
@@ -2034,14 +2066,14 @@ class Grant::Query::Builder(Model)
     associations.each { |spec| specs.concat(Grant::AssociationLoader.normalize(spec)) }
     specs.concat(Grant::AssociationLoader.normalize(nested_associations)) unless nested_associations.empty?
     Grant::AssociationLoader.enable(Model)
-    stage_join_requests do |staged|
-      specs.each do |spec|
-        case spec
-        when Symbol then add_eager_load_join(spec, staged, eager: true)
-        when Hash   then spec.each_key { |name| add_eager_load_join(name, staged, eager: true) }
-        end
+    staged = chain_copy
+    specs.each do |spec|
+      case spec
+      when Symbol then add_eager_load_join(spec, staged, eager: true)
+      when Hash   then spec.each_key { |name| add_eager_load_join(name, staged, eager: true) }
       end
     end
+    publish_join_requests(staged)
     own_eager_load_associations.concat(specs)
     self
   end
@@ -2242,8 +2274,8 @@ class Grant::Query::Builder(Model)
     end
 
     # Use other's limit/offset if set
-    @limit = other.limit if other.limit
-    @offset = other.offset if other.offset
+    @limit = other.@limit if other.@limit
+    @offset = other.@offset if other.@offset
 
     # Merge associations
     own_eager_load_associations.concat(other.eager_load_associations).uniq!
