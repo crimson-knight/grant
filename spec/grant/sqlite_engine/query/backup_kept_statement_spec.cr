@@ -92,7 +92,7 @@ private module KeptStatement
 
   # Sets a header field in the file: the change counter with the place that
   # says for which counter the page count holds, or the schema cookie.
-  def self.set_header(path : String, field : UInt32, *list_of_offsets : Int32) : Nil
+  def self.set_header(path : String, field : UInt32, *list_of_offsets : UInt8) : Nil
     File.open(path, "r+") do |file|
       list_of_offsets.each do |offset|
         file.seek(offset)
@@ -110,8 +110,8 @@ private module KeptStatement
       source_path, target_path = File.join(folder, "source.db"), File.join(folder, "target.db")
       write(source_path, source_sql + SAME_COOKIE)
       write(target_path, "PRAGMA journal_mode = #{mode}; #{TWO_TABLES}#{SAME_COOKIE}")
-      set_header(source_path, source_counter, 24, 92)
-      set_header(target_path, 99_u32, 24, 92)
+      set_header(source_path, source_counter, 24_u8, 92_u8)
+      set_header(target_path, 99_u32, 24_u8, 92_u8)
       source, target = open(engine, source_path), open(engine, target_path)
       run(target, "SELECT * FROM a")
       use = ->(ask : String -> String) do
@@ -213,7 +213,7 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
 
   # The target counts on from its own header fields, whatever the source's are:
   # the change counter (byte 24) and the schema cookie (byte 40).
-  {24 => "change counter", 40 => "schema cookie"}.each do |offset, field|
+  {24_u8 => "change counter", 40_u8 => "schema cookie"}.each do |offset, field|
     {0_u32 => 1_u32, 77_u32 => 78_u32, 4294967295_u32 => 0_u32}.each do |count, next_count|
       {4096, 1024}.each do |page_size|
         it "leaves the #{field} #{next_count} where the target had #{count} (pages of #{page_size})" do
@@ -308,7 +308,7 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
   describe "while a statement of the target is open" do
     # The codes of a restore after *steps* steps of a SELECT of two rows, and of
     # one more after its reset, with the rows the SELECT gave.
-    restored = ->(engine : KeptStatement::Engine, steps : Int32, select_sql : String) do
+    restored = ->(engine : KeptStatement::Engine, steps : UInt8, select_sql : String) do
       result = [] of String
       KeptStatement.with_folder do |folder|
         source_path, target_path = File.join(folder, "source.db"), File.join(folder, "target.db")
@@ -331,14 +331,14 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
     end
 
     it "is refused, and the statement reads on" do
-      ours = restored.call(KeptStatement::GRANT, 1, "SELECT * FROM a")
+      ours = restored.call(KeptStatement::GRANT, 1_u8, "SELECT * FROM a")
       ours.should eq(["old a", "restore 1 destination database is in use", "old a 2", "restore 0", "new a (2 changed)"])
-      ours.should eq(restored.call(KeptStatement::C, 1, "SELECT * FROM a"))
+      ours.should eq(restored.call(KeptStatement::C, 1_u8, "SELECT * FROM a"))
     end
 
     context "at the boundary: before the first row and after the last" do
       it "restores" do
-        {0, 3}.each do |steps|
+        {0_u8, 3_u8}.each do |steps|
           ours = restored.call(KeptStatement::GRANT, steps, "SELECT * FROM a")
           ours[steps].should eq("restore 0 not an error")
           ours.should eq(restored.call(KeptStatement::C, steps, "SELECT * FROM a"))
@@ -347,11 +347,11 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
     end
 
     context "at the boundary: the statement reads only an attached database" do
-      # Every statement holds main's read lock until #506 is repaired.
+      # Every statement holds main's read lock until #516 is repaired.
       pending "restores" do
-        ours = restored.call(KeptStatement::GRANT, 1, "SELECT * FROM other.o")
+        ours = restored.call(KeptStatement::GRANT, 1_u8, "SELECT * FROM other.o")
         ours[1].should eq("restore 0 not an error")
-        ours.should eq(restored.call(KeptStatement::C, 1, "SELECT * FROM other.o"))
+        ours.should eq(restored.call(KeptStatement::C, 1_u8, "SELECT * FROM other.o"))
       end
     end
   end

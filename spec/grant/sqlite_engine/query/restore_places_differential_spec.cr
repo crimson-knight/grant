@@ -56,7 +56,7 @@ private class RestoreScript
     raise "#{sql} failed (#{code}): #{database.error_message}" unless code == Engine::OK_CODE
     database.close
     File.open(path, "r+") do |file|
-      {24, 92}.each do |offset|
+      {24_u8, 92_u8}.each do |offset|
         file.seek(offset)
         file.write_bytes(change_counter, IO::ByteFormat::BigEndian)
       end
@@ -75,7 +75,7 @@ private class RestoreScript
              when /^(\w)>(\w)$/      then restore(connection($1[0]), connection($2[0]))
              when /^(\w) (\w)= (.*)/ then keep($2[0], connection($1[0]), $3)
              when /^(\w)!$/          then rows(*@kept[$1[0]]).tap { @kept[$1[0]][1].reset }
-             when /^(\w)1$/          then rows(*@kept[$1[0]], limit: 1)
+             when /^(\w)1$/          then rows(*@kept[$1[0]], limit: 1_u32)
              when /^(\w)0$/          then @kept[$1[0]][1].reset.to_s
              else                         ask(connection(text[0]), text[2..])
              end
@@ -112,7 +112,7 @@ private class RestoreScript
     rows(database, statement).tap { statement.finalize_statement }
   end
 
-  private def rows(database : Engine::Database, statement : Engine::PreparedStatement, limit : Int32 = Int32::MAX) : String
+  private def rows(database : Engine::Database, statement : Engine::PreparedStatement, limit : UInt32 = UInt32::MAX) : String
     list = [] of String
     code = Engine::ROW_CODE
     while list.size < limit && (code = statement.step) == Engine::ROW_CODE
