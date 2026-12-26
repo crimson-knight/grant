@@ -176,22 +176,26 @@ describe "a cursor held across a write" do
     it "resumes at the preceding rowid and crosses table pages after rollback" do
       session = HeldCursor.session
       HeldCursor.write(session, "BEGIN")
+      HeldCursor.write(session, "UPDATE t SET b = b + 1")
       HeldCursor.write(session, "INSERT INTO t VALUES(201, 799)")
-      query = HeldCursor.paused(session, "SELECT id FROM t WHERE id <= 201 AND id >= 4 ORDER BY id DESC")
-      query.row.should eq([201])
+      query = HeldCursor.paused(session, "SELECT id, b FROM t WHERE id <= 201 AND id >= 4 ORDER BY id DESC")
+      query.row.should eq([201, 799])
       HeldCursor.write(session, "ROLLBACK")
       99_u8.times do |position|
         query.step.should be_true
-        query.row.should eq([200_i64 - position.to_i64 * 2])
+        rowid = 200_i64 - position.to_i64 * 2
+        query.row.should eq([rowid, 1000_i64 - rowid])
       end
       query.step.should be_false
     end
 
-    it "reads one row within 32 KiB before the rest of a descending index scan" do
+    it "reads one row within 16 KiB before the rest of a descending index scan" do
       query = HeldCursor.session.prepare("SELECT b FROM t ORDER BY b DESC")
       before = GC.stats.total_bytes
-      query.step.should be_true
-      (GC.stats.total_bytes - before).should be < 32_768_u64
+      has_row = query.step
+      allocated = GC.stats.total_bytes - before
+      has_row.should be_true
+      allocated.should be < 16_384_u64
       query.row.should eq([998])
     end
 
