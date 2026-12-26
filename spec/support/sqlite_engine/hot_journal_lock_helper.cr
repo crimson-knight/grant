@@ -72,6 +72,19 @@ module HotJournalLockHelper
     before_upgrade
   end
 
+  def self.read_row(connection : Engine::Database) : String
+    code, statement = connection.prepare("SELECT a FROM t NOT INDEXED")
+    begin
+      code = statement.step if code == Engine::OK_CODE
+      return "#{code} #{connection.error_message}" unless code == Engine::ROW_CODE
+      row = statement.column_text(0)
+      raise "extra row or error" unless statement.step == Engine::DONE_CODE
+      @@restored ? "restored #{row}" : "read #{row}"
+    ensure
+      statement.finalize_statement
+    end
+  end
+
   def self.run : Nil
     engine = ARGV[1] == "grant" ? Engine::GrantEngine.new : Engine::LibSQLite3Engine.new
     wait("ready") if ROLE == "race"
@@ -82,15 +95,12 @@ module HotJournalLockHelper
         hold_shared(connection)
       end
       raise connection.error_message unless connection.exec("PRAGMA busy_timeout=5000") == 0
-      code, statement = connection.prepare("SELECT a FROM t NOT INDEXED")
-      begin
-        raise connection.error_message unless code == 0 && statement.step == Engine::ROW_CODE
-        row = statement.column_text(0)
-        raise "extra row or error" unless statement.step == Engine::DONE_CODE
-        signal(@@restored ? "restored #{row}" : "read #{row}")
-      ensure
-        statement.finalize_statement
+      answer = read_row(connection)
+      if ROLE == "race" && answer == "5 database is locked"
+        wait(answer)
+        answer = read_row(connection)
       end
+      signal(answer)
     ensure
       connection.close
     end
