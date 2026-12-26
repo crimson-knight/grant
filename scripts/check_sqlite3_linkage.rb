@@ -13,9 +13,11 @@
 #
 # A fourth build is the C-only path an app gets from `grant/adapter/sqlite`
 # alone (scripts/linkage/c_only_schema_probe.cr): it must link libsqlite3,
-# compile none of the engine (no `Grant::SQLiteEngine` symbol beyond the
-# TextScan the adapter reads partial indexes with), run its schema work on
-# a database file, and refuse `sqlite_engine = :grant`, naming the require.
+# compile none of the engine (no `Grant::SQLiteEngine` symbol beyond what
+# grant/schema/sqlite_stored_sql reads the stored CREATE statements with:
+# ENGINE_PARTS_THE_SCHEMA_READS), run its schema work on a database file, and
+# refuse `sqlite_engine = :grant`, naming the require. The two engine builds
+# must show engine symbols, so this count is known to be able to fail as well.
 #
 #   /usr/bin/ruby scripts/check_sqlite3_linkage.rb
 require "open3"
@@ -65,8 +67,12 @@ BUILDS = [
   Build.new("control (libsqlite3)", DEFAULT_PROBE, [], true, CONTROL_LINES),
   Build.new("C only (grant/adapter/sqlite)", C_ONLY_PROBE, [], true, C_ONLY_LINES, true),
 ]
-# A symbol of the engine itself (its pager, queries, database), not TextScan.
-ENGINE_SYMBOL = /SQLiteEngine::(?!TextScan)/
+# The tokenizer, the parser and the errors they raise. They read text only: no
+# file, page, query or database. A new name here is one more part of the engine
+# in every app on the C library, so it needs a reason in the pull request.
+ENGINE_PARTS_THE_SCHEMA_READS = %w[TextScan CreateStatement SQL Error SchemaError UnsupportedSQL LimitExceeded].freeze
+# A symbol of the engine itself (its pager, queries, database).
+ENGINE_SYMBOL = /SQLiteEngine::(?!(?:#{ENGINE_PARTS_THE_SCHEMA_READS.join("|")})\b)/
 SQLITE_SYMBOL = /\s_?sqlite3_(open_v2|prepare_v2|step|finalize|libversion)(@.*)?$/
 
 def count_matches(command, pattern)
@@ -91,10 +97,14 @@ Dir.mktmpdir("grant-linkage") do |dir|
     if shows_libsqlite3 != build.expect_libsqlite3
       failures << "#{build.name}: expected #{build.expect_libsqlite3 ? "libsqlite3" : "no libsqlite3"}"
     end
-    if build.engine_left_out
+    if build.engine_left_out || !build.expect_libsqlite3
       engine_symbols = count_matches(["nm", binary], ENGINE_SYMBOL)
       puts format("%-32s engine symbols: %d", build.name, engine_symbols)
-      failures << "#{build.name}: #{engine_symbols} symbols of Grant's engine compiled in" if engine_symbols > 0
+      if build.engine_left_out
+        failures << "#{build.name}: #{engine_symbols} symbols of Grant's engine compiled in" if engine_symbols > 0
+      elsif engine_symbols.zero?
+        failures << "#{build.name}: no symbol of Grant's engine found, so the count cannot tell the engine from its parser"
+      end
     end
     run_output, run_status = Open3.capture2e(binary, File.join(dir, "c_only_#{index}.sqlite3"))
     build.expected_lines.each do |line|
