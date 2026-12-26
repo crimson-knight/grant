@@ -197,10 +197,10 @@ jobs:
             spec/grant/sqlite_engine/wal_spec.cr `
             spec/grant/sqlite_engine/commit_steps_spec.cr `
             spec/grant/sqlite_engine/query/commit_several_files_differential_spec.cr `
-            spec/grant/sqlite_engine/query/select_across_rollback_spec.cr `
-            spec/grant/sqlite_engine/query/held_cursor_spec.cr `
             spec/grant/sqlite_engine/crash_recovery_spec.cr `
             spec/grant/sqlite_engine/lock_wait_processes_spec.cr `
+            spec/grant/sqlite_engine/query/select_across_rollback_spec.cr `
+            spec/grant/sqlite_engine/query/held_cursor_spec.cr `
             spec/grant/sqlite_engine/shared_log_processes_spec.cr
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
