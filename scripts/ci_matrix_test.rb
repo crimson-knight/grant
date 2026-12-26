@@ -75,7 +75,7 @@ end
     spec/adapter/test_helpers_spec.cr src/grant/query/assemblers/base.cr src/grant/adapter/schema.cr
     src/grant/columns.cr src/grant/type.cr src/grant/result.cr src/grant/aggregations.cr src/grant/sanitization.cr
     src/grant/schema/column_info.cr src/grant/schema/table_definition_constraints.cr src/grant/decimal128.cr
-    src/grant/serializers/jsonb.cr spec/spec_helper.cr spec/spec_models.cr spec/support/real_sqlite_shards.cr
+    src/grant/serializers/jsonb.cr src/grant/converters.cr spec/spec_helper.cr spec/spec_models.cr spec/support/real_sqlite_shards.cr
   ] + Dir["src/grant/query/assembler/*.cr"] + Dir["spec/mocks/*.cr"],
   [:mysql] => %w[
     spec/grant/schema/w6b_mysql_live_spec.cr spec/grant/schema/w6b_advisory_lock_mysql_spec.cr
@@ -99,7 +99,7 @@ end
   [:coverage] => %w[.coverage-floor scripts/coverage.sh scripts/coverage-groups.sh],
   CIMatrix::ALL => %w[
     .github/workflows/spec.yml .github/workflows/coverage.yml scripts/spec-groups.sh scripts/ci_matrix.rb
-    scripts/ci_required_jobs.rb scripts/ci_spec_program.rb scripts/main_red.rb
+    scripts/ci_required_jobs.rb scripts/ci_spec_program.rb scripts/main_red.rb scripts/main_repair.rb scripts/main_repair_test.rb
   ],
   [] => %w[README.md docs/RELEASING.md src/grant/phase4_roadmap.md src/grant/sqlite_engine/pager.cr],
 }.each do |expected, paths|
@@ -230,12 +230,50 @@ Dir.mktmpdir do |path|
     broken = commit.call(base, "shard.yml" => "name: [\n")
     # Git alone would accept these two: a tag may have a name of 41 digits.
     ["#{base}0", "#{head}0"].each_with_index { |name, index| git.call("tag", name, [base, head][index]) }
-    [["", head], [base, ""], [base, "0" * 40], ["HEAD", head], [base[0, 39], head], ["#{base}0", head],
+    [[head, head], ["", head], [base, ""], [base, "0" * 40], ["HEAD", head], [base[0, 39], head], ["#{base}0", head],
      [base, head[0, 39]], [base, "#{head}0"], [base, unrelated], [base, broken]].each do |a, b|
       out, err, status = run.call(a, b)
       assert(status.exitstatus == 2 && out.empty? && err.strip == "cannot compare pull request revisions", "revisions #{a} #{b}")
     end
   end
+end
+
+assert(select.call("src/grant/converters.cr","struct PgNumeric").sort == all.sort, "Shared converters")
+assert(select.call("src/grant/converters_other.cr","struct PgNumeric") == [:pg], "neighboring converter")
+selection = spec.fetch("selection")
+entry = selection.fetch("steps").find { |step| step["id"] == "select" }
+assert(entry["env"] == {
+  "EVENT_NAME"=>'${{ github.event_name }}',
+  "BASE_SHA"=>'${{ github.event.pull_request.base.sha }}',
+  "HEAD_SHA"=>'${{ github.event.pull_request.head.sha }}'
+}, "Revision wiring")
+assert(entry["run"] == 'ruby scripts/ci_matrix.rb >> "$GITHUB_OUTPUT"', "selection entry")
+assert(selection["outputs"] == {
+  "sqlite"=>'${{ steps.select.outputs.sqlite }}', "mysql"=>'${{ steps.select.outputs.mysql }}',
+  "pg"=>'${{ steps.select.outputs.pg }}', "minimum"=>'${{ steps.select.outputs.minimum }}',
+  "coverage"=>'${{ steps.select.outputs.coverage }}'
+}, "five selection outputs")
+
+mysql = spec.fetch("mysql-spec")
+image = "mysql:8.4.13@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00"
+{"mysql84-primary"=>"3308:3306","mysql84-replica"=>"3309:3306"}.each do |key,ports|
+  service = mysql.fetch("services").fetch(key)
+  assert(service["image"] == "${{ needs.selection.outputs.mysql == 'true' && '#{image}' || '' }}", "Older servers #{key} image")
+  assert(service["ports"] == [ports], "older #{key} address")
+end
+reuse = mysql.fetch("steps").find { |step| step.dig("env","SPEC_GROUP_PROGRAM") == "reuse" }.fetch("env")
+assert(reuse["MYSQL_DATABASE_URL"] == "mysql://grant:password@127.0.0.1:3308/grant_db?ssl-mode=required", "older MySQL primary")
+assert(reuse["MYSQL_REPLICA_URL"] == "mysql://grant:password@127.0.0.1:3309/grant_replica_db?ssl-mode=required", "older MySQL replica")
+pg = spec.fetch("psql-spec").fetch("steps")
+image = "postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf"
+tools = pg.find { |step| step["name"] == "Use the older server's pg_dump and psql" }
+servers = pg.find { |step| step["name"] == "Start the older TLS servers" }
+assert([tools,servers].all? { |step| step["if"] == "needs.selection.outputs.pg == 'true'" }, "older PG selection")
+assert(tools.dig("env","PG_IMAGE") == image, "older PG client image")
+assert(servers["run"] == %Q(scripts/pg-tls-test-servers.sh "#{image}" "$RUNNER_TEMP/pg17-tls" >> "$GITHUB_ENV"), "older PG server image")
+helper = File.read(File.join(__dir__, "pg-tls-test-servers.sh"))
+["localhost:5432/grant_db","localhost:5433/grant_replica_db","GRANT_PG_TLS_PORT=5433","GRANT_PG_TLS12_PORT=5434"].each do |address|
+  assert(helper.include?(address), "older PG address #{address}")
 end
 
 links = spec.fetch("link-checks")

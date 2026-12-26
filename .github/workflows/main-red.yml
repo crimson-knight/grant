@@ -2,16 +2,26 @@ name: Main run report
 on:
   workflow_run:
     workflows: [spec]
-    types: [completed]
+    types: [in_progress, completed]
+  pull_request_target:
     branches: [main]
+    types: [opened, reopened, synchronize, edited, closed]
+  issues:
+    types: [opened, reopened, labeled, unlabeled, closed, deleted, transferred]
 
-permissions:
-  contents: read
+permissions: {}
+
+# The next event reads fresh records after the previous status writes.
+concurrency:
+  group: grant-main-red
+  queue: max
 
 jobs:
   report-main:
     if: >-
       github.repository == 'crimson-knight/grant' &&
+      github.event_name == 'workflow_run' && github.event.action == 'completed' &&
+      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule')
     runs-on: ubuntu-24.04
@@ -19,12 +29,10 @@ jobs:
       actions: read
       contents: read
       issues: write
-    concurrency:
-      group: grant-main-red
-      queue: max
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: refs/heads/main
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -39,3 +47,33 @@ jobs:
           SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           FULL_RESULT: ${{ github.event.workflow_run.conclusion }}
         run: ruby scripts/main_red.rb
+
+  refresh-pulls:
+    # The reporter's own token writes do not trigger issue workflows.
+    # Refresh directly after it, as well as on PR and human issue events.
+    needs: report-main
+    if: >-
+      !cancelled() && github.repository == 'crimson-knight/grant' &&
+      (needs.report-main.result != 'skipped' ||
+       github.event_name == 'pull_request_target' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+       (github.event_name == 'issues' && (github.event.label.name == 'main-red' ||
+         contains(github.event.issue.labels.*.name, 'main-red'))))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/main
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Set the current status on each open main head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_RESULT: ${{ needs.report-main.result }}
+        run: ruby scripts/main_repair.rb

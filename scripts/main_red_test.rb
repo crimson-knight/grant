@@ -20,6 +20,38 @@ Dir.mktmpdir do |dir|
     raise unless history.newer(first, tip) == [tip, next_commit]
     raise unless history.newer(next_commit, tip) == [tip]
     raise unless history.newer(tip, tip).empty? && history.newer("0"*40, tip).empty?
+    # Exercise the real command line with the service isolated. The
+    # ineligible event must stop before a request. An old failure may
+    # read a later main result but must leave the incident alone.
+    stub = File.join(dir,"gh")
+    File.write(stub, <<~'SH')
+      #!/bin/bash
+      printf '%s\n' "$*" >> calls
+      case "$*" in
+        'api repos/owner/repo/commits/main --jq .sha') echo "$TIP" ;;
+        'api -X GET repos/owner/repo/actions/workflows/spec.yml/runs?'*)
+          printf '{"head_sha":"%s","head_branch":"main","event":"push","conclusion":"success","id":90}\n' "$TIP" ;;
+        'api -X GET repos/owner/repo/actions/runs/90/jobs?'*)
+          echo '{"name":"Required test matrix","conclusion":"success"}' ;;
+        *) exit 19 ;;
+      esac
+    SH
+    File.chmod(0755,stub)
+    env = {"PATH"=>"#{dir}:#{ENV.fetch('PATH')}","TIP"=>tip,"GITHUB_REPOSITORY"=>"owner/repo",
+           "SOURCE_BRANCH"=>"main","SOURCE_REPO"=>"owner/repo","SOURCE_SHA"=>first,
+           "SOURCE_ID"=>"82","FULL_RESULT"=>"failure","SOURCE_ATTEMPT"=>"1"}
+    script = File.expand_path("main_red.rb",__dir__)
+    ["pull_request","push"].each do |event|
+      File.write("calls","")
+      output,status = Open3.capture2e(env.merge("SOURCE_EVENT"=>event),RbConfig.ruby,script)
+      calls=File.readlines("calls")
+      raise "Reporter at the command line #{event}: #{output}" unless status.success? && output.empty?
+      raise "ineligible reporter" if event=="pull_request" && !calls.empty?
+      if event=="push"
+        raise "old failure issued a write" unless calls.size==3 && calls[0].include?("commits/main") &&
+              calls[1].include?("workflows/spec.yml/runs") && calls[2].include?("actions/runs/90/jobs")
+      end
+    end
   end
 end
 
