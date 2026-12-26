@@ -26,13 +26,13 @@ private module HeldCursor
     session.database.schema.list_of_entries.find! { |entry| entry.object_name == name }.root_page
   end
 
-  def self.rows(session : Query::Session) : Query::TableCursor
-    Query::TableCursor.new(session.database, root_page(session, "t"))
+  def self.rows(session : Query::Session, reverse : Bool = false) : Query::TableCursor
+    Query::TableCursor.new(session.database, root_page(session, "t"), reverse)
   end
 
-  def self.entries(session : Query::Session) : Query::IndexCursor
+  def self.entries(session : Query::Session, reverse : Bool = false) : Query::IndexCursor
     order = Query::IndexOrder.new([Core::Collation::Binary] of Core::Collation, [false])
-    Query::IndexCursor.new(session.database, root_page(session, "tb"), order)
+    Query::IndexCursor.new(session.database, root_page(session, "tb"), order, reverse)
   end
 
   # *sql* after its first row, registered as the driver registers it.
@@ -56,7 +56,67 @@ private module HeldCursor
 end
 
 describe "a cursor held across a write" do
+  describe "#first" do
+    it "starts reverse scans at the rightmost table and index cells" do
+      session = HeldCursor.session
+      rows = HeldCursor.rows(session, reverse: true)
+      entries = HeldCursor.entries(session, reverse: true)
+      rows.first.should be_true
+      rows.rowid.should eq(400)
+      entries.first.should be_true
+      entries.record.should eq([998, 2])
+    end
+
+    context "at the boundary of one row" do
+      it "returns the only entry once at the largest signed rowid" do
+        session = HeldCursor.session
+        HeldCursor.write(session, "DELETE FROM t")
+        HeldCursor.write(session, "INSERT INTO t VALUES(9223372036854775807, 0)")
+        rows = HeldCursor.rows(session, reverse: true)
+        rows.first.should be_true
+        rows.rowid.should eq(Int64::MAX)
+        rows.advance.should be_false
+      end
+    end
+
+    context "just past the boundary after the only key disappears" do
+      it "leaves neither cursor on a cell" do
+        session = HeldCursor.session
+        HeldCursor.write(session, "DELETE FROM t")
+        {HeldCursor.rows(session, reverse: true), HeldCursor.entries(session, reverse: true)}.each do |cursor|
+          cursor.first.should be_false
+          cursor.valid?.should be_false
+          cursor.advance.should be_false
+        end
+      end
+    end
+  end
+
   describe "#seek" do
+    it "keeps a missing key's predecessor through another save before advancing" do
+      session = HeldCursor.session
+      rows = HeldCursor.rows(session, reverse: true)
+      entries = HeldCursor.entries(session, reverse: true)
+      rows.seek(200_i64).should be_true
+      entries.seek([800_i64] of Grant::SQLiteEngine::Value).should be_true
+      {rows, entries}.each(&.save_position)
+      HeldCursor.write(session, "DELETE FROM t WHERE id=200")
+      {rows, entries}.each do |cursor|
+        cursor.saved?.should be_true
+        cursor.restore_position.should be_false
+        cursor.valid?.should be_false
+        cursor.save_position
+        cursor.saved?.should be_true
+      end
+      HeldCursor.write(session, "DELETE FROM t WHERE id=4")
+      rows.advance.should be_true
+      rows.rowid.should eq(198)
+      entries.advance.should be_true
+      entries.record.should eq([798, 202])
+      entries.advance.should be_true
+      entries.record.should eq([796, 204])
+    end
+
     it "moves to the first entry at or after the key" do
       session = HeldCursor.session
       rows = HeldCursor.rows(session)
@@ -392,6 +452,83 @@ describe "a cursor held across a write" do
         session = HeldCursor.session
         ["id = 401", "id > 400", "b = 599"].each do |where|
           HeldCursor.all(session, "SELECT id FROM t WHERE #{where}").should be_empty
+        end
+      end
+    end
+  end
+
+  describe "#compile" do
+    it "reverses an index with descending keys for ascending results" do
+      session = HeldCursor.session
+      HeldCursor.write(session, "CREATE INDEX rev ON t(b DESC)")
+      HeldCursor.all(session, "SELECT b FROM t INDEXED BY rev ORDER BY b LIMIT 2").should eq([[600], [602]])
+    end
+
+    context "at the boundary of a matching collation" do
+      it "uses the term's direction with an explicit binary collation" do
+        HeldCursor.all(HeldCursor.session, "SELECT b FROM t ORDER BY b COLLATE BINARY DESC LIMIT 1").should eq([[998]])
+      end
+    end
+
+    context "just past the boundary of the result columns" do
+      it "rejects an absent ordering column" do
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such column: missing") do
+          HeldCursor.session.prepare("SELECT b FROM t ORDER BY missing DESC")
+        end
+      end
+    end
+  end
+
+  describe "#compile_plan" do
+    it "fills a new table in reverse index order" do
+      session = HeldCursor.session
+      HeldCursor.write(session, "CREATE TABLE copy AS SELECT b FROM t ORDER BY b DESC LIMIT 2")
+      HeldCursor.all(session, "SELECT b FROM copy ORDER BY rowid").should eq([[998], [996]])
+    end
+
+    context "at the boundary of one matching row" do
+      it "copies the endpoint" do
+        session = HeldCursor.session
+        HeldCursor.write(session, "CREATE TABLE copy AS SELECT b FROM t WHERE b>=998 ORDER BY b DESC")
+        HeldCursor.all(session, "SELECT b FROM copy").should eq([[998]])
+      end
+    end
+
+    context "just past the boundary of the index" do
+      it "copies nothing" do
+        session = HeldCursor.session
+        HeldCursor.write(session, "CREATE TABLE copy AS SELECT b FROM t WHERE b>998 ORDER BY b DESC")
+        HeldCursor.all(session, "SELECT b FROM copy").should be_empty
+      end
+    end
+  end
+
+  describe "#view_plan" do
+    it "keeps the columns of a view in reverse index order for its trigger" do
+      session = HeldCursor.session
+      HeldCursor.write(session, "CREATE VIEW v AS SELECT b FROM t ORDER BY b DESC LIMIT 1")
+      HeldCursor.write(session, "CREATE TABLE seen(b)")
+      HeldCursor.write(session, "CREATE TRIGGER remember INSTEAD OF DELETE ON v BEGIN INSERT INTO seen VALUES(OLD.b); END")
+      HeldCursor.write(session, "DELETE FROM v")
+      HeldCursor.all(session, "SELECT b FROM seen").should eq([[998]])
+    end
+
+    context "at the boundary of the last key" do
+      it "keeps the view's one column" do
+        session = HeldCursor.session
+        HeldCursor.write(session, "CREATE VIEW v AS SELECT b FROM t WHERE b=998 ORDER BY b DESC")
+        view = session.view("v") || raise "missing view"
+        Grant::SQLiteEngine::Query::Compiler.new(session).view_plan(view).list_of_column_names.should eq(["b"])
+      end
+    end
+
+    context "just past the boundary of the view's table" do
+      it "reports the missing table" do
+        session = HeldCursor.session
+        HeldCursor.write(session, "CREATE VIEW v AS SELECT b FROM gone ORDER BY b DESC")
+        view = session.view("v") || raise "missing view"
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") do
+          Grant::SQLiteEngine::Query::Compiler.new(session).view_plan(view)
         end
       end
     end

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- #606: **A SELECT left open across ROLLBACK could return changes that were undone.**
+  Grant's SQLite engine now scans a table or index backward when it supplies the requested
+  order. After rollback the scan continues from its last key in the restored data.
+  A query that already sorted all its rows keeps those results, as in C SQLite.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
