@@ -871,8 +871,8 @@ module Grant::Columns
       {% else %}
         {% setter_type = ann[:setter_type] %}
       {% end %}
-      # A new record takes the generated key it is given; a saved record keeps its own.
-      if hash.has_key?({{column.stringify}}){% if ann[:primary] && ann[:auto] != false %} && new_record?{% end %} && !__mass_assign_special_{{column.name.id}}(hash[{{column.stringify}}])
+      # A new record takes the generated key it is given, and nil gives none; a saved record keeps its own.
+      if hash.has_key?({{column.stringify}}){% if ann[:primary] && ann[:auto] != false %} && new_record? && !hash[{{column.stringify}}].nil?{% end %} && !__mass_assign_special_{{column.name.id}}(hash[{{column.stringify}}])
         error = nil
         begin
           val = Grant::Type.convert_type hash[{{column.stringify}}], {{setter_type}}
