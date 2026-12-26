@@ -67,10 +67,13 @@ BUILDS = [
   Build.new("control (libsqlite3)", DEFAULT_PROBE, [], true, CONTROL_LINES),
   Build.new("C only (grant/adapter/sqlite)", C_ONLY_PROBE, [], true, C_ONLY_LINES, true),
 ]
-# The tokenizer, the parser and the errors they raise. They read text only: no
-# file, page, query or database. A new name here is one more part of the engine
-# in every app on the C library, so it needs a reason in the pull request.
-ENGINE_PARTS_THE_SCHEMA_READS = %w[TextScan CreateStatement SQL Error SchemaError UnsupportedSQL LimitExceeded].freeze
+# The tokenizer, the parser, and the error classes of errors.cr, which the
+# parser requires. They read text only: no file, page, query or database. A new
+# name here is one more part of the engine in every app on the C library, so it
+# needs a reason in the pull request.
+ENGINE_ERRORS = File.read(File.join(ROOT, "src/grant/sqlite_engine/errors.cr")).scan(/^  class (\w+)/).flatten.freeze
+abort "no error class found in src/grant/sqlite_engine/errors.cr" if ENGINE_ERRORS.empty?
+ENGINE_PARTS_THE_SCHEMA_READS = (%w[TextScan CreateStatement SQL] + ENGINE_ERRORS).freeze
 # A symbol of the engine itself (its pager, queries, database).
 ENGINE_SYMBOL = /SQLiteEngine::(?!(?:#{ENGINE_PARTS_THE_SCHEMA_READS.join("|")})\b)/
 SQLITE_SYMBOL = /\s_?sqlite3_(open_v2|prepare_v2|step|finalize|libversion)(@.*)?$/
