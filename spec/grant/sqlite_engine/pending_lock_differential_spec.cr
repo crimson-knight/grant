@@ -175,6 +175,20 @@ private module PendingLock
         @list_of_processes << program
         names.each_char { |name| @process_of[name] = program }
       end
+      wait_until_open
+    end
+
+    # Opening a file takes a SHARED lock for a moment, which a "bytes" step
+    # must not meet, so the steps begin once every connection is open.
+    private def wait_until_open : Nil
+      @process_of.each_key { |name| start(name, "opened") }
+      @process_of.each_key do |name|
+        answer = finish(name)
+        next if answer == "opened"
+        @list_of_processes.each(&.terminate)
+        @list_of_processes.each(&.wait)
+        raise "the connection #{name} did not open: #{answer}"
+      end
     end
 
     # Sends *sql* to the connection *name* and does not wait.
@@ -830,6 +844,21 @@ describe "A COMMIT on Grant's SQLite engine that readers hold up" do
 
   {% unless flag?(:win32) %}
     context "with readers in other programs" do
+      it "begins the steps once every connection is open, and refuses a file that does not open" do
+        PendingLock.with_folder do |folder|
+          path = File.join(folder, "main.db")
+          PendingLock.make_file(path, "DELETE")
+          PendingLock.each_engine do |engine_name, _|
+            programs = PendingLock::Programs.new(engine_name, path, ["WD", "B"])
+            PendingLock.bytes_locked(path).should eq("none")
+            programs.close
+            expect_raises(Exception, "the connection A did not open: 14 open: unable to open database file") do
+              PendingLock::Programs.new(engine_name, File.join(folder, "missing", "main.db"), ["A"])
+            end
+          end
+        end
+      end
+
       it "refuses new readers of its own and of a third program while another program reads, whose own new readers start" do
         PendingLock.expect_between_programs(["WD", "BE", "F"], [
           {"bytes", "none"},
