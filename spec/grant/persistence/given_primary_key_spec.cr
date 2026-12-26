@@ -224,10 +224,11 @@ describe "a primary key the caller gives" do
 
     context "just past the boundary" do
       it "refuses a key one past the largest Int64 and stores nothing" do
-        ticket = GivenKeyTicket.create({"id" => "9223372036854775808", "status" => GivenKeyStatus::Closed})
+        error = expect_raises(Grant::RecordInvalid) do
+          GivenKeyTicket.create!({"id" => "9223372036854775808", "status" => GivenKeyStatus::Closed})
+        end
 
-        ticket.errors.map(&.to_s).should eq([%(Id Invalid Int64: "9223372036854775808")])
-        ticket.new_record?.should be_true
+        error.message.should eq(%(Validation failed: Id Invalid Int64: "9223372036854775808"))
         GivenKeyTicket.count.should eq(0)
       end
     end
