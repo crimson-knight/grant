@@ -174,7 +174,7 @@ describe Grant::DatabaseConfigurations do
       end
     end
 
-    context "at the boundary: a pool of 1 and Int32::MAX (an Int32, so no larger size exists), and none given" do
+    context "at the boundary: a pool of 1 and Int32::MAX, and none given" do
       it "registers each connection with the size of the file, else 25" do
         {"pool: 1" => 1, "pool: 2147483647" => Int32::MAX, "database_tasks: true" => 25}.each do |line, size|
           begin
@@ -207,6 +207,17 @@ describe Grant::DatabaseConfigurations do
           Grant::DatabaseConfigurations.parse(yaml, "test", c03_env({} of String => String)).establish_connections.map(&.name).should eq ["c03cfg_first"]
         ensure
           Grant::ConnectionRegistry.remove_connection("c03cfg_first", :writing)
+        end
+      end
+    end
+
+    context "outside Int32: a pool of 2147483648 and -2147483649" do
+      it "refuses the file while reading it" do
+        {"2147483648", "-2147483649"}.each do |size|
+          expect_raises(Grant::DatabaseConfigurationError, /\AInvalid database configuration: Can't read Int32 at line \d+, column \d+/) do
+            c03_pool_configurations("pool: #{size}")
+          end
+          Grant::ConnectionRegistry.connection_exists?("c03cfg_first", :writing).should be_false
         end
       end
     end
