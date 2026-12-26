@@ -35,6 +35,21 @@ private module CommitJudgeFixture
     Query::ParentRows.for_child(Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value), child.list_of_foreign_keys.first, child)
   end
 
+  # The rows foreign_key_check reports, or, when the parent table of c has no key,
+  # the rows of c without a parent.
+  private def self.rows_without_a_parent(session : Query::Session) : Int32
+    Query::ForeignKeyCheck.new(session, nil).rows.size
+  rescue Query::ForeignKeyMismatch
+    parent = parent_rows(session)
+    count = 0
+    child = session.write_table("c") || raise "no table c"
+    position = child.list_of_foreign_keys.first.list_of_child_positions.first
+    Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value).cursor_rows(child) do |_, row|
+      count += 1 unless row[position].nil? || parent.try(&.parent_exists?([row[position]] of Grant::SQLiteEngine::Value))
+    end
+    count
+  end
+
   # Runs *list_of_statements*: one that starts with ! is refused for a foreign
   # key, every other one before the last is accepted, and the last ends as
   # *outcome* says, on C as *outcome_in_c* says. Afterward foreign_key_check
@@ -48,7 +63,7 @@ private module CommitJudgeFixture
         refused = position == list_of_statements.size - 1 ? outcome.refused? : sql.starts_with?('!')
         error_of(session, sql.lchop('!')).should eq(refused ? ForeignKeyTruth::REFUSED : nil)
       end
-      ForeignKeyCheck.new(session, nil, compares_rows: true).rows.size.should eq(orphan_count)
+      rows_without_a_parent(session).should eq(orphan_count)
       if beside_c && SQLiteEngineReferenceLibrary.linked?
         c_error, _ = ReplaceDifferential.last_errors(list_of_statements.map(&.lchop('!')))
         c_error.should eq(outcome_in_c.refused? ? ForeignKeyTruth::REFUSED : nil)
@@ -68,31 +83,6 @@ private module CommitJudgeFixture
   # which creates new_*name*, from the rows *copied* selects.
   def self.rebuild(name : String, ddl : String, copied : String) : Array(String)
     [ddl, "INSERT INTO new_#{name} #{copied}", "DROP TABLE #{name}", "ALTER TABLE new_#{name} RENAME TO #{name}"]
-  end
-end
-
-describe Grant::SQLiteEngine::Query::DeferredViolations do
-  describe "#without_deferral" do
-    counts = Grant::SQLiteEngine::Query::DeferredViolations
-
-    it "sets the violations of immediate keys aside, and ON brings them back" do
-      aside = counts.new(of_deferred_keys: 1_i64, of_immediate_keys: 2_i64).without_deferral
-      aside.should eq(counts.new(of_deferred_keys: 1_i64, set_aside: 2_i64, rows_decide: true))
-      aside.with_deferral.should eq(counts.new(of_deferred_keys: 1_i64, of_immediate_keys: 2_i64, rows_decide: true))
-    end
-
-    context "at the boundary: one count above zero and one below" do
-      it "still asks the rows, for neither hides the other" do
-        counts.new(of_deferred_keys: 1_i64, of_immediate_keys: -1_i64).refuse_commit?.should be_false
-        counts.new(of_deferred_keys: 1_i64, of_immediate_keys: -1_i64).without_deferral.refuse_commit?.should be_true
-      end
-    end
-
-    context "just past the boundary: nothing is counted" do
-      it "does not ask the rows" do
-        counts.new.without_deferral.rows_decide.should_not be_true
-      end
-    end
   end
 end
 
@@ -157,12 +147,12 @@ describe Grant::SQLiteEngine::Query::Session do
     end
 
     context "at the boundary: off and on again" do
-      it "counts the repair" do
+      it "still accepts the repair" do
         session = CommitJudgeFixture.session_after(*open)
         session.defer_foreign_keys = false
         session.defer_foreign_keys = true
         CommitJudgeFixture.error_of(session, "INSERT INTO p VALUES (5)").should be_nil
-        session.deferred_violations.of_immediate_keys.should eq(0)
+        CommitJudgeFixture.error_of(session, "COMMIT").should be_nil
       end
     end
 
@@ -240,14 +230,11 @@ describe Grant::SQLiteEngine::Query::Session do
         empty + [on, "BEGIN", put_off, "INSERT INTO c VALUES (2, 5)", "SAVEPOINT s", "DELETE FROM c", put_off_no, "ROLLBACK TO s", "COMMIT"])
     end
 
-    # The count of a key declared DEFERRED misses no repair, so it is back at
-    # zero. An immediate key's is not: the rows decide, and an old orphan is one.
-    # 0.32.1 refuses it too.
-    old_and_new = {"" => refused, initially_deferred => accepted}
-    old_and_new.each do |deferred, outcome|
-      CommitJudgeFixture.check("an old orphan is left, and the new one is repaired#{deferred}", outcome,
+    # The old orphan is not the transaction's (#491).
+    {"", initially_deferred}.each do |deferred|
+      CommitJudgeFixture.check("an old orphan is left, and the new one is repaired#{deferred}", accepted,
         ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(id INTEGER PRIMARY KEY, x REFERENCES p(id)#{deferred})", "INSERT INTO c VALUES (1, 99)", on,
-         "BEGIN", put_off, "INSERT INTO c VALUES (2, 5)", put_off_no, "INSERT INTO p VALUES (5)", "COMMIT"], orphan_count: 1, outcome_in_c: accepted)
+         "BEGIN", put_off, "INSERT INTO c VALUES (2, 5)", put_off_no, "INSERT INTO p VALUES (5)", "COMMIT"], orphan_count: 1)
     end
 
     CommitJudgeFixture.check("the orphan is in a TEMP table", refused,

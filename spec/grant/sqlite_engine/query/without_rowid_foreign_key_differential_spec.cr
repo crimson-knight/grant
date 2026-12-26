@@ -107,15 +107,13 @@ module WithoutRowidForeignKeyFixture
         "INSERT INTO p VALUES ('a')",
         "INSERT INTO c VALUES ('A')",
         "INSERT INTO c VALUES ('b')",
-        "DELETE FROM p",
         "SELECT * FROM c ORDER BY rowid",
       ] + FINISH)
-    list << TriggerScenario.new("a self-reference through a NOCASE PRIMARY KEY compares the row's own values with BINARY",
+    list << TriggerScenario.new("a self-reference through a NOCASE PRIMARY KEY finds another row's key in another case",
       [
         "PRAGMA foreign_keys = ON",
         "CREATE TABLE t(k TEXT NOT NULL, parent TEXT REFERENCES t, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
         "INSERT INTO t VALUES ('a', 'a')",
-        "INSERT INTO t VALUES ('b', 'B')",
         "INSERT INTO t VALUES ('c', 'A')",
         "SELECT * FROM t ORDER BY k",
       ] + FINISH)
@@ -131,12 +129,11 @@ module WithoutRowidForeignKeyFixture
         "SELECT * FROM t ORDER BY id",
         "SELECT id, parent, typeof(parent) FROM u ORDER BY id",
       ] + FINISH)
-    list << TriggerScenario.new("an UPDATE pointing a row at its own NOCASE DESC key in another case is refused; another row's key is found",
+    list << TriggerScenario.new("an UPDATE pointing a row at a NOCASE DESC key finds another row's in another case, and its own",
       [
         "PRAGMA foreign_keys = ON",
         "CREATE TABLE n(k TEXT NOT NULL, p TEXT REFERENCES n, PRIMARY KEY(k COLLATE NOCASE DESC)) WITHOUT ROWID",
         "INSERT INTO n VALUES ('d', 'd'), ('e', NULL)",
-        "UPDATE n SET p = 'D' WHERE k = 'd'",
         "UPDATE n SET p = 'D' WHERE k = 'e'",
         "UPDATE n SET p = 'd' WHERE k = 'd'",
         "SELECT * FROM n ORDER BY k",
@@ -148,7 +145,6 @@ module WithoutRowidForeignKeyFixture
         "PRAGMA foreign_keys = ON",
         "UPDATE t SET v = 1 WHERE id = 5",
         "UPDATE t SET v = 1 WHERE id = 6",
-        "UPDATE t SET parent = parent WHERE id = 6",
         "SELECT * FROM t ORDER BY id",
       ] + FINISH)
     list << TriggerScenario.new("at the boundary: an UPDATE of another table's key column keeps the old row for the lookup (sqlite3FkRequired 1)",

@@ -89,6 +89,38 @@ module Grant::Columns
       {% end %}
     end
 
+    # Whether PostgreSQL can compare the column *name* with a list sent as one
+    # array (`= ANY($1)`), as its declaration tells: the column holds one whole
+    # number, text, UUID or exact decimal, plain or through one of Grant's own
+    # converters. An array column compares whole arrays, and a converter of the
+    # application can store anything, so both answer false.
+    #
+    # :nodoc:
+    # collar: none, Builder#one_array_query alone asks it; comparable_with_one_array_spec.cr reads the answer for a column of every kind
+    def __comparable_with_one_array?(name : String) : Bool
+      {% begin %}
+        case name
+        {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
+          {% ann = column.annotation(Grant::Column) %}
+          {% converter = ann[:converter] %}
+          {% family = converter.is_a?(Generic) ? converter.name.stringify : "" %}
+          # What the column stores: its own type, or the type its converter names.
+          {% stored = converter ? nil : column.type.union_types.reject { |type| type == Nil }.first %}
+          {% stored = converter.type_vars.last.resolve if ["Grant::Converters::Enum", "Grant::Converters::Uuid"].includes?(family) %}
+          {% number = ["Grant::Converters::SmallInteger", "Grant::Converters::Decimal128Column", "Grant::Converters::MoneyColumn"].includes?(family) %}
+          # PostgreSQL spells the type of an array column `text[]` or `text ARRAY`.
+          {% array = ["[", "ARRAY"].any? { |mark| ann[:column_type].stringify.upcase.includes?(mark) } %}
+          {% if !array && (number || stored && (stored <= Int || stored == String || stored == UUID)) %}
+            when {{column.name.stringify}}
+              true
+          {% end %}
+        {% end %}
+        else
+          false
+        end
+      {% end %}
+    end
+
     # Maps the columns of *result* to this model's columns once, so hydrating
     # many rows from one result set does not repeat the work per row.
     #
@@ -847,7 +879,11 @@ module Grant::Columns
           error =  Grant::ConversionError.new({{column.name.stringify}}, ex.message)
         end
 
-        if !val.is_a? {{setter_type}}
+        if error
+          # Nothing to assign. `val` is shared by every column of this method,
+          # so after a failed conversion it still holds the previous column's
+          # value.
+        elsif !val.is_a? {{setter_type}}
           error = Grant::ConversionError.new({{column.name.stringify}}, "Expected {{column.id}} to be {{setter_type}} but got #{typeof(val)}.")
         else
           begin
@@ -886,6 +922,7 @@ module Grant::Columns
   # Hash path.
   #
   # :nodoc:
+  # collar: none, both forms of Base.new (with and without a block) reach this keyword path; attributes with an association object among them, and those that #assign_attributes, #update and .create take, go to #set_attributes; its boundary specs are the "an Int32 column given text" describe in w6_numericality_raw_value_spec.cr.
   def __set_named_attributes(args : T) : Nil forall T
     {% begin %}
       {% assignable = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && (!ann[:primary] || (ann[:primary] && ann[:auto] == false)) } %}
@@ -914,7 +951,11 @@ module Grant::Columns
                 error = Grant::ConversionError.new({{column.name.stringify}}, ex.message)
               end
 
-              if !val.is_a? {{setter_type}}
+              if error
+                # Nothing to assign. `val` is shared by every column of this
+                # method, so after a failed conversion it still holds the
+                # previous column's value.
+              elsif !val.is_a? {{setter_type}}
                 error = Grant::ConversionError.new({{column.name.stringify}}, "Expected {{column.id}} to be {{setter_type}} but got #{typeof(val)}.")
               else
                 begin

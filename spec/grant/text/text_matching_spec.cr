@@ -399,6 +399,23 @@ describe Grant::TextMatching do
     end.should be_empty
   end
 
+  it "finds the binds of `column = ANY(placeholder)` like the pattern of its comment" do
+    pattern = /["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s*=\s*ANY\s*\(\s*(\?|\$\d+)/i
+    tokens = SQL_TOKENS + ["ANY", "aNy", " = ANY(", "=any ( ", "ANY(?", "ALL("]
+    extra = [
+      %(SELECT id FROM "cards" WHERE "cards"."pin_code" = ANY($1) AND "id" IN ($2,$3) LIMIT 1),
+      %(UPDATE cards SET "note" = $1 WHERE (`pin_code`=any(?)) OR "email" = ANY ( $12::text[] )),
+      %(/* é */ SELECT id FROM "café" WHERE "pin_code" = ANY($1)),
+      "pin_code = ANY(ARRAY[$1])", "pin_code = ANYTHING($1)", "pin_code = ANY $1", "pin_code = ANY($x)",
+      "pin_code <> ANY($1)", "pin_code = ALL($1)", "$1 = ANY(tags)", "pin_code = ANY(", "pin_code = ANY",
+    ]
+    mismatches(inputs_for(tokens, extra)) do |text|
+      expected = [] of {String, String, Int32}
+      text.scan(pattern) { |match| expected << {match[1], match[2], match.begin(2)} }
+      {expected, TM.any_array_binds(text).map { |bind| {bind.column, bind.placeholder.text, bind.placeholder.index} }}
+    end.should be_empty
+  end
+
   it "finds IN-list binds like the old Encryption::LogFilter::IN_LIST" do
     pattern = /["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s+(?:NOT\s+)?IN\s*\(([^)]*)\)/i
     mismatches(inputs_for(SQL_TOKENS)) do |text|
@@ -445,13 +462,14 @@ describe Grant::TextMatching do
     # piece that keeps a backtracking matcher busy. Quadrupling the input must
     # not take more than about eight times as long (a quadratic matcher would
     # take sixteen).
-    pieces = ["a", " ", "1", "$", "(", "a.", "\"a\"", "JOIN a ", "INSERT INTO a(", "x IN (", "for ", "%{a", "/share/", "x as ", "'", "a = ", "K"]
+    pieces = ["a", " ", "1", "$", "(", "a.", "\"a\"", "JOIN a ", "INSERT INTO a(", "x IN (", "x = ANY(", "for ", "%{a", "/share/", "x as ", "'", "a = ", "K"]
     run_all = ->(count : Int32) do
       pieces.each do |piece|
         text = piece * count
         TM.simple_identifier?(text)
         TM.qualified_identifier?(text)
         TM.comparison_binds(text)
+        TM.any_array_binds(text)
         TM.in_list_binds(text)
         TM.insert_binds(text)
         TM.qualifiers_in(text)

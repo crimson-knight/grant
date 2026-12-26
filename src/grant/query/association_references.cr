@@ -92,12 +92,16 @@ class Grant::Query::Builder(Model)
   end
 
   # The WHERE conditions that refer only to *table*, safe to replay on a query
-  # over that table alone.
+  # over that table alone. A list that this query sends as one array is replayed
+  # as the statement it became: the list to split on that query is the one with
+  # the parents' keys.
   @[TypeOnce]
+  # collar: none, #association_restrictions alone calls it; in_one_array_spec.cr covers it through eager_load
   private def where_fields_for_table(table : String) : Array(WhereField)
-    @where_fields.select do |field|
+    @where_fields.compact_map do |field|
       qualifiers = qualifiers_of(field)
-      !qualifiers.empty? && qualifiers.all? { |qualifier| qualifier == table }
+      next if qualifiers.empty? || qualifiers.any? { |qualifier| qualifier != table }
+      one_array_statement(field) || field
     end
   end
 

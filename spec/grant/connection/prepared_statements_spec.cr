@@ -47,6 +47,66 @@ describe "prepared statements" do
     cache.fetch("b") { "rebuilt B" }.should eq "rebuilt B"
   end
 
+  context "statement_limit" do
+    context "at the boundary: 1 and Int32::MAX (an Int32, so no larger limit exists)" do
+      it "keeps one statement cached at 1" do
+        adapter = C02Support.establish("c02_prepared", pool_size: 1, initial_pool_size: 1, statement_limit: 1)
+
+        adapter.database.prepared_statements_cache?.should be_true
+        cached_statements_after(adapter, 4).should eq 1
+      end
+
+      it "caches every statement at Int32::MAX without reserving room for them" do
+        adapter = C02Support.establish("c02_prepared", pool_size: 1, initial_pool_size: 1, statement_limit: Int32::MAX)
+
+        adapter.database.prepared_statements_cache?.should be_true
+        cached_statements_after(adapter, 5).should be >= 5
+      end
+    end
+
+    context "just past the boundary: -1 and Int32::MIN" do
+      it "refuses each when the connection is registered, and registers nothing" do
+        {-1, Int32::MIN}.each do |limit|
+          expect_raises(ArgumentError, /\Astatement_limit must not be negative \(got #{limit}\)\z/) do
+            C02Support.establish("c02_prepared", pool_size: 1, initial_pool_size: 1, statement_limit: limit)
+          end
+        end
+        Grant::ConnectionRegistry.connection_exists?("c02_prepared", :writing).should be_false
+      end
+    end
+  end
+
+  describe Grant::Adapter::Base do
+    describe "#statement_limit=" do
+      it "takes a limit on an adapter built by hand" do
+        adapter = Grant::Adapter::Sqlite.new(name: "c02_by_hand", url: "sqlite3::memory:")
+        adapter.statement_limit = 7
+        adapter.statement_limit.should eq 7
+      end
+
+      context "at the boundary: 0, 1 and Int32::MAX (an Int32, so no larger limit exists)" do
+        it "takes each" do
+          adapter = Grant::Adapter::Sqlite.new(name: "c02_by_hand", url: "sqlite3::memory:")
+          {0, 1, Int32::MAX}.each do |limit|
+            adapter.statement_limit = limit
+            adapter.statement_limit.should eq limit
+          end
+        end
+      end
+
+      context "just past the boundary: -1 and Int32::MIN" do
+        it "refuses each and keeps the limit set before" do
+          adapter = Grant::Adapter::Sqlite.new(name: "c02_by_hand", url: "sqlite3::memory:")
+          adapter.statement_limit = 7
+          {-1, Int32::MIN}.each do |limit|
+            expect_raises(ArgumentError, /\Astatement_limit must not be negative \(got #{limit}\)\z/) { adapter.statement_limit = limit }
+          end
+          adapter.statement_limit.should eq 7
+        end
+      end
+    end
+  end
+
   it "stops caching when statement_limit is 0" do
     adapter = C02Support.establish("c02_prepared", pool_size: 1, initial_pool_size: 1, statement_limit: 0)
 

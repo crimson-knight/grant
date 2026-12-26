@@ -376,6 +376,41 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     end
   end
 
+  describe "#delete_stored_row" do
+    # A session with a table p of two rows, and the table.
+    two_rows = -> do
+      session = NewParentFixture.session_after("CREATE TABLE p(id INTEGER PRIMARY KEY, v)", "CREATE INDEX pv ON p(v)", "INSERT INTO p VALUES (1, 5), (2, 6)")
+      {session, session.write_table("p") || raise "no table p"}
+    end
+    left = ->(session : Grant::SQLiteEngine::Query::Session) do
+      NewParentFixture.rows(session, "SELECT id FROM p ORDER BY id") + NewParentFixture.rows(session, "PRAGMA integrity_check")
+    end
+
+    it "deletes the row" do
+      session, table = two_rows.call
+      session.run_write([] of Grant::SQLiteEngine::Value, &.delete_stored_row(table, 1_i64, [1_i64, 5_i64] of Grant::SQLiteEngine::Value))
+      left.call(session).should eq(["2", "ok"])
+    end
+
+    context "at the boundary: the row holds other values than those read before" do
+      it "deletes it with the index entries it has now" do
+        session, table = two_rows.call
+        session.run_write([] of Grant::SQLiteEngine::Value, &.delete_stored_row(table, 1_i64, [1_i64, nil] of Grant::SQLiteEngine::Value))
+        left.call(session).should eq(["2", "ok"])
+      end
+    end
+
+    context "just past the boundary: the row is gone" do
+      it "deletes nothing, where #delete_row calls the file damaged" do
+        session, table = two_rows.call
+        gone = [3_i64, 5_i64] of Grant::SQLiteEngine::Value
+        session.run_write([] of Grant::SQLiteEngine::Value, &.delete_stored_row(table, 3_i64, gone))
+        left.call(session).should eq(["1", "2", "ok"])
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "malformed") { session.run_write([] of Grant::SQLiteEngine::Value, &.delete_row(table, 3_i64, gone)) }
+      end
+    end
+  end
+
   describe ".same_rule?" do
     it "finds one key in two copies of its table's rules" do
       first, second = NewParentFixture.sibling_rules, NewParentFixture.sibling_rules
