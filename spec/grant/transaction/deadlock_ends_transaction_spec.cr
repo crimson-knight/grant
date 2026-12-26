@@ -808,7 +808,7 @@ describe Grant::Transactions do
     context "at the boundary: it failed and the transaction goes on" do
       it "returns false" do
         DeadlockRescueDatabase.prepare do
-          DeadlockRescueNote.after_statement = -> { raise "callback failed" }
+          DeadlockRescueNote.after_statement = -> { raise Grant::StatementInvalid.new("callback failed") }
           DeadlockRescueNote.transaction { DeadlockRescueNote.find!(3).destroy.should be_false }
         end
       end
@@ -876,37 +876,40 @@ describe Grant::AdvisoryLock do
   end
 end
 
-describe Grant::Adapter::Base do
-  describe "#disable_referential_integrity" do
-    it "returns after its block ran" do
-      DeadlockRescueDatabase.prepare do
-        DeadlockRescueNote.adapter.disable_referential_integrity { DeadlockRescueNote.create!(body: "inside") }
-        DeadlockRescueDatabase.added.should eq(["inside"])
-      end
-    end
-
-    context "at the boundary: a statement in the block fails" do
-      it "leaves the connection usable" do
+# On PostgreSQL the switch needs a superuser and ends with the transaction.
+if CURRENT_ADAPTER != "pg"
+  describe Grant::Adapter::Base do
+    describe "#disable_referential_integrity" do
+      it "returns after its block ran" do
         DeadlockRescueDatabase.prepare do
-          expect_raises(Grant::StatementInvalid) do
-            DeadlockRescueNote.adapter.disable_referential_integrity { DeadlockRescueNote.connection.execute("DELETE FROM early_exit_missing") }
-          end
-          should_have_stored_nothing
+          DeadlockRescueNote.adapter.disable_referential_integrity { DeadlockRescueNote.create!(body: "inside") }
+          DeadlockRescueDatabase.added.should eq(["inside"])
         end
       end
-    end
 
-    context "just past the boundary: the server ends the transaction in the block" do
-      it "raises AbortedError and leaves the connection usable" do
-        DeadlockRescueDatabase.prepare do
-          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
-            DeadlockRescueNote.adapter.disable_referential_integrity do
-              DeadlockRescueNote.transaction do
-                EarlyExitDatabase.open_connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+      context "at the boundary: a statement in the block fails" do
+        it "leaves the connection usable" do
+          DeadlockRescueDatabase.prepare do
+            expect_raises(Grant::StatementInvalid) do
+              DeadlockRescueNote.adapter.disable_referential_integrity { DeadlockRescueNote.connection.execute("DELETE FROM early_exit_missing") }
+            end
+            should_have_stored_nothing
+          end
+        end
+      end
+
+      context "just past the boundary: the server ends the transaction in the block" do
+        it "raises AbortedError and leaves the connection usable" do
+          DeadlockRescueDatabase.prepare do
+            expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
+              DeadlockRescueNote.adapter.disable_referential_integrity do
+                DeadlockRescueNote.transaction do
+                  EarlyExitDatabase.open_connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+                end
               end
             end
+            should_have_stored_nothing
           end
-          should_have_stored_nothing
         end
       end
     end
