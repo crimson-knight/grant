@@ -623,13 +623,18 @@ module Grant::Schema
                      remove_unique_constraint add_exclusion_constraint remove_exclusion_constraint add_column
                      remove_column remove_columns change_column change_column_null rename_column rename_table
                      add_reference remove_reference change_table_comment change_column_comment create_enum
-                     drop_enum rename_enum add_enum_value rename_enum_value enable_extension disable_extension
-                     drop_join_table] %}
+                     drop_enum rename_enum add_enum_value rename_enum_value enable_extension disable_extension] %}
       # Runs the statements of `#{{name.id}}_statements`.
       def {{name.id}}(*args, **options) : Nil
         execute_batch({{name.id}}_statements(*args, **options))
       end
     {% end %}
+
+    # Drops the join table with the same reference checks as `#drop_table`.
+    def drop_join_table(first : TableName, second : TableName, table_name : TableName? = nil,
+                        if_exists : Bool = false) : Nil
+      drop_table(table_name || Naming.join_table_name(first, second), if_exists: if_exists)
+    end
 
     # Creates the join table of `#create_join_table_statements`.
     def create_join_table(first : TableName, second : TableName, table_name : TableName? = nil,

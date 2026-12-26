@@ -1,5 +1,6 @@
 require "./table_definition"
 require "./alter_table"
+require "./sqlite_drop_check"
 
 module Grant::Schema
   alias TableName = ::String | Symbol
@@ -24,7 +25,7 @@ module Grant::Schema
   # end
   # ```
   #
-  # Cost notes: these are DDL statements and take no per-row work. Changing a
+  # SQLite drops can scan referencing tables with foreign keys on. Changing a
   # column default is metadata-only on PostgreSQL and on MySQL 8+; older MySQL
   # can rewrite the table. `add_timestamps` with a constant default is
   # metadata-only on PostgreSQL 11+ and can rewrite the table on MySQL.
@@ -110,8 +111,10 @@ module Grant::Schema
                      if_not_exists : Bool = false, temporary : Bool = false,
                      force : Bool | Symbol = false, comment : ::String? = nil,
                      options : ::String? = nil, &) : Nil
-      create_table_statements(name, id, primary_key, if_not_exists, temporary, force, comment, options) { |table| yield table }
-        .each { |sql| execute sql }
+      # Validate the entire definition before dropping an existing table.
+      statements = create_table_statements(name, id, primary_key, if_not_exists, temporary, false, comment, options) { |table| yield table }
+      drop_table(name, if_exists: true, cascade: force == :cascade) if force
+      statements.each { |sql| execute sql }
     end
 
     # Returns the SQL that drops each of *names*, one statement per table.
@@ -120,8 +123,20 @@ module Grant::Schema
       names.map { |name| drop_table_sql(dialect, name.to_s, if_exists, cascade) }.to_a
     end
 
-    def drop_table(*names : TableName, if_exists : Bool = false, cascade : Bool = false) : Nil
-      drop_table_statements(*names, if_exists: if_exists, cascade: cascade).each { |sql| execute sql }
+    # Drops each table. With SQLite foreign keys on, live references in other
+    # tables raise `ReferencedTableError` before the drop. Pass
+    # `allow_foreign_key_actions: true` to let SQLite apply its ON DELETE rules.
+    # `cascade` requests PostgreSQL CASCADE only.
+    def drop_table(*names : TableName, if_exists : Bool = false, cascade : Bool = false,
+                   allow_foreign_key_actions : Bool = false) : Nil
+      list_of_tables = names.map(&.to_s).to_a
+      each_drop(list_of_tables, allow_foreign_key_actions) do |table|
+        execute drop_table_sql(dialect, table, if_exists, cascade)
+      end
+    end
+
+    private def each_drop(list_of_tables : Array(::String), allow_foreign_key_actions : Bool, & : ::String ->) : Nil
+      list_of_tables.each { |table| yield table }
     end
 
     # Returns the SQL that adds `created_at` and `updated_at` to *table*.
@@ -278,6 +293,15 @@ module Grant::Schema
 
     def execute(sql : ::String) : Nil
       execute_batch([sql])
+    end
+
+    private def each_drop(list_of_tables : Array(::String), allow_foreign_key_actions : Bool, & : ::String ->) : Nil
+      if !dialect.sqlite? || allow_foreign_key_actions
+        return super(list_of_tables, allow_foreign_key_actions) { |table| yield table }
+      end
+      @adapter.with_connection do |db|
+        SqliteDropCheck.new(db).run(list_of_tables) { |table| yield table }
+      end
     end
 
     # Runs *statements* in order on one connection, then drops the cached

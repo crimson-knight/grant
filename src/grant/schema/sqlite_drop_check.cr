@@ -1,0 +1,96 @@
+module Grant::Schema
+  # Raised before a SQLite drop when another table still references its rows.
+  class ReferencedTableError < Grant::ErrorBase
+  end
+
+  # :nodoc:
+  # Reads the live connection's catalogs. The adapter cache cannot distinguish
+  # an attachment or a temporary table that shadows the same name in main.
+  struct SqliteDropCheck
+    def initialize(@db : DB::Connection)
+    end
+
+    # Keeps the check and the drop in one snapshot, including when the caller
+    # already has a transaction. A later refusal rolls back earlier names.
+    def run(list_of_tables : Array(::String), & : ::String ->) : Nil
+      if @db.scalar("PRAGMA foreign_keys") == 0_i64
+        list_of_tables.each { |table| yield table }
+        return
+      end
+
+      @db.exec "SAVEPOINT grant_drop_table"
+      begin
+        list_of_tables.each do |table|
+          check(table)
+          yield table
+        end
+        @db.exec "RELEASE grant_drop_table"
+      rescue error
+        @db.exec "ROLLBACK TO grant_drop_table"
+        @db.exec "RELEASE grant_drop_table"
+        raise error
+      end
+    end
+
+    private def check(table : ::String) : Nil
+      schema, dot, bare = table.rpartition('.')
+      list_of_schemas = @db.query_all("PRAGMA database_list", as: {Int64, ::String, ::String?}).map(&.[1])
+      list_of_schemas.unshift("temp") if list_of_schemas.delete("temp")
+      list_of_schemas.each do |database|
+        next unless dot.empty? || same_name?(database, schema)
+        catalog = quote(database)
+        list_of_tables = @db.query_all("SELECT name FROM #{catalog}.sqlite_master WHERE type = 'table'", as: ::String)
+        if parent = list_of_tables.find { |entry| same_name?(entry, bare) }
+          check_children(catalog, parent, list_of_tables)
+          return
+        end
+      end
+    end
+
+    private def check_children(catalog : ::String, parent : ::String, list_of_tables : Array(::String)) : Nil
+      list_of_actions = [] of ::String
+      list_of_tables.each do |child|
+        next if child == parent
+        # SQLite returns one row per column, grouped by key id and sequence.
+        sql = "PRAGMA #{catalog}.foreign_key_list(#{Dialect::Sqlite.quote_literal(child)})"
+        list_of_keys = @db.query_all(sql, as: {Int64, Int64, ::String, ::String, ::String?, ::String, ::String, ::String})
+        list_of_keys.group_by(&.[0]).each_value do |parts|
+          next unless same_name?(parts.first[2], parent)
+          list_of_primary_keys = primary_key(catalog, parent) unless parts.first[4]
+          condition = parts.join(" AND ") do |part|
+            target = part[4] || (list_of_primary_keys && list_of_primary_keys[part[1]]?) ||
+                     raise InvalidDefinition.new("Missing primary key column for #{quote(child)} referencing #{quote(parent)}")
+            # The parent supplies the collation and affinity. Unary + removes
+            # the child's affinity without converting the stored value.
+            "p.#{quote(target)} = +c.#{quote(part[3])}"
+          end
+          probe = "SELECT 1 FROM #{catalog}.#{quote(child)} AS c JOIN #{catalog}.#{quote(parent)} AS p ON #{condition} LIMIT 1"
+          if @db.query_one?(probe, as: Int64)
+            list_of_actions << "#{quote(child)} (ON DELETE #{parts.first[6]})"
+          end
+        end
+      end
+      return if list_of_actions.empty?
+      list_of_actions.uniq!
+      raise ReferencedTableError.new("Cannot drop #{catalog}.#{quote(parent)} with SQLite foreign keys on. " \
+                                     "Referencing rows in #{list_of_actions.sort!.join(", ")}. " \
+                                     "Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, " \
+                                     "or pass allow_foreign_key_actions: true to drop_table.")
+    end
+
+    private def primary_key(catalog : ::String, parent : ::String) : Array(::String)
+      sql = "PRAGMA #{catalog}.table_info(#{Dialect::Sqlite.quote_literal(parent)})"
+      list_of_columns = @db.query_all(sql, as: {Int64, ::String, ::String?, Int64, ::String?, Int64})
+      list_of_columns.select { |column| column.last > 0 }.sort_by!(&.last).map(&.[1])
+    end
+
+    private def same_name?(left : ::String, right : ::String) : Bool
+      left.downcase(:ascii) == right.downcase(:ascii)
+    end
+
+    # A catalog identifier is a single part even when it contains a dot.
+    private def quote(identifier : ::String) : ::String
+      %("#{identifier.gsub('"', %(""))}")
+    end
+  end
+end
