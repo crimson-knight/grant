@@ -87,7 +87,8 @@ module Grant::SQLiteEngine::Query
     # the entry with that key.
     protected abstract def seek_kept_key : Bool
 
-    def initialize(@database : Database, @root_page : UInt32)
+    # Starts a cursor whose seeks and advances follow the same scan direction.
+    def initialize(@database : Database, @root_page : UInt32, @is_reverse_scan : Bool = false)
     end
 
     # True while the cursor is on an entry.
@@ -113,6 +114,38 @@ module Grant::SQLiteEngine::Query
 
     protected def child_of(page : BTreePage, index : Int32) : UInt32
       index < page.cell_count ? page.left_child(index) : page.right_child
+    end
+
+    # Leave the leaf one past its last cell. Interior levels remember
+    # the child taken, just as they do for a seek.
+    # collar: none, the subclasses call it through first and advance in held_cursor_spec.cr
+    protected def descend_rightmost(number : UInt32, table : Bool) : Nil
+      loop do
+        page = open_page(number, table)
+        @stack.push(page, page.cell_count)
+        break if page.page_type.leaf?
+        number = page.right_child
+      end
+    end
+
+    # Move left from a cell or insertion point. An interior index cell
+    # holds an entry of its own. A table separator only leads to a child.
+    # collar: none, the subclasses call it through first, seek and advance in held_cursor_spec.cr
+    protected def previous_cell(table : Bool) : Bool
+      while level = @stack.top?
+        if level.index == 0
+          @stack.pop
+          next
+        end
+        level.index -= 1
+        if table && !level.page.page_type.leaf?
+          descend_rightmost(child_of(level.page, level.index), table: true)
+          next
+        end
+        @valid = true
+        return true
+      end
+      @valid = false
     end
   end
 
@@ -230,10 +263,10 @@ module Grant::SQLiteEngine::Query
 
     # Moves to the first row. Returns false for an empty table.
     def first : Bool
-      seek(Int64::MIN)
+      seek(@is_reverse_scan ? Int64::MAX : Int64::MIN)
     end
 
-    # Moves to the first row whose rowid is at least *rowid*.
+    # Moves to the first row at or beyond *rowid* in scan order.
     def seek(rowid : Int64) : Bool
       @hold = Hold::None
       @stack.clear
@@ -250,6 +283,12 @@ module Grant::SQLiteEngine::Query
         @stack.push(page, index)
         break if page.page_type.leaf?
         number = child_of(page, index)
+      end
+      if @is_reverse_scan
+        top = @stack.top
+        return previous_cell(table: true) if top.index == top.page.cell_count || top.page.rowid(top.index) != rowid
+        @valid = true
+        return true
       end
       settle
     end
@@ -268,6 +307,7 @@ module Grant::SQLiteEngine::Query
     # Moves to the next row.
     def advance : Bool
       return advance_held unless @valid
+      return previous_cell(table: true) if @is_reverse_scan
       top = @stack.top
       index = top.index + 1
       top.index = index
@@ -385,15 +425,21 @@ module Grant::SQLiteEngine::Query
   # A cursor over an index b-tree, in key order. Interior pages hold
   # entries too, between their subtrees.
   class IndexCursor < BTreeCursor
-    def initialize(database : Database, root_page : UInt32, @order : IndexOrder)
-      super(database, root_page)
+    # Reads the physical index order forward or backward.
+    def initialize(database : Database, root_page : UInt32, @order : IndexOrder, is_reverse_scan : Bool = false)
+      super(database, root_page, is_reverse_scan)
     end
 
+    # Moves to the first entry in scan order, returning false for an empty index.
     def first : Bool
       @built_generation = pager.generation
       @hold = Hold::None
       @stack.clear
       pager.check_page_number(@root_page)
+      if @is_reverse_scan
+        descend_rightmost(@root_page, table: false)
+        return previous_cell(table: false)
+      end
       descend_leftmost(@root_page)
       settle_leaf
     end
@@ -403,41 +449,22 @@ module Grant::SQLiteEngine::Query
     # straight from the page.
     @integer_target : Int64? = nil
 
-    # Moves to the first entry whose key columns compare at least (or, with
-    # *strict*, greater than) *probe*. *current_below* says the caller
-    # already found the current entry below *probe*.
+    # Moves to the first entry at or beyond *probe* in scan order, skipping
+    # equal entries when *strict*. *current_below* is a forward seek hint.
     def seek(probe : Array(Value), strict : Bool = false, current_below : Bool = false) : Bool
       key = probe.size == 1 ? probe.unsafe_fetch(0) : nil
       @integer_target = key.is_a?(Int64) && !@order.descending[0]? ? key : nil
-      # sqlite3BtreeIndexMoveto: when the cursor sits on a leaf whose keys
-      # span the target, the search stays in that leaf.
-      if @valid && @built_generation == pager.generation && (top = @stack.top?) && top.page.page_type.leaf?
-        leaf = top.page
-        index = top.index
-        if index < leaf.cell_count
-          if current_below || below?(leaf, index, probe, strict)
-            # A join probes in ascending order, so the target is usually a
-            # few entries past the current one.
-            if forward = forward_bound(leaf, index, probe, strict)
-              top.index = forward
-              return settle_leaf
-            end
-          elsif index > 0 && below?(leaf, index - 1, probe, strict)
-            # The cursor already sits on the target: the previous probe
-            # stopped at the first entry past its key, where this one starts.
-            return settle_leaf
-          end
-        end
-        if leaf_spans?(leaf, probe, strict)
-          top.index = bound(leaf, probe, strict)
-          return settle_leaf
-        end
+      if !@is_reverse_scan && positioned? && (top = @stack.top?) && top.page.page_type.leaf?
+        return settle_leaf if seek_in_leaf(top, probe, strict, current_below)
       end
       @built_generation = pager.generation
       @hold = Hold::None
       @stack.clear
       number = @root_page
       pager.check_page_number(number)
+      # For <= take the predecessor of the first greater key. For < take
+      # the predecessor of the first equal or greater key.
+      strict = !strict if @is_reverse_scan
       loop do
         page = open_page(number, table: false)
         index = bound(page, probe, strict)
@@ -445,7 +472,34 @@ module Grant::SQLiteEngine::Query
         break if page.page_type.leaf?
         number = child_of(page, index)
       end
+      return previous_cell(table: false) if @is_reverse_scan
       settle_leaf
+    end
+
+    # A forward seek can stay in a leaf that spans the target. The
+    # ascending probes of a join often land just after the last one.
+    private def seek_in_leaf(top : CursorPath::Level, probe : Array(Value), strict : Bool, current_below : Bool) : Bool
+      leaf = top.page
+      index = top.index
+      if index < leaf.cell_count
+        if current_below || below?(leaf, index, probe, strict)
+          # A join probes in ascending order, so the target is usually a
+          # few entries past the current one.
+          if forward = forward_bound(leaf, index, probe, strict)
+            top.index = forward
+            return true
+          end
+        elsif index > 0 && below?(leaf, index - 1, probe, strict)
+          # The cursor already sits on the target: the previous probe
+          # stopped at the first entry past its key, where this one starts.
+          return true
+        end
+      end
+      if leaf_spans?(leaf, probe, strict)
+        top.index = bound(leaf, probe, strict)
+        return true
+      end
+      false
     end
 
     @kept_key = [] of Value
@@ -466,6 +520,10 @@ module Grant::SQLiteEngine::Query
     def advance : Bool
       return advance_held unless @valid
       top = @stack.top
+      if @is_reverse_scan
+        descend_rightmost(child_of(top.page, top.index), table: false) unless top.page.page_type.leaf?
+        return previous_cell(table: false)
+      end
       index = top.index + 1
       top.index = index
       return settle_leaf if top.page.page_type.leaf?
@@ -565,7 +623,7 @@ module Grant::SQLiteEngine::Query
     private def forward_bound(leaf : BTreePage, index : Int32, probe : Array(Value), strict : Bool) : Int32?
       count = leaf.cell_count
       if (target = @integer_target) && (last = integer_key_at(leaf, count - 1))
-        return if last < target || (strict && last == target)
+        return if strict ? last <= target : last < target
         first = integer_key_at(leaf, index)
         if first && count - index > 8 && last > first
           # Integer keys: start where the target would sit if the keys

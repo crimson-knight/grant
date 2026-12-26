@@ -1264,7 +1264,7 @@
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/statements/schema_plan.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/statements/session_writes.cr": {
       "library/public-method-has-spec": 1
@@ -1295,7 +1295,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/view_write_plan.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 5,
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/without_rowid_scan.cr": {
