@@ -1,5 +1,6 @@
 require "./table_definition"
 require "./alter_table"
+require "./sqlite_rebuild_run"
 
 module Grant::Schema
   alias TableName = ::String | Symbol
@@ -281,8 +282,9 @@ module Grant::Schema
     end
 
     # Runs *statements* in order on one connection, then drops the cached
-    # catalog. A failed SQLite table rebuild is rolled back and its
-    # `PRAGMA foreign_keys` restored.
+    # catalog. A failed SQLite table rebuild is rolled back. After a rebuild,
+    # failed or not, `PRAGMA foreign_keys` is what it was before.
+    # collar: none, a list of statements has no bounds; sqlite_rebuild_triggers_spec.cr covers a rebuild that fails and one that does not
     def execute_batch(statements : Array(::String)) : Nil
       return if statements.empty?
       if @in_transaction && statements.any? { |sql| sql.matches?(/\A\s*CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\b/i) || sql.matches?(/\A\s*DROP\s+INDEX\s+CONCURRENTLY\b/i) }
@@ -292,28 +294,20 @@ module Grant::Schema
         unless @rebuilds_in_transaction
           raise InvalidDefinition.new("A SQLite table rebuild cannot run inside a transaction: it must switch foreign key enforcement off first")
         end
-        # The surrounding transaction was opened with foreign keys already off
-        # (see `#transaction`), so the rebuild's own pragmas and transaction
-        # are left out and it commits or rolls back with the rest.
-        statements = statements.reject { |sql| sql == "BEGIN" || sql == "COMMIT" || sql.starts_with?("PRAGMA foreign_keys") }
       end
       begin
-        @adapter.open(statements.first) do |db|
-          statements.each { |sql| db.exec sql }
-        rescue ex
-          if dialect.sqlite? && statements.includes?("BEGIN")
-            begin
-              db.exec "ROLLBACK"
-            rescue DB::Error
-              # Best effort: the original error is re-raised below.
-            end
-            begin
-              db.exec "PRAGMA foreign_keys = ON"
-            rescue DB::Error
-              # Best effort: the original error is re-raised below.
-            end
+        if dialect.sqlite? && statements.includes?("BEGIN")
+          @adapter.with_connection do |_|
+            run = SqliteRebuildRun.new(@adapter, statements)
+            # The surrounding transaction was opened with foreign keys already
+            # off (see `#transaction`), so the rebuild commits or rolls back
+            # with the rest.
+            @adapter.open(statements.first) { |_| @in_transaction ? run.join_transaction : run.own_transaction }
           end
-          raise ex
+        else
+          @adapter.open(statements.first) do |db|
+            statements.each { |sql| db.exec sql }
+          end
         end
       ensure
         @adapter.reset_schema_caches!
@@ -386,6 +380,15 @@ module Grant::Schema
       {sql, indexes}
     end
 
+    # collar: none, a list of texts has no bounds; sqlite_rebuild_triggers_spec.cr covers tables with and without triggers
+    def catalog_sqlite_triggers(table : ::String) : Array(::String)
+      # Without a schema a statement means the main database here. The name
+      # after ON may be written in another letter case than the table's.
+      schema = SqliteTriggerText.quote(Naming.schema_of(table) || "main")
+      sql = "SELECT sql FROM #{schema}.sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE ORDER BY rowid"
+      @adapter.open(&.query_all(sql, table.rpartition('.').last, as: ::String))
+    end
+
     def lookup_column(table : ::String, column : ::String) : ColumnInfo?
       return unless @adapter.schema.table_exists?(table)
       @adapter.schema.columns(table).find { |info| info.name == column }
@@ -419,6 +422,8 @@ module Grant::Schema
     # The `CREATE TABLE` text and index texts `sqlite_master` would hold, for
     # statements that rebuild a SQLite table: `{"posts" => {create_sql, indexes}}`.
     getter sqlite_tables = {} of ::String => {::String, Array(::String)}
+    # The `CREATE TRIGGER` texts of those tables, for the same statements.
+    getter sqlite_triggers = {} of ::String => Array(::String)
     # Catalog answers for guards and default names; nil keys mean unknown.
     getter known_indexes = {} of ::String => Array(IndexInfo)
     getter known_foreign_keys = {} of ::String => Array(ForeignKeyInfo)
@@ -430,6 +435,11 @@ module Grant::Schema
 
     def catalog_sqlite_table(table : ::String) : {::String, Array(::String)}
       @sqlite_tables[table]? || super
+    end
+
+    # collar: none, a list of texts has no bounds; sqlite_rebuild_triggers_spec.cr covers tables with and without triggers
+    def catalog_sqlite_triggers(table : ::String) : Array(::String)
+      @sqlite_triggers[table]? || super
     end
 
     def lookup_indexes(table : ::String) : Array(IndexInfo)?

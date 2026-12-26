@@ -150,7 +150,8 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("there is already another table or index with this name: #{target}")
       end
       raise SQLError.new("object name reserved for internal use: #{target}") if target.downcase.starts_with?("sqlite_")
-      check_views("")
+      # C checks no view when this is on, which its rebuild procedure relies on.
+      check_views("") unless @session.legacy_alter_table?
       leave_lost_parents_unrepaired(target)
       @session.lost_parents.rename_table(database, old_name, target)
       replacement = SchemaAlteration.quoted(target)
