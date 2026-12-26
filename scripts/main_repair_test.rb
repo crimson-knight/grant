@@ -13,7 +13,7 @@ def rejected(label)
   yield
   raise "expected refusal: #{label}"
 rescue MainRepair::Unreadable => e
-  assert(e.message.include?(label), "wrong reason: #{e.message}")
+  assert(e.message == label, "wrong reason: #{e.message}")
 end
 
 # Stand in at the API boundary. Keep real paths, pagination, JSON shapes
@@ -66,7 +66,8 @@ class Service < MainRepair::GitHub
         record={"oid"=>sha,"status"=>{"context"=>states[sha]}}
         row={"number"=>i+1,"headRefOid"=>sha,"closingIssuesReferences"=>refs,
              "commits"=>{"nodes"=>[{"commit"=>record}]}}
-        {"data"=>{"repository"=>{"pullRequests"=>{"nodes"=>[row]}}}}
+        info = {"hasNextPage" => i + 1 < heads.size, "endCursor" => "cursor-#{i}"}
+        {"data"=>{"repository"=>{"pullRequests"=>{"nodes"=>[row], "pageInfo"=>info}}}}
       end
     when "repos/crimson-knight/grant/issues?state=open&labels=main-red&per_page=100"
       raise MainRepair::Unreadable if broken==:issues
@@ -211,6 +212,70 @@ ensure
 end
 puts "PASS healthy, incident, two heads, summary changes, recovery, exact references, ambiguity and failed reads or writes"
 
+# Read every page before the first status write. Damage the last page with
+# a valid first page still present to exercise the partial-result boundary.
+class PullPages < Service
+  attr_accessor :response
+
+  def initialize
+    super
+    @response = Service.new.request("graphql","-f","query=#{MainRepair::GitHub::QUERY}","--paginate","--slurp")
+  end
+
+  def request(*args)
+    return response if args.first == "graphql"
+    super
+  end
+
+  def page(index)
+    response.fetch(index).dig("data", "repository", "pullRequests")
+  end
+end
+
+s = PullPages.new
+assert(s.pulls.map(&:first) == [a, b], "two complete pages")
+s.response = [s.response.last]
+s.page(0)["pageInfo"]["endCursor"] = nil
+s.page(0)["nodes"] = []
+assert(s.pulls == [] && s.writes.empty?, "empty final page")
+
+def reject_pages(label)
+  service = PullPages.new
+  yield service
+  rejected("Cannot read open main pull requests") { service.run }
+  assert(service.writes.empty? && service.reads.empty?, "partial evidence used: #{label}")
+end
+
+reject_pages("GraphQL errors with data") { |api| api.response.last["errors"] = [{"message" => "incomplete"}] }
+reject_pages("missing continuation") { |api| api.response.pop }
+reject_pages("previously final") { |api| api.page(0)["pageInfo"]["hasNextPage"] = false }
+reject_pages("missing page info") { |api| api.page(1).delete("pageInfo") }
+reject_pages("missing final flag") { |api| api.page(1)["pageInfo"].delete("hasNextPage") }
+reject_pages("string final flag") { |api| api.page(1)["pageInfo"]["hasNextPage"] = "false" }
+[nil, "", 1].each do |cursor|
+  reject_pages("missing continuation cursor") { |api| api.page(0)["pageInfo"]["endCursor"] = cursor }
+end
+[nil, {}, [], {"data" => 7}, {"data" => {"repository" => {}}}].each do |broken|
+  reject_pages("malformed page") { |api| api.response[1] = broken }
+end
+[nil, {}, "wrong", [nil], [{}]].each do |nodes|
+  reject_pages("malformed pulls") { |api| api.page(1)["nodes"] = nodes }
+end
+[nil, 1, "a" * 39, "b" * 41, "z" * 40].each do |sha|
+  reject_pages("invalid head") do |api|
+    pr = api.page(1)["nodes"].first
+    pr["headRefOid"] = pr.dig("commits", "nodes", 0, "commit")["oid"] = sha
+  end
+end
+reject_pages("wrong commit") { |api| api.page(1)["nodes"].first.dig("commits","nodes",0,"commit")["oid"] = a }
+[nil, [], [nil], [{}], [{"commit" => 1}], [{"commit" => {"oid" => b}}] * 2].each do |nodes|
+  reject_pages("exactly one commit") { |api| api.page(1)["nodes"].first["commits"]["nodes"] = nodes }
+end
+reject_pages("invalid previous status") do |api|
+  api.page(1)["nodes"].first.dig("commits", "nodes", 0, "commit", "status")["context"] = "SUCCESS"
+end
+puts "PASS complete pages, final flag, continuation, valid head, matching commit and no partial writes"
+
 root=File.expand_path("..",__dir__)
 read_workflow=lambda do |name|
   YAML.safe_load(File.read("#{root}/.github/workflows/#{name}.yml"),aliases:true)
@@ -259,6 +324,7 @@ Dir.mktmpdir("main-repair-") do |tmp|
   File.write("#{tmp}/gh",<<~'SH')
     #!/bin/bash
     echo "$1 $2" >> "$LOG"
+    if [[ -n "$API_ERROR" ]]; then printf '%s\n' "$API_ERROR" >&2; exit 19; fi
     case "$*" in
       "api graphql "*) cat "$DATA" ;;
       "api repos/crimson-knight/grant/issues?"*) echo '[[]]' ;;
@@ -276,15 +342,34 @@ Dir.mktmpdir("main-repair-") do |tmp|
     out,rc=Open3.capture2e(env.merge(extra),RbConfig.ruby,File.join(__dir__,"main_repair.rb"))
     [rc.exitstatus,out,File.readlines(env["LOG"]).map(&:strip)]
   end
-  [{"GITHUB_REPOSITORY"=>"another/grant"},{"GITHUB_REF"=>"refs/heads/next"},{"GITHUB_REF"=>nil}].each do |changed|
+  [{"GITHUB_REPOSITORY"=>"another/grant"},{"GITHUB_REPOSITORY"=>nil},
+   {"GITHUB_REF"=>"refs/heads/next"},{"GITHUB_REF"=>nil}].each do |changed|
     code,out,calls=cli.call(changed)
     assert(code==1 && out.strip=="expected the Grant default branch" && calls.empty?,"other source")
   end
   code,out,calls=cli.call({})
   assert(code==0 && out.lines.size==2 && out.lines.all? { |s| s.include?("success: No open main-red incident") } &&
          calls.size==4 && calls.count("api --method")==2,"command writes both heads: #{out}")
-  File.write("#{tmp}/input","truncated")
-  code,_,calls=cli.call({})
-  assert(code!=0 && calls==["api graphql"],"malformed response")
+  ["failure","cancelled","unknown",nil].each do |report|
+    code,out,calls = cli.call("REPORT_RESULT"=>report)
+    assert(code == 0 && calls.count("api --method") == 2 &&
+           out.lines.map(&:strip) == [a,b].map { |sha| "#{sha} failure: Main test report did not finish" },
+           "unfinished report result #{report.inspect}")
+  end
+  reason = "MainRepair::Unreadable: Cannot read open main pull requests\n"
+  ["truncated", "null", "[]", "[{}]", JSON.generate(data.first(1))].each do |bytes|
+    File.write("#{tmp}/input",bytes)
+    code,out,calls = cli.call({})
+    assert(code == 1 && out == reason && calls == ["api graphql"],"malformed response: #{code} #{out.inspect}")
+  end
+  ["HTTP 403\nextra line", "x" * 239, "y" * 240, "z" * 241].each do |detail|
+    code,out,calls = cli.call("API_ERROR" => detail)
+    first = detail.lines.first.strip[0,240]
+    assert(code == 1 && out == "gh api failed (19): #{first}\n#{reason}" && calls == ["api graphql"],
+           "bounded diagnostic: #{code} #{out.inspect}")
+  end
+  File.write("#{tmp}/input",JSON.generate(data))
+  code,out,calls = cli.call({})
+  assert(code == 0 && calls.count("api --method") == 2 && out.lines.size == 2, "recovered command")
 end
 puts "PASS main-only command, two statuses and malformed output"

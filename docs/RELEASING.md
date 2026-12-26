@@ -125,9 +125,12 @@ PRs at the same SHA. Resolve duplicate incidents before merging.
 The main report workflow reads current GitHub records after it updates
 the incident, after a human changes the incident, when a PR changes and
 when its spec run starts or ends. It updates changed statuses without
-rerunning tests. Both jobs use code checked out from main. A read error
-blocks the affected heads. Check the workflow log, restore access and
-rerun the refresh. If the base of a PR changes, push a new head before
+rerunning tests. Both jobs use code checked out from main. An unreadable
+incident or matrix blocks the affected heads. If the open PR list is
+incomplete, the refresh exits with `Cannot read open main pull requests`
+before publishing any status. Treat earlier statuses as stale. Check the
+workflow log for the first line of the GitHub error, restore access and
+rerun the refresh before merging. If the base of a PR changes, push a new head before
 merging so the selector tests against the new base.
 
 For rollout, wait for the first completed report after deployment.
