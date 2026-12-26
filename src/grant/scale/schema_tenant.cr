@@ -153,6 +153,122 @@ module Grant
       context.schema
     end
 
+    # The schema of the tenant block that uses *connection*, on whichever fiber,
+    # otherwise `nil`. A fiber can be in a block on one connection and end a
+    # transaction on another.
+    # :nodoc:
+    def self.schema_on?(connection : DB::Connection) : String?
+      connection.grant_tenant_block.try(&.schema)
+    end
+
+    # A moment at which a connection may need another path.
+    # :nodoc:
+    enum PathMoment
+      BeforeAnEnd
+      AfterARollback
+      BackToThePool
+    end
+
+    # What decides the path of a connection. *marked* is
+    # `DB::Connection#grant_had_tenant_path?`; *goes_back* says that the end of the
+    # transaction gives the connection back to the pool.
+    # :nodoc:
+    record PathFacts,
+      used_by_a_block : Bool,
+      marked : Bool,
+      transaction_open : Bool,
+      goes_back : Bool
+
+    # What Grant does at such a moment. `Refuse` keeps the transaction open.
+    # :nodoc:
+    enum PathStep
+      Leave
+      SetTheBlocksPath
+      SetTheDefaultPath
+      Close
+      Refuse
+    end
+
+    # Decides which path a connection gets now, from values only.
+    # :nodoc:
+    #
+    # collar: none, it answers from values and raises nothing; schema_tenant_path_step_spec.cr states its rules, walks every situation and catches five wrong answers.
+    def self.path_step(moment : PathMoment, facts : PathFacts) : PathStep
+      case moment
+      in .before_an_end?
+        facts.goes_back && facts.used_by_a_block ? PathStep::Refuse : PathStep::Leave
+      in .after_a_rollback?
+        # A connection that goes back to the pool gets its path there.
+        return PathStep::Leave if facts.goes_back || !facts.marked
+        facts.used_by_a_block ? PathStep::SetTheBlocksPath : PathStep::SetTheDefaultPath
+      in .back_to_the_pool?
+        return PathStep::Leave unless facts.marked
+        facts.transaction_open ? PathStep::Close : PathStep::SetTheDefaultPath
+      end
+    end
+
+    # `path_step` with the facts of *connection*.
+    # :nodoc:
+    #
+    # collar: none, it only collects the facts for path_step; schema_tenant_hand_opened_spec.cr covers it through the ends of transactions.
+    def self.path_step_on(connection : DB::Connection, adapter : Grant::Adapter::Base, moment : PathMoment, goes_back : Bool) : PathStep
+      path_step(moment, PathFacts.new(
+        used_by_a_block: !connection.grant_tenant_block.nil?,
+        marked: connection.grant_had_tenant_path?,
+        transaction_open: adapter.transaction_open?(connection),
+        goes_back: goes_back
+      ))
+    end
+
+    # Gives *connection* the path that `path_step` names. `Grant::Transaction` calls
+    # it after each ROLLBACK. When the path cannot be set, the connection is closed
+    # and the block accepts no further statement.
+    # :nodoc:
+    #
+    # collar: none, Transaction::Handle#rollback and the blocks of Grant::Transaction call it; schema_tenant_hand_opened_spec.cr covers it through them ("a path that cannot be set after the rollback").
+    def self.set_path_after_rollback(adapter : Grant::Adapter::Base, connection : DB::Connection, goes_back : Bool = false) : Nil
+      step = path_step_on(connection, adapter, PathMoment::AfterARollback, goes_back)
+      return if step.leave?
+
+      context = connection.grant_tenant_block
+      begin
+        if context
+          connection.exec(search_path_sql(adapter, context.schema))
+        else
+          reset_path(adapter, connection)
+        end
+      rescue error : ::Exception
+        close(connection)
+        raise SchemaTenantResetError.new("Could not set PostgreSQL search_path after a rollback: #{error.message}", cause: error).tap { |failure|
+          if context
+            context.usable = false
+            context.reset_error = failure
+          end
+        }
+      end
+    end
+
+    # Gives *connection* the default path before it goes back to the pool. Closes it
+    # when the server refuses, and when a transaction is still open on it.
+    # :nodoc:
+    #
+    # collar: none, a checkout and the end of a transaction handle call it; schema_tenant_hand_opened_spec.cr covers it through them ("closes the connection when it goes back to the pool").
+    def self.reset_path_at_return(adapter : Grant::Adapter::Base, connection : DB::Connection) : Nil
+      return if connection.closed?
+
+      step = path_step_on(connection, adapter, PathMoment::BackToThePool, goes_back: true)
+      if step.close?
+        Grant::Log.warn { "Closing a connection of a tenant block on which a transaction is still open; PostgreSQL rolls it back" }
+        close(connection)
+      elsif step.set_the_default_path?
+        reset_path(adapter, connection)
+      end
+    rescue error : ::Exception
+      close(connection)
+      raise error unless adapter.translate_exception(error).is_a?(Grant::ErrorBase | DB::Error | IO::Error)
+      Grant::Log.warn(exception: error) { "Closed a connection whose tenant search_path could not be reset" }
+    end
+
     # Returns the current pinned connection for *adapter*. An active schema
     # block rejects statements that resolve to another adapter rather than
     # silently running them without its tenant search_path.
@@ -238,7 +354,7 @@ module Grant
       connection : DB::Connection,
       reset_sql : String,
       message : String,
-      context : Context? = nil,
+      context : Context,
       close_on_failure : Bool = false,
       surrounding_transaction : Grant::Transaction::Handle? = nil,
       & : -> T
@@ -258,7 +374,7 @@ module Grant
         # reset that the block rescued is raised again for the caller.
         if restored
           raise reset_error if reset_error && block_exception.nil?
-        elsif surrounding_transaction && context && !connection.closed? && context.adapter.transaction_aborted?(connection) &&
+        elsif surrounding_transaction && !connection.closed? && context.adapter.transaction_aborted?(connection) &&
               surrounding_transaction.same?(Grant::Transaction.innermost_handle_for?(context.adapter))
           # A failed statement ended the transaction around this block: PostgreSQL
           # refuses the reset, and the ROLLBACK that has to follow brings the
@@ -268,18 +384,11 @@ module Grant
           restored = true
           begin
             connection.exec(reset_sql)
+            check_nothing_is_left_open(context.adapter, connection) if close_on_failure
           rescue reset_exception : DB::Error | IO::Error
-            context.try(&.usable=(false))
+            context.usable = false
 
-            if close_on_failure
-              begin
-                connection.close
-              rescue close_exception : DB::Error | IO::Error
-                Grant::Log.warn(exception: close_exception) do
-                  "Could not close PostgreSQL connection after search_path reset failed"
-                end
-              end
-            end
+            close(connection) if close_on_failure
 
             failure = SchemaTenantResetError.new(
               "#{message}: #{reset_exception.message}",
@@ -287,7 +396,7 @@ module Grant
               block_exception: block_exception
             )
             reset_error = failure
-            context.try(&.reset_error=(failure))
+            context.reset_error = failure
             if original_exception = block_exception
               if grant_exception = original_exception.as?(Grant::ErrorBase)
                 grant_exception.cleanup_error = failure
@@ -301,6 +410,29 @@ module Grant
             end
           end
         end
+      end
+    end
+
+    # Inside a transaction the connection keeps its mark until the end of it.
+    private def self.reset_path(adapter : Grant::Adapter::Base, connection : DB::Connection) : Nil
+      connection.exec("RESET search_path")
+      connection.grant_had_tenant_path = adapter.transaction_open?(connection)
+    end
+
+    # A transaction that SQL text began in the block has no owner after it, so the
+    # connection cannot keep the default path. Any other keeps its mark.
+    private def self.check_nothing_is_left_open(adapter : Grant::Adapter::Base, connection : DB::Connection) : Nil
+      connection.grant_had_tenant_path = adapter.transaction_open?(connection)
+      return if !connection.grant_had_tenant_path? || Grant::Transaction.current_state_for?(adapter)
+
+      raise DB::Error.new("a transaction that began with SQL text in the block is still open, and is rolled back. End it inside the block.")
+    end
+
+    private def self.close(connection : DB::Connection) : Nil
+      connection.close
+    rescue close_exception : DB::Error | IO::Error
+      Grant::Log.warn(exception: close_exception) do
+        "Could not close PostgreSQL connection after search_path reset failed"
       end
     end
 
@@ -343,12 +475,17 @@ module Grant
 
     private def self.set_current_context(context : Context) : Nil
       Fiber.current.grant_schema_tenant = context
+      context.connection.grant_tenant_block = context
+      context.connection.grant_had_tenant_path = true
     end
 
     private def self.clear_current_context(context : Context) : Nil
       fiber = Fiber.current
       current = fiber.grant_schema_tenant
-      fiber.grant_schema_tenant = nil if current && current.same?(context)
+      return unless current && current.same?(context)
+
+      fiber.grant_schema_tenant = nil
+      context.connection.grant_tenant_block = nil
     end
 
     private def self.ensure_same_adapter!(context : Context, adapter : Grant::Adapter::Base) : Nil
@@ -391,6 +528,17 @@ module Grant
       end
     end
   end
+end
+
+abstract class DB::Connection
+  # The outermost `Grant::SchemaTenant.with` block that uses this connection.
+  # :nodoc:
+  property grant_tenant_block : Grant::SchemaTenant::Context?
+
+  # Whether a tenant's search_path was set on this connection, and the default path
+  # was not yet given back outside a transaction.
+  # :nodoc:
+  property? grant_had_tenant_path : Bool = false
 end
 
 class Fiber

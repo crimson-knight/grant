@@ -88,6 +88,37 @@ PostgreSQL cannot reset it, Grant closes the connection so the pool cannot
 reuse it with unknown session state, and raises `SchemaTenantResetError`.
 Concurrent fibers have independent contexts and pinned connections.
 
+### Transactions opened by hand
+
+A handle from `begin_transaction` can end in another block than the one it began
+in, by commit or by rollback. The connection then has the path of the block that
+uses it:
+
+```crystal
+Grant::SchemaTenant.with("acme") do
+  handle = Grant::SchemaTenant.with("beta") do
+    Invoice.connection.begin_transaction.tap { Invoice.create!(number: "INV-200") }
+  end
+  handle.rollback
+  Invoice.create!(number: "INV-100") # stored in acme
+end
+```
+
+- A handle that is still open when its outer block ends keeps the connection. Its
+  `commit` or `rollback` gives the connection back to the pool with the default
+  path, so end every handle.
+- A transaction that began before the block owns the connection that the block
+  uses. Ending it inside the block raises
+  `Grant::Transaction::TenantBlockOpenError`, and the transaction stays open: end it
+  after the block, or begin it inside.
+- If the path cannot be set after a rollback, Grant closes the connection and
+  raises `SchemaTenantResetError`, and the block accepts no further statement.
+- Grant sets the path itself, so use a nested `SchemaTenant.with` to change it.
+  Grant does not read transaction commands in SQL text: end a transaction with its
+  handle or its block, because after a `ROLLBACK` sent as text the path is the one
+  PostgreSQL restores. A transaction begun with SQL text and still open at the end
+  of the outer block is rolled back, and the block raises `SchemaTenantResetError`.
+
 The tenant schema is first in the path and `public` is second. Models declared
 with `schema_tenant_excluded` use `public.<table>` in Grant-generated SQL,
 including the model's CRUD and migrator operations. Raw SQL that names tables

@@ -12,7 +12,17 @@
     place.
   - A `save` in the block whose callback rescues a failed statement now stores nothing, as outside the block:
     it answers `false`, or raises `Grant::Transaction::AbortedError` when no later statement runs before the
-    `COMMIT`. Run a statement that may fail in `transaction(requires_new: true)`.
+    `COMMIT`. In a callback of a model `Note`, run a statement that may fail in
+    `Note.transaction(requires_new: true) { ... }`, with the `rescue` around that block.
+- **PostgreSQL schema tenancy: at the end of a transaction or savepoint, the connection has the path of the
+  `Grant::SchemaTenant.with` block that uses it**, also when the block that began it is another one. A
+  connection goes back to the pool with the default path.
+  - **What can change for your app:** `commit` and `rollback` of a transaction that began before the tenant's
+    block raise `Grant::Transaction::TenantBlockOpenError` inside it. End it after the block, or begin it inside.
+  - A `begin_transaction` handle that is still open at the end of the block keeps its connection until it is
+    ended. A `BEGIN` sent as SQL text and still open there is rolled back, and the block raises
+    `Grant::SchemaTenantResetError`.
+    See [Transactions opened by hand](docs/schema_tenancy.md#transactions-opened-by-hand).
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
