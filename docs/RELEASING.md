@@ -111,9 +111,34 @@ issue with the failed jobs and run link, even if main has moved on, unless
 a newer main commit already passed the full matrix. Only a passing full
 run on the current main commit closes the issue.
 
-Which pull requests may merge while that issue is open is decided in
-[#655](https://github.com/crimson-knight/grant/issues/655), not by this
-workflow.
+### Merging while main is red
+
+Check **Main branch repair** on the current PR head. With no open
+`main-red` incident the status passes. During an incident only a repair
+that closes exactly that issue in this repository can pass. For incident
+#42, put `Closes #42` in the repair description. Wait for exactly one
+successful **Required test matrix** on that head. A mention, a manual
+link, a skipped check or an earlier head supplies no repair proof.
+Use a distinct head for the repair, since commit statuses are shared by
+PRs at the same SHA. Resolve duplicate incidents before merging.
+
+The main report workflow reads current GitHub records after it updates
+the incident, after a human changes the incident, when a PR changes and
+when its spec run starts or ends. It updates changed statuses without
+rerunning tests. Both jobs use code checked out from main. A read error
+blocks the affected heads. Check the workflow log, restore access and
+rerun the refresh. If the base of a PR changes, push a new head before
+merging so the selector tests against the new base.
+
+For rollout, wait for the first completed report after deployment.
+Confirm every open PR into main has the status on its current SHA.
+The existing merge command holds a head with a pending or failed
+status. For the first incident, record the held head, the eligible
+repair and the same held head after main goes green. A PR opened
+during that incident also receives the current status. Leave the
+ruleset in place for the maintainer to evaluate with that evidence.
+
+### Release proof
 
 A newer push can replace a waiting main run. Check the release commit itself:
 `Required test matrix` verifies every selected job and the individual link

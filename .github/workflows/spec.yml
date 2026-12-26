@@ -43,6 +43,7 @@ jobs:
           ruby scripts/ci_matrix_test.rb
           ruby scripts/ci_required_jobs_test.rb
           ruby scripts/main_red_test.rb
+          ruby scripts/main_repair_test.rb
       - name: Select suites from the pull request's merge base
         id: select
         env:
