@@ -625,6 +625,8 @@ module Grant::SQLiteEngine::Query
       operands = operand.as?(VectorExpr).try(&.elements) || [operand]
       width = plan.list_of_column_names.size
       unless width == operands.size
+        # C counts them as it codes the IN, which it may never do.
+        return ConstantExpr.new(nil) if @codes_nothing
         raise SQLError.new("sub-select returns #{width} columns - expected #{operands.size}")
       end
       affinities = operands.map_with_index do |left, index|

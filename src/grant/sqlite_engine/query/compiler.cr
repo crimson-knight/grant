@@ -882,6 +882,7 @@ module Grant::SQLiteEngine::Query
       step.entry.table
     end
 
+    # collar: none, only compile_core calls it; repeated_insert_column_differential_spec.cr covers it through INSERT
     private def compile_values(core : SQL::ValuesClause, context : QueryContext, order_by : Array(SQL::OrderingTerm)) : CorePlan
       width = core.rows.first.size
       rows = core.rows.map do |row|
@@ -900,6 +901,7 @@ module Grant::SQLiteEngine::Query
 
     # One value of a VALUES row. A subquery's VALUES lies deeper than the
     # INSERT's own, so none of its values is taken for an unread one.
+    # collar: none, only compile_values calls it; repeated_insert_column_differential_spec.cr covers it through INSERT
     private def compile_value(expression : SQL::Expression, index : Int32, context : QueryContext) : Expr
       unread = @list_of_unread_values
       return compile_expression(expression, context) unless unread && @query_depth == 1 && unread[index]?

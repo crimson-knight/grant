@@ -62,13 +62,6 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # `leave_out_repeats` of a view's column list, which names no rowid: the
-    # place of each name's first mention, `NOT_READ` for the others.
-    def self.first_of_each_name(list_of_columns : Array(SQL::Name)) : Array(Int32)
-      names = list_of_columns.map(&.value.downcase)
-      leave_out_repeats(names.map { |name| names.index!(name) }, nil)
-    end
-
     # The values of the one VALUES row of *statement*, of which C computes only
     # those it stores; nil for a SELECT or several rows.
     def self.single_row(statement : SQL::Insert) : Array(SQL::Expression)?
