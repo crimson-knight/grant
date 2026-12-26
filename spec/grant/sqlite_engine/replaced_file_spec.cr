@@ -559,7 +559,7 @@ describe Grant::SQLiteEngine::Pager do
             destination = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
             origin = Grant::SQLiteEngine::Pager.open_read_write(file_system, source)
             File.rename(path, "#{path}.away")
-            expect_raises(Grant::SQLiteEngine::DatabaseMoved) { destination.replace_contents_with(origin) }
+            expect_raises(Grant::SQLiteEngine::DatabaseMoved, "attempt to write a readonly database") { destination.replace_contents_with(origin) }
             File.exists?("#{path}-journal").should be_false
             destination.close
             origin.close
