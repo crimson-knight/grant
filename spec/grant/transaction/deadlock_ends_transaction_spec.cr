@@ -904,11 +904,12 @@ describe Grant::AdvisoryLock do
           connection = EarlyExitDatabase.open_connection
           Grant::AdvisoryLock.try_acquire(adapter, connection, "release").should be_true
           connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+          # Only MySQL tells another session whether a lock is free.
           name = Grant::AdvisoryLock.mysql_name("release")
           free = -> { EarlyExitDatabase.with_second_connection(&.scalar("SELECT IS_FREE_LOCK('#{name}')")).to_s }
-          free.call.should eq("0")
+          free.call.should eq("0") if CURRENT_ADAPTER == "mysql"
           Grant::AdvisoryLock.release(adapter, connection, "release")
-          free.call.should eq("1")
+          free.call.should eq("1") if CURRENT_ADAPTER == "mysql"
           expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { handle.commit }
           should_have_stored_nothing
         end
