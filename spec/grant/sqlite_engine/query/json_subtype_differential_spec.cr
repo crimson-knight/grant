@@ -8,14 +8,16 @@ require "../../../support/sqlite_engine/trigger_differential"
 # to a function that reads it, and where it loses it and becomes ordinary
 # text, on Grant's engine against C SQLite 3.51.0 (#447).
 module JsonSubtypeFixture
+  # Every column ascends with the rowid, so a query without ORDER BY gives its
+  # rows in one order, whichever index C scans.
   TABLES = [
     "CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT, doc TEXT)",
     "CREATE TABLE tags(post_id INT, name TEXT, j TEXT)",
     "CREATE INDEX tags_on_post ON tags(post_id)",
     "CREATE TABLE pairs(a INT, b TEXT, c INT, UNIQUE(a, c))",
     "INSERT INTO pairs VALUES (1, '[1]', 1), (1, '[2]', 2)",
-    "INSERT INTO posts VALUES (1, 'one', '{\"a\":[1,2]}'), (2, 'two', '{}'), (3, 'three', '{\"a\":null}')",
-    "INSERT INTO tags VALUES (1, 'a', '[1]'), (1, 'b', '[2]'), (2, 'c', '{\"k\":[3]}'), (3, NULL, NULL)",
+    "INSERT INTO posts VALUES (1, 'first', '{\"a\":[1,2]}'), (2, 'second', '{}'), (3, 'third', '{\"a\":null}')",
+    "INSERT INTO tags VALUES (1, 'a', '[1]'), (1, 'b', '[2]'), (2, 'c', '{\"k\":[3]}'), (3, 'd', '{}')",
   ]
 
   # Each is read in a query over posts.
@@ -28,64 +30,48 @@ module JsonSubtypeFixture
     "(SELECT json_object('n', count(*)) FROM tags)", "(SELECT json('[3]'))", "(VALUES(json('[1]')))", "(SELECT doc -> '$.a')",
     "(SELECT (SELECT (SELECT json('[1]'))))", "(SELECT json_group_array((SELECT json(j))) FROM tags)",
     "(SELECT '[1]')", "(SELECT j FROM tags)", "(SELECT json(j) FROM tags WHERE post_id = posts.id)",
-    "(SELECT json('[1]') WHERE posts.id > 5)", "(SELECT json(j) FROM tags WHERE name IS NULL)",
+    "(SELECT json('[1]') WHERE posts.id > 5)", "(SELECT json(j) FROM tags WHERE name IS NULL)", "(SELECT json(nullif(j, j)) FROM tags)",
     "(SELECT json(j) || '' FROM tags)", "(SELECT jsonb(j) FROM tags)", "(SELECT jsonb_group_array(name) FROM tags)",
     "(SELECT jsonb_group_array(name) FROM tags WHERE 0)",
     # LIMIT and DISTINCT hand the value over in a register.
     "(SELECT json(j) FROM tags LIMIT 1 OFFSET 1)", "(SELECT DISTINCT json(j) FROM tags)", "(SELECT json(j) FROM tags LIMIT 0)",
-    # A sorter stores records, which hold no mark; an order an index or the
-    # rowid gives needs no sorter.
-    "(SELECT json(j) FROM tags ORDER BY name DESC)", "(SELECT json(j) FROM tags ORDER BY 1 DESC)",
-    "(SELECT json(j) FROM tags ORDER BY name LIMIT 1 OFFSET 1)", "(SELECT DISTINCT json(j) FROM tags ORDER BY name DESC)",
-    "(SELECT json(doc) FROM posts AS p ORDER BY id)", "(SELECT json(doc) FROM posts AS p ORDER BY id DESC)",
-    "(SELECT json(j) FROM tags ORDER BY post_id)", "(SELECT json_group_array(name) FROM tags ORDER BY 1)",
+    # A sorter stores records, which hold no mark.
+    "(SELECT json(j) FROM tags ORDER BY 1 DESC)",
+    "(SELECT json_group_array(name) FROM tags ORDER BY 1)",
     "(SELECT json('[1]') ORDER BY 1)", "(SELECT json('[1]') FROM tags ORDER BY 1)", "(SELECT DISTINCT json('[1]') ORDER BY 1)",
-    # Reading backward needs no sorter either: the latest row of a table.
-    "(SELECT json(j) FROM tags WHERE post_id = posts.id ORDER BY rowid DESC LIMIT 1)", "(SELECT json(j) FROM tags ORDER BY post_id DESC)",
-    "(SELECT json(j) FROM tags ORDER BY post_id DESC, name)", "(SELECT json(j) FROM tags ORDER BY post_id DESC, rowid DESC)",
-    "(SELECT json(j) FROM tags ORDER BY post_id DESC, rowid)", "(SELECT json(j) FROM tags WHERE post_id = 1 ORDER BY post_id)",
-    "(SELECT json(j) FROM tags WHERE name >= 'b' ORDER BY rowid DESC)", "(SELECT json(j) FROM tags JOIN posts AS p ON p.id = post_id ORDER BY p.id DESC)",
-    "(SELECT json(doc) FROM posts AS p ORDER BY id DESC NULLS LAST)", "(SELECT json(doc) FROM posts AS p ORDER BY id DESC NULLS FIRST)",
-    "(SELECT json(j) FROM tags ORDER BY post_id NULLS LAST)", "(SELECT json(j) FROM tags ORDER BY post_id DESC NULLS FIRST)",
-    "(SELECT json(j) FROM tags ORDER BY post_id NULLS LAST, rowid)", "(SELECT json(j) FROM tags WHERE post_id = 1 ORDER BY post_id NULLS LAST)",
-    # An equality on a unique key leaves one row, which needs no sorter.
-    "(SELECT json(doc) FROM posts AS p WHERE id = 1 ORDER BY 1)", "(SELECT json(doc) FROM posts AS p WHERE id IN (1) ORDER BY title)",
+    "(SELECT json(j) FROM tags ORDER BY post_id DESC, name)",
+    "(SELECT json(j) FROM tags ORDER BY post_id DESC, rowid)",
+    "(SELECT json(j) FROM tags JOIN posts AS p ON p.id = post_id ORDER BY p.id DESC)",
+    # An aggregate without GROUP BY gives one row, which needs no sorter.
     "(SELECT json(doc) FROM posts AS p WHERE id IN (1, 2) ORDER BY title)", "(SELECT DISTINCT json(doc) FROM posts AS p WHERE id = 1 ORDER BY 1)",
-    "(SELECT DISTINCT json(doc) FROM posts AS p WHERE id = 1 ORDER BY title)", "(SELECT DISTINCT json(j) FROM tags ORDER BY 1)",
-    "(SELECT DISTINCT json(doc) FROM posts AS p WHERE id = 1 ORDER BY 1 DESC)", "(SELECT json(doc) FROM posts AS p WHERE id = 1 GROUP BY json(doc))",
-    "(SELECT max(json(doc)) FROM posts AS p WHERE id = 1 GROUP BY title ORDER BY title)", "(SELECT json(b) FROM pairs WHERE a = 1 AND c = 1 ORDER BY b)",
-    "(SELECT json(b) FROM pairs WHERE a = 1 ORDER BY b)", "(SELECT json(q.doc) FROM posts AS p JOIN posts AS q ON q.id = p.id WHERE p.id = 1 ORDER BY 1)",
-    "(SELECT json(j) FROM posts AS p JOIN tags WHERE p.id = 1 ORDER BY name)", "(SELECT json(j) FROM posts AS p JOIN tags WHERE p.id = 1 ORDER BY p.title)",
+    "(SELECT DISTINCT json(j) FROM tags ORDER BY 1)",
+    "(SELECT max(json(doc)) FROM posts AS p WHERE id = 1 GROUP BY title ORDER BY title)",
+    "(SELECT json(b) FROM pairs WHERE a = 1 ORDER BY b)",
     "(SELECT max(json(doc)) FROM posts AS p WHERE id = 1 ORDER BY 1)", "(SELECT DISTINCT max(json(j)) FROM tags ORDER BY 1)",
-    "(SELECT json('[1]') GROUP BY 1)", "(SELECT json('[1]') GROUP BY 1 ORDER BY 1)", "(SELECT max(json('[1]')) ORDER BY 1)",
+    "(SELECT json('[1]') GROUP BY 1 ORDER BY 1)", "(SELECT max(json('[1]')) ORDER BY 1)",
     "(SELECT max(json('[1]')) GROUP BY 1 + 1 ORDER BY 1 + 1)",
     # GROUP BY: a group's own key comes from the sorter.
-    "(SELECT json_group_array(name) FROM tags GROUP BY post_id)", "(SELECT json(j) FROM tags GROUP BY post_id)",
+    "(SELECT json_group_array(name) FROM tags GROUP BY post_id)",
     "(SELECT json(j) FROM tags WHERE j NOT NULL GROUP BY json(j))", "(SELECT json(j) FROM tags WHERE j NOT NULL GROUP BY 1)",
-    "(SELECT json(j) AS z FROM tags WHERE j NOT NULL GROUP BY z)", "(SELECT coalesce(json(j), 1) FROM tags WHERE j NOT NULL GROUP BY json(j))",
-    "(SELECT json(j) FROM tags WHERE j NOT NULL GROUP BY j)",
+    "(SELECT json(j) AS z FROM tags WHERE j NOT NULL GROUP BY z)",
     "(SELECT json_group_array(name) FROM tags GROUP BY post_id ORDER BY count(*))",
-    "(SELECT json_group_array(name) FROM tags GROUP BY post_id ORDER BY post_id DESC)",
-    "(SELECT json_group_array(name) FROM tags GROUP BY post_id, name ORDER BY post_id, name DESC)",
-    "(SELECT json_group_array(name) FROM tags GROUP BY post_id, name ORDER BY post_id)", "(SELECT max(json(j)) FROM tags GROUP BY name ORDER BY name)",
+    "(SELECT json_group_array(name) FROM tags GROUP BY post_id, name ORDER BY post_id)",
     # Compounds: only UNION ALL leaves the value in a register.
     "(SELECT json('[1]') UNION ALL SELECT json('[2]'))", "(SELECT '[1]' UNION ALL SELECT json('[2]'))",
     "(SELECT json('[1]') WHERE 0 UNION ALL SELECT json('[2]'))", "(SELECT json('[1]') UNION SELECT json('[2]'))",
     "(SELECT json('[1]') EXCEPT SELECT json('[2]'))", "(SELECT json('[1]') INTERSECT SELECT json('[1]'))",
     "(SELECT json(j) FROM tags UNION ALL SELECT json('[2]') ORDER BY 1 DESC)",
-    "(SELECT json('[1]') UNION ALL SELECT json('[2]') ORDER BY 1 DESC)", "(SELECT json('[1]') UNION SELECT json('[2]') ORDER BY 1)",
-    "(SELECT json('[1]') INTERSECT SELECT json('[1]') ORDER BY 1)", "(SELECT json('[1]') EXCEPT SELECT json(j) FROM tags ORDER BY 1)",
-    "(SELECT json('[1]') UNION ALL SELECT json('[2]') ORDER BY 1 COLLATE nocase)", "(SELECT json('[1]') UNION SELECT json('[2]') ORDER BY 1 COLLATE nocase)",
-    "(SELECT json('[1]') UNION SELECT json('[2]') UNION ALL SELECT json('[3]') LIMIT 1 OFFSET 2)",
+    "(SELECT json('[1]') EXCEPT SELECT json(j) FROM tags ORDER BY 1)",
+    "(SELECT json('[1]') UNION SELECT json('[2]') ORDER BY 1 COLLATE nocase)",
     # VALUES of several rows: a co-routine's columns drop the mark, a UNION
     # ALL keeps it (sqlite3MultiValues).
-    "(VALUES(json('[1]')), (json('[2]')))", "(VALUES('[1]'), (json('[2]')))", "(VALUES(json('[1]')), ((SELECT 1)))",
-    "(VALUES(json('[1]')), (1), ((SELECT 1)))", "(VALUES(json('[1]')), ((SELECT 1)), (1))", "(VALUES((SELECT json('[1]'))), (1))",
-    "(VALUES(+json('[1]')), (1))", "(VALUES(CAST(json('[1]') AS TEXT)), (1))", "(VALUES(json('[1]')), (random()))",
-    "(VALUES(json('[1]')), (posts.id))", "(VALUES(json(doc)), (1))", "(WITH c AS (SELECT 1) SELECT x FROM (SELECT (VALUES(json('[1]')), (1)) AS x))",
+    "(VALUES(json('[1]')), (json('[2]')))", "(VALUES('[1]'), (json('[2]')))",
+    "(VALUES(json('[1]')), (1), ((SELECT 1)))",
+    "(VALUES(+json('[1]')), (1))",
+    "(WITH c AS (SELECT 1) SELECT x FROM (SELECT (VALUES(json('[1]')), (1)) AS x))",
     # A FROM subquery, a view-like CTE and a recursive CTE hand over columns.
     "(SELECT x FROM (SELECT json('[1]') AS x))", "(SELECT x FROM (SELECT json('[1]') AS x LIMIT 1))",
-    "(WITH c(x) AS (SELECT json('[1]')) SELECT x FROM c)", "(WITH c(x) AS (SELECT '[1]') SELECT json(x) FROM c)",
+    "(WITH c(x) AS (SELECT json('[1]')) SELECT x FROM c)",
     "(WITH RECURSIVE c(x, n) AS (SELECT json('[1]'), 1 UNION ALL SELECT json_array(x), n + 1 FROM c WHERE n < 3) SELECT x FROM c)",
     # nullif, min and max return one of their arguments.
     "nullif(json('[1]'), 8)", "nullif(json('[1]'), '[1]')", "nullif('[1]', json('[2]'))", "nullif(json('[1]'), NULL)",
@@ -97,7 +83,7 @@ module JsonSubtypeFixture
     "(SELECT max(j) FROM tags)", "(SELECT json(max(j)) FROM tags)", "(SELECT max((SELECT json(t.j))) FROM tags AS t)",
     "(SELECT max(CASE WHEN post_id = 2 THEN json(j) ELSE j END) FROM tags)",
     "(SELECT min(CASE WHEN post_id = 2 THEN json(j) ELSE j END) FROM tags)",
-    "(SELECT max(json(j)) FROM tags GROUP BY post_id)", "(SELECT count(json(j)) FROM tags)", "(SELECT group_concat(json(j)) FROM tags)",
+    "(SELECT count(json(j)) FROM tags)", "(SELECT group_concat(json(j)) FROM tags)",
     # An aggregate over the outer row that a fold moves out of its FROM
     # subquery, and a subquery nothing folds.
     "(SELECT m FROM (SELECT max(json(posts.doc)) AS m))", "(SELECT m FROM (SELECT min(json(posts.doc)) AS m FROM tags))",
@@ -108,7 +94,6 @@ module JsonSubtypeFixture
     # EXISTS computes nothing its SELECT names, and what it guards keeps its mark.
     "EXISTS (SELECT json(j) FROM tags ORDER BY json(j))", "(SELECT json(j) FROM tags WHERE EXISTS (SELECT max(json(doc)) FROM posts))",
     "iif(EXISTS (SELECT json(j) FROM tags WHERE post_id = posts.id), (SELECT json('[1]')), '[2]')",
-    "(SELECT json(j) FROM tags WHERE EXISTS (SELECT json_array((SELECT json(doc))) FROM posts AS p WHERE p.id = post_id) ORDER BY rowid DESC)",
     # Expressions around them.
     "coalesce((SELECT json_group_array(name) FROM tags WHERE post_id > 5), json('[]'))", "coalesce(NULL, (SELECT json('[1]')))",
     "ifnull((SELECT json(NULL)), json('[]'))", "iif(id = 1, (SELECT json('[1]')), '[2]')",
@@ -118,6 +103,82 @@ module JsonSubtypeFixture
     "CAST(json('5') AS NUMERIC)", "CAST(json('5') AS REAL)", "CAST('[1]' AS TEXT)", "CAST(json(NULL) AS TEXT)",
     "trim(json('[1]'))", "replace(json('[1]'), 'x', 'y')", "lower(json('[1]'))", "json('[1]') || ''", "printf('%s', json('[1]'))",
     "-json('5')", "json('[1]') = '[1]'",
+  ]
+
+  # C keeps the mark in some plans of these and loses it in others, or the
+  # engine does not rely on the reason C keeps it. The engine always gives
+  # ordinary text.
+  PLAIN_FORMS = [
+    "(SELECT coalesce(json(j), 1) FROM tags WHERE j NOT NULL GROUP BY json(j))",
+    "(SELECT DISTINCT json(doc) FROM posts AS p WHERE id = 1 ORDER BY 1 DESC)",
+    "(SELECT DISTINCT json(doc) FROM posts AS p WHERE id = 1 ORDER BY title)",
+    "(SELECT json_group_array(name) FROM tags GROUP BY post_id ORDER BY post_id DESC)",
+    "(SELECT json_group_array(name) FROM tags GROUP BY post_id, name ORDER BY post_id, name DESC)",
+    "(SELECT json('[1]') GROUP BY 1)",
+    "(SELECT json('[1]') INTERSECT SELECT json('[1]') ORDER BY 1)",
+    "(SELECT json('[1]') UNION ALL SELECT json('[2]') ORDER BY 1 COLLATE nocase)",
+    "(SELECT json('[1]') UNION ALL SELECT json('[2]') ORDER BY 1 DESC)",
+    "(SELECT json('[1]') UNION SELECT json('[2]') ORDER BY 1)",
+    "(SELECT json('[1]') UNION SELECT json('[2]') UNION ALL SELECT json('[3]') LIMIT 1 OFFSET 2)",
+    "(SELECT json(b) FROM pairs WHERE a = 1 AND c = 1 ORDER BY b)",
+    "(SELECT json(doc) FROM posts AS p ORDER BY id DESC NULLS FIRST)",
+    "(SELECT json(doc) FROM posts AS p ORDER BY id DESC NULLS LAST)",
+    "(SELECT json(doc) FROM posts AS p ORDER BY id DESC)",
+    "(SELECT json(doc) FROM posts AS p ORDER BY id)",
+    "(SELECT json(doc) FROM posts AS p WHERE id = 1 GROUP BY json(doc))",
+    "(SELECT json(doc) FROM posts AS p WHERE id = 1 ORDER BY 1)",
+    "(SELECT json(doc) FROM posts AS p WHERE id IN (1) ORDER BY title)",
+    "(SELECT json(j) FROM posts AS p JOIN tags WHERE p.id = 1 ORDER BY p.title)",
+    "(SELECT json(j) FROM tags GROUP BY post_id)",
+    "(SELECT json(j) FROM tags ORDER BY post_id NULLS LAST, rowid)",
+    "(SELECT json(j) FROM tags ORDER BY post_id NULLS LAST)",
+    "(SELECT json(j) FROM tags ORDER BY post_id)",
+    "(SELECT json(j) FROM tags WHERE j NOT NULL GROUP BY j)",
+    "(SELECT json(j) FROM tags WHERE name >= 'b' ORDER BY rowid DESC)",
+    "(SELECT json(j) FROM tags WHERE post_id = 1 ORDER BY post_id NULLS LAST)",
+    "(SELECT json(j) FROM tags WHERE post_id = 1 ORDER BY post_id)",
+    "(SELECT json(j) FROM tags WHERE post_id = posts.id ORDER BY rowid DESC LIMIT 1)",
+    "(SELECT json(q.doc) FROM posts AS p JOIN posts AS q ON q.id = p.id WHERE p.id = 1 ORDER BY 1)",
+    "(SELECT max(json(j)) FROM tags GROUP BY post_id)",
+    "(VALUES((SELECT json('[1]'))), (1))",
+    "(VALUES(CAST(json('[1]') AS TEXT)), (1))",
+    "(VALUES(json('[1]')), ((SELECT 1)), (1))",
+    "(VALUES(json('[1]')), ((SELECT 1)))",
+    "(VALUES(json('[1]')), (posts.id))",
+    "(VALUES(json('[1]')), (random()))",
+    "(VALUES(json(doc)), (1))",
+    "(WITH c(x) AS (SELECT '[1]') SELECT json(x) FROM c)",
+    # An index can give this order, or the rowid does.
+    "(SELECT DISTINCT json(j) FROM tags ORDER BY name DESC)",
+    "(SELECT json(j) FROM posts AS p JOIN tags WHERE p.id = 1 ORDER BY name)",
+    "(SELECT json(j) FROM tags ORDER BY name DESC)",
+    "(SELECT json(j) FROM tags ORDER BY name LIMIT 1 OFFSET 1)",
+    "(SELECT json(j) FROM tags ORDER BY post_id DESC NULLS FIRST)",
+    "(SELECT json(j) FROM tags ORDER BY post_id DESC)",
+    "(SELECT json(j) FROM tags ORDER BY post_id DESC, rowid DESC)",
+    "(SELECT json(j) FROM tags WHERE EXISTS (SELECT json_array((SELECT json(doc))) FROM posts AS p WHERE p.id = post_id) ORDER BY rowid DESC)",
+    "(SELECT max(json(j)) FROM tags GROUP BY name ORDER BY name)",
+    # The latest comment of a post, and a DISTINCT that C groups or sorts.
+    "(SELECT json_object('n', name) FROM tags WHERE post_id = posts.id ORDER BY name DESC LIMIT 1)",
+    "(SELECT DISTINCT json(j) FROM tags ORDER BY 1 DESC)", "(SELECT DISTINCT json(j) FROM tags ORDER BY 1)",
+    "(SELECT json(j) FROM posts AS p JOIN tags ON post_id = p.id)",
+  ]
+
+  # What a schema can hold beside TABLES. None of it may change a result.
+  INDEXES = {
+    "no index"            => ["DROP INDEX tags_on_post"],
+    "an index on the key" => [] of String,
+    "a sorting index"     => ["CREATE INDEX tags_by_name ON tags(name)", "CREATE INDEX posts_by_title ON posts(title)"],
+    "a composite index"   => ["CREATE INDEX tags_on_both ON tags(post_id, name)", "CREATE INDEX tags_covering ON tags(name, j, post_id)"],
+    "a unique index"      => ["CREATE UNIQUE INDEX tags_unique ON tags(j, name)", "CREATE UNIQUE INDEX posts_unique ON posts(title, doc)"],
+    "a partial index"     => ["CREATE INDEX tags_part ON tags(name) WHERE post_id IS NOT NULL", "CREATE INDEX posts_part ON posts(title) WHERE title > ''"],
+  }
+
+  # Nested JSON a statement stores, whose sort C can plan in several ways.
+  STORED = [
+    "UPDATE posts SET doc = json_set(doc, '$.t', (SELECT DISTINCT json(j) FROM tags ORDER BY 1 DESC))",
+    "UPDATE posts SET doc = json_set(doc, '$.t', (SELECT json_object('n', name) FROM tags WHERE post_id = posts.id ORDER BY name DESC LIMIT 1))",
+    "INSERT INTO posts SELECT id + 10, title, json_array((SELECT json(j) FROM tags WHERE post_id = posts.id ORDER BY name)) FROM posts",
   ]
 
   # `%s` is a form.
@@ -132,11 +193,11 @@ module JsonSubtypeFixture
   AGGREGATE_READERS = ["json_group_array(%s)", "json_group_object(id, %s)", "hex(jsonb_group_array(%s))", "hex(jsonb_group_object(id, %s))",
                        "json_group_array(DISTINCT %s)", "json_array(max(%s))", "json_array(min(%s), count(*))"]
 
-  def self.list_of_queries : Array(String)
-    FORMS.flat_map do |form|
-      READERS.map { |reader| "SELECT #{reader.gsub("%s", form)} FROM posts ORDER BY id" } +
-        AGGREGATE_READERS.map { |reader| "SELECT #{reader.gsub("%s", form)} FROM posts" } +
-        ["SELECT json_array(max(#{form})) FROM posts GROUP BY id % 2 ORDER BY id % 2"]
+  def self.list_of_queries(forms : Array(String)) : Array(String)
+    forms.flat_map do |form|
+      READERS.map { |reader| "SELECT #{reader.gsub("%s", form)} AS answer FROM posts ORDER BY id" } +
+        AGGREGATE_READERS.map { |reader| "SELECT #{reader.gsub("%s", form)} AS answer FROM posts" } +
+        ["SELECT json_array(max(#{form})) AS answer FROM posts GROUP BY title ORDER BY title"]
     end
   end
 
@@ -176,14 +237,11 @@ module JsonSubtypeFixture
         "CREATE TABLE copied AS SELECT id, json_array((SELECT json(doc))) AS doc FROM posts",
         "SELECT * FROM copied ORDER BY id",
       ]),
-      # C moves these aggregates over the written row into the subquery that
+      # C moves this aggregate over the written row into the subquery that
       # holds the grouped FROM subquery (folded_aggregate_differential_spec.cr).
       scenario("aggregates over the written row", [
-        "UPDATE posts SET doc = json_array((SELECT max(json(posts.doc)) FROM (SELECT post_id, name FROM tags) GROUP BY post_id))",
-        "UPDATE posts SET doc = json_object('m', (SELECT min(json(posts.doc)) FROM (SELECT post_id, name FROM tags) GROUP BY post_id ORDER BY post_id DESC), " \
-        "'a', (SELECT json_group_array(posts.title) FROM (SELECT post_id FROM tags) GROUP BY post_id))",
+        "UPDATE posts SET doc = json_object('a', (SELECT json_group_array(posts.title) FROM (SELECT post_id FROM tags) GROUP BY post_id))",
         "UPDATE posts SET doc = json_array((SELECT max(posts.doc) FROM (SELECT post_id FROM tags) GROUP BY post_id), EXISTS (SELECT max(json(posts.doc)) FROM (SELECT post_id FROM tags) GROUP BY post_id)) WHERE id = 2",
-        "INSERT INTO posts VALUES (1, 'x', '[8]') ON CONFLICT(id) DO UPDATE SET doc = json_array((SELECT max(json(posts.doc)) FROM (SELECT post_id FROM tags) GROUP BY post_id))",
       ]),
       scenario("upsert", [
         "INSERT INTO posts VALUES (1, 'again', '[5]') ON CONFLICT(id) DO UPDATE SET doc = json_set(doc, '$.x', (SELECT json(excluded.doc)), '$.tags', #{NESTED})",
@@ -210,10 +268,9 @@ module JsonSubtypeFixture
         "UPDATE posts SET title = 'x' WHERE id < 3",
         "SELECT * FROM log ORDER BY seq",
       ]),
-      scenario("generated columns, DEFAULT and CHECK", [
+      scenario("STORED columns, DEFAULT and CHECK", [
         "CREATE TABLE made(id INTEGER PRIMARY KEY, doc TEXT, " \
         "s TEXT AS (json_array(nullif(json(doc), 1), max(json(doc), ''), +json(doc), CAST(json(doc) AS TEXT), doc)) STORED, " \
-        "v TEXT AS (json_array(min(json(doc), '~'), doc)) VIRTUAL, " \
         "d TEXT DEFAULT (json_array(nullif(json('[1]'), 1), +json('[2]'))), " \
         "CHECK (json_type(json_array(nullif(json(doc), 1)), '$[0]') = 'array'))",
         "INSERT INTO made(id, doc) VALUES (1, '[1]'), (2, '[2]')",
@@ -223,20 +280,6 @@ module JsonSubtypeFixture
         "UPDATE made SET doc = '5' WHERE id = 2",
         "SELECT * FROM made ORDER BY id",
         "PRAGMA integrity_check",
-      ]),
-      scenario("an index on such an expression", [
-        "CREATE TABLE keyed(id INTEGER PRIMARY KEY, doc TEXT)",
-        "INSERT INTO keyed VALUES (1, '[1]'), (2, '[2]'), (3, NULL)",
-        "CREATE INDEX keyed_on_json ON keyed(json_array(nullif(json(doc), 1)), json_array(max(json(doc), '')), json_array(+json(doc)), json_array(CAST(json(doc) AS TEXT)))",
-        "CREATE UNIQUE INDEX keyed_part ON keyed(doc) WHERE json_array(nullif(json(doc), 1)) = '[[1]]'",
-        "INSERT INTO keyed VALUES (4, '[4]')",
-        "INSERT INTO keyed VALUES (5, '[1]')",
-        "UPDATE keyed SET doc = '[7]' WHERE id = 2",
-        "DELETE FROM keyed WHERE json_array(nullif(json(doc), 1)) = '[[4]]'",
-        "PRAGMA integrity_check",
-        "REINDEX",
-        "PRAGMA integrity_check",
-        "SELECT * FROM keyed ORDER BY json_array(nullif(json(doc), 1)), id",
       ]),
       TriggerScenario.new("min() and max() from group to group", GROUPS),
     ]
@@ -252,6 +295,15 @@ describe "Grant::SQLiteEngine::Query JSON values on their way to a JSON function
   Dir.mkdir_p(directory)
   Spec.after_suite { FileUtils.rm_rf(directory) }
 
+  # The queries whose rows on the engine differ from C's for the same query,
+  # or for the one at the same place in *list_of_expected*.
+  differences = ->(list_of_queries : Array(String), session : Grant::SQLiteEngine::Query::Session, oracle : SQLiteQueryOracle::Connection, list_of_expected : Array(String)) do
+    list_of_queries.zip(list_of_expected).compact_map do |sql, expected|
+      difference = SQLiteQueryOracle.difference(oracle.query(expected), SQLiteQueryOracle.engine_query(session, sql), ordered: true)
+      "#{sql}\n    #{difference}" if difference
+    end
+  end
+
   it "nests the array of a scalar subquery, and leaves text that only looks like JSON as text" do
     session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(File.join(directory, "engine.db"), read_write: true))
     JsonSubtypeFixture::TABLES.each { |sql| SQLiteQueryOracle.engine_query(session, sql).error.should be_nil }
@@ -259,6 +311,57 @@ describe "Grant::SQLiteEngine::Query JSON values on their way to a JSON function
       .error.should be_nil
     SQLiteQueryOracle.engine_query(session, "SELECT doc FROM posts WHERE id = 1").list_of_rows
       .should eq([[%({"a":[1,2],"tags":["a","b"],"text":"[1]"})] of Grant::SQLiteEngine::Value])
+  end
+
+  # C can read a value, or a part of it, from an index that holds it, without
+  # the mark. The engine asks only whether a table the value reads, this
+  # query's or an outer one, has an index with an expression in it.
+  it "gives ordinary text while a table the value reads has an index with an expression in it" do
+    session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(File.join(directory, "held.db"), read_write: true))
+    run = ->(sql : String) do
+      outcome = SQLiteQueryOracle.engine_query(session, sql)
+      outcome.error.should be_nil
+      outcome.list_of_rows
+    end
+    (JsonSubtypeFixture::TABLES + ["ALTER TABLE tags ADD COLUMN v TEXT AS (lower(name)) VIRTUAL"]).each { |sql| run.call(sql) }
+    query = "SELECT json_array((SELECT json(j) FROM tags WHERE post_id = 1), (SELECT nullif(json(j), 'x') FROM tags WHERE post_id = 1), " \
+            "(SELECT +json(outside.j)), (SELECT max(json(j)) FROM tags WHERE name = 'a')) FROM tags AS outside WHERE name = 'a'"
+    nested = [[%([[1],[1],[1],[1]])] of Grant::SQLiteEngine::Value]
+    text = [[%(["[1]","[1]","[1]","[1]"])] of Grant::SQLiteEngine::Value]
+    run.call(query).should eq(nested)
+    ["tags(json(j))", "tags(post_id, json(j)) WHERE j NOT NULL", "tags(lower(name))", "tags(v)", "tags(name) WHERE length(name) > 0"].each do |target|
+      run.call("CREATE INDEX held ON #{target}")
+      run.call(query).should eq(text)
+      # An aggregate's result is in no index.
+      run.call("SELECT json_array((SELECT json_group_array(name) FROM tags WHERE post_id = 1))").should eq([[%([["a","b"]])] of Grant::SQLiteEngine::Value])
+      run.call("DROP INDEX held")
+      run.call(query).should eq(nested)
+    end
+    run.call("CREATE INDEX plain ON tags(name, j) WHERE post_id IS NOT NULL")
+    run.call(query).should eq(nested)
+  end
+
+  # Files written before #447 was fixed hold such entries as text.
+  it "computes the expression of an index and of a VIRTUAL column as text, in the entry and in a query" do
+    session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(File.join(directory, "entries.db"), read_write: true))
+    run = ->(sql : String) do
+      outcome = SQLiteQueryOracle.engine_query(session, sql)
+      outcome.error.should be_nil
+      outcome.list_of_rows
+    end
+    key = "json_array(nullif(json(doc), 'x'))"
+    run.call("CREATE TABLE keyed(id INTEGER PRIMARY KEY, doc TEXT, v TEXT AS (json_array(+json(doc))) VIRTUAL UNIQUE)")
+    run.call("INSERT INTO keyed(id, doc) VALUES (1, '[1]'), (2, '[2]')")
+    run.call("CREATE UNIQUE INDEX keyed_on_json ON keyed(#{key})")
+    run.call("CREATE INDEX keyed_part ON keyed(id) WHERE #{key} = '[\"[1]\"]'")
+    run.call("INSERT INTO keyed(id, doc) VALUES (3, '[3]')")
+    run.call("SELECT id FROM keyed WHERE #{key} = '[\"[1]\"]'").should eq([[1_i64] of Grant::SQLiteEngine::Value])
+    run.call("SELECT id FROM keyed NOT INDEXED WHERE #{key} = '[\"[1]\"]'").should eq([[1_i64] of Grant::SQLiteEngine::Value])
+    run.call("SELECT id, v FROM keyed WHERE v = '[\"[3]\"]'").should eq([[3_i64, %(["[3]"])] of Grant::SQLiteEngine::Value])
+    SQLiteQueryOracle.engine_query(session, "INSERT INTO keyed(id, doc) VALUES (4, '[1]')").error.to_s.should contain("UNIQUE constraint failed")
+    run.call("UPDATE keyed SET doc = '[9]' WHERE id = 1")
+    run.call("DELETE FROM keyed WHERE id = 2")
+    run.call("PRAGMA integrity_check").should eq([["ok"] of Grant::SQLiteEngine::Value])
   end
 
   # C computes such a key from the register the statement wrote, where the
@@ -286,16 +389,42 @@ describe "Grant::SQLiteEngine::Query JSON values on their way to a JSON function
   end
 
   if SQLiteEngineReferenceLibrary.linked?
-    it "matches C on every form through every function that reads the mark" do
-      path = File.join(directory, "forms.db")
-      oracle = SQLiteQueryOracle::Connection.new(path)
-      JsonSubtypeFixture::TABLES.each { |sql| oracle.exec(sql).should be_nil }
-      session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(path))
-      failures = JsonSubtypeFixture.list_of_queries.compact_map do |sql|
-        difference = SQLiteQueryOracle.difference(oracle.query(sql), SQLiteQueryOracle.engine_query(session, sql), ordered: true)
-        "#{sql}\n    #{difference}" if difference
+    JsonSubtypeFixture::INDEXES.each_with_index do |(name, list_of_statements), number|
+      context "with #{name}" do
+        path = File.join(directory, "forms-#{number}.db")
+
+        it "matches C on every form whose mark no plan can change" do
+          oracle = SQLiteQueryOracle::Connection.new(path)
+          (JsonSubtypeFixture::TABLES + list_of_statements).each { |sql| oracle.exec(sql).should be_nil }
+          session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(path))
+          queries = JsonSubtypeFixture.list_of_queries(JsonSubtypeFixture::FORMS)
+          differences.call(queries, session, oracle, queries).should eq([] of String)
+        end
+
+        it "gives ordinary text where a plan can change the mark, and JSON through json()" do
+          oracle = SQLiteQueryOracle::Connection.new(path)
+          session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(path))
+          forms = JsonSubtypeFixture::PLAIN_FORMS
+          # A concatenation gives a new text, which never has the mark.
+          differences.call(JsonSubtypeFixture.list_of_queries(forms), session, oracle, JsonSubtypeFixture.list_of_queries(forms.map { |form| "(#{form} || '')" }))
+            .should eq([] of String)
+          queries = JsonSubtypeFixture.list_of_queries(forms.map { |form| "json(#{form})" })
+          differences.call(queries, session, oracle, queries).should eq([] of String)
+        end
+
+        it "stores the same rows as without an index" do
+          stored = [[] of String, list_of_statements].map_with_index do |statements, index|
+            database = Grant::SQLiteEngine::Database.open(File.join(directory, "stored-#{number}-#{index}.db"), read_write: true)
+            stored_session = Grant::SQLiteEngine::Query::Session.new(database)
+            (JsonSubtypeFixture::TABLES + statements + JsonSubtypeFixture::STORED).each do |sql|
+              SQLiteQueryOracle.engine_query(stored_session, sql).error.should be_nil
+            end
+            SQLiteQueryOracle.engine_query(stored_session, "SELECT id, doc FROM posts ORDER BY id").list_of_rows
+          end
+          stored[1].should eq(stored[0])
+          stored[0][0].should eq([1_i64, %({"a":[1,2],"t":"{\\"n\\":\\"b\\"}"})] of Grant::SQLiteEngine::Value)
+        end
       end
-      failures.should eq([] of String)
     end
 
     JsonSubtypeFixture.list_of_scenarios.each do |scenario|

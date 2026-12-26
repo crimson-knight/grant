@@ -6,14 +6,17 @@ module JsonSubtypeSpec
   # json.c's JSON_SUBTYPE.
   JSON = 74_u8
 
-  def self.session : Query::Session
+  # A session in which *list_of_statements* ran.
+  def self.session(list_of_statements : Array(String) = [] of String) : Query::Session
     pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
-    Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
+    session = Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
+    list_of_statements.each { |sql| SQLiteQueryOracle.engine_query(session, sql).error.should be_nil }
+    session
   end
 
-  # The one value of *sql*'s first row.
-  def self.value_of(sql : String) : Grant::SQLiteEngine::Value
-    outcome = SQLiteQueryOracle.engine_query(session, sql)
+  # The one value of *sql*'s first row, after *list_of_statements*.
+  def self.value_of(sql : String, list_of_statements : Array(String) = [] of String) : Grant::SQLiteEngine::Value
+    outcome = SQLiteQueryOracle.engine_query(session(list_of_statements), sql)
     outcome.error.should be_nil
     outcome.list_of_rows.first.first
   end
@@ -110,10 +113,13 @@ describe Grant::SQLiteEngine::Query::SubtypedRows do
   end
 end
 
-describe Grant::SQLiteEngine::Query::Expr do
+# Every expression and producer that hands on a mark.
+describe "JSON marks on Grant's engine" do
   describe "#value_with_subtype" do
-    it "carries the JSON mark of a scalar subquery, a unary plus and a cast to text" do
-      JsonSubtypeSpec.value_of("SELECT json_array((SELECT json('[1]')), +json('[2]'), CAST(json('[3]') AS TEXT))").should eq("[[1],[2],[3]]")
+    it "carries the mark of a subquery, +, a cast to text, nullif, max and an aggregate" do
+      JsonSubtypeSpec.value_of("SELECT json_array((SELECT json('[1]')), +json('[2]'), CAST(json('[3]') AS TEXT), nullif(json('[4]'), 1), max(json('[5]'), ''))")
+        .should eq("[[1],[2],[3],[4],[5]]")
+      JsonSubtypeSpec.value_of("SELECT json_array(max(json('[6]')))").should eq("[[6]]")
     end
 
     context "at the boundary, a subquery without a row" do
@@ -125,6 +131,114 @@ describe Grant::SQLiteEngine::Query::Expr do
     context "just past the boundary, a cast to anything but text" do
       it "gives a value without the mark" do
         JsonSubtypeSpec.value_of("SELECT subtype(CAST(json('5') AS INTEGER))").should_not eq(74_i64)
+      end
+    end
+  end
+
+  describe "#keep_subtype" do
+    it "keeps the mark of an aggregate's best value for the function that reads it" do
+      JsonSubtypeSpec.value_of("SELECT json_array(max(json(j))) FROM t", ["CREATE TABLE t(j TEXT)", "INSERT INTO t VALUES ('[1]'), ('[2]')"]).should eq("[[2]]")
+    end
+
+    context "at the boundary, a single row" do
+      it "keeps its mark" do
+        JsonSubtypeSpec.value_of("SELECT json_array(min(json('[1]')))").should eq("[[1]]")
+      end
+    end
+
+    context "just past the boundary, a best value without the mark" do
+      it "gives text" do
+        JsonSubtypeSpec.value_of("SELECT json_array(max(column1)) FROM (VALUES ('[1]'), ('[2]'))").should_not eq("[[2]]")
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Compiler do
+  describe "#compile" do
+    # The mark of the one value of *sql*, a scalar subquery's SELECT.
+    kept = ->(sql : String) do
+      JsonSubtypeSpec.value_of("SELECT subtype((#{sql}))", ["CREATE TABLE t(id INTEGER PRIMARY KEY, j TEXT)", "INSERT INTO t VALUES (1, '[1]'), (2, '[2]')"])
+    end
+
+    it "keeps the mark where C holds the value in a register whatever its plan" do
+      ["SELECT json('[1]')", "SELECT json(j) FROM t", "SELECT DISTINCT json(j) FROM t LIMIT 1", "SELECT json_group_array(j) FROM t ORDER BY 1",
+       "SELECT json_group_array(j) FROM t GROUP BY id", "VALUES (json('[1]'))", "SELECT json(j) FROM t UNION ALL SELECT json('[2]')"].each do |sql|
+        kept.call(sql).should eq(74_i64)
+      end
+    end
+
+    context "at the boundary: an ORDER BY over the one row of an aggregate, or over a table" do
+      it "keeps the mark for the aggregate only" do
+        kept.call("SELECT max(json(j)) FROM t ORDER BY 1").should eq(74_i64)
+        kept.call("SELECT json(j) FROM t ORDER BY id").should eq(0_i64)
+      end
+    end
+
+    context "just past the boundary: rows sorted, joined, grouped or compared" do
+      it "gives text" do
+        ["SELECT json(j) FROM t ORDER BY j", "SELECT json(a.j) FROM t AS a JOIN t AS b", "SELECT json(j) FROM t GROUP BY json(j)",
+         "SELECT json('[1]') UNION SELECT json('[1]')", "VALUES (json('[1]')), (1)", "SELECT x FROM (SELECT json(j) AS x FROM t)"].each do |sql|
+          kept.call(sql).should_not eq(74_i64)
+        end
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::WriteRun do
+  key = "json_array(nullif(json(doc), 'x'))"
+  # An index that calls a function keeps the values of its table text, so the
+  # generated columns are tried without one.
+  setup = ["CREATE TABLE t(id INTEGER PRIMARY KEY, doc TEXT, s TEXT AS (#{key}) STORED, v TEXT AS (#{key}) VIRTUAL)"]
+  index = "CREATE INDEX part ON t(id) WHERE #{key} = '[\"[1]\"]'"
+  table_and_run = ->(list_of_statements : Array(String)) do
+    session = JsonSubtypeSpec.session(list_of_statements)
+    {session.write_table("t") || raise("no table t"), JsonSubtypeSpec::Query::WriteRun.new(session, [] of Grant::SQLiteEngine::Value)}
+  end
+
+  describe "#compute_generated" do
+    it "nests JSON in a STORED column and keeps the text in a VIRTUAL one" do
+      table, run = table_and_run.call(setup)
+      row = [1_i64, "[1]", nil, nil] of Grant::SQLiteEngine::Value
+      run.compute_generated(table, row, 1_i64)
+      row.should eq([1_i64, "[1]", "[[1]]", %(["[1]"])] of Grant::SQLiteEngine::Value)
+    end
+
+    context "at the boundary: nothing to nest" do
+      it "gives the same value in both" do
+        table, run = table_and_run.call(setup)
+        row = [1_i64, nil, nil, nil] of Grant::SQLiteEngine::Value
+        run.compute_generated(table, row, 1_i64)
+        row.should eq([1_i64, nil, "[null]", "[null]"] of Grant::SQLiteEngine::Value)
+      end
+    end
+
+    context "just past the boundary: a document that is not JSON" do
+      it "raises" do
+        table, run = table_and_run.call(setup)
+        expect_raises(Exception, "malformed JSON") { run.compute_generated(table, [1_i64, "[", nil, nil] of Grant::SQLiteEngine::Value, 1_i64) }
+      end
+    end
+  end
+
+  describe "#index_includes?" do
+    it "reads the WHERE of a partial index with the value as text" do
+      table, run = table_and_run.call(setup + [index])
+      run.index_includes?(table, table.list_of_indexes.first.layout, [1_i64, "[1]", nil, nil] of Grant::SQLiteEngine::Value, 1_i64).should be_true
+    end
+
+    context "at the boundary: another document" do
+      it "leaves the row out" do
+        table, run = table_and_run.call(setup + [index])
+        run.index_includes?(table, table.list_of_indexes.first.layout, [1_i64, "[2]", nil, nil] of Grant::SQLiteEngine::Value, 1_i64).should be_false
+      end
+    end
+
+    context "just past the boundary: a WHERE that is NULL" do
+      it "does not hold the row" do
+        table, run = table_and_run.call(setup + [index])
+        run.index_includes?(table, table.list_of_indexes.first.layout, [1_i64, nil, nil, nil] of Grant::SQLiteEngine::Value, 1_i64).should_not be_true
       end
     end
   end

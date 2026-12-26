@@ -123,12 +123,18 @@ module Grant::SQLiteEngine::Query
   # The result of min(X) or max(X) for the current group: X's best value,
   # with the subtype it had once `keep_subtype` asked for it.
   class MinMaxResultExpr < AggregateResultExpr
+    # Whether X's mark is handed on (`Compiler#settle_mark`).
+    property? carries_mark = false
+
+    delegate list_of_arguments, to: @call
+
     def initialize(index : Int32, @call : AggregateCall)
       super(index)
     end
 
+    # Asks the aggregate to keep its best value's subtype.
     def keep_subtype : Nil
-      @call.keep_subtype
+      @call.keep_subtype if carries_mark?
     end
 
     def value_with_subtype(frame : Frame) : {Value, UInt8}

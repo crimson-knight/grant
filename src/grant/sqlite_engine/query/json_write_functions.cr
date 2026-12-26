@@ -214,7 +214,11 @@ module Grant::SQLiteEngine::Query
   # A call of min(), max() or nullif(), which return one of their arguments
   # (sqlite3_result_value) with the subtype it has.
   class SubtypePassingFunctionExpr < FunctionExpr
+    # Whether the argument's mark is handed on (`Compiler#settle_mark`).
+    property? carries_mark = false
+
     def value_with_subtype(frame : Frame) : {Value, UInt8}
+      return {evaluate(frame), 0_u8} unless carries_mark?
       values = Array(Value).new(@arguments.size)
       list_of_subtypes = Array(UInt8).new(@arguments.size)
       @arguments.each do |argument|
@@ -236,6 +240,7 @@ module Grant::SQLiteEngine::Query
   class SubtypeReadingFunctionExpr < SubtypePassingFunctionExpr
     def initialize(definition : ScalarFunctions::Definition, arguments : Array(Expr))
       super
+      self.carries_mark = true
       arguments.each { |argument| SubtypeReader.prepare(argument) }
     end
 

@@ -119,18 +119,12 @@ module Grant::SQLiteEngine::Query
     # the right side of a LEFT JOIN, where NULL rows must reach them).
     # Returns the source, the WHERE terms left for after the joins, and
     # whether the rows come in *ordering* (the first entry is read in an
-    # order that gives it when that is cheaper than sorting, or there is one
-    # row at most), and whether there is one row at most.
-    # collar: none, Compiler#compile reaches it; one_row_order_differential_spec.cr covers it there
+    # order that gives it when that is cheaper than sorting).
     private def plan_access(steps : Array(JoinStep), where : Expr?, context : QueryContext,
-                            ordering : Array(OrderTerm) = [] of OrderTerm, limit_rows : Float64? = nil) : {RowSource, Expr?, Bool, Bool}
-      if steps.empty?
-        single_row : RowSource = SingleRowSource.new
-        return {single_row, where, false, true}
-      end
+                            ordering : Array(OrderTerm) = [] of OrderTerm, limit_rows : Float64? = nil) : {RowSource, Expr?, Bool}
+      return {SingleRowSource.new.as(RowSource), where, false} if steps.empty?
       check_partial_index_hints(steps, where)
       ordered = false
-      one_row = true
       # sqlite3ProcessJoin ANDs every inner join's ON onto the end of WHERE.
       where_terms = ExpressionWalk.conjuncts(where)
       steps.each { |step| ExpressionWalk.conjuncts(step.on, where_terms) unless step.left_join? }
@@ -179,9 +173,7 @@ module Grant::SQLiteEngine::Query
       steps.each_with_index do |step, index|
         available << steps[index - 1].entry.slot if index > 0
         if outer && outer[index]
-          choice = choose_access(step, ExpressionWalk.conjuncts(step.on), available, context)
-          access = choice.source
-          one_row &&= choice.one_row
+          access = choose_access(step, ExpressionWalk.conjuncts(step.on), available, context).source
           joined = JoinSource.new(joined || SingleRowSource.new, access, step.on, true, [step.entry.slot])
           next
         end
@@ -193,11 +185,10 @@ module Grant::SQLiteEngine::Query
           # A LIMIT stops a join only through its first entry's rows.
           choice, ordered = choose_ordered_access(step, step_terms, available, context, ordering,
             steps.size == 1 ? limit_rows : nil)
+          access = choice.source
         else
-          choice = choose_access(step, step_terms, available, context)
+          access = choose_access(step, step_terms, available, context).source
         end
-        access = choice.source
-        one_row &&= choice.one_row
         filter_terms = seeks_first(step_terms, step.entry, available, context)
         scan = access.as?(TableScanSource)
         if scan && !filter_terms.empty? && (table = step.entry.table) && !table.without_rowid?
@@ -212,7 +203,7 @@ module Grant::SQLiteEngine::Query
       if gate = constant_terms.try { |terms| ExpressionWalk.conjunction(terms) }
         source = ConstantGateSource.new(source, gate)
       end
-      {source, residual.try { |terms| ExpressionWalk.conjunction(terms) }, ordered || (one_row && !ordering.empty?), one_row}
+      {source, residual.try { |terms| ExpressionWalk.conjunction(terms) }, ordered}
     end
 
     # *terms* with the equalities a seek would use first (SQLite consumes
@@ -291,7 +282,6 @@ module Grant::SQLiteEngine::Query
       nil
     end
 
-    # collar: none, Compiler#compile reaches it; one_row_order_differential_spec.cr covers it there
     private def choose_access(step : JoinStep, terms : Array(Expr), available : Set(Int32), context : QueryContext) : AccessChoice
       entry = step.entry
       table = entry.table
@@ -308,7 +298,7 @@ module Grant::SQLiteEngine::Query
            term.list.all? { |value| available?(value, entry.slot, available, context) }
           keys = term.list.size.to_f64
           return AccessChoice.new(RowidLookupSource.new(database, table, entry.slot, term.list, entry.column_use),
-            keys * seek_cost, keys, rows_order, NO_FIXED_COLUMNS, term.list.size == 1)
+            keys * seek_cost, keys, rows_order, NO_FIXED_COLUMNS)
         end
         oriented = oriented(term, entry, available, context)
         next unless oriented
@@ -317,7 +307,7 @@ module Grant::SQLiteEngine::Query
         case operator
         when .equal?
           return AccessChoice.new(RowidLookupSource.new(database, table, entry.slot, [other], entry.column_use),
-            seek_cost, 1.0, rows_order, NO_FIXED_COLUMNS, true)
+            seek_cost, 1.0, rows_order, NO_FIXED_COLUMNS)
         when .greater?, .greater_or_equal?
           low ||= other
         when .less?, .less_or_equal?

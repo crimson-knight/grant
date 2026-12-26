@@ -17,9 +17,8 @@ module Grant::SQLiteEngine::Query
     end
 
     # The subtype of the first column of the row last returned, for a scalar
-    # subquery. It is 0 unless `keep_subtype` was called and the value stays
-    # in a register all the way in C: a sorter, or the ephemeral index of a
-    # UNION, INTERSECT or EXCEPT, stores records, which hold no subtype.
+    # subquery. It is 0 unless `keep_subtype` was called and C is certain to
+    # keep the mark (json_mark.cr).
     def subtype : UInt8
       0_u8
     end
@@ -36,10 +35,12 @@ module Grant::SQLiteEngine::Query
     @subtype_of_row = ({} of Array(Value) => UInt8).compare_by_identity
     delegate clear, to: @subtype_of_row
 
+    # Remembers *row*'s subtype; a row without one takes no room.
     def add(row : Array(Value), subtype : UInt8) : Nil
       @subtype_of_row[row] = subtype unless subtype == 0
     end
 
+    # The subtype *row* was added with, 0 for none.
     def subtype_of(row : Array(Value)) : UInt8
       @subtype_of_row[row]? || 0_u8
     end
@@ -220,13 +221,13 @@ module Grant::SQLiteEngine::Query
 
     @keeps_subtype = false
     getter subtype = 0_u8
-    # Set when C reads the first column from a sorter of this core's: it is a
-    # GROUP BY term, or the core belongs to a compound with an ORDER BY.
-    property? drops_subtype = false
+    # Whether C is certain to keep the mark of the one column
+    # (`Compiler#core_keeps_mark?`).
+    property? carries_mark = false
 
     # collar: none, json_subtype_differential_spec.cr covers it against C
     def keep_subtype : Nil
-      return if drops_subtype?
+      return unless carries_mark?
       @keeps_subtype = true
       SubtypeReader.prepare(@list_of_columns[0])
     end
@@ -617,21 +618,12 @@ module Grant::SQLiteEngine::Query
 
     # *presorted*: the input already comes in key order (the planner read
     # it in an order that gives it), so rows pass through as they arrive.
-    # *carries_subtype*: C needs no sorter for this order, so a value keeps
-    # its subtype although this producer may sort.
-    def initialize(@input : Producer, @list_of_keys : Array(SortKey), @width : Int32, @presorted : Bool = false,
-                   @carries_subtype : Bool = false)
+    def initialize(@input : Producer, @list_of_keys : Array(SortKey), @width : Int32, @presorted : Bool = false)
     end
 
-    @subtyped_rows : SubtypedRows? = nil
-    getter subtype = 0_u8
-
-    # collar: none, json_subtype_differential_spec.cr covers it against C
-    def keep_subtype : Nil
-      return unless @carries_subtype
-      @input.keep_subtype
-      @subtyped_rows = SubtypedRows.new
-    end
+    # A core under an ORDER BY keeps a mark only when it gives one row, so the
+    # row last read is the row returned.
+    delegate keep_subtype, subtype, to: @input
 
     def open(frame : Frame) : Nil
       @input.open(frame)
@@ -641,11 +633,8 @@ module Grant::SQLiteEngine::Query
       # (a lookup by key) is already in order.
       rows = @collected
       rows.clear
-      subtyped_rows = @subtyped_rows
-      subtyped_rows.try &.clear
       while row = @input.next_row(frame)
         rows << row
-        subtyped_rows.add(row, @input.subtype) if subtyped_rows
       end
       @rows = rows.size > 1 ? Sorting.stable_sort(rows) { |left, right| compare(left, right) } : rows
       @position = 0
@@ -675,7 +664,6 @@ module Grant::SQLiteEngine::Query
       0
     end
 
-    # collar: none, json_subtype_differential_spec.cr covers it against C
     def next_row(frame : Frame) : Array(Value)?
       if @presorted
         row = @input.next_row(frame)
@@ -684,9 +672,6 @@ module Grant::SQLiteEngine::Query
         return if @position >= @rows.size
         row = @rows[@position]
         @position += 1
-      end
-      if subtyped_rows = @subtyped_rows
-        @subtype = @presorted ? @input.subtype : subtyped_rows.subtype_of(row)
       end
       @tied = @has_previous && compare(@previous_row, row) == 0
       # The row is this producer's own: its key columns are kept aside for
@@ -760,8 +745,10 @@ module Grant::SQLiteEngine::Query
     # The one array every row is evaluated into once `lend_rows` is called.
     @lent_row : Array(Value)? = nil
 
-    # *drops_subtype*: C reads the rows from a co-routine.
-    def initialize(@list_of_rows : Array(Array(Expr)), @drops_subtype : Bool = false)
+    # Whether C is certain to keep the mark of the one column.
+    property? carries_mark = false
+
+    def initialize(@list_of_rows : Array(Array(Expr)))
     end
 
     def open(frame : Frame) : Nil
@@ -777,7 +764,7 @@ module Grant::SQLiteEngine::Query
 
     # collar: none, json_subtype_differential_spec.cr covers it against C
     def keep_subtype : Nil
-      return if @drops_subtype
+      return unless carries_mark?
       @keeps_subtype = true
       @list_of_rows.each { |expressions| SubtypeReader.prepare(expressions[0]) }
     end
@@ -845,7 +832,12 @@ module Grant::SQLiteEngine::Query
     @subtyped_rows : SubtypedRows? = nil
     getter subtype = 0_u8
 
+    # Whether C is certain to keep the marks its SELECTs keep.
+    property? carries_mark = false
+
+    # collar: none, json_subtype_differential_spec.cr covers it against C
     def keep_subtype : Nil
+      return unless carries_mark?
       @list_of_inputs.each(&.keep_subtype)
       @subtyped_rows = SubtypedRows.new
     end
@@ -878,7 +870,6 @@ module Grant::SQLiteEngine::Query
                    distinct(result).reject { |row| keys.includes?(key(row)) }
                  end
         indexed = !operator.union_all?
-        @subtyped_rows.try &.clear if indexed && !@ordered
         # multiSelectOrderBy: a merge for an operator other than UNION ALL
         # orders by the ORDER BY terms and then every other column.
         if @ordered && indexed && !@list_of_merge_keys.empty?

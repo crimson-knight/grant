@@ -209,8 +209,8 @@ module Grant::SQLiteEngine::Query
       when SQL::Cast
         type_text = expression.type_name.try { |type_name| type_name_text(type_name) } || ""
         target = ValueSemantics::CastTarget.for_type(type_text)
-        CastExpr.new(compile_expression(expression.operand, context), target,
-          ExpressionAffinity.from(Affinity.from_declared_type(type_text)))
+        settle_mark(CastExpr.new(compile_expression(expression.operand, context), target,
+          ExpressionAffinity.from(Affinity.from_declared_type(type_text))), context)
       when SQL::Collate
         collated = compile_expression(expression.operand, context)
         raise SQLError.new("row value misused") if collated.is_a?(VectorExpr)
@@ -434,7 +434,7 @@ module Grant::SQLiteEngine::Query
           return compile_literal(operand, negative: true)
         end
         NegateExpr.new(compile_expression(operand, context))
-      in .plus?    then UnaryPlusExpr.new(compile_expression(operand, context))
+      in .plus?    then settle_mark(UnaryPlusExpr.new(compile_expression(operand, context)), context)
       in .not?     then NotExpr.new(compile_expression(operand, context))
       in .bit_not? then BitNotExpr.new(compile_expression(operand, context))
       end
@@ -845,7 +845,9 @@ module Grant::SQLiteEngine::Query
                  elsif definition.needs_collation
                    # min, max and nullif: SQLite's functions that compare
                    # (SQLITE_FUNC_NEEDCOLL) all return an argument.
-                   SubtypePassingFunctionExpr.new(definition, arguments)
+                   passing = SubtypePassingFunctionExpr.new(definition, arguments)
+                   settle_mark(passing, context)
+                   passing
                  else
                    FunctionExpr.new(definition, arguments)
                  end
@@ -903,7 +905,7 @@ module Grant::SQLiteEngine::Query
         collector.list_of_calls << aggregate_call
       end
       return JsonAggregateResultExpr.new(index) if kind.json?
-      aggregate_call.min_or_max? ? MinMaxResultExpr.new(index, aggregate_call) : AggregateResultExpr.new(index)
+      aggregate_call.min_or_max? ? settle_mark(MinMaxResultExpr.new(index, aggregate_call), context) : AggregateResultExpr.new(index)
     end
 
     # collar: none, only compile_aggregate calls it; excluded_row_spec.cr covers it through UpsertClause#program
