@@ -1,23 +1,11 @@
 name: Coverage
 
 # Line coverage of src/, measured with kcov on Linux and checked against the
-# floor in .coverage-floor (scripts/coverage.sh). A pull request that lowers
-# coverage below the floor fails this job; one that raises it may raise the
-# floor in the same change. The suite runs on the SQLite adapter (the
-# sqlite-spec job's settings in spec.yml), built in the groups that
-# scripts/coverage-groups.sh prints, since the whole suite is too large to
-# compile as one program. The groups are measured in shares on several runners
-# side by side, and the last job, "Line coverage (kcov, Linux)", merges the
-# shares and checks the floor. That job is the check to require.
+# floor in scripts/coverage.sh. Called on full runs and for changes to
+# the measurement, selection or workflow. A manual measurement remains available.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_call:
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number > 0 && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.pull_request.number > 0 }}
 
 permissions:
   contents: read
@@ -147,16 +135,14 @@ jobs:
   coverage:
     name: Line coverage (kcov, Linux)
     needs: [scripts, measure]
-    # Runs after a failed or canceled job too, and then fails: without this it
-    # would be skipped, and a skipped check counts as passed.
-    if: ${{ always() }}
+    # Still check failed prerequisites. A superseded PR can release its
+    # concurrency group without waiting for a runner to merge the shares.
+    if: always() && (github.event_name != 'pull_request' || !cancelled())
     runs-on: ubuntu-24.04
     # 1 minute in run 51717179315, and 3 with its slowest kcov build: 1.5 times that.
     timeout-minutes: 5
     steps:
-      # A newer push cancels the run, and always() starts this job all the same.
-      # cancelled() is false in a job that starts after the cancel, so this asks
-      # the jobs before it.
+      # A single canceled prerequisite can leave its caller running.
       - name: Stop when a job before this one was canceled
         if: ${{ contains(needs.*.result, 'cancelled') }}
         run: exit 1

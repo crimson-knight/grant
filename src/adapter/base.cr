@@ -50,6 +50,7 @@ abstract class Grant::Adapter::Base
   @active_checkouts = Atomic(Int32).new(0)
   @waiting_checkouts = Atomic(Int32).new(0)
   @last_used_ticks = Atomic(Int64).new(Grant::Adapter::PoolSupport.ticks)
+  @retired = Atomic(Bool).new(false)
 
   private SQL_KEYWORDS = Set(String).new(%w[
     ALTER AND ANY AS ASC COLUMN CONSTRAINT COUNT CREATE DEFAULT DELETE DESC
@@ -141,13 +142,13 @@ abstract class Grant::Adapter::Base
   end
 
   # Whether the database has given up the transaction open on *connection*, so
-  # that it can only be rolled back. Sends nothing. `false` here; PostgreSQL
-  # gives up a transaction when a statement in it fails. MySQL rolls one back at
-  # a deadlock, which this does not report (#627).
+  # that it can only be rolled back. Sends nothing. MySQL rolls a transaction
+  # back at a deadlock, and its connection keeps that error. PostgreSQL also
+  # gives one up when a statement in it fails.
   #
   # :nodoc:
   def transaction_aborted?(connection : DB::Connection) : Bool
-    false
+    !connection.grant_transaction_ended_by.nil?
   end
 
   def sqlite? : Bool
@@ -218,6 +219,23 @@ abstract class Grant::Adapter::Base
     closing.close
   end
 
+  # :nodoc:
+  #
+  # Closes the pool of an adapter that `Grant::ConnectionRegistry` no longer
+  # holds. A `#verify!` that is still at work closes the pool once more when it
+  # ends. An error of the database is logged: the registry has changed by now,
+  # and the caller has nothing to undo. Any other error is raised.
+  #
+  # The mark comes before the close. So either `#verify!` sees the mark, or this
+  # close comes after everything it opened.
+  def retire! : Nil
+    @retired.set(true)
+    disconnect!
+  rescue ex : ::Exception
+    raise ex unless translate_exception(ex).is_a?(Grant::ErrorBase | DB::Error | IO::Error)
+    Grant::Log.warn(exception: ex) { "Could not close every connection of #{name}, which was replaced or removed" }
+  end
+
   # Drops the pool and opens a new one, then checks it can reach the server.
   # Raises `Grant::ConnectionFailed` when it cannot.
   def reconnect! : Nil
@@ -237,13 +255,16 @@ abstract class Grant::Adapter::Base
     checked_out(&.scalar("SELECT 1"))
   end
 
-  # Raises `Grant::ConnectionFailed` unless the server answers `SELECT 1`.
+  # Raises `Grant::ConnectionFailed` unless the server answers `SELECT 1`. When
+  # the connection has been replaced or removed, the pool is closed afterward.
   def verify! : Nil
     ping
   rescue ex : ::Exception
     translated = translate_exception(ex)
     raise translated if translated.is_a?(Grant::ConnectionNotEstablished) || translated.is_a?(Grant::NoDatabaseError)
     raise Grant::ConnectionFailed.new("Could not reach #{name}: #{ex.message}", cause: ex)
+  ensure
+    retire! if @retired.get
   end
 
   # True when the server answers `SELECT 1`.
@@ -703,7 +724,11 @@ abstract class Grant::Adapter::Base
 
   private def restore_referential_integrity : Nil
     if statement = referential_integrity_on_sql
-      exec_control_statement(statement)
+      if connection = Grant::Transaction.current_connection?(self)
+        connection.grant_with_session_statements { exec_control_statement(statement) }
+      else
+        exec_control_statement(statement)
+      end
     end
   end
 
