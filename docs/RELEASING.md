@@ -88,10 +88,21 @@ Every pull request runs:
   if a runtime dependency declares a higher Crystal floor than Grant.
 
 Every pull request runs Grant's own SQLite engine, the latest pinned MySQL
-and PostgreSQL versions, all four link checks, Windows and lint. A change to
-a database adapter, driver or its specs adds that database's C SQLite or older
-server run. The second server version runs the same verified spec programs in
-the same job. The six shares contain different groups and stay separate.
+and PostgreSQL versions, all four link checks, Windows and lint. A change adds
+the C SQLite or older server run of each database it reaches:
+
+- a file under `src/` or `spec/` whose path or code names the database, before
+  or after the change (comments do not count, deleted files do);
+- all three for a file every database shares, or one that asks its adapter what
+  the database can do;
+- the `mysql` entry of `shard.yml` or `shard.lock` for MySQL, and the `db`,
+  `beryl` or `mica` entry for all three.
+
+`scripts/ci_matrix.rb` holds the rule and its words. A change to
+`src/grant/sqlite_engine/` runs the whole suite on Grant's own engine, as every
+pull request does. The second server version runs the same verified spec
+programs in the same job. The six shares contain different groups and stay
+separate.
 
 Main, release branches, tags and workflow changes run the full matrix,
 including coverage. A coverage regression on an ordinary PR can first appear
@@ -99,6 +110,10 @@ on main. A failed push or scheduled full run opens or updates one `main-red`
 issue with the failed jobs and run link, even if main has moved on, unless
 a newer main commit already passed the full matrix. Only a passing full
 run on the current main commit closes the issue.
+
+Which pull requests may merge while that issue is open is decided in
+[#655](https://github.com/crimson-knight/grant/issues/655), not by this
+workflow.
 
 A newer push can replace a waiting main run. Check the release commit itself:
 `Required test matrix` verifies every selected job and the individual link

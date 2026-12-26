@@ -49,7 +49,8 @@ module MainRed
   end
 
   def self.report(api, repo, sha, id, result, current: sha, attempt: nil)
-    return unless %w[success failure].include?(result)
+    # A run can also end before its jobs start, or at its time limit.
+    return unless %w[success failure startup_failure timed_out].include?(result)
     return if sha != current && (result == "success" || superseded?(api, sha, current))
     issue = api.request("GET", "issues?state=open&labels=main-red&per_page=100").find { |r| !r["pull_request"] }
     link = "https://github.com/#{repo}/actions/runs/#{id}"
@@ -63,7 +64,10 @@ module MainRed
 
     endpoint = attempt ? "attempts/#{attempt}/jobs?" : "jobs?filter=latest&"
     jobs = api.request("GET", "actions/runs/#{id}/#{endpoint}per_page=100")
-    names = jobs.select { |job| %w[failure timed_out action_required].include?(job["conclusion"]) }
+    # GitHub records a job that reached its time limit as cancelled. The probe
+    # below the Crystal floor is informational.
+    names = jobs.select { |job| %w[failure timed_out action_required cancelled].include?(job["conclusion"]) }
+    names.reject! { |job| job["name"] == "below-minimum" }
     names = [{"name"=>"spec workflow (failed before a job reported)"}] if names.empty?
     body = "Commit "+sha+"\n\n[Full run](#{link})\n\n"+names.map { |job| "- "+job.fetch("name") }.join("\n")
     if issue

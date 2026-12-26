@@ -37,8 +37,8 @@ Dir.mktmpdir do |dir|
               "SPEC_GROUP_PROGRAM_DIR"=>File.join(dir,"scratch"), "SERVER"=>mode }
       Open3.capture3(env.merge(extra), RbConfig.ruby, "scripts/ci_spec_program.rb", *paths)
     end
-    bad_copy = lambda do |adapter, paths|
-      _, err, status = run.call("reuse",adapter,{},paths)
+    bad_copy = lambda do |adapter, paths, extra = {}|
+      _, err, status = run.call("reuse",adapter,extra,paths)
       raise "expected refusal" unless status.exitstatus == 2 && err.strip == "missing or changed spec program"
     end
     bad_copy.call("mysql",files)
@@ -49,6 +49,48 @@ Dir.mktmpdir do |dir|
     raise unless File.readlines("executions",chomp:true) == ["save","reuse"] && File.readlines("calls").size == 1
     bad_copy.call("pg",files)
     bad_copy.call("mysql",files.reverse)
+    # Other linker flags, another commit and another compiler are other programs.
+    FileUtils.cp("compiler", "compiler2")
+    bad_copy.call("mysql",["--link-flags=-lz",*files])
+    bad_copy.call("mysql",files,"GITHUB_SHA"=>"b"*40)
+    bad_copy.call("mysql",files,"CRYSTAL"=>"./compiler2")
+    # A program is written once, whichever of its two files is there.
+    FileUtils.mkdir_p("twice")
+    twice = {"SPEC_GROUP_PROGRAM_DIR"=>File.join(dir,"twice")}
+    raise unless run.call("save","mysql",twice,["--link-flags=-lz",*files]).last.success?
+    bad_copy.call("mysql",["--link-flags=-lm",*files],twice)
+    bad_copy.call("mysql",files,twice)
+    raise unless run.call("reuse","mysql",twice,["--link-flags=-lz",*files]).last.success?
+    [/\.sha256\z/, /\.bin\z/, nil].each do |lost|
+      saved = Dir["twice/*"].to_h { |path| [path, File.binread(path)] }
+      saved.each_key { |path| File.delete(path) if lost && path.match?(lost) }
+      builds = File.readlines("calls").size
+      _, err, status = run.call("save","mysql",twice,["--link-flags=-lz",*files])
+      raise "written twice" unless status.exitstatus == 2 && err.strip == "spec program already exists" && File.readlines("calls").size == builds
+      saved.each { |path, bytes| File.binwrite(path, bytes); File.chmod(0o755, path) }
+    end
+    # Input that is refused before anything is built.
+    FileUtils.mkdir_p("spec/cases/deep")
+    File.write("spec/cases/plain.cr", "")
+    File.write("other_spec.cr", "")
+    File.write("spec/a b_spec.cr", "")
+    builds = File.readlines("calls").size
+    {
+      "invalid spec program mode" => [["unknown","mysql"], ["","mysql"]],
+      "invalid spec adapter" => [["check","oracle"], ["save","MYSQL"], ["check",""]],
+      "invalid spec group" => [["check","pg",{},[]], ["save","pg",{},["--link-flags=-lz"]], ["check","pg",{},["spec/cases/gone_spec.cr"]],
+                               ["check","pg",{},["spec/cases/plain.cr"]], ["check","pg",{},["other_spec.cr"]],
+                               ["check","pg",{},["spec/a b_spec.cr"]], ["check","pg",{},["spec/cases/deep/../a_spec.cr"]],
+                               ["check","pg",{},[files[0],"spec/cases/gone_spec.cr"]]],
+      "missing program directory" => [["save","pg",{"SPEC_GROUP_PROGRAM_DIR"=>""}]],
+    }.each do |reason, calls|
+      calls.each do |call|
+        out, err, status = run.call(*call)
+        raise "#{call}: #{err}" unless status.exitstatus == 2 && err.strip == reason && out.empty?
+      end
+    end
+    raise "built a refused group" unless File.readlines("calls").size == builds
+    ["spec/cases/deep", "spec/cases/plain.cr", "other_spec.cr", "spec/a b_spec.cr"].each { |path| FileUtils.rm_r(path) }
     raise unless run.call("reuse","mysql",{"FAIL_SPEC"=>"1"}).last.exitstatus == 9
     File.write(files.last, "# changed source\n")
     bad_copy.call("mysql",files)
