@@ -220,9 +220,9 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
       end
     end
 
-    context "just past the boundary: a subquery's own VALUES under the kept value" do
+    context "just past the boundary: a subquery's own VALUES at the ignored index" do
       it "computes the subquery, which fails" do
-        errors = ReplaceDifferential.last_errors(TABLE + ["INSERT INTO b(x, x) VALUES ((SELECT * FROM (VALUES (#{OVERFLOW}))), 1)"])
+        errors = ReplaceDifferential.last_errors(KEYED + ["INSERT INTO k(id, id) VALUES (1, (SELECT * FROM (VALUES (#{OVERFLOW}))))"])
         errors[1].should_not be_nil
         errors[1].should eq(errors[0])
       end
