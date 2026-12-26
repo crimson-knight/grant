@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- #501: On both SQLite engines, `drop_table` raises `Grant::Schema::ReferencedTableError`
+  before a drop with foreign keys on and live references from another table.
+  To accept SQLite's delete actions, pass `allow_foreign_key_actions: true`.
+  See [Dropping a SQLite table](docs/migrations.md#dropping-a-sqlite-table) for how to preserve the rows.
+
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
