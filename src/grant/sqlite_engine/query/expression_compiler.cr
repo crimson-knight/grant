@@ -599,6 +599,9 @@ module Grant::SQLiteEngine::Query
         end
       end
       operand = compile_expression(expression.operand, context)
+      if comparison = compile_in_one_constant(expression, operand, context)
+        return comparison
+      end
       values = expression.values.map { |value| compile_expression(value, context) }
       if vector = operand.as?(VectorExpr)
         alternatives = values.map do |value|
@@ -614,6 +617,22 @@ module Grant::SQLiteEngine::Query
       end
       note_collation_use(operand.unknown_collation) if operand.explicit_collate?
       InListExpr.new(operand, values, expression.negated)
+    end
+
+    # parse.y: `x IN (constant)` is `x = +constant`, so a COLLATE in the
+    # constant decides how the two compare, while a longer list compares with
+    # x's collation. Nil for any other list, and for a row value written out
+    # on the left.
+    private def compile_in_one_constant(expression : SQL::InList, operand : Expr, context : QueryContext) : Expr?
+      return if expression.values.size != 1 || expression.operand.is_a?(SQL::RowValue)
+      syntax = expression.values[0]
+      return unless parser_constant?(syntax)
+      # The parser has made TRUE and FALSE numbers before a column of that
+      # name could be found, so the constant sees no FROM entry.
+      constant = compile_expression(syntax, QueryContext.new(nil, context.first_slot, nil))
+      comparison = compile_comparison(ComparisonOperator::Equal, operand, UnaryPlusExpr.new(constant))
+      note_collation_use(compared_unknown_collation(operand, constant))
+      expression.negated ? NotExpr.new(comparison) : comparison
     end
 
     private def compile_in_select(operand_syntax : SQL::Expression, query : SQL::SelectStatement, negated : Bool,
@@ -641,8 +660,17 @@ module Grant::SQLiteEngine::Query
         Query.binary_collation(left, plan.list_of_first_core_columns[index]?)
       end
       descending = operands.size == 1 && descending_index_for_in?(query, plan, operands[0], context)
-      InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
+      membership = InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
         nulls_from_first_entry_only: descending)
+      follow_index_lookup_of(membership) if membership.index_lookup_differs? && one_select?(query)
+      membership
+    end
+
+    # Whether *query* is one SELECT or one row of VALUES. The set of any other
+    # is tested row by row.
+    private def one_select?(query : SQL::SelectStatement) : Bool
+      core = query.cores[0]
+      query.cores.size == 1 && !(core.is_a?(SQL::ValuesClause) && core.rows.size > 1)
     end
 
     # sqlite3FindInIndex: `x IN (SELECT col FROM table)` (one table, no

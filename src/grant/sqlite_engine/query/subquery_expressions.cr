@@ -138,6 +138,30 @@ module Grant::SQLiteEngine::Query
       mark_collate_from(@list_of_operands)
     end
 
+    getter list_of_operands : Array(Expr)
+    getter list_of_affinities : Array(ExpressionAffinity)
+    getter? negated : Bool
+
+    # Whether C finds this term's rows by looking each value of the set up in
+    # an index on the operand (codeEqualityTerm). The set still holds one of
+    # the values its own collation calls equal, but the index compares that
+    # one with the operand's collation.
+    property? index_lookup = false
+
+    # Whether an index lookup may find other rows than testing each row: the
+    # subquery's COLLATE gives the set another collation than the operand's,
+    # which is the one an index must have (whereScanNext).
+    # collar: none, only the compiler calls it; in_one_value_differential_spec.cr covers it through SELECT and writes
+    def index_lookup_differs? : Bool
+      @list_of_operands.size == 1 && @list_of_collations[0] != operand_collation
+    end
+
+    # The collation of the first operand by itself.
+    # collar: none, only the compiler calls it; in_one_value_differential_spec.cr covers it through SELECT and writes
+    def operand_collation : Collation
+      @list_of_operands[0].collation_sequence || Collation::Binary
+    end
+
     def evaluate(frame : Frame) : Value
       load(frame) unless cached?(frame)
       return (@negated ? 1_i64 : 0_i64) if @empty
@@ -149,9 +173,11 @@ module Grant::SQLiteEngine::Query
       found == @negated ? 0_i64 : 1_i64
     end
 
+    # collar: none, only the compiler calls it; in_one_value_differential_spec.cr covers it through SELECT and writes
     private def single(value : Value) : Bool?
       return if value.nil?
-      return true if @keys.includes?([ValueSemantics.equality_key(value, @list_of_collations[0])])
+      collation = index_lookup? ? operand_collation : @list_of_collations[0]
+      return true if @keys.includes?([ValueSemantics.equality_key(value, collation)])
       @has_null_row ? nil : false
     end
 
@@ -179,11 +205,13 @@ module Grant::SQLiteEngine::Query
       undecided ? nil : false
     end
 
+    # collar: none, only the compiler calls it; in_one_value_differential_spec.cr covers it through SELECT and writes
     private def load(frame : Frame) : Nil
       @keys = Set(Array(EqualityKey)).new
       @rows = [] of Array(Value)
       @has_null_row = false
       @empty = true
+      last_of_equal_values = {} of EqualityKey => Value
       @producer.open(frame)
       while row = @producer.next_row(frame)
         @empty = false
@@ -194,12 +222,15 @@ module Grant::SQLiteEngine::Query
           if converted[0].nil?
             @has_null_row = true
           else
-            @keys << [ValueSemantics.equality_key(converted[0], @list_of_collations[0])]
+            key = ValueSemantics.equality_key(converted[0], @list_of_collations[0])
+            index_lookup? ? (last_of_equal_values[key] = converted[0]) : (@keys << [key])
           end
         else
           @rows << converted
         end
       end
+      # OP_IdxInsert replaces an equal entry, so the last value stays.
+      last_of_equal_values.each_value { |value| @keys << [ValueSemantics.equality_key(value, operand_collation)] }
       # A DESC index's first entry is NULL only when every entry is.
       @has_null_row = @keys.empty? if @nulls_from_first_entry_only && !@empty
       remember(frame)
