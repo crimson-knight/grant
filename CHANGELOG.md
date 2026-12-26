@@ -122,7 +122,7 @@
   that may fail in `transaction(requires_new: true)` and rescue its error outside that block. MySQL and SQLite
   are unchanged: on MySQL a deadlock still ends the whole transaction without this error (#627), so rescue
   its error outside the outermost transaction.
-- #NNN: **A rollback to a savepoint could keep changes in one SQLite file.** On Grant's own SQLite engine, with a
+- #643: **A rollback to a savepoint could keep changes in one SQLite file.** On Grant's own SQLite engine, with a
   second file attached, a write inside a savepoint could be refused with `database is locked` because the attached
   file was busy. The transaction stayed open, but `ROLLBACK TO` then kept what the later writes had changed, and
   COMMIT stored it. Now `ROLLBACK TO` gives every file what it held when the savepoint was opened, as the C library
