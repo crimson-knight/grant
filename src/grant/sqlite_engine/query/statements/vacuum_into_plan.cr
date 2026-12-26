@@ -72,12 +72,23 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("file is not a database", NOT_A_DATABASE_CODE)
       end
       begin
+        if target.header.nil? && File.size(file) > 0
+          loaded = BusyWait.attempt(@session.database.pager.busy_handler) do
+            target.with_read_lock { }
+            true
+          rescue Busy
+            false
+          end
+          raise SQLError.new("database is locked", SQLError::BUSY) unless loaded
+        end
         raise SQLError.new("output file already exists") if File.size(file) > 0
         # C has attached (and so made) the file before its first write is
         # refused.
         @session.begin_write_check
         target.replace_contents_with(source)
         target.leave_wal_mode
+      rescue CorruptDatabase
+        raise SQLError.new("file is not a database", NOT_A_DATABASE_CODE)
       rescue File::Error
         raise SQLError.new("disk I/O error", IO_ERROR_CODE)
       ensure

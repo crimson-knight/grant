@@ -689,7 +689,7 @@ describe "A COMMIT on Grant's SQLite engine that readers hold up" do
         reader, writer = Array.new(2) { Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path) }
         begin
           reader.acquire_read_lock
-          expect_raises(Grant::SQLiteEngine::Busy) { writer.begin_write(exclusive: true) }
+          expect_raises(Grant::SQLiteEngine::Busy, /\Adatabase is locked\z/) { writer.begin_write(exclusive: true) }
           {reader.lock_level, writer.lock_level}.map(&.to_s).should eq({"Shared", "None"})
           reader.release_read_lock
           writer.begin_write(exclusive: true)

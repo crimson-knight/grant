@@ -357,7 +357,7 @@ describe "Opening a rollback database after a crash (#581)" do
             begin
               pager.lock_level.should eq(HotJournalLock::Level::None)
               pager.header.should be_nil
-              expect_raises(Grant::SQLiteEngine::Busy) { pager.acquire_read_lock }
+              expect_raises(Grant::SQLiteEngine::Busy, /\Adatabase is locked \(a hot journal needs an exclusive lock\)\z/) { pager.acquire_read_lock }
               pager.lock_level.should eq(HotJournalLock::Level::None)
               HotJournalLock.bytes("#{path}-journal").should eq(journal)
               reader.unlock(:none)
@@ -437,6 +437,240 @@ describe "Opening a rollback database after a crash (#581)" do
             file.close
           end
           SQLiteFileCheck.expect_sound(path, {99})
+        end
+      end
+    end
+  end
+
+  describe "Other callers of Pager.open_read_write" do
+    it "defers Database.open recovery under a competing reader and recovers on retry" do
+      HotJournalLock.with_file do |path, journal|
+        File.write("#{path}-journal", journal)
+        reader = Grant::SQLiteEngine::FileSystem.native.open(path)
+        begin
+          reader.lock(:shared).should be_true
+          database = Grant::SQLiteEngine::Database.open(path, read_write: true, busy_timeout: 40.milliseconds)
+          begin
+            database.pager.lock_level.should eq(HotJournalLock::Level::None)
+            database.header.should be_nil
+            expect_raises(Grant::SQLiteEngine::Busy, /\Adatabase is locked \(a hot journal needs an exclusive lock\)\z/) do
+              database.rows("t")
+            end
+            database.pager.lock_level.should eq(HotJournalLock::Level::None)
+            started = Time.instant
+            expect_raises(Grant::SQLiteEngine::Busy, /\Adatabase is locked\z/) do
+              database.transaction { }
+            end
+            (Time.instant - started).total_milliseconds.should be >= 35
+            database.pager.lock_level.should eq(HotJournalLock::Level::None)
+            HotJournalLock.bytes("#{path}-journal").should eq(journal)
+            reader.unlock(:none)
+            database.rows("t").map(&.values).should eq([[7_i64]])
+            database.pager.lock_level.should eq(HotJournalLock::Level::None)
+            File.exists?("#{path}-journal").should be_false
+          ensure
+            database.close
+          end
+        ensure
+          reader.close
+        end
+        SQLiteFileCheck.expect_sound(path, {7})
+      end
+    end
+
+    HotJournalLock::LIST_OF_ENGINES.each do |engine|
+      it "refuses ATTACH of a contended hot journal on #{engine}, then recovers on retry" do
+        HotJournalLock.with_file do |path, journal|
+          HotJournalLock.connect(engine, path) do |holder|
+            holder.exec("BEGIN; SELECT a FROM t").should eq(0)
+            File.write("#{path}-journal", journal)
+            HotJournalLock.connect(engine, ":memory:") do |db|
+              HotJournalLock.answer(db, "ATTACH '#{path}' AS aux").should eq(HotJournalLock::BUSY)
+              db.exec("PRAGMA busy_timeout=40").should eq(0)
+              started = Time.instant
+              HotJournalLock.answer(db, "ATTACH '#{path}' AS aux").should eq(HotJournalLock::BUSY)
+              (Time.instant - started).total_milliseconds.should be >= 35
+              HotJournalLock.bytes("#{path}-journal").should eq(journal)
+              holder.exec("ROLLBACK").should eq(0)
+              HotJournalLock.answer(db, "ATTACH '#{path}' AS aux").should eq("done")
+              File.exists?("#{path}-journal").should be_false
+              HotJournalLock.answer(db, "SELECT a FROM aux.t NOT INDEXED").should eq("7")
+              HotJournalLock.answer(db, "INSERT INTO aux.t VALUES (8)").should eq("done")
+            end
+          end
+          SQLiteFileCheck.expect_sound(path, {7, 8})
+        end
+      end
+
+      it "refuses VACUUM INTO an existing database with a contended hot journal on #{engine}, then reports output file already exists after release" do
+        HotJournalLock.with_file do |path, journal|
+          HotJournalLock.connect(engine, path) do |holder|
+            holder.exec("BEGIN; SELECT a FROM t").should eq(0)
+            File.write("#{path}-journal", journal)
+            HotJournalLock.connect(engine, ":memory:") do |db|
+              db.exec("CREATE TABLE s(v); INSERT INTO s VALUES (1)").should eq(0)
+              HotJournalLock.answer(db, "VACUUM INTO '#{path}'").should eq(HotJournalLock::BUSY)
+              db.exec("PRAGMA busy_timeout=40").should eq(0)
+              started = Time.instant
+              HotJournalLock.answer(db, "VACUUM INTO '#{path}'").should eq(HotJournalLock::BUSY)
+              (Time.instant - started).total_milliseconds.should be >= 35
+              HotJournalLock.bytes("#{path}-journal").should eq(journal)
+              holder.exec("ROLLBACK").should eq(0)
+              HotJournalLock.answer(db, "VACUUM INTO '#{path}'").should eq("1 output file already exists")
+              File.exists?("#{path}-journal").should be_false
+            end
+          end
+          SQLiteFileCheck.expect_sound(path, {7})
+        end
+      end
+    end
+  end
+
+  describe "#attach" do
+    it "attaches a database without a hot journal" do
+      HotJournalLock.with_file do |path, _|
+        main = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:"))
+        begin
+          session = Grant::SQLiteEngine::Query::Session.new(main)
+          session.attach(path, "aux")
+          begin
+            session.table("t", "aux").try(&.entry.object_name).should eq("t")
+            session.list_of_attached.first[1].pager.lock_level.should eq(HotJournalLock::Level::None)
+          ensure
+            session.close_attached
+          end
+        ensure
+          main.close
+        end
+      end
+    end
+
+    context "at the boundary with no competing reader on an attached hot journal" do
+      it "recovers the journal and attaches the database" do
+        HotJournalLock.with_file do |path, journal|
+          File.write("#{path}-journal", journal)
+          main = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:"))
+          begin
+            session = Grant::SQLiteEngine::Query::Session.new(main)
+            session.attach(path, "aux")
+            begin
+              session.table("t", "aux").try(&.entry.object_name).should eq("t")
+              session.list_of_attached.first[1].pager.lock_level.should eq(HotJournalLock::Level::None)
+              File.exists?("#{path}-journal").should be_false
+            ensure
+              session.close_attached
+            end
+          ensure
+            main.close
+          end
+          SQLiteFileCheck.expect_sound(path, {7})
+        end
+      end
+    end
+
+    context "just past the boundary with one competing reader on an attached hot journal" do
+      it "raises SQLError database is locked without leaving the file attached" do
+        HotJournalLock.with_file do |path, journal|
+          File.write("#{path}-journal", journal)
+          reader = Grant::SQLiteEngine::FileSystem.native.open(path)
+          begin
+            reader.lock(:shared).should be_true
+            main = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:"))
+            begin
+              session = Grant::SQLiteEngine::Query::Session.new(main)
+              expect_raises(Grant::SQLiteEngine::SQLError, /\Adatabase is locked\z/) { session.attach(path, "aux") }
+              session.list_of_attached.should be_empty
+              HotJournalLock.bytes("#{path}-journal").should eq(journal)
+              reader.unlock(:none)
+              session.attach(path, "aux")
+              begin
+                session.table("t", "aux").try(&.entry.object_name).should eq("t")
+                session.list_of_attached.first[1].pager.lock_level.should eq(HotJournalLock::Level::None)
+                File.exists?("#{path}-journal").should be_false
+              ensure
+                session.close_attached
+              end
+            ensure
+              main.close
+            end
+          ensure
+            reader.close
+          end
+          SQLiteFileCheck.expect_sound(path, {7})
+        end
+      end
+    end
+  end
+
+  describe "#run" do
+    it "copies a database into a new file" do
+      HotJournalLock.with_file do |path, _|
+        copy = "#{path}.copy"
+        main = Grant::SQLiteEngine::Database.open(path, read_write: true)
+        begin
+          session = Grant::SQLiteEngine::Query::Session.new(main)
+          parsed = Grant::SQLiteEngine::SQL::Parser.parse("VACUUM INTO '#{copy}'")
+          if parsed.is_a?(Grant::SQLiteEngine::SQL::Vacuum) && (vacuum = Grant::SQLiteEngine::Query::VacuumIntoPlan.for(session, parsed))
+            vacuum.run([] of Grant::SQLiteEngine::Value).should eq([] of Array(Grant::SQLiteEngine::Value))
+          else
+            fail "expected VacuumIntoPlan"
+          end
+        ensure
+          main.close
+        end
+        SQLiteFileCheck.expect_sound(copy, {99})
+      end
+    end
+
+    context "at the boundary with no competing reader on an existing hot-journal target" do
+      it "recovers the target journal and reports output file already exists" do
+        HotJournalLock.with_file do |path, journal|
+          File.write("#{path}-journal", journal)
+          main = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:"))
+          begin
+            session = Grant::SQLiteEngine::Query::Session.new(main)
+            parsed = Grant::SQLiteEngine::SQL::Parser.parse("VACUUM INTO '#{path}'")
+            if parsed.is_a?(Grant::SQLiteEngine::SQL::Vacuum) && (vacuum = Grant::SQLiteEngine::Query::VacuumIntoPlan.for(session, parsed))
+              expect_raises(Grant::SQLiteEngine::SQLError, /\Aoutput file already exists\z/) { vacuum.run([] of Grant::SQLiteEngine::Value) }
+            else
+              fail "expected VacuumIntoPlan"
+            end
+            File.exists?("#{path}-journal").should be_false
+          ensure
+            main.close
+          end
+          SQLiteFileCheck.expect_sound(path, {7})
+        end
+      end
+    end
+
+    context "just past the boundary with one competing reader on an existing hot-journal target" do
+      it "raises SQLError database is locked without touching the journal" do
+        HotJournalLock.with_file do |path, journal|
+          File.write("#{path}-journal", journal)
+          reader = Grant::SQLiteEngine::FileSystem.native.open(path)
+          begin
+            reader.lock(:shared).should be_true
+            main = Grant::SQLiteEngine::Database.new(Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:"))
+            begin
+              session = Grant::SQLiteEngine::Query::Session.new(main)
+              parsed = Grant::SQLiteEngine::SQL::Parser.parse("VACUUM INTO '#{path}'")
+              if parsed.is_a?(Grant::SQLiteEngine::SQL::Vacuum) && (vacuum = Grant::SQLiteEngine::Query::VacuumIntoPlan.for(session, parsed))
+                expect_raises(Grant::SQLiteEngine::SQLError, /\Adatabase is locked\z/) { vacuum.run([] of Grant::SQLiteEngine::Value) }
+                HotJournalLock.bytes("#{path}-journal").should eq(journal)
+                reader.unlock(:none)
+                expect_raises(Grant::SQLiteEngine::SQLError, /\Aoutput file already exists\z/) { vacuum.run([] of Grant::SQLiteEngine::Value) }
+                File.exists?("#{path}-journal").should be_false
+              else
+                fail "expected VacuumIntoPlan"
+              end
+            ensure
+              main.close
+            end
+          ensure
+            reader.close
+          end
+          SQLiteFileCheck.expect_sound(path, {7})
         end
       end
     end
