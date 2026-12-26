@@ -50,6 +50,9 @@ Dir.mktmpdir do |dir|
     bad_copy.call("pg",files)
     bad_copy.call("mysql",files.reverse)
     raise unless run.call("reuse","mysql",{"FAIL_SPEC"=>"1"}).last.exitstatus == 9
+    File.write(files.last, "# changed source\n")
+    bad_copy.call("mysql",files)
+    File.write(files.last, "# fixture\n")
     file = Dir["scratch/*.bin"].fetch(0)
     File.open(file,"a") { |f| f << "changed" }
     bad_copy.call("mysql",files)
@@ -71,6 +74,21 @@ Dir.mktmpdir do |dir|
     raise unless group.call("reuse").last.success?
     out, _, status = group.call("reuse", "LEAVE"=>"1")
     raise "leftover passed" unless !status.success? && out.include?("left in the temp folder")
+
+    # Simulate an earlier split at the two-file boundary. Check that the
+    # matching child programs each run once, including the second one.
+    split = File.join(dir,"group-bin","split-spec_cases")
+    File.write(split,"")
+    before = File.readlines("executions").size
+    raise "missing children accepted" if group.call("reuse").last.success?
+    files.each do |path|
+      result=run.call("save","mysql",{"SPEC_GROUP_PROGRAM_DIR"=>File.join(dir,"group-bin")},[path])
+      raise result[1] unless result.last.success?
+    end
+    raise "children did not run" unless group.call("reuse").last.success?
+    raise unless File.readlines("executions",chomp:true).drop(before) == %w[save save reuse reuse]
+    File.unlink(split)
+    raise "ordinary replay lost" unless group.call("reuse").last.success?
   end
 end
 puts "Spec program identity, type checks, failures and cleanup passed"

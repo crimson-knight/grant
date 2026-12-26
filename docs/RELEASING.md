@@ -57,8 +57,9 @@ fails if any of these fails:
 - the tag is `v` + the `shard.yml` version;
 - `CHANGELOG.md` has a section for that version with a
   `Minimum Crystal:` line equal to the `shard.yml` floor;
-- Grant type-checks and passes the SQLite suite on exactly the floor version
-  (`.github/workflows/minimum-crystal.yml`).
+- the tag's exact commit passes the full `spec.yml` matrix, including both
+  MySQL and PostgreSQL versions, both SQLite implementations, the four link
+  checks, Windows, the floor version and the coverage check.
 
 Run the first two checks locally before tagging:
 
@@ -78,12 +79,24 @@ CI, so workflows never repeat the number.
 Every pull request runs:
 
 - **minimum-crystal** (required): installs exactly the floor version, then
-  type-checks `src/grant.cr` and runs `scripts/spec-groups.sh sqlite`.
+  type-checks `src/grant.cr` and every spec group for SQLite, MySQL and
+  PostgreSQL. A change to the floor also runs the six SQLite shares.
 - **below-minimum** (informational): installs the latest patch of the minor
   version below the floor and expects Grant not to compile. If Grant does
   compile, the job warns that the floor may be higher than necessary.
 - **formatting** also runs `scripts/crystal-floor.sh check-deps`, which fails
   if a runtime dependency declares a higher Crystal floor than Grant.
+
+Every pull request runs Grant's own SQLite engine, the latest pinned MySQL
+and PostgreSQL versions, all four link checks, Windows and lint. A change to
+a database adapter, driver or its specs adds that database's C SQLite or older
+server run. The second server version runs the same verified spec programs in
+the same job. The six shares contain different groups and stay separate.
+
+Main, release branches, tags and workflow changes run the full matrix,
+including coverage. A failed full run at the tip of main opens or updates one
+`main-red` issue with the failed jobs and run link. The next passing full run
+at the tip closes it.
 
 When code starts using a newer Crystal API, minimum-crystal fails. Then:
 
