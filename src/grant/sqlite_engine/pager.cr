@@ -1700,7 +1700,9 @@ module Grant::SQLiteEngine
     # calling the statement's busy handler while another connection reads
     # (syncJournal's sqlite3PagerExclusiveLock, pager_wait_on_lock); still
     # refused, the spill is skipped and the pages stay in memory, as C's
-    # sqlite3PcacheFetchStress ignores SQLITE_BUSY. With the lock it syncs
+    # sqlite3PcacheFetchStress ignores SQLITE_BUSY; the file keeps the
+    # PENDING lock that the refused request took, so new readers stay out
+    # until the transaction ends. With the lock it syncs
     # the journal's segment and starts the next one (syncJournal). The
     # pages leave the changed pages at the next `#start_change`
     # (`#spill_pages`); while they wait no new spill starts.
