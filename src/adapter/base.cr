@@ -629,6 +629,10 @@ abstract class Grant::Adapter::Base
   # the caller its own error; when the switch back fails as well, that is
   # logged. After a block that did not raise, its failure is raised.
   #
+  # Inside another `disable_referential_integrity` block, leave this one with
+  # `next`: at `break` or `return` Crystal 1.22.3 can skip its switch, which
+  # the block around it, on the same connection, then makes at its own end.
+  #
   # ```
   # adapter.disable_referential_integrity do
   #   Post.create!(author_id: 99) # author 99 is loaded next, or not at all on PG/MySQL

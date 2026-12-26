@@ -98,6 +98,20 @@ end
   {% end %}
 {% end %}
 
+# Two blocks of this method, one right inside the other, of the same type:
+# Crystal 1.22.3 skips the switch of the inner one at `break`.
+private def integrity_off_twice(probe : ForeignKeyProbe, held : Array(DB::Connection), restores_between : Array(Int32)) : Symbol?
+  probe.disable_referential_integrity do
+    probe.disable_referential_integrity do
+      held << open_connection_of(probe)
+      break :left if restores_between.empty?
+      :value
+    end
+    restores_between << probe.restores
+    :outer
+  end
+end
+
 # The block's own `rescue` takes the error of the restore, which arrives at the
 # `return`, and the block goes on to its end.
 private def integrity_off_rescuing_restore(probe : ForeignKeyProbe, taken : Array(::Exception)) : Symbol?
@@ -318,6 +332,16 @@ describe "Adapter test helpers" do
         end
       end
     {% end %}
+
+    it "has the checks on again after a block around it, when break left the inner one" do
+      with_probe do |probe|
+        held = [] of DB::Connection
+        restores_between = [] of Int32
+        integrity_off_twice(probe, held, restores_between).should eq(:outer)
+        probe.restores.should eq(restores_between.first + 1)
+        checks_on?(held.first).should be_true
+      end
+    end
 
     it "keeps the type of the block's value" do
       with_probe do |probe|

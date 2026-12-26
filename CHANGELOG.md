@@ -6,6 +6,9 @@
   `disable_referential_integrity` block, the checks were not switched on again: on SQLite and PostgreSQL
   until the open transaction ended, on MySQL for that connection, which went back to the pool. They are now
   switched on again, once, on every way out of the block.
+  - One case remains, a fault in Crystal 1.22.3: inside another `disable_referential_integrity` block, leave
+    the inner one with `next`. After `break` or `return` it can skip its switch, which the block around it,
+    on the same connection, then makes at its own end.
   - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
     raised there, as after a block that reaches its end.
 - A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
