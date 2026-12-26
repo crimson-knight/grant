@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- #581: **Opening the same SQLite file after a crash could show uncommitted rows.**
+  With a rollback journal, a program using Grant's SQLite engine could look like a
+  live writer while it was starting recovery. Another program, including one using
+  C SQLite, could then read a partly written file. Now one program restores the
+  journal. A competing statement waits up to `busy_timeout` or returns
+  `database is locked` (code 5). It can retry on the same connection.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
