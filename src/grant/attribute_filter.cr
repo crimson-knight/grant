@@ -1,4 +1,5 @@
 module Grant
+  # Patterns operate on column names.
   # A pattern that `filter_attributes` matches column names against, besides a
   # plain String (a case-insensitive substring). `require "grant/regex"` adds
   # `Grant::RegexAttributeNamePattern`, which matches with a `Regex`.
