@@ -26,10 +26,12 @@ module CIMatrix
           \.(?:sqlite|mysql|postgres|pg)\?|
           \bclass\ Grant::Adapter::Base\b/x
 
-  # Compiled into every suite, or the SQL, types and column values of all three.
+  # Compiled into every suite, or the SQL, literals, types and column values that
+  # each database reads or returns in its own way.
   SHARED = %w[
     src/grant/adapter/ src/grant/query/assembler/ src/grant/query/assemblers/base.cr
-    src/grant/columns.cr src/grant/type.cr
+    src/grant/aggregations.cr src/grant/sanitization.cr src/grant/schema/column_info.cr
+    src/grant/columns.cr src/grant/type.cr src/grant/result.cr src/grant/serializers/jsonb.cr
     spec/spec_helper.cr spec/spec_models.cr spec/mocks/ spec/support/
   ].freeze
   # sqlite-engine-spec always runs every spec on Grant's own engine.

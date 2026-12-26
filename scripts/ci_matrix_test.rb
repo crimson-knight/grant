@@ -73,7 +73,8 @@ end
     src/adapter/registry.cr src/adapter/server_version.cr spec/adapter/adapter_matrix_doc_spec.cr
     spec/adapter/adapters_spec.cr spec/adapter/capabilities_spec.cr spec/adapter/placeholder_rewrite_spec.cr
     spec/adapter/test_helpers_spec.cr src/grant/query/assemblers/base.cr src/grant/adapter/schema.cr
-    src/grant/columns.cr src/grant/type.cr spec/spec_helper.cr spec/spec_models.cr spec/support/real_sqlite_shards.cr
+    src/grant/columns.cr src/grant/type.cr src/grant/result.cr src/grant/aggregations.cr src/grant/sanitization.cr
+    src/grant/schema/column_info.cr src/grant/serializers/jsonb.cr spec/spec_helper.cr spec/spec_models.cr spec/support/real_sqlite_shards.cr
   ] + Dir["src/grant/query/assembler/*.cr"] + Dir["spec/mocks/*.cr"],
   [:mysql] => %w[
     spec/grant/schema/w6b_mysql_live_spec.cr spec/grant/schema/w6b_advisory_lock_mysql_spec.cr
