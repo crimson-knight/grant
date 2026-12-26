@@ -29,7 +29,7 @@ private FULL_LOCK_TABLE = "SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = 1206, MESSA
 # Adds a row and then rescues a deadlock inside the open transaction.
 private def add_then_rescue_deadlock : Nil
   DeadlockRescueNote.create!(body: "before")
-  expect_raises(Grant::Deadlocked) { DeadlockRescueDatabase.run_into_deadlock }
+  expect_raises(Grant::Deadlocked, "Deadlock found") { DeadlockRescueDatabase.run_into_deadlock }
 end
 
 private def leave_with_return : Symbol?
@@ -82,7 +82,7 @@ end
 private def cause_of_refusal(& : ->) : String
   cause = ""
   DeadlockRescueDatabase.prepare do
-    expect_raises(Grant::Transaction::AbortedError) do
+    expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
       DeadlockRescueNote.transaction do
         add_then_rescue_deadlock
         cause = expect_raises(Grant::StatementInvalid, "already rolled back") { yield }.cause.to_s
@@ -100,11 +100,11 @@ end
 private def deadlock_outside(& : ->) : String
   message = ""
   DeadlockRescueDatabase.prepare do
-    expect_raises(Grant::Transaction::AbortedError) do
+    expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
       DeadlockRescueNote.transaction do
         DeadlockRescueNote.create!(body: "before")
         DeadlockRescueDatabase.with_a_deadlock_at_row_2 do
-          message = expect_raises(Grant::Deadlocked) { yield }.message.to_s
+          message = expect_raises(Grant::Deadlocked, "Deadlock found") { yield }.message.to_s
         end
       end
     end
@@ -164,7 +164,7 @@ if CURRENT_ADAPTER == "mysql"
 
     it "is refused when it was prepared before the deadlock" do
       DeadlockRescueDatabase.prepare do
-        expect_raises(Grant::Transaction::AbortedError) do
+        expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
           DeadlockRescueNote.transaction do
             statement = EarlyExitDatabase.open_connection.prepared("INSERT INTO early_exit_notes (body) VALUES (?)")
             statement.exec("before")
@@ -182,13 +182,13 @@ if CURRENT_ADAPTER == "mysql"
 
     it "is refused when the query cache held its result" do
       DeadlockRescueDatabase.prepare do
-        expect_raises(Grant::Transaction::AbortedError) do
+        expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
           DeadlockRescueNote.transaction do
             DeadlockRescueNote.create!(body: "before")
             Grant.cache do
               DeadlockRescueDatabase.with_a_deadlock_at_row_2 do
                 DeadlockRescueNote.where(body: "before").count.should eq(1)
-                expect_raises(Grant::Deadlocked) { DeadlockRescueNote.where(id: 2).lock.to_a }
+                expect_raises(Grant::Deadlocked, "Deadlock found") { DeadlockRescueNote.where(id: 2).lock.to_a }
               end
               expect_raises(Grant::StatementInvalid, "already rolled back") { DeadlockRescueNote.where(body: "before").count }
             end
@@ -230,7 +230,7 @@ if CURRENT_ADAPTER == "mysql"
 
     it "is refused when it releases the savepoint in which the error was rescued" do
       DeadlockRescueDatabase.prepare do
-        expect_raises(Grant::Transaction::AbortedError) do
+        expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
           DeadlockRescueNote.transaction do
             expect_raises(Grant::StatementInvalid, "already rolled back") do
               DeadlockRescueNote.transaction(requires_new: true) { add_then_rescue_deadlock }
@@ -245,7 +245,7 @@ if CURRENT_ADAPTER == "mysql"
     it "is sent on another connection, to another database and in an independent transaction" do
       DeadlockRescueDatabase.prepare do
         with_the_other_connection do
-          expect_raises(Grant::Transaction::AbortedError) do
+          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
             DeadlockRescueNote.transaction do
               add_then_rescue_deadlock
               EarlyExitDatabase.with_second_connection(&.exec("INSERT INTO early_exit_notes (body) VALUES ('second connection')"))
@@ -289,7 +289,7 @@ if CURRENT_ADAPTER == "mysql"
     it "leaves the same pooled connection to the next caller" do
       DeadlockRescueDatabase.prepare do
         DeadlockRescueNote.adapter.with_connection do |connection|
-          expect_raises(Grant::Transaction::AbortedError) { leave_at_the_end }
+          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { leave_at_the_end }
           DeadlockRescueNote.create!(body: "next statement")
           DeadlockRescueNote.transaction do
             EarlyExitDatabase.open_connection.should be(connection)
@@ -303,7 +303,7 @@ if CURRENT_ADAPTER == "mysql"
 
     it "gives back an advisory lock that was taken in the transaction" do
       DeadlockRescueDatabase.prepare do
-        expect_raises(Grant::Transaction::AbortedError) do
+        expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
           DeadlockRescueNote.transaction do
             Grant.with_advisory_lock("deadlock", DeadlockRescueNote.adapter) { add_then_rescue_deadlock }
           end
@@ -318,7 +318,7 @@ if CURRENT_ADAPTER == "mysql"
       DeadlockRescueDatabase.prepare do
         adapter = DeadlockRescueNote.adapter
         adapter.with_connection do |connection|
-          expect_raises(Grant::Transaction::AbortedError) { adapter.disable_referential_integrity { add_then_rescue_deadlock } }
+          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { adapter.disable_referential_integrity { add_then_rescue_deadlock } }
           connection.scalar("SELECT @@foreign_key_checks").to_s.should eq("1")
         end
         should_have_stored_nothing
@@ -331,7 +331,7 @@ if CURRENT_ADAPTER == "mysql"
         body = ->(_statements : Grant::Schema::SchemaStatements) { DeadlockRescueDatabase.run_into_deadlock }
         definition = Grant::Schema::Definition.new(1_i64, "deadlock", body)
         adapter.with_connection do |connection|
-          expect_raises(Grant::Deadlocked) do
+          expect_raises(Grant::Deadlocked, "Deadlock found") do
             DeadlockRescueNote.transaction { Grant::Schema::Loader.new(adapter).load_definition(definition) }
           end
           connection.scalar("SELECT @@foreign_key_checks").to_s.should eq("1")
@@ -355,7 +355,7 @@ if CURRENT_ADAPTER == "mysql"
           sleep 100.milliseconds
         end
         still_open.should be_false
-        expect_raises(Exception) { handle.rollback }
+        expect_raises(IO::Error, "Closed stream") { handle.rollback }
         handle.open?.should be_false
       end
     end
@@ -456,7 +456,7 @@ if CURRENT_ADAPTER == "mysql"
         note.save.should be_false
         note.errors.map(&.message).join.should contain("Deadlock found")
         note.persisted?.should be_false
-        error = expect_raises(Grant::RecordNotSaved) { note.save! }
+        error = expect_raises(Grant::RecordNotSaved, "Deadlock found") { note.save! }
         error.statement_error.should be_a(Grant::Deadlocked)
         DeadlockRescueNote.after_statement = nil
         should_have_stored_nothing
@@ -465,8 +465,8 @@ if CURRENT_ADAPTER == "mysql"
 
     it "makes save raise AbortedError when its own callback rescued the error" do
       DeadlockRescueDatabase.prepare do
-        DeadlockRescueNote.after_statement = -> { expect_raises(Grant::Deadlocked) { DeadlockRescueDatabase.run_into_deadlock }; nil }
-        expect_raises(Grant::Transaction::AbortedError) { DeadlockRescueNote.new(body: "mine").save }
+        DeadlockRescueNote.after_statement = -> { expect_raises(Grant::Deadlocked, "Deadlock found") { DeadlockRescueDatabase.run_into_deadlock }; nil }
+        expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { DeadlockRescueNote.new(body: "mine").save }
         DeadlockRescueNote.after_statement = nil
         should_have_stored_nothing
       end
@@ -485,7 +485,7 @@ if CURRENT_ADAPTER == "mysql"
         it "sends the next statement" do
           DeadlockRescueDatabase.prepare do
             DeadlockRescueNote.transaction do
-              expect_raises(Grant::RecordNotUnique) { DeadlockRescueNote.connection.execute("INSERT INTO early_exit_notes (id, body) VALUES (3, 'twice')") }
+              expect_raises(Grant::RecordNotUnique, "Duplicate entry") { DeadlockRescueNote.connection.execute("INSERT INTO early_exit_notes (id, body) VALUES (3, 'twice')") }
               DeadlockRescueNote.create!(body: "later")
             end
             DeadlockRescueDatabase.added.should eq(["later"])
@@ -513,7 +513,7 @@ if CURRENT_ADAPTER == "mysql"
         DeadlockRescueDatabase.prepare do
           DeadlockRescueNote.adapter.with_connection do |connection|
             DeadlockRescueNote.transaction { DeadlockRescueNote.create!(body: "stored") }
-            expect_raises(MySql::Connection::PacketError) { connection.unprepared.exec("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213") }
+            expect_raises(MySql::Connection::PacketError, "Error 1213") { connection.unprepared.exec("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213") }
             connection.grant_transaction_ended_by.should be_nil
           end
         end
@@ -524,14 +524,16 @@ if CURRENT_ADAPTER == "mysql"
           handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
           connection = EarlyExitDatabase.open_connection.as(MySql::Connection)
           connection.@socket.close
-          content = "\xB5\x04#HY000Lock wait timeout exceeded".to_slice
+          # The driver reads the text up to the NUL; the rest has to go before the ping.
+          content = "\xB5\x04#HY000Lock wait timeout exceeded\0rest".to_slice
           packet = IO::Memory.new
           packet.write(Bytes[content.size, 0, 0, 1])
           packet.write(content)
           packet.rewind
           expect_raises(MySql::Connection::PacketError, "1205") { connection.handle_err_packet(MySql::ReadPacket.new(packet, connection)) }
+          packet.pos.should eq(packet.size)
           connection.grant_transaction_ended_by.to_s.should contain("Lock wait timeout exceeded")
-          expect_raises(Exception) { handle.rollback }
+          expect_raises(IO::Error, "Closed stream") { handle.rollback }
           DeadlockRescueNote.transaction_open?.should be_false
         end
       end
@@ -541,7 +543,7 @@ if CURRENT_ADAPTER == "mysql"
           DeadlockRescueDatabase.prepare do
             DeadlockRescueNote.transaction do
               connection = EarlyExitDatabase.open_connection
-              expect_raises(MySql::Connection::PacketError) { connection.unprepared.exec("DELETE FROM early_exit_missing") }
+              expect_raises(MySql::Connection::PacketError, "early_exit_missing") { connection.unprepared.exec("DELETE FROM early_exit_missing") }
               connection.grant_transaction_ended_by.should be_nil
               DeadlockRescueNote.adapter.transaction_aborted?(connection).should be_false
             end
@@ -554,7 +556,7 @@ if CURRENT_ADAPTER == "mysql"
           DeadlockRescueDatabase.prepare do
             handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
             connection = EarlyExitDatabase.open_connection
-            expect_raises(Grant::Deadlocked) { DeadlockRescueDatabase.run_into_deadlock }
+            expect_raises(Grant::Deadlocked, "Deadlock found") { DeadlockRescueDatabase.run_into_deadlock }
             connection.grant_transaction_ended_by.to_s.should contain("Deadlock found")
             DeadlockRescueNote.adapter.transaction_aborted?(connection).should be_true
             handle.rollback
@@ -611,7 +613,7 @@ if CURRENT_ADAPTER == "mysql"
             DeadlockRescueNote.create!(body: "before")
             DeadlockRescueDatabase.limit_lock_waits(EarlyExitDatabase.open_connection, 1.second)
             DeadlockRescueDatabase.while_row_2_is_locked do
-              expect_raises(Grant::LockWaitTimeout) { DeadlockRescueDatabase.lock_row(2) }
+              expect_raises(Grant::LockWaitTimeout, "Lock wait timeout exceeded") { DeadlockRescueDatabase.lock_row(2) }
             end
             if ends
               expect_raises(Grant::StatementInvalid, "already rolled back") { DeadlockRescueNote.create!(body: "later") }
@@ -635,11 +637,11 @@ if CURRENT_ADAPTER == "mysql"
             DeadlockRescueNote.create!(body: "before")
             DeadlockRescueDatabase.limit_lock_waits(EarlyExitDatabase.open_connection, 1.second)
             DeadlockRescueDatabase.while_row_2_is_locked do
-              ends ? expect_raises(Grant::LockWaitTimeout) { row_2.update(body: "mine") } : row_2.update(body: "mine").should be_false
+              ends ? expect_raises(Grant::LockWaitTimeout, "Lock wait timeout exceeded") { row_2.update(body: "mine") } : row_2.update(body: "mine").should be_false
             end
           end
         end
-        ends ? expect_raises(Grant::Transaction::AbortedError, &block) : block.call
+        ends ? expect_raises(Grant::Transaction::AbortedError, "Lock wait timeout exceeded", &block) : block.call
         DeadlockRescueDatabase.added.should eq(ends ? [] of String : ["before"])
         EarlyExitDatabase.should_be_settled
       end
@@ -655,7 +657,7 @@ if CURRENT_ADAPTER == "mysql"
               other.unprepared.exec("CREATE TABLE early_exit_locked (id INT)")
               other.unprepared.exec("LOCK TABLES early_exit_locked WRITE")
               begin
-                expect_raises(Grant::LockWaitTimeout) { DeadlockRescueNote.connection.execute("DELETE FROM early_exit_locked") }
+                expect_raises(Grant::LockWaitTimeout, "Lock wait timeout exceeded") { DeadlockRescueNote.connection.execute("DELETE FROM early_exit_locked") }
               ensure
                 other.unprepared.exec("UNLOCK TABLES")
                 other.unprepared.exec("DROP TABLE early_exit_locked")
@@ -674,7 +676,7 @@ if CURRENT_ADAPTER == "mysql"
         DeadlockRescueNote.transaction do
           DeadlockRescueNote.create!(body: "before")
           DeadlockRescueDatabase.while_row_2_is_locked do
-            expect_raises(Grant::LockWaitTimeout) do
+            expect_raises(Grant::LockWaitTimeout, "NOWAIT") do
               DeadlockRescueNote.connection.execute("SELECT id FROM early_exit_notes WHERE id = 2 FOR UPDATE NOWAIT")
             end
           end
@@ -690,7 +692,7 @@ if CURRENT_ADAPTER == "mysql"
         DeadlockRescueNote.adapter.with_connection do |connection|
           DeadlockRescueDatabase.limit_lock_waits(connection, 1.second)
           DeadlockRescueDatabase.while_row_2_is_locked do
-            expect_raises(Grant::LockWaitTimeout) { DeadlockRescueDatabase.lock_row(2) }
+            expect_raises(Grant::LockWaitTimeout, "Lock wait timeout exceeded") { DeadlockRescueDatabase.lock_row(2) }
           end
           DeadlockRescueNote.create!(body: "later")
         end
@@ -719,7 +721,7 @@ if CURRENT_ADAPTER == "mysql"
     it "ends the transaction when the server rolled it back" do
       DeadlockRescueDatabase.prepare do
         with_procedure("early_exit_full_lock_table", "BEGIN ROLLBACK; #{FULL_LOCK_TABLE}; END") do
-          error = expect_raises(Grant::Transaction::AbortedError) do
+          error = expect_raises(Grant::Transaction::AbortedError, "no room for locks") do
             DeadlockRescueNote.transaction do
               DeadlockRescueNote.create!(body: "before")
               expect_raises(MySql::Connection::PacketError, "no room for locks") { EarlyExitDatabase.send_raw("CALL early_exit_full_lock_table()") }
@@ -902,8 +904,13 @@ describe Grant::AdvisoryLock do
           connection = EarlyExitDatabase.open_connection
           Grant::AdvisoryLock.try_acquire(adapter, connection, "release").should be_true
           connection.grant_end_transaction_by(Grant::Deadlocked.new("Deadlock found"))
+          # Only MySQL tells another session whether a lock is free.
+          name = Grant::AdvisoryLock.mysql_name("release")
+          free = -> { EarlyExitDatabase.with_second_connection(&.scalar("SELECT IS_FREE_LOCK('#{name}')")).to_s }
+          free.call.should eq("0") if CURRENT_ADAPTER == "mysql"
           Grant::AdvisoryLock.release(adapter, connection, "release")
-          expect_raises(Grant::Transaction::AbortedError) { handle.commit }
+          free.call.should eq("1") if CURRENT_ADAPTER == "mysql"
+          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { handle.commit }
           should_have_stored_nothing
         end
       end
@@ -925,7 +932,7 @@ if CURRENT_ADAPTER != "pg"
       context "at the boundary: a statement in the block fails" do
         it "leaves the connection usable" do
           DeadlockRescueDatabase.prepare do
-            expect_raises(Grant::StatementInvalid) do
+            expect_raises(Grant::StatementInvalid, "early_exit_missing") do
               DeadlockRescueNote.adapter.disable_referential_integrity { DeadlockRescueNote.connection.execute("DELETE FROM early_exit_missing") }
             end
             should_have_stored_nothing

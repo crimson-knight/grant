@@ -334,6 +334,9 @@ abstract class DB::Connection
   # Runs *block*, whose statements are sent also after the server ended the
   # transaction: for what belongs to the session, such as a lock it holds. For
   # Grant's own use.
+  #
+  # :nodoc:
+  # collar: none, AdvisoryLock.release, #disable_referential_integrity and the schema loader call it; "#grant_with_session_statements" in deadlock_ends_transaction_spec.cr covers its boundary.
   def grant_with_session_statements(& : -> T) : T forall T
     ended_by = @grant_transaction_ended_by
     @grant_transaction_ended_by = nil
