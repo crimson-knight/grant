@@ -312,6 +312,21 @@ if CURRENT_ADAPTER == "mysql"
       end
     end
 
+    it "switches the foreign key checks on again after a schema load" do
+      DeadlockRescueDatabase.prepare do
+        adapter = DeadlockRescueNote.adapter
+        body = ->(_statements : Grant::Schema::SchemaStatements) { DeadlockRescueDatabase.run_into_deadlock }
+        definition = Grant::Schema::Definition.new(1_i64, "deadlock", body)
+        adapter.with_connection do |connection|
+          expect_raises(Grant::Deadlocked) do
+            DeadlockRescueNote.transaction { Grant::Schema::Loader.new(adapter).load_definition(definition) }
+          end
+          connection.scalar("SELECT @@foreign_key_checks").to_s.should eq("1")
+        end
+        should_have_stored_nothing
+      end
+    end
+
     it "closes the session when the connection is closed before the end" do
       DeadlockRescueDatabase.prepare do
         handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
