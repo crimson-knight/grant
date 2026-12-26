@@ -99,7 +99,13 @@ describe Grant::Schema::SqliteTriggerText do
       Grant::Schema::SqliteTriggerText.unquote("[a``b]").should eq "a``b"
     end
 
-    describe "a name without quotes" do
+    context "at the boundary: quotes with nothing in them" do
+      it "gives an empty name" do
+        Grant::Schema::SqliteTriggerText.unquote(%("")).should eq ""
+      end
+    end
+
+    context "just past the boundary: a name without quotes" do
       it "stays as it is" do
         Grant::Schema::SqliteTriggerText.unquote("größe").should eq "größe"
       end
