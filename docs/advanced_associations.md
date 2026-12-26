@@ -213,7 +213,7 @@ order.save! # => Also saves line_items, invoice, and customer
 | ------ | ---------------------- |
 | unset | New records are validated and saved with the owner. |
 | `autosave: true` | Also saves changed records and destroys the ones marked with `mark_for_destruction`. |
-| `autosave: false` | Never saves the associated records. |
+| `autosave: false` | Never saves the associated records. A `belongs_to` parent given as [nested attributes](nested_attributes.md) is still saved. |
 
 1. **Validation** (`validate:`, on by default for `has_many`): before anything is written, the new (or, with `autosave: true`, changed) records are validated. With `autosave: true` their errors are copied onto the owner as `posts.title`; without it the owner gets one `posts` "is invalid" error. `index_errors: true` keys them by position (`posts[0].title`). An invalid record makes `owner.save` return `false` and nothing is saved.
 2. **Saving**: `belongs_to` targets are saved before the owner, `has_one` and `has_many` targets after it has its key. Only new or changed records are touched; loaded records that did not change cost nothing.
