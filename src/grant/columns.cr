@@ -864,14 +864,31 @@ module Grant::Columns
       hash = hash.transform_keys { |key| self.class.resolve_attribute_alias(key.to_s).as(String | Symbol) }
     end
 
-    {% for column in @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && (!ann[:primary] || (ann[:primary] && ann[:auto] == false)) } %}
+    # True when the Hash can hold a value that a parser never makes, such as an
+    # enum member or a record. Parsed data (column values, JSON, YAML, and lists
+    # and Hashes of them) gives a new record no generated key here.
+    holds_an_app_value = {% begin %}
+      {% found = false %}
+      {% for type in T.union_types %}
+        {% is_a_list = type.stringify.starts_with?("Array(") || type.stringify.starts_with?("Set(") %}
+        {% for item in is_a_list ? type.type_vars.first.union_types : [type] %}
+          {% is_parsed = item.stringify == "JSON::Any" || item.stringify == "YAML::Any" || item.stringify.starts_with?("Hash(") %}
+          {% found = true unless is_parsed || Grant::Columns::Type.resolve.union_types.includes?(item) %}
+        {% end %}
+      {% end %}
+      {{ found }}
+    {% end %}
+
+    {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
       {% ann = column.annotation(Grant::Column) %}
       {% if ann[:nilable] == true %}
         {% setter_type = column.type %}
       {% else %}
         {% setter_type = ann[:setter_type] %}
       {% end %}
-      if hash.has_key?({{column.stringify}}) && !__mass_assign_special_{{column.name.id}}(hash[{{column.stringify}}])
+      # A new record takes the generated key given beside an app's own value, and
+      # nil gives none; a saved record keeps its own.
+      if hash.has_key?({{column.stringify}}){% if ann[:primary] && ann[:auto] != false %} && holds_an_app_value && new_record? && !hash[{{column.stringify}}].nil?{% end %} && !__mass_assign_special_{{column.name.id}}(hash[{{column.stringify}}])
         error = nil
         begin
           val = Grant::Type.convert_type hash[{{column.stringify}}], {{setter_type}}
