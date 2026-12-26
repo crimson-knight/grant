@@ -542,9 +542,9 @@ module Grant::SQLiteEngine
     # Closes the files. In WAL mode the last connection to the database (the
     # one that gets its EXCLUSIVE lock) checkpoints the WAL and removes the
     # `-wal` and `-shm` files, as sqlite3WalClose does. A moved database
-    # (`#database_moved?`) gets no checkpoint and keeps both files, as they
-    # may be a new database's by now. The locks and the
-    # files go whatever the rollback or that checkpoint raises
+    # (`DatabaseFile#moved_from?`, C's databaseIsUnmoved) gets no checkpoint
+    # and keeps both files, as they may be a new database's by now. The locks
+    # and the files go whatever the rollback or that checkpoint raises
     # (sqlite3PagerClose).
     def close : Nil
       rollback if @in_write_transaction
@@ -564,14 +564,7 @@ module Grant::SQLiteEngine
       return unless file && log
       @wal_log = nil
       log.end_read
-      log.close(file, exclusive: !database_moved?(file) && lock_alone(file, log))
-    end
-
-    # databaseIsUnmoved (pager.c): whether another file, or none, stands at
-    # the database's path since it was opened. A database with no page
-    # counts as unmoved.
-    private def database_moved?(file : DatabaseFile) : Bool
-      (@page_count > 0 || @pages_unknown) && file.moved_from?(@path)
+      log.close(file, exclusive: !file.moved_from?(@path) && lock_alone(file, log))
     end
 
     # Takes EXCLUSIVE when no other connection has the database or its log
@@ -784,7 +777,7 @@ module Grant::SQLiteEngine
       file = writer_file
       # Ahead of the close, which removes the log by its path. C asks only at
       # the header write after it (sqlite3PagerCloseWal).
-      raise DatabaseMoved.new if database_moved?(file)
+      raise DatabaseMoved.new if file.moved_from?(@path)
       was_reading = log.reading?
       log.end_read
       unless lock_alone(file, log)
@@ -1761,10 +1754,10 @@ module Grant::SQLiteEngine
     end
 
     # A new, empty rollback journal. Raises `DatabaseMoved` for a moved
-    # database, whose journal would lie beside another file. As in
-    # `#database_moved?` one with no page at the transaction's start counts as
-    # unmoved, unless nothing stands at the path: C fails there too, as it
-    # reads the database's mode for the journal (findCreateFileMode).
+    # database, whose journal would lie beside another file. As in C, one with
+    # no page at the transaction's start counts as unmoved, unless nothing
+    # stands at the path: C fails there too, as it reads the database's mode
+    # for the journal (findCreateFileMode).
     private def create_journal_file : DatabaseFile
       if writer_file.moved_from?(@path) && (@original_page_count > 0 || !writer_file_system.exists?(@path))
         raise DatabaseMoved.new
