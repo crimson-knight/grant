@@ -175,6 +175,14 @@ private module PendingLock
         @list_of_processes << program
         names.each_char { |name| @process_of[name] = program }
       end
+      wait_until_every_connection_is_open
+    end
+
+    # An answer means that its connection has opened the file, so the first
+    # step finds only the locks of the steps before it.
+    private def wait_until_every_connection_is_open : Nil
+      @process_of.each_key { |name| start(name, "SELECT 1") }
+      @process_of.each_key { |name| finish(name).should eq("1") }
     end
 
     # Sends *sql* to the connection *name* and does not wait.
