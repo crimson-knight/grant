@@ -5,6 +5,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../../support/sqlite_engine/file_check"
 
 # Restores a database into an open connection that keeps prepared statements,
 # on Grant's engine and on C SQLite.
@@ -246,7 +247,7 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
           result = [] of String
           KeptStatement.with_folder do |folder|
             path, copy_path = File.join(folder, "app.db"), File.join(folder, "copy.db")
-            KeptStatement.write(path, "PRAGMA journal_mode = #{mode}; #{KeptStatement::TWO_TABLES}")
+            KeptStatement.write(path, "PRAGMA journal_mode = #{mode}; #{KeptStatement::TWO_TABLES}; CREATE INDEX i ON a(x)")
             target, other, copy = {path, path, copy_path}.map { |name| KeptStatement.open(engine, name) }
             target.backup_to(copy).should eq(0)
             commits.times { target.exec("UPDATE a SET x = x || '!'").should eq(0) }
@@ -255,6 +256,8 @@ describe "Grant::SQLite3::Engine::Database#backup_to into a connection that keep
             result << KeptStatement.run(other, "SELECT * FROM a") << KeptStatement.run(other, "INSERT INTO a VALUES ('other')")
             [target, other, copy].each(&.close)
             result.concat(KeptStatement.content(path))
+            # The restored row and the other connection's are both stored.
+            SQLiteFileCheck.expect_sound(path, {"old a", "other"}, "a", "x")
           end
           result
         end
