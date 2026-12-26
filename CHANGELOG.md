@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #431: **A PostgreSQL array of times lost the fractions of a second.** `[Time.utc(2026, 1, 2, 3, 4, 5,
+  nanosecond: 123_456_000)]` saved in a `timestamp[]` column was stored as `2026-01-02 03:04:05`, with no
+  error. A time inside a bound array is now written as the same time bound alone, so inserts, updates and
+  the array operators (`array_contains`, `array_overlaps`, `array_contained_by`) keep the fraction.
+  - **What to check in your app:** times saved in an array before the upgrade are stored in whole seconds,
+    and an array operator given a time with a fraction does not match them. The fraction cannot be
+    recovered from the array.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
