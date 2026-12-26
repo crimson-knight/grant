@@ -235,7 +235,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     context "just past the boundary: a document that is not JSON" do
       it "raises" do
         table, run = table_and_run.call(setup)
-        expect_raises(Grant::SQLiteEngine::Query::SQLError, "malformed JSON") { run.compute_generated(table, [1_i64, "[", nil, nil] of Grant::SQLiteEngine::Value, 1_i64) }
+        expect_raises(Grant::SQLiteEngine::SQLError, "malformed JSON") { run.compute_generated(table, [1_i64, "[", nil, nil] of Grant::SQLiteEngine::Value, 1_i64) }
       end
     end
   end
