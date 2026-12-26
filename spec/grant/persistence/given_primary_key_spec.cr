@@ -219,6 +219,17 @@ describe "a primary key the caller gives" do
       stored_ticket(9001_i64).title.should eq("merged")
     end
 
+    it "leaves the key to the database when the form Hash drops its id before the merge" do
+      form = {"id" => "9001", "title" => "dropped"}
+
+      ticket = GivenKeyTicket.create!(form.reject("id").merge({"status" => GivenKeyStatus::Closed}))
+
+      ticket.id.should_not eq(9001_i64)
+      stored = stored_ticket(ticket.id!)
+      stored.title.should eq("dropped")
+      stored.status.should eq(GivenKeyStatus::Closed)
+    end
+
     it "stores a given UUID key beside an enum value" do
       key = UUID.random
 
