@@ -2,7 +2,7 @@ require "../../../support/sqlite_engine/two_file_scenarios"
 
 # SQLITE_FULL from OP_NewRowid (#391). Keep one connection through the
 # failure, the attempted COMMIT or RELEASE, and the next transaction.
-private module FullTable
+private module FullAutoincrementDifferentialSpec
   alias Engine = Grant::SQLite3::Engine
 
   TABLE   = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v)"
@@ -68,13 +68,32 @@ private module FullTable
   end
 end
 
-describe Grant::SQLiteEngine::Query::Session do
-  describe "#run_write" do
+private alias FullTable = FullAutoincrementDifferentialSpec
+
+describe Grant::SQLiteEngine::Database do
+  describe "#next_rowid" do
     plain = [FullTable::TABLE, FullTable::LAST]
     unique = [FullTable::UNIQUE, FullTable::ROOM]
 
     it "rolls back BEGIN and the earlier statement on a full AUTOINCREMENT table" do
       FullTable.check(plain, FullTable::ONE, journal: false)
+    end
+
+    it "reports a full database at the statement floor even with an empty tree" do
+      database = Grant::SQLiteEngine::Database.open(":memory:", read_write: true, file_system: Grant::SQLiteEngine::MemoryFileSystem.new)
+      begin
+        database.create_table(FullTable::TABLE)
+        database.transaction do |writer|
+          layout = writer.write_layout("t")
+          writer.next_rowid(layout).should eq(1_i64)
+          writer.next_rowid(layout, Int64::MAX - 1_i64).should eq(Int64::MAX)
+          expect_raises(Grant::SQLiteEngine::DatabaseFull, "database or disk is full") do
+            writer.next_rowid(layout, Int64::MAX)
+          end
+        end
+      ensure
+        database.close
+      end
     end
 
     it "allocates under one MiB to reject the row and roll back a small transaction" do
