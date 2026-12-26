@@ -237,6 +237,16 @@ Minimum Crystal: 1.19.0
 - When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
   error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
   connection is back in the pool, like `after_commit` callbacks.
+- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
+  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
+  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
+  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
+  and created again it could return rows of another table, or "database disk image is malformed" for a sound
+  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
+  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
+  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
+  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
+  app.
 - #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
   in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
   for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a

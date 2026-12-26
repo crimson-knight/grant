@@ -412,7 +412,20 @@ module Grant::SQLiteEngine
     # (DBFLAG_SchemaChange): rolling back ends the SELECTs still open.
     property? schema_cookie_written : Bool = false
 
+    # How often this connection changed the schema or took a change back. The
+    # header keeps the committed cookie while a transaction is open, so
+    # `Query::FileStamp` compares this count as well.
+    getter own_schema_changes = 0_u32
+
+    # Counts the rollback of the open transaction, or to one of its savepoints,
+    # as a change when a statement of the transaction wrote the schema cookie:
+    # what was prepared under that schema is prepared again.
+    def count_undone_schema_change : Nil
+      @own_schema_changes &+= 1 if schema_cookie_written?
+    end
+
     private def schema_changed : Nil
+      @own_schema_changes &+= 1
       cookie = @pager.header_field(Pager::SCHEMA_COOKIE_OFFSET)
       @pager.set_header_field(Pager::SCHEMA_COOKIE_OFFSET, cookie &+ 1)
       @schema_cookie_written = true
