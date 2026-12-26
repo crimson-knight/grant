@@ -397,6 +397,34 @@ describe "Adapter test helpers" do
     end
   end
 
+  describe "#run_then_restore_referential_integrity" do
+    it "returns the block's value and restores once, after the block" do
+      steps = [] of ::String
+      value = adapter.run_then_restore_referential_integrity(-> { steps << "restore"; nil }) do
+        steps << "block"
+        42
+      end
+      value.should eq(42)
+      steps.should eq(["block", "restore"])
+    end
+
+    context "at the boundary: the restore fails" do
+      it "raises the restore's error" do
+        expect_raises(IO::Error, "restore") do
+          adapter.run_then_restore_referential_integrity(-> { raise IO::Error.new("restore") }) { 42 }
+        end
+      end
+    end
+
+    context "just past the boundary: the block raised as well" do
+      it "raises the block's error" do
+        expect_raises(ArgumentError, "in block") do
+          adapter.run_then_restore_referential_integrity(-> { raise IO::Error.new("restore") }) { raise ArgumentError.new("in block") }
+        end
+      end
+    end
+  end
+
   # The loader switches the checks off on MySQL only.
   describe "the schema loader's foreign key switch" do
     {% for way_out in ["value", "next", "return", "break", "exception"] %}
