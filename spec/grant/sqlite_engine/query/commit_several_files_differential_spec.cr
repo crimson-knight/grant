@@ -38,6 +38,26 @@ private module CommitSeveralFiles
   def self.fail_to_write(large : String, small : String) : Array(String)
     ["BEGIN", "UPDATE #{small}.t SET a = 11", grow(large), LIMIT, "COMMIT", "unlimited"] + AFTER_FAILURE
   end
+
+  # Statements prepared before the schema changes. Two of them name a table
+  # without its file, which one file alone has.
+  KEEP = [
+    "CREATE TABLE main.own(x)", "INSERT INTO main.own VALUES ('main')", "CREATE TABLE aux.only(x)", "INSERT INTO aux.only VALUES ('aux')",
+    "keep only: SELECT * FROM only", "keep main: SELECT * FROM own",
+    "keep aux: SELECT * FROM aux.only", "keep both: SELECT * FROM only, own",
+  ]
+  RUN = ["run only", "run main", "run aux", "run both"]
+
+  # The schema changes of a transaction, by the files that they change.
+  SCHEMA_CHANGES = {
+    "main"       => ["ALTER TABLE main.own ADD COLUMN added DEFAULT 4"],
+    "aux"        => ["ALTER TABLE aux.only ADD COLUMN added DEFAULT 5"],
+    "both files" => ["ALTER TABLE main.own ADD COLUMN added DEFAULT 4", "ALTER TABLE aux.only ADD COLUMN added DEFAULT 5"],
+  }
+
+  # Other changes of the same files, which give them the cookies again that
+  # the changes above had before they were undone.
+  AGAIN = ["ALTER TABLE main.own ADD COLUMN other DEFAULT 7", "ALTER TABLE aux.only ADD COLUMN other DEFAULT 6"]
 end
 
 describe "SQLite engine: COMMIT over several files" do
@@ -107,8 +127,52 @@ describe "SQLite engine: COMMIT over several files" do
     pending SQLiteEngineReferenceLibrary.pending_reason("waits one busy_timeout for readers that stay on both files, as C")
   end
 
+  describe "a statement prepared before the schema changes of the transaction" do
+    CommitSeveralFiles::SCHEMA_CHANGES.each do |changed, sql|
+      keep = CommitSeveralFiles::KEEP
+      run = CommitSeveralFiles::RUN
+      again = CommitSeveralFiles::AGAIN
+
+      ["main", "aux"].cartesian_product([CommitSeveralFiles::JOURNALS, CommitSeveralFiles::WALS]).each do |held, modes|
+        rows = modes == CommitSeveralFiles::JOURNALS ? 10 : 11
+        start = keep + CommitSeveralFiles.hold(held) + ["BEGIN"] + CommitSeveralFiles::CHANGES + sql + run + ["COMMIT"] + run
+        place = "after a change of #{changed} when COMMIT met a reader of #{held}, with #{modes}"
+
+        TwoFileScenarios.matches_c "runs as in C #{place}, and once COMMIT ran again",
+          start + ["free", "COMMIT"] + run, modes, main: {11}, aux: {11}
+
+        TwoFileScenarios.matches_c "runs as in C #{place}, and after ROLLBACK and another change",
+          start + ["ROLLBACK", "free"] + run + again + run, modes, main: {rows}, aux: {rows}
+      end
+
+      TwoFileScenarios.matches_c "runs as in C when a reader of main refuses each statement that changes #{changed}",
+        keep + CommitSeveralFiles.hold("main") + sql + run + ["free"] + again + run, CommitSeveralFiles::JOURNALS, main: {10}, aux: {10}
+
+      TwoFileScenarios.matches_c "runs as in C when a reader of aux refuses each statement that changes #{changed}",
+        keep + CommitSeveralFiles.hold("aux") + sql + run + ["free"] + again + run, CommitSeveralFiles::JOURNALS, main: {10}, aux: {10}
+
+      TwoFileScenarios.matches_c "runs as in C after the outermost RELEASE of a change of #{changed} met a reader, and after ROLLBACK TO",
+        keep + CommitSeveralFiles.hold("aux") + ["SAVEPOINT s"] + CommitSeveralFiles::CHANGES + sql + ["RELEASE s"] + run + ["ROLLBACK TO s"] + run + again + run + ["free", "RELEASE s"] + run,
+        CommitSeveralFiles::JOURNALS, main: {10}, aux: {10}
+    end
+  end
+
   {% unless flag?(:win32) %}
     describe "a file that cannot be written" do
+      CommitSeveralFiles::SCHEMA_CHANGES.each do |changed, sql|
+        ["main", "aux"].cartesian_product([CommitSeveralFiles::JOURNALS, CommitSeveralFiles::WALS]).each do |large, modes|
+          small = large == "main" ? "aux" : "main"
+          # Between two WAL files main's commit is permanent before aux's is
+          # written.
+          rows = large == "aux" && modes == CommitSeveralFiles::WALS ? 11 : 10
+
+          TwoFileScenarios.matches_c "leaves a statement prepared before a change of #{changed} as in C when COMMIT cannot write #{large}, with #{modes}",
+            CommitSeveralFiles::KEEP + ["BEGIN", "UPDATE #{small}.t SET a = 11", CommitSeveralFiles.grow(large)] + sql + CommitSeveralFiles::RUN.first(2) +
+            [CommitSeveralFiles::LIMIT, "COMMIT", "unlimited"] + CommitSeveralFiles::RUN + CommitSeveralFiles::AGAIN + CommitSeveralFiles::RUN,
+            modes, main: {rows}, aux: {10}
+        end
+      end
+
       {CommitSeveralFiles::JOURNALS, CommitSeveralFiles::WALS, CommitSeveralFiles::MAIN_WAL, CommitSeveralFiles::AUX_WAL}.each do |modes|
         TwoFileScenarios.matches_c "changes neither file with #{modes} when main fails",
           CommitSeveralFiles.fail_to_write("main", "aux"), modes, main: {10, 20}, aux: {10, 20}

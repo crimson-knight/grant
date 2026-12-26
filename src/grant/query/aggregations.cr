@@ -447,7 +447,9 @@ class Grant::Query::Builder(Model)
       {% if Grant::BIG_DECIMAL_SUPPORT %}
         text.to_i64? || begin
           decimal = BigDecimal.new(text)
-          raise ArgumentError.new("#{text} does not fit Int64 exactly") unless decimal == decimal.trunc && decimal.abs <= Int64::MAX
+          unless decimal == decimal.trunc && decimal >= Int64::MIN && decimal <= Int64::MAX
+            raise ArgumentError.new("#{text} does not fit Int64 exactly")
+          end
           decimal.to_i64
         end
       {% else %}
