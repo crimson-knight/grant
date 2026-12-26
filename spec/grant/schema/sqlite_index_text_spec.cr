@@ -579,6 +579,11 @@ describe Grant::Schema::SqliteStoredSql do
       stored.column_collations("CREATE TABLE t(é TEXT COLLATE NOCASE, É TEXT, KEY TEXT COLLATE RTRIM)").should eq({"é" => "NOCASE", "key" => "RTRIM"})
     end
 
+    # U+212A, the sign for kelvin, is no K, so this name is not CHECK.
+    it "takes a word that differs from a keyword beyond A to Z for a name" do
+      stored.column_collations("CREATE TABLE t(CHEC\u212A TEXT COLLATE NOCASE, a TEXT, CHECK (a COLLATE RTRIM <> 'x'))").should eq({"chec\u212A" => "NOCASE"})
+    end
+
     it "reads the COLLATE of each column, the last one written, up to the table constraints" do
       stored.column_collations(<<-SQL).should eq({"a" => "NOCASE", "b c" => "my coll", "constraint" => "RTRIM"})
         CREATE TABLE "t(x)" (A TEXT /* COLLATE x */ COLLATE rtrim COLLATE NOCASE, [b c] DEFAULT (1 COLLATE y) COLLATE 'my coll',
