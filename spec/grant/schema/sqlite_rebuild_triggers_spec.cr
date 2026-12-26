@@ -4,7 +4,8 @@ require "../../support/m03_fixture"
 module SqliteRebuildTriggers
   alias Statements = Grant::Schema::AdapterStatements
 
-  # Every call that rebuilds a table, on the table p(id, v, gone) of `setup`.
+  # Every call that rebuilds a table, on the table p of `on_table`, and two
+  # that change it in place: add_reference and remove_timestamps.
   CHANGES = {
     "change_column"           => ->(on : Statements) { on.change_column("p", "v", :string, limit: 50) },
     "change_column_default"   => ->(on : Statements) { on.change_column_default("p", "v", to: "x") },
@@ -20,7 +21,7 @@ module SqliteRebuildTriggers
     "remove_unique"           => ->(on : Statements) { on.remove_unique_constraint("p", ["gone"]) },
     "add_reference"           => ->(on : Statements) { on.add_reference("p", "r", foreign_key: {to_table: "q"}) },
     "remove_reference"        => ->(on : Statements) { on.remove_reference("p", "other", foreign_key: true) },
-    "add_timestamps"          => ->(on : Statements) { on.remove_timestamps("p"); on.add_timestamps("p") },
+    "add_timestamps"          => ->(on : Statements) { on.remove_timestamps("p"); on.add_timestamps("p", default_sql: "CURRENT_TIMESTAMP") },
     "remove_timestamps"       => ->(on : Statements) { on.remove_timestamps("p") },
     "change_table"            => ->(on : Statements) { on.change_table("p") { |t| t.remove "gone"; t.string "made" } },
   }
