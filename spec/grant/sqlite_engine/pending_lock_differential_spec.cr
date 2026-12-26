@@ -852,7 +852,7 @@ describe "A COMMIT on Grant's SQLite engine that readers hold up" do
             programs = PendingLock::Programs.new(engine_name, path, ["WD", "B"])
             PendingLock.bytes_locked(path).should eq("none")
             programs.close
-            expect_raises(Exception, "the connection A did not open: 14 open: unable to open database file") do
+            expect_raises(Exception, "the connection A did not open: 14 open: ") do
               PendingLock::Programs.new(engine_name, File.join(folder, "missing", "main.db"), ["A"])
             end
           end

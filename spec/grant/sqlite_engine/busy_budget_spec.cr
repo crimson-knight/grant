@@ -526,6 +526,10 @@ describe BusyBudget do
 
   # What busy_budget_helper.cr does with its third argument.
   describe ".run_helper" do
+    it "prepares the statement with the busy_timeout of these specs" do
+      BusyBudget.run_helper(BusyBudget::BUSY_TIMEOUT_MILLISECONDS.to_s).should eq({0, "ready\n", ""})
+    end
+
     context "at the boundary: the smallest and the largest busy_timeout" do
       it "prepares the statement" do
         {"0", "65535"}.each { |timeout| BusyBudget.run_helper(timeout).should eq({0, "ready\n", ""}) }
@@ -535,7 +539,9 @@ describe BusyBudget do
     context "just past the boundary: a busy_timeout below 0, above 65535, or no number" do
       it "exits with 2 and names the argument" do
         {"-1", "65536", "soon"}.each do |timeout|
-          BusyBudget.run_helper(timeout).should eq({2, "", "invalid busy_timeout_ms: #{timeout}\n"})
+          answer = BusyBudget.run_helper(timeout)
+          answer.should eq({2, "", "invalid busy_timeout_ms: #{timeout}\n"})
+          answer.should_not eq({0, "ready\n", ""})
         end
       end
     end
