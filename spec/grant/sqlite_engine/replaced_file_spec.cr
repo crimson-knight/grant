@@ -496,6 +496,7 @@ describe Grant::SQLiteEngine::Pager do
           holder.run("SELECT a FROM t")
           File.rename(path, "#{path}.away")
           holder.run("PRAGMA journal_mode = DELETE").should eq(ReplacedFile::REFUSED)
+          holder.connection.extended_error_code.should eq(1032)
           holder.run("PRAGMA journal_mode").should_not eq(["delete"])
           holder.close
         end
