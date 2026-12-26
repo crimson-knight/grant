@@ -66,9 +66,9 @@ module Grant::Counters
         column_name = quote(column.to_s)
         placeholder_index += 1
         placeholder = adapter.parameter_placeholder(placeholder_index)
-        operator = delta < 0 ? "-" : "+"
-        set_clause << "#{column_name} = COALESCE(#{column_name}, 0) #{operator} #{placeholder}"
-        set_values << delta.abs.as(Grant::Columns::Type)
+        # The signed minimum fits the bind, but its magnitude does not.
+        set_clause << "#{column_name} = COALESCE(#{column_name}, 0) + #{placeholder}"
+        set_values << delta
       end
 
       __counter_touch_columns(touch).each do |column|
