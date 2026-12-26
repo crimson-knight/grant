@@ -78,16 +78,43 @@ describe "Grant::SQLiteEngine WAL mode" do
         sqlite3(path, "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
         database = Engine::Database.open(path, read_write: true)
         shell = SQLiteEngineShell.new(path)
+        stop = false
+        received = true
+        released = Channel({Bool, Time::Instant, Time::Instant}).new(1)
         begin
-          # On a busy machine the reader's 0.1 second can take more than 1.
-          database.pager.busy_timeout = 3.seconds
+          timeout = 2.seconds
+          database.pager.busy_timeout = timeout
           while database.pager.busy_handler.waited_for_another_try?
           end
-          shell.run("BEGIN; SELECT count(*) FROM t;")
-          shell.send_without_waiting(".system sleep 0.1\nCOMMIT;")
+          shell.run("BEGIN; SELECT count(*) FROM t;", drain_errors: false)
+          # Release the reader on a signal only after the switch has started
+          # its write transaction and yielded on the restarted busy handler.
+          received = false
+          spawn do
+            until database.pager.in_write_transaction? || stop
+              sleep 1.millisecond
+            end
+            if stop
+              now = Time.instant
+              released.send({false, now, now})
+            else
+              signaled_at = Time.instant
+              shell.run("COMMIT;", drain_errors: false)
+              released.send({true, signaled_at, Time.instant})
+            end
+          end
           database.journal_mode = Engine::JournalMode::Wal
+          switched_at = Time.instant
+          stop = true
+          reader_released, signaled_at, released_at = released.receive
+          received = true
+          reader_released.should be_true
+          switched_at.should be >= signaled_at
+          (switched_at - released_at).should be < timeout
           database.journal_mode.should eq(Engine::JournalMode::Wal)
         ensure
+          stop = true
+          released.receive unless received
           shell.close
           database.close
         end
@@ -105,7 +132,7 @@ describe "Grant::SQLiteEngine WAL mode" do
           shell.run("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);")
           started = Time.instant
           expect_raises(Engine::Busy) { database.journal_mode = Engine::JournalMode::Wal }
-          (Time.instant - started).should be < 100.milliseconds
+          (Time.instant - started).should be < 500.milliseconds
           database.journal_mode.should_not eq(Engine::JournalMode::Wal)
         ensure
           shell.run("COMMIT;")

@@ -13,7 +13,9 @@
 # A step is "<name> <one SQL statement>"; its answer is the tab-separated
 # fields "<name> <code> <extended code> <milliseconds> <message> <rows>",
 # where the message is empty on success and the rows are the statement's
-# rows, columns joined by "," and rows by ";".
+# rows, columns joined by "," and rows by ";". The step "<name> opened"
+# runs no SQL: its answer has the one row "opened", and comes once that
+# connection has opened the file and let go of the locks that took.
 require "../../../src/grant/drivers/sqlite3/sqlite3/type"
 require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
@@ -22,6 +24,9 @@ require "../../../src/grant/drivers/sqlite3/libsqlite3"
 
 module BusyParityHelper
   alias Engine = Grant::SQLite3::Engine
+
+  # The step that only waits for the connection to be open.
+  OPENED = "opened"
 
   # One connection and the thread that runs its steps.
   class ConnectionWorker
@@ -33,7 +38,8 @@ module BusyParityHelper
         code, database = engine.open(path)
         if code == Engine::OK_CODE
           while sql = @list_of_steps.receive?
-            answers.send("#{name}\t#{BusyParityHelper.run_step(database, sql)}")
+            answer = sql == OPENED ? "#{Engine::OK_CODE}\t#{Engine::OK_CODE}\t0\t\t#{OPENED}" : BusyParityHelper.run_step(database, sql)
+            answers.send("#{name}\t#{answer}")
           end
           database.close
         else
