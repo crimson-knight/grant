@@ -394,6 +394,21 @@ describe "Adapter test helpers" do
       end
     end
 
+    # PostgreSQL refuses every statement after a failed one, the switch too.
+    if CURRENT_ADAPTER == "pg"
+      {% for way_out in ["value", "next", "return", "break"] %}
+        it "raises the refused switch after a block that rescued a failed statement, on {{ way_out.id }}" do
+          with_probe do |probe|
+            held = [] of DB::Connection
+            fail_one = ->(connection : DB::Connection) { expect_raises(Exception, "no_such_column") { connection.exec("SELECT no_such_column") }; nil }
+            expect_raises(Grant::StatementInvalid, "aborted") { integrity_off_{{ way_out.id }}(probe, held, &fail_one) }
+            probe.restores.should eq(1)
+            checks_on?(held.first).should be_true
+          end
+        end
+      {% end %}
+    end
+
     # The mark that a deadlock leaves refuses every statement of the block.
     if CURRENT_ADAPTER == "mysql"
       {% for way_out in ["value", "next", "return", "break", "exception"] %}
