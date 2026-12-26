@@ -72,7 +72,66 @@ require "../../support/statement_recorder"
     belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true
     accepts_nested_attributes_for nat_publisher : NatPublisher, allow_destroy: true, reject_if: :all_blank
   end
+
+  # The same with `enable_nested_saves`, and with children beside the parent.
+  class NatMagazine < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_magazines
+    column id : Int64, primary: true
+    column title : String?
+
+    belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true
+    has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id
+    has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id
+    accepts_nested_attributes_for nat_publisher : NatPublisher, allow_destroy: true
+    accepts_nested_attributes_for nat_articles : NatArticle
+    accepts_nested_attributes_for nat_cover : NatCover
+    enable_nested_saves
+  end
+
+  class NatArticle < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_articles
+    column id : Int64, primary: true
+    column nat_magazine_id : Int64?
+    column title : String?
+  end
+
+  class NatCover < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_covers
+    column id : Int64, primary: true
+    column nat_magazine_id : Int64?
+    column color : String?
+  end
+
+  class NatLeaflet < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_leaflets
+    column id : Int64, primary: true
+    column title : String?
+
+    belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true
+    accepts_nested_attributes_for nat_publisher : NatPublisher, allow_destroy: true, update_only: true
+    enable_nested_saves
+  end
+
+  # A parent that must exist, on an association that saves nothing by itself.
+  class NatPoster < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_posters
+    column id : Int64, primary: true
+    column title : String?
+
+    belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, autosave: false
+    accepts_nested_attributes_for nat_publisher : NatPublisher
+    enable_nested_saves
+  end
 {% end %}
+
+private def nat_publishers : Array({Int64?, String?})
+  NatPublisher.order(:id).map { |publisher| {publisher.id, publisher.name} }
+end
 
 describe "nested attributes" do
   before_all do
@@ -82,6 +141,11 @@ describe "nested attributes" do
     NatProfile.migrator.drop_and_create
     NatPublisher.migrator.drop_and_create
     NatBook.migrator.drop_and_create
+    NatMagazine.migrator.drop_and_create
+    NatArticle.migrator.drop_and_create
+    NatCover.migrator.drop_and_create
+    NatLeaflet.migrator.drop_and_create
+    NatPoster.migrator.drop_and_create
   end
 
   before_each do
@@ -89,6 +153,11 @@ describe "nested attributes" do
     NatNote.clear
     NatProfile.clear
     NatBook.clear
+    NatMagazine.clear
+    NatArticle.clear
+    NatCover.clear
+    NatLeaflet.clear
+    NatPoster.clear
     NatAuthor.clear
     NatPublisher.clear
   end
@@ -274,6 +343,128 @@ describe "nested attributes" do
 
       NatPublisher.find(publisher.id).should be_nil
       NatBook.find!(book.id).nat_publisher_id.should be_nil
+    end
+  end
+
+  describe "belongs_to with enable_nested_saves" do
+    it "stores one parent for a new record, and none when it is saved again" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+
+      magazine.save.should be_true
+      magazine.save.should be_true
+      magazine.update(title: "Monthly").should be_true
+
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+      NatMagazine.find!(magazine.id).nat_publisher_id.should eq(magazine.nat_publisher_id)
+    end
+
+    it "stores one parent for a saved record" do
+      magazine = NatMagazine.find!(NatMagazine.create!(title: "Weekly").id)
+      magazine.nat_publisher_attributes = {name: "Acme"}
+
+      magazine.save.should be_true
+
+      nat_publishers.should eq([{NatMagazine.find!(magazine.id).nat_publisher_id, "Acme"}])
+    end
+
+    it "updates the parent when its id is given" do
+      publisher = NatPublisher.create!(name: "Acme")
+      magazine = NatMagazine.find!(NatMagazine.create!(title: "Weekly", nat_publisher_id: publisher.id).id)
+      magazine.nat_publisher_attributes = {id: publisher.id, name: "Zenith"}
+
+      magazine.save.should be_true
+
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
+    end
+
+    it "destroys the parent without an error on the record" do
+      publisher = NatPublisher.create!(name: "Acme")
+      magazine = NatMagazine.find!(NatMagazine.create!(title: "Weekly", nat_publisher_id: publisher.id).id)
+      magazine.nat_publisher_attributes = {id: publisher.id, _destroy: true}
+
+      magazine.save.should be_true
+
+      magazine.errors.should be_empty
+      nat_publishers.should be_empty
+      NatMagazine.find!(magazine.id).nat_publisher_id.should be_nil
+    end
+
+    it "stores nothing for an invalid parent and names its error once" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: ""}
+
+      magazine.save.should be_false
+
+      magazine.errors["nat_publisher.name"].should eq(["can't be blank"])
+      magazine.errors.size.should eq(1)
+      nat_publishers.should be_empty
+      NatMagazine.count.should eq(0)
+    end
+
+    it "saves has_many and has_one records beside the parent" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.nat_articles_attributes = [{title: "One"}, {title: "Two"}]
+      magazine.nat_cover_attributes = {color: "red"}
+
+      magazine.save.should be_true
+
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+      NatArticle.order(:id).map { |article| {article.nat_magazine_id, article.title} }.should eq([{magazine.id, "One"}, {magazine.id, "Two"}])
+      NatCover.order(:id).map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{magazine.id, "red"}])
+    end
+
+    it "stores one required parent, also with autosave: false on the association" do
+      poster = NatPoster.new(title: "Large")
+      poster.nat_publisher_attributes = {name: "Acme"}
+
+      poster.save.should be_true
+
+      nat_publishers.should eq([{NatPoster.find!(poster.id).nat_publisher_id, "Acme"}])
+    end
+
+    it "stores one parent for a new record with update_only" do
+      leaflet = NatLeaflet.new(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+
+      leaflet.save.should be_true
+
+      leaflet.errors.should be_empty
+      nat_publishers.should eq([{leaflet.nat_publisher_id, "Acme"}])
+    end
+
+    it "updates and destroys the parent without its id with update_only" do
+      publisher = NatPublisher.create!(name: "Acme")
+      leaflet = NatLeaflet.find!(NatLeaflet.create!(title: "Small", nat_publisher_id: publisher.id).id)
+
+      leaflet.nat_publisher_attributes = {name: "Zenith"}
+      leaflet.save.should be_true
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
+
+      leaflet.nat_publisher_attributes = {_destroy: true}
+      leaflet.save.should be_true
+      leaflet.errors.should be_empty
+      nat_publishers.should be_empty
+    end
+
+    it "reports a missing parent with update_only until a parent is given" do
+      leaflet = NatLeaflet.find!(NatLeaflet.create!(title: "Small").id)
+
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.save
+      leaflet.errors["nat_publisher"].should eq(["Associated record not found for update_only nested attributes"])
+
+      leaflet.nat_publisher_attributes = {_destroy: true}
+      leaflet.save
+      leaflet.errors["nat_publisher"].should eq(["Nested record is not associated with this record"])
+      nat_publishers.should be_empty
+
+      leaflet.nat_publisher = NatPublisher.create!(name: "Acme")
+      leaflet.nat_publisher_attributes = {name: "Zenith"}
+      leaflet.save.should be_true
+      leaflet.errors.should be_empty
+      nat_publishers.should eq([{leaflet.nat_publisher_id, "Zenith"}])
     end
   end
 

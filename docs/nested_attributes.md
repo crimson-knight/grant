@@ -208,7 +208,7 @@ end
 
 2. When you set nested attributes, they're stored in `@_nested_attributes_data`
 
-3. When `enable_nested_saves` is called, it sets up an `after_save` callback
+3. When `enable_nested_saves` is called, it sets up an `after_save` callback. A `belongs_to` parent does not wait for it: the parent is saved before the record, with or without `enable_nested_saves`.
 
 4. After the parent record saves successfully, the callback processes all nested attributes:
    - Creates new records (unless `update_only: true`)

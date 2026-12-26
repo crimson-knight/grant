@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- #649: **A new `belongs_to` parent given as nested attributes was stored twice** by a model that calls
+  `enable_nested_saves`. The record pointed at the first row, and nothing pointed at the second. It is now
+  stored once, before the record. A parent destroyed through `_destroy` no longer leaves the error
+  "Cannot destroy a destroyed ..." on the record.
+  - Such a parent is saved before the record also when its association says `autosave: false`, as the guide
+    describes it. Before, it was not linked to the record.
+  - **What to check in your app:** the second rows that were stored are still there. They have the same
+    values as the first and no record that points at them.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first

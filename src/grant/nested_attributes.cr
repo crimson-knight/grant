@@ -194,10 +194,21 @@ module Grant::NestedAttributes
     end
 
     {% if assoc_type == :belongs_to %}
+      # Why the submitted attributes of a missing parent changed nothing. The
+      # save puts it on this record's errors.
+      @[JSON::Field(ignore: true)]
+      @[YAML::Field(ignore: true)]
+      @_{{assoc_name.id}}_nested_parent_error : String?
+
       # A parent is built or updated in memory; the association's autosave
-      # validates and saves it before this record.
+      # validates and saves it before this record, also when the association
+      # was declared with `autosave: false`.
       private def _autosave_on_{{assoc_name.id}}? : Bool
         true
+      end
+
+      private def _autosave_off_{{assoc_name.id}}? : Bool
+        false
       end
 
       private def _autosave_validating_{{assoc_name.id}}? : Bool
@@ -205,6 +216,7 @@ module Grant::NestedAttributes
       end
 
       private def assign_nested_{{assoc_name.id}}_parent(attrs : Hash(String, Grant::Columns::Type)?) : Nil
+        @_{{assoc_name.id}}_nested_parent_error = nil
         return unless attrs
         update_only = {{ options[:update_only] || false }}
         destroy_requested = {{ options[:allow_destroy] || false }} && should_destroy?(attrs)
@@ -227,6 +239,8 @@ module Grant::NestedAttributes
           parent = {{target_class.id}}.new
           parent.set_attributes(assignable)
           self.{{assoc_name.id}} = parent
+        elsif update_only
+          @_{{assoc_name.id}}_nested_parent_error = destroy_requested ? "Nested record is not associated with this record" : "Associated record not found for update_only nested attributes"
         end
       end
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}
@@ -318,6 +332,15 @@ module Grant::NestedAttributes
       _nested_attributes_data[{{ assoc_name.stringify }}]?
     end
 
+    {% if assoc_type == :belongs_to %}
+    # The association's autosave has stored, updated or destroyed the parent
+    # before this record was written. Only an error is left to report.
+    private def save_nested_{{assoc_name.id}} : Bool
+      return true unless message = @_{{assoc_name.id}}_nested_parent_error
+      self.errors << Grant::Error.new("{{ assoc_name.id }}", message)
+      false
+    end
+    {% else %}
     # Resolve IDs through this owner's association so another parent's
     # records cannot be updated or destroyed by submitting their primary key.
     # The records were resolved when the attributes were assigned; only an
@@ -485,6 +508,7 @@ module Grant::NestedAttributes
 
       success
     end
+    {% end %}
   end
 
   # Process single set of attributes with config
