@@ -28,10 +28,19 @@ module Grant::Schema
         end
         @db.exec "RELEASE grant_drop_table"
       rescue error
-        @db.exec "ROLLBACK TO grant_drop_table"
-        @db.exec "RELEASE grant_drop_table"
+        undo
         raise error
       end
+    end
+
+    # Some failures make SQLite end the whole transaction, and the savepoint
+    # with it. The first error is the one to report.
+    # collar: none, #run calls it on a failure; drop_table_spec.cr covers a savepoint that is there and one that is gone.
+    private def undo : Nil
+      @db.exec "ROLLBACK TO grant_drop_table"
+      @db.exec "RELEASE grant_drop_table"
+    rescue error : DB::Error | IO::Error | Grant::SQLite3::Exception | Grant::SQLiteEngine::Error
+      Log.debug(exception: error) { "The savepoint of drop_table was gone after a failure" }
     end
 
     # collar: none, #drop_table in drop_table_spec.cr checks missing, shadowed and qualified names.

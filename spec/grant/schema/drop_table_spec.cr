@@ -410,6 +410,20 @@ if CURRENT_ADAPTER == "sqlite"
       end
 
       context "just past the boundary when the caller fails" do
+        it "reports the first error when the savepoint is already gone" do
+          with_drop_database do |_, db, _|
+            db.exec "CREATE TABLE posts(id INTEGER)"
+            expect_raises(ArgumentError, "stop after rollback") do
+              Grant::Schema::SqliteDropCheck.new(db).run(["posts"]) do |_|
+                db.exec "DROP TABLE posts"
+                db.exec "ROLLBACK"
+                raise ArgumentError.new("stop after rollback")
+              end
+            end
+            db.scalar("SELECT count(*) FROM posts").should eq 0_i64
+          end
+        end
+
         it "rolls back the drop and releases the savepoint" do
           with_drop_database do |_, db, _|
             db.exec "CREATE TABLE posts(id INTEGER)"
