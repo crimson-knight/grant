@@ -703,8 +703,10 @@ abstract class Grant::Adapter::Base
 
   private def restore_referential_integrity : Nil
     if statement = referential_integrity_on_sql
-      open do |connection|
+      if connection = Grant::Transaction.current_connection?(self)
         connection.grant_with_session_statements { exec_control_statement(statement) }
+      else
+        exec_control_statement(statement)
       end
     end
   end

@@ -29,7 +29,7 @@ class MySql::Connection
   def handle_err_packet(packet) : NoReturn
     previous_def
   rescue error : PacketError
-    grant_end_transaction_by(error) if grant_in_transaction? && grant_transaction_over?(packet, error)
+    grant_end_transaction_by(error) if grant_in_transaction? && grant_transaction_over?(error)
     raise error
   end
 
@@ -42,12 +42,11 @@ class MySql::Connection
   # Whether the server rolled back the whole transaction at *error*. A deadlock
   # always does that. A lock wait timeout does it by a server setting and by the
   # kind of lock, so the server is asked, on this error only.
-  private def grant_transaction_over?(packet : MySql::ReadPacket, error : PacketError) : Bool
+  private def grant_transaction_over?(error : PacketError) : Bool
     case Grant::Adapter::Mysql.errno(error)
     when 1213
       true
     when 1205
-      packet.discard
       !grant_transaction_open_on_server?
     else
       false

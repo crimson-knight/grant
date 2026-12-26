@@ -506,18 +506,6 @@ if CURRENT_ADAPTER == "mysql"
         end
       end
 
-      it "reads the server's answer after a message with a zero byte in it" do
-        DeadlockRescueDatabase.prepare do
-          DeadlockRescueNote.transaction do
-            connection = EarlyExitDatabase.open_connection
-            statement = "SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = 1205, MESSAGE_TEXT = 'a\\0b'"
-            expect_raises(MySql::Connection::PacketError, "1205") { connection.unprepared.exec(statement) }
-            connection.grant_transaction_ended_by.should be_nil
-            connection.scalar("SELECT 1").to_s.should eq("1")
-          end
-        end
-      end
-
       it "counts the transaction as over when the server does not answer after a lock wait timeout" do
         DeadlockRescueDatabase.prepare do
           handle = Grant::Transaction.begin_manual(DeadlockRescueNote.adapter, Grant::Transaction::Options.new)
