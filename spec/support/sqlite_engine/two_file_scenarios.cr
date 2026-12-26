@@ -38,6 +38,8 @@ module TwoFileScenarios
     # The connections of `hold`, by file.
     @holders = {} of String => Engine::Database
     @open_statement : Engine::PreparedStatement? = nil
+    # The statements of `keep`, by name.
+    @kept = {} of String => Engine::PreparedStatement
 
     def initialize(@engine : Engine, directory : String, journal_modes : JournalModes, attaches : Bool)
       Dir.mkdir_p(directory)
@@ -74,6 +76,8 @@ module TwoFileScenarios
     # `hold FILE: SQL` on one that stays open until `free`;
     # `step: SQL` reads one row of a statement of the first connection, `next`
     # its next row, and `reset` ends it;
+    # `keep NAME: SQL` prepares a statement of the first connection, and
+    # `run NAME` reads all of its rows and resets it;
     # `limit: N` makes every write past the first N bytes of a file fail until
     # `unlimited` (macOS and Linux).
     def answer(line : String) : String
@@ -86,8 +90,16 @@ module TwoFileScenarios
       when "next"                  then step_on
       when "reset"                 then reset
       when "limit", "unlimited"    then TwoFileScenarios.limit_file_size(rest.to_u64?)
+      when .starts_with?("keep ")  then keep(verb.lchop("keep "), rest)
+      when .starts_with?("run ")   then TwoFileScenarios.read_all(@connection, @kept[verb.lchop("run ")])
       else                              TwoFileScenarios.run(@connection, line)
       end
+    end
+
+    private def keep(name : String, sql : String) : String
+      code, statement = @connection.prepare(sql)
+      @kept[name] = statement
+      code.to_s
     end
 
     private def hold(file : String, sql : String) : String
@@ -130,6 +142,7 @@ module TwoFileScenarios
       TwoFileScenarios.limit_file_size(nil)
       reset
       free
+      @kept.each_value(&.finalize_statement)
       @connection.close.should eq(Engine::OK_CODE)
     end
 
@@ -143,14 +156,19 @@ module TwoFileScenarios
   # The result code, the message of an error and the rows of *sql*.
   def self.run(connection : Engine::Database, sql : String) : String
     code, statement = connection.prepare(sql)
+    answer = code == Engine::OK_CODE ? read_all(connection, statement) : "#{code} #{connection.error_message} []"
+    statement.finalize_statement
+    answer
+  end
+
+  # The same of a prepared *statement*, which is reset.
+  def self.read_all(connection : Engine::Database, statement : Engine::PreparedStatement) : String
     list_of_rows = [] of String
-    if code == Engine::OK_CODE
-      while (code = statement.step) == Engine::ROW_CODE
-        list_of_rows << (0...statement.column_count).join('|') { |column| statement.column_text(column) }
-      end
+    while (code = statement.step) == Engine::ROW_CODE
+      list_of_rows << (0...statement.column_count).join('|') { |column| statement.column_text(column) }
     end
     message = code == Engine::DONE_CODE ? "" : "#{connection.error_message} "
-    statement.finalize_statement
+    statement.reset
     "#{code} #{message}#{list_of_rows}"
   end
 

@@ -192,6 +192,8 @@ jobs:
         run: |
           crystal spec --no-color `
             spec/grant/sqlite_engine/unit_spec.cr `
+            spec/grant/sqlite_engine/query/own_schema_change_differential_spec.cr `
+            spec/grant/sqlite_engine/query/schema_stamp_spec.cr `
             spec/grant/sqlite_engine/structure_spec.cr `
             spec/grant/sqlite_engine/pending_lock_differential_spec.cr `
             spec/grant/sqlite_engine/hot_journal_lock_spec.cr `
