@@ -38,7 +38,15 @@ module SqliteRebuildTriggers
   end
 
   # A database with the table p, and the tables log, q and other beside it.
+  def self.on_table(& : Database -> Nil) : Nil
+    on_table_with([] of String) { |database| yield database }
+  end
+
   def self.on_table(*triggers : String, & : Database -> Nil) : Nil
+    on_table_with(triggers.to_a) { |database| yield database }
+  end
+
+  def self.on_table_with(triggers : Array(String), & : Database -> Nil) : Nil
     on_new_database do |database|
       database.run "CREATE TABLE q(id INTEGER PRIMARY KEY, w TEXT)", "CREATE TABLE other(id INTEGER PRIMARY KEY)", "CREATE TABLE log(m)",
         <<-SQL, "CREATE INDEX by_v ON p (v)", "CREATE INDEX by_q ON p (q_id) WHERE v IS NOT NULL"
@@ -46,7 +54,7 @@ module SqliteRebuildTriggers
           created_at TEXT, updated_at TEXT, CONSTRAINT short CHECK (length(v) < 20), UNIQUE (gone))
         SQL
       database.run "INSERT INTO p(id, v, gone) VALUES (1, 'one', 'g1'), (2, 'two', 'g2')"
-      database.run *triggers
+      triggers.each { |sql| database.run sql }
       yield database
     end
   end

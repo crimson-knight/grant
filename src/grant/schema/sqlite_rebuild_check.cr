@@ -8,10 +8,10 @@ module Grant::Schema
   # creates a trigger without reading its body, so a trigger that names a
   # removed column is noticed only by the next statement that fires it.
   #
-  # `#before` tries every trigger and view of the connection it is called on while the old
-  # table is still there, `#after` tries them on the new table and raises for
-  # each one that worked before. One that failed before for a reason of its
-  # own, for example a function that only the app registers, is left alone.
+  # `#before` tries every trigger and view of the connection while the old table
+  # is still there, `#after` tries them on the new table and raises for each one
+  # that worked before. One that failed before for a reason of its own, for
+  # example a function that only the app registers, is left alone.
   #
   # A try compiles a statement that would fire the trigger, for no row: nothing
   # is written and no trigger runs. Call both inside a transaction.
@@ -137,12 +137,14 @@ module Grant::Schema
     # The names in the rows of `PRAGMA table_info`.
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def column_names(sql : ::String) : Array(::String)
-      @adapter.open do |connection|
-        connection.unprepared(sql).query_all do |row|
-          row.read # cid
-          row.read(::String)
+      names = [] of ::String
+      @adapter.open(&.unprepared(sql).query do |rows|
+        rows.each do
+          rows.read # cid
+          names << rows.read(::String)
         end
-      end
+      end)
+      names
     end
 
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there

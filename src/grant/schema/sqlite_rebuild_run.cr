@@ -4,9 +4,10 @@ module Grant::Schema
   # :nodoc:
   #
   # Runs the statements of a `TableRebuild`, so that a failure leaves the
-  # table, its rows, its indexes and its triggers as they were. It adds what the statement list cannot say: the temporary triggers of
-  # the table, which live in this connection only, and the
-  # `SqliteRebuildCheck` of the triggers and views.
+  # table, its rows, its indexes and its triggers as they were. It adds what
+  # the statement list cannot say: the temporary triggers of the table, which
+  # live in this connection only, and the `SqliteRebuildCheck` of the triggers
+  # and views.
   #
   # Hold one connection around each call (`Adapter::Base#with_connection`).
   class SqliteRebuildRun
