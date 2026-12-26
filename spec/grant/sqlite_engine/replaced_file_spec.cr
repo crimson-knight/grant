@@ -9,6 +9,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../support/sqlite_engine/sqlite3_shell"
 require "../../support/sqlite_engine/counting_file_system"
+require "../../support/sqlite_engine/file_check"
 
 # What a connection does when another file, or none, stands at its
 # database's path: C SQLite's databaseIsUnmoved (pager.c). Every scenario
@@ -89,7 +90,7 @@ private module ReplacedFile
   # program that made it.
   def self.create(path : String, journal_mode : String, row : String) : Nil
     shell = SQLiteEngineShell.new(path)
-    shell.run("PRAGMA journal_mode = #{journal_mode}; CREATE TABLE t(a); INSERT INTO t VALUES ('#{row}');")
+    shell.run("PRAGMA journal_mode = #{journal_mode}; CREATE TABLE t(a); CREATE INDEX t_a ON t(a); INSERT INTO t VALUES ('#{row}');")
     shell.close
   end
 
@@ -102,11 +103,9 @@ private module ReplacedFile
     shell.close
   end
 
-  def self.rows(path : String) : Array(String)
-    shell = SQLiteEngineShell.new(path)
-    list_of_rows = shell.run("SELECT a FROM t ORDER BY a;")
-    shell.close
-    list_of_rows
+  # C SQLite reads the whole database at *path*, which holds *list_of_rows*.
+  def self.expect_rows(path : String, list_of_rows : Array(String)) : Nil
+    SQLiteFileCheck.expect_sound(path, list_of_rows)
   end
 
   # The log and the wal-index beside *path*, by the files they are now.
@@ -133,7 +132,7 @@ describe Grant::SQLiteEngine::Pager do
         holder.run("INSERT INTO t VALUES ('kept')")
         holder.close
         ReplacedFile.log_files(path).should eq([nil, nil])
-        ReplacedFile.rows(path).should eq(["kept", "old"])
+        ReplacedFile.expect_rows(path, ["kept", "old"])
       end
     end
 
@@ -151,7 +150,7 @@ describe Grant::SQLiteEngine::Pager do
             list_of_log_files = ReplacedFile.log_files(path)
             holder.close
             ReplacedFile.expect_same_log_files(path, list_of_log_files)
-            ReplacedFile.rows(path).should eq(["new 1", "new 2"])
+            ReplacedFile.expect_rows(path, ["new 1", "new 2"])
           end
         end
 
@@ -168,7 +167,7 @@ describe Grant::SQLiteEngine::Pager do
             list_of_log_files = ReplacedFile.log_files(path)
             holder.close
             ReplacedFile.expect_same_log_files(path, list_of_log_files)
-            ReplacedFile.rows(path).should eq(["new 1", "new 2"])
+            ReplacedFile.expect_rows(path, ["new 1", "new 2"])
           end
         end
       end
@@ -199,7 +198,7 @@ describe Grant::SQLiteEngine::Pager do
             File.rename("#{path}.away", path)
             holder.close
             ReplacedFile.log_files(path).should eq([nil, nil])
-            ReplacedFile.rows(path).should eq(["kept", "old"])
+            ReplacedFile.expect_rows(path, ["kept", "old"])
           end
         end
 
@@ -216,7 +215,7 @@ describe Grant::SQLiteEngine::Pager do
               holder.run("PRAGMA wal_checkpoint(#{mode})").should eq([mode == "TRUNCATE" ? "0|0|0" : "0|1|1"])
               holder.close
               ReplacedFile.log_files(path).compact.size.should eq(2)
-              ReplacedFile.rows("#{path}.away").should eq(["kept", "old"])
+              ReplacedFile.expect_rows("#{path}.away", ["kept", "old"])
             end
           end
         end
@@ -236,7 +235,7 @@ describe Grant::SQLiteEngine::Pager do
             list_of_log_files = ReplacedFile.log_files(path)
             holder.close
             ReplacedFile.expect_same_log_files(path, list_of_log_files)
-            ReplacedFile.rows(path).should eq(["new 1", "new 2"])
+            ReplacedFile.expect_rows(path, ["new 1", "new 2"])
           end
         end
 
@@ -252,7 +251,7 @@ describe Grant::SQLiteEngine::Pager do
             File.symlink(other, link)
             holder.close
             ReplacedFile.log_files(path).should eq([nil, nil])
-            ReplacedFile.rows(path).should eq(["kept", "old"])
+            ReplacedFile.expect_rows(path, ["kept", "old"])
           end
         end
       end
@@ -286,7 +285,7 @@ describe Grant::SQLiteEngine::Pager do
             list_of_log_files = ReplacedFile.log_files(other)
             holder.close
             ReplacedFile.expect_same_log_files(other, list_of_log_files)
-            ReplacedFile.rows(other).should eq(["new 1", "new 2"])
+            ReplacedFile.expect_rows(other, ["new 1", "new 2"])
             ReplacedFile.log_files(path).should eq([nil, nil])
             File.exists?("#{path}-wal").should_not be_true
           end
@@ -316,12 +315,12 @@ describe Grant::SQLiteEngine::Pager do
             holder.run("PRAGMA journal_mode = WAL").should eq(ReplacedFile::REFUSED)
             holder.run("SELECT a FROM t").should eq(["old"])
             File.exists?("#{path}-journal").should be_false
-            ReplacedFile.rows(path).should eq(["new 1"])
+            ReplacedFile.expect_rows(path, ["new 1"])
             File.rename(path, incoming)
             File.rename("#{path}.away", path)
             holder.run("INSERT INTO t VALUES ('kept')").should be_empty
             holder.close
-            ReplacedFile.rows(path).should eq(["kept", "old"])
+            ReplacedFile.expect_rows(path, ["kept", "old"])
           end
         end
 
@@ -349,7 +348,7 @@ describe Grant::SQLiteEngine::Pager do
             holder.run("INSERT INTO t VALUES ('second')").should be_empty
             holder.run("COMMIT").should be_empty
             holder.close
-            ReplacedFile.rows("#{path}.away").should eq(["first", "old", "second"])
+            ReplacedFile.expect_rows("#{path}.away", ["first", "old", "second"])
           end
         end
 
@@ -366,8 +365,8 @@ describe Grant::SQLiteEngine::Pager do
             holder.run("INSERT INTO aux.t VALUES ('refused')").should eq(ReplacedFile::REFUSED)
             holder.run("INSERT INTO main.t VALUES ('kept')").should be_empty
             holder.close
-            ReplacedFile.rows(path).should eq(["kept", "old"])
-            ReplacedFile.rows(other).should eq(["new 1"])
+            ReplacedFile.expect_rows(path, ["kept", "old"])
+            ReplacedFile.expect_rows(other, ["new 1"])
           end
         end
       end
@@ -400,7 +399,7 @@ describe Grant::SQLiteEngine::Pager do
             holder.run("CREATE TABLE t(a)").should be_empty
             holder.close
             File.size("#{path}.away").should be > 0
-            ReplacedFile.rows(path).should eq(["new"])
+            ReplacedFile.expect_rows(path, ["new"])
           end
         end
 
@@ -516,7 +515,7 @@ describe Grant::SQLiteEngine::Pager do
         destination.replace_contents_with(origin)
         destination.close
         origin.close
-        ReplacedFile.rows(path).should eq(["source"])
+        ReplacedFile.expect_rows(path, ["source"])
       end
     end
 
@@ -534,7 +533,7 @@ describe Grant::SQLiteEngine::Pager do
           destination.replace_contents_with(origin)
           destination.close
           origin.close
-          ReplacedFile.rows(path).should eq(["source"])
+          ReplacedFile.expect_rows(path, ["source"])
         end
       end
     end
@@ -553,7 +552,7 @@ describe Grant::SQLiteEngine::Pager do
             File.rename(path, "#{path}.away")
             holder.run(".restore '#{source}'\nSELECT a FROM t").should contain("old")
             holder.close
-            ReplacedFile.rows("#{path}.away").should eq(["old"])
+            ReplacedFile.expect_rows("#{path}.away", ["old"])
             File.rename("#{path}.away", path)
 
             file_system = Grant::SQLiteEngine::FileSystem.native
@@ -564,7 +563,7 @@ describe Grant::SQLiteEngine::Pager do
             File.exists?("#{path}-journal").should be_false
             destination.close
             origin.close
-            ReplacedFile.rows("#{path}.away").should eq(["old"])
+            ReplacedFile.expect_rows("#{path}.away", ["old"])
           end
         end
       end
