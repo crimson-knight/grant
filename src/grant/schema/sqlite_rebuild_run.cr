@@ -70,13 +70,14 @@ module Grant::Schema
     private def try_without_rows : Nil
       return unless SqliteRebuildCheck.new(@adapter).needed?
       enforced = pragma("foreign_keys")
-      execute "PRAGMA foreign_keys = OFF"
-      execute "BEGIN"
       begin
+        execute "PRAGMA foreign_keys = OFF"
+        execute "BEGIN"
         rebuild(copy_rows: false)
       ensure
-        execute "ROLLBACK"
-        execute "PRAGMA foreign_keys = #{enforced}"
+        # SQLite may have ended the transaction itself, on a full disk for example.
+        best_effort "ROLLBACK"
+        best_effort "PRAGMA foreign_keys = #{enforced}"
       end
     end
 

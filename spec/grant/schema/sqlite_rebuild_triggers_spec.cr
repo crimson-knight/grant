@@ -440,6 +440,20 @@ if CURRENT_ADAPTER == "sqlite"
         end
       end
 
+      it "reports a full disk and keeps foreign keys on, when SQLite ends the trial run itself" do
+        SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.v); END") do |database|
+          change = -> { database.statements.change_column_null("p", "v", false, default: "filled") }
+          before = database.picture
+          database.run "PRAGMA max_page_count = 1"
+          expect_raises(Grant::StatementInvalid, "database or disk is full") { change.call }
+          database.picture.should eq before
+          database.number("PRAGMA foreign_keys").should eq 1
+          database.run "PRAGMA max_page_count = 1000"
+          change.call
+          database.triggers.size.should eq 1
+        end
+      end
+
       it "raises inside a migration and in one without a transaction" do
         SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.gone); END") do |database|
           change = ->(migration : Grant::Schema::Migration) { migration.remove_column "p", "gone"; nil }
