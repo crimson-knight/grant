@@ -16,51 +16,57 @@ module Grant::SQLiteEngine
       raise Error.new("destination database is in use") if @in_write_transaction
       raise Busy.new if source.in_write_transaction?
       source.with_read_lock do
-        if source.page_count == 0
-          own_page_size = @page_size > 0 ? @page_size : @new_page_size
-          blank = Pager.open_read_write(MemoryFileSystem.new, ":memory:", page_size: own_page_size)
-          blank.begin_write
-          blank.commit
-          copy_pages_of(blank)
-        else
+        begin_copy(source)
+        begin
           copy_pages_of(source)
+        ensure
+          rollback if @in_write_transaction
         end
+        follow_copied_journal_mode
       end
     end
 
+    # Only an empty destination uses this setting. begin_write refreshes
+    # page 1 under lock and creates it if the file is still empty.
+    private def begin_copy(source : Pager) : Nil
+      previous_size = @new_page_size
+      begin
+        @new_page_size = source.page_size if source.page_count > 0
+        begin_write
+      ensure
+        @new_page_size = previous_size
+      end
+    end
+
+    # Another connection may have restored or vacuumed the destination
+    # since our last read. Choose the copy path with the writer lock held.
     private def copy_pages_of(source : Pager) : Nil
-      if @page_count > 0 && @page_size != source.page_size
+      if source.page_count == 0
+        blank = Pager.open_read_write(MemoryFileSystem.new, ":memory:", page_size: @page_size)
+        blank.begin_write
+        blank.commit
+        write_pages_of(blank)
+      elsif @page_size != source.page_size
         raise ReadOnlyDatabase.new if wal_mode?
         rewrite_with_pages_of(source)
       else
         write_pages_of(source)
       end
-      follow_copied_journal_mode
     end
 
     # The copy between databases of one page size (or into an empty one,
     # which takes the source's): an ordinary write transaction that changes
     # every page, so the rollback journal or the WAL makes it atomic.
     private def write_pages_of(source : Pager) : Nil
-      page_size_for_new_database = @new_page_size
-      @new_page_size = source.page_size if @page_count == 0
-      begin_write
-      begin
-        last_page = source.page_count
-        skipped_page = lock_byte_page
-        (1_u32..last_page).each do |page_number|
-          next if page_number == skipped_page
-          page_for_write(page_number).copy_from(source.read_page(page_number))
-        end
-        @page_count = last_page
-        mark_file_format(page_for_write(1_u32))
-        commit
-      rescue error
-        rollback
-        @new_page_size = page_size_for_new_database
-        raise error
+      last_page = source.page_count
+      skipped_page = lock_byte_page
+      (1_u32..last_page).each do |page_number|
+        next if page_number == skipped_page
+        page_for_write(page_number).copy_from(source.read_page(page_number))
       end
-      @new_page_size = page_size_for_new_database
+      @page_count = last_page
+      mark_file_format(page_for_write(1_u32))
+      commit
       @cache.reject! { |page_number, _| page_number > @page_count }
       @rightmost_path_hint = nil
       @generation += 1
@@ -113,7 +119,6 @@ module Grant::SQLiteEngine
     private def rewrite_with_pages_of(source : Pager) : Nil
       file = writer_file
       file_system = writer_file_system
-      begin_write
       journal_path = RollbackJournal.path_for(@path)
       journal_written = false # ameba:disable Lint/UselessAssign (read in the ensure below)
       begin
@@ -138,7 +143,10 @@ module Grant::SQLiteEngine
           page = source.read_page(page_number)
           if page_number == 1_u32
             page = page.dup
-            counter = get_u32(page, CHANGE_COUNTER_OFFSET) &+ 1
+            # Advance the destination's counter from its journaled page 1.
+            # Two backups can have the same counter and page count, so
+            # copying the source's counter can leave other readers stale.
+            counter = get_u32(list_of_images.first[1], CHANGE_COUNTER_OFFSET) &+ 1_u32
             put_u32(page, CHANGE_COUNTER_OFFSET, counter)
             put_u32(page, PAGE_COUNT_OFFSET, last_page)
             put_u32(page, VERSION_VALID_FOR_OFFSET, counter)
