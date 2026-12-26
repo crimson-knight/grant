@@ -2,6 +2,7 @@ require "./base"
 require "../grant/schema/column_info"
 require "mysql"
 require "./registry"
+require "./mysql_transaction_end"
 
 # crystal-mysql 0.17.0 does not register the protocol JSON type (245), so its
 # result-set decoder raises before Grant can normalize the returned text. This
@@ -16,6 +17,12 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
 
   def mysql? : Bool
     true
+  end
+
+  # Whether the server has rolled back the whole transaction open on
+  # *connection*, at a deadlock for example. Sends nothing.
+  def transaction_aborted?(connection : DB::Connection) : Bool
+    !connection.grant_transaction_ended_by.nil?
   end
 
   # crystal-mysql's unprepared statements take no bind values, and Grant binds
@@ -366,9 +373,9 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
   # The errno of a server error. crystal-mysql 0.22.1 gives it as `code`; an
   # older driver only has the server's message. Error 1290 (refused by a
   # server option such as `--read-only`) stays untranslated with both.
-  private def errno(ex : MySql::Connection::PacketError) : Int32?
+  def self.errno(ex : MySql::Connection::PacketError) : Int32?
     code = ex.responds_to?(:code) ? ex.code : nil
-    return Mysql.errno_for_message(ex.message) unless code
+    return errno_for_message(ex.message) unless code
     return if code == 1290
 
     code.to_i32
@@ -430,7 +437,7 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
 
   def translate_exception(ex : ::Exception, sql : String? = nil, binds = nil) : ::Exception
     if ex.is_a?(MySql::Connection::PacketError)
-      if kind = Mysql.error_kind(errno(ex))
+      if kind = Mysql.error_kind(Mysql.errno(ex))
         return Grant::Adapter::ErrorTranslator.build(kind, ex.message, sql, binds, ex)
       end
       return Grant::StatementInvalid.new(ex.message, sql, binds, ex)

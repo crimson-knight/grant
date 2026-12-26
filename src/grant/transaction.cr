@@ -96,10 +96,14 @@ module Grant::Transaction
   # Raised in place of COMMIT when the database has already given up the
   # transaction. PostgreSQL does that when a statement in it fails, also when the
   # app rescues the error or `destroy` returns `false` for it: it answers COMMIT
-  # with a rollback. The work is undone and the `after_rollback` callbacks run,
-  # as after any rollback.
+  # with a rollback. MySQL does it at a deadlock, and at a lock wait timeout when
+  # it runs with `innodb_rollback_on_timeout=ON`; the error is then the `cause`.
+  # The work is undone and the `after_rollback` callbacks run, as after any
+  # rollback.
   #
-  # Put a statement that may fail in a savepoint, and rescue outside it:
+  # After a deadlock, let the error leave the outermost block and run the whole
+  # block again. Put any other statement that may fail in a savepoint, and rescue
+  # outside it:
   #
   # ```
   # User.transaction do
@@ -111,8 +115,16 @@ module Grant::Transaction
   # end # commits Ada
   # ```
   class AbortedError < Grant::ErrorBase
-    def initialize(message : String = "The transaction was rolled back: a statement in it failed, its error was rescued (`destroy` rescues its own and returns false), and the database accepts no commit after that. Run a statement that may fail in `transaction(requires_new: true)` and rescue its error outside that block.")
-      super(message)
+    def initialize(message : String = "The transaction was rolled back: a statement in it failed, its error was rescued (`destroy` rescues its own and returns false), and the database accepts no commit after that. Run a statement that may fail in `transaction(requires_new: true)` and rescue its error outside that block.", cause : ::Exception? = nil)
+      super(message, cause)
+    end
+
+    # The error for a transaction that the server rolled back at *error*, with
+    # its savepoints.
+    #
+    # :nodoc:
+    def self.ended_by(error : ::Exception) : self
+      new("The transaction was rolled back: the server ended it at an error that was rescued inside its block (#{error.message}). Let that error leave the outermost transaction block, then run the whole block again.", cause: error)
     end
   end
 
@@ -227,6 +239,15 @@ module Grant::Transaction
     @[TypeOnce]
     def raw_connection : DB::Connection
       @connection
+    end
+
+    # The error at which the server rolled back this whole transaction, with its
+    # savepoints, or `nil`.
+    #
+    # :nodoc:
+    @[TypeOnce]
+    def ended_by : ::Exception?
+      @connection.grant_transaction_ended_by
     end
 
     # :nodoc:
@@ -495,6 +516,18 @@ module Grant::Transaction
     current_state_for?(adapter).try(&.connection)
   end
 
+  # The database error behind *error* when the server has ended *enclosing*, the
+  # transaction in which a save or destroy failed. The caller gets that error:
+  # its transaction is over, which `false` would not say.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def self.error_that_ended?(enclosing : TransactionState?, error : ::Exception) : Grant::StatementInvalid?
+    return unless enclosing && enclosing.ended_by
+
+    error.is_a?(Grant::StatementInvalid) ? error : error.cause.as?(Grant::StatementInvalid)
+  end
+
   # Runs *block* in a transaction on *adapter* (which must be the writer).
   # Returns the block's value, or `nil` when the block raised `Rollback`.
   #
@@ -724,11 +757,17 @@ module Grant::Transaction
   # ROLLBACK discards that work permanently, so callbacks enqueued after the
   # mark are pruned and get after_rollback (after_all blocks are dropped)
   # rather than waiting to receive after_commit at the outer commit.
+  #
+  # When the server has ended the transaction, this savepoint is gone: nothing is
+  # sent, so the first error stays the caller's, and the callbacks wait for the
+  # end of the transaction, when the connection takes statements again.
   @[TypeOnce]
   private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32)) : Nil
-    execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}")
+    ended = !state.ended_by.nil?
+    execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}") unless ended
     restore_savepoint_records(state, marks[:records])
     prune_after_all(state, marks[:after_all])
+    return if ended
     fire_savepoint_rollback_callbacks(state, marks[:callbacks])
   end
 
@@ -871,16 +910,21 @@ module Grant::Transaction
   end
 
   # A database that has given up the transaction answers COMMIT with a rollback
-  # and no error, so that is asked first.
+  # and no error, or with success (MySQL), so that is asked first.
   @[TypeOnce]
   private def self.send_commit(state : TransactionState) : Nil
+    if error = state.ended_by
+      raise AbortedError.ended_by(error)
+    end
     raise AbortedError.new if state.adapter.transaction_aborted?(state.raw_connection)
     execute_control(state.raw_connection, state.adapter, "COMMIT")
+    state.raw_connection.grant_leave_transaction
   end
 
   # Issues ROLLBACK and settles the state, also when ROLLBACK itself fails.
   @[TypeOnce]
   private def self.abort_real(state : TransactionState, callbacks : Array(Proc(Nil))) : Nil
+    state.raw_connection.grant_leave_transaction
     execute_control(state.raw_connection, state.adapter, "ROLLBACK") unless state.begin_pending?
   ensure
     callbacks.concat(finalize_rollback(state))
@@ -977,6 +1021,7 @@ module Grant::Transaction
   @[TypeOnce]
   private def self.execute_begin(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options) : Nil
     begin_statements(adapter, options).each { |statement| execute_control(conn, adapter, statement) }
+    conn.grant_enter_transaction
   end
 
   # The statements that open a real transaction with *options*, in the order
@@ -1141,7 +1186,9 @@ module Grant::Transaction
     # crystal-db's own `transaction`.
     #
     # On PostgreSQL a block in which a statement failed cannot commit, even when
-    # its error was rescued: it rolls back and raises `AbortedError`.
+    # its error was rescued: it rolls back and raises `AbortedError`. On MySQL
+    # the same goes for a deadlock; its error belongs outside the outermost
+    # block, which then runs again.
     #
     # Called inside an open transaction, a plain block **joins** it (no SAVEPOINT
     # round trip); `Rollback` in a joined block is swallowed without undoing
