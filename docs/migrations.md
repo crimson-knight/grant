@@ -260,6 +260,9 @@ end
 - A trigger or view that failed before the change for a reason of its own is kept as it is.
 - SQLite reads a name in double quotes as text when no such column exists. Grant stops the change when the
   removed column is written that way in a trigger or view. Write text in single quotes.
+- Grant switches `PRAGMA foreign_keys` off for the rebuild and then puts it back to what it was, on or off,
+  also when the change fails. A list of statements that Grant only returns, for example from
+  `remove_column_statements`, always ends with `PRAGMA foreign_keys = ON`.
 
 ### Cost
 

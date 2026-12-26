@@ -43,9 +43,11 @@ module Grant::Schema
       end
     end
 
-    # Runs in a transaction of its own.
+    # Runs in a transaction of its own. Afterward `PRAGMA foreign_keys` has the
+    # value it had before, also when the rebuild fails.
     # collar: none, a list of statements has no bounds; sqlite_rebuild_triggers_spec.cr runs it with and without rows to fill
     def own_transaction : Nil
+      enforced = pragma("foreign_keys")
       keeping_legacy_alter_table do
         try_without_rows unless @leading.empty?
         @leading.each { |sql| execute sql }
@@ -53,11 +55,11 @@ module Grant::Schema
         execute "BEGIN"
         rebuild
         execute "COMMIT"
-        execute "PRAGMA foreign_keys = ON"
+        execute "PRAGMA foreign_keys = #{enforced}"
         @trailing.each { |sql| execute sql }
       rescue error
         best_effort "ROLLBACK"
-        best_effort "PRAGMA foreign_keys = ON"
+        best_effort "PRAGMA foreign_keys = #{enforced}"
         raise error
       end
     end

@@ -154,7 +154,9 @@ module Grant::Schema
     end
 
     # The statements that rebuild the table, to run on one connection.
-    # The first and last are `PRAGMA foreign_keys` and must always run.
+    # The first and last are `PRAGMA foreign_keys` and must always run. The last
+    # is always `ON`, as a list cannot know the value before it; when
+    # `AdapterStatements` runs the list, it puts back the value it found.
     # collar: none, it writes SQL text, without bounds; sqlite_rebuild_triggers_spec.cr runs it on both engines
     def statements : Array(::String)
       dialect = Dialect::Sqlite

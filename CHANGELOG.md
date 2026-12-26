@@ -5,11 +5,14 @@
 - #500, #507: **A SQLite table lost its triggers when a migration rebuilt it**, without an error. `change_column`,
   `change_column_default`, `remove_column`, `add_foreign_key` and every other call that rebuilds the table now
   keep its triggers, with the same text and in the same order. The same calls failed on a table that a view reads
-  (`error in view v: no such table`); they work now, and the view stays.
+  (`error in view v: no such table`); they work now, and the view stays. A rebuild outside a migration also puts
+  `PRAGMA foreign_keys` back to what it was; until now it was always on afterward.
   - **What can change for your app:** a trigger or view that cannot work on the new table, for example because it
     names the removed column, stops the change with `Grant::Schema::InvalidDefinition`. The error names it, and
     nothing is changed. See
     [Triggers and views](docs/migrations.md#triggers-and-views-when-grant-rebuilds-a-sqlite-table).
+  - **What can change for your app:** a connection with foreign keys off keeps them off after such a change. Run
+    `PRAGMA foreign_keys = ON` yourself if your code relied on the change to switch them on.
   - **What to check in your app:** a trigger that an earlier migration removed this way does not come back by
     itself. Compare `SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'` with the triggers you
     created, and create the missing ones again.

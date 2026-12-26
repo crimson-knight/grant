@@ -504,9 +504,8 @@ if CURRENT_ADAPTER == "sqlite"
             database.run "PRAGMA foreign_keys = #{keys}"
             before = database.picture
             # The copy of the second row fails.
-            expect_raises(Exception) { database.statements.add_check_constraint("p", "id < 2") }
+            expect_raises(Grant::StatementInvalid, "CHECK constraint failed: first_only") { database.statements.add_check_constraint("p", "id < 2", name: "first_only") }
             database.picture.should eq before
-            database.run "PRAGMA foreign_keys = #{keys}"
             database.statements.add_check_constraint("p", "id < 5")
             database.run "INSERT INTO p(id, v) VALUES (3, 'x')"
             database.log.sort.should eq %w[2 x]
@@ -543,8 +542,28 @@ if CURRENT_ADAPTER == "sqlite"
           database.run "PRAGMA legacy_alter_table = #{value}"
           database.statements.change_column("p", "v", :string)
           database.number("PRAGMA legacy_alter_table").should eq value
-          expect_raises(Exception) { database.statements.add_check_constraint("p", "id < 2") }
+          expect_raises(Grant::StatementInvalid, "CHECK constraint failed: first_only") { database.statements.add_check_constraint("p", "id < 2", name: "first_only") }
           database.number("PRAGMA legacy_alter_table").should eq value
+        end
+      end
+    end
+
+    describe "PRAGMA foreign_keys outside a migration" do
+      {"ON" => 1_i64, "OFF" => 0_i64}.each do |keys, value|
+        it "stays #{keys} after a change that works" do
+          SqliteRebuildTriggers.on_table do |database|
+            database.run "PRAGMA foreign_keys = #{keys}"
+            database.statements.change_column("p", "v", :string)
+            database.number("PRAGMA foreign_keys").should eq value
+          end
+        end
+
+        it "stays #{keys} after a change that fails" do
+          SqliteRebuildTriggers.on_table do |database|
+            database.run "PRAGMA foreign_keys = #{keys}"
+            expect_raises(Grant::StatementInvalid, "CHECK constraint failed: first_only") { database.statements.add_check_constraint("p", "id < 2", name: "first_only") }
+            database.number("PRAGMA foreign_keys").should eq value
+          end
         end
       end
     end

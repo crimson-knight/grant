@@ -282,8 +282,8 @@ module Grant::Schema
     end
 
     # Runs *statements* in order on one connection, then drops the cached
-    # catalog. A failed SQLite table rebuild is rolled back and its
-    # `PRAGMA foreign_keys` restored.
+    # catalog. A failed SQLite table rebuild is rolled back. After a rebuild,
+    # failed or not, `PRAGMA foreign_keys` is what it was before.
     # collar: none, a list of statements has no bounds; sqlite_rebuild_triggers_spec.cr covers a rebuild that fails and one that does not
     def execute_batch(statements : Array(::String)) : Nil
       return if statements.empty?
