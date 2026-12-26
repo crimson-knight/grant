@@ -209,7 +209,7 @@ module Grant::SQLite3
         elsif error.is_a?(SQLiteEngine::Busy)
           fail(BUSY_CODE, "database is locked", error.extended_result_code)
         elsif error.is_a?(SQLiteEngine::ReadOnlyDatabase)
-          fail(READ_ONLY_CODE, "attempt to write a readonly database")
+          fail(READ_ONLY_CODE, "attempt to write a readonly database", error.extended_result_code)
         elsif error.is_a?(SQLiteEngine::CorruptDatabase)
           fail(CORRUPT_CODE, "database disk image is malformed")
         elsif error.is_a?(File::AccessDeniedError)

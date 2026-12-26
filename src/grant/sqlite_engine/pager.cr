@@ -541,7 +541,9 @@ module Grant::SQLiteEngine
 
     # Closes the files. In WAL mode the last connection to the database (the
     # one that gets its EXCLUSIVE lock) checkpoints the WAL and removes the
-    # `-wal` and `-shm` files, as sqlite3WalClose does. The locks and the
+    # `-wal` and `-shm` files, as sqlite3WalClose does. A moved database
+    # (`#database_moved?`) gets no checkpoint and keeps both files, as they
+    # may be a new database's by now. The locks and the
     # files go whatever the rollback or that checkpoint raises
     # (sqlite3PagerClose).
     def close : Nil
@@ -562,7 +564,14 @@ module Grant::SQLiteEngine
       return unless file && log
       @wal_log = nil
       log.end_read
-      log.close(file, exclusive: lock_alone(file, log))
+      log.close(file, exclusive: !database_moved?(file) && lock_alone(file, log))
+    end
+
+    # databaseIsUnmoved (pager.c): whether another file, or none, stands at
+    # the database's path since it was opened. A database with no page
+    # counts as unmoved.
+    private def database_moved?(file : DatabaseFile) : Bool
+      (@page_count > 0 || @pages_unknown) && file.moved_from?(@path)
     end
 
     # Takes EXCLUSIVE when no other connection has the database or its log
@@ -773,6 +782,9 @@ module Grant::SQLiteEngine
         raise Error.new("cannot change out of wal mode from within a transaction")
       end
       file = writer_file
+      # Ahead of the close, which removes the log by its path. C asks only at
+      # the header write after it (sqlite3PagerCloseWal).
+      raise DatabaseMoved.new if database_moved?(file)
       was_reading = log.reading?
       log.end_read
       unless lock_alone(file, log)
@@ -1743,9 +1755,17 @@ module Grant::SQLiteEngine
 
     # pager_open_journal, at the transaction's first changed page.
     private def start_journal : Nil
-      journal = writer_file_system.create_journal(RollbackJournal.path_for(@path))
+      journal = create_journal_file
       page_size = @page_size > 0 ? @page_size : @new_page_size
       @journal_writer.start(journal, page_size, @original_page_count, @synchronous, sync_mode)
+    end
+
+    # A new, empty rollback journal. Raises `DatabaseMoved` for a moved
+    # database (`#database_moved?`, by the pages it had when the transaction
+    # began), whose journal would lie beside another file.
+    private def create_journal_file : DatabaseFile
+      raise DatabaseMoved.new if @original_page_count > 0 && writer_file.moved_from?(@path)
+      writer_file_system.create_journal(RollbackJournal.path_for(@path))
     end
 
     # pager_end_transaction: closes and deletes the journal, which commits

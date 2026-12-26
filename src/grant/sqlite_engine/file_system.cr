@@ -56,6 +56,14 @@ module Grant::SQLiteEngine
 
     # True when another process holds the RESERVED lock (pagerHasHotJournal).
     abstract def reserved_elsewhere? : Bool
+
+    # SQLITE_FCNTL_HAS_MOVED: whether *path*, the one this file was opened
+    # by, names another file now, or none. False where a file system cannot
+    # tell: in memory, one an app provides, and Windows, whose C code
+    # (os_win.c) does not answer the question either.
+    def moved_from?(path : String) : Bool
+      false
+    end
   end
 
   # Opens, tests and deletes the files of one database: the database and
@@ -412,6 +420,12 @@ module Grant::SQLiteEngine
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
       PositionedIO.read_at(@descriptor, offset, buffer, @path)
+    end
+
+    # fileHasMoved (os_unix.c), by device and inode where C compares the
+    # inode alone.
+    def moved_from?(path : String) : Bool
+      !PosixDescriptor.open_on?(@descriptor, path)
     end
 
     def write_at(offset : Int64, bytes_to_write : Bytes) : Nil
