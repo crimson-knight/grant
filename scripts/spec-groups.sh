@@ -50,6 +50,9 @@
 #   SPEC_GROUP_LEFTOVER_LINES  temp-folder entries to list when a group leaves some (default: 20)
 #   SPEC_GROUP_LINK_FLAGS   passed as --link-flags (default on Linux: -Wl,--no-export-dynamic,
 #                           so GNU ld does not overflow the symbol version table; see below)
+#   SPEC_GROUP_PROGRAM      CI only: check (type-check), save (build and run)
+#                           or reuse (verify and run from the same runner).
+#   SPEC_GROUP_PROGRAM_DIR  fresh directory shared by a save/reuse pair
 #
 # Every group runs with TMPDIR set to a fresh, empty folder, so Dir.tempdir in a
 # spec points there. A group that leaves anything in it fails with the names of
@@ -123,6 +126,23 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ ${#adapters[@]} -eq 0 ] && adapters=("${CURRENT_ADAPTER:-sqlite}")
+
+program_mode="${SPEC_GROUP_PROGRAM:-}"
+program_dir="${SPEC_GROUP_PROGRAM_DIR:-}"
+command_line=("$crystal_bin" spec)
+if [ -n "$program_mode" ]; then
+  case "$program_mode" in
+    check) ;;
+    save|reuse)
+      if [ -z "$program_dir" ] || [ "${#adapters[@]}" -ne 1 ]; then
+        echo "save and reuse need a program directory and one adapter" >&2
+        exit 2
+      fi
+      ;;
+    *) echo "invalid spec program mode" >&2; exit 2 ;;
+  esac
+  command_line=(ruby scripts/ci_spec_program.rb)
+fi
 
 # Groups are "dir" or "dir#n": the n-th chunk of at most max_files spec files
 # in a directory (its direct *_spec.cr files only).
@@ -252,7 +272,7 @@ run_group() {
 
   # shellcheck disable=SC2086 # spec paths contain no spaces
   CURRENT_ADAPTER="$adapter" CRYSTAL_CACHE_DIR="$cache" TMPDIR="$group_temp" \
-    "$crystal_bin" spec ${spec_flags[@]+"${spec_flags[@]}"} $files > "$log" 2>&1 &
+    "${command_line[@]}" ${spec_flags[@]+"${spec_flags[@]}"} $files > "$log" 2>&1 &
   runner=$!
   while kill -0 "$runner" 2>/dev/null; do
     rss_kb=$(tree_rss_kb "$runner")
@@ -274,6 +294,11 @@ run_group() {
   rm -rf "$group_temp"
 
   summary=$(grep -E '^[0-9]+ examples,' "$log" | tail -1)
+  if [ "$program_mode" = check ] && [ "$status" -eq 0 ]; then
+    summary="type-checked"
+  elif [ -n "$program_mode" ] && [ -z "$summary" ] && [ "$status" -eq 0 ]; then
+    status=1
+  fi
   [ -z "$summary" ] && summary="no summary (see $log)"
   peak_gb=$(awk "BEGIN { printf \"%.1f\", $peak_kb / 1048576 }")
   elapsed=$(( SECONDS - started ))
@@ -294,11 +319,28 @@ for adapter in "${adapters[@]}"; do
     files="${entry#*|}"
     read -ra file_list <<< "$files"
 
-    run_group "$adapter" "$label" "$files"
+    # A replay follows the same splits that the memory limit required
+    # during compilation. Each child still runs in its own temp directory.
+    split_file="$program_dir/split-${label//\//_}"
+    if [ "$program_mode" = reuse ] && [ -f "$split_file" ]; then
+      over_limit=true
+      peak_gb=0
+      elapsed=0
+      [ "${#file_list[@]}" -gt 1 ] || { echo "invalid recorded split: $label" >&2; exit 2; }
+    else
+      run_group "$adapter" "$label" "$files"
+    fi
 
     if $over_limit && [ ${#file_list[@]} -gt 1 ]; then
       half=$(( ${#file_list[@]} / 2 ))
-      printf '%-7s %-40s %-52s %5sGB %4ss\n' "$adapter" "$label" "over the limit: splitting in two" "$peak_gb" "$elapsed"
+      reason="over the limit: splitting in two"
+      if [ "$program_mode" = save ]; then
+        mkdir -p "$program_dir" && : >"$split_file" || exit 2
+      elif [ "$program_mode" = reuse ]; then
+        [ -f "$split_file" ] || { echo "reused program exceeded memory limit" >&2; exit 1; }
+        reason="using recorded split"
+      fi
+      printf '%-7s %-40s %-52s %5sGB %4ss\n' "$adapter" "$label" "$reason" "$peak_gb" "$elapsed"
       queue=("$label.a|${file_list[*]:0:half}" "$label.b|${file_list[*]:half}" "${queue[@]+"${queue[@]}"}")
       continue
     fi
