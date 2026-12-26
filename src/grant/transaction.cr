@@ -913,10 +913,10 @@ module Grant::Transaction
   # and no error, or with success (MySQL), so that is asked first.
   @[TypeOnce]
   private def self.send_commit(state : TransactionState) : Nil
-    if error = state.ended_by
-      raise AbortedError.ended_by(error)
+    if state.adapter.transaction_aborted?(state.raw_connection)
+      error = state.ended_by
+      raise error ? AbortedError.ended_by(error) : AbortedError.new
     end
-    raise AbortedError.new if state.adapter.transaction_aborted?(state.raw_connection)
     execute_control(state.raw_connection, state.adapter, "COMMIT")
     state.raw_connection.grant_leave_transaction
   end
