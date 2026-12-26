@@ -35,6 +35,7 @@ private module SelectAcrossRollback
     "empty tree"               => {"DELETE FROM t; COMMIT; BEGIN; INSERT INTO t(a) VALUES(10)", DESCENDING, "ROLLBACK"},
     "missing predecessor"      => {"INSERT INTO t(a) VALUES(5)", "SELECT a FROM t WHERE a<=5 ORDER BY a DESC", "ROLLBACK"},
     "equal keys"               => {"INSERT INTO t(a,b) VALUES(60,601); COMMIT; BEGIN; UPDATE t SET a=9 WHERE a=10", "SELECT b FROM t ORDER BY a DESC, rowid DESC", "ROLLBACK"},
+    "ties in one column"       => {"INSERT INTO t(a,b) VALUES(60,601); COMMIT; BEGIN; UPDATE t SET a=a+1", "SELECT b FROM t ORDER BY a DESC", "ROLLBACK"},
     "range"                    => {UPDATE, "SELECT a FROM t WHERE a>=30 AND a<60 ORDER BY a DESC", "ROLLBACK"},
     "no index"                 => {UPDATE, "SELECT a FROM t NOT INDEXED ORDER BY a DESC", "ROLLBACK"},
     "filtered scan"            => {UPDATE, "SELECT a FROM t WHERE b>0 ORDER BY a DESC", "ROLLBACK"},
