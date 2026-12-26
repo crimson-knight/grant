@@ -1,3 +1,5 @@
+{% skip_file if flag?(:win32) %}
+
 require "spec"
 require "file_utils"
 require "../../../src/grant/sqlite_engine"
@@ -9,61 +11,60 @@ require "../../support/sqlite_engine/counting_file_system"
 require "../../support/sqlite_engine/file_check"
 require "../../support/sqlite_engine/folder_syncs"
 require "../../support/sqlite_engine/open_files"
+require "../../support/sqlite_engine/watched_file_system"
 
-{% unless flag?(:win32) %}
-  private module WalFolderSync
-    alias Engine = Grant::SQLiteEngine
-    alias C = Grant::SQLite3::Engine
+private module WalFolderSync
+  alias Engine = Grant::SQLiteEngine
+  alias C = Grant::SQLite3::Engine
 
-    # Yields a new folder, by its real path, and removes it.
-    def self.with_folder(& : String ->) : Nil
-      made = File.tempname("grant_wal_folder_sync")
-      Dir.mkdir(made)
-      folder = File.realpath(made)
-      yield folder
-    ensure
-      if made
-        File.chmod(made, 0o755)
-        FileUtils.rm_rf(made)
-      end
-    end
-
-    # A connection of Grant's engine to *path*, which runs *statements*.
-    def self.connect(path : String, *statements : String) : C::Database
-      _, connection = C::GrantEngine.new.open(path)
-      statements.each { |sql| run(connection, sql) }
-      connection
-    end
-
-    # Runs one statement to its end; raises with the message of an error.
-    def self.run(connection : C::Database, sql : String) : Array(String)
-      code, statement = connection.prepare(sql)
-      list_of_values = [] of String
-      if code == C::OK_CODE
-        while (code = statement.step) == C::ROW_CODE
-          list_of_values << statement.column_text(0)
-        end
-      end
-      message = connection.error_message
-      statement.finalize_statement
-      raise "#{sql}: #{message}" unless code == C::DONE_CODE || code == C::OK_CODE
-      list_of_values
-    end
-
-    # A database in *folder* in WAL mode with one table, closed again, so it
-    # has no `-wal` file.
-    def self.make_database(folder : String) : String
-      path = File.join(folder, "app.db")
-      connect(path, "PRAGMA journal_mode=wal", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)").close
-      path
-    end
-
-    # Runs `PRAGMA wal_checkpoint` in *mode*.
-    def self.checkpoint(connection : C::Database, mode : String = "passive") : Nil
-      run(connection, "PRAGMA wal_checkpoint(#{mode})")
+  # Yields a new folder, by its real path, and removes it.
+  def self.with_folder(& : String ->) : Nil
+    made = File.tempname("grant_wal_folder_sync")
+    Dir.mkdir(made)
+    folder = File.realpath(made)
+    yield folder
+  ensure
+    if made
+      File.chmod(made, 0o755)
+      FileUtils.rm_rf(made)
     end
   end
-{% end %}
+
+  # A connection of Grant's engine to *path*, which runs *statements*.
+  def self.connect(path : String, *statements : String) : C::Database
+    _, connection = C::GrantEngine.new.open(path)
+    statements.each { |sql| run(connection, sql) }
+    connection
+  end
+
+  # Runs one statement to its end; raises with the message of an error.
+  def self.run(connection : C::Database, sql : String) : Array(String)
+    code, statement = connection.prepare(sql)
+    list_of_values = [] of String
+    if code == C::OK_CODE
+      while (code = statement.step) == C::ROW_CODE
+        list_of_values << statement.column_text(0)
+      end
+    end
+    message = connection.error_message
+    statement.finalize_statement
+    raise "#{sql}: #{message}" unless code == C::DONE_CODE || code == C::OK_CODE
+    list_of_values
+  end
+
+  # A database in *folder* in WAL mode with one table, closed again, so it
+  # has no `-wal` file.
+  def self.make_database(folder : String) : String
+    path = File.join(folder, "app.db")
+    connect(path, "PRAGMA journal_mode=wal", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)").close
+    path
+  end
+
+  # Runs `PRAGMA wal_checkpoint` in *mode*.
+  def self.checkpoint(connection : C::Database, mode : String = "passive") : Nil
+    run(connection, "PRAGMA wal_checkpoint(#{mode})")
+  end
+end
 
 describe "Grant::SQLiteEngine, the folder of a write-ahead log" do
   describe "#open_write_ahead_log" do
@@ -96,6 +97,17 @@ describe "Grant::SQLiteEngine, the folder of a write-ahead log" do
         log.sync
         file_system.list_of_sync_lines.should eq(["open wal normal"])
         recorder.list_of_calls.should be_empty
+      end
+    end
+
+    it "keeps the folder's sync behind the file system that watches the calls" do
+      WalFolderSync.with_folder do |folder|
+        SQLiteEngineFolderSyncs.record do |recorder|
+          log = WatchedFileSystem.new.open_write_ahead_log(File.join(folder, "app.db-wal"))
+          2.times { log.sync }
+          log.close
+          recorder.list_of_calls.should eq(["open #{folder}", "sync #{folder}"])
+        end
       end
     end
 

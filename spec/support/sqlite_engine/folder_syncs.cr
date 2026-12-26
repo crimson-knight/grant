@@ -20,8 +20,8 @@ require "../../../src/grant/sqlite_engine"
       end
 
       # How often the folder *folder* was synced.
-      def count_of_syncs(folder : String) : Int32
-        @list_of_calls.count("sync #{folder}")
+      def count_of_syncs(folder : String) : UInt32
+        @list_of_calls.count("sync #{folder}").to_u32
       end
     end
 
