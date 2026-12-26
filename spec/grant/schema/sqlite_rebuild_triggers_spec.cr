@@ -104,7 +104,11 @@ module SqliteRebuildTriggers
   class RebuildsTable < Grant::Schema::Migration
     migration_version 20261226000001
 
-    def initialize(&@change : Grant::Schema::Migration ->)
+    def self.doing(&change : Grant::Schema::Migration -> Nil) : self
+      new(change)
+    end
+
+    def initialize(@change : Grant::Schema::Migration -> Nil = ->(_migration : Grant::Schema::Migration) { nil })
     end
 
     def up
@@ -120,7 +124,11 @@ module SqliteRebuildTriggers
     migration_version 20261226000001
     disable_ddl_transaction!
 
-    def initialize(&@change : Grant::Schema::Migration ->)
+    def self.doing(&change : Grant::Schema::Migration -> Nil) : self
+      new(change)
+    end
+
+    def initialize(@change : Grant::Schema::Migration -> Nil = ->(_migration : Grant::Schema::Migration) { nil })
     end
 
     def up
@@ -413,10 +421,10 @@ if CURRENT_ADAPTER == "sqlite"
       it "raises inside a migration and in one without a transaction" do
         SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.gone); END") do |database|
           change = ->(migration : Grant::Schema::Migration) { migration.remove_column "p", "gone"; nil }
-          database.context_for(SqliteRebuildTriggers::RebuildsTable.new { }).migrate
-          database.context_for(SqliteRebuildTriggers::RebuildsTable.new { }).rollback
+          database.context_for(SqliteRebuildTriggers::RebuildsTable.new).migrate
+          database.context_for(SqliteRebuildTriggers::RebuildsTable.new).rollback
           before = database.picture
-          [SqliteRebuildTriggers::RebuildsTable.new(&change), SqliteRebuildTriggers::RebuildsTableWithoutTransaction.new(&change)].each do |migration|
+          [SqliteRebuildTriggers::RebuildsTable.doing(&change).as(Grant::Schema::Migration), SqliteRebuildTriggers::RebuildsTableWithoutTransaction.doing(&change).as(Grant::Schema::Migration)].each do |migration|
             expect_raises(Exception, /trigger 'tr' would no longer work/) { database.migrate(migration) }
             database.picture.should eq before
             database.number("PRAGMA foreign_keys").should eq 1
@@ -426,7 +434,7 @@ if CURRENT_ADAPTER == "sqlite"
 
       it "leaves the table as it was in a migration that goes on after the error" do
         SqliteRebuildTriggers.on_table("CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.gone); END") do |database|
-          database.migrate(SqliteRebuildTriggers::RebuildsTable.new do |migration|
+          database.migrate(SqliteRebuildTriggers::RebuildsTable.doing do |migration|
             migration.execute "INSERT INTO q(id, w) VALUES (7, 'kept')"
             expect_raises(Grant::Schema::InvalidDefinition, /trigger 'tr'/) { migration.remove_column "p", "gone" }
           end)
@@ -490,12 +498,12 @@ if CURRENT_ADAPTER == "sqlite"
         trigger = "CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.v); END"
         SqliteRebuildTriggers.on_table(trigger) do |database|
           expect_raises(Exception, /later/) do
-            database.migrate(SqliteRebuildTriggers::RebuildsTable.new { |migration| migration.remove_column "p", "gone"; raise "later" })
+            database.migrate(SqliteRebuildTriggers::RebuildsTable.doing { |migration| migration.remove_column "p", "gone"; raise "later" })
           end
           database.triggers.should eq [trigger]
           database.texts("SELECT gone FROM p ORDER BY id").should eq %w[g1 g2]
 
-          context = database.context_for(SqliteRebuildTriggers::RebuildsTable.new { |migration| migration.remove_column "p", "gone" })
+          context = database.context_for(SqliteRebuildTriggers::RebuildsTable.doing { |migration| migration.remove_column "p", "gone" })
           context.migrate
           database.triggers.should eq [trigger]
           context.rollback
