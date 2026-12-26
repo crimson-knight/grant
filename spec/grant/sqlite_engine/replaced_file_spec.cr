@@ -212,7 +212,7 @@ describe Grant::SQLiteEngine::Pager do
               File.rename(path, "#{path}.away")
               holder.run("INSERT INTO t VALUES ('kept')").should be_empty
               holder.run("SELECT a FROM t ORDER BY a").should eq(["kept", "old"])
-              holder.run("PRAGMA wal_checkpoint(#{mode})").should eq([mode == "TRUNCATE" ? "0|0|0" : "0|1|1"])
+              holder.run("PRAGMA wal_checkpoint(#{mode})").should eq([mode == "TRUNCATE" ? "0|0|0" : "0|2|2"])
               holder.close
               ReplacedFile.log_files(path).compact.size.should eq(2)
               ReplacedFile.expect_rows("#{path}.away", ["kept", "old"])
