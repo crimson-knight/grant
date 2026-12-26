@@ -113,33 +113,37 @@ private module HotJournalLock
     db.exec("PRAGMA busy_timeout=0").should eq(0)
   end
 
-  def self.check_pair(first : String, second : String) : Nil
-    with_file do |path, journal|
-      File.write("#{path}-journal", journal)
-      child = start("pause", first, path)
-      begin
-        child.output.gets.should eq("shared")
-        connect(second, path) do |db|
+  def self.check_pair(first : String, second : String, path : String, journal : Bytes) : Nil
+    File.write("#{path}-journal", journal)
+    child = start("pause", first, path)
+    begin
+      child.output.gets.should eq("shared")
+      connect(second, path) do |db|
+        refuses_access(db)
+        bytes("#{path}-journal").should eq(journal)
+        resume(child)
+        if first == "grant"
+          child.output.gets.should eq("one page")
           refuses_access(db)
-          bytes("#{path}-journal").should eq(journal)
-          resume(child)
-          if first == "grant"
-            child.output.gets.should eq("one page")
-            refuses_access(db)
-            resume(child)
+          probe = Grant::SQLiteEngine::FileSystem.native.open(path)
+          begin
+            probe.reserved_elsewhere?.should be_false
+            probe.lock(:shared).should be_false
+          ensure
+            probe.close
           end
-          child.output.gets.should eq(first == "grant" ? "restored 7" : "read 7")
-          File.exists?("#{path}-journal").should be_false
-          answer(db, READ).should eq("7")
-          answer(db, WRITE).should eq("done")
+          resume(child)
         end
-      ensure
-        child.input.close
-        status = child.wait
+        child.output.gets.should eq(first == "grant" ? "restored 7" : "read 7")
+        File.exists?("#{path}-journal").should be_false
+        answer(db, READ).should eq("7")
+        answer(db, WRITE).should eq("done")
       end
-      status.success?.should be_true
-      SQLiteFileCheck.expect_sound(path, {7, 8})
+    ensure
+      child.input.close
+      status = child.wait
     end
+    status.success?.should be_true
   end
 end
 
@@ -158,7 +162,11 @@ describe "Opening a rollback database after a crash (#581)" do
   HotJournalLock::LIST_OF_ENGINES.each do |first|
     HotJournalLock::LIST_OF_ENGINES.each do |second|
       it "refuses reads and writes by #{second} while #{first} upgrades, then restores once" do
-        HotJournalLock.check_pair(first, second)
+        HotJournalLock.with_file do |path, journal|
+          HotJournalLock.check_pair(first, second, path, journal)
+          File.exists?("#{path}-journal").should be_false
+          SQLiteFileCheck.expect_sound(path, {7, 8})
+        end
       end
     end
 
@@ -242,11 +250,84 @@ describe "Opening a rollback database after a crash (#581)" do
     end
   end
 
-  describe "#lock" do
+  describe ".open_read_write" do
     it "reads normally with a missing journal" do
       HotJournalLock.with_file do |path, _|
         HotJournalLock.connect("grant", path) do |db|
           HotJournalLock.answer(db, HotJournalLock::READ).should eq("99")
+        end
+        SQLiteFileCheck.expect_sound(path, {99})
+      end
+    end
+
+    context "at the boundary with no competing reader" do
+      it "finishes recovery at open and gives the file back" do
+        HotJournalLock.with_file do |path, journal|
+          File.write("#{path}-journal", journal)
+          pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::FileSystem.native, path)
+          begin
+            pager.lock_level.should eq(HotJournalLock::Level::None)
+            pager.page_count.should eq(3_u32)
+            File.exists?("#{path}-journal").should be_false
+          ensure
+            pager.close
+          end
+          SQLiteFileCheck.expect_sound(path, {7})
+        end
+      end
+    end
+
+    context "just past the boundary with one competing reader" do
+      it "opens unread, drops SHARED after each refusal and retries on this pager" do
+        HotJournalLock.with_file do |path, journal|
+          File.write("#{path}-journal", journal)
+          files = Grant::SQLiteEngine::FileSystem.native
+          reader = files.open(path)
+          begin
+            reader.lock(:shared).should be_true
+            pager = Grant::SQLiteEngine::Pager.open_read_write(files, path)
+            begin
+              pager.lock_level.should eq(HotJournalLock::Level::None)
+              pager.header.should be_nil
+              expect_raises(Grant::SQLiteEngine::Busy) { pager.acquire_read_lock }
+              pager.lock_level.should eq(HotJournalLock::Level::None)
+              HotJournalLock.bytes("#{path}-journal").should eq(journal)
+              reader.unlock(:none)
+              pager.acquire_read_lock
+              pager.lock_level.should eq(HotJournalLock::Level::Shared)
+              pager.page_count.should eq(3_u32)
+              File.exists?("#{path}-journal").should be_false
+              pager.release_read_lock
+              pager.lock_level.should eq(HotJournalLock::Level::None)
+            ensure
+              pager.close
+            end
+          ensure
+            reader.close
+          end
+          SQLiteFileCheck.expect_sound(path, {7})
+        end
+      end
+    end
+  end
+
+  describe "#lock" do
+    it "distinguishes a writer from a reader in this process" do
+      HotJournalLock.with_file do |path, _|
+        files = Grant::SQLiteEngine::FileSystem.native
+        reader = files.open(path)
+        writer = files.open(path)
+        begin
+          reader.lock(:shared).should be_true
+          writer.lock(:shared).should be_true
+          reader.reserved_elsewhere?.should be_false
+          writer.lock(:reserved).should be_true
+          reader.reserved_elsewhere?.should be_true
+          writer.unlock(:shared)
+          reader.reserved_elsewhere?.should be_false
+        ensure
+          writer.close
+          reader.close
         end
         SQLiteFileCheck.expect_sound(path, {99})
       end
