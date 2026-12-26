@@ -53,7 +53,9 @@ module ReplaceDifferential
     # The engine refused a row whose missing parent C overlooks after ON
     # DELETE SET NULL work (#399), or because it counts the row an UPDATE
     # changes as a child that found its parent again, which hides one that lost
-    # its own (#382); C's own foreign_key_check reports it.
+    # its own (#382). C's foreign_key_check reports a row that had its parent
+    # before this statement, or before the transaction this one commits: one from
+    # earlier says nothing about the refusal.
     CKeptAnOrphan
     # The other side of that count: C refused a statement or a COMMIT for a
     # foreign key though no row is left without its parent (#471, #382).
@@ -132,8 +134,12 @@ module ReplaceDifferential
       errors = 0_u32
       unsound = 0_u32
       list_of_named = [] of Named
+      orphans_committed = [] of String
       list_of_statements.each_with_index do |sql, position|
         in_transaction = !pair.autocommit?
+        orphans_before = orphans_of_c(pair)
+        orphans_committed = orphans_before unless in_transaction
+        orphans_before = orphans_committed if sql.starts_with?(/COMMIT|RELEASE/)
         rows_before = list_of_live_rows(pair)
         rows_of_engine_before = list_of_live_rows(pair, of_engine: true)
         tables_before = replaces_before_a_later_key?(pair, sql) ? tables_of_engine(pair) : nil
@@ -158,7 +164,7 @@ module ReplaceDifferential
         found ||= live_difference(pair)
         named = nil.as(Named?)
         if found
-          named = named_difference(pair, sql, expected.outcome.error, actual.outcome.error, in_transaction, rows_before)
+          named = named_difference(pair, sql, expected.outcome.error, actual.outcome.error, in_transaction, rows_before, orphans_before)
           named ||= Named::CKeptPartOfARefusedStatement if engine_before && c_kept_part_of_a_refused_statement?(pair, expected, actual, engine_before)
           named ||= Named::CLostTheRowOfASkippedInsert if tables_before && c_skipped_it_too?(pair, sql, expected, actual) && tables_before == tables_of_engine(pair)
           named ||= name_in_the_first_row(list_of_statements[0...position], sql, list_of_c_statements)
@@ -276,16 +282,16 @@ module ReplaceDifferential
   # The name of the difference *sql* made, or nil when it has none. Each
   # name asks for the errors of its shape and for what C finds in the files.
   def self.named_difference(pair : SQLiteWriteOracle::Pair, sql : String, c_error : String?, engine_error : String?,
-                            in_transaction : Bool, rows_before : Array(String)) : Named?
+                            in_transaction : Bool, rows_before : Array(String), orphans_before : Array(String)) : Named?
     unique = "UNIQUE constraint failed: "
     if c_error == engine_error && sql.starts_with?("INSERT") && c_lost_the_row_of_a_skipped_insert?(pair, sql, rows_before)
       Named::CLostTheRowOfASkippedInsert if engine_commits_a_sound_file?(pair)
     elsif c_error.nil? && engine_error == "FOREIGN KEY constraint failed"
-      Named::CKeptAnOrphan if !pair.c_connection.query("PRAGMA foreign_key_check").list_of_rows.empty? && engine_commits_a_sound_file?(pair)
+      Named::CKeptAnOrphan if !(orphans_of_c(pair) - orphans_before).empty? && engine_commits_a_sound_file?(pair)
     elsif in_transaction && c_error && c_error == engine_error && !c_error.includes?("constraint")
       Named::CLostAReplacedRow if c_lost_a_row?(pair, rows_before) && engine_commits_a_sound_file?(pair)
     elsif c_error == "database disk image is malformed"
-      Named::CDamagedAnIndex if c_is_sound?(pair) && engine_commits_a_sound_file?(pair)
+      Named::CDamagedAnIndex if engine_error.nil? && c_is_sound?(pair) && engine_commits_a_sound_file?(pair)
     elsif c_error == "FOREIGN KEY constraint failed" && engine_error.try(&.starts_with?(unique))
       return unless live_difference(pair).nil? && (named = name_before_foreign_keys(pair, sql, engine_error))
       named if engine_commits_a_sound_file?(pair)
@@ -304,6 +310,26 @@ module ReplaceDifferential
       return if foreign_key_violations(pair.engine_path).empty? || !foreign_key_violations(pair.c_path).empty?
       Named::EngineCommittedADeferredViolation
     end
+  end
+
+  # The rows without their parent as C's connection sees them, each by its table,
+  # its own key and the parent key it lacks. An UPDATE that changes the own key of
+  # a row without a parent gives it another line.
+  private def self.orphans_of_c(pair : SQLiteWriteOracle::Pair) : Array(String)
+    connection = pair.c_connection
+    connection.query("PRAGMA foreign_key_check").list_of_rows.flat_map do |(table, rowid, parent, key)|
+      columns = connection.query(%(SELECT "from", "to" FROM pragma_foreign_key_list('#{table}') WHERE id = #{key} ORDER BY seq)).list_of_rows
+      lacked = columns.join(", ") { |row| %(x."#{row[0]}") }
+      if rowid
+        values = connection.query(%(SELECT rowid, #{lacked} FROM "#{table}" AS x NOT INDEXED WHERE rowid = #{rowid})).list_of_rows
+      else
+        # foreign_key_check names no row of a WITHOUT ROWID table: look for all.
+        own_key = connection.query(%(SELECT group_concat('x."' || name || '"') FROM pragma_table_info('#{table}') WHERE pk > 0)).list_of_rows.first.first
+        same = columns.join(" AND ") { |row| %(p."#{row[1]}" = x."#{row[0]}") }
+        values = connection.query(%(SELECT #{own_key}, #{lacked} FROM "#{table}" AS x NOT INDEXED WHERE (#{lacked}) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "#{parent}" AS p NOT INDEXED WHERE #{same}))).list_of_rows
+      end
+      values.map { |row| "#{table}|#{parent}|#{key}|#{SQLiteQueryOracle.row_token(row)}" }
+    end.uniq!
   end
 
   # Whether *sql*, which C refused for a foreign key, leaves C with the engine's

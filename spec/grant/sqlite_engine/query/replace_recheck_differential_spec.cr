@@ -288,7 +288,7 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
             refused = pair.c_step("UPDATE t SET b = 2 WHERE id = 1").outcome.error
             refused.should eq("UNIQUE constraint failed: t.b")
             pair.engine_step("UPDATE OR REPLACE t SET b = 2 WHERE id = 1").outcome.error.should be_nil
-            ReplaceDifferential.named_difference(pair, sql, refused, nil, false, [] of String).should eq(named)
+            ReplaceDifferential.named_difference(pair, sql, refused, nil, false, [] of String, [] of String).should eq(named)
           end
         end
       end

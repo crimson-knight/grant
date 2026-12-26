@@ -1,0 +1,182 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -20480,6 +20480,7 @@
+   u8 nTempReg;         /* Number of temporary registers in aTempReg[] */
+   u8 isMultiWrite;     /* True if statement may modify/insert multiple rows */
+   u8 mayAbort;         /* True if statement may throw an ABORT exception */
++  u64 ruleForced;      /* #382: indexes with key registers for the recheck alone */
+   u8 hasCompound;      /* Need to invoke convertCompoundSelectToSubquery() */
+   u8 disableLookaside; /* Number of times lookaside has been disabled */
+   u8 prepFlags;        /* SQLITE_PREPARE_* flags */
+@@ -96128,6 +96129,7 @@
+ ** Execute as much of a VDBE program as we can.
+ ** This is the core of sqlite3_step().
+ */
++SQLITE_API int sqlite3_rule_rechecks = 0;
+ SQLITE_PRIVATE int sqlite3VdbeExec(
+   Vdbe *p                    /* The VDBE */
+ ){
+@@ -104456,6 +104458,7 @@
+ ** opcode is intended for testing and debugging use only.
+ */
+ default: {          /* This is really OP_Noop, OP_Explain */
++  if( pOp->opcode==OP_Noop && pOp->p5==0x52 ) sqlite3_rule_rechecks++;
+   assert( pOp->opcode==OP_Noop || pOp->opcode==OP_Explain );
+ 
+   break;
+@@ -139142,6 +139145,10 @@
+       sqlite3VdbeResolveLabel(v, addrUniqueOk);
+       continue;
+     }
++    if( ix<64 && (pParse->ruleForced & (((u64)1)<<ix)) ){
++      sqlite3VdbeResolveLabel(v, addrUniqueOk);   /* the recheck alone */
++      continue;
++    }
+ 
+     /* Find out what action to take in case there is a uniqueness conflict */
+     onError = pIdx->onError;
+@@ -139287,6 +139294,14 @@
+         if( regTrigCnt ){
+           sqlite3MultiWrite(pParse);
+           nReplaceTrig++;
++        }else{
++          Index *pX;
++          for(pX=pTab->pIndex; pX; pX=pX->pNext){
++            if( pX->pPartIdxWhere || pX->aColExpr ){
++              sqlite3MultiWrite(pParse);
++              break;
++            }
++          }
+         }
+         if( pTrigger && isUpdate ){
+           sqlite3VdbeAddOp1(v, OP_CursorLock, iDataCur);
+@@ -139318,17 +139333,18 @@
+           /* Copy the constraint check code from above, except change
+           ** the constraint-ok jump destination to be the address of
+           ** the next retest block */
++          int ruleS = addrConflictCk, ruleR = sqlite3VdbeCurrentAddr(v);
+           while( nConflictCk>0 ){
+             VdbeOp x;    /* Conflict check opcode to copy */
+             /* The sqlite3VdbeAddOp4() call might reallocate the opcode array.
+             ** Hence, make a complete copy of the opcode, rather than using
+             ** a pointer to the opcode. */
+             x = *sqlite3VdbeGetOp(v, addrConflictCk);
+-            if( x.opcode!=OP_IdxRowid ){
++            {
+               int p2;      /* New P2 value for copied conflict check opcode */
+               const char *zP4;
+               if( sqlite3OpcodeProperty[x.opcode]&OPFLG_JUMP ){
+-                p2 = lblRecheckOk;
++                p2 = x.p2>=0 ? x.p2-ruleS+ruleR : lblRecheckOk;
+               }else{
+                 p2 = x.p2;
+               }
+@@ -139373,7 +139389,10 @@
+   testcase( regTrigCnt!=0 && nReplaceTrig==0 );
+   assert( regTrigCnt!=0 || nReplaceTrig==0 );
+   if( nReplaceTrig ){
+-    sqlite3VdbeAddOp2(v, OP_IfNot, regTrigCnt, lblRecheckOk);VdbeCoverage(v);
++    int lblRuleDone = sqlite3VdbeMakeLabel(pParse);
++    sqlite3VdbeAddOp2(v, OP_IfNot, regTrigCnt, lblRuleDone);VdbeCoverage(v);
++    sqlite3VdbeAddOp0(v, OP_Noop);
++    sqlite3VdbeChangeP5(v, 0x52);
+     if( !pPk ){
+       if( isUpdate ){
+         sqlite3VdbeAddOp3(v, OP_Eq, regNewData, addrRecheck, regOldData);
+@@ -139387,6 +139406,48 @@
+       sqlite3VdbeGoto(v, addrRecheck);
+     }
+     sqlite3VdbeResolveLabel(v, lblRecheckOk);
++    if( isUpdate ){
++      if( !pPk ){
++        sqlite3VdbeAddOp3(v, OP_NotExists, iDataCur, lblRuleDone, regOldData);
++      }else{
++        int k0 = sqlite3GetTempRange(pParse, pPk->nKeyCol);
++        for(i=0; i<pPk->nKeyCol; i++){
++          sqlite3VdbeAddOp2(v, OP_SCopy, regOldData+1+sqlite3TableColumnToStorage(pTab, pPk->aiColumn[i]), k0+i);
++        }
++        sqlite3VdbeAddOp4Int(v, OP_NotFound, iDataCur, lblRuleDone, k0, pPk->nKeyCol);
++        sqlite3ReleaseTempRange(pParse, k0, pPk->nKeyCol);
++      }
++    }
++    for(ix=0, pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext, ix++){
++      int next, k1;
++      if( aRegIdx[ix]==0 || pIdx->onError==OE_None ) continue;
++      next = sqlite3VdbeMakeLabel(pParse);
++      if( pIdx->pPartIdxWhere ) sqlite3VdbeAddOp2(v, OP_IsNull, aRegIdx[ix], next);
++      sqlite3VdbeAddOp4Int(v, OP_NoConflict, iIdxCur+ix, next, aRegIdx[ix]+1, pIdx->nKeyCol);
++      if( isUpdate && !pPk ){
++        k1 = sqlite3GetTempReg(pParse);
++        sqlite3VdbeAddOp2(v, OP_IdxRowid, iIdxCur+ix, k1);
++        sqlite3VdbeAddOp3(v, OP_Eq, k1, next, regOldData);
++        sqlite3VdbeChangeP5(v, SQLITE_NOTNULL);
++        sqlite3ReleaseTempReg(pParse, k1);
++      }else if( isUpdate ){
++        int bad = sqlite3VdbeMakeLabel(pParse);
++        k1 = sqlite3GetTempReg(pParse);
++        for(i=0; i<pPk->nKeyCol; i++){
++          int x = pIdx==pPk ? i : sqlite3TableColumnToIndex(pIdx, pPk->aiColumn[i]);
++          char *p4 = (char*)sqlite3LocateCollSeq(pParse, pPk->azColl[i]);
++          sqlite3VdbeAddOp3(v, OP_Column, iIdxCur+ix, x, k1);
++          sqlite3VdbeAddOp4(v, OP_Ne, regOldData+1+sqlite3TableColumnToStorage(pTab, pPk->aiColumn[i]), bad, k1, p4, P4_COLLSEQ);
++          sqlite3VdbeChangeP5(v, SQLITE_NULLEQ);
++        }
++        sqlite3VdbeGoto(v, next);
++        sqlite3VdbeResolveLabel(v, bad);
++        sqlite3ReleaseTempReg(pParse, k1);
++      }
++      sqlite3UniqueConstraint(pParse, OE_Abort, pIdx);
++      sqlite3VdbeResolveLabel(v, next);
++    }
++    sqlite3VdbeResolveLabel(v, lblRuleDone);
+   }
+ 
+   /* Generate the table record */
+@@ -158142,6 +158203,19 @@
+   ** the key for accessing each index.
+   */
+   if( onError==OE_Replace ) bReplace = 1;
++  u64 ruleForced = 0;            /* #382 */
++  int bRule = 0;                 /* a REPLACE here can run the recheck */
++  if( IsOrdinaryTable(pTab)
++   && (((db->flags & SQLITE_RecTriggers)!=0
++         && sqlite3TriggersExist(pParse, pTab, TK_DELETE, 0, 0)!=0)
++       || sqlite3FkRequired(pParse, pTab, 0, 0))
++  ){
++    bRule = onError==OE_Replace
++         || (onError==OE_Default && pTab->keyConf==OE_Replace);
++    for(pIdx=pTab->pIndex; pIdx && onError==OE_Default; pIdx=pIdx->pNext){
++      if( pIdx->onError==OE_Replace ) bRule = 1;
++    }
++  }
+   for(nAllIdx=0, pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext, nAllIdx++){
+     int reg;
+     if( chngKey || hasFK>1 || pIdx==pPk
+@@ -158161,6 +158235,11 @@
+           break;
+         }
+       }
++    }
++    if( reg==0 && bRule && pIdx->onError!=OE_None && nAllIdx<64 ){
++      reg = ++pParse->nMem;
++      pParse->nMem += pIdx->nColumn;
++      ruleForced |= ((u64)1)<<nAllIdx;
+     }
+     if( reg==0 ) aToOpen[nAllIdx+1] = 0;
+     aRegIdx[nAllIdx] = reg;
+@@ -158606,9 +158685,15 @@
+   if( !isView ){
+     /* Do constraint checks. */
+     assert( regOldRowid>0 );
++    pParse->ruleForced = ruleForced;
+     sqlite3GenerateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur,
+         regNewRowid, regOldRowid, chngKey, onError, labelContinue, &bReplace,
+         aXRef, 0);
++    pParse->ruleForced = 0;
++    /* From here on the UPDATE leaves these indexes out again. */
++    for(i=0; i<nAllIdx && i<64; i++){
++      if( ruleForced & (((u64)1)<<i) ) aRegIdx[i] = 0;
++    }
+ 
+     /* If REPLACE conflict handling may have been used, or if the PK of the
+     ** row is changing, then the GenerateConstraintChecks() above may have
