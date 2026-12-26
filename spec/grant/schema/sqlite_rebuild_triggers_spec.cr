@@ -129,7 +129,7 @@ module SqliteRebuildTriggers
   end
 
   class RebuildsTableWithoutTransaction < Grant::Schema::Migration
-    migration_version 20261226000001
+    migration_version 20261226000002
     disable_ddl_transaction!
 
     def self.doing(&change : Grant::Schema::Migration -> Nil) : self
