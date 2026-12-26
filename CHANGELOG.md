@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- #432: **A PostgreSQL numeric of more than 32,767 digit groups was not read, and long numerics converted
+  to NaN.** A group is four digits, and the largest numeric takes 36,864. Up to 65,535 groups are now read.
+  `Grant::PG::Numeric#to_f64` and `#to_f` give the nearest `Float64`: infinity above `Float64::MAX`, zero
+  below the smallest one, and NaN only for NaN. `#to_big_d` and `#to_big_r` no longer raise for a whole
+  number that ends in four or more zeros, such as `10000`.
+  - **What can change for your app:** `Grant::PG::Numeric#ndigits` is a `UInt16` (it was `Int16`), and so is
+    the first argument of `Grant::PG::Numeric.new`. Arithmetic such as `numeric.ndigits - 1 - numeric.weight`
+    raises `OverflowError` when the result is below zero; write `numeric.ndigits.to_i32`. The last bits of a
+    `Float64` can differ from those read before.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first

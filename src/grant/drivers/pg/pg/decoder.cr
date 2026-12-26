@@ -27,6 +27,10 @@ module Grant::PG
         read(io, Int16)
       end
 
+      def read_u16(io) : UInt16
+        read(io, UInt16)
+      end
+
       def read_i32(io)
         read(io, Int32)
       end
@@ -488,11 +492,11 @@ module Grant::PG
       ]
 
       def decode(io, bytesize, oid)
-        ndigits = read_i16(io)
+        ndigits = read_u16(io)
         weight = read_i16(io)
         sign = read_i16(io)
         dscale = read_i16(io)
-        digits = (0...ndigits).map { |i| read_i16(io) }
+        digits = Array(Int16).new(ndigits.to_i32) { read_i16(io) }
         PG::Numeric.new(ndigits, weight, sign, dscale, digits)
       end
 

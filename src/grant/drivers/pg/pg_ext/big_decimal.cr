@@ -9,8 +9,10 @@ module Grant::PG
 
       ten_k = BigInt.new(10_000)
       num = digits.reduce(BigInt.new(0)) { |a, i| a*ten_k + BigInt.new(i) }
-      scale = 4 * (ndigits - 1 - weight)
-      quot = BigDecimal.new(num, scale)
+      exponent = ndigits.to_i32 - 1 - weight
+      # Groups of zeros at the end are not sent, so the point of a whole number
+      # can lie past the last group.
+      quot = exponent < 0 ? BigDecimal.new(num * ten_k**(-exponent), 0) : BigDecimal.new(num, 4 * exponent)
       neg? ? -quot : quot
     end
   end
