@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- #423: **`IN` with one value could match other rows than C SQLite, in an `UPDATE` or `DELETE` too.** On Grant's
+  own SQLite engine, `name IN ('a' COLLATE NOCASE)` compared with the collation of `name`, so it missed `'A'`, and
+  `NOT IN` matched it. One constant or bound parameter now compares as `name = 'a' COLLATE NOCASE` does, as in C.
+  `name IN (SELECT 'a' COLLATE NOCASE)` now finds the rows C finds when `name` has an index and no other index
+  serves the condition: those equal to the subquery's values under the index's collation.
+  - **What can change for your app:** only a condition with `COLLATE` in the value or the subquery, or `IN (true)` and `IN (false)`
+    beside a column of that name, gives other rows. A list of two or more values compares as before.
+  - **What to check in your app:** run `REINDEX` once if a partial index, or an index on an expression, has such a
+    condition, and write the rows again if a `STORED` generated column has one: both hold results of the old
+    comparison.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
