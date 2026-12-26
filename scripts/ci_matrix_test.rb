@@ -27,7 +27,7 @@ select = ->(path, *texts) { CIMatrix.for_files(path => texts) }
   "engine InnoDB" => [:mysql],
   "name = :postgresql" => [:pg],
   "`psql -c`" => [:pg],
-  %(url = "pgsql://x") => [:pg],
+  %(lib "libpgsql") => [:pg],
   "@[Link(ldflags: %q(-llibpq))]" => [:pg],
   "PG::Connection.new" => [:pg],
   "run pg_dump" => [:pg],
