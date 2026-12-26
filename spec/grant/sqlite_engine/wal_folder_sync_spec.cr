@@ -6,6 +6,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../support/sqlite_engine/counting_file_system"
+require "../../support/sqlite_engine/file_check"
 require "../../support/sqlite_engine/folder_syncs"
 require "../../support/sqlite_engine/open_files"
 
@@ -53,7 +54,7 @@ require "../../support/sqlite_engine/open_files"
     # has no `-wal` file.
     def self.make_database(folder : String) : String
       path = File.join(folder, "app.db")
-      connect(path, "PRAGMA journal_mode=wal", "CREATE TABLE t(a)").close
+      connect(path, "PRAGMA journal_mode=wal", "CREATE TABLE t(a)", "CREATE INDEX i ON t(a)").close
       path
     end
 
@@ -214,6 +215,7 @@ describe "Grant::SQLiteEngine, the folder of a write-ahead log" do
         end
         second.close
         first.close
+        SQLiteFileCheck.expect_sound(path, {1, 2})
       end
     end
 
@@ -230,6 +232,7 @@ describe "Grant::SQLiteEngine, the folder of a write-ahead log" do
           first.close
           recorder.count_of_syncs(folder).should eq(2)
         end
+        SQLiteFileCheck.expect_sound(path, {1, 2, 2})
       end
     end
 
@@ -250,6 +253,8 @@ describe "Grant::SQLiteEngine, the folder of a write-ahead log" do
             recorder.count_of_syncs(other_folder).should eq(1)
           end
           connection.close
+          SQLiteFileCheck.expect_sound(path, {1, 1})
+          SQLiteFileCheck.expect_sound(other, {1, 1})
         end
       end
     end
