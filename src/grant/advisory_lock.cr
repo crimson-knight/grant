@@ -113,7 +113,8 @@ module Grant
       if adapter.postgres?
         connection.scalar("SELECT pg_advisory_unlock($1)", key_to_int64(key))
       elsif adapter.mysql?
-        connection.scalar("SELECT RELEASE_LOCK(?)", mysql_name(key))
+        # The session holds the lock, also after the server ended its transaction.
+        connection.grant_with_session_statements { connection.scalar("SELECT RELEASE_LOCK(?)", mysql_name(key)) }
       elsif adapter.sqlite?
         sqlite_release(adapter, key)
       end
