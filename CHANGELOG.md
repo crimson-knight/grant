@@ -80,6 +80,15 @@
   that may fail in `transaction(requires_new: true)` and rescue its error outside that block. MySQL and SQLite
   are unchanged: on MySQL a deadlock still ends the whole transaction without this error (#627), so rescue
   its error outside the outermost transaction.
+- #NNN: **A rollback to a savepoint could keep changes in one SQLite file.** On Grant's own SQLite engine, with a
+  second file attached, a write inside a savepoint could be refused with `database is locked` because the attached
+  file was busy. The transaction stayed open, but `ROLLBACK TO` then kept what the later writes had changed, and
+  COMMIT stored it. Now `ROLLBACK TO` gives every file what it held when the savepoint was opened, as the C library
+  does. It also keeps the lock of every file: before, with a rollback journal, it gave up the lock of a file whose
+  first write came after the savepoint, and another program could take that file.
+  - **What can change for your app:** a nested `Model.transaction(requires_new: true)` that rolls back after such a
+    refused write now undoes all of its changes. Code that sends its own `SAVEPOINT` and `ROLLBACK TO` gets the same.
+    Apps that use one SQLite file were not affected.
 - #299, #301, #311, #327: Connection settings that cannot work are refused when
   they are set. `pool_size` below 1, a negative `initial_pool_size` and a
   negative `statement_limit` raise `ArgumentError`. Before, a pool of 0 had no

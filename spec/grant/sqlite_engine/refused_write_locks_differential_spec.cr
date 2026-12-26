@@ -70,8 +70,8 @@ private module RefusedWriteLocks
   # file of every lock it tries.
   # `app.db`'s writer ends at the 5th lock and `aux.db`'s at the lock
   # *aux_writer_ends_at*, which no statement here reaches when it is the
-  # largest UInt8.
-  def self.with_writers_of_two_files(aux_writer_ends_at : UInt8, & : Engine::Query::Session, Array(String) ->) : Nil
+  # largest UInt8. With *creates_table* each writer adds a table `u`.
+  def self.with_writers_of_two_files(aux_writer_ends_at : UInt8, creates_table : Bool = false, & : Engine::Query::Session, Array(String) ->) : Nil
     folder = File.tempname("grant_refused_locks")
     Dir.mkdir(folder)
     begin
@@ -85,7 +85,10 @@ private module RefusedWriteLocks
         run(session, "SELECT * FROM aux.t")
         with_session(paths[0]) do |app_writer|
           with_session(paths[1]) do |aux_writer|
-            {app_writer, aux_writer}.each { |writer| run(writer, "BEGIN IMMEDIATE") }
+            {app_writer, aux_writer}.each do |writer|
+              run(writer, "BEGIN IMMEDIATE")
+              run(writer, "CREATE TABLE u(b)") if creates_table
+            end
             list_of_locks = [] of String
             file_system.watcher = WatchedFileSystem::Watcher.new do |call, file|
               next unless call.lock?
@@ -336,7 +339,69 @@ describe "SQLite engine: the locks of a refused write" do
       end
     end
 
+    # C's BEGIN checks no schema, so it takes the locks once and keeps them.
+    context "when both writers have added a table" do
+      it "takes each file once, and the transaction sees both tables" do
+        RefusedWriteLocks.with_writers_of_two_files(aux_writer_ends_at: 19_u8, creates_table: true) do |session, list_of_locks|
+          RefusedWriteLocks.run(session, "BEGIN IMMEDIATE")
+          list_of_locks.should eq(["app.db"] * 6 + ["aux.db"] * 14)
+          RefusedWriteLocks.reserved_files(session).should eq({true, true})
+          {"INSERT INTO main.u VALUES (1)", "INSERT INTO aux.u VALUES (1)", "COMMIT"}.each { |sql| RefusedWriteLocks.run(session, sql) }
+        end
+      end
+    end
+
+    it "raises a SQLError with the code of a busy file also when it does not wait" do
+      RefusedWriteLocks.with_writers_of_two_files(aux_writer_ends_at: UInt8::MAX) do |session, _list_of_locks|
+        expect_raises(Grant::SQLiteEngine::SQLError, "database is locked") { RefusedWriteLocks.run(session, "BEGIN IMMEDIATE") }
+        session.database.pager.busy_timeout = 0.milliseconds
+        error = expect_raises(Grant::SQLiteEngine::SQLError, "database is locked") { session.begin_transaction(immediate: true) }
+        {error.result_code, error.extended_result_code}.should eq({Grant::SQLiteEngine::SQLError::BUSY, Grant::SQLiteEngine::SQLError::BUSY})
+        RefusedWriteLocks.reserved_files(session).should eq({false, false})
+      end
+    end
+
     {% unless flag?(:win32) %}
+      {RefusedWriteLocks::JOURNALS, RefusedWriteLocks::WALS}.each do |modes|
+        {"BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"}.each do |sql|
+          { {"soon", "later"}, {"later", "soon"} }.each do |main_writer, aux_writer|
+            TwoFileScenarios.matches_c "goes on with #{sql} when main's writer adds a table #{main_writer} and aux's #{aux_writer}, with #{modes}",
+              ["PRAGMA busy_timeout = 5000", "#{main_writer} main: CREATE TABLE u(b)", "#{aux_writer} aux: CREATE TABLE u(b)", sql,
+               "INSERT INTO main.u VALUES (1)", "INSERT INTO aux.u VALUES (2)", "SELECT b FROM main.u", "SELECT b FROM aux.u", "COMMIT"], modes, main: {10}, aux: {10}
+          end
+        end
+      end
+
+      # An attached file without a page has no header yet: its schema is number
+      # 0, as in a file whose first page another program just wrote.
+      describe "for a file that holds nothing yet" do
+        new_table = ["CREATE TABLE fresh.v(b)", "INSERT INTO fresh.v VALUES (1)", "SELECT b FROM fresh.v"]
+        {"undone fresh: CREATE TABLE u(b)" => "whose writer rolls back", "soon fresh: PRAGMA user_version = 7" => "whose writer stores no table"}.each do |writer, description|
+          TwoFileScenarios.matches_c "goes on with a write to a new attached file #{description}",
+            ["attach fresh", "PRAGMA busy_timeout = 5000", writer] + new_table + ["PRAGMA fresh.user_version"], RefusedWriteLocks::JOURNALS, main: {10}, aux: {10}
+
+          TwoFileScenarios.matches_c "goes on with a write to the other files beside a new attached file #{description}",
+            [RefusedWriteLocks::TRIGGER, "attach fresh", "PRAGMA busy_timeout = 5000", writer, RefusedWriteLocks::BOTH], RefusedWriteLocks::JOURNALS, main: {11}, aux: {11}
+
+          TwoFileScenarios.matches_c "goes on with a write to a new main file #{description}",
+            ["hold fresh: PRAGMA busy_timeout = 5000", writer, "hold fresh: CREATE TABLE v(b)", "hold fresh: INSERT INTO v VALUES (1)", "hold fresh: SELECT b FROM v", "hold fresh: PRAGMA user_version"], RefusedWriteLocks::JOURNALS, main: {10}, aux: {10}
+        end
+
+        TwoFileScenarios.matches_c "goes on with BEGIN IMMEDIATE when the writer of a new attached file has added a table",
+          ["attach fresh", "PRAGMA busy_timeout = 5000", "soon fresh: CREATE TABLE u(b)", "BEGIN IMMEDIATE", "INSERT INTO fresh.u VALUES (1)", "SELECT b FROM fresh.u", "COMMIT"], RefusedWriteLocks::JOURNALS, main: {10}, aux: {10}
+
+        # C compiles the statement again within the step.
+        RefusedWriteLocks.differs_from_c "a write during whose wait the writer of a new attached file added a table changes nothing, and runs again",
+          ["attach fresh", "PRAGMA busy_timeout = 5000", "soon fresh: CREATE TABLE u(b)", "CREATE TABLE fresh.v(b)", "main: UPDATE t SET a = a", "CREATE TABLE IF NOT EXISTS fresh.v(b)", "SELECT name FROM fresh.sqlite_schema"], RefusedWriteLocks::JOURNALS, {10}, [
+          {"CREATE TABLE fresh.v(b) -> 101 []", "CREATE TABLE fresh.v(b) -> 17 database schema has changed []"},
+        ]
+      end
+
+      RefusedWriteLocks.differs_from_c "a write in a savepoint during whose wait aux's schema changed keeps main's lock, runs again, and is undone by ROLLBACK TO",
+        [RefusedWriteLocks::TRIGGER, "PRAGMA busy_timeout = 5000", "BEGIN", "SAVEPOINT s", "soon aux: CREATE TABLE u(b)", RefusedWriteLocks::BOTH, "main: UPDATE t SET a = a", RefusedWriteLocks::BOTH, "SELECT a FROM main.t", "ROLLBACK TO s", "SELECT a FROM main.t", "SELECT a FROM aux.t", "COMMIT"], RefusedWriteLocks::JOURNALS, {10}, [
+        {"#{RefusedWriteLocks::BOTH} -> 101 []", "#{RefusedWriteLocks::BOTH} -> 17 database schema has changed []"},
+      ]
+
       {"aux", "main"}.each do |busy|
         TwoFileScenarios.matches_c "goes on with the write once #{busy}'s writer has committed",
           [RefusedWriteLocks::TRIGGER, "PRAGMA busy_timeout = 5000", "soon #{busy}: INSERT INTO t(a) VALUES (20)", RefusedWriteLocks::BOTH], RefusedWriteLocks::JOURNALS, main: busy == "main" ? {11, 20} : {11}, aux: busy == "aux" ? {11, 20} : {11}
