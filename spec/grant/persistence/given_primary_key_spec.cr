@@ -159,6 +159,17 @@ describe "a primary key the caller gives" do
       stored_ticket(id).status.should eq(GivenKeyStatus::Closed)
     end
 
+    it "refuses a given key that is taken and keeps the stored row" do
+      GivenKeyTicket.create!(id: 41_i64, title: "A")
+
+      expect_raises(Grant::RecordNotSaved) do
+        GivenKeyTicket.create!(id: 41_i64, title: "B", status: GivenKeyStatus::Closed)
+      end
+      GivenKeyTicket.create(id: 41_i64, title: "C", status: GivenKeyStatus::Closed).persisted?.should be_false
+
+      GivenKeyTicket.order(:id).map { |row| {row.id, row.title} }.should eq([{41_i64, "A"}])
+    end
+
     it "stores a given UUID key beside an enum value" do
       key = UUID.random
 
