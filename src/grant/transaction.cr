@@ -425,6 +425,17 @@ module Grant::Transaction
     nil
   end
 
+  # Returns the handle that a ROLLBACK on *adapter* would take back first: the
+  # last savepoint opened with `begin_transaction`, otherwise the innermost open
+  # transaction, or `nil` without one.
+  # :nodoc:
+  @[TypeOnce]
+  def self.innermost_handle_for?(adapter : Grant::Adapter::Base) : Handle?
+    state = current_state_for?(adapter)
+    return unless state
+    state.manual_savepoints.last? || state.handle
+  end
+
   # Returns the `Handle` of the innermost open transaction, or a null handle.
   @[TypeOnce]
   def self.current_handle : Handle

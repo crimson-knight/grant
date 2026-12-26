@@ -65,12 +65,17 @@ module Grant
         ensure_same_adapter!(context, selected_adapter)
         previous_schema = context.schema
 
+        # A `save` around this block may hold its `BEGIN` back. It goes first, so
+        # that everything this block runs belongs to that save.
+        Grant::Transaction.current_connection?(selected_adapter)
+
         begin
           with_reset(
             context.connection,
             search_path_sql(selected_adapter, previous_schema),
             "Could not restore PostgreSQL search_path for schema '#{previous_schema}'",
-            context
+            context,
+            surrounding_transaction: Grant::Transaction.innermost_handle_for?(selected_adapter)
           ) do
             context.connection.exec(search_path_sql(selected_adapter, schema))
             context.schema = schema
@@ -151,11 +156,16 @@ module Grant
     # Returns the current pinned connection for *adapter*. An active schema
     # block rejects statements that resolve to another adapter rather than
     # silently running them without its tenant search_path.
+    #
+    # Asking for it means a statement is about to run on it, so a `save` that
+    # held back its `BEGIN` sends it first, as `Transaction.current_connection?`
+    # does outside a schema block.
     def self.current_connection?(adapter : Grant::Adapter::Base) : DB::Connection?
       context = current_context
       return unless context
 
       ensure_same_adapter!(context, adapter)
+      Grant::Transaction.current_connection?(adapter)
       context.connection
     end
 
@@ -230,6 +240,7 @@ module Grant
       message : String,
       context : Context? = nil,
       close_on_failure : Bool = false,
+      surrounding_transaction : Grant::Transaction::Handle? = nil,
       & : -> T
     ) : T forall T
       block_exception = nil.as(::Exception?)
@@ -247,6 +258,12 @@ module Grant
         # reset that the block rescued is raised again for the caller.
         if restored
           raise reset_error if reset_error && block_exception.nil?
+        elsif surrounding_transaction && context && !connection.closed? && context.adapter.transaction_aborted?(connection) &&
+              surrounding_transaction.same?(Grant::Transaction.innermost_handle_for?(context.adapter))
+          # A failed statement ended the transaction around this block: PostgreSQL
+          # refuses the reset, and the ROLLBACK that has to follow brings the
+          # previous path back.
+          restored = true
         else
           restored = true
           begin

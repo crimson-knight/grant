@@ -73,8 +73,11 @@ fiber-local context. Grant's adapter open path checks that context for reads,
 writes, calculations, eager loads, and streaming queries, so those statements
 all use the pinned connection.
 
-Transactions start and finish on that same connection. Nested schema switches
-set the inner path on it and restore the outer path when they return. A nested
+Transactions start and finish on that same connection. A `save` in the block has
+its own transaction, as it does outside: when a callback raises, the row and
+everything the callbacks wrote are taken back. Nested schema switches set the
+inner path on the connection and restore the outer path when they return, also
+when a failed statement ends the transaction around them. A nested
 `requires_new: true` transaction uses a savepoint while schema tenancy owns the
 connection; a separately committed transaction on another connection would
 not preserve the scoped search path.

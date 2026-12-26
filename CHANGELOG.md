@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- #653: **PostgreSQL schema tenancy: a `save` inside `Grant::SchemaTenant.with` kept its row when a callback
+  raised** (or raised `Grant::Transaction::Rollback`), with everything the callbacks had written. The `BEGIN` of
+  the save was never sent there. A refused save now stores nothing, as outside the block. Saves inside a
+  `Model.transaction { }` were not affected.
+  - **What to check in your app:** tenant tables may hold rows whose save raised in a callback.
+  - A failed statement in a nested `SchemaTenant.with` inside a transaction now raises its own error, and the
+    outer block goes on after the rollback. Before, PostgreSQL's "current transaction is aborted" came in its
+    place.
+  - A `save` in the block whose callback rescues a failed statement now stores nothing, as outside the block:
+    it answers `false`, or raises `Grant::Transaction::AbortedError` when no later statement runs before the
+    `COMMIT`. Run a statement that may fail in `transaction(requires_new: true)`.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
