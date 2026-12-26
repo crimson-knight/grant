@@ -133,14 +133,8 @@ transaction), runs the `after_rollback` callbacks and raises `Grant::Transaction
 
 MySQL and SQLite undo only the failed statement and commit the rest, with these exceptions:
 
-- **A deadlock on MySQL** rolls back the whole transaction, savepoints included. Grant does not notice that
-  yet ([#627](https://github.com/crimson-knight/grant/issues/627)): when you rescue the error inside the
-  block, the end of the block reports success although the earlier rows are not stored, and each later
-  statement is stored on its own. Rescue the error outside the outermost transaction, then run the whole
-  transaction again. It is `Grant::Deadlocked` from a raw statement, `Grant::StatementInvalid` (the savepoint
-  "does not exist") from `save`, `update!` or a `requires_new` block, and `Grant::RecordNotDestroyed` from
-  `destroy!`; `destroy` only returns `false`. A lock wait timeout ends the transaction the same way when the
-  server runs with `innodb_rollback_on_timeout=ON`; it is `OFF` by default.
+- **A deadlock on MySQL** rolls back the whole transaction, savepoints included. See
+  [Deadlocks](#deadlocks).
 - **`INSERT OR ROLLBACK` on SQLite** also ends the whole transaction, and the end of the block then raises
   `Grant::StatementInvalid`.
 
@@ -172,11 +166,56 @@ around it ends as described above. `destroy!` in a `requires_new` block undoes o
 
 Outside a transaction, `destroy` on a model with a `dependent: :destroy` association opens one of its own.
 When a callback of that record rescues a failed statement, `destroy` itself raises `AbortedError` on
-PostgreSQL and the record stays stored.
+PostgreSQL and the record stays stored. On MySQL the same happens when the callback rescues a deadlock.
 
 When a `requires_new` block rescues the error inside itself, its savepoint cannot be released on PostgreSQL:
 the block undoes its own work and raises `Grant::StatementInvalid`. Rescue that outside the block and the
 outer transaction goes on.
+
+### Deadlocks
+
+When two transactions wait for each other's rows, the database ends one of them with `Grant::Deadlocked`. Let
+that error leave the outermost transaction block, then run the whole block again:
+
+```crystal
+def self.transfer(from_id : Int64, to_id : Int64, amount : Int64) : Nil
+  3.times do |attempt|
+    begin
+      Account.transaction do
+        from = Account.find!(from_id)
+        from.lock!
+        from.update!(balance: from.balance - amount)
+
+        to = Account.find!(to_id)
+        to.lock!
+        to.update!(balance: to.balance + amount)
+      end
+      return
+    rescue error : Grant::Deadlocked
+      raise error if attempt == 2
+    end
+  end
+end
+```
+
+On MySQL a deadlock rolls back the whole transaction, savepoints included, so a `requires_new` block does not
+save the earlier work. When your code rescues the error inside the outermost block all the same:
+
+- every further statement of that transaction, a query as well, raises `Grant::StatementInvalid` and is not
+  sent. Other connections, other databases and `independent: true` transactions go on working;
+- the end of the block, `return`, `break` and `commit` of a manual transaction raise
+  `Grant::Transaction::AbortedError` and run the `after_rollback` callbacks. The deadlock is the `cause` of
+  both errors. `Grant::Transaction::Rollback` still ends the block quietly.
+
+A `requires_new` block, `save`, `save!`, `create!`, `update`, `update!`, `destroy` and `destroy!` inside a
+transaction all raise `Grant::Deadlocked` when the deadlock ended it. Outside a transaction they undo only
+their own work, so `save` and `destroy` return `false` for a deadlock as for any failed statement.
+
+A lock wait timeout (error 1205, `Grant::LockWaitTimeout`) on MySQL ends the transaction in the same way only
+when the server rolled it back, which it does with `innodb_rollback_on_timeout=ON`. By default it undoes the
+one statement and the transaction goes on. Error 1206 (InnoDB's lock table is full, `Grant::StatementInvalid`)
+rolls the transaction back. After these two errors, and only after them, Grant asks the server whether the
+transaction is still open.
 
 ### Isolation Levels
 

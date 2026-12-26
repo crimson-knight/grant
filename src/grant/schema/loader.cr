@@ -171,7 +171,7 @@ module Grant::Schema
         begin
           yield
         ensure
-          connection.exec "SET FOREIGN_KEY_CHECKS = 1"
+          connection.grant_with_session_statements { connection.exec "SET FOREIGN_KEY_CHECKS = 1" }
         end
       end
     end

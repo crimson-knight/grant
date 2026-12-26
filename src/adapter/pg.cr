@@ -18,7 +18,7 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
   # Whether a failed statement has aborted the transaction open on *connection*,
   # by the state the server sent with its latest answer. Sends nothing.
   def transaction_aborted?(connection : DB::Connection) : Bool
-    connection.is_a?(Grant::PG::Connection) && connection.transaction_aborted?
+    super || (connection.is_a?(Grant::PG::Connection) && connection.transaction_aborted?)
   end
 
   # Normalize PostgreSQL-specific values after the driver has decoded them.

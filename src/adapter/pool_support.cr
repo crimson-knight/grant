@@ -301,6 +301,52 @@ abstract class DB::Connection
   # :nodoc:
   getter grant_last_sql : String? = nil
 
+  # The error at which the server rolled back the whole Grant transaction open
+  # on this connection, or `nil`. Until that transaction ends, its further
+  # statements are refused, since the server would store each on its own.
+  # :nodoc:
+  getter grant_transaction_ended_by : ::Exception? = nil
+
+  # True between the `BEGIN` and the end of a Grant transaction.
+  # :nodoc:
+  getter? grant_in_transaction : Bool = false
+
+  # :nodoc:
+  def grant_enter_transaction : Nil
+    @grant_transaction_ended_by = nil
+    @grant_in_transaction = true
+  end
+
+  # :nodoc:
+  def grant_leave_transaction : Nil
+    @grant_transaction_ended_by = nil
+    @grant_in_transaction = false
+  end
+
+  # Notes that the server rolled back the open transaction at *error*. Results in
+  # a query cache may hold rows that are gone now.
+  # :nodoc:
+  def grant_end_transaction_by(error : ::Exception) : Nil
+    @grant_transaction_ended_by = error
+    Grant::QueryCache.invalidate!
+  end
+
+  # Runs *block*, whose statements are sent also after the server ended the
+  # transaction: for what belongs to the session, such as a lock it holds. For
+  # Grant's own use.
+  #
+  # :nodoc:
+  # collar: none, AdvisoryLock.release, #disable_referential_integrity and the schema loader call it; "#grant_with_session_statements" in deadlock_ends_transaction_spec.cr covers its boundary.
+  def grant_with_session_statements(& : -> T) : T forall T
+    ended_by = @grant_transaction_ended_by
+    @grant_transaction_ended_by = nil
+    begin
+      yield
+    ensure
+      @grant_transaction_ended_by ||= ended_by
+    end
+  end
+
   # :nodoc:
   def build(query)
     @grant_last_sql = query if query.is_a?(String)
