@@ -238,12 +238,14 @@ module Grant::SQLiteEngine::Query
   # and the like embed text that came from a JSON function as JSON, and
   # other text as a string.
   class SubtypeReadingFunctionExpr < SubtypePassingFunctionExpr
+    # Asks every one of *arguments* to keep its subtype for this call.
     def initialize(definition : ScalarFunctions::Definition, arguments : Array(Expr))
       super
       self.carries_mark = true
       arguments.each { |argument| SubtypeReader.prepare(argument) }
     end
 
+    # The call's value alone, for a reader that needs no subtype.
     def evaluate(frame : Frame) : Value
       value_with_subtype(frame)[0]
     end

@@ -9,7 +9,7 @@ module Grant::SQLiteEngine::Query
     record CallContext, collation : Collation, session : Session, list_of_subtypes : Array(UInt8)? = nil do
       # sqlite3_result_value: argument *index* is the result, with its subtype.
       # collar: none, json_subtype_differential_spec.cr covers it against C
-      def result_value(arguments : Array(Value), index : Int32) : Value
+      def result_value(arguments : Array(Value), index : UInt16) : Value
         if subtypes = list_of_subtypes
           session.result_subtype = subtypes[index]
         end
@@ -386,8 +386,9 @@ module Grant::SQLiteEngine::Query
     # collar: none, json_subtype_differential_spec.cr covers it against C
     def self.min_max(arguments : Array(Value), context : CallContext, maximum : Bool) : Value
       return if arguments[0].nil?
-      best = 0
-      (1...arguments.size).each do |index|
+      best = 0_u16
+      # Limits::MAX_FUNCTION_ARGUMENTS keeps every index inside UInt16.
+      (1_u16...arguments.size.to_u16).each do |index|
         return if arguments[index].nil?
         comparison = ValueSemantics.compare(arguments[best], arguments[index], context.collation)
         if maximum ? comparison < 0 : comparison >= 0
@@ -529,7 +530,7 @@ module Grant::SQLiteEngine::Query
         define("max", 2, -1, needs_collation: true) { |arguments, context| min_max(arguments, context, maximum: true) },
         define("min", 2, -1, needs_collation: true) { |arguments, context| min_max(arguments, context, maximum: false) },
         define("nullif", 2, 2, needs_collation: true) do |arguments, context|
-          ValueSemantics.compare(arguments[0], arguments[1], context.collation) != 0 ? context.result_value(arguments, 0) : nil
+          ValueSemantics.compare(arguments[0], arguments[1], context.collation) != 0 ? context.result_value(arguments, 0_u16) : nil
         end,
         define("octet_length", 1, 1) { |arguments, _| arguments[0].nil? ? nil : byte_size(arguments[0]).to_i64 },
         define("printf", 0, -1) { |arguments, _| PrintfFunction.format_arguments(arguments, "printf") },

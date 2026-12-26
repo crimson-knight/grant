@@ -54,6 +54,15 @@ describe Grant::SQLiteEngine::Query::AggregateFunctions::MinMaxAccumulator do
         best.finish.should be_nil
         best.subtype.should eq(0_u8)
       end
+
+      it "keeps no subtype for a leading NULL that comes with one" do
+        best = Grant::SQLiteEngine::Query::AggregateFunctions::MinMaxAccumulator.new(Grant::SQLiteEngine::Collation::Binary, maximum: true)
+        best.step_with_subtypes([nil] of Grant::SQLiteEngine::Value, [JsonSubtypeSpec::JSON])
+        best.finish.should be_nil
+        best.subtype.should eq(0_u8)
+        best.step_with_subtypes(["[1]"] of Grant::SQLiteEngine::Value, [JsonSubtypeSpec::JSON])
+        best.subtype.should eq(JsonSubtypeSpec::JSON)
+      end
     end
   end
 end
@@ -83,7 +92,7 @@ describe Grant::SQLiteEngine::Query::SubtypedRows do
         marked = ["[1]"] of Grant::SQLiteEngine::Value
         rows.add(marked, JsonSubtypeSpec::JSON)
         rows.clear
-        rows.subtype_of(marked).should_not eq(JsonSubtypeSpec::JSON)
+        rows.subtype_of(marked).should eq(0_u8)
       end
     end
   end
@@ -107,7 +116,7 @@ describe Grant::SQLiteEngine::Query::SubtypedRows do
 
     context "just past the boundary, a row never added" do
       it "gives none" do
-        Grant::SQLiteEngine::Query::SubtypedRows.new.subtype_of([] of Grant::SQLiteEngine::Value).should_not eq(JsonSubtypeSpec::JSON)
+        Grant::SQLiteEngine::Query::SubtypedRows.new.subtype_of([] of Grant::SQLiteEngine::Value).should eq(0_u8)
       end
     end
   end
@@ -130,7 +139,7 @@ describe "JSON marks on Grant's engine" do
 
     context "just past the boundary, a cast to anything but text" do
       it "gives a value without the mark" do
-        JsonSubtypeSpec.value_of("SELECT subtype(CAST(json('5') AS INTEGER))").should_not eq(74_i64)
+        JsonSubtypeSpec.value_of("SELECT subtype(CAST(json('5') AS INTEGER))").should eq(0_i64)
       end
     end
   end
@@ -148,7 +157,7 @@ describe "JSON marks on Grant's engine" do
 
     context "just past the boundary, a best value without the mark" do
       it "gives text" do
-        JsonSubtypeSpec.value_of("SELECT json_array(max(column1)) FROM (VALUES ('[1]'), ('[2]'))").should_not eq("[[2]]")
+        JsonSubtypeSpec.value_of("SELECT json_array(max(column1)) FROM (VALUES ('[1]'), ('[2]'))").should eq(%(["[2]"]))
       end
     end
   end
@@ -179,7 +188,7 @@ describe Grant::SQLiteEngine::Query::Compiler do
       it "gives text" do
         ["SELECT json(j) FROM t ORDER BY j", "SELECT json(a.j) FROM t AS a JOIN t AS b", "SELECT json(j) FROM t GROUP BY json(j)",
          "SELECT json('[1]') UNION SELECT json('[1]')", "VALUES (json('[1]')), (1)", "SELECT x FROM (SELECT json(j) AS x FROM t)"].each do |sql|
-          kept.call(sql).should_not eq(74_i64)
+          kept.call(sql).should eq(0_i64)
         end
       end
     end
@@ -217,7 +226,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     context "just past the boundary: a document that is not JSON" do
       it "raises" do
         table, run = table_and_run.call(setup)
-        expect_raises(Exception, "malformed JSON") { run.compute_generated(table, [1_i64, "[", nil, nil] of Grant::SQLiteEngine::Value, 1_i64) }
+        expect_raises(Grant::SQLiteEngine::Query::SQLError, "malformed JSON") { run.compute_generated(table, [1_i64, "[", nil, nil] of Grant::SQLiteEngine::Value, 1_i64) }
       end
     end
   end
@@ -238,7 +247,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     context "just past the boundary: a WHERE that is NULL" do
       it "does not hold the row" do
         table, run = table_and_run.call(setup + [index])
-        run.index_includes?(table, table.list_of_indexes.first.layout, [1_i64, nil, nil, nil] of Grant::SQLiteEngine::Value, 1_i64).should_not be_true
+        run.index_includes?(table, table.list_of_indexes.first.layout, [1_i64, nil, nil, nil] of Grant::SQLiteEngine::Value, 1_i64).should be_false
       end
     end
   end
@@ -249,7 +258,7 @@ describe Grant::SQLiteEngine::Query::ScalarFunctions::CallContext do
     it "hands over the argument with its subtype" do
       session = JsonSubtypeSpec.session
       context = Grant::SQLiteEngine::Query::ScalarFunctions::CallContext.new(Grant::SQLiteEngine::Collation::Binary, session, [0_u8, JsonSubtypeSpec::JSON])
-      context.result_value(["a", "[1]"] of Grant::SQLiteEngine::Value, 1).should eq("[1]")
+      context.result_value(["a", "[1]"] of Grant::SQLiteEngine::Value, 1_u16).should eq("[1]")
       session.result_subtype.should eq(JsonSubtypeSpec::JSON)
     end
 
@@ -257,7 +266,7 @@ describe Grant::SQLiteEngine::Query::ScalarFunctions::CallContext do
       it "hands over the argument alone" do
         session = JsonSubtypeSpec.session
         context = Grant::SQLiteEngine::Query::ScalarFunctions::CallContext.new(Grant::SQLiteEngine::Collation::Binary, session)
-        context.result_value(["a"] of Grant::SQLiteEngine::Value, 0).should eq("a")
+        context.result_value(["a"] of Grant::SQLiteEngine::Value, 0_u16).should eq("a")
         session.result_subtype.should eq(0_u8)
       end
     end
@@ -265,7 +274,7 @@ describe Grant::SQLiteEngine::Query::ScalarFunctions::CallContext do
     context "just past the boundary, an argument that is not there" do
       it "raises" do
         context = Grant::SQLiteEngine::Query::ScalarFunctions::CallContext.new(Grant::SQLiteEngine::Collation::Binary, JsonSubtypeSpec.session)
-        expect_raises(IndexError) { context.result_value(["a"] of Grant::SQLiteEngine::Value, 1) }
+        expect_raises(IndexError, "Index out of bounds") { context.result_value(["a"] of Grant::SQLiteEngine::Value, 1_u16) }
       end
     end
   end
@@ -273,6 +282,16 @@ end
 
 describe Grant::SQLiteEngine::Query::ScalarFunctions do
   describe ".min_max" do
+    it "takes as many arguments as a call may have, with the last one's subtype" do
+      session = JsonSubtypeSpec.session
+      count = Grant::SQLiteEngine::SQL::Limits::MAX_FUNCTION_ARGUMENTS
+      arguments = Array(Grant::SQLiteEngine::Value).new(count) { |index| index.to_i64 }
+      list_of_subtypes = Array(UInt8).new(count) { |index| index == count - 1 ? JsonSubtypeSpec::JSON : 0_u8 }
+      context = Grant::SQLiteEngine::Query::ScalarFunctions::CallContext.new(Grant::SQLiteEngine::Collation::Binary, session, list_of_subtypes)
+      Grant::SQLiteEngine::Query::ScalarFunctions.min_max(arguments, context, maximum: true).should eq(999_i64)
+      session.result_subtype.should eq(JsonSubtypeSpec::JSON)
+    end
+
     it "returns the largest argument with its subtype" do
       session = JsonSubtypeSpec.session
       context = Grant::SQLiteEngine::Query::ScalarFunctions::CallContext.new(Grant::SQLiteEngine::Collation::Binary, session, [JsonSubtypeSpec::JSON, 0_u8])

@@ -152,6 +152,8 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # A table also remembers whether one of its indexes can hold a value that
+  # an expression reads.
   class TableInfo
     # `Compiler#expression_index?` of this table; nil until it is asked for.
     property? expression_index : Bool? = nil

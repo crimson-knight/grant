@@ -255,9 +255,11 @@ module Grant::SQLiteEngine::Query
         step_one(arguments[0])
       end
 
+      # `step`, which also keeps the subtype of a value that becomes the best.
       def step_with_subtypes(arguments : Array(Value), list_of_subtypes : Array(UInt8)) : Nil
         step_one(arguments[0])
-        @subtype = list_of_subtypes[0] if @hit
+        # A leading NULL is a hit for the bare columns, but no best value.
+        @subtype = list_of_subtypes[0] if @hit && @has_value
       end
 
       def step_one(value : Value) : Nil

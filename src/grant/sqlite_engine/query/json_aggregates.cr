@@ -128,8 +128,9 @@ module Grant::SQLiteEngine::Query
 
     delegate list_of_arguments, to: @call
 
-    def initialize(index : Int32, @call : AggregateCall)
-      super(index)
+    # Reads the result of *call* from the place the call holds in its group.
+    def initialize(@call : AggregateCall)
+      super(@call.result_index)
     end
 
     # Asks the aggregate to keep its best value's subtype.
@@ -137,6 +138,7 @@ module Grant::SQLiteEngine::Query
       @call.keep_subtype if carries_mark?
     end
 
+    # The best value, with the subtype that the aggregate kept.
     def value_with_subtype(frame : Frame) : {Value, UInt8}
       {evaluate(frame), @call.result_subtype}
     end

@@ -407,6 +407,7 @@ module Grant::SQLiteEngine::Query
       @operand.evaluate(frame)
     end
 
+    # The operand's value, with its subtype when the mark is handed on.
     def value_with_subtype(frame : Frame) : {Value, UInt8}
       carries_mark? ? @operand.value_with_subtype(frame) : {evaluate(frame), 0_u8}
     end

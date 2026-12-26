@@ -905,7 +905,7 @@ module Grant::SQLiteEngine::Query
         collector.list_of_calls << aggregate_call
       end
       return JsonAggregateResultExpr.new(index) if kind.json?
-      aggregate_call.min_or_max? ? settle_mark(MinMaxResultExpr.new(index, aggregate_call), context) : AggregateResultExpr.new(index)
+      aggregate_call.min_or_max? ? settle_mark(MinMaxResultExpr.new(aggregate_call), context) : AggregateResultExpr.new(index)
     end
 
     # collar: none, only compile_aggregate calls it; excluded_row_spec.cr covers it through UpsertClause#program
