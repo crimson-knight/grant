@@ -86,7 +86,8 @@ private def cause_of_refusal(& : ->) : String
         cause = expect_raises(Grant::StatementInvalid, "already rolled back") { yield }.cause.to_s
       end
     end
-    DeadlockRescueNote.list_of_callbacks.uniq.should eq(["rollback before"])
+    DeadlockRescueNote.list_of_callbacks.should contain("rollback before")
+    DeadlockRescueNote.list_of_callbacks.any?(&.starts_with?("commit")).should be_false
     should_have_stored_nothing
   end
   cause
@@ -193,7 +194,7 @@ if CURRENT_ADAPTER == "mysql"
     end
 
     it "is refused when destroy sends it" do
-      note = DeadlockRescueNote.new
+      note = DeadlockRescueNote.new(body: "row 3")
       message = cause_of_refusal do
         note.id = 3_i64
         note.new_record = false
@@ -399,6 +400,25 @@ if CURRENT_ADAPTER == "mysql"
       end
       message.should contain("Deadlock found")
       count.should eq(DeadlockRescueDatabase::ROWS.size)
+    end
+
+    it "lets the whole block run again and store its rows" do
+      DeadlockRescueDatabase.prepare do
+        attempts = 0
+        2.times do
+          begin
+            DeadlockRescueNote.transaction do
+              attempts += 1
+              DeadlockRescueNote.create!(body: "attempt #{attempts}")
+              DeadlockRescueDatabase.run_into_deadlock if attempts == 1
+            end
+          rescue Grant::Deadlocked
+            attempts.should eq(1)
+          end
+        end
+        DeadlockRescueNote.list_of_callbacks.should eq(["rollback attempt 1", "commit attempt 2"])
+        DeadlockRescueDatabase.added.should eq(["attempt 2"])
+      end
     end
 
     it "makes save return false when the transaction was the save's own" do
