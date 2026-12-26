@@ -378,7 +378,7 @@ describe "SQLite engine: the locks of a refused write" do
         new_table = ["CREATE TABLE fresh.v(b)", "INSERT INTO fresh.v VALUES (1)", "SELECT b FROM fresh.v"]
         {"undone fresh: CREATE TABLE u(b)" => "whose writer rolls back", "soon fresh: PRAGMA user_version = 7" => "whose writer stores no table"}.each do |writer, description|
           TwoFileScenarios.matches_c "goes on with a write to a new attached file #{description}",
-            ["attach fresh", "PRAGMA busy_timeout = 5000", writer] + new_table + ["PRAGMA fresh.user_version"], RefusedWriteLocks::JOURNALS, main: {10}, aux: {10}
+            ["attach fresh", "PRAGMA busy_timeout = 5000", writer] + new_table + ["hold fresh: PRAGMA user_version"], RefusedWriteLocks::JOURNALS, main: {10}, aux: {10}
 
           TwoFileScenarios.matches_c "goes on with a write to the other files beside a new attached file #{description}",
             [RefusedWriteLocks::TRIGGER, "attach fresh", "PRAGMA busy_timeout = 5000", writer, RefusedWriteLocks::BOTH], RefusedWriteLocks::JOURNALS, main: {11}, aux: {11}
