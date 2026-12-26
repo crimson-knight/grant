@@ -132,7 +132,8 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
 
   describe "an expression in the ignored place of one VALUES row" do
     {OVERFLOW, "(1, 2)", "(SELECT 1, 2)", "'a' COLLATE nope", "2 IN (SELECT 1, 2)", "raise(ABORT, 'no')",
-     "json('{')", "'a' LIKE 'a' ESCAPE 'ab'", "(SELECT #{OVERFLOW})"}.each do |expression|
+     "json('{')", "'a' LIKE 'a' ESCAPE 'ab'", "(SELECT #{OVERFLOW})",
+     "(1, 2) COLLATE nocase", "(1, 2) IS NULL", "1 IN ((1, 2))"}.each do |expression|
       same "is not computed: #{expression}", TABLE, "INSERT INTO b(x, x) VALUES (1, #{expression})", "SELECT * FROM b"
     end
     same "is not computed for the rowid", KEYED, "INSERT INTO k(id, id) VALUES (#{OVERFLOW}, 2)", "SELECT * FROM k"
