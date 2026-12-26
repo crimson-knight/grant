@@ -62,7 +62,13 @@ end
 spec = YAML.safe_load(File.read(".github/workflows/spec.yml"),aliases:true).fetch("jobs")
 gate = spec.fetch("matrix-proof")
 check(spec.fetch("below-minimum")["continue-on-error"] == true, "informational floor probe")
-check(gate["if"] == "always()" && gate["name"] == RequiredJobs::SUMMARY, "always-run summary")
+check(gate["name"] == RequiredJobs::SUMMARY, "named summary")
+merger = YAML.safe_load(File.read(".github/workflows/coverage.yml"),aliases:true).fetch("jobs").fetch("coverage")
+[gate,merger].each do |job|
+  check(job["if"] == "always() && (github.event_name != 'pull_request' || !cancelled())", "cancel superseded PR, keep full runs")
+end
+check(merger["steps"].first["if"].include?("contains(needs.*.result, 'cancelled')") &&
+      merger["steps"].first["run"] == "exit 1", "one canceled dependency fails a live coverage job")
 check(gate["needs"].sort == (spec.keys-%w[matrix-proof below-minimum]).sort, "dependency list")
 release = YAML.safe_load(File.read(".github/workflows/release.yml"),aliases:true).fetch("jobs")
 meta = release.fetch("release-metadata")

@@ -641,7 +641,9 @@ jobs:
 
   matrix-proof:
     name: Required test matrix
-    if: always()
+    # Report failed and skipped prerequisites. Release a canceled PR's
+    # concurrency group without issuing a passing verdict on that head.
+    if: always() && (github.event_name != 'pull_request' || !cancelled())
     needs: [selection, formatting, lint, regex-on-mica, windows-type-check, windows-engine, minimum-crystal, link-checks, sqlite-engine-spec, sqlite-spec, mysql-spec, psql-spec, coverage]
     runs-on: ubuntu-24.04
     permissions:

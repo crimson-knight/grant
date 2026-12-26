@@ -135,16 +135,14 @@ jobs:
   coverage:
     name: Line coverage (kcov, Linux)
     needs: [scripts, measure]
-    # Runs after a failed or canceled job too, and then fails: without this it
-    # would be skipped, and a skipped check counts as passed.
-    if: ${{ always() }}
+    # Still check failed prerequisites. A superseded PR can release its
+    # concurrency group without waiting for a runner to merge the shares.
+    if: always() && (github.event_name != 'pull_request' || !cancelled())
     runs-on: ubuntu-24.04
     # 1 minute in run 51717179315, and 3 with its slowest kcov build: 1.5 times that.
     timeout-minutes: 5
     steps:
-      # A newer push cancels the run, and always() starts this job all the same.
-      # cancelled() is false in a job that starts after the cancel, so this asks
-      # the jobs before it.
+      # A single canceled prerequisite can leave its caller running.
       - name: Stop when a job before this one was canceled
         if: ${{ contains(needs.*.result, 'cancelled') }}
         run: exit 1
