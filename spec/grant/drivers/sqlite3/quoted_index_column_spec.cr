@@ -99,7 +99,7 @@ describe "Models on a table with an index on (email COLLATE NOCASE)" do
 
   it "dumps the index with its collation" do
     dumped = Grant::Schema::Dumper.new(quoted_index_adapter).snapshot.to_crystal
-    dumped.should contain(%(t.index ["email COLLATE NOCASE"], name: "quoted_index_column_email", unique: true))
+    dumped.should contain(%q(t.index ["\"email\" COLLATE NOCASE"], name: "quoted_index_column_email", unique: true))
   end
 end
 

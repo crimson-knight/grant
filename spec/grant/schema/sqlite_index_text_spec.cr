@@ -348,12 +348,9 @@ if CURRENT_ADAPTER == "sqlite"
         text = stored.call
         statements.add_index(SqliteIndexText::TABLE, "email COLLATE NOCASE", name: "ixt_ci", unique: true, if_not_exists: true)
         stored.call.should eq(text)
-        # Grant's own engine calls a term in parentheses an expression (#428),
-        # so only the load shows what that dump holds.
-        SqliteIndexText.snapshot.to_crystal.should contain(%q(t.index ["\"email\" COLLATE NOCASE"], name: "ixt_ci", unique: true)) unless form.starts_with?('(')
+        SqliteIndexText.snapshot.to_crystal.should contain(%q(t.index ["\"email\" COLLATE NOCASE"], name: "ixt_ci", unique: true))
         SqliteIndexText.reload
-        # Grant's own engine dumps the older form's name as it was written.
-        stored.call.should match(/\ACREATE UNIQUE INDEX "ixt_ci" ON "#{SqliteIndexText::TABLE}" \("?email"? COLLATE NOCASE\)\z/)
+        stored.call.should eq(%(CREATE UNIQUE INDEX "ixt_ci" ON "#{SqliteIndexText::TABLE}" ("email" COLLATE NOCASE)))
         SqliteIndexText.refuses_other_case?("email").should be_true
         SqliteIndexText.create
       end
