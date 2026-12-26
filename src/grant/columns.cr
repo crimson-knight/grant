@@ -864,14 +864,15 @@ module Grant::Columns
       hash = hash.transform_keys { |key| self.class.resolve_attribute_alias(key.to_s).as(String | Symbol) }
     end
 
-    {% for column in @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && (!ann[:primary] || (ann[:primary] && ann[:auto] == false)) } %}
+    {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
       {% ann = column.annotation(Grant::Column) %}
       {% if ann[:nilable] == true %}
         {% setter_type = column.type %}
       {% else %}
         {% setter_type = ann[:setter_type] %}
       {% end %}
-      if hash.has_key?({{column.stringify}}) && !__mass_assign_special_{{column.name.id}}(hash[{{column.stringify}}])
+      # A new record takes the generated key it is given; a saved record keeps its own.
+      if hash.has_key?({{column.stringify}}){% if ann[:primary] && ann[:auto] != false %} && new_record?{% end %} && !__mass_assign_special_{{column.name.id}}(hash[{{column.stringify}}])
         error = nil
         begin
           val = Grant::Type.convert_type hash[{{column.stringify}}], {{setter_type}}

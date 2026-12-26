@@ -15,6 +15,35 @@ To create a record without setting the `created_at` & `updated_at` fields, you c
 Post.create({name: "Grant Rocks!", body: "Check this out."}, skip_timestamps: true)
 ```
 
+### A primary key you give
+
+A new record stores the primary key you give it. That holds for `new`, `create` and `create!`,
+with keyword arguments or a `Hash`, with and without a block, and for each record of a list, whatever
+the other values are:
+
+```crystal
+Ticket.create!(id: 41_i64, status: Ticket::Status::Closed) # id is 41
+Ticket.create!({"id" => "42", "title" => "Copied"})        # id is 42
+Ticket.create!(title: "Next")                              # the database hands out the id
+```
+
+A key that does not convert to the column's type, for example `"abc"` for an `Int64`, is a
+conversion error and nothing is saved.
+
+A key you leave out is handed out as before: by the database for an integer key, and by Grant for a
+`UUID` key. On PostgreSQL a given integer key does not move the sequence, so a later insert without a
+key can be handed a number that is already taken. After loading rows with given keys, move the
+counter past them:
+
+```crystal
+Ticket.adapter.reset_pk_sequence!(Ticket.table_name)
+```
+
+If the keys come from a request, pass `create` only the fields your app allows.
+
+`update` and `assign_attributes` of a saved record are for its other columns: leave the primary key
+out of what you give them.
+
 ## Insert
 
 Inserts an already created object into the database.

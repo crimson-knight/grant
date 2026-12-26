@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #554: **A new record stores the primary key it is given, whatever else is given with it.** `create!(id: 41)`
+  stored 41, but `create!(id: 41, status: Status::Closed)` dropped the key and the database handed out another
+  one; the same held beside an association object, in `new`, `create` and their `Hash` and block forms.
+  - **What can change for your app:** such a call now stores the key, so a key that is taken fails the save,
+    and one that does not convert is a conversion error. On PostgreSQL a given key does not move the sequence;
+    see [A primary key you give](docs/crud.md#a-primary-key-you-give). `update` and `assign_attributes` of a
+    saved record behave as before.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
