@@ -142,6 +142,7 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
     {"nope", "nofn()", "(SELECT nope)", "(1, 2) = (1, 2, 3)", "(SELECT x FROM nope)"}.each do |expression|
       same "is still resolved: #{expression}", TABLE, "INSERT INTO b(x, x) VALUES (1, #{expression})"
     end
+    same "is not counted for its width under EXISTS either", TABLE, "SELECT EXISTS (SELECT 2 IN (SELECT 1, 2))"
     same "leaves the kept one computed", TABLE, "INSERT INTO b(x, x) VALUES (#{OVERFLOW}, 1)"
   end
 
