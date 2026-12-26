@@ -641,7 +641,8 @@ abstract class Grant::Adapter::Base
 
     Grant::Transaction.run(self, Grant::Transaction::Options.new) do
       exec_control_statement(referential_integrity_off_sql)
-      run_then_restore_referential_integrity(-> { restore_referential_integrity }) { yield }
+      restore = Proc(Nil).new { restore_referential_integrity }
+      run_then_restore_referential_integrity(restore) { yield }
     end
   end
 

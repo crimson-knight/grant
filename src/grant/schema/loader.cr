@@ -168,9 +168,8 @@ module Grant::Schema
       return yield unless @dialect.mysql?
       @adapter.with_connection do |connection|
         connection.exec "SET FOREIGN_KEY_CHECKS = 0"
-        restore = -> do
+        restore = Proc(Nil).new do
           connection.grant_with_session_statements { connection.exec "SET FOREIGN_KEY_CHECKS = 1" }
-          nil
         end
         @adapter.run_then_restore_referential_integrity(restore) { yield }
       end
