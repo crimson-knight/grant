@@ -11,6 +11,10 @@ require "../../support/statement_recorder"
     column name : String?
     has_many :w6r_posts, class_name: W6rPost, foreign_key: :w6r_user_id
     has_many :w6r_published_posts, -> { where(active: true) }, class_name: W6rPost, foreign_key: :w6r_user_id
+    has_many :w6r_later_posts, ->(q : Grant::Query::Builder(W6rPost)) { q.order(:id).offset(1) }, class_name: W6rPost, foreign_key: :w6r_user_id
+    has_many :w6r_unskipped_posts, ->(q : Grant::Query::Builder(W6rPost)) { q.order(:id).offset(0) }, class_name: W6rPost, foreign_key: :w6r_user_id
+    has_many :w6r_all_skipped_posts, ->(q : Grant::Query::Builder(W6rPost)) { q.order(:id).offset(Int64::MAX) }, class_name: W6rPost, foreign_key: :w6r_user_id
+    has_many :w6r_negative_offset_posts, ->(q : Grant::Query::Builder(W6rPost)) { q.order(:id).offset(-1) }, class_name: W6rPost, foreign_key: :w6r_user_id
     has_many :w6r_links, class_name: W6rLink, foreign_key: :w6r_user_id
     has_many :w6r_tags, class_name: W6rTag, through: :w6r_links
   end
@@ -177,6 +181,34 @@ describe "association collection as a chainable relation" do
 
     user.w6r_published_posts.order(score: :desc).pluck(:title).map(&.first).should eq(["d", "a", "b"])
     user.w6r_published_posts.sum(:score).to_s.should eq("9")
+  end
+
+  describe "#all" do
+    it "applies an offset of the association scope beside a raw clause" do
+      user, _ = w6r_fixture
+      user.w6r_later_posts.to_a.map(&.title).should eq(["b", "c", "d"])
+      user.w6r_later_posts.all("AND w6r_posts.score > ?", [1_i64] of Grant::Columns::Type).to_a.map(&.title).should eq(["c", "d"])
+    end
+
+    context "at the boundary: a scope offset of 0 and of Int64::MAX" do
+      it "skips nothing, and skips every row" do
+        user, _ = w6r_fixture
+        user.w6r_unskipped_posts.all("AND w6r_posts.score > ?", [1_i64] of Grant::Columns::Type).to_a.map(&.title).should eq(["a", "c", "d"])
+        user.w6r_all_skipped_posts.all("AND w6r_posts.score > ?", [1_i64] of Grant::Columns::Type).to_a.should be_empty
+      end
+    end
+
+    context "just past the boundary: a scope offset of -1" do
+      it "raises before any statement" do
+        user, _ = w6r_fixture
+        statements = StatementRecorder.statements do
+          expect_raises(ArgumentError, "offset must be an integer between 0 and 9223372036854775807") do
+            user.w6r_negative_offset_posts.all("AND w6r_posts.score > ?", [1_i64] of Grant::Columns::Type).to_a
+          end
+        end
+        w6r_selects(statements).should be_empty
+      end
+    end
   end
 
   it "works on a has_many :through collection" do
