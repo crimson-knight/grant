@@ -7,11 +7,13 @@ module Grant::Schema
   # Reads the live connection's catalogs. The adapter cache cannot distinguish
   # an attachment or a temporary table that shadows the same name in main.
   struct SqliteDropCheck
+    # Uses the same connection for the catalogs, the savepoint and the drop.
     def initialize(@db : DB::Connection)
     end
 
     # Keeps the check and the drop in one snapshot, including when the caller
     # already has a transaction. A later refusal rolls back earlier names.
+    # collar: none, this internal runner has its own #run examples in drop_table_spec.cr and is reached through #drop_table.
     def run(list_of_tables : Array(::String), & : ::String ->) : Nil
       if @db.scalar("PRAGMA foreign_keys") == 0_i64
         list_of_tables.each { |table| yield table }
@@ -32,6 +34,7 @@ module Grant::Schema
       end
     end
 
+    # collar: none, #drop_table in drop_table_spec.cr checks missing, shadowed and qualified names.
     private def check(table : ::String) : Nil
       schema, dot, bare = table.rpartition('.')
       list_of_schemas = @db.query_all("PRAGMA database_list", as: {Int64, ::String, ::String?}).map(&.[1])
@@ -47,26 +50,28 @@ module Grant::Schema
       end
     end
 
+    # collar: none, #drop_table in drop_table_spec.cr checks zero, one and several matching keys.
     private def check_children(catalog : ::String, parent : ::String, list_of_tables : Array(::String)) : Nil
       list_of_actions = [] of ::String
       list_of_tables.each do |child|
         next if child == parent
         # SQLite returns one row per column, grouped by key id and sequence.
         sql = "PRAGMA #{catalog}.foreign_key_list(#{Dialect::Sqlite.quote_literal(child)})"
-        list_of_keys = @db.query_all(sql, as: {Int64, Int64, ::String, ::String, ::String?, ::String, ::String, ::String})
-        list_of_keys.group_by(&.[0]).each_value do |parts|
-          next unless same_name?(parts.first[2], parent)
-          list_of_primary_keys = primary_key(catalog, parent) unless parts.first[4]
+        list_of_keys = @db.query_all(sql, as: {id: Int64, sequence: Int64, parent: ::String, column: ::String,
+                                               target: ::String?, on_update: ::String, on_delete: ::String, match: ::String})
+        list_of_keys.group_by(&.[:id]).each_value do |parts|
+          next unless same_name?(parts.first[:parent], parent)
+          list_of_primary_keys = primary_key(catalog, parent) unless parts.first[:target]
           condition = parts.join(" AND ") do |part|
-            target = part[4] || (list_of_primary_keys && list_of_primary_keys[part[1]]?) ||
+            target = part[:target] || (list_of_primary_keys && list_of_primary_keys[part[:sequence]]?) ||
                      raise InvalidDefinition.new("Missing primary key column for #{quote(child)} referencing #{quote(parent)}")
             # The parent supplies the collation and affinity. Unary + removes
             # the child's affinity without converting the stored value.
-            "p.#{quote(target)} = +c.#{quote(part[3])}"
+            "p.#{quote(target)} = +c.#{quote(part[:column])}"
           end
           probe = "SELECT 1 FROM #{catalog}.#{quote(child)} AS c JOIN #{catalog}.#{quote(parent)} AS p ON #{condition} LIMIT 1"
           if @db.query_one?(probe, as: Int64)
-            list_of_actions << "#{quote(child)} (ON DELETE #{parts.first[6]})"
+            list_of_actions << "#{quote(child)} (ON DELETE #{parts.first[:on_delete]})"
           end
         end
       end

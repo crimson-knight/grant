@@ -295,6 +295,7 @@ module Grant::Schema
       execute_batch([sql])
     end
 
+    # collar: none, SchemaStatements#drop_table dispatches here. drop_table_spec.cr checks both engines and enforcement settings.
     private def each_drop(list_of_tables : Array(::String), allow_foreign_key_actions : Bool, & : ::String ->) : Nil
       if !dialect.sqlite? || allow_foreign_key_actions
         return super(list_of_tables, allow_foreign_key_actions) { |table| yield table }

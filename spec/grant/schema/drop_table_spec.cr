@@ -35,7 +35,7 @@ class DropPostsWithActions < Grant::Schema::Migration
   end
 end
 
-private def with_drop_database(& : Grant::Adapter::Base, DB::Connection, Grant::Schema::AdapterStatements ->) : Nil
+private def with_drop_database(& : Grant::Adapter::Base, DB::Connection, Grant::Schema::AdapterStatements -> T) : T forall T
   M03Fixture.with_second_adapter do |adapter|
     adapter.with_connection do |db|
       db.exec "PRAGMA foreign_keys = ON"
@@ -56,7 +56,7 @@ private def check_comments(db : DB::Connection) : Nil
   db.scalar("PRAGMA foreign_keys").should eq 1_i64
 end
 
-private def check_refusal(action : String) : Nil
+private def check_refusal(action : String) : Array(String)
   with_drop_database do |adapter, db, _|
     seed_posts(db, action)
     check_comments(db)
@@ -67,27 +67,34 @@ private def check_refusal(action : String) : Nil
       error = expect_raises(Grant::Schema::ReferencedTableError) { context.migrate }
       error.message.should eq %(Cannot drop "main"."posts" with SQLite foreign keys on. Referencing rows in "comments" (ON DELETE #{action}). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
     end
-    list_of_drops.should be_empty
+
     db.query_all("SELECT id, title FROM posts", as: {Int64, String}).should eq [{7_i64, "original"}]
     check_comments(db)
     M03Fixture.versions(adapter).should be_empty
     db.scalar("PRAGMA integrity_check").should eq "ok"
+    list_of_drops
   end
 end
 
 describe Grant::Schema::SchemaStatements do
-  describe "#drop_table" do
-    it "drops an unreferenced table in a migration without a DDL transaction" do
-      M03Fixture.with_second_adapter do |adapter|
-        adapter.with_connection do |db|
-          db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
-          Grant::Schema::MigrationContext.for(adapter, DropPostsOutsideTransaction, verbose: false).migrate.should eq [20261222000501_i64]
-          db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
-        end
+  it "drops an unreferenced table in a migration without a DDL transaction" do
+    M03Fixture.with_second_adapter do |adapter|
+      adapter.with_connection do |db|
+        db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+        Grant::Schema::MigrationContext.for(adapter, DropPostsOutsideTransaction, verbose: false).migrate.should eq [20261222000501_i64]
+        db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
       end
     end
+  end
 
-    if CURRENT_ADAPTER == "sqlite"
+  if CURRENT_ADAPTER == "sqlite"
+    describe "#drop_table" do
+      it "records a dry run without a live catalog" do
+        recorder = Grant::Schema::RecordingStatements.new(Grant::Schema::Dialect::Sqlite)
+        recorder.drop_table(:posts, if_exists: true)
+        recorder.statements.should eq [%(DROP TABLE IF EXISTS "posts")]
+      end
+
       context "at the boundary with zero live external references" do
         it "drops the parent of an empty child and skips a missing table only with if_exists" do
           with_drop_database do |_, db, statements|
@@ -117,18 +124,18 @@ describe Grant::Schema::SchemaStatements do
             db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES posts ON DELETE CASCADE)"
             db.exec "INSERT INTO posts VALUES (7, 7)"
             statements.drop_table(:posts)
-            db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+            db.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'posts'").should eq 0_i64
           end
         end
       end
 
       context "just past the boundary with one live external reference" do
         it "refuses CASCADE before sending the drop" do
-          check_refusal("CASCADE")
+          check_refusal("CASCADE").should be_empty
         end
 
         it "refuses SET NULL before sending the drop" do
-          check_refusal("SET NULL")
+          check_refusal("SET NULL").should be_empty
         end
 
         it "names every live action and ignores the PostgreSQL cascade flag" do
@@ -201,15 +208,6 @@ describe Grant::Schema::SchemaStatements do
             db.exec "DELETE FROM comments WHERE y IS NOT NULL"
             statements.drop_table(:posts)
             db.query_one("SELECT * FROM comments", as: {String, String?}).should eq({"07", nil})
-          end
-        end
-
-        it "guards the generated drops in force and drop_join_table" do
-          with_drop_database do |_, db, statements|
-            seed_posts(db)
-            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.create_table(:posts, force: true) { } }
-            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.drop_join_table(:a, :b, table_name: :posts) }
-            check_comments(db)
           end
         end
       end
@@ -289,6 +287,119 @@ describe Grant::Schema::SchemaStatements do
 end
 
 if CURRENT_ADAPTER == "sqlite"
+  describe Grant::Schema::SchemaStatements do
+    describe "#create_table" do
+      it "creates a missing table with force" do
+        with_drop_database do |_, db, statements|
+          statements.create_table(:posts, force: true) { }
+          db.scalar("SELECT count(*) FROM posts").should eq 0_i64
+        end
+      end
+
+      context "at the boundary without live references" do
+        it "replaces the existing table" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            db.exec "DELETE FROM comments"
+            statements.create_table(:posts, force: :cascade) { }
+            db.scalar("SELECT count(*) FROM posts").should eq 0_i64
+          end
+        end
+      end
+
+      context "just past the boundary with a live reference" do
+        it "refuses before the replacement" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.create_table(:posts, force: true) { } }
+            db.scalar("SELECT title FROM posts").should eq "original"
+            check_comments(db)
+          end
+        end
+      end
+    end
+  end
+
+  describe Grant::Schema::AlterStatements do
+    describe "#drop_join_table" do
+      it "uses the derived table name" do
+        with_drop_database do |_, db, statements|
+          db.exec "CREATE TABLE a_b(id INTEGER)"
+          statements.drop_join_table(:b, :a)
+          db.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'a_b'").should eq 0_i64
+        end
+      end
+
+      context "at the boundary with a missing table" do
+        it "honors if_exists" do
+          with_drop_database do |_, db, statements|
+            statements.drop_join_table(:a, :b, if_exists: true)
+            db.scalar("PRAGMA foreign_keys").should eq 1_i64
+          end
+        end
+      end
+
+      context "just past the boundary with a live reference" do
+        it "checks the explicit table name" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.drop_join_table(:a, :b, table_name: :posts) }
+            check_comments(db)
+          end
+        end
+      end
+    end
+  end
+
+  describe Grant::Schema::SqliteDropCheck do
+    describe "#run" do
+      it "leaves a surrounding transaction open after a refusal" do
+        with_drop_database do |_, db, statements|
+          seed_posts(db)
+          db.exec "BEGIN"
+          db.exec "UPDATE posts SET title = 'caller'"
+          expect_raises(Grant::Schema::ReferencedTableError) { statements.drop_table(:posts) }
+          db.scalar("SELECT title FROM posts").should eq "caller"
+          db.exec "ROLLBACK"
+          db.scalar("SELECT title FROM posts").should eq "original"
+          check_comments(db)
+        end
+      end
+
+      context "at the boundary with no external references" do
+        it "holds a snapshot through the actual drop and releases it afterward" do
+          with_drop_database do |_, db, _|
+            db.exec "CREATE TABLE posts(id INTEGER)"
+            Grant::Schema::SqliteDropCheck.new(db).run(["posts"]) do |table|
+              table.should eq "posts"
+              db.exec "DROP TABLE posts"
+            end
+            db.exec "BEGIN"
+            db.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'posts'").should eq 0_i64
+            db.exec "ROLLBACK"
+          end
+        end
+      end
+
+      context "just past the boundary when the caller fails" do
+        it "rolls back the drop and releases the savepoint" do
+          with_drop_database do |_, db, _|
+            db.exec "CREATE TABLE posts(id INTEGER)"
+            expect_raises(ArgumentError, "stop after drop") do
+              Grant::Schema::SqliteDropCheck.new(db).run(["posts"]) do |_|
+                db.exec "DROP TABLE posts"
+                raise ArgumentError.new("stop after drop")
+              end
+            end
+            db.exec "BEGIN"
+            db.scalar("SELECT count(*) FROM posts").should eq 0_i64
+            db.exec "ROLLBACK"
+          end
+        end
+      end
+    end
+  end
+
   describe Grant::Schema::CommandRecorder do
     describe "#drop_table" do
       it "forwards the option when replaying a recorded drop" do
