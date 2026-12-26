@@ -212,7 +212,7 @@ Post.group_by([:published, :author_id])
 
 ## Limit
 
-Limit is using the QueryBuilder and provides the ability to limit the number of tuples returned:
+`limit` sets the maximum number of rows. Zero returns an empty page.
 
 ```crystal
 Post.limit(50)
@@ -220,11 +220,24 @@ Post.limit(50)
 
 ## Offset
 
-Offset is using the QueryBuilder and provides the ability to offset the results. This is used for pagination:
+`offset` skips leading rows. Use a stable order when requesting a page.
 
 ```crystal
-Post.offset(100).limit(50)
+Post.order(:id).offset(100).limit(50)
+Post.order(:id).offset("100").last
 ```
+
+Both methods accept primitive integers and strings of ASCII decimal digits from 0 through
+9,223,372,036,854,775,807. Passing `nil` clears that setting. Leaving a setting
+out preserves it. The readers return `Int64?`. SQLite and MySQL use a SQL
+limit of `Int64::MAX` for an offset alone. The limit reader still returns `nil`.
+
+When upgrading, replace floats, custom numeric objects and signed or space-padded text with an integer or a
+digits-only string. Invalid input now raises `ArgumentError` at the setter with
+`limit must be an integer between 0 and 9223372036854775807` or the corresponding
+message for `offset`. A refused `limit!` or `offset!` preserves loaded records.
+The next accepted change clears the cached page. Negative counts passed to
+`first`, `take` and `last` raise `ArgumentError` before reading any rows.
 
 ## All
 

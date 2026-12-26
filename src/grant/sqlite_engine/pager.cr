@@ -964,8 +964,11 @@ module Grant::SQLiteEngine
         file.unlock(LockLevel::None) if @read_depth == 0
         raise Busy.new
       end
-      if exclusive && !file.lock(LockLevel::Exclusive)
-        file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
+      # sqlite3PagerBegin: the wait for the readers holds RESERVED and PENDING.
+      # Refused, a connection with an open SELECT keeps both until that SELECT
+      # ends (unlockBtreeIfUnused).
+      if exclusive && !BusyWait.attempt(@busy_handler) { file.lock(LockLevel::Exclusive) }
+        file.unlock(LockLevel::None) if @read_depth == 0
         raise Busy.new
       end
       check_no_log_beside { file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None) }

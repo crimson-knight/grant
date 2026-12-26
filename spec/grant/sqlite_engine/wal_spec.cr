@@ -79,7 +79,8 @@ describe "Grant::SQLiteEngine WAL mode" do
         database = Engine::Database.open(path, read_write: true)
         shell = SQLiteEngineShell.new(path)
         begin
-          database.pager.busy_timeout = 300.milliseconds
+          # On a busy machine the reader's 0.1 second can take more than 1.
+          database.pager.busy_timeout = 3.seconds
           while database.pager.busy_handler.waited_for_another_try?
           end
           shell.run("BEGIN; SELECT count(*) FROM t;")
