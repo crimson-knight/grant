@@ -93,6 +93,7 @@ describe Grant::SQLiteEngine::Query::SubtypedRows do
         rows.add(marked, JsonSubtypeSpec::JSON)
         rows.clear
         rows.subtype_of(marked).should eq(0_u8)
+        rows.subtype_of(marked).should_not eq(JsonSubtypeSpec::JSON)
       end
     end
   end
@@ -116,7 +117,9 @@ describe Grant::SQLiteEngine::Query::SubtypedRows do
 
     context "just past the boundary, a row never added" do
       it "gives none" do
-        Grant::SQLiteEngine::Query::SubtypedRows.new.subtype_of([] of Grant::SQLiteEngine::Value).should eq(0_u8)
+        subtype = Grant::SQLiteEngine::Query::SubtypedRows.new.subtype_of([] of Grant::SQLiteEngine::Value)
+        subtype.should eq(0_u8)
+        subtype.should_not eq(JsonSubtypeSpec::JSON)
       end
     end
   end
@@ -139,7 +142,9 @@ describe "JSON marks on Grant's engine" do
 
     context "just past the boundary, a cast to anything but text" do
       it "gives a value without the mark" do
-        JsonSubtypeSpec.value_of("SELECT subtype(CAST(json('5') AS INTEGER))").should eq(0_i64)
+        subtype = JsonSubtypeSpec.value_of("SELECT subtype(CAST(json('5') AS INTEGER))")
+        subtype.should eq(0_i64)
+        subtype.should_not eq(74_i64)
       end
     end
   end
@@ -157,7 +162,9 @@ describe "JSON marks on Grant's engine" do
 
     context "just past the boundary, a best value without the mark" do
       it "gives text" do
-        JsonSubtypeSpec.value_of("SELECT json_array(max(column1)) FROM (VALUES ('[1]'), ('[2]'))").should eq(%(["[2]"]))
+        text = JsonSubtypeSpec.value_of("SELECT json_array(max(column1)) FROM (VALUES ('[1]'), ('[2]'))")
+        text.should eq(%(["[2]"]))
+        text.should_not eq("[[2]]")
       end
     end
   end
@@ -188,7 +195,9 @@ describe Grant::SQLiteEngine::Query::Compiler do
       it "gives text" do
         ["SELECT json(j) FROM t ORDER BY j", "SELECT json(a.j) FROM t AS a JOIN t AS b", "SELECT json(j) FROM t GROUP BY json(j)",
          "SELECT json('[1]') UNION SELECT json('[1]')", "VALUES (json('[1]')), (1)", "SELECT x FROM (SELECT json(j) AS x FROM t)"].each do |sql|
-          kept.call(sql).should eq(0_i64)
+          mark = kept.call(sql)
+          mark.should eq(0_i64)
+          mark.should_not eq(74_i64)
         end
       end
     end
@@ -247,7 +256,9 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     context "just past the boundary: a WHERE that is NULL" do
       it "does not hold the row" do
         table, run = table_and_run.call(setup + [index])
-        run.index_includes?(table, table.list_of_indexes.first.layout, [1_i64, nil, nil, nil] of Grant::SQLiteEngine::Value, 1_i64).should be_false
+        included = run.index_includes?(table, table.list_of_indexes.first.layout, [1_i64, nil, nil, nil] of Grant::SQLiteEngine::Value, 1_i64)
+        included.should be_false
+        included.should_not be_true
       end
     end
   end
