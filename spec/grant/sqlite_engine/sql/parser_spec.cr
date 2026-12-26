@@ -118,6 +118,16 @@ describe SQL::Parser do
     parse_error("SELECT ?32767").message.should eq("variable number must be between ?1 and ?32766")
   end
 
+  it "reads a string index term with at most one COLLATE as a column, as sqlite3StringToId does" do
+    index = parse("CREATE INDEX i ON t('a', ('b' COLLATE nocase) DESC, 'c' COLLATE nocase COLLATE binary) WHERE a = 'a'").as(SQL::CreateIndex)
+    index.columns[0].expression.should eq(SQL::ColumnReference.new(nil, nil, SQL::Name.new("a", "'a'")))
+    index.columns[1].expression.as(SQL::Collate).operand.should be_a(SQL::ColumnReference)
+    index.columns[1].order.desc?.should be_true
+    index.columns[2].expression.as(SQL::Collate).operand.as(SQL::Collate).operand.should be_a(SQL::Literal)
+    index.where.as(SQL::BinaryOperation).right.should be_a(SQL::Literal)
+    parse_error("CREATE INDEX i ON t('a'").message.should eq("incomplete input")
+  end
+
   it "parses the statements Grant issues" do
     [
       %(SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?),

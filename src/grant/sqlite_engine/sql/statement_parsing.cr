@@ -115,6 +115,7 @@ module Grant::SQLiteEngine::SQL
       end
     end
 
+    # collar: none, Parser.parse reaches it; parser_spec.cr covers it there
     private def parse_create_index : Statement
       unique = accept(TokenKind::Unique)
       expect(TokenKind::Index)
@@ -124,10 +125,22 @@ module Grant::SQLiteEngine::SQL
       expect(TokenKind::On)
       table = parse_nm
       expect(TokenKind::LeftParen)
-      columns = parse_ordering_terms
+      columns = parse_ordering_terms.map { |term| string_to_column(term) }
       expect(TokenKind::RightParen)
       where = accept(TokenKind::Where) ? parse_expression : nil
       CreateIndex.new(unique, if_not_exists, schema, name, table, columns, where)
+    end
+
+    # build.c, sqlite3StringToId: an index term that is a string, with at most
+    # one COLLATE, names a column. `IndexDefinition` reads stored terms alike.
+    # collar: none, Parser.parse reaches it; parser_spec.cr covers it there
+    private def string_to_column(term : OrderingTerm) : OrderingTerm
+      expression = term.expression
+      operand = expression.is_a?(Collate) ? expression.operand : expression
+      return term unless operand.is_a?(Literal) && operand.kind.string?
+      column = ColumnReference.new(nil, nil, Name.new(Parser.dequote(operand.text), operand.text))
+      column = Collate.new(column, expression.collation) if expression.is_a?(Collate)
+      OrderingTerm.new(column, term.order, term.nulls)
     end
 
     private def parse_create_view(temporary : Name?) : Statement

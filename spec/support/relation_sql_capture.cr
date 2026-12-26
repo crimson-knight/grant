@@ -5,6 +5,10 @@
 module RelationSqlCapture
   BACKEND = Log::MemoryBackend.new
 
+  # How Grant's log line for a finished statement begins, also for one over the
+  # slow-query limit.
+  FINISHED = /\A(?:Query executed|Slow query detected) \([^)]*\) - /
+
   # SQL statements Grant reports as executed while the block runs, in order.
   # The prepared-statement and bind-value log lines are filtered out.
   def self.statements(& : ->) : Array(String)
@@ -13,8 +17,8 @@ module RelationSqlCapture
     yield
     BACKEND.entries.compact_map do |entry|
       message = entry.message
-      next unless message.starts_with?("Query executed (")
-      message.sub(/\AQuery executed \([^)]*\) - /, "").sub(/ \[[\w:]+\] \[rows: \d+\]\z/, "")
+      next unless message.matches?(FINISHED)
+      message.sub(FINISHED, "").sub(/ \[[\w:]+\] \[rows: \d+\]\z/, "")
     end
   end
 end

@@ -166,6 +166,13 @@ module Grant::SQLite3
       end
 
       abstract def close : Int32
+
+      # Closes the database whatever is still open on it, for a connection
+      # that is refused: nobody holds a statement of it who could finalize it
+      # and ask again.
+      def close_unfinished : Nil
+        close
+      end
     end
 
     # A compiled statement. Parameters are numbered from 1, columns from 0.

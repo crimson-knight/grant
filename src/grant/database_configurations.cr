@@ -3,7 +3,9 @@ require "../adapter/registry"
 require "./connection_registry"
 
 module Grant
-  # Raised when a database configuration file or lookup is invalid.
+  # Raised when a database configuration file or lookup is invalid, or when a
+  # value in the hash of `Grant::ConnectionRegistry.establish_connections` has
+  # the wrong type.
   class DatabaseConfigurationError < Grant::ErrorBase
   end
 
@@ -204,7 +206,16 @@ module Grant
     # `Grant::ConnectionRegistry`. Primaries register under the writing role,
     # replicas under the reading role of their database with increasing replica
     # indexes. Returns the configurations that were registered.
+    #
+    # Raises `DatabaseConfigurationError`, before registering any of them, when
+    # an entry's `pool:` is below 1.
     def establish_connections : Array(DatabaseConfig)
+      configs_for(env: @env).each do |config|
+        next if config.pool_size >= 1
+        raise DatabaseConfigurationError.new(
+          "Database #{config.name.inspect} in #{@env.inspect}: pool must be at least 1 (got #{config.pool_size})")
+      end
+
       replica_counts = Hash(String, Int32).new(0)
       configs_for(env: @env).each do |config|
         index = 0

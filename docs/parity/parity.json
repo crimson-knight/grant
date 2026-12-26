@@ -74,7 +74,7 @@
         "spec/grant/schema/dumper_spec.cr",
         "spec/grant/tasks/database_tasks_spec.cr"
       ],
-      "gap": "MySQL dump queries are written but untested. NULLS ordering, collations, views and triggers are not in the Crystal dump.",
+      "gap": "MySQL dump queries are written but untested. NULLS ordering, collations on PostgreSQL and MySQL, views and triggers are not in the Crystal dump.",
       "not_applicable_reason": ""
     },
     {

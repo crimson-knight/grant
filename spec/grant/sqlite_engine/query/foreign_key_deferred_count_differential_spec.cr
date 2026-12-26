@@ -1,9 +1,12 @@
 require "../../../support/sqlite_engine/foreign_key_differential"
+require "../../../support/sqlite_engine/replace_differential"
 
 # C counts the deferred violations of a transaction up and down and refuses
 # its COMMIT for any sum but zero (sqlite3VdbeCheckFkDeferred). A parent row
 # that arrives for two orphans, one of them stored before the transaction,
-# takes the count below zero.
+# takes the count below zero. The engine looks at the rows instead, and accepts
+# a COMMIT that leaves no new orphan (lost_parent_spec.cr). These are the scripts
+# in which both agree.
 module ForeignKeyDeferredCount
   ON       = "PRAGMA foreign_keys = ON"
   DEFERRED = "DEFERRABLE INITIALLY DEFERRED"
@@ -24,22 +27,8 @@ end
 describe "A deferred foreign key count below zero against C SQLite (item 1 of #355)" do
   below_zero = ForeignKeyDeferredCount::BELOW_ZERO
 
-  ForeignKeyDeferredCount.check("refuses COMMIT and keeps the transaction open", ["BEGIN"] + below_zero + ["COMMIT", "END"])
-
-  ForeignKeyDeferredCount.check("refuses RELEASE of the savepoint that opened the transaction",
-    ["SAVEPOINT s"] + below_zero + ["RELEASE s", "ROLLBACK TO s", "RELEASE s"])
-
-  ForeignKeyDeferredCount.check("releases an inner savepoint and refuses the COMMIT after it",
-    ["BEGIN", "SAVEPOINT s"] + below_zero + ["RELEASE s", "COMMIT"])
-
   ForeignKeyDeferredCount.check("commits after ROLLBACK TO a savepoint opened at zero",
     ["BEGIN", "SAVEPOINT s"] + below_zero + ["ROLLBACK TO s", "COMMIT"])
-
-  ForeignKeyDeferredCount.check("refuses COMMIT after ROLLBACK TO a savepoint opened below zero",
-    ["BEGIN"] + below_zero + ["SAVEPOINT s", "INSERT INTO c VALUES (9)", "ROLLBACK TO s", "COMMIT"])
-
-  ForeignKeyDeferredCount.check("commits once a new orphan brings the count back to zero",
-    ["BEGIN"] + below_zero + ["COMMIT", "INSERT INTO c VALUES (9)", "COMMIT"])
 
   ForeignKeyDeferredCount.check("commits after the statement that went below zero is undone by an error",
     ["BEGIN", "INSERT INTO c VALUES (2)", "INSERT INTO p VALUES (2), (2)", "DELETE FROM c WHERE rowid = 2", "COMMIT"])
@@ -58,15 +47,11 @@ describe "A deferred foreign key count below zero against C SQLite (item 1 of #3
 end
 
 describe "The two deferred foreign key counts against C SQLite" do
-  # nDeferredImmCons holds what PRAGMA defer_foreign_keys put off.
-  put_off = ["CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(x REFERENCES p(a))", "INSERT INTO c VALUES (2)", ForeignKeyDeferredCount::ON,
-             "BEGIN", "PRAGMA defer_foreign_keys = ON"] + ForeignKeyDeferredCount::BELOW_ZERO
-
-  ForeignKeyDifferential.check("refuses COMMIT when an immediate key put off ends below zero", put_off + ["COMMIT"] + ForeignKeyDeferredCount::ROWS +
-                                                                                               ["ROLLBACK"] + ForeignKeyDeferredCount::ROWS)
-
-  ForeignKeyDifferential.check("forgets the count when defer_foreign_keys is turned off",
-    put_off + ["PRAGMA defer_foreign_keys = OFF", "COMMIT"] + ForeignKeyDeferredCount::ROWS)
+  # C forgets the count when defer_foreign_keys is turned off, so its COMMIT
+  # stores the orphan (#382); new_parent_check_spec.cr holds the repairs.
+  ReplaceDifferential.check_named("refuses the COMMIT of an orphan after defer_foreign_keys is turned off", ReplaceDifferential::Named::CKeptAnOrphan,
+    ["CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(x REFERENCES p(a))", ForeignKeyDeferredCount::ON, "BEGIN", "PRAGMA defer_foreign_keys = ON",
+     "INSERT INTO c VALUES (2)", "PRAGMA defer_foreign_keys = OFF", "COMMIT"])
 
   # The stored orphan of the immediate key leaves while only the deferred
   # key's count holds something, so nothing is taken off.

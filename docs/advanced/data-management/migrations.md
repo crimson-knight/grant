@@ -42,7 +42,7 @@ crystal-alpha and Minecart), add Micrate to `shard.yml`:
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0
+    commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5
   micrate:
     github: amberframework/micrate
     commit: b8355cfe0cbc1d8f6a4fa705c44e4165efb618a5 # v0.15.1
@@ -50,7 +50,7 @@ dependencies:
   # Only for MySQL:
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
+    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
 ```
 
 Micrate 0.15.1, its latest release, asks for crystal-db 0.11 and lists
@@ -72,7 +72,7 @@ dependencies:
     version: 0.15.0
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: ab5128bfe473618e9c86d6303fbf486d61430e8a # v0.22.0
+    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
   pg:
     github: will/crystal-pg
     commit: 8b63363430edb5c09d5612f9776e6398efe48bce # v0.31.0

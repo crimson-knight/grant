@@ -47,8 +47,8 @@ module Grant
       DEFAULT_RETRY_ATTEMPTS    = 1
       DEFAULT_RETRY_DELAY       = 0.2.seconds
 
-      property pool_size : Int32 = DEFAULT_POOL_SIZE
-      property initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
+      getter pool_size : Int32 = DEFAULT_POOL_SIZE
+      getter initial_pool_size : Int32 = DEFAULT_INITIAL_POOL_SIZE
       property checkout_timeout : Time::Span = DEFAULT_CHECKOUT_TIMEOUT
       property retry_attempts : Int32 = DEFAULT_RETRY_ATTEMPTS
       property retry_delay : Time::Span = DEFAULT_RETRY_DELAY
@@ -56,14 +56,23 @@ module Grant
       # The crystal-db parameter names of the pool settings given explicitly.
       @given_pool_parameters = Set(String).new
 
-      def pool_size=(@pool_size : Int32) : Int32
+      # Sets the most connections the pool opens, 1 or more. crystal-db reads
+      # a `max_pool_size` of 0 as no cap and a negative one as a pool that
+      # never connects, so both raise `ArgumentError` and keep the size set
+      # before.
+      def pool_size=(pool_size : Int32) : Int32
+        raise ArgumentError.new("pool_size must be at least 1 (got #{pool_size})") if pool_size < 1
         @given_pool_parameters << "max_pool_size"
-        @pool_size
+        @pool_size = pool_size
       end
 
-      def initial_pool_size=(@initial_pool_size : Int32) : Int32
+      # Sets the connections the pool opens up front, 0 or more (`build_pool_url`
+      # writes at most `pool_size`). A negative count raises `ArgumentError` and
+      # keeps the count set before.
+      def initial_pool_size=(initial_pool_size : Int32) : Int32
+        raise ArgumentError.new("initial_pool_size must not be negative (got #{initial_pool_size})") if initial_pool_size < 0
         @given_pool_parameters << "initial_pool_size"
-        @initial_pool_size
+        @initial_pool_size = initial_pool_size
       end
 
       def checkout_timeout=(@checkout_timeout : Time::Span) : Time::Span
@@ -107,14 +116,25 @@ module Grant
       # transaction mode (SQLite always prepares). `statement_limit` bounds
       # the prepared statements cached per connection; 0 turns the cache off.
       property prepared_statements : Bool = true
-      property statement_limit : Int32 = 1000
+      getter statement_limit : Int32 = 1000
+
+      # Sets the most prepared statements cached per connection: 0 turns the
+      # cache off, 1 and up bound it. A negative limit would leave the cache
+      # on and unbounded, so it raises `ArgumentError` and keeps the limit set
+      # before.
+      def statement_limit=(statement_limit : Int32) : Int32
+        raise ArgumentError.new("statement_limit must not be negative (got #{statement_limit})") if statement_limit < 0
+        @statement_limit = statement_limit
+      end
 
       # Which read replica of a database/shard this connection is, and how many
       # reads a weighted strategy sends it. Only used by the `:reading` role.
       property replica_index : Int32 = 0
       property replica_weight : Int32 = 1
 
-      # Health check configuration
+      # Health check configuration. `health_check: false` registers the monitor
+      # without its background timer.
+      property? health_check : Bool = true
       property health_check_interval : Time::Span = 30.seconds
       property health_check_timeout : Time::Span = 5.seconds
 
@@ -125,10 +145,12 @@ module Grant
                      @health_check_timeout = 5.seconds, *,
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
-                     @prepared_statements = true, @statement_limit = 1000,
-                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
+                     @prepared_statements = true, statement_limit : Int32 = 1000,
+                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds,
+                     @health_check : Bool = true)
         @url = url
         @url_provider = nil
+        self.statement_limit = statement_limit
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
       end
 
@@ -141,10 +163,12 @@ module Grant
                      @health_check_timeout = 5.seconds,
                      @max_idle_pool_size = nil, @idle_timeout = nil, @keepalive = nil,
                      @reaping_frequency = 1.minute, @min_connections = 0, @max_age = nil,
-                     @prepared_statements = true, @statement_limit = 1000,
-                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds)
+                     @prepared_statements = true, statement_limit : Int32 = 1000,
+                     @replica_index = 0, @replica_weight = 1, @verify_idle_after = 30.seconds,
+                     @health_check : Bool = true)
         @url = nil
         @url_provider = url_provider
+        self.statement_limit = statement_limit
         apply_pool_settings(pool_size, initial_pool_size, checkout_timeout, retry_attempts, retry_delay)
       end
 
@@ -237,14 +261,16 @@ module Grant
         uri.to_s
       end
 
-      # The given setting, else a whole number the URL already carries, else
-      # Grant's default.
+      # The given setting, else a whole number from 0 to `Int32::MAX` the URL
+      # already carries, else Grant's default. A negative count in the URL
+      # would give crystal-db a pool that never connects, so it falls back too
+      # (#327).
       private def chosen_count(params : URI::Params, name : String, value : Int32) : Int32
         return value if @given_pool_parameters.includes?(name)
 
         if written = params[name]?
           if count = written.to_i?
-            return count
+            return count if count >= 0
           end
         end
         value
@@ -348,6 +374,10 @@ module Grant
     #   `nil` disables) is probed with `SELECT 1` when taken from the pool and
     #   replaced when it is dead, so a restarted server does not fail one
     #   statement per idle connection. Busier connections are never probed.
+    # * *health_check* — whether to run background health probes for this
+    #   connection (`true` by default; `false` disables background probes while
+    #   keeping on-demand `#verify!` available). `true` does not override
+    #   `Grant.settings.health_checks_enabled = false`.
     # * *health_check_interval* / *health_check_timeout* — the health monitor.
     #
     # For a URL that is only known at runtime (a device's data directory, say),
@@ -384,6 +414,7 @@ module Grant
       replica_index : Int32 = 0,
       replica_weight : Int32 = 1,
       verify_idle_after : Time::Span? = 30.seconds,
+      health_check : Bool = true,
     )
       spec = ConnectionSpec.new(
         database, adapter, url, role, shard,
@@ -394,7 +425,8 @@ module Grant
         keepalive: keepalive, max_age: max_age, reaping_frequency: reaping_frequency,
         min_connections: min_connections, prepared_statements: prepared_statements,
         statement_limit: statement_limit, replica_index: replica_index,
-        replica_weight: replica_weight, verify_idle_after: verify_idle_after
+        replica_weight: replica_weight, verify_idle_after: verify_idle_after,
+        health_check: health_check
       )
       register_spec(spec, eager: true)
     end
@@ -451,6 +483,7 @@ module Grant
       replica_index : Int32 = 0,
       replica_weight : Int32 = 1,
       verify_idle_after : Time::Span? = 30.seconds,
+      health_check : Bool = true,
     )
       spec = ConnectionSpec.new(
         database, adapter, role, url_provider: url_provider, shard: shard,
@@ -462,7 +495,8 @@ module Grant
         keepalive: keepalive, max_age: max_age, reaping_frequency: reaping_frequency,
         min_connections: min_connections, prepared_statements: prepared_statements,
         statement_limit: statement_limit, replica_index: replica_index,
-        replica_weight: replica_weight, verify_idle_after: verify_idle_after
+        replica_weight: replica_weight, verify_idle_after: verify_idle_after,
+        health_check: health_check
       )
       # eager: false → the adapter instance (and therefore the URL provider) is
       # not materialized until first use.
@@ -658,7 +692,7 @@ module Grant
     # Registers many connections at once from a config hash keyed by database
     # name. Each value is a `NamedTuple` describing one database's connections.
     #
-    # Per-database keys (all optional):
+    # Per-database keys (all optional except `adapter:`):
     #
     # * `adapter:` — the adapter class (**required** for that entry).
     # * `writer:` / `reader:` — eager writer/reader URLs (`String`), registered as
@@ -670,7 +704,13 @@ module Grant
     # * `pool:` — a `NamedTuple` of pool options (`max_pool_size`,
     #   `initial_pool_size`, `max_idle_pool_size`, `checkout_timeout`,
     #   `retry_attempts`, `retry_delay`).
-    # * `health_check:` — a `NamedTuple` with `interval` / `timeout`.
+    # * `health_check:` — `false` to disable background probes (`true` is the
+    #   default), or a `NamedTuple` with `enabled` (`Bool`), `interval` and/or
+    #   `timeout` (`Time::Span`).
+    #
+    # A key that is left out, or whose value is `nil`, keeps its default. A value
+    # of another type raises `Grant::DatabaseConfigurationError` naming the
+    # database and the key, before any connection of *config* is registered.
     #
     # Each present URL/provider is forwarded to `#establish_connection`.
     #
@@ -685,51 +725,79 @@ module Grant
     # })
     # ```
     def self.establish_connections(config : Hash(String, NamedTuple))
-      config.each do |database, settings|
-        # Extract settings with defaults
-        adapter = settings[:adapter].as(Adapter::Base.class)
+      checked = config.map { |database, settings| {database, checked_settings(database, settings)} }
+      checked.each do |database, settings|
+        adapter = settings[:adapter]
+        options = settings[:options]
 
-        # Extract pool settings if provided
-        pool_config = settings[:pool]?.as?(NamedTuple)
-        options = {
-          pool_size:             pool_config.try(&.[:max_pool_size]?.as?(Int32)),
-          initial_pool_size:     pool_config.try(&.[:initial_pool_size]?.as?(Int32)),
-          max_idle_pool_size:    pool_config.try(&.[:max_idle_pool_size]?.as?(Int32)),
-          checkout_timeout:      pool_config.try(&.[:checkout_timeout]?.as?(Time::Span)),
-          retry_attempts:        pool_config.try(&.[:retry_attempts]?.as?(Int32)),
-          retry_delay:           pool_config.try(&.[:retry_delay]?.as?(Time::Span)),
-          health_check_interval: settings[:health_check]?.as?(NamedTuple).try(&.[:interval]?.as?(Time::Span)) || 30.seconds,
-          health_check_timeout:  settings[:health_check]?.as?(NamedTuple).try(&.[:timeout]?.as?(Time::Span)) || 5.seconds,
-        }
-
-        if writer_url = settings[:writer]?.as?(String)
-          establish_connection(**options, database: database, adapter: adapter, url: writer_url, role: :writing)
+        settings[:urls].each do |role, url|
+          establish_connection(**options, database: database, adapter: adapter, url: url, role: role) if url
         end
 
-        if reader_url = settings[:reader]?.as?(String)
-          establish_connection(**options, database: database, adapter: adapter, url: reader_url, role: :reading)
-        end
-
-        # Single connection (no reader/writer split)
-        if url = settings[:url]?.as?(String)
-          establish_connection(**options, database: database, adapter: adapter, url: url, role: :primary)
-        end
-
-        # Lazy URL provider variants. A device/desktop config can supply a
-        # `url_provider: -> String` (and/or `writer_provider`/`reader_provider`)
-        # whose proc is invoked once on first pool build rather than now.
-        if writer_provider = settings[:writer_provider]?.as?(Proc(String))
-          establish_connection(**options, database: database, adapter: adapter, url_provider: writer_provider, role: :writing)
-        end
-
-        if reader_provider = settings[:reader_provider]?.as?(Proc(String))
-          establish_connection(**options, database: database, adapter: adapter, url_provider: reader_provider, role: :reading)
-        end
-
-        if url_provider = settings[:url_provider]?.as?(Proc(String))
-          establish_connection(**options, database: database, adapter: adapter, url_provider: url_provider, role: :primary)
+        # Lazy URL provider variants, for a device/desktop config: the proc is
+        # invoked once on first pool build rather than now.
+        settings[:url_providers].each do |role, provider|
+          establish_connection(**options, database: database, adapter: adapter, url_provider: provider, role: role) if provider
         end
       end
+    end
+
+    # Reads one entry of the `#establish_connections` hash, refusing every value
+    # of the wrong type.
+    private def self.checked_settings(database : String, settings : NamedTuple)
+      adapter = settings[:adapter]
+      refuse_setting(database, "adapter", "an adapter class", adapter) unless adapter.is_a?(Adapter::Base.class)
+      pool = settings[:pool]?
+      refuse_setting(database, "pool", "a NamedTuple", pool) unless pool.nil? || pool.is_a?(NamedTuple)
+      pool = pool.is_a?(NamedTuple) ? pool : nil
+      health = settings[:health_check]?
+      unless health.nil? || health.is_a?(Bool) || health.is_a?(NamedTuple)
+        refuse_setting(database, "health_check", "a Bool or a NamedTuple", health)
+      end
+      enabled = health.is_a?(Bool) ? health : nil
+      health = health.is_a?(NamedTuple) ? health : nil
+      enabled = setting(database, "health_check.enabled", health.try(&.[:enabled]?), Bool) if enabled.nil?
+
+      {
+        adapter: adapter,
+        urls:    {
+          writing: setting(database, "writer", settings[:writer]?, String),
+          reading: setting(database, "reader", settings[:reader]?, String),
+          primary: setting(database, "url", settings[:url]?, String),
+        },
+        url_providers: {
+          writing: setting(database, "writer_provider", settings[:writer_provider]?, Proc(String)),
+          reading: setting(database, "reader_provider", settings[:reader_provider]?, Proc(String)),
+          primary: setting(database, "url_provider", settings[:url_provider]?, Proc(String)),
+        },
+        options: {
+          pool_size:             setting(database, "pool.max_pool_size", pool.try(&.[:max_pool_size]?), Int32),
+          initial_pool_size:     setting(database, "pool.initial_pool_size", pool.try(&.[:initial_pool_size]?), Int32),
+          max_idle_pool_size:    setting(database, "pool.max_idle_pool_size", pool.try(&.[:max_idle_pool_size]?), Int32),
+          checkout_timeout:      setting(database, "pool.checkout_timeout", pool.try(&.[:checkout_timeout]?), Time::Span),
+          retry_attempts:        setting(database, "pool.retry_attempts", pool.try(&.[:retry_attempts]?), Int32),
+          retry_delay:           setting(database, "pool.retry_delay", pool.try(&.[:retry_delay]?), Time::Span),
+          health_check:          enabled.nil? ? true : enabled,
+          health_check_interval: setting(database, "health_check.interval", health.try(&.[:interval]?), Time::Span) || 30.seconds,
+          health_check_timeout:  setting(database, "health_check.timeout", health.try(&.[:timeout]?), Time::Span) || 5.seconds,
+        },
+      }
+    end
+
+    # Returns *value* when it is a *type*, and `nil` when it was left out or is
+    # `nil`.
+    private def self.setting(database : String, key : String, value, type : T.class) : T? forall T
+      return if value.nil?
+      return value if value.is_a?(T)
+
+      refuse_setting(database, key, "of type #{T}", value)
+    end
+
+    # Names the type of the refused value and never the value itself, because a
+    # URL can carry a password.
+    private def self.refuse_setting(database : String, key : String, expected : String, value) : NoReturn
+      raise Grant::DatabaseConfigurationError.new(
+        "Database #{database.inspect}: #{key} must be #{expected} (got #{value.class})")
     end
 
     # Resolves and returns the `Grant::Adapter::Base` for *database* / *role* /

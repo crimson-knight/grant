@@ -56,7 +56,14 @@ module Grant::SQLiteEngine::Query
     # there), refuses one that already holds anything, and copies.
     private def write_copy(source : Pager, file : String) : Nil
       # unixFileSize reports a one-byte file as empty, so C writes over it.
-      File.open(file, "r+", &.truncate) if File.exists?(file) && File.size(file) == 1
+      if File.exists?(file) && File.size(file) == 1
+        one_byte = FileSystem.native.open(file)
+        begin
+          one_byte.truncate(0)
+        ensure
+          one_byte.close
+        end
+      end
       target = begin
         Pager.open_read_write(FileSystem.native, file)
       rescue File::Error

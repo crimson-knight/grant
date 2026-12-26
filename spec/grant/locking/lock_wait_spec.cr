@@ -113,13 +113,13 @@ describe "Row lock waits" do
       it "raises LockWaitTimeout for NOWAIT on a row another connection holds" do
         job = LockWaitSpecJob.create!(state: "queued")
         lock_wait_spec_holding(job.id!) do
-          LockWaitSpecJob.transaction do
-            error = expect_raises(Grant::LockWaitTimeout) do
+          error = expect_raises(Grant::LockWaitTimeout) do
+            LockWaitSpecJob.transaction do
               LockWaitSpecJob.where(id: job.id).lock(Grant::Locking::LockMode::UpdateNoWait).first!
             end
-            error.cause.should_not be_nil
-            error.sql.to_s.should contain("NOWAIT")
           end
+          error.cause.should_not be_nil
+          error.sql.to_s.should contain("NOWAIT")
         end
       end
 
@@ -134,8 +134,8 @@ describe "Row lock waits" do
             job.with_lock(Grant::Locking::LockMode::UpdateNoWait) { |_locked| :never }
           end
 
-          LockWaitSpecJob.transaction do
-            expect_raises(Grant::LockWaitTimeout) { job.lock!(Grant::Locking::LockMode::UpdateNoWait) }
+          expect_raises(Grant::LockWaitTimeout) do
+            LockWaitSpecJob.transaction { job.lock!(Grant::Locking::LockMode::UpdateNoWait) }
           end
         end
         job.state.should eq("queued")
@@ -198,7 +198,9 @@ describe "Row lock waits" do
           LockWaitSpecJob.transaction do
             LockWaitSpecJob.where(id: job.id).lock(Grant::Locking::LockMode::Share).first!.state.should eq("queued")
             expect_raises(Grant::LockWaitTimeout) do
-              LockWaitSpecJob.where(id: job.id).lock(Grant::Locking::LockMode::UpdateNoWait).first!
+              LockWaitSpecJob.transaction(requires_new: true) do
+                LockWaitSpecJob.where(id: job.id).lock(Grant::Locking::LockMode::UpdateNoWait).first!
+              end
             end
           end
         end

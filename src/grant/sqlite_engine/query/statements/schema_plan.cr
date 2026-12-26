@@ -296,6 +296,7 @@ module Grant::SQLiteEngine::Query
       plain ? text : %("#{text.gsub('"', "\"\"")}")
     end
 
+    # collar: none, #run reaches it; quoted_index_column_differential_spec.cr covers it there
     private def create_index(statement : SQL::CreateIndex, run : WriteRun) : Nil
       name = statement.name.value
       table_name = statement.table.value
@@ -312,7 +313,8 @@ module Grant::SQLiteEngine::Query
           expression = expression.operand
         end
         if expression.is_a?(SQL::ColumnReference) && expression.table.nil? && info.column_index(expression.column.value).nil?
-          unless RowidName.rowid?(info, expression.column.value)
+          # A name in single quotes is a column's, never the rowid's.
+          if expression.column.text.starts_with?('\'') || !RowidName.rowid?(info, expression.column.value)
             # A double-quoted name that is no column reads as a string
             # (DQS in DDL), which makes an expression index.
             next if expression.column.text.starts_with?('"')
@@ -372,6 +374,9 @@ module Grant::SQLiteEngine::Query
         @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
         database.drop(entry.object_name)
         drop_temp_triggers_of(entry.object_name)
+        @session.lost_parents.drop_table(database, entry.object_name)
+        # The rows still remembered are judged by the schema without the table.
+        @session.reset_schema unless @session.lost_parents.empty?
       when .view?
         unless entry && entry.object_type == "view"
           if entry && entry.table?
@@ -408,21 +413,23 @@ module Grant::SQLiteEngine::Query
 
     # The DELETE of sqlite3FkDropTable: deleting a parent's rows runs the
     # children's actions, and a child row left without its parent fails
-    # the DROP.
+    # the DROP. A table that is no parent has its rows deleted, and counted by
+    # changes(), only while a row of any table waits for its parent. C asks its
+    # sum of violations for that, the engine the rows, as for a COMMIT (#491).
     private def drop_table_rows(name : String, run : WriteRun) : Nil
       return unless codes_implicit_delete?(name, schema_name)
       table = run.table(name, schema_name)
-      return if @session.list_of_child_tables(table).empty? && @session.deferred_violations.nothing_counted?
+      return if @session.list_of_child_tables(table).empty? && !@session.commit_refused?
       rows = [] of {Int64?, Array(Value)}
       run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       run.triggers_disabled = true
       begin
-        rows.each { |rowid, row| run.delete_row(table, rowid, row) }
+        rows.each { |rowid, row| run.delete_stored_row(table, rowid, row) }
       ensure
         run.triggers_disabled = false
       end
       unless @session.defer_foreign_keys?
-        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.immediate_violations != 0
+        raise ConstraintError.new("FOREIGN KEY constraint failed") if run.leaves_an_orphan?
       end
     end
   end

@@ -19,11 +19,36 @@ require "../../spec_helper"
     validates_numericality_of :discount, only_integer: true, allow_blank: true
     validates_numericality_of :code, only_numeric: true, allow_nil: true
   end
+
+  class W6NrCustomer < Grant::Base
+    connection {{ adapter_literal }}
+    table w6_nr_customers
+
+    column id : Int64, primary: true
+    column name : String?
+  end
+
+  # An association object among the attributes sends them all through
+  # Columns#set_attributes, which reads them from one Hash.
+  class W6NrPurchase < Grant::Base
+    connection {{ adapter_literal }}
+    table w6_nr_purchases
+
+    column id : Int64, primary: true
+    column quantity : Int32
+    column discount : Int32?
+
+    belongs_to :customer, class_name: W6NrCustomer, foreign_key: customer_id : Int64?
+
+    validates_numericality_of :discount, only_integer: true, allow_nil: true
+  end
 {% end %}
 
 describe "validates_numericality_of with the raw value" do
   before_all do
     W6NrOrder.migrator.drop_and_create
+    W6NrCustomer.migrator.drop_and_create
+    W6NrPurchase.migrator.drop_and_create
   end
 
   it "adds :not_a_number instead of raising when text is assigned to an Int32 column" do
@@ -76,6 +101,235 @@ describe "validates_numericality_of with the raw value" do
     order.valid?.should be_false
     order.errors.map(&.type).should eq([:out_of_range])
     order.errors[:quantity].should eq(["is out of range"])
+  end
+
+  describe "an Int32 column given text" do
+    it "stores a typical number given as text" do
+      order = W6NrOrder.new(quantity: 1, discount: "15")
+      order.valid?.should be_true
+      order.discount.should eq(15)
+    end
+
+    context "at the boundary: Int32::MAX and Int32::MIN" do
+      it "stores both" do
+        {"2147483647" => Int32::MAX, "-2147483648" => Int32::MIN}.each do |text, stored|
+          order = W6NrOrder.new(quantity: 1, discount: text)
+          order.valid?.should be_true
+          order.discount.should eq(stored)
+        end
+      end
+    end
+
+    context "just past the boundary: one step past either end" do
+      it "reports :out_of_range and stores nothing" do
+        {"2147483648", "-2147483649"}.each do |one_past|
+          order = W6NrOrder.new(quantity: 1, discount: one_past)
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+          order.errors[:discount].should eq(["is out of range"])
+          order.discount.should be_nil
+        end
+      end
+    end
+  end
+
+  describe "an Int32 column given text it cannot hold" do
+    context "integers past Int64 and past Float64 (#330)" do
+      it "reports :out_of_range on the keyword path and stores nothing" do
+        {"9223372036854775808", "-9223372036854775809", "1" + "0" * 400}.each do |text|
+          order = W6NrOrder.new(quantity: 1, discount: text)
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+          order.errors[:discount].should eq(["is out of range"])
+          order.discount.should be_nil
+        end
+      end
+
+      it "reports :out_of_range on the Hash path and stores nothing" do
+        {"9223372036854775808", "-9223372036854775809", "1" + "0" * 400}.each do |text|
+          order = W6NrOrder.new
+          order.set_attributes({"quantity" => "1", "discount" => text} of String | Symbol => String)
+          order.discount.should be_nil
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+          order.errors[:discount].should eq(["is out of range"])
+        end
+      end
+    end
+
+    context "bytes that are not UTF-8, and digits that are not 0 to 9" do
+      it "reports :not_a_number on both paths, without raising" do
+        {"\xff", "12\xff", "\xff12", "\u0663", "12\u0663", "\uff13", "+", "-", "+-1", "1 2"}.each do |text|
+          keyword = W6NrOrder.new(quantity: 1, discount: text)
+          keyword.discount.should be_nil
+          keyword.valid?.should be_false
+          keyword.errors.map(&.type).should eq([:not_a_number])
+
+          hash = W6NrOrder.new
+          hash.set_attributes({"quantity" => "1", "discount" => text} of String | Symbol => String)
+          hash.discount.should be_nil
+          hash.valid?.should be_false
+          hash.errors.map(&.type).should eq([:not_a_number])
+        end
+      end
+    end
+
+    context "a sign or surrounding whitespace around digits that do not fit" do
+      it "reports :out_of_range" do
+        {"+2147483648", " 2147483648", "2147483648\n"}.each do |text|
+          order = W6NrOrder.new(quantity: 1, discount: text)
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+        end
+      end
+    end
+
+    context "fractions, non-numeric text and special values after a column that converted" do
+      it "reports a fraction as :not_an_integer and the rest as :not_a_number, storing nothing" do
+        {"2.5" => :not_an_integer, "abc" => :not_a_number, "NaN" => :not_a_number,
+         "Infinity" => :not_a_number, "-Infinity" => :not_a_number}.each do |text, type|
+          order = W6NrOrder.new(quantity: 1, discount: text)
+          order.quantity.should eq(1)
+          order.discount.should be_nil
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([type])
+        end
+      end
+    end
+
+    context "empty and blank text on a column without allow_blank" do
+      it "reports :not_a_number on both paths" do
+        {"", "   "}.each do |text|
+          keyword = W6NrOrder.new(quantity: text)
+          keyword.valid?.should be_false
+          keyword.errors[:quantity].should eq(["is not a number"])
+
+          hash = W6NrOrder.new
+          hash.set_attributes({"quantity" => text} of String | Symbol => String)
+          hash.valid?.should be_false
+          hash.errors[:quantity].should eq(["is not a number"])
+        end
+      end
+    end
+
+    context "a column without a numericality validator" do
+      it "leaves it unassigned and keeps a ConversionError" do
+        {"2147483648", "abc"}.each do |text|
+          order = W6NrOrder.new(quantity: 1, plain: text)
+          order.plain.should be_nil
+          order.valid?.should be_false
+          order.errors.any?(Grant::ConversionError).should be_true
+        end
+      end
+    end
+
+    context "existing values and the columns after a failing one" do
+      it "keeps the value a column held when its new text does not fit, on assign_attributes and set_attributes" do
+        order = W6NrOrder.new(quantity: 1, discount: 5)
+        order.assign_attributes(quantity: 2, discount: "2147483648")
+        order.quantity.should eq(2)
+        order.discount.should eq(5)
+        order.valid?.should be_false
+        order.errors.map(&.type).should eq([:out_of_range])
+
+        order = W6NrOrder.new(quantity: 1, discount: 5)
+        order.set_attributes({"quantity" => "2", "discount" => "2147483648"} of String | Symbol => String)
+        order.quantity.should eq(2)
+        order.discount.should eq(5)
+        order.valid?.should be_false
+        order.errors.map(&.type).should eq([:out_of_range])
+      end
+
+      it "assigns a valid column that follows a failing one" do
+        order = W6NrOrder.new(quantity: 1, discount: "2147483648", plain: "7")
+        order.plain.should eq(7)
+        order.discount.should be_nil
+
+        order = W6NrOrder.new
+        order.set_attributes({"quantity" => "1", "discount" => "2147483648", "plain" => "7"} of String | Symbol => String)
+        order.plain.should eq(7)
+        order.discount.should be_nil
+      end
+    end
+  end
+
+  describe "#set_attributes" do
+    it "converts a typical Int32 given as text" do
+      order = W6NrOrder.new
+      order.set_attributes({"quantity" => "3", "discount" => "15"} of String | Symbol => String)
+      order.quantity.should eq(3)
+      order.discount.should eq(15)
+    end
+
+    context "at the boundary: Int32::MAX and Int32::MIN given as text" do
+      it "stores both" do
+        {"2147483647" => Int32::MAX, "-2147483648" => Int32::MIN}.each do |text, stored|
+          order = W6NrOrder.new
+          order.set_attributes({"quantity" => "1", "discount" => text} of String | Symbol => String)
+          order.discount.should eq(stored)
+          order.valid?.should be_true
+        end
+      end
+    end
+
+    context "just past the boundary: one step past either end, after a column that converted" do
+      it "leaves the column unassigned and reports :out_of_range (#315)" do
+        {"2147483648", "-2147483649"}.each do |one_past|
+          order = W6NrOrder.new
+          order.set_attributes({"quantity" => "1", "discount" => one_past} of String | Symbol => String)
+          order.quantity.should eq(1)
+          order.discount.should be_nil
+          order.valid?.should be_false
+          order.errors.map(&.type).should eq([:out_of_range])
+          order.errors[:discount].should eq(["is out of range"])
+        end
+      end
+    end
+  end
+
+  describe "attributes with an association object among them" do
+    it "assigns text that converts, through every entry point" do
+      customer = W6NrCustomer.create!(name: "Ada")
+      built = W6NrPurchase.new(quantity: 1, discount: "15", customer: customer)
+      {built.quantity, built.discount, built.customer_id}.should eq({1, 15, customer.id})
+      created = W6NrPurchase.create(quantity: 1, discount: "15", customer: customer)
+      created.persisted?.should be_true
+      created.discount.should eq(15)
+      created.update(quantity: 2, discount: "16", customer: customer).should be_true
+      created.discount.should eq(16)
+      created.assign_attributes(quantity: 3, discount: "17", customer: customer)
+      created.discount.should eq(17)
+    end
+
+    it "leaves an empty column empty when its text does not convert, after a column that did (#315)" do
+      customer = W6NrCustomer.create!(name: "Ada")
+      {"abc" => :not_a_number, "2147483648" => :out_of_range}.each do |text, type|
+        built = W6NrPurchase.new(quantity: 1, discount: text, customer: customer)
+        created = W6NrPurchase.create(quantity: 1, discount: text, customer: customer)
+        updated = W6NrPurchase.create!(quantity: 7, customer: customer)
+        updated.update(quantity: 1, discount: text, customer: customer).should be_false
+        assigned = W6NrPurchase.new
+        assigned.assign_attributes(quantity: 1, discount: text, customer: customer)
+        {built, created, updated, assigned}.each do |purchase|
+          purchase.quantity.should eq(1)
+          purchase.discount.should be_nil
+          purchase.customer_id.should eq(customer.id)
+          purchase.valid?.should be_false
+          purchase.errors.map(&.type).should eq([type])
+        end
+      end
+    end
+
+    it "keeps the value a column held when its new text does not convert" do
+      customer = W6NrCustomer.create!(name: "Ada")
+      purchase = W6NrPurchase.create!(quantity: 7, discount: 5, customer: customer)
+      purchase.update(quantity: 1, discount: "abc", customer: customer).should be_false
+      purchase.discount.should eq(5)
+      purchase.assign_attributes(quantity: 2, discount: "2147483648", customer: customer)
+      purchase.discount.should eq(5)
+      purchase.quantity.should eq(2)
+      W6NrPurchase.find!(purchase.id!).discount.should eq(5)
+    end
   end
 
   it "adds the error to a nilable column too, and save returns false without raising" do

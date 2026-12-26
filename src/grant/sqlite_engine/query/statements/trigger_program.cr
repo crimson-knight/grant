@@ -139,6 +139,13 @@ module Grant::SQLiteEngine::Query
   # conflict policy (getRowTrigger's list).
   class TriggerProgramCache
     @programs = {} of {TriggerDefinition, ConflictAction} => TriggerProgram
+    # Why programs did not compile, for a cache that asks after many of them
+    # (*remembers_failures*). Such a cache lives as long as one analysis, so a
+    # table created later is never missed.
+    @failures = {} of {TriggerDefinition, ConflictAction} => Exception
+
+    def initialize(@remembers_failures : Bool = false)
+    end
 
     # Compiles, or finds, the programs of the triggers in *list* that
     # *event* fires, as a write plan does while it compiles: a body error
@@ -158,12 +165,22 @@ module Grant::SQLiteEngine::Query
     # stay its own.
     def program_for(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
       key = {trigger, override}
+      @failures[key]?.try { |error| raise error }
       if existing = @programs[key]?
         return existing unless existing.running?
         # A list of its own, where the copy's body finds the copy.
         return TriggerProgramCache.new.program_for(session, trigger, target, override)
       end
       compile(session, trigger, target, override)
+    end
+
+    # Whether the program of *trigger* compiles: one that names a table or
+    # column the schema no longer has does not.
+    def compiles?(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : Bool
+      program_for(session, trigger, target, override)
+      true
+    rescue SQLError | UnsupportedSQL
+      false
     end
 
     private def compile(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
@@ -175,6 +192,11 @@ module Grant::SQLiteEngine::Query
       session.trigger_compilation = self
       begin
         program.compile(session, override)
+      rescue error
+        # Half a program must not run for a later row.
+        @programs.delete({trigger, override})
+        @failures[{trigger, override}] = error if @remembers_failures
+        raise error
       ensure
         session.trigger_compilation = saved
       end
@@ -294,10 +316,8 @@ module Grant::SQLiteEngine::Query
           value = condition.evaluate(NO_PARAMETERS).try(&.[0]?)
           return unless ValueSemantics.truth(value) == true
         end
-        @list_of_steps.each_with_index do |step, index|
-          run.with_check_site(WriteRun.trigger_site(@trigger, @override, index.to_u32)) do
-            step.write_rows(run, NO_PARAMETERS)
-          end
+        @list_of_steps.each do |step|
+          step.write_rows(run, NO_PARAMETERS)
           run.finish_trigger_step unless step.is_a?(SelectStepPlan)
         end
       ensure
@@ -345,7 +365,7 @@ module Grant::SQLiteEngine::Query
     def fire_table_triggers(table : WriteTable, event : SQL::TriggerEvent, before : Bool, old_rowid : Int64?,
                             old : Array(Value)?, new_rowid : Int64?, new : Array(Value)?, override : ConflictAction,
                             list_of_changed_names : Array(String)? = nil) : Nil
-      return if @silent || @triggers_disabled
+      return if @silent || own_triggers_off?
       list = table.list_of_triggers(@session)
       return if list.empty?
       fire_triggers(list, table.trigger_target, event, before, old_rowid, old, new_rowid, new, override, list_of_changed_names)
@@ -371,14 +391,21 @@ module Grant::SQLiteEngine::Query
     # (sqlite3FkDropTable sets disableTriggers).
     property? triggers_disabled = false
 
+    # Whether the row under way is one DROP TABLE deletes itself. The rows a
+    # foreign key action changes for it fire their triggers: C codes the action
+    # with a parser of its own (fkActionTrigger), where disableTriggers is 0.
+    private def own_triggers_off? : Bool
+      @triggers_disabled && @nested == 0 && @trigger_depth == 0
+    end
+
     # Whether *table* has a trigger for *event*, in a run that fires them.
     def triggers_for?(table : WriteTable, event : SQL::TriggerEvent) : Bool
-      !@silent && !@triggers_disabled && table.has_triggers_for?(@session, event)
+      !@silent && !own_triggers_off? && table.has_triggers_for?(@session, event)
     end
 
     # Whether a trigger fires for *event* at this time on *table*.
     def triggers_fire?(table : WriteTable, event : SQL::TriggerEvent, before : Bool) : Bool
-      return false if @silent || @triggers_disabled
+      return false if @silent || own_triggers_off?
       table.list_of_triggers(@session).any? { |trigger| trigger.event == event && trigger.before? == before }
     end
 

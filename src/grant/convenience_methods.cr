@@ -85,19 +85,9 @@ module Grant::ConvenienceMethods(Model)
   # Executes a single pluck query from already-stringified field names. Builds a
   # fresh assembler each call so per-chunk parameters do not accumulate.
   protected def pluck_single(field_names : Array(String)) : Array(Array(Grant::Columns::Type))
-    assembler = case @db_type
-                when Grant::Query::Builder::DbType::Pg
-                  Grant::Query::Assembler::Pg(Model).new(self)
-                when Grant::Query::Builder::DbType::Mysql
-                  Grant::Query::Assembler::Mysql(Model).new(self)
-                when Grant::Query::Builder::DbType::Sqlite
-                  Grant::Query::Assembler::Sqlite(Model).new(self)
-                else
-                  raise "Unknown database type: #{@db_type}"
-                end
-
-    sql = assembler.pluck_sql(field_names)
-    Grant::Query::Executor::Pluck(Model).new(sql, assembler.numbered_parameters, field_names).run
+    rows_assembler = assembler
+    sql = rows_assembler.pluck_sql(field_names)
+    Grant::Query::Executor::Pluck(Model).new(sql, rows_assembler.numbered_parameters, field_names).run
   end
 
   # Returns the given *fields* from the first matching row, or `nil` if none.

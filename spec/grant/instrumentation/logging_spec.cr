@@ -58,7 +58,7 @@ describe "Grant::Logging" do
       # Check that SQL was logged
       messages = backend.messages.join("\n")
 
-      messages.should contain("Query executed")
+      messages.should match(/Query executed|Slow query detected/)
       messages.should contain("SELECT")
       messages.should contain("Teacher")
       messages.should match(/\d+\.\d+ms/)
@@ -90,7 +90,7 @@ describe "Grant::Logging" do
       messages = backend.messages.join("\n")
 
       # The query executes successfully, just returns 0 rows
-      messages.should contain("Query executed")
+      messages.should match(/Query executed|Slow query detected/)
       messages.should contain("rows: 0")
       messages.should contain("SELECT")
     end

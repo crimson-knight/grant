@@ -5,6 +5,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../support/crystal_compiler"
+require "../../support/sqlite_engine/file_check"
 
 # Two connections that conflict, forced step by step, give the same result
 # code at every step on Grant's engine as on C SQLite: a write refused while
@@ -338,7 +339,7 @@ module BusyParity
     path = File.tempname("grant_busy_parity", ".sqlite3")
     begin
       creator = open_with_libsqlite3(path)
-      code = creator.exec("PRAGMA journal_mode=#{journal_mode}; CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO entries (label) VALUES ('seed')")
+      code = creator.exec("PRAGMA journal_mode=#{journal_mode}; CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT); CREATE INDEX entries_label ON entries(label); INSERT INTO entries (label) VALUES ('seed')")
       raise "setup failed (#{code}): #{creator.error_message}" unless code == Engine::OK_CODE
       creator.close
       pair = ConnectionPair.new(engine, path, separate_processes)
@@ -348,7 +349,9 @@ module BusyParity
       ensure
         pair.close
       end
-      recorder.transcript << "rows: #{list_of_labels(path).join(",")}"
+      list_of_rows = list_of_labels(path)
+      SQLiteFileCheck.expect_sound(path, list_of_rows, "entries", "label")
+      recorder.transcript << "rows: #{list_of_rows.join(",")}"
     ensure
       {path, "#{path}-wal", "#{path}-shm", "#{path}-journal"}.each { |file| File.delete?(file) }
     end

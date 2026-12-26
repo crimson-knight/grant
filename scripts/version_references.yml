@@ -31,7 +31,7 @@ scan:
 
 # History stays as written: whole files, and a version right after one of
 # these words.
-history_files: [docs/parity/*.md]
+history_files: [docs/parity/*.md, docs/migration/check-and-repair-sqlite-files.md]
 history_words: [since, before, until, added in, changed in, fixed in, new in]
 
 # Sentences, as {path, text}, whose numbers stay as written: another
@@ -43,9 +43,12 @@ history_words: [since, before, until, added in, changed in, fixed in, new in]
 # if they differ. They move to a `pins` key once Mica's script has one
 # (amberframework/mica#82).
 allowed_text:
-  - {path: docs/quick_start.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/readme.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/monorepo_cross_device.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/getting-started/installation.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/getting-started/quick-start.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
-  - {path: docs/advanced/data-management/migrations.md, text: "commit: 73c909b7d3dbf04755cf81daa41e18c1b673e612 # v0.32.0"}
+  - {path: docs/quick_start.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/readme.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/monorepo_cross_device.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/getting-started/installation.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/getting-started/quick-start.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  - {path: docs/advanced/data-management/migrations.md, text: "commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5"}
+  # The versions with the fault of #571 and the release that repaired it, whatever the current release is.
+  - {path: README.md, text: "Grant's own SQLite engine (0.27.0 to 0.32.2)"}
+  - {path: README.md, text: "[Grant 0.32.4](https://github.com/crimson-knight/grant/releases/tag/v0.32.4) and every later release repair this: stop every program that uses the file, move them all to the [newest release](https://github.com/crimson-knight/grant/releases/latest), and only then start them again."}

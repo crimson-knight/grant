@@ -26,6 +26,19 @@ module Grant::SQLiteEngine::Query
     def has_virtual_columns? : Bool
       @definition.list_of_columns.any?(&.generated.virtual?)
     end
+
+    # Whether `excluded.x` reads an integer in the column at *column_index* as
+    # a real. A REAL column does. So does the column in register regData+i
+    # for each REAL column i: sqlite3UpsertDoUpdate counts the declared
+    # columns there, while the registers hold the VIRTUAL ones last.
+    def excluded_reads_as_real?(column_index : Int32) : Bool
+      return true if @list_of_affinities[column_index].real?
+      return false unless has_virtual_columns?
+      is_virtual = virtual_column?(column_index)
+      register = (0...column_index).count { |index| virtual_column?(index) == is_virtual }
+      register += @list_of_affinities.size - @definition.list_of_columns.count(&.generated.virtual?) if is_virtual
+      @list_of_affinities[register].real?
+    end
   end
 
   # A VIRTUAL generated column of the row in *slot*: its expression

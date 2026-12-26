@@ -57,6 +57,9 @@ module Grant::SQLiteEngine
     # A term is a column when, after dropping ASC/DESC and a COLLATE clause,
     # one name is left.
     private def self.key_column(term : Array(SchemaTokenizer::Token)) : KeyTerm
+      if quoted = quoted_column(term)
+        return quoted
+      end
       words, collation, descending = strip_order_and_collation(term)
       # A parenthesized column is still a column (the parser drops the
       # parentheses before sqlite3CreateIndex looks for TK_COLUMN).
@@ -68,6 +71,29 @@ module Grant::SQLiteEngine
       return KeyTerm.new(only.text, collation, descending) if named && only
       mentioned = words.select { |word| word.kind.word? || word.kind.identifier? }.map(&.text)
       KeyTerm.new(nil, collation, descending, mentioned)
+    end
+
+    # The column a term in single quotes names, nil for any other term.
+    # build.c, sqlite3StringToId: a string with at most one COLLATE, in or
+    # outside parentheses, is the column it names.
+    private def self.quoted_column(term : Array(SchemaTokenizer::Token)) : KeyTerm?
+      last = term.last?
+      descending = !last.nil? && last.keyword?("DESC")
+      words = last && (descending || last.keyword?("ASC")) ? term[0...-1] : term
+      collation = nil
+      loop do
+        if words.size >= 3 && words.first.punctuation?('(') && words.last.punctuation?(')') && wrapped_once?(words)
+          words = words[1...-1]
+        elsif collation.nil? && words.size >= 3 && words[-2].keyword?("COLLATE")
+          collation = words.last.text
+          words = words[0...-2]
+        else
+          break
+        end
+      end
+      name = words.first?
+      return unless words.size == 1 && name && name.kind.text?
+      KeyTerm.new(name.text, collation, descending)
     end
 
     # The term's words without a trailing ASC/DESC and COLLATE clause, with the

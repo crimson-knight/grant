@@ -1074,6 +1074,11 @@ module Grant::Transactions
   # `after_destroy_commit`/`after_commit`) callbacks, and marks the in-memory
   # record `destroyed?`.
   #
+  # When PostgreSQL refuses a statement, a transaction around this call can no
+  # longer commit: it rolls back and raises `Grant::Transaction::AbortedError`.
+  # With a `dependent: :destroy` association this call opens such a transaction
+  # itself, and raises when a callback rescued the error of a failed statement.
+  #
   # Raises `Grant::ReadOnlyRecordError` if the record is marked read-only. Unlike
   # `.clear`, this is callback-aware and operates on a single loaded record.
   #

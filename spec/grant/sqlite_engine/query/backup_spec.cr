@@ -6,6 +6,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../../support/sqlite_engine/reference_library"
+require "../../../support/sqlite_engine/file_check"
 
 # Copies databases with `Engine::Database#backup_to` and `VACUUM INTO`
 # through Grant's engine and libsqlite3, in every pairing of the two, and
@@ -295,7 +296,7 @@ describe "Grant::SQLite3::Engine::Database#backup_to" do
 
         busy_path = File.join(directory, "busy.db")
         busy = BackupDifferential.open(target_engine, busy_path)
-        BackupDifferential.exec(busy, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); BEGIN; INSERT INTO notes VALUES (1, 'mine')")
+        BackupDifferential.exec(busy, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); CREATE INDEX notes_body ON notes(body); BEGIN; INSERT INTO notes VALUES (1, 'mine')")
         source.backup_to(busy).should eq(1)
         busy.error_message.should eq("destination database is in use")
         BackupDifferential.exec(busy, "COMMIT")
@@ -311,6 +312,7 @@ describe "Grant::SQLite3::Engine::Database#backup_to" do
         BackupDifferential.exec(other, "ROLLBACK")
         [other, busy].each(&.close)
         BackupDifferential.content(busy_path).join.should contain("mine")
+        SQLiteFileCheck.expect_sound(busy_path, {"mine"}, "notes", "body")
 
         # The target's folder takes no journal file.
         locked_directory = File.join(directory, "locked")

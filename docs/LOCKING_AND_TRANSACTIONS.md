@@ -7,6 +7,7 @@ Grant provides comprehensive support for database transactions and both optimist
 - [Transactions](#transactions)
   - [Basic Transactions](#basic-transactions)
   - [Nested Transactions](#nested-transactions)
+  - [Rescuing a Failed Statement](#rescuing-a-failed-statement)
   - [Isolation Levels](#isolation-levels)
   - [Read-Only Transactions](#read-only-transactions)
 - [Pessimistic Locking](#pessimistic-locking)
@@ -42,38 +43,140 @@ User.transaction do
 end
 ```
 
+Leaving the block early with `next`, `return` or `break` is a normal end: the transaction commits,
+and then its `after_commit` callbacks run. This is what crystal-db's own `transaction` does, and Active
+Record since 7.1. To leave early and undo the work, raise `Grant::Transaction::Rollback.new`.
+
+```crystal
+def register(email : String) : User?
+  User.transaction do
+    user = User.create!(email: email)
+    return user if user.invited?  # Commits the new user
+    Profile.create!(user_id: user.id)
+    user
+  end
+end
+```
+
+With `return` or `break` the commit happens at that line. When it fails, the caller gets the error and
+nothing is stored, but a `rescue` or `ensure` around that line in the block runs after the failed commit,
+outside the transaction: a save there is stored on its own.
+
 ### Nested Transactions
 
-Grant supports nested transactions using savepoints:
+A plain nested block joins the transaction that is already open. `Grant::Transaction::Rollback` ends
+the inner block and undoes nothing; any other exception rolls back everything once it leaves the outer
+block:
 
 ```crystal
 User.transaction do
   user.save!
   
-  # Nested transaction with savepoint
+  # Joins the outer transaction
   User.transaction do
     audit_log.save!
-    raise Grant::Transaction::Rollback.new  # Only rolls back the nested transaction
+    raise Grant::Transaction::Rollback.new  # Ends this block; audit_log stays saved
   end
   
-  # user.save! is still committed
+  # user and audit_log are both committed
 end
 ```
 
-For true nested transactions, use `requires_new`:
+To undo only the inner work, use `requires_new`. It opens a savepoint:
 
 ```crystal
 User.transaction do
   outer_record.save!
   
   User.transaction(requires_new: true) do
-    # This runs in a completely separate transaction
-    independent_record.save!
+    inner_record.save!
+    raise Grant::Transaction::Rollback.new  # Undoes inner_record only
   end
   
-  raise "Error!"  # Only outer transaction rolls back
+  # outer_record is committed. An exception here would undo both records.
 end
 ```
+
+For work that stays saved when the outer transaction rolls back, use `independent: true`. It opens a
+separate transaction on a connection of its own. On a pinned connection or in a schema tenant block it
+is a savepoint instead.
+
+SQLite allows one writer at a time, so there the independent block can write only before the outer block
+has written; after that its write fails with a busy or locked error.
+
+A block that holds a transaction, a savepoint, a connection or an advisory lock can stand inside another
+such block, also with a loop or a yielding method in between. Leave the inner one with `next`. This goes for
+`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock` and `SchemaTenant.with`:
+
+```crystal
+User.transaction do
+  users.each do |user|
+    User.transaction(independent: true) do
+      next if user.visited?  # Ends this transaction, then takes the next user
+      user.update!(visited: true)
+    end
+  end
+end
+```
+
+This is a fault in Crystal 1.22.3: after `break` or `return` the inner block can stay open. Later saves on
+that fiber are then lost, or the connection or the advisory lock stays taken.
+
+Leave a `disable_referential_integrity` block with `next` as well, nested or not. After `return` or `break`
+the checks stay off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
+
+### Rescuing a Failed Statement
+
+On PostgreSQL a failed statement ends the whole transaction, even when your code rescues its error: the
+server then accepts only a rollback. Grant rolls back at the end of the block (or at `commit` of a manual
+transaction), runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`.
+
+MySQL and SQLite undo only the failed statement and commit the rest, with these exceptions:
+
+- **A deadlock on MySQL** rolls back the whole transaction, savepoints included. Grant does not notice that
+  yet ([#627](https://github.com/crimson-knight/grant/issues/627)): when you rescue the error inside the
+  block, the end of the block reports success although the earlier rows are not stored, and each later
+  statement is stored on its own. Rescue the error outside the outermost transaction, then run the whole
+  transaction again. It is `Grant::Deadlocked` from a raw statement, `Grant::StatementInvalid` (the savepoint
+  "does not exist") from `save`, `update!` or a `requires_new` block, and `Grant::RecordNotDestroyed` from
+  `destroy!`; `destroy` only returns `false`. A lock wait timeout ends the transaction the same way when the
+  server runs with `innodb_rollback_on_timeout=ON`; it is `OFF` by default.
+- **`INSERT OR ROLLBACK` on SQLite** also ends the whole transaction, and the end of the block then raises
+  `Grant::StatementInvalid`.
+
+After `return` or `break`, `AbortedError` is raised at that line, like the error of any
+[failed commit](#basic-transactions): a `rescue` or `ensure` around that line in the block runs outside the
+transaction, and the caller gets the error also when that `rescue` takes it. `Grant::Transaction::Rollback`
+raised in the block before its end undoes the work quietly, as always.
+
+Run a statement that may fail in a savepoint, and rescue its error outside that block. Apart from those
+exceptions, this works the same on every database:
+
+```crystal
+User.transaction do
+  User.create!(name: "Ada")
+
+  begin
+    User.transaction(requires_new: true) do
+      User.connection.execute("INSERT INTO users (name) VALUES ('Ada')")
+    end
+  rescue Grant::RecordNotUnique
+    # Only the INSERT is undone
+  end
+end # Commits the first Ada
+```
+
+`save`, `create` and `create!` open such a savepoint themselves, so their errors can be rescued directly.
+`destroy` opens none: when the database refuses its statement, `destroy` returns `false` and the transaction
+around it ends as described above. `destroy!` in a `requires_new` block undoes only itself.
+
+Outside a transaction, `destroy` on a model with a `dependent: :destroy` association opens one of its own.
+When a callback of that record rescues a failed statement, `destroy` itself raises `AbortedError` on
+PostgreSQL and the record stays stored.
+
+When a `requires_new` block rescues the error inside itself, its savepoint cannot be released on PostgreSQL:
+the block undoes its own work and raises `Grant::StatementInvalid`. Rescue that outside the block and the
+outer transaction goes on.
 
 ### Isolation Levels
 
@@ -151,7 +254,9 @@ User.lock.unlock          # or lock(false): clears a lock a scope added
 ### Waiting and not waiting
 
 `UpdateNoWait` raises `Grant::LockWaitTimeout` (also named
-`Grant::Locking::LockWaitTimeoutError`) when another transaction holds the row.
+`Grant::Locking::LockWaitTimeoutError`) when another transaction holds the row. On PostgreSQL that is a
+[failed statement](#rescuing-a-failed-statement): rescue it outside the transaction or outside a
+`requires_new` block.
 `UpdateSkipLocked` returns only the rows nobody holds. Row locks are only useful
 inside a transaction: `lock!` and `reload_with_lock` raise
 `Grant::Locking::TransactionRequiredError` on adapters with real row locks when
@@ -190,7 +295,8 @@ end
 options `requires_new:` (a savepoint inside an open transaction) and
 `isolation:` (outermost transaction only). A block that raises
 `Grant::Transaction::Rollback` undoes its work and raises `Rollback` again, since
-there is no value to return.
+there is no value to return. Leaving the block with `next`, `return` or `break` commits, as in
+`transaction`.
 
 ## Optimistic Locking
 

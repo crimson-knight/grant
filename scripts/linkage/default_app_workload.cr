@@ -71,3 +71,13 @@ invalid = Author.new(full_name: "", contact_email: "not-an-email", homepage_url:
 puts invalid.valid?
 puts invalid.errors.map(&.full_message).join("; ")
 puts "sqlite_engine: #{Grant.settings.sqlite_engine}"
+
+# The C engine refuses to be chosen when it is not compiled in, and the engine
+# in use is kept; `scripts/check_sqlite3_linkage.rb` checks both lines.
+begin
+  Grant.settings.sqlite_engine = :libsqlite3
+  puts "libsqlite3 engine: accepted"
+rescue error : ArgumentError
+  puts "libsqlite3 engine refused: #{error.message}"
+end
+puts "sqlite_engine after the libsqlite3 request: #{Grant.settings.sqlite_engine}"
