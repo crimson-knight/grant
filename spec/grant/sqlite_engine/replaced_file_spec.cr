@@ -477,6 +477,7 @@ describe Grant::SQLiteEngine::Pager do
             File.rename(path, "#{path}.away")
             holder.run("CREATE TABLE t(a)").should eq(ReplacedFile::REFUSED)
             holder.run("SELECT count(*) FROM sqlite_schema").should eq(["0"])
+            File.exists?("#{path}-journal").should be_false
             holder.close
           end
         end
@@ -535,6 +536,32 @@ describe Grant::SQLiteEngine::Pager do
     end
 
     context "just past the boundary: the file is moved away" do
+      it "Database#journal_mode= raises DatabaseMoved and keeps WAL mode until the file returns" do
+        ReplacedFile.in_a_folder do |folder|
+          path = File.join(folder, "app.db")
+          ReplacedFile.create(path, "WAL", "old")
+          database = Grant::SQLiteEngine::Database.open(path, read_write: true)
+          begin
+            database.journal_mode.should eq(Grant::SQLiteEngine::JournalMode::Wal)
+            list_of_log_files = ReplacedFile.log_files(path)
+            File.rename(path, "#{path}.away")
+            error = expect_raises(Grant::SQLiteEngine::DatabaseMoved, "attempt to write a readonly database") do
+              database.journal_mode = Grant::SQLiteEngine::JournalMode::Delete
+            end
+            error.extended_result_code.should eq(1032)
+            database.journal_mode.should eq(Grant::SQLiteEngine::JournalMode::Wal)
+            ReplacedFile.expect_same_log_files(path, list_of_log_files)
+            File.rename("#{path}.away", path)
+            database.journal_mode = Grant::SQLiteEngine::JournalMode::Delete
+            database.journal_mode.should eq(Grant::SQLiteEngine::JournalMode::Delete)
+          ensure
+            database.close
+          end
+          ReplacedFile.log_files(path).should eq([nil, nil])
+          ReplacedFile.expect_rows(path, ["old"])
+        end
+      end
+
       it "stays in WAL mode" do
         ReplacedFile.in_a_folder do |folder|
           path = File.join(folder, "app.db")
@@ -587,6 +614,26 @@ describe Grant::SQLiteEngine::Pager do
     end
 
     context "just past the boundary: the destination is moved away" do
+      {Grant::SQLite3::Engine::LibSQLite3Engine.new, Grant::SQLite3::Engine::GrantEngine.new}.each do |engine|
+        it "backup_to reports 1032 on a moved backup destination with #{engine.class}" do
+          ReplacedFile.expect_moved_refusal(engine) do |target, path|
+            code, source = engine.open(path)
+            code.should eq(Grant::SQLite3::Engine::OK_CODE)
+            begin
+              source.backup_to(target)
+            ensure
+              source.close.should eq(Grant::SQLite3::Engine::OK_CODE)
+            end
+          end
+        end
+
+        it "restore_from_file reports 1032 on a moved restore destination with #{engine.class}" do
+          ReplacedFile.expect_moved_refusal(engine) do |target, path|
+            target.restore_from_file(path)
+          end
+        end
+      end
+
       {4096, 8192}.each do |page_size|
         it "refuses a backup of #{page_size}-byte pages into a moved rollback-journal database" do
           ReplacedFile.in_a_folder do |folder|
@@ -613,62 +660,6 @@ describe Grant::SQLiteEngine::Pager do
             origin.close
             ReplacedFile.expect_rows("#{path}.away", ["old"])
           end
-        end
-      end
-    end
-  end
-end
-
-describe Grant::SQLiteEngine::Database do
-  describe "#journal_mode=" do
-    it "raises DatabaseMoved and keeps WAL mode until the file returns" do
-      ReplacedFile.in_a_folder do |folder|
-        path = File.join(folder, "app.db")
-        ReplacedFile.create(path, "WAL", "old")
-        database = Grant::SQLiteEngine::Database.open(path, read_write: true)
-        begin
-          database.journal_mode.should eq(Grant::SQLiteEngine::JournalMode::Wal)
-          list_of_log_files = ReplacedFile.log_files(path)
-          File.rename(path, "#{path}.away")
-          error = expect_raises(Grant::SQLiteEngine::DatabaseMoved, "attempt to write a readonly database") do
-            database.journal_mode = Grant::SQLiteEngine::JournalMode::Delete
-          end
-          error.extended_result_code.should eq(1032)
-          database.journal_mode.should eq(Grant::SQLiteEngine::JournalMode::Wal)
-          ReplacedFile.expect_same_log_files(path, list_of_log_files)
-          File.rename("#{path}.away", path)
-          database.journal_mode = Grant::SQLiteEngine::JournalMode::Delete
-          database.journal_mode.should eq(Grant::SQLiteEngine::JournalMode::Delete)
-        ensure
-          database.close
-        end
-        ReplacedFile.log_files(path).should eq([nil, nil])
-        ReplacedFile.expect_rows(path, ["old"])
-      end
-    end
-  end
-end
-
-describe Grant::SQLite3::Engine::Database do
-  {Grant::SQLite3::Engine::LibSQLite3Engine.new, Grant::SQLite3::Engine::GrantEngine.new}.each do |engine|
-    describe "#backup_to" do
-      it "reports 1032 on a moved backup destination with #{engine.class}" do
-        ReplacedFile.expect_moved_refusal(engine) do |target, path|
-          code, source = engine.open(path)
-          code.should eq(Grant::SQLite3::Engine::OK_CODE)
-          begin
-            source.backup_to(target)
-          ensure
-            source.close.should eq(Grant::SQLite3::Engine::OK_CODE)
-          end
-        end
-      end
-    end
-
-    describe "#restore_from_file" do
-      it "reports 1032 on a moved restore destination with #{engine.class}" do
-        ReplacedFile.expect_moved_refusal(engine) do |target, path|
-          target.restore_from_file(path)
         end
       end
     end
@@ -705,6 +696,7 @@ describe Grant::SQLiteEngine::DatabaseFile do
           file = Grant::SQLiteEngine::FileSystem.native.open(path)
           File.rename(path, "#{path}.away")
           file.moved_from?(path).should be_true
+          file.moved_from?("#{path}.away").should be_false
           File.write(path, "")
           file.moved_from?(path).should be_true
           file.close
