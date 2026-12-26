@@ -29,6 +29,17 @@ private def integrity_of(path : String) : String
   output.to_s.strip
 end
 
+# Its table and `restored_others` change places, and so do its columns, in the
+# database that is restored.
+class RestoredNote < Grant::Base
+  connection restored_notes
+  table restored_notes
+
+  column id : Int64, primary: true
+  column title : String
+  column body : String
+end
+
 describe "Grant::SQLite3::Connection#dump" do
   it "backs a database file up to another file" do
     with_dump_folder do |folder|
@@ -124,6 +135,111 @@ describe "Grant::SQLite3::Connection#dump" do
       ensure
         source.close
         target.close
+      end
+    end
+  end
+
+  {:grant, :libsqlite3}.each do |engine|
+    it "prepares the statements the target has cached again (#{engine})" do
+      source = dump_connection(":memory:", engine)
+      target = dump_connection(":memory:", engine)
+      begin
+        ["CREATE TABLE a(x)", "CREATE TABLE b(x)"].each { |sql| target.exec(sql) }
+        ["CREATE TABLE b(x)", "CREATE TABLE a(x)", "INSERT INTO a VALUES ('new a')", "INSERT INTO b VALUES ('new b')"].each { |sql| source.exec(sql) }
+        target.exec "INSERT INTO a VALUES (?)", "old a"
+        target.query_all("SELECT x FROM a", as: String).should eq(["old a"])
+        target.exec "DELETE FROM a WHERE x = ?", "old a"
+        source.dump(target)
+        target.query_all("SELECT x FROM a", as: String).should eq(["new a"])
+        target.exec "INSERT INTO a VALUES (?)", "for a"
+        target.exec "DELETE FROM a WHERE x = ?", "new b"
+        target.query_all("SELECT x FROM a", as: String).should eq(["new a", "for a"])
+        target.query_all("SELECT x FROM b", as: String).should eq(["new b"])
+      ensure
+        source.close
+        target.close
+      end
+    end
+
+    it "lets a model read and write its own table after a restore (#{engine})" do
+      with_dump_folder do |folder|
+        source = dump_connection(":memory:", engine)
+        Grant::ConnectionRegistry.establish_connection(
+          database: "restored_notes", adapter: Grant::Adapter::Sqlite, url: "sqlite3:#{File.join(folder, "target.db")}")
+        # The model's own pool, so the restore goes into the connection that keeps its statements.
+        adapter = RestoredNote.adapter
+        begin
+          Grant.settings.sqlite_engine = engine
+          adapter.open do |target|
+            target.exec "CREATE TABLE restored_notes(id INTEGER PRIMARY KEY, title TEXT, body TEXT)"
+            target.exec "CREATE TABLE restored_others(id INTEGER PRIMARY KEY, title TEXT, body TEXT)"
+          end
+          RestoredNote.create!(title: "old title", body: "old body")
+          note = RestoredNote.find!(1)
+          note.update!(title: "older title")
+          RestoredNote.where(title: "older title").to_a.size.should eq(1)
+          source.exec "CREATE TABLE restored_others(id INTEGER PRIMARY KEY, title TEXT, body TEXT)"
+          source.exec "CREATE TABLE restored_notes(id INTEGER PRIMARY KEY, body TEXT, title TEXT)"
+          source.exec "INSERT INTO restored_others VALUES (1, 'other title', 'other body')"
+          source.exec "INSERT INTO restored_notes(id, title, body) VALUES (1, 'new title', 'new body')"
+          adapter.open { |target| source.dump(target.as(Grant::SQLite3::Connection)) }
+
+          note = RestoredNote.find!(1)
+          {note.title, note.body}.should eq({"new title", "new body"})
+          note.update!(title: "newer title")
+          RestoredNote.create!(title: "second title", body: "second body")
+          RestoredNote.where(title: "newer title").to_a.map(&.body).should eq(["new body"])
+          adapter.open do |target|
+            target.query_all("SELECT title, body FROM restored_notes ORDER BY id", as: {String, String}).should eq(
+              [{"newer title", "new body"}, {"second title", "second body"}])
+            target.query_all("SELECT title, body FROM restored_others", as: {String, String}).should eq([{"other title", "other body"}])
+          end
+          note.destroy!
+          adapter.open { |target| target.scalar("SELECT count(*) FROM restored_others").should eq(1) }
+        ensure
+          Grant.settings.sqlite_engine = GRANT_SQLITE_ENGINE
+          source.close
+          Grant::ConnectionRegistry.clear_all
+        end
+      end
+    end
+  end
+
+  {:grant, :libsqlite3}.each do |engine|
+    {"delete", "wal"}.each do |mode|
+      (0..3).each do |commits|
+        it "restores under a pool of open connections, #{commits} commits after the copy (#{engine}, #{mode})" do
+          with_dump_folder do |folder|
+            copy = dump_connection(File.join(folder, "copy.db"), engine)
+            Grant.settings.sqlite_engine = engine
+            Grant::ConnectionRegistry.establish_connection(
+              database: "restored_notes", adapter: Grant::Adapter::Sqlite, pool_size: 4, max_idle_pool_size: 4,
+              url: "sqlite3:#{File.join(folder, "app.db")}?journal_mode=#{mode}")
+            database = RestoredNote.adapter.database
+            begin
+              database.exec "CREATE TABLE restored_notes(id INTEGER PRIMARY KEY, title TEXT, body TEXT)"
+              RestoredNote.create!(title: "kept", body: "0")
+              list_of_connections = Array.new(4) { database.checkout }
+              list_of_connections[0].as(Grant::SQLite3::Connection).dump(copy)
+              commits.times { |index| list_of_connections[index].exec "UPDATE restored_notes SET body = ?", "later #{index}" }
+              list_of_connections.each { |connection| connection.scalar("SELECT count(*) FROM restored_notes WHERE title = ?", "kept").should eq(1) }
+              copy.dump(list_of_connections[0].as(Grant::SQLite3::Connection))
+              list_of_connections.each_with_index do |connection, updates|
+                connection.scalar("SELECT body FROM restored_notes WHERE title = ?", "kept").should eq(updates.to_s)
+                connection.exec "UPDATE restored_notes SET body = body + 1"
+              end
+              list_of_connections.each(&.release)
+              RestoredNote.find!(1).body.should eq("4")
+              6.times { |index| RestoredNote.create!(title: "after #{index}", body: "x") }
+              RestoredNote.where(body: "x").count.should eq(6)
+              database.scalar("PRAGMA integrity_check").should eq("ok")
+            ensure
+              Grant.settings.sqlite_engine = GRANT_SQLITE_ENGINE
+              copy.close
+              Grant::ConnectionRegistry.clear_all
+            end
+          end
+        end
       end
     end
   end

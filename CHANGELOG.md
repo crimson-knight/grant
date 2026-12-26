@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- #606: **A SELECT left open across ROLLBACK could return changes that were undone.**
+  Grant's SQLite engine now scans a table or index backward when it supplies the requested
+  order. After rollback the scan continues from its last key in the restored data.
+  A query that already sorted all its rows keeps those results, as in C SQLite.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
@@ -76,6 +80,37 @@
   `:not_a_number`.
 - #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
   file and label.
+- #447: JSON from a scalar subquery stays JSON on Grant's SQLite engine.
+  `json_set(doc, '$.tags', (SELECT json_group_array(name) FROM tags ...))`
+  stored `{"tags":"[\"a\",\"b\"]"}`, a text in place of the array, with no
+  error; it now stores `{"tags":["a","b"]}`. The same holds for JSON that
+  passes through `nullif`, `min`, `max`, unary `+` or `CAST(... AS TEXT)`.
+  - **As C SQLite does it:** a subquery with an aggregate and no GROUP BY,
+    whatever else it holds; one that reads a single table without ORDER BY or
+    GROUP BY; one without a FROM; and UNION ALL of these.
+  - **Still text, as in 0.32.2:** a value from a subquery whose rows are sorted,
+    joined or grouped, such as the latest comment by
+    `ORDER BY created DESC LIMIT 1`. C gives JSON or text there, depending on
+    the plan it picks.
+  - **Also still text:** a value read from a table that has an index with an
+    expression, a VIRTUAL column or a function in its WHERE, and these forms
+    inside such an index or a VIRTUAL column (#538). No index needs a
+    `REINDEX` for this change.
+  - **To get JSON in every case**, put `json()` around the subquery:
+    `json_object('last', json((SELECT ... ORDER BY created DESC LIMIT 1)))`.
+    The value must be valid JSON.
+  - Rows written earlier keep the text. Find them with
+    `json_type(doc, '$.tags') = 'text'` and, where the text was meant as JSON,
+    run `UPDATE posts SET doc = json_set(doc, '$.tags', json(doc ->> '$.tags'))`
+    on those rows.
+  - A STORED column that uses one of these forms keeps the text until its row
+    is updated: `UPDATE posts SET doc = doc`, naming the column it reads,
+    refreshes all. If the column is UNIQUE, do this before the app writes to
+    the table: until then a duplicate of an old row is accepted, and the
+    `UPDATE` then stops with "UNIQUE constraint failed". Delete one row of the
+    pair and run it again.
+  - A CHECK written around the old text refuses new rows, and updates of the
+    columns it reads.
 - #476: On SQLite, `rename_index`, `rename_table` and `rename_column` make the
   index again from the text the database keeps, with only the new name of the
   index, table or column changed.
@@ -149,6 +184,18 @@
     file give the storage error, such as `disk I/O error`, until the SELECT ends.
   - A rollback that storage refuses in WAL mode still raises and leaves the transaction open; a second
     ROLLBACK ends it.
+- #550: On Grant's SQLite engine, restoring a backup into an open database
+  (`Connection#dump`) no longer leaves other connections with the old contents.
+  With a rollback journal, a connection that stayed open could keep its old
+  pages, and its next write put old rows back over the restored ones, with no
+  error and a clean `integrity_check`. In every journal mode, a statement
+  prepared before the restore could use another table or column. The restored
+  file now counts on from its own change counter and schema cookie, as in C. A
+  restore into a connection that has a SELECT open between two rows is now
+  refused with "destination database is in use", as in C; before, it went ahead. A connection that
+  has the restored file attached (`ATTACH`) is not covered: it can still answer
+  old rows or write into the wrong table (#489), and a statement can fail after
+  `DETACH` and `ATTACH` (#505).
 - #592: **On PostgreSQL a transaction could report success and store nothing.** When a statement failed inside
   a transaction and the app rescued its error, PostgreSQL had already given up the transaction, but the block
   (or `commit` on a manual transaction) returned normally and `after_commit` callbacks ran. It now rolls back,
