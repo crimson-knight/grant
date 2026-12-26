@@ -249,7 +249,7 @@ describe Grant::Schema::SchemaStatements do
           expect_raises(Grant::Schema::ReferencedTableError, /ON DELETE NO ACTION/) { statements.drop_table(:posts) }
           before = GC.stats.total_bytes
           expect_raises(Grant::Schema::ReferencedTableError, /ON DELETE NO ACTION/) { statements.drop_table(:posts) }
-          (GC.stats.total_bytes - before).should be < 4_194_304_u64
+          (GC.stats.total_bytes - before).should be < 262_144_u64
           db.scalar("SELECT code FROM comments").should eq "article"
         end
       end
@@ -279,6 +279,17 @@ describe Grant::Schema::SchemaStatements do
             File.write(File.join(dir, "20261222000504_drop_posts.sql"), "-- +micrate Up\n-- +micrate NoTransaction\nDROP TABLE posts;\n")
             Grant::Schema::MigrationContext.new(adapter, paths: [dir], verbose: false).migrate.should eq [20261222000504_i64]
           end
+          db.query_all("SELECT id FROM comments", as: Int64).should eq [2_i64]
+        end
+      end
+
+      it "checks the migration block form and passes its explicit permission through" do
+        with_drop_database do |adapter, db, statements|
+          seed_posts(db)
+          migration = DropPostsWithActions.new.attach(statements, adapter, verbose: false)
+          expect_raises(Grant::Schema::ReferencedTableError) { migration.drop_table(:posts) { } }
+          check_comments(db)
+          migration.drop_table(:posts, allow_foreign_key_actions: true) { }
           db.query_all("SELECT id FROM comments", as: Int64).should eq [2_i64]
         end
       end
@@ -347,6 +358,20 @@ if CURRENT_ADAPTER == "sqlite"
             check_comments(db)
           end
         end
+
+        it "checks recorded join drops and both inverses of create_join_table" do
+          with_drop_database do |_, db, statements|
+            seed_posts(db)
+            recorder = Grant::Schema::CommandRecorder.new
+            recorder.create_join_table(:a, :b, table_name: :posts)
+            expect_raises(Grant::Schema::ReferencedTableError) { recorder.commands.last.undo(statements) }
+            recorder.create_join_table(:a, :b, table_name: :posts) { }
+            expect_raises(Grant::Schema::ReferencedTableError) { recorder.commands.last.undo(statements) }
+            recorder.drop_join_table(:a, :b, table_name: :posts)
+            expect_raises(Grant::Schema::ReferencedTableError) { recorder.commands.last.apply(statements) }
+            check_comments(db)
+          end
+        end
       end
     end
   end
@@ -372,6 +397,9 @@ if CURRENT_ADAPTER == "sqlite"
             db.exec "CREATE TABLE posts(id INTEGER)"
             Grant::Schema::SqliteDropCheck.new(db).run(["posts"]) do |table|
               table.should eq "posts"
+              # SQLite ignores this setting while a transaction is open.
+              db.exec "PRAGMA foreign_keys = OFF"
+              db.scalar("PRAGMA foreign_keys").should eq 1_i64
               db.exec "DROP TABLE posts"
             end
             db.exec "BEGIN"
