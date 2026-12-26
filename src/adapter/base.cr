@@ -142,13 +142,13 @@ abstract class Grant::Adapter::Base
   end
 
   # Whether the database has given up the transaction open on *connection*, so
-  # that it can only be rolled back. Sends nothing. `false` here; PostgreSQL
-  # gives up a transaction when a statement in it fails. MySQL rolls one back at
-  # a deadlock, which this does not report (#627).
+  # that it can only be rolled back. Sends nothing. MySQL rolls a transaction
+  # back at a deadlock, and its connection keeps that error. PostgreSQL also
+  # gives one up when a statement in it fails.
   #
   # :nodoc:
   def transaction_aborted?(connection : DB::Connection) : Bool
-    false
+    !connection.grant_transaction_ended_by.nil?
   end
 
   def sqlite? : Bool
@@ -724,7 +724,11 @@ abstract class Grant::Adapter::Base
 
   private def restore_referential_integrity : Nil
     if statement = referential_integrity_on_sql
-      exec_control_statement(statement)
+      if connection = Grant::Transaction.current_connection?(self)
+        connection.grant_with_session_statements { exec_control_statement(statement) }
+      else
+        exec_control_statement(statement)
+      end
     end
   end
 
