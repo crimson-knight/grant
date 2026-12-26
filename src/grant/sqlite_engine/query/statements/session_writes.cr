@@ -486,9 +486,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # ROLLBACK of the whole transaction. The schema caches go only when the
-    # rollback put back a schema change in some database (its pager's
-    # generation moves then), as C resets the schema only after
-    # DBFLAG_SchemaChange.
+    # rollback put back a schema change in some database, or storage refused
+    # the rollback of one (its pager's generation moves then), as C resets
+    # the schema only after DBFLAG_SchemaChange or when the file changed.
     def rollback_transaction : Nil
       raise SQLError.new("cannot rollback - no transaction is active") unless @in_transaction
       list_of_pagers = [@database.pager] + list_of_secondary_databases.map(&.pager)
