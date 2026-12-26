@@ -104,8 +104,8 @@ module Grant::SQLiteEngine
     end
   end
 
-  # Raised when a write needs a page past the database's PRAGMA
-  # max_page_count (SQLITE_FULL from sqlite3PagerGet).
+  # SQLITE_FULL from sqlite3PagerGet at PRAGMA max_page_count or from
+  # OP_NewRowid when AUTOINCREMENT has used the largest rowid.
   class DatabaseFull < Error
     def initialize(message : String = "database or disk is full")
       super(message)

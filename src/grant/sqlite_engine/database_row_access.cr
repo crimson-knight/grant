@@ -80,12 +80,14 @@ module Grant::SQLiteEngine
 
     # The rowid C would give a new row (OP_NewRowid): one past the largest,
     # or past the largest ever used for AUTOINCREMENT, with *floor* (the
-    # largest rowid this statement inserted) taken into account.
+    # largest rowid this statement inserted) taken into account. Raises
+    # DatabaseFull when AUTOINCREMENT has used the last rowid so run_write
+    # applies the same rollback as for a full pager.
     def next_rowid(layout : TableLayout, floor : Int64? = nil) : Int64
       if layout.definition.autoincrement? && floor
         largest = btree_writer.table_max_rowid(layout.entry.root_page) || 0_i64
         base = Math.max(Math.max(largest, floor), sequence_value(layout.table_name) || 0_i64)
-        raise SQLError.new("database or disk is full", 13) if base == Int64::MAX
+        raise DatabaseFull.new if base == Int64::MAX
         return base + 1
       end
       new_rowid(btree_writer, layout)

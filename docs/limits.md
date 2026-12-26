@@ -83,6 +83,12 @@ the file systems, the pointer map, and the constants of `limits.cr`. Each
 row names the spec that proves it at both edges and one step past them.
 Source and spec lines are those of the tree that adds or last changes the row.
 
+### Automatic rowids (#391)
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| SQL `AUTOINCREMENT` allocation | 1 on an empty table | 9223372036854775807 | An omitted or NULL key requests the next value, even after deleting the last row | At exhaustion, `database or disk is full` (13). SQLite undoes the statement if it has a statement journal and the entire transaction otherwise. | `src/grant/sqlite_engine/database_row_access.cr:86-93`, `src/grant/sqlite_engine/query/statements/session_writes.cr:625-637` | `spec/grant/sqlite_engine/query/full_autoincrement_differential_spec.cr:81, :104, :114, :131, :143, :147, :151` |
+
 ### Database header, records and varints (#300)
 
 | Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |

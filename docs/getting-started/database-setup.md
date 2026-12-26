@@ -354,6 +354,20 @@ class Setting < Grant::Base
 end
 ```
 
+### When an AUTOINCREMENT table is full
+
+Once an `AUTOINCREMENT` table has committed the key `9223372036854775807`,
+an insert that asks SQLite to assign the next key fails with
+`database or disk is full` (code 13). Deleting the row leaves the sequence
+at its limit.
+
+On both SQLite engines, a simple single-row insert that hits this limit
+rolls back the whole transaction, including earlier writes and savepoints.
+The connection can start a new transaction immediately. If SQLite gave
+the statement its own journal, as it does for a two-row insert with a
+default `UNIQUE` check, only that statement rolls back. The transaction
+stays open and you can still commit or roll back its earlier writes.
+
 ## Environment-Based Configuration
 
 ### Using .env Files
