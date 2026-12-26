@@ -917,6 +917,10 @@ module Grant::SQLiteEngine
       held = file.lock_level
       raise Busy.new("database is locked (a hot journal needs an exclusive lock)") unless file.lock(LockLevel::Exclusive)
       begin
+        # Windows releases SHARED during the upgrade. Another opener
+        # may have finished recovery in that gap. Opening would recreate
+        # its journal, so check again under EXCLUSIVE as SQLite does.
+        return false unless file_system.exists?(journal_path)
         journal = file_system.open(journal_path)
         begin
           RollbackJournal.play_back(journal, file, sync_mode)
