@@ -99,7 +99,7 @@ module Grant::SQLiteEngine::Query
                several_rows : Bool) : Nil
       @multi_write = true if several_rows || statement.returning || fires?(table, SQL::TriggerEvent::Insert, nil)
       with_readable(table, statement.with_clause) do
-        statement.source.try { |source| query(source) }
+        insert_source(statement, list_of_positions)
         result_columns(statement.returning)
         table.list_of_columns.each do |column|
           next if list_of_positions.includes?(column.position) || column.position == table.rowid_alias
@@ -114,6 +114,17 @@ module Grant::SQLiteEngine::Query
       constraint_checks(table, override, nil, gives_rowid, upsert)
       new_parent_checks(table, nil)
       triggers(table, SQL::TriggerEvent::Insert, nil, override, before: false)
+    end
+
+    # The expressions of an INSERT's source that C codes: all of them, except
+    # the ignored ones of one VALUES row.
+    private def insert_source(statement : SQL::Insert, list_of_positions : Array(Int32)?) : Nil
+      row = StatementJournal.single_row(statement)
+      if row && list_of_positions && list_of_positions.includes?(StatementJournal::NOT_READ)
+        row.each_with_index { |value, index| expression(value) unless list_of_positions[index]? == StatementJournal::NOT_READ }
+      else
+        statement.source.try { |source| query(source) }
+      end
     end
 
     # sqlite3Update. *list_of_positions* holds the positions the SET list
@@ -153,7 +164,7 @@ module Grant::SQLiteEngine::Query
       case statement
       when SQL::Insert
         with_clause_tables(statement.with_clause) do
-          statement.source.try { |source| query(source) }
+          insert_source(statement, statement.columns.try { |columns| StatementJournal.first_of_each_name(columns) })
           result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Insert, nil, override)

@@ -59,6 +59,19 @@ module Grant::SQLiteEngine::Query
         !statement.order_by.empty?)
     end
 
+    # The values of the top VALUES row that C resolves and never codes.
+    @list_of_unread_values : Array(Bool)? = nil
+
+    # The source of an INSERT, or of a view's INSERT, whose columns fill
+    # *list_of_positions*. Of one VALUES row, the values at `NOT_READ` are
+    # resolved, raise none of the errors of generating code and are NULL.
+    def compile_insert_source(query : SQL::SelectStatement, statement : SQL::Insert, list_of_positions : Array(Int32)) : CompiledSelect
+      if StatementJournal.single_row(statement) && list_of_positions.includes?(StatementJournal::NOT_READ)
+        @list_of_unread_values = list_of_positions.map { |position| position == StatementJournal::NOT_READ }
+      end
+      compile(query)
+    end
+
     # Errors C SQLite raises while generating code, after every name of
     # the statement is resolved: the first is raised once compiling ends.
     # Nil until one is recorded.
@@ -873,7 +886,7 @@ module Grant::SQLiteEngine::Query
       width = core.rows.first.size
       rows = core.rows.map do |row|
         raise SQLError.new("all VALUES must have the same number of terms") unless row.size == width
-        row.map { |expression| compile_expression(expression, context) }
+        row.map_with_index { |expression, index| compile_value(expression, index, context) }
       end
       first = rows.first
       names = (1..width).map { |index| "column#{index}" }
@@ -883,6 +896,15 @@ module Grant::SQLiteEngine::Query
         sort_key(term, position, Collation::Binary)
       end
       CorePlan.new(ValuesProducer.new(rows), first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
+    end
+
+    # One value of a VALUES row. A subquery's VALUES lies deeper than the
+    # INSERT's own, so none of its values is taken for an unread one.
+    private def compile_value(expression : SQL::Expression, index : Int32, context : QueryContext) : Expr
+      unread = @list_of_unread_values
+      return compile_expression(expression, context) unless unread && @query_depth == 1 && unread[index]?
+      codegen_errors_dropped(true) { compile_expression(expression, context) }
+      ConstantExpr.new(nil)
     end
 
     # generateColumnNames: the alias, else a column's declared name, else

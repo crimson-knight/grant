@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- #405: **The SQLite engine stores the value C SQLite stores for a column an `INSERT` names twice.**
+  `INSERT INTO b(x, y, x) VALUES (1, 2, 3)` stored 3 in `x` and now stores 1. A view written through an
+  `INSTEAD OF INSERT` trigger follows the same rule. The rowid, under any of its names or as the
+  `INTEGER PRIMARY KEY`, keeps taking the last value, as in C. As in C too, an ignored expression of a
+  single `VALUES` row is checked for names and never computed.
+
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first

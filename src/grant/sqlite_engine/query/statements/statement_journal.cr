@@ -44,13 +44,48 @@ module Grant::SQLiteEngine::Query
       coding.journal?
     end
 
+    # The position of a source column whose value C ignores, as an earlier or
+    # a later one fills the same column.
+    NOT_READ = -2
+
+    # *list_of_positions* with `NOT_READ` for each column named again. C keeps
+    # the first value of a column (aTabColMap) and the last one of the rowid
+    # (ipkColumn), whose position is *rowid* when it has one here.
+    def self.leave_out_repeats(list_of_positions : Array(Int32), rowid : Int32?) : Array(Int32)
+      list_of_positions.map_with_index do |position, index|
+        repeated = if position == rowid
+                     !list_of_positions.index(position, index + 1).nil?
+                   else
+                     list_of_positions.index(position) != index
+                   end
+        repeated ? NOT_READ : position
+      end
+    end
+
+    # `leave_out_repeats` of a view's column list, which names no rowid: the
+    # place of each name's first mention, `NOT_READ` for the others.
+    def self.first_of_each_name(list_of_columns : Array(SQL::Name)) : Array(Int32)
+      names = list_of_columns.map(&.value.downcase)
+      leave_out_repeats(names.map { |name| names.index!(name) }, nil)
+    end
+
+    # The values of the one VALUES row of *statement*, of which C computes only
+    # those it stores; nil for a SELECT or several rows.
+    def self.single_row(statement : SQL::Insert) : Array(SQL::Expression)?
+      cores = statement.source.try(&.cores)
+      return unless cores && cores.size == 1
+      core = cores[0]
+      core.rows[0] if core.is_a?(SQL::ValuesClause) && core.rows.size == 1
+    end
+
     # The position each source column of *statement* fills (-1: the rowid):
     # the columns it names, else every column that is not generated.
     def self.source_positions(table : WriteTable, statement : SQL::Insert) : Array(Int32)
       return [] of Int32 unless statement.source
       columns = statement.columns
       return table.list_of_columns.reject(&.generated?).map(&.position) unless columns
-      columns.map { |column| table.table_info.column_index(column.value) || table.rowid_alias || -1 }
+      positions = columns.map { |column| table.table_info.column_index(column.value) || table.rowid_alias || -1 }
+      leave_out_repeats(positions, table.rowid_alias || -1)
     end
 
     # Whether *statement* inserts from a SELECT or more than one VALUES row
