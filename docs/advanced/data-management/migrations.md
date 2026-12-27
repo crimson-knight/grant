@@ -774,18 +774,18 @@ jobs:
     # more. A Homebrew update fails here until you review it and change the list.
     - name: Install crystal-alpha and Minecart, verified against their pins
       env:
-        COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
-        MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
+        COMPILER_TAP_COMMIT: 0ee95ef41587aa76b9912eb625b87dd20ade8ced
+        MINECART_TAP_COMMIT: c3e29b8c11398fccb0ef38e53ec7ecf3b8e0675a
         HOMEBREW_NO_AUTO_UPDATE: "1"
         HOMEBREW_API_AUTO_UPDATE_SECS: "86400"
       run: |
         cat > "$RUNNER_TEMP/expected-toolchain.txt" <<'PINS'
-        agent-crystal 1.22.3-incremental-10 07df945fd39a777dd93dfd3a1c514ea2f206ebd33d27cdfd3fe9d8367f57fb9e
+        agent-crystal 1.22.3-incremental-12 1c08df72c7650f1cceea9d059ebe14550b960cb9349c0c10aaa74dfd74f3de0d
         libedit 20260512-3.1 4d9a605075987c2f832b9caa24b1a5b56dee88ae662cb6a4efee375fce1d8dcf
         libffi 3.8.3 9d07d36474c86dff6294f97117eca1af4d8bc97cdf4e9480a7f8f0e8cca6a39c
         llvm@21 21.1.8_1 b133e6bc26a1c352f3280ed27510617986881da02ed5593354b48e9bb9050956
         lz4 1.12.0 5b7ca6470ff304fffb1050ad0e898fed930655740b94bbc4f25051217b70d1da
-        minecart 2025.11.25.10_7 5369243e32ba7b0b1f19d56d75156b3ebb55de91a4db10cb0bacb73d7b094764
+        minecart 2025.11.25.14_1 2c3a73868c3b8f6438fc5720ee37543978fd7bd9a3e9e5dd24f35fa32eee2348
         ncurses 6.6 12c037b176c3300398cc53f0f278ba14195ae525cb6188dc085fd07236e5db48
         pkgconf 3.0.11 4657c8c704d846d6b2a0b7e3a7d44513c7f9fe22721debe1a6292b02226f7c62
         xz 5.8.5 60fa9e09e59eef224c09287035db7e09c36820b8bf876cf4d6ac8657541de4e3
