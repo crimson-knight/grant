@@ -7,9 +7,17 @@ class CoverageShares
   MAX_SECONDS = 45 * 60 # The coverage measurement job's timeout.
   class Invalid < StandardError; end
 
+  # Check bytes before a regexp, split or count can raise ArgumentError.
+  # ARGV may be binary in a C locale. Keep the caller's string unchanged.
+  def self.utf8(value)
+    return unless value.is_a?(String)
+    value = value.dup.force_encoding(Encoding::UTF_8) unless value.encoding == Encoding::UTF_8
+    value if value.valid_encoding?
+  end
+
   # Boundaries are also checked by coverage-groups.sh before enumerating files.
   def self.position(value)
-    match = /\A([1-9][0-9]{0,2})\/([1-9][0-9]{0,2})\z/.match(value)
+    match = /\A([1-9][0-9]{0,2})\/([1-9][0-9]{0,2})\z/.match(utf8(value))
     unless match && match[1].to_i <= match[2].to_i
       raise Invalid, "expected K/N with 1 <= K <= N <= 999"
     end
@@ -20,9 +28,12 @@ class CoverageShares
   # A new group gets the median for its size, or the overall median when the
   # profile has no group of that size. Round a half second up.
   def initialize(lines)
+    raise Invalid, "invalid timing row 1" unless lines.is_a?(Array)
     @seconds = {}
     by_size = Hash.new { |h, key| h[key] = [] }
-    lines.each_with_index do |line, i|
+    lines.each_with_index do |raw, i|
+      line = CoverageShares.utf8(raw)
+      raise Invalid, "invalid timing row #{i + 1}" unless line
       value, group = line.chomp.split("\t", 2)
       unless value&.match?(/\A[1-9][0-9]{0,3}\z/) && value.to_i <= MAX_SECONDS &&
              group && group.match?(%r{\Aspec/[a-zA-Z0-9_./-]+_spec\.cr(?: spec/[a-zA-Z0-9_./-]+_spec\.cr)*\z}) &&
@@ -38,27 +49,41 @@ class CoverageShares
     @overall = median(@seconds.values)
   end
 
-  def seconds(group)
-    @seconds.fetch(group) { @typical.fetch(group.count(" ") + 1, @overall) }
+  def seconds(raw)
+    weighted_group(raw).last
   end
 
   # Rebuild the loads from zero for each listing. Never split a program or
   # change the order of the files inside one compiled program.
   def distribute(groups, count)
     raise Invalid, "expected 1 to 999 shares" unless count.is_a?(Integer) && (1..999).cover?(count)
-    raise Invalid, "duplicate coverage group" unless groups.uniq.size == groups.size
+    raise Invalid, "invalid coverage group" unless groups.is_a?(Array)
+    costs = {}
+    groups.each do |raw|
+      group, cost = weighted_group(raw)
+      raise Invalid, "duplicate coverage group" if costs.key?(group)
+      costs[group] = cost
+    end
 
     shares = Array.new(count) { [] }
     loads = Array.new(count, 0)
-    groups.sort_by { |group| [-seconds(group), group] }.each do |group|
+    costs.sort_by { |group, cost| [-cost, group] }.each do |group, cost|
       slot = loads.index(loads.min)
       shares[slot] << group
-      loads[slot] += seconds(group)
+      loads[slot] += cost
     end
     shares
   end
 
   private
+
+  def weighted_group(raw)
+    group = CoverageShares.utf8(raw)
+    unless group && group.match?(/[^[:space:]]/) && !group.match?(/[\0\r\n]/)
+      raise Invalid, "invalid coverage group"
+    end
+    [group, @seconds.fetch(group) { @typical.fetch(group.count(" ") + 1, @overall) }]
+  end
 
   def median(values)
     ordered = values.sort

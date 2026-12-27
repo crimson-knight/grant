@@ -16,23 +16,45 @@ rescue CoverageShares::Invalid => error
   check(error.message == reason, "expected #{reason}, got #{error.message}")
 end
 
+invalid_byte = "\xFF".b.force_encoding(Encoding::UTF_8)
+check(CoverageShares.position("1/1".b) == [0,1], "binary first position")
 check(CoverageShares.position("1/1") == [0,1], "first position")
 check(CoverageShares.position("999/999") == [998,999], "last position")
-[nil, "", "1/0", "0/1", "2/1", "1/1000", "01/6", "2/6 "].each do |input|
+[nil, 1, "", "1/0", "0/1", "2/1", "1/1000", "01/6", "2/6 ", invalid_byte, invalid_byte.b].each do |input|
   refuse("expected K/N with 1 <= K <= N <= 999") { CoverageShares.position(input) }
 end
 a,b,c,d = %w[spec/a_spec.cr spec/b_spec.cr spec/c_spec.cr spec/d_spec.cr]
+only = CoverageShares.new(["7\t#{a}".b])
+check(only.seconds(a) == 7, "a single timing row is valid")
+check(only.seconds(b) == 7 && only.seconds("#{a} #{b}") == 7, "both singleton medians")
+check(only.distribute([b,a],2) == [[a],[b]], "one-row distribution")
+odd = CoverageShares.new(["100\t#{a}", "1\t#{b}", "10\t#{c}", "2000\t#{a} #{c}", "1000\t#{b} #{c}"])
+check(odd.seconds(d) == 10, "odd size median uses the middle of 1, 10, 100")
+check(odd.seconds("#{a} #{b} #{d}") == 100, "odd overall median differs from the size median")
+check(odd.distribute([a,d,b,c],2) == [[a],[c,d,b]], "odd fallback participates in assignment")
 table = ["1\t#{a}","2700\t#{b}","8\t#{c} #{d}","9\t#{d} #{c}"]
 plan = CoverageShares.new(table)
 check(plan.seconds(a) == 1 && plan.seconds(b) == 2700, "timing endpoints")
 check(plan.seconds("#{c} #{d}") == 8 && plan.seconds("#{d} #{c}") == 9, "ordered groups keep their own costs")
 check(plan.seconds(c) == 1351 && plan.seconds("#{a} #{b}") == 9, "median for a new group of known size")
 check(plan.seconds("#{a} #{b} #{c}") == 9, "median for a new size")
-[[],[""],["0\t#{a}"],["2701\t#{a}"],["01\t#{a}"],["-1\t#{a}"],["1.0\t#{a}"],["1"],["1\t"],
+[nil,[],[nil],[1],[""],["0\t#{a}"],["2701\t#{a}"],["01\t#{a}"],["-1\t#{a}"],["1.0\t#{a}"],["1"],["1\t"],
+ [invalid_byte + "\t#{a}"], ["10\t#{a}" + invalid_byte], ["10\t#{a}".b + invalid_byte.b],
  ["1\t../src/a.cr"],["1\tspec/../a_spec.cr"],["1\t#{a}\t#{b}"],["1\t#{a}  #{b}"]].each do |lines|
   refuse("invalid timing row 1") { CoverageShares.new(lines) }
 end
 refuse("invalid timing row 2") { CoverageShares.new([table.first,table.first]) }
+refuse("invalid timing row 2") { CoverageShares.new([table.first, invalid_byte]) }
+refuse("invalid coverage group") { plan.distribute(nil, 1) }
+[nil, 1, "", " ", "\t", "\u00a0", "#{a}\0", "#{a}\r", "#{a}\n#{b}", invalid_byte, invalid_byte.b].each do |bad|
+  refuse("invalid coverage group") { plan.seconds(bad) }
+  refuse("invalid coverage group") { plan.distribute([a,bad], 2) }
+end
+non_ascii = "spec/caf\u00e9_spec.cr"
+binary = non_ascii.b.freeze
+check(plan.distribute([binary],1) == [[non_ascii]], "valid UTF-8 bytes in a binary label")
+check(binary.encoding == Encoding::BINARY, "keep the caller's encoding")
+refuse("duplicate coverage group") { plan.distribute([binary,non_ascii],2) }
 [nil, -1, 0, 1000, "6"].each { |n| refuse("expected 1 to 999 shares") { plan.distribute([a], n) } }
 refuse("duplicate coverage group") { plan.distribute([a,a], 2) }
 check(plan.distribute([],1) == [[]] && plan.distribute([a],999).last.empty?, "empty and excess shares stay empty")
@@ -98,16 +120,38 @@ end
 check(starts.size == 65 && kinds.size == 6 && pairs.size == 36, "every single and paired change")
 puts "PASS #{starts.size} starts, #{kinds.values.sum} edits, #{pairs.values.sum} pairs, #{pairs.size} orders"
 
-# Reproduce the scheduling comparison from the public profile. The groups
-# are fixed here only. The real input always comes from spec-groups.sh.
+# Reconstruct the original spec-groups.sh assignment from the same profile.
+# Directories with multiple chunks use the literal dir#n tie breaker.
+def original_shares(recorded)
+  weighted = []
+  recorded.sort.group_by { |group| File.dirname(group.split.first) }.each do |dir, groups|
+    groups.each_with_index do |group, index|
+      label = groups.size == 1 ? dir : "#{dir}##{index+1}"
+      weight = 4 + group.split.size * (dir == "spec/grant/associations" ? 3 : 1)
+      weighted << [-weight, label, group]
+    end
+  end
+  bins = Array.new(6) { [] }
+  loads = Array.new(6, 0)
+  weighted.sort.each do |negative, _, group|
+    dest = loads.index(loads.min)
+    bins[dest] << group
+    loads[dest] -= negative
+  end
+  bins
+end
+
 rows = File.readlines(CoverageShares::PROFILE, chomp: true)
 recorded = rows.map { |row| row.split("\t",2).last }
 snapshot = CoverageShares.new(rows)
 schedule = snapshot.distribute(recorded,6)
 check(schedule.flatten.sort == recorded.sort, "preserve all recorded groups")
 totals = schedule.map { |part| part.sum { |group| snapshot.seconds(group) } }
-check(totals.max < 1714, "beat the longest original coverage share")
-puts "PASS #{recorded.size} groups, six estimated loads #{totals.join(" ")} seconds"
+old = original_shares(recorded)
+check(old.flatten.sort == recorded.sort, "the same measured groups in the original plan")
+baseline = old.map { |part| part.sum { |group| snapshot.seconds(group) } }
+check(totals.max < baseline.max, "beat the longest original coverage share")
+puts "PASS #{recorded.size} groups, original #{baseline.join(" ")}, six estimated loads #{totals.join(" ")} seconds"
 
 # The public entry point must actually use timings. The old file-count plan
 # gives every row in this example the same weight.
@@ -133,6 +177,19 @@ Dir.mktmpdir do |root|
   run.call({}, %w[--share 2/2], 0, [memberships[2],memberships[0]].join("\n"))
   run.call({}, [], 0, memberships.join("\n"))
   run.call({"SPEC_GROUP_WEIGHTS"=>"spec/a=10"}, %w[--share 1/2], 0, memberships[0])
+  direct = lambda do |argument, input, reason|
+    out, err, status = Open3.capture3("ruby", "--disable-gems", "scripts/coverage_shares.rb",
+                                      argument, stdin_data: input, chdir: root)
+    check(status.exitstatus == 64 && out.empty? && err == "coverage-groups: #{reason}\n",
+          "direct refusal #{reason}: #{[status.exitstatus, out, err].inspect}")
+  end
+  direct.call("1/2".b + invalid_byte.b, a, "expected K/N with 1 <= K <= N <= 999")
+  ["\n", " \t\n", "#{a}\n".b + invalid_byte.b + "\n"].each do |input|
+    direct.call("1/2", input, "invalid coverage group")
+  end
+  File.binwrite(timing, "10\t#{memberships[0]}".b + invalid_byte.b + "\n")
+  run.call({}, %w[--share 1/2], 64, "coverage-groups: invalid timing row 1")
+  direct.call("1/2", a, "invalid timing row 1")
   File.write(timing,"0\t#{memberships[0]}\n")
   run.call({}, %w[--share 1/2], 64, "coverage-groups: invalid timing row 1")
   File.unlink(timing)
