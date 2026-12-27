@@ -18,13 +18,14 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 passed=0 failed=0
 
-# Makes a fresh folder holding the two scripts and the given files, and
+# Makes a fresh folder holding the scheduler and the given files, and
 # prints its path.
 folder_with() {
   local folder
   folder="$(mktemp -d "$scratch/case.XXXXXX")"
   mkdir -p "$folder/scripts"
   cp "$scripts_folder/coverage-groups.sh" "$scripts_folder/spec-groups.sh" "$folder/scripts/"
+  cp "$scripts_folder/coverage_shares.rb" "$scripts_folder/coverage-seconds.tsv" "$folder/scripts/"
   for file in "$@"; do
     mkdir -p "$folder/$(dirname "$file")"
     : > "$folder/$file"
@@ -80,7 +81,8 @@ expect "SPEC_GROUP_MAX_FILES=4 makes groups of four" 0 \
 spec/grant/f05_spec.cr" SPEC_GROUP_MAX_FILES=4 -- $(spec_files spec/grant 1 5)
 
 # Shares of three groups: 13 files in spec/a (12 and 1) and one in spec/b.
-# The groups are dealt heaviest first (12 files, then a#2 and b with one each).
+# Unknown groups use their size medians. In this fixture the twelve-file
+# group is the heaviest, followed by two equal one-file groups.
 list_of_three_groups=($(spec_files spec/a 1 13) spec/b/f01_spec.cr)
 group_of_twelve="$(spec_files spec/a 1 12 | tr '\n' ' ' | sed 's/ $//')"
 usage="usage: scripts/coverage-groups.sh [--share K/N], with 1 <= K <= N <= 999"
@@ -205,3 +207,4 @@ done
 
 echo "coverage-groups_test: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]
+ruby --disable-gems "$scripts_folder/coverage_shares_test.rb"
