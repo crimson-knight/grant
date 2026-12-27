@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- #581: **Opening the same SQLite file after a crash could show uncommitted rows.**
+  With a rollback journal, a program using Grant's SQLite engine could look like a
+  live writer while it was starting recovery. Another program, including one using
+  C SQLite, could then read a partly written file. Now one program restores the
+  journal. A competing statement waits up to `busy_timeout` or returns
+  `database is locked` (code 5). It can retry on the same connection.
 - #617: Grant's own SQLite engine now syncs the folder of a `-wal` file at the first sync of that file,
   as C SQLite does. Before, a power cut could leave a new `-wal` file without its name, and with it
   lose every COMMIT stored there since it was created, also with `synchronous = FULL`. A folder that
