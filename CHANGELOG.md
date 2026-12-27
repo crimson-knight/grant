@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.32.6
+
+Minimum Crystal: 1.19.0
+
+- Grant now uses [Beryl 0.2.14](https://github.com/amberframework/beryl/releases/tag/v0.2.14).
+  Applications that pin Beryl directly should select the same version.
+  The MySQL development driver is [0.22.2](https://github.com/crimson-knight/crystal-mysql/pull/24).
+  The install checks use Agent Crystal 1.22.3-incremental-12 and Minecart 2025.11.25.14.
+
 - #581: **Opening the same SQLite file after a crash could show uncommitted rows.**
   With a rollback journal, a program using Grant's SQLite engine could look like a
   live writer while it was starting recovery. Another program, including one using
