@@ -56,7 +56,7 @@ module AddedColumnDefault
       {value, value}
     else
       value = negated(literal.whole, negative)
-      {value, value == -(2.0 ** 63) ? Int64::MIN : value}
+      {value, value.is_a?(Float64) && value == -(2.0 ** 63) ? Int64::MIN : value}
     end
   end
 
