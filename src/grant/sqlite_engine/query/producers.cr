@@ -775,12 +775,12 @@ module Grant::SQLiteEngine::Query
         return
       end
       result = read_all(@list_of_inputs[0], frame)
-      indexed = false
+      any_set_op = false
       @list_of_operators.each_with_index do |operator, index|
         # OP_IfEmpty: an INTERSECT or EXCEPT whose left side is empty never
         # runs its right side.
         if result.empty? && (operator.intersect? || operator.except?)
-          indexed = true
+          any_set_op = true
           next
         end
         right = read_all(@list_of_inputs[index + 1], frame)
@@ -795,13 +795,20 @@ module Grant::SQLiteEngine::Query
                    distinct(result).reject { |row| keys.includes?(key(row)) }
                  end
         indexed = !operator.union_all?
-        # multiSelectOrderBy: a merge for an operator other than UNION ALL
-        # orders by the ORDER BY terms and then every other column.
+        any_set_op ||= indexed
+        # multiSelectByMerge: a merge for an operator other than UNION ALL
+        # orders by the ORDER BY terms and then every other column; without
+        # an explicit ORDER BY, C 3.55.0 invents ORDER BY 1 for any compound
+        # that mixes UNION/EXCEPT/INTERSECT with UNION ALL.
         if @ordered && indexed && !@list_of_merge_keys.empty?
           result = Sorting.stable_sort(result) { |first, second| SortProducer.compare(@list_of_merge_keys, first, second) }
+        elsif !@ordered && indexed
+          result = Sorting.stable_sort(result) { |left, right| compare_rows(left, right) }
+        elsif !@ordered && any_set_op
+          first_collation = @list_of_collations[0]? || Collation::Binary
+          result = Sorting.stable_sort(result) { |left, right| ValueSemantics.compare(left[0], right[0], first_collation) }
         end
       end
-      result = Sorting.stable_sort(result) { |left, right| compare_rows(left, right) } if indexed && !@ordered
       @rows = result
       @position = 0
     end
