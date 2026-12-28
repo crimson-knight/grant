@@ -8,10 +8,10 @@ module Grant::Schema
   module SqliteTriggerText
     # Comments, strings, quoted names, words and, for the rest, single
     # characters. As in SQLite every character outside ASCII belongs to a word.
-    TOKEN = /--[^\n]*|\/\*(?:[^*]|\*+[^*\/])*\*+\/|'[^']*'|"[^"]*(?:""[^"]*)*"|`[^`]*(?:``[^`]*)*`|\[[^\]]*\]|[^\x00-\x23\x25-\x2F\x3A-\x40\x5B-\x5E\x60\x7B-\x7F]+|[\s\S]/
+    TOKEN = /--[^\n]*|\/\*(?:[^*]|\*+[^*\/])*\*+\/|'[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*"|`[^`]*(?:``[^`]*)*`|\[[^\]]*\]|[^\x00-\x23\x25-\x2F\x3A-\x40\x5B-\x5E\x60\x7B-\x7F]+|[\s\S]/
 
     # What a trigger waits for.
-    enum Event
+    enum Event : UInt8
       Insert
       Update
       Delete
@@ -75,6 +75,7 @@ module Grant::Schema
       %("#{name.gsub('"', "\"\"")}")
     end
 
+    # Returns true when *schema* is `temp`, in any letter case.
     def self.temp?(schema : ::String) : Bool
       schema.compare("temp", case_insensitive: true) == 0
     end

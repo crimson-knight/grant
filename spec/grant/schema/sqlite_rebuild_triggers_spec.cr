@@ -226,6 +226,57 @@ module SqliteRebuildTriggers
     RULE_FOREIGN_KEYS     = "foreign_keys is what it was before"
     RULE_LEGACY_ALTER     = "legacy_alter_table is what it was before"
     RULE_NO_OPEN_TX       = "no transaction stays open after a change outside a migration"
+    RULE_REBUILD          = "a list is a table rebuild when it has one BEGIN, one COMMIT after it, and the CREATE TABLE of the scratch table between them"
+
+    # The statements of the lists that `SqliteRebuildRun.rebuild?` decides on.
+    enum Statement : UInt8
+      OpensTransaction
+      ClosesTransaction
+      CreatesScratchTable
+      CreatesAttachedScratchTable
+      CreatesOtherTable
+      CreatesTableWithPrefixInside
+
+      def sql : String
+        prefix = Grant::Schema::TableRebuild::SCRATCH_PREFIX
+        case self
+        in .opens_transaction?                then "BEGIN"
+        in .closes_transaction?               then "COMMIT"
+        in .creates_scratch_table?            then %(CREATE TABLE "#{prefix}p" (\n  id\n))
+        in .creates_attached_scratch_table?   then %(CREATE TABLE "side"."#{prefix}p" (\n  id\n))
+        in .creates_other_table?              then %(CREATE TABLE "p" (\n  id\n))
+        in .creates_table_with_prefix_inside? then %(CREATE TABLE "my#{prefix}p" (\n  id\n))
+        end
+      end
+    end
+
+    LONGEST_LIST = 5_u8
+
+    # RULE_REBUILD, read from left to right.
+    def self.table_rebuild?(list : Array(Statement)) : Bool
+      return false unless list.count(&.opens_transaction?) == 1 && list.count(&.closes_transaction?) == 1
+      after_begin = list[list.index!(&.opens_transaction?)..]
+      until_commit = after_begin.take_while { |statement| !statement.closes_transaction? }
+      return false if until_commit.size == after_begin.size
+      until_commit.any? { |statement| statement.creates_scratch_table? || statement.creates_attached_scratch_table? }
+    end
+
+    # Decides *list* and every list that starts with it, one statement more at
+    # a time, and gives their number. Ten wrong ones are enough to read.
+    def self.check_lists(failures : Array(String), list = [] of Statement) : UInt16
+      sqls = list.map(&.sql)
+      if Grant::Schema::SqliteRebuildRun.rebuild?(sqls) != table_rebuild?(list) && failures.size < 10
+        failures << "#{RULE_REBUILD}: #{list.join(", ", &.to_s.underscore)}"
+      end
+      lists = 1_u16
+      return lists if list.size == LONGEST_LIST
+      Statement.each do |statement|
+        list.push statement
+        lists += check_lists(failures, list)
+        list.pop
+      end
+      lists
+    end
 
     def self.on_memory_database(& : Database -> Nil) : Nil
       adapter = Grant::Adapter::Sqlite.new(name: "sqlite_rebuild_walk", url: "sqlite3::memory:")
@@ -809,7 +860,7 @@ if CURRENT_ADAPTER == "sqlite"
           database.context_for(SqliteRebuildTriggers::RebuildsTable.new).rollback
           before = database.picture
           [SqliteRebuildTriggers::RebuildsTable.doing(&change).as(Grant::Schema::Migration), SqliteRebuildTriggers::RebuildsTableWithoutTransaction.doing(&change).as(Grant::Schema::Migration)].each do |migration|
-            expect_raises(Exception, /trigger 'tr' would no longer work/) { database.migrate(migration) }
+            expect_raises(Grant::Schema::InvalidDefinition, /trigger 'tr' would no longer work/) { database.migrate(migration) }
             database.picture.should eq before
             database.number("PRAGMA foreign_keys").should eq 1
           end
@@ -880,8 +931,8 @@ if CURRENT_ADAPTER == "sqlite"
       it "keeps the triggers when it runs, when it fails later and when it is rolled back" do
         trigger = "CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.v); END"
         SqliteRebuildTriggers.on_table(trigger) do |database|
-          expect_raises(Exception, /later/) do
-            database.migrate(SqliteRebuildTriggers::RebuildsTable.doing { |migration| migration.remove_column "p", "gone"; raise "later" })
+          expect_raises(ArgumentError, "later") do
+            database.migrate(SqliteRebuildTriggers::RebuildsTable.doing { |migration| migration.remove_column "p", "gone"; raise ArgumentError.new("later") })
           end
           database.triggers.should eq [trigger]
           database.texts("SELECT gone FROM p ORDER BY id").should eq %w[g1 g2]
@@ -930,6 +981,173 @@ if CURRENT_ADAPTER == "sqlite"
       end
     end
 
+    describe ".rebuild?" do
+      rebuild = Grant::Schema::SqliteRebuildRun
+
+      it "is true for what a change that rebuilds a table runs" do
+        SqliteRebuildTriggers.on_table do |database|
+          database.run "ATTACH ':memory:' AS \"si\"\"de\"", %(CREATE TABLE "si""de"."p ""q"""(id INTEGER PRIMARY KEY, gone TEXT))
+          rebuild.rebuild?(database.statements.remove_column_statements("p", "gone")).should be_true
+          rebuild.rebuild?(database.statements.change_column_null_statements("p", "v", false, default: "x")).should be_true
+          rebuild.rebuild?(database.statements.remove_column_statements(%(si"de.p "q"), "gone")).should be_true
+          rebuild.rebuild?(database.statements.rename_column_statements("p", "v", "w")).should be_false
+        end
+      end
+
+      context "at the boundary: a BEGIN, the CREATE TABLE of the scratch table and a COMMIT" do
+        it "is true" do
+          rebuild.rebuild?(["BEGIN", %(CREATE TABLE "__grant_rebuild_p" (id)), "COMMIT"]).should be_true
+        end
+      end
+
+      context "just past the boundary: one of the three missing, in another order or twice" do
+        it "is false" do
+          create = %(CREATE TABLE "__grant_rebuild_p" (id))
+          [
+            [] of String,
+            ["BEGIN"],
+            ["COMMIT"],
+            ["COMMIT", "BEGIN"],
+            ["BEGIN", "COMMIT"],
+            [create, "COMMIT"],
+            ["BEGIN", create],
+            ["COMMIT", create, "BEGIN"],
+            [create, "BEGIN", "COMMIT"],
+            ["BEGIN", "COMMIT", create],
+            ["BEGIN", create, "COMMIT", "BEGIN", create, "COMMIT"],
+            ["BEGIN", %(CREATE TABLE "my__grant_rebuild_p" (id)), "COMMIT"],
+            ["BEGIN", %(CREATE TABLE "__grant_rebuild_"."p" (id)), "COMMIT"],
+            ["BEGIN", %(INSERT INTO "__grant_rebuild_p" (id) SELECT 1), "COMMIT"],
+          ].select { |list| rebuild.rebuild?(list) }.should be_empty
+        end
+      end
+    end
+
+    describe "a list with BEGIN or COMMIT that is no table rebuild" do
+      # Fails to compile whenever it fires, which no other statement notices.
+      broken = "CREATE TRIGGER lost AFTER INSERT ON p BEGIN INSERT INTO nowhere VALUES (new.v); END"
+
+      it "runs one statement at a time, as BEGIN and COMMIT through #execute do" do
+        SqliteRebuildTriggers.on_table(broken) do |database|
+          on = database.statements
+          on.execute "BEGIN"
+          on.execute "CREATE TABLE made(id)"
+          database.no_open_transaction?.should be_false
+          on.execute "COMMIT"
+          database.no_open_transaction?.should be_true
+          on.execute "BEGIN"
+          on.execute "DROP TABLE made"
+          on.execute "ROLLBACK"
+          database.no_open_transaction?.should be_true
+          database.number("SELECT count(*) FROM made").should eq 0
+        end
+      end
+
+      it "runs through #execute in a migration without a transaction" do
+        SqliteRebuildTriggers.on_table(broken) do |database|
+          database.migrate(SqliteRebuildTriggers::RebuildsTableWithoutTransaction.doing do |migration|
+            migration.execute "BEGIN"
+            migration.execute "CREATE TABLE made(id)"
+            migration.execute "COMMIT"
+          end)
+          database.number("SELECT count(*) FROM made").should eq 0
+          database.no_open_transaction?.should be_true
+        end
+      end
+
+      it "runs as it is beside a trigger that does not work, and leaves foreign keys alone" do
+        SqliteRebuildTriggers.on_table(broken) do |database|
+          database.run "PRAGMA foreign_keys = OFF"
+          database.statements.execute_batch ["BEGIN", %(CREATE TABLE "made" (id)), %(CREATE TABLE "my__grant_rebuild_p" (id)), "COMMIT"]
+          database.number("SELECT count(*) FROM made, my__grant_rebuild_p").should eq 0
+          database.triggers.should eq [broken]
+          database.number("PRAGMA foreign_keys").should eq 0
+          database.no_open_transaction?.should be_true
+        end
+      end
+
+      it "is rolled back when it fails in the middle, and foreign keys are on afterward" do
+        ["ON", "OFF"].each do |keys|
+          SqliteRebuildTriggers.on_table(broken) do |database|
+            database.run "PRAGMA foreign_keys = #{keys}"
+            before = database.picture
+            expect_raises(Grant::StatementInvalid, "table p already exists") do
+              database.statements.execute_batch ["BEGIN", "CREATE TABLE made(id)", "CREATE TABLE p(id)", "COMMIT"]
+            end
+            database.picture.should eq before
+            database.no_open_transaction?.should be_true
+            database.number("PRAGMA foreign_keys").should eq 1
+          end
+        end
+      end
+
+      it "runs in the transaction of a migration, and is undone with it" do
+        SqliteRebuildTriggers.on_table(broken) do |database|
+          database.create_schema_migrations
+          before = database.picture
+          list = ["PRAGMA foreign_keys = OFF", "BEGIN", "CREATE TABLE made(id)", "COMMIT", "PRAGMA foreign_keys = ON"]
+          expect_raises(ArgumentError, "later") do
+            database.migrate(SqliteRebuildTriggers::RebuildsTable.doing { |migration| migration.statements.execute_batch(list); raise ArgumentError.new("later") })
+          end
+          database.picture.should eq before
+          database.migrate(SqliteRebuildTriggers::RebuildsTable.doing { |migration| migration.statements.execute_batch(list) })
+          database.number("SELECT count(*) FROM made").should eq 0
+          database.no_open_transaction?.should be_true
+        end
+      end
+
+      it "is refused in a transaction that was not opened for rebuilds" do
+        SqliteRebuildTriggers.on_table do |database|
+          [["BEGIN"], ["BEGIN", "CREATE TABLE made(id)", "COMMIT"], database.statements.remove_column_statements("p", "gone")].each do |list|
+            before = database.picture
+            expect_raises(Grant::Schema::InvalidDefinition, "A SQLite table rebuild cannot run inside a transaction") do
+              database.statements.transaction(&.execute_batch(list))
+            end
+            database.picture.should eq before
+            database.no_open_transaction?.should be_true
+          end
+        end
+      end
+
+      it "keeps the rows that refer to a table, when two rebuilds stand in one list" do
+        trigger = "CREATE TRIGGER tr AFTER INSERT ON p BEGIN INSERT INTO log VALUES (new.v); END"
+        SqliteRebuildTriggers.on_table(trigger) do |database|
+          database.run "CREATE TABLE child(p_id INTEGER REFERENCES p(id) ON DELETE CASCADE)", "INSERT INTO child VALUES (1), (2)"
+          on = database.statements
+          on.execute_batch on.remove_column_statements("q", "w") + on.remove_column_statements("p", "gone")
+          database.number("SELECT count(*) FROM child").should eq 2
+          database.triggers.should eq [trigger]
+          database.number("PRAGMA foreign_keys").should eq 1
+          database.no_open_transaction?.should be_true
+        end
+      end
+
+      context "at the boundary: a list with nothing in it" do
+        it "does nothing" do
+          SqliteRebuildTriggers.on_table do |database|
+            before = database.picture
+            database.statements.execute_batch [] of String
+            database.picture.should eq before
+            database.no_open_transaction?.should be_true
+          end
+        end
+      end
+
+      context "just past the boundary: BEGIN without COMMIT, COMMIT without BEGIN, and COMMIT first" do
+        it "leaves the transaction open, or reports that there is none" do
+          SqliteRebuildTriggers.on_table do |database|
+            database.statements.execute_batch ["BEGIN", "CREATE TABLE made(id)"]
+            database.no_open_transaction?.should be_false
+            database.run "ROLLBACK"
+            [["CREATE TABLE made(id)", "COMMIT"], ["COMMIT", "BEGIN"]].each do |list|
+              expect_raises(Grant::StatementInvalid, "cannot commit - no transaction is active") { database.statements.execute_batch(list) }
+              database.no_open_transaction?.should be_true
+            end
+          end
+        end
+      end
+    end
+
     describe "#catalog_sqlite_triggers" do
       it "gives the texts for a recorded change, which lists them after the indexes" do
         recorder = Grant::Schema::RecordingStatements.new(Grant::Schema::Dialect::Sqlite)
@@ -970,9 +1188,12 @@ if CURRENT_ADAPTER == "sqlite"
     describe "every combination of change, place, foreign_keys, ending and objects" do
       it "holds every rule across all combinations in memory" do
         failures, checked, skipped = SqliteRebuildTriggers::Walk.run
-        failures.should be_empty
+        wrong_lists = [] of String
+        lists = SqliteRebuildTriggers::Walk.check_lists(wrong_lists)
+        (failures + wrong_lists).should be_empty
         checked.should eq 262_u16
         skipped.should eq 338_u16
+        lists.should eq 9331_u16
       end
     end
   end

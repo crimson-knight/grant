@@ -12,14 +12,23 @@ describe Grant::Schema::SqliteTriggerText do
       list.should contain "a_1$ü"
       list.should contain %(-- "x" 'y')
       list.should contain "/* b ** ' */"
+      list.should contain "'it''s'"
       list.should contain %("a""b")
       list.should contain "`c``d`"
       list.should contain %([e "f])
     end
 
-    context "at the boundary: a quoted name with nothing in it" do
+    it "reads a text with doubled quotes as one token" do
+      text.tokens("'it''s'").should eq ["'it''s'"]
+      text.tokens("''''").should eq ["''''"]
+      text.tokens("'a''''b' 'c'").should eq ["'a''''b'", " ", "'c'"]
+      text.tokens("'on''p'''on").should eq ["'on''p'''", "on"]
+    end
+
+    context "at the boundary: a quoted name or text with nothing in it" do
       it "is one token" do
         text.tokens(%("")).should eq [%("")]
+        text.tokens("''").should eq ["''"]
       end
     end
 

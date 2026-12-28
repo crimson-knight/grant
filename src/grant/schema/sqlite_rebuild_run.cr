@@ -11,9 +11,22 @@ module Grant::Schema
   #
   # Hold one connection around each call (`Adapter::Base#with_connection`).
   class SqliteRebuildRun
+    # The `CREATE TABLE` of the new table, as `TableRebuild#statements` writes
+    # it. In an attached database the schema stands before the name.
+    CREATES_SCRATCH_TABLE = /\ACREATE TABLE (?:"(?:[^"]|"")+"\.)?"#{TableRebuild::SCRATCH_PREFIX}(?:[^"]|"")*" \(/
+
     @leading : Array(::String)
     @rebuild : Array(::String)
     @trailing : Array(::String)
+
+    # True when *statements* rebuild a table: one `BEGIN`, one `COMMIT` after
+    # it, and between them the `CREATE TABLE` of the scratch table. A list with
+    # a second transaction is no single rebuild, so it is not one either.
+    def self.rebuild?(statements : Array(::String)) : Bool
+      return false unless statements.count("BEGIN") == 1 && statements.count("COMMIT") == 1
+      first, last = statements.index!("BEGIN"), statements.index!("COMMIT")
+      first < last && statements[first...last].any?(&.matches?(CREATES_SCRATCH_TABLE))
+    end
 
     # *statements* are those of `TableRebuild#statements`, with the ones that
     # run before and after the rebuild around them.

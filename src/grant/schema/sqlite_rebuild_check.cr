@@ -18,10 +18,12 @@ module Grant::Schema
   class SqliteRebuildCheck
     # A trigger or view, as `sqlite_schema` lists it.
     record Entry, type : ::String, schema : ::String, name : ::String, sql : ::String do
+      # Returns true for a trigger and false for a view.
       def trigger? : Bool
         type == "trigger"
       end
 
+      # Returns the schema and the name, both quoted, as `DROP TRIGGER` takes them.
       def full_name : ::String
         "#{SqliteTriggerText.quote(schema)}.#{SqliteTriggerText.quote(name)}"
       end
