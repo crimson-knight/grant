@@ -5,6 +5,10 @@ require "../../support/schema_fixture"
 private module SqliteIndexRules
   alias Stored = Grant::Schema::SqliteStoredSql
 
+  def self.quote_identifier(name : String) : String
+    %("#{name.gsub('"', "\"\"")}")
+  end
+
   record Entry, kind : Symbol, delimiters : String, column : String, collation : String,
     direction : String, generated : Bool, condition : String do
     def quoted : String
@@ -17,21 +21,18 @@ private module SqliteIndexRules
       delimiters.empty? && column == "order" ? %("order") : quoted
     end
 
-    def written : String
+    def expected_written : String
       case kind
       when :column
-        return quoted if delimiters == "''"
-        Stored.index_column(quoted + collation) || raise "column rejected: #{self}"
+        return quoted + collation if delimiters == "''"
+        plain = delimiters.empty? && column == "email" && !collation.empty?
+        identifier = plain ? column : %("#{column}")
+        identifier + collation
       when :expression
-        "lower(#{operand})"
+        "lower(#{operand})#{collation}"
       else
-        "(#{operand} || 'email')"
+        "(#{operand} || 'email')#{collation}"
       end
-    end
-
-    def entry : String
-      return written if kind == :column && delimiters != "''"
-      written + collation
     end
 
     def expected_operand : String
@@ -51,25 +52,27 @@ private module SqliteIndexRules
       columns, orders = Stored.dump_columns(renamed, ["mail", "kind"])
       dumped = columns.last
       return "The dump preserves descending order" unless (orders[dumped]? == "DESC") == (direction == " DESC")
-      "The dump preserves the explicit collation" unless dumped.ends_with?(collation)
+      collated = dumped.ends_with?(collation) && (!collation.empty? || !dumped.includes?(" COLLATE "))
+      "The dump preserves the explicit collation" unless collated
     end
 
     def violation : String?
       if kind == :column && delimiters != "''"
-        plain = delimiters.empty? && column == "email" && !collation.empty?
-        identifier = plain ? column : %("#{column}")
-        return "Only a plain collated identifier stays bare" unless entry == identifier + collation
+        return "Only a plain collated identifier stays bare" unless Stored.index_column(quoted + collation) == expected_written
+      else
+        return "Only a plain collated identifier stays bare" unless Stored.index_column(expected_written).nil?
       end
       check_move(kind == :column)
     end
 
     private def check_move(simple : Bool) : String?
+      entry = expected_written
       suffix = simple ? "" : "_and_#{entry}"
       name = generated ? "index_t_on_#{column}#{suffix}" : "custom"
       names = simple ? [column] : [column, entry]
       index = Grant::Schema::IndexInfo.new("t", name, names)
       prefix = simple ? "" : %("#{column}", )
-      quoted_name = Stored.quote_name(name)
+      quoted_name = SqliteIndexRules.quote_identifier(name)
       sql = "CREATE UNIQUE INDEX #{quoted_name} ON t(#{prefix}#{entry}#{direction})#{condition}"
       if error = table_violation(sql)
         return error
@@ -96,14 +99,14 @@ private module SqliteIndexRules
 
     private def replacement_violation(index : Grant::Schema::IndexInfo, target : String?, renamed : String, expected : String) : String?
       name = index.name
-      quoted_name = Stored.quote_name(name)
+      quoted_name = SqliteIndexRules.quote_identifier(name)
       changes = Stored.rename_statements(index, renamed, target || name)
       return "A custom name needs no replacement" if !generated && !changes.empty?
       if generated
-        create = expected.sub(quoted_name, Stored.quote_name(target || name))
+        create = expected.sub(quoted_name, SqliteIndexRules.quote_identifier(target || name))
         return "Create the replacement before dropping the old index" unless changes == [create, "DROP INDEX #{quoted_name}"]
       end
-      "Only a multi-statement replacement needs a savepoint" unless Stored.needs_savepoint?(changes) == generated
+      return "Only a multi-statement replacement needs a savepoint" unless Stored.needs_savepoint?(changes) == generated && !Stored.needs_savepoint?([expected])
     end
   end
 

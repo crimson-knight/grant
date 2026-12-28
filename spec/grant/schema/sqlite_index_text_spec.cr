@@ -330,7 +330,7 @@ if CURRENT_ADAPTER == "sqlite"
         SqliteIndexText.create_index("email, city)", "ixt_é")
         statements = SqliteIndexText.statements
         statements.add_index(SqliteIndexText::TABLE, :name, name: "ixt_É")
-        expect_raises(Grant::StatementInvalid, "already exists") { statements.rename_index(SqliteIndexText::TABLE, "ixt_é", "ixt_É") }
+        expect_raises(Grant::StatementInvalid, "index ixt_É already exists") { statements.rename_index(SqliteIndexText::TABLE, "ixt_é", "ixt_É") }
         statements.rename_index(SqliteIndexText::TABLE, "ixt_é", "ixt_e")
         SqliteIndexText.indexes(SqliteIndexText::TABLE).map(&.first).sort!.should eq(["ixt_e", "ixt_É"])
       end
@@ -435,9 +435,9 @@ if CURRENT_ADAPTER == "sqlite"
         statements = SqliteIndexText.statements
         batch = ["INSERT INTO #{SqliteIndexText::TABLE}(city) VALUES ('x')", "INSERT INTO nothing_here VALUES (1)"]
         count = -> { SqliteIndexText.adapter.open(&.scalar("SELECT count(*) FROM #{SqliteIndexText::TABLE}")) }
-        expect_raises(Grant::StatementInvalid, "nothing_here") { statements.execute_together(batch) }
+        expect_raises(Grant::StatementInvalid, "no such table: nothing_here") { statements.execute_together(batch) }
         count.call.should eq(0)
-        expect_raises(Grant::StatementInvalid, "nothing_here") { statements.execute_batch(batch) }
+        expect_raises(Grant::StatementInvalid, "no such table: nothing_here") { statements.execute_batch(batch) }
         count.call.should eq(1)
       ensure
         SqliteIndexText.reset
@@ -462,7 +462,7 @@ describe Grant::Schema::SqliteStoredSql do
     end
 
     it "refuses text that names no index" do
-      ["", "CREATE TABLE t(a)", "CREATE INDEX", "CREATE INDEX (x)"].each do |sql|
+      ["", "CREATE TABLE t(a)", "CREATE INDEX", "CREATE INDEX IF NOT EXISTS", "CREATE INDEX (x)", "CREATE INDEX aux.(x)"].each do |sql|
         expect_raises(Grant::Schema::InvalidDefinition, "Cannot read the index definition #{sql.inspect}") { stored.rename_index(sql, %("n")) }
       end
     end
@@ -533,12 +533,12 @@ describe Grant::Schema::SqliteStoredSql do
   # Grant's parser stops at a nesting that C's goes past, so a text may be
   # one Grant cannot read.
   describe ".rename_index_column of a text nested as deep as Grant reads" do
-    nested = ->(name : String, depth : Int32) { "CREATE INDEX i ON t(b) WHERE #{"(" * depth}#{name} > 0#{")" * depth}" }
+    nested = ->(name : String, depth : UInt16) { "CREATE INDEX i ON t(b) WHERE #{"(" * depth}#{name} > 0#{")" * depth}" }
     # The condition itself and the 0 count as one level each.
-    deepest = Grant::SQLiteEngine::SQL::Limits::MAX_PARSER_NESTING - 2
+    deepest = (Grant::SQLiteEngine::SQL::Limits::MAX_PARSER_NESTING - 2).to_u16
 
     it "changes the column inside a few parentheses" do
-      stored.rename_index_column(nested.call("a", 3), "a", "n").should eq(nested.call("\"n\"", 3))
+      stored.rename_index_column(nested.call("a", 3_u16), "a", "n").should eq(nested.call("\"n\"", 3_u16))
     end
 
     context "at the boundary: the deepest nesting" do
@@ -549,12 +549,12 @@ describe Grant::Schema::SqliteStoredSql do
 
     context "just past the boundary: one deeper" do
       it "leaves a text without the name as it is, and refuses one with it, quoted or not" do
-        text = nested.call("a", deepest + 1)
+        text = nested.call("a", deepest + 1_u16)
         stored.rename_index_column(text, "c", "n").should eq(text)
         stored.rename_index_table(text, "t", "u").should eq(text.sub("ON t(", "ON \"u\"("))
         ["A", "\"a\"", "'a'"].each do |name|
           expect_raises(Grant::Schema::InvalidDefinition, "Cannot read the index 'i', which may use 'a': Expression tree is too large") do
-            stored.rename_index_column(nested.call(name, deepest + 1), "a", "n")
+            stored.rename_index_column(nested.call(name, deepest + 1_u16), "a", "n")
           end
         end
       end
@@ -567,6 +567,8 @@ describe Grant::Schema::SqliteStoredSql do
       ["(a)", " /* before */ (a)", "CREATE INDEX i ON (a)"].each do |sql|
         expect_raises(Grant::Schema::InvalidDefinition, "Cannot read the index definition #{sql.inspect}") { stored.rename_index_table(sql, "t", "u") }
       end
+      stored.table_edit("", "t", "u").should eq({"", false})
+      stored.table_edit("CREATE INDEX i ON t", "t", "u").should eq({"CREATE INDEX i ON t", false})
       stored.rename_index_table("CREATE INDEX i ON \"(t\"(a)", "(t", "u").should eq(%(CREATE INDEX i ON "u"(a)))
     end
 
