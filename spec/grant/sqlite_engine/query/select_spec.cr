@@ -260,6 +260,19 @@ module SelectSpecFixture
     # A column read before the decided one leaves it pending; the decided
     # column read afterwards is decoded then.
     {"SELECT name, id, age, score FROM users WHERE age > ? AND score > ? ORDER BY id DESC", [20_i64, 1_i64] of Grant::SQLiteEngine::Value},
+    # 3.55.0 value semantics: 17-digit REAL-to-text round-trip, round()
+    # without n==0 special case, CAST('Inf' AS REAL), -0.0 and -2^63 under
+    # INTEGER affinity, unionWithLimitOne, and concat length limit.
+    {"SELECT CAST(0.1 AS TEXT), CAST(1.0 / 3.0 AS TEXT), CAST(1.7976931348623157e308 AS TEXT), CAST(5e-324 AS TEXT), quote(1.0 / 3.0)", [] of Grant::SQLiteEngine::Value},
+    {"SELECT round(0.49999999999999994), round(-0.49999999999999994), round(-0.1), typeof(round(-0.1)), round(4503599627370495.5)", [] of Grant::SQLiteEngine::Value},
+    {"SELECT CAST('Inf' AS REAL), CAST('-Inf' AS REAL), CAST('+Infinity' AS REAL), CAST('Inf' AS NUMERIC), 'Inf' + 0", [] of Grant::SQLiteEngine::Value},
+    {"SELECT typeof(CAST(-0.0 AS INTEGER)), CAST(-0.0 AS INTEGER), typeof(CAST(-9223372036854775808.0 AS INTEGER)), CAST(-9223372036854775808.0 AS INTEGER), typeof(CAST('-9223372036854775808.0' AS INTEGER))", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION SELECT 1 LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION SELECT 1 LIMIT 1 OFFSET 0", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 1 UNION SELECT abs(-9223372036854775808) LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION ALL SELECT 2 UNION SELECT 1 LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION SELECT 2 UNION ALL SELECT 1 LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT substr(x'', 1), substr(x'', -2, 3), substr('abc', -10)", [] of Grant::SQLiteEngine::Value},
   ]
 end
 

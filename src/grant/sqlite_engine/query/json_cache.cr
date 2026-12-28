@@ -50,11 +50,11 @@ module Grant::SQLiteEngine::Query
       parse_argument?(value, cache) || raise malformed
     end
 
-    # The same with JSON_KEEPERROR: nil for text that is not JSON (and for
-    # NULL), instead of the error.
-    def self.parse_argument?(value : Value, cache : Cache) : Document?
+    # The same with JSON_KEEPERROR (and optional JSON_NOCACHE): nil for text
+    # that is not JSON (and for NULL), instead of the error.
+    def self.parse_argument?(value : Value, cache : Cache, use_cache : Bool = true) : Document?
       return if value.nil?
-      if value.is_a?(String) && (cached = cache.search(value))
+      if use_cache && value.is_a?(String) && (cached = cache.search(value))
         return cached
       end
       if value.is_a?(Bytes) && (document = jsonb_argument(value))
@@ -65,7 +65,7 @@ module Grant::SQLiteEngine::Query
       parser = Parser.new(text.to_slice)
       blob = parser.convert || return
       document = Document.new(blob, parser.non_standard?, text)
-      cache.insert(text, document)
+      cache.insert(text, document) if use_cache
       document
     end
 
@@ -84,6 +84,7 @@ module Grant::SQLiteEngine::Query
       document = Document.new(blob, editor.non_standard?)
       output = TextOutput.new
       document.render(0, output)
+      raise nested_too_deep if output.too_deep?
       raise malformed if output.malformed?
       text = output.to_s
       session.json_cache.insert(text, document) if output.grown?
@@ -119,14 +120,15 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # The error a built text ends in: malformed JSONB among its values
-    # first, then a BLOB that was not JSONB.
+    # The error a built text ends in: malformed JSONB / too deep first, then
+    # a BLOB that was not JSONB.
     def self.raise_error_of(output : TextOutput) : Nil
+      raise nested_too_deep if output.too_deep?
       raise malformed if output.malformed?
       raise SQLError.new("JSON cannot hold BLOB values") if output.holds_blob_error?
     end
 
-    # "%!0.15g": an infinity prints as a number no double can hold.
+    # "%!0.17g": an infinity prints as a number no double can hold.
     def self.real_text(value : Float64) : String
       return value > 0 ? "9.0e+999" : "-9.0e+999" if value.infinite?
       NumericText.real_text(value)

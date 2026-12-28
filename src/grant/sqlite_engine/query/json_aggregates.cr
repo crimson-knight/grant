@@ -57,11 +57,15 @@ module Grant::SQLiteEngine::Query
         output
       end
 
-      # jsonArrayCompute / jsonObjectCompute: a group that took no row is
-      # the empty container as text, for the jsonb_ forms too.
+      # jsonArrayCompute / jsonObjectCompute (3.55.0): a group that took no
+      # row returns empty JSONB (0x0b / 0x0c) for jsonb_ forms, else "[]" / "{}".
       def finish : Value
         output = @output
-        return "#{opening}#{closing}" unless output
+        unless output
+          return Bytes[opening == '[' ? Json::ARRAY : Json::OBJECT] if @binary
+          return "#{opening}#{closing}"
+        end
+        raise Json.nested_too_deep if output.too_deep?
         raise Json.malformed if output.malformed?
         # TextOutput#to_s builds the text; TextOutput has no to_s(io).
         text = output.to_s + closing

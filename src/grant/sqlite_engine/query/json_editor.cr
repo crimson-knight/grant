@@ -188,21 +188,22 @@ module Grant::SQLiteEngine::Query
       # jsonCreateEditSubstructure: what to insert for a path that goes on
       # past a missing element: the value itself at the path's end, else
       # new containers down to it. The lookup code and the bytes.
-      private def create_edit_substructure(path : Bytes0, at : Int32) : {Int32, Bytes}
+      private def create_edit_substructure(path : Bytes0, at : Int32, depth : Int32) : {Int32, Bytes}
         return {0, @insertion} if path[at] == 0
+        return {LOOKUP_TOODEEP, Bytes.empty} if depth + 1 >= MAX_DEPTH
         substructure = Editor.new(Bytes[path[at] == '.'.ord ? OBJECT : ARRAY])
-        code = substructure.apply_from(@edit, path, at, @insertion)
+        code = substructure.apply_from(@edit, path, at, @insertion, depth + 1)
         {code, substructure.to_bytes}
       end
 
-      protected def apply_from(edit : Edit, path : Bytes0, at : Int32, insertion : Bytes) : Int32
+      protected def apply_from(edit : Edit, path : Bytes0, at : Int32, insertion : Bytes, depth : Int32 = 0) : Int32
         @edit = edit
         @insertion = insertion
-        lookup(0, path, at, 0)
+        lookup(0, path, at, 0, depth)
       end
 
       # jsonLookupStep with eEdit set.
-      private def lookup(root : Int32, path : Bytes0, at : Int32, label : Int32) : Int32
+      private def lookup(root : Int32, path : Bytes0, at : Int32, label : Int32, depth : Int32 = 0) : Int32
         if path[at] == 0
           header, size = payload_size(root)
           size += header
@@ -259,7 +260,8 @@ module Grant::SQLiteEngine::Query
               return LOOKUP_ERROR if type_at(value) > OBJECT
               header, size = payload_size(value)
               return LOOKUP_ERROR if header == 0 || value + header + size > finish
-              code = lookup(value, path, at + i, j)
+              return LOOKUP_TOODEEP if depth + 1 >= MAX_DEPTH
+              code = lookup(value, path, at + i, j, depth + 1)
               after_edit_size_adjust(root) if @delta != 0
               return code
             end
@@ -272,7 +274,7 @@ module Grant::SQLiteEngine::Query
           return LOOKUP_ERROR if j > finish
           if @edit.creates?
             list_of_header_bytes = Json.header(raw_key ? TEXTRAW : TEXT5, key_size)
-            code, value_bytes = create_edit_substructure(path, at + i)
+            code, value_bytes = create_edit_substructure(path, at + i, depth)
             if code >= 0
               edit(j, 0, nil, list_of_header_bytes.size + key_size + value_bytes.size)
               list_of_header_bytes.each_with_index { |byte, index| @bytes[j + index] = byte }
@@ -286,21 +288,21 @@ module Grant::SQLiteEngine::Query
         elsif path[at] == '['.ord
           return LOOKUP_NOTFOUND unless type_at(root) == ARRAY
           header, size = payload_size(root)
-          k = 0_u32
+          k = 0_u64
           i = 1
           while Json.digit?(path[at + i])
-            k = k &* 10 &+ (path[at + i] - 0x30)
+            k = k * 10_u64 + (path[at + i] - 0x30_u8).to_u64 if k < 0xffffffff_u64
             i += 1
           end
           if i < 2 || path[at + i] != ']'.ord
             return LOOKUP_PATHERROR unless path[at + 1] == '#'.ord
-            k = array_count(root)
+            k = array_count(root).to_u64
             i = 2
             if path[at + 2] == '-'.ord && Json.digit?(path[at + 3])
-              back = 0_u32
+              back = 0_u64
               i = 3
               loop do
-                back = back &* 10 &+ (path[at + i] - 0x30)
+                back = back * 10_u64 + (path[at + i] - 0x30_u8).to_u64 if back < 0xffffffff_u64
                 i += 1
                 break unless Json.digit?(path[at + i])
               end
@@ -312,8 +314,9 @@ module Grant::SQLiteEngine::Query
           j = root + header
           finish = j + size
           while j < finish
-            if k == 0
-              code = lookup(j, path, at + i + 1, 0)
+            if k == 0_u64
+              return LOOKUP_TOODEEP if depth + 1 >= MAX_DEPTH
+              code = lookup(j, path, at + i + 1, 0, depth + 1)
               after_edit_size_adjust(root) if @delta != 0
               return code
             end
@@ -323,9 +326,9 @@ module Grant::SQLiteEngine::Query
             j += header + size
           end
           return LOOKUP_ERROR if j > finish
-          return LOOKUP_NOTFOUND if k > 0
+          return LOOKUP_NOTFOUND if k > 0_u64
           if @edit.creates?
-            code, value_bytes = create_edit_substructure(path, at + i + 1)
+            code, value_bytes = create_edit_substructure(path, at + i + 1, depth)
             edit(j, 0, value_bytes, value_bytes.size) if code >= 0
             after_edit_size_adjust(root) if @delta != 0
             return code
@@ -351,9 +354,9 @@ module Grant::SQLiteEngine::Query
       end
 
       # jsonMergePatch (RFC 7396): merges the element at *patch_at* of
-      # *patch* into the element at *target*. False when either is
-      # malformed JSONB.
-      def merge_patch(target : Int32, patch : Document, patch_at : Int32) : Bool
+      # *patch* into the element at *target*. Raises on too-deep nesting;
+      # returns false when either is malformed JSONB.
+      def merge_patch(target : Int32, patch : Document, patch_at : Int32, depth : Int32 = 0) : Bool
         if patch.type_at(patch_at) != OBJECT
           header, size = patch.payload_size(patch_at)
           patch_size = header + size
@@ -422,7 +425,8 @@ module Grant::SQLiteEngine::Query
             else
               saved_delta = @delta
               @delta = 0
-              return false unless merge_patch(target_value, patch, patch_value)
+              raise Json.nested_too_deep if depth >= MAX_DEPTH
+              return false unless merge_patch(target_value, patch, patch_value, depth + 1)
               @delta += saved_delta
             end
           elsif patch_value_type > NULL
@@ -438,7 +442,8 @@ module Grant::SQLiteEngine::Query
               @bytes[target_end + label_bytes] = NULL
               saved_delta = @delta
               @delta = 0
-              return false unless merge_patch(target_end + label_bytes, patch, patch_value)
+              raise Json.nested_too_deep if depth >= MAX_DEPTH
+              return false unless merge_patch(target_end + label_bytes, patch, patch_value, depth + 1)
               @delta += saved_delta
             end
           end
