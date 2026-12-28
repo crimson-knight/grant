@@ -396,6 +396,20 @@ describe Grant::SQLiteEngine::PageEditor do
   end
 
   describe "#rebuild_cells" do
+    {false, true}.each do |secure|
+      it "keeps the pointer and cell around a one-byte gap with fast_secure=#{secure}" do
+        bytes = Bytes.new(BTreePages::PAGE_SIZE)
+        editor = Grant::SQLiteEngine::PageEditor.new(bytes, 2_u32, bytes.size, secure)
+        editor.initialize_page(Grant::SQLiteEngine::PageType::LeafTable)
+        bytes[10] = 42_u8
+        cell = Bytes.new(bytes.size - 11, 7_u8)
+        editor.rebuild_cells([cell])
+        editor.cell_offset(0).should eq(11)
+        bytes[10].should eq(secure ? 0_u8 : 42_u8)
+        bytes[11..].should eq(cell)
+      end
+    end
+
     it "writes the cells from the end of the page in order" do
       editor = BTreePages.leaf
       list = [BTreePages.cell(1_u8, 3_u8), BTreePages.cell(2_u8, 10_u8), BTreePages.cell(3_u8, 6_u8)]
