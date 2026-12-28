@@ -493,6 +493,25 @@ describe "SQLite 3.55 schema boundaries" do
       end
     end
 
+    {"-- tail", "/* open", "/* closed */", "/* kept */ -- tail"}.each do |ending|
+      it "stores a complete column definition ending in #{ending}" do
+        WriteStatementsSpecFixture.run("fragment", [
+          "CREATE TABLE t(a)",
+          "ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'x--y' #{ending}",
+          "SELECT sql FROM sqlite_schema WHERE name='t'",
+        ]).should eq([] of String)
+      end
+    end
+
+    it "evaluates a parenthesized NULL before checking NOT NULL or REFERENCES" do
+      WriteStatementsSpecFixture.run("defaults", [
+        "PRAGMA foreign_keys=ON", "CREATE TABLE p(k PRIMARY KEY)", "CREATE TABLE t(a)", "INSERT INTO t VALUES(1)",
+        "ALTER TABLE t ADD COLUMN b REFERENCES p(k) DEFAULT (NULL)",
+        "ALTER TABLE t ADD COLUMN c NOT NULL DEFAULT (+NULL)",
+        "ALTER TABLE t ADD COLUMN d DEFAULT (7)", "SELECT * FROM t",
+      ]).should eq([] of String)
+    end
+
     {65_000_u16, 65_001_u16}.each do |count|
       it "limits a trigger to 65000 steps at #{count}" do
         sql = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN " + "SELECT 1;" * count + "END"
