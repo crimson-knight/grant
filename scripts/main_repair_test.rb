@@ -282,11 +282,24 @@ read_workflow=lambda do |name|
 end
 workflow=read_workflow.call("main-red")
 events=workflow["on"] || workflow.fetch(true)
-assert(events.keys.sort==%w[issues pull_request_target workflow_run],"trusted triggers")
-assert(events.fetch("pull_request_target")=={"branches"=>["main"],"types"=>%w[opened reopened synchronize edited closed]},"PR trigger")
-assert(events.fetch("workflow_run")=={"workflows"=>["spec"],"types"=>%w[in_progress completed]},"matrix rerun and completion")
+assert(events.keys.sort==%w[issues workflow_run],"trusted triggers")
+assert(events.fetch("workflow_run")=={"workflows"=>["spec","Pull request text"],"types"=>%w[in_progress completed]},"matrix rerun and completion")
 assert(events.fetch("issues").fetch("types")==%w[opened reopened labeled unlabeled closed deleted transferred],"incident changes")
 assert(workflow["permissions"]=={} && workflow.fetch("concurrency")=={"group"=>"grant-main-red","queue"=>"max"},"one writer at a time")
+# Together both workflows start on every change of a pull request into main.
+text=read_workflow.call("pull-request-text")
+text_events=text["on"] || text.fetch(true)
+assert(text["name"]=="Pull request text" && text_events=={"pull_request"=>{"branches"=>["main"],"types"=>%w[edited closed]}},"edited and closed pull requests")
+assert(text["permissions"]=={} && text.fetch("jobs").values.all? { |job| !job.key?("permissions") && job["steps"].all? { |step| step.keys==["run"] } },"notice without permissions or source")
+spec=read_workflow.call("spec")
+spec_events=spec["on"] || spec.fetch(true)
+assert(spec["name"]=="spec" && spec_events.key?("pull_request") && !(spec_events["pull_request"] || {}).key?("types"),"opened, updated and reopened pull requests")
+refused=Dir["#{root}/.github/workflows/*.{yml,yaml}"].reject do |file|
+  content=YAML.safe_load(File.read(file),aliases:true)
+  events=content["on"] || content.fetch(true)
+  ![events].flatten(1).flat_map { |event| event.is_a?(Hash) ? event.keys : [event] }.include?("pull_request_target")
+end
+assert(refused==[],"GitHub refuses pull_request_target here: #{refused.join(', ')}")
 report=workflow.fetch("jobs").fetch("report-main")
 refresh=workflow.fetch("jobs").fetch("refresh-pulls")
 assert(report["if"]==<<~'IF'.split.join(" "), "trusted reporter events")
@@ -299,7 +312,6 @@ IF
 assert(refresh["needs"]=="report-main" && refresh["if"].split.join(" ")==<<~'IF'.split.join(" "),"Trusted refresh")
   !cancelled() && github.repository == 'crimson-knight/grant' &&
   (needs.report-main.result != 'skipped' ||
-   github.event_name == 'pull_request_target' ||
    (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
    (github.event_name == 'issues' && (github.event.label.name == 'main-red' ||
      contains(github.event.issue.labels.*.name, 'main-red'))))

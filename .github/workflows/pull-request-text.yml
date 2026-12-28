@@ -1,0 +1,17 @@
+name: Pull request text
+# An edited or closed pull request starts no spec run. This run has no
+# permissions and does no work: "Main run report" starts when it ends, runs
+# from main and reads the pull requests again.
+on:
+  pull_request:
+    branches: [main]
+    types: [edited, closed]
+
+permissions: {}
+
+jobs:
+  notice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "Main run report reads this pull request next."
