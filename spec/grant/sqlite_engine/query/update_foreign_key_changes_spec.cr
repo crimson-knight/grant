@@ -6,7 +6,7 @@ require "../../../../src/grant/sqlite_engine"
 # sqlite3FkRequired returns (2: update.c deletes the old row before the
 # new row's check). without_rowid_foreign_key_differential_spec.cr and
 # update_foreign_key_order_differential_spec.cr compare the same shapes
-# with C SQLite 3.51.0.
+# with C SQLite 3.55.0.
 module UpdateForeignKeyChangesFixture
   SCHEMA = [
     "PRAGMA foreign_keys = ON",
@@ -23,6 +23,9 @@ module UpdateForeignKeyChangesFixture
     # UPDATE CASCADE key names.
     "CREATE TABLE q(k TEXT PRIMARY KEY, r UNIQUE ON CONFLICT REPLACE, v)",
     "CREATE TABLE qc(x REFERENCES q ON UPDATE CASCADE)",
+    # A parent whose only key belongs to another table and has no action.
+    "CREATE TABLE n(u UNIQUE, v)",
+    "CREATE TABLE nc(x REFERENCES n(u))",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -197,11 +200,19 @@ describe Grant::SQLiteEngine::Query::UpdateChanges do
       end
     end
 
-    context "at the boundary: a parent column whose key has no action" do
-      it "is Check" do
+    context "at the boundary: a parent column whose key has no action, in a table that refers to itself" do
+      it "is DeleteFirst" do
         session = UpdateForeignKeyChangesFixture.session
         k = UpdateForeignKeyChangesFixture.table(session, "k")
-        Grant::SQLiteEngine::Query::UpdateChanges.new(session, k, [1]).foreign_key_requirement(session).should eq(Grant::SQLiteEngine::Query::ForeignKeyRequirement::Check)
+        Grant::SQLiteEngine::Query::UpdateChanges.new(session, k, [1]).foreign_key_requirement(session).should eq(Grant::SQLiteEngine::Query::ForeignKeyRequirement::DeleteFirst)
+      end
+    end
+
+    context "just past the boundary: the same, and another table refers to it" do
+      it "is Check" do
+        session = UpdateForeignKeyChangesFixture.session
+        n = UpdateForeignKeyChangesFixture.table(session, "n")
+        Grant::SQLiteEngine::Query::UpdateChanges.new(session, n, [0]).foreign_key_requirement(session).should eq(Grant::SQLiteEngine::Query::ForeignKeyRequirement::Check)
       end
     end
 

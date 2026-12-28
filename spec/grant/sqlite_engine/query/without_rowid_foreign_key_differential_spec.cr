@@ -208,8 +208,7 @@ module WithoutRowidForeignKeyFixture
 end
 
 describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID parent against C SQLite 3.51.0" do
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+  if SQLiteEngineReferenceLibrary.linked?
     WithoutRowidForeignKeyFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
@@ -224,7 +223,7 @@ describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID pa
       end
     end
   else
-    pending "matches C for WITHOUT ROWID parent keys (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matches C for WITHOUT ROWID parent keys")
   end
 end
 

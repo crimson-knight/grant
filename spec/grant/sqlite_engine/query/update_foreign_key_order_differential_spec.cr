@@ -91,8 +91,7 @@ module UpdateForeignKeyOrderFixture
 end
 
 describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C SQLite 3.51.0" do
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+  if SQLiteEngineReferenceLibrary.linked?
     UpdateForeignKeyOrderFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
@@ -107,7 +106,7 @@ describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C
       end
     end
   else
-    pending "matches C for an UPDATE's foreign key order (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matches C for an UPDATE's foreign key order")
   end
 end
 

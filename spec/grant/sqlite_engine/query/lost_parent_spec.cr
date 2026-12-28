@@ -340,18 +340,18 @@ describe "a row that loses its parent beside one that never had any (#491)" do
       name = "#{parent} in a #{parent_type} key and #{child} in a #{child_type.presence || "typeless"} child"
       rows = ["CREATE TABLE p(a #{parent_type} UNIQUE)", "CREATE TABLE c(x #{child_type} REFERENCES p(a)%s)", on, "INSERT INTO p VALUES (#{parent})", "INSERT INTO c VALUES (#{child})"]
       {"" => refused, " ON DELETE CASCADE" => accepted, " ON DELETE SET NULL" => accepted}.each do |action, outcome|
-        LostParentFixture.check("DELETE of the parent#{action}: #{name}", outcome, rows.map(&.sub("%s", action)) + ["DELETE FROM p"], beside_c: false)
-        LostParentFixture.check("DROP TABLE of the parent#{action}: #{name}", outcome, rows.map(&.sub("%s", action)) + ["DROP TABLE p"], beside_c: false)
+        LostParentFixture.check("DELETE of the parent#{action}: #{name}", outcome, rows.map(&.sub("%s", action)) + ["DELETE FROM p"])
+        LostParentFixture.check("DROP TABLE of the parent#{action}: #{name}", outcome, rows.map(&.sub("%s", action)) + ["DROP TABLE p"])
       end
       LostParentFixture.check("at the boundary: another parent goes: #{name}", accepted,
-        rows.map(&.sub("%s", "")) + ["INSERT INTO p VALUES (77)", "DELETE FROM p WHERE a = 77"], beside_c: false)
+        rows.map(&.sub("%s", "")) + ["INSERT INTO p VALUES (77)", "DELETE FROM p WHERE a = 77"])
     end
 
     # Only C's search for children pairs these, so no parent holds them.
     { {"TEXT", "INTEGER", "'2.0'", "2"}, {"TEXT", "NUMERIC", "'02'", "2"}, {"TEXT", "REAL", "'2'", "2"}, {"", "INTEGER", "'2'", "2"} }.each do |parent_type, child_type, parent, child|
       LostParentFixture.check("just past the boundary: #{parent} is no parent of #{child} (#{parent_type.presence || "typeless"}, #{child_type}), and may go", accepted,
         ["CREATE TABLE p(a #{parent_type} UNIQUE)", "CREATE TABLE c(x #{child_type} REFERENCES p(a) ON DELETE CASCADE)", "INSERT INTO c VALUES (#{child})", on,
-         "INSERT INTO p VALUES (#{parent})", "DELETE FROM p"], ["c|1"], beside_c: false)
+         "INSERT INTO p VALUES (#{parent})", "DELETE FROM p"], ["c|1"])
     end
   end
 

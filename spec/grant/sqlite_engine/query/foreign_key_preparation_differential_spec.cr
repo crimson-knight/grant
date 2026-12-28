@@ -1,4 +1,5 @@
 require "spec"
+require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # When "foreign key mismatch" and a missing parent table are reported, on
@@ -201,8 +202,7 @@ module ForeignKeyPreparationFixture
 end
 
 describe "Grant::SQLiteEngine::Query::ForeignKeyPreparation against C SQLite 3.51.0" do
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+  if SQLiteEngineReferenceLibrary.linked?
     ForeignKeyPreparationFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
@@ -217,6 +217,6 @@ describe "Grant::SQLiteEngine::Query::ForeignKeyPreparation against C SQLite 3.5
       end
     end
   else
-    pending "matches C for foreign key preparation (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matches C for foreign key preparation")
   end
 end
