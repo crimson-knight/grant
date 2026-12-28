@@ -1,5 +1,6 @@
 require "../../../src/grant/sqlite_engine"
 require "./reference_library"
+require "./sql_oracle"
 
 # Whether a write statement has a statement journal, read from both sides:
 # from C SQLite by what a failure leaves behind, and from Grant's engine by
@@ -15,30 +16,21 @@ module JournalFlags
   # C's limit on the length of a value while the statement runs.
   LENGTH_LIMIT = 1000
 
+  # What `SQLiteSQLOracle::LibOracle` leaves out.
   @[Link("sqlite3")]
   lib LibFlags
-    type Database = Void*
-
-    fun open_v2 = sqlite3_open_v2(filename : UInt8*, database : Database*, flags : Int32, vfs : UInt8*) : Int32
-    fun close_v2 = sqlite3_close_v2(database : Database) : Int32
-    fun exec = sqlite3_exec(database : Database, sql : UInt8*, callback : Void*, argument : Void*, error : UInt8**) : Int32
-    fun errmsg = sqlite3_errmsg(database : Database) : UInt8*
-    fun limit = sqlite3_limit(database : Database, kind : Int32, value : Int32) : Int32
-    fun get_autocommit = sqlite3_get_autocommit(database : Database) : Int32
+    fun limit = sqlite3_limit(database : SQLiteSQLOracle::LibOracle::Database, kind : Int32, value : Int32) : Int32
+    fun get_autocommit = sqlite3_get_autocommit(database : SQLiteSQLOracle::LibOracle::Database) : Int32
   end
 
-  OPEN_READWRITE_CREATE_MEMORY = 0x02 | 0x04 | 0x80
-  LIMIT_LENGTH                 =  0
-  TOO_BIG                      = 18
+  LIMIT_LENGTH =  0
+  TOO_BIG      = 18
 
   # An open in-memory C database that holds one schema.
   class Reference
-    @database : LibFlags::Database
+    @database : SQLiteSQLOracle::LibOracle::Database = SQLiteSQLOracle.open_memory
 
     def initialize(list_of_statements : Array(String))
-      status = LibFlags.open_v2(":memory:", out database, OPEN_READWRITE_CREATE_MEMORY, nil)
-      raise "sqlite3_open_v2 failed: #{status}" unless status == 0
-      @database = database
       list_of_statements.each { |statement| run(statement) }
     end
 
@@ -48,8 +40,8 @@ module JournalFlags
     def journal?(statement : String) : Bool
       run("BEGIN")
       before = LibFlags.limit(@database, LIMIT_LENGTH, LENGTH_LIMIT)
-      status = LibFlags.exec(@database, statement, nil, nil, nil)
-      raise "#{statement} ended with #{status}, #{String.new(LibFlags.errmsg(@database))}" unless status == TOO_BIG
+      status = SQLiteSQLOracle::LibOracle.exec(@database, statement, nil, nil, nil)
+      raise "#{statement} ended with #{status}, #{String.new(SQLiteSQLOracle::LibOracle.errmsg(@database))}" unless status == TOO_BIG
       is_open = LibFlags.get_autocommit(@database) == 0
       LibFlags.limit(@database, LIMIT_LENGTH, before)
       run("ROLLBACK") if is_open
@@ -57,12 +49,12 @@ module JournalFlags
     end
 
     def close : Nil
-      LibFlags.close_v2(@database)
+      SQLiteSQLOracle::LibOracle.close_v2(@database)
     end
 
     private def run(statement : String) : Nil
-      status = LibFlags.exec(@database, statement, nil, nil, nil)
-      raise "#{statement}: #{String.new(LibFlags.errmsg(@database))}" unless status == 0
+      status = SQLiteSQLOracle::LibOracle.exec(@database, statement, nil, nil, nil)
+      raise "#{statement}: #{String.new(SQLiteSQLOracle::LibOracle.errmsg(@database))}" unless status == 0
     end
   end
 
