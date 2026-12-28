@@ -413,7 +413,7 @@ module Grant::SQLiteEngine::Query
     # and last_insert_rowid() and changes() come back when it ends.
     def enter_trigger(trigger : TriggerDefinition) : TriggerFrameState
       if @trigger_depth >= MAX_TRIGGER_DEPTH
-        raise SQLError.new("too many levels of trigger recursion")
+        raise SQLError.new("triggers nested too deep")
       end
       state = TriggerFrameState.new(@nested, @step_changes, @session.last_insert_rowid, @session.changes)
       @nested = 0

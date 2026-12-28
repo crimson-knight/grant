@@ -16,41 +16,44 @@ module Grant::SQLiteEngine::Query
     # bits and a sign; nil when the text does not start so.
     def self.int32(text : String) : Int32?
       bytes = text.to_slice
-      position = 0
-      negative = false
       first = bytes[0]?
-      if first == '-'.ord
-        negative = true
-        position = 1
-      elsif first == '+'.ord
-        position = 1
-      elsif first == '0'.ord && (bytes[1]? == 'x'.ord || bytes[1]? == 'X'.ord) && hex_digit(bytes[2]?)
-        position = 2
-        while bytes[position]? == '0'.ord
-          position += 1
-        end
-        hex = 0_u32
-        count = 0
-        while count < 8 && (digit = hex_digit(bytes[position + count]?))
-          hex = hex &* 16 &+ digit
-          count += 1
-        end
-        return if (hex & 0x80000000_u32) != 0 || hex_digit(bytes[position + count]?)
-        return hex.to_i32
+      if first == '0'.ord && (bytes[1]? == 'x'.ord || bytes[1]? == 'X'.ord) && hex_digit(bytes[2]?)
+        return hex_value(bytes)
       end
+      negative = first == '-'.ord
+      position = negative || first == '+'.ord ? 1_u32 : 0_u32
+      decimal_value(bytes, position, negative)
+    end
+
+    private def self.decimal_value(bytes : Bytes, position : UInt32, negative : Bool) : Int32?
       byte = bytes[position]?
       return unless byte && byte.chr.ascii_number?
       while bytes[position]? == '0'.ord
         position += 1
       end
       number = 0_i64
-      count = 0
+      count = 0_u8
       while count < 11 && (byte = bytes[position + count]?) && byte.chr.ascii_number?
         number = number * 10 + (byte - '0'.ord)
         count += 1
       end
       return if count > 10 || number - (negative ? 1 : 0) > Int32::MAX
       (negative ? -number : number).to_i32
+    end
+
+    private def self.hex_value(bytes : Bytes) : Int32?
+      position = 2_u32
+      while bytes[position]? == '0'.ord
+        position += 1
+      end
+      hex = 0_u32
+      count = 0_u8
+      while count < 8 && (digit = hex_digit(bytes[position + count]?))
+        hex = hex &* 16 &+ digit
+        count += 1
+      end
+      return if (hex & 0x80000000_u32) != 0 || hex_digit(bytes[position + count]?)
+      hex.to_i32
     end
 
     private def self.hex_digit(byte : UInt8?) : UInt32?
@@ -65,11 +68,15 @@ module Grant::SQLiteEngine::Query
     end
 
     # getSafetyLevel: text starting with a digit is its sqlite3Atoi value
-    # cut to 8 bits; otherwise one of WORD_LEVELS (with *omit_full*, only
+    # compared to zero for flags, or the numeric synchronous level; otherwise one of WORD_LEVELS (with *omit_full*, only
     # levels 0 and 1); anything else is *default*.
     def self.safety_level(text : String, omit_full : Bool, default : UInt8) : UInt8
       first = text.to_slice[0]?
-      return atoi(text).to_u8! if first && first.chr.ascii_number?
+      if first && first.chr.ascii_number?
+        number = atoi(text)
+        return number.to_u8! unless omit_full
+        return number == 0 ? 0_u8 : 1_u8
+      end
       level = WORD_LEVELS[text.downcase(Unicode::CaseOptions::ASCII)]?
       return default unless level
       return default if omit_full && level > 1_u8

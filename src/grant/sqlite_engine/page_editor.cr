@@ -264,12 +264,10 @@ module Grant::SQLiteEngine
       pointers = pointers.to_i32
       count = count.to_i32
       return false unless @data[@header_offset + 7].to_i32 <= max_fragments
-      first = u16(@header_offset + 1)
-      raise CorruptDatabase.new("freeblock #{first} is outside the page", @number) if first > @usable_size - 4
+      first = freeblock_at(@header_offset + 1)
       return false if first == 0
-      second = u16(first)
-      raise CorruptDatabase.new("freeblock #{second} is outside the page", @number) if second > @usable_size - 4
-      return false unless second == 0 || (@data[second] == 0 && @data[second + 1] == 0)
+      second = freeblock_at(first)
+      return false unless second == 0 || u16(second) == 0
       size = u16(first + 2)
       second_size = 0
       top = u16(@header_offset + 5)
@@ -298,6 +296,12 @@ module Grant::SQLiteEngine
       true
     end
 
+    private def freeblock_at(offset : Int32) : Int32
+      block = u16(offset)
+      raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block > @usable_size - 4
+      block
+    end
+
     # defragment_out: the content area starts at *top* (up to 65,536), no
     # freeblocks are left, and the gap from *floor* is zeroed.
     private def finish_defragment(top : UInt32, floor : UInt32) : Nil
@@ -320,7 +324,7 @@ module Grant::SQLiteEngine
 
     # rebuildPage: the page holds *list_of_cells* in order, the first at
     # the end of the page, each as many bytes as its slice. Bytes between
-    # the pointer array and the content area keep what they held.
+    # the pointer array and the content area are cleared in ON and FAST.
     def rebuild_cells(list_of_cells : Indexable(Bytes)) : Nil
       pointers = pointer_array_offset
       top = @usable_size
@@ -333,6 +337,10 @@ module Grant::SQLiteEngine
       end
       put_u16(@header_offset + 1, 0)
       put_u16(@header_offset + 3, list_of_cells.size)
+      if @fast_secure
+        floor = pointer_array_end
+        (@data + floor).to_unsafe.clear(top - floor)
+      end
       set_content_start(top)
       @data[@header_offset + 7] = 0_u8
     end
@@ -357,8 +365,8 @@ module Grant::SQLiteEngine
       if old_first < new_first
         shifted = free_cells(run, page_index, old_first.to_u16, (new_first - old_first).to_u16).to_i32
         raise CorruptDatabase.new("more cells shifted off the page than it holds", @number) if shifted > count
-        (@data + pointers).move_from((@data + pointers + shifted * 2).to_unsafe, count * 2)
         count -= shifted
+        (@data + pointers).move_from((@data + pointers + shifted * 2).to_unsafe, count * 2)
       end
       if new_end < old_end
         count -= free_cells(run, page_index, new_end.to_u16, (old_end - new_end).to_u16).to_i32

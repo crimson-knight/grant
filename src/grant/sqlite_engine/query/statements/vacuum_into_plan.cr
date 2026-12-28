@@ -13,13 +13,7 @@ module Grant::SQLiteEngine::Query
     def initialize(@session : Session, @statement : SQL::Vacuum, @into : SQL::Expression)
       @program = RowProgram.new(@session, RowProgram.columns([@into]), [] of PseudoTable)
       # An unknown schema name is refused when the statement is prepared.
-      source_database unless temp?
-    end
-
-    # sqlite3Vacuum codes nothing for the temp schema (iDb 1): no
-    # filename is read, no file made, nothing refused.
-    private def temp? : Bool
-      @statement.schema.try(&.value.compare("temp", case_insensitive: true)) == 0
+      source_database
     end
 
     # The plan of *statement* when it has an INTO clause.
@@ -29,7 +23,6 @@ module Grant::SQLiteEngine::Query
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
-      return NO_ROWS if temp?
       row = @program.evaluate(list_of_parameters)
       file = row ? row[0] : nil
       raise SQLError.new("non-text filename") unless file.is_a?(String)
@@ -49,7 +42,7 @@ module Grant::SQLiteEngine::Query
     private def source_database : Database
       schema = @statement.schema
       return @session.database unless schema
-      @session.existing_database_named(schema.value) || raise SQLError.new("unknown database #{schema.value}")
+      @session.database_named(schema.value) || raise SQLError.new("unknown database #{schema.value}")
     end
 
     # Opens *file* as C attaches it (a file that is no database is refused

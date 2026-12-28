@@ -41,33 +41,38 @@ module Grant::SQLiteEngine::Query
         end
       end
       name = @statement.name.value.downcase
-      @list_of_column_names = case name
-                              when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
-                                Catalog.function_columns("pragma_#{name}")
-                              when "database_list"                  then %w[seq name file]
-                              when "case_sensitive_like"            then [] of String
-                              when "secure_delete"                  then %w[secure_delete]
-                              when "max_page_count"                 then %w[max_page_count]
-                              when "table_list"                     then Catalog.function_columns("pragma_table_list")
-                              when "integrity_check", "quick_check" then [name]
-                              when "busy_timeout"                   then %w[timeout]
-                              when "cache_spill"                    then @statement.value ? [] of String : %w[cache_spill]
-                              when "wal_checkpoint"                 then %w[busy log checkpointed]
-                              when "foreign_key_check"
-                                value = @statement.value.try { |text| PragmaPlan.unquote(text) }
-                                @foreign_key_check = ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value))
-                                %w[table rowid parent fkid]
-                              else
-                                if extra_columns = PragmaExtras.columns(name, @statement.value)
-                                  extra_columns
-                                elsif REMEMBERED.has_key?(name)
-                                  @statement.value && !SETTING_RETURNS_ROW.includes?(name) ? [] of String : [REMEMBERED[name][1]]
-                                elsif KNOWN_QUERIES.includes?(name) && (@statement.value.nil? || name == "journal_mode")
-                                  [name]
-                                else
-                                  [] of String
-                                end
-                              end
+      @list_of_column_names = columns_for(name)
+    end
+
+    private def columns_for(name : String) : Array(String)
+      case name
+      when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list", "table_list"
+        Catalog.function_columns("pragma_#{name}")
+      when "database_list"                                                     then %w[seq name file]
+      when "secure_delete", "max_page_count", "integrity_check", "quick_check" then [name]
+      when "busy_timeout"                                                      then %w[timeout]
+      when "cache_spill"                                                       then @statement.value ? NO_COLUMN_NAMES : [name]
+      when "wal_checkpoint"                                                    then %w[busy log checkpointed]
+      when "foreign_key_check"
+        value = @statement.value.try { |text| PragmaPlan.unquote(text) }
+        @foreign_key_check = ForeignKeyCheck.new(@session, value, @statement.schema.try(&.value))
+        %w[table rowid parent fkid]
+      else
+        setting_columns(name)
+      end
+    end
+
+    private def setting_columns(name : String) : Array(String)
+      value = @statement.value
+      if extra_columns = PragmaExtras.columns(name, value)
+        extra_columns
+      elsif remembered = REMEMBERED[name]?
+        value && !SETTING_RETURNS_ROW.includes?(name) ? NO_COLUMN_NAMES : [remembered[1]]
+      elsif KNOWN_QUERIES.includes?(name) && (value.nil? || name == "journal_mode")
+        [name]
+      else
+        NO_COLUMN_NAMES
+      end
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
@@ -87,6 +92,13 @@ module Grant::SQLiteEngine::Query
         @session.database_list_rows
       when "table_list"
         Catalog.table_list(value, @session, @statement.schema.try(&.value))
+      else
+        connection_rows(name, value, list_of_parameters)
+      end
+    end
+
+    private def connection_rows(name : String, value : String?, list_of_parameters : Array(Value)) : Array(Array(Value))
+      case name
       when "foreign_keys"
         return [[@session.foreign_keys? ? 1_i64 : 0_i64] of Value] unless value
         @session.foreign_keys = PragmaPlan.boolean(value) unless @session.in_transaction?
@@ -95,12 +107,6 @@ module Grant::SQLiteEngine::Query
         return [[@session.defer_foreign_keys? ? 1_i64 : 0_i64] of Value] unless value
         @session.defer_foreign_keys = PragmaPlan.boolean(value)
         [] of Array(Value)
-      when "busy_timeout"
-        if value
-          @session.busy_timeout = Math.max(value.to_i? || 0, 0)
-          @session.database.pager.busy_timeout = @session.busy_timeout.milliseconds
-        end
-        [[@session.busy_timeout.to_i64] of Value]
       when "case_sensitive_like"
         # PragTyp_CASE_SENSITIVE_LIKE: set only (sqlite3GetBoolean, off for
         # a value that is no boolean); reading it returns nothing.
@@ -109,6 +115,19 @@ module Grant::SQLiteEngine::Query
           @session.like_registered_again = true
         end
         [] of Array(Value)
+      else
+        pager_rows(name, value, list_of_parameters)
+      end
+    end
+
+    private def pager_rows(name : String, value : String?, list_of_parameters : Array(Value)) : Array(Array(Value))
+      case name
+      when "busy_timeout"
+        if value
+          @session.busy_timeout = Math.max(value.to_i? || 0, 0)
+          @session.database.pager.busy_timeout = @session.busy_timeout.milliseconds
+        end
+        [[@session.busy_timeout.to_i64] of Value]
       when "secure_delete"
         secure_delete(value)
       when "max_page_count"
@@ -119,6 +138,13 @@ module Grant::SQLiteEngine::Query
         journal_mode(value)
       when "wal_checkpoint"
         wal_checkpoint(value)
+      else
+        header_rows(name, value, list_of_parameters)
+      end
+    end
+
+    private def header_rows(name : String, value : String?, list_of_parameters : Array(Value)) : Array(Array(Value))
+      case name
       when "user_version", "application_id"
         offset = name == "user_version" ? USER_VERSION_OFFSET : APPLICATION_ID_OFFSET
         if value
@@ -131,6 +157,13 @@ module Grant::SQLiteEngine::Query
         [[header_field(offset).to_i32!.to_i64] of Value]
       when "schema_version"
         [[header_field(40).to_i64] of Value]
+      else
+        page_rows(name, value)
+      end
+    end
+
+    private def page_rows(name : String, value : String?) : Array(Array(Value))
+      case name
       when "page_size"
         # Setting it reports nothing; a database with no page yet takes it.
         if value
@@ -149,28 +182,32 @@ module Grant::SQLiteEngine::Query
       when "integrity_check", "quick_check"
         IntegrityCheck.new(@session, quick: name == "quick_check").rows
       else
-        return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
-        if remembered = REMEMBERED[name]?
-          if value
-            number = if name == "query_only"
-                       # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
-                       # whether it is on is kept, as C's db->flags bit.
-                       PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
-                     elsif name == "cache_size"
-                       # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
-                       # the 32-bit range, or no number, is 0.
-                       PragmaValue.atoi(value).to_i64
-                     else
-                       PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
-                     end
-            @session.pragma_values[name] = number
-            apply_to_pager(name, number)
-            return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
-          end
-          return [[@session.pragma_values[name]? || remembered[0]] of Value]
-        end
-        [] of Array(Value)
+        setting_rows(name, value)
       end
+    end
+
+    private def setting_rows(name : String, value : String?) : Array(Array(Value))
+      return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
+      if remembered = REMEMBERED[name]?
+        if value
+          number = if name == "query_only"
+                     # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
+                     # whether it is on is kept, as C's db->flags bit.
+                     PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
+                   elsif name == "cache_size"
+                     # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
+                     # the 32-bit range, or no number, is 0.
+                     PragmaValue.atoi(value).to_i64
+                   else
+                     PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
+                   end
+          @session.pragma_values[name] = number
+          apply_to_pager(name, number)
+          return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
+        end
+        return [[@session.pragma_values[name]? || remembered[0]] of Value]
+      end
+      [] of Array(Value)
     end
 
     # PRAGMA [schema.]secure_delete [= value] (PragTyp_SECURE_DELETE):
@@ -187,7 +224,7 @@ module Grant::SQLiteEngine::Query
         if schema
           database.pager.secure_delete = mode
         else
-          @session.list_of_databases.each { |each_database| each_database.pager.secure_delete = mode }
+          @session.list_of_databases.each(&.pager.secure_delete=(mode))
         end
       end
       [[database.pager.secure_delete.value.to_i64] of Value]
@@ -260,18 +297,20 @@ module Grant::SQLiteEngine::Query
       current = pager.wal_mode? ? "wal" : (@session.pragma_values["journal_mode"]?.as?(String) || "delete")
       mode = value.try(&.downcase)
       return [[current] of Value] unless mode && JOURNAL_MODES.includes?(mode)
-      if mode == "wal" || pager.wal_mode?
-        if mode != current && @session.in_transaction?
-          raise SQLError.new("cannot change #{mode == "wal" ? "into" : "out of"} wal mode from within a transaction")
-        end
-        begin
-          mode == "wal" ? pager.enter_wal_mode : pager.leave_wal_mode
-        rescue Busy
-          raise SQLError.new("database is locked", 5)
-        end
-      end
+      switch_journal(pager, mode, current) if mode == "wal" || pager.wal_mode?
       @session.pragma_values["journal_mode"] = mode
       [[mode] of Value]
+    end
+
+    private def switch_journal(pager : Pager, mode : String, current : String) : Nil
+      if mode != current && @session.in_transaction?
+        raise SQLError.new("cannot change #{mode == "wal" ? "into" : "out of"} wal mode from within a transaction")
+      end
+      begin
+        mode == "wal" ? pager.enter_wal_mode : pager.leave_wal_mode
+      rescue Busy
+        raise SQLError.new("database is locked", 5)
+      end
     end
 
     # wal_checkpoint(MODE): busy, the WAL's frames and the frames copied;
@@ -343,9 +382,8 @@ module Grant::SQLiteEngine::Query
 
   # PRAGMA integrity_check: every table and index b-tree is read, each
   # row's whole entry (key and rowid) in every index of its table is
-  # present, and an index without a WHERE holds no others (C counts the
-  # entries of a partial index nowhere). PRAGMA quick_check (*quick*,
-  # C's isQuick) skips the per-row lookup and keeps the entry count.
+  # present. Counts include only rows admitted by a partial index.
+  # quick_check skips both partial counts and per-row lookups.
   class IntegrityCheck
     def initialize(@session : Session, @quick : Bool = false)
     end
@@ -359,33 +397,39 @@ module Grant::SQLiteEngine::Query
           next unless entry.has_a_btree?
           table = @session.write_table(entry.object_name)
           next unless table
-          counts = Hash(String, Int64).new(0_i64)
-          run = WriteRun.new(@session, [] of Value)
-          run.cursor_rows(table) do |rowid, row|
-            table.list_of_index_layouts.each do |index|
-              next unless run.index_includes?(table, index, row, rowid)
-              counts[index.entry.object_name] += 1
-              next if @quick
-              entry_values = run.index_entry(table, index, database.stored_values(table.definition, row), rowid)
-              unless database.index_holds?(index, entry_values)
-                problems << "row #{rowid} missing from index #{index.entry.object_name}"
-              end
-            end
-          end
-          table.list_of_index_layouts.each do |index|
-            next if index.partial?
-            entries = 0_i64
-            database.each_index_entry(index.entry) { entries += 1 }
-            if entries != counts[index.entry.object_name]
-              problems << "wrong # of entries in index #{index.entry.object_name}"
-            end
-          end
+          check_indexes(table, problems)
         end
       rescue error : CorruptDatabase
         problems << (error.message || "database disk image is malformed")
       end
       return [["ok"] of Value] if problems.empty?
       problems.first(100).map { |problem| [problem] of Value }
+    end
+
+    private def check_indexes(table : WriteTable, problems : Array(String)) : Nil
+      database = table.database
+      indexes = table.list_of_index_layouts
+      indexes = indexes.reject(&.partial?) if @quick
+      counts = Hash(String, Int64).new(0_i64)
+      run = WriteRun.new(@session, [] of Value)
+      run.cursor_rows(table) do |rowid, row|
+        indexes.each do |index|
+          next unless run.index_includes?(table, index, row, rowid)
+          counts[index.entry.object_name] += 1
+          next if @quick
+          entry_values = run.index_entry(table, index, database.stored_values(table.definition, row), rowid)
+          unless database.index_holds?(index, entry_values)
+            problems << "row #{rowid} missing from index #{index.entry.object_name}"
+          end
+        end
+      end
+      indexes.each do |index|
+        entries = 0_i64
+        database.each_index_entry(index.entry) { entries += 1 }
+        if entries != counts[index.entry.object_name]
+          problems << "wrong # of entries in index #{index.entry.object_name}"
+        end
+      end
     end
   end
 end
