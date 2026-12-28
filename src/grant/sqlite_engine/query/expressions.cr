@@ -1007,7 +1007,10 @@ module Grant::SQLiteEngine::Query
       if operand = @operand
         list << operand
       end
-      list.concat(@conditions).concat(@results)
+      # sqlite3ExprCollSeq visits each WHEN immediately before its THEN.
+      @conditions.each_with_index do |condition, index|
+        list << condition << @results[index]
+      end
       if else_result = @else_result
         list << else_result
       end

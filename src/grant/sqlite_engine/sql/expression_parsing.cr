@@ -184,6 +184,13 @@ module Grant::SQLiteEngine::SQL
         measured(UnaryOperation.new(UnaryOperator::Not, operand), operand.height)
       when .minus?, .plus?
         operator = advance.kind.minus? ? UnaryOperator::Negate : UnaryOperator::Plus
+        # parse.y keeps one node for a run of unary plus signs. Consume
+        # the run together so it also takes one parser nesting level.
+        if operator.plus?
+          while kind.plus?
+            advance
+          end
+        end
         operand = parse_expression(LEVEL_UNARY)
         # parse.y folds a sign applied to a unary plus into that node.
         if operand.is_a?(UnaryOperation) && operand.operator.plus?

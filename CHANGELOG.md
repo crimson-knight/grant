@@ -18,8 +18,12 @@
   `NOT IN` matched it. One constant or bound parameter now compares as `name = 'a' COLLATE NOCASE` does, as in C.
   `name IN (SELECT 'a' COLLATE NOCASE)` now finds the rows C finds when `name` has an index and no other index
   serves the condition: those equal to the subquery's values under the index's collation.
-  - **What can change for your app:** only a condition with `COLLATE` in the value or the subquery, or `IN (true)` and `IN (false)`
-    beside a column of that name, gives other rows. A list of two or more values compares as before.
+  A single row of `VALUES` follows the same rule. Setting `case_sensitive_like` to either value makes
+  `LIKE` use the list comparison on the next run of a prepared statement.
+  - **What can change for your app:** `IN (true)` and `IN (false)` use numbers even beside columns of those names.
+    A misplaced row or an unknown collation used by the comparison fails at prepare. Unary plus and casts
+    preserve collation names, and `CASE` checks them in written order. A missing collation reports extended
+    code 257. Repeated unary plus signs count as one, and the implicit plus counts toward the depth limit.
   - **What to check in your app:** run `REINDEX` once if a partial index, or an index on an expression, has such a
     condition, and write the rows again if a `STORED` generated column has one: both hold results of the old
     comparison.

@@ -638,6 +638,11 @@ module Grant::SQLiteEngine::Query
       return if expression.values.size != 1 || expression.operand.is_a?(SQL::RowValue)
       syntax = expression.values[0]
       return unless parser_constant?(syntax)
+      # parse.y adds both TK_UPLUS and TK_EQ, then TK_NOT for NOT IN.
+      limit = SQL::Limits::MAX_EXPRESSION_DEPTH
+      if syntax.height + (expression.negated ? 3 : 2) > limit
+        raise SQLError.new("Expression tree is too large (maximum depth #{limit})")
+      end
       # The parser has made TRUE and FALSE numbers before a column of that
       # name could be found, so the constant sees no FROM entry.
       constant = compile_expression(syntax, QueryContext.new(nil, context.first_slot, nil))
