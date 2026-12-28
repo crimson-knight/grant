@@ -122,7 +122,7 @@ describe Grant::SQLiteEngine::Query::Session do
     end
   end
 
-  # Issue 522: C 3.55.0 undoes every failed statement whole. 3.55.0 kept what
+  # C 3.55.0 undoes every failed statement whole. Releases before it kept what
   # this one did before its error, orphans included (#490).
   describe "#commit_transaction after a DELETE that failed halfway through its cascade" do
     failed = ->(failing_row : Int32) do
