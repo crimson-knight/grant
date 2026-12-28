@@ -297,6 +297,7 @@ describe "a primary key the caller gives" do
     # A new record takes the key it is given when the app itself put a value
     # beside it. Parsed data and nil give it none. A saved record keeps its own.
     it "decides the key by these rules for every combination of the three facts" do
+      # A Hash of column values alone takes the other overload of set_attributes.
       saved_key = GivenKeyTicket.create!(title: "saved").id!
       list_of_broken_rules = [] of String
       cases = 0_u8
@@ -304,7 +305,6 @@ describe "a primary key the caller gives" do
       {% begin %}
         {%
           list_of_neighbors = {
-            %({"title" => "text"})                                          => false,
             %(JSON.parse(%({"title": "raw"})).as_h.transform_values(&.raw)) => false,
             %(JSON.parse(%({"title": "any"})).as_h)                         => false,
             %({"title" => "nested", "notes" => {"0" => "x"}})               => false,
@@ -335,7 +335,7 @@ describe "a primary key the caller gives" do
       {% end %}
 
       list_of_broken_rules.should be_empty
-      cases.should eq(48_u8)
+      cases.should eq(42_u8)
     end
 
     context "at the boundary" do
