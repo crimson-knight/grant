@@ -191,12 +191,14 @@ module Grant::SQLiteEngine::Query
       values
     end
 
+    # What a row written before the column was added reads in it (valueFromExpr).
+    # collar: none, added_column_default_differential_spec.cr covers it against C
     private def default_for(column : ColumnDefinition) : Value
       if expression = column.default_expression
         raise UnsupportedSQL.new("DEFAULT #{expression} of #{name}.#{column.column_name} for a row written before the column was added")
       end
-      literal = column.default_real_literal
-      return literal if literal && column.affinity.text?
+      literal = column.default_long_integer
+      return column.affinity.apply(literal) if literal && !column.affinity.blob?
       if column.default_negated_text?
         negated = ValueSemantics.arithmetic(ValueSemantics::Arithmetic::Subtract, 0_i64, column.default_value)
         return column.affinity.apply(negated)

@@ -161,7 +161,7 @@ module SQLiteEngineWriteDriver
 
   def self.ruby(arguments : Array(String)) : Nil
     output = IO::Memory.new
-    status = Process.run(SQLiteEngineDifferential::RUBY, [OPERATIONS.to_s] + arguments, output: output, error: output)
+    status = Process.run(SQLiteEngineDifferential::RUBY, [OPERATIONS.to_s] + arguments, env: SQLiteEngineDifferential.script_environment, output: output, error: output)
     raise "operations.rb #{arguments.first} failed:\n#{output}" unless status.success?
   end
 
