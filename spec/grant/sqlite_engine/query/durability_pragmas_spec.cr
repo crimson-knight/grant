@@ -144,7 +144,7 @@ end
 
 describe Grant::SQLiteEngine::Pager do
   describe "#checkpoint_fullfsync?" do
-    it "starts off on every platform, as upstream C 3.51.0 does" do
+    it "starts off on every platform, as upstream C 3.55.0 does" do
       DurabilityDifferential.outcomes(Grant::SQLite3::Engine::GrantEngine.new, ":memory:", ["PRAGMA checkpoint_fullfsync", "PRAGMA fullfsync"]).should eq([
         %(PRAGMA checkpoint_fullfsync => code=101  ["checkpoint_fullfsync"] [["i:0"]]),
         %(PRAGMA fullfsync => code=101  ["fullfsync"] [["i:0"]]),

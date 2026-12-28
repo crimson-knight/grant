@@ -80,10 +80,10 @@ describe "Grant::SQLiteEngine::Query date and time functions" do
     actual.list_of_rows
   end
 
-  # The engine follows date.c of 3.51.0; older libraries lack modifiers
+  # The engine follows date.c of 3.55.0; older libraries lack modifiers
   # (ceiling, floor), conversions and the zero-offset UTC rule.
   unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0")
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.55.0")
     next
   end
 

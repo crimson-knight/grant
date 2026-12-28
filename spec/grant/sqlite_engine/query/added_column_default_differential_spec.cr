@@ -7,7 +7,7 @@ require "../../../support/sqlite_engine/stated_answers"
 # NUMERIC or INTEGER column keeps -2^63 a REAL, which a newer row stores as an
 # INTEGER.
 #
-# C SQLite 3.51.0 kept every literal with a fraction or an exponent as written
+# C SQLite 3.55.0 kept every literal with a fraction or an exponent as written
 # in a TEXT column, so `DEFAULT 1.50` read '1.50' in older rows and '1.5' in
 # newer ones. In 3.55.0 it is a number first (valueFromExpr).
 module AddedColumnDefault

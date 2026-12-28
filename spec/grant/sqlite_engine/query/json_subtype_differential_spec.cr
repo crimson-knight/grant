@@ -6,7 +6,7 @@ require "../../../support/sqlite_engine/trigger_differential"
 
 # Where a JSON value keeps its JSON mark (json.c's JSON_SUBTYPE) on its way
 # to a function that reads it, and where it loses it and becomes ordinary
-# text, on Grant's engine against C SQLite 3.51.0 (#447).
+# text, on Grant's engine against C SQLite 3.55.0 (#447).
 module JsonSubtypeFixture
   # Every column ascends with the rowid, so a query without ORDER BY gives its
   # rows in one order, whichever index C scans.

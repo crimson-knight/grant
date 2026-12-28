@@ -3,7 +3,7 @@ require "../../../../src/grant/sqlite_engine"
 
 # The stamp by which a prepared statement and the schema cache see that the
 # schema is another one. own_schema_change_differential_spec.cr compares the
-# statements themselves with C SQLite 3.51.0.
+# statements themselves with C SQLite 3.55.0.
 private module SchemaStampFixture
   alias Session = Grant::SQLiteEngine::Query::Session
 

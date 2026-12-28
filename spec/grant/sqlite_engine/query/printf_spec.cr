@@ -3,7 +3,7 @@ require "file_utils"
 require "digest/sha256"
 require "../../../support/sqlite_engine/query_oracle"
 
-# printf() and format() compared with C SQLite 3.51.0 byte for byte: every
+# printf() and format() compared with C SQLite 3.55.0 byte for byte: every
 # conversion with its flags, widths and precisions (fixed and from an
 # argument), the quoting conversions, the argument rules (missing, NULL,
 # blob, text read as a number, real read as an integer) and C's limits.

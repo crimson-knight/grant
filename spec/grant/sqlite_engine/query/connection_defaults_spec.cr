@@ -9,8 +9,8 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/file_check"
 
 # The settings a new connection starts with on Grant's engine: upstream C
-# SQLite 3.51.0's defaults on every platform, macOS included (#270). Each
-# example states the values the pinned 3.51.0 build answers, so it holds on
+# SQLite 3.55.0's defaults on every platform, macOS included (#270). Each
+# example states the values the pinned 3.55.0 build answers, so it holds on
 # any machine, and compares with that build too when it is linked.
 private module ConnectionDefaults
   alias Engine = Grant::SQLite3::Engine
@@ -85,7 +85,7 @@ private module ConnectionDefaults
   end
 
   # The engine's lines for *list_of_statements*, checked against the pinned
-  # C 3.51.0 build when it is the linked libsqlite3.
+  # C 3.55.0 build when it is the linked libsqlite3.
   def self.engine_lines(list_of_statements : Array(String)) : Array(String)
     engine_lines = lines(Engine::GrantEngine.new, list_of_statements)
     if SQLiteEngineReferenceLibrary.linked?
@@ -106,7 +106,7 @@ private module ConnectionDefaults
     ["PRAGMA page_size=#{page_size}", "CREATE TABLE t (x)", "PRAGMA page_size", "PRAGMA cache_spill", "PRAGMA cache_size"]
   end
 
-  # What C 3.51.0 answers to `page_size_statements(requested)` when the
+  # What C 3.55.0 answers to `page_size_statements(requested)` when the
   # file takes *page_size* and the default cache holds *pages* pages.
   def self.page_size_lines(requested : Int32, page_size : Int32, pages : String) : Array(String)
     ["PRAGMA page_size=#{requested} => ", "CREATE TABLE t (x) => ", "PRAGMA page_size => #{page_size}",
@@ -115,7 +115,7 @@ private module ConnectionDefaults
 
   READS = ["PRAGMA cache_size", "PRAGMA cache_spill", "PRAGMA secure_delete", "PRAGMA checkpoint_fullfsync", "PRAGMA fullfsync"]
 
-  # What C 3.51.0 reads for READS on a new connection.
+  # What C 3.55.0 reads for READS on a new connection.
   DEFAULT_LINES = [
     "PRAGMA cache_size => -2000", "PRAGMA cache_spill => 483", "PRAGMA secure_delete => 0",
     "PRAGMA checkpoint_fullfsync => 0", "PRAGMA fullfsync => 0",
@@ -123,14 +123,14 @@ private module ConnectionDefaults
 end
 
 describe "Grant::SQLiteEngine a new connection's defaults" do
-  # Every example below states C 3.51.0's answers and, with the pinned build
+  # Every example below states C 3.55.0's answers and, with the pinned build
   # linked, also compares with it; this one says when that comparison is off.
-  it "compares every example with the pinned C 3.51.0 build" do
+  it "compares every example with the pinned C 3.55.0 build" do
     pending!(SQLiteEngineReferenceLibrary.pending_reason("Comparing each example with C")) unless SQLiteEngineReferenceLibrary.linked?
     SQLiteEngineReferenceLibrary.source_id.should eq(SQLiteEngineReferenceLibrary::SOURCE_ID)
   end
 
-  it "reads upstream C 3.51.0's defaults on every platform" do
+  it "reads upstream C 3.55.0's defaults on every platform" do
     ConnectionDefaults.engine_lines(ConnectionDefaults::READS).should eq(ConnectionDefaults::DEFAULT_LINES)
   end
 

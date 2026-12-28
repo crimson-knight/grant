@@ -1,7 +1,7 @@
 module Grant::SQLiteEngine::Query
   # json_group_array and json_group_object, and their jsonb_ forms
   # (jsonArrayStep, jsonObjectStep and their finals in json.c of SQLite
-  # 3.51.0). They read the subtype of the value they are given, so text
+  # 3.55.0). They read the subtype of the value they are given, so text
   # from a JSON function goes in as JSON.
   module JsonAggregates
     # Feeds the frame's row to an aggregate that reads subtypes: its

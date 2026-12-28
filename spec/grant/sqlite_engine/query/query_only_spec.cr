@@ -176,7 +176,7 @@ private module QueryOnlyDifferential
                   "PRAGMA cache_size = 10", "PRAGMA foreign_keys = 1", "PRAGMA secure_delete = 1", "PRAGMA analysis_limit = 10",
                   "PRAGMA incremental_vacuum(0)", "PRAGMA schema_version", "PRAGMA user_version", "PRAGMA synchronous = 0",
                   "PRAGMA recursive_triggers = 1", "PRAGMA case_sensitive_like = 1", "PRAGMA temp_store = 2", "PRAGMA writable_schema = 1", "PRAGMA writable_schema = 0"],
-    # PRAGMA optimize under query_only: 3.51.0 refuses it as a write, an
+    # PRAGMA optimize under query_only: 3.55.0 refuses it as a write, an
     # older library (Ubuntu's 3.45) runs it.
     "pragmas optimize" => ["PRAGMA query_only = 1", "PRAGMA optimize(0x10002)", "PRAGMA optimize"],
     "pragmas empty db" => ["DROP TRIGGER st", "DROP VIEW sv", "DROP TABLE t", "DROP TABLE gone", "PRAGMA query_only = 1", "PRAGMA user_version = 1", "PRAGMA page_size = 1024", "PRAGMA auto_vacuum = 1",
@@ -357,7 +357,7 @@ describe Grant::SQLiteEngine::Query::StatementCompiler do
 
     context "just past the boundary: VACUUM of an unknown schema" do
       it "is refused when prepared, as C refuses it" do
-        # Apple's June 2025 snapshot runs it; 3.51.0 refuses it when prepared.
+        # Apple's June 2025 snapshot runs it; 3.55.0 refuses it when prepared.
         pending!(SQLiteEngineReferenceLibrary.pending_reason("VACUUM of an unknown schema")) unless SQLiteEngineReferenceLibrary.linked?
         grant, c = QueryOnlyDifferential.last_both(["VACUUM nowhere"])
         grant.should eq(c)
@@ -386,7 +386,7 @@ describe Grant::SQLiteEngine::Query::VacuumIntoPlan do
 
     context "just past the boundary: VACUUM INTO from an unknown schema" do
       it "is refused when prepared, as C refuses it" do
-        # Apple's June 2025 snapshot runs it; 3.51.0 refuses it when prepared.
+        # Apple's June 2025 snapshot runs it; 3.55.0 refuses it when prepared.
         pending!(SQLiteEngineReferenceLibrary.pending_reason("VACUUM INTO from an unknown schema")) unless SQLiteEngineReferenceLibrary.linked?
         grant, c = QueryOnlyDifferential.last_both(["VACUUM nowhere INTO ':memory:'"])
         grant.should eq(c)
@@ -436,7 +436,7 @@ describe Grant::SQLiteEngine::Query::VacuumPlan do
 
     context "just past the boundary: VACUUM of an unknown schema under query_only" do
       it "is refused as an unknown database, as C refuses it" do
-        # Apple's June 2025 snapshot runs it; 3.51.0 refuses it when prepared.
+        # Apple's June 2025 snapshot runs it; 3.55.0 refuses it when prepared.
         pending!(SQLiteEngineReferenceLibrary.pending_reason("VACUUM of an unknown schema")) unless SQLiteEngineReferenceLibrary.linked?
         grant, c = QueryOnlyDifferential.last_both(["PRAGMA query_only = 1", "VACUUM nowhere"])
         grant.should eq(c)

@@ -10,7 +10,7 @@ require "./reference_library"
 # through Grant's engine and libsqlite3, and compares every statement's
 # result code, error message, column names and typed rows. The files each
 # engine wrote are then read by the other one, and Grant's is checked by the
-# pinned C SQLite 3.51.0 shell's `PRAGMA integrity_check` when that shell is
+# pinned C SQLite 3.55.0 shell's `PRAGMA integrity_check` when that shell is
 # built (SQLiteEngineReferenceLibrary.shell).
 module GeneratedColumnDifferential
   alias Engine = Grant::SQLite3::Engine
@@ -82,7 +82,7 @@ module GeneratedColumnDifferential
   # Every difference between the two engines: running *list_of_statements*
   # on a new file each; *list_of_queries* in a new connection on the file
   # each wrote, and on the file the other one wrote; and, when the pinned
-  # 3.51.0 shell is built, its integrity_check of the file Grant wrote.
+  # 3.55.0 shell is built, its integrity_check of the file Grant wrote.
   def self.differences(list_of_statements : Array(String), list_of_queries : Array(String)) : Array(String)
     directory = File.tempname("generated-columns")
     Dir.mkdir_p(directory)

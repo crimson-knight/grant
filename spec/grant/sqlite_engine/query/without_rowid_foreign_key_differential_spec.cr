@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/replace_differential"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # Foreign keys whose parent key is a WITHOUT ROWID table's PRIMARY KEY, on
-# Grant's engine against C SQLite 3.51.0 (#253). C finds that key as an
+# Grant's engine against C SQLite 3.55.0 (#253). C finds that key as an
 # index of its own (sqlite3FkLocateIndex walks pTab->pIndex, the primary
 # key index pPk among them), so the table can refer to itself or be any
 # other table's parent; a key whose collation differs from its columns'
@@ -207,7 +207,7 @@ module WithoutRowidForeignKeyFixture
   end
 end
 
-describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID parent against C SQLite 3.51.0" do
+describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID parent against C SQLite 3.55.0" do
   if SQLiteEngineReferenceLibrary.linked?
     WithoutRowidForeignKeyFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do

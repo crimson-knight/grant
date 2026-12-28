@@ -110,7 +110,7 @@ module OverwriteParity
     File.write(path, original)
     database = open(:libsqlite3, path)
     # secure_delete's default is a build option: the macOS library reads 2
-    # and zeroes freed cell bytes, upstream 3.51.0 and Grant's engine read 0.
+    # and zeroes freed cell bytes, upstream 3.55.0 and Grant's engine read 0.
     run(database, "PRAGMA secure_delete=0")
     list_of_schema_statements.each { |sql| run(database, sql) }
     before = File.open(path, "rb", &.getb_to_end)

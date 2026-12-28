@@ -2,7 +2,7 @@ require "spec"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
-# An aggregate over the written row in a subquery there: C SQLite 3.51.0
+# An aggregate over the written row in a subquery there: C SQLite 3.55.0
 # refuses it, unless folding a FROM subquery or view moves it into an
 # aggregate query, which computes it for each written row (#390). Results,
 # errors, change counts and stored rows are compared.

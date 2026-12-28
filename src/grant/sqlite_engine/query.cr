@@ -1,6 +1,6 @@
 # Query execution (milestone G4): SELECT statements compiled from the G3
 # syntax tree into a tree-walking plan of row sources, producers and
-# expressions over G1's b-tree reader, with SQLite 3.51.0's name
+# expressions over G1's b-tree reader, with SQLite 3.55.0's name
 # resolution, affinity, collation and NULL rules.
 # Specification: https://www.sqlite.org/lang_select.html ,
 # https://www.sqlite.org/datatype3.html , https://www.sqlite.org/lang_expr.html

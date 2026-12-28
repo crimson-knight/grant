@@ -3,7 +3,7 @@ module Grant::SQLiteEngine::Query
   # (pragma.html, "PRAGMA functions"): pragma_table_info,
   # pragma_table_xinfo, pragma_index_list, pragma_index_info,
   # pragma_index_xinfo, pragma_foreign_key_list, pragma_database_list and
-  # pragma_table_list, with the rows pragma.c of SQLite 3.51.0 produces.
+  # pragma_table_list, with the rows pragma.c of SQLite 3.55.0 produces.
   module Catalog
     COLUMNS = {
       "pragma_table_info"       => %w[cid name type notnull dflt_value pk],

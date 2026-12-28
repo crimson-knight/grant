@@ -1,5 +1,5 @@
 module Grant::SQLiteEngine::Query
-  # The scalar JSON functions of json.c (SQLite 3.51.0) that read JSON:
+  # The scalar JSON functions of json.c (SQLite 3.55.0) that read JSON:
   # json(), json_extract() and its -> / ->> operators, json_type(),
   # json_valid(), json_array_length() and json_error_position().
   module JsonFunctions

@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # When "foreign key mismatch" and a missing parent table are reported, on
-# Grant's engine against C SQLite 3.51.0 (#255). C locates a foreign key's
+# Grant's engine against C SQLite 3.55.0 (#255). C locates a foreign key's
 # parent key while it prepares a statement, for the keys the statement's
 # program looks up (sqlite3FkCheck, sqlite3FkOldmask, sqlite3FkActions),
 # so a statement that writes no row can fail, a single-row INSERT into the
@@ -201,7 +201,7 @@ module ForeignKeyPreparationFixture
   end
 end
 
-describe "Grant::SQLiteEngine::Query::ForeignKeyPreparation against C SQLite 3.51.0" do
+describe "Grant::SQLiteEngine::Query::ForeignKeyPreparation against C SQLite 3.55.0" do
   if SQLiteEngineReferenceLibrary.linked?
     ForeignKeyPreparationFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do

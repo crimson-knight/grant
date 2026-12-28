@@ -10,7 +10,7 @@ require "../../../support/sqlite_engine/reference_library"
 # PragmaValue reads a PRAGMA's value as C's sqlite3GetInt32, sqlite3Atoi,
 # getSafetyLevel and sqlite3GetBoolean do. The unit examples state C's
 # answers from util.c and pragma.c; the differential examples ask the
-# linked libsqlite3 (the pinned 3.51.0 build in CI) through PRAGMA
+# linked libsqlite3 (the pinned 3.55.0 build in CI) through PRAGMA
 # secure_delete and PRAGMA cache_spill, which read their value with
 # sqlite3GetBoolean and sqlite3GetInt32 (cache_spill only against the
 # pinned build, whose cache_spill is upstream's).

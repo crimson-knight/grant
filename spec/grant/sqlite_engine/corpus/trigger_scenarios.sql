@@ -1,5 +1,5 @@
 -- Trigger scenarios for scripts/sqlite_engine_trigger_differential.cr: each
--- runs on a fresh pair of files, C SQLite 3.51.0 against the engine.
+-- runs on a fresh pair of files, C SQLite 3.55.0 against the engine.
 
 -- scenario: updated_at touch trigger
 CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT, updated_at TEXT);

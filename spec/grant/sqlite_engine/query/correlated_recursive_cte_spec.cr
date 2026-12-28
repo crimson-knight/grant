@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # A recursive CTE that reads a row of the query around it runs again for
-# each such row. Statements run on C SQLite 3.51.0 and on Grant's engine,
+# each such row. Statements run on C SQLite 3.55.0 and on Grant's engine,
 # whose results, change counters and stored rows are compared.
 private THREE_ROWS = [
   "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)",

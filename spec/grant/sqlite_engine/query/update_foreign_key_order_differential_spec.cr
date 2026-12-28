@@ -2,7 +2,7 @@ require "spec"
 require "../../../support/sqlite_engine/replace_differential"
 require "../../../support/sqlite_engine/trigger_differential"
 
-# The foreign key work of an UPDATE in C SQLite 3.51.0's order, on Grant's
+# The foreign key work of an UPDATE in C SQLite 3.55.0's order, on Grant's
 # engine against C (#259, #260, #265 to #268). sqlite3Update checks the old
 # row (regOld, read before the BEFORE UPDATE triggers; the engine reads the
 # stored row, foreign_key_orphan_difference_spec.cr), deletes the index
@@ -90,7 +90,7 @@ module UpdateForeignKeyOrderFixture
   end
 end
 
-describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C SQLite 3.51.0" do
+describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C SQLite 3.55.0" do
   if SQLiteEngineReferenceLibrary.linked?
     UpdateForeignKeyOrderFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do

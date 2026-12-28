@@ -169,7 +169,7 @@ describe "Opening a rollback database after a crash (#581)" do
     File.delete?("#{HotJournalLock.helper}.dwarf")
   end
 
-  it "links the pinned C SQLite 3.51.0 reference for the comparison" do
+  it "links the pinned C SQLite 3.55.0 reference for the comparison" do
     pending!(SQLiteEngineReferenceLibrary.pending_reason("reference comparison")) unless SQLiteEngineReferenceLibrary.linked?
     SQLiteEngineReferenceLibrary.source_id.should eq(SQLiteEngineReferenceLibrary::SOURCE_ID)
   end

@@ -92,7 +92,7 @@ module Grant::SQLiteEngine
     # many frames in the WAL runs a passive checkpoint.
     DEFAULT_WAL_AUTOCHECKPOINT = 1_000
 
-    # Every default follows upstream C SQLite 3.51.0 on every platform,
+    # Every default follows upstream C SQLite 3.55.0 on every platform,
     # macOS included; Apple's libsqlite3 build options are not the reference (#270).
     # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h: 2,000 KiB of pages.
     DEFAULT_CACHE_SIZE = -2_000_i64
@@ -332,7 +332,7 @@ module Grant::SQLiteEngine
       Math.max(cache_page_limit, @cache_spill_pages)
     end
 
-    # ROUND8(sizeof(MemPage)) of a 64-bit C SQLite 3.51.0: the bytes C adds
+    # ROUND8(sizeof(MemPage)) of a 64-bit C SQLite 3.55.0: the bytes C adds
     # to each cached page when it turns a cache_size in KiB into pages
     # (numberOfCachePages).
     C_PAGE_EXTRA = 136

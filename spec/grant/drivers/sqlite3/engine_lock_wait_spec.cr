@@ -5,7 +5,7 @@ require "../../../support/sqlite_engine/file_check"
 
 # Where a connection waits for another connection's lock (its busy handler,
 # sqlite3_busy_timeout) and where it fails at once: the same on Grant's
-# engine as on C SQLite 3.51.0, whose answers are the expectations here.
+# engine as on C SQLite 3.55.0, whose answers are the expectations here.
 module EngineLockWaitSpec
   alias Engine = Grant::SQLite3::Engine
 

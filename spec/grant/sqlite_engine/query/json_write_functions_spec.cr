@@ -4,7 +4,7 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/query_oracle"
 
 # The JSON functions that build and edit JSON, compared with C SQLite
-# 3.51.0: json_array, json_object, json_quote, json_set, json_insert,
+# 3.55.0: json_array, json_object, json_quote, json_set, json_insert,
 # json_replace, json_remove, json_patch, json_pretty, json_group_array,
 # json_group_object and the jsonb_ forms (results compare byte for byte).
 module JsonWriteSpecFixture
@@ -159,7 +159,7 @@ describe "Grant::SQLiteEngine::Query JSON functions that build and edit JSON" do
   end
 
   unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on every statement")
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.55.0 on every statement")
     next
   end
 

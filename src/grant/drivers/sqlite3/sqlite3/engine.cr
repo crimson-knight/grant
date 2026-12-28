@@ -129,7 +129,7 @@ module Grant::SQLite3
       abstract def error_message : String
 
       # The SQLite version this engine runs, as `SELECT sqlite_version()`
-      # returns it (for example `"3.51.0"`).
+      # returns it (for example `"3.55.0"`).
       abstract def sqlite_version : String
 
       # Registers *name* as an SQL function of *argument_count* arguments,

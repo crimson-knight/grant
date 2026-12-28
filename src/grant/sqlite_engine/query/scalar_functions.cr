@@ -1,6 +1,6 @@
 module Grant::SQLiteEngine::Query
   # SQLite's built-in scalar functions (lang_corefunc.html), each ported
-  # from func.c of SQLite 3.51.0. coalesce, ifnull, iif and the likely
+  # from func.c of SQLite 3.55.0. coalesce, ifnull, iif and the likely
   # family evaluate their arguments lazily, so the compiler builds them as
   # expressions (`expressions.cr`) instead.
   module ScalarFunctions

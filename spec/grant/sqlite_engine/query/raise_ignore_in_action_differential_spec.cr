@@ -4,7 +4,7 @@ require "../../../support/sqlite_engine/trigger_differential"
 require "../../../support/sqlite_engine/replace_differential"
 
 # RAISE(IGNORE) in a trigger that a foreign key action fires (#375), against C
-# SQLite 3.51.0: it ends the work on one child row, and the action, the other
+# SQLite 3.55.0: it ends the work on one child row, and the action, the other
 # children and the outer statement go on. Every statement's rows, error,
 # changes() and total_changes() are compared, then both files.
 module RaiseIgnoreInActionFixture

@@ -136,12 +136,12 @@ describe "Grant::SQLiteEngine::Query JSON functions" do
   database = Grant::SQLiteEngine::Database.open(path)
   session = Grant::SQLiteEngine::Query::Session.new(database)
 
-  # The engine follows C SQLite 3.51.0, and older libraries render and
+  # The engine follows C SQLite 3.55.0, and older libraries render and
   # validate JSON differently (JSON5 escapes, control characters, integer
   # overflow, negative array indexes after ->), so the comparison needs that
   # library, and later releases change answers again.
   unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on every document, path and function")
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.55.0 on every document, path and function")
     next
   end
 

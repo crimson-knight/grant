@@ -111,7 +111,7 @@ describe "SQLite engine: a SELECT open across rollback (#606)" do
   {"DELETE", "WAL"}.each do |mode|
     SelectAcrossRollback::CASES.each_key do |scenario|
       it "matches C through reset for #{scenario} in #{mode} mode" do
-        pending!("requires the pinned C SQLite 3.51.0") unless SQLiteEngineReferenceLibrary.linked?
+        pending!("requires the pinned C SQLite 3.55.0") unless SQLiteEngineReferenceLibrary.linked?
         expected = SelectAcrossRollback.answers(Grant::SQLite3::Engine::LibSQLite3Engine.new, mode, scenario)
         SelectAcrossRollback.answers(Grant::SQLite3::Engine::GrantEngine.new, mode, scenario).should eq(expected)
       end

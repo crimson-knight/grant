@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/foreign_key_truth"
 require "../../../support/sqlite_engine/replace_differential"
 
 # A row that loses its parent, or is stored without one, beside an old row that
-# never had one (#491). C SQLite 3.51.0 keeps a sum: the old row's repair takes
+# never had one (#491). C SQLite 3.55.0 keeps a sum: the old row's repair takes
 # one off for a row it never counted, and the new row goes unnoticed. The engine
 # refuses the statement or the COMMIT: a named difference (#382).
 #

@@ -11,7 +11,7 @@ require "../../support/sqlite_engine/reference_library"
 
 # A COMMIT held up by readers keeps the PENDING lock (unixLock, winLock): the
 # readers that are there finish, and no new one starts until the transaction
-# ends (#603). Every step below states C SQLite 3.51.0's answer. Grant's engine
+# ends (#603). Every step below states C SQLite 3.55.0's answer. Grant's engine
 # must give the same one, and the reference build, where it is linked, too.
 private module PendingLock
   alias Engine = Grant::SQLite3::Engine
@@ -349,7 +349,7 @@ private module PendingLock
 end
 
 describe "A COMMIT on Grant's SQLite engine that readers hold up" do
-  it "runs every step on C SQLite 3.51.0 too" do
+  it "runs every step on C SQLite 3.55.0 too" do
     pending!("needs the library of scripts/build_reference_sqlite.sh") unless SQLiteEngineReferenceLibrary.linked?
     list_of_names = [] of String
     PendingLock.each_engine { |engine_name, _| list_of_names << engine_name }

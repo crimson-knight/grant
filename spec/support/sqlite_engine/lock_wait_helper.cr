@@ -29,7 +29,7 @@ module LockWaitHelper
   # whoever asks first once it is free: the inserter that just committed
   # asks again at once, while one that waits sleeps up to 100 ms between
   # tries. So a waiting inserter can lose every try until the others have
-  # committed all their rows (C SQLite 3.51.0 does the same; issue #170).
+  # committed all their rows (C SQLite 3.55.0 does the same; issue #170).
   # With the drive's write cache flushed at each sync, as Windows always
   # does, the 160 transactions of four inserters took from 25 seconds to
   # over a minute on a slow disk, and one waiting inserter was refused

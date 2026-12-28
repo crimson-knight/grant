@@ -1,4 +1,4 @@
-# Compares Grant's SQLite engine with C SQLite 3.51.0 on generated workloads
+# Compares Grant's SQLite engine with C SQLite 3.55.0 on generated workloads
 # that mix REPLACE with DELETE triggers and foreign key actions
 # (`ReplaceWorkload`): after every statement the error, its result code, the
 # rows, the change counters, and C's integrity_check and foreign_key_check of

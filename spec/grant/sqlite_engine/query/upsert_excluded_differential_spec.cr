@@ -2,7 +2,7 @@ require "spec"
 require "../../../support/sqlite_engine/upsert_workload"
 
 # `excluded` in DO UPDATE holds the row the upsert refused. Each example
-# compares every stored row with C SQLite 3.51.0 after every statement.
+# compares every stored row with C SQLite 3.55.0 after every statement.
 
 private ROWID_TABLE = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "INSERT INTO t VALUES (3, 0, 1)"]
 private TYPED_TABLE = [

@@ -288,7 +288,7 @@ describe "Grant::SQLiteEngine::Query SELECT" do
   database = Grant::SQLiteEngine::Database.open(path)
   session = Grant::SQLiteEngine::Query::Session.new(database)
 
-  # The engine follows C SQLite 3.51.0; these cases show behavior other
+  # The engine follows C SQLite 3.55.0; these cases show behavior other
   # libraries lack (OP_IfEmpty before INTERSECT and EXCEPT, which macOS's
   # 2025-06-12 "3.51.0" does not have; quote() of an infinity as 9.0e+999)
   # or a build option (load_extension(), which a build without
@@ -299,7 +299,7 @@ describe "Grant::SQLiteEngine::Query SELECT" do
 
   SelectSpecFixture::QUERIES.each do |(sql, parameters)|
     if reference_only.includes?(sql) && !library_is_reference
-      pending SQLiteEngineReferenceLibrary.pending_reason("returning C SQLite 3.51.0's result for #{sql}")
+      pending SQLiteEngineReferenceLibrary.pending_reason("returning C SQLite 3.55.0's result for #{sql}")
       next
     end
     it "returns C SQLite's result for #{sql}" do

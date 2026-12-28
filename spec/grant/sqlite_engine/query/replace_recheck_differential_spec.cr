@@ -1,7 +1,7 @@
 require "spec"
 require "../../../support/sqlite_engine/replace_differential"
 
-# REPLACE against C SQLite 3.51.0 (#352): the order of
+# REPLACE against C SQLite 3.55.0 (#352): the order of
 # sqlite3GenerateConstraintChecks, and the recheck after the deletes a REPLACE
 # makes ran DELETE triggers or foreign key actions.
 module ReplaceRecheckFixture

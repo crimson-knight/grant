@@ -1,5 +1,5 @@
 module Grant::SQLiteEngine::Query
-  # SQLite's JSON support (json.c of SQLite 3.51.0): JSON text, JSON5
+  # SQLite's JSON support (json.c of SQLite 3.55.0): JSON text, JSON5
   # included, translates into the JSONB binary format, and every function
   # reads that format, so lookups, rendered text, the ids json_each reports
   # and the errors are C's. Ported: json(), json_extract() with -> and ->>,

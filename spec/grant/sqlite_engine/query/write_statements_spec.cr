@@ -444,12 +444,12 @@ describe "Grant::SQLiteEngine::Query write statements" do
   # Scenarios whose C answers differ between SQLite releases and builds
   # (DROP COLUMN's index checks, which macOS's build, with
   # legacy_alter_table on, refuses as "SQL logic error"): compared only
-  # against the reference library, SQLite 3.51.0.
+  # against the reference library, SQLite 3.55.0.
   reference_only = {"schema changes"}
   library_is_reference = SQLiteEngineReferenceLibrary.linked?
   WriteStatementsSpecFixture::SCENARIOS.each do |name, statements|
     if reference_only.includes?(name) && !library_is_reference
-      pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0: #{name}")
+      pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.55.0: #{name}")
       next
     end
     it "matches C SQLite: #{name}" do

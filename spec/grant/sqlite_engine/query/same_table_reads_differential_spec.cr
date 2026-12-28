@@ -4,7 +4,7 @@ require "../../../support/sqlite_engine/trigger_differential"
 
 # Expressions a write statement evaluates per row that read the target
 # table while the statement changes it, on Grant's engine against C SQLite
-# 3.51.0: RETURNING and an upsert's DO UPDATE with subqueries over the
+# 3.55.0: RETURNING and an upsert's DO UPDATE with subqueries over the
 # same table (#150), and an UPDATE whose SET list reads columns a foreign
 # key action of an earlier row changed (#151). Every statement's rows,
 # error, changes() and total_changes() are compared, then both files.
@@ -455,7 +455,7 @@ module SameTableReadsDifferentialFixture
   end
 end
 
-describe "Grant::SQLiteEngine::Query writes that read their own table against C SQLite 3.51.0" do
+describe "Grant::SQLiteEngine::Query writes that read their own table against C SQLite 3.55.0" do
   if SQLiteEngineReferenceLibrary.linked?
     list = SameTableReadsDifferentialFixture.list_of_returning_scenarios +
            SameTableReadsDifferentialFixture.list_of_returning_order_scenarios +

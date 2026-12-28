@@ -3,7 +3,7 @@ require "../../../../src/grant/sqlite_engine"
 
 # The rows a Session's transaction left without a parent: how it starts with
 # none, commits by them and gives them back. lost_parent_spec.cr compares the
-# statements with C SQLite 3.51.0.
+# statements with C SQLite 3.55.0.
 module SessionLostParentsFixture
   # A self-reference with two old orphans that name the key 50.
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -122,7 +122,7 @@ describe Grant::SQLiteEngine::Query::Session do
     end
   end
 
-  # Issue 522: C 3.55.0 undoes every failed statement whole. 3.51.0 kept what
+  # Issue 522: C 3.55.0 undoes every failed statement whole. 3.55.0 kept what
   # this one did before its error, orphans included (#490).
   describe "#commit_transaction after a DELETE that failed halfway through its cascade" do
     failed = ->(failing_row : Int32) do

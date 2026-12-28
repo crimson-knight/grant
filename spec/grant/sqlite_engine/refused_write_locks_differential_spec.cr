@@ -6,7 +6,7 @@ require "../../support/sqlite_engine/two_file_scenarios"
 require "../../support/sqlite_engine/watched_file_system"
 
 # A write, BEGIN IMMEDIATE or BEGIN EXCLUSIVE that one file refuses gives back
-# the locks it took on the others (#584). C SQLite 3.51.0 takes them file by
+# the locks it took on the others (#584). C SQLite 3.55.0 takes them file by
 # file (OP_Transaction, sqlite3BtreeBeginTrans) and gives them back when the
 # statement ends outside a transaction (sqlite3VdbeHalt, sqlite3BtreeRollback).
 private module RefusedWriteLocks

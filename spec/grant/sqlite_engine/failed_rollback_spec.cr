@@ -10,7 +10,7 @@ require "../../support/sqlite_engine/sqlite3_shell"
 require "../../support/sqlite_engine/watched_file_system"
 
 # A rollback that storage refuses as well (#580). The result codes and rows are
-# those of C SQLite 3.51.0, run with a file system that fails the same way.
+# those of C SQLite 3.55.0, run with a file system that fails the same way.
 private module FailedRollback
   alias Engine = Grant::SQLiteEngine
   alias C = Grant::SQLite3::Engine

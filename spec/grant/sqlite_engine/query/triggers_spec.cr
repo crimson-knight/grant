@@ -4,7 +4,7 @@ require "../../../support/sqlite_engine/trigger_differential"
 
 # CREATE TRIGGER and DROP TRIGGER on Grant's engine: what the triggers do,
 # checked on the engine alone, then every scenario of the trigger corpus
-# compared with C SQLite 3.51.0.
+# compared with C SQLite 3.55.0.
 module TriggersSpecFixture
   alias V = Grant::SQLiteEngine::Value
 
@@ -187,7 +187,7 @@ describe "Grant::SQLiteEngine::Query triggers" do
     end
   end
 
-  describe "against C SQLite 3.51.0" do
+  describe "against C SQLite 3.55.0" do
     if SQLiteEngineReferenceLibrary.linked?
       it "matches C on every scenario of the trigger corpus" do
         report = TriggerReport.new

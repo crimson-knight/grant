@@ -3,7 +3,7 @@ module Grant::SQLiteEngine::Query
   # (sqlite3MemCompare), the affinity a comparison applies
   # (sqlite3CompareAffinity, applyNumericAffinity), arithmetic (OP_Add and
   # its siblings), CAST (sqlite3VdbeMemCast), truth values and conversion to
-  # text, each ported from SQLite 3.51.0's vdbe.c, vdbemem.c and expr.c.
+  # text, each ported from SQLite 3.55.0's vdbe.c, vdbemem.c and expr.c.
   module ValueSemantics
     # Expression affinity as SQLite orders it: no affinity, then BLOB, TEXT,
     # NUMERIC, INTEGER, REAL. Comparisons treat BLOB as "no conversion".

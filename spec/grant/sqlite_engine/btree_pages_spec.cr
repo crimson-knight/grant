@@ -7,7 +7,7 @@ require "../../support/sqlite_engine/write_driver"
 # The b-tree page code ported from C's btree.c (balance, editPage,
 # defragmentPage, allocateBtreePage, freePage2, sqlite3PagerDontWrite),
 # method by method. The cases that run SQL run it on Grant's engine and on
-# C SQLite 3.51.0 against fresh 512-byte-page databases and compare every
+# C SQLite 3.55.0 against fresh 512-byte-page databases and compare every
 # page byte for byte, apart from the header's writer fields (bytes 92 to
 # 99). C runs with secure_delete off, its own build's default (the build
 # macOS ships turns it on, which zeroes freed bytes).

@@ -1,7 +1,7 @@
 module Grant::SQLiteEngine::Query
   # SQLite's aggregate functions (lang_aggfunc.html): count, sum, total,
   # avg, min, max, group_concat and string_agg, with the step and final
-  # rules of func.c in SQLite 3.51.0 (sum's integer overflow error and its
+  # rules of func.c in SQLite 3.55.0 (sum's integer overflow error and its
   # Kahan-Babuska-Neumaier compensated real sum included).
   module AggregateFunctions
     enum Kind

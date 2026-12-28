@@ -6,7 +6,7 @@ require "../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 
-# A database with no table yet, as C SQLite 3.51.0 treats it (#227):
+# A database with no table yet, as C SQLite 3.55.0 treats it (#227):
 # PRAGMA page_size sets the size of its first page (sqlite3BtreeSetPageSize
 # before BTS_PAGESIZE_FIXED), and its first CREATE TABLE or CREATE VIEW
 # writes schema format 4 and the text encoding into a header that has 0

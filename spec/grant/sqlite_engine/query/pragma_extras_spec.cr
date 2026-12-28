@@ -115,7 +115,7 @@ describe "Grant::SQLiteEngine PRAGMAs of milestone G6" do
 
   it "reads the single-value PRAGMAs as tables" do
     # secure_delete's default is a build option (SQLITE_SECURE_DELETE): the
-    # pinned 3.51.0 reference reads 0, Debian and Ubuntu builds read 1. The
+    # pinned 3.55.0 reference reads 0, Debian and Ubuntu builds read 1. The
     # engine takes cache_size's and checkpoint_fullfsync's defaults from the
     # library its platform ships (cache_spill_pragma_spec.cr and
     # durability_pragmas_spec.cr check them).

@@ -1,5 +1,5 @@
 module Grant::SQLiteEngine::Query
-  # The JSON functions of json.c (SQLite 3.51.0) that build or change JSON:
+  # The JSON functions of json.c (SQLite 3.55.0) that build or change JSON:
   # json_array, json_object and json_quote; json_set, json_insert,
   # json_replace, json_remove and json_patch; json_pretty; and the jsonb_
   # forms, which return the JSONB bytes C returns (jsonb, jsonb_array,
