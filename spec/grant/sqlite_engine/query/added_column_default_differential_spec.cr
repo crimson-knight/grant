@@ -2,8 +2,10 @@ require "../../../support/sqlite_engine/stated_answers"
 
 # What a row written before ALTER TABLE ... ADD COLUMN reads in the new column:
 # the DEFAULT, as the column's type stores it. A row written afterward reads
-# the same value. One literal differs between the two: an integer past 64 bits
-# in a TEXT column, whose digits the older row keeps as written.
+# the same value. An integer past 64 bits differs between the two, since the
+# older row takes it as text: a TEXT column keeps its digits as written, and a
+# NUMERIC or INTEGER column keeps -2^63 a REAL, which a newer row stores as an
+# INTEGER.
 #
 # C SQLite 3.51.0 kept every literal with a fraction or an exponent as written
 # in a TEXT column, so `DEFAULT 1.50` read '1.50' in older rows and '1.5' in
@@ -49,9 +51,12 @@ module AddedColumnDefault
     when "REAL"
       value = negated(literal.real, negative)
       {value, value}
-    else
-      value = negated(type.in?("", "BLOB") ? literal.any : literal.whole, negative)
+    when "", "BLOB"
+      value = negated(literal.any, negative)
       {value, value}
+    else
+      value = negated(literal.whole, negative)
+      {value, value == -(2.0 ** 63) ? Int64::MIN : value}
     end
   end
 

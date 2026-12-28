@@ -25,7 +25,8 @@ module Grant::SQLiteEngine
     property default_expression : String? = nil
     # The text of an integer literal DEFAULT past 64 bits, with its minus sign
     # (a plus sign is dropped). SQLite keeps such a default as text
-    # (valueFromExpr), so a TEXT column reads it back as written.
+    # (valueFromExpr): a TEXT column reads it back as written, and a NUMERIC
+    # or INTEGER column converts it as text, which leaves -2^63 a REAL.
     property default_long_integer : String? = nil
     # `DEFAULT -'text'`: the default is the negated text (parse.y keeps
     # TK_UMINUS over a string), so it reads as the text's numeric value
