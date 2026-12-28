@@ -117,6 +117,9 @@ module Grant::SQLiteEngine::Query
       if virtual_columns_in_progress.includes?(key)
         raise SQLError.new(%(generated column loop on "#{table.list_of_column_names[index]}"))
       end
+      if virtual_columns_in_progress.size + nested_queries >= SQL::Limits::MAX_EXPRESSION_DEPTH
+        raise SQLError.new("generated columns nested too deep")
+      end
       virtual_columns_in_progress << key
       outer_plain_json = plain_json?
       self.plain_json = true

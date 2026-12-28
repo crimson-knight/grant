@@ -142,9 +142,16 @@ module Grant::SQLiteEngine::Query
     # NC_InAggFunc: while an aggregate's arguments are resolved, another
     # aggregate of this query is misuse.
     property? inside_aggregate_call = false
-    # True while a term of ORDER BY, GROUP BY or LIMIT is resolved: such a
-    # term reads no enclosing query (resolveSelectStep clears pNext).
-    property? hides_outer_names = false
+    # Among the trailing clauses, ORDER BY and GROUP BY resolve in the
+    # scope that sees result aliases and the outer query. LIMIT and OFFSET
+    # have neither. Alias expansion itself restores the result scope.
+    setter hides_outer_names = false
+
+    # Reports whether resolution stops at this query.
+    def hides_outer_names? : Bool
+      @hides_outer_names && !@aliases_visible
+    end
+
     # The SELECT compiled in this context; nil for the row of a write.
     property select_clause : SQL::SelectClause? = nil
     # The ORDER BY of a SELECT that is a whole query.

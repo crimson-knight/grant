@@ -458,3 +458,74 @@ describe "Grant::SQLiteEngine::Query write statements" do
     end
   end
 end
+
+describe "SQLite 3.55 schema boundaries" do
+  if SQLiteEngineReferenceLibrary.linked?
+    {"", " WITHOUT ROWID"}.each do |suffix|
+      {"rowid", "OiD", "_ROWID_"}.each do |column|
+        it "checks ADD, DROP and both sides of RENAME for #{column}#{suffix}" do
+          WriteStatementsSpecFixture.run("aliases", [
+            "CREATE TABLE t(k INTEGER PRIMARY KEY, x)#{suffix}",
+            "INSERT INTO t VALUES(1, 2)",
+            "ALTER TABLE t DROP COLUMN #{column}",
+            "ALTER TABLE t RENAME COLUMN #{column} TO y",
+            "ALTER TABLE t RENAME COLUMN x TO #{column}",
+            "ALTER TABLE t ADD COLUMN #{column}",
+            "CREATE TABLE u(k INTEGER PRIMARY KEY, #{column}, x)#{suffix}",
+            "INSERT INTO u VALUES(1, 2, 3)",
+            "ALTER TABLE u RENAME COLUMN #{column} TO y",
+            "ALTER TABLE u DROP COLUMN #{column}",
+            "SELECT * FROM t", "SELECT * FROM u",
+          ]).should eq([] of String)
+        end
+      end
+    end
+
+    {"JOIN t b USING(x)", "JOIN u b USING(x)", "NATURAL JOIN u b", "JOIN u b USING(k)"}.each do |join|
+      it "checks a renamed column in #{join}" do
+        WriteStatementsSpecFixture.run("joins", [
+          "CREATE TABLE t(k, x)", "CREATE TABLE u(k, x)",
+          "CREATE VIEW v AS SELECT * FROM t a #{join}",
+          "ALTER TABLE t RENAME COLUMN x TO z",
+          "SELECT sql FROM sqlite_schema WHERE name = 'v'",
+          "SELECT * FROM v",
+        ]).should eq([] of String)
+      end
+    end
+
+    {"-- tail", "/* open", "/* closed */", "/* kept */ -- tail"}.each do |ending|
+      it "stores a complete column definition ending in #{ending}" do
+        WriteStatementsSpecFixture.run("fragment", [
+          "CREATE TABLE t(a)",
+          "ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'x--y' #{ending}",
+          "SELECT sql FROM sqlite_schema WHERE name='t'",
+        ]).should eq([] of String)
+      end
+    end
+
+    it "evaluates a parenthesized NULL before checking NOT NULL or REFERENCES" do
+      WriteStatementsSpecFixture.run("defaults", [
+        "PRAGMA foreign_keys=ON", "CREATE TABLE p(k PRIMARY KEY)", "CREATE TABLE t(a)", "INSERT INTO t VALUES(1)",
+        "ALTER TABLE t ADD COLUMN b REFERENCES p(k) DEFAULT (NULL)",
+        "ALTER TABLE t ADD COLUMN c NOT NULL DEFAULT (+NULL)",
+        "ALTER TABLE t ADD COLUMN d DEFAULT (7)", "SELECT * FROM t",
+      ]).should eq([] of String)
+    end
+
+    {65_000_u16, 65_001_u16}.each do |count|
+      it "limits a trigger to 65000 steps at #{count}" do
+        sql = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN " + "SELECT 1;" * count + "END"
+        WriteStatementsSpecFixture.run("steps", ["CREATE TABLE t(a)", sql, "SELECT name FROM sqlite_schema WHERE type = 'trigger'"]).should eq([] of String)
+      end
+    end
+
+    it "refuses to rename a USING key read within a trigger" do
+      WriteStatementsSpecFixture.run("trigger_join", [
+        "CREATE TABLE t(x)", "CREATE TABLE u(x)",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT * FROM t JOIN u USING(x); END",
+        "ALTER TABLE t RENAME COLUMN x TO z",
+        "SELECT sql FROM sqlite_schema WHERE name = 'tr'",
+      ]).should eq([] of String)
+    end
+  end
+end
