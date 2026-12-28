@@ -147,6 +147,13 @@ An explicit URL parameter wins (`sqlite3:./app.db?foreign_keys=0`), and
 overrides the defaults for one connection. The driver also accepts
 `cache_size` and `wal_autocheckpoint`.
 
+With `journal_mode=delete`, leave a `-journal` file in place after a crash.
+One connection restores the committed pages before reading them. If several
+programs open the database together, a statement can return
+`database is locked` (code 5) when its `busy_timeout` expires. Retry the
+statement on the same connection. Readers can still read committed rows
+while a live writer holds a RESERVED lock.
+
 WAL needs a local filesystem with shared memory, so not a network mount, and it
 creates `-wal` and `-shm` files next to the database that backups must
 include. With `synchronous=normal` a power loss can roll back the last

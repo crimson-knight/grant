@@ -63,6 +63,13 @@ module Grant::SQLiteEngine::Query
       @pragma_values["writable_schema"]? == 1_i64
     end
 
+    # PRAGMA legacy_alter_table is on: RENAME TO then checks no view and
+    # leaves the bodies of triggers and views as they are.
+    # collar: none, it is on or off; pragma_extras_spec.cr covers both
+    def legacy_alter_table? : Bool
+      @pragma_values["legacy_alter_table"]? == 1_i64
+    end
+
     # True between BEGIN (or a SAVEPOINT outside a transaction) and the
     # COMMIT or ROLLBACK that ends it.
     getter? in_transaction = false

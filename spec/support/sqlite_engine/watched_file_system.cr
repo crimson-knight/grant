@@ -26,6 +26,10 @@ class WatchedFileSystem < Grant::SQLiteEngine::FileSystem
     WatchedFile.new(@native.open(path), path, self)
   end
 
+  def open_write_ahead_log(path : String) : Grant::SQLiteEngine::DatabaseFile
+    WatchedFile.new(@native.open_write_ahead_log(path), path, self)
+  end
+
   def create_journal(path : String) : Grant::SQLiteEngine::DatabaseFile
     @watcher.call(Call::CreateJournal, path)
     WatchedFile.new(@native.create_journal(path), path, self)
