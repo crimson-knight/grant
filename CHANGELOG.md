@@ -11,6 +11,15 @@
     on the same connection, then makes at its own end.
   - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
     raised there, as after a block that reaches its end.
+- #583: **Grant's SQLite engine no longer removes the log of a database that took the place of its own**, on macOS and
+  Linux. When another file stood at the database's path, `close` deleted the `-wal` and `-shm` files by that path, and
+  rows another program had saved to the new file were lost. It now asks first, as C SQLite does, and leaves both files.
+  - **What can change for your app:** a moved connection refuses to leave WAL mode or start a rollback journal,
+    including for a backup or restore. It reports "attempt to write a readonly database" (extended code 1032,
+    `SQLiteEngine::DatabaseMoved` in the engine). An empty database can still write its first table if a file
+    stands at the original path, even a zero-byte file. Reads, WAL writes and checkpoints continue as before.
+    Close the connection and reopen the path to use the replacement.
+  - Windows is as before.
 - A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
   switched on again. Before, the error of the switch took its place.
 - #423: **`IN` with one value could match other rows than C SQLite, in an `UPDATE` or `DELETE` too.** On Grant's
