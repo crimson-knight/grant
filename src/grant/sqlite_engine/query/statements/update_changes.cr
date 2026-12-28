@@ -59,8 +59,8 @@ module Grant::SQLiteEngine::Query
     # itself; an assigned parent key gives DeleteFirst when its ON UPDATE
     # is anything but NO ACTION (RESTRICT too, whatever
     # defer_foreign_keys) or when the key names its own table, otherwise
-    # Check. Only keys of tables in the
-    # table's own schema name it (sqlite3FkReferences).
+    # Check. Only keys of tables in the table's own schema name it
+    # (sqlite3FkReferences).
     def foreign_key_requirement(session : Session) : ForeignKeyRequirement
       return ForeignKeyRequirement::None unless session.foreign_keys?
       requirement = ForeignKeyRequirement::None

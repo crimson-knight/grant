@@ -208,11 +208,13 @@ describe Grant::SQLiteEngine::Query::UpdateChanges do
       end
     end
 
-    context "just past the boundary: the same, and another table refers to it" do
+    context "just past the boundary: the same, in a table that only another table refers to" do
       it "is Check" do
         session = UpdateForeignKeyChangesFixture.session
         n = UpdateForeignKeyChangesFixture.table(session, "n")
-        Grant::SQLiteEngine::Query::UpdateChanges.new(session, n, [0]).foreign_key_requirement(session).should eq(Grant::SQLiteEngine::Query::ForeignKeyRequirement::Check)
+        requirement = Grant::SQLiteEngine::Query::UpdateChanges.new(session, n, [0]).foreign_key_requirement(session)
+        requirement.should_not eq(Grant::SQLiteEngine::Query::ForeignKeyRequirement::DeleteFirst)
+        requirement.should eq(Grant::SQLiteEngine::Query::ForeignKeyRequirement::Check)
       end
     end
 

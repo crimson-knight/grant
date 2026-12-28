@@ -18,15 +18,23 @@ private alias Fixture = JournalWalkFixture
 describe Grant::SQLiteEngine::Query::JournalCoding do
   describe "#journal?" do
     it "follows the rules in every combination" do
-      Fixture.engine.size.should eq(Fixture::CASES)
       JournalWalk.list_of_faults(Fixture.engine).first(5).should eq([] of String)
     end
 
+    context "at the boundary: every declared fact is walked" do
+      it "answers for all of the combinations" do
+        Fixture.engine.size.should eq(Fixture::CASES)
+      end
+    end
+
     # A rule that is left out has to change an answer, or it proves nothing.
-    JournalWalk::RULES.each do |rule|
-      it "needs the rule: #{rule.sentence}" do
-        first_fault = JournalWalk.list_of_faults(Fixture.engine, broken: rule).first? || "no fault"
-        first_fault.should start_with("Without \"#{rule.sentence}\" no journal is expected, but there is one: ")
+    context "just past the boundary: one rule is left out" do
+      JournalWalk::RULES.each do |rule|
+        it "misses the rule: #{rule.sentence}" do
+          list_of_faults = JournalWalk.list_of_faults(Fixture.engine, broken: rule)
+          list_of_faults.should_not be_empty
+          list_of_faults.first.should start_with("Without \"#{rule.sentence}\" no journal is expected, but there is one: ")
+        end
       end
     end
   end
