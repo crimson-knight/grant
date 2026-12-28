@@ -22,22 +22,25 @@
   - Windows is as before.
 - A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
   switched on again. Before, the error of the switch took its place.
-- #423: **`IN` with one value could match other rows than C SQLite, in an `UPDATE` or `DELETE` too.** On Grant's
-  own SQLite engine, `name IN ('a' COLLATE NOCASE)` compared with the collation of `name`, so it missed `'A'`, and
-  `NOT IN` matched it. One constant or bound parameter now compares as `name = 'a' COLLATE NOCASE` does, as in C.
-  `name IN (SELECT 'a' COLLATE NOCASE)` now finds the rows C finds when `name` has an index and no other index
-  serves the condition: those equal to the subquery's values under the index's collation.
-  This includes `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` and `VALUES`. The final SELECT sets the
-  membership comparison after duplicate handling. Constant rows read through a VALUES coroutine
-  use the left operand's collation. Setting `case_sensitive_like` to either value makes
-  `LIKE` use the list comparison on the next run of a prepared statement.
-  - **What can change for your app:** `IN (true)` and `IN (false)` use numbers even beside columns of those names.
-    A misplaced row or an unknown collation used by the comparison fails at prepare. Unary plus and casts
-    preserve collation names, and `CASE` checks them in written order. A missing collation reports extended
-    code 257. Repeated unary plus signs count as one, and the implicit plus counts toward the depth limit.
-  - **What to check in your app:** run `REINDEX` once if a partial index, or an index on an expression, has such a
-    condition, and write the rows again if a `STORED` generated column has one: both hold results of the old
-    comparison.
+
+- #423: **Grant's SQLite engine could select, update or delete the wrong rows when an `IN` value
+  specified `COLLATE`.** Both forms below were reproduced in v0.27.0 and v0.32.5. Intermediate
+  releases were not tested.
+  - With one value, `x IN ('a' COLLATE NOCASE)` could miss `'A'` and `x NOT IN ('a' COLLATE NOCASE)`
+    could include it. An indexed `x IN (SELECT 'a' COLLATE NOCASE)` could also include an extra row.
+  - With `x IN (...)` over SELECTs joined by `UNION`, `UNION ALL`, `INTERSECT` or `EXCEPT`, or over
+    several rows of `VALUES`, a row's own `COLLATE` could cause extra or missed matches. For example,
+    on a BINARY text column, `x IN (VALUES ('a' COLLATE NOCASE), ('b'))` also matched `'A'`.
+    SQLite matches only `'a'` and `'b'`. Grant's generated composite-key conditions supply bound
+    values without their own `COLLATE`.
+  - **What to check in your app:** Review past `UPDATE` and `DELETE` statements with these predicates.
+    Upgrading changes future matches. It cannot undo earlier writes. Run `REINDEX` for affected
+    partial or expression indexes and rewrite affected rows with `STORED` generated columns.
+  - `IN (true)` and `IN (false)` use numbers even beside columns of those names. Setting
+    `case_sensitive_like` to either value changes how a prepared statement treats `LIKE` on its next run.
+    Misplaced rows and unknown collations used for comparison fail at prepare. A missing collation
+    reports extended code 257. Unary plus and casts preserve collation names, and `CASE` checks them
+    in written order. Repeated unary plus signs count as one, and the implicit plus counts toward the depth limit.
 
 ## 0.32.6
 
