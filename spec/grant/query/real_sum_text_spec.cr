@@ -42,16 +42,32 @@ module RealSumTextWalk
 end
 
 describe Grant::Query::RealSumText do
-  it "takes the sum of every column that is not a float, as text, on SQLite only" do
-    list_of_taken = [] of {Symbol, Symbol, Bool}
-    {:text, :none}.each do |cast|
-      {:integer, :float, :unknown}.each do |kind|
-        {true, false}.each do |on_sqlite|
-          list_of_taken << {cast, kind, on_sqlite} if Grant::Query::RealSumText.sum_of_decimals?(cast, kind, on_sqlite)
+  describe ".sum_of_decimals?" do
+    it "is true for two of the twelve combinations of cast, column kind and database" do
+      list_of_taken = [] of {Symbol, Symbol, Bool}
+      {:text, :none}.each do |cast|
+        {:integer, :float, :unknown}.each do |kind|
+          {true, false}.each do |on_sqlite|
+            list_of_taken << {cast, kind, on_sqlite} if Grant::Query::RealSumText.sum_of_decimals?(cast, kind, on_sqlite)
+          end
         end
       end
+      list_of_taken.should eq([{:text, :integer, true}, {:text, :unknown, true}])
     end
-    list_of_taken.should eq([{:text, :integer, true}, {:text, :unknown, true}])
+
+    context "at the boundary: a sum read as text, of no float column, on SQLite" do
+      it "is true" do
+        Grant::Query::RealSumText.sum_of_decimals?(:text, :unknown, true).should be_true
+      end
+    end
+
+    context "just past the boundary: one of the three missing" do
+      it "is false" do
+        Grant::Query::RealSumText.sum_of_decimals?(:none, :unknown, true).should be_false
+        Grant::Query::RealSumText.sum_of_decimals?(:text, :float, true).should be_false
+        Grant::Query::RealSumText.sum_of_decimals?(:text, :unknown, false).should be_false
+      end
+    end
   end
 
   describe ".at_fifteen_digits" do
@@ -86,7 +102,14 @@ describe Grant::Query::RealSumText do
          "1.0000000000000002e+20" => "1.0e+20",
          "1.0000000000000002e-07" => "1.0e-07"}.each do |text, expected|
           Grant::Query::RealSumText.at_fifteen_digits(text).should eq(expected)
+          (Grant::Query::RealSumText.at_fifteen_digits(text) == text).should be_false
         end
+      end
+    end
+
+    it "keeps a value that is no text" do
+      {nil, 9_223_372_036_854_775_807_i64, 60.089999999999996}.each do |value|
+        Grant::Query::RealSumText.at_fifteen_digits(value).should eq(value)
       end
     end
 

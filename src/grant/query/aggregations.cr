@@ -233,6 +233,7 @@ class Grant::Query::Builder(Model)
   # `{group key, value}` rows. The sum of a decimal column that SQLite returns as
   # text is read at the digits its decimals have (see `RealSumText`); the sum of
   # a float column keeps every digit.
+  # collar: none, #sum calls it on the relation of a block; w6b_bigdecimal_column_spec.cr and real_sum_text_spec.cr cover it
   @[TypeOnce]
   protected def aggregate_rows(function : String, column : String, cast : Symbol, distinct : Bool) : AggregateRows
     aggregate_assembler = assembler
@@ -240,9 +241,7 @@ class Grant::Query::Builder(Model)
     rows = Grant::Query::Executor::Aggregate(Model).new(sql, aggregate_assembler.numbered_parameters, group_fields.size).run
     return rows unless Grant::Query::RealSumText.sum_of_decimals?(cast, numeric_kind(column), Model.adapter.sqlite?)
 
-    rows.map do |key, value|
-      {key, value.is_a?(String) ? Grant::Query::RealSumText.at_fifteen_digits(value).as(Grant::Columns::Type) : value}
-    end
+    rows.map { |key, value| {key, Grant::Query::RealSumText.at_fifteen_digits(value)} }
   end
 
   @[TypeOnce]
