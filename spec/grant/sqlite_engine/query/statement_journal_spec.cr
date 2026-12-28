@@ -195,6 +195,25 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
       Fixture.flags("INSERT INTO parent VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = 2").should eq({false, false})
     end
 
+    # OP_MustBeInt tests a rowid the statement gives. RETURNING makes one row
+    # a multi-write and OR IGNORE leaves no check ABORT, so the journal
+    # follows from that test alone.
+    it "gives one row a journal when it gives the rowid a value" do
+      Fixture.flags("INSERT OR IGNORE INTO plain VALUES (1, 2, 3) RETURNING a").should eq({true, true})
+      Fixture.flags("INSERT OR IGNORE INTO plain (a) VALUES (1) RETURNING a").should eq({true, false})
+      Fixture.flags("INSERT OR IGNORE INTO pair VALUES (1, 2, 3, 4) RETURNING c").should eq({true, false})
+    end
+
+    {"AFTER" => false, "BEFORE" => true}.each do |time, journal|
+      it "gives a NULL rowid #{journal ? "a" : "no"} journal when an #{time} INSERT trigger fires" do
+        Fixture.with_session do |session|
+          Fixture.run(session, "CREATE TRIGGER t #{time} INSERT ON plain BEGIN DELETE FROM plain WHERE a = 99; END")
+          Fixture.flags_in(session, "INSERT OR IGNORE INTO plain VALUES (NULL, 2, 3)").should eq({true, journal})
+          Fixture.flags_in(session, "INSERT OR IGNORE INTO plain (a, b) VALUES (2, 3)").should eq({true, false})
+        end
+      end
+    end
+
     context "at the boundary: two rows" do
       it "gives a journal with ABORT and none without" do
         Fixture.flags("INSERT INTO plain (a, b) VALUES (1, 2), (3, 4)").should eq({true, false})
@@ -481,7 +500,7 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
       Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER w FROM plain WINDOW w AS (ORDER BY abs(a)))").should be_true
       Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER (PARTITION BY abs(a)) FROM plain)").should be_true
       Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER (ROWS abs(1) PRECEDING) FROM plain)").should be_true
-      # C sets mayAbort for every window function, whatever its terms are.
+      # A window function counts, whatever its terms are.
       Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER w FROM plain WINDOW w AS (ORDER BY a))").should be_true
     end
 

@@ -113,7 +113,7 @@ module Grant::SQLiteEngine::Query
       # rowid without it, unless a BEFORE trigger reads the row first.
       @may_abort = true if table.definition.strict? ||
                            (gives_rowid && (several_rows || !null_rowid?(table, statement, list_of_positions) ||
-                           fires?(table, SQL::TriggerEvent::Insert, nil)))
+                           fires_before_insert?(table)))
       with_readable(table, statement.with_clause) do
         statement.source.try { |source| query(source) }
         result_columns(statement.returning)
@@ -452,6 +452,11 @@ module Grant::SQLiteEngine::Query
       table.list_of_triggers(@session).any? { |trigger| trigger.event == event && trigger.fires_for?(list_of_names) }
     end
 
+    # Whether a BEFORE INSERT trigger of *table* fires.
+    private def fires_before_insert?(table : WriteTable) : Bool
+      table.list_of_triggers(@session).any? { |trigger| trigger.event.insert? && trigger.before? }
+    end
+
     # COLUMN_MASK: the bit of the column at *position*. A mask has 32 bits,
     # so a column past them stands for every column.
     private def column_mask(position : Int32) : UInt32
@@ -694,8 +699,9 @@ module Grant::SQLiteEngine::Query
     # by name that is no inline function, LIKE, GLOB,
     # REGEXP, MATCH, -> and ->>, and CURRENT_TIME and its kin. So does
     # RAISE(ABORT). An aggregate (resetAccumulator) and a window function
-    # (windowAggStep, windowAggFinal, windowCheckValue) set it too, apart
-    # from the few window functions C computes without a call.
+    # (windowAggStep, windowAggFinal, windowCheckValue) set it too. C leaves
+    # out first_value, and min and max in some frames; they count here all
+    # the same, for a journal too many loses no row.
     private def expression(value : SQL::Expression) : Nil
       return if @may_abort
       case value

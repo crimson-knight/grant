@@ -4,7 +4,7 @@ require "../../../../src/grant/sqlite_engine"
 # A key that refuses or skips the row is checked before the rowid's REPLACE
 # deletes the old one, so the old row and its child stay (#352, #382).
 # replace_skipped_insert_differential_spec.cr compares whole statements with C.
-private module UndoPointFixture
+private module CheckConstraintsFixture
   alias Query = Grant::SQLiteEngine::Query
 
   # A session inside a transaction that has written row 1 of t.
@@ -53,20 +53,20 @@ end
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#check_constraints" do
     it "stores the new row in place of the one it REPLACEs, and counts it" do
-      UndoPointFixture.with_parent_and_child("IGNORE") do |session|
+      CheckConstraintsFixture.with_parent_and_child("IGNORE") do |session|
         total = session.total_changes
-        UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 9) ON CONFLICT(a) DO NOTHING")
-        UndoPointFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 5, 9, 2, 2, 2])
+        CheckConstraintsFixture.run(session, "INSERT INTO p VALUES (1, 5, 9) ON CONFLICT(a) DO NOTHING")
+        CheckConstraintsFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 5, 9, 2, 2, 2])
         (session.total_changes - total).should eq(1)
       end
     end
 
     context "at the boundary: the last key skips the row before the REPLACE deletes one" do
       it "keeps the row, the deferred violations and total_changes()" do
-        UndoPointFixture.with_parent_and_child("IGNORE") do |session|
+        CheckConstraintsFixture.with_parent_and_child("IGNORE") do |session|
           total = session.total_changes
-          UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
-          UndoPointFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 1, 1, 2, 2, 2])
+          CheckConstraintsFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
+          CheckConstraintsFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 1, 1, 2, 2, 2])
           session.total_changes.should eq(total)
         end
       end
@@ -74,11 +74,11 @@ describe Grant::SQLiteEngine::Query::WriteRun do
 
     context "just past the boundary: the last key fails the statement" do
       it "keeps the same, and raises" do
-        UndoPointFixture.with_parent_and_child("FAIL") do |session|
+        CheckConstraintsFixture.with_parent_and_child("FAIL") do |session|
           expect_raises(Exception, "UNIQUE constraint failed: p.b") do
-            UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
+            CheckConstraintsFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
           end
-          UndoPointFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 1, 1, 2, 2, 2])
+          CheckConstraintsFixture.rows(session, "SELECT * FROM p ORDER BY id").should eq([1, 1, 1, 2, 2, 2])
         end
       end
     end
