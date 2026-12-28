@@ -220,8 +220,9 @@ describe Grant::SQLiteEngine::SuperJournal do
         end
       end
 
+      # Apple builds its library with a limit of 1,024 bytes.
       context "just past the boundary, at 513 bytes" do
-        it "returns nil" do
+        it_with_the_reference_library "returns nil" do
           name = "a/" * 250 + "b-mj0000009AB"
           SuperJournalFiles.name_in(SuperJournalFiles.named(name.to_slice)).should be_nil
           SuperJournalFiles.expect_saved(false, SuperJournalFiles.named(name.to_slice))
