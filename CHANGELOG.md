@@ -35,6 +35,8 @@ Minimum Crystal: 1.19.0
     or newer, and call `sum` on a decimal column. The stored amounts are right; only the computed total is off.
     PostgreSQL, MySQL, older SQLite versions and Grant's own SQLite engine are not affected.
   - **What to do:** a total that your app saved from such a `sum` keeps its extra digits; compute it again.
+  - **Still open, on PostgreSQL (#681):** `min`, `max`, `pluck`, `pick` and `group` by a decimal column raise
+    `DB::ColumnTypeMismatchError`, as in 0.32.5. Reading the records, `sum`, `avg` and `order` work there.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**
   `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
   database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
