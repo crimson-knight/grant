@@ -188,16 +188,26 @@ module Grant::SQLiteEngine::Query
     # Coding goes on after the error, and the last message is the one kept.
     def loop_error : String?
       @loop_message = nil
-      in_progress = Set(Int32).new
+      return if @list_of_expressions.none?
+      # Resolve each dependency once per check. Looking up a name in all
+      # columns at every step of every chain makes a long chain cubic.
+      dependencies = @list_of_expressions.map do |expression|
+        list = [] of UInt16
+        collect_dependencies(expression, list) if expression
+        list
+      end
+      in_progress = Set(UInt16).new
       @list_of_expressions.each_with_index do |expression, position|
-        read_virtual_column(position, in_progress) if expression && @table.virtual_column?(position)
+        if expression && @table.virtual_column?(position)
+          read_virtual_column(position.to_u16, dependencies, in_progress)
+        end
       end
       @loop_message
     end
 
     @loop_message : String? = nil
 
-    private def read_virtual_column(position : Int32, in_progress : Set(Int32)) : Nil
+    private def read_virtual_column(position : UInt16, dependencies : Array(Array(UInt16)), in_progress : Set(UInt16)) : Nil
       if in_progress.includes?(position)
         @loop_message = %(generated column loop on "#{@table.list_of_column_names[position]}")
         return
@@ -206,24 +216,28 @@ module Grant::SQLiteEngine::Query
         @loop_message = "generated columns nested too deep"
         return
       end
-      expression = @list_of_expressions[position] || return
       in_progress << position
-      read_columns_of(expression, in_progress)
+      dependencies[position].each { |child| read_virtual_column(child, dependencies, in_progress) }
       in_progress.delete(position)
     end
 
-    private def read_columns_of(expression : SQL::Expression, in_progress : Set(Int32)) : Nil
+    private def collect_dependencies(expression : SQL::Expression, list : Array(UInt16)) : Nil
       if expression.is_a?(SQL::ColumnReference)
         position = @table.column_index(expression.column.value)
-        read_virtual_column(position, in_progress) if position && @table.virtual_column?(position)
+        list << position.to_u16 if position && @table.virtual_column?(position)
       end
-      compiler.children_of(expression).each { |child| read_columns_of(child, in_progress) }
+      compiler.children_of(expression).each { |child| collect_dependencies(child, list) }
     end
 
     private getter compiler : Compiler { Compiler.new(@session) }
 
     private def expression_error(expression : SQL::Expression) : String?
       refuse_prohibited(expression)
+      # A bare reference to a declared column needs no code generation.
+      # Its own expression is validated in this same pass.
+      if expression.is_a?(SQL::ColumnReference) && expression.table.nil? && @table.column_index(expression.column.value)
+        return
+      end
       Compiler.new(@session).columns_read_by(@table, expression)
       nil
     rescue error : SQLError

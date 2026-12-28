@@ -484,6 +484,7 @@ describe Grant::SQLiteEngine::Query::IntegrityCheck do
         pending!(SQLiteEngineReferenceLibrary.pending_reason("partial index entry count")) unless SQLiteEngineReferenceLibrary.linked?
         grant, c = LikeReindex.outcomes(["DROP INDEX h1"])
         grant.should eq(c)
+        LikeReindex.integrity(grant).should_not end_with(%(["ok"]))
         LikeReindex.integrity(grant).should end_with(%(["wrong # of entries in index h2"]))
       end
     end

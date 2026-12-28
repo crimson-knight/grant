@@ -74,8 +74,8 @@ module Grant::SQLiteEngine::Query
       entry
     end
 
-    private def check_alias(info : TableInfo, column : String, operation : String) : Nil
-      return if info.without_rowid?
+    private def check_alias(altered_table : TableInfo, column : String, operation : String) : Nil
+      return if altered_table.without_rowid?
       if ExpressionCompiler::ROWID_NAMES.includes?(column.downcase)
         raise SQLError.new("cannot #{operation} rowid alias: #{column}")
       end
@@ -310,50 +310,50 @@ module Grant::SQLiteEngine::Query
 
     # A USING key names the first matching source on the left and the
     # source on the right. NATURAL synthesizes those keys from common names.
-    private def check_join_keys(info : TableInfo, column : String) : Nil
+    private def check_join_keys(altered_table : TableInfo, column : String) : Nil
       database.schema.list_of_entries.each do |entry|
         next unless entry.object_type.in?("view", "trigger")
         sql = entry.sql || next
         case statement = SQL::Parser.parse_schema(sql)
         when SQL::CreateView
-          check_select_joins(statement.query, info, column, entry)
+          check_select_joins(statement.query, altered_table, column, entry)
         when SQL::CreateTrigger
           statement.body.each do |step|
-            check_select_joins(step, info, column, entry) if step.is_a?(SQL::SelectStatement)
+            check_select_joins(step, altered_table, column, entry) if step.is_a?(SQL::SelectStatement)
           end
         end
       end
     end
 
-    private def check_select_joins(query : SQL::SelectStatement, info : TableInfo, column : String, entry : SchemaEntry) : Nil
-      query.with_clause.try &.tables.each { |cte| check_select_joins(cte.query, info, column, entry) }
+    private def check_select_joins(query : SQL::SelectStatement, altered_table : TableInfo, column : String, entry : SchemaEntry) : Nil
+      query.with_clause.try &.tables.each { |cte| check_select_joins(cte.query, altered_table, column, entry) }
       query.cores.each do |core|
         next unless core.is_a?(SQL::SelectClause)
         from = core.from || next
-        check_sources(from, info, column, entry)
+        check_sources(from, altered_table, column, entry)
       end
     end
 
-    private def check_sources(from : SQL::From, info : TableInfo, column : String, entry : SchemaEntry) : Nil
+    private def check_sources(from : SQL::From, altered_table : TableInfo, column : String, entry : SchemaEntry) : Nil
       left = nil
-      from.items.each do |item|
-        source = item.source
+      from.items.each do |join_source|
+        source = join_source.source
         if source.is_a?(SQL::SubquerySource)
-          check_select_joins(source.query, info, column, entry)
+          check_select_joins(source.query, altered_table, column, entry)
         end
         next unless source.is_a?(SQL::TableReference)
         right = @session.table(source.name.value, @schema_name) || next
         next unless right.column_index(column)
-        if left && (left.entry.root_page == info.entry.root_page || right.entry.root_page == info.entry.root_page)
-          refuse_join_key(item, column, entry)
+        if left && (left.entry.root_page == altered_table.entry.root_page || right.entry.root_page == altered_table.entry.root_page)
+          refuse_join_key(join_source, column, entry)
         end
         left ||= right
       end
     end
 
-    private def refuse_join_key(item : SQL::FromItem, column : String, entry : SchemaEntry) : Nil
-      natural = item.join.try &.keywords.any? { |word| word.upcase == "NATURAL" }
-      return unless natural || item.using.try(&.any?(&.same?(column)))
+    private def refuse_join_key(join_source : SQL::FromItem, column : String, entry : SchemaEntry) : Nil
+      natural = join_source.join.try &.keywords.any? { |word| word.upcase == "NATURAL" }
+      return unless natural || join_source.using.try(&.any?(&.same?(column)))
       reason = natural ? "participates in a NATURAL JOIN" : "appears in a USING clause"
       location = entry.object_type == "trigger" ? "within TRIGGER" : (natural ? "in VIEW" : "of VIEW")
       raise SQLError.new("cannot rename #{column} because it #{reason} #{location} #{entry.object_name}")
