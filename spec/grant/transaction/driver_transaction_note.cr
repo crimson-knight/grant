@@ -71,9 +71,15 @@ module DriverTransactionDatabase
       if directory
         FileUtils.rm_rf(directory)
       elsif !in_memory
-        with_second_connection(&.exec("DROP TABLE driver_transaction_notes"))
+        with_second_connection(&.exec("DROP TABLE IF EXISTS driver_transaction_notes"))
       end
     end
+  end
+
+  # The connections of the pool that someone holds.
+  def self.number_of_held_connections : Int32
+    stats = adapter.database.pool.stats
+    stats.open_connections - stats.idle_connections
   end
 
   def self.with_second_connection(& : DB::Database -> T) : T forall T
@@ -92,6 +98,26 @@ module DriverTransactionDatabase
 
   def self.write_raw(connection : DB::Connection, body : String) : Nil
     connection.exec("INSERT INTO driver_transaction_notes (body) VALUES ('#{body}')")
+  end
+
+  # A table whose foreign key the database checks at COMMIT. MySQL has no such key.
+  def self.with_deferred_key(& : ->) : Nil
+    database = adapter.database
+    database.exec("CREATE TABLE driver_transaction_owners (id INTEGER PRIMARY KEY)")
+    database.exec("CREATE TABLE driver_transaction_owned (owner_id INTEGER REFERENCES driver_transaction_owners(id) DEFERRABLE INITIALLY DEFERRED)")
+    begin
+      yield
+    ensure
+      with_second_connection do |second|
+        second.exec("DROP TABLE driver_transaction_owned")
+        second.exec("DROP TABLE driver_transaction_owners")
+      end
+    end
+  end
+
+  # A row that `with_deferred_key` lets in and COMMIT refuses.
+  def self.write_row_without_owner(connection : DB::Connection) : Nil
+    connection.exec("INSERT INTO driver_transaction_owned (owner_id) VALUES (42)")
   end
 
   # Nothing is left open: *connection* takes a new crystal-db transaction and a

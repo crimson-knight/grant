@@ -98,6 +98,7 @@ module Grant::Transaction
   # its own hides the one that `with_connection` pinned before it.
   #
   # :nodoc:
+  # collar: none, DB::Connection#begin_transaction alone asks it; "#begin_transaction" in driver_connection_spec.cr covers its boundary.
   def self.lender_of?(connection : DB::Connection) : Grant::Adapter::Base?
     if state = open_state_on?(connection)
       return state.adapter
@@ -114,6 +115,7 @@ module Grant::Transaction
   # fiber, or a savepoint when one is open on it.
   #
   # :nodoc:
+  # collar: none, DB::Connection#begin_transaction alone calls it; see .lender_of?.
   def self.begin_manual_on(connection : DB::Connection, adapter : Grant::Adapter::Base) : Handle
     state = open_state_on?(connection)
     return begin_manual_real(connection, adapter, Options.new, DRIVER_BEGIN) unless state
@@ -130,6 +132,7 @@ module Grant::Transaction
   # Makes *state* the innermost transaction, also when one on another connection
   # was opened inside it, and lets plain blocks and saves join it. Returns what
   # undoes this.
+  # collar: none, .begin_manual_on alone calls it; "blocks inside each other" in driver_transaction_spec.cr covers it.
   private def self.enter_level(state : TransactionState) : Proc(Nil)
     was_joinable = state.joinable?
     state.joinable = true
@@ -137,11 +140,10 @@ module Grant::Transaction
     moved = !stack.last?.same?(state)
     stack.push(state) if moved
 
-    -> do
+    Proc(Nil).new do
       state.joinable = was_joinable
       position = stack.rindex(&.same?(state)) if moved
       stack.delete_at(position) if position
-      nil
     end
   end
 end

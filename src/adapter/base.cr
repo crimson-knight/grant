@@ -436,19 +436,23 @@ abstract class Grant::Adapter::Base
   #
   # The connection is held for the whole block, so keep slow non-database work
   # out of it: a fiber that idles while holding a connection starves the pool.
+  #
+  # Written without `return`, for the reason that `Grant::Transaction.run` gives.
   def with_connection(& : DB::Connection -> T) : T forall T
     owned = Grant::SchemaTenant.current_connection?(self) ||
             Grant::Transaction.current_connection?(self) ||
             pinned_connection?
-    return yield owned if owned
-
-    open_pool_connection do |conn|
-      pins = (Fiber.current.grant_pinned_connections ||= {} of Grant::Adapter::Base => DB::Connection)
-      pins[self] = conn
-      begin
-        yield conn
-      ensure
-        pins.delete(self)
+    if owned
+      yield owned
+    else
+      open_transaction_connection do |conn|
+        pins = (Fiber.current.grant_pinned_connections ||= {} of Grant::Adapter::Base => DB::Connection)
+        pins[self] = conn
+        begin
+          yield conn
+        ensure
+          pins.delete(self)
+        end
       end
     end
   end
@@ -483,9 +487,9 @@ abstract class Grant::Adapter::Base
     end
   end
 
-  # Checks out a connection of its own for a transaction. Nothing is retried once
-  # the block has started, and there is no `return` around the block (see
-  # `Grant::Transaction.run`).
+  # Checks out a connection for a whole transaction or `#with_connection` block.
+  # Nothing is retried once the block has started, and there is no `return`
+  # around the block (see `Grant::Transaction.run`).
   #
   # :nodoc:
   def open_transaction_connection(& : DB::Connection -> T) : T forall T
