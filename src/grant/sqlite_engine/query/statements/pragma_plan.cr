@@ -123,8 +123,9 @@ module Grant::SQLiteEngine::Query
     private def pager_rows(name : String, value : String?, list_of_parameters : Array(Value)) : Array(Array(Value))
       case name
       when "busy_timeout"
-        if value
-          @session.busy_timeout = Math.max(value.to_i? || 0, 0)
+        # An unrecognized timeout leaves the active busy handler alone.
+        if value && (timeout = PragmaValue.int32(value))
+          @session.busy_timeout = Math.max(timeout, 0)
           @session.database.pager.busy_timeout = @session.busy_timeout.milliseconds
         end
         [[@session.busy_timeout.to_i64] of Value]
@@ -190,17 +191,7 @@ module Grant::SQLiteEngine::Query
       return PragmaExtras.rows(@session, name, value, @statement.schema.try(&.value)) if PragmaExtras.columns(name, value)
       if remembered = REMEMBERED[name]?
         if value
-          number = if name == "query_only"
-                     # A flag (PragTyp_FLAG): sqlite3GetBoolean, and only
-                     # whether it is on is kept, as C's db->flags bit.
-                     PragmaValue.boolean(value, false) ? 1_i64 : 0_i64
-                   elsif name == "cache_size"
-                     # PragTyp_CACHE_SIZE: sqlite3Atoi, so a value past
-                     # the 32-bit range, or no number, is 0.
-                     PragmaValue.atoi(value).to_i64
-                   else
-                     PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
-                   end
+          number = setting_value(name, value)
           @session.pragma_values[name] = number
           apply_to_pager(name, number)
           return SETTING_RETURNS_ROW.includes?(name) ? [[number] of Value] : [] of Array(Value)
@@ -208,6 +199,22 @@ module Grant::SQLiteEngine::Query
         return [[@session.pragma_values[name]? || remembered[0]] of Value]
       end
       [] of Array(Value)
+    end
+
+    # A connection flag stores one bit. Only synchronous interprets its
+    # digit prefix as a level before applying PAGER_SYNCHRONOUS_MASK.
+    private def setting_value(name : String, value : String) : Int64
+      case name
+      when "cache_size"
+        PragmaValue.atoi(value).to_i64
+      when "synchronous"
+        level = PragmaValue.safety_level(value, false, 1_u8)
+        Math.max(((level.to_i64 + 1) & 7_i64) - 1, 0_i64)
+      when "wal_autocheckpoint", "mmap_size", "threads", "temp_store"
+        PragmaPlan.integer(value) || PragmaPlan.named_level(name, value)
+      else
+        PragmaPlan.boolean(value) ? 1_i64 : 0_i64
+      end
     end
 
     # PRAGMA [schema.]secure_delete [= value] (PragTyp_SECURE_DELETE):
@@ -356,10 +363,7 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3GetBoolean.
     def self.boolean(text : String) : Bool
-      if number = integer(text)
-        return number != 0
-      end
-      text.downcase.in?("on", "yes", "true", "full")
+      PragmaValue.boolean(text, false)
     end
 
     def self.integer(text : String) : Int64?
@@ -412,7 +416,15 @@ module Grant::SQLiteEngine::Query
       indexes = indexes.reject(&.partial?) if @quick
       counts = Hash(String, Int64).new(0_i64)
       run = WriteRun.new(@session, [] of Value)
+      previous_key = nil
       run.cursor_rows(table) do |rowid, row|
+        if order = table.layout.comparator
+          key = table.layout.list_of_primary_key_positions.map { |position| row[position] }
+          if previous_key && order.compare(previous_key, key) >= 0
+            problems << "row not in PRIMARY KEY order for #{table.name}"
+          end
+          previous_key = key
+        end
         indexes.each do |index|
           next unless run.index_includes?(table, index, row, rowid)
           counts[index.entry.object_name] += 1
@@ -423,6 +435,10 @@ module Grant::SQLiteEngine::Query
           end
         end
       end
+      check_counts(database, indexes, counts, problems)
+    end
+
+    private def check_counts(database : Database, indexes : Array(IndexLayout), counts : Hash(String, Int64), problems : Array(String)) : Nil
       indexes.each do |index|
         entries = 0_i64
         database.each_index_entry(index.entry) { entries += 1 }

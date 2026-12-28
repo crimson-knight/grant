@@ -225,14 +225,39 @@ module Grant::SQLiteEngine
       if current.punctuation?('(')
         start = @position
         skip_parenthesized
-        column.default_expression = @tokens[start...@position].map(&.text).join(' ')
+        unless literal_default?(column, start + 1, @position - 1)
+          column.default_expression = @tokens[start...@position].map(&.text).join(' ')
+        end
         return
       end
-      sign = 1
+      sign = 1_i8
       if current.punctuation?('-') || current.punctuation?('+')
-        sign = -1 if advance.text == "-"
+        sign = -1_i8 if advance.text == "-"
       end
-      token = advance
+      set_literal(column, advance, sign)
+    end
+
+    # A constant added in parentheses is also the value of a column
+    # missing from an older record. Preserve actual expressions as SQL.
+    private def literal_default?(column : ColumnDefinition, first : Int32, finish : Int32) : Bool
+      while finish - first > 2 && @tokens[first].punctuation?('(') && @tokens[finish - 1].punctuation?(')')
+        first += 1
+        finish -= 1
+      end
+      sign = 1_i8
+      if finish - first == 2
+        return false unless @tokens[first].punctuation?('+') || @tokens[first].punctuation?('-')
+        sign = -1_i8 if @tokens[first].punctuation?('-')
+        first += 1
+      end
+      return false unless finish - first == 1
+      token = @tokens[first]
+      return false if token.kind.punctuation?
+      set_literal(column, token, sign)
+      true
+    end
+
+    private def set_literal(column : ColumnDefinition, token : SchemaTokenizer::Token, sign : Int8) : Nil
       if token.kind.number? && !integer_literal?(token.text)
         column.default_real_literal = sign == -1 ? "-#{token.text}" : token.text
       end
@@ -264,7 +289,7 @@ module Grant::SQLiteEngine
       !cleaned.to_i64?.nil?
     end
 
-    private def signed_number(text : String, sign : Int32) : Value
+    private def signed_number(text : String, sign : Int8) : Value
       cleaned = text.delete('_')
       if cleaned.starts_with?("0x") || cleaned.starts_with?("0X")
         hex = cleaned[2..].to_u64?(16) || malformed("bad hex literal #{text}")

@@ -507,12 +507,12 @@ module Grant::SQLiteEngine::Query
       if generated && generated.storage.try(&.same?("STORED"))
         raise SQLError.new("cannot add a STORED column")
       end
+      if default && !SchemaAlteration.constant_default?(default)
+        raise SQLError.new("Cannot add a column with non-constant default")
+      end
       default_null = null_default?(default)
       if constraints.any?(SQL::NotNullConstraint) && default_null && generated.nil?
         raise SQLError.new("Cannot add a NOT NULL column with default value NULL")
-      end
-      if default && !SchemaAlteration.constant_default?(default)
-        raise SQLError.new("Cannot add a column with non-constant default")
       end
       if @session.foreign_keys? && constraints.any?(SQL::ReferencesConstraint) && !default_null
         raise SQLError.new("Cannot add a REFERENCES column with non-NULL default value")
@@ -522,6 +522,9 @@ module Grant::SQLiteEngine::Query
     private def null_default?(default : SQL::DefaultConstraint?) : Bool
       return true unless default
       value = default.value
+      while value.is_a?(SQL::UnaryOperation) && value.operator.plus?
+        value = value.operand
+      end
       value.is_a?(SQL::Literal) && value.kind.null?
     end
 
@@ -544,8 +547,7 @@ module Grant::SQLiteEngine::Query
         value = value.operand
       end
       return true if value.is_a?(SQL::ColumnReference)
-      value.is_a?(SQL::Literal) && !value.kind.current_time? && !value.kind.current_date? && !value.kind.current_timestamp? &&
-        !default.form.parenthesized?
+      value.is_a?(SQL::Literal) && !value.kind.current_time? && !value.kind.current_date? && !value.kind.current_timestamp?
     end
 
     # The column definition as the ALTER statement wrote it, from its name.
@@ -555,7 +557,28 @@ module Grant::SQLiteEngine::Query
       start = add + 1
       start += 1 if tokens[start]?.try(&.kind.column?)
       first = tokens[start]? || raise Error.new("ADD COLUMN without a column")
-      @text.byte_slice(first.start).rstrip.rstrip(';').rstrip
+      finish = fragment_end(tokens.last.finish)
+      @text.byte_slice(first.start, finish - first.start)
+    end
+
+    # alterRtrimFragment keeps a closed block comment but drops a trailing
+    # comment that would swallow the closing parenthesis of CREATE TABLE.
+    # The tokenizer has already consumed every quoted value and identifier.
+    private def fragment_end(finish : Int32) : Int32
+      offset = finish
+      while offset < @text.bytesize
+        case @text.byte_at(offset)
+        when '/'.ord
+          closing = @text.byte_index("*/", offset + 2) || break
+          finish = offset = closing + 2
+        when '-'.ord
+          newline = @text.byte_index('\n', offset) || break
+          offset = newline + 1
+        else
+          offset += 1
+        end
+      end
+      finish
     end
 
     # addColOffset: where the column list ends in a stored CREATE TABLE,
