@@ -142,6 +142,8 @@ module Grant::SQLiteEngine::Query
 
   # UPDATE (lang_update.html), with FROM, conflict clauses and RETURNING.
   class UpdatePlan < StatementPlan
+    include WrittenTables
+
     @table : WriteTable
     @assignments : AssignmentList
     @targets : TargetRows
@@ -310,6 +312,8 @@ module Grant::SQLiteEngine::Query
 
   # DELETE (lang_delete.html), with RETURNING.
   class DeletePlan < StatementPlan
+    include WrittenTables
+
     @table : WriteTable
     @targets : TargetRows
     @returning : RowProgram?

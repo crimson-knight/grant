@@ -3,6 +3,8 @@ module Grant::SQLiteEngine::Query
   # DEFAULT VALUES, mapped to the table's columns, written with C's
   # constraint order, conflict resolution, upsert and RETURNING.
   class InsertPlan < StatementPlan
+    include WrittenTables
+
     # Which columns the statement gives a value, for the row being built.
     @assigned = [] of Bool
     @table : WriteTable

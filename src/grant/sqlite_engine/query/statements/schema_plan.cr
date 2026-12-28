@@ -8,43 +8,6 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  class Session
-    # OP_NoWriter checks only a writer on the same database and root page.
-    # The driver removes a finished, reset or finalized query from this list.
-    def check_no_other_writer(table : TableInfo) : Nil
-      @list_of_open_reads.each do |query|
-        producer = query.@compiled.producer
-        next unless producer.is_a?(PlanProducer)
-        plan = producer.@plan
-        case plan
-        when InsertPlan, UpdatePlan, DeletePlan
-          check_target(plan.@table.table_info, table)
-          if cache = plan.@trigger_programs
-            check_trigger_targets(cache, table)
-          end
-        end
-      end
-    end
-
-    # All subprograms for one statement share the cache. A recursive
-    # trigger therefore needs just one visit, as in sqlite3VdbeOtherWriter.
-    private def check_trigger_targets(cache : TriggerProgramCache, table : TableInfo) : Nil
-      cache.@programs.each_value do |program|
-        program.list_of_steps.each do |step|
-          case step
-          when InsertPlan, UpdatePlan, DeletePlan
-            check_target(step.@table.table_info, table)
-          end
-        end
-      end
-    end
-
-    private def check_target(target : TableInfo, table : TableInfo) : Nil
-      return unless target.database.same?(table.database) && target.entry.root_page == table.entry.root_page
-      raise SQLError.new("database table is locked", SQLError::LOCKED)
-    end
-  end
-
   # CREATE TABLE, CREATE INDEX, CREATE VIEW, DROP and ALTER TABLE
   # (lang_createtable.html, lang_createindex.html, lang_createview.html,
   # lang_droptable.html, lang_altertable.html). Each runs as a write
