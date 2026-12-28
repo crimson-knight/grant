@@ -224,7 +224,7 @@ module Grant::SQLiteEngine::Query
                 when index == table_index && own  then type == "index" || type == "trigger"
                 when own && type != "trigger" && following.try(&.kind.dot?)
                   if legacy && !@session.writable_schema?
-                    column = SQL::Parser.dequote(tokens[index + 2].text)
+                    column = tokens[index + 2]?.try { |name| SQL::Parser.dequote(name.text) }
                     raise SQLError.new("error in #{type} #{label} after rename: no such column: #{SQL::Parser.dequote(token.text)}.#{column}")
                   end
                   !legacy

@@ -263,7 +263,7 @@ module SqliteRebuildTriggers
 
     # Decides *list* and every list that starts with it, one statement more at
     # a time, and gives their number. Ten wrong ones are enough to read.
-    def self.check_lists(failures : Array(String), list = [] of Statement) : UInt16
+    def self.check_lists(failures : Array(String), list : Array(Statement) = [] of Statement) : UInt16
       sqls = list.map(&.sql)
       if Grant::Schema::SqliteRebuildRun.rebuild?(sqls) != table_rebuild?(list) && failures.size < 10
         failures << "#{RULE_REBUILD}: #{list.join(", ", &.to_s.underscore)}"
