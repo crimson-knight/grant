@@ -217,6 +217,9 @@ if CURRENT_ADAPTER == "sqlite"
     end
 
     {
+      "single quoted unique key"  => %(CREATE TABLE dq_source(email TEXT, kind TEXT, UNIQUE('email' COLLATE NOCASE))),
+      "single quoted primary key" => %(CREATE TABLE dq_source(email TEXT, kind TEXT, PRIMARY KEY('email'))),
+      "quoted default"            => %(CREATE TABLE dq_source(email TEXT, kind TEXT, label TEXT DEFAULT "mail")),
       "chained collation"         => %(CREATE INDEX dq_chain ON dq_source('email' COLLATE BINARY COLLATE NOCASE)),
       "concatenation"             => %(CREATE INDEX dq_concat ON dq_source((email || 'email') DESC)),
       "default partial index"     => %(CREATE INDEX index_dq_source_on_email ON dq_source(email) WHERE kind <> "mail"),
