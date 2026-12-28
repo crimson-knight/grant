@@ -230,14 +230,15 @@ class Grant::Query::Builder(Model)
   end
 
   # Executes one aggregate statement (no IN-chunking) and returns its
-  # `{group key, value}` rows. A REAL that SQLite returns as text is read at the
-  # digits its decimals have (see `RealSumText`).
+  # `{group key, value}` rows. The sum of a decimal column that SQLite returns as
+  # text is read at the digits its decimals have (see `RealSumText`); the sum of
+  # a float column keeps every digit.
   @[TypeOnce]
   protected def aggregate_rows(function : String, column : String, cast : Symbol, distinct : Bool) : AggregateRows
     aggregate_assembler = assembler
     sql = aggregate_assembler.aggregate_sql(function, column, cast, distinct)
     rows = Grant::Query::Executor::Aggregate(Model).new(sql, aggregate_assembler.numbered_parameters, group_fields.size).run
-    return rows unless cast == :text && Model.adapter.sqlite?
+    return rows unless cast == :text && Model.adapter.sqlite? && numeric_kind(column) != :float
 
     rows.map do |key, value|
       {key, value.is_a?(String) ? Grant::Query::RealSumText.at_fifteen_digits(value).as(Grant::Columns::Type) : value}
