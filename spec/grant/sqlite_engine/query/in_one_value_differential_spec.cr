@@ -93,8 +93,20 @@ describe "SQLite engine: IN with one value" do
         ["(1, 2)", "+(1, 2)", "(SELECT 1, 2)", "+(+('a' COLLATE nosuch))", "CAST('a' COLLATE nosuch AS TEXT)", "nosuch('a')"].map { |value| "k #{operator} (#{value})" }
     end
 
-    PreparedStatementScenarios.matches_c "trim keeps its built-in meaning by default",
-      ["SELECT trim(' a ')", "SELECT 'A' IN (trim(' a ') COLLATE NOCASE)", "keep unknown: SELECT same_text('a')"]
+    it "trim keeps its built-in meaning until the scenario opts in" do
+      lines = ["SELECT trim(' a ') AS v", "keep unknown: SELECT same_text('a')", "register-text-functions", "SELECT trim(' a ') AS v"]
+      answers = PreparedStatementScenarios.answers(PreparedStatementScenarios::Engine::GrantEngine.new, lines, "DELETE")
+      answers.first(4).should eq([
+        %(SELECT trim(' a ') AS v -> 101 [v] ["T:a"]),
+        "keep unknown: SELECT same_text('a') -> 1/1 no such function: same_text",
+        "register-text-functions -> registered",
+        %(SELECT trim(' a ') AS v -> 101 [v] ["T: a "]),
+      ])
+    end
+
+    PreparedStatementScenarios.matches_c "repeated LIKE settings keep registration and respect the latest flag",
+      TABLE + ["keep read: SELECT k, 'a' LIKE 'A' AS flag FROM t WHERE k IN (char(97 + 0 * ('a' LIKE 'A')) COLLATE NOCASE) ORDER BY n",
+               "run read", "PRAGMA case_sensitive_like = OFF", "run read", "PRAGMA case_sensitive_like = ON", "run read", "PRAGMA case_sensitive_like = OFF", "run read"]
 
     {"untouched", "ON", "OFF"}.each do |setting|
       list_of_settings = setting == "untouched" ? [] of String : ["PRAGMA case_sensitive_like = #{setting}"]
@@ -119,7 +131,7 @@ describe "SQLite engine: IN with one value" do
       TABLE + ["SELECT k FROM t WHERE k IN (char() COLLATE NOCASE)", "SELECT k FROM t WHERE k IN (coalesce(#{arguments}) COLLATE NOCASE)",
                "SELECT k FROM t WHERE k IN (coalesce(NULL, #{arguments}) COLLATE NOCASE)"]
     columns = (1..1999).map { |number| "c#{number}" }.join(",")
-    ForeignKeyDifferential.check "the last column can be sought and the next is refused",
+    PreparedStatementScenarios.matches_c "the last column can be sought and the next is refused",
       ["CREATE TABLE t(#{columns}, k TEXT)", INDEX, "INSERT INTO t(k) VALUES ('a'), ('A')", "SELECT k FROM t WHERE #{SET}",
        "CREATE TABLE excess(#{columns}, k TEXT, n)", "SELECT k FROM t WHERE rowid IN (SELECT 1)"]
 
@@ -141,7 +153,7 @@ describe "SQLite engine: IN with one value" do
                "SELECT k FROM t WHERE k IN ((1, 2))", "SELECT k FROM t WHERE (SELECT k, n) IN ((1, 2))", "SELECT k FROM t WHERE k IN (count(1) COLLATE NOCASE)", "SELECT k FROM t WHERE k IN (nosuch COLLATE NOCASE)",
                "SELECT k FROM t WHERE nosuch IN ('a' COLLATE NOCASE)", "DELETE FROM t WHERE k IN ('a' COLLATE nosuch)", "SELECT * FROM t"]
     PreparedStatementScenarios.matches_c "a function the application adds does not",
-      TABLE + ["SELECT k FROM t WHERE k IN (same_text('a') COLLATE NOCASE)", "SELECT k FROM t WHERE k = same_text('a') COLLATE NOCASE ORDER BY n", "SELECT k FROM t WHERE k IN (trim('a') COLLATE NOCASE)", "DELETE FROM t WHERE k NOT IN (same_text('a') COLLATE NOCASE)", "SELECT * FROM t"]
+      TABLE + ["register-text-functions", "SELECT trim(' a ')", "SELECT k FROM t WHERE k IN (same_text('a') COLLATE NOCASE)", "SELECT k FROM t WHERE k = same_text('a') COLLATE NOCASE ORDER BY n", "SELECT k FROM t WHERE k IN (trim('a') COLLATE NOCASE)", "DELETE FROM t WHERE k NOT IN (same_text('a') COLLATE NOCASE)", "SELECT * FROM t"]
     PreparedStatementScenarios.matches_c "a bound parameter does",
       TABLE + ["keep read: SELECT k, n FROM t WHERE k IN (?1 COLLATE NOCASE) ORDER BY n", "text read: a", "run read", "text read: B ", "run read", "bind read: 1", "run read",
                "keep other: SELECT k, n FROM t WHERE k NOT IN (?1 COLLATE NOCASE) ORDER BY n", "text other: a", "run other",
