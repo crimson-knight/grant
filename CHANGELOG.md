@@ -136,7 +136,9 @@ Minimum Crystal: 1.19.0
   Before, they put it together from parts: `DESC` and `COLLATE` were lost, and
   for a column whose name needs quotes the old index was dropped and the new
   one could not be made. SQLite creates the replacement first unless the
-  names differ only in ASCII case. A failed SQLite rename rolls back both
+  names differ only in ASCII case or a predicate names the table being
+  renamed. In those cases the old index is dropped first so the name or
+  qualifier can change. A failed SQLite rename rolls back both
   changes. The same protection covers a table and its inline indexes,
   multiple tables dropped together and both timestamp columns. A rebuild
   retains its own transaction. An explicit batch still runs as supplied.

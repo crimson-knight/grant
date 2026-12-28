@@ -55,6 +55,11 @@ private module SqliteIndexRules
     end
 
     def violation : String?
+      if kind == :column && delimiters != "''"
+        plain = delimiters.empty? && column == "email" && !collation.empty?
+        identifier = plain ? column : %("#{column}")
+        return "Only a plain collated identifier stays bare" unless entry == identifier + collation
+      end
       check_move(kind == :column)
     end
 
@@ -66,6 +71,9 @@ private module SqliteIndexRules
       prefix = simple ? "" : %("#{column}", )
       quoted_name = Stored.quote_name(name)
       sql = "CREATE UNIQUE INDEX #{quoted_name} ON t(#{prefix}#{entry}#{direction})#{condition}"
+      if error = table_violation(sql)
+        return error
+      end
       target = Stored.default_target(index, "t", column, "mail")
       replacement = "index_t_on_mail#{suffix}"
       return "Only a generated index name follows its column" unless target == (generated ? replacement : nil)
@@ -77,6 +85,13 @@ private module SqliteIndexRules
         return error
       end
       replacement_violation(index, target, renamed, expected)
+    end
+
+    private def table_violation(sql : String) : String?
+      rewritten, qualified = Stored.table_edit(sql, "t", "people")
+      expected = sql.sub(" ON t(", " ON \"people\"(").sub("t.kind", %("people".kind))
+      return "Rename only the table and its qualifiers" unless rewritten == expected
+      "A qualified predicate must leave the catalog before ALTER" unless qualified == condition.includes?("t.kind")
     end
 
     private def replacement_violation(index : Grant::Schema::IndexInfo, target : String?, renamed : String, expected : String) : String?
@@ -101,7 +116,7 @@ private module SqliteIndexRules
           ["", " COLLATE BINARY", " COLLATE NOCASE", " COLLATE RTRIM"].each do |collation|
             ["", " ASC", " DESC"].each do |direction|
               {false, true}.each do |generated|
-                ["", %( WHERE kind <> "mail"), " WHERE kind <> 'email'"].each do |condition|
+                ["", %( WHERE kind <> "mail"), " WHERE kind <> 'email'", " WHERE t.kind IS NOT NULL"].each do |condition|
                   yield Entry.new(kind, quotes, column, collation, direction, generated, condition)
                 end
               end
@@ -114,7 +129,7 @@ private module SqliteIndexRules
 end
 
 describe "SQLite index rules" do
-  it "finds no counterexample in all 2160 combinations" do
+  it "finds no counterexample in all 2880 combinations" do
     visited = 0_u16
     SqliteIndexRules.each_entry do |entry|
       if rule = entry.violation
@@ -122,7 +137,7 @@ describe "SQLite index rules" do
       end
       visited += 1
     end
-    visited.should eq(2160_u16)
+    visited.should eq(2880_u16)
   end
 
   it "drops first for a case-only replacement and leaves a rebuild in its own transaction" do

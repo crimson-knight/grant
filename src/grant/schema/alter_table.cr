@@ -479,8 +479,16 @@ module Grant::Schema
         if dialect.sqlite?
           # ALTER TABLE has changed the kept text by then, so the new index
           # comes from the text of before.
-          sql = SqliteStoredSql.rename_index_table(stored_sql_of(index), index.table_name.rpartition('.').last, bare_new)
-          result.concat SqliteStoredSql.rename_statements(index, sql, target)
+          sql, qualified = SqliteStoredSql.table_edit(stored_sql_of(index), index.table_name.rpartition('.').last, bare_new)
+          SqliteStoredSql.rename_statements(index, sql, target).each do |statement|
+            # A qualified WHERE must be out of the catalog during legacy
+            # ALTER. The outer savepoint protects the original if CREATE fails.
+            if qualified && statement.starts_with?("DROP INDEX ")
+              result.unshift(statement)
+            else
+              result << statement
+            end
+          end
         else
           result.concat rename_index_statements(new_name, index.name, target)
         end

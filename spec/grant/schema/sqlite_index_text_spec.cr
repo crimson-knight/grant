@@ -205,6 +205,37 @@ if CURRENT_ADAPTER == "sqlite"
       end
     end
 
+    it "removes a qualified predicate before ALTER and restores the original on a name collision" do
+      statements = SqliteIndexText.statements
+      statements.add_index(:ixt_users, :email, unique: true, where: "ixt_users.city IS NOT NULL")
+      SchemaFixture.exec "INSERT INTO ixt_users(email, city) VALUES ('kept', 'a')"
+      before = SqliteIndexText.indexes("ixt_users")
+      statements.rename_table_statements(:ixt_users, :ixt_people).first.should eq(%(DROP INDEX "index_ixt_users_on_email"))
+      SchemaFixture.exec "CREATE TABLE ixt_taken(id INTEGER)"
+      SchemaFixture.exec "CREATE INDEX index_ixt_people_on_email ON ixt_taken(id)"
+      expect_raises(Grant::StatementInvalid, "index index_ixt_people_on_email already exists") do
+        statements.rename_table(:ixt_users, :ixt_people)
+      end
+      SqliteIndexText.indexes("ixt_users").should eq(before)
+      SqliteIndexText.adapter.open(&.scalar("SELECT email FROM ixt_users")).should eq("kept")
+      expect_raises(Grant::StatementInvalid, "UNIQUE constraint failed: ixt_users.email") do
+        SchemaFixture.exec "INSERT INTO ixt_users(email, city) VALUES ('kept', 'a')"
+      end
+      SchemaFixture.exec "DROP TABLE ixt_taken"
+      statements.rename_table(:ixt_users, :ixt_people)
+      SqliteIndexText.adapter.open(&.scalar("SELECT email FROM ixt_people")).should eq("kept")
+      expect_raises(Grant::StatementInvalid, "UNIQUE constraint failed: ixt_people.email") do
+        SchemaFixture.exec "INSERT INTO ixt_people(email, city) VALUES ('kept', 'a')"
+      end
+    ensure
+      SchemaFixture.exec "DROP TABLE IF EXISTS ixt_taken"
+    end
+
+    it "keeps an unqualified index through ALTER" do
+      SqliteIndexText.statements.add_index(:ixt_users, :email, where: "city IS NOT NULL")
+      SqliteIndexText.statements.rename_table_statements(:ixt_users, :ixt_people).first.should eq(%(ALTER TABLE "ixt_users" RENAME TO "ixt_people"))
+    end
+
     it "takes a new name with its schema" do
       SqliteIndexText.create_index("email, city)", "ixt_name")
       statements = SqliteIndexText.statements

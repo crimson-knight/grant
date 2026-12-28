@@ -146,15 +146,22 @@ module Grant::Schema
     # table is named *new*.
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
     def self.rename_index_table(create_sql : ::String, old : ::String, new : ::String) : ::String
+      table_edit(create_sql, old, new).first
+    end
+
+    # Returns the rewritten index and whether its expressions qualify a
+    # column with the old table. Legacy ALTER leaves such a qualifier stale.
+    # collar: none, sqlite_index_text_spec.cr checks both plans and failed recreation
+    def self.table_edit(create_sql : ::String, old : ::String, new : ::String) : {::String, Bool}
       tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
-      open = tokens.index { |token| token.text == "(" } || return create_sql
+      open = tokens.index { |token| token.text == "(" } || return {create_sql, false}
       raise unreadable_index(create_sql) if open == 0 || tokens[open - 1].keyword?("ON")
       table = quote_name(new)
       found = [{tokens[open - 1].start.to_u32, tokens[open - 1].finish.to_u32, table}]
       if index = parsed_index(create_sql, old)
         found.concat(references(index).compact_map(&.table).select(&.same?(old)).compact_map { |name| place(name, table) })
       end
-      replace(create_sql, found)
+      {replace(create_sql, found), found.size > 1}
     end
 
     # The parsed *create_sql* of *owner*, such as `the index 'i'`. Grant's
