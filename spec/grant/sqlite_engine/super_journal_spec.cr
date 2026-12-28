@@ -1,5 +1,6 @@
 require "spec"
 require "../../support/sqlite_engine/hot_journal_differential"
+require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/super_journal_walk"
 
 # A journal that names a super-journal, as C SQLite leaves it when it dies in
@@ -151,7 +152,7 @@ describe Grant::SQLiteEngine::SuperJournal do
       end
     end
 
-    it "refuses a name with one of these characters changed" do
+    it_with_the_reference_library "refuses a name with one of these characters changed" do
       {"app.db_mj0A1B2C9DE", "app.db-mk0A1B2C9DE", "app.db-mjGA1B2C9DE", "app.db-mj0A1B2G9DE",
        "app.db-mj0A1B2C8DE", "app.db-mj0A1B2C9GE", "app.db-mj0A1B2C9DG"}.each do |name|
         Grant::SQLiteEngine::SuperJournal.name?(name).should be_false
@@ -167,7 +168,7 @@ describe Grant::SQLiteEngine::SuperJournal do
     end
 
     context "just past the boundary, at 11 characters" do
-      it "refuses the name" do
+      it_with_the_reference_library "refuses the name" do
         Grant::SQLiteEngine::SuperJournal.name?("mj0000009AB").should be_false
         SuperJournalFiles.expect_saved(false, SuperJournalFiles.named("mj0000009AB".to_slice))
       end
@@ -182,7 +183,7 @@ describe Grant::SQLiteEngine::SuperJournal do
       SuperJournalFiles.expect_saved(false, SuperJournalFiles.journal)
     end
 
-    it "accepts the checksum of signed and of unsigned bytes, and no other" do
+    it_with_the_reference_library "accepts the checksum of signed and of unsigned bytes, and no other" do
       # "\u00E9" is the bytes C3 A9: 364 unsigned, -148 signed.
       name = "caf\u00E9-mj0000009AB".to_slice
       unsigned = name.sum(0_u32)
@@ -263,7 +264,7 @@ describe Grant::SQLiteEngine::SuperJournal do
     end
 
     context "just past the boundary: that journal names it, or it does not list the journal" do
-      it "keeps the super-journal" do
+      it_with_the_reference_library "keeps the super-journal" do
         others = {"other.db-journal" => SuperJournalFiles.named(SuperJournalFiles.path("x-mj0000009AB").to_slice)}
         SuperJournalFiles.super_journal_deleted?(["change.db-journal", "other.db-journal"], others).should be_false
         SuperJournalFiles.super_journal_deleted?(["gone.db-journal"]).should be_false

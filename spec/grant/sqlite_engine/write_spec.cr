@@ -163,7 +163,7 @@ describe "Grant::SQLiteEngine writes" do
     sqlite3(path, "SELECT count(*), sum(a) FROM t;").should eq("666|#{(1..666).sum { |n| n * 3 - 1 }}\n")
   end
 
-  it "deletes rows by rowid in a table without indexes as C does: the same bytes on every page, overflow pages, emptied leaves and freelist included" do
+  it_with_the_reference_library "deletes rows by rowid in a table without indexes as C does: the same bytes on every page, overflow pages, emptied leaves and freelist included" do
     path = temporary_database("deletes_without_indexes")
     database = Engine::Database.open(path, read_write: true, page_size: 512)
     database.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, body BLOB)")
@@ -191,7 +191,7 @@ describe "Grant::SQLiteEngine writes" do
     pages_differing_from(path, c_path).should be_empty
   end
 
-  it "inserts and deletes rows of an indexed table as C does: the same bytes on every page" do
+  it_with_the_reference_library "inserts and deletes rows of an indexed table as C does: the same bytes on every page" do
     path = temporary_database("indexed_writes")
     database = Engine::Database.open(path, read_write: true, page_size: 512)
     database.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, body BLOB)")

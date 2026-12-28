@@ -303,19 +303,19 @@ describe Grant::SQLiteEngine::BTreeWriter do
   end
 
   describe "#index_insert" do
-    it "splits index pages as C does" do
+    it_with_the_reference_library "splits index pages as C does" do
       BTreePages.differing_pages("index_insert", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {400, 400}])).should be_empty
     end
 
     context "at the boundary: every key the same" do
-      it "orders the entries by rowid as C does" do
+      it_with_the_reference_library "orders the entries by rowid as C does" do
         script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {300, 300}, "UPDATE e SET label = 'same'"])
         BTreePages.differing_pages("index_same_key", script).should be_empty
       end
     end
 
     context "just past the boundary: keys longer than an index page holds locally" do
-      it "spills them to overflow pages as C does" do
+      it_with_the_reference_library "spills them to overflow pages as C does" do
         script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {60, 60}, "UPDATE e SET label = label || hex(zeroblob(200))"])
         BTreePages.differing_pages("index_overflow", script).should be_empty
       end
@@ -346,12 +346,12 @@ describe Grant::SQLiteEngine::BTreeWriter do
   end
 
   describe "#index_delete" do
-    it "deletes entries from leaves and interior pages as C does" do
+    it_with_the_reference_library "deletes entries from leaves and interior pages as C does" do
       script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id % 4 <> 1"])
       BTreePages.differing_pages("index_delete", script).should be_empty
     end
 
-    it "moves an entry of 3 bytes into the interior page without padding, as C does" do
+    it_with_the_reference_library "moves an entry of 3 bytes into the interior page without padding, as C does" do
       # Keys of one byte, and 0 and 1, which take none: among 41 lengths of
       # the table, key 2 is an entry of the interior root for one or more,
       # and deleting it moves the entry of key 1 there.
@@ -368,14 +368,14 @@ describe Grant::SQLiteEngine::BTreeWriter do
     end
 
     context "at the boundary: one entry left" do
-      it "leaves the index as C does" do
+      it_with_the_reference_library "leaves the index as C does" do
         script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id <> 300"])
         BTreePages.differing_pages("index_delete_one_left", script).should be_empty
       end
     end
 
     context "just past the boundary: every entry deleted" do
-      it "leaves empty roots as C does" do
+      it_with_the_reference_library "leaves empty roots as C does" do
         script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id > 0"])
         BTreePages.differing_pages("index_delete_all", script).should be_empty
       end
@@ -471,7 +471,7 @@ describe Grant::SQLiteEngine::PageEditor do
         "two freeblocks 3 bytes apart"                        => {422_u16 => BTreePages.field(429_u16), 424_u16 => BTreePages.field(4_u16), 429_u16 => Bytes[0, 0, 0, 4]},
         "one free byte more than the page has"                => {7_u16 => Bytes[91]},
       }.each do |shape, damage|
-        it "refuses to insert beside #{shape} and leaves the file as it was, as C does" do
+        it_with_the_reference_library "refuses to insert beside #{shape} and leaves the file as it was, as C does" do
           BTreePages.code_after_damage("free_space", BTreePages::ONE_FREEBLOCK, damage, "INSERT INTO t VALUES (9, zeroblob(40))").should eq(11)
         end
       end
@@ -1010,7 +1010,7 @@ describe Grant::SQLiteEngine::Pager do
       end
     end
 
-    it "keeps the overflow chain of a row whose delete a rollback undid, end to end, so C reads the row intact" do
+    it_with_the_reference_library "keeps the overflow chain of a row whose delete a rollback undid, end to end, so C reads the row intact" do
       # Sequence 47 of seed 20261123: the write run that found the bug. Its
       # rows go through the engine's write API, and C checks the file
       # (integrity_check, then every row against its own file).
@@ -1167,12 +1167,12 @@ end
 
 describe Grant::SQLiteEngine::Database do
   describe "#write_row" do
-    it "inserts index entries before the row, as C does" do
+    it_with_the_reference_library "inserts index entries before the row, as C does" do
       BTreePages.differing_pages("write_row", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {500, 500}])).should be_empty
     end
 
     context "at the boundary: a NULL indexed value" do
-      it "leaves C's bytes" do
+      it_with_the_reference_library "leaves C's bytes" do
         script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {300, 300}, "INSERT INTO e VALUES (1000, NULL)"])
         BTreePages.differing_pages("write_row_null", script).should be_empty
       end
@@ -1188,7 +1188,7 @@ describe Grant::SQLiteEngine::Database do
   end
 
   describe "#insert" do
-    it "writes rows and index entries as C's INSERT does" do
+    it_with_the_reference_library "writes rows and index entries as C's INSERT does" do
       BTreePages.api_differing_pages("api_insert", 400_i64).should be_empty
     end
 
@@ -1226,7 +1226,7 @@ describe Grant::SQLiteEngine::Query::Session do
     end
 
     context "just past the boundary: a statement that fails inside the transaction" do
-      it "undoes the statement alone and leaves C's bytes" do
+      it_with_the_reference_library "undoes the statement alone and leaves C's bytes" do
         script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 3 = 0"])
         script << {"UPDATE u SET label = CASE WHEN id = 290 THEN 'label-1' ELSE label || '-moved' END WHERE id > 100", 19}
         script.concat(BTreePages.succeeding(["COMMIT"]))
@@ -1238,20 +1238,20 @@ end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#statement_journal=" do
-    it "gives a multi-row statement inside a transaction the pages C gives it" do
+    it_with_the_reference_library "gives a multi-row statement inside a transaction the pages C gives it" do
       script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0", "INSERT INTO u SELECT id + 1000, label || '-copy' FROM u", "COMMIT"])
       BTreePages.differing_pages("statement_journal_multi", script).should be_empty
     end
 
     context "at the boundary: a single-row statement, which needs no statement journal" do
-      it "leaves C's bytes" do
+      it_with_the_reference_library "leaves C's bytes" do
         script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0", "INSERT INTO u VALUES (5000, 'single')", "COMMIT"])
         BTreePages.differing_pages("statement_journal_single", script).should be_empty
       end
     end
 
     context "just past the boundary: the multi-row statement fails at its last row" do
-      it "is undone alone and leaves C's bytes" do
+      it_with_the_reference_library "is undone alone and leaves C's bytes" do
         script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0"])
         script << {"INSERT INTO u SELECT id + 1000, CASE WHEN id = 299 THEN 'label-1' ELSE label || '-copy' END FROM u", 19}
         script.concat(BTreePages.succeeding(["COMMIT"]))

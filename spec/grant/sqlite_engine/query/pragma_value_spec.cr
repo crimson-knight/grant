@@ -89,7 +89,7 @@ describe Grant::SQLiteEngine::Query::PragmaValue do
       end
     end
 
-    it "answers C's row for each spelling of PRAGMA secure_delete" do
+    it_with_the_reference_library "answers C's row for each spelling of PRAGMA secure_delete" do
       grant, c = PragmaValueDifferential.both(PragmaValueDifferential.boolean_list(
         ["'0x10'", "1.5", "'1abc'", "'full'", "-1", "'  1'", "4294967296", "256", "255", "'TRUE'", "no", "extra"]))
       grant.should eq(c)

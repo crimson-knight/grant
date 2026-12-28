@@ -3,7 +3,8 @@
 require "../../../spec_helper"
 
 # JSON built by a subquery and read back through a model's JSON column
-# (#447): the nested value is an array, not a text that holds one.
+# (#447): under `json()` the nested value is an array, not a text that holds
+# one. Without `json()` it is text since SQLite 3.55.0 and an array before.
 class NestedJsonPost < Grant::Base
   connection sqlite
   table nested_json_posts
@@ -28,7 +29,7 @@ describe "a JSON column holding the array of a subquery" do
   it "reads the array back after an UPDATE, and saves the document unchanged" do
     post = NestedJsonPost.create!(id: 1_i64, doc: JSON.parse(%({"title":"one","text":"[1]"})))
     sql = "UPDATE nested_json_posts SET doc = json_set(doc, '$.tags', " \
-          "(SELECT json_group_array(tag) FROM nested_json_tags WHERE post_id = nested_json_posts.id))"
+          "json((SELECT json_group_array(tag) FROM nested_json_tags WHERE post_id = nested_json_posts.id)))"
     NestedJsonPost.adapter.open(&.exec(sql))
     expected = JSON.parse(%({"title":"one","text":"[1]","tags":["a","b"]}))
     found = NestedJsonPost.find!(post.id)

@@ -431,7 +431,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
   # #160: the index entry goes in before its row, a freelist leaf is taken
   # where C takes it and keeps the bytes C keeps, and a page freed outside
   # any savepoint or statement journal is left unwritten, as C leaves it.
-  it "leaves C's bytes on every page after the savepoint script without spills" do
+  it_with_the_reference_library "leaves C's bytes on every page after the savepoint script without spills" do
     script = JournalSpill.savepoint_script([] of String)
     bytes = JournalSpill.read(JournalSpill.file_after(:grant, "pages_grant.db", script))
     c_bytes = JournalSpill.read(JournalSpill.file_after(:libsqlite3, "pages_c.db", script))
@@ -441,7 +441,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
 
   # With spills, every page but the freelist's leaves (none of which
   # dbstat lists) holds C's bytes.
-  it "leaves C's page and freelist counts and C's bytes on every b-tree page after the savepoint script with spills" do
+  it_with_the_reference_library "leaves C's page and freelist counts and C's bytes on every b-tree page after the savepoint script with spills" do
     script = JournalSpill.savepoint_script(["PRAGMA cache_size=10", "PRAGMA cache_spill=1"])
     bytes = JournalSpill.read(JournalSpill.file_after(:grant, "spilled_pages_grant.db", script))
     c_bytes = JournalSpill.read(JournalSpill.file_after(:libsqlite3, "spilled_pages_c.db", script))

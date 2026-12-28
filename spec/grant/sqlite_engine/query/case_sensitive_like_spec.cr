@@ -228,14 +228,14 @@ end
 
 describe Grant::SQLiteEngine::Query::PragmaValue do
   describe ".boolean" do
-    it "reads every spelling of PRAGMA case_sensitive_like as C's sqlite3GetBoolean does" do
+    it_with_the_reference_library "reads every spelling of PRAGMA case_sensitive_like as C's sqlite3GetBoolean does" do
       grant, c = LikeDifferential.both(LikeSpellings.queries(LikeSpellings::ON + LikeSpellings::OFF))
       grant.should eq(c)
       LikeSpellings.answers(grant).should eq(["101  [\"0\"]"] * LikeSpellings::ON.size + ["101  [\"1\"]"] * LikeSpellings::OFF.size)
     end
 
     context "at the boundary: spellings C reads as on" do
-      it "turns case-sensitive LIKE on, as C does" do
+      it_with_the_reference_library "turns case-sensitive LIKE on, as C does" do
         grant, c = LikeDifferential.both(LikeSpellings.queries(LikeSpellings::ON))
         grant.should eq(c)
         LikeSpellings.answers(grant).uniq.should eq(["101  [\"0\"]"])
@@ -427,7 +427,7 @@ describe Grant::SQLiteEngine::Query::ReindexPlan do
     end
 
     context "at the boundary: REINDEX by table, by index and by collation" do
-      it "rebuilds the set C's sqlite3Reindex resolves" do
+      it_with_the_reference_library "rebuilds the set C's sqlite3Reindex resolves" do
         ["REINDEX h", "REINDEX main.h2", "REINDEX BINARY"].each do |reindex|
           grant, c = LikeReindex.outcomes([reindex])
           grant.should eq(c)

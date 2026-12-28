@@ -123,7 +123,7 @@ describe "Grant::SQLiteEngine PRAGMA cache_spill" do
     end
   end
 
-  it "reads and sets as upstream's pragma.c does where Apple's build differs" do
+  it_with_the_reference_library "reads and sets as upstream's pragma.c does where Apple's build differs" do
     pending!("Apple's build answers these otherwise") if CacheSpillPragma.linked_to_apple_build?
     CacheSpillPragma::LIST_OF_UPSTREAM_SEQUENCES.each do |sequence|
       engine_lines, c_lines = CacheSpillPragma.both(CacheSpillPragma::START + sequence)

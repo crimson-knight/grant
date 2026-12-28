@@ -5,6 +5,7 @@ require "../../../../src/grant/drivers/sqlite3/sqlite3/flags"
 require "../../../../src/grant/drivers/sqlite3/sqlite3/engine"
 require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
+require "../../../support/sqlite_engine/reference_library"
 
 # PRAGMA secure_delete (#241): with 1, C SQLite zeroes the bytes of every
 # cell it removes from a page (freeSpace), the unused part of a page it
@@ -146,13 +147,13 @@ describe Grant::SQLiteEngine::PageEditor do
     end
 
     context "at the boundary: FAST" do
-      it "zeroes removed cells and emptied pages but not freed pages, byte for byte as C" do
+      it_with_the_reference_library "zeroes removed cells and emptied pages but not freed pages, byte for byte as C" do
         SecureDeleteDifferential.differences(SecureDeleteDifferential.list("fast", SecureDeleteDifferential::DELETES)).should be_empty
       end
     end
 
     context "just past the boundary: secure_delete = 0" do
-      it "leaves the removed bytes in the file, as C does" do
+      it_with_the_reference_library "leaves the removed bytes in the file, as C does" do
         list = SecureDeleteDifferential.list("0", SecureDeleteDifferential::DELETES)
         SecureDeleteDifferential.differences(list).should be_empty
         SecureDeleteDifferential.file_after(Grant::SQLite3::Engine::GrantEngine.new, list).hexstring.should contain("secret-3-".to_slice.hexstring)
@@ -168,13 +169,13 @@ describe Grant::SQLiteEngine::PageEditor do
     end
 
     context "at the boundary: FAST" do
-      it "matches C byte for byte" do
+      it_with_the_reference_library "matches C byte for byte" do
         SecureDeleteDifferential.differences(SecureDeleteDifferential.list("fast", SecureDeleteDifferential::DROPS)).should be_empty
       end
     end
 
     context "just past the boundary: off" do
-      it "matches C, which keeps the old bytes" do
+      it_with_the_reference_library "matches C, which keeps the old bytes" do
         list = SecureDeleteDifferential.list("off", SecureDeleteDifferential::DROPS)
         SecureDeleteDifferential.differences(list).should be_empty
         SecureDeleteDifferential.file_after(Grant::SQLite3::Engine::GrantEngine.new, list).hexstring.should contain("SECRETBIG".to_slice.hexstring)
@@ -192,14 +193,14 @@ describe Grant::SQLiteEngine::Pager do
     end
 
     context "at the boundary: FAST" do
-      it "leaves freed pages as they were, as C does" do
+      it_with_the_reference_library "leaves freed pages as they were, as C does" do
         list = SecureDeleteDifferential.list("FAST", ["DELETE FROM t WHERE id = 1000", "DELETE FROM t WHERE id > 50"])
         SecureDeleteDifferential.differences(list).should be_empty
       end
     end
 
     context "just past the boundary: set and then turned off" do
-      it "zeroes nothing, as C does" do
+      it_with_the_reference_library "zeroes nothing, as C does" do
         list = SecureDeleteDifferential.list("1", ["PRAGMA secure_delete = 0", "DELETE FROM t WHERE id = 1000"])
         SecureDeleteDifferential.differences(list).should be_empty
         SecureDeleteDifferential.file_after(Grant::SQLite3::Engine::GrantEngine.new, list).hexstring.should contain("SECRETBIG".to_slice.hexstring)
@@ -315,13 +316,13 @@ end
 
 describe Grant::SQLiteEngine::PageEditor do
   describe "#remove_cell" do
-    it "zeroes the last cell of a page too under secure_delete, byte for byte as C" do
+    it_with_the_reference_library "zeroes the last cell of a page too under secure_delete, byte for byte as C" do
       list = SecureDeleteDifferential.list("1", ["CREATE TABLE u (a, b)", "INSERT INTO u VALUES (1, 'only-secret')", "DELETE FROM u WHERE a = 1"])
       SecureDeleteDifferential.differences(list).should be_empty
     end
 
     context "at the boundary: the last cell with secure_delete off" do
-      it "leaves its bytes, as C does" do
+      it_with_the_reference_library "leaves its bytes, as C does" do
         list = SecureDeleteDifferential.list("0", ["CREATE TABLE u (a, b)", "INSERT INTO u VALUES (1, 'only-secret')", "DELETE FROM u WHERE a = 1"])
         SecureDeleteDifferential.differences(list).should be_empty
         SecureDeleteDifferential.file_after(Grant::SQLite3::Engine::GrantEngine.new, list).hexstring.should contain("only-secret".to_slice.hexstring)
@@ -329,7 +330,7 @@ describe Grant::SQLiteEngine::PageEditor do
     end
 
     context "just past the boundary: one of two cells" do
-      it "zeroes only the removed cell, as C does" do
+      it_with_the_reference_library "zeroes only the removed cell, as C does" do
         list = SecureDeleteDifferential.list("1", ["CREATE TABLE u (a, b)", "INSERT INTO u VALUES (1, 'kept-row'), (2, 'gone-row')", "DELETE FROM u WHERE a = 2"])
         SecureDeleteDifferential.differences(list).should be_empty
         bytes = SecureDeleteDifferential.file_after(Grant::SQLite3::Engine::GrantEngine.new, list).hexstring

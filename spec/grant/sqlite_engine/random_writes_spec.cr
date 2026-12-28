@@ -1,3 +1,4 @@
+require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/write_driver"
 
 # Seeded random write sequences: schema changes, inserts, updates, deletes
@@ -11,7 +12,7 @@ describe "Grant::SQLiteEngine random write sequences" do
   count = ENV.fetch("SQLITE_ENGINE_WRITE_SEQUENCES", "40").to_i
   seed = (ENV["SQLITE_ENGINE_WRITE_SEED"]? || DEFAULT_WRITE_SEED).to_i64
 
-  it "writes files C SQLite accepts and reads as its own (#{count} sequences, seed #{seed})" do
+  it_with_the_reference_library "writes files C SQLite accepts and reads as its own (#{count} sequences, seed #{seed})" do
     summary = SQLiteEngineWriteDriver.run(count, seed, keep: ENV["SQLITE_ENGINE_WRITE_FAILURES"]?)
     STDOUT.puts "\n  random writes: #{summary.sequences} sequences, seed #{seed}, #{summary.operations} operations, " \
                 "#{summary.rows_compared} dump lines compared, #{summary.list_of_failures.size} failures"
@@ -28,7 +29,7 @@ describe "Grant::SQLiteEngine random write sequences in WAL mode" do
   count = ENV.fetch("SQLITE_ENGINE_WAL_WRITE_SEQUENCES", "20").to_i
   seed = (ENV["SQLITE_ENGINE_WRITE_SEED"]? || DEFAULT_WRITE_SEED).to_i64
 
-  it "writes WAL files C SQLite accepts and reads as its own (#{count} sequences, seed #{seed})" do
+  it_with_the_reference_library "writes WAL files C SQLite accepts and reads as its own (#{count} sequences, seed #{seed})" do
     summary = SQLiteEngineWriteDriver.run(count, seed, keep: ENV["SQLITE_ENGINE_WRITE_FAILURES"]?, wal: true)
     STDOUT.puts "\n  random writes in WAL mode: #{summary.sequences} sequences, seed #{seed}, #{summary.operations} operations, " \
                 "#{summary.rows_compared} dump lines compared, #{summary.list_of_failures.size} failures"

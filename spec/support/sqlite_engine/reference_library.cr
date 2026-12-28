@@ -1,3 +1,4 @@
+require "spec"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 
 # The C SQLite Grant's engine is checked against: 3.55.0, built with the
@@ -117,5 +118,17 @@ module SQLiteEngineReferenceLibrary
   # The pending description of a comparison that needs the reference build.
   def self.pending_reason(what : String) : String
     "#{what} needs C SQLite 3.55.0 as scripts/build_reference_sqlite.sh builds it (the linked libsqlite3 is #{linked_description})"
+  end
+end
+
+# An example whose answer from C depends on the library's release or build:
+# it runs against the pinned reference build and is pending, with the linked
+# library named, everywhere else. The engine follows that one release only.
+def it_with_the_reference_library(description : String, file : String = __FILE__, line : Int32 = __LINE__,
+                                  end_line : Int32 = __END_LINE__, &block)
+  if SQLiteEngineReferenceLibrary.linked?
+    it(description, file, line, end_line, &block)
+  else
+    pending(SQLiteEngineReferenceLibrary.pending_reason(description), file, line, end_line)
   end
 end

@@ -422,7 +422,7 @@ describe "Grant::SQLiteEngine WAL mode" do
     end
 
     context "at the boundary: a log cut just before its first commit frame" do
-      it "reads no table and starts the frame checksums from the log header's, as C does" do
+      it_with_the_reference_library "reads no table and starts the frame checksums from the log header's, as C does" do
         by_c, by_grant = recovered_by_c_and_grant(frames: 1)
         by_grant.should eq(by_c)
         tables, header = by_grant

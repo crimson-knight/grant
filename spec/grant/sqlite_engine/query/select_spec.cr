@@ -289,12 +289,27 @@ describe "Grant::SQLiteEngine::Query SELECT" do
   session = Grant::SQLiteEngine::Query::Session.new(database)
 
   # The engine follows C SQLite 3.55.0; these cases show behavior other
-  # libraries lack (OP_IfEmpty before INTERSECT and EXCEPT, which macOS's
+  # libraries lack (the text of a REAL with up to 17 digits, 'Inf' as a number,
+  # a sort of a one-row UNION, exact integers in IN, OP_IfEmpty before INTERSECT and EXCEPT, which macOS's
   # 2025-06-12 "3.51.0" does not have; quote() of an infinity as 9.0e+999)
   # or a build option (load_extension(), which a build without
   # SQLITE_OMIT_LOAD_EXTENSION refuses as "not authorized").
   reference_only = {"SELECT 1 WHERE 0 INTERSECT SELECT abs(-9223372036854775807 - 1)", "SELECT quote(1e999), quote(-1e999), quote(0.1)",
-                    "SELECT load_extension('nothing')"}
+                    "SELECT load_extension('nothing')",
+                    "SELECT 1 UNION SELECT abs(-9223372036854775808) LIMIT 1",
+                    "SELECT 2 NOT IN (SELECT level FROM ranked), 2 NOT IN (SELECT level FROM ranked WHERE 1), 2 NOT IN (SELECT parent_id FROM nodes)",
+                    "SELECT 3 UNION ALL SELECT 2 UNION SELECT 1 LIMIT 1",
+                    "SELECT 3 UNION SELECT 1 LIMIT 1",
+                    "SELECT 3 UNION SELECT 2 UNION ALL SELECT 1 LIMIT 1",
+                    "SELECT 9 IS (2 NOT IN ()), 9 IS (2 IN ()), 0 IS TRUE, NULL IS NOT FALSE, 5 IS FALSE, NULL IS TRUE, 'x' IS NOT TRUE, 2 IN (), 2 NOT IN ()",
+                    "SELECT 9223372036854775807 IN (SELECT CAST(level AS REAL) FROM ranked), 9223372036854775807 IN (SELECT CAST(level AS REAL) FROM ranked WHERE 1), 9223372036854775807 = (SELECT CAST(level AS REAL) FROM ranked WHERE code = ?)",
+                    "SELECT abs(-0.0), abs(-(0.0)), abs(-1.5)",
+                    "SELECT CAST('Inf' AS REAL), CAST('-Inf' AS REAL), CAST('+Infinity' AS REAL), CAST('Inf' AS NUMERIC), 'Inf' + 0",
+                    "SELECT CAST(0.1 AS TEXT), CAST(1.0 / 3.0 AS TEXT), CAST(1.7976931348623157e308 AS TEXT), CAST(5e-324 AS TEXT), quote(1.0 / 3.0)",
+                    "SELECT id FROM users WHERE (SELECT count(*) FROM (SELECT 1 UNION ALL SELECT sum(users.age))) ORDER BY id",
+                    "SELECT round(0.49999999999999994), round(-0.49999999999999994), round(-0.1), typeof(round(-0.1)), round(4503599627370495.5)",
+                    "SELECT substr(x'', 1, 2), substr(NULL, 1), substr('abc', 0), substr('abc', -5, 3)",
+                    "SELECT substr(x'', 1), substr(x'', -2, 3), substr('abc', -10)"}
   library_is_reference = SQLiteEngineReferenceLibrary.linked?
 
   SelectSpecFixture::QUERIES.each do |(sql, parameters)|

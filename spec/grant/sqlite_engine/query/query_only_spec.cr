@@ -202,10 +202,12 @@ private module QueryOnlyDifferential
                  "PRAGMA query_only = 0", "VACUUM temp INTO 'DIR/q.db'", "VACUUM main INTO nocol"],
   }
 
-  # Changes to VACUUM temp INTO and collation matching in sqlite3Reindex
-  # make these scenarios specific to the pinned reference.
+  # VACUUM temp INTO, the collations of sqlite3Reindex and the spellings
+  # sqlite3GetBoolean reads make these scenarios specific to the pinned
+  # reference.
   REFERENCE_ONLY = {"vacuum into", "vacuum into off", "other statements", "pragmas optimize",
-                    "reindex collations", "reindex expr", "reindex wr"}
+                    "reindex collations", "reindex expr", "reindex wr",
+                    "narrow", "narrow off", "temp never made", "vacuum"}
 
   # Spellings of the PRAGMA's value that C's sqlite3GetBoolean reads
   # otherwise than a plain integer parse would.
@@ -315,7 +317,7 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
       grant.should eq(%(PRAGMA query_only => 101  ["1"]))
     end
 
-    it "reads each spelling of the value as C's sqlite3GetBoolean does" do
+    it_with_the_reference_library "reads each spelling of the value as C's sqlite3GetBoolean does" do
       list = QueryOnlyDifferential::SETUP + QueryOnlyDifferential::SPELLINGS.flat_map do |spelling|
         ["PRAGMA query_only = #{spelling}", "PRAGMA query_only", "INSERT INTO t VALUES (9)", "PRAGMA query_only = 0"]
       end
@@ -377,7 +379,7 @@ describe Grant::SQLiteEngine::Query::VacuumIntoPlan do
     end
 
     context "at the boundary: VACUUM temp INTO before the temp database exists" do
-      it "writes one empty page, as C does" do
+      it_with_the_reference_library "writes one empty page, as C does" do
         grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + ["VACUUM temp INTO 'DIR/copy.db'"])
         grant.should eq(c)
         grant.last.should contain("copy.db:4096")

@@ -256,7 +256,7 @@ describe "Grant::SQLiteEngine PRAGMA fullfsync and checkpoint_fullfsync" do
     DurabilityDifferential.differences(list_of_statements).should be_empty
   end
 
-  it "reads each spelling of on and off as C does" do
+  it_with_the_reference_library "reads each spelling of on and off as C does" do
     list_of_statements = [] of String
     DurabilityDifferential::VALUES.each do |value|
       list_of_statements << "PRAGMA fullfsync=0" << "PRAGMA fullfsync=#{value}" << "PRAGMA fullfsync"
@@ -276,7 +276,7 @@ describe "Grant::SQLiteEngine PRAGMA fullfsync and checkpoint_fullfsync" do
     DurabilityDifferential.differences(list_of_statements).should be_empty
   end
 
-  it "matches C over 4,000 seeded random statements in 200 connections" do
+  it_with_the_reference_library "matches C over 4,000 seeded random statements in 200 connections" do
     # Apple's build also turns synchronous down to NORMAL in WAL mode
     # (DEFAULT_WAL_SYNCHRONOUS=1), where upstream's keeps FULL, as the
     # engine does; each connection starts both flags off, as upstream's
