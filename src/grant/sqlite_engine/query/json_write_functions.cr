@@ -196,16 +196,29 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # A call of a function that reads its arguments' subtypes
-  # (sqlite3_value_subtype): json_array, json_object, json_quote, json_set
-  # and the like embed text that came from a JSON function as JSON, and
-  # other text as a string.
-  class SubtypeReadingFunctionExpr < FunctionExpr
-    def evaluate(frame : Frame) : Value
-      value_with_subtype(frame)[0]
+  # Readies the operands of a function that reads subtypes, once, when it
+  # is compiled: the subqueries and the min() and max() aggregates whose
+  # value can reach it keep that value's subtype. The others of a statement
+  # keep none, so ordinary values cost nothing.
+  module SubtypeReader
+    # collar: none, json_subtype_differential_spec.cr covers it against C
+    def self.prepare(expression : Expr) : Nil
+      case expression
+      when ScalarSubqueryExpr, MinMaxResultExpr then expression.keep_subtype
+      when SubtypeReadingFunctionExpr           then nil # its own operands are ready
+      else                                           expression.each_child { |child| prepare(child) }
+      end
     end
+  end
+
+  # A call of min(), max() or nullif(), which return one of their arguments
+  # (sqlite3_result_value) with the subtype it has.
+  class SubtypePassingFunctionExpr < FunctionExpr
+    # Whether the argument's mark is handed on (`Compiler#settle_mark`).
+    property? carries_mark = false
 
     def value_with_subtype(frame : Frame) : {Value, UInt8}
+      return {evaluate(frame), 0_u8} unless carries_mark?
       values = Array(Value).new(@arguments.size)
       list_of_subtypes = Array(UInt8).new(@arguments.size)
       @arguments.each do |argument|
@@ -217,6 +230,24 @@ module Grant::SQLiteEngine::Query
       session.result_subtype = 0_u8
       value = @definition.implementation.call(values, ScalarFunctions::CallContext.new(@collation, session, list_of_subtypes))
       {value, value.nil? ? 0_u8 : session.result_subtype}
+    end
+  end
+
+  # A call of a function that reads its arguments' subtypes
+  # (sqlite3_value_subtype): json_array, json_object, json_quote, json_set
+  # and the like embed text that came from a JSON function as JSON, and
+  # other text as a string.
+  class SubtypeReadingFunctionExpr < SubtypePassingFunctionExpr
+    # Asks every one of *arguments* to keep its subtype for this call.
+    def initialize(definition : ScalarFunctions::Definition, arguments : Array(Expr))
+      super
+      self.carries_mark = true
+      arguments.each { |argument| SubtypeReader.prepare(argument) }
+    end
+
+    # The call's value alone, for a reader that needs no subtype.
+    def evaluate(frame : Frame) : Value
+      value_with_subtype(frame)[0]
     end
   end
 end

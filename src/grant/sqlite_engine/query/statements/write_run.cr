@@ -782,7 +782,7 @@ module Grant::SQLiteEngine::Query
     private def key_expression_program(table : WriteTable, rule : IndexRule) : RowProgram
       table.key_expression_programs[rule.layout.entry.object_name] ||= begin
         pseudo = PseudoTable.new(table.name, table.table_info)
-        RowProgram.new(@session, RowProgram.columns(rule.list_of_key_expressions), [pseudo], deterministic_context: "an index")
+        RowProgram.new(@session, RowProgram.columns(rule.list_of_key_expressions), [pseudo], deterministic_context: "an index", plain_json: true)
       end
     end
 
@@ -908,7 +908,7 @@ module Grant::SQLiteEngine::Query
       return true unless where
       program = table.partial_programs[index.entry.object_name] ||= begin
         pseudo = PseudoTable.new(table.name, table.table_info)
-        RowProgram.new(@session, RowProgram.columns([where] of SQL::Expression), [pseudo], deterministic_context: "an index")
+        RowProgram.new(@session, RowProgram.columns([where] of SQL::Expression), [pseudo], deterministic_context: "an index", plain_json: true)
       end
       pseudo = program.list_of_pseudo_tables[0]
       pseudo.row = row
