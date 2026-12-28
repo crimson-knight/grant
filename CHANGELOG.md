@@ -25,6 +25,8 @@
   keep its triggers, with the same text and in the same order. The same calls failed on a table that a view reads
   (`error in view v: no such table`); they work now, and the view stays. A rebuild outside a migration also puts
   `PRAGMA foreign_keys` back to what it was; until now it was always on afterward.
+  On Grant's SQLite engine, `ALTER TABLE ... RENAME TO` with `PRAGMA legacy_alter_table` on now leaves views, the
+  bodies of triggers and, with foreign keys off, `REFERENCES` as they are, as C SQLite does.
   - **What can change for your app:** a trigger or view that cannot work on the new table, for example because it
     names the removed column, stops the change with `Grant::Schema::InvalidDefinition`. The error names it, and
     nothing is changed. See

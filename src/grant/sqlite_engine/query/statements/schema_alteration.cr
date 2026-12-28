@@ -202,9 +202,14 @@ module Grant::SQLiteEngine::Query
     end
 
     # The stored statement with references to the table *old_name* renamed.
+    # With legacy_alter_table on, C leaves the bodies of triggers and views as
+    # they are, and a REFERENCES too unless foreign_keys is on.
     private def rename_in(sql : String, type : String, old_name : String, replacement : String, own : Bool) : String
       tokens = SchemaAlteration.tokens(sql)
       replacements = {} of Int32 => String
+      legacy = @session.legacy_alter_table?
+      # The first ON of an index or a trigger stands before its table.
+      table_index = tokens.index(&.kind.on?).try(&.+(1))
       tokens.each_with_index do |token, index|
         next unless token.same_name?(old_name)
         previous = index > 0 ? tokens[index - 1] : nil
@@ -213,8 +218,9 @@ module Grant::SQLiteEngine::Query
                 when previous.nil?                then false
                 when previous.kind.table? && own  then type == "table"
                 when previous.kind.exists? && own then type == "table"
-                when previous.kind.references?    then true
-                when previous.kind.on? && own     then type == "index" || type == "trigger"
+                when previous.kind.references?    then !legacy || @session.foreign_keys?
+                when index == table_index && own  then type == "index" || type == "trigger"
+                when legacy                       then false
                 when type == "trigger"
                   previous.kind.into? || previous.kind.update? || previous.kind.from? || previous.kind.join_keyword? ||
                     previous.kind.join? || (previous.kind.comma? && view_from_list?(tokens, index)) || following.try(&.kind.dot?) || false

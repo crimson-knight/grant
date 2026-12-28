@@ -140,6 +140,28 @@ describe "Grant::SQLiteEngine PRAGMAs of milestone G6" do
     PragmaDifferential.differences(setup + view, ["PRAGMA legacy_alter_table=OFF"] + rebuild).should be_empty
   end
 
+  ["ON", "OFF"].each do |legacy|
+    ["ON", "OFF"].each do |keys|
+      it "renames what C renames with legacy_alter_table #{legacy} and foreign_keys #{keys}" do
+        used = <<-SQL
+          CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER, up INTEGER REFERENCES p(id));
+          CREATE TABLE child(p_id INTEGER REFERENCES p(id), FOREIGN KEY(p_id) REFERENCES "p"(id));
+          CREATE INDEX by_v ON p(v) WHERE v > 0;
+          CREATE VIEW numbers AS SELECT p.v, c.p_id FROM p JOIN child AS c ON p.id = c.p_id;
+          CREATE TRIGGER on_p AFTER UPDATE OF v ON p WHEN new.v > 0 BEGIN
+            UPDATE p SET v = 0 WHERE p.id = new.id;
+            INSERT INTO child SELECT p.id FROM child JOIN p ON p.id = child.p_id;
+          END;
+          CREATE TRIGGER on_child AFTER INSERT ON child BEGIN DELETE FROM p WHERE id = new.p_id; END;
+          SQL
+        rename = ["PRAGMA legacy_alter_table=#{legacy}", "PRAGMA foreign_keys=#{keys}", "BEGIN", "ALTER TABLE p RENAME TO renamed",
+                  "SELECT name, tbl_name, sql FROM sqlite_master ORDER BY name", "PRAGMA foreign_key_list(child)", "PRAGMA foreign_key_list(renamed)",
+                  "SELECT * FROM numbers", "ROLLBACK"]
+        PragmaDifferential.differences(used, rename).should be_empty
+      end
+    end
+  end
+
   it "lists foreign key violations as C does" do
     list_of_queries = ["PRAGMA foreign_key_check", "PRAGMA foreign_key_check(posts)", "PRAGMA foreign_key_check(authors)",
                        "PRAGMA foreign_key_check(missing)", "SELECT * FROM pragma_foreign_key_check"]
