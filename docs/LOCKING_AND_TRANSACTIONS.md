@@ -104,6 +104,24 @@ is a savepoint instead.
 SQLite allows one writer at a time, so there the independent block can write only before the outer block
 has written; after that its write fails with a busy or locked error.
 
+`transaction` on the raw connection that `with_connection` yields is a Grant transaction as well. Saves in
+it join it, and `after_commit` waits for its end. Inside an open transaction it is a savepoint, so
+`DB::Rollback` undoes only this block:
+
+```crystal
+User.transaction do
+  User.create!(name: "Ada") # stored
+
+  User.with_connection do |raw|
+    raw.transaction do
+      raw.exec("INSERT INTO audits (note) VALUES ('second user')")
+      User.create!(name: "Grace")
+      raise DB::Rollback.new # Undoes the audit row and Grace
+    end
+  end
+end
+```
+
 A block that holds a transaction, a savepoint, a connection or an advisory lock can stand inside another
 such block, also with a loop or a yielding method in between. Leave the inner one with `next`. This goes for
 `transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock`, `SchemaTenant.with` and

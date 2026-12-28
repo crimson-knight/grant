@@ -192,5 +192,20 @@ Every Grant statement of the fiber on that adapter, and any transaction opened
 inside the block, uses the pinned connection. The block holds a pool connection
 for its whole run: keep slow non-database work out of it.
 
+`raw.transaction` and `raw.begin_transaction` open a Grant transaction, so raw
+statements and saves are stored together or not at all:
+
+```crystal
+User.with_connection do |raw|
+  raw.transaction do
+    raw.exec("INSERT INTO audits (note) VALUES ('new user')")
+    User.create!(name: "Ada")
+  end # stores both rows, or neither when the block raises
+end
+```
+
+After `raw.begin_transaction`, end the transaction yourself, with `commit` or
+`rollback`, before the `with_connection` block ends.
+
 Inside another block that holds a connection, a transaction or a lock, leave this one with `next`, not
 `break` or `return`; see [Nested Transactions](LOCKING_AND_TRANSACTIONS.md#nested-transactions).

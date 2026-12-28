@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- #591: **crystal-db's `transaction` and Grant's now work as one on the connection that `with_connection`
+  yields.** Inside `raw.transaction`, a save on PostgreSQL and MySQL was stored although the block failed
+  later, and so was raw work in a `raw.transaction` inside a failed `Model.transaction`. SQLite raised
+  `cannot start a transaction within a transaction`. Now `raw.transaction` and `raw.begin_transaction` open a
+  Grant transaction there, or a savepoint when one is open, so a failed block stores nothing. The same holds
+  on the connection of a schema tenant block. Connections that you take from a pool handle or from `DB.open`
+  keep crystal-db's own transaction. See [Pinning one connection](docs/connection_pooling.md#pinning-one-connection).
+  - **What can change for your app:** a save inside `raw.transaction` is stored when that block ends, and its
+    `after_commit` runs then. When the database refuses the COMMIT, the error is Grant's, for example
+    `Grant::InvalidForeignKey`. On PostgreSQL, a block that rescues a failed statement and goes on now raises
+    `Grant::Transaction::AbortedError` at its end; before, it stored nothing without an error.
+  - `raw.begin_transaction` returns a `Grant::Transaction::DriverTransaction`, which is a `DB::Transaction`.
+    Closing it while it is open rolls it back.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**
   `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
   database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
