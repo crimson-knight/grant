@@ -32,10 +32,11 @@ module Grant::SQLiteEngine::Query
     MAX_DEPTH    =        1000
     INVALID_CHAR = 0x99999_u32
 
-    # jsonLookupStep's failures (JSON_LOOKUP_ERROR, _NOTFOUND, _PATHERROR).
+    # jsonLookupStep's failures (JSON_LOOKUP_ERROR, _NOTFOUND, _PATHERROR, _TOODEEP).
     LOOKUP_ERROR     = -1
     LOOKUP_NOTFOUND  = -2
     LOOKUP_PATHERROR = -3
+    LOOKUP_TOODEEP   = -4
 
     # jsonIsOk: bytes that need no escape inside a JSON string.
     OK_BYTES = begin
@@ -56,6 +57,66 @@ module Grant::SQLiteEngine::Query
     # jsonBadPathError: the path quoted as %Q quotes it.
     def self.bad_path(path : String) : SQLError
       SQLError.new("bad JSON path: '#{path.gsub('\'', "''")}'")
+    end
+
+    def self.path_too_deep : SQLError
+      SQLError.new("JSON path too deep")
+    end
+
+    def self.nested_too_deep : SQLError
+      SQLError.new("JSON nested too deep")
+    end
+
+    # jsonConvertInteger (json.c 3.55.0): converts a JSONB integer literal
+    # (decimal or JSON5 hex) into an Int64 if it fits, else a Float64.
+    # Returns {0, ival, 0.0} for integer, {1, 0, rval} for double,
+    # {2, 0, 0.0} for syntax error.
+    def self.convert_integer(text : Bytes) : {Int32, Int64, Float64}
+      size = text.size
+      return {2, 0_i64, 0.0} if size == 0
+      k = 0
+      negative = false
+      if text[0] == '-'.ord
+        negative = true
+        k = 1
+      elsif text[0] == '+'.ord
+        k = 1
+      end
+      magnitude = 0_u64
+      overflow = 1.0
+      if k + 2 < size && text[k] == '0'.ord && (text[k + 1] == 'x'.ord || text[k + 1] == 'X'.ord)
+        k += 2
+        while k < size
+          return {2, 0_i64, 0.0} unless hex_digit?(text[k])
+          if (magnitude >> 60) != 0_u64
+            overflow *= 16.0
+          else
+            magnitude = magnitude &* 16_u64 &+ hex_value(text[k]).to_u64
+          end
+          k += 1
+        end
+      elsif k >= size
+        return {2, 0_i64, 0.0}
+      else
+        while k < size
+          byte = text[k]
+          return {2, 0_i64, 0.0} if byte < '0'.ord || byte > '9'.ord
+          if (magnitude >> 60) != 0_u64
+            overflow *= 10.0
+          else
+            magnitude = magnitude &* 10_u64 &+ (byte - 0x30_u8).to_u64
+          end
+          k += 1
+        end
+      end
+      if overflow > 1.0 || (magnitude > 0x7fffffffffffffff_u64 && (!negative || magnitude > 0x8000000000000000_u64))
+        real = overflow * magnitude.to_f64
+        real = -real if negative
+        return {1, 0_i64, real}
+      end
+      integer = magnitude.unsafe_as(Int64)
+      integer = -integer if negative && magnitude != 0x8000000000000000_u64
+      {0, integer, 0.0}
     end
 
     # sqlite3CtypeMap classes.
@@ -191,6 +252,7 @@ module Grant::SQLiteEngine::Query
       getter? non_standard : Bool
       getter source_text : String?
       property label = 0
+      property array_index = 0_u32
 
       def initialize(@blob : Bytes, @non_standard : Bool = false, @source_text : String? = nil)
       end
@@ -224,7 +286,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonLookupStep without edits: the index of the element *path*
       # (after the "$") names, or a LOOKUP_ code.
-      def lookup(root : Int32, path : Bytes0, at : Int32 = 0, label : Int32 = 0) : Int32
+      def lookup(root : Int32, path : Bytes0, at : Int32 = 0, label : Int32 = 0, depth : Int32 = 0) : Int32
         if path[at] == 0
           @label = label
           return root
@@ -270,7 +332,8 @@ module Grant::SQLiteEngine::Query
               return LOOKUP_ERROR if type_at(value) > OBJECT
               header, size = payload_size(value)
               return LOOKUP_ERROR if header == 0 || value + header + size > finish
-              return lookup(value, path, at + i, j)
+              return LOOKUP_TOODEEP if depth + 1 >= MAX_DEPTH
+              return lookup(value, path, at + i, j, depth + 1)
             end
             j = k + size
             return LOOKUP_ERROR if type_at(j) > OBJECT
@@ -284,21 +347,21 @@ module Grant::SQLiteEngine::Query
         if path[at] == '['.ord
           return LOOKUP_NOTFOUND unless type_at(root) == ARRAY
           header, size = payload_size(root)
-          k = 0_u32
+          k = 0_u64
           i = 1
           while Json.digit?(path[at + i])
-            k = k &* 10 &+ (path[at + i] - 0x30)
+            k = k * 10_u64 + (path[at + i] - 0x30_u8).to_u64 if k < 0xffffffff_u64
             i += 1
           end
           if i < 2 || path[at + i] != ']'.ord
             return LOOKUP_PATHERROR unless path[at + 1] == '#'.ord
-            k = array_count(root).to_u32
+            k = array_count(root).to_u64
             i = 2
             if path[at + 2] == '-'.ord && Json.digit?(path[at + 3])
-              back = 0_u32
+              back = 0_u64
               i = 3
               loop do
-                back = back &* 10 &+ (path[at + i] - 0x30)
+                back = back * 10_u64 + (path[at + i] - 0x30_u8).to_u64 if back < 0xffffffff_u64
                 i += 1
                 break unless Json.digit?(path[at + i])
               end
@@ -307,10 +370,15 @@ module Grant::SQLiteEngine::Query
             end
             return LOOKUP_PATHERROR unless path[at + i] == ']'.ord
           end
+          element_index = k
           j = root + header
           finish = j + size
           while j < finish
-            return lookup(j, path, at + i + 1, 0) if k == 0
+            if k == 0_u64
+              return LOOKUP_TOODEEP if depth + 1 >= MAX_DEPTH
+              @array_index = element_index.to_u32!
+              return lookup(j, path, at + i + 1, 0, depth + 1)
+            end
             k -= 1
             header, size = payload_size(j)
             return LOOKUP_ERROR if header == 0
@@ -324,7 +392,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonTranslateBlobToText of the element at *index*; returns the index
       # after it. Malformed JSONB sets the flag in *output*.
-      def render(index : Int32, output : TextOutput) : Int32
+      def render(index : Int32, output : TextOutput, depth : Int32 = 0) : Int32
         header, size = payload_size(index)
         if header == 0
           output.malformed = true
@@ -340,36 +408,22 @@ module Grant::SQLiteEngine::Query
           output.write(@blob[payload, size])
         when INT5
           return malformed_at(index, header, size, output) if size == 0
-          text = @blob[payload, size]
-          k = 2
-          if text[0] == '-'.ord
-            output.write_byte('-'.ord.to_u8)
-            k += 1
-          elsif text[0] == '+'.ord
-            k += 1
+          kind, ival, rval = Json.convert_integer(@blob[payload, size])
+          if kind == 0
+            output.write_formatted(ival.to_s)
+          elsif kind == 1
+            output.write_formatted(Json.real_text(rval))
+          else
+            output.malformed = true
           end
-          value = 0_u64
-          overflow = false
-          while k < size
-            unless Json.hex_digit?(text[k])
-              output.malformed = true
-              break
-            end
-            if (value >> 60) != 0
-              overflow = true
-            else
-              value = value &* 16 &+ Json.hex_value(text[k])
-            end
-            k += 1
-          end
-          output.write_formatted(overflow ? "9.0e999" : value.to_s)
         when FLOAT5
           return malformed_at(index, header, size, output) if size == 0
           text = @blob[payload, size]
           k = 0
           if text[0] == '-'.ord
             output.write_byte('-'.ord.to_u8)
-            k += 1
+            return malformed_at(index, header, size, output) if size <= 1
+            k = 1
           end
           output.write_byte('0'.ord.to_u8) if text[k]? == '.'.ord
           while k < size
@@ -391,8 +445,11 @@ module Grant::SQLiteEngine::Query
           output.write_byte('['.ord.to_u8)
           j = payload
           finish = j + size
-          while j < finish && !output.malformed?
-            j = render(j, output)
+          if depth + 1 > MAX_DEPTH
+            output.too_deep = true
+          end
+          while j < finish && !output.error?
+            j = render(j, output, depth + 1)
             output.write_byte(','.ord.to_u8)
           end
           output.malformed = true if j > finish
@@ -403,8 +460,11 @@ module Grant::SQLiteEngine::Query
           output.write_byte('{'.ord.to_u8)
           j = payload
           finish = j + size
-          while j < finish && !output.malformed?
-            j = render(j, output)
+          if depth + 1 > MAX_DEPTH
+            output.too_deep = true
+          end
+          while j < finish && !output.error?
+            j = render(j, output, depth + 1)
             output.write_byte((count & 1) == 1 ? ','.ord.to_u8 : ':'.ord.to_u8)
             count += 1
           end
@@ -492,16 +552,19 @@ module Grant::SQLiteEngine::Query
         output.write_byte('"'.ord.to_u8)
       end
 
-      # The JSON text of the element at *index*, raising "malformed JSON".
+      # The JSON text of the element at *index*, raising on error.
+      # collar: none, json_spec.cr covers it against C
       def text_at(index : Int32) : String
         output = TextOutput.new
         render(index, output)
+        raise Json.nested_too_deep if output.too_deep?
         raise Json.malformed if output.malformed?
         output.to_s
       end
 
       # jsonReturnFromBlob: the SQL value of the element at *index*;
       # arrays and objects as JSON text.
+      # collar: none, json_spec.cr covers it against C
       def sql_value(index : Int32) : Value
         header, size = payload_size(index)
         raise Json.malformed if header == 0
@@ -517,30 +580,18 @@ module Grant::SQLiteEngine::Query
           raise Json.malformed if size != 0
           0_i64
         when INT, INT5
-          raise Json.malformed if size == 0
-          negative = false
-          start = payload
-          length = size
-          if @blob[start] == '-'.ord
-            raise Json.malformed if length < 2
-            start += 1
-            length -= 1
-            negative = true
-          end
-          text = @blob[start, length]
-          code, value = Json.dec_or_hex_to_i64(text)
-          if code == 0
-            if value < 0
-              real = value.unsafe_as(UInt64).to_f64
-              return negative ? -real : real
+          text = @blob[payload, size]
+          kind, ival, rval = Json.convert_integer(text)
+          if kind == 0
+            return ival
+          elsif kind == 1
+            first = (text[0] == '-'.ord || text[0] == '+'.ord) ? 1 : 0
+            if !(first + 1 < size && text[first] == '0'.ord && (text[first + 1] == 'x'.ord || text[first + 1] == 'X'.ord))
+              return to_real(text)
             end
-            return negative ? -value : value
-          elsif code == 3 && negative
-            return Int64::MIN
-          elsif code == 1
-            raise Json.malformed
+            return rval
           end
-          to_real(@blob[payload, size])
+          raise Json.malformed
         when FLOAT, FLOAT5
           raise Json.malformed if size == 0
           to_real(@blob[payload, size])
@@ -567,6 +618,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonbValidityCheck: 0 when the element from *index* to *finish* is
       # well-formed JSONB, else the 1-based offset of the problem.
+      # collar: none, json_spec.cr covers it against C
       def validity_check(index : Int32, finish : Int32, depth : Int32) : Int32
         return index + 1 if depth > MAX_DEPTH
         header, size = payload_size(index)
@@ -585,6 +637,7 @@ module Grant::SQLiteEngine::Query
             return index + 1 if size < 2
           end
           k = index + header + size
+          return j + 1 if z[j] == '0'.ord && j < k - 1
           while j < k
             return j + 1 unless Json.digit?(z[j])
             j += 1
@@ -621,10 +674,14 @@ module Grant::SQLiteEngine::Query
             return j + 1 unless Json.digit?(at.call(j + 1))
             j += 2
             seen = 1
-          elsif z[j] == '0'.ord && x == FLOAT
-            return j + 1 if j + 3 > k
-            return j + 1 if at.call(j + 1) != '.'.ord && at.call(j + 1) != 'e'.ord && at.call(j + 1) != 'E'.ord
-            j += 1
+          elsif z[j] == '0'.ord
+            if x == FLOAT
+              return j + 1 if j + 3 > k
+              return j + 1 if at.call(j + 1) != '.'.ord && at.call(j + 1) != 'e'.ord && at.call(j + 1) != 'E'.ord
+              j += 1
+            elsif Json.digit?(at.call(j + 1))
+              return j + 1
+            end
           end
           while j < k
             byte = z[j]
@@ -640,7 +697,7 @@ module Grant::SQLiteEngine::Query
               next
             end
             if byte == 'e'.ord || byte == 'E'.ord
-              return j + 1 if seen == 2
+              return j + 1 if seen == 2 || j == index + header || (j == index + header + 1 && z[index + header] == '-'.ord)
               return j + 1 if j == k - 1
               if at.call(j + 1) == '+'.ord || at.call(j + 1) == '-'.ord
                 j += 1
@@ -765,9 +822,16 @@ module Grant::SQLiteEngine::Query
       STATIC_SIZE = 100
 
       property? malformed = false
+      property? too_deep = false
       # JSTRING_ERR: a BLOB that is not JSONB was given as a value. C reports
       # it when the function returns, unless another error replaces it.
       property? holds_blob_error = false
+
+      # collar: none, json_spec.cr covers it against C
+      def error? : Bool
+        @malformed || @too_deep
+      end
+
       # Whether C would have moved the text out of JsonString.zSpace (bStatic
       # cleared): only such results enter the parse cache (jsonReturnString).
       getter? grown = false
@@ -974,6 +1038,7 @@ module Grant::SQLiteEngine::Query
     ] of UInt8
 
     # The text of a TEXTJ / TEXT5 payload with its escapes decoded.
+    # collar: none, json_spec.cr covers it against C
     def self.unescape(z : Bytes) : String
       output = IO::Memory.new(z.size)
       index = 0
@@ -981,7 +1046,10 @@ module Grant::SQLiteEngine::Query
         byte = z[index]
         if byte == '\\'.ord
           consumed, v = unescape_one(z[index, z.size - index])
-          if v <= 0x7f
+          if v == 0 && index + consumed == z.size &&
+             index + 1 < z.size && (z[index + 1] == '\n'.ord || z[index + 1] == '\r'.ord || z[index + 1] == 0xe2_u8)
+            # A JSON5 line continuation at the end of the string contributes no characters.
+          elsif v <= 0x7f
             output.write_byte(v.to_u8)
           elsif v <= 0x7ff
             output.write_byte((0xc0 | (v >> 6)).to_u8!)
@@ -1144,6 +1212,7 @@ module Grant::SQLiteEngine::Query
       # One element at *i*: the index after it, or 0 at end of input, -1 on
       # a syntax error, -2 '}', -3 ']', -4 ',', -5 ':' (error_at holds the
       # position of the character seen).
+      # collar: none, json_spec.cr covers it against C
       def translate(i : Int32) : Int32
         z = @z
         loop do
@@ -1161,12 +1230,30 @@ module Grant::SQLiteEngine::Query
             loop do
               blob_at = @blob.size
               x = translate(j)
+              parse_label_identifier = false
               if x <= 0
                 if x == -2
                   j = @error_at
                   @non_standard = true if @blob.size != start
                   break
                 end
+                parse_label_identifier = true
+              else
+                tag = @blob[blob_at] & 0x0f
+                if tag < TEXT || tag > TEXTRAW
+                  ws = Json.json5_whitespace(z, j)
+                  if Json.id_start?(z[j + ws])
+                    # JSON5 unquoted label spelling a keyword (true, false, null, NaN, Infinity).
+                    @blob.truncate(0, blob_at)
+                    x = 0
+                    parse_label_identifier = true
+                  else
+                    @error_at = j
+                    return -1
+                  end
+                end
+              end
+              if parse_label_identifier
                 j += Json.json5_whitespace(z, j)
                 op = TEXT
                 escaped = z[j] == '\\'.ord && four_hex_u?(j + 1)
@@ -1190,11 +1277,6 @@ module Grant::SQLiteEngine::Query
                   @error_at = j if x != -1
                   return -1
                 end
-              end
-              t = @blob[blob_at] & 0x0f
-              if t < TEXT || t > TEXTRAW
-                @error_at = j
-                return -1
               end
               j = x
               if z[j] == ':'.ord

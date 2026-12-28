@@ -28,10 +28,10 @@ module Grant::SQLiteEngine::Query
   end
 
   # `(SELECT ...)` as a value: the first column of the first row, or NULL.
+  # SQLite 3.55.0 emits OP_ClrSubtype on SRT_Mem, so a scalar subquery never
+  # preserves a subtype.
   class ScalarSubqueryExpr < SubqueryExpr
     @value : Value = nil
-    @subtype = 0_u8
-    @keeps_subtype = false
 
     def initialize(producer : Producer, outer_slots : Set(Int32), @result_affinity : ExpressionAffinity)
       super(producer, outer_slots)
@@ -43,20 +43,8 @@ module Grant::SQLiteEngine::Query
       @producer.open(frame)
       row = @producer.next_row(frame)
       @value = row ? row[0]? : nil
-      @subtype = row ? @producer.subtype : 0_u8 if @keeps_subtype
       remember(frame)
       @value
-    end
-
-    # Makes the subquery hand over its value's subtype as well.
-    def keep_subtype : Nil
-      @keeps_subtype = true
-      @producer.keep_subtype
-    end
-
-    # C leaves the value in a register (SRT_Mem), subtype included.
-    def value_with_subtype(frame : Frame) : {Value, UInt8}
-      {evaluate(frame), @subtype}
     end
 
     def affinity : ExpressionAffinity
@@ -147,8 +135,7 @@ module Grant::SQLiteEngine::Query
     @empty = true
 
     def initialize(producer : Producer, outer_slots : Set(Int32), @list_of_operands : Array(Expr),
-                   @list_of_affinities : Array(ExpressionAffinity), @list_of_collations : Array(Collation), @negated : Bool,
-                   @nulls_from_first_entry_only : Bool = false)
+                   @list_of_affinities : Array(ExpressionAffinity), @list_of_collations : Array(Collation), @negated : Bool)
       super(producer, outer_slots)
       mark_collate_from(@list_of_operands)
     end
@@ -215,8 +202,6 @@ module Grant::SQLiteEngine::Query
           @rows << converted
         end
       end
-      # A DESC index's first entry is NULL only when every entry is.
-      @has_null_row = @keys.empty? if @nulls_from_first_entry_only && !@empty
       remember(frame)
     end
 

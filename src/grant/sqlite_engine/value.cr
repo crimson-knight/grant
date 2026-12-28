@@ -41,32 +41,17 @@ module Grant::SQLiteEngine
       end
     end
 
-    # SQLite renders a REAL as text with 15 significant digits, or as many
-    # more as it takes to read back the same double, always with a decimal
-    # point in the mantissa ("1.0e+20", "100.0").
+    # SQLite renders a REAL as text with "%!.17g" (vdbeMemRenderNum in
+    # SQLite 3.55.0), always with a decimal point in the mantissa.
     def self.real_to_text(value : Float64) : String
-      return value > 0 ? "Inf" : "-Inf" if value.infinite?
-      text = "%.15g" % value
-      text = "%.16g" % value unless Affinity.parse_real_literal(text) == value
-      text = "%.17g" % value unless Affinity.parse_real_literal(text) == value
-      mantissa, separator, exponent = text.partition('e')
-      mantissa = "#{mantissa}.0" unless mantissa.includes?('.')
-      "#{mantissa}#{separator}#{exponent}"
+      Query::NumericText.real_text(value)
     end
 
+    # collar: none, only Affinity.apply calls it; new_parent_check_spec.cr covers it against C
     protected def self.numeric_from(value : Value) : Value
-      # sqlite3VdbeIntegerAffinity: a REAL that equals an INTEGER strictly
-      # inside the Int64 range becomes that INTEGER.
-      return StoredValue.whole_number(value) if value.is_a?(Float64)
+      return StoredValue.whole_number(value, from_text: false) if value.is_a?(Float64)
       return value unless value.is_a?(String)
-      trimmed = value.strip
-      if integer = trimmed.to_i64?(whitespace: false, underscore: false, prefix: false, strict: true)
-        return integer
-      end
-      if real = parse_real(trimmed)
-        return numeric_from(real)
-      end
-      value
+      Query::ValueSemantics.numeric_affinity(value)
     end
 
     private def self.parse_real(text : String) : Float64?

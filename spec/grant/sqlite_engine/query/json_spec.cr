@@ -43,6 +43,9 @@ module JsonSpecFixture
     %(['\\q']),
     %({"k\\"q":1, "k\\u0022r": 2}),
     %([-0x0, -.5, -5., 00, -01]),
+    %({Infinity: 1, true: 2, false: 3, null: 4, NaN: 5}),
+    %([99999999999999999999, -99999999999999999999, 0x10000000000000000, -0x10000000000000000]),
+    %(['a\\\n', 'b\\\r\n', 'c\\']),
   ]
 
   PATHS = [
@@ -103,6 +106,12 @@ module JsonSpecFixture
       "WITH t(a) AS MATERIALIZED (SELECT json(1)) SELECT subtype(a) FROM t",
       "SELECT subtype(json_extract(json('{\"a\":1}'), '$.a'))",
       "SELECT subtype(json('{'))",
+      # 3.55.0: unquoted keyword labels, >64-bit integers, json_valid cache bypass,
+      # json_each/json_tree path escaping for quotes/backslashes, and depth limit.
+      "SELECT json('{Infinity:1,true:2,false:3,null:4,NaN:5}'), json_valid('{Infinity:1}', 2)",
+      "SELECT json('[99999999999999999999,0x10000000000000000]'), typeof(json_extract('[99999999999999999999]', '$[0]')), json_extract('[99999999999999999999]', '$[0]')",
+      "SELECT json_valid(json_set('{a:1}', '$.b', 2), 1), json_valid('{a:1}', 1)",
+      "SELECT key, fullkey, path FROM json_tree('{\"a\\\\b\":{\"c\\\"d\":1}}') ORDER BY id",
     ].each { |sql| list << {sql, [] of V} }
     list
   end

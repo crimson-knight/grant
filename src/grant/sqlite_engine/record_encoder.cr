@@ -64,27 +64,22 @@ module Grant::SQLiteEngine
       converted
     end
 
-    # A REAL as TEXT affinity stores it: 15 significant digits with a
-    # decimal point in the mantissa ("%!.15g", sqlite3VdbeMemStringify in
-    # SQLite 3.45 to 3.51), "Inf" and "-Inf", and -0.0 as "0.0". SQLite 3.52
-    # and later print 17 digits when 15 do not read back the same double.
+    # A REAL as TEXT affinity stores it: "%!.17g" (vdbeMemRenderNum in
+    # SQLite 3.55.0), "Inf" and "-Inf", and -0.0 as "0.0".
     def self.real_text(value : Float64) : String
-      return value > 0 ? "Inf" : "-Inf" if value.infinite?
-      return "0.0" if value == 0
-      mantissa, separator, exponent = ("%.15g" % value).partition('e')
-      mantissa = "#{mantissa}.0" unless mantissa.includes?('.')
-      "#{mantissa}#{separator}#{exponent}"
+      Query::NumericText.real_text(value)
     end
 
     # NUMERIC and INTEGER affinity: text that reads as a number becomes one,
     # and a REAL that is a whole number inside the Int64 range becomes an
     # INTEGER (sqlite3VdbeIntegerAffinity).
+    # collar: none, new_parent_check_spec.cr and select_spec.cr cover it against C
     def self.numeric(value : Value) : Value
       if value.is_a?(String)
         number = number_from_text(value)
         return number.nil? ? value : number
       end
-      return whole_number(value) if value.is_a?(Float64)
+      return whole_number(value, from_text: false) if value.is_a?(Float64)
       value
     end
 
@@ -98,27 +93,20 @@ module Grant::SQLiteEngine
       value
     end
 
-    # The INTEGER a whole REAL equals, or the REAL itself.
-    def self.whole_number(real : Float64) : Value
-      return real unless real > -TWO_TO_THE_63 && real < TWO_TO_THE_63
-      integer = real.to_i64
-      integer.to_f64 == real && integer != Int64::MIN && integer != Int64::MAX ? integer : real
+    # The INTEGER a whole REAL equals, or the REAL itself
+    # (sqlite3VdbeIntegerAffinity). Keeps -0.0 as REAL and, when parsed from
+    # text, keeps -2^63 as REAL.
+    def self.whole_number(real : Float64, from_text : Bool = false) : Value
+      Query::ValueSemantics.integer_affinity(real, from_text: from_text)
     end
 
     # sqlite3AtoF and sqlite3Atoi64: decimal text with optional surrounding
     # whitespace, sign, fraction and exponent. An integer that does not fit
     # Int64 is read as a REAL. Returns nil for text that is not a number.
+    # collar: none, new_parent_check_spec.cr and select_spec.cr cover it against C
     def self.number_from_text(text : String) : Value
-      trimmed = text.strip(" \t\n\f\v\r")
-      return unless TextScan.decimal_number?(trimmed)
-      unless trimmed.includes?('.') || trimmed.includes?('e') || trimmed.includes?('E')
-        if integer = trimmed.lchop('+').to_i64?
-          return integer
-        end
-      end
-      real = Affinity.parse_real_literal(trimmed.lchop('+'))
-      return unless real
-      whole_number(real)
+      converted = Query::ValueSemantics.numeric_affinity(text)
+      converted.is_a?(String) ? nil : converted
     end
 
     # vdbeMemTypeName: an integer is "INT".

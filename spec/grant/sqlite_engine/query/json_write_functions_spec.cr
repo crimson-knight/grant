@@ -150,12 +150,12 @@ describe "Grant::SQLiteEngine::Query JSON functions that build and edit JSON" do
       .should eq([[%({"a":1,"c":3})] of JsonWriteSpecFixture::V])
   end
 
-  # C keeps the subtype when the subquery's plan hands the value over in a
-  # register, and loses it in a sorter. json_subtype_differential_spec.cr
-  # compares every form with C.
-  it "carries the JSON subtype out of a scalar subquery" do
+  # C 3.55.0 clears the JSON subtype across every scalar subquery
+  # (OP_ClrSubtype on SRT_Mem). json_subtype_differential_spec.cr compares
+  # every form with C.
+  it "clears the JSON subtype across a scalar subquery" do
     SQLiteQueryOracle.engine_query(session, "SELECT json_array((SELECT json('[1]'))), json_array((SELECT json('[1]') FROM t ORDER BY v LIMIT 1))").list_of_rows
-      .should eq([[%([[1]]), %(["[1]"])] of JsonWriteSpecFixture::V])
+      .should eq([[%(["[1]"]), %(["[1]"])] of JsonWriteSpecFixture::V])
   end
 
   unless SQLiteEngineReferenceLibrary.linked?

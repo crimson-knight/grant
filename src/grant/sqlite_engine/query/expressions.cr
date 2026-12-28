@@ -328,9 +328,10 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # `excluded.x` in an upsert's DO UPDATE. C reads it as a bare register
-  # (TK_REGISTER), so a comparison takes the affinity and collation of its
-  # other side only.
+  # `excluded.x` in an upsert's DO UPDATE. C 3.55.0 keeps the column's
+  # identity on the register (`op2 = TK_COLUMN`), so comparisons take the
+  # column's affinity and collation (and rowid keeps INTEGER affinity with
+  # no collation).
   class ExcludedColumnExpr < Expr
     getter slot : Int32
 
@@ -339,6 +340,14 @@ module Grant::SQLiteEngine::Query
 
     def evaluate(frame : Frame) : Value
       @value.evaluate(frame)
+    end
+
+    def affinity : ExpressionAffinity
+      @value.affinity
+    end
+
+    def collation_sequence : Collation?
+      @value.collation_sequence
     end
 
     def column_name? : String?

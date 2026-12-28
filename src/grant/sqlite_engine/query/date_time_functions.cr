@@ -41,7 +41,7 @@ module Grant::SQLiteEngine::Query
   # SQLite's date and time functions (lang_datefunc.html): date(), time(),
   # datetime(), julianday(), unixepoch(), strftime() and timediff(), and
   # the functions behind CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP,
-  # each ported from date.c of SQLite 3.51.0.
+  # each ported from date.c of SQLite 3.55.0.
   #
   # ```
   # DateTimeFunctions.date(["2026-01-31", "+1 month"] of Value, DateTime::Call.new(session, "date")) # => "2026-03-03"
@@ -85,11 +85,12 @@ module Grant::SQLiteEngine::Query
 
     # isDate: the time value *arguments* describe, a time value followed by
     # modifiers ('now' without any argument); nil where C gives NULL.
+    # collar: none, date_time_spec.cr covers it against C
     def self.moment(arguments : Array(Value), call : DateTime::Call, first : Int32 = 0, count : Int32 = arguments.size - first) : DateTime?
       moment = DateTime.new
       if count == 0
         return if moment.take_current_time(call)
-        return finish(moment, count)
+        return finish(moment)
       end
       value = arguments[first]
       if value.is_a?(Int64) || value.is_a?(Float64)
@@ -102,17 +103,19 @@ module Grant::SQLiteEngine::Query
       while index < count
         modifier = DateTime::Text.of(arguments[first + index]) || return
         return if moment.apply_modifier(modifier, index, call)
+        return if moment.has_error?
         index += 1
       end
-      finish(moment, count)
+      finish(moment)
     end
 
-    private def self.finish(moment : DateTime, count : Int32) : DateTime?
+    # collar: none, only moment calls it; date_time_spec.cr covers it against C
+    private def self.finish(moment : DateTime) : DateTime?
       moment.compute_julian_day
       return if moment.has_error? || !DateTime.julian_day_in_range?(moment.julian_day_milliseconds)
-      # A lone YYYY-MM-DD past the 28th is normalized: 2023-02-31 reads
-      # as 2023-03-03.
-      moment.has_valid_date = false if count == 1 && moment.has_valid_date? && moment.day > 28
+      # A YYYY-MM-DD past the 28th is normalized: 2023-02-31 reads as
+      # 2023-03-03.
+      moment.has_valid_date = false if moment.has_valid_date? && moment.day > 28
       moment
     end
 
@@ -243,21 +246,35 @@ module Grant::SQLiteEngine::Query
       String.new(io.to_slice)
     end
 
+    # appendYear: *year* as at least 4 digits, preceded by "-" when negative.
+    # collar: none, only write_conversion calls it; date_time_spec.cr covers it against C
+    private def self.append_year(io : IO, year : Int32) : Nil
+      if year < 0
+        io << '-'
+        padded(io, -year, 4)
+      else
+        padded(io, year, 4)
+      end
+    end
+
     # One % conversion of strftime; false when SQLite has no such
     # conversion.
+    # collar: none, only strftime calls it; date_time_spec.cr covers it against C
     private def self.write_conversion(io : IO, conversion : Char, moment : DateTime) : Bool
       case conversion
       when 'd' then padded(io, moment.day, 2)
       when 'e' then padded(io, moment.day, 2, zero: false)
       when 'f' then padded_seconds(io, Math.min(moment.seconds, 59.999))
       when 'F'
-        padded(io, moment.year, 4)
+        append_year(io, moment.year)
         io << '-'
         padded(io, moment.month, 2)
         io << '-'
         padded(io, moment.day, 2)
-      when 'G' then padded(io, moment.thursday_of_same_week.year, 4)
-      when 'g' then padded(io, moment.thursday_of_same_week.year.remainder(100), 2)
+      when 'G' then append_year(io, moment.thursday_of_same_week.year)
+      when 'g'
+        iso_year = moment.thursday_of_same_week.year
+        padded(io, (iso_year < 0 ? -iso_year : iso_year).remainder(100), 2)
       when 'H' then padded(io, moment.hour, 2)
       when 'k' then padded(io, moment.hour, 2, zero: false)
       when 'I' then padded(io, twelve_hour(moment.hour), 2)
@@ -294,7 +311,7 @@ module Grant::SQLiteEngine::Query
       when 'U' then padded(io, (moment.days_after_january_first - moment.days_after_sunday + 7).tdiv(7), 2)
       when 'V' then padded(io, moment.thursday_of_same_week.days_after_january_first.tdiv(7) + 1, 2)
       when 'W' then padded(io, (moment.days_after_january_first - moment.days_after_monday + 7).tdiv(7), 2)
-      when 'Y' then padded(io, moment.year, 4)
+      when 'Y' then append_year(io, moment.year)
       when '%' then io << '%'
       else          return false
       end
