@@ -58,7 +58,7 @@ module Grant::SQLiteEngine
 
     # The SQLite release whose file format the writer follows; written at
     # header offset 96 on every commit (fileformat2.html §1.3.16).
-    WRITER_VERSION_NUMBER = 3_051_000_u32
+    WRITER_VERSION_NUMBER = 3_055_000_u32
 
     # Header offsets (fileformat2.html §1.3).
     CHANGE_COUNTER_OFFSET    = 24

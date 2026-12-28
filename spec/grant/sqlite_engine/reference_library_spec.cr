@@ -3,12 +3,12 @@ require "file_utils"
 require "../../support/sqlite_engine/reference_library"
 
 # SQLiteEngineReferenceLibrary.shell_in, which finds the pinned C SQLite
-# 3.51.0 shell scripts/build_reference_sqlite.sh builds (#280), over stub
+# 3.55.0 shell scripts/build_reference_sqlite.sh builds (#280), over stub
 # shells that print a release and source id.
 module ReferenceShellFixture
-  PINNED = "3.51.0 #{SQLiteEngineReferenceLibrary::SOURCE_ID} (64-bit)"
-  # The 3.51.0 macOS ships: the same release, Apple's own source id.
-  APPLE = "3.51.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)"
+  PINNED = "3.55.0 #{SQLiteEngineReferenceLibrary::SOURCE_ID} (64-bit)"
+  # The same release with another source id, as a vendor's own build prints.
+  APPLE = "3.55.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)"
 
   # Yields a new directory, removed afterwards. The stubs are POSIX shell
   # scripts, so the example is pending on Windows.
