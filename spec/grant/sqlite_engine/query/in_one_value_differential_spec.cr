@@ -38,8 +38,8 @@ private INDEXED = ["CREATE TABLE t(k TEXT, n)", INDEX, ROWS]
 private OTHER   = ["CREATE TABLE u(c TEXT, m)", "INSERT INTO u VALUES ('A', 2), ('a', 1), ('b', 7)"]
 
 # t and u with an index on t(k), and after each of *list_of_additions*.
-private def indexed(*list_of_additions : String) : Array(Array(String))
-  list_of_additions.to_a.map { |addition| INDEXED + OTHER + addition.split(';').map(&.strip).reject(&.empty?) }
+private def indexed(list_of_additions : Array(String)) : Array(Array(String))
+  list_of_additions.map { |addition| INDEXED + OTHER + addition.split(';').map(&.strip).reject(&.empty?) }
 end
 
 describe "SQLite engine: IN with one value" do
@@ -70,6 +70,59 @@ describe "SQLite engine: IN with one value" do
   end
 
   describe "what counts as a constant" do
+    {"IN", "NOT IN"}.each do |operator|
+      list_of_values = [
+        "(1, 2)", "+(1, 2)", "+(+(1, 2))", "((1, 2))", "CAST((1, 2) AS TEXT)",
+        "lower((1, 2))", "CASE WHEN 1 THEN (1, 2) END", "(SELECT 1, 2)", "+(SELECT 1, 2)",
+        "((1, 2) = (1, 2))", "(SELECT 'a')", "(SELECT missing)", "(SELECT 'a' COLLATE nosuch)",
+        "'a' COLLATE nosuch", "+('a' COLLATE nosuch)", "+(+((+('a' COLLATE nosuch))))",
+        "CAST(+('a' COLLATE nosuch) AS TEXT)", "CASE WHEN 1 THEN +('a' COLLATE nosuch) END",
+        "lower(+('A' COLLATE nosuch))", "+(?1 COLLATE nosuch)", "+(?1 COLLATE NOCASE)",
+        "nosuch('a')", "abs(1, 2)", "missing", "lower('A' COLLATE NOCASE)", "('a' COLLATE nosuch) COLLATE BINARY",
+      ]
+      list_of_lines = [TABLE.first]
+      {"empty", "filled"}.each do |state|
+        list_of_lines << ROWS if state == "filled"
+        list_of_values.each_with_index do |value, index|
+          sql = "SELECT k FROM t WHERE k #{operator} (#{value}) ORDER BY n"
+          list_of_lines << "keep #{state}#{index}: #{sql}" << sql
+        end
+      end
+      PreparedStatementScenarios.matches_c "#{operator} checks scalar values at prepare and on empty and filled tables", list_of_lines
+      conditions_match_c "#{operator} refuses rows and unknown names before a write", [[TABLE.first], TABLE],
+        ["(1, 2)", "+(1, 2)", "(SELECT 1, 2)", "+(+('a' COLLATE nosuch))", "CAST('a' COLLATE nosuch AS TEXT)", "nosuch('a')"].map { |value| "k #{operator} (#{value})" }
+    end
+
+    PreparedStatementScenarios.matches_c "trim keeps its built-in meaning by default",
+      ["SELECT trim(' a ')", "SELECT 'A' IN (trim(' a ') COLLATE NOCASE)", "keep unknown: SELECT same_text('a')"]
+
+    {"untouched", "ON", "OFF"}.each do |setting|
+      list_of_settings = setting == "untouched" ? [] of String : ["PRAGMA case_sensitive_like = #{setting}"]
+      list_of_patterns = ["'a' LIKE 'A'", "'a' NOT LIKE 'A'", "'a' LIKE 'A' ESCAPE '!'", "'a' NOT LIKE 'A' ESCAPE '!'", "like('A', 'a')", "like('A', 'a', '!')", "'a' GLOB 'a'"]
+      list_of_conditions = list_of_patterns.map { |pattern| "k IN (char(97 + 0 * (#{pattern})) COLLATE NOCASE)" }
+      conditions_match_c "case_sensitive_like #{setting} before prepare", [TABLE + list_of_settings, INDEXED + list_of_settings], list_of_conditions
+      list_of_lines = TABLE.dup
+      list_of_patterns.each_with_index do |pattern, index|
+        list_of_lines << "keep p#{index}: SELECT k, #{pattern} AS flag FROM t WHERE k IN (char(?1 + 0 * (#{pattern})) COLLATE NOCASE) ORDER BY n"
+        list_of_lines << "bind p#{index}: 97" << "run p#{index}"
+      end
+      list_of_lines << "keep change: UPDATE t SET n = n + 10 WHERE #{list_of_conditions.first}"
+      list_of_lines << "keep remove: DELETE FROM t WHERE #{list_of_conditions.first}"
+      list_of_lines.concat(list_of_settings)
+      list_of_patterns.each_with_index { |_, index| list_of_lines << "run p#{index}" }
+      list_of_lines.concat(["run change", "SELECT * FROM t", "run remove", "SELECT * FROM t"])
+      PreparedStatementScenarios.matches_c "case_sensitive_like #{setting} after prepare preserves bindings", list_of_lines
+    end
+
+    arguments = "NULL, " * 999 + "'a'"
+    ForeignKeyDifferential.check "zero, maximum and excessive function arities",
+      TABLE + ["SELECT k FROM t WHERE k IN (char() COLLATE NOCASE)", "SELECT k FROM t WHERE k IN (coalesce(#{arguments}) COLLATE NOCASE)",
+               "SELECT k FROM t WHERE k IN (coalesce(NULL, #{arguments}) COLLATE NOCASE)"]
+    columns = (1..1999).map { |number| "c#{number}" }.join(",")
+    ForeignKeyDifferential.check "the last column can be sought and the next is refused",
+      ["CREATE TABLE t(#{columns}, k TEXT)", INDEX, "INSERT INTO t(k) VALUES ('a'), ('A')", "SELECT k FROM t WHERE #{SET}",
+       "CREATE TABLE excess(#{columns}, k TEXT, n)", "SELECT k FROM t WHERE rowid IN (SELECT 1)"]
+
     conditions_match_c "functions, casts and operators over constants do", [TABLE, INDEXED],
       ["k IN (lower('A') COLLATE NOCASE)", "k IN (coalesce(NULL, 'a') COLLATE NOCASE)", "k IN (ifnull(NULL, 'a') COLLATE NOCASE)", "k IN (iif(1, 'a', 'b') COLLATE NOCASE)",
        "k IN (likely('a') COLLATE NOCASE)", "k IN (CAST('a' AS TEXT) COLLATE NOCASE)", "k IN ('' || 'a' COLLATE NOCASE)", "k IN (CASE WHEN 1 THEN 'a' END COLLATE NOCASE)",
@@ -148,7 +201,7 @@ describe "SQLite engine: IN with one value" do
   end
 
   describe "the values an index looks up" do
-    conditions_match_c "keep the last of those the subquery's collation calls equal", indexed(""),
+    conditions_match_c "keep the last of those the subquery's collation calls equal", indexed([""]),
       ["k IN (SELECT c COLLATE NOCASE FROM u)", "k IN (SELECT c COLLATE NOCASE FROM u ORDER BY m)", "k IN (SELECT c COLLATE NOCASE FROM u ORDER BY m DESC)", "k IN (SELECT DISTINCT c COLLATE NOCASE FROM u)",
        "k IN (SELECT c COLLATE NOCASE FROM u LIMIT 1)", "k IN (SELECT max(c) COLLATE NOCASE FROM u)", "k IN (SELECT c COLLATE NOCASE FROM u WHERE m < 3)", "k IN (SELECT NULL COLLATE NOCASE)",
        "k IN (SELECT 'a' COLLATE NOCASE WHERE 0)", "k IN (VALUES ('a' COLLATE NOCASE))",
@@ -159,43 +212,43 @@ describe "SQLite engine: IN with one value" do
        ["CREATE TABLE t(k TEXT, n, PRIMARY KEY (n, k)) WITHOUT ROWID", ROWS], ["CREATE TABLE t(k TEXT, n PRIMARY KEY) WITHOUT ROWID", INDEX, ROWS],
        ["CREATE TABLE t(k TEXT COLLATE NOCASE, n)", INDEX, ROWS]],
       [SET, "#{SET} AND n < 9", "#{SET} AND n = 2", "k IN (SELECT 'a' COLLATE BINARY)"]
-    conditions_match_c "are looked up only by a term an index can serve", indexed("CREATE TABLE w(m INTEGER); INSERT INTO w VALUES ('a')"),
+    conditions_match_c "are looked up only by a term an index can serve", indexed(["CREATE TABLE w(m INTEGER); INSERT INTO w VALUES ('a')"]),
       ["k IN (SELECT m COLLATE NOCASE FROM w)", "k NOT IN (SELECT 'a' COLLATE NOCASE)", "+#{SET}", "(#{SET}) = 1", "(#{SET}) IS TRUE", "NOT NOT #{SET}", "k COLLATE BINARY IN (SELECT 'a' COLLATE NOCASE)",
        "k IN (SELECT 'a' COLLATE NOCASE WHERE t.n < 9)", "lower(k) IN (SELECT 'A' COLLATE NOCASE)"]
   end
 
   describe "a cheaper path beside the subquery" do
-    conditions_match_c "the rowid", indexed(""), ["#{SET} AND rowid = 2", "#{SET} AND rowid IN (1, 2)", "#{SET} AND rowid < 3", "#{SET} AND rowid IN (SELECT m FROM u)"]
-    conditions_match_c "another index", indexed("CREATE INDEX j ON t(n)", "CREATE UNIQUE INDEX j ON t(n)", "DROP INDEX i; CREATE INDEX j ON t(n); CREATE INDEX i ON t(k)"),
+    conditions_match_c "the rowid", indexed([""]), ["#{SET} AND rowid = 2", "#{SET} AND rowid IN (1, 2)", "#{SET} AND rowid < 3", "#{SET} AND rowid IN (SELECT m FROM u)"]
+    conditions_match_c "another index", indexed(["CREATE INDEX j ON t(n)", "CREATE UNIQUE INDEX j ON t(n)", "DROP INDEX i; CREATE INDEX j ON t(n); CREATE INDEX i ON t(k)"]),
       ["#{SET} AND n = 2", "#{SET} AND n IS NULL", "#{SET} AND n IN (1, 2)", "#{SET} AND n > 0", "#{SET} AND n BETWEEN 1 AND 2", "#{SET} AND k = 'A'", "#{SET} AND k > 'A'", "#{SET} AND k LIKE 'a%'"]
-    conditions_match_c "an OR and a row value", indexed("CREATE INDEX j ON t(n)"),
+    conditions_match_c "an OR and a row value", indexed(["CREATE INDEX j ON t(n)"]),
       ["#{SET} AND (n = 1 OR n = 2)", "#{SET} AND (n = 2 OR rowid = 3)", "#{SET} AND (n = 2 OR n > 0)", "#{SET} AND (n = 1 AND n < 9 OR n = 2)", "#{SET} AND (n, k) IN (SELECT 2, 'A')", "#{SET} AND (n + 0, n) IN (SELECT 2, 2)", "#{SET} AND (n, k) = (2, 'A')"]
     conditions_match_c "a term no index can serve",
-      indexed("CREATE INDEX j ON t(n)", "CREATE INDEX j ON t(n COLLATE NOCASE)", "CREATE INDEX j ON t(n) WHERE n > 5"),
+      indexed(["CREATE INDEX j ON t(n)", "CREATE INDEX j ON t(n COLLATE NOCASE)", "CREATE INDEX j ON t(n) WHERE n > 5"]),
       ["#{SET} AND n COLLATE NOCASE IN (1, 2)", "#{SET} AND n IN (n, 7)", "#{SET} AND n NOT IN (7, 8)", "#{SET} AND n + 0 = 2", "#{SET} AND lower(k) = 'a'"]
     ForeignKeyDifferential.check_each "a term in likely()",
       [INDEXED + ["SELECT k, n FROM t WHERE likely(#{SET})"], INDEXED + ["CREATE UNIQUE INDEX j ON t(n)", "SELECT k, n FROM t WHERE #{SET} AND likely(n = 2)", "SELECT k, n FROM t WHERE #{SET} AND unlikely(n = 2)", "SELECT k, n FROM t WHERE #{SET} AND likely(rowid = 2)", "SELECT k, n FROM t WHERE #{SET} AND likely(k = 'A')"],
        ["CREATE TABLE t(k TEXT, n INTEGER PRIMARY KEY, m)", "CREATE INDEX i ON t(m, k)", "INSERT INTO t VALUES ('a', 1, 5), ('A', 2, 5), ('b', 3, 6)", "SELECT k, n FROM t WHERE #{SET} AND n > 1 AND likely(m = 5)"]]
-    conditions_match_c "an index on an expression", indexed("CREATE INDEX j ON t(lower(k))"), [SET, "#{SET} AND lower(k) = 'a'"]
-    ForeignKeyDifferential.check_each "an index the query names or leaves out",
-      indexed("CREATE INDEX j ON t(n)").flat_map { |schema|
-        ["INDEXED BY i", "INDEXED BY j", "NOT INDEXED"].map { |hint|
-          schema + ["SELECT k FROM t #{hint} WHERE #{SET} AND n > 0", "UPDATE t #{hint} SET n = n + 10 WHERE #{SET} AND n > 0", "SELECT * FROM t", "DELETE FROM t #{hint} WHERE #{SET} AND n > 0", "SELECT * FROM t"]
-        }
-      } + [INDEXED + ["SELECT k FROM t INDEXED BY i WHERE #{SET} AND rowid = 2"], ["CREATE TABLE t(k TEXT PRIMARY KEY, n) WITHOUT ROWID", ROWS, "SELECT k FROM t NOT INDEXED WHERE #{SET}"], ["CREATE TABLE t(k TEXT, n PRIMARY KEY) WITHOUT ROWID", INDEX, ROWS, "SELECT k FROM t NOT INDEXED WHERE #{SET}"]]
-    ForeignKeyDifferential.check_each "a join",
-      indexed("", "CREATE INDEX j ON t(n)").map { |schema|
-        schema + ["SELECT k, m FROM t, u WHERE #{SET}", "SELECT k, m FROM t, u WHERE #{SET} AND t.n = u.m", "SELECT k, m FROM u JOIN t ON #{SET} AND t.n = u.m", "SELECT k, m FROM t, u WHERE #{SET} AND t.k = u.c",
-                  "SELECT k, c FROM u LEFT JOIN t ON #{SET}", "SELECT k, c FROM u LEFT JOIN t ON #{SET} AND t.n = u.m", "SELECT k, c FROM u LEFT JOIN t ON t.n = u.m WHERE #{SET}",
-                  "SELECT k, c FROM t LEFT JOIN u ON t.n = u.m WHERE #{SET}", "DELETE FROM u WHERE EXISTS (SELECT 1 FROM t WHERE #{SET} AND t.n = u.m)", "SELECT * FROM u",
-                  "UPDATE t SET n = n + 10 FROM u WHERE #{SET} AND u.m = 7", "SELECT * FROM t"]
-      }
-    ForeignKeyDifferential.check_each "subqueries, triggers and what follows the rows",
-      indexed("").map { |schema|
-        schema + ["SELECT c, (SELECT count(*) FROM t WHERE #{SET} AND t.n = u.m) FROM u", "SELECT k FROM t WHERE #{SET} GROUP BY k",
-                  "SELECT max(k), max(n) FROM t WHERE #{SET}", "SELECT k FROM t WHERE #{SET} ORDER BY k LIMIT 5", "SELECT k FROM t WHERE #{SET} UNION ALL SELECT k FROM t WHERE k IN (SELECT 'A' COLLATE NOCASE)",
-                  "CREATE TABLE log(k)", "INSERT INTO log SELECT k FROM t WHERE #{SET}", "SELECT * FROM log",
-                  "CREATE TRIGGER r AFTER DELETE ON u BEGIN DELETE FROM t WHERE k IN (SELECT old.c COLLATE NOCASE); END", "DELETE FROM u WHERE m = 1 RETURNING c", "SELECT * FROM t"]
-      }
+    conditions_match_c "an index on an expression", indexed(["CREATE INDEX j ON t(lower(k))"]), [SET, "#{SET} AND lower(k) = 'a'"]
+    list_of_hints = indexed(["CREATE INDEX j ON t(n)"]).flat_map do |schema|
+      ["INDEXED BY i", "INDEXED BY j", "NOT INDEXED"].map do |hint|
+        schema + ["SELECT k FROM t #{hint} WHERE #{SET} AND n > 0", "UPDATE t #{hint} SET n = n + 10 WHERE #{SET} AND n > 0", "SELECT * FROM t", "DELETE FROM t #{hint} WHERE #{SET} AND n > 0", "SELECT * FROM t"]
+      end
+    end
+    ForeignKeyDifferential.check_each "an index the query names or leaves out", list_of_hints + [INDEXED + ["SELECT k FROM t INDEXED BY i WHERE #{SET} AND rowid = 2"], ["CREATE TABLE t(k TEXT PRIMARY KEY, n) WITHOUT ROWID", ROWS, "SELECT k FROM t NOT INDEXED WHERE #{SET}"], ["CREATE TABLE t(k TEXT, n PRIMARY KEY) WITHOUT ROWID", INDEX, ROWS, "SELECT k FROM t NOT INDEXED WHERE #{SET}"]]
+    list_of_joins = indexed(["", "CREATE INDEX j ON t(n)"]).map do |schema|
+      schema + ["SELECT k, m FROM t, u WHERE #{SET}", "SELECT k, m FROM t, u WHERE #{SET} AND t.n = u.m", "SELECT k, m FROM u JOIN t ON #{SET} AND t.n = u.m", "SELECT k, m FROM t, u WHERE #{SET} AND t.k = u.c",
+                "SELECT k, c FROM u LEFT JOIN t ON #{SET}", "SELECT k, c FROM u LEFT JOIN t ON #{SET} AND t.n = u.m", "SELECT k, c FROM u LEFT JOIN t ON t.n = u.m WHERE #{SET}",
+                "SELECT k, c FROM t LEFT JOIN u ON t.n = u.m WHERE #{SET}", "DELETE FROM u WHERE EXISTS (SELECT 1 FROM t WHERE #{SET} AND t.n = u.m)", "SELECT * FROM u",
+                "UPDATE t SET n = n + 10 FROM u WHERE #{SET} AND u.m = 7", "SELECT * FROM t"]
+    end
+    ForeignKeyDifferential.check_each "a join", list_of_joins
+    list_of_subqueries = indexed([""]).map do |schema|
+      schema + ["SELECT c, (SELECT count(*) FROM t WHERE #{SET} AND t.n = u.m) FROM u", "SELECT k FROM t WHERE #{SET} GROUP BY k",
+                "SELECT max(k), max(n) FROM t WHERE #{SET}", "SELECT k FROM t WHERE #{SET} ORDER BY k LIMIT 5", "SELECT k FROM t WHERE #{SET} UNION ALL SELECT k FROM t WHERE k IN (SELECT 'A' COLLATE NOCASE)",
+                "CREATE TABLE log(k)", "INSERT INTO log SELECT k FROM t WHERE #{SET}", "SELECT * FROM log",
+                "CREATE TRIGGER r AFTER DELETE ON u BEGIN DELETE FROM t WHERE k IN (SELECT old.c COLLATE NOCASE); END", "DELETE FROM u WHERE m = 1 RETURNING c", "SELECT * FROM t"]
+    end
+    ForeignKeyDifferential.check_each "subqueries, triggers and what follows the rows", list_of_subqueries
   end
 end
