@@ -162,6 +162,19 @@ describe "Grant::SQLiteEngine::Query date and time functions" do
         both.call("SELECT #{call}").should eq([[nil]]), call
       end
     end
+
+    it "matches 3.55.0 date modifiers, 24:00:00 rollover, floor clearing and negative-year strftime" do
+      both.call(
+        "SELECT date('2026-06-10', 'weekday -0'), date('2026-06-10', 'weekday -3'), date('2026-06-10', 'weekday -6'), " \
+        "date('2026-06-10', 'weekday -7'), datetime('2026-02-10 01:02:03', 'end of day'), " \
+        "datetime('2026-02-10 01:02:03', 'end of month', 'subsec'), datetime('2024-02-10', 'end of month', 'subsec'), " \
+        "datetime('9999-12-01', 'end of month', 'subsec'), datetime('2026-06-10', 'end of year', 'subsec'), " \
+        "datetime('2026-01-31 24:00:00'), datetime('2026-12-31 24:00:00'), datetime('2026-01-31 24:00:00.1'), " \
+        "time('24:00:00'), datetime('2026-01-01 00:00:00', '+24:00:00'), datetime('2026-01-01 00:00:00', '-18:27+00:30'), " \
+        "date('2023-02-31', 'subsec'), date('2026-01-31', '+1 month', 'floor', 'floor'), " \
+        "strftime('%Y|%F|%G|%g', '-0178-05-06'), strftime('%Y|%F|%G|%g', '-0001-01-01')"
+      )
+    end
   end
 
   describe "'now'" do

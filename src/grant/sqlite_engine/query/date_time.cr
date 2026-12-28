@@ -1,6 +1,6 @@
 module Grant::SQLiteEngine::Query
   # One date and time as SQLite's date functions hold it while they work:
-  # date.c's `DateTime` struct of SQLite 3.51.0, with its parsers
+  # date.c's `DateTime` struct of SQLite 3.55.0, with its parsers
   # (parseDateOrTime, parseModifier) and its conversions between the julian
   # day number and the calendar fields (computeJD, computeYMD, computeHMS).
   # Every step follows the C source, including its integer truncation and
@@ -262,7 +262,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # parseHhMmSs: HH:MM, HH:MM:SS or HH:MM:SS.FFFF. True on a parse error.
-    def parse_time(text : Text) : Bool
+    # *allow_timezone* is false for time-shift modifiers, which permit
+    # trailing whitespace but not a timezone suffix.
+    def parse_time(text : Text, allow_timezone : Bool = true) : Bool
       count, values = DateTime.digits(text, "20c:20e")
       return true unless count == 2
       parsed_hour = values[0]
@@ -290,12 +292,19 @@ module Grant::SQLiteEngine::Query
           fraction = 0.999 if fraction > 0.999
         end
       end
+      return true if parsed_hour == 24 && (parsed_minute != 0 || parsed_second != 0 || fraction != 0.0)
       @has_valid_julian_day = false
       @holds_raw_number = false
       @has_valid_time = true
       @hour = parsed_hour
       @minute = parsed_minute
       @seconds = parsed_second + fraction
+      unless allow_timezone
+        while NumericText.space?(text[position])
+          position += 1
+        end
+        return true if text[position] != 0
+      end
       parse_timezone(text + position)
     end
 
@@ -311,6 +320,10 @@ module Grant::SQLiteEngine::Query
         shifted_year = 2000
         shifted_month = 1
         day_of_month = 1
+        if @has_valid_time && @hour == 24
+          @hour = 0
+          day_of_month = 2
+        end
       end
       if shifted_year < -4713 || shifted_year > 9999 || @holds_raw_number
         fail
@@ -339,20 +352,24 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # daysOfMonth: the number of days in *month* of *year*.
+    def self.days_of_month(year : Int32, month : Int32) : Int32
+      if (1 << month) & 0x15aa != 0
+        31
+      elsif month != 2
+        30
+      elsif year.remainder(4) == 0 && (year.remainder(100) != 0 || year.remainder(400) == 0)
+        29
+      else
+        28
+      end
+    end
+
     # computeFloor: how many days the day of the month runs past the end
     # of its month.
     def compute_floor : Nil
-      @floor_days = if @day <= 28
-                      0
-                    elsif (1 << @month) & 0x15aa != 0
-                      0
-                    elsif @month != 2
-                      @day == 31 ? 1 : 0
-                    elsif @year.remainder(4) != 0 || (@year.remainder(100) == 0 && @year.remainder(400) != 0)
-                      @day - 28
-                    else
-                      @day - 29
-                    end
+      max_day = DateTime.days_of_month(@year, @month)
+      @floor_days = @day > max_day ? @day - max_day : 0
     end
 
     # parseYyyyMmDd: YYYY-MM-DD with an optional time. True on a parse
@@ -362,12 +379,27 @@ module Grant::SQLiteEngine::Query
       position = negative ? 1 : 0
       count, values = DateTime.digits(text + position, "40f-21a-21d")
       return true unless count == 3
+      year = negative ? -values[0] : values[0]
+      month = values[1]
+      day = values[2]
       position += 10
       while NumericText.space?(text[position]) || text[position] == 'T'.ord
         position += 1
       end
-      if !parse_time(text + position)
-        # The time is read.
+      if !parse_time(text + position, allow_timezone: true)
+        if @hour == 24
+          max_day = DateTime.days_of_month(year, month)
+          @hour = 0
+          day += 1
+          if day > max_day
+            day -= max_day
+            month += 1
+            if month > 12
+              month = 1
+              year += 1
+            end
+          end
+        end
       elsif text[position] == 0
         @has_valid_time = false
       else
@@ -375,9 +407,9 @@ module Grant::SQLiteEngine::Query
       end
       @has_valid_julian_day = false
       @has_valid_date = true
-      @year = negative ? -values[0] : values[0]
-      @month = values[1]
-      @day = values[2]
+      @year = year
+      @month = month
+      @day = day
       compute_floor
       compute_julian_day if @timezone_minutes != 0
       false
@@ -474,6 +506,10 @@ module Grant::SQLiteEngine::Query
     # an equivalent year inside that range and back.
     def move_to_local_time : Nil
       compute_julian_day
+      unless DateTime.julian_day_in_range?(@julian_day_milliseconds)
+        fail
+        return
+      end
       year_difference = 0
       if @julian_day_milliseconds < 210_866_760_000_000_i64 || @julian_day_milliseconds > 213_014_145_600_000_i64
         mapped = dup
@@ -547,10 +583,13 @@ module Grant::SQLiteEngine::Query
         forget_calendar_fields
         @floor_days = 0
         false
+      when 'e'.ord
+        apply_end_of(text)
       when 'f'.ord
         return true unless text.same_word?("floor")
         compute_julian_day
         @julian_day_milliseconds &-= @floor_days * MILLISECONDS_PER_DAY
+        @floor_days = 0
         forget_calendar_fields
         false
       when 'j'.ord
@@ -595,6 +634,7 @@ module Grant::SQLiteEngine::Query
       return false if @known_utc
       # The local time whose UTC is wanted: guess, see what local time the
       # guess gives, and correct by the difference.
+      shows_subseconds = @shows_subseconds
       compute_julian_day
       original = @julian_day_milliseconds
       guess = original
@@ -606,6 +646,10 @@ module Grant::SQLiteEngine::Query
         candidate.julian_day_milliseconds = guess
         candidate.has_valid_julian_day = true
         candidate.move_to_local_time
+        if candidate.has_error?
+          fail
+          return false
+        end
         candidate.compute_julian_day
         error = candidate.julian_day_milliseconds &- original
         break if error == 0
@@ -617,26 +661,62 @@ module Grant::SQLiteEngine::Query
       @has_valid_julian_day = true
       @known_utc = true
       @known_local = false
+      @shows_subseconds = shows_subseconds
       false
     end
 
-    # `weekday N`: forward to the next day that is weekday N (0 Sunday).
+    # `end of day`, `end of month` and `end of year`: forward to the last
+    # millisecond (23:59:59.999) of the current day, month or year.
+    private def apply_end_of(text : Text) : Bool
+      return true unless text.starts_with_word?("end of ")
+      return true if !@has_valid_julian_day && !@has_valid_date && !@has_valid_time
+      unit = text + 7
+      compute_date
+      @has_valid_time = true
+      @hour = 23
+      @minute = 59
+      @seconds = 59.999
+      @holds_raw_number = false
+      @timezone_minutes = 0
+      @has_valid_julian_day = false
+      if unit.same_word?("month")
+        @day = DateTime.days_of_month(@year, @month)
+        @floor_days = 0
+        false
+      elsif unit.same_word?("year")
+        @month = 12
+        @day = 31
+        @floor_days = 0
+        false
+      else
+        !unit.same_word?("day")
+      end
+    end
+
+    # `weekday N` / `weekday -N`: forward (for N >= 0) or backward (for
+    # N <= -0) to the next/previous day that is weekday abs(N) (0 Sunday).
     private def apply_weekday(text : Text) : Bool
       return true unless text.starts_with_word?("weekday ")
-      number = NumericText.ato_f((text + 8).to_slice)
+      argument = text + 8
+      number = NumericText.ato_f(argument.to_slice)
       return true unless number.kind > 0
       real = number.value
-      return true unless real >= 0.0 && real < 7.0
+      return true unless real >= -6.0 && real <= 6.0
       target = real.to_i32
-      return true unless target == real
+      return true unless target.to_f64 == real
       compute_date_and_time
       @timezone_minutes = 0
       @has_valid_julian_day = false
       compute_julian_day
       weekday = (@julian_day_milliseconds &+ 129600000).tdiv(MILLISECONDS_PER_DAY).remainder(7)
-      weekday -= 7 if weekday > target
-      @julian_day_milliseconds &+= (target - weekday) * MILLISECONDS_PER_DAY
+      target = -target if target < 0
+      if weekday != target
+        weekday -= 7 if weekday > target
+        @julian_day_milliseconds &+= (target - weekday) * MILLISECONDS_PER_DAY
+        @julian_day_milliseconds &-= 7_i64 * MILLISECONDS_PER_DAY if argument.to_slice.includes?('-'.ord.to_u8)
+      end
       forget_calendar_fields
+      @floor_days = 0
       false
     end
 
@@ -659,10 +739,12 @@ module Grant::SQLiteEngine::Query
       @has_valid_julian_day = false
       if unit.same_word?("month")
         @day = 1
+        @floor_days = 0
         false
       elsif unit.same_word?("year")
         @month = 1
         @day = 1
+        @floor_days = 0
         false
       else
         !unit.same_word?("day")
@@ -694,6 +776,7 @@ module Grant::SQLiteEngine::Query
       return true unless number.kind > 0
       real = number.value
       time_text = text
+      time_only = true
       if text[number_size] == '-'.ord
         # ±YYYY-MM-DD adds or subtracts years, months and days; the month
         # is 0 to 11 and the day 0 to 30.
@@ -727,20 +810,24 @@ module Grant::SQLiteEngine::Query
         return false if text[11] == 0
         return true unless NumericText.space?(text[11]) && DateTime.digits(text + 12, "20c:20e")[0] == 2
         time_text = text + 12
+        time_only = false
         number_size = 2
       end
       if time_text[number_size] == ':'.ord
         # ±HH:MM[:SS[.FFF]] adds or subtracts that much time.
         time_text += 1 unless NumericText.digit?(time_text[0])
         offset = DateTime.new
-        return true if offset.parse_time(time_text)
+        return true if offset.parse_time(time_text, allow_timezone: false)
+        is_24_hour = offset.hour == 24
         offset.compute_julian_day
         milliseconds = offset.julian_day_milliseconds &- 43200000
         milliseconds &-= milliseconds.tdiv(MILLISECONDS_PER_DAY) * MILLISECONDS_PER_DAY
+        milliseconds &+= MILLISECONDS_PER_DAY if is_24_hour
         milliseconds = 0_i64 &- milliseconds if first == '-'.ord
         compute_julian_day
         forget_calendar_fields
         @julian_day_milliseconds &+= milliseconds
+        @floor_days = 0 if time_only
         return false
       end
       apply_unit_shift(text + number_size, real)
