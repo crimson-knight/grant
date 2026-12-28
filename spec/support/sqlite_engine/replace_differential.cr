@@ -49,9 +49,11 @@ module ReplaceDifferential
     # foreign key though no row is left without its parent (#471, #382), or
     # none but an old row that keeps its missing key (#382, 9.3).
     CRefusedAValidKey
-    # Both refused the statement and kept every row, for different errors: a
+    # Both refused the statement and kept every row, at different points: a
     # trigger moved a key of t, C's action ran for the key before it, and the
-    # triggers of that action met a UNIQUE key first (#382, 8.4).
+    # triggers of that action met a UNIQUE key first (#382, 8.4). The errors
+    # differ; for a key with ON CONFLICT FAIL, C reports the foreign key too,
+    # and only last_insert_rowid() differs.
     CRefusedInAnActionForTheOldKey
     # A FAIL outside a transaction left a deferred violation, which C undoes
     # and the engine commits (#381).
@@ -298,6 +300,9 @@ module ReplaceDifferential
       Named::CRefusedAValidKey if foreign_key_violations(pair.engine_path).in?([] of String, list_of_old_orphans)
     elsif engine_error == "FOREIGN KEY constraint failed" && c_error.try(&.starts_with?(unique))
       Named::CRefusedInAnActionForTheOldKey if a_trigger_moves_a_key?(pair) && live_difference(pair).nil? && engine_commits_a_sound_file?(pair)
+    elsif c_error == "FOREIGN KEY constraint failed" && engine_error == c_error
+      return unless a_trigger_moves_a_key?(pair) && live_difference(pair).nil? && engine_commits_a_sound_file?(pair)
+      Named::CRefusedInAnActionForTheOldKey if c_error_when_put_off(pair, sql).try(&.starts_with?(unique))
     elsif !in_transaction && c_error == "FOREIGN KEY constraint failed" && engine_error && engine_error != c_error
       return if foreign_key_violations(pair.engine_path).empty? || !foreign_key_violations(pair.c_path).empty?
       Named::EngineCommittedADeferredViolation
@@ -319,6 +324,16 @@ module ReplaceDifferential
     same_rows = a_trigger_moves_a_key?(pair) ? list_of_live_rows(pair) == list_of_live_rows(pair, of_engine: true) : live_difference(pair).nil?
     return false unless same_rows
     !an_immediate_key_misses_a_parent?(pair, sql) || live_foreign_key_violations(pair) == list_of_old_orphans || !c_is_sound?(pair)
+  ensure
+    pair.c_connection.query("ROLLBACK TO put_off")
+    pair.c_connection.query("RELEASE put_off")
+  end
+
+  # C's error for *sql* once the check of the foreign keys is put off, or nil.
+  private def self.c_error_when_put_off(pair : SQLiteWriteOracle::Pair, sql : String) : String?
+    pair.c_connection.query("SAVEPOINT put_off")
+    pair.c_connection.query("PRAGMA defer_foreign_keys = ON")
+    pair.c_connection.query(sql).error
   ensure
     pair.c_connection.query("ROLLBACK TO put_off")
     pair.c_connection.query("RELEASE put_off")

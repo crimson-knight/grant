@@ -690,6 +690,22 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
       "CREATE TRIGGER s AFTER DELETE ON c BEGIN INSERT INTO t VALUES (20, 84, 7, NULL); END",
       "UPDATE OR REPLACE t SET b = 4 WHERE id = 1",
     ])
+
+    # C stops at the second row 27 with FAIL, which reports the foreign key, and
+    # the engine at the end of the statement: last_insert_rowid() is 2 and 1.
+    list_of_statements = [
+      "PRAGMA foreign_keys = ON",
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY ON CONFLICT FAIL, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (1, 1, 1), (4, 4, 4)",
+      "INSERT INTO c VALUES (1), (4)",
+      "CREATE TRIGGER r BEFORE DELETE ON t WHEN old.id = 1 BEGIN UPDATE t SET b = 51 WHERE id = 1; END",
+      "CREATE TRIGGER s AFTER DELETE ON c BEGIN INSERT INTO t VALUES (27, 27, 27); END",
+      "INSERT OR REPLACE INTO t VALUES (1, 4, 5)",
+    ]
+    ReplaceDifferential.check_named("is refused by both with one error, C before it stores the row", :c_refused_in_an_action_for_the_old_key, list_of_statements)
+    ReplaceDifferential.check("is refused alike when the trigger leaves the key as it is", list_of_statements.reject(&.includes?("TRIGGER r")))
   end
 
   describe "RAISE(IGNORE) in the replaced row's trigger" do
