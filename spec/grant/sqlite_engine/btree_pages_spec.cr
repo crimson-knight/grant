@@ -446,12 +446,16 @@ describe Grant::SQLiteEngine::PageEditor do
       end
     end
 
-    context "just past the boundary: freeblocks that overlap the cell or lead back, and a fragment the page does not count" do
+    context "just past the boundary: freeblocks that overlap the cell, lead back or leave the content area, and a fragment the page does not count" do
       {
-        "the freeblock ends 1 byte into the row"     => { {424_u16 => BTreePages.field(46_u16)}, 1 },
-        "the freeblock starts 1 byte before its end" => { {1_u16 => BTreePages.field(421_u16), 421_u16 => Bytes[0, 0, 0, 46]}, 3 },
-        "one uncounted byte lies between the two"    => { {1_u16 => BTreePages.field(423_u16), 423_u16 => Bytes[0, 0, 0, 44]}, 3 },
-        "the freeblock names itself as the next"     => { {422_u16 => BTreePages.field(422_u16)}, 1 },
+        "the freeblock ends 1 byte into the row"           => { {424_u16 => BTreePages.field(46_u16)}, 1 },
+        "the freeblock starts 1 byte before its end"       => { {1_u16 => BTreePages.field(421_u16), 421_u16 => Bytes[0, 0, 0, 46]}, 3 },
+        "one uncounted byte lies between the two"          => { {1_u16 => BTreePages.field(423_u16), 423_u16 => Bytes[0, 0, 0, 44]}, 3 },
+        "the freeblock names itself as the next"           => { {422_u16 => BTreePages.field(422_u16)}, 1 },
+        "a freeblock starts 3 bytes before the page end"   => { {1_u16 => BTreePages.field(509_u16)}, 1 },
+        "the freeblock after it ends 1 byte past the page" => { {424_u16 => BTreePages.field(91_u16)}, 3 },
+        "the row starts 1 byte above the content area"     => { {5_u16 => BTreePages.field(378_u16)}, 3 },
+        "a freeblock lies above the content area"          => { {1_u16 => BTreePages.field(360_u16), 360_u16 => Bytes[0, 0, 0, 4]}, 3 },
       }.each do |shape, (damage, row)|
         it "refuses to delete the row when #{shape} and leaves the file as it was, as C does" do
           BTreePages.code_after_damage("remove_cell", BTreePages::ONE_FREEBLOCK, damage, "DELETE FROM t WHERE id = #{row}").should eq(11)
