@@ -119,14 +119,10 @@ module Grant::NestedAttributes
 
       # The association macro records its kind on the reader it generates.
       assoc_type = nil
-      # A polymorphic parent and one with a composite key have no autosave.
-      parent_has_autosave = false
       @type.methods.each do |candidate|
         if candidate.name.stringify == assoc_name.stringify
-          if relationship = candidate.annotation(Grant::Relationship)
-            assoc_type = relationship[:type]
-            parent_has_autosave = assoc_type == :belongs_to && !relationship[:polymorphic] && !relationship[:composite]
-          end
+          relationship = candidate.annotation(Grant::Relationship)
+          assoc_type = relationship[:type] if relationship
         end
       end
       reject = options[:reject_if]
@@ -350,7 +346,7 @@ module Grant::NestedAttributes
       _nested_attributes_data[{{ assoc_name.stringify }}]?
     end
 
-    {% if parent_has_autosave %}
+    {% if assoc_type == :belongs_to %}
     # The association's autosave has stored, updated or destroyed the parent
     # before this record was written. Only an error is left to report.
     private def save_nested_{{assoc_name.id}} : Bool

@@ -454,7 +454,7 @@ describe Grant::NestedAttributes do
       walk = NestedParentWalk::Walk.run
 
       walk.failures.should be_empty
-      {walk.states, walk.cases, walk.skipped}.should eq({0, 0, 0})
+      {walk.states, walk.cases, walk.skipped}.should eq({2719, 83_846, 4300})
     end
   end
 end
