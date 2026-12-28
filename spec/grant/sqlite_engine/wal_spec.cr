@@ -2,6 +2,7 @@ require "spec"
 require "file_utils"
 require "../../support/sqlite_engine/crash_file"
 require "../../support/sqlite_engine/file_check"
+require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/sqlite3_shell"
 
 private alias Engine = Grant::SQLiteEngine
@@ -26,7 +27,7 @@ end
 private def sqlite3(path : String, sql : String) : String
   output = IO::Memory.new
   error = IO::Memory.new
-  status = Process.run("sqlite3", [path, sql], output: output, error: error)
+  status = Process.run(SQLiteEngineReferenceLibrary.shell_command, [path, sql], output: output, error: error)
   raise "sqlite3 failed: #{error}" unless status.success? && error.empty?
   output.to_s
 end

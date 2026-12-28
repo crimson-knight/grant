@@ -1,8 +1,9 @@
 require "../../support/sqlite_engine/differential"
+require "../../support/sqlite_engine/reference_library"
 
 private def sqlite3_scalar(path : Path, sql : String) : String
   output = IO::Memory.new
-  status = Process.run("sqlite3", [path.to_s, sql], output: output)
+  status = Process.run(SQLiteEngineReferenceLibrary.shell_command, [path.to_s, sql], output: output)
   raise "sqlite3 failed on #{path}" unless status.success?
   output.to_s.strip
 end
@@ -85,7 +86,7 @@ describe "Grant::SQLiteEngine structures" do
     it "reads NULL at the storage level, where no expression is evaluated (the query layer computes it)" do
       path = Path[Dir.tempdir] / "grant-sqlite-engine-virtual-#{Process.pid}.db"
       File.delete?(path)
-      Process.run("sqlite3", [path.to_s, "CREATE TABLE t(a INTEGER, b INTEGER AS (a * 2) VIRTUAL); INSERT INTO t(a) VALUES (1);"])
+      Process.run(SQLiteEngineReferenceLibrary.shell_command, [path.to_s, "CREATE TABLE t(a INTEGER, b INTEGER AS (a * 2) VIRTUAL); INSERT INTO t(a) VALUES (1);"])
       database = Grant::SQLiteEngine::Database.open(path)
       database.rows("t").map(&.values).should eq([[1_i64, nil]])
       database.close
