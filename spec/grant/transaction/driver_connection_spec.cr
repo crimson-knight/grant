@@ -114,6 +114,8 @@ describe DB::Connection do
                 raise DB::Rollback.new
               end
               Note.list_of_rolled_back.should eq(["undone"])
+              # Work after the savepoint belongs to the independent transaction again.
+              Note.with_connection(&.should_not(be(raw)))
             end
             Note.create!(body: "outer")
           end
