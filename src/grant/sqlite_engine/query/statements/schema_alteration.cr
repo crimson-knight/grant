@@ -148,7 +148,8 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("there is already another table or index with this name: #{target}")
       end
       raise SQLError.new("object name reserved for internal use: #{target}") if target.downcase.starts_with?("sqlite_")
-      check_views("")
+      # C checks no view when this is on, which its rebuild procedure relies on.
+      check_views("") unless @session.legacy_alter_table?
       leave_lost_parents_unrepaired(target)
       @session.lost_parents.rename_table(database, old_name, target)
       replacement = SchemaAlteration.quoted(target)
@@ -156,7 +157,7 @@ module Grant::SQLiteEngine::Query
         type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
         next unless type.is_a?(String) && name.is_a?(String) && table_name.is_a?(String)
         own = table_name.compare(old_name, case_insensitive: true) == 0
-        new_sql = sql.is_a?(String) ? rename_in(sql, type, old_name, replacement, own) : sql
+        new_sql = sql.is_a?(String) ? rename_in(sql, type, old_name, replacement, own, type == "table" ? target : name) : sql
         new_object = name
         new_table = table_name
         if own
@@ -199,9 +200,18 @@ module Grant::SQLiteEngine::Query
     end
 
     # The stored statement with references to the table *old_name* renamed.
-    private def rename_in(sql : String, type : String, old_name : String, replacement : String, own : Bool) : String
+    # With legacy_alter_table on, C leaves the bodies of triggers and views as
+    # they are, and a REFERENCES too unless foreign_keys is on. A CHECK or an
+    # index that writes the old name before a column (`p.v`) then stops it, with
+    # an error that calls the table or index *label*.
+    private def rename_in(sql : String, type : String, old_name : String, replacement : String, own : Bool, label : String) : String
       tokens = SchemaAlteration.tokens(sql)
       replacements = {} of Int32 => String
+      legacy = @session.legacy_alter_table?
+      # The first ON of an index or a trigger stands before its table, which a
+      # trigger may write with its schema.
+      table_index = tokens.index(&.kind.on?).try(&.+(1))
+      table_index += 2 if table_index && tokens[table_index + 1]?.try(&.kind.dot?)
       tokens.each_with_index do |token, index|
         next unless token.same_name?(old_name)
         previous = index > 0 ? tokens[index - 1] : nil
@@ -210,8 +220,15 @@ module Grant::SQLiteEngine::Query
                 when previous.nil?                then false
                 when previous.kind.table? && own  then type == "table"
                 when previous.kind.exists? && own then type == "table"
-                when previous.kind.references?    then true
-                when previous.kind.on? && own     then type == "index" || type == "trigger"
+                when previous.kind.references?    then !legacy || @session.foreign_keys?
+                when index == table_index && own  then type == "index" || type == "trigger"
+                when own && type != "trigger" && following.try(&.kind.dot?)
+                  if legacy && !@session.writable_schema?
+                    column = SQL::Parser.dequote(tokens[index + 2].text)
+                    raise SQLError.new("error in #{type} #{label} after rename: no such column: #{SQL::Parser.dequote(token.text)}.#{column}")
+                  end
+                  !legacy
+                when legacy then false
                 when type == "trigger"
                   previous.kind.into? || previous.kind.update? || previous.kind.from? || previous.kind.join_keyword? ||
                     previous.kind.join? || (previous.kind.comma? && view_from_list?(tokens, index)) || following.try(&.kind.dot?) || false

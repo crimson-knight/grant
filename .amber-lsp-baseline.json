@@ -960,7 +960,7 @@
       "library/public-method-has-spec": 8
     },
     "src/grant/schema/table_rebuild.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/schema/verify.cr": {
       "library/public-method-has-spec": 2
@@ -1073,7 +1073,7 @@
       "library/public-method-has-spec": 10
     },
     "src/grant/sqlite_engine/create_statement.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 5,
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/database.cr": {
@@ -1083,7 +1083,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/database_row_access.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/sqlite_engine/database_writer.cr": {
       "library/public-method-has-spec": 1
@@ -1129,7 +1129,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/query/btree_cursor.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/catalog.cr": {
       "library/public-method-has-spec": 5
@@ -1171,7 +1171,7 @@
       "library/unchecked-cast": 8
     },
     "src/grant/sqlite_engine/query/json.cr": {
-      "library/public-method-has-spec": 41,
+      "library/public-method-has-spec": 40,
       "library/public-return-type": 1
     },
     "src/grant/sqlite_engine/query/json_aggregates.cr": {
@@ -1249,14 +1249,14 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/statements/pragma_plan.cr": {
-      "library/public-method-has-spec": 3
+      "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/statements/row_program.cr": {
       "library/public-method-has-spec": 3,
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/schema_alteration.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 5,
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/statements/schema_plan.cr": {

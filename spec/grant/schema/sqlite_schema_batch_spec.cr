@@ -36,6 +36,14 @@ if CURRENT_ADAPTER == "sqlite"
           end
           count.call.should eq(2)
         end
+
+        it "reports the error of the statement when SQLite has ended the transaction itself" do
+          SchemaFixture.exec "CREATE TRIGGER batch_stop BEFORE DELETE ON batch_first BEGIN SELECT RAISE(ROLLBACK, 'rows are kept'); END"
+          expect_raises(Grant::StatementInvalid, "rows are kept") do
+            statements.execute_together(["INSERT INTO batch_first VALUES (2, 'second')", "DELETE FROM batch_first"])
+          end
+          count.call.should eq(1)
+        end
       end
     end
 
