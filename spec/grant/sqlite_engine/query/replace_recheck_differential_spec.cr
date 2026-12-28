@@ -705,7 +705,8 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
       "INSERT OR REPLACE INTO t VALUES (1, 4, 5)",
     ]
     ReplaceDifferential.check_named("is refused by both with one error, C before it stores the row", :c_refused_in_an_action_for_the_old_key, list_of_statements)
-    ReplaceDifferential.check("is refused alike when the trigger leaves the key as it is", list_of_statements.reject(&.includes?("TRIGGER r")))
+    ReplaceDifferential.check("is refused alike when no trigger moves the key", list_of_statements.reject(&.includes?("TRIGGER r")),
+      compares_total_changes: false) # C stops inside a foreign key action (#376)
   end
 
   describe "RAISE(IGNORE) in the replaced row's trigger" do
