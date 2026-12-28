@@ -33,7 +33,7 @@ describe SQL::Expression do
         if names
           condition(text).column_references.map(&.column.value).join(' ').should eq(names)
         else
-          expect_raises(SQL::ParseError) { condition(text) }
+          expect_raises(SQL::ParseError, %(near "ELSE": syntax error)) { condition(text) }
         end
       end
     end

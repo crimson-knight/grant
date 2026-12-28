@@ -7,6 +7,9 @@ describe Grant::SQLiteEngine::SQL::Name do
   # collar: none, a yes or no without bounds
   describe ".same?" do
     it "ignores the case of A to Z alone, as SQLite does" do
+      name.same?("", "").should be_true
+      name.same?("", "a").should be_false
+      name.same?("a", "").should be_false
       name.same?("Email", "eMAIL").should be_true
       name.same?("éA", "éa").should be_true
       name.same?("é", "É").should be_false
@@ -28,6 +31,7 @@ describe Grant::SQLiteEngine::SQL::Name do
   # collar: none, a name has no bounds
   describe ".key" do
     it "is one text for the names SQLite takes for one" do
+      name.key("").should eq("")
       name.key("EMail").should eq("email")
       name.key("ÉA").should eq("Éa")
     end

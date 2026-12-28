@@ -34,7 +34,7 @@ describe "Models on a table with an index on a column in single quotes" do
   end
 
   it "raises RecordNotUnique for a duplicate and finds, updates and deletes rows" do
-    expect_raises(Grant::RecordNotUnique) do
+    expect_raises(Grant::RecordNotUnique, "UNIQUE constraint failed") do
       QuotedIndexColumnUser.insert!({"email" => "b@x", "name" => "C"})
     end
     user = QuotedIndexColumnUser.find_by!(email: "b@x")
@@ -70,9 +70,9 @@ describe "Models on a table with an index on (email COLLATE NOCASE)" do
   before_each do
     statements = Grant::Schema::AdapterStatements.new(quoted_index_adapter)
     statements.drop_table(:quoted_index_column_users, if_exists: true)
-    statements.create_table(:quoted_index_column_users) do |t|
-      t.string :email, null: false
-      t.string :name
+    statements.create_table(:quoted_index_column_users) do |table|
+      table.string :email, null: false
+      table.string :name
     end
     quoted_index_adapter.open(&.exec("CREATE UNIQUE INDEX quoted_index_column_email ON quoted_index_column_users((email COLLATE NOCASE))"))
     quoted_index_adapter.reset_schema_caches!
@@ -109,9 +109,9 @@ describe "Models on a table with an index on email COLLATE NOCASE" do
   before_each do
     statements = Grant::Schema::AdapterStatements.new(quoted_index_adapter)
     statements.drop_table(:quoted_index_column_users, if_exists: true)
-    statements.create_table(:quoted_index_column_users) do |t|
-      t.string :email, null: false
-      t.string :name
+    statements.create_table(:quoted_index_column_users) do |table|
+      table.string :email, null: false
+      table.string :name
     end
     statements.add_index(:quoted_index_column_users, "email COLLATE NOCASE", unique: true, name: "quoted_index_column_email")
     quoted_index_adapter.reset_schema_caches!

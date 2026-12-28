@@ -10,28 +10,28 @@ module SqliteIndexText
   # What follows the opening parenthesis of a CREATE INDEX that ends in the
   # column city.
   INDEXES = {
-    %{email COLLATE NOCASE, city)},
-    %{"email"COLLATE NOCASE, city)},
-    %{[email]COLLATE NOCASE, city)},
-    %{(email)COLLATE NOCASE, city)},
-    %{email COLLATE"NOCASE", city)},
-    %{email/* why */COLLATE/**/nocase -- not BINARY\n, city)},
-    %{"email" COLLATE RTRIM DESC, city)},
-    %{email DESC, city)},
-    %{email COLLATE NOCASE, name DESC, city)},
-    %{"order", city)},
-    %{"order" COLLATE NOCASE, city)},
-    %{"a,b" COLLATE NOCASE, city)},
-    %{"odd name", city)},
-    %{"odd name" COLLATE NOCASE DESC, city)},
-    %{"p)q", email COLLATE NOCASE, city)},
-    %{"it's ""it""" COLLATE NOCASE, city)},
-    %{nc, city)},
-    %{nc COLLATE BINARY, city)},
-    %{name DESC, city DESC)},
-    %{lower(name) DESC, city)},
-    %{(name || ' COLLATE x)') -- why\n, city)},
-    %{email COLLATE NOCASE, city)WHERE name <> 'x WHERE y'},
+    "email COLLATE NOCASE, city)",
+    "\"email\"COLLATE NOCASE, city)",
+    "[email]COLLATE NOCASE, city)",
+    "(email)COLLATE NOCASE, city)",
+    "email COLLATE\"NOCASE\", city)",
+    "email/* why */COLLATE/**/nocase -- not BINARY\n, city)",
+    "\"email\" COLLATE RTRIM DESC, city)",
+    "email DESC, city)",
+    "email COLLATE NOCASE, name DESC, city)",
+    "\"order\", city)",
+    "\"order\" COLLATE NOCASE, city)",
+    "\"a,b\" COLLATE NOCASE, city)",
+    "\"odd name\", city)",
+    "\"odd name\" COLLATE NOCASE DESC, city)",
+    "\"p)q\", email COLLATE NOCASE, city)",
+    "\"it's \"\"it\"\"\" COLLATE NOCASE, city)",
+    "nc, city)",
+    "nc COLLATE BINARY, city)",
+    "name DESC, city DESC)",
+    "lower(name) DESC, city)",
+    "(name || ' COLLATE x)') -- why\n, city)",
+    "email COLLATE NOCASE, city)WHERE name <> 'x WHERE y'",
   }
 
   def self.adapter : Grant::Adapter::Base
@@ -60,8 +60,8 @@ module SqliteIndexText
   def self.create_index(tail : String, name : String? = nil) : String
     SchemaFixture.exec "CREATE UNIQUE INDEX ixt_first ON #{TABLE}(#{tail}"
     adapter.reset_schema_caches!
-    info = adapter.catalog_indexes(TABLE).first
-    name ||= Grant::Schema::Naming.index_name(TABLE, info.columns)
+    index_info = adapter.catalog_indexes(TABLE).first
+    name ||= Grant::Schema::Naming.index_name(TABLE, index_info.columns)
     statements.rename_index(TABLE, "ixt_first", name)
     name
   end
@@ -154,14 +154,14 @@ if CURRENT_ADAPTER == "sqlite"
     end
 
     it "keeps a UNIQUE index from taking values that differ only in case after a rename and after a load" do
-      SqliteIndexText.create_index(%{"order" COLLATE NOCASE, city)}, "ixt_ci")
+      SqliteIndexText.create_index("\"order\" COLLATE NOCASE, city)", "ixt_ci")
       SqliteIndexText.refuses_other_case?(%("order")).should be_true
       SqliteIndexText.reload
       SqliteIndexText.refuses_other_case?(%("order")).should be_true
     end
 
     it "is dumped as a name, a column with its collation, or an expression, with its order" do
-      SqliteIndexText.create_index(%{email COLLATE NOCASE DESC, "odd name", lower(name) DESC, city)}, "ixt_ci")
+      SqliteIndexText.create_index("email COLLATE NOCASE DESC, \"odd name\", lower(name) DESC, city)", "ixt_ci")
       SqliteIndexText.snapshot.to_crystal.should contain(
         %q(t.index ["\"email\" COLLATE NOCASE", "\"odd name\"", "lower(name)", "city"], name: "ixt_ci", unique: true, order: {"\"email\" COLLATE NOCASE" => "DESC", "lower(name)" => "DESC"}))
     end
@@ -185,9 +185,9 @@ if CURRENT_ADAPTER == "sqlite"
       before = SqliteIndexText.indexes(SqliteIndexText::TABLE)
       SchemaFixture.exec "CREATE TABLE #{SqliteIndexText::RENAMED}(x)"
       statements = SqliteIndexText.statements
-      expect_raises(Grant::StatementInvalid) { statements.rename_table(SqliteIndexText::TABLE, SqliteIndexText::RENAMED) }
+      expect_raises(Grant::StatementInvalid, "there is already another table or index with this name: ixt_people") { statements.rename_table(SqliteIndexText::TABLE, SqliteIndexText::RENAMED) }
       SqliteIndexText.indexes(SqliteIndexText::TABLE).should eq(before)
-      expect_raises(Grant::StatementInvalid) { statements.rename_column(SqliteIndexText::TABLE, :city, :name) }
+      expect_raises(Grant::StatementInvalid, "error in table ixt_users after rename: duplicate column name: name") { statements.rename_column(SqliteIndexText::TABLE, :city, :name) }
       SqliteIndexText.indexes(SqliteIndexText::TABLE).should eq(before)
     end
 
@@ -223,7 +223,6 @@ if CURRENT_ADAPTER == "sqlite"
     end
 
     it "renames a column named like a word its index uses" do
-      statements = SqliteIndexText.statements
       # NULL is always the value. TRUE and FALSE are the column when the table
       # has one of that name, as C's own RENAME COLUMN shows.
       {
@@ -375,9 +374,9 @@ if CURRENT_ADAPTER == "sqlite"
       [%("NOCASE"), "'NOCASE'", "[NOCASE]", "nocase"].each do |collation|
         SqliteIndexText.reset
         statements = SqliteIndexText.statements
-        statements.create_table(SqliteIndexText::TABLE) do |t|
-          t.string :email, collation: collation
-          t.string :city
+        statements.create_table(SqliteIndexText::TABLE) do |table|
+          table.string :email, collation: collation
+          table.string :city
         end
         statements.add_column(SqliteIndexText::TABLE, :nick, :string, collation: collation)
         statements.change_column(SqliteIndexText::TABLE, :city, :text, collation: collation)
@@ -437,8 +436,9 @@ describe Grant::Schema::SqliteStoredSql do
     end
 
     it "refuses text that names no index" do
-      expect_raises(Grant::Schema::InvalidDefinition) { stored.rename_index("CREATE TABLE t(a)", %("n")) }
-      expect_raises(Grant::Schema::InvalidDefinition) { stored.rename_index("CREATE INDEX", %("n")) }
+      ["", "CREATE TABLE t(a)", "CREATE INDEX", "CREATE INDEX (x)"].each do |sql|
+        expect_raises(Grant::Schema::InvalidDefinition, "Cannot read the index definition #{sql.inspect}") { stored.rename_index(sql, %("n")) }
+      end
     end
   end
 
@@ -448,6 +448,11 @@ describe Grant::Schema::SqliteStoredSql do
       stored.rename_index_column(%(CREATE INDEX a ON a(A, lower("a"), 'a' COLLATE NOCASE, [a] COLLATE a DESC, a(b), a || 'a' /* a */, CAST(b AS a)) WHERE a.a <> 'a' AND b LIKE a), "a", "c d").should eq(
         %(CREATE INDEX a ON a("c d", lower("c d"), "c d" COLLATE NOCASE, "c d" COLLATE a DESC, a(b), "c d" || 'a' /* a */, CAST(b AS a)) WHERE a."c d" <> 'a' AND b LIKE "c d"))
       stored.rename_index_column("CREATE INDEX i ON t(b LIKE 'x')", "like", "c").should eq("CREATE INDEX i ON t(b LIKE 'x')")
+    end
+
+    it "renames a whole quoted entry through successive collations" do
+      stored.rename_index_column("CREATE INDEX i ON t('email' COLLATE BINARY COLLATE NOCASE) WHERE kind = 'email'", "email", "mail").should eq(
+        %(CREATE INDEX i ON t("mail" COLLATE BINARY COLLATE NOCASE) WHERE kind = 'email'))
     end
 
     it "puts the new name in double quotes, a text until now, in single quotes" do
@@ -468,28 +473,28 @@ describe Grant::Schema::SqliteStoredSql do
         {"desc", "(kind, desc DESC, desc)", "(kind, # DESC, #)"},
         {"desc", "(kind DESC, desc COLLATE NOCASE DESC)", "(kind DESC, # COLLATE NOCASE DESC)"},
         {"asc", "(asc, kind ASC) WHERE asc > 1", "(#, kind ASC) WHERE # > 1"},
-        {"where", %{("where") WHERE "where" > 0}, "(#) WHERE # > 0"},
-        {"is", %{("is") WHERE z IS NOT NULL}, "(#) WHERE z IS NOT NULL"},
-        {"not", %{("not") WHERE z IS NOT NULL AND NOT "not"}, "(#) WHERE z IS NOT NULL AND NOT #"},
-        {"null", %{("null") WHERE z IS NOT NULL}, "(#) WHERE z IS NOT NULL"},
-        {"collate", %{("collate" COLLATE NOCASE, z COLLATE NOCASE)}, "(# COLLATE NOCASE, z COLLATE NOCASE)"},
+        {"where", "(\"where\") WHERE \"where\" > 0", "(#) WHERE # > 0"},
+        {"is", "(\"is\") WHERE z IS NOT NULL", "(#) WHERE z IS NOT NULL"},
+        {"not", "(\"not\") WHERE z IS NOT NULL AND NOT \"not\"", "(#) WHERE z IS NOT NULL AND NOT #"},
+        {"null", "(\"null\") WHERE z IS NOT NULL", "(#) WHERE z IS NOT NULL"},
+        {"collate", "(\"collate\" COLLATE NOCASE, z COLLATE NOCASE)", "(# COLLATE NOCASE, z COLLATE NOCASE)"},
         {"nocase", "(nocase COLLATE nocase, z COLLATE nocase)", "(# COLLATE nocase, z COLLATE nocase)"},
         {"like", "(like LIKE 'like', z NOT LIKE like)", "(# LIKE 'like', z NOT LIKE #)"},
         {"glob", "(glob GLOB glob)", "(# GLOB #)"},
         {"end", "(CASE end WHEN 1 THEN end ELSE z END)", "(CASE # WHEN 1 THEN # ELSE z END)"},
-        {"case", %{(CASE "case" WHEN 1 THEN 2 END)}, "(CASE # WHEN 1 THEN 2 END)"},
+        {"case", "(CASE \"case\" WHEN 1 THEN 2 END)", "(CASE # WHEN 1 THEN 2 END)"},
         {"lower", "(lower(lower), z) WHERE lower /* lower */ <> 'lower'", "(lower(#), z) WHERE # /* lower */ <> 'lower'"},
         {"text", "(CAST(text AS text)) WHERE t.text > 0", "(CAST(# AS text)) WHERE t.# > 0"},
-        {"as", %{(CAST("as" AS integer), "as")}, "(CAST(# AS integer), #)"},
-        {"between", %{("between") WHERE "between" BETWEEN 1 AND "between"}, "(#) WHERE # BETWEEN 1 AND #"},
-        {"in", %{("in") WHERE "in" IN (1, 2) AND z ISNULL}, "(#) WHERE # IN (1, 2) AND z ISNULL"},
+        {"as", "(CAST(\"as\" AS integer), \"as\")", "(CAST(# AS integer), #)"},
+        {"between", "(\"between\") WHERE \"between\" BETWEEN 1 AND \"between\"", "(#) WHERE # BETWEEN 1 AND #"},
+        {"in", "(\"in\") WHERE \"in\" IN (1, 2) AND z ISNULL", "(#) WHERE # IN (1, 2) AND z ISNULL"},
         {"null", "(kind) WHERE kind IS NOT NULL AND kind NOT IN (1, NULL)", "(kind) WHERE kind IS NOT NULL AND kind NOT IN (1, NULL)"},
         {"true", "(true) WHERE kind IS TRUE AND kind IN (true, 2)", "(#) WHERE kind IS # AND kind IN (#, 2)"},
         {"false", "(kind) WHERE kind IS NOT false AND NOT false", "(kind) WHERE kind IS NOT # AND NOT #"},
-        {"current_date", %{(kind) WHERE kind <> "current_date"}, "(kind) WHERE kind <> #"},
-        {"and", %{("and") WHERE kind > 0 AND "and" > 1}, "(#) WHERE kind > 0 AND # > 1"},
-        {"or", %{("or") WHERE kind > 0 OR "or" > 1}, "(#) WHERE kind > 0 OR # > 1"},
-        {"when", %{(CASE WHEN kind THEN "when" END) WHERE kind}, "(CASE WHEN kind THEN # END) WHERE kind"},
+        {"current_date", "(kind) WHERE kind <> \"current_date\"", "(kind) WHERE kind <> #"},
+        {"and", "(\"and\") WHERE kind > 0 AND \"and\" > 1", "(#) WHERE kind > 0 AND # > 1"},
+        {"or", "(\"or\") WHERE kind > 0 OR \"or\" > 1", "(#) WHERE kind > 0 OR # > 1"},
+        {"when", "(CASE WHEN kind THEN \"when\" END) WHERE kind", "(CASE WHEN kind THEN # END) WHERE kind"},
       ].each do |column, before, after|
         stored.rename_index_column("CREATE INDEX i ON t#{before}", column, "n").should eq("CREATE INDEX i ON t#{after.gsub('#', "\"n\"")}")
       end
@@ -529,6 +534,13 @@ describe Grant::Schema::SqliteStoredSql do
 
   # collar: none, SQL text has no bounds
   describe ".rename_index_table" do
+    it "refuses an opening parenthesis in place of a table and accepts a quoted name" do
+      ["(a)", " /* before */ (a)", "CREATE INDEX i ON (a)"].each do |sql|
+        expect_raises(Grant::Schema::InvalidDefinition, "Cannot read the index definition #{sql.inspect}") { stored.rename_index_table(sql, "t", "u") }
+      end
+      stored.rename_index_table("CREATE INDEX i ON \"(t\"(a)", "(t", "u").should eq(%(CREATE INDEX i ON "u"(a)))
+    end
+
     it "changes the table after ON and before a dot" do
       stored.rename_index_table(%(CREATE INDEX t ON t(t, "t".t) WHERE T.b <> 't'), "t", "u").should eq(%(CREATE INDEX t ON "u"(t, "u".t) WHERE "u".b <> 't'))
       stored.rename_index_table(%(CREATE INDEX i ON é(a) WHERE É.a > é.a), "é", "e").should eq(%(CREATE INDEX i ON "e"(a) WHERE É.a > "e".a))
@@ -537,8 +549,15 @@ describe Grant::Schema::SqliteStoredSql do
 
   # collar: none, SQL text has no bounds
   describe ".index_parts" do
+    it "accepts one entry and refuses zero or missing entries" do
+      stored.index_parts("CREATE INDEX i ON t(x)").terms.size.should eq(1)
+      ["", "CREATE INDEX i ON t()", "CREATE INDEX i ON t(x,)", "CREATE INDEX i ON t(,x)"].each do |sql|
+        expect_raises(Grant::Schema::InvalidDefinition, "Cannot read the index definition #{sql.inspect}") { stored.index_parts(sql) }
+      end
+    end
+
     it "reads the entries without their order, and the condition" do
-      parts = stored.index_parts(%{CREATE INDEX i ON t("a,b" DESC, f(a, ')') ASC, desc)where a > 0 -- c})
+      parts = stored.index_parts("CREATE INDEX i ON t(\"a,b\" DESC, f(a, ')') ASC, desc)where a > 0 -- c")
       parts.terms.map { |term| {term.sql, term.descending} }.should eq([{"\"a,b\"", true}, {"f(a, ')')", false}, {"desc", false}])
       # A name, not an order: alone, after an operator and after COLLATE.
       parts = stored.index_parts("CREATE INDEX i ON t(a + desc, asc, 'a' COLLATE desc, desc DESC, desc ASC)")
@@ -575,6 +594,10 @@ describe Grant::Schema::SqliteStoredSql do
 
   # collar: none, SQL text has no bounds
   describe ".column_collations" do
+    it "returns no collations for missing text" do
+      stored.column_collations("").should be_empty
+    end
+
     it "tells é from É" do
       stored.column_collations("CREATE TABLE t(é TEXT COLLATE NOCASE, É TEXT, KEY TEXT COLLATE RTRIM)").should eq({"é" => "NOCASE", "key" => "RTRIM"})
     end

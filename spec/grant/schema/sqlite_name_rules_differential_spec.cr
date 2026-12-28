@@ -124,8 +124,8 @@ module SqliteNameRules
     side.call(create_table(names))
     return {false, nil, nil} unless side.call("CREATE UNIQUE INDEX inr_index ON #{TABLE}#{tail}")
     SchemaFixture.adapter.reset_schema_caches!
-    info = SchemaFixture.adapter.catalog_indexes(TABLE).first
-    statements.rename_index(TABLE, "inr_index", Grant::Schema::Naming.index_name(TABLE, info.columns))
+    index_info = SchemaFixture.adapter.catalog_indexes(TABLE).first
+    statements.rename_index(TABLE, "inr_index", Grant::Schema::Naming.index_name(TABLE, index_info.columns))
     begin
       statements.rename_column(TABLE, names.old, names.new)
     rescue Grant::StatementInvalid | Grant::Schema::InvalidDefinition
@@ -164,6 +164,74 @@ if CURRENT_ADAPTER == "sqlite"
           end
           differing.first(6).join("\n").should eq("")
           compared.should be > 20_u32
+        end
+      else
+        pending SQLiteEngineReferenceLibrary.pending_reason(description)
+      end
+    end
+  end
+end
+
+if CURRENT_ADAPTER == "sqlite"
+  describe "SQLite resolves quoted text before RENAME COLUMN" do
+    after_each do
+      SchemaFixture.exec "DROP VIEW IF EXISTS dq_view"
+      SchemaFixture.exec "DROP TABLE IF EXISTS dq_source"
+      SchemaFixture.exec "DROP TABLE IF EXISTS dq_log"
+      SchemaFixture.adapter.reset_schema_caches!
+    end
+
+    ["index_dq_source_on_email", "dq_own"].each do |index_name|
+      it "keeps excluded rows outside #{index_name} and refuses included duplicates" do
+        SchemaFixture.exec "CREATE TABLE dq_source(email TEXT, kind TEXT)"
+        SchemaFixture.exec %(CREATE UNIQUE INDEX #{index_name} ON dq_source(email) WHERE kind <> "mail")
+        SchemaFixture.adapter.reset_schema_caches!
+        Grant::Schema::AdapterStatements.new(SchemaFixture.adapter).rename_column(:dq_source, :email, :mail)
+        SchemaFixture.exec "INSERT INTO dq_source VALUES ('a','mail'), ('a','mail'), ('b','other')"
+        expect_raises(Grant::StatementInvalid, "UNIQUE constraint failed: dq_source.mail") do
+          SchemaFixture.exec "INSERT INTO dq_source VALUES ('b','other')"
+        end
+        SchemaFixture.adapter.open(&.scalar("SELECT count(*) FROM dq_source")).should eq(3)
+      end
+    end
+
+    {
+      "partial index"             => %(CREATE INDEX dq_own ON dq_source(email DESC) WHERE kind <> "mail"),
+      "expression index"          => %(CREATE INDEX dq_expr ON dq_source(lower(email || "mail") COLLATE NOCASE)),
+      "plain index"               => %(CREATE INDEX dq_plain ON dq_source("email" COLLATE NOCASE ASC)),
+      "column check"              => %(CREATE TABLE dq_source(email TEXT, kind TEXT CHECK(kind <> "mail"))),
+      "table check"               => %(CREATE TABLE dq_source(email TEXT, kind TEXT, CHECK("kind" <> "mail" AND email <> 'email'))),
+      "generated column"          => %(CREATE TABLE dq_source(email TEXT, kind TEXT, label TEXT AS (email || "mail"))),
+      "view"                      => %(CREATE VIEW dq_view AS SELECT s.email, "mail" AS "email", "it's" AS label FROM dq_source AS s WHERE "kind" <> "mail"),
+      "trigger"                   => %(CREATE TRIGGER dq_trigger AFTER UPDATE OF email ON dq_source WHEN NEW.kind <> "mail" BEGIN INSERT INTO dq_log VALUES (NEW.email, "mail"); END),
+      "trigger on a second table" => %(CREATE TRIGGER dq_trigger AFTER INSERT ON dq_log BEGIN UPDATE dq_source SET email = NEW.mail WHERE kind <> "mail"; END),
+      "other table"               => %(CREATE INDEX dq_other ON dq_log("mail") WHERE kind <> "elsewhere"),
+    }.each do |kind, definition|
+      description = "matches C in the #{kind}, including neighboring identifiers"
+      if SQLiteEngineReferenceLibrary.linked?
+        it description do
+          connection = SQLiteQueryOracle::Connection.new(":memory:")
+          reference = SqliteNameRules.c_side(connection)
+          actual = SqliteNameRules.grant_side
+          setup = ["CREATE TABLE dq_log(mail TEXT, kind TEXT)"]
+          setup << "CREATE TABLE dq_source(email TEXT, kind TEXT)" unless definition.starts_with?("CREATE TABLE")
+          setup << definition
+          setup << "ALTER TABLE dq_source RENAME COLUMN email TO mail"
+          setup.each do |sql|
+            reference.call(sql).should_not be_nil, sql
+            SchemaFixture.exec sql
+          end
+          catalog = "SELECT name, sql FROM sqlite_schema WHERE name LIKE 'dq_%' ORDER BY name"
+          expected = reference.call(catalog) || raise "C did not return its catalog"
+          expected.empty?.should be_false
+          actual.call(catalog).should eq(expected)
+          ["INSERT INTO dq_source(mail,kind) VALUES ('x','y')",
+           "UPDATE dq_source SET mail='z'", "SELECT * FROM dq_source", "SELECT * FROM dq_log"].each do |sql|
+            rows = reference.call(sql) || raise "C refused #{sql}"
+            actual.call(sql).should eq(rows), sql
+          end
+        ensure
+          connection.try(&.close)
         end
       else
         pending SQLiteEngineReferenceLibrary.pending_reason(description)
