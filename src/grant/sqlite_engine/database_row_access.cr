@@ -127,6 +127,7 @@ module Grant::SQLiteEngine
     # and the row itself comes next, which is when OP_Insert sets
     # last_insert_rowid(): a row that finds no room still counts there. A
     # WITHOUT ROWID row yields nothing.
+    # collar: none, WriteRun alone passes a block; failed_write_outcome_spec.cr covers it at and past its boundary
     def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)}),
                   *, primary_slot : UInt32 = 0_u32, & : Int64 ->) : Nil
       writer = btree_writer
