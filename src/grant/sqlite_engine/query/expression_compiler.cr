@@ -709,11 +709,7 @@ module Grant::SQLiteEngine::Query
       saved_aggregates = context.aggregates
       plan = compile_query(query, context, context.ctes, use)
       context.aggregates = saved_aggregates
-      plan.outer_slots.each do |slot|
-        next if context.owns_slot?(slot)
-        context.correlated = true
-        context.add_outer_slot(slot)
-      end
+      refer_to_outer_rows(plan, context)
       plan
     end
 

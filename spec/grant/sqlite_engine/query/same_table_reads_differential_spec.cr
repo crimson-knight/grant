@@ -43,8 +43,8 @@ module SameTableReadsDifferentialFixture
 
   # RETURNING beside AFTER triggers that log each row: a row is returned
   # after it is written and before its AFTER triggers run; a subquery over
-  # another table is computed once per statement, one whose own FROM names
-  # the table written once per row.
+  # another table is computed once per statement, one that reads the table
+  # written, itself or through a query inside it, once per row.
   def self.list_of_returning_order_scenarios : Array(TriggerScenario)
     logged = SETUP + [
       "CREATE TABLE log(seq INTEGER PRIMARY KEY, x)",
@@ -68,6 +68,12 @@ module SameTableReadsDifferentialFixture
         "(SELECT max(v) FROM (SELECT 0 AS v UNION ALL SELECT sum(n) FROM t)), " \
         "(SELECT sum(n) FROM t WHERE 0 UNION ALL SELECT sum(n) FROM t ORDER BY 1 DESC LIMIT 1), " \
         "(WITH c AS (SELECT n FROM t) SELECT sum(n) FROM c)",
+      ] + finish),
+      TriggerScenario.new("RETURNING subqueries over a view, a table function and an ORDER BY that read the table", logged + [
+        "CREATE VIEW v AS SELECT n FROM t",
+        "UPDATE t SET n = n + 1 RETURNING id, (SELECT sum(n) FROM v), (SELECT j.value FROM json_each((SELECT sum(n) FROM t)) AS j), " \
+        "(SELECT count(*) FROM log WHERE x < (SELECT sum(n) FROM t)), (SELECT x FROM log ORDER BY (SELECT sum(n) FROM t) + x LIMIT 1)",
+        "INSERT INTO t VALUES (4, 1), (5, 1) RETURNING id, (SELECT count(*) FROM v), (SELECT count(*) FROM (SELECT x FROM log) AS o)",
       ] + finish),
       TriggerScenario.new("RETURNING leaves out a row a BEFORE trigger skipped or deleted", logged + [
         "CREATE TRIGGER t_bd BEFORE DELETE ON t WHEN old.id = 2 BEGIN SELECT RAISE(IGNORE); END",
