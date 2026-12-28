@@ -7,7 +7,8 @@ require "./journal_flags"
 # they do not follow the code of Grant's engine.
 module JournalWalk
   # What the statement does. `UpsertRow` is an INSERT of one row whose
-  # conflict on the id becomes an UPDATE of `v`.
+  # conflict on the id becomes an UPDATE of `v`; a rowid that SQLite picks
+  # itself is new, so such a row has no conflict and no UPDATE.
   enum Kind : UInt8
     InsertRow
     InsertRows
@@ -260,7 +261,7 @@ module JournalWalk
       ->(item : Case) do
         case item.kind
         when .delete_row? then !item.foreign_key.none?
-        when .upsert_row? then item.foreign_key.in_child?
+        when .upsert_row? then item.foreign_key.in_child? && (item.target.id? || item.table.without_rowid?)
         when .update_row? then (item.foreign_key.in_child? && item.target.value?) || (item.foreign_key.in_parent? && item.target.id?)
         else                   false
         end
