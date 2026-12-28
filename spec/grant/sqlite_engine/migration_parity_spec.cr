@@ -94,7 +94,7 @@ describe "Grant::SQLiteEngine common migrations" do
   end
 
   it "calls a function written name(*) with no arguments, as Rails' SELECT sqlite_version(*) does" do
-    MigrationParitySpec.rows(["SELECT sqlite_version(*)"]).should eq([["3.51.0"] of EngineValue])
+    MigrationParitySpec.rows(["SELECT sqlite_version(*)"]).should eq([["3.55.0"] of EngineValue])
     MigrationParitySpec.error(["SELECT upper(*)"]).should eq("wrong number of arguments to function upper()")
     MigrationParitySpec.error(["SELECT nosuch(*)"]).should eq("no such function: nosuch")
   end

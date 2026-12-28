@@ -78,6 +78,13 @@ module SQLiteEngineReferenceLibrary
     @@shell = shell_in(ENV["CRYSTAL_LIBRARY_PATH"]? || "")
   end
 
+  # The `sqlite3` a spec runs: the reference build's own shell, or the one
+  # on the PATH without it. macOS ships a shell that keeps the -wal and
+  # -shm files when it closes, so a spec about them needs the first.
+  def self.shell_command : String
+    shell || "sqlite3"
+  end
+
   @@shell : String? = nil
   @@shell_searched = false
 
