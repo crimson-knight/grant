@@ -1260,7 +1260,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/schema_alteration.cr": {
-      "library/public-method-has-spec": 6
+      "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/statements/schema_plan.cr": {
       "library/public-method-has-spec": 3

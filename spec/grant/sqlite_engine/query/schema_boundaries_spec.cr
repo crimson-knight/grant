@@ -220,3 +220,48 @@ if SQLiteEngineReferenceLibrary.linked?
     end
   end
 end
+
+if SQLiteEngineReferenceLibrary.linked?
+  describe "Schema operations with more than one target" do
+    it "reindexes an index and a table of the same name in different schemas" do
+      setup = ["CREATE TABLE t(x)", "CREATE INDEX i ON t(x)", "CREATE TEMP TABLE i(y)", "PRAGMA query_only=1"]
+      schema_result("REINDEX temp.i", setup).should be_nil
+      schema_result("REINDEX i", setup).should eq("attempt to write a readonly database")
+    end
+
+    it "checks a STRICT default against existing rows after conversion" do
+      setup = ["CREATE TABLE t(a INT) STRICT"]
+      schema_result("ALTER TABLE t ADD b INT DEFAULT 'x'", setup).should be_nil
+      setup << "INSERT INTO t VALUES(1)"
+      schema_result("ALTER TABLE t ADD b INT DEFAULT '2'", setup).should be_nil
+      schema_result("ALTER TABLE t ADD b INT DEFAULT 'x'", setup).should eq("type mismatch on DEFAULT")
+      schema_result("ALTER TABLE t ADD b INT AS ('x')", setup).should eq("type mismatch on DEFAULT")
+    end
+  end
+
+  describe "Nested trigger preparation on an empty table" do
+    it "compiles 1000 distinct programs, refuses the next and prepares again after a drop" do
+      directory = File.tempname("trigger-depth")
+      pair = SQLiteWriteOracle::Pair.new(directory, "chain")
+      begin
+        columns = (0_u16..1001_u16).join(",") { |index| "c#{index}" }
+        pair.c_step("BEGIN").outcome.error.should be_nil
+        pair.c_step("CREATE TABLE t(#{columns})").outcome.error.should be_nil
+        (0_u16..1000_u16).each do |index|
+          pair.c_step("CREATE TRIGGER tr#{index} AFTER UPDATE OF c#{index} ON t BEGIN UPDATE t SET c#{index + 1}=1; END").outcome.error.should be_nil
+        end
+        pair.c_step("COMMIT").outcome.error.should be_nil
+        pair.copy_c_file_to_engine
+        pair.step("UPDATE t SET c1=1").should be_nil
+        sql = "UPDATE t SET c0=1"
+        pair.c_step(sql).outcome.error.should eq("triggers nested too deep")
+        pair.engine_step(sql).outcome.error.should eq("triggers nested too deep")
+        pair.step("DROP TRIGGER tr1000").should be_nil
+        pair.step(sql).should be_nil
+      ensure
+        pair.close
+        FileUtils.rm_rf(directory)
+      end
+    end
+  end
+end
