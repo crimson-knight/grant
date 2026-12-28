@@ -59,20 +59,20 @@ end
 
 describe "A self-referencing row whose key and child value change together, next to C SQLite (#386)" do
   issue = {
-    "a UNIQUE, b TEXT REFERENCES t(a) ON UPDATE SET NULL"                             => nil,
-    "a UNIQUE, b TEXT REFERENCES t(a) ON UPDATE SET NULL ON DELETE CASCADE"           => nil,
-    "a UNIQUE, b REFERENCES t(a) ON UPDATE SET NULL"                                  => 21_i64,
-    "a TEXT UNIQUE, b TEXT REFERENCES t(a) ON UPDATE SET NULL"                        => "21",
-    "a INTEGER PRIMARY KEY, b TEXT REFERENCES t(a) ON UPDATE SET NULL"                => 21_i64,
-    "a INTEGER PRIMARY KEY, b INTEGER REFERENCES t(a) ON UPDATE SET NULL"             => 21_i64,
-    "a UNIQUE, b TEXT REFERENCES t(a) ON UPDATE CASCADE"                              => nil,
-    "a PRIMARY KEY, b TEXT REFERENCES t(a) ON UPDATE SET NULL) WITHOUT ROWID --"      => nil,
-    "a PRIMARY KEY, b REFERENCES t(a) ON UPDATE SET NULL) WITHOUT ROWID --"           => 21_i64,
-    "a TEXT PRIMARY KEY, b TEXT REFERENCES t(a) ON UPDATE SET NULL) WITHOUT ROWID --" => "21",
+    "(a UNIQUE, b TEXT REFERENCES t(a) ON UPDATE SET NULL)"                         => nil,
+    "(a UNIQUE, b TEXT REFERENCES t(a) ON UPDATE SET NULL ON DELETE CASCADE)"       => nil,
+    "(a UNIQUE, b REFERENCES t(a) ON UPDATE SET NULL)"                              => 21_i64,
+    "(a TEXT UNIQUE, b TEXT REFERENCES t(a) ON UPDATE SET NULL)"                    => "21",
+    "(a INTEGER PRIMARY KEY, b TEXT REFERENCES t(a) ON UPDATE SET NULL)"            => 21_i64,
+    "(a INTEGER PRIMARY KEY, b INTEGER REFERENCES t(a) ON UPDATE SET NULL)"         => 21_i64,
+    "(a UNIQUE, b TEXT REFERENCES t(a) ON UPDATE CASCADE)"                          => nil,
+    "(a PRIMARY KEY, b TEXT REFERENCES t(a) ON UPDATE SET NULL) WITHOUT ROWID"      => nil,
+    "(a PRIMARY KEY, b REFERENCES t(a) ON UPDATE SET NULL) WITHOUT ROWID"           => 21_i64,
+    "(a TEXT PRIMARY KEY, b TEXT REFERENCES t(a) ON UPDATE SET NULL) WITHOUT ROWID" => "21",
   }
   issue.each do |columns, new_key|
-    StatedAnswers.check "#{new_key ? "clears" : "refuses"} the child that names the old key: t(#{columns.rchop(") WITHOUT ROWID --")})#{" WITHOUT ROWID" if columns.ends_with?("--")}",
-      ["PRAGMA foreign_keys = ON", "CREATE TABLE t(#{columns}\n)", "INSERT INTO t VALUES (1, NULL)"] do |answers|
+    StatedAnswers.check "#{new_key ? "clears" : "refuses"} the child that names the old key: t#{columns}",
+      ["PRAGMA foreign_keys = ON", "CREATE TABLE t#{columns}", "INSERT INTO t VALUES (1, NULL)"] do |answers|
       if new_key
         answers.run(["UPDATE t SET a = 21, b = 1"])
         answers.expect("SELECT a, b FROM t", [[new_key, nil]])
