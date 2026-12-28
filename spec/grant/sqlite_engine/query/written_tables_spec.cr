@@ -103,34 +103,78 @@ describe Grant::SQLiteEngine::Query::PreparedQuery do
   end
 end
 
-describe Grant::SQLiteEngine::Query::StatementPlan do
+describe Grant::SQLiteEngine::Query::WrittenTables do
+  # Asks the plan of "INSERT INTO a", whose trigger inserts into b.
+  asked = ->(name : String) do
+    session = WrittenTablesFixture.session([{"a", "b"}])
+    plan = WrittenTablesFixture.plan(session, "INSERT INTO a VALUES (1)")
+    table = WrittenTablesFixture.table(session, name)
+    {plan.writes_rows_of?(table), plan.writer_of?(table)}
+  end
+
   describe "#writes_rows_of?" do
-    it "leaves out the tables that only its triggers write" do
-      session = WrittenTablesFixture.session([{"a", "b"}])
-      plan = WrittenTablesFixture.plan(session, "INSERT INTO a VALUES (1)")
-      plan.writes_rows_of?(WrittenTablesFixture.table(session, "a")).should be_true
-      plan.writes_rows_of?(WrittenTablesFixture.table(session, "b")).should be_false
+    it "is true for the target" do
+      asked.call("a")[0].should be_true
     end
 
-    it "is false for a plan that writes no rows" do
-      session = WrittenTablesFixture.session
-      plan = WrittenTablesFixture.plan(session, "PRAGMA table_info(a)")
-      plan.writes_rows_of?(WrittenTablesFixture.table(session, "a")).should be_false
+    context "at the boundary: a table that only a trigger writes" do
+      it "is false" do
+        asked.call("b")[0].should be_false
+      end
+    end
+
+    context "just past the boundary: a table that nothing writes" do
+      it "is false" do
+        asked.call("c")[0].should be_false
+      end
     end
   end
 
   describe "#writer_of?" do
-    it "takes in the tables that its triggers write" do
-      session = WrittenTablesFixture.session([{"a", "b"}])
-      plan = WrittenTablesFixture.plan(session, "INSERT INTO a VALUES (1)")
-      plan.writer_of?(WrittenTablesFixture.table(session, "b")).should be_true
-      plan.writer_of?(WrittenTablesFixture.table(session, "c")).should be_false
+    it "is true for the target" do
+      asked.call("a")[1].should be_true
     end
 
-    it "is false for a plan that writes no rows" do
-      session = WrittenTablesFixture.session
-      plan = WrittenTablesFixture.plan(session, "PRAGMA table_info(a)")
-      plan.writer_of?(WrittenTablesFixture.table(session, "a")).should be_false
+    context "at the boundary: a table that only a trigger writes" do
+      it "is true" do
+        asked.call("b")[1].should be_true
+      end
+    end
+
+    context "just past the boundary: a table that nothing writes" do
+      it "is false" do
+        asked.call("c")[1].should be_false
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::StatementPlan do
+  # Asks the plan of *sql*, which has rows to read and none to write.
+  asked = ->(sql : String) do
+    session = WrittenTablesFixture.session([{"a", "b"}])
+    plan = WrittenTablesFixture.plan(session, sql)
+    table = WrittenTablesFixture.table(session, "a")
+    {plan.writes_rows_of?(table), plan.writer_of?(table)}
+  end
+
+  {"#writes_rows_of?", "#writer_of?"}.each_with_index do |method, position|
+    describe method do
+      it "is false for a plan that reads the table's schema" do
+        asked.call("PRAGMA table_info(a)").to_a[position].should be_false
+      end
+
+      context "at the boundary: a plan that names the table and rewrites its indexes only" do
+        it "is false" do
+          asked.call("REINDEX a").to_a[position].should be_false
+        end
+      end
+
+      context "just past the boundary: the plan that explains a write" do
+        it "is false, as the write does not run" do
+          asked.call("EXPLAIN QUERY PLAN INSERT INTO a VALUES (1)").to_a[position].should be_false
+        end
+      end
     end
   end
 end
