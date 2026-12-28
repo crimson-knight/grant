@@ -1,11 +1,10 @@
 name: Main run report
 on:
+  # Pull requests arrive through workflow_run: GitHub refuses to start
+  # pull_request_target in a public repository by default.
   workflow_run:
-    workflows: [spec]
+    workflows: [spec, Pull request text]
     types: [in_progress, completed]
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, edited, closed]
   issues:
     types: [opened, reopened, labeled, unlabeled, closed, deleted, transferred]
 
@@ -50,12 +49,11 @@ jobs:
 
   refresh-pulls:
     # The reporter's own token writes do not trigger issue workflows.
-    # Refresh directly after it, as well as on PR and human issue events.
+    # Refresh directly after it, as well as on PR runs and human issue events.
     needs: report-main
     if: >-
       !cancelled() && github.repository == 'crimson-knight/grant' &&
       (needs.report-main.result != 'skipped' ||
-       github.event_name == 'pull_request_target' ||
        (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
        (github.event_name == 'issues' && (github.event.label.name == 'main-red' ||
          contains(github.event.issue.labels.*.name, 'main-red'))))
