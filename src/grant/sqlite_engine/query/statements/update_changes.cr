@@ -9,9 +9,9 @@ module Grant::SQLiteEngine::Query
     # A key's columns are assigned (1): the old and new rows are checked,
     # with the old row still in the table.
     Check
-    # A self-referencing key's child columns, or the parent columns of a
-    # key with an ON UPDATE action, are assigned (2): update.c deletes the
-    # old row before it checks the new one.
+    # A self-referencing key's columns, or the parent columns of a key with
+    # an ON UPDATE action, are assigned (2): update.c deletes the old row
+    # before it checks the new one.
     DeleteFirst
   end
 
@@ -58,7 +58,8 @@ module Grant::SQLiteEngine::Query
     # child key gives Check, or DeleteFirst when the key names the table
     # itself; an assigned parent key gives DeleteFirst when its ON UPDATE
     # is anything but NO ACTION (RESTRICT too, whatever
-    # defer_foreign_keys), otherwise Check. Only keys of tables in the
+    # defer_foreign_keys) or when the key names its own table, otherwise
+    # Check. Only keys of tables in the
     # table's own schema name it (sqlite3FkReferences).
     def foreign_key_requirement(session : Session) : ForeignKeyRequirement
       return ForeignKeyRequirement::None unless session.foreign_keys?
@@ -71,7 +72,7 @@ module Grant::SQLiteEngine::Query
       session.list_of_child_tables(@table).each do |child|
         child.list_of_foreign_keys.each do |rule|
           next unless same_table?(rule.parent_table) && parent_modified?(rule)
-          return ForeignKeyRequirement::DeleteFirst unless rule.on_update == "NO ACTION"
+          return ForeignKeyRequirement::DeleteFirst if rule.on_update != "NO ACTION" || same_table?(child.name)
           requirement = ForeignKeyRequirement::Check
         end
       end

@@ -622,25 +622,16 @@ module Grant::SQLiteEngine::Query
           record_changes(0_i64) if counts_changes
         end
         raise error
-      rescue error : DatabaseFull
-        # sqlite3VdbeHalt: SQLITE_FULL undoes only the statement when it
-        # has a statement journal, and otherwise the whole transaction.
-        if run.statement_journal?
-          undo_statement(depth, autocommit, saved_lost_parents)
-        else
+      rescue error
+        # sqlite3VdbeHalt: a full database or a value that is too big undoes
+        # only the statement when it has a statement journal, and otherwise
+        # the whole transaction.
+        special = error.is_a?(DatabaseFull) || (error.is_a?(SQLError) && error.result_code == SQLError::TOO_BIG)
+        if special && !run.statement_journal?
           rollback_everywhere
           abort_open_reads_after_schema_change unless autocommit
           end_transaction
           reset_schema
-        end
-        record_changes(0_i64) if counts_changes
-        raise error
-      rescue error
-        if !autocommit && !run.statement_journal? && error.is_a?(SQLError) && pager.in_write_transaction?
-          # The statement keeps the rows it wrote (#490), so COMMIT judges those
-          # it left without a parent.
-          @lost_parents.add_all(run.lost_parents)
-          release_savepoint_everywhere(depth)
         else
           undo_statement(depth, autocommit, saved_lost_parents)
         end
@@ -726,26 +717,6 @@ module Grant::SQLiteEngine::Query
         @lost_parents.undo_to(saved_lost_parents)
       end
       reset_schema
-    end
-
-    # Opens a savepoint inside the running statement and returns its depth,
-    # for a delete the same row can still take back. C's pager has none here,
-    # so it does not count as one (`Pager#uncount_statement`).
-    def open_undo_point : Int32
-      depth = open_savepoint_everywhere
-      @database.pager.uncount_statement
-      depth
-    end
-
-    # Keeps what was written since the undo point *depth*.
-    def close_undo_point(depth : Int32) : Nil
-      release_savepoint_everywhere(depth)
-    end
-
-    # Takes back what was written since the undo point *depth*, and closes it.
-    def undo_to(depth : Int32) : Nil
-      rollback_to_savepoint_everywhere(depth)
-      release_savepoint_everywhere(depth)
     end
 
     private def record_changes(count : Int64) : Nil

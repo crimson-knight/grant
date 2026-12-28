@@ -1,9 +1,9 @@
 module Grant::SQLiteEngine::Query
   # Whether C gives a write statement a statement journal
   # (`usesStmtJournal = isMultiWrite && mayAbort`, sqlite3VdbeMakeReady).
-  # Without one, a runtime error that is no constraint ABORT (such as
-  # "datatype mismatch" for a rowid) leaves the rows the statement already
-  # wrote inside an open transaction; with one they are undone.
+  # With one, a statement that fails inside an open transaction is undone
+  # whole. C goes without where the statement writes one row, or nothing in
+  # it can fail.
   # `JournalCoding` works both flags out over every program the statement
   # codes: its own, its triggers' and its foreign key actions'.
   module StatementJournal
