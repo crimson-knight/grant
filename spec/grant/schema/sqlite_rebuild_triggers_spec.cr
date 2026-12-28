@@ -981,48 +981,6 @@ if CURRENT_ADAPTER == "sqlite"
       end
     end
 
-    describe ".rebuild?" do
-      rebuild = Grant::Schema::SqliteRebuildRun
-
-      it "is true for what a change that rebuilds a table runs" do
-        SqliteRebuildTriggers.on_table do |database|
-          database.run "ATTACH ':memory:' AS \"si\"\"de\"", %(CREATE TABLE "si""de"."p ""q"""(id INTEGER PRIMARY KEY, gone TEXT))
-          rebuild.rebuild?(database.statements.remove_column_statements("p", "gone")).should be_true
-          rebuild.rebuild?(database.statements.change_column_null_statements("p", "v", false, default: "x")).should be_true
-          rebuild.rebuild?(database.statements.remove_column_statements(%(si"de.p "q"), "gone")).should be_true
-          rebuild.rebuild?(database.statements.rename_column_statements("p", "v", "w")).should be_false
-        end
-      end
-
-      context "at the boundary: a BEGIN, the CREATE TABLE of the scratch table and a COMMIT" do
-        it "is true" do
-          rebuild.rebuild?(["BEGIN", %(CREATE TABLE "__grant_rebuild_p" (id)), "COMMIT"]).should be_true
-        end
-      end
-
-      context "just past the boundary: one of the three missing, in another order or twice" do
-        it "is false" do
-          create = %(CREATE TABLE "__grant_rebuild_p" (id))
-          [
-            [] of String,
-            ["BEGIN"],
-            ["COMMIT"],
-            ["COMMIT", "BEGIN"],
-            ["BEGIN", "COMMIT"],
-            [create, "COMMIT"],
-            ["BEGIN", create],
-            ["COMMIT", create, "BEGIN"],
-            [create, "BEGIN", "COMMIT"],
-            ["BEGIN", "COMMIT", create],
-            ["BEGIN", create, "COMMIT", "BEGIN", create, "COMMIT"],
-            ["BEGIN", %(CREATE TABLE "my__grant_rebuild_p" (id)), "COMMIT"],
-            ["BEGIN", %(CREATE TABLE "__grant_rebuild_"."p" (id)), "COMMIT"],
-            ["BEGIN", %(INSERT INTO "__grant_rebuild_p" (id) SELECT 1), "COMMIT"],
-          ].select { |list| rebuild.rebuild?(list) }.should be_empty
-        end
-      end
-    end
-
     describe "a list with BEGIN or COMMIT that is no table rebuild" do
       # Fails to compile whenever it fires, which no other statement notices.
       broken = "CREATE TRIGGER lost AFTER INSERT ON p BEGIN INSERT INTO nowhere VALUES (new.v); END"

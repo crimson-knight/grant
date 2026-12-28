@@ -19,9 +19,10 @@ module Grant::Schema
     @rebuild : Array(::String)
     @trailing : Array(::String)
 
-    # True when *statements* rebuild a table: one `BEGIN`, one `COMMIT` after
-    # it, and between them the `CREATE TABLE` of the scratch table. A list with
-    # a second transaction is no single rebuild, so it is not one either.
+    # Returns true when *statements* rebuild a table: one `BEGIN`, one `COMMIT`
+    # after it, and between them the `CREATE TABLE` of the scratch table. A list
+    # with a second transaction is no single rebuild, so it is not one either.
+    # collar: none, AdapterStatements#execute_batch alone calls it; sqlite_rebuild_run_spec.cr covers it at and past its boundary
     def self.rebuild?(statements : Array(::String)) : Bool
       return false unless statements.count("BEGIN") == 1 && statements.count("COMMIT") == 1
       first, last = statements.index!("BEGIN"), statements.index!("COMMIT")
