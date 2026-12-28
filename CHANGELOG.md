@@ -13,8 +13,7 @@
       `1000000000000000.0`. This holds for `||`, `CAST(x AS TEXT)`, a REAL stored in a TEXT column, `quote()` and
       JSON. The text now reads back as the same number. Use `round(x, 2)` or `printf('%.2f', x)` where a person
       reads it, and compare numbers as numbers: a stored `'0.3'` is no longer equal to the text of `0.1 + 0.2`.
-      `Model.sum` on a decimal column gives `60.09` as before, not `60.089999999999996`, now also with a
-      system SQLite from 3.53 on.
+      `Model.sum` on a decimal column still gives `60.09` (see #683).
     - **`PRAGMA foreign_keys = -1` and `= 4294967296` switch the keys off**, and `PRAGMA synchronous = 7` and `= 256`
       switch syncing off. They meant on, and the safest level, before. Write `ON`, `OFF` and the level's name.
     - **An index or a stored generated column over such a text was computed in the old form.** Until it is rebuilt,
@@ -79,6 +78,14 @@
     - A damaged page whose free space cannot be right is refused before a write changes it.
   - **Messages:** `too many levels of trigger recursion` is now `triggers nested too deep`. When two foreign keys
     of a statement do not match their parents, the error names an immediate one before a deferred one.
+- #683: **`sum` of a decimal column is the exact total again with C SQLite 3.53 and newer.** SQLite keeps a
+  decimal as a binary number and began to write such numbers with up to 17 digits, so 10.10 + 19.99 + 30.00
+  read as 60.089999999999996. Grant now reads the sum of a decimal column at 15 digits, which is what a
+  SQLite decimal holds: plain, per group, as `BigDecimal`, and over the chunks of a long `IN` list.
+  - **Who is affected:** apps on Grant 0.23.4 to 0.32.5 that use SQLite through the C library, version 3.53
+    or newer, and call `sum` on a decimal column. The stored amounts are right; only the computed total is off.
+    PostgreSQL, MySQL, older SQLite versions and Grant's own SQLite engine are not affected.
+  - **What to do:** a total that your app saved from such a `sum` keeps its extra digits; compute it again.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**
   `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
   database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
