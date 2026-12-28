@@ -227,7 +227,7 @@ module Grant::SQLiteEngine::SQL
           parse_column_path
         else
           advance
-          Literal.new(LiteralKind::String, text(token))
+          Literal.new(LiteralKind::String, tracked_text(token))
         end
       else
         syntax_error unless idj?(token.kind)

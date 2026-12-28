@@ -256,13 +256,14 @@ module Grant::SQLiteEngine::Query
       end
       current = context
       while current
-        if found = resolve_in(current, column_name, table_name, schema_database)
+        if found = resolve_in(current, reference.column, table_name, schema_database)
           mark_correlated(context, current, found)
           return found
         end
         # lookupName tries NEW and OLD at each level whose FROM has no match.
         if table_name && schema_name.nil? && (scope = @trigger_scope)
           if found = scope.resolve(table_name, column_name)
+            @session.column_rename.try(&.trigger_column(reference.column))
             return found
           end
         end
@@ -291,6 +292,7 @@ module Grant::SQLiteEngine::Query
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
         # SQLite's double-quoted string literal fallback (DQS).
+        @session.column_rename.try(&.literal(reference.column))
         return ConstantExpr.new(column_name)
       end
       if table_name.nil?
@@ -337,8 +339,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # lookupName within one query level.
-    private def resolve_in(context : QueryContext, column_name : String, table_name : String?,
+    private def resolve_in(context : QueryContext, column : SQL::Name, table_name : String?,
                            schema_database : Database? = nil) : Expr?
+      column_name = column.value
       # One pass over the FROM entries, with no list of candidates or
       # matches: every statement resolves each of its column names here.
       match = nil
@@ -352,6 +355,7 @@ module Grant::SQLiteEngine::Query
           # rowid only after it has tried `excluded`.
           next if match && entry.excluded_row?
           table = entry.table
+          @session.column_rename.try(&.bound(column, table)) if table
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
           match = found

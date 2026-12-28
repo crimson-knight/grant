@@ -37,13 +37,19 @@ module Grant::Schema
         "(#{value.first.text}) COLLATE #{words[-1].text}"
       end
 
-      # True when the entry is the column *name*, with or without a COLLATE.
+      # Returns the operand inside the parentheses and collation clauses.
       # collar: none, a yes or no without bounds; sqlite_index_text_spec.cr covers both
-      def column?(name : ::String) : Bool
+      def operand : Array(Token)
         words = SqliteStoredSql.unwrap(tokens)
         while words.size >= 3 && words[-2].keyword?("COLLATE")
           words = SqliteStoredSql.unwrap(words[0...-2])
         end
+        words
+      end
+
+      # Tests the base column through every surrounding COLLATE.
+      def column?(name : ::String) : Bool
+        words = operand
         # NULL without quotes is the value, also beside a column of that name.
         words.size == 1 && !words.first.keyword?("NULL") && Grant::SQLiteEngine::SQL::Name.same?(SqliteStoredSql.unquote(words.first.text), name)
       end
@@ -55,10 +61,13 @@ module Grant::Schema
     # Words that start a table constraint in place of a column's name.
     TABLE_CONSTRAINTS = %w[CONSTRAINT PRIMARY UNIQUE CHECK FOREIGN]
 
+    # Reads the ordered index entries and optional partial condition.
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
     def self.index_parts(create_sql : ::String) : IndexParts
-      list_of_entries, after = entries(create_sql)
-      list_of_orders = written_orders(create_sql, list_of_entries.size)
+      list_of_entries, after = entries(create_sql, index: true)
+      raise unreadable_index(create_sql) if list_of_entries.empty?
+      list_of_orders = written_orders(create_sql)
+      list_of_orders = nil unless list_of_orders.try(&.size) == list_of_entries.size
       terms = list_of_entries.map_with_index do |tokens, position|
         last = tokens.last
         ordered = tokens.size > 1 && (last.keyword?("DESC") || last.keyword?("ASC"))
@@ -72,12 +81,12 @@ module Grant::Schema
       IndexParts.new(terms, where)
     end
 
-    # The ASC or DESC of each of the *count* entries, or nil for a text that
+    # The ASC or DESC of each of the entries, or nil for a text that
     # Grant's parser cannot read.
     # collar: none, .index_parts reaches it; sqlite_index_text_spec.cr covers it there
-    private def self.written_orders(create_sql : ::String, count : Int32) : Array(Grant::SQLiteEngine::SQL::SortOrder)?
+    private def self.written_orders(create_sql : ::String) : Array(Grant::SQLiteEngine::SQL::SortOrder)?
       index = Grant::SQLiteEngine::SQL::Parser.parse_schema(create_sql).as?(Grant::SQLiteEngine::SQL::CreateIndex)
-      index.columns.map(&.order) if index && index.columns.size == count
+      index.try(&.columns.map(&.order))
     rescue Grant::SQLiteEngine::Error
       nil
     end
@@ -86,6 +95,7 @@ module Grant::Schema
     VALUE_WORDS = %w[NULL TRUE FALSE]
 
     # collar: none, a yes or no without bounds; sqlite_index_text_spec.cr covers both through .index_parts
+    # Tests whether a bare token can stand for a literal value.
     def self.value_word?(token : Token) : Bool
       VALUE_WORDS.any? { |word| token.keyword?(word) }
     end
@@ -95,10 +105,12 @@ module Grant::Schema
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
     def self.rename_index(create_sql : ::String, quoted_name : ::String) : ::String
       tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
-      position = (tokens.index(&.keyword?("INDEX")) || raise InvalidDefinition.new("Cannot read the index definition #{create_sql.inspect}")) + 1
+      position = (tokens.index(&.keyword?("INDEX")) || raise unreadable_index(create_sql)) + 1
       position += 3 if tokens[position]?.try(&.keyword?("IF")) && tokens[position + 1]?.try(&.keyword?("NOT"))
-      name = tokens[position]? || raise InvalidDefinition.new("Cannot read the index definition #{create_sql.inspect}")
+      name = tokens[position]? || raise unreadable_index(create_sql)
+      raise unreadable_index(create_sql) if name.text == "("
       last = tokens[position + 1]?.try(&.text.==(".")) ? tokens[position + 2]? || name : name
+      raise unreadable_index(create_sql) if last.text == "("
       "#{create_sql.byte_slice(0, name.start)}#{quoted_name}#{create_sql.byte_slice(last.finish)}"
     end
 
@@ -118,8 +130,7 @@ module Grant::Schema
       end
       # A text that is a whole entry is the column's name to SQLite.
       index_parts(create_sql).terms.each do |term|
-        words = unwrap(term.tokens)
-        words = unwrap(words[0...-2]) if words.size >= 3 && words[-2].keyword?("COLLATE")
+        words = term.operand
         found << {words.first.start.to_u32, words.first.finish.to_u32, column} if words.size == 1 && words.first.text.starts_with?('\'') && same_name?(words.first, old)
       end
       replace(create_sql, found)
@@ -131,6 +142,7 @@ module Grant::Schema
     def self.rename_index_table(create_sql : ::String, old : ::String, new : ::String) : ::String
       tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
       open = tokens.index { |token| token.text == "(" } || return create_sql
+      raise unreadable_index(create_sql) if open == 0 || tokens[open - 1].keyword?("ON")
       table = quote_name(new)
       found = [{tokens[open - 1].start.to_u32, tokens[open - 1].finish.to_u32, table}]
       if index = parsed_index(create_sql, old)
@@ -244,7 +256,7 @@ module Grant::Schema
       return unless words.size == 3 && words[1].keyword?("COLLATE") && (name?(words[2].text) || words[2].text.starts_with?('\''))
       # A misspelled name in double quotes would be a text to SQLite, so a
       # plain word stays plain, and SQLite refuses it when no column has it.
-      return collated_column(unquote(name.text), unquote(words[2].text)) if name.text.starts_with?(/["`\[]/) || RESERVED.any? { |word| name.keyword?(word) }
+      return collated_column(unquote(name.text), unquote(words[2].text)) if name.text.byte_at(0).unsafe_chr.in?('"', '`', '[') || RESERVED.any? { |word| name.keyword?(word) }
       "#{name.text} COLLATE #{collation_name(words[2].text)}"
     end
 
@@ -265,6 +277,7 @@ module Grant::Schema
       "\"#{name.gsub('"', "\"\"")}\""
     end
 
+    # Removes identifier delimiters and decodes doubled quotes.
     def self.unquote(text : ::String) : ::String
       Grant::SQLiteEngine::CreateStatement.unquote(text)
     end
@@ -299,7 +312,7 @@ module Grant::Schema
     # The comma separated entries of the first parentheses of *create_sql*,
     # and the tokens after them.
     # collar: none, .index_parts reaches it; sqlite_index_text_spec.cr covers it there
-    private def self.entries(create_sql : ::String) : {Array(Array(Token)), Array(Token)}
+    private def self.entries(create_sql : ::String, *, index : Bool = false) : {Array(Array(Token)), Array(Token)}
       tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
       list_of_entries = [] of Array(Token)
       open = tokens.index { |token| token.text == "(" }
@@ -311,14 +324,25 @@ module Grant::Schema
         depth += 1 if token.text == "("
         depth -= 1 if token.text == ")"
         if depth == 0 && token.text == ","
+          raise unreadable_index(create_sql) if index && entry.empty?
           list_of_entries << entry unless entry.empty?
           entry = [] of Token
         else
           entry << token
         end
       end
+      raise unreadable_index(create_sql) if index && entry.empty?
       list_of_entries << entry unless entry.empty?
       {list_of_entries, tokens[(close + 1)..]? || [] of Token}
+    end
+
+    private def self.unreadable_index(sql : ::String) : InvalidDefinition
+      InvalidDefinition.new("Cannot read the index definition #{sql.inspect}")
+    end
+
+    # Tests whether this SQLite batch needs its own rollback boundary.
+    def self.needs_savepoint?(statements : Array(::String)) : Bool
+      statements.size >= 2 && statements.none? { |sql| sql == "BEGIN" || sql.starts_with?("PRAGMA ") }
     end
 
     private def self.text_of(sql : ::String, tokens : Array(Token)) : ::String

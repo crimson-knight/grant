@@ -110,8 +110,8 @@ module Grant::Schema
                      if_not_exists : Bool = false, temporary : Bool = false,
                      force : Bool | Symbol = false, comment : ::String? = nil,
                      options : ::String? = nil, &) : Nil
-      create_table_statements(name, id, primary_key, if_not_exists, temporary, force, comment, options) { |table| yield table }
-        .each { |sql| execute sql }
+      statements = create_table_statements(name, id, primary_key, if_not_exists, temporary, force, comment, options) { |table| yield table }
+      execute_together(statements)
     end
 
     # Returns the SQL that drops each of *names*, one statement per table.
@@ -120,8 +120,9 @@ module Grant::Schema
       names.map { |name| drop_table_sql(dialect, name.to_s, if_exists, cascade) }.to_a
     end
 
+    # Drops each named table.
     def drop_table(*names : TableName, if_exists : Bool = false, cascade : Bool = false) : Nil
-      drop_table_statements(*names, if_exists: if_exists, cascade: cascade).each { |sql| execute sql }
+      execute_together drop_table_statements(*names, if_exists: if_exists, cascade: cascade)
     end
 
     # Returns the SQL that adds `created_at` and `updated_at` to *table*.
@@ -138,9 +139,10 @@ module Grant::Schema
       render_steps(table.to_s, steps, true)
     end
 
+    # Adds both timestamp columns.
     def add_timestamps(table : TableName, null : Bool = false, precision : Int32? = 6,
                        default : DefaultLiteral | Unset = UNSET, default_sql : ::String? = nil) : Nil
-      execute_batch add_timestamps_statements(table, null, precision, default, default_sql)
+      execute_together add_timestamps_statements(table, null, precision, default, default_sql)
     end
 
     # Returns the SQL that drops `created_at` and `updated_at` from *table*.
@@ -150,8 +152,9 @@ module Grant::Schema
       alter_each(dialect, table.to_s, drops)
     end
 
+    # Removes both timestamp columns.
     def remove_timestamps(table : TableName) : Nil
-      remove_timestamps_statements(table).each { |sql| execute sql }
+      execute_together remove_timestamps_statements(table)
     end
 
     # Returns the SQL that sets the default of *column* to *to*, or to the SQL
@@ -169,10 +172,11 @@ module Grant::Schema
       change_column_default_sql(table.to_s, column.to_s, to, default_sql)
     end
 
+    # Changes the default for the named column.
     def change_column_default(table : TableName, column : ::String | Symbol,
                               to : DefaultLiteral | Unset = UNSET, default_sql : ::String? = nil,
                               from : DefaultLiteral | Unset = UNSET) : Nil
-      execute_batch change_column_default_statements(table, column, to, default_sql, from)
+      execute_together change_column_default_statements(table, column, to, default_sql, from)
     end
 
     # The `ALTER COLUMN ... SET/DROP DEFAULT` statement of PostgreSQL and MySQL.
@@ -325,8 +329,7 @@ module Grant::Schema
     # savepoint: when one fails, all are undone.
     # collar: none, a list of statements has no bounds; sqlite_index_text_spec.cr covers a failure in it
     def execute_together(statements : Array(::String)) : Nil
-      rebuild = statements.any? { |sql| sql == "BEGIN" || sql.starts_with?("PRAGMA ") }
-      return execute_batch(statements) if !dialect.sqlite? || statements.size < 2 || rebuild
+      return execute_batch(statements) unless dialect.sqlite? && SqliteStoredSql.needs_savepoint?(statements)
       execute_in_savepoint(statements)
     end
 

@@ -82,7 +82,7 @@ module Grant::Schema
   # Columns that are not plain names are expressions (`"lower(email)"`). They
   # are emitted in parentheses and need an explicit *name*. On SQLite,
   # `"email COLLATE NOCASE"` is a column with a collation and is emitted as
-  # `"email" COLLATE NOCASE`; it needs a *name* too.
+  # `email COLLATE NOCASE`. It needs a *name* too.
   class IndexDefinition
     getter table : ::String
     getter columns : Array(::String)
