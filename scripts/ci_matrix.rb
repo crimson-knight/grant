@@ -29,6 +29,7 @@ module CIMatrix
   # Compiled into every suite, or the SQL, literals, types and column values that
   # each database reads or returns in its own way.
   SHARED = %w[
+    src/grant/converters.cr
     src/grant/adapter/ src/grant/query/assembler/ src/grant/query/assemblers/base.cr
     src/grant/aggregations.cr src/grant/sanitization.cr src/grant/schema/column_info.cr
     src/grant/schema/table_definition_constraints.cr src/grant/decimal128.cr
@@ -90,7 +91,7 @@ module CIMatrix
 
   # *files* maps each changed path to its text at the revisions that have it.
   def for_files(files)
-    return ALL if files.keys.any? { |p| p.start_with?(".github/workflows/", "scripts/ci_", "scripts/spec-groups", "scripts/main_red") }
+    return ALL if files.keys.any? { |p| p.start_with?(".github/workflows/", "scripts/ci_", "scripts/spec-groups", "scripts/main_red", "scripts/main_repair") }
 
     files.flat_map do |path, texts|
       next [:minimum] if path == "scripts/crystal-floor.sh"
@@ -121,6 +122,7 @@ module CIMatrix
   def choose(event, base, head)
     return ALL unless event == "pull_request"
     raise ArgumentError unless [base, head].all? { |sha| sha.match?(/\A[0-9a-f]{40}\z/) }
+    raise ArgumentError if base == head
 
     ancestor = git("merge-base", base, head).strip
     changes = git("diff", "--no-renames", "--name-status", "-z", ancestor, head).split("\0").each_slice(2)
