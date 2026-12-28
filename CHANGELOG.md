@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.32.6 (2026-12-28)
+
+Minimum Crystal: 1.19.0
+
 - #653: **PostgreSQL schema tenancy: a `save` inside `Grant::SchemaTenant.with` kept its row when a callback
   raised** (or raised `Grant::Transaction::Rollback`), with everything the callbacks had written. The `BEGIN` of
   the save was never sent there. A refused save now stores nothing, as outside the block. Saves inside a
@@ -89,11 +93,6 @@
     created, and create the missing ones again.
 - A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
   switched on again. Before, the error of the switch took its place.
-
-## 0.32.6
-
-Minimum Crystal: 1.19.0
-
 - Grant now uses [Beryl 0.2.14](https://github.com/amberframework/beryl/releases/tag/v0.2.14).
   Applications that pin Beryl directly should select the same version.
   The MySQL development driver is [0.22.2](https://github.com/crimson-knight/crystal-mysql/pull/24).
