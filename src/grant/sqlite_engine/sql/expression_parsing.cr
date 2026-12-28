@@ -176,6 +176,7 @@ module Grant::SQLiteEngine::SQL
       measured(InTable.new(left, negated, schema, table, arguments), left.height + 1 + extra)
     end
 
+    # collar: none, Parser.parse reaches it through parse_expression; in_one_value_differential_spec.cr covers folded signs and depth
     private def parse_prefix : Expression
       case kind
       when .not?

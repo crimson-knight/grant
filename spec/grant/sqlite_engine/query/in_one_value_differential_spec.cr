@@ -283,3 +283,43 @@ describe "SQLite engine: IN with one value" do
     ForeignKeyDifferential.check_each "subqueries, triggers and what follows the rows", list_of_subqueries
   end
 end
+
+# A scalar result, or the exact prepare error before the first step.
+private def scalar_membership(value : String) : Int64
+  pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
+  database = Grant::SQLiteEngine::Database.new(pager)
+  begin
+    session = Grant::SQLiteEngine::Query::Session.new(database)
+    query = session.prepare("SELECT 'A' IN (#{value})")
+    query.step.should be_true
+    result = query.row.first
+    query.step.should be_false
+    raise "expected integer membership" unless result.is_a?(Int64)
+    result
+  ensure
+    database.close
+  end
+end
+
+describe Grant::SQLiteEngine::Query::CaseExpr do
+  describe "#collation_children" do
+    it "compares with the first explicit collation in source order" do
+      scalar_membership("CASE WHEN 1 THEN 'a' COLLATE NOCASE WHEN 'z' COLLATE BINARY THEN 'z' END").should eq(1_i64)
+    end
+
+    context "at the boundary of the selected collation" do
+      it "leaves a later unknown name unused" do
+        scalar_membership("CASE WHEN 1 THEN 'a' COLLATE BINARY WHEN 'z' COLLATE nosuch THEN 'z' END").should eq(0_i64)
+      end
+    end
+
+    context "just past the boundary of a known collation" do
+      it "refuses an unknown name on the first THEN" do
+        error = expect_raises(Grant::SQLiteEngine::SQLError, "no such collation sequence: nosuch") do
+          scalar_membership("CASE WHEN 1 THEN 'a' COLLATE nosuch WHEN 'z' COLLATE BINARY THEN 'z' END")
+        end
+        error.extended_result_code.should eq(257)
+      end
+    end
+  end
+end
