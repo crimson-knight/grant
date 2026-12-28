@@ -293,6 +293,49 @@ describe "a primary key the caller gives" do
       country.code.should eq("VT")
     end
 
+    # Three facts decide: what stands beside the key, the key, and the record.
+    # A new record takes the key it is given when the app itself put a value
+    # beside it. Parsed data and nil give it none. A saved record keeps its own.
+    it "decides the key by these rules for every combination of the three facts" do
+      saved_key = GivenKeyTicket.create!(title: "saved").id!
+      list_of_broken_rules = [] of String
+      cases = 0_u8
+
+      {% begin %}
+        {%
+          list_of_neighbors = {
+            %({"title" => "text"})                                          => false,
+            %(JSON.parse(%({"title": "raw"})).as_h.transform_values(&.raw)) => false,
+            %(JSON.parse(%({"title": "any"})).as_h)                         => false,
+            %({"title" => "nested", "notes" => {"0" => "x"}})               => false,
+            %({"title" => "listed", "notes" => [{"body" => "x"}]})          => false,
+            %({"status" => GivenKeyStatus::Closed})                         => true,
+            %({"title" => "record", "owner" => GivenKeyCountry.new})        => true,
+            %({"title" => "enums", "list" => [GivenKeyStatus::Closed]})     => true,
+          }
+        %}
+        {% for neighbor, from_the_app in list_of_neighbors %}
+          {% for key in ["absent", "nil", "41_i64"] %}
+            values = {{ neighbor.id }}{% if key != "absent" %}.merge({"id" => {{ key.id }}}){% end %}
+            fresh = GivenKeyTicket.new
+            fresh.assign_attributes(values)
+            unless fresh.id == {{ from_the_app && key == "41_i64" ? "41_i64".id : nil }}
+              list_of_broken_rules << "a new record takes a key only beside an app's value: #{ {{ neighbor }} }, id {{ key.id }}, got #{fresh.id.inspect}"
+            end
+            saved = GivenKeyTicket.find!(saved_key)
+            saved.assign_attributes(values)
+            unless saved.id == saved_key
+              list_of_broken_rules << "a saved record keeps its key: #{ {{ neighbor }} }, id {{ key.id }}, got #{saved.id.inspect}"
+            end
+            cases += 2_u8
+          {% end %}
+        {% end %}
+      {% end %}
+
+      list_of_broken_rules.should be_empty
+      cases.should eq(48_u8)
+    end
+
     context "at the boundary" do
       # On MySQL the driver raises for any negative key (#658).
       if {{ env("CURRENT_ADAPTER") != "mysql" }}
