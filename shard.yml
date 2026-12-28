@@ -1,6 +1,6 @@
 name: grant
 
-version: 0.32.5
+version: 0.32.6
 
 crystal: ">= 1.19.0, < 2.0.0"
 
@@ -25,7 +25,7 @@ dependencies:
   # encrypted attributes and signed values.
   beryl:
     github: amberframework/beryl
-    version: "0.2.10"
+    version: "0.2.14"
 
 development_dependencies:
   # MySQL 8/9 BRIDGE: crystal-lang/crystal-mysql does not yet have a RELEASE with
@@ -41,11 +41,9 @@ development_dependencies:
   # password inside the TLS tunnel and skips RSA).
   mysql:
     github: crimson-knight/crystal-mysql
-    version: "0.22.1"
-    # crystal-db 0.15 (driver_name, server_name, server_version) on Beryl 0.2.10,
-    # the same crystal-db and Beryl releases Grant depends on. The v0.22.1 tag's
-    # commit (crystal-mysql#22's merge).
-    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
+    version: "0.22.2"
+    # Shares crystal-db 0.15.0 and Beryl 0.2.14 with Grant.
+    commit: afe68eb535ab65347aaf4ad1b46409a05f6214d5 # 0.22.2, crystal-mysql PR 24
 
 ai_docs:
   exclude:

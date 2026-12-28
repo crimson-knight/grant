@@ -59,8 +59,8 @@ jobs:
       # Homebrew update fails here until that list is reviewed and changed.
       - name: Install crystal-alpha and Minecart, verified against their pins
         env:
-          COMPILER_TAP_COMMIT: 0f9253ae5b38c046ae06eebb09461812cb59d69a
-          MINECART_TAP_COMMIT: 7a9ee091d3ab1b7d27a3d7e4ba93240f57489080
+          COMPILER_TAP_COMMIT: 0ee95ef41587aa76b9912eb625b87dd20ade8ced
+          MINECART_TAP_COMMIT: c3e29b8c11398fccb0ef38e53ec7ecf3b8e0675a
           HOMEBREW_NO_AUTO_UPDATE: "1"
           # Keep the API data the check read for the install that follows.
           HOMEBREW_API_AUTO_UPDATE_SECS: "86400"
