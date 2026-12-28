@@ -1097,10 +1097,14 @@ if CURRENT_ADAPTER == "sqlite"
             database.statements.execute_batch ["BEGIN", "CREATE TABLE made(id)"]
             database.no_open_transaction?.should be_false
             database.run "ROLLBACK"
-            [["CREATE TABLE made(id)", "COMMIT"], ["COMMIT", "BEGIN"]].each do |list|
-              expect_raises(Grant::StatementInvalid, "cannot commit - no transaction is active") { database.statements.execute_batch(list) }
-              database.no_open_transaction?.should be_true
+            expect_raises(Grant::StatementInvalid, "cannot commit - no transaction is active") do
+              database.statements.execute_batch ["CREATE TABLE made(id)", "COMMIT"]
             end
+            # The ROLLBACK after the failed COMMIT has nothing to undo, and its error is the one that is raised.
+            expect_raises(Grant::StatementInvalid, "cannot rollback - no transaction is active") do
+              database.statements.execute_batch ["COMMIT", "BEGIN"]
+            end
+            database.no_open_transaction?.should be_true
           end
         end
       end

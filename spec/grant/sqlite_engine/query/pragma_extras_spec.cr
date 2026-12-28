@@ -152,12 +152,26 @@ describe "Grant::SQLiteEngine PRAGMAs of milestone G6" do
             UPDATE p SET v = 0 WHERE p.id = new.id;
             INSERT INTO child SELECT p.id FROM child JOIN p ON p.id = child.p_id;
           END;
+          CREATE TRIGGER with_schema AFTER DELETE ON main.p BEGIN SELECT 1; END;
           CREATE TRIGGER on_child AFTER INSERT ON child BEGIN DELETE FROM p WHERE id = new.p_id; END;
           SQL
         rename = ["PRAGMA legacy_alter_table=#{legacy}", "PRAGMA foreign_keys=#{keys}", "BEGIN", "ALTER TABLE p RENAME TO renamed",
                   "SELECT name, tbl_name, sql FROM sqlite_master ORDER BY name", "PRAGMA foreign_key_list(child)", "PRAGMA foreign_key_list(renamed)",
                   "SELECT * FROM numbers", "ROLLBACK"]
         PragmaDifferential.differences(used, rename).should be_empty
+      end
+    end
+  end
+
+  ["ON", "OFF"].each do |legacy|
+    it "treats a table's name before a column of its CHECK and index as C does with legacy_alter_table #{legacy}" do
+      ["CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER, CHECK (p.v > 0 AND \"p\".\"v\" < 9));",
+       "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER); CREATE INDEX by_v ON p(v) WHERE P.v > 0;"].each do |own|
+        rename = ["PRAGMA legacy_alter_table=#{legacy}", "PRAGMA writable_schema=OFF", "BEGIN", "ALTER TABLE p RENAME TO renamed",
+                  "SELECT name, tbl_name, sql FROM sqlite_master ORDER BY name", "ROLLBACK",
+                  "PRAGMA writable_schema=ON", "BEGIN", "ALTER TABLE p RENAME TO renamed",
+                  "SELECT name, tbl_name, sql FROM sqlite_master ORDER BY name", "ROLLBACK"]
+        PragmaDifferential.differences(own, rename).should be_empty
       end
     end
   end
