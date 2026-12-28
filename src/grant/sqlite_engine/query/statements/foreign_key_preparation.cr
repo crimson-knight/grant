@@ -117,10 +117,12 @@ module Grant::SQLiteEngine::Query
     end
 
     # One sqlite3FkCheck call: the child side (the table's own keys, the
-    # newest first), then the parent side (the keys naming the table).
+    # immediate ones before the deferred ones and each kind the newest
+    # first), then the parent side (the keys naming the table).
     # Returns the first failure's message, where C returns.
     private def check_row(table : WriteTable, list_of_changed : Array(Int32)?, single_row_insert : Bool = false) : String?
-      table.list_of_foreign_keys.reverse_each do |rule|
+      deferred, immediate = table.list_of_foreign_keys.reverse.partition(&.deferred?)
+      (immediate + deferred).each do |rule|
         next if list_of_changed && !ForeignKeyPreparation.same_name?(table.name, rule.parent_table) &&
                 !ForeignKeyPreparation.child_modified?(rule, table, list_of_changed)
         message = locate_parent(rule, table)

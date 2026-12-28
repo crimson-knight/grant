@@ -12,8 +12,8 @@ private module ForeignKeyJournalFixture
     pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
     session = Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
     session.prepare("PRAGMA foreign_keys = ON").step
-    session.prepare("CREATE TABLE p(id INTEGER PRIMARY KEY, v)").step
-    session.prepare("CREATE TEMP TABLE p(id INTEGER PRIMARY KEY, v)").step
+    session.prepare("CREATE TABLE p(id INT PRIMARY KEY, v)").step
+    session.prepare("CREATE TEMP TABLE p(id INT PRIMARY KEY, v)").step
     session.prepare("CREATE TABLE #{schema}.c(x REFERENCES p(id) ON DELETE CASCADE)").step
     parent = session.write_table("p", "main") || raise "missing main.p"
     yield session, parent
@@ -29,7 +29,8 @@ private module ForeignKeyJournalFixture
     Query::StatementJournal.for_insert(session, parent, statement, Query::ConflictAction::Default, [0, 1], false)[0]
   end
 
-  # Isolates the foreign key's abort path by ignoring rowid conflicts.
+  # Isolates the foreign key's abort path: the key is no rowid, whose type
+  # check can fail, and OR IGNORE settles its conflicts.
   def self.journals_update?(session : Query::Session, parent : Query::WriteTable) : Bool
     statement = SQL::Parser.parse("UPDATE OR IGNORE main.p SET id = 2")
     raise "expected UPDATE" unless statement.is_a?(SQL::Update)

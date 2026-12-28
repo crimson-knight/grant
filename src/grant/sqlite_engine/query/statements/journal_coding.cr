@@ -17,13 +17,18 @@ module Grant::SQLiteEngine::Query
   # sqlite3GenerateRowDelete, sqlite3FkCheck, sqlite3FkActions,
   # codeRowTrigger) and sets each flag where C does:
   #
-  # * mayAbort: a function call, RAISE(ABORT), a NOT NULL, CHECK, rowid or
-  #   unique check that resolves to ABORT, the recheck after a REPLACE that
-  #   fires programs, a child key's lookup of its new parent, a parent key
-  #   whose action leaves the violation standing, and ON DELETE or ON UPDATE
-  #   RESTRICT.
+  # * mayAbort: whatever can fail while the statement runs. A function call,
+  #   an aggregate or a window function; RAISE(ABORT); a rowid the statement
+  #   gives (OP_MustBeInt); a STRICT table's types; a LIMIT that is no plain
+  #   number, and any OFFSET; a NOT NULL, CHECK, rowid or unique check that
+  #   resolves to ABORT; the recheck of the unique keys when a REPLACE can
+  #   fire programs; a child key's lookup of its new parent; a parent key
+  #   whose action leaves the violation standing, or whose child table has
+  #   triggers that can stop the action; ON DELETE or ON UPDATE RESTRICT; and
+  #   a program that fires itself again, which can nest too deep.
   # * isMultiWrite: several source rows, a trigger, foreign key work, a
-  #   REPLACE that deletes entries besides the row's own, and an UPDATE or
+  #   REPLACE that deletes entries besides the row's own, an index whose
+  #   WHERE or expressions are computed after a REPLACE, and an UPDATE or
   #   DELETE that is not limited to one row.
   #
   # The query planner's choices stay out of it: a function in a term the
@@ -46,6 +51,10 @@ module Grant::SQLiteEngine::Query
     # The action programs coded: {kind, foreign key, conflict policy}. C
     # codes each once (getRowTrigger), which ends a cycle.
     @coded = Set({ActionProgramKind, UInt64, ConflictAction}).new
+    # The action and trigger programs being coded, the innermost last
+    # (Parse.pTrigCoded of each pOuterParse).
+    @list_of_open_actions = [] of {ActionProgramKind, UInt64, ConflictAction}
+    @list_of_open_triggers = [] of UInt64
     # The trigger programs coded, each with the mask of the OLD columns it
     # reads (TriggerPrg.aColmask[0]): every column while it is being coded.
     @old_masks = {} of {UInt64, ConflictAction} => UInt32
@@ -56,9 +65,9 @@ module Grant::SQLiteEngine::Query
     @trigger_table : WriteTable? = nil
     # Whether a trigger's program is being coded, so NEW and OLD are rows.
     @in_trigger : Bool = false
-    # The foreign key whose SET NULL action is the newest program coded, or
-    # nil when the newest is another program (isSetNullAction).
-    @newest_set_null : ForeignKeyRule? = nil
+    # The foreign key whose SET NULL action is the program being coded, or
+    # nil in any other program (isSetNullAction).
+    @set_null_coded : ForeignKeyRule? = nil
     # The tables with virtual columns that a name can read here.
     @list_of_readable_tables = [] of WriteTable
     # The tables of each WITH clause in reach, the innermost clause last.
@@ -98,6 +107,13 @@ module Grant::SQLiteEngine::Query
     def insert(table : WriteTable, statement : SQL::Insert, override : ConflictAction, list_of_positions : Array(Int32),
                several_rows : Bool) : Nil
       @multi_write = true if several_rows || statement.returning || fires?(table, SQL::TriggerEvent::Insert, nil)
+      gives_rowid = !table.without_rowid? && (list_of_positions.includes?(-1) ||
+                                              table.rowid_alias.try { |position| list_of_positions.includes?(position) } || false)
+      # OP_MustBeInt of the rowid given. A NULL written there takes a new
+      # rowid without it, unless a BEFORE trigger reads the row first.
+      @may_abort = true if table.definition.strict? ||
+                           (gives_rowid && (several_rows || !null_rowid?(table, statement, list_of_positions) ||
+                           fires_before_insert?(table)))
       with_readable(table, statement.with_clause) do
         statement.source.try { |source| query(source) }
         result_columns(statement.returning)
@@ -107,13 +123,21 @@ module Grant::SQLiteEngine::Query
         end
         generated_columns(table)
       end
-      gives_rowid = list_of_positions.includes?(-1) ||
-                    table.rowid_alias.try { |position| list_of_positions.includes?(position) } || false
       upsert = UpsertPlan.compile(table, statement.upserts, statement.table.alias_name.try(&.value) || table.name)
       triggers(table, SQL::TriggerEvent::Insert, nil, override, before: true)
       constraint_checks(table, override, nil, gives_rowid, upsert)
       new_parent_checks(table, nil)
       triggers(table, SQL::TriggerEvent::Insert, nil, override, before: false)
+    end
+
+    # Whether the one VALUES row of *statement* writes NULL for the rowid.
+    private def null_rowid?(table : WriteTable, statement : SQL::Insert, list_of_positions : Array(Int32)) : Bool
+      core = statement.source.try(&.cores.first?)
+      return false unless core.is_a?(SQL::ValuesClause)
+      # The last name of the rowid counts (ipkColumn).
+      offset = list_of_positions.rindex { |position| position < 0 || position == table.rowid_alias }
+      value = core.rows.first?.try(&.[offset]?) if offset
+      value.is_a?(SQL::Literal) && value.kind.null?
     end
 
     # sqlite3Update. *list_of_positions* holds the positions the SET list
@@ -195,6 +219,8 @@ module Grant::SQLiteEngine::Query
       end
       requires_foreign_keys = !changes.foreign_key_requirement(@session).none?
       @multi_write = true if !one_row || requires_foreign_keys || fires?(table, SQL::TriggerEvent::Update, names)
+      # OP_MustBeInt of a rowid the SET list names, and OP_TypeCheck.
+      @may_abort = true if changes.changes_rowid? || table.definition.strict?
       with_readable(table, nil) { generated_columns(table) }
       # sqlite3TriggerColmask codes the triggers of both times first.
       trigger_mask(table, SQL::TriggerEvent::Update, names, override)
@@ -225,23 +251,44 @@ module Grant::SQLiteEngine::Query
       not_null_checks(table, override, changes)
       check_constraints(table, override, changes)
       # regTrigCnt: a REPLACE fires triggers or does foreign key work, and
-      # every uniqueness check is then repeated with ABORT.
-      fires_programs = replace_fires_programs?(table)
+      # every unique key visited is then checked again with ABORT.
+      fires_programs = replace_possible?(table, override, changes_key) && replace_fires_programs?(table)
+      # seenReplace.
+      replaces = false
       if changes_key && !table.without_rowid?
-        conflict(table, StatementJournal.resolved(override, table.rowid_conflict), upsert.try(&.clause_for_rowid), nil, fires_programs)
+        action = StatementJournal.resolved(override, table.rowid_conflict)
+        clause = upsert.try(&.clause_for_rowid)
+        conflict(table, action, clause, nil, fires_programs)
+        replaces = action.replace? && clause.nil?
       end
       ordered = upsert ? upsert.list_of_rules_in_check_order(table) : table.list_of_rules_in_check_order
       ordered.each do |rule|
         if rule
           next if changes && !visits_index?(table, rule, changes)
+          # The WHERE or an expression can fail after the REPLACE's delete.
+          @multi_write = true if replaces && (rule.where || !rule.list_of_key_expressions.empty?)
           index_expressions(table, rule)
           next unless rule.unique?
-          conflict(table, StatementJournal.resolved(override, rule.conflict), upsert.try(&.clause_for(rule)), rule, fires_programs)
+          action = StatementJournal.resolved(override, rule.conflict)
+          clause = upsert.try(&.clause_for(rule))
         else
           next if changes && !changes_key
-          conflict(table, StatementJournal.resolved(override, table.primary_key_conflict), upsert.try(&.clause_for_rowid), nil, fires_programs)
+          action = StatementJournal.resolved(override, table.primary_key_conflict)
+          clause = upsert.try(&.clause_for_rowid)
         end
+        conflict(table, action, clause, rule, fires_programs)
+        replaces ||= action.replace? && clause.nil?
+        @may_abort = true if fires_programs
       end
+    end
+
+    # Whether some conflict of the statement is resolved by REPLACE: by its
+    # OR clause, or without one by the rowid it changes or any key.
+    private def replace_possible?(table : WriteTable, override : ConflictAction, changes_key : Bool) : Bool
+      return override.replace? unless override.default?
+      (changes_key && !table.without_rowid? && table.rowid_conflict.replace?) ||
+        (table.without_rowid? && table.primary_key_conflict.replace?) ||
+        table.list_of_indexes.any?(&.conflict.replace?)
     end
 
     # What one uniqueness check codes for a conflict: the upsert *clause*
@@ -313,14 +360,15 @@ module Grant::SQLiteEngine::Query
 
     # sqlite3FkCheck with regOld, the keys naming *table*: removing a parent
     # key leaves a violation for the statement's end unless the key is
-    # deferred or its action, CASCADE or SET NULL, writes the child rows.
-    # What that action's own program can abort on is `actions`' part.
+    # deferred or its action, CASCADE or SET NULL, writes the child rows. A
+    # trigger of the child table can stop that action (fkTriggersExist).
     private def old_parent_checks(table : WriteTable, list_of_changed : Array(Int32)?) : Nil
       return unless @session.foreign_keys?
-      ForeignKeyPreparation.referencing(@session, table).each do |_, rule|
+      ForeignKeyPreparation.referencing(@session, table).each do |child, rule|
         next if rule.deferred? || !ForeignKeyPreparation.parent_modified?(rule, table, list_of_changed)
         action = list_of_changed ? rule.on_update : rule.on_delete
-        @may_abort = true unless action == "CASCADE" || action == "SET NULL"
+        event = list_of_changed.nil? && action == "CASCADE" ? SQL::TriggerEvent::Delete : SQL::TriggerEvent::Update
+        @may_abort = true unless (action == "CASCADE" || action == "SET NULL") && !fires?(child, event, nil)
       end
     end
 
@@ -328,9 +376,9 @@ module Grant::SQLiteEngine::Query
     # its new parent up (fkLookupParent), except in its own SET NULL action.
     private def new_parent_checks(table : WriteTable, list_of_changed : Array(Int32)?) : Nil
       return unless @session.foreign_keys?
-      newest = @newest_set_null
+      set_null = @set_null_coded
       table.list_of_foreign_keys.each do |rule|
-        next if rule.deferred? || (newest && WriteRun.same_rule?(rule, newest))
+        next if rule.deferred? || (set_null && WriteRun.same_rule?(rule, set_null))
         next if list_of_changed && !ForeignKeyPreparation.same_name?(rule.parent_table, table.name) &&
                 !ForeignKeyPreparation.child_modified?(rule, table, list_of_changed)
         @may_abort = true
@@ -347,13 +395,16 @@ module Grant::SQLiteEngine::Query
         action = on_update ? rule.on_update : rule.on_delete
         next if action == "NO ACTION" || (action == "RESTRICT" && @session.defer_foreign_keys?)
         kind = on_update ? ActionProgramKind::OnUpdate : ActionProgramKind::OnDelete
-        next unless @coded.add?({kind, rule.object_id, ConflictAction::Abort})
-        @newest_set_null = action == "SET NULL" ? rule : nil
+        key = {kind, rule.object_id, ConflictAction::Abort}
+        unless @coded.add?(key)
+          @may_abort = true if @list_of_open_actions.includes?(key)
+          next
+        end
+        saved_set_null, @set_null_coded = @set_null_coded, action == "SET NULL" ? rule : nil
+        @list_of_open_actions << key
         with_late_programs { action_program(table, child, rule, action, on_update) }
-        # C goes on taking this action for the newest program and skips the
-        # check of rows written later, which stores orphans. The engine checks
-        # every new row (#421), so the statement can still fail.
-        @newest_set_null = nil
+        @list_of_open_actions.pop
+        @set_null_coded = saved_set_null
       end
     end
 
@@ -399,6 +450,11 @@ module Grant::SQLiteEngine::Query
     # sqlite3TriggersExist: a trigger of *table* fires for *event*.
     private def fires?(table : WriteTable, event : SQL::TriggerEvent, list_of_names : Array(String)?) : Bool
       table.list_of_triggers(@session).any? { |trigger| trigger.event == event && trigger.fires_for?(list_of_names) }
+    end
+
+    # Whether a BEFORE INSERT trigger of *table* fires.
+    private def fires_before_insert?(table : WriteTable) : Bool
+      table.list_of_triggers(@session).any? { |trigger| trigger.event.insert? && trigger.before? }
     end
 
     # COLUMN_MASK: the bit of the column at *position*. A mask has 32 bits,
@@ -471,15 +527,16 @@ module Grant::SQLiteEngine::Query
 
     # codeRowTrigger: the WHEN and the steps of *trigger*, coded once for
     # each conflict policy. Returns the OLD columns the program reads, which
-    # is every column when it is reached again before it ends.
+    # is every column when it is reached again before it ends. A trigger that
+    # reaches itself can nest too deep (getRowTrigger).
     private def trigger_program(trigger : TriggerDefinition, table : WriteTable?, override : ConflictAction) : UInt32
       key = {trigger.object_id, override}
       if mask = @old_masks[key]?
+        @may_abort = true if @list_of_open_triggers.includes?(trigger.object_id)
         return mask
       end
       @old_masks[key] = EVERY_COLUMN
       check_late_program(trigger, table, override) if table && @fires_late
-      @newest_set_null = nil
       schema = trigger.database.same?(@session.temp_database) ? nil : @session.schema_name_of(trigger.database)
       saved_tables, saved_with_clauses = @list_of_readable_tables, @list_of_with_clauses
       @list_of_readable_tables = [] of WriteTable
@@ -488,6 +545,8 @@ module Grant::SQLiteEngine::Query
       saved_walked, @walked_common_tables = @walked_common_tables, {} of UInt64 => Array(WriteTable)
       saved_mask, saved_trigger_table, saved_in_trigger = @old_mask, @trigger_table, @in_trigger
       @old_mask, @trigger_table, @in_trigger = 0_u32, table, true
+      saved_set_null, @set_null_coded = @set_null_coded, nil
+      @list_of_open_triggers << trigger.object_id
       begin
         trigger.statement.when_condition.try { |condition| expression(condition) }
         trigger.statement.body.each { |statement| trigger_step(TriggerProgram.in_schema(statement, schema), override) }
@@ -496,6 +555,8 @@ module Grant::SQLiteEngine::Query
         @list_of_readable_tables, @list_of_with_clauses = saved_tables, saved_with_clauses
         @hides_trigger_row, @walked_common_tables = saved_hides_trigger_row, saved_walked
         @old_mask, @trigger_table, @in_trigger = saved_mask, saved_trigger_table, saved_in_trigger
+        @set_null_coded = saved_set_null
+        @list_of_open_triggers.pop
       end
     end
 
@@ -635,10 +696,12 @@ module Grant::SQLiteEngine::Query
     # ------------------------------------------------------------ expressions
 
     # sqlite3VdbeAddFunctionCall sets mayAbort for every function call: one
-    # by name that is no aggregate, window or inline function, LIKE, GLOB,
+    # by name that is no inline function, LIKE, GLOB,
     # REGEXP, MATCH, -> and ->>, and CURRENT_TIME and its kin. So does
-    # RAISE(ABORT). The step and final calls of an aggregate or a window
-    # function are other opcodes, which leave the flag alone.
+    # RAISE(ABORT). An aggregate (resetAccumulator) and a window function
+    # (windowAggStep, windowAggFinal, windowCheckValue) set it too. C leaves
+    # out first_value, and min and max in some frames; they count here all
+    # the same, for a journal too many loses no row.
     private def expression(value : SQL::Expression) : Nil
       return if @may_abort
       case value
@@ -652,8 +715,8 @@ module Grant::SQLiteEngine::Query
         @may_abort = true if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
       when SQL::Raise           then @may_abort = true if value.action.abort?
       when SQL::ColumnReference then column_read(value)
-      when SQL::Exists          then query(value.query)
-      when SQL::ScalarSubquery  then query(value.query)
+      when SQL::Exists          then query(value.query, one_row: true)
+      when SQL::ScalarSubquery  then query(value.query, one_row: true)
       when SQL::InSelect        then query(value.query)
       when SQL::InTable
         value.arguments.try(&.each { |argument| expression(argument) })
@@ -673,17 +736,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def calls_function?(call : SQL::FunctionCall) : Bool
-      return false if call.over || call.over_name
-      name = call.name.value.downcase
-      return false if INLINE_FUNCTIONS.includes?(name)
-      !aggregate?(call)
-    end
-
-    private def aggregate?(call : SQL::FunctionCall) : Bool
-      !AggregateFunctions.kind_for(call.name.value, call.arguments.size, call.star).nil?
-    rescue SQLError
-      # A wrong number of arguments fails when the statement is compiled.
-      true
+      !INLINE_FUNCTIONS.includes?(call.name.value.downcase)
     end
 
     # Reading a virtual column computes it. NEW and OLD are rows already
@@ -716,10 +769,12 @@ module Grant::SQLiteEngine::Query
     end
 
     # The expression of a generated column reads the columns of its own row
-    # only: no other table, no row of a trigger and no subquery.
+    # only: no other table, no row of a trigger and no subquery. A VIRTUAL
+    # column of a STRICT table is checked for its type where it is computed.
     private def generated_column(table : WriteTable, column : ColumnRule) : Nil
       generated = column.generated_expression
       return unless generated && @walked_generated_columns.add?(column.object_id)
+      @may_abort = true if table.definition.strict? && !column.generated_stored?
       apart_from_statement([table]) { expression(generated) }
     end
 
@@ -752,13 +807,15 @@ module Grant::SQLiteEngine::Query
     # although C computes its result columns only for some queries and its
     # ORDER BY for none: resolving their names adds columns of OLD to the
     # mask all the same (lookupName), and a journal too many loses no row.
-    private def query(statement : SQL::SelectStatement) : Nil
+    # *one_row* marks a scalar subquery or an EXISTS, whose LIMIT C cuts to 1.
+    private def query(statement : SQL::SelectStatement, one_row : Bool = false) : Nil
       return if @may_abort
       readable = @list_of_readable_tables.size
       with_clause_tables(statement.with_clause) do
         statement.cores.each do |core|
           case core
           when SQL::SelectClause
+            next if simple_count?(core)
             core.from.try { |from| sources(from) }
             result_columns(core.columns)
             core.where.try { |where| expression(where) }
@@ -770,12 +827,42 @@ module Grant::SQLiteEngine::Query
           end
         end
         statement.order_by.each { |term| expression(term.expression) }
-        statement.limit.try do |limit|
-          expression(limit.count)
-          limit.offset.try { |offset| expression(offset) }
-        end
+        statement.limit.try { |limit| @may_abort = true if checks_limit?(limit, one_row) }
       end
       @list_of_readable_tables.truncate(0, readable)
+    end
+
+    # computeLimitRegisters: OP_MustBeInt tests a LIMIT that is no plain
+    # number, and any OFFSET. sqlite3CodeSubselect makes the LIMIT of a
+    # subquery of one row into `limit <> 0` unless it is 0 or 1.
+    private def checks_limit?(limit : SQL::Limit, one_row : Bool) : Bool
+      return true if limit.offset
+      count = limit.count
+      if !one_row
+        while count.is_a?(SQL::UnaryOperation) && (count.operator.plus? || count.operator.negate?)
+          count = count.operand
+        end
+      end
+      return true unless count.is_a?(SQL::Literal) && count.kind.integer?
+      number = count.text.delete('_').to_i32?(prefix: true)
+      number.nil? || (one_row && !number.in?(0, 1))
+    end
+
+    # isSimpleCount: `SELECT count(*) FROM table` alone reads the number of
+    # entries without an accumulator (OP_Count).
+    private def simple_count?(core : SQL::SelectClause) : Bool
+      column = core.columns.first
+      return false unless core.columns.size == 1 && column.is_a?(SQL::ExpressionColumn)
+      return false unless core.where.nil? && core.group_by.empty? && core.having.nil?
+      call = column.expression
+      return false unless call.is_a?(SQL::FunctionCall) && call.name.same?("count") && call.arguments.empty?
+      return false unless call.over.nil? && call.over_name.nil? && call.filter.nil? && call.distinct.none?
+      list_of_items = core.from.try(&.items)
+      source = list_of_items.first.source if list_of_items && list_of_items.size == 1
+      return false unless source.is_a?(SQL::TableReference)
+      name = source.name
+      return false if source.schema.nil? && @list_of_with_clauses.any?(&.any?(&.name.same?(name.value)))
+      !@session.table(name.value, source.schema.try(&.value)).nil?
     end
 
     # Every table of *from* first: a term of a join can name a later one.

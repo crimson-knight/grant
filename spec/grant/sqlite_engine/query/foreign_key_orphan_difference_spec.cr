@@ -1,9 +1,9 @@
 require "spec"
 require "../../../support/sqlite_engine/replace_differential"
 
-# Statements after which C SQLite 3.51.0 keeps a row without its parent and
-# Grant does not (#382, section 4; #399), and what a BEFORE trigger that moves
-# the parent key does (#268): each example states both results.
+# What a statement leaves of a row without its parent on each side: a cascade
+# that fails halfway and the row of #399 (#382), and a BEFORE trigger that moves
+# the parent key (#268).
 module ForeignKeyOrphanFixture
   # What one side is left with: the error of the statement, the rows of t and
   # c after COMMIT, and how many rows foreign_key_check reports.
@@ -31,7 +31,7 @@ module ForeignKeyOrphanFixture
   end
 end
 
-describe "a statement after which C SQLite 3.51.0 keeps an orphan (#382)" do
+describe "a statement that can leave an orphan (#382)" do
   refused = "FOREIGN KEY constraint failed"
   if SQLiteEngineReferenceLibrary.linked?
     it "undoes a DELETE that RAISE(FAIL) ends in its cascade" do
@@ -43,17 +43,27 @@ describe "a statement after which C SQLite 3.51.0 keeps an orphan (#382)" do
         "CREATE TRIGGER r BEFORE DELETE ON c BEGIN SELECT RAISE(FAIL, 'x'); END",
         "BEGIN", "DELETE FROM t WHERE id = 2",
       ])
-      of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|2"], ["2|2"], 0))
-      of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, [] of String, ["2|2"], 1))
+      {of_c, of_engine}.each(&.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|2"], ["2|2"], 0)))
     end
 
-    it "stores UPDATE OR REPLACE of a WITHOUT ROWID row that never had a parent, as C does (#399)" do
-      of_c, of_engine = ForeignKeyOrphanFixture.outcomes([
-        "CREATE TABLE t(id INT PRIMARY KEY, d REFERENCES t(id) ON DELETE SET NULL) WITHOUT ROWID",
-        "CREATE TABLE c(x)", "INSERT INTO t VALUES (2, 6)",
-        "PRAGMA foreign_keys = ON", "BEGIN", "UPDATE OR REPLACE t SET id = 5",
-      ])
-      {of_c, of_engine}.each(&.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, ["5|6"], [] of String, 1)))
+    # The row keeps the missing key it had, so no row is newly without a parent and
+    # the engine stores it. C counts it as a new one, with OR REPLACE and without.
+    {"UPDATE t SET id = 5", "UPDATE OR REPLACE t SET id = 5"}.each do |sql|
+      {"", " WITHOUT ROWID"}.each do |options|
+        table = ["CREATE TABLE t(id INT PRIMARY KEY, d REFERENCES t(id) ON DELETE SET NULL)#{options}", "CREATE TABLE c(x)",
+                 "INSERT INTO t VALUES (2, 6)", "PRAGMA foreign_keys = ON", "BEGIN"]
+
+        it "stores #{sql} of a row that never had a parent#{options}, which C refuses (#399)" do
+          of_c, of_engine = ForeignKeyOrphanFixture.outcomes(table + [sql])
+          of_engine.should eq(ForeignKeyOrphanFixture::Outcome.new(nil, ["5|6"], [] of String, 1))
+          of_c.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|6"], [] of String, 1))
+        end
+
+        it "just past the boundary: refuses #{sql}, d = 7, another missing key#{options}" do
+          of_c, of_engine = ForeignKeyOrphanFixture.outcomes(table + ["#{sql}, d = 7"])
+          {of_c, of_engine}.each(&.should eq(ForeignKeyOrphanFixture::Outcome.new(refused, ["2|6"], [] of String, 1)))
+        end
+      end
     end
 
     # C runs its checks and actions for the key the row had before the trigger;
