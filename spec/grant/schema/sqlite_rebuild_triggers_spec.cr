@@ -96,6 +96,30 @@ module SqliteRebuildTriggers
       texts("SELECT sql FROM #{schema}.sqlite_master WHERE type = 'trigger' ORDER BY rowid")
     end
 
+    # The text of each trigger on *table*, in the order in which they were created.
+    def table_triggers(table : String, schema : String = "main") : Array(String)
+      texts("SELECT sql FROM #{schema}.sqlite_master WHERE type = 'trigger' AND tbl_name = '#{table}' COLLATE NOCASE ORDER BY rowid")
+    end
+
+    # The text of each view in main, sorted by name.
+    def views : Array(String)
+      texts("SELECT sql FROM main.sqlite_master WHERE type = 'view' ORDER BY name")
+    end
+
+    # Ensures the migration tracking table exists before a picture is taken.
+    def create_schema_migrations : Nil
+      Grant::Schema::SchemaMigration.new(@adapter).create_table
+    end
+
+    # True when no SQLite transaction is open on this connection.
+    def no_open_transaction? : Bool
+      @adapter.open(&.exec("BEGIN"))
+      @adapter.open(&.exec("ROLLBACK"))
+      true
+    rescue Grant::StatementInvalid
+      false
+    end
+
     # The whole schema and all rows of p, q and log.
     def picture : Array(String)
       rows = texts("SELECT type || ' ' || name || ' ' || tbl_name || ' ' || coalesce(sql, '') FROM sqlite_master ORDER BY rowid")
@@ -156,6 +180,312 @@ module SqliteRebuildTriggers
     error = expect_raises(Grant::Schema::InvalidDefinition, "'#{name}' would no longer work") { yield }
     database.picture.should eq before
     error
+  end
+
+  # Exhaustive in-memory walk over every combination of change, place,
+  # PRAGMA foreign_keys, ending, and objects standing on the table.
+  module Walk
+    enum Change : UInt8
+      ChangeColumn
+      ChangeColumnDefault
+      RemoveColumn
+      AddForeignKey
+      ChangeTableFill
+    end
+
+    enum Place : UInt8
+      OutsideMigration
+      MigrationWithTransaction
+      MigrationWithoutTransaction
+    end
+
+    enum ForeignKeys : UInt8
+      On
+      Off
+    end
+
+    enum Ending : UInt8
+      Works
+      CopyFails
+      TriggerBreaks
+      ViewBreaks
+    end
+
+    enum Objects : UInt8
+      Nothing
+      MainTrigger
+      TempTrigger
+      ViewWithInsteadOf
+      All
+    end
+
+    RULE_SAME_TRIGGERS    = "the table has the same triggers in the same order"
+    RULE_NO_FIRE_ON_COPY  = "no trigger fires for the copy"
+    RULE_UNCHANGED_ON_ERR = "after a failure the table, its rows, indexes, triggers and views are what they were"
+    RULE_NAMES_BROKEN     = "the error names the trigger or view that breaks"
+    RULE_FOREIGN_KEYS     = "foreign_keys is what it was before"
+    RULE_LEGACY_ALTER     = "legacy_alter_table is what it was before"
+    RULE_NO_OPEN_TX       = "no transaction stays open after a change outside a migration"
+
+    def self.on_memory_database(& : Database -> Nil) : Nil
+      adapter = Grant::Adapter::Sqlite.new(name: "sqlite_rebuild_walk", url: "sqlite3::memory:")
+      begin
+        adapter.with_connection do |connection|
+          connection.exec "PRAGMA legacy_alter_table = OFF"
+          yield Database.new(adapter, connection)
+        end
+      ensure
+        adapter.disconnect!
+      end
+    end
+
+    # Returns the reason a cell is skipped, or nil when the cell is checked.
+    def self.skip_reason(change : Change, place : Place, keys : ForeignKeys, ending : Ending, objects : Objects) : String?
+      case ending
+      in .works?
+        nil
+      in .copy_fails?
+        case change
+        in .change_column?
+          nil
+        in .change_column_default?
+          "change_column_default only changes a column default and adds no constraint"
+        in .remove_column?
+          "remove_column removes a column and adds no constraint"
+        in .add_foreign_key?
+          "add_foreign_key copies rows with foreign_keys off"
+        in .change_table_fill?
+          if keys.on? && !place.migration_with_transaction?
+            nil
+          else
+            "change_table fill runs with foreign_keys off here and adds no failing copy constraint"
+          end
+        end
+      in .trigger_breaks?
+        return "nothing stands on the table" if objects.nothing?
+        return "change removes no column" unless change.remove_column? || change.change_table_fill?
+        nil
+      in .view_breaks?
+        return "no view stands on the table" unless objects.view_with_instead_of? || objects.all?
+        return "change removes no column" unless change.remove_column? || change.change_table_fill?
+        nil
+      end
+    end
+
+    def self.setup(database : Database, change : Change, ending : Ending, objects : Objects) : String?
+      database.run "CREATE TABLE q(id INTEGER PRIMARY KEY, w TEXT)", "CREATE TABLE other(id INTEGER PRIMARY KEY)", "CREATE TABLE log(m)",
+        <<-SQL, "CREATE INDEX by_v ON p (v)", "CREATE INDEX by_q ON p (q_id) WHERE v IS NOT NULL"
+        CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT, gone TEXT, q_id INTEGER, other_id INTEGER REFERENCES other(id),
+          created_at TEXT, updated_at TEXT, CONSTRAINT short CHECK (length(v) < 20), UNIQUE (gone))
+        SQL
+      if (change.change_column? && ending.copy_fails?) || change.change_table_fill?
+        database.run "INSERT INTO p(id, v, gone) VALUES (1, NULL, 'g1'), (2, 'two', 'g2')"
+      else
+        database.run "INSERT INTO p(id, v, gone) VALUES (1, 'one', 'g1'), (2, 'two', 'g2')"
+      end
+
+      case objects
+      in .nothing?
+        nil
+      in .main_trigger?
+        database.run "CREATE TRIGGER tr_b AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('b'); END"
+        if ending.trigger_breaks?
+          database.run %(CREATE TRIGGER tr_bad AFTER INSERT ON p BEGIN INSERT INTO log SELECT "gone" FROM p; END)
+          "the trigger 'tr_bad' would no longer work"
+        else
+          database.run "CREATE TRIGGER tr_a AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('a'); END"
+          nil
+        end
+      in .temp_trigger?
+        database.run "CREATE TEMP TRIGGER tt_b AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('tb'); END"
+        if ending.trigger_breaks?
+          database.run %(CREATE TEMP TRIGGER tt_bad AFTER INSERT ON p BEGIN INSERT INTO log SELECT "gone" FROM p; END)
+          "the trigger 'tt_bad' would no longer work"
+        else
+          database.run "CREATE TEMP TRIGGER tt_a AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('ta'); END"
+          nil
+        end
+      in .view_with_instead_of?
+        if ending.view_breaks?
+          database.run "CREATE VIEW v_p AS SELECT id, v, gone FROM p",
+            "CREATE TRIGGER io_p INSTEAD OF INSERT ON v_p BEGIN INSERT INTO p(v) VALUES (new.v); END"
+          "the view 'v_p' would no longer work"
+        elsif ending.trigger_breaks?
+          database.run "CREATE VIEW v_p AS SELECT id, v FROM p",
+            %(CREATE TRIGGER io_bad INSTEAD OF INSERT ON v_p BEGIN INSERT INTO log SELECT "gone" FROM p; END)
+          "the trigger 'io_bad' would no longer work"
+        else
+          database.run "CREATE VIEW v_p AS SELECT id, v FROM p",
+            "CREATE TRIGGER io_p INSTEAD OF INSERT ON v_p BEGIN INSERT INTO p(v) VALUES (new.v); END"
+          nil
+        end
+      in .all?
+        database.run "CREATE TRIGGER tr_b AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('b'); END",
+          "CREATE TEMP TRIGGER tt_b AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('tb'); END",
+          "CREATE TEMP TRIGGER tt_a AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('ta'); END"
+        if ending.trigger_breaks?
+          database.run %(CREATE TRIGGER tr_bad AFTER INSERT ON p BEGIN INSERT INTO log SELECT "gone" FROM p; END),
+            "CREATE VIEW v_p AS SELECT id, v FROM p",
+            "CREATE TRIGGER io_p INSTEAD OF INSERT ON v_p BEGIN INSERT INTO p(v) VALUES (new.v); END"
+          "the trigger 'tr_bad' would no longer work"
+        elsif ending.view_breaks?
+          database.run "CREATE TRIGGER tr_a AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('a'); END",
+            "CREATE VIEW v_p AS SELECT id, v, gone FROM p",
+            "CREATE TRIGGER io_p INSTEAD OF INSERT ON v_p BEGIN INSERT INTO p(v) VALUES (new.v); END"
+          "the view 'v_p' would no longer work"
+        else
+          database.run "CREATE TRIGGER tr_a AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('a'); END",
+            "CREATE VIEW v_p AS SELECT id, v FROM p",
+            "CREATE TRIGGER io_p INSTEAD OF INSERT ON v_p BEGIN INSERT INTO p(v) VALUES (new.v); END"
+          nil
+        end
+      end
+    end
+
+    def self.apply_change(statements : Grant::Schema::SchemaStatements, change : Change, keys : ForeignKeys, ending : Ending) : Nil
+      case change
+      in .change_column?
+        if ending.copy_fails?
+          statements.change_column("p", "v", :string, null: false)
+        else
+          statements.change_column("p", "v", :string, limit: 50)
+        end
+      in .change_column_default?
+        statements.change_column_default("p", "v", to: "x")
+      in .remove_column?
+        statements.remove_column("p", "gone")
+      in .add_foreign_key?
+        statements.add_foreign_key("p", "q", column: "q_id")
+      in .change_table_fill?
+        if (ending.works? && keys.off?) || ending.copy_fails?
+          statements.change_table("p") do |t|
+            t.change_null "other_id", false, default: 99
+            t.remove "gone"
+          end
+        else
+          statements.change_table("p") do |t|
+            t.change_null "v", false, default: "filled"
+            t.remove "gone"
+          end
+        end
+      end
+    end
+
+    def self.same_picture?(database : Database, before : Array(String)) : Bool
+      database.picture == before
+    rescue DB::Error | Grant::ErrorBase
+      false
+    end
+
+    def self.check_cell(change : Change, place : Place, keys : ForeignKeys, ending : Ending, objects : Objects, failures : Array(String)) : Nil
+      cell = "#{change.to_s.underscore}, #{place.to_s.underscore}, #{keys.to_s.underscore}, #{ending.to_s.underscore}, #{objects.to_s.underscore}"
+      keys_before = keys.on? ? 1_i64 : 0_i64
+      # Alternate legacy_alter_table across cells so both starting values (0 and 1) are checked.
+      legacy_before = (change.value.to_u16 + place.value.to_u16 + keys.value.to_u16 + ending.value.to_u16 + objects.value.to_u16).odd? ? 1_i64 : 0_i64
+
+      on_memory_database do |database|
+        expected_broken = setup(database, change, ending, objects)
+        database.create_schema_migrations unless place.outside_migration?
+        database.run "PRAGMA foreign_keys = #{keys_before}", "PRAGMA legacy_alter_table = #{legacy_before}"
+
+        before_picture = database.picture
+        main_before = database.table_triggers("p", "main")
+        temp_before = database.table_triggers("p", "temp")
+        view_triggers_before = database.table_triggers("v_p", "main")
+        views_before = database.views
+
+        raised = nil.as(Exception?)
+        picture_in_tx_ok = true
+
+        begin
+          case place
+          in .outside_migration?
+            apply_change(database.statements, change, keys, ending)
+          in .migration_with_transaction?
+            database.migrate(RebuildsTable.doing do |migration|
+              begin
+                apply_change(migration.statements, change, keys, ending)
+              rescue err : Grant::ErrorBase
+                picture_in_tx_ok = same_picture?(database, before_picture)
+                raise err
+              end
+            end)
+          in .migration_without_transaction?
+            database.migrate(RebuildsTableWithoutTransaction.doing do |migration|
+              apply_change(migration.statements, change, keys, ending)
+            end)
+          end
+        rescue err : Exception
+          raised = err
+        end
+
+        if ending.works?
+          if err = raised
+            if err.message.to_s.includes?("FOREIGN KEY")
+              failures << "#{RULE_FOREIGN_KEYS}: #{cell}"
+            else
+              failures << "#{RULE_SAME_TRIGGERS}: #{cell} (unexpected #{err.class}: #{err.message})"
+            end
+          else
+            triggers_ok = database.table_triggers("p", "main") == main_before &&
+                          database.table_triggers("p", "temp") == temp_before &&
+                          database.table_triggers("v_p", "main") == view_triggers_before &&
+                          database.views == views_before
+            failures << "#{RULE_SAME_TRIGGERS}: #{cell}" unless triggers_ok
+            failures << "#{RULE_NO_FIRE_ON_COPY}: #{cell}" unless database.log.empty?
+          end
+        else
+          unchanged = same_picture?(database, before_picture) && picture_in_tx_ok
+          failures << "#{RULE_UNCHANGED_ON_ERR}: #{cell}" unless unchanged
+
+          if ending.trigger_breaks? || ending.view_breaks?
+            named = raised.is_a?(Grant::Schema::InvalidDefinition) &&
+                    (expected = expected_broken) &&
+                    raised.message.to_s.includes?(expected)
+            failures << "#{RULE_NAMES_BROKEN}: #{cell}" unless named
+          elsif ending.copy_fails?
+            if raised.nil?
+              if change.change_table_fill? && keys.on? && !place.migration_with_transaction?
+                failures << "#{RULE_FOREIGN_KEYS}: #{cell}"
+              else
+                failures << "#{RULE_UNCHANGED_ON_ERR}: #{cell} (expected copy failure)"
+              end
+            elsif !raised.is_a?(Grant::StatementInvalid)
+              failures << "#{RULE_UNCHANGED_ON_ERR}: #{cell} (got #{raised.class}: #{raised.message})"
+            end
+          end
+        end
+
+        failures << "#{RULE_FOREIGN_KEYS}: #{cell}" if database.number("PRAGMA foreign_keys") != keys_before
+        failures << "#{RULE_LEGACY_ALTER}: #{cell}" if database.number("PRAGMA legacy_alter_table") != legacy_before
+        if place.outside_migration? && !database.no_open_transaction?
+          failures << "#{RULE_NO_OPEN_TX}: #{cell}"
+        end
+      end
+    end
+
+    def self.run : {Array(String), UInt16, UInt16}
+      failures = [] of String
+      checked = 0_u16
+      skipped = 0_u16
+      Change.each do |change|
+        Place.each do |place|
+          ForeignKeys.each do |keys|
+            Ending.each do |ending|
+              Objects.each do |objects|
+                if skip_reason(change, place, keys, ending, objects)
+                  skipped += 1_u16
+                  next
+                end
+                checked += 1_u16
+                check_cell(change, place, keys, ending, objects, failures)
+              end
+            end
+          end
+        end
+      end
+      {failures, checked, skipped}
+    end
   end
 end
 
@@ -634,6 +964,15 @@ if CURRENT_ADAPTER == "sqlite"
             expect_raises(Grant::Schema::InvalidDefinition, /does not exist/) { database.statements.remove_column("nowhere", "gone") }
           end
         end
+      end
+    end
+
+    describe "every combination of change, place, foreign_keys, ending and objects" do
+      it "holds every rule across all combinations in memory" do
+        failures, checked, skipped = SqliteRebuildTriggers::Walk.run
+        failures.should be_empty
+        checked.should eq 262_u16
+        skipped.should eq 338_u16
       end
     end
   end
