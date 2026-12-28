@@ -47,6 +47,8 @@
   `PRAGMA foreign_keys` back to what it was; until now it was always on afterward.
   On Grant's SQLite engine, `ALTER TABLE ... RENAME TO` with `PRAGMA legacy_alter_table` on now leaves views, the
   bodies of triggers and, with foreign keys off, `REFERENCES` as they are, as C SQLite does.
+  With the setting on or off, it now renames the table in a trigger `ON main.posts` too, and in a table's own `CHECK` or
+  index that writes `posts.column`; with the setting on, the latter stops the rename, as in C SQLite.
   - **What can change for your app:** a trigger or view that cannot work on the new table, for example because it
     names the removed column, stops the change with `Grant::Schema::InvalidDefinition`. The error names it, and
     nothing is changed. See
