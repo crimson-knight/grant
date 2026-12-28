@@ -23,6 +23,64 @@
     ended. A `BEGIN` sent as SQL text and still open there is rolled back, and the block raises
     `Grant::SchemaTenantResetError`.
     See [Transactions opened by hand](docs/schema_tenancy.md#transactions-opened-by-hand).
+- #554: **A new record stores the primary key it is given beside an enum value or an association object.**
+  `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
+  database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
+  - **Check first: a `Hash` from a request that you merge with an enum value or a record now also stores its
+    `id`.** Take `id` out of it before the merge. Parsed JSON or YAML and form data that you pass on as they
+    are behave as before.
+  - **These calls saved a row under a new key and are refused now**, beside an enum value or a record: a key
+    that is taken; a key that does not convert, such as `"id" => ""` from an empty form field, or `41` for an
+    `Int64` key; and `create(other.to_h)` for a model with an enum column, because the copy brings the key of
+    the stored row. Leave the key out of these.
+  - On PostgreSQL a given key does not move the sequence; see
+    [A primary key you give](docs/crud.md#a-primary-key-you-give). `update` and `assign_attributes` of a saved
+    record behave as before.
+- #595: **Foreign key checks could stay off.** After `return` or `break` out of a
+  `disable_referential_integrity` block, the checks were not switched on again: on SQLite and PostgreSQL
+  until the open transaction ended, on MySQL for that connection, which went back to the pool. They are now
+  switched on again, once, on every way out of the block.
+  - One case remains, a fault in Crystal 1.22.3: inside another `disable_referential_integrity` block, leave
+    the inner one with `next`. After `break` or `return` it can skip its switch, which the block around it,
+    on the same connection, then makes at its own end.
+  - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
+    raised there, as after a block that reaches its end.
+- #391: **Grant's SQLite engine now rolls back the transaction when a simple
+  INSERT runs out of AUTOINCREMENT keys.** Previously, a later COMMIT could
+  save earlier writes that SQLite discards. When SQLite gives the statement
+  its own journal, only that statement is undone. Both paths still report
+  `database or disk is full` (13). Direct callers of `Database#next_rowid`
+  now receive `Grant::SQLiteEngine::DatabaseFull` at this limit, instead of
+  `SQLError` with a floor and `LimitExceeded` without one. See [SQLite transaction recovery](docs/getting-started/database-setup.md#when-an-autoincrement-table-is-full).
+- #583: **Grant's SQLite engine no longer removes the log of a database that took the place of its own**, on macOS and
+  Linux. When another file stood at the database's path, `close` deleted the `-wal` and `-shm` files by that path, and
+  rows another program had saved to the new file were lost. It now asks first, as C SQLite does, and leaves both files.
+  - **What can change for your app:** a moved connection refuses to leave WAL mode or start a rollback journal,
+    including for a backup or restore. It reports "attempt to write a readonly database" (extended code 1032,
+    `SQLiteEngine::DatabaseMoved` in the engine). An empty database can still write its first table if a file
+    stands at the original path, even a zero-byte file. Reads, WAL writes and checkpoints continue as before.
+    Close the connection and reopen the path to use the replacement.
+  - Windows is as before.
+- #500, #507: **A SQLite table lost its triggers when a migration rebuilt it**, without an error. `change_column`,
+  `change_column_default`, `remove_column`, `add_foreign_key` and every other call that rebuilds the table now
+  keep its triggers, with the same text and in the same order. The same calls failed on a table that a view reads
+  (`error in view v: no such table`); they work now, and the view stays. A rebuild outside a migration also puts
+  `PRAGMA foreign_keys` back to what it was; until now it was always on afterward.
+  On Grant's SQLite engine, `ALTER TABLE ... RENAME TO` with `PRAGMA legacy_alter_table` on now leaves views, the
+  bodies of triggers and, with foreign keys off, `REFERENCES` as they are, as C SQLite does.
+  With the setting on or off, it now renames the table in a trigger `ON main.posts` too, and in a table's own `CHECK` or
+  index that writes `posts.column`; with the setting on, the latter stops the rename, as in C SQLite.
+  - **What can change for your app:** a trigger or view that cannot work on the new table, for example because it
+    names the removed column, stops the change with `Grant::Schema::InvalidDefinition`. The error names it, and
+    nothing is changed. See
+    [Triggers and views](docs/migrations.md#triggers-and-views-when-grant-rebuilds-a-sqlite-table).
+  - **What can change for your app:** a connection with foreign keys off keeps them off after such a change. Run
+    `PRAGMA foreign_keys = ON` yourself if your code relied on the change to switch them on.
+  - **What to check in your app:** a trigger that an earlier migration removed this way does not come back by
+    itself. Compare `SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'` with the triggers you
+    created, and create the missing ones again.
+- A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
+  switched on again. Before, the error of the switch took its place.
 
 ## 0.32.6
 
