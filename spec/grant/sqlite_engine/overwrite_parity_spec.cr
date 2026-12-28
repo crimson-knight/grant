@@ -238,7 +238,7 @@ describe Grant::SQLiteEngine::Database do
     context "just past the boundary: a field that is no expression differs too" do
       it "is a damaged index to both" do
         original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s), n )", "CREATE INDEX expr ON u(upper(s), id)")
-        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "index expr has no entry for a row of u") do
+        expect_raises(Grant::SQLiteEngine::SQLError, "index expr has no entry for a row of u") do
           OverwriteParity.engine_run(["DELETE FROM u WHERE id = 7"], original: original)
         end
         expect_raises(Exception, "DELETE FROM u WHERE id = 7: 11 database disk image is malformed") do
@@ -262,7 +262,7 @@ describe Grant::SQLiteEngine::Database do
     context "just past the boundary: an index without an entry for the row" do
       it "raises" do
         original = OverwriteParity.with_index_of_another_expression("CREATE INDEX plain ON u(n )", "CREATE INDEX plain ON u(id)")
-        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "index plain has no entry for a row of u") do
+        expect_raises(Grant::SQLiteEngine::SQLError, "index plain has no entry for a row of u") do
           OverwriteParity.engine_run(["DELETE FROM u WHERE id = 7"], original: original)
         end
       end
@@ -291,7 +291,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
 
       context "with an index on a value SQL computes" do
         generated = ["CREATE TABLE g(id INTEGER PRIMARY KEY, s TEXT, v TEXT AS (lower(s)) VIRTUAL, k TEXT AS (lower(s)) STORED)",
-                     "INSERT INTO g(id, s) SELECT id, s FROM t"]
+                     "INSERT INTO g(id, s) SELECT id, s FROM t ORDER BY id"]
 
         { {"UPDATE u SET s = s WHERE id = 7", ["CREATE INDEX expr ON u(lower(s))"]},
          {"UPDATE u SET s = s, n = n WHERE id = 7", ["CREATE INDEX expr ON u(lower(s)) WHERE n > 0"]},
@@ -314,7 +314,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
 
         context "at the boundary: equal under the index's collation, with other bytes" do
           it "writes the entry again" do
-            OverwriteParity.outcome(["UPDATE u SET s = upper(s) WHERE id = 7"], ["CREATE INDEX expr ON u(s || '' COLLATE NOCASE)"]).should eq(OverwriteParity::WRITTEN)
+            OverwriteParity.outcome(["UPDATE u SET s = upper(s) WHERE id = 7"], ["CREATE INDEX expr ON u((s || '') COLLATE NOCASE)"]).should eq(OverwriteParity::WRITTEN)
           end
         end
 

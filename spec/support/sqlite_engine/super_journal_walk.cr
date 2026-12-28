@@ -109,9 +109,14 @@ module SQLiteEngineSuperJournalWalk
     while state = waiting.pop?
       next unless seen.add?(state_key(state))
       [list_of_changes.to_a, list_of_changes.to_a.reverse].each do |order|
-        files, operations = recover(file_system, state, order)
         recoveries += 1
         story = "#{state.story}, opened #{order.first.path} first"
+        files, operations = begin
+          recover(file_system, state, order)
+        rescue error : Grant::SQLiteEngine::CorruptDatabase
+          faults << "#{story}: a file cannot be opened (#{error.message})"
+          next
+        end
         if fault = fault_in(files, state, list_of_changes.to_a)
           faults << "#{story}: #{fault}"
         end
@@ -195,17 +200,26 @@ module SQLiteEngineSuperJournalWalk
       expected = state.saved ? change.after : change.before
       return "#{change.path} lacks its #{state.saved ? "new" : "old"} rows" unless files[change.path] == expected
     end
-    named = list_of_changes.any? { |change| names_super_journal?(state.files[change.journal_path]?) }
-    return "the super-journal stays" if named && files.has_key?(SUPER_JOURNAL)
+    # A journal whose header the crash kept from being written was not hot,
+    # so it is still there: C, too, keeps the super-journal it names.
+    named = list_of_changes.any? { |change| names_super_journal?(files[change.journal_path]?) }
+    return "the super-journal stays" if files.has_key?(SUPER_JOURNAL) && !named && rolled_back?(state, list_of_changes)
     hot = list_of_changes.find { |change| (journal = files[change.journal_path]?) && !journal.empty? && journal[0] != 0 }
     "#{hot.journal_path} stays" if hot
   end
 
-  # Whether *journal* is hot and names the super-journal.
+  # Whether one of the files had a hot journal that names the super-journal.
+  private def self.rolled_back?(state : State, list_of_changes : Array(Change)) : Bool
+    list_of_changes.any? do |change|
+      journal = state.files[change.journal_path]?
+      !journal.nil? && journal[0]? != 0 && names_super_journal?(journal)
+    end
+  end
+
   private def self.names_super_journal?(journal : Bytes?) : Bool
-    return false if journal.nil? || journal.empty? || journal[0] == 0
     ending = SUPER_JOURNAL.bytesize + 16
-    journal.size > ending && journal[journal.size - ending, SUPER_JOURNAL.bytesize] == SUPER_JOURNAL.to_slice &&
+    return false if journal.nil? || journal.size <= ending
+    journal[journal.size - ending, SUPER_JOURNAL.bytesize] == SUPER_JOURNAL.to_slice &&
       journal[journal.size - 8, 8] == SQLiteEngineHotJournal::MAGIC
   end
 
