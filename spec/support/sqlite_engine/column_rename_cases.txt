@@ -425,3 +425,40 @@ CREATE VIEW v AS SELECT kind AS email, count(*) AS n FROM o JOIN t ON 1 GROUP BY
 CREATE VIEW v AS SELECT * FROM t ORDER BY email
 # view-distinct-order
 CREATE VIEW v AS SELECT DISTINCT email FROM t ORDER BY lower(email), t.email
+# view-both-tables-have-name
+CREATE TABLE authors(id INTEGER PRIMARY KEY, name TEXT)
+CREATE TABLE books(id INTEGER PRIMARY KEY, author_id INT, name TEXT, title TEXT)
+CREATE VIEW shelf AS SELECT authors.name AS author, books.name AS book FROM books JOIN authors ON authors.id = books.author_id
+INSERT INTO authors VALUES(1, 'Ann')
+INSERT INTO books VALUES(1, 1, 'right', 'wrong')
+ALTER TABLE authors RENAME COLUMN name TO title
+# view-both-tables-have-name-aliased
+CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT)
+CREATE TABLE users(id INTEGER PRIMARY KEY, team_id INT, name TEXT)
+CREATE VIEW v AS SELECT u.name AS person, t.name AS team FROM users u JOIN teams t ON t.id = u.team_id
+ALTER TABLE teams RENAME COLUMN name TO label
+# view-inner-table-has-name
+CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT)
+CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)
+CREATE VIEW v AS SELECT name FROM users WHERE id IN (SELECT id FROM teams)
+ALTER TABLE teams RENAME COLUMN name TO label
+# view-table-named-as-column
+CREATE TABLE status(status TEXT)
+CREATE VIEW v AS SELECT status FROM status
+ALTER TABLE status RENAME COLUMN status TO state
+# table-check-text
+CREATE TABLE c(id INTEGER PRIMARY KEY, email TEXT, channel TEXT CHECK(channel IN ('email', 'sms')))
+INSERT INTO c VALUES (1, 'a@x', 'email'), (2, 'b@x', 'sms')
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-default-text-in-parentheses
+CREATE TABLE c(id INTEGER PRIMARY KEY, email TEXT, channel TEXT DEFAULT ('email'))
+INSERT INTO c(email) VALUES ('a@x')
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-generated-text
+CREATE TABLE c(email TEXT, channel TEXT, g TEXT AS (channel || 'email'), h TEXT AS (channel || 'email') STORED)
+INSERT INTO c VALUES ('a@x', 'b')
+ALTER TABLE c RENAME COLUMN email TO mail
+# index-where-text
+CREATE UNIQUE INDEX i ON t(kind) WHERE kind <> 'email'
+# index-column-in-single-quotes
+CREATE INDEX i ON t('email')

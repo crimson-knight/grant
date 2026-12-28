@@ -1,6 +1,6 @@
 require "spec"
 require "../../../../src/grant/sqlite_engine"
-require "../../../support/sqlite_engine/query_oracle"
+require "../../../support/sqlite_engine/column_rename_walk"
 require "../../../support/sqlite_engine/reference_library"
 
 # ALTER TABLE ... RENAME COLUMN over every place of a stored statement that can
@@ -16,9 +16,8 @@ module ColumnRenameForms
   # statements it stored, and the rows read after the writes of `PROBES`.
   record Outcome, step : String, error : String?, list_of_texts : Array(String), list_of_rows : Array(String)
 
-  # Runs one statement: its rows as text, or the message it failed with.
-  alias Run = String -> Array(String) | Failure
-  record Failure, message : String
+  alias Run = ColumnRenameWalk::Run
+  alias Failure = ColumnRenameWalk::Failure
 
   DEFAULT_RENAME = "ALTER TABLE t RENAME COLUMN email TO mail"
   PROBES         = ["INSERT INTO log VALUES ('a', 'q')", "INSERT INTO log VALUES ('new', 'q')", "INSERT INTO t VALUES (7, 'n', 'a')",
@@ -28,13 +27,66 @@ module ColumnRenameForms
   READABLE = "SELECT name FROM (SELECT name, type FROM sqlite_schema UNION ALL SELECT name, type FROM sqlite_temp_schema) " \
              "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite%' ORDER BY name"
 
-  # Forms Grant refuses, with the message, where C renames. Each keeps the
-  # catalog as it was.
-  REFUSED = {} of String => String
+  # What Grant answers when a name means something else after the rename.
+  private def self.another_meaning(place : String, old : String = "email", new : String = "mail") : String
+    "unsupported SQL: RENAME COLUMN #{old} TO #{new}, which changes what a name means in #{place}"
+  end
+
+  private def self.not_resolved(byte : Int32, place : String) : String
+    "unsupported SQL: RENAME COLUMN email, named at byte #{byte} where Grant's engine does not resolve it, in #{place}"
+  end
+
+  # Forms Grant refuses with this message. Each keeps the catalog as it was.
+  REFUSED = {
+    # C renames, and a name silently means another column or a text from then on.
+    "view-on-view-dq"           => another_meaning("view w"),
+    "view-on-view-order"        => another_meaning("view w"),
+    "view-natural"              => another_meaning("view v"),
+    "view-natural-other-shared" => another_meaning("view v"),
+    "view-natural-gain"         => another_meaning("view v"),
+    "view-natural-star"         => another_meaning("view v"),
+    "view-capture-inner"        => another_meaning("view v"),
+    "view-dup-columns"          => another_meaning("view w"),
+    "using-three"               => another_meaning("view v"),
+    "span"                      => another_meaning("view w"),
+    "swallowed-order"           => another_meaning("view v"),
+    "swallowed-order-compound"  => another_meaning("view v"),
+    "update-of-view"            => another_meaning("trigger x"),
+    "table-check-true"          => another_meaning("table c", new: "true"),
+    "rowid-name-becomes"        => another_meaning("view v", old: "kind", new: "rowid"),
+    "rowid-taken"               => another_meaning("view v", old: "a", new: "rowid"),
+    # C renames and leaves a trigger that fails when it fires.
+    "instead-insert" => "error in trigger x after rename: table v has no column named email",
+    "broken-trigger" => "error in trigger x: table o has no column named gone",
+    # Grant's engine never compiles the place.
+    "view-with-unused"              => not_resolved(35, "view v"),
+    "trigger-unused-with"           => not_resolved(79, "trigger x"),
+    "set-same-twice"                => not_resolved(72, "trigger x"),
+    "up-set-same-twice"             => not_resolved(129, "trigger x"),
+    "view-recursive-order-star"     => not_resolved(125, "view v"),
+    "view-recursive-order-star-own" => not_resolved(119, "view v"),
+    # A TEMP table has the renamed table's name.
+    "temp-table-same-name"               => "unsupported SQL: RENAME COLUMN email, while temp.t has the table's name, in view v",
+    "temp-table-same-name-trigger-reads" => "unsupported SQL: RENAME COLUMN email, while temp.t has the table's name, in trigger x",
+    # Grant's engine cannot run the statement.
+    "view-agg-order"       => "unsupported SQL: ORDER BY inside aggregate group_concat() in view v",
+    "view-window"          => "unsupported SQL: window function sum() in view v",
+    "view-window-named"    => "unsupported SQL: WINDOW clause in view v",
+    "view-window-unused"   => "unsupported SQL: WINDOW clause in view v",
+    "view-nested-join"     => "unsupported SQL: parenthesized join in FROM in view v",
+    "view-right-join"      => "unsupported SQL: RIGHT JOIN in view v",
+    "update-row-select"    => "unsupported SQL: row-value subquery in a SET clause in trigger x",
+    "up-target-expr-index" => "error in trigger x: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
+    "rowid-upsert"         => "error in trigger x: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
+  }
 
   # Forms Grant renames where C refuses or keeps the old name, with the one
   # statement that differs.
-  RENAMED = {} of String => String
+  RENAMED = {
+    "up-two-clauses"  => "CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(mail, kind) VALUES (NEW.v, 'a') ON CONFLICT(id) DO NOTHING ON CONFLICT(mail) DO UPDATE SET mail = excluded.mail WHERE t.mail <> 'z'; END",
+    "update-from-on"  => "CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE log SET v = o.v FROM o JOIN t ON t.mail = o.email WHERE log.v = o.email; END",
+    "view-order-star" => "CREATE VIEW v AS SELECT * FROM t ORDER BY mail",
+  }
 
   LINES  = {{ read_file("#{__DIR__}/../../../support/sqlite_engine/column_rename_cases.txt") }}.lines
   TABLES = LINES.skip_while { |line| line != "## tables" }.skip(1).take_while { |line| !line.starts_with?('#') }
@@ -51,35 +103,8 @@ module ColumnRenameForms
     end
   end
 
-  def self.in_c(form : Form) : Outcome
-    connection = SQLiteQueryOracle::Connection.new(":memory:")
-    outcome(form) do |sql|
-      answer = connection.query(sql)
-      (message = answer.error) ? Failure.new(message) : answer.list_of_rows.map(&.inspect)
-    end
-  ensure
-    connection.try(&.close)
-  end
-
-  def self.in_grant(form : Form) : Outcome
-    pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
-    session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
-    outcome(form) do |sql|
-      rows = [] of String
-      query = session.prepare(sql)
-      while query.step
-        rows << query.row.inspect
-      end
-      rows
-    rescue error : Grant::SQLiteEngine::Error
-      Failure.new(error.message || "")
-    end
-  ensure
-    session.try(&.database.close)
-  end
-
   # Stores the form, renames, and reads every table and view after `PROBES`.
-  private def self.outcome(form : Form, &run : String -> Array(String) | Failure) : Outcome
+  def self.outcome(form : Form, run : Run) : Outcome
     (TABLES + form.list_of_statements).each do |sql|
       answer = run.call(sql)
       return Outcome.new("store", answer.message, [] of String, [] of String) if answer.is_a?(Failure)
@@ -97,7 +122,7 @@ module ColumnRenameForms
     Outcome.new("done", nil, texts(run), probed + rows)
   end
 
-  private def self.texts(run : String -> Array(String) | Failure) : Array(String)
+  private def self.texts(run : Run) : Array(String)
     answer = run.call(STORED)
     raise answer.message if answer.is_a?(Failure)
     answer
@@ -108,20 +133,36 @@ describe "ALTER TABLE ... RENAME COLUMN beside C SQLite" do
   ColumnRenameForms.forms.each do |form|
     if message = ColumnRenameForms::REFUSED[form.name]?
       it "refuses #{form.name} and keeps the catalog" do
-        ColumnRenameForms.in_grant(form).should eq(ColumnRenameForms::Outcome.new("rename", message, [] of String, [] of String))
+        ColumnRenameWalk.in_grant { |run| ColumnRenameForms.outcome(form, run) }.should eq(ColumnRenameForms::Outcome.new("rename", message, [] of String, [] of String))
       end
     elsif text = ColumnRenameForms::RENAMED[form.name]?
       it "renames #{form.name}" do
-        outcome = ColumnRenameForms.in_grant(form)
+        outcome = ColumnRenameWalk.in_grant { |run| ColumnRenameForms.outcome(form, run) }
         outcome.error.should be_nil
         outcome.list_of_texts.should contain([text].inspect)
       end
     elsif SQLiteEngineReferenceLibrary.linked?
       it "answers #{form.name} as C does" do
-        ColumnRenameForms.in_grant(form).should eq(ColumnRenameForms.in_c(form))
+        expected = ColumnRenameWalk.in_c { |run| ColumnRenameForms.outcome(form, run) }
+        ColumnRenameWalk.in_grant { |run| ColumnRenameForms.outcome(form, run) }.should eq(expected)
       end
     else
       pending SQLiteEngineReferenceLibrary.pending_reason("renaming the column of #{form.name}")
     end
+  end
+
+  if SQLiteEngineReferenceLibrary.linked?
+    it "stores what C stores, there and back, in every case of the walk" do
+      differences = {} of String => String
+      ColumnRenameWalk.each_case do |facts|
+        next unless facts.place.as_in_c
+        expected = ColumnRenameWalk.in_c { |run| facts.answer(&run) }
+        answer = ColumnRenameWalk.in_grant { |run| facts.answer(&run) }
+        differences[facts.place.name] ||= "#{facts.list_of_statements.last}\nC: #{expected}\nGrant: #{answer}" unless answer.in_any_order == expected.in_any_order
+      end
+      fail differences.values.join("\n\n") unless differences.empty?
+    end
+  else
+    pending SQLiteEngineReferenceLibrary.pending_reason("every case of the rename walk")
   end
 end
