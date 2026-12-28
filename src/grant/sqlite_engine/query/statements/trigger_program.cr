@@ -183,13 +183,21 @@ module Grant::SQLiteEngine::Query
       false
     end
 
+    # codeRowTrigger counts unfinished programs. A reference back to a
+    # program already linked by program_for does not start another one.
+    @compiling_depth = 0_u16
+
     private def compile(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
+      if @compiling_depth >= WriteRun::MAX_TRIGGER_DEPTH
+        raise SQLError.new("triggers nested too deep")
+      end
       program = TriggerProgram.new(trigger, target)
       # In the list before its body compiles: a body that fires its own
       # trigger finds it there (codeRowTrigger links it first).
       @programs[{trigger, override}] = program
       saved = session.trigger_compilation
       session.trigger_compilation = self
+      @compiling_depth += 1
       begin
         program.compile(session, override)
       rescue error
@@ -198,6 +206,7 @@ module Grant::SQLiteEngine::Query
         @failures[{trigger, override}] = error if @remembers_failures
         raise error
       ensure
+        @compiling_depth -= 1
         session.trigger_compilation = saved
       end
       program

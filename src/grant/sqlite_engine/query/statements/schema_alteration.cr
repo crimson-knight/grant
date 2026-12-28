@@ -499,7 +499,8 @@ module Grant::SQLiteEngine::Query
         next unless record[0]? == "table" && record[1]? == table_name
         [record[0]?, record[1]?, record[2]?, record[3]?, new_sql] of Value
       end
-      refuse_null_in_added_generated_column(table_name) if generated && has_rows && constraints.any?(SQL::NotNullConstraint)
+      return unless has_rows
+      check_added_values(table_name, column, default, generated)
     end
 
     private def check_existing_rows(column : SQL::ColumnDefinition, default : SQL::DefaultConstraint?, generated : SQL::GeneratedConstraint?) : Nil
@@ -528,15 +529,24 @@ module Grant::SQLiteEngine::Query
       value.is_a?(SQL::Literal) && value.kind.null?
     end
 
-    # C checks the rows of the table against a new NOT NULL generated
-    # column (the ALTER's own `raise(ABORT, ...)` test over quick_check).
-    private def refuse_null_in_added_generated_column(table_name : String) : Nil
+    # sqlite_check_type reads one old record for a literal default. For
+    # generated columns the type and nullability can vary with every row.
+    private def check_added_values(table_name : String, column : SQL::ColumnDefinition, default : SQL::DefaultConstraint?, generated : SQL::GeneratedConstraint?) : Nil
+      strict = @run.table(table_name, @schema_name).definition.strict?
+      required = column.constraints.any?(SQL::NotNullConstraint)
+      check_type = strict && (generated || !null_default?(default))
+      return unless check_type || (generated && required)
       @session.reset_schema
       table = @run.table(table_name, @schema_name)
-      position = table.list_of_columns.size - 1
+      added = table.definition.list_of_columns.last
       @run.cursor_rows(table) do |_rowid, row|
-        raise SQLError.new("NOT NULL constraint failed") if row[position].nil?
+        value = row.last
+        raise SQLError.new("NOT NULL constraint failed") if required && value.nil?
+        StoredValue.for_strict_column(added.declared_type, added.column_name, value) if strict
+        break unless generated
       end
+    rescue ConstraintError | ConstraintViolation
+      raise SQLError.new("type mismatch on DEFAULT")
     end
 
     # A default ALTER TABLE ADD COLUMN accepts: a literal, a signed number,

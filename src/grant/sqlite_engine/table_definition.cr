@@ -221,6 +221,7 @@ module Grant::SQLiteEngine
                          end
     end
 
+    # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
     private def default_clause(column : ColumnDefinition) : Nil
       if current.punctuation?('(')
         start = @position
@@ -239,6 +240,7 @@ module Grant::SQLiteEngine
 
     # A constant added in parentheses is also the value of a column
     # missing from an older record. Preserve actual expressions as SQL.
+    # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
     private def literal_default?(column : ColumnDefinition, first : Int32, finish : Int32) : Bool
       while finish - first > 2 && @tokens[first].punctuation?('(') && @tokens[finish - 1].punctuation?(')')
         first += 1
@@ -257,6 +259,7 @@ module Grant::SQLiteEngine
       true
     end
 
+    # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
     private def set_literal(column : ColumnDefinition, token : SchemaTokenizer::Token, sign : Int8) : Nil
       if token.kind.number? && !integer_literal?(token.text)
         column.default_real_literal = sign == -1 ? "-#{token.text}" : token.text
@@ -289,6 +292,7 @@ module Grant::SQLiteEngine
       !cleaned.to_i64?.nil?
     end
 
+    # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
     private def signed_number(text : String, sign : Int8) : Value
       cleaned = text.delete('_')
       if cleaned.starts_with?("0x") || cleaned.starts_with?("0X")

@@ -44,7 +44,7 @@ module Grant::SQLiteEngine::Query
   # refilled from its table's rows (sqlite3RefillIndex), so an index whose
   # WHERE or expressions call LIKE follows PRAGMA case_sensitive_like. The
   # name resolves as C resolves it when the statement is prepared: a
-  # collation (when unqualified), then a table or view, then an index; an
+  # collation (when unqualified), then a table or view and an index independently; an
   # unknown schema or name is refused. C codes a write only for an index
   # it rebuilds, so PRAGMA query_only refuses REINDEX only then.
   class ReindexPlan < StatementPlan
@@ -90,10 +90,15 @@ module Grant::SQLiteEngine::Query
                           else
                             @session.list_of_databases
                           end
-      named_rebuilds(list_of_databases, name.value)
+      # An unqualified name can match a table and an index in different
+      # schemas. Resolve the first match of each kind independently.
+      tables = table_rebuilds(list_of_databases, name.value)
+      indexes = index_rebuilds(list_of_databases, name.value)
+      raise SQLError.new("unable to identify the object to be reindexed") unless tables || indexes
+      (tables || [] of Rebuild).concat(indexes || [] of Rebuild)
     end
 
-    private def named_rebuilds(list_of_databases : Array(Database), name : String) : Array(Rebuild)
+    private def table_rebuilds(list_of_databases : Array(Database), name : String) : Array(Rebuild)?
       list_of_databases.each do |database|
         next if database.page_count == 0
         entry = database.schema.list_of_entries.find { |candidate| (candidate.table? || candidate.object_type == "view") && same_name?(candidate.object_name, name) }
@@ -103,6 +108,10 @@ module Grant::SQLiteEngine::Query
         table = @session.table(entry.object_name, @session.schema_name_of(database))
         return table ? rebuilds_of(table) { true } : [] of Rebuild
       end
+      nil
+    end
+
+    private def index_rebuilds(list_of_databases : Array(Database), name : String) : Array(Rebuild)?
       list_of_databases.each do |database|
         next if database.page_count == 0
         index = database.schema.list_of_indexes.find { |entry| same_name?(entry.object_name, name) }
@@ -110,7 +119,7 @@ module Grant::SQLiteEngine::Query
         table = @session.table(index.table_name, @session.schema_name_of(database))
         return table ? [{table, index.as(SchemaEntry?)}] : [] of Rebuild
       end
-      raise SQLError.new("unable to identify the object to be reindexed")
+      nil
     end
 
     private def same_name?(left : String, right : String) : Bool
