@@ -227,7 +227,7 @@ module Grant::SQLiteEngine::Query
         slot = allocate_slot
         entry = FromEntry.new(alias_name, slot, subquery_columns(plan, view.list_of_column_names, view_name: name), nil,
           database: @session.database)
-        return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?).as(RowSource)}
+        return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?)}
       end
       table = @session.table(name, schema)
       # An eponymous table-valued function (pragma_database_list) named
