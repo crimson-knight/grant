@@ -212,6 +212,19 @@ module BTreePages
     end
   end
 
+  # The bytes `BTreeWriter#index_payload` gives for *key* in an index on
+  # table t of `memory_database` that holds *value* for the row 1.
+  def self.index_payload(value : Core::Value, key : Array(Core::Value)) : Bytes?
+    memory_database do |database, _file_system|
+      database.create_index("CREATE INDEX t_x ON t (x)")
+      database.insert("t", 1_i64, [value] of Core::Value)
+      root = database.schema.list_of_indexes.first.root_page
+      comparator = Core::KeyComparator.new([Core::KeyComparator::ASCENDING_BINARY], Core::TextEncoding::UTF8)
+      payload = Core::BTreeWriter.new(database.pager, Core::TextEncoding::UTF8).index_payload(root, key, comparator)
+      return payload.try(&.dup)
+    end
+  end
+
   # Page *number* of `unit.db` as the file holds it.
   def self.file_page(file_system : Core::MemoryFileSystem, number : UInt32) : Bytes
     page = Bytes.new(4096)
@@ -305,6 +318,29 @@ describe Grant::SQLiteEngine::BTreeWriter do
       it "spills them to overflow pages as C does" do
         script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {60, 60}, "UPDATE e SET label = label || hex(zeroblob(200))"])
         BTreePages.differing_pages("index_overflow", script).should be_empty
+      end
+    end
+  end
+
+  describe "#index_payload" do
+    it "returns the stored bytes of the entry" do
+      # Header size 3, the types of a one-byte integer and of 1, then 5.
+      BTreePages.index_payload(5_i64, [5_i64, 1_i64] of Grant::SQLiteEngine::Value).should eq(Bytes[3, 1, 9, 5])
+    end
+
+    context "at the boundary: an entry that goes on in overflow pages" do
+      it "returns all of it" do
+        text = "a" * 9000
+        payload = BTreePages.index_payload(text, [text, 1_i64] of Grant::SQLiteEngine::Value) || raise "no entry was found"
+        # A header of 5 bytes (its size, 18,013 in 3 bytes, the type of 1).
+        payload.size.should eq(9005)
+        String.new(payload[5..]).should eq(text)
+      end
+    end
+
+    context "just past the boundary: the same value in another row" do
+      it "is nil" do
+        BTreePages.index_payload(5_i64, [5_i64, 2_i64] of Grant::SQLiteEngine::Value).should be_nil
       end
     end
   end
@@ -409,6 +445,14 @@ describe Grant::SQLiteEngine::PageEditor do
     end
 
     context "just past the boundary: the first chain and the first total C refuses" do
+      it "raises with the freeblock and its size" do
+        editor = BTreePages.leaf
+        2.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+        editor.remove_cell(0)
+        editor.data[BTreePages::PAGE_SIZE - 22 + 3] = 3_u8
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 490 of 3 bytes is shorter than 4") { editor.free_space }
+      end
+
       {
         "a freeblock of 3 bytes"                              => {424_u16 => BTreePages.field(3_u16)},
         "a freeblock that starts 3 bytes before the page end" => {1_u16 => BTreePages.field(509_u16)},
@@ -447,6 +491,15 @@ describe Grant::SQLiteEngine::PageEditor do
     end
 
     context "just past the boundary: freeblocks that overlap the cell, lead back or leave the content area, and a fragment the page does not count" do
+      it "raises for a freeblock that names itself as the next, and keeps the cell" do
+        editor = BTreePages.leaf
+        3.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+        editor.remove_cell(1)
+        editor.data[468, 2].copy_from(BTreePages.field(468_u16))
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblocks are out of order") { editor.remove_cell(0) }
+        editor.list_of_cells.first.should eq(BTreePages.cell(0_u8, 20_u8))
+      end
+
       {
         "the freeblock ends 1 byte into the row"           => { {424_u16 => BTreePages.field(46_u16)}, 1 },
         "the freeblock starts 1 byte before its end"       => { {1_u16 => BTreePages.field(421_u16), 421_u16 => Bytes[0, 0, 0, 46]}, 3 },
@@ -643,7 +696,7 @@ describe Grant::SQLiteEngine::PageEditor do
       end
     end
 
-    context "just past the boundary: an empty 65,536-byte page, whose content start is stored as 0" do
+    context "at the boundary: an empty 65,536-byte page, whose content start is stored as 0" do
       it "leaves the bytes before the target's header as they were" do
         bytes = Bytes.new(65_536, 9_u8)
         target = Grant::SQLiteEngine::PageEditor.new(bytes, 1_u32, 65_536)
@@ -791,13 +844,11 @@ describe Grant::SQLiteEngine::Pager do
       end
     end
 
-    context "just past the boundary: an overflow chain that names page 1" do
-      it "raises and leaves the file as it was, as C does" do
+    context "just past the boundary: page 1, or a page past the end of the file" do
+      it "leaves the file as it was when an overflow chain names page 1, as C does" do
         BTreePages.code_after_damage("free_page", BTreePages::ONE_OVERFLOW_PAGE, {508_u16 => Bytes[0, 0, 0, 1]}, "DELETE FROM t WHERE id = 1").should eq(11)
       end
-    end
 
-    context "just past the boundary: a page past the end of the file" do
       it "raises and frees nothing" do
         BTreePages.memory_database do |database, _file_system|
           database.transaction do |writer|

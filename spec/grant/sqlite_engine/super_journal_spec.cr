@@ -71,16 +71,21 @@ module SuperJournalFiles
     SuperJournal.name_in(SQLiteEngineCrashFileSystem.new({"journal" => journal}).open("journal"))
   end
 
-  # The files both engines leave of a super-journal that lists
-  # *list_of_journals*, after they roll back change.db, whose journal names
-  # it. *others* are more files of the folder.
-  def self.expect_left(expected : Array(String), list_of_journals : Array(String), others : Hash(String, Bytes) = {} of String => Bytes) : Nil
+  # Whether both engines delete a super-journal that lists
+  # *list_of_journals* after they roll back change.db, whose journal names
+  # it. *others* are more files of the folder, which must stay.
+  def self.super_journal_deleted?(list_of_journals : Array(String), others : Hash(String, Bytes) = {} of String => Bytes) : Bool
     files = {"change.db" => change.after, "change.db-journal" => named(path("x-mj0000009AB").to_slice),
              "x-mj0000009AB" => list_of_journals.map { |file| "#{path(file)}\0" }.join.to_slice}.merge(others)
-    ENGINES.each do |engine|
+    list_of_outcomes = ENGINES.to_a.map do |engine|
       values, left = open(engine, files, "change.db")
-      {engine, values, left}.should eq({engine, ["old"], expected})
+      {engine, values}.should eq({engine, ["old"]})
+      left
     end
+    by_c, by_grant = list_of_outcomes
+    by_grant.should eq(by_c)
+    (by_c - ["x-mj0000009AB"]).should eq(["change.db"] + others.keys)
+    !by_c.includes?("x-mj0000009AB")
   end
 
   class_property writer = ""
@@ -112,6 +117,26 @@ module SuperJournalFiles
     raise "the super-journal writer failed: #{output}" unless status.success?
     output.to_s.lines.size.should eq(stop_before)
     Dir.children(folder).to_h { |child| {child, File.open(path(child), "rb", &.getb_to_end)} }
+  end
+
+  # Whether both files have their old rows again after C died in place of
+  # deletion *stop_before*. Every order of opening the files and every
+  # choice of engine for each must give the same and leave no other file.
+  def self.rolled_back?(stop_before : Int32) : Bool
+    files = crash(stop_before)
+    list_of_outcomes = ["main.db", "attached.db"].permutations.flat_map do |order|
+      ENGINES.to_a.repeated_permutations(2).map do |engines|
+        first, _left = open(engines[0], files, order[0])
+        second = rows(engines[1], order[1])
+        Dir.children(folder).sort!.should eq(["attached.db", "main.db"])
+        {first, second}
+      end
+    end
+    list_of_outcomes.uniq.size.should eq(1)
+    outcome = list_of_outcomes.first
+    return true if outcome == {["old"], ["old"]}
+    outcome.should eq({["new"], ["new"]})
+    false
   end
 end
 
@@ -225,37 +250,41 @@ describe Grant::SQLiteEngine::SuperJournal do
   end
 
   describe ".delete_unless_needed" do
-    it "deletes a super-journal once no journal it lists names it" do
-      SuperJournalFiles.expect_left(["change.db"], ["change.db-journal"])
-      SuperJournalFiles.expect_left(["change.db"], ["gone.db-journal", "change.db-journal"])
-      SuperJournalFiles.expect_left(["change.db", "other.db-journal"], ["change.db-journal", "other.db-journal"],
-        {"other.db-journal" => SuperJournalFiles.journal})
+    it "deletes a super-journal that lists the journal" do
+      SuperJournalFiles.super_journal_deleted?(["change.db-journal"]).should be_true
+      SuperJournalFiles.super_journal_deleted?(["gone.db-journal", "change.db-journal"]).should be_true
     end
 
-    it "keeps a super-journal that another journal it lists still names" do
-      SuperJournalFiles.expect_left(["change.db", "other.db-journal", "x-mj0000009AB"], ["change.db-journal", "other.db-journal"],
-        {"other.db-journal" => SuperJournalFiles.named(SuperJournalFiles.path("x-mj0000009AB").to_slice)})
+    context "at the boundary: another journal it lists is there and names no super-journal" do
+      it "deletes the super-journal" do
+        others = {"other.db-journal" => SuperJournalFiles.journal}
+        SuperJournalFiles.super_journal_deleted?(["change.db-journal", "other.db-journal"], others).should be_true
+      end
     end
 
-    it "keeps a super-journal that does not list the journal" do
-      SuperJournalFiles.expect_left(["change.db", "x-mj0000009AB"], ["gone.db-journal"])
+    context "just past the boundary: that journal names it, or it does not list the journal" do
+      it "keeps the super-journal" do
+        others = {"other.db-journal" => SuperJournalFiles.named(SuperJournalFiles.path("x-mj0000009AB").to_slice)}
+        SuperJournalFiles.super_journal_deleted?(["change.db-journal", "other.db-journal"], others).should be_false
+        SuperJournalFiles.super_journal_deleted?(["gone.db-journal"]).should be_false
+      end
     end
   end
 
   describe "a COMMIT over two files in which C dies" do
     before_all { SuperJournalFiles.build_writer }
 
-    {0 => ["old"], 1 => ["new"], 2 => ["new"], 3 => ["new"]}.each do |stop_before, expected|
-      it "leaves every file #{expected.first} after #{stop_before} deletions, whichever engine opens which file first" do
-        files = SuperJournalFiles.crash(stop_before)
-        {"main.db", "attached.db"}.to_a.permutations.each do |order|
-          SuperJournalFiles::ENGINES.to_a.repeated_permutations(2).each do |engines|
-            values, _left = SuperJournalFiles.open(engines[0], files, order[0])
-            values.should eq(expected)
-            SuperJournalFiles.rows(engines[1], order[1]).should eq(expected)
-            Dir.children(SuperJournalFiles.folder).sort!.should eq(["attached.db", "main.db"])
-          end
-        end
+    context "at the boundary: before its first deletion, the super-journal's" do
+      it "leaves both files old, whichever engine opens which file first" do
+        SuperJournalFiles.rolled_back?(0).should be_true
+      end
+    end
+
+    context "just past the boundary: after 1, 2 or all 3 deletions" do
+      it "leaves both files new, whichever engine opens which file first" do
+        SuperJournalFiles.rolled_back?(1).should be_false
+        SuperJournalFiles.rolled_back?(2).should be_false
+        SuperJournalFiles.rolled_back?(3).should be_false
       end
     end
   end

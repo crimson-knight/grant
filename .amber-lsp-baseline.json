@@ -1087,7 +1087,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/database_row_access.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 14
     },
     "src/grant/sqlite_engine/database_writer.cr": {
       "library/public-method-has-spec": 1
@@ -1247,7 +1247,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/statements/pragma_file_access.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/statements/pragma_optimize.cr": {
       "library/public-method-has-spec": 1

@@ -73,6 +73,7 @@ module OverwriteParity
   # schema then reads *read_sql*, of the same length: every entry's
   # expression holds a value the expression no longer gives.
   def self.with_index_of_another_expression(stored_sql : String, read_sql : String) : Bytes
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("index entries of another expression value")) unless SQLiteEngineReferenceLibrary.linked?
     raise ArgumentError.new("#{read_sql} and #{stored_sql} have different lengths") unless stored_sql.bytesize == read_sql.bytesize
     path = File.join(scratch, "another-expression.db")
     File.write(path, original)
@@ -214,37 +215,57 @@ Spec.after_suite { FileUtils.rm_rf(OverwriteParity.scratch) }
 
 describe Grant::SQLiteEngine::Database do
   describe "#remove_index_entries" do
-    if SQLiteEngineReferenceLibrary.linked?
-      stored = "CREATE INDEX expr ON u(lower(s), n )"
+    it "finds an entry whose expression gave another value by its other fields" do
+      original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s), n )", "CREATE INDEX expr ON u(upper(s), n )")
+      OverwriteParity.outcome(["DELETE FROM u WHERE id = 7"], original: original).should eq(OverwriteParity::WRITTEN)
+    end
 
-      ["DELETE FROM u WHERE id = 7", "DELETE FROM u", "UPDATE u SET s = s WHERE id = 7", "UPDATE u SET s = 'other', n = 1 WHERE id = 200",
-       "REPLACE INTO u VALUES (7, 21, 'again')"].each do |sql|
-        it "finds an entry whose expression gave another value by its other fields: #{sql}" do
-          original = OverwriteParity.with_index_of_another_expression(stored, "CREATE INDEX expr ON u(upper(s), n )")
-          OverwriteParity.outcome([sql], original: original).should eq(OverwriteParity::WRITTEN)
+    ["DELETE FROM u", "UPDATE u SET s = s WHERE id = 7", "UPDATE u SET s = 'other', n = 1 WHERE id = 200",
+     "REPLACE INTO u VALUES (7, 21, 'again')"].each do |sql|
+      it "finds such entries for #{sql}" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s), n )", "CREATE INDEX expr ON u(upper(s), n )")
+        OverwriteParity.outcome([sql], original: original).should eq(OverwriteParity::WRITTEN)
+      end
+    end
+
+    context "at the boundary: every field but the rowid is computed" do
+      it "finds the entry by the rowid" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s))", "CREATE INDEX expr ON u(upper(s))")
+        OverwriteParity.outcome(["DELETE FROM u WHERE id = 7"], original: original).should eq(OverwriteParity::WRITTEN)
+      end
+    end
+
+    context "just past the boundary: a field that is no expression differs too" do
+      it "is a damaged index to both" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s), n )", "CREATE INDEX expr ON u(upper(s), id)")
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "index expr has no entry for a row of u") do
+          OverwriteParity.engine_run(["DELETE FROM u WHERE id = 7"], original: original)
+        end
+        expect_raises(Exception, "DELETE FROM u WHERE id = 7: 11 database disk image is malformed") do
+          OverwriteParity.c_run(["DELETE FROM u WHERE id = 7"], original: original)
         end
       end
+    end
+  end
 
-      context "at the boundary: every field but the rowid is computed" do
-        it "finds the entry by the rowid" do
-          original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s))", "CREATE INDEX expr ON u(upper(s))")
-          OverwriteParity.outcome(["DELETE FROM u WHERE id = 7"], original: original).should eq(OverwriteParity::WRITTEN)
+  describe "#remove_row" do
+    it "removes a row and its index entry" do
+      OverwriteParity.outcome(["DELETE FROM t WHERE id = 7"]).should eq(OverwriteParity::WRITTEN)
+    end
+
+    context "at the boundary: a row of a WITHOUT ROWID table, which has its primary key for a rowid" do
+      it "removes the row and its index entry" do
+        OverwriteParity.outcome(["DELETE FROM w WHERE k = 'k7'"], ["CREATE INDEX w_v ON w(v)"]).should eq(OverwriteParity::WRITTEN)
+      end
+    end
+
+    context "just past the boundary: an index without an entry for the row" do
+      it "raises" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX plain ON u(n )", "CREATE INDEX plain ON u(id)")
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "index plain has no entry for a row of u") do
+          OverwriteParity.engine_run(["DELETE FROM u WHERE id = 7"], original: original)
         end
       end
-
-      context "just past the boundary: a field that is no expression differs too" do
-        it "is a damaged index to both" do
-          original = OverwriteParity.with_index_of_another_expression(stored, "CREATE INDEX expr ON u(upper(s), id)")
-          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "index expr has no entry for a row of u") do
-            OverwriteParity.engine_run(["DELETE FROM u WHERE id = 7"], original: original)
-          end
-          expect_raises(Exception, "DELETE FROM u WHERE id = 7: 11 database disk image is malformed") do
-            OverwriteParity.c_run(["DELETE FROM u WHERE id = 7"], original: original)
-          end
-        end
-      end
-    else
-      pending SQLiteEngineReferenceLibrary.pending_reason("index entries of another expression value")
     end
   end
 end
