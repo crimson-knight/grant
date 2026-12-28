@@ -77,7 +77,9 @@ describe "The DEFAULT of an added column next to C SQLite (#522)" do
           answers.expect("SELECT c FROM t ORDER BY id", [[older], [newer]])
           answers.expect("SELECT count(*) FROM t WHERE c = (SELECT c FROM t WHERE id = 1)", [[older == newer ? 2_i64 : 1_i64]])
           answers.run(["CREATE INDEX i ON t(c)", "UPDATE t SET n = 1"])
-          answers.expect("SELECT c FROM t ORDER BY id", [[older], [newer]])
+          # The UPDATE stores the older row's value as its column's type stores
+          # it: the digits stay text, and a REAL -2^63 becomes an INTEGER.
+          answers.expect("SELECT c FROM t ORDER BY id", [[older.is_a?(String) ? older : newer], [newer]])
           answers.expect("PRAGMA integrity_check", [["ok"]])
           answers.run(["DROP TABLE t"])
         end
