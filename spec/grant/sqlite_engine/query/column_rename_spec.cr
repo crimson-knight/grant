@@ -22,6 +22,17 @@ private def rename_value(session : RenameEngine::Query::Session, sql : String) :
   value
 end
 
+# Expects the rename of items.email to *target* to fail with *message* and to
+# leave every stored statement as it was.
+private def expect_refused_rename(session : RenameEngine::Query::Session, type : T.class, message : String, target : String = "mail") : Nil forall T
+  stored = "SELECT group_concat(sql, ';') FROM sqlite_schema"
+  before = rename_value(session, stored)
+  expect_raises(type, message) { session.prepare("ALTER TABLE items RENAME COLUMN email TO #{target}").step }
+  session.column_rename.should be_nil
+  rename_value(session, stored).should eq(before)
+  rename_value(session, "SELECT count(email) FROM items").should be_a(Int64)
+end
+
 describe Grant::SQLiteEngine::Query::ColumnRename do
   describe "#rewrite" do
     # ON CONFLICT names the target's columns in four places: the target, its
@@ -55,6 +66,21 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
       end
     end
 
+    it "writes a keyword plain where the ALTER and the statement do, and quotes it where one has quotes" do
+      with_rename_table do |session|
+        session.prepare("CREATE VIEW v AS SELECT email, [email] FROM items").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO key").step
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='v'").should eq(%(CREATE VIEW v AS SELECT key, "key" FROM items))
+      end
+    end
+
+    it "names the statement whose name it does not resolve, and keeps the catalog" do
+      with_rename_table do |session|
+        session.prepare("CREATE VIEW v AS WITH unread AS (SELECT email FROM items) SELECT 1 AS one").step
+        expect_refused_rename(session, RenameEngine::UnsupportedSQL, "RENAME COLUMN email, named at byte 40 where Grant's engine does not resolve it, in view v")
+      end
+    end
+
     it "renames references across tables while preserving the child column" do
       with_rename_table do |session|
         session.prepare("CREATE TABLE child(email REFERENCES items(email))").step
@@ -83,7 +109,7 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
       it "restores the binding collector and keeps the old catalog on error" do
         with_rename_table do |session|
           session.prepare("CREATE TRIGGER broken AFTER INSERT ON items BEGIN INSERT INTO gone VALUES (NEW.email); END").step
-          expect_raises(RenameEngine::SQLError, "no such table: main.gone") do
+          expect_raises(RenameEngine::SQLError, "error in trigger broken: no such table: main.gone") do
             session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
           end
           session.column_rename.should be_nil
@@ -92,6 +118,92 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
           session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
           rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='items'").should eq("CREATE TABLE items(mail TEXT PRIMARY KEY, kind TEXT)")
         end
+      end
+    end
+  end
+
+  # collar: none, a name is found, lost, or found with another meaning
+  describe "#verify" do
+    it "refuses the rename when a view over a view loses the name" do
+      with_rename_table do |session|
+        session.prepare("CREATE VIEW inner_v AS SELECT email FROM items").step
+        session.prepare("CREATE VIEW outer_v AS SELECT email FROM inner_v").step
+        expect_refused_rename(session, RenameEngine::SQLError, "error in view outer_v after rename: no such column: email")
+      end
+    end
+
+    it "refuses the rename when a NATURAL join gains the column" do
+      with_rename_table do |session|
+        session.prepare("CREATE TABLE other(mail TEXT, kind TEXT)").step
+        session.prepare("CREATE VIEW v AS SELECT count(*) AS n FROM items NATURAL JOIN other").step
+        expect_refused_rename(session, RenameEngine::UnsupportedSQL, "RENAME COLUMN email TO mail, which changes what a name means in view v")
+      end
+    end
+
+    it "keeps the earlier writes of a transaction in which it refuses" do
+      with_rename_table do |session|
+        session.prepare("CREATE VIEW inner_v AS SELECT email FROM items").step
+        session.prepare("CREATE VIEW outer_v AS SELECT email FROM inner_v").step
+        session.prepare("BEGIN").step
+        session.prepare("INSERT INTO items VALUES ('a', 'k')").step
+        expect_refused_rename(session, RenameEngine::SQLError, "error in view outer_v after rename: no such column: email")
+        session.prepare("COMMIT").step
+        rename_value(session, "SELECT email FROM outer_v").should eq("a")
+      end
+    end
+  end
+
+  # collar: none, a name is the alias or a column
+  describe "#aliased" do
+    it "keeps an ORDER BY name that is the alias of another column" do
+      with_rename_table do |session|
+        session.prepare("CREATE VIEW v AS SELECT kind AS email FROM items WHERE email > '' ORDER BY email").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='v'").should eq("CREATE VIEW v AS SELECT kind AS email FROM items WHERE mail > '' ORDER BY email")
+      end
+    end
+  end
+
+  # collar: none, the name is TRUE or FALSE
+  describe "#constant" do
+    it "refuses a new name that would turn TRUE into the column" do
+      with_rename_table do |session|
+        session.prepare("CREATE VIEW v AS SELECT kind FROM items WHERE true").step
+        expect_refused_rename(session, RenameEngine::UnsupportedSQL, "RENAME COLUMN email TO true, which changes what a name means in view v", target: %("true"))
+      end
+    end
+  end
+
+  # collar: none, a join names its columns after USING or not at all
+  describe "#joined" do
+    it "leaves the name after USING, so the join that loses the column refuses the rename" do
+      with_rename_table do |session|
+        session.prepare("CREATE TABLE other(email TEXT)").step
+        session.prepare("CREATE VIEW v AS SELECT kind FROM items JOIN other USING(email)").step
+        expect_refused_rename(session, RenameEngine::SQLError, "error in view v after rename: cannot join using column email - column not present in both tables")
+      end
+    end
+  end
+
+  # collar: none, a term repeats a result expression or it does not
+  describe "#repeated" do
+    it "renames a compound's ORDER BY expression as the result it repeats" do
+      with_rename_table do |session|
+        session.prepare("CREATE VIEW v AS SELECT lower(email) FROM items UNION ALL SELECT 'z' ORDER BY lower(email)").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='v'").should eq("CREATE VIEW v AS SELECT lower(mail) FROM items UNION ALL SELECT 'z' ORDER BY lower(mail)")
+      end
+    end
+  end
+
+  # collar: none, `#number_of_reports` gives the only numbers it takes
+  describe "#forget_after" do
+    it "follows an ORDER BY name to the SELECT that returns it, past one that only has it" do
+      with_rename_table do |session|
+        session.prepare("CREATE TABLE other(email TEXT, v TEXT)").step
+        session.prepare("CREATE VIEW v AS SELECT v FROM other UNION ALL SELECT email FROM items ORDER BY email").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='v'").should eq("CREATE VIEW v AS SELECT v FROM other UNION ALL SELECT mail FROM items ORDER BY mail")
       end
     end
   end
@@ -132,6 +244,16 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
         session.prepare("UPDATE items SET mail='new'").step
         rename_value(session, "SELECT email FROM log").should eq("é")
       end
+    end
+  end
+
+  it "names the view Grant's engine cannot read when a table is renamed or loses a column, and keeps the catalog" do
+    with_rename_table do |session|
+      session.prepare("CREATE VIEW v AS SELECT sum(1) OVER () AS n FROM items").step
+      {"RENAME TO things", "RENAME COLUMN email TO mail", "DROP COLUMN kind"}.each do |change|
+        expect_raises(RenameEngine::UnsupportedSQL, "window function sum() in view v") { session.prepare("ALTER TABLE items #{change}").step }
+      end
+      rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='items'").should eq("CREATE TABLE items(email TEXT PRIMARY KEY, kind TEXT)")
     end
   end
 

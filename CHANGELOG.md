@@ -77,13 +77,17 @@
   `é` and `É` are two names. Grant's own engine still takes them for one in
   other places (#496).
 - #519: On SQLite, `rename_column` puts a text that equals the new name, such
-  as `"mail"` in `WHERE kind <> "mail"`, in single quotes in the index it
-  makes again. Grant's engine also resolves quoted text before changing
-  names in custom indexes, CHECK constraints, generated columns, views
-  and triggers. Before, the text became the column. The dump
-  also keeps the order of a column named `desc`, an entry that is only
-  `(NULL)`, `(TRUE)` or `(FALSE)`, and the quotes of a collation named like a
-  word of SQL.
+  as `"mail"` in `WHERE kind <> "mail"`, in single quotes in the index it makes
+  again. Grant's engine also resolves quoted text before changing names in
+  custom indexes, CHECK constraints, generated columns, views and triggers.
+  Before, the text became the column. A rename on Grant's engine now reaches
+  every clause of an upsert in a trigger; before, the trigger kept the old name
+  there and failed at its next use. A view or trigger that uses the old name
+  where Grant's engine does not read it, or where the new name would mean
+  something else, ends the rename with `unsupported SQL` and the view's or
+  trigger's name, and the schema stays as it was. The dump also keeps the order
+  of a column named `desc`, an entry that is only `(NULL)`, `(TRUE)` or
+  `(FALSE)`, and the quotes of a collation named like a word of SQL.
 - #457: On SQLite, the schema dump keeps the collation of an index column.
   Before, a UNIQUE index on `email COLLATE NOCASE` came back as one on
   `email`, so it began to take values that differ only in case; a rename did

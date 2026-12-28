@@ -263,14 +263,19 @@ module Grant::SQLiteEngine::Query
         # lookupName tries NEW and OLD at each level whose FROM has no match.
         if table_name && schema_name.nil? && (scope = @trigger_scope)
           if found = scope.resolve(table_name, column_name)
-            @session.column_rename.try(&.trigger_column(reference.column))
+            if rename = @session.column_rename
+              kind = SQL::Name.same?(table_name, "new") ? ColumnRename::Kind::New : ColumnRename::Kind::Old
+              rename.trigger_column(reference.column, kind, found.column)
+            end
             return found
           end
         end
         if table_name.nil? && current.aliases_visible?
           # lookupName checks each enclosing query's result aliases too
           # (NC_UEList), and resolveAlias copies the aliased expression in.
-          if alias_entry = current.list_of_aliases.find { |entry| SQL::Name.same?(entry[0], column_name) }
+          if position = current.list_of_aliases.index { |entry| SQL::Name.same?(entry[0], column_name) }
+            alias_entry = current.list_of_aliases[position]
+            @session.column_rename.try(&.aliased(reference.column, position))
             if (!current.aggregates_allowed? || current.inside_aggregate_call?) && contains_aggregate?(alias_entry[1])
               raise SQLError.new("misuse of aliased aggregate #{alias_entry[0]}")
             end
@@ -297,8 +302,11 @@ module Grant::SQLiteEngine::Query
       end
       if table_name.nil?
         # sqlite3ExprIdToTrueFalse: an unresolved TRUE or FALSE is 1 or 0.
-        return TrueFalseExpr.new(true) if SQL::Name.same?(column_name, "true")
-        return TrueFalseExpr.new(false) if SQL::Name.same?(column_name, "false")
+        truth = SQL::Name.same?(column_name, "true")
+        if truth || SQL::Name.same?(column_name, "false")
+          @session.column_rename.try(&.constant(reference.column))
+          return TrueFalseExpr.new(truth)
+        end
       end
       unresolved_column(schema_name, table_name, column_name)
     end
@@ -355,7 +363,7 @@ module Grant::SQLiteEngine::Query
           # rowid only after it has tried `excluded`.
           next if match && entry.excluded_row?
           table = entry.table
-          @session.column_rename.try(&.bound(column, table))
+          @session.column_rename.try(&.bound(column, entry, index))
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
           match = found
@@ -369,11 +377,17 @@ module Grant::SQLiteEngine::Query
         with_rowid = nil
         context.list_of_entries.each do |entry|
           next unless candidate_entry?(entry, table_name, schema_database) && entry.has_rowid?
-          return rowid_expression(entry) if entry.excluded_row?
+          if entry.excluded_row?
+            with_rowid = entry
+            break
+          end
           raise SQLError.new("ambiguous column name: #{column_name}") if with_rowid
           with_rowid = entry
         end
-        return rowid_expression(with_rowid) if with_rowid
+        if with_rowid
+          @session.column_rename.try(&.bound(column, with_rowid, nil))
+          return rowid_expression(with_rowid)
+        end
       end
       nil
     end

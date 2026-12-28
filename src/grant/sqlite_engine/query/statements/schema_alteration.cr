@@ -275,12 +275,15 @@ module Grant::SQLiteEngine::Query
       if info.list_of_column_names.each_with_index.any? { |column, index| index != position && SQL::Name.same?(column, target) }
         raise SQLError.new("error in table #{entry.object_name} after rename: duplicate column name: #{target}")
       end
+      renames = [] of ColumnRename
       if temporary = @session.temp_database
-        rewrite_columns(temporary, info, old_column, new_name) unless temporary.same?(database) || temporary.page_count == 0
+        rewrite_columns(temporary, info, position, new_name, renames) unless temporary.same?(database) || temporary.page_count == 0
       end
-      rewrite_columns(database, info, old_column, new_name)
+      rewrite_columns(database, info, position, new_name, renames)
       @session.reset_schema
       check_indexes_after("after rename")
+      renamed = @session.table(entry.object_name, @schema_name) || raise SQLError.new("no such table: #{entry.object_name}")
+      renames.each(&.verify(renamed))
     end
 
     # renameTestSchema with double-quoted strings off: every index must
@@ -297,13 +300,15 @@ module Grant::SQLiteEngine::Query
 
     # Resolves every row against the pre-ALTER catalog. The database writes
     # the replacements only after the complete pass succeeds.
-    private def rewrite_columns(catalog : Database, source : TableInfo, old : String, target : SQL::Name) : Nil
+    private def rewrite_columns(catalog : Database, source : TableInfo, position : Int32, target : SQL::Name, renames : Array(ColumnRename)) : Nil
       catalog.rewrite_schema_rows do |record|
         name = record[1]?
         sql = record[4]?
         next unless name.is_a?(String) && sql.is_a?(String)
         next if SQL::Name.key(name).starts_with?("sqlite_") || sql.starts_with?("CREATE VIRTUAL ")
-        edited = ColumnRename.new(@session, catalog, source, old, target).rewrite(sql)
+        rename = ColumnRename.new(@session, catalog, source, position, target, "#{record[0]?} #{name}")
+        renames << rename
+        edited = rename.rewrite(sql)
         next if edited == sql
         [record[0]?, name, record[2]?, record[3]?, edited] of Value
       end
@@ -531,7 +536,8 @@ module Grant::SQLiteEngine::Query
     end
 
     # The view of *entry* resolved as a query in main reads it, failing as
-    # "error in view NAME[ MOMENT]: MESSAGE".
+    # "error in view NAME[ MOMENT]: MESSAGE", or as unsupported SQL that names
+    # the view.
     private def check_view(entry : SchemaEntry, moment : String) : Nil
       return unless database.same?(@session.database)
       return unless @session.view(entry.object_name)
@@ -539,6 +545,8 @@ module Grant::SQLiteEngine::Query
       Compiler.new(@session).compile(query) if query
     rescue error : SQLError
       raise SQLError.new("error in view #{entry.object_name}#{moment.empty? ? "" : " #{moment}"}: #{error.message}")
+    rescue error : UnsupportedSQL
+      raise UnsupportedSQL.new("#{error.construct} in view #{entry.object_name}")
     end
 
     # The first indexed name of *entry* that is no column of its table.

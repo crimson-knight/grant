@@ -7,6 +7,25 @@ module Grant::SQLiteEngine::SQL
     def to_sql : String
       String.build { |io| Printer.new(io).print(self) }
     end
+
+    # The nodes in this node's fields, in the order the fields are declared.
+    # Unlike `Expression#children` it enters subqueries, ORDER BY and windows.
+    # collar: none, a tree of any shape; child_nodes_spec.cr covers each kind of field
+    abstract def child_nodes : Array(Node)
+
+    # Adds *value* to *found* when it is a node, and the nodes of a list.
+    protected def self.add_nodes(value : Node, found : Array(Node)) : Nil
+      found << value
+    end
+
+    # :ditto:
+    protected def self.add_nodes(value : Array, found : Array(Node)) : Nil
+      value.each { |element| add_nodes(element, found) }
+    end
+
+    # A name, a flag, a number or nil holds no node.
+    protected def self.add_nodes(value, found : Array(Node)) : Nil
+    end
   end
 
   # Declares a node class: a getter per field, a constructor taking every
@@ -21,6 +40,15 @@ module Grant::SQLiteEngine::SQL
       end
 
       def_equals_and_hash {{fields.map { |field| "@#{field.var}".id }.splat}}
+
+      # :inherit:
+      def child_nodes : Array(Node)
+        found = [] of Node
+        {% for field in fields %}
+          Node.add_nodes(@{{field.var}}, found)
+        {% end %}
+        found
+      end
     end
   end
 

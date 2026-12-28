@@ -82,7 +82,8 @@ CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = (WITH c AS (SELECT e
 # trigger-unused-with
 CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = (WITH c AS (SELECT email AS e FROM t) SELECT 1); END
 # trigger-in-table
-CREATE TRIGGER x AFTER INSERT ON log WHEN NEW.v IN o BEGIN SELECT 1; END
+CREATE TABLE one(email TEXT)
+CREATE TRIGGER x AFTER INSERT ON log WHEN NEW.v IN one BEGIN SELECT 1; END
 # view-trigger-instead
 CREATE VIEW v AS SELECT email AS e, kind FROM t
 CREATE TRIGGER x INSTEAD OF INSERT ON v BEGIN INSERT INTO t(email) VALUES (NEW.e); END
@@ -265,12 +266,25 @@ ALTER TABLE c RENAME COLUMN rowid TO mail
 CREATE TRIGGER x AFTER INSERT ON log BEGIN DELETE FROM t WHERE email = 'a' RETURNING email; END
 # temp-trigger2
 CREATE TEMP TRIGGER x AFTER INSERT ON t BEGIN INSERT INTO t(email) VALUES (NEW.email) ON CONFLICT(email) DO NOTHING; END
-# temp-view
-CREATE TEMP VIEW v AS SELECT email FROM t
-# temp-table-shadow
+# temp-table-same-name
 CREATE TEMP TABLE t(email TEXT)
-CREATE TEMP VIEW v AS SELECT email FROM t
+CREATE VIEW v AS SELECT email FROM t
 ALTER TABLE main.t RENAME COLUMN email TO mail
+# temp-table-same-name-trigger
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET kind = email WHERE email = NEW.v; INSERT INTO t(email) VALUES (NEW.v) ON CONFLICT(email) DO UPDATE SET kind = email; END
+CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, email TEXT, kind TEXT)
+ALTER TABLE main.t RENAME COLUMN email TO mail
+# temp-table-same-name-trigger-reads
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o SELECT email, kind FROM t; END
+CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, email TEXT, kind TEXT)
+ALTER TABLE main.t RENAME COLUMN email TO mail
+# temp-table-same-name-other
+CREATE TABLE s(email TEXT)
+CREATE VIEW v AS SELECT email FROM s
+CREATE TEMP TABLE s(email TEXT)
+# temp-table-beside-schema-view
+CREATE VIEW v AS SELECT name FROM sqlite_schema WHERE name = 'email'
+CREATE TEMP TABLE s(email TEXT)
 # quoted-new
 CREATE VIEW v AS SELECT email, "email" FROM t
 ALTER TABLE t RENAME COLUMN email TO "mail"
@@ -304,7 +318,7 @@ CREATE VIEW v AS SELECT email FROM t JOIN p USING(kind)
 # view-using-coalesced
 CREATE VIEW v AS SELECT email FROM o JOIN t USING(email)
 # rowid-trigger
-CREATE TRIGGER x AFTER UPDATE ON t WHEN NEW.rowid > OLD.id BEGIN UPDATE t SET rowid = NEW.rowid, id = 3 WHERE rowid = OLD._rowid_; INSERT INTO t(rowid) VALUES (NEW.id); END
+CREATE TRIGGER x AFTER UPDATE ON t WHEN NEW.rowid > OLD.id BEGIN UPDATE t SET rowid = NEW.rowid WHERE rowid = OLD._rowid_; UPDATE t SET id = 3 WHERE id = 3; INSERT INTO t(rowid) VALUES (NEW.id); END
 ALTER TABLE t RENAME COLUMN id TO key
 # rowid-upsert
 CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(rowid, kind) VALUES (1, 'a') ON CONFLICT(rowid) DO UPDATE SET kind = excluded.rowid || rowid || t.id; END
@@ -391,3 +405,23 @@ CREATE VIEW v AS SELECT email FROM t
 ALTER TABLE t RENAME COLUMN email TO EMAIL
 # insert-values-column
 CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email) VALUES ((SELECT email FROM t LIMIT 1)); END
+# view-compound-order-tried
+CREATE VIEW v AS SELECT v FROM o UNION ALL SELECT email FROM t ORDER BY email
+# view-compound-order-kept
+CREATE VIEW v AS SELECT kind FROM t UNION ALL SELECT email FROM o ORDER BY email
+# view-recursive-order
+CREATE VIEW v AS WITH RECURSIVE c(n) AS (SELECT email FROM t UNION ALL SELECT n || 'x' FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+# view-recursive-order-alias
+CREATE VIEW v AS WITH RECURSIVE c(n) AS (SELECT kind AS email FROM t UNION ALL SELECT n || 'x' FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+# view-recursive-order-star
+CREATE VIEW v AS WITH RECURSIVE c(n, m) AS (SELECT * FROM o UNION ALL SELECT n || 'x', m FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+# view-recursive-order-star-own
+CREATE TABLE p(email TEXT)
+CREATE VIEW v AS WITH RECURSIVE c(n) AS (SELECT * FROM p UNION ALL SELECT n || 'x' FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+ALTER TABLE p RENAME COLUMN email TO mail
+# view-having-alias
+CREATE VIEW v AS SELECT kind AS email, count(*) AS n FROM o JOIN t ON 1 GROUP BY kind HAVING t.email > ''
+# view-order-star
+CREATE VIEW v AS SELECT * FROM t ORDER BY email
+# view-distinct-order
+CREATE VIEW v AS SELECT DISTINCT email FROM t ORDER BY lower(email), t.email

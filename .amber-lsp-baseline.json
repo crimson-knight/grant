@@ -925,7 +925,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/schema/introspection.cr": {
-      "library/public-method-has-spec": 14
+      "library/public-method-has-spec": 13
     },
     "src/grant/schema/loader.cr": {
       "library/public-method-has-spec": 3
