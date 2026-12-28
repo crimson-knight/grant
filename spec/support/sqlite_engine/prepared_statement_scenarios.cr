@@ -18,6 +18,8 @@ module PreparedStatementScenarios
   class Connection
     @database : Engine::Database
     @kept = {} of String => Engine::PreparedStatement
+    # The texts bound so far: a statement reads them where they are.
+    @list_of_bound_texts = [] of String
 
     def initialize(engine : Engine, main_path : String, aux_path : String)
       code, @database = engine.open(main_path)
@@ -25,22 +27,33 @@ module PreparedStatementScenarios
       answer("ATTACH '#{aux_path}' AS aux").should eq("101 [] []")
     end
 
+    # Only scenarios that ask for application functions replace trim.
+    private def register_text_functions : String
+      # `same_text(X)` is a function the application adds, and `trim(X)` one it
+      # replaces: both return X.
+      same_text = Engine::UserFunction.new { |list_of_arguments| list_of_arguments[0] }
+      {"same_text", "trim"}.each { |name| @database.create_function(name, 1, &same_text).should eq(Engine::OK_CODE) }
+      "registered"
+    end
+
     # A line is SQL, or a verb for the statement called NAME:
     # `keep NAME: SQL` prepares it, `bind NAME: N` binds N to its first
-    # parameter, `run NAME` reads all of its rows and resets it, `step NAME`
-    # reads one row, and `reset NAME` ends it. `code: SQL` runs SQL and
-    # answers its result code alone.
+    # parameter, `text NAME: WORDS` binds WORDS there, `run NAME` reads all
+    # of its rows and resets it, `step NAME` reads one row, and `reset NAME`
+    # ends it. `code: SQL` runs SQL and answers its result code alone.
     def answer(line : String) : String
       command, _, rest = line.partition(": ")
       verb, _, name = command.partition(' ')
       case verb
-      when "keep"  then keep(name, rest)
-      when "bind"  then with_kept(name, &.bind_int64(1, rest.to_i64).to_s)
-      when "run"   then with_kept(name) { |statement| read_all(statement) }
-      when "step"  then with_kept(name) { |statement| read_one(statement) }
-      when "reset" then with_kept(name) { |statement| "#{statement.reset} #{@database.error_message}" }
-      when "code"  then run(rest).partition(' ').first
-      else              run(line)
+      when "register-text-functions" then register_text_functions
+      when "keep"                    then keep(name, rest)
+      when "bind"                    then with_kept(name, &.bind_int64(1, rest.to_i64).to_s)
+      when "text"                    then with_kept(name, &.bind_text(1, keep_text(rest)).to_s)
+      when "run"                     then with_kept(name) { |statement| read_all(statement) }
+      when "step"                    then with_kept(name) { |statement| read_one(statement) }
+      when "reset"                   then with_kept(name) { |statement| "#{statement.reset} #{@database.error_message}" }
+      when "code"                    then run(rest).partition(' ').first
+      else                                run(line)
       end
     end
 
@@ -50,6 +63,11 @@ module PreparedStatementScenarios
       return failure(code) unless code == Engine::OK_CODE
       @kept[name] = statement
       column_names(statement)
+    end
+
+    private def keep_text(text : String) : String
+      @list_of_bound_texts << text
+      text
     end
 
     private def with_kept(name : String, & : Engine::PreparedStatement -> String) : String

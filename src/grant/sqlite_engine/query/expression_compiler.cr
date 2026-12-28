@@ -599,6 +599,9 @@ module Grant::SQLiteEngine::Query
         end
       end
       operand = compile_expression(expression.operand, context)
+      if comparison = compile_in_one_constant(expression, operand, context)
+        return comparison
+      end
       values = expression.values.map { |value| compile_expression(value, context) }
       if vector = operand.as?(VectorExpr)
         alternatives = values.map do |value|
@@ -609,11 +612,43 @@ module Grant::SQLiteEngine::Query
         either = alternatives.reduce { |all, alternative| LogicalExpr.new(false, all, alternative).as(Expr) }
         return expression.negated ? NotExpr.new(either) : either
       end
+      validate_in_scalar(values.first) if values.size == 1
       if values.any?(VectorExpr)
         raise SQLError.new("row value misused")
       end
       note_collation_use(operand.unknown_collation) if operand.explicit_collate?
       InListExpr.new(operand, values, expression.negated)
+    end
+
+    # Comparisons and row membership have already consumed legal vectors.
+    # A remaining vector would fail only at step, or escape on an empty table.
+    private def validate_in_scalar(value : Expr) : Nil
+      if value.is_a?(SubqueryVectorExpr)
+        raise SQLError.new("sub-select returns #{value.elements.size} columns - expected 1")
+      end
+      raise SQLError.new("row value misused") if value.is_a?(VectorExpr)
+      value.each_child { |child| validate_in_scalar(child) }
+    end
+
+    # parse.y: `x IN (constant)` is `x = +constant`, so a COLLATE in the
+    # constant decides how the two compare, while a longer list compares with
+    # x's collation. Nil for any other list, and for a row value written out
+    # on the left.
+    private def compile_in_one_constant(expression : SQL::InList, operand : Expr, context : QueryContext) : Expr?
+      return if expression.values.size != 1 || expression.operand.is_a?(SQL::RowValue)
+      syntax = expression.values[0]
+      return unless parser_constant?(syntax)
+      # parse.y adds both TK_UPLUS and TK_EQ, then TK_NOT for NOT IN.
+      limit = SQL::Limits::MAX_EXPRESSION_DEPTH
+      if syntax.height + (expression.negated ? 3 : 2) > limit
+        raise SQLError.new("Expression tree is too large (maximum depth #{limit})")
+      end
+      # The parser has made TRUE and FALSE numbers before a column of that
+      # name could be found, so the constant sees no FROM entry.
+      constant = compile_expression(syntax, QueryContext.new(nil, context.first_slot, nil))
+      validate_in_scalar(constant)
+      comparison = compile_comparison(ComparisonOperator::Equal, operand, UnaryPlusExpr.new(constant))
+      expression.negated ? NotExpr.new(comparison) : comparison
     end
 
     private def compile_in_select(operand_syntax : SQL::Expression, query : SQL::SelectStatement, negated : Bool,
@@ -628,21 +663,24 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("sub-select returns #{width} columns - expected #{operands.size}")
       end
       affinities = operands.map_with_index do |left, index|
-        ValueSemantics.comparison_affinity(plan.list_of_affinities[index], left.affinity)
+        right = plan.list_of_in_columns[index]?
+        ValueSemantics.comparison_affinity(right ? right.affinity : ExpressionAffinity::None, left.affinity)
       end
       operands.each_with_index do |left, index|
         if left.explicit_collate?
           note_collation_use(left.unknown_collation)
-        elsif (column = plan.list_of_first_core_columns[index]?) && column.explicit_collate?
+        elsif (column = plan.list_of_in_columns[index]?) && column.explicit_collate?
           note_collation_use(column.unknown_collation)
         end
       end
       collations = operands.map_with_index do |left, index|
-        Query.binary_collation(left, plan.list_of_first_core_columns[index]?)
+        Query.binary_collation(left, plan.list_of_in_columns[index]?)
       end
       descending = operands.size == 1 && descending_index_for_in?(query, plan, operands[0], context)
-      InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
+      membership = InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
         nulls_from_first_entry_only: descending)
+      follow_index_lookup_of(membership) if membership.index_lookup_differs?
+      membership
     end
 
     # sqlite3FindInIndex: `x IN (SELECT col FROM table)` (one table, no

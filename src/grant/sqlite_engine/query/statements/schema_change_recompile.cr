@@ -5,6 +5,9 @@ module Grant::SQLiteEngine::Query
   # SQLITE_SCHEMA, also while the transaction that changed it is open. The
   # stamps of the connection's databases tell (`SchemaStamp`).
   class PreparedQuery
+    # sqlite3CreateFunc expires prepared statements when LIKE is replaced.
+    # Only the first registration changes folding. Matching reads the live flag.
+    @compiled_with_registered_like = false
     @sql = ""
     @compiled_schema_cookie : SchemaStamp? = nil
 
@@ -12,6 +15,7 @@ module Grant::SQLiteEngine::Query
       previous_def
       @sql = sql
       @compiled_schema_cookie = @session.schema_stamp
+      @compiled_with_registered_like = @session.like_registered_again?
     end
 
     # Both `#step` and the driver's step (which starts the busy handler
@@ -27,13 +31,14 @@ module Grant::SQLiteEngine::Query
     # re-prepare (which starts nBusy over) comes after every wait.
     private def recompile_after_schema_change : Nil
       cookie = @session.schema_stamp
-      return if cookie == @compiled_schema_cookie
+      return if InRules.reusable?(cookie == @compiled_schema_cookie, @compiled_with_registered_like, @session.like_registered_again?)
       fresh = @session.prepare(@sql)
       @compiled = fresh.@compiled
       # The kept frame has the old plan's slots.
       @select_frame = nil
       @list_of_column_names = fresh.list_of_column_names
       @compiled_schema_cookie = fresh.@compiled_schema_cookie
+      @compiled_with_registered_like = fresh.@compiled_with_registered_like
     end
   end
 end

@@ -176,6 +176,7 @@ module Grant::SQLiteEngine::SQL
       measured(InTable.new(left, negated, schema, table, arguments), left.height + 1 + extra)
     end
 
+    # collar: none, Parser.parse reaches it through parse_expression; in_one_value_differential_spec.cr covers folded signs and depth
     private def parse_prefix : Expression
       case kind
       when .not?
@@ -184,6 +185,13 @@ module Grant::SQLiteEngine::SQL
         measured(UnaryOperation.new(UnaryOperator::Not, operand), operand.height)
       when .minus?, .plus?
         operator = advance.kind.minus? ? UnaryOperator::Negate : UnaryOperator::Plus
+        # parse.y keeps one node for a run of unary plus signs. Consume
+        # the run together so it also takes one parser nesting level.
+        if operator.plus?
+          while kind.plus?
+            advance
+          end
+        end
         operand = parse_expression(LEVEL_UNARY)
         # parse.y folds a sign applied to a unary plus into that node.
         if operand.is_a?(UnaryOperation) && operand.operator.plus?

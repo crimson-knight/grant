@@ -427,7 +427,7 @@ module Grant::SQLiteEngine::Query
       producer = RecursiveProducer.new(initial_plan.producer, recursive_plan.producer, queue_row, operator.union_all?,
         columns.map(&.collation), order_keys, limit.try(&.[0]), limit.try(&.[1]), RECURSIVE_ROW_BUDGET)
       outer = initial_plan.outer_slots | recursive_plan.outer_slots
-      QueryPlan.new(producer, columns.map(&.name), initial_plan.list_of_first_core_columns, columns.map(&.collation),
+      QueryPlan.new(producer, columns.map(&.name), initial_plan.list_of_first_core_columns, recursive_plan.list_of_in_columns, columns.map(&.collation),
         columns.map(&.affinity), outer, columns.map(&.affinity))
     end
 

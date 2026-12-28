@@ -120,6 +120,7 @@ module Grant::SQLiteEngine::Query
     # Returns the source, the WHERE terms left for after the joins, and
     # whether the rows come in *ordering* (the first entry is read in an
     # order that gives it when that is cheaper than sorting).
+    # collar: none, only the compiler calls it; in_one_value_differential_spec.cr covers it through SELECT and writes
     private def plan_access(steps : Array(JoinStep), where : Expr?, context : QueryContext,
                             ordering : Array(OrderTerm) = [] of OrderTerm, limit_rows : Float64? = nil) : {RowSource, Expr?, Bool}
       return {SingleRowSource.new.as(RowSource), where, false} if steps.empty?
@@ -141,6 +142,9 @@ module Grant::SQLiteEngine::Query
         steps.each_with_index do |step, index|
           ExpressionWalk.conjuncts(step.on, where_terms) if step.left_join? && !outer[index]
         end
+      end
+      if list_of_in_selects = @list_of_in_selects_to_seek
+        mark_in_selects_sought(list_of_in_selects, steps, where_terms, outer, context)
       end
       # Most queries have one FROM entry and only terms it can test, so the
       # lists of constant and residual terms start empty and nil.
