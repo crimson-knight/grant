@@ -143,7 +143,7 @@ module CheckPackage
       end
 
       names.each do |name|
-        relative = (prefix ? "#{prefix}/#{name}" : name).dup.force_encoding(Encoding::UTF_8)
+        relative = entry_path(prefix, name)
         full = File.join(dir, name)
         begin
           lstat = File.lstat(full)
@@ -190,6 +190,12 @@ module CheckPackage
     return fail_with(error) if error
 
     compare(rule_lines, git_entries, installed_entries, rule_path: File.join(source, RULE_FILE))
+  end
+
+  # Joins bytes, so the locale that names were read in cannot matter.
+  def entry_path(prefix, name)
+    path = prefix ? "#{prefix}/".b + name.b : name.b
+    path.force_encoding(Encoding::UTF_8)
   end
 end
 

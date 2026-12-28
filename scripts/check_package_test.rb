@@ -114,32 +114,32 @@ class CheckPackageTest < Minitest::Test
     valid = { "src" => tree_entry, "src/app.cr" => app }
 
     missing = CheckPackage.compare(ROOTS, git_entries, { "src" => tree_entry })
-    assert_equal "runtime file mismatch (missing): src/app.cr", missing.error
+    assert_refused "runtime file mismatch (missing): src/app.cr", missing
 
     dir_instead = CheckPackage.compare(ROOTS, git_entries, { "src" => tree_entry, "src/app.cr" => tree_entry })
-    assert_equal "runtime file mismatch (not a file): src/app.cr", dir_instead.error
+    assert_refused "runtime file mismatch (not a file): src/app.cr", dir_instead
 
     wrong_mode = CheckPackage.compare(ROOTS, git_entries, { "src" => tree_entry, "src/app.cr" => blob_entry("100755", "puts 1\n") })
-    assert_equal "runtime file mismatch (mode): src/app.cr", wrong_mode.error
+    assert_refused "runtime file mismatch (mode): src/app.cr", wrong_mode
 
     wrong_content = CheckPackage.compare(ROOTS, git_entries, { "src" => tree_entry, "src/app.cr" => blob_entry("100644", "puts 2\n") })
-    assert_equal "runtime file mismatch (content): src/app.cr", wrong_content.error
+    assert_refused "runtime file mismatch (content): src/app.cr", wrong_content
 
     extra_file = CheckPackage.compare(ROOTS, git_entries, valid.merge("src/extra.cr" => blob_entry("100644", "x")))
-    assert_equal "runtime file mismatch (extra file): src/extra.cr", extra_file.error
+    assert_refused "runtime file mismatch (extra file): src/extra.cr", extra_file
 
     extra_link = CheckPackage.compare(ROOTS, git_entries, valid.merge("extra_link" => blob_entry("120000", "src/app.cr")))
-    assert_equal "runtime file mismatch (extra file): extra_link", extra_link.error
+    assert_refused "runtime file mismatch (extra file): extra_link", extra_link
 
     extra_dir = CheckPackage.compare(ROOTS, git_entries, valid.merge("benchmarks" => tree_entry))
-    assert_equal "runtime file mismatch (extra directory): benchmarks", extra_dir.error
+    assert_refused "runtime file mismatch (extra directory): benchmarks", extra_dir
 
     other_entry = CheckPackage::Entry.new("other", "010644", nil, 0)
     special_retained = CheckPackage.compare(ROOTS, git_entries, { "src" => tree_entry, "src/app.cr" => other_entry })
-    assert_equal "runtime file mismatch (not a file): src/app.cr", special_retained.error
+    assert_refused "runtime file mismatch (not a file): src/app.cr", special_retained
 
     special_extra = CheckPackage.compare(ROOTS, git_entries, valid.merge("extra_fifo" => other_entry))
-    assert_equal "runtime file mismatch (extra file): extra_fifo", special_extra.error
+    assert_refused "runtime file mismatch (extra file): extra_fifo", special_extra
   end
 
   # --- CLI operation-breaking inputs first ---
@@ -429,7 +429,46 @@ class CheckPackageTest < Minitest::Test
     assert_equal "runtime file mismatch (extra file): extra_untracked_check.txt\n", extra_output
   end
 
+  # --- Smallest retained set and names outside ASCII ---
+
+  def test_compare_accepts_one_retained_file
+    app = blob_entry("100644", "puts 1\n")
+
+    result = CheckPackage.compare(ROOTS, { "app.cr" => app }, { "app.cr" => app })
+
+    assert result.ok?, result.error.to_s
+    assert_equal 1, result.count
+    assert_equal 7, result.bytes
+    assert_nil result.error
+  end
+
+  def test_entry_path_joins_names_read_in_another_locale
+    [Encoding::UTF_8, Encoding::US_ASCII, Encoding::BINARY].each do |encoding|
+      name = "caf\u00e9".dup.force_encoding(encoding)
+      assert_equal "caf\u00e9", CheckPackage.entry_path(nil, name)
+      assert_equal "caf\u00e9/caf\u00e9", CheckPackage.entry_path("caf\u00e9", name)
+    end
+  end
+
+  def test_cli_accepts_nested_names_outside_ascii_in_the_c_locale
+    put(@source, "caf\u00e9/caf\u00e9.cr", "puts 2\n")
+    git(@source, "add", "-A")
+    git(@source, "commit", "-q", "-m", "name outside ASCII")
+    put(@installed, "caf\u00e9/caf\u00e9.cr", "puts 2\n")
+
+    script = File.join(@source, "scripts", "check_package.rb")
+    output, status = Open3.capture2e({ "LC_ALL" => "C" }, RbConfig.ruby, script, @installed)
+
+    assert status.success?, output
+    assert_equal "7 retained files match Git (#{retained_fixture_bytes + 7} bytes)\n", output
+  end
+
   private
+
+  def assert_refused(error, result)
+    refute result.ok?
+    assert_equal error, result.error
+  end
 
   def blob_entry(mode, content)
     CheckPackage::Entry.new("blob", mode, CheckPackage.blob_sha1(content), content.bytesize)
