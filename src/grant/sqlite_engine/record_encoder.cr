@@ -73,6 +73,7 @@ module Grant::SQLiteEngine
     # NUMERIC and INTEGER affinity: text that reads as a number becomes one,
     # and a REAL that is a whole number inside the Int64 range becomes an
     # INTEGER (sqlite3VdbeIntegerAffinity).
+    # collar: none, new_parent_check_spec.cr and select_spec.cr cover it against C
     def self.numeric(value : Value) : Value
       if value.is_a?(String)
         number = number_from_text(value)
@@ -102,6 +103,7 @@ module Grant::SQLiteEngine
     # sqlite3AtoF and sqlite3Atoi64: decimal text with optional surrounding
     # whitespace, sign, fraction and exponent. An integer that does not fit
     # Int64 is read as a REAL. Returns nil for text that is not a number.
+    # collar: none, new_parent_check_spec.cr and select_spec.cr cover it against C
     def self.number_from_text(text : String) : Value
       converted = Query::ValueSemantics.numeric_affinity(text)
       converted.is_a?(String) ? nil : converted

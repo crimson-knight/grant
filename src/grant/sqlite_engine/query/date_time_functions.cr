@@ -85,6 +85,7 @@ module Grant::SQLiteEngine::Query
 
     # isDate: the time value *arguments* describe, a time value followed by
     # modifiers ('now' without any argument); nil where C gives NULL.
+    # collar: none, date_time_spec.cr covers it against C
     def self.moment(arguments : Array(Value), call : DateTime::Call, first : Int32 = 0, count : Int32 = arguments.size - first) : DateTime?
       moment = DateTime.new
       if count == 0
@@ -108,6 +109,7 @@ module Grant::SQLiteEngine::Query
       finish(moment)
     end
 
+    # collar: none, only moment calls it; date_time_spec.cr covers it against C
     private def self.finish(moment : DateTime) : DateTime?
       moment.compute_julian_day
       return if moment.has_error? || !DateTime.julian_day_in_range?(moment.julian_day_milliseconds)
@@ -245,6 +247,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # appendYear: *year* as at least 4 digits, preceded by "-" when negative.
+    # collar: none, only write_conversion calls it; date_time_spec.cr covers it against C
     private def self.append_year(io : IO, year : Int32) : Nil
       if year < 0
         io << '-'
@@ -256,6 +259,7 @@ module Grant::SQLiteEngine::Query
 
     # One % conversion of strftime; false when SQLite has no such
     # conversion.
+    # collar: none, only strftime calls it; date_time_spec.cr covers it against C
     private def self.write_conversion(io : IO, conversion : Char, moment : DateTime) : Bool
       case conversion
       when 'd' then padded(io, moment.day, 2)

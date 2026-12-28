@@ -59,6 +59,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonArrayCompute / jsonObjectCompute (3.55.0): a group that took no
       # row returns empty JSONB (0x0b / 0x0c) for jsonb_ forms, else "[]" / "{}".
+      # collar: none, json_write_functions_spec.cr covers it against C
       def finish : Value
         output = @output
         unless output

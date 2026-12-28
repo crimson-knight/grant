@@ -82,16 +82,16 @@ module Grant::SQLiteEngine::Query
       elsif text[0] == '+'.ord
         k = 1
       end
-      u = 0_u64
+      magnitude = 0_u64
       overflow = 1.0
       if k + 2 < size && text[k] == '0'.ord && (text[k + 1] == 'x'.ord || text[k + 1] == 'X'.ord)
         k += 2
         while k < size
           return {2, 0_i64, 0.0} unless hex_digit?(text[k])
-          if (u >> 60) != 0_u64
+          if (magnitude >> 60) != 0_u64
             overflow *= 16.0
           else
-            u = u &* 16_u64 &+ hex_value(text[k]).to_u64
+            magnitude = magnitude &* 16_u64 &+ hex_value(text[k]).to_u64
           end
           k += 1
         end
@@ -101,21 +101,21 @@ module Grant::SQLiteEngine::Query
         while k < size
           byte = text[k]
           return {2, 0_i64, 0.0} if byte < '0'.ord || byte > '9'.ord
-          if (u >> 60) != 0_u64
+          if (magnitude >> 60) != 0_u64
             overflow *= 10.0
           else
-            u = u &* 10_u64 &+ (byte - 0x30_u8).to_u64
+            magnitude = magnitude &* 10_u64 &+ (byte - 0x30_u8).to_u64
           end
           k += 1
         end
       end
-      if overflow > 1.0 || (u > 0x7fffffffffffffff_u64 && (!negative || u > 0x8000000000000000_u64))
-        real = overflow * u.to_f64
+      if overflow > 1.0 || (magnitude > 0x7fffffffffffffff_u64 && (!negative || magnitude > 0x8000000000000000_u64))
+        real = overflow * magnitude.to_f64
         real = -real if negative
         return {1, 0_i64, real}
       end
-      integer = u.unsafe_as(Int64)
-      integer = -integer if negative && u != 0x8000000000000000_u64
+      integer = magnitude.unsafe_as(Int64)
+      integer = -integer if negative && magnitude != 0x8000000000000000_u64
       {0, integer, 0.0}
     end
 
@@ -553,6 +553,7 @@ module Grant::SQLiteEngine::Query
       end
 
       # The JSON text of the element at *index*, raising on error.
+      # collar: none, json_spec.cr covers it against C
       def text_at(index : Int32) : String
         output = TextOutput.new
         render(index, output)
@@ -563,6 +564,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonReturnFromBlob: the SQL value of the element at *index*;
       # arrays and objects as JSON text.
+      # collar: none, json_spec.cr covers it against C
       def sql_value(index : Int32) : Value
         header, size = payload_size(index)
         raise Json.malformed if header == 0
@@ -616,6 +618,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonbValidityCheck: 0 when the element from *index* to *finish* is
       # well-formed JSONB, else the 1-based offset of the problem.
+      # collar: none, json_spec.cr covers it against C
       def validity_check(index : Int32, finish : Int32, depth : Int32) : Int32
         return index + 1 if depth > MAX_DEPTH
         header, size = payload_size(index)
@@ -824,6 +827,7 @@ module Grant::SQLiteEngine::Query
       # it when the function returns, unless another error replaces it.
       property? holds_blob_error = false
 
+      # collar: none, json_spec.cr covers it against C
       def error? : Bool
         @malformed || @too_deep
       end
@@ -1034,6 +1038,7 @@ module Grant::SQLiteEngine::Query
     ] of UInt8
 
     # The text of a TEXTJ / TEXT5 payload with its escapes decoded.
+    # collar: none, json_spec.cr covers it against C
     def self.unescape(z : Bytes) : String
       output = IO::Memory.new(z.size)
       index = 0
@@ -1207,6 +1212,7 @@ module Grant::SQLiteEngine::Query
       # One element at *i*: the index after it, or 0 at end of input, -1 on
       # a syntax error, -2 '}', -3 ']', -4 ',', -5 ':' (error_at holds the
       # position of the character seen).
+      # collar: none, json_spec.cr covers it against C
       def translate(i : Int32) : Int32
         z = @z
         loop do
@@ -1233,8 +1239,8 @@ module Grant::SQLiteEngine::Query
                 end
                 parse_label_identifier = true
               else
-                t = @blob[blob_at] & 0x0f
-                if t < TEXT || t > TEXTRAW
+                tag = @blob[blob_at] & 0x0f
+                if tag < TEXT || tag > TEXTRAW
                   ws = Json.json5_whitespace(z, j)
                   if Json.id_start?(z[j + ws])
                     # JSON5 unquoted label spelling a keyword (true, false, null, NaN, Infinity).

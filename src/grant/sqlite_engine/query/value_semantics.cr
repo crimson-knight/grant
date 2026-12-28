@@ -68,6 +68,7 @@ module Grant::SQLiteEngine::Query
 
     # applyNumericAffinity(pRec, 0): text that is entirely a number becomes
     # that number; anything else (including Inf) is left alone.
+    # collar: none, select_spec.cr covers it against C
     def self.comparison_numeric(text : String) : Value
       parse = NumericText.ato_f(text)
       return text if parse.kind <= 0 || (parse.kind & 0x10) != 0
@@ -89,6 +90,7 @@ module Grant::SQLiteEngine::Query
 
     # applyNumericAffinity(pRec, 1), used when a value is stored in or cast
     # through a NUMERIC/INTEGER/REAL column or applyAffinity.
+    # collar: none, select_spec.cr covers it against C
     def self.numeric_affinity(text : String) : Value
       parse = NumericText.ato_f(text)
       return text if parse.kind <= 0 || (parse.kind & 0x10) != 0
@@ -116,6 +118,7 @@ module Grant::SQLiteEngine::Query
     # applyAffinity(pRec, affinity): the conversion a value undergoes when
     # an affinity is applied to it outside a comparison (column storage, the
     # affinity of `IN` set entries, CAST-free type coercion).
+    # collar: none, select_spec.cr and new_parent_check_spec.cr cover it against C
     def self.apply_affinity(value : Value, affinity : ExpressionAffinity) : Value
       if affinity.numeric?
         case value
@@ -224,6 +227,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only numeric_value calls it; select_spec.cr covers it against C
     private def self.numeric_of_bytes(bytes : Bytes) : Int64 | Float64
       parse = NumericText.ato_f(bytes)
       if parse.kind <= 0
@@ -427,6 +431,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only numerify calls it; select_spec.cr covers it against C
     private def self.numerify_bytes(bytes : Bytes) : Value
       parse = NumericText.ato_f(bytes)
       if (parse.kind & 2) == 0

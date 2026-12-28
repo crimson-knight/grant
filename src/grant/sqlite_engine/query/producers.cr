@@ -193,6 +193,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # The result row, or nil when DISTINCT has seen it.
+    # collar: none, only next_row calls it; exists_result_differential_spec.cr covers it against C
     private def project(frame : Frame) : Array(Value)?
       column_count = @list_of_columns.size
       width = column_count + @list_of_extras.size
@@ -836,6 +837,7 @@ module Grant::SQLiteEngine::Query
       kept.values
     end
 
+    # collar: none, select_spec.cr and folded_aggregate_differential_spec.cr cover it against C
     def next_row(frame : Frame) : Array(Value)?
       if @streaming
         while @stream_index < @list_of_inputs.size

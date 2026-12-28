@@ -310,6 +310,7 @@ module Grant::SQLiteEngine::Query
 
     # computeJD: the julian day number from the calendar fields (Meeus,
     # page 61), always Gregorian.
+    # collar: none, date_time_spec.cr covers it against C
     def compute_julian_day : Nil
       return if @has_valid_julian_day
       if @has_valid_date
@@ -367,6 +368,7 @@ module Grant::SQLiteEngine::Query
 
     # computeFloor: how many days the day of the month runs past the end
     # of its month.
+    # collar: none, date_time_spec.cr covers it against C
     def compute_floor : Nil
       max_day = DateTime.days_of_month(@year, @month)
       @floor_days = @day > max_day ? @day - max_day : 0
@@ -374,6 +376,7 @@ module Grant::SQLiteEngine::Query
 
     # parseYyyyMmDd: YYYY-MM-DD with an optional time. True on a parse
     # error.
+    # collar: none, date_time_spec.cr covers it against C
     def parse_date(text : Text) : Bool
       negative = text[0] == '-'.ord
       position = negative ? 1 : 0
@@ -504,6 +507,7 @@ module Grant::SQLiteEngine::Query
     # toLocaltime: the value, taken as UTC, moved to the process's local
     # time with localtime_r, as C does. Years outside 1970 to 2037 map to
     # an equivalent year inside that range and back.
+    # collar: none, date_time_spec.cr covers it against C
     def move_to_local_time : Nil
       compute_julian_day
       unless DateTime.julian_day_in_range?(@julian_day_milliseconds)
@@ -570,6 +574,7 @@ module Grant::SQLiteEngine::Query
     # parseModifier: applies modifier *text*, argument number *index* of
     # the call (the first modifier is 1). True when the modifier is not
     # one SQLite knows or does not apply.
+    # collar: none, date_time_spec.cr covers it against C
     def apply_modifier(text : Text, index : Int32, call : Call) : Bool
       case DateTime.lower(text[0])
       when 'a'.ord
@@ -618,6 +623,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only apply_modifier calls it; date_time_spec.cr covers it against C
     private def apply_unixepoch_or_utc(text : Text, index : Int32, call : Call) : Bool
       if text.same_word?("unixepoch") && @holds_raw_number
         return true if index > 1
@@ -667,6 +673,7 @@ module Grant::SQLiteEngine::Query
 
     # `end of day`, `end of month` and `end of year`: forward to the last
     # millisecond (23:59:59.999) of the current day, month or year.
+    # collar: none, only apply_modifier calls it; date_time_spec.cr covers it against C
     private def apply_end_of(text : Text) : Bool
       return true unless text.starts_with_word?("end of ")
       return true if !@has_valid_julian_day && !@has_valid_date && !@has_valid_time
@@ -695,6 +702,7 @@ module Grant::SQLiteEngine::Query
 
     # `weekday N` / `weekday -N`: forward (for N >= 0) or backward (for
     # N <= -0) to the next/previous day that is weekday abs(N) (0 Sunday).
+    # collar: none, only apply_modifier calls it; date_time_spec.cr covers it against C
     private def apply_weekday(text : Text) : Bool
       return true unless text.starts_with_word?("weekday ")
       argument = text + 8
@@ -722,6 +730,7 @@ module Grant::SQLiteEngine::Query
 
     # `start of month`, `start of year`, `start of day`, `subsec` and
     # `subsecond`.
+    # collar: none, only apply_modifier calls it; date_time_spec.cr covers it against C
     private def apply_start_of_or_subsecond(text : Text) : Bool
       unless text.starts_with_word?("start of ")
         return true unless text.same_word?("subsec") || text.same_word?("subsecond")
@@ -760,6 +769,7 @@ module Grant::SQLiteEngine::Query
 
     # The modifiers that start with a sign or a digit: `NNN unit`,
     # `±YYYY-MM-DD` with an optional time, and `±HH:MM[:SS[.FFF]]`.
+    # collar: none, only apply_modifier calls it; date_time_spec.cr covers it against C
     private def apply_shift(text : Text) : Bool
       first = text[0]
       number_size = 1

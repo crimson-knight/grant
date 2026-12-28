@@ -99,6 +99,7 @@ module Grant::SQLiteEngine::Query
       index
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.substr(arguments : Array(Value)) : Value
       subject = arguments[0]
       start_value = arguments[1]
@@ -166,6 +167,7 @@ module Grant::SQLiteEngine::Query
       String.new(bytes[position, finish - position])
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.round(arguments : Array(Value)) : Value
       digits = 0_i64
       if arguments.size == 2
@@ -183,6 +185,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.abs(argument : Value) : Value
       case argument
       when Int64
@@ -336,6 +339,7 @@ module Grant::SQLiteEngine::Query
       Bytes.new(list_of_bytes.size) { |index| list_of_bytes[index] }
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.quote(argument : Value) : Value
       case argument
       when Float64
@@ -396,6 +400,7 @@ module Grant::SQLiteEngine::Query
       context.result_value(arguments, best)
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.concat(arguments : Array(Value), separator : String?) : Value
       separator_size = separator ? separator.bytesize.to_i64 : 0_i64
       total = 0_i64

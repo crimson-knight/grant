@@ -72,45 +72,47 @@ module Grant::SQLiteEngine::Query
     end
 
     @[AlwaysInline]
+    # collar: none, only ato_f calls it; select_spec.cr and printf_spec.cr cover it against C
     private def self.byte_at(bytes : Bytes, position : Int32) : UInt8
       position < bytes.size ? bytes.unsafe_fetch(position) : 0_u8
     end
 
     @[AlwaysInline]
-    private def self.multiply_128(a : UInt64, b : UInt64) : {UInt64, UInt64}
-      product = a.to_u128 * b.to_u128
+    private def self.multiply_128(left : UInt64, right : UInt64) : {UInt64, UInt64}
+      product = left.to_u128 * right.to_u128
       {(product >> 64).to_u64, product.to_u64!}
     end
 
     @[AlwaysInline]
-    private def self.multiply_160(a : UInt64, a_lo : UInt32, b : UInt64) : {UInt64, UInt32}
-      product = a.to_u128 * b.to_u128 + ((a_lo.to_u128 * b.to_u128) >> 32)
+    private def self.multiply_160(left_hi : UInt64, left_lo : UInt32, right : UInt64) : {UInt64, UInt32}
+      product = left_hi.to_u128 * right.to_u128 + ((left_lo.to_u128 * right.to_u128) >> 32)
       {(product >> 64).to_u64, ((product >> 32) & 0xffffffff_u128).to_u32}
     end
 
     @[AlwaysInline]
-    private def self.pwr10_to_2(p : Int32) : Int32
-      (p * 108853) >> 15
+    private def self.pwr10_to_2(power : Int32) : Int32
+      (power * 108853) >> 15
     end
 
     @[AlwaysInline]
-    private def self.pwr2_to_10(p : Int32) : Int32
-      (p * 78913) >> 18
+    private def self.pwr2_to_10(power : Int32) : Int32
+      (power * 78913) >> 18
     end
 
-    # powerOfTen from util.c: top 64 bits and next 32 bits of 10^p.
-    private def self.power_of_ten(p : Int32) : {UInt64, UInt32}
-      if p < 0
-        if p == -1
+    # powerOfTen from util.c: top 64 bits and next 32 bits of 10^power.
+    # collar: none, only fp2_convert10 and fp10_convert2 call it; printf_spec.cr and select_spec.cr cover it against C
+    private def self.power_of_ten(power : Int32) : {UInt64, UInt32}
+      if power < 0
+        if power == -1
           return {POWER_OF_TEN_SCALE[13], POWER_OF_TEN_SCALE_LO[13]}
         end
-        group = p // 27
-        index = p % 27
-      elsif p < 27
-        return {POWER_OF_TEN_BASE[p], 0_u32}
+        group = power // 27
+        index = power % 27
+      elsif power < 27
+        return {POWER_OF_TEN_BASE[power], 0_u32}
       else
-        group = p // 27
-        index = p % 27
+        group = power // 27
+        index = power % 27
       end
       scale = POWER_OF_TEN_SCALE[group + 13]
       scale_lo = POWER_OF_TEN_SCALE_LO[group + 13]
@@ -124,65 +126,69 @@ module Grant::SQLiteEngine::Query
     end
 
     # sqlite3Fp2Convert10 from util.c.
+    # collar: none, only fp_decode calls it; printf_spec.cr and select_spec.cr cover it against C
     private def self.fp2_convert10(mantissa : UInt64, exponent : Int32, digits : Int32) : {UInt64, Int32}
-      p = digits - 1 - pwr2_to_10(exponent + 63)
-      power_hi, _ = power_of_ten(p)
+      power = digits - 1 - pwr2_to_10(exponent + 63)
+      power_hi, _ = power_of_ten(power)
       high, _ = multiply_128(mantissa, power_hi)
       decimal = if digits == 18
-                  shifted = high >> -(exponent + pwr10_to_2(p) + 2)
+                  shifted = high >> -(exponent + pwr10_to_2(power) + 2)
                   (shifted + ((shifted << 1) & 2_u64)) >> 1
                 else
-                  high >> -(exponent + pwr10_to_2(p) + 1)
+                  high >> -(exponent + pwr10_to_2(power) + 1)
                 end
-      {decimal, -p}
+      {decimal, -power}
     end
 
     # sqlite3Fp10Convert2 from util.c (Ross Cox's fpfmt algorithm).
+    # collar: none, only ato_f and fp_decode call it; printf_spec.cr and select_spec.cr cover it against C
     private def self.fp10_convert2(decimal : UInt64, exponent : Int64) : Float64
       return 0.0 if exponent < POWERSOF10_FIRST
       return Float64::INFINITY if exponent > POWERSOF10_LAST
-      p = exponent.to_i32
+      power = exponent.to_i32
       bits = 64 - decimal.leading_zeros_count.to_i32
-      lp = pwr10_to_2(p)
-      e = 53 - bits - lp
-      if e > 1074
-        return 0.0 if e >= 1130
-        e = 1074
+      log2_power = pwr10_to_2(power)
+      binary_exponent = 53 - bits - log2_power
+      if binary_exponent > 1074
+        return 0.0 if binary_exponent >= 1130
+        binary_exponent = 1074
       end
-      shift = -(e - (64 - bits) + lp + 3)
-      pwr10h, pwr10l = power_of_ten(p)
+      shift = -(binary_exponent - (64 - bits) + log2_power + 3)
+      pwr10h, pwr10l = power_of_ten(power)
       if pwr10l != 0_u32
         pwr10h &+= 1_u64
         pwr10l = ~pwr10l
       end
-      x = decimal << (64 - bits)
-      hi, lo = multiply_128(x, pwr10h)
+      shifted_decimal = decimal << (64 - bits)
+      hi, lo = multiply_128(shifted_decimal, pwr10h)
       mid1 = (lo >> 32).to_u32
       sticky = 1_u64
       if (hi & ((1_u64 << shift) - 1_u64)) == 0
-        mid2_hi, _ = multiply_128(x, pwr10l.to_u64 << 32)
+        mid2_hi, _ = multiply_128(shifted_decimal, pwr10l.to_u64 << 32)
         mid2 = (mid2_hi >> 32).to_u32
         sticky = (mid1 &- mid2) > 1_u32 ? 1_u64 : 0_u64
         hi &-= 1_u64 if mid1 < mid2
       end
-      u = (hi >> shift) | sticky
-      if u >= (1_u64 << 55) - 2_u64
-        u = (u >> 1) | (u & 1_u64)
-        e -= 1
+      rounded = (hi >> shift) | sticky
+      if rounded >= (1_u64 << 55) - 2_u64
+        rounded = (rounded >> 1) | (rounded & 1_u64)
+        binary_exponent -= 1
       end
-      m = (u + 1_u64 + ((u >> 2) & 1_u64)) >> 2
-      return Float64::INFINITY if e <= -972
-      if (m & (1_u64 << 52)) != 0
-        m = (m & ~(1_u64 << 52)) | ((1075 - e).to_u64 << 52)
+      mantissa = (rounded + 1_u64 + ((rounded >> 2) & 1_u64)) >> 2
+      return Float64::INFINITY if binary_exponent <= -972
+      if (mantissa & (1_u64 << 52)) != 0
+        mantissa = (mantissa & ~(1_u64 << 52)) | ((1075 - binary_exponent).to_u64 << 52)
       end
-      m.unsafe_as(Float64)
+      mantissa.unsafe_as(Float64)
     end
 
+    # collar: none, select_spec.cr and printf_spec.cr cover it against C
     def self.ato_f(text : String) : RealParse
       ato_f(text.to_slice)
     end
 
     # sqlite3AtoF for UTF-8 bytes (stops at NUL, as C strings do).
+    # collar: none, select_spec.cr and printf_spec.cr cover it against C
     def self.ato_f(bytes : Bytes) : RealParse
       position = 0
       while space?(byte_at(bytes, position))
@@ -404,15 +410,18 @@ module Grant::SQLiteEngine::Query
     end
 
     # sqlite3FpDecode(r, iRound, mxRound) from SQLite 3.55.0 util.c.
+    # collar: none, printf_spec.cr and select_spec.cr cover it against C
     def self.fp_decode(real : Float64, round : Int32, max_round : Int32) : Decoded
-      sign = '+'
-      if real < 0.0
-        sign = '-'
-        real = -real
-      elsif real == 0.0
-        return Decoded.new('+', "0", 1, 0)
-      end
       bits = real.unsafe_as(UInt64)
+      if (bits >> 63) != 0_u64
+        sign = '-'
+        bits &= 0x7fffffffffffffff_u64
+      else
+        sign = '+'
+      end
+      if bits == 0_u64
+        return Decoded.new(sign, "0", 1, 0)
+      end
       exp2 = ((bits >> 52) & 0x7ff_u64).to_i32
       if exp2 == 0x7ff
         return Decoded.new(sign, "", 0, bits != 0x7ff0000000000000_u64 ? 2 : 1)

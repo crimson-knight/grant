@@ -78,6 +78,7 @@ module Grant::SQLiteEngine::Query
     # jsonReturnParse: the edited JSONB itself for a jsonb_ function, else
     # its JSON text, which enters the cache with the edited JSONB when it
     # outgrew the static space (jsonReturnString).
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.return_edited(editor : Editor, binary : Bool, session : Session) : Value
       return editor.to_bytes if binary
       blob = editor.to_bytes
@@ -122,6 +123,7 @@ module Grant::SQLiteEngine::Query
 
     # The error a built text ends in: malformed JSONB / too deep first, then
     # a BLOB that was not JSONB.
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.raise_error_of(output : TextOutput) : Nil
       raise nested_too_deep if output.too_deep?
       raise malformed if output.malformed?

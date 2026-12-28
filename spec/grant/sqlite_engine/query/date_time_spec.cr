@@ -101,7 +101,7 @@ describe "Grant::SQLiteEngine::Query date and time functions" do
       rows.map { |row| DateTimeSpecFixture.bits(row[0].as(Float64)) }.should eq([
         4702540160864370177_u64, 4702519063073521639_u64, 4702538014616715264_u64,
       ])
-      rows.map(&.[1]).should eq(["2461368.92444587", "2451544.49999999", "2460369.5"])
+      rows.map(&.[1]).should eq(["2461368.924445868", "2451544.4999999884", "2460369.5"])
     end
 
     it "cuts fractional seconds to milliseconds" do
@@ -138,7 +138,7 @@ describe "Grant::SQLiteEngine::Query date and time functions" do
     it "normalizes a day past the end of its month as C does" do
       both.call("SELECT date('2026-02-30'), date('2026-02-30', '+0 days'), date('2026-01-31', '+1 month'), date('2026-01-31', '+1 month', 'floor'), " \
                 "date('2024-02-29', '+1 year'), date('2024-02-29', '+1 year', 'floor'), date('2026-04-31'), datetime('2026-11-24 24:00:00')")
-        .should eq([["2026-03-02", "2026-03-02", "2026-03-03", "2026-02-28", "2025-03-01", "2025-02-28", "2026-05-01", "2026-11-24 24:00:00"]])
+        .should eq([["2026-03-02", "2026-03-02", "2026-03-03", "2026-02-28", "2025-03-01", "2025-02-28", "2026-05-01", "2026-11-25 00:00:00"]])
     end
 
     it "reads every time value format" do
@@ -172,8 +172,16 @@ describe "Grant::SQLiteEngine::Query date and time functions" do
         "datetime('2026-01-31 24:00:00'), datetime('2026-12-31 24:00:00'), datetime('2026-01-31 24:00:00.1'), " \
         "time('24:00:00'), datetime('2026-01-01 00:00:00', '+24:00:00'), datetime('2026-01-01 00:00:00', '-18:27+00:30'), " \
         "date('2023-02-31', 'subsec'), date('2026-01-31', '+1 month', 'floor', 'floor'), " \
-        "strftime('%Y|%F|%G|%g', '-0178-05-06'), strftime('%Y|%F|%G|%g', '-0001-01-01')"
-      )
+        "strftime('%Y|%F|%G|%g', '-0178-05-06'), strftime('%Y|%F|%G|%g', '-0001-05-06')"
+      ).should eq([[
+        "2026-06-07", "2026-06-10", "2026-06-06", nil, "2026-02-10 23:59:59",
+        "2026-02-28 23:59:59.999", "2024-02-29 23:59:59.999",
+        "9999-12-31 23:59:59.999", "2026-12-31 23:59:59.999",
+        "2026-02-01 00:00:00", "2027-01-01 00:00:00", nil,
+        "00:00:00", "2026-01-02 00:00:00", nil,
+        "2023-03-03", "2026-02-28",
+        "-0178|-0178-05-06|-0178|78", "-0001|-0001-05-06|-0001|01",
+      ]])
     end
   end
 

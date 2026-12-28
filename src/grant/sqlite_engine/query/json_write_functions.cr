@@ -92,6 +92,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonSetFunc and jsonReplaceFunc over jsonInsertIntoBlob: each PATH,
     # VALUE pair edits the JSON in turn.
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.insert_into(arguments : Array(Value), context : CallContext, edit : Edit, name : String, binary : Bool) : Value
       return if arguments.empty?
       raise SQLError.new("json_#{name}() needs an odd number of arguments") if arguments.size.even?
@@ -121,6 +122,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonRemoveFunc: json(X) and jsonb(X) with no path; with paths, the
     # JSON without the elements they name.
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.remove(arguments : Array(Value), binary : Bool, session : Session) : Value
       return if arguments.empty?
       if arguments.size == 1
@@ -153,6 +155,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonPrettyFunc: the JSON on indented lines; the indent is four spaces
     # unless the second argument gives another.
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.pretty(arguments : Array(Value), session : Session) : Value
       document = Json.parse_argument(arguments[0], session.json_cache) || return
       indent = (arguments.size == 2 ? Json.path_text(arguments[1]) : nil) || "    "
@@ -164,6 +167,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # jsonTranslateBlobToPrettyText; returns the index after the element.
+    # collar: none, only pretty calls it; json_write_functions_spec.cr covers it against C
     private def self.pretty_text(document : Json::Document, index : Int32, output : Json::TextOutput, indent : String, depth : Int32) : Int32
       header, size = document.payload_size(index)
       if header == 0

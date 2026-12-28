@@ -45,6 +45,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonExtractFunc: JSON text results (every -> result, a json_extract
     # container, a json_extract of several paths) carry JSON_SUBTYPE.
+    # collar: none, json_spec.cr covers it against C
     def self.extract(arguments : Array(Value), mode : ExtractMode, session : Session, binary : Bool = false) : Value
       return if arguments.size < 2
       document = Json.parse_argument(arguments[0], session.json_cache) || return
@@ -119,6 +120,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # jsonTypeFunc.
+    # collar: none, json_spec.cr covers it against C
     def self.type(arguments : Array(Value), session : Session) : Value
       document = Json.parse_argument(arguments[0], session.json_cache) || return
       index = 0
@@ -137,6 +139,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # jsonArrayLengthFunc.
+    # collar: none, json_spec.cr covers it against C
     def self.array_length(arguments : Array(Value), session : Session) : Value
       document = Json.parse_argument(arguments[0], session.json_cache) || return
       index = 0
@@ -155,6 +158,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # jsonValidFunc.
+    # collar: none, json_spec.cr covers it against C
     def self.valid(arguments : Array(Value), session : Session) : Value
       flags = 1_i64
       if arguments.size == 2
@@ -285,6 +289,7 @@ module Grant::SQLiteEngine::Query
       row
     end
 
+    # collar: none, only JsonEachProducer calls it; json_spec.cr covers it against C
     private def skip_label(document : Json::Document) : Int32
       return @index unless @container_type == Json::OBJECT
       header, size = document.payload_size(@index)
@@ -292,6 +297,7 @@ module Grant::SQLiteEngine::Query
       after >= document.size ? @index : after
     end
 
+    # collar: none, only JsonEachProducer calls it; json_spec.cr covers it against C
     private def key(document : Json::Document) : Value
       if @list_of_parents.empty?
         return if @root_size == 1 || !@recursive
@@ -336,6 +342,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonAppendPathName: "[k]" in an array, ".name" or ."name" in an
     # object.
+    # collar: none, only JsonEachProducer calls it; json_spec.cr covers it against C
     private def append_path_name(document : Json::Document) : Nil
       if @container_type == Json::ARRAY
         @path << '[' << @list_of_parents.last.key << ']'
@@ -369,6 +376,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonEachPathLength: for json_tree's first row, the path of the root's
     # parent.
+    # collar: none, only JsonEachProducer calls it; json_spec.cr covers it against C
     private def path_length(document : Json::Document) : Int32
       n = @path.pos.to_i32
       path = @path.to_slice

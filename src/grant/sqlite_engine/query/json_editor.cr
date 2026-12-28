@@ -188,6 +188,7 @@ module Grant::SQLiteEngine::Query
       # jsonCreateEditSubstructure: what to insert for a path that goes on
       # past a missing element: the value itself at the path's end, else
       # new containers down to it. The lookup code and the bytes.
+      # collar: none, only lookup calls it; json_write_functions_spec.cr covers it against C
       private def create_edit_substructure(path : Bytes0, at : Int32, depth : Int32) : {Int32, Bytes}
         return {0, @insertion} if path[at] == 0
         return {LOOKUP_TOODEEP, Bytes.empty} if depth + 1 >= MAX_DEPTH
@@ -203,6 +204,7 @@ module Grant::SQLiteEngine::Query
       end
 
       # jsonLookupStep with eEdit set.
+      # collar: none, only apply calls it; json_write_functions_spec.cr covers it against C
       private def lookup(root : Int32, path : Bytes0, at : Int32, label : Int32, depth : Int32 = 0) : Int32
         if path[at] == 0
           header, size = payload_size(root)

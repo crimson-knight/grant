@@ -47,6 +47,7 @@ module Grant::SQLiteEngine
       Query::NumericText.real_text(value)
     end
 
+    # collar: none, only Affinity.apply calls it; new_parent_check_spec.cr covers it against C
     protected def self.numeric_from(value : Value) : Value
       return StoredValue.whole_number(value, from_text: false) if value.is_a?(Float64)
       return value unless value.is_a?(String)
