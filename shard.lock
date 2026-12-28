@@ -2,8 +2,8 @@ version: 2.0
 shards:
   beryl:
     git: https://github.com/amberframework/beryl.git
-    version: 0.2.10
-    checksum: sha256-v2:f7edf663b1b7dc537e60662ff7aa039b1186d636ae974696dd90523a435b11ad
+    version: 0.2.14
+    checksum: sha256-v2:3a8f5e5f371e3b407eb89e41dea8ebdc6aeeae0c48af4a550aa4fcc85e2492e2
 
   db:
     git: https://github.com/crystal-lang/crystal-db.git
@@ -17,6 +17,6 @@ shards:
 
   mysql:
     git: https://github.com/crimson-knight/crystal-mysql.git
-    version: 0.22.1+git.commit.af23fd727a01de4ce0c920c03fbe556d23b7f620
-    checksum: sha256-v2:d30758add2c2a626746c7e3f2a20c54f058520faaa5cf07afdf2a0d033706f8a
+    version: 0.22.2+git.commit.afe68eb535ab65347aaf4ad1b46409a05f6214d5
+    checksum: sha256-v2:0e45be4225673089b5674125d4025aed59c69c8394aebcf411ca8b50dca74ab0
 

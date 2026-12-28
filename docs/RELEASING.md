@@ -57,8 +57,9 @@ fails if any of these fails:
 - the tag is `v` + the `shard.yml` version;
 - `CHANGELOG.md` has a section for that version with a
   `Minimum Crystal:` line equal to the `shard.yml` floor;
-- Grant type-checks and passes the SQLite suite on exactly the floor version
-  (`.github/workflows/minimum-crystal.yml`).
+- the tag's exact commit passes the full `spec.yml` matrix, including both
+  MySQL and PostgreSQL versions, both SQLite implementations, the four link
+  checks, Windows, the floor version and the coverage check.
 
 Run the first two checks locally before tagging:
 
@@ -78,12 +79,46 @@ CI, so workflows never repeat the number.
 Every pull request runs:
 
 - **minimum-crystal** (required): installs exactly the floor version, then
-  type-checks `src/grant.cr` and runs `scripts/spec-groups.sh sqlite`.
+  type-checks `src/grant.cr` and every spec group for SQLite, MySQL and
+  PostgreSQL. A change to the floor also runs the six SQLite shares.
 - **below-minimum** (informational): installs the latest patch of the minor
   version below the floor and expects Grant not to compile. If Grant does
   compile, the job warns that the floor may be higher than necessary.
 - **formatting** also runs `scripts/crystal-floor.sh check-deps`, which fails
   if a runtime dependency declares a higher Crystal floor than Grant.
+
+Every pull request runs Grant's own SQLite engine, the latest pinned MySQL
+and PostgreSQL versions, all four link checks, Windows and lint. A change adds
+the C SQLite or older server run of each database it reaches:
+
+- a file under `src/` or `spec/` whose path or code names the database, before
+  or after the change (comments do not count, deleted files do);
+- all three for a file every database shares, or one that asks its adapter what
+  the database can do;
+- the `mysql` entry of `shard.yml` or `shard.lock` for MySQL, and the `db`,
+  `beryl` or `mica` entry for all three.
+
+`scripts/ci_matrix.rb` holds the rule and its words. A change to
+`src/grant/sqlite_engine/` runs the whole suite on Grant's own engine, as every
+pull request does. The second server version runs the same verified spec
+programs in the same job. The six shares contain different groups and stay
+separate.
+
+Main, release branches, tags and workflow changes run the full matrix,
+including coverage. A coverage regression on an ordinary PR can first appear
+on main. A failed push or scheduled full run opens or updates one `main-red`
+issue with the failed jobs and run link, even if main has moved on, unless
+a newer main commit already passed the full matrix. Only a passing full
+run on the current main commit closes the issue.
+
+Which pull requests may merge while that issue is open is decided in
+[#655](https://github.com/crimson-knight/grant/issues/655), not by this
+workflow.
+
+A newer push can replace a waiting main run. Check the release commit itself:
+`Required test matrix` verifies every selected job and the individual link
+checks and server runs. The release workflow requires its proof output as
+well as a successful full run on the tagged commit.
 
 When code starts using a newer Crystal API, minimum-crystal fails. Then:
 
