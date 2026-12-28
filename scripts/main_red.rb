@@ -85,9 +85,9 @@ end
 if $PROGRAM_NAME == __FILE__
   repo = ENV.fetch("GITHUB_REPOSITORY")
   sha = ENV.fetch("SOURCE_SHA")
+  exit unless MainRed.eligible?(ENV["SOURCE_EVENT"], ENV["SOURCE_BRANCH"], repo, ENV["SOURCE_REPO"], sha)
   current, status = Open3.capture2("gh", "api", "repos/#{repo}/commits/main", "--jq", ".sha")
   abort "cannot confirm the main head" unless status.success? && !current.strip.empty?
-  exit unless MainRed.eligible?(ENV["SOURCE_EVENT"], ENV["SOURCE_BRANCH"], repo, ENV["SOURCE_REPO"], sha)
   MainRed.report(MainRed::GitHub.new, repo, sha, ENV.fetch("SOURCE_ID"), ENV.fetch("FULL_RESULT"),
                  current: current.strip, attempt: ENV.fetch("SOURCE_ATTEMPT"))
 end

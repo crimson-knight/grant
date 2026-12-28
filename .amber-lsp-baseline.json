@@ -6,7 +6,7 @@
       "library/spec-without-assertion": 1
     },
     "spec/adapter/test_helpers_spec.cr": {
-      "library/collared-spec": 6
+      "library/collared-spec": 4
     },
     "spec/grant/associations/collection_build_create_spec.cr": {
       "library/collared-spec": 6
@@ -311,7 +311,7 @@
     "src/adapter/base.cr": {
       "library/public-method-has-spec": 29,
       "library/public-return-type": 11,
-      "library/swallowed-rescue": 8,
+      "library/swallowed-rescue": 7,
       "library/typed-raise": 1
     },
     "src/adapter/error_translator.cr": {

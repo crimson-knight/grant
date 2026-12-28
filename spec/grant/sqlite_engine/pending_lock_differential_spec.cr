@@ -142,6 +142,7 @@ private module PendingLock
 
     private def hold_pending_byte : String
       holder = @holder = Process.new(PendingLock.lock_bytes_helper, [@main_path, "hold"], input: :pipe, output: :pipe, error: :inherit)
+      holder.output.read_timeout = Programs::ANSWER_TIMEOUT
       holder.output.gets || "the program ended"
     end
 
@@ -169,20 +170,38 @@ private module PendingLock
     @waiting_answers = {} of Char => String
 
     def initialize(engine_name : String, path : String, list_of_groups : Array(String))
-      list_of_groups.each do |names|
-        program = Process.new(PendingLock.programs_helper, [engine_name, path, names], input: :pipe, output: :pipe, error: :inherit)
-        program.output.read_timeout = ANSWER_TIMEOUT
-        @list_of_processes << program
-        names.each_char { |name| @process_of[name] = program }
+      begin
+        list_of_groups.each do |names|
+          program = Process.new(PendingLock.programs_helper, [engine_name, path, names], input: :pipe, output: :pipe, error: :inherit)
+          program.output.read_timeout = ANSWER_TIMEOUT
+          @list_of_processes << program
+          names.each_char { |name| @process_of[name] = program }
+        end
+        wait_until_open
+      rescue error : Exception
+        terminate_all
+        raise error
       end
-      wait_until_every_connection_is_open
     end
 
-    # An answer means that its connection has opened the file, so the first
-    # step finds only the locks of the steps before it.
-    private def wait_until_every_connection_is_open : Nil
-      @process_of.each_key { |name| start(name, "SELECT 1") }
-      @process_of.each_key { |name| finish(name).should eq("1") }
+    # Opening a file takes a SHARED lock for a moment, which a "bytes" step
+    # must not meet, so the steps begin once every connection is open.
+    private def wait_until_open : Nil
+      @process_of.each_key { |name| start(name, "opened") }
+      @process_of.each_key do |name|
+        answer = finish(name)
+        next if answer == "opened"
+        raise "the connection #{name} did not open: #{answer}"
+      end
+    end
+
+    private def terminate_all : Nil
+      @list_of_processes.each do |program|
+        program.input.close unless program.input.closed?
+        program.terminate(graceful: false) unless program.terminated?
+      end
+      @list_of_processes.each(&.wait)
+      @list_of_processes.clear
     end
 
     # Sends *sql* to the connection *name* and does not wait.
@@ -220,8 +239,10 @@ private module PendingLock
     end
 
     def close : Nil
-      @list_of_processes.each(&.input.close)
-      @list_of_processes.each(&.wait.success?.should(be_true))
+      @list_of_processes.each { |program| program.input.close unless program.input.closed? }
+      statuses = @list_of_processes.map(&.wait)
+      @list_of_processes.clear
+      statuses.each(&.success?.should(be_true))
     end
   end
 
@@ -838,6 +859,25 @@ describe "A COMMIT on Grant's SQLite engine that readers hold up" do
 
   {% unless flag?(:win32) %}
     context "with readers in other programs" do
+      it "begins the steps once every connection is open, and refuses a file that does not open" do
+        PendingLock.with_folder do |folder|
+          path = File.join(folder, "main.db")
+          PendingLock.make_file(path, "DELETE")
+          PendingLock.each_engine do |engine_name, _|
+            programs = PendingLock::Programs.new(engine_name, path, ["WD", "B"])
+            PendingLock.bytes_locked(path).should eq("none")
+            programs.close
+            expect_raises(Exception, "the connection A did not open: 14 open: ") do
+              PendingLock::Programs.new(engine_name, File.join(folder, "missing", "main.db"), ["A"])
+            end
+            expect_raises(Exception, "the connection W did not open: 14 open: ") do
+              PendingLock::Programs.new(engine_name, File.join(folder, "missing", "main.db"), ["WD", "B"])
+            end
+            PendingLock.bytes_locked(path).should eq("none")
+          end
+        end
+      end
+
       it "refuses new readers of its own and of a third program while another program reads, whose own new readers start" do
         PendingLock.expect_between_programs(["WD", "BE", "F"], [
           {"bytes", "none"},

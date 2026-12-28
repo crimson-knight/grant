@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- #595: **Foreign key checks could stay off.** After `return` or `break` out of a
+  `disable_referential_integrity` block, the checks were not switched on again: on SQLite and PostgreSQL
+  until the open transaction ended, on MySQL for that connection, which went back to the pool. They are now
+  switched on again, once, on every way out of the block.
+  - One case remains, a fault in Crystal 1.22.3: inside another `disable_referential_integrity` block, leave
+    the inner one with `next`. After `break` or `return` it can skip its switch, which the block around it,
+    on the same connection, then makes at its own end.
+  - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
+    raised there, as after a block that reaches its end.
+- #583: **Grant's SQLite engine no longer removes the log of a database that took the place of its own**, on macOS and
+  Linux. When another file stood at the database's path, `close` deleted the `-wal` and `-shm` files by that path, and
+  rows another program had saved to the new file were lost. It now asks first, as C SQLite does, and leaves both files.
+  - **What can change for your app:** a moved connection refuses to leave WAL mode or start a rollback journal,
+    including for a backup or restore. It reports "attempt to write a readonly database" (extended code 1032,
+    `SQLiteEngine::DatabaseMoved` in the engine). An empty database can still write its first table if a file
+    stands at the original path, even a zero-byte file. Reads, WAL writes and checkpoints continue as before.
+    Close the connection and reopen the path to use the replacement.
+  - Windows is as before.
 - #500, #507: **A SQLite table lost its triggers when a migration rebuilt it**, without an error. `change_column`,
   `change_column_default`, `remove_column`, `add_foreign_key` and every other call that rebuilds the table now
   keep its triggers, with the same text and in the same order. The same calls failed on a table that a view reads
@@ -16,6 +34,8 @@
   - **What to check in your app:** a trigger that an earlier migration removed this way does not come back by
     itself. Compare `SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'` with the triggers you
     created, and create the missing ones again.
+- A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
+  switched on again. Before, the error of the switch took its place.
 
 ## 0.32.6
 
@@ -40,7 +60,6 @@ Minimum Crystal: 1.19.0
   Grant's SQLite engine now scans a table or index backward when it supplies the requested
   order. After rollback the scan continues from its last key in the restored data.
   A query that already sorted all its rows keeps those results, as in C SQLite.
->>>>>>> origin/main
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
