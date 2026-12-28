@@ -499,5 +499,29 @@ describe "SQLite 3.55 schema boundaries" do
         WriteStatementsSpecFixture.run("depth", [sql, "SELECT 1"]).should eq([] of String)
       end
     end
+
+    {65_000_u16, 65_001_u16}.each do |count|
+      it "limits a trigger to 65000 steps at #{count}" do
+        sql = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN " + "SELECT 1;" * count + "END"
+        WriteStatementsSpecFixture.run("steps", ["CREATE TABLE t(a)", sql, "SELECT name FROM sqlite_schema WHERE type = 'trigger'"]).should eq([] of String)
+      end
+    end
+
+    {1_000_u16, 1_001_u16}.each do |depth|
+      it "checks virtual column nesting at #{depth}" do
+        columns = (1_u16..depth).join(",") { |index| "x#{index} AS (x#{index - 1})" }
+        sql = "CREATE TABLE t(x0,#{columns})"
+        WriteStatementsSpecFixture.run("virtual", [sql, "SELECT name FROM sqlite_schema WHERE type = 'table'"]).should eq([] of String)
+      end
+    end
+
+    it "refuses to rename a USING key read within a trigger" do
+      WriteStatementsSpecFixture.run("trigger_join", [
+        "CREATE TABLE t(x)", "CREATE TABLE u(x)",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT * FROM t JOIN u USING(x); END",
+        "ALTER TABLE t RENAME COLUMN x TO z",
+        "SELECT sql FROM sqlite_schema WHERE name = 'tr'",
+      ]).should eq([] of String)
+    end
   end
 end
