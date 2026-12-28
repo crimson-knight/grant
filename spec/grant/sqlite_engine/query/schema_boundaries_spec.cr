@@ -171,3 +171,52 @@ if SQLiteEngineReferenceLibrary.linked?
     end
   end
 end
+
+describe Grant::SQLiteEngine::TableDefinition do
+  describe ".parse" do
+    it "retains the literal supplying old records" do
+      definition = Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(a DEFAULT ('x--y'))")
+      definition.list_of_columns.first.default_value.should eq("x--y")
+    end
+
+    context "at the boundary of a signed parenthesized constant" do
+      it "accepts nested parentheses around one signed number" do
+        definition = Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(a DEFAULT ((-7)))")
+        definition.list_of_columns.first.default_value.should eq(-7_i64)
+      end
+    end
+
+    context "just past the boundary with a second operand" do
+      it "retains the expression instead of treating it as one constant" do
+        definition = Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(a DEFAULT (7+1))")
+        definition.list_of_columns.first.default_value.should_not eq(7_i64)
+        definition.list_of_columns.first.default_expression.should eq("( 7 + 1 )")
+      end
+    end
+  end
+end
+
+if SQLiteEngineReferenceLibrary.linked?
+  describe Grant::SQLiteEngine::Query::SchemaAlteration do
+    describe ".constant_default?" do
+      setup = ["CREATE TABLE t(a)", "INSERT INTO t VALUES(1)"]
+      it "accepts a literal on a populated table" do
+        schema_result("ALTER TABLE t ADD b DEFAULT 7", setup).should be_nil
+      end
+
+      context "at the boundary of one parenthesized literal" do
+        it "supplies a signed literal for existing rows" do
+          schema_result("SELECT b FROM t", setup + ["ALTER TABLE t ADD b DEFAULT (-7)"]).should be_nil
+        end
+      end
+
+      context "just past the boundary with an expression" do
+        it "leaves the original table alone" do
+          error = schema_result("ALTER TABLE t ADD b DEFAULT (7+1)", setup)
+          error.should_not be_nil
+          error.should eq("Cannot add a column with non-constant default")
+        end
+      end
+    end
+  end
+end
