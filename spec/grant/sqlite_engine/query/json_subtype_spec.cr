@@ -67,70 +67,12 @@ describe Grant::SQLiteEngine::Query::AggregateFunctions::MinMaxAccumulator do
   end
 end
 
-describe Grant::SQLiteEngine::Query::SubtypedRows do
-  describe "#add" do
-    it "remembers a row's subtype by the row itself, not by its values" do
-      rows = Grant::SQLiteEngine::Query::SubtypedRows.new
-      marked = ["[1]"] of Grant::SQLiteEngine::Value
-      rows.add(marked, JsonSubtypeSpec::JSON)
-      rows.subtype_of(marked).should eq(JsonSubtypeSpec::JSON)
-      rows.subtype_of(["[1]"] of Grant::SQLiteEngine::Value).should eq(0_u8)
-    end
-
-    context "at the boundary, a row of no subtype" do
-      it "reads as none" do
-        rows = Grant::SQLiteEngine::Query::SubtypedRows.new
-        plain = ["[1]"] of Grant::SQLiteEngine::Value
-        rows.add(plain, 0_u8)
-        rows.subtype_of(plain).should eq(0_u8)
-      end
-    end
-
-    context "just past the boundary, after clear" do
-      it "has forgotten the row" do
-        rows = Grant::SQLiteEngine::Query::SubtypedRows.new
-        marked = ["[1]"] of Grant::SQLiteEngine::Value
-        rows.add(marked, JsonSubtypeSpec::JSON)
-        rows.clear
-        rows.subtype_of(marked).should eq(0_u8)
-        rows.subtype_of(marked).should_not eq(JsonSubtypeSpec::JSON)
-      end
-    end
-  end
-
-  describe "#subtype_of" do
-    it "gives the subtype of a row that was added" do
-      rows = Grant::SQLiteEngine::Query::SubtypedRows.new
-      marked = ["[1]"] of Grant::SQLiteEngine::Value
-      rows.add(marked, 1_u8)
-      rows.subtype_of(marked).should eq(1_u8)
-    end
-
-    context "at the boundary, the largest subtype" do
-      it "keeps all eight bits" do
-        rows = Grant::SQLiteEngine::Query::SubtypedRows.new
-        marked = ["[1]"] of Grant::SQLiteEngine::Value
-        rows.add(marked, UInt8::MAX)
-        rows.subtype_of(marked).should eq(UInt8::MAX)
-      end
-    end
-
-    context "just past the boundary, a row never added" do
-      it "gives none" do
-        subtype = Grant::SQLiteEngine::Query::SubtypedRows.new.subtype_of([] of Grant::SQLiteEngine::Value)
-        subtype.should eq(0_u8)
-        subtype.should_not eq(JsonSubtypeSpec::JSON)
-      end
-    end
-  end
-end
-
-# Every expression and producer that hands on a mark.
+# Every expression that hands on a mark.
 describe "JSON marks on Grant's engine" do
   describe "#value_with_subtype" do
-    it "carries the mark of a subquery, +, a cast to text, nullif, max and an aggregate" do
+    it "carries the mark of +, a cast to text, nullif, max and an aggregate, and clears it across a scalar subquery" do
       JsonSubtypeSpec.value_of("SELECT json_array((SELECT json('[1]')), +json('[2]'), CAST(json('[3]') AS TEXT), nullif(json('[4]'), 1), max(json('[5]'), ''))")
-        .should eq("[[1],[2],[3],[4],[5]]")
+        .should eq(%(["[1]",[2],[3],[4],[5]]))
       JsonSubtypeSpec.value_of("SELECT json_array(max(json('[6]')))").should eq("[[6]]")
     end
 
@@ -177,22 +119,22 @@ describe Grant::SQLiteEngine::Query::Compiler do
       JsonSubtypeSpec.value_of("SELECT subtype((#{sql}))", ["CREATE TABLE t(id INTEGER PRIMARY KEY, j TEXT)", "INSERT INTO t VALUES (1, '[1]'), (2, '[2]')"])
     end
 
-    it "keeps the mark where C holds the value in a register whatever its plan" do
+    it "clears the mark across every scalar subquery (OP_ClrSubtype on SRT_Mem in 3.55.0)" do
       ["SELECT json('[1]')", "SELECT json(j) FROM t", "SELECT DISTINCT json(j) FROM t LIMIT 1", "SELECT json_group_array(j) FROM t ORDER BY 1",
        "SELECT json_group_array(j) FROM t GROUP BY id", "VALUES (json('[1]'))", "SELECT json(j) FROM t UNION ALL SELECT json('[2]')"].each do |sql|
-        kept.call(sql).should eq(74_i64)
+        kept.call(sql).should eq(0_i64)
       end
     end
 
     context "at the boundary: an ORDER BY over the one row of an aggregate, or over a table" do
-      it "keeps the mark for the aggregate only" do
-        kept.call("SELECT max(json(j)) FROM t ORDER BY 1").should eq(74_i64)
+      it "clears the mark in both" do
+        kept.call("SELECT max(json(j)) FROM t ORDER BY 1").should eq(0_i64)
         kept.call("SELECT json(j) FROM t ORDER BY id").should eq(0_i64)
       end
     end
 
     context "just past the boundary: rows sorted, joined, grouped or compared" do
-      it "gives text" do
+      it "gives text without the mark" do
         ["SELECT json(j) FROM t ORDER BY j", "SELECT json(a.j) FROM t AS a JOIN t AS b", "SELECT json(j) FROM t GROUP BY json(j)",
          "SELECT json('[1]') UNION SELECT json('[1]')", "VALUES (json('[1]')), (1)", "SELECT x FROM (SELECT json(j) AS x FROM t)"].each do |sql|
           mark = kept.call(sql)

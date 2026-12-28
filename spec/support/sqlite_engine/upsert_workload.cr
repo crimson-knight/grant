@@ -9,11 +9,9 @@ require "./replace_differential"
 # Every key is drawn from a small range, so most rows conflict.
 #
 # Left out, because C and the engine differ there by design or in another
-# issue: a comparison that converts `excluded.x` in C's register, a DEFAULT its
-# column's affinity converts (#382, both in
+# issue: a DEFAULT its column's affinity converts (#382, in
 # upsert_excluded_differential_spec.cr), and the message of a STRICT type error
-# under a BEFORE INSERT trigger. A REAL column beside a VIRTUAL one is
-# generated, and `real_kept_as_integer?` recognizes its difference.
+# under a BEFORE INSERT trigger.
 class UpsertWorkload
   # How the table holds its key.
   enum Shape : UInt8
@@ -28,26 +26,6 @@ class UpsertWorkload
   # The workload of *seed*, the same on every machine.
   def self.statements(seed : UInt64) : Array(String)
     new(Random::PCG32.new(seed)).statements
-  end
-
-  # Whether *difference*, found after *list_of_statements*, is C's integer in
-  # the place of a REAL column's whole number, which C gives for a table with a
-  # VIRTUAL and a REAL column (#382): both sides are equal once 5.0 reads as 5.
-  def self.real_kept_as_integer?(list_of_statements : Array(String), difference : String) : Bool
-    table = list_of_statements.first
-    return false unless table.includes?("VIRTUAL") && table.includes?("REAL")
-    expected, _, actual = difference.lines.first.partition(", engine ")
-    expected = expected.partition("C ").last
-    !actual.empty? && whole_numbers(expected) == whole_numbers(actual)
-  end
-
-  # *text* with each whole real written as an integer, as
-  # `SQLiteQueryOracle.token` writes values and inside texts.
-  private def self.whole_numbers(text : String) : String
-    text.gsub(/\br:([0-9a-f]{1,16})\b/) do |token, match|
-      value = match[1].to_u64(16).unsafe_as(Float64)
-      value.finite? && value == value.trunc && value.abs < 1e15 ? "i:#{value.to_i64}" : token
-    end.gsub(/(\d)\.0/, "\\1")
   end
 
   @shape : Shape

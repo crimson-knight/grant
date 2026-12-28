@@ -59,9 +59,7 @@ module Grant::SQLiteEngine::Query
         @returning_slot = slot if @query_depth == 1 && table.same?(@returning_table)
         @excluded_slot = slot if pseudo.excluded_row?
         columns = (0...table.list_of_column_names.size).map do |index|
-          affinity = table.list_of_affinities[index]
-          affinity = ExpressionAffinity::Real if pseudo.excluded_row? && table.excluded_reads_as_real?(index)
-          SourceColumn.new(table.list_of_column_names[index], affinity, table.list_of_collations[index])
+          SourceColumn.new(table.list_of_column_names[index], table.list_of_affinities[index], table.list_of_collations[index])
         end
         match_name = pseudo.excluded_row? ? "excluded" : reference.alias_name.try(&.value) || pseudo.name
         entry = FromEntry.new(match_name, slot, columns, table)
