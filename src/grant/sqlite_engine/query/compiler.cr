@@ -389,9 +389,13 @@ module Grant::SQLiteEngine::Query
       contexts.each { |context| propagate_correlation(context, parent) }
       names = plans[0].list_of_names
       names = Compiler.unique_names(plans[0].list_of_subquery_names) if wrapped
+      outer_core = reader.try(&.select_clause)
+      flattened = all_union_all && statement.order_by.empty? && statement.limit.nil? &&
+                  !outer_core.nil? && !aggregate_core?(outer_core) && !outer_core.distinct.distinct? &&
+                  statement.cores.all? { |arm| arm.is_a?(SQL::SelectClause) && !arm.from.nil? && !arm.distinct.distinct? && arm.group_by.empty? }
       QueryPlan.new(producer, names, plans[0].list_of_columns, leftmost_collations,
         plans.last.list_of_columns.map(&.affinity), contexts.reduce(Set(Int32).new) { |all, context| all | context.outer_slots },
-        column_affinities, statement.operators.all?(&.union_all?), plans[0].list_of_subquery_names)
+        column_affinities, flattened, plans[0].list_of_subquery_names)
     end
 
     private def leftmost_collations(plans : Array(CorePlan)) : Array(Collation)
