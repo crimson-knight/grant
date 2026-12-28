@@ -77,7 +77,10 @@ describe "SQLite engine: IN with one value" do
         "((1, 2) = (1, 2))", "(SELECT 'a')", "(SELECT missing)", "(SELECT 'a' COLLATE nosuch)",
         "'a' COLLATE nosuch", "+('a' COLLATE nosuch)", "+(+((+('a' COLLATE nosuch))))",
         "CAST(+('a' COLLATE nosuch) AS TEXT)", "CASE WHEN 1 THEN +('a' COLLATE nosuch) END",
-        "lower(+('A' COLLATE nosuch))", "+(?1 COLLATE nosuch)", "+(?1 COLLATE NOCASE)",
+        "lower(+('A' COLLATE nosuch))", "CASE WHEN 1 THEN 'a' COLLATE nosuch WHEN 'z' COLLATE BINARY THEN 'z' END",
+        "CASE WHEN 1 THEN 'a' COLLATE BINARY WHEN 'z' COLLATE nosuch THEN 'z' END",
+        "CASE WHEN 0 THEN (1, 2) ELSE 1 END", "CAST((SELECT 1, 2) AS TEXT)", "lower((SELECT 1, 2))",
+        "coalesce(NULL, +('a' COLLATE nosuch))", "likely(+('a' COLLATE nosuch))", "+(?1 COLLATE nosuch)", "+(?1 COLLATE NOCASE)",
         "nosuch('a')", "abs(1, 2)", "missing", "lower('A' COLLATE NOCASE)", "('a' COLLATE nosuch) COLLATE BINARY",
       ]
       list_of_lines = [TABLE.first]
@@ -93,6 +96,15 @@ describe "SQLite engine: IN with one value" do
         ["(1, 2)", "+(1, 2)", "(SELECT 1, 2)", "+(+('a' COLLATE nosuch))", "CAST('a' COLLATE nosuch AS TEXT)", "nosuch('a')"].map { |value| "k #{operator} (#{value})" }
     end
 
+    # The generated equality and unary plus both count toward SQLITE_LIMIT_EXPR_DEPTH.
+    list_of_depths = [TABLE.first]
+    {"IN", "NOT IN"}.each do |operator|
+      {996_u16, 997_u16, 998_u16, 999_u16}.each do |depth|
+        list_of_depths << "keep #{operator.delete(' ')}#{depth}: SELECT k FROM t WHERE k #{operator} (#{"+" * depth}1)"
+      end
+    end
+    PreparedStatementScenarios.matches_c "the parser counts the implicit plus at the depth limit", list_of_depths
+
     it "trim keeps its built-in meaning until the scenario opts in" do
       lines = ["SELECT trim(' a ') AS v", "keep unknown: SELECT same_text('a')", "register-text-functions", "SELECT trim(' a ') AS v"]
       answers = PreparedStatementScenarios.answers(PreparedStatementScenarios::Engine::GrantEngine.new, lines, "DELETE")
@@ -103,6 +115,10 @@ describe "SQLite engine: IN with one value" do
         %(SELECT trim(' a ') AS v -> 101 [v] ["T: a "]),
       ])
     end
+
+    PreparedStatementScenarios.matches_c "schema and LIKE changes together recompile the saved statement",
+      TABLE + ["keep read: SELECT k FROM t WHERE k IN (char(97 + 0 * ('a' LIKE 'A')) COLLATE NOCASE) ORDER BY n",
+               "run read", INDEX, "PRAGMA case_sensitive_like = OFF", "run read", "DROP INDEX i", "run read"]
 
     PreparedStatementScenarios.matches_c "repeated LIKE settings keep registration and respect the latest flag",
       TABLE + ["keep read: SELECT k, 'a' LIKE 'A' AS flag FROM t WHERE k IN (char(97 + 0 * ('a' LIKE 'A')) COLLATE NOCASE) ORDER BY n",
@@ -118,9 +134,10 @@ describe "SQLite engine: IN with one value" do
         list_of_lines << "keep p#{index}: SELECT k, #{pattern} AS flag FROM t WHERE k IN (char(?1 + 0 * (#{pattern})) COLLATE NOCASE) ORDER BY n"
         list_of_lines << "bind p#{index}: 97" << "run p#{index}"
       end
+      list_of_lines << "keep first: SELECT k FROM t WHERE #{list_of_conditions.first} ORDER BY n"
       list_of_lines << "keep change: UPDATE t SET n = n + 10 WHERE #{list_of_conditions.first}"
       list_of_lines << "keep remove: DELETE FROM t WHERE #{list_of_conditions.first}"
-      list_of_lines.concat(list_of_settings)
+      list_of_lines.concat(list_of_settings) << "run first"
       list_of_patterns.each_with_index { |_, index| list_of_lines << "run p#{index}" }
       list_of_lines.concat(["run change", "SELECT * FROM t", "run remove", "SELECT * FROM t"])
       PreparedStatementScenarios.matches_c "case_sensitive_like #{setting} after prepare preserves bindings", list_of_lines
