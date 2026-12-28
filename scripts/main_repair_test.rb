@@ -316,7 +316,9 @@ assert(refresh["permissions"]=={"contents"=>"read","checks"=>"read","issues"=>"r
 end
 assert(refresh["steps"].last["env"]=={"GH_TOKEN"=>'${{ github.token }}',"REPORT_RESULT"=>'${{ needs.report-main.result }}'},"refresh environment")
 selection=read_workflow.call("spec").fetch("jobs").fetch("selection")
-assert(selection["steps"].any? { |s| s["run"].to_s.lines.map(&:strip).include?("ruby scripts/main_repair_test.rb") },"exercise status decision")
+selection_lines=selection["steps"].flat_map { |s| s["run"].to_s.lines.map(&:strip) }
+assert(selection_lines.include?("ruby scripts/main_repair_test.rb"),"exercise status decision")
+assert(selection_lines.include?("ruby scripts/main_repair_states_test.rb"),"exercise reused status transitions")
 puts "PASS event wiring, trusted main source, read and publication roles"
 
 # The only executable used as gh in this test is a local service double.
