@@ -293,10 +293,22 @@ describe Grant::SQLiteEngine::StoredValue do
       end
     end
 
-    context "just past the boundary: ±2^63, ±infinity, NaN and a fraction" do
-      it "keeps the REAL for ±2^63 and ±infinity" do
+    # Issue 522: C 3.55.0 makes an INTEGER of the REAL -2^63 too, as Int64 holds
+    # it. Text that reads as -2^63 stays a REAL.
+    context "at the boundary: -2^63" do
+      it "makes an INTEGER of the number, and keeps the REAL when it came from text" do
+        lowest = -Grant::SQLiteEngine::StoredValue::TWO_TO_THE_63
+        Grant::SQLiteEngine::StoredValue.whole_number(lowest).should eq(Int64::MIN)
+        stored = Grant::SQLiteEngine::StoredValue.whole_number(lowest, from_text: true)
+        stored.should_not be_a(Int64)
+        stored.should eq(lowest)
+      end
+    end
+
+    context "just past the boundary: 2^63, the next double below -2^63, ±infinity, NaN and a fraction" do
+      it "keeps the REAL for 2^63, the next double below -2^63 and ±infinity" do
         two_to_the_63 = Grant::SQLiteEngine::StoredValue::TWO_TO_THE_63
-        {two_to_the_63, -two_to_the_63, Float64::INFINITY, -Float64::INFINITY}.each do |real|
+        {two_to_the_63, (-two_to_the_63).prev_float, Float64::INFINITY, -Float64::INFINITY}.each do |real|
           stored = Grant::SQLiteEngine::StoredValue.whole_number(real)
           stored.should_not be_a(Int64)
           stored.should eq(real)
