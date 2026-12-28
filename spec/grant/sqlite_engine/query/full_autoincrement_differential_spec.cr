@@ -392,7 +392,7 @@ describe Grant::SQLiteEngine::Database do
         TwoFileScenarios.run(database, "BEGIN").should eq("101 []")
         TwoFileScenarios.run(database, "ROLLBACK").should eq("101 []")
       ensure
-        database.close
+        database.close.should eq(FullTable::Engine::OK_CODE)
       end
     end
 
@@ -414,9 +414,31 @@ describe Grant::SQLiteEngine::Database do
           database.transaction do |writer|
             layout = writer.write_layout("t")
             writer.next_rowid(layout).should eq(1_i64)
+            writer.next_rowid(layout, 0_i64).should eq(1_i64)
+            writer.next_rowid(layout, -1_i64).should eq(1_i64)
             writer.next_rowid(layout, Int64::MAX - 1_i64).should eq(Int64::MAX)
             expect_raises(Grant::SQLiteEngine::DatabaseFull, "database or disk is full") do
               writer.next_rowid(layout, Int64::MAX)
+            end
+          end
+        ensure
+          database.close
+        end
+      end
+
+      it "reports a full database with and without a statement floor once the last rowid is stored" do
+        database = Grant::SQLiteEngine::Database.open(":memory:", read_write: true, file_system: Grant::SQLiteEngine::MemoryFileSystem.new)
+        begin
+          database.create_table(FullTable::TABLE)
+          database.transaction do |writer|
+            writer.insert("t", Int64::MAX - 1_i64, [nil, "room"] of Grant::SQLiteEngine::Value)
+            layout = writer.write_layout("t")
+            {nil, 0_i64}.each { |floor| writer.next_rowid(layout, floor).should eq(Int64::MAX) }
+            writer.insert("t", Int64::MAX, [nil, "last"] of Grant::SQLiteEngine::Value)
+            {nil, 0_i64}.each do |floor|
+              expect_raises(Grant::SQLiteEngine::DatabaseFull, "database or disk is full") do
+                writer.next_rowid(layout, floor)
+              end
             end
           end
         ensure

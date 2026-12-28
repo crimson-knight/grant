@@ -84,9 +84,9 @@ module Grant::SQLiteEngine
     # DatabaseFull when AUTOINCREMENT has used the last rowid so run_write
     # applies the same rollback as for a full pager.
     def next_rowid(layout : TableLayout, floor : Int64? = nil) : Int64
-      if layout.definition.autoincrement? && floor
+      if layout.definition.autoincrement?
         largest = btree_writer.table_max_rowid(layout.entry.root_page) || 0_i64
-        base = Math.max(Math.max(largest, floor), sequence_value(layout.table_name) || 0_i64)
+        base = Math.max(Math.max(largest, floor || 0_i64), sequence_value(layout.table_name) || 0_i64)
         raise DatabaseFull.new if base == Int64::MAX
         return base + 1
       end
