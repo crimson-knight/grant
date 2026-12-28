@@ -53,6 +53,10 @@ module Grant::SQLiteEngine::Query
       plan = compile_query(statement, nil, nil)
       # sqlite3ErrorMsg keeps the last message.
       if message = @list_of_codegen_errors.try(&.last?)
+        # SQLITE_ERROR_MISSING_COLLSEQ retains SQLITE_ERROR as its primary code.
+        if message.starts_with?("no such collation sequence: ")
+          raise SQLError.new(message, SQLError::ERROR, 257)
+        end
         raise SQLError.new(message)
       end
       CompiledSelect.new(plan.producer, plan.list_of_column_names, @slot_count, @aggregate_count,

@@ -612,11 +612,22 @@ module Grant::SQLiteEngine::Query
         either = alternatives.reduce { |all, alternative| LogicalExpr.new(false, all, alternative).as(Expr) }
         return expression.negated ? NotExpr.new(either) : either
       end
+      validate_in_scalar(values.first) if values.size == 1
       if values.any?(VectorExpr)
         raise SQLError.new("row value misused")
       end
       note_collation_use(operand.unknown_collation) if operand.explicit_collate?
       InListExpr.new(operand, values, expression.negated)
+    end
+
+    # Comparisons and row membership have already consumed legal vectors.
+    # A remaining vector would fail only at step, or escape on an empty table.
+    private def validate_in_scalar(value : Expr) : Nil
+      if value.is_a?(SubqueryVectorExpr)
+        raise SQLError.new("sub-select returns #{value.elements.size} columns - expected 1")
+      end
+      raise SQLError.new("row value misused") if value.is_a?(VectorExpr)
+      value.each_child { |child| validate_in_scalar(child) }
     end
 
     # parse.y: `x IN (constant)` is `x = +constant`, so a COLLATE in the
@@ -630,8 +641,8 @@ module Grant::SQLiteEngine::Query
       # The parser has made TRUE and FALSE numbers before a column of that
       # name could be found, so the constant sees no FROM entry.
       constant = compile_expression(syntax, QueryContext.new(nil, context.first_slot, nil))
+      validate_in_scalar(constant)
       comparison = compile_comparison(ComparisonOperator::Equal, operand, UnaryPlusExpr.new(constant))
-      note_collation_use(compared_unknown_collation(operand, constant))
       expression.negated ? NotExpr.new(comparison) : comparison
     end
 

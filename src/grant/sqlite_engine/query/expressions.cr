@@ -412,6 +412,12 @@ module Grant::SQLiteEngine::Query
       carries_mark? ? @operand.value_with_subtype(frame) : {evaluate(frame), 0_u8}
     end
 
+    # Passes the operand's explicit collation through to name resolution.
+    # collar: none, in_one_value_differential_spec.cr covers nested operands at prepare
+    def collation_children : Array(Expr)
+      children
+    end
+
     def collation_sequence : Collation?
       @operand.collation_sequence
     end
@@ -448,6 +454,12 @@ module Grant::SQLiteEngine::Query
 
     def affinity : ExpressionAffinity
       @target_affinity
+    end
+
+    # Passes the operand's explicit collation through to name resolution.
+    # collar: none, in_one_value_differential_spec.cr covers nested operands at prepare
+    def collation_children : Array(Expr)
+      children
     end
 
     def collation_sequence : Collation?
