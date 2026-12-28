@@ -15,6 +15,12 @@ private module SqliteIndexRules
       delimiters.empty? ? column : "#{delimiters[0]}#{column}#{delimiters[1]}"
     end
 
+    # SQLite takes the outermost of two COLLATE operators, and reads a text
+    # as the column's name through one of them only.
+    def chained? : Bool
+      collation.split(" COLLATE ").size > 2
+    end
+
     # SQL reserved words are legal as DSL input. In an expression the
     # caller supplies SQL, so a reserved operand is already delimited.
     def operand : String
@@ -24,7 +30,7 @@ private module SqliteIndexRules
     def expected_written : String
       case kind
       when :column
-        return quoted + collation if delimiters == "''"
+        return operand + collation if delimiters == "''" || chained?
         plain = delimiters.empty? && column == "email" && !collation.empty?
         identifier = plain ? column : %("#{column}")
         identifier + collation
@@ -36,7 +42,7 @@ private module SqliteIndexRules
     end
 
     def expected_operand : String
-      return quoted if delimiters == "''" && kind != :column
+      return quoted if delimiters == "''" && (kind != :column || chained?)
       %("mail")
     end
 
@@ -52,12 +58,16 @@ private module SqliteIndexRules
       columns, orders = Stored.dump_columns(renamed, ["mail", "kind"])
       dumped = columns.last
       return "The dump preserves descending order" unless (orders[dumped]? == "DESC") == (direction == " DESC")
-      collated = dumped.ends_with?(collation) && (!collation.empty? || !dumped.includes?(" COLLATE "))
+      collated = if chained? && kind == :column && delimiters != "''"
+                   dumped == %("mail" COLLATE NOCASE)
+                 else
+                   dumped.ends_with?(collation) && (!collation.empty? || !dumped.includes?(" COLLATE "))
+                 end
       "The dump preserves the explicit collation" unless collated
     end
 
     def violation : String?
-      simple = kind == :column
+      simple = kind == :column && !chained?
       if simple && delimiters != "''"
         return "Only a plain collated identifier stays bare" unless Stored.index_column(quoted + collation) == expected_written
       else
@@ -123,7 +133,7 @@ private module SqliteIndexRules
     {:column, :expression, :concatenation}.each do |kind|
       ["", "\"\"", "[]", "``", "''"].each do |quotes|
         ["email", "order"].each do |column|
-          ["", " COLLATE BINARY", " COLLATE NOCASE", " COLLATE RTRIM"].each do |collation|
+          ["", " COLLATE BINARY", " COLLATE NOCASE", " COLLATE RTRIM", " COLLATE BINARY COLLATE NOCASE"].each do |collation|
             ["", " ASC", " DESC"].each do |direction|
               {false, true}.each do |generated|
                 ["", %( WHERE kind <> "mail"), " WHERE kind <> 'email'", " WHERE t.kind IS NOT NULL"].each do |condition|
@@ -139,7 +149,7 @@ private module SqliteIndexRules
 end
 
 describe "SQLite index rules" do
-  it "finds no counterexample in all 2880 combinations" do
+  it "finds no counterexample in all 3600 combinations" do
     visited = 0_u16
     SqliteIndexRules.each_entry do |entry|
       if rule = entry.violation
@@ -147,7 +157,7 @@ describe "SQLite index rules" do
       end
       visited += 1
     end
-    visited.should eq(2880_u16)
+    visited.should eq(3600_u16)
   end
 
   it "drops every index with a qualified WHERE before the table gets its new name" do
