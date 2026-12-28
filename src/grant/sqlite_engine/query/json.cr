@@ -1169,7 +1169,11 @@ module Grant::SQLiteEngine::Query
           end
           if z[i] != 0
             i += Json.json5_whitespace(z, i)
-            return if z[i] != 0
+            if z[i] != 0
+              # 3.55.0 reports where the text after the value begins.
+              @error_at = i
+              return
+            end
             @non_standard = true
           end
         end

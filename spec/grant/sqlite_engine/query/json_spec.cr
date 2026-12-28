@@ -28,6 +28,11 @@ module JsonSpecFixture
     %({"dup":1,"dup":2}),
     %(["a\\u0000b", "tab\\there", "\\ud83d\\ude00", "\\ud83d", "control\u0001"]),
     %({"a":1} x),
+    %({"a":1}x),
+    %(["é😀"] /* é */ x),
+    %(  1 // end\n  2),
+    %([1] ]),
+    %([1] /* open),
     %([1,2),
     %({"a" 1}),
     %({"a":01}),
@@ -63,6 +68,8 @@ module JsonSpecFixture
     DOCUMENTS.each do |document|
       list << {"SELECT json(?), json_type(?), json_valid(?), json_valid(?, 2), json_valid(?, 6), json_array_length(?), json_error_position(?)",
                Array(V).new(7, document)}
+      # On its own: json() above refuses a malformed text before its position is read.
+      list << {"SELECT json_error_position(?)", [document] of V}
       list << {"SELECT key, value, type, atom, id, parent, fullkey, path FROM json_each(?)", [document] of V}
       list << {"SELECT key, value, type, atom, id, parent, fullkey, path FROM json_tree(?)", [document] of V}
       PATHS.each do |path|
