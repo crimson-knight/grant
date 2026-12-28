@@ -13,6 +13,8 @@
       `1000000000000000.0`. This holds for `||`, `CAST(x AS TEXT)`, a REAL stored in a TEXT column, `quote()` and
       JSON. The text now reads back as the same number. Use `round(x, 2)` or `printf('%.2f', x)` where a person
       reads it, and compare numbers as numbers: a stored `'0.3'` is no longer equal to the text of `0.1 + 0.2`.
+      `Model.sum` on a decimal column gives `60.09` as before, not `60.089999999999996`, now also with a
+      system SQLite from 3.53 on.
     - **`PRAGMA foreign_keys = -1` and `= 4294967296` switch the keys off**, and `PRAGMA synchronous = 7` and `= 256`
       switch syncing off. They meant on, and the safest level, before. Write `ON`, `OFF` and the level's name.
     - **An index or a stored generated column over such a text was computed in the old form.** Until it is rebuilt,
