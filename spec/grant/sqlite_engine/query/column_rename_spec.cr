@@ -24,6 +24,37 @@ end
 
 describe Grant::SQLiteEngine::Query::ColumnRename do
   describe "#rewrite" do
+    # ON CONFLICT names the target's columns in four places: the target, its
+    # WHERE, both sides of DO UPDATE SET, and the WHERE after it. `{c}` is the
+    # renamed column.
+    {
+      "the conflict target"          => {"('a', 'n')", "ON CONFLICT({c}) DO NOTHING"},
+      "the target's WHERE"           => {"('c', 'k')", "ON CONFLICT(kind) WHERE {c} <> 'z' DO NOTHING"},
+      "both sides of DO UPDATE SET"  => {"('a', 'n')", "ON CONFLICT DO UPDATE SET {c} = {c} || excluded.{c} || items.{c}"},
+      "the WHERE of DO UPDATE"       => {"('c', 'k')", "ON CONFLICT DO UPDATE SET kind = 'b' WHERE items.{c} <> 'z' AND excluded.{c} > {c}"},
+      "every clause"                 => {"('a', 'n')", "ON CONFLICT(kind) WHERE {c} <> 'z' DO NOTHING ON CONFLICT({c}) DO UPDATE SET {c} = excluded.{c} || 'y' WHERE items.{c} <> 'z'"},
+      "a name in double quotes"      => {"('a', 'n')", %(ON CONFLICT("{c}") DO UPDATE SET "{c}" = excluded."{c}" || 'y' WHERE "items"."{c}" <> 'email')},
+      "NEW beside the target's name" => {"('a', 'n')", "ON CONFLICT({c}) DO UPDATE SET {c} = NEW.email || {c} WHERE excluded.{c} <> NEW.v"},
+    }.each do |place, (row, clause)|
+      it "renames #{place} of an upsert in a trigger, which then writes as before" do
+        with_rename_table do |session|
+          session.prepare("CREATE TABLE log(email TEXT, v TEXT)").step
+          session.prepare("CREATE UNIQUE INDEX kinds ON items(kind) WHERE email <> 'z'").step
+          session.prepare("CREATE TRIGGER copies AFTER INSERT ON log BEGIN INSERT INTO items(email, kind) VALUES (NEW.email, NEW.v) #{clause.gsub("{c}", "email")}; END").step
+          session.prepare("INSERT INTO items VALUES ('a', 'k')").step
+          session.prepare("SAVEPOINT before").step
+          session.prepare("INSERT INTO log VALUES #{row}").step
+          written = rename_value(session, "SELECT group_concat(email || '=' || kind) FROM items")
+          session.prepare("ROLLBACK TO before").step
+          session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='copies'")
+            .should eq("CREATE TRIGGER copies AFTER INSERT ON log BEGIN INSERT INTO items(mail, kind) VALUES (NEW.email, NEW.v) #{clause.gsub("{c}", "mail")}; END")
+          session.prepare("INSERT INTO log VALUES #{row}").step
+          rename_value(session, "SELECT group_concat(mail || '=' || kind) FROM items").should eq(written)
+        end
+      end
+    end
+
     it "renames references across tables while preserving the child column" do
       with_rename_table do |session|
         session.prepare("CREATE TABLE child(email REFERENCES items(email))").step
