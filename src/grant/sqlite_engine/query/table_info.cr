@@ -195,7 +195,7 @@ module Grant::SQLiteEngine::Query
       if expression = column.default_expression
         raise UnsupportedSQL.new("DEFAULT #{expression} of #{name}.#{column.column_name} for a row written before the column was added")
       end
-      literal = column.default_real_literal
+      literal = column.default_long_integer
       return literal if literal && column.affinity.text?
       if column.default_negated_text?
         negated = ValueSemantics.arithmetic(ValueSemantics::Arithmetic::Subtract, 0_i64, column.default_value)

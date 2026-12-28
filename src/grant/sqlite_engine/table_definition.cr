@@ -23,10 +23,10 @@ module Grant::SQLiteEngine
     # before an ALTER TABLE ADD COLUMN).
     property default_value : Value = nil
     property default_expression : String? = nil
-    # The text of a real literal DEFAULT, with its minus sign (a plus sign is
-    # dropped). SQLite builds such a default from the literal's text
-    # (sqlite3ValueFromExpr), so a TEXT column reads it back as written.
-    property default_real_literal : String? = nil
+    # The text of an integer literal DEFAULT past 64 bits, with its minus sign
+    # (a plus sign is dropped). SQLite keeps such a default as text
+    # (valueFromExpr), so a TEXT column reads it back as written.
+    property default_long_integer : String? = nil
     # `DEFAULT -'text'`: the default is the negated text (parse.y keeps
     # TK_UMINUS over a string), so it reads as the text's numeric value
     # negated.
@@ -261,8 +261,8 @@ module Grant::SQLiteEngine
 
     # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
     private def set_literal(column : ColumnDefinition, token : SchemaTokenizer::Token, sign : Int8) : Nil
-      if token.kind.number? && !integer_literal?(token.text)
-        column.default_real_literal = sign == -1 ? "-#{token.text}" : token.text
+      if token.kind.number? && (digits = long_integer(token.text))
+        column.default_long_integer = sign == -1 ? "-#{digits}" : digits
       end
       column.default_value = case token.kind
                              when .number? then signed_number(token.text, sign)
@@ -286,10 +286,11 @@ module Grant::SQLiteEngine
       nil
     end
 
-    private def integer_literal?(text : String) : Bool
-      cleaned = text.delete('_')
-      return !cleaned[2..].to_u64?(16).nil? if cleaned.starts_with?("0x") || cleaned.starts_with?("0X")
-      !cleaned.to_i64?.nil?
+    # The digits of an integer literal that 64 bits do not hold.
+    # collar: none, TableDefinition.parse calls the private constructor. added_column_default_differential_spec.cr covers .parse.
+    private def long_integer(text : String) : String?
+      digits = text.delete('_')
+      digits if digits.to_i64?.nil? && digits.each_char.all?(&.ascii_number?)
     end
 
     # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.

@@ -346,7 +346,7 @@ module Grant::SQLiteEngine
         if expression = column.default_expression
           raise UnsupportedSQL.new("DEFAULT #{expression} of #{@table_name}.#{column.column_name} for a row written before the column was added")
         end
-        literal = column.default_real_literal
+        literal = column.default_long_integer
         return literal if literal && column.affinity.text?
         column.affinity.apply(column.default_value)
       end
