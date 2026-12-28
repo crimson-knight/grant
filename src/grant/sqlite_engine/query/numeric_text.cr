@@ -412,16 +412,14 @@ module Grant::SQLiteEngine::Query
     # sqlite3FpDecode(r, iRound, mxRound) from SQLite 3.55.0 util.c.
     # collar: none, printf_spec.cr and select_spec.cr cover it against C
     def self.fp_decode(real : Float64, round : Int32, max_round : Int32) : Decoded
-      bits = real.unsafe_as(UInt64)
-      if (bits >> 63) != 0_u64
+      sign = '+'
+      if real < 0.0
         sign = '-'
-        bits &= 0x7fffffffffffffff_u64
-      else
-        sign = '+'
+        real = -real
+      elsif real == 0.0
+        return Decoded.new('+', "0", 1, 0)
       end
-      if bits == 0_u64
-        return Decoded.new(sign, "0", 1, 0)
-      end
+      bits = real.unsafe_as(UInt64)
       exp2 = ((bits >> 52) & 0x7ff_u64).to_i32
       if exp2 == 0x7ff
         return Decoded.new(sign, "", 0, bits != 0x7ff0000000000000_u64 ? 2 : 1)
