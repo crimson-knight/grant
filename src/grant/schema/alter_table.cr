@@ -297,7 +297,7 @@ module Grant::Schema
       in .sqlite?
         info = lookup_indexes(table.to_s).try(&.find { |index| index.name == old.to_s })
         raise UnsupportedOperation.new("Renaming index '#{old}' on SQLite needs a database connection to read it") unless info
-        rename_sqlite_index_statements(info, stored_sql_of(info), new.to_s.rpartition('.').last, Naming.schema_of(new))
+        SqliteStoredSql.rename_statements(info, stored_sql_of(info), new.to_s.rpartition('.').last, Naming.schema_of(new))
       end
     end
 
@@ -480,7 +480,7 @@ module Grant::Schema
           # ALTER TABLE has changed the kept text by then, so the new index
           # comes from the text of before.
           sql = SqliteStoredSql.rename_index_table(stored_sql_of(index), index.table_name.rpartition('.').last, bare_new)
-          result.concat rename_sqlite_index_statements(index, sql, target)
+          result.concat SqliteStoredSql.rename_statements(index, sql, target)
         else
           result.concat rename_index_statements(new_name, index.name, target)
         end
@@ -647,7 +647,7 @@ module Grant::Schema
     # Creates the join table of `#create_join_table_statements`.
     def create_join_table(first : TableName, second : TableName, table_name : TableName? = nil,
                           column_options : NamedTuple = NamedTuple.new, &) : Nil
-      execute_together(create_join_table_statements(first, second, table_name, column_options) { |t| yield t })
+      execute_together(create_join_table_statements(first, second, table_name, column_options) { |definition| yield definition })
     end
 
     def create_join_table(first : TableName, second : TableName, table_name : TableName? = nil,
@@ -657,7 +657,7 @@ module Grant::Schema
 
     # Runs the changes of `#change_table_statements`.
     def change_table(table : TableName, bulk : Bool = false, &) : Nil
-      execute_together(change_table_statements(table, bulk) { |t| yield t })
+      execute_together(change_table_statements(table, bulk) { |definition| yield definition })
     end
 
     # ---- steps (used by AlterTableDefinition) ---------------------------
@@ -823,14 +823,12 @@ module Grant::Schema
       rename = "ALTER TABLE #{dialect.quote(table)} RENAME COLUMN #{dialect.quote(old)} TO #{dialect.quote(new)}"
       statements = [] of ::String
       (lookup_indexes(table) || [] of IndexInfo).each do |index|
-        next unless index.name == Naming.index_name(table, index.columns) && index.columns.includes?(old)
-        columns = index.columns.map { |column| column == old ? new : column }
-        target = Naming.index_name(table, columns)
+        target = SqliteStoredSql.default_target(index, table, old, new) || next
         if dialect.sqlite?
           # ALTER TABLE has changed the kept text by then, so the new index
           # comes from the text of before.
           sql = SqliteStoredSql.rename_index_column(stored_sql_of(index), old, new)
-          statements.concat rename_sqlite_index_statements(index, sql, target)
+          statements.concat SqliteStoredSql.rename_statements(index, sql, target)
         else
           statements.concat rename_index_statements(table, index.name, target)
         end
@@ -1044,22 +1042,6 @@ module Grant::Schema
     # collar: none, #rename_index_statements reaches it; sqlite_index_text_spec.cr runs its SQL
     private def stored_sql_of(index : IndexInfo) : ::String
       index.create_sql || IndexDefinition.from_info(index).to_sql(dialect)
-    end
-
-    # Creates the index anew from *sql*, its own text, with only the name
-    # changed, and then drops the old one, so a CREATE that fails leaves it in
-    # place. A name that differs only in the case of A to Z is the same name to SQLite:
-    # there the DROP comes first, and `AdapterStatements#execute_together`
-    # undoes it when the CREATE fails.
-    # collar: none, #rename_index_statements reaches it; sqlite_index_text_spec.cr runs its SQL
-    private def rename_sqlite_index_statements(index : IndexInfo, sql : ::String, name : ::String, new_schema : ::String? = nil) : Array(::String)
-      return [] of ::String if index.name == name
-      attached = Naming.schema_of(index.table_name)
-      schema = attached.try { |database| "#{SqliteStoredSql.quote_name(database)}." }
-      new_schema = (new_schema || attached).try { |database| "#{SqliteStoredSql.quote_name(database)}." }
-      create = SqliteStoredSql.rename_index(sql, "#{new_schema}#{SqliteStoredSql.quote_name(name)}")
-      drop = "DROP INDEX #{schema}#{SqliteStoredSql.quote_name(index.name)}"
-      Grant::SQLiteEngine::SQL::Name.same?(index.name, name) ? [drop, create] : [create, drop]
     end
 
     private def resolve_foreign_key_name(table : ::String, to_table : TableName?, column : ColumnNames?) : ::String

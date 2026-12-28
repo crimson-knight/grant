@@ -41,13 +41,19 @@ module Grant::Schema
       # collar: none, a yes or no without bounds; sqlite_index_text_spec.cr covers both
       def operand : Array(Token)
         words = SqliteStoredSql.unwrap(tokens)
+        collated = false
         while words.size >= 3 && words[-2].keyword?("COLLATE")
-          words = SqliteStoredSql.unwrap(words[0...-2])
+          inner = SqliteStoredSql.unwrap(words[0...-2])
+          # sqlite3StringToId promotes a string through at most one COLLATE.
+          return words if collated && inner.size == 1 && inner.first.text.starts_with?('\'')
+          words = inner
+          collated = true
         end
         words
       end
 
       # Tests the base column through every surrounding COLLATE.
+      # collar: none, sqlite_index_rules_spec.cr checks column and expression operands
       def column?(name : ::String) : Bool
         words = operand
         # NULL without quotes is the value, also beside a column of that name.
@@ -64,8 +70,8 @@ module Grant::Schema
     # Reads the ordered index entries and optional partial condition.
     # collar: none, SQL text has no bounds; sqlite_index_text_spec.cr covers its forms
     def self.index_parts(create_sql : ::String) : IndexParts
-      list_of_entries, after = entries(create_sql, index: true)
-      raise unreadable_index(create_sql) if list_of_entries.empty?
+      list_of_entries, after = entries(create_sql)
+      raise unreadable_index(create_sql) if list_of_entries.empty? || list_of_entries.any?(&.empty?)
       list_of_orders = written_orders(create_sql)
       list_of_orders = nil unless list_of_orders.try(&.size) == list_of_entries.size
       terms = list_of_entries.map_with_index do |tokens, position|
@@ -196,7 +202,7 @@ module Grant::Schema
     private def self.replace(sql : ::String, places : Array({UInt32, UInt32, ::String})) : ::String
       done = 0_u32
       String.build do |io|
-        places.uniq.sort.each do |start, finish, text|
+        places.uniq.sort!.each do |start, finish, text|
           io << sql.byte_slice(done, start - done) << text
           done = finish
         end
@@ -210,6 +216,7 @@ module Grant::Schema
     def self.column_collations(create_sql : ::String) : Hash(::String, ::String)
       collations = {} of ::String => ::String
       entries(create_sql).first.each do |tokens|
+        next if tokens.empty?
         break if TABLE_CONSTRAINTS.any? { |word| tokens.first.keyword?(word) }
         depth = 0
         declared = nil.as(::String?)
@@ -253,11 +260,16 @@ module Grant::Schema
       # In parentheses, NULL, TRUE and FALSE are the value.
       return if words.size == 1 && tokens.size > 1 && value_word?(name)
       return quote_name(unquote(name.text)) if words.size == 1
-      return unless words.size == 3 && words[1].keyword?("COLLATE") && (name?(words[2].text) || words[2].text.starts_with?('\''))
+      return unless collated_name?(words)
       # A misspelled name in double quotes would be a text to SQLite, so a
       # plain word stays plain, and SQLite refuses it when no column has it.
       return collated_column(unquote(name.text), unquote(words[2].text)) if name.text.byte_at(0).unsafe_chr.in?('"', '`', '[') || RESERVED.any? { |word| name.keyword?(word) }
       "#{name.text} COLLATE #{collation_name(words[2].text)}"
+    end
+
+    # collar: none, .index_column accepts a name with one collation and leaves expressions to the caller
+    private def self.collated_name?(words : Array(Token)) : Bool
+      words.size == 3 && words[1].keyword?("COLLATE") && (name?(words[2].text) || words[2].text.starts_with?('\''))
     end
 
     # Words that name a collation only in quotes: the reserved ones, INDEXED,
@@ -312,7 +324,7 @@ module Grant::Schema
     # The comma separated entries of the first parentheses of *create_sql*,
     # and the tokens after them.
     # collar: none, .index_parts reaches it; sqlite_index_text_spec.cr covers it there
-    private def self.entries(create_sql : ::String, *, index : Bool = false) : {Array(Array(Token)), Array(Token)}
+    private def self.entries(create_sql : ::String) : {Array(Array(Token)), Array(Token)}
       tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
       list_of_entries = [] of Array(Token)
       open = tokens.index { |token| token.text == "(" }
@@ -324,15 +336,13 @@ module Grant::Schema
         depth += 1 if token.text == "("
         depth -= 1 if token.text == ")"
         if depth == 0 && token.text == ","
-          raise unreadable_index(create_sql) if index && entry.empty?
-          list_of_entries << entry unless entry.empty?
+          list_of_entries << entry
           entry = [] of Token
         else
           entry << token
         end
       end
-      raise unreadable_index(create_sql) if index && entry.empty?
-      list_of_entries << entry unless entry.empty?
+      list_of_entries << entry
       {list_of_entries, tokens[(close + 1)..]? || [] of Token}
     end
 
@@ -341,8 +351,55 @@ module Grant::Schema
     end
 
     # Tests whether this SQLite batch needs its own rollback boundary.
+    # collar: none, sqlite_schema_batch_spec.cr covers empty, single, nested and paired batches
     def self.needs_savepoint?(statements : Array(::String)) : Bool
       statements.size >= 2 && statements.none? { |sql| sql == "BEGIN" || sql.starts_with?("PRAGMA ") }
+    end
+
+    # Returns the replacement for a generated name when the indexed column changes.
+    # collar: none, sqlite_index_rules_spec.cr checks generated and explicit names
+    def self.default_target(index : IndexInfo, table : ::String, old : ::String, new : ::String) : ::String?
+      return unless index.name == Naming.index_name(table, index.columns) && index.columns.includes?(old)
+      Naming.index_name(table, index.columns.map { |column| column == old ? new : column })
+    end
+
+    # Creates the index anew from *sql*, its own text, with only the name
+    # changed, and then drops the old one, so a CREATE that fails leaves it in
+    # place. A name that differs only in the case of A to Z is the same name to SQLite:
+    # there the DROP comes first, and `AdapterStatements#execute_together`
+    # undoes it when the CREATE fails.
+    # collar: none, sqlite_index_rules_spec.cr checks the order of the replacement
+    def self.rename_statements(index : IndexInfo, sql : ::String, name : ::String, new_schema : ::String? = nil) : Array(::String)
+      return [] of ::String if index.name == name
+      attached = Naming.schema_of(index.table_name)
+      schema = attached.try { |database| "#{quote_name(database)}." }
+      new_schema = (new_schema || attached).try { |database| "#{quote_name(database)}." }
+      create = rename_index(sql, "#{new_schema}#{quote_name(name)}")
+      drop = "DROP INDEX #{schema}#{quote_name(index.name)}"
+      Grant::SQLiteEngine::SQL::Name.same?(index.name, name) ? [drop, create] : [create, drop]
+    end
+
+    # The entries of a SQLite index as `t.index` takes them, and which of
+    # them sort DESC: a plain name, a column with its collation or a name
+    # that needs quotes, or an expression, to which the DSL adds the
+    # parentheses. *names* are the columns of the table.
+    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
+    def self.dump_columns(create_sql : ::String, names : Array(::String)) : {Array(::String), Hash(::String, ::String)}
+      orders = {} of ::String => ::String
+      columns = index_parts(create_sql).terms.map do |term|
+        column = if name = names.find { |own| term.column?(own) }
+                   if collation = term.collation
+                     collated_column(name, collation)
+                   else
+                     Naming.identifier?(name) ? name : quote_name(name)
+                   end
+                 else
+                   term.expression
+                 end
+        orders[column] = "DESC" if term.descending
+        column
+      end
+      {columns, orders}
     end
 
     private def self.text_of(sql : ::String, tokens : Array(Token)) : ::String

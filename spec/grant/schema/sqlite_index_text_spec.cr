@@ -450,9 +450,12 @@ describe Grant::Schema::SqliteStoredSql do
       stored.rename_index_column("CREATE INDEX i ON t(b LIKE 'x')", "like", "c").should eq("CREATE INDEX i ON t(b LIKE 'x')")
     end
 
-    it "renames a whole quoted entry through successive collations" do
-      stored.rename_index_column("CREATE INDEX i ON t('email' COLLATE BINARY COLLATE NOCASE) WHERE kind = 'email'", "email", "mail").should eq(
-        %(CREATE INDEX i ON t("mail" COLLATE BINARY COLLATE NOCASE) WHERE kind = 'email'))
+    it "follows sqlite3StringToId through one collation and preserves text under two" do
+      sql = "CREATE INDEX i ON t('email' COLLATE NOCASE, 'email' COLLATE BINARY COLLATE NOCASE, email COLLATE BINARY COLLATE NOCASE) WHERE kind = 'email'"
+      stored.rename_index_column(sql, "email", "mail").should eq(
+        %(CREATE INDEX i ON t("mail" COLLATE NOCASE, 'email' COLLATE BINARY COLLATE NOCASE, "mail" COLLATE BINARY COLLATE NOCASE) WHERE kind = 'email'))
+      stored.index_parts(sql).terms.map(&.column?("email")).should eq([true, false, true])
+      stored.dump_columns(sql, ["email"]).first[1].should eq("'email' COLLATE BINARY COLLATE NOCASE")
     end
 
     it "puts the new name in double quotes, a text until now, in single quotes" do

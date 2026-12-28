@@ -614,14 +614,14 @@ module Grant::Schema
              ColumnKind::Json, ColumnKind::Jsonb, ColumnKind::Uuid]
 
     # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
-    private def add_column(definition : TableDefinition, info : ColumnInfo, single_key : Bool, collation : ::String?) : Nil
-      default = info.default
-      if serial = serial_type(info)
-        definition.column(info.name, serial, info.null?, UNSET, nil, nil, nil, nil, info.comment, collation, false, single_key)
-      elsif match = matching_kind(info)
-        definition.column(info.name, match[0], info.null?, UNSET, default, match[1], match[2], match[3], info.comment, collation, false, single_key)
+    private def add_column(definition : TableDefinition, column_info : ColumnInfo, single_key : Bool, collation : ::String?) : Nil
+      default = column_info.default
+      if serial = serial_type(column_info)
+        definition.column(column_info.name, serial, column_info.null?, UNSET, nil, nil, nil, nil, column_info.comment, collation, false, single_key)
+      elsif match = matching_kind(column_info)
+        definition.column(column_info.name, match[0], column_info.null?, UNSET, default, match[1], match[2], match[3], column_info.comment, collation, false, single_key)
       else
-        definition.column(info.name, info.sql_type, info.null?, UNSET, default, nil, nil, nil, info.comment, collation, false, single_key)
+        definition.column(column_info.name, column_info.sql_type, column_info.null?, UNSET, default, nil, nil, nil, column_info.comment, collation, false, single_key)
       end
     end
 
@@ -720,7 +720,7 @@ module Grant::Schema
         classes = {} of ::String => ::String
         covering = [] of ::String
         if sql = info.create_sql
-          columns, orders = sqlite_index_columns(sql, names)
+          columns, orders = SqliteStoredSql.dump_columns(sql, names)
         elsif text
           using, orders, classes, covering = index_options(text.sql, info)
         elsif descending = extras.index_orders[{table.name, info.name}]?
@@ -736,29 +736,6 @@ module Grant::Schema
     private def unwrap_expression(column : ::String) : ::String
       return column if Naming.identifier?(column) || !column.starts_with?('(')
       TableRebuild::Scanner.matching_paren(column, 0) == column.size - 1 ? column[1...-1] : column
-    end
-
-    # The entries of a SQLite index as `t.index` takes them, and which of
-    # them sort DESC: a plain name, a column with its collation or a name
-    # that needs quotes, or an expression, to which the DSL adds the
-    # parentheses. *names* are the columns of the table.
-    # collar: none, Dumper#snapshot reaches it; sqlite_index_text_spec.cr covers it there
-    private def sqlite_index_columns(create_sql : ::String, names : Array(::String)) : {Array(::String), Hash(::String, ::String)}
-      orders = {} of ::String => ::String
-      columns = SqliteStoredSql.index_parts(create_sql).terms.map do |term|
-        column = if name = names.find { |own| term.column?(own) }
-                   if collation = term.collation
-                     SqliteStoredSql.collated_column(name, collation)
-                   else
-                     Naming.identifier?(name) ? name : SqliteStoredSql.quote_name(name)
-                   end
-                 else
-                   term.expression
-                 end
-        orders[column] = "DESC" if term.descending
-        column
-      end
-      {columns, orders}
     end
 
     # `{using, order, opclass, include}` read from the index's `CREATE INDEX`

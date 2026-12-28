@@ -1,0 +1,116 @@
+require "spec"
+require "../../../../src/grant/sqlite_engine"
+
+private alias RenameEngine = Grant::SQLiteEngine
+
+private def with_rename_table(& : RenameEngine::Query::Session ->) : Nil
+  pager = RenameEngine::Pager.open_read_write(RenameEngine::MemoryFileSystem.new, ":memory:")
+  session = RenameEngine::Query::Session.new(RenameEngine::Database.new(pager))
+  begin
+    session.prepare("CREATE TABLE items(email TEXT PRIMARY KEY, kind TEXT)").step
+    yield session
+  ensure
+    session.database.close
+  end
+end
+
+private def rename_value(session : RenameEngine::Query::Session, sql : String) : RenameEngine::Value
+  query = session.prepare(sql)
+  query.step.should be_true
+  value = query.row.first
+  query.step.should be_false
+  value
+end
+
+describe Grant::SQLiteEngine::Query::ColumnRename do
+  describe "#rewrite" do
+    it "renames references across tables while preserving the child column" do
+      with_rename_table do |session|
+        session.prepare("CREATE TABLE child(email REFERENCES items(email))").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='child'").should eq("CREATE TABLE child(email REFERENCES items(mail))")
+      end
+    end
+
+    context "at the boundary of one referenced column" do
+      it "preserves text through a second rename" do
+        with_rename_table do |session|
+          session.prepare(%(CREATE VIEW v AS SELECT email || "mail" AS label FROM items)).step
+          session.prepare("INSERT INTO items VALUES ('x', 'y')").step
+          rename_value(session, "SELECT label FROM v").should eq("xmail")
+          session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+          rename_value(session, "SELECT label FROM v").should eq("xmail")
+          session.column_rename.should be_nil
+          session.prepare("ALTER TABLE items RENAME COLUMN mail TO next_name").step
+          rename_value(session, "SELECT label FROM v").should eq("xmail")
+          session.column_rename.should be_nil
+        end
+      end
+    end
+
+    context "just past the boundary with a missing trigger destination" do
+      it "restores the binding collector and keeps the old catalog on error" do
+        with_rename_table do |session|
+          session.prepare("CREATE TRIGGER broken AFTER INSERT ON items BEGIN INSERT INTO gone VALUES (NEW.email); END").step
+          expect_raises(RenameEngine::SQLError, "no such table: main.gone") do
+            session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+          end
+          session.column_rename.should be_nil
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='items'").should eq("CREATE TABLE items(email TEXT PRIMARY KEY, kind TEXT)")
+          session.prepare("DROP TRIGGER broken").step
+          session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='items'").should eq("CREATE TABLE items(mail TEXT PRIMARY KEY, kind TEXT)")
+        end
+      end
+    end
+  end
+
+  # collar: none, the resolver supplies a name in this statement or a nested one
+  describe "#literal" do
+    it "quotes the text in its own view and leaves an outer alias alone" do
+      with_rename_table do |session|
+        session.prepare(%(CREATE VIEW inner_v AS SELECT "mail" AS label FROM items)).step
+        session.prepare(%(CREATE VIEW outer_v AS SELECT "label" AS "mail" FROM inner_v)).step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='inner_v'").should eq("CREATE VIEW inner_v AS SELECT 'mail' AS label FROM items")
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='outer_v'").should eq(%(CREATE VIEW outer_v AS SELECT "label" AS "mail" FROM inner_v))
+      end
+    end
+  end
+
+  # collar: none, binding is determined by the table and alias
+  describe "#bound" do
+    it "keeps the other side of a join bound to its own email" do
+      with_rename_table do |session|
+        session.prepare("CREATE TABLE other(email TEXT)").step
+        session.prepare("CREATE VIEW v AS SELECT a.email, b.email FROM items a JOIN other b ON a.email=b.email").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='v'").should eq("CREATE VIEW v AS SELECT a.mail, b.email FROM items a JOIN other b ON a.mail=b.email")
+      end
+    end
+  end
+
+  # collar: none, a trigger belongs to the renamed table or another table
+  describe "#trigger_column" do
+    it "distinguishes the trigger row from its destination and follows the column through OLD" do
+      with_rename_table do |session|
+        session.prepare("CREATE TABLE log(email TEXT)").step
+        session.prepare("CREATE TRIGGER save_old AFTER UPDATE OF email ON items BEGIN INSERT INTO log(email) VALUES(OLD.email); END").step
+        session.prepare("INSERT INTO items VALUES ('é', 'É')").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        session.prepare("UPDATE items SET mail='new'").step
+        rename_value(session, "SELECT email FROM log").should eq("é")
+      end
+    end
+  end
+
+  it "uses the accented index and WITH name during a journaled write" do
+    with_rename_table do |session|
+      session.prepare("CREATE UNIQUE INDEX é ON items(kind)").step
+      session.prepare("INSERT INTO items VALUES ('before','one')").step
+      session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+      session.prepare("WITH É(v) AS (VALUES ('after')) UPDATE items INDEXED BY é SET mail=(SELECT v FROM É) WHERE kind='one'").step
+      rename_value(session, "SELECT mail FROM items").should eq("after")
+    end
+  end
+end

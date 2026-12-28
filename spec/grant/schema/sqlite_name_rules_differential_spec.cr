@@ -1,6 +1,5 @@
 require "../../support/schema_fixture"
 require "../../support/sqlite_engine/reference_library"
-require "../../support/sqlite_engine/query_oracle"
 
 # Which names SQLite takes for one, and when a quoted word is a name, a text
 # or a value: Grant renames a column of an index as C's own RENAME COLUMN does
@@ -96,24 +95,46 @@ module SqliteNameRules
     end
   end
 
-  def self.c_side(connection : SQLiteQueryOracle::Connection) : Side
-    ->(sql : String) do
-      outcome = connection.query(sql)
-      outcome.error ? nil : outcome.list_of_rows.map(&.map(&.try(&.to_s))).as(Array(Array(String?))?)
+  alias Engine = Grant::SQLite3::Engine
+
+  # Uses the driver's C binding so the reference library has one link owner.
+  def self.reference_database : Engine::Database
+    code, database = Engine::LibSQLite3Engine.new.open(":memory:")
+    raise "SQLite reference open failed (#{code})" unless code == Engine::OK_CODE
+    database
+  end
+
+  def self.reference_rows(connection : Engine::Database, sql : String) : Array(Array(String?))?
+    code, statement = connection.prepare(sql)
+    return unless code == Engine::OK_CODE
+    begin
+      rows = [] of Array(String?)
+      while (step = statement.step) == Engine::ROW_CODE
+        rows << Array(String?).new(statement.column_count) do |position|
+          statement.column_text(position) unless statement.column_type(position) == Grant::SQLite3::Type::NULL
+        end
+      end
+      rows if step == Engine::DONE_CODE
+    ensure
+      statement.finalize_statement
     end
+  end
+
+  def self.c_side(connection : Engine::Database) : Side
+    ->(sql : String) { reference_rows(connection, sql) }
   end
 
   # What C's own rename leaves, or nil when it refuses it; and whether C made
   # the index at all.
   def self.in_c(names : Names, tail : String) : {Bool, Behavior?}
-    connection = SQLiteQueryOracle::Connection.new(":memory:")
+    connection = SqliteNameRules.reference_database
     side = c_side(connection)
     side.call(create_table(names))
     return {false, nil} unless side.call("CREATE UNIQUE INDEX inr_index ON #{TABLE}#{tail}")
     return {true, nil} unless side.call("ALTER TABLE #{TABLE} RENAME COLUMN #{quote(names.old)} TO #{quote(names.new)}")
     {true, behavior(side, names.new, names)}
   ensure
-    connection.try(&.close)
+    connection.try { |database| raise "SQLite reference close failed" unless database.close == Grant::SQLite3::Engine::OK_CODE }
   end
 
   # The same through Grant, and after a dump and a load.
@@ -196,6 +217,8 @@ if CURRENT_ADAPTER == "sqlite"
     end
 
     {
+      "chained collation"         => %(CREATE INDEX dq_chain ON dq_source('email' COLLATE BINARY COLLATE NOCASE)),
+      "concatenation"             => %(CREATE INDEX dq_concat ON dq_source((email || 'email') DESC)),
       "partial index"             => %(CREATE INDEX dq_own ON dq_source(email DESC) WHERE kind <> "mail"),
       "expression index"          => %(CREATE INDEX dq_expr ON dq_source(lower(email || "mail") COLLATE NOCASE)),
       "plain index"               => %(CREATE INDEX dq_plain ON dq_source("email" COLLATE NOCASE ASC)),
@@ -210,7 +233,7 @@ if CURRENT_ADAPTER == "sqlite"
       description = "matches C in the #{kind}, including neighboring identifiers"
       if SQLiteEngineReferenceLibrary.linked?
         it description do
-          connection = SQLiteQueryOracle::Connection.new(":memory:")
+          connection = SqliteNameRules.reference_database
           reference = SqliteNameRules.c_side(connection)
           actual = SqliteNameRules.grant_side
           setup = ["CREATE TABLE dq_log(mail TEXT, kind TEXT)"]
@@ -231,7 +254,7 @@ if CURRENT_ADAPTER == "sqlite"
             actual.call(sql).should eq(rows), sql
           end
         ensure
-          connection.try(&.close)
+          connection.try { |database| raise "SQLite reference close failed" unless database.close == Grant::SQLite3::Engine::OK_CODE }
         end
       else
         pending SQLiteEngineReferenceLibrary.pending_reason(description)

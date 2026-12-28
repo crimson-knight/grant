@@ -9,7 +9,7 @@ module Grant::SQLiteEngine::Query
   # Only the first and last cases need edits (alter.c, renameFixQuotes).
   class ColumnRename
     @positions = Hash(String, UInt32).new.compare_by_identity
-    @edits = {} of UInt32 => String
+    @edits = {} of UInt32 => {UInt32, String}
     @trigger_on_source = false
 
     # Records the catalog being edited and the exact table being altered.
@@ -32,20 +32,21 @@ module Grant::SQLiteEngine::Query
         trigger_definition(statement)
       end
       return sql if @edits.empty?
-      tokens = SchemaAlteration.tokens(sql)
-      replacements = {} of Int32 => String
-      tokens.each_with_index do |token, index|
-        if text = @edits[token.start.to_u32]?
-          replacements[index] = text
+      offset = 0_u32
+      String.build do |output|
+        @edits.keys.sort!.each do |start|
+          finish, text = @edits[start]
+          output << sql.byte_slice(offset, start - offset) << text
+          offset = finish
         end
+        output << sql.byte_slice(offset)
       end
-      SchemaAlteration.edit(sql, tokens, replacements)
     end
 
     # Keeps text a literal even when the new column acquires its spelling.
     def literal(column : SQL::Name) : Nil
       if start = @positions[column.text]?
-        @edits[start] = "'#{column.value.gsub("'", "''")}'"
+        @edits[start] = {start + column.text.bytesize, "'#{column.value.gsub("'", "''")}'"}
       end
     end
 
@@ -63,7 +64,8 @@ module Grant::SQLiteEngine::Query
       return unless column.same?(@old)
       start = @positions[column.text]? || return
       plain = @target.text == @target.value && column.text == column.value && SchemaPlan.identifier(@target.value) == @target.value
-      @edits[start] = plain ? @target.value : SchemaAlteration.quoted(@target.value)
+      replacement = plain ? @target.value : SchemaAlteration.quoted(@target.value)
+      @edits[start] = {start + column.text.bytesize, replacement}
     end
 
     private def collect(&) : Nil

@@ -258,8 +258,8 @@ module Grant::SQLiteEngine::Query
       if info.list_of_column_names.each_with_index.any? { |column, index| index != position && SQL::Name.same?(column, target) }
         raise SQLError.new("error in table #{entry.object_name} after rename: duplicate column name: #{target}")
       end
-      if temp = @session.temp_database
-        rewrite_columns(temp, info, old_column, new_name) unless temp.same?(database) || temp.page_count == 0
+      if temporary = @session.temp_database
+        rewrite_columns(temporary, info, old_column, new_name) unless temporary.same?(database) || temporary.page_count == 0
       end
       rewrite_columns(database, info, old_column, new_name)
       @session.reset_schema

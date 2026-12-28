@@ -57,3 +57,26 @@ describe SQL::Expression do
     end
   end
 end
+
+describe Grant::SQLiteEngine::SQL::Parser do
+  describe ".parse_schema" do
+    it "keeps separate offsets for identical names" do
+      positions = Hash(String, UInt32).new.compare_by_identity
+      sql = %(CREATE INDEX i ON t("x") WHERE "x" > 1)
+      SQL::Parser.parse_schema(sql, positions)
+      positions.values.sort!.should eq([13_u32, 18_u32, 20_u32, 31_u32])
+    end
+
+    context "at the boundary with no names" do
+      it "returns nil for empty text" do
+        SQL::Parser.parse_schema("").should be_nil
+      end
+    end
+
+    context "just past the boundary with a missing index term" do
+      it "reports the closing parenthesis" do
+        expect_raises(SQL::ParseError, "near \")\": syntax error") { SQL::Parser.parse_schema("CREATE INDEX i ON t()") }
+      end
+    end
+  end
+end

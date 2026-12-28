@@ -214,8 +214,12 @@ module Grant::SQLiteEngine::SQL
     end
 
     private def tracked_text(token : Token) : String
-      raw = text(token)
-      @positions.try { |positions| positions[raw] = token.start.to_u32 }
+      # Ordinary parses intern repeated text. A rename needs a distinct
+      # occurrence for each reference, including the same spelling twice.
+      positions = @positions
+      return text(token) unless positions
+      raw = @tokenizer.text(token)
+      positions[raw] = token.start.to_u32
       raw
     end
 

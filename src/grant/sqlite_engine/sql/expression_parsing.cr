@@ -202,6 +202,7 @@ module Grant::SQLiteEngine::SQL
       end
     end
 
+    # collar: none, expression_children_spec.cr checks token identity through Parser.parse_schema
     private def parse_primary : Expression
       token = peek
       case token.kind
