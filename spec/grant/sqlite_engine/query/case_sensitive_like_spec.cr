@@ -627,6 +627,18 @@ describe Grant::SQLiteEngine::Query::IntegrityCheck do
       grant.last.should end_with(%(["row 2 missing from index h1"]))
     end
 
+    it "checks WITHOUT ROWID primary key order even in quick_check" do
+      pending!(SQLiteEngineReferenceLibrary.pending_reason("a file C rewrote through writable_schema")) unless SQLiteEngineReferenceLibrary.linked?
+      setup = ["CREATE TABLE t(k TEXT PRIMARY KEY, v) WITHOUT ROWID", "INSERT INTO t VALUES ('a',1),('b',2)"]
+      grant, reference = QuickCheck.on_file_built_by_c(setup, QuickCheck::CHECKS)
+      grant.should eq(reference)
+      grant.each(&.should(end_with(%(["ok"]))))
+      setup << "PRAGMA writable_schema=1" << "UPDATE sqlite_schema SET sql='CREATE TABLE t(k TEXT PRIMARY KEY DESC, v) WITHOUT ROWID' WHERE name='t'"
+      grant, reference = QuickCheck.on_file_built_by_c(setup, QuickCheck::CHECKS)
+      grant.should eq(reference)
+      grant.each(&.should(end_with(%(["row not in PRIMARY KEY order for t"]))))
+    end
+
     context "at the boundary: index keys that match another row's (keys swapped, and NULL keys swapped)" do
       it "passes quick_check, which integrity_check fails, as in C" do
         pending!(SQLiteEngineReferenceLibrary.pending_reason("a file C rewrote through writable_schema")) unless SQLiteEngineReferenceLibrary.linked?

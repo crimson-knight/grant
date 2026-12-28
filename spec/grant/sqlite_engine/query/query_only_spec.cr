@@ -202,13 +202,8 @@ private module QueryOnlyDifferential
                  "PRAGMA query_only = 0", "VACUUM temp INTO 'DIR/q.db'", "VACUUM main INTO nocol"],
   }
 
-  # Scenarios another library answers otherwise: Apple's June 2025
-  # snapshot (VACUUM of an unknown schema, and its build options), an
-  # older release such as Ubuntu's 3.45 (PRAGMA optimize), and a newer one
-  # such as the 3.54.0 macOS 27 ships, whose REINDEX of a collation picks
-  # other indexes (#279): it rebuilds a rowid table's NOCASE or expression
-  # index for BINARY, and a WITHOUT ROWID key index by its other columns'
-  # own collations. They run only against the pinned 3.51.0.
+  # Changes to VACUUM temp INTO and collation matching in sqlite3Reindex
+  # make these scenarios specific to the pinned reference.
   REFERENCE_ONLY = {"vacuum into", "vacuum into off", "other statements", "pragmas optimize",
                     "reindex collations", "reindex expr", "reindex wr"}
 

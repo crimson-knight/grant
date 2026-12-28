@@ -74,6 +74,21 @@ describe Grant::SQLiteEngine::Query::PragmaValue do
       end
     end
 
+    it "uses the same Boolean rule for all connection flags, including the previous value" do
+      pending!(SQLiteEngineReferenceLibrary.pending_reason("numeric flags")) unless SQLiteEngineReferenceLibrary.linked?
+      flags = %w[foreign_keys defer_foreign_keys recursive_triggers query_only trusted_schema automatic_index legacy_alter_table cell_size_check reverse_unordered_selects writable_schema]
+      flags.each do |flag|
+        statements = [] of String
+        {"0", "1"}.each do |initial|
+          {"0", "1", "256", "'0x100'", "2147483647", "2147483648", "'full'", "-1", "''"}.each do |value|
+            statements << "PRAGMA #{flag}=#{initial}" << "PRAGMA #{flag}=#{value}" << "PRAGMA #{flag}"
+          end
+        end
+        grant, reference = PragmaValueDifferential.both(statements)
+        grant.should eq(reference)
+      end
+    end
+
     it "answers C's row for each spelling of PRAGMA secure_delete" do
       grant, c = PragmaValueDifferential.both(PragmaValueDifferential.boolean_list(
         ["'0x10'", "1.5", "'1abc'", "'full'", "-1", "'  1'", "4294967296", "256", "255", "'TRUE'", "no", "extra"]))
