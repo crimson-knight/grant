@@ -37,7 +37,8 @@ module WrittenTablesFixture
   end
 
   def self.plan(session : Query::Session, sql : String) : Query::StatementPlan
-    Query::StatementCompiler.compile(session, Grant::SQLiteEngine::SQL::Parser.parse(sql), sql)
+    statement = Grant::SQLiteEngine::SQL::Parser.parse(sql) || raise "no statement in #{sql}"
+    Query::StatementCompiler.compile(session, statement, sql)
   end
 
   # The names of the tables that *query* says it can write.
