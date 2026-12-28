@@ -187,35 +187,60 @@ module Grant::SQLiteEngine
       end
     end
 
-    # Removes index entries of a row of *layout*'s table, leaving the row.
-    def remove_index_entries(layout : TableLayout, list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+    # Removes index entries of a row of *layout*'s table, leaving the row
+    # (OP_IdxDelete). *list_of_new_entries* are the ones an UPDATE adds next:
+    # an entry with a computed term that is stored with the same bytes
+    # already stays, and leaves that list.
+    def remove_index_entries(layout : TableLayout, list_of_entries : Array({IndexLayout, Array(Value)}),
+                             list_of_new_entries : Array({IndexLayout, Array(Value)})? = nil) : Nil
       writer = btree_writer
       list_of_entries.each do |index, entry|
+        unless index.list_of_computed_terms.empty?
+          entry = entry_with_computed_terms(index, entry) || entry
+          next if list_of_new_entries && keep_stored_entry(index, entry, list_of_new_entries)
+        end
         unless writer.index_delete(index.entry.root_page, entry, index.comparator)
           raise CorruptDatabase.new("index #{index.entry.object_name} has no entry for a row of #{layout.table_name}", index.entry.root_page)
         end
       end
     end
 
+    # sqlite3VdbeFindIndexKey: the entry the row has in *index*. Its
+    # computed terms may hold another value than *entry*'s, computed now
+    # (another SQLite release turned the text into a slightly different
+    # number, say), so without an equal entry it is the one whose other
+    # fields, the row's key among them, are equal.
+    private def entry_with_computed_terms(index : IndexLayout, entry : Array(Value)) : Array(Value)?
+      root = index.entry.root_page
+      return entry if btree_writer.index_payload(root, entry, index.comparator)
+      each_index_btree_record(root) do |stored|
+        return stored if index.same_beside_computed_terms?(stored, entry)
+      end
+    end
+
+    # Whether *list_of_new_entries* has an entry for *index* of the bytes
+    # stored for *entry*; it is taken from the list, as nothing is to change.
+    private def keep_stored_entry(index : IndexLayout, entry : Array(Value), list_of_new_entries : Array({IndexLayout, Array(Value)})) : Bool
+      slot = list_of_new_entries.index { |(other, _key)| other.same?(index) }
+      return false unless slot
+      record = RecordEncoder.encode(list_of_new_entries[slot][1], text_encoding, writer_schema_format)
+      return false unless btree_writer.index_payload(index.entry.root_page, entry, index.comparator) == record
+      list_of_new_entries.delete_at(slot)
+      true
+    end
+
     # Removes the row (declared order, as stored) and its index entries
-    # (*list_of_entries*: each index that holds it with its entry).
-    def remove_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
+    # (*list_of_entries*: each index that holds it with its entry), with
+    # *list_of_new_entries* as `#remove_index_entries` takes them.
+    def remove_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)}),
+                   list_of_new_entries : Array({IndexLayout, Array(Value)})? = nil) : Nil
       writer = btree_writer
-      remove_index_entries(layout, list_of_entries)
+      remove_index_entries(layout, list_of_entries, list_of_new_entries)
       if rowid
         writer.table_delete(layout.entry.root_page, rowid)
       else
         comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
         writer.index_delete(layout.entry.root_page, layout.list_of_stored_positions.map { |position| row[position] }, comparator)
-      end
-    end
-
-    # Removes the index entries of the row only (REPLACE of a conflicting
-    # rowid: the table entry is overwritten by the new row).
-    def remove_index_entries(list_of_entries : Array({IndexLayout, Array(Value)})) : Nil
-      writer = btree_writer
-      list_of_entries.each do |index, entry|
-        writer.index_delete(index.entry.root_page, entry, index.comparator)
       end
     end
 

@@ -804,6 +804,8 @@ module Grant::SQLiteEngine::Query
       # C deletes and inserts again the entry of every index that holds a
       # column the SET list names, even when its value is the same
       # (indexColumnIsBeingUpdated), and leaves the other indexes alone.
+      # `Database#remove_index_entries` keeps the same entry of an index
+      # with a computed term.
       removed = old_entries.select do |(index, key)|
         names_a_set_column?(table, index, list_of_changed) || !new_entries.any? { |(other, other_key)| other.same?(index) && WriteRun.same_key?(key, other_key) }
       end
@@ -1063,10 +1065,10 @@ module Grant::SQLiteEngine::Query
       end
       if changes.deletes_old_row_first?(requirement)
         new_entries = index_entries(table, new_row, rowid)
-        table.database.remove_row(table.layout, old_rowid, stored_row, index_entries(table, stored_row, old_rowid))
+        table.database.remove_row(table.layout, old_rowid, stored_row, index_entries(table, stored_row, old_rowid), new_entries)
       else
         removed, added = moved_index_entries(table, stored_row, new_row, rowid, changes.list_of_changed)
-        table.database.remove_index_entries(table.layout, removed)
+        table.database.remove_index_entries(table.layout, removed, added)
       end
       if checked
         child_written(table, rowid, new_row, list_of_checked, stored_row)

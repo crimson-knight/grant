@@ -415,6 +415,17 @@ module Grant::SQLiteEngine
       end
     end
 
+    # The stored bytes of the entry equal to *key*, good until the next
+    # change, or nil when there is none.
+    def index_payload(root : UInt32, key : Array(Value), comparator : KeyComparator) : Bytes?
+      borrowing_scratch do
+        _path, page_number, index, found, _leaf = seek_key(root, key, comparator)
+        next unless found
+        page = BTreePage.read(@pager, page_number)
+        PayloadReader.read(@pager, page, page.payload(index))
+      end
+    end
+
     # Removes the entry equal to *key*. Returns false when there is none.
     # An entry on an interior page is replaced by its predecessor, the
     # largest entry of its left subtree, as sqlite3BtreeDelete does.
