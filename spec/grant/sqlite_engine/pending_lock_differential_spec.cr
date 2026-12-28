@@ -142,6 +142,7 @@ private module PendingLock
 
     private def hold_pending_byte : String
       holder = @holder = Process.new(PendingLock.lock_bytes_helper, [@main_path, "hold"], input: :pipe, output: :pipe, error: :inherit)
+      holder.output.read_timeout = Programs::ANSWER_TIMEOUT
       holder.output.gets || "the program ended"
     end
 
@@ -169,13 +170,18 @@ private module PendingLock
     @waiting_answers = {} of Char => String
 
     def initialize(engine_name : String, path : String, list_of_groups : Array(String))
-      list_of_groups.each do |names|
-        program = Process.new(PendingLock.programs_helper, [engine_name, path, names], input: :pipe, output: :pipe, error: :inherit)
-        program.output.read_timeout = ANSWER_TIMEOUT
-        @list_of_processes << program
-        names.each_char { |name| @process_of[name] = program }
+      begin
+        list_of_groups.each do |names|
+          program = Process.new(PendingLock.programs_helper, [engine_name, path, names], input: :pipe, output: :pipe, error: :inherit)
+          program.output.read_timeout = ANSWER_TIMEOUT
+          @list_of_processes << program
+          names.each_char { |name| @process_of[name] = program }
+        end
+        wait_until_open
+      rescue error : Exception
+        terminate_all
+        raise error
       end
-      wait_until_open
     end
 
     # Opening a file takes a SHARED lock for a moment, which a "bytes" step
@@ -185,10 +191,17 @@ private module PendingLock
       @process_of.each_key do |name|
         answer = finish(name)
         next if answer == "opened"
-        @list_of_processes.each(&.terminate)
-        @list_of_processes.each(&.wait)
         raise "the connection #{name} did not open: #{answer}"
       end
+    end
+
+    private def terminate_all : Nil
+      @list_of_processes.each do |program|
+        program.input.close unless program.input.closed?
+        program.terminate(graceful: false) unless program.terminated?
+      end
+      @list_of_processes.each(&.wait)
+      @list_of_processes.clear
     end
 
     # Sends *sql* to the connection *name* and does not wait.
@@ -226,8 +239,10 @@ private module PendingLock
     end
 
     def close : Nil
-      @list_of_processes.each(&.input.close)
-      @list_of_processes.each(&.wait.success?.should(be_true))
+      @list_of_processes.each { |program| program.input.close unless program.input.closed? }
+      statuses = @list_of_processes.map(&.wait)
+      @list_of_processes.clear
+      statuses.each(&.success?.should(be_true))
     end
   end
 
@@ -855,6 +870,10 @@ describe "A COMMIT on Grant's SQLite engine that readers hold up" do
             expect_raises(Exception, "the connection A did not open: 14 open: ") do
               PendingLock::Programs.new(engine_name, File.join(folder, "missing", "main.db"), ["A"])
             end
+            expect_raises(Exception, "the connection W did not open: 14 open: ") do
+              PendingLock::Programs.new(engine_name, File.join(folder, "missing", "main.db"), ["WD", "B"])
+            end
+            PendingLock.bytes_locked(path).should eq("none")
           end
         end
       end

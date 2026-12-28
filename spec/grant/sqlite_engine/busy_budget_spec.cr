@@ -171,7 +171,11 @@ module BusyBudget
     milliseconds <= 0.0 ? 0_u32 : Math.min(milliseconds, UInt32::MAX.to_f64).to_u32
   end
 
-  private def self.start_waiter(engine : Symbol, path : String, sql : String) : Process
+  # Starts the waiter helper process for *engine*, *path*, and *sql*, waiting
+  # up to *ready_timeout* for its `"ready"` line and terminating the helper on
+  # any failure.
+  def self.start_waiter(engine : Symbol, path : String, sql : String,
+                        ready_timeout : Time::Span = HELPER_TIMEOUT) : Process
     helper = Process.new(
       ensure_helper_built,
       [engine.to_s, path, BUSY_TIMEOUT_MILLISECONDS.to_s, sql],
@@ -179,13 +183,34 @@ module BusyBudget
       output: Process::Redirect::Pipe,
       error: Process::Redirect::Pipe
     )
-    ready_line = helper.output.gets
-    unless ready_line == "ready"
-      error_text = helper.error.gets_to_end
-      helper.wait
-      raise "busy_budget_helper failed before ready (#{ready_line.inspect}): #{error_text}"
+    helper.output.read_timeout = ready_timeout
+    helper.error.read_timeout = ready_timeout
+    waited = false
+    begin
+      ready_line = helper.output.gets
+      unless ready_line == "ready"
+        error_text = helper.error.gets_to_end
+        helper.wait
+        waited = true
+        raise "busy_budget_helper failed before ready (#{ready_line.inspect}): #{error_text}"
+      end
+      helper
+    rescue error : Exception
+      unless waited
+        helper.input.close unless helper.input.closed?
+        helper.terminate(graceful: false) unless helper.terminated?
+        helper.wait
+      end
+      raise error
     end
-    helper
+  end
+
+  # The helper's exit code, output and errors for *arguments*, with no signal
+  # to step.
+  def self.run_helper_arguments(arguments : Array(String)) : {Int32, String, String}
+    output, error = IO::Memory.new, IO::Memory.new
+    status = Process.run(ensure_helper_built, arguments, output: output, error: error)
+    {status.exit_code, output.to_s, error.to_s}
   end
 
   # The helper's exit code, output and errors for *timeout*, with no signal
@@ -193,9 +218,7 @@ module BusyBudget
   def self.run_helper(timeout : String) : {Int32, String, String}
     path = File.join(scratch, "helper_arguments.db")
     create_table_t(path)
-    output, error = IO::Memory.new, IO::Memory.new
-    status = Process.run(ensure_helper_built, ["grant", path, timeout, SELECT], output: output, error: error)
-    {status.exit_code, output.to_s, error.to_s}
+    run_helper_arguments(["grant", path, timeout, SELECT])
   end
 
   private def self.receive_waiter(helper : Process, done_channel : Channel(WaiterReply)) : WaiterReply
@@ -218,8 +241,8 @@ module BusyBudget
     # a second `sqlite3` process before the first takes PENDING: rolling back
     # the first releases PENDING with zero unlock gap while SHARED stays held.
     use_pending_handoff = expects_two_holds && second_lock.shared?
+    shell : SQLiteEngineShell? = nil
     second_shell : SQLiteEngineShell? = nil
-    shell = SQLiteEngineShell.new(path, busy_timeout: use_pending_handoff ? 0 : 10_000)
     done_channel = Channel(WaiterReply).new(1)
     started = Time.instant
     first_released = started
@@ -229,24 +252,30 @@ module BusyBudget
     finished_before_release = false
     reply = WaiterReply.new(0, 0_u32, "missing waiter reply")
     begin
+      primary_shell = SQLiteEngineShell.new(path, busy_timeout: use_pending_handoff ? 0 : 10_000)
+      shell = primary_shell
       if use_pending_handoff
         reader_shell = SQLiteEngineShell.new(path)
         second_shell = reader_shell
         reader_shell.run(second_lock.taking_sql("second"), drain_errors: false)
-        shell.run(HeldLock::Reserved.taking_sql("first"), drain_errors: false)
-        pending_lines = shell.run("COMMIT;")
+        primary_shell.run(HeldLock::Reserved.taking_sql("first"), drain_errors: false)
+        pending_lines = primary_shell.run("COMMIT;")
         raise "expected PENDING hold while reader holds SHARED, got: #{pending_lines}" unless SQLiteEngineShell.busy?(pending_lines)
       else
-        shell.run(first_lock.taking_sql("first"), drain_errors: false)
+        primary_shell.run(first_lock.taking_sql("first"), drain_errors: false)
       end
 
       spawn do
-        line = helper.output.gets
-        if line && line.starts_with?("done ")
-          parts = line.split(' ', 3)
-          done_channel.send(WaiterReply.new(parts[1].to_i32, parts[2].to_u32))
-        else
-          done_channel.send(WaiterReply.new(0, 0_u32, "unexpected output #{line.inspect}: #{helper.error.gets_to_end}"))
+        begin
+          line = helper.output.gets
+          if line && line.starts_with?("done ")
+            parts = line.split(' ', 3)
+            done_channel.send(WaiterReply.new(parts[1].to_i32, parts[2].to_u32))
+          else
+            done_channel.send(WaiterReply.new(0, 0_u32, "unexpected output #{line.inspect}: #{helper.error.gets_to_end}"))
+          end
+        rescue error : Exception
+          done_channel.send(WaiterReply.new(0, 0_u32, error.message || error.class.name))
         end
       end
 
@@ -262,7 +291,7 @@ module BusyBudget
         reply = early
         finished_before_release = true
         if use_pending_handoff
-          shell.run("ROLLBACK;", drain_errors: false)
+          primary_shell.run("ROLLBACK;", drain_errors: false)
           first_released = Time.instant
           last_released = first_released
           if reader_shell = second_shell
@@ -270,17 +299,17 @@ module BusyBudget
             last_released = Time.instant
           end
         else
-          shell.run("COMMIT;", drain_errors: false)
+          primary_shell.run("COMMIT;", drain_errors: false)
           first_released = Time.instant
           last_released = first_released
         end
       when timeout(list_of_holds[0].milliseconds)
         if second_hold = list_of_holds[1]?
           if use_pending_handoff
-            shell.run("ROLLBACK;", drain_errors: false)
+            primary_shell.run("ROLLBACK;", drain_errors: false)
             first_released = Time.instant
           else
-            lines = shell.run("COMMIT;\n#{second_lock.taking_sql("second")}\n#{PRINT_PASSED}", drain_errors: false)
+            lines = primary_shell.run("COMMIT;\n#{second_lock.taking_sql("second")}\n#{PRINT_PASSED}", drain_errors: false)
             first_released = Time.instant
             passed_between = lines.includes?("passed") || lines.includes?("wal")
           end
@@ -292,18 +321,18 @@ module BusyBudget
             finished = Time.instant
             reply = during_second
             finished_before_release = true
-            release_holder = second_shell || shell
+            release_holder = second_shell || primary_shell
             release_holder.run("COMMIT;", drain_errors: false)
             last_released = Time.instant
           when timeout(second_hold.milliseconds)
-            release_holder = second_shell || shell
+            release_holder = second_shell || primary_shell
             release_holder.run("COMMIT;", drain_errors: false)
             last_released = Time.instant
             reply = receive_waiter(helper, done_channel)
             finished = Time.instant
           end
         else
-          shell.run("COMMIT;", drain_errors: false)
+          primary_shell.run("COMMIT;", drain_errors: false)
           first_released = Time.instant
           last_released = first_released
           reply = receive_waiter(helper, done_channel)
@@ -325,7 +354,9 @@ module BusyBudget
       )
       HeldStep.new(outcome, held_ms, passed_between, expects_two_holds)
     ensure
-      shell.close
+      if primary_shell = shell
+        primary_shell.close
+      end
       if reader_shell = second_shell
         reader_shell.close
       end
@@ -339,8 +370,11 @@ module BusyBudget
   # sound, and its index has them, each time.
   private def self.check_file(path : String) : Nil
     shell = SQLiteEngineShell.new(path)
-    list_of_rows = shell.run("SELECT v FROM t NOT INDEXED;")
-    shell.close
+    list_of_rows = begin
+      shell.run("SELECT v FROM t NOT INDEXED;")
+    ensure
+      shell.close
+    end
     SQLiteFileCheck.expect_sound(path, list_of_rows, column: "v")
   end
 
@@ -456,15 +490,21 @@ module BusyBudget
     path = File.join(scratch, "#{engine}_exclusive.db")
     create_table_t(path)
     shell = SQLiteEngineShell.new(path)
-    code, database = Engine.named(engine).open(path)
-    raise "open #{code}" unless code == Engine::OK_CODE
+    database : Engine::Database? = nil
+    lock_held = false
     begin
+      code, opened = Engine.named(engine).open(path)
+      database = opened
+      raise "open #{code}" unless code == Engine::OK_CODE
       shell.run("BEGIN EXCLUSIVE; INSERT INTO t (v) VALUES ('held');", drain_errors: false)
-      exec(database, "PRAGMA busy_timeout=#{timeout}")
-      list_of_sql.map { |sql| prepare_and_step(database, sql) }
+      lock_held = true
+      exec(opened, "PRAGMA busy_timeout=#{timeout}")
+      list_of_sql.map { |sql| prepare_and_step(opened, sql) }
     ensure
-      database.close
-      shell.run("COMMIT;", drain_errors: false)
+      if opened = database
+        opened.close
+      end
+      shell.run("COMMIT;", drain_errors: false) if lock_held
       shell.close
       check_file(path)
     end
@@ -524,7 +564,7 @@ describe BusyBudget do
     end
   end
 
-  # What busy_budget_helper.cr does with its third argument.
+  # What busy_budget_helper.cr does with its arguments.
   describe ".run_helper" do
     it "prepares the statement with the busy_timeout of these specs" do
       BusyBudget.run_helper(BusyBudget::BUSY_TIMEOUT_MILLISECONDS.to_s).should eq({0, "ready\n", ""})
@@ -536,34 +576,95 @@ describe BusyBudget do
       end
     end
 
-    context "just past the boundary: a busy_timeout below 0, above 65535, or no number" do
-      it "exits with 2 and names the argument" do
-        {"-1", "65536", "soon"}.each do |timeout|
+    context "just past the boundary: missing or extra arguments, empty, below 0, above 65535, no number, or unknown engine" do
+      it "exits with 2 and prints usage when an argument is missing or extra" do
+        path = File.join(BusyBudget.scratch, "helper_usage.db")
+        BusyBudget.create_table_t(path)
+        expected_usage = "usage: busy_budget_helper ENGINE PATH BUSY_TIMEOUT_MS SQL\n"
+        [
+          [] of String,
+          ["grant", path, "0"],
+          ["grant", path, "0", BusyBudget::SELECT, "extra"],
+        ].each do |arguments|
+          BusyBudget.run_helper_arguments(arguments).should eq({2, "", expected_usage})
+        end
+      end
+
+      it "exits with 2 and names the argument for an empty or out-of-range busy_timeout" do
+        {"", "-1", "65536", "soon"}.each do |timeout|
           answer = BusyBudget.run_helper(timeout)
           answer.should eq({2, "", "invalid busy_timeout_ms: #{timeout}\n"})
           answer.should_not eq({0, "ready\n", ""})
+        end
+      end
+
+      it "exits with 1 and names an unknown engine" do
+        path = File.join(BusyBudget.scratch, "helper_engine.db")
+        BusyBudget.create_table_t(path)
+        BusyBudget.run_helper_arguments(["other", path, "0", BusyBudget::SELECT]).should eq({1, "", "unknown engine: other\n"})
+      end
+    end
+  end
+
+  describe ".start_waiter" do
+    it "starts the helper with a read timeout and closes cleanly without stepping" do
+      path = File.join(BusyBudget.scratch, "start_waiter.db")
+      BusyBudget.create_table_t(path)
+      helper = BusyBudget.start_waiter(:grant, path, BusyBudget::SELECT)
+      helper.output.read_timeout.should eq(BusyBudget::HELPER_TIMEOUT)
+      helper.input.close
+      helper.wait.success?.should be_true
+    end
+
+    context "at the boundary: an explicit ready timeout" do
+      it "applies the given timeout to the helper pipes and closes cleanly" do
+        path = File.join(BusyBudget.scratch, "start_waiter_timeout.db")
+        BusyBudget.create_table_t(path)
+        helper = BusyBudget.start_waiter(:grant, path, BusyBudget::SELECT, ready_timeout: 5.seconds)
+        helper.output.read_timeout.should eq(5.seconds)
+        helper.error.read_timeout.should eq(5.seconds)
+        helper.input.close
+        helper.wait.success?.should be_true
+      end
+    end
+
+    context "just past the boundary: the helper cannot open the database" do
+      it "terminates the helper and raises with the exact failure message" do
+        missing_path = File.join(BusyBudget.scratch, "missing_folder", "helper.db")
+        expect_raises(Exception, "busy_budget_helper failed before ready (nil): open 14: ") do
+          BusyBudget.start_waiter(:grant, missing_path, BusyBudget::SELECT)
         end
       end
     end
   end
 
   describe BusyBudget::HeldStep do
-    context "at the boundary: holds that end one sleep from busy_timeout" do
+    context "at the boundary: 0 ms, holds that end one sleep from busy_timeout, and UInt32::MAX" do
       it "counts the run" do
+        zero = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 0_u32, first_hold_milliseconds: 0_u32)
+        BusyBudget::HeldStep.new(zero, 0_u32, false, false).disturbed?(500_u16).should be_false
+        BusyBudget::HeldStep.new(zero, 0_u32, false, true).disturbed?(500_u16).should be_false
+        BusyBudget::HeldStep.new(zero, 1_600_u32, false, true).disturbed?(2_100_u16).should be_false
         outcome = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: 1_399_u32)
         BusyBudget::HeldStep.new(outcome, 1_600_u32, false, true).disturbed?(2_100_u16).should be_false
         BusyBudget::HeldStep.new(outcome, 1_400_u32, false, true).disturbed?(500_u16).should be_false
+        BusyBudget::HeldStep.new(outcome, UInt32::MAX, false, true).disturbed?(2_100_u16).should be_false
+        BusyBudget::HeldStep.new(outcome, UInt32::MAX, false, false).disturbed?(2_100_u16).should be_false
       end
     end
 
-    context "just past the boundary: holds that end nearer" do
+    context "just past the boundary: holds that end nearer or overflow the within-budget edge" do
       it "calls the run disturbed" do
         outcome = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: 900_u32)
         BusyBudget::HeldStep.new(outcome, 1_599_u32, false, true).disturbed?(2_100_u16).should be_true
         BusyBudget::HeldStep.new(outcome, 1_401_u32, false, true).disturbed?(500_u16).should be_true
+        BusyBudget::HeldStep.new(outcome, UInt32::MAX, false, false).disturbed?(500_u16).should be_true
         long_first = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: 1_400_u32,
           finished_before_release: true)
         BusyBudget::HeldStep.new(long_first, 1_650_u32, false, true).disturbed?(2_100_u16).should be_true
+        max_first = BusyBudget::Outcome.new(BusyBudget::BUSY_CODE, 1_500_u32, first_hold_milliseconds: UInt32::MAX,
+          finished_before_release: true)
+        BusyBudget::HeldStep.new(max_first, UInt32::MAX, false, true).disturbed?(2_100_u16).should be_true
       end
     end
   end
