@@ -235,7 +235,8 @@ if SQLiteEngineReferenceLibrary.linked?
       setup << "INSERT INTO t VALUES(1)"
       schema_result("ALTER TABLE t ADD b INT DEFAULT '2'", setup).should be_nil
       schema_result("ALTER TABLE t ADD b INT DEFAULT 'x'", setup).should eq("type mismatch on DEFAULT")
-      schema_result("ALTER TABLE t ADD b INT AS ('x')", setup).should eq("type mismatch on DEFAULT")
+      schema_result("ALTER TABLE t ADD b INT AS ('x')", setup).should eq("constraint failed")
+      schema_result("ALTER TABLE t ADD b INT AS (NULL) NOT NULL", setup).should eq("NOT NULL constraint failed")
     end
   end
 

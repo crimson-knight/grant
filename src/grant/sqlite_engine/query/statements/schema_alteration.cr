@@ -545,7 +545,10 @@ module Grant::SQLiteEngine::Query
         StoredValue.for_strict_column(added.declared_type, added.column_name, value) if strict
         break unless generated
       end
-    rescue ConstraintError | ConstraintViolation
+    rescue ConstraintError
+      # The generated expression fails inside pragma_quick_check.
+      raise ConstraintError.new("constraint failed")
+    rescue ConstraintViolation
       raise SQLError.new("type mismatch on DEFAULT")
     end
 

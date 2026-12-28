@@ -213,6 +213,17 @@ private module QueryOnlyDifferential
   READONLY  = "8 attempt to write a readonly database"
 end
 
+describe "SQL errors during a STRICT schema change" do
+  it "reports the reference codes and leaves the table writable after each refusal" do
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("strict column checks")) unless SQLiteEngineReferenceLibrary.linked?
+    grant, reference = QueryOnlyDifferential.both(["CREATE TABLE t(a INT) STRICT", "INSERT INTO t VALUES(1)",
+                                                   "ALTER TABLE t ADD b INT DEFAULT 'x'", "ALTER TABLE t ADD c INT AS ('x')",
+                                                   "INSERT INTO t VALUES(2)", "SELECT * FROM t ORDER BY a"])
+    grant.should eq(reference)
+    grant[-2].should end_with(%(["1", "2"]))
+  end
+end
+
 describe Grant::SQLiteEngine::Query::Session do
   describe "#begin_write_transaction" do
     it "refuses each kind of write while query_only is on, as C does, and changes nothing" do
