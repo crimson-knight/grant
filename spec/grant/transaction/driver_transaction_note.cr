@@ -42,15 +42,19 @@ module DriverTransactionDatabase
     DriverTransactionNote.adapter
   end
 
-  # A new table, and an empty record of callbacks.
-  def self.prepare(& : ->) : Nil
+  # A new table, and an empty record of callbacks. With *in_memory*, SQLite keeps
+  # the table on the one connection of the pool, where `.stored` cannot read it.
+  def self.prepare(in_memory : Bool = false, & : ->) : Nil
     directory = nil.as(String?)
-    if CURRENT_ADAPTER == "sqlite"
+    in_memory &&= CURRENT_ADAPTER == "sqlite"
+    if in_memory
+      @@url = "sqlite3::memory:"
+    elsif CURRENT_ADAPTER == "sqlite"
       directory = File.tempname("grant-driver-transaction")
       Dir.mkdir_p(directory)
       @@url = "sqlite3:#{File.join(directory, "notes.sqlite3")}"
     end
-    Grant::ConnectionRegistry.establish_connection(database: "driver_transaction", adapter: ADAPTER_CLASS, url: url, role: :primary)
+    Grant::ConnectionRegistry.establish_connection(database: "driver_transaction", adapter: ADAPTER_CLASS, url: url, role: :primary, pool_size: 2, initial_pool_size: 1, max_idle_pool_size: 1)
     DriverTransactionNote.migrator.drop_and_create
     DriverTransactionNote.list_of_committed.clear
     DriverTransactionNote.list_of_rolled_back.clear
@@ -66,7 +70,7 @@ module DriverTransactionDatabase
       adapter.database.close
       if directory
         FileUtils.rm_rf(directory)
-      else
+      elsif !in_memory
         with_second_connection(&.exec("DROP TABLE driver_transaction_notes"))
       end
     end

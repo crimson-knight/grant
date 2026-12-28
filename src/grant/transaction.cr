@@ -307,6 +307,11 @@ module Grant::Transaction
     @savepoint : SavepointMarker?
     @settled : Bool = false
 
+    # Undoes what the start of a savepoint changed for this fiber.
+    #
+    # :nodoc:
+    property leave_level : Proc(Nil)? = nil
+
     # :nodoc:
     def initialize(@state : TransactionState?)
     end
@@ -1091,10 +1096,8 @@ module Grant::Transaction
   end
 
   # Opens a savepoint of *state* that stays open until its handle ends it.
-  #
-  # :nodoc:
   @[TypeOnce]
-  def self.begin_manual_savepoint(state : TransactionState) : Handle
+  private def self.begin_manual_savepoint(state : TransactionState) : Handle
     name = state.next_savepoint_name
     marks = savepoint_marks(state)
     execute_control(state.connection, state.adapter, "SAVEPOINT #{name}")
@@ -1106,10 +1109,8 @@ module Grant::Transaction
 
   # Opens a real transaction on *conn* with *statements*. When *owned*, its end
   # gives *conn* back to the pool.
-  #
-  # :nodoc:
   @[TypeOnce]
-  def self.begin_manual_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, statements : Array(String), owned : Bool = false) : Handle
+  private def self.begin_manual_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, statements : Array(String), owned : Bool = false) : Handle
     begin
       send_begin(conn, adapter, statements)
     rescue ex
@@ -1132,6 +1133,7 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
+      leave_level(handle)
       execute_control(state.connection, state.adapter, "RELEASE SAVEPOINT #{savepoint.name}")
       handle.settle
       state.manual_savepoints.delete(handle)
@@ -1151,6 +1153,7 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
+      leave_level(handle)
       rollback_to_savepoint(state, savepoint.name, savepoint.marks)
       handle.settle
       state.manual_savepoints.delete(handle)
@@ -1160,6 +1163,15 @@ module Grant::Transaction
 
     raise NotOpenError.new("Transaction was not opened with begin_transaction") unless state.manual?
     settle_manual(state, Grant::Events::TransactionOutcome::Rollback)
+  end
+
+  # Comes before the statement that ends the savepoint of *handle*. Runs once, also
+  # when that statement fails and another end follows.
+  @[TypeOnce]
+  private def self.leave_level(handle : Handle) : Nil
+    return unless leave_level = handle.leave_level
+    handle.leave_level = nil
+    leave_level.call
   end
 
   # Settles a manual transaction, gives its connection back and runs the

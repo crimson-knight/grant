@@ -14,45 +14,34 @@ module Grant::Transaction
   # end
   # ```
   class DriverTransaction < DB::Transaction
-    # The statement that crystal-db sends, so the transaction keeps the server's
-    # own defaults for isolation, locks and read-only.
-    BEGIN_STATEMENTS = ["BEGIN"]
-
     getter connection : DB::Connection
 
-    # The transaction whose savepoint this is, or `nil` for a real one.
-    @enclosing : TransactionState?
-    @enclosing_was_joinable : Bool = true
-    @moved_to_top : Bool = false
-
     # :nodoc:
-    def initialize(@connection : DB::Connection, adapter : Grant::Adapter::Base)
-      if state = Grant::Transaction.open_state_on?(connection)
-        @enclosing = state
-        @handle = Grant::Transaction.begin_manual_savepoint(state)
-        enter(state)
-      else
-        @handle = Grant::Transaction.begin_manual_real(connection, adapter, Options.new, BEGIN_STATEMENTS)
-      end
+    # collar: none, DB::Connection#begin_transaction calls it; its describe covers the boundary.
+    def initialize(@connection : DB::Connection, @handle : Handle)
     end
 
-    # Stores the work: the real transaction commits, and a savepoint becomes part
-    # of the transaction around it. When the database refuses, the work is undone.
+    # Stores the work: a real transaction commits, and a savepoint becomes part of
+    # the transaction around it. When the database refuses, the work is undone.
     def commit : Nil
       refuse_a_second_end
-      leave
+      @closed = true
       begin
         @handle.commit
-      rescue error
-        undo_refused_savepoint if @handle.open?
-        raise error
+      rescue refusal
+        begin
+          undo_refused_savepoint if @handle.open?
+        ensure
+          raise refusal
+        end
       end
     end
 
     # Undoes the work of this transaction or savepoint.
     def rollback : Nil
       refuse_a_second_end
-      close
+      @closed = true
+      @handle.rollback
     end
 
     # True after `#commit`, `#rollback` or `#close`, also one that raised, and
@@ -67,57 +56,41 @@ module Grant::Transaction
       connection.begin_transaction
     end
 
+    # crystal-db's savepoints call the next two on the transaction around them, so
+    # an app that nests `tx.transaction` compiles only with them. Here the
+    # transaction around a savepoint is never asked.
     # :nodoc:
+    # collar: none, the "#begin_transaction" describe opens savepoints of this one.
+    def create_save_point_transaction(parent : DB::Transaction) : DB::Transaction
+      begin_transaction
+    end
+
+    # :nodoc:
+    # collar: none, see #create_save_point_transaction.
     def release_from_nested_transaction : Nil
     end
 
-    # Rolls back, so an open transaction never stays behind on the connection.
+    # Rolls back, so `#close` leaves no open transaction on the connection.
+    # collar: none, crystal-db's `#close` calls it; "#rollback" in driver_transaction_spec.cr covers it.
     protected def do_close : Nil
-      return if closed?
-      leave
-      @handle.rollback
+      rollback unless closed?
     end
 
     private def refuse_a_second_end : Nil
       raise DB::Error.new("Transaction already closed") if closed?
     end
 
-    # Makes *state* the innermost level that plain blocks and saves join, also
-    # when a transaction on another connection was opened inside it.
-    private def enter(state : TransactionState) : Nil
-      @enclosing_was_joinable = state.joinable?
-      state.joinable = true
-      stack = Grant::Transaction.fiber_stack
-      return if stack.last?.same?(state)
-      stack.push(state)
-      @moved_to_top = true
-    end
-
-    # Undoes `#enter`. Comes before the statement that ends the savepoint.
-    private def leave : Nil
-      @closed = true
-      return unless state = @enclosing
-      state.joinable = @enclosing_was_joinable
-      return unless @moved_to_top
-      stack = Grant::Transaction.fiber_stack
-      position = stack.rindex(&.same?(state))
-      stack.delete_at(position) if position
-    end
-
-    # The refusal is what the caller gets; a second error is logged.
     private def undo_refused_savepoint : Nil
       @handle.rollback
     rescue error
       Grant::Log.warn(exception: error) { "Rollback after a refused savepoint release failed" }
+      raise error
     end
   end
 
-  # The open transaction of this fiber that runs on *connection*, or `nil`.
-  #
-  # :nodoc:
-  def self.open_state_on?(connection : DB::Connection) : TransactionState?
-    Fiber.current.grant_transaction_stack.try(&.reverse_each.find(&.raw_connection.same?(connection)))
-  end
+  # The statement that crystal-db sends, so a transaction opened with it keeps
+  # the server's defaults for isolation, locks and read-only.
+  private DRIVER_BEGIN = ["BEGIN"]
 
   # The adapter that lent *connection* to this fiber, or `nil`: its statements
   # run on that connection now, because of an open transaction, a schema tenant
@@ -136,6 +109,41 @@ module Grant::Transaction
     lender = Fiber.current.grant_pinned_connections.try(&.key_for?(connection))
     lender unless tenant && tenant.adapter.same?(lender)
   end
+
+  # Opens a manual transaction on *connection*, which *adapter* lent to this
+  # fiber, or a savepoint when one is open on it.
+  #
+  # :nodoc:
+  def self.begin_manual_on(connection : DB::Connection, adapter : Grant::Adapter::Base) : Handle
+    state = open_state_on?(connection)
+    return begin_manual_real(connection, adapter, Options.new, DRIVER_BEGIN) unless state
+
+    handle = begin_manual_savepoint(state)
+    handle.leave_level = enter_level(state)
+    handle
+  end
+
+  private def self.open_state_on?(connection : DB::Connection) : TransactionState?
+    Fiber.current.grant_transaction_stack.try(&.reverse_each.find(&.raw_connection.same?(connection)))
+  end
+
+  # Makes *state* the innermost transaction, also when one on another connection
+  # was opened inside it, and lets plain blocks and saves join it. Returns what
+  # undoes this.
+  private def self.enter_level(state : TransactionState) : Proc(Nil)
+    was_joinable = state.joinable?
+    state.joinable = true
+    stack = fiber_stack
+    moved = !stack.last?.same?(state)
+    stack.push(state) if moved
+
+    -> do
+      state.joinable = was_joinable
+      position = stack.rindex(&.same?(state)) if moved
+      stack.delete_at(position) if position
+      nil
+    end
+  end
 end
 
 # This reopens a crystal-db type on purpose. It was written against crystal-db
@@ -150,6 +158,6 @@ abstract class DB::Connection
     lender = Grant::Transaction.lender_of?(self) unless @transaction
     return previous_def unless lender
 
-    Grant::Transaction::DriverTransaction.new(self, lender)
+    Grant::Transaction::DriverTransaction.new(self, Grant::Transaction.begin_manual_on(self, lender))
   end
 end
