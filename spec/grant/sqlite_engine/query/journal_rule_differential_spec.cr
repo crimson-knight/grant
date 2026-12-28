@@ -61,6 +61,11 @@ describe "Whether a statement may abort, next to C SQLite 3.55.0" do
      "LIMIT 1 OFFSET 0" => true}.each do |limit, expected|
       Rules.check(limit, expected, plain, "INSERT INTO t(a, v) SELECT a, #{long} FROM s #{limit}")
     end
+
+    # sqlite3CodeSubselect: a subquery of one row tests `limit <> 0`, unless
+    # the LIMIT is 0 or 1 already.
+    {"(SELECT a FROM s LIMIT 0)", "(SELECT a FROM s LIMIT 1)", "a IN (SELECT a FROM s LIMIT 2)"}.each { |value| Rules.check_value(value, false) }
+    {"(SELECT a FROM s LIMIT 2)", "(SELECT a FROM s LIMIT -1)", "EXISTS (SELECT a FROM s LIMIT 2)"}.each { |value| Rules.check_value(value, true) }
   end
 
   describe "a window function (windowAggStep, windowAggFinal, windowCheckValue)" do
@@ -102,6 +107,18 @@ describe "Whether a statement may abort, next to C SQLite 3.55.0" do
         Rules.check("INSERT#{policy} where the column is #{column}", expected, ["CREATE TABLE n (id INTEGER PRIMARY KEY, #{column}, v)"],
           "INSERT#{policy} INTO n(a, v) SELECT 7, #{long}")
       end
+    end
+  end
+
+  # regTrigCnt: b is checked again with ABORT when some key of the table is
+  # ON CONFLICT REPLACE and its delete fires a trigger, although this UPDATE
+  # leaves that key alone.
+  describe "the recheck of the unique keys (sqlite3GenerateConstraintChecks)" do
+    table = "CREATE TABLE k (id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE ON CONFLICT IGNORE, v)"
+    rows = ["INSERT INTO k(a, b) VALUES (1, 10), (2, 20)", "CREATE TRIGGER k_after AFTER DELETE ON k BEGIN SELECT 1; END"]
+    {"ON" => true, "OFF" => false}.each do |setting, expected|
+      Rules.check("a DELETE trigger exists and recursive_triggers is #{setting}", expected, ["PRAGMA recursive_triggers = #{setting}", table] + rows,
+        "UPDATE k SET b = b + 1, v = #{long}")
     end
   end
 

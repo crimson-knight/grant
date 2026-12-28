@@ -736,7 +736,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def calls_function?(call : SQL::FunctionCall) : Bool
-      !call.over.nil? || !call.over_name.nil? || !INLINE_FUNCTIONS.includes?(call.name.value.downcase)
+      !INLINE_FUNCTIONS.includes?(call.name.value.downcase)
     end
 
     # Reading a virtual column computes it. NEW and OLD are rows already
