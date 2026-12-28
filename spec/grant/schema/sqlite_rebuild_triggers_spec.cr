@@ -373,7 +373,7 @@ module SqliteRebuildTriggers
 
     def self.same_picture?(database : Database, before : Array(String)) : Bool
       database.picture == before
-    rescue DB::Error | Grant::ErrorBase
+    rescue Grant::SQLite3::Exception | DB::Error | Grant::ErrorBase
       false
     end
 
