@@ -206,6 +206,18 @@ describe "SQLite engine: excluded in DO UPDATE" do
         errors.should eq({"UNIQUE constraint failed: t.c", "UNIQUE constraint failed: t.c"})
       end
 
+      # C SQLite 3.51.0 rewrote `excluded.z` as the renamed table's own column,
+      # so the upsert kept the old value.
+      it "reads the refused row in a trigger after the upsert's table is renamed" do
+        renamed = [
+          "CREATE TABLE t(a INTEGER PRIMARY KEY, z)", "CREATE TABLE s(a, z)",
+          "CREATE TRIGGER s_insert AFTER INSERT ON s BEGIN INSERT INTO t VALUES (new.a, new.z) ON CONFLICT(a) DO UPDATE SET z = excluded.z; END",
+          "ALTER TABLE t RENAME TO t2", "INSERT INTO s VALUES (1, 'old')", "INSERT INTO s VALUES (1, 'new')",
+        ]
+        both_values(renamed, "SELECT z FROM t2").should eq({"new", "new"})
+        both_values(renamed, "SELECT instr(sql, 'SET z = excluded.z') > 0 FROM sqlite_schema WHERE name = 's_insert'").should eq({1_i64, 1_i64})
+      end
+
       it "stores a REAL column's real beside a VIRTUAL column" do
         both_values([
           "CREATE TABLE t(a INTEGER PRIMARY KEY, v AS (1), r REAL, c UNIQUE, o)", "INSERT INTO t(a, r, c) VALUES (3, 1, 1)",
