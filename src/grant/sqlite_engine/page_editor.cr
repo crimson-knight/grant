@@ -166,15 +166,14 @@ module Grant::SQLiteEngine
       first_free = pointer_array_end
       top = content_start
       total = top + @data[@header_offset + 7]
-      block = u16(@header_offset + 1)
+      block = freeblock_at(@header_offset + 1)
       if block != 0
         raise CorruptDatabase.new("freeblock #{block} lies above the content area", @number) if block < top
         loop do
-          raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block > @usable_size - 4
           size = u16(block + 2)
           raise CorruptDatabase.new("freeblock #{block} of #{size} bytes is shorter than 4", @number) if size < 4
           total += size
-          following = u16(block)
+          following = freeblock_at(block)
           if following == 0
             raise CorruptDatabase.new("freeblock #{block} runs past the usable size", @number) if block + size > @usable_size
             break
@@ -308,12 +307,6 @@ module Grant::SQLiteEngine
       end
       finish_defragment(content.to_u32, (pointers + count * 2).to_u32)
       true
-    end
-
-    private def freeblock_at(offset : Int32) : Int32
-      block = u16(offset)
-      raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block > @usable_size - 4
-      block
     end
 
     # defragment_out: the content area starts at *top* (up to 65,536), no
@@ -558,13 +551,12 @@ module Grant::SQLiteEngine
     private def free_space_at(start : Int32, space : Int32) : Nil
       finish = start + space
       pointer = @header_offset + 1
-      following = u16(pointer)
+      following = freeblock_at(pointer)
       while following != 0 && following < start
         raise CorruptDatabase.new("freeblocks are out of order", @number) if following <= pointer
         pointer = following
-        following = u16(following)
+        following = freeblock_at(following)
       end
-      raise CorruptDatabase.new("freeblock #{following} is outside the page", @number) if following > @usable_size - 4
       fragments = 0
       if following != 0 && finish + 3 >= following
         raise CorruptDatabase.new("the cell at #{start} overlaps freeblock #{following}", @number) if finish > following
@@ -602,6 +594,15 @@ module Grant::SQLiteEngine
         put_u16(start, following)
         put_u16(start + 2, finish - start)
       end
+    end
+
+    # The freeblock the pointer at *offset* names, 0 for none. Raises when
+    # its 4-byte header would run past the page: the one place the engine
+    # checks this, for every walk along the chain.
+    private def freeblock_at(offset : Int32) : Int32
+      block = u16(offset)
+      raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block > @usable_size - 4
+      block
     end
 
     private def u16(offset : Int32) : Int32

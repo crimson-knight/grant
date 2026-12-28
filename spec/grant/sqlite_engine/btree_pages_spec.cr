@@ -453,6 +453,16 @@ describe Grant::SQLiteEngine::PageEditor do
         expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 490 of 3 bytes is shorter than 4") { editor.free_space }
       end
 
+      {1, 468}.each do |offset|
+        it "raises when the pointer at #{offset} names a freeblock 3 bytes before the page end" do
+          editor = BTreePages.leaf
+          3.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+          editor.remove_cell(1)
+          editor.data[offset, 2].copy_from(BTreePages.field(509_u16))
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 509 is outside the page") { editor.free_space }
+        end
+      end
+
       {
         "a freeblock of 3 bytes"                              => {424_u16 => BTreePages.field(3_u16)},
         "a freeblock that starts 3 bytes before the page end" => {1_u16 => BTreePages.field(509_u16)},
@@ -500,6 +510,24 @@ describe Grant::SQLiteEngine::PageEditor do
         editor.list_of_cells.first.should eq(BTreePages.cell(0_u8, 20_u8))
       end
 
+      # Three cells of 22 bytes start at 490, 468 and 446; the middle one
+      # becomes the freeblock at 468.
+      {
+        {"freeblock 509 is outside the page", 1, 509_u16, 0},
+        {"freeblock 509 is outside the page", 468, 509_u16, 0},
+        {"freeblock 468 runs past the usable size", 470, 45_u16, 1},
+      }.each do |message, offset, value, index|
+        it "raises that #{message} for #{value} at #{offset}, and keeps every cell" do
+          editor = BTreePages.leaf
+          3.times { |number| editor.insert_cell(number, BTreePages.cell(number.to_u8, 20_u8)) }
+          editor.remove_cell(1)
+          editor.data[offset, 2].copy_from(BTreePages.field(value))
+          before = editor.data.dup
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, message) { editor.remove_cell(index) }
+          editor.data.should eq(before)
+        end
+      end
+
       {
         "the freeblock ends 1 byte into the row"           => { {424_u16 => BTreePages.field(46_u16)}, 1 },
         "the freeblock starts 1 byte before its end"       => { {1_u16 => BTreePages.field(421_u16), 421_u16 => Bytes[0, 0, 0, 46]}, 3 },
@@ -543,6 +571,20 @@ describe Grant::SQLiteEngine::PageEditor do
         BTreePages.freeblocks(editor).should be_empty
         BTreePages.content_start(editor).should eq(BTreePages::PAGE_SIZE - 15)
         editor.list_of_cells.should eq([list[0], list[2], list[4]])
+      end
+    end
+
+    context "just past the boundary: a first or second freeblock 3 bytes before the page end" do
+      {1, 468}.each do |offset|
+        it "raises for the pointer at #{offset}, and keeps every cell" do
+          editor = BTreePages.leaf
+          3.times { |number| editor.insert_cell(number, BTreePages.cell(number.to_u8, 20_u8)) }
+          editor.remove_cell(1)
+          editor.data[offset, 2].copy_from(BTreePages.field(509_u16))
+          before = editor.data.dup
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 509 is outside the page") { editor.defragment(0) }
+          editor.data.should eq(before)
+        end
       end
     end
 
@@ -849,13 +891,15 @@ describe Grant::SQLiteEngine::Pager do
         BTreePages.code_after_damage("free_page", BTreePages::ONE_OVERFLOW_PAGE, {508_u16 => Bytes[0, 0, 0, 1]}, "DELETE FROM t WHERE id = 1").should eq(11)
       end
 
-      it "raises and frees nothing" do
-        BTreePages.memory_database do |database, _file_system|
-          database.transaction do |writer|
-            expect_raises(Grant::SQLiteEngine::CorruptDatabase, "database disk image is malformed: page 3: page 3 cannot be freed") do
-              writer.pager.free_page(3_u32)
+      {1_u32, 3_u32}.each do |number|
+        it "raises for page #{number} of 2 and frees nothing" do
+          BTreePages.memory_database do |database, _file_system|
+            database.transaction do |writer|
+              expect_raises(Grant::SQLiteEngine::CorruptDatabase, "database disk image is malformed: page #{number}: page #{number} cannot be freed") do
+                writer.pager.free_page(number)
+              end
+              writer.pager.header_field(36).should eq(0)
             end
-            writer.pager.header_field(36).should eq(0)
           end
         end
       end
