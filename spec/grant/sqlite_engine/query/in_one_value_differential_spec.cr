@@ -248,6 +248,51 @@ describe "SQLite engine: IN with one value" do
        "k IN (SELECT 'a' COLLATE NOCASE WHERE t.n < 9)", "lower(k) IN (SELECT 'A' COLLATE NOCASE)"]
   end
 
+  describe "the set from a compound SELECT or several VALUES rows" do
+    list_of_tables = with_and_without_an_index("k TEXT") + [
+      ["CREATE TABLE t(k TEXT PRIMARY KEY, n) WITHOUT ROWID", ROWS],
+      ["CREATE TABLE t(k TEXT COLLATE NOCASE, n)", ROWS],
+      ["CREATE TABLE t(k TEXT COLLATE NOCASE, n)", INDEX, ROWS],
+    ]
+    {"UNION", "UNION ALL", "INTERSECT", "EXCEPT"}.each do |operator|
+      list_of_sources = [
+        "SELECT 'a' COLLATE NOCASE #{operator} SELECT 'b'",
+        "SELECT 'a' COLLATE NOCASE #{operator} SELECT 'A'",
+        "SELECT 'a' #{operator} SELECT 'A' COLLATE NOCASE",
+        "SELECT 'a' #{operator} SELECT 'a' COLLATE NOCASE",
+        "SELECT 'zz' #{operator} SELECT 'a' COLLATE NOCASE",
+        "SELECT 'a' COLLATE NOCASE #{operator} SELECT 'a' COLLATE BINARY",
+        "SELECT 'b' #{operator} SELECT 'b ' COLLATE RTRIM",
+        "SELECT 'a' COLLATE NOCASE #{operator} SELECT NULL",
+      ]
+      conditions_match_c "#{operator} compares the surviving keys on scans and seeks", list_of_tables,
+        list_of_sources.flat_map { |source| ["k IN (#{source})", "k NOT IN (#{source})"] }
+    end
+
+    conditions_match_c "several constant VALUES rows compare as coroutine columns", list_of_tables,
+      ["k IN (VALUES ('a' COLLATE NOCASE), ('b'))", "k IN (VALUES ('a' COLLATE NOCASE), ('A'))",
+       "k IN (VALUES ('b'), ('a' COLLATE NOCASE))", "k NOT IN (VALUES ('a' COLLATE NOCASE), (NULL))",
+       "k IN (VALUES ('a' COLLATE BINARY), ('b'), ('z' COLLATE NOCASE))",
+       "k IN (VALUES ('a' COLLATE NOCASE), ('b' COLLATE NOCASE))", "k IN (VALUES ('b'), ('z' COLLATE RTRIM))"]
+
+    conditions_match_c "VALUES with affinity or a reference can retain the final explicit collation", [TABLE, INDEXED],
+      ["k IN (VALUES (CAST('z' AS TEXT)), ('a' COLLATE NOCASE))",
+       "k IN (VALUES (CAST('a' AS TEXT) COLLATE NOCASE), ('z'))",
+       "k IN (VALUES ('zz'), (lower(t.k) COLLATE NOCASE))",
+       "k IN (VALUES (t.n), ('a' COLLATE NOCASE))",
+       "k IN (WITH w AS (SELECT 1) VALUES ('zz'), ('a' COLLATE NOCASE))"]
+
+    conditions_match_c "the last result governs membership after a third core", [TABLE, INDEXED],
+      ["k IN (SELECT 'a' COLLATE NOCASE UNION SELECT 'A' UNION ALL SELECT 'z')",
+       "k IN (SELECT 'z' UNION ALL SELECT 'b' UNION ALL SELECT 'a' COLLATE NOCASE)",
+       "k IN (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A' COLLATE NOCASE ORDER BY 1)",
+       "k IN (SELECT 'a' COLLATE NOCASE EXCEPT SELECT 'b' LIMIT 1)",
+       "k IN (SELECT 'a' UNION ALL SELECT 'A' COLLATE NOCASE LIMIT 1)",
+       "k IN (SELECT 'a' UNION ALL SELECT 'z' COLLATE nosuch)",
+       "k IN (SELECT 'a' COLLATE nosuch UNION ALL SELECT 'z')",
+       "k IN (SELECT 'a' UNION ALL SELECT 'z', 1)", "k IN (VALUES ('a'), ('z', 1))"]
+  end
+
   describe "a cheaper path beside the subquery" do
     conditions_match_c "the rowid", indexed([""]), ["#{SET} AND rowid = 2", "#{SET} AND rowid IN (1, 2)", "#{SET} AND rowid < 3", "#{SET} AND rowid IN (SELECT m FROM u)"]
     conditions_match_c "another index", indexed(["CREATE INDEX j ON t(n)", "CREATE UNIQUE INDEX j ON t(n)", "DROP INDEX i; CREATE INDEX j ON t(n); CREATE INDEX i ON t(k)"]),
