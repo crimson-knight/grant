@@ -57,12 +57,13 @@ private module SqliteIndexRules
     end
 
     def violation : String?
-      if kind == :column && delimiters != "''"
+      simple = kind == :column
+      if simple && delimiters != "''"
         return "Only a plain collated identifier stays bare" unless Stored.index_column(quoted + collation) == expected_written
       else
         return "Only a plain collated identifier stays bare" unless Stored.index_column(expected_written).nil?
       end
-      check_move(kind == :column)
+      check_move(simple)
     end
 
     private def check_move(simple : Bool) : String?
@@ -74,7 +75,7 @@ private module SqliteIndexRules
       prefix = simple ? "" : %("#{column}", )
       quoted_name = SqliteIndexRules.quote_identifier(name)
       sql = "CREATE UNIQUE INDEX #{quoted_name} ON t(#{prefix}#{entry}#{direction})#{condition}"
-      if error = table_violation(sql)
+      if error = table_violation(index, sql)
         return error
       end
       target = Stored.default_target(index, "t", column, "mail")
@@ -90,11 +91,17 @@ private module SqliteIndexRules
       replacement_violation(index, target, renamed, expected)
     end
 
-    private def table_violation(sql : String) : String?
-      rewritten, qualified = Stored.table_edit(sql, "t", "people")
-      expected = sql.sub(" ON t(", " ON \"people\"(").sub("t.kind", %("people".kind))
-      return "Rename only the table and its qualifiers" unless rewritten == expected
-      "A qualified predicate must leave the catalog before ALTER" unless qualified == condition.includes?("t.kind")
+    # Renames the table t to people and the index to moved.
+    private def table_violation(index : Grant::Schema::IndexInfo, sql : String) : String?
+      quoted_name = SqliteIndexRules.quote_identifier(index.name)
+      alter = "ALTER TABLE t RENAME TO people"
+      drop = "DROP INDEX #{quoted_name}"
+      create = sql.sub(" ON t(", " ON \"people\"(").sub("t.kind", %("people".kind)).sub(quoted_name, %("moved"))
+      order = Stored.with_index_renamed([alter], index, sql, "people", "moved")
+      return "Rename only the table and its qualifiers" unless order.includes?(create)
+      return "Every statement runs once" unless order.sort == [alter, create, drop].sort
+      return "The new index waits for the table's new name" unless order.index!(create) > order.index!(alter)
+      "A qualified predicate must leave the catalog before ALTER" unless (order.index!(drop) < order.index!(alter)) == condition.includes?("t.kind")
     end
 
     private def replacement_violation(index : Grant::Schema::IndexInfo, target : String?, renamed : String, expected : String) : String?
@@ -141,6 +148,19 @@ describe "SQLite index rules" do
       visited += 1
     end
     visited.should eq(2880_u16)
+  end
+
+  it "drops every index with a qualified WHERE before the table gets its new name" do
+    stored = Grant::Schema::SqliteStoredSql
+    statements = ["ALTER"]
+    {"a" => " WHERE t.x > 0", "b" => "", "c" => " WHERE t.y > 0"}.each do |name, condition|
+      index = Grant::Schema::IndexInfo.new("main.t", name, ["x"])
+      statements = stored.with_index_renamed(statements, index, "CREATE INDEX #{name} ON t(x)#{condition}", "p", "#{name}2")
+    end
+    statements.should eq([%(DROP INDEX "main"."c"), %(DROP INDEX "main"."a"), "ALTER",
+                          %(CREATE INDEX "main"."a2" ON "p"(x) WHERE "p".x > 0),
+                          %(CREATE INDEX "main"."b2" ON "p"(x)), %(DROP INDEX "main"."b"),
+                          %(CREATE INDEX "main"."c2" ON "p"(x) WHERE "p".y > 0)])
   end
 
   it "drops first for a case-only replacement and leaves a rebuild in its own transaction" do

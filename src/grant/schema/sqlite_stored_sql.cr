@@ -386,6 +386,21 @@ module Grant::Schema
       Grant::SQLiteEngine::SQL::Name.same?(index.name, name) ? [drop, create] : [create, drop]
     end
 
+    # *statements*, which rename the table of *index* to *new*, together with
+    # those that give the index the name *name*, in the order they run. ALTER
+    # TABLE has changed the kept text by then, so the new index comes from
+    # *create_sql*, the text of before. An index whose WHERE names the table is
+    # dropped before a legacy ALTER, which would leave the old name in it; the
+    # savepoint around the statements brings it back if the CREATE fails.
+    # collar: none, sqlite_index_rules_spec.cr checks the order with and without a qualified WHERE
+    def self.with_index_renamed(statements : Array(::String), index : IndexInfo, create_sql : ::String, new : ::String, name : ::String) : Array(::String)
+      sql, qualified = table_edit(create_sql, index.table_name.rpartition('.').last, new)
+      changes = rename_statements(index, sql, name)
+      return statements + changes unless qualified
+      drops, rest = changes.partition(&.starts_with?("DROP INDEX "))
+      drops + statements + rest
+    end
+
     # The entries of a SQLite index as `t.index` takes them, and which of
     # them sort DESC: a plain name, a column with its collation or a name
     # that needs quotes, or an expression, to which the DSL adds the
