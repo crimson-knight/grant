@@ -1,8 +1,8 @@
 require "spec"
 require "../../../../src/grant/sqlite_engine"
 
-# The savepoint WriteRun opens inside a statement, for a REPLACE's delete that a
-# later key of the same row can still take back (#352, #382).
+# A key that refuses or skips the row is checked before the rowid's REPLACE
+# deletes the old one, so the old row and its child stay (#352, #382).
 # replace_skipped_insert_differential_spec.cr compares whole statements with C.
 private module UndoPointFixture
   alias Query = Grant::SQLiteEngine::Query
@@ -24,10 +24,6 @@ private module UndoPointFixture
       while query.step
       end
     end
-  end
-
-  def self.ids(session : Query::Session) : Array(Grant::SQLiteEngine::Value)
-    rows(session, "SELECT id FROM t ORDER BY id")
   end
 
   # The values of every row *sql* returns, in one list.
@@ -54,135 +50,6 @@ private module UndoPointFixture
   end
 end
 
-describe Grant::SQLiteEngine::Query::Session do
-  describe "#open_undo_point" do
-    it "opens each point inside the one before it" do
-      UndoPointFixture.with_session do |session|
-        depth = session.open_undo_point
-        session.open_undo_point.should eq(depth + 1)
-      end
-    end
-
-    context "at the boundary: one write has opened the transaction" do
-      it "returns the depth of the savepoint it opens" do
-        UndoPointFixture.with_session do |session|
-          depth = session.open_undo_point
-          depth.should eq(session.database.pager.savepoint_depth)
-        end
-      end
-    end
-
-    context "just past the boundary: no write transaction is open" do
-      it "raises" do
-        UndoPointFixture.with_session do |session|
-          UndoPointFixture.run(session, "COMMIT")
-          expect_raises(Grant::SQLiteEngine::Error, "no write transaction is open") { session.open_undo_point }
-        end
-      end
-    end
-  end
-
-  describe "#close_undo_point" do
-    context "at the boundary: the innermost open point" do
-      it "keeps what was written since" do
-        UndoPointFixture.with_session do |session|
-          before = session.database.pager.savepoint_depth
-          depth = session.open_undo_point
-          UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
-          session.close_undo_point(depth)
-          session.database.pager.savepoint_depth.should eq(before)
-          UndoPointFixture.ids(session).should eq([1, 2])
-        end
-      end
-    end
-
-    it "leaves the writes to the point around it" do
-      UndoPointFixture.with_session do |session|
-        outer = session.open_undo_point
-        inner = session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
-        session.close_undo_point(inner)
-        session.undo_to(outer)
-        UndoPointFixture.ids(session).should eq([1])
-      end
-    end
-
-    context "just past the boundary: a point already closed" do
-      it "changes nothing" do
-        UndoPointFixture.with_session do |session|
-          depth = session.open_undo_point
-          UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
-          2.times { session.close_undo_point(depth) }
-          (session.database.pager.savepoint_depth >= depth).should be_false
-          UndoPointFixture.ids(session).should eq([1, 2])
-        end
-      end
-    end
-  end
-
-  describe "#undo_to" do
-    context "at the boundary: the innermost open point" do
-      it "takes back what was written since, and closes the point" do
-        UndoPointFixture.with_session do |session|
-          before = session.database.pager.savepoint_depth
-          depth = session.open_undo_point
-          UndoPointFixture.run(session, "INSERT INTO t VALUES (2)", "DELETE FROM t WHERE id = 1")
-          session.undo_to(depth)
-          session.database.pager.savepoint_depth.should eq(before)
-          UndoPointFixture.ids(session).should eq([1])
-        end
-      end
-    end
-
-    it "takes back the writes of the points inside it" do
-      UndoPointFixture.with_session do |session|
-        outer = session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
-        session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO t VALUES (3)")
-        session.undo_to(outer)
-        UndoPointFixture.ids(session).should eq([1])
-      end
-    end
-
-    it "keeps the writes of the point around it" do
-      UndoPointFixture.with_session do |session|
-        outer = session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
-        inner = session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO t VALUES (3)")
-        session.undo_to(inner)
-        session.close_undo_point(outer)
-        UndoPointFixture.ids(session).should eq([1, 2])
-      end
-    end
-
-    it "leaves the counters to its caller, which restores them (WriteRun::UndoPoint)" do
-      UndoPointFixture.with_session do |session|
-        total = session.total_changes
-        depth = session.open_undo_point
-        UndoPointFixture.run(session, "INSERT INTO c VALUES (9)")
-        session.undo_to(depth)
-        session.total_changes.should eq(total + 1)
-        session.lost_parents.size.should eq(1)
-      end
-    end
-
-    context "just past the boundary: a point already closed" do
-      it "changes nothing" do
-        UndoPointFixture.with_session do |session|
-          depth = session.open_undo_point
-          UndoPointFixture.run(session, "INSERT INTO t VALUES (2)")
-          session.close_undo_point(depth)
-          (session.database.pager.savepoint_depth >= depth).should be_false
-          session.undo_to(depth)
-          UndoPointFixture.ids(session).should eq([1, 2])
-        end
-      end
-    end
-  end
-end
-
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#check_constraints" do
     it "stores the new row in place of the one it REPLACEs, and counts it" do
@@ -194,8 +61,8 @@ describe Grant::SQLiteEngine::Query::WriteRun do
       end
     end
 
-    context "at the boundary: the last key skips the row after the REPLACE deleted one" do
-      it "restores the row, the deferred violations and total_changes()" do
+    context "at the boundary: the last key skips the row before the REPLACE deletes one" do
+      it "keeps the row, the deferred violations and total_changes()" do
         UndoPointFixture.with_parent_and_child("IGNORE") do |session|
           total = session.total_changes
           UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
@@ -206,7 +73,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     end
 
     context "just past the boundary: the last key fails the statement" do
-      it "restores the same, and raises" do
+      it "keeps the same, and raises" do
         UndoPointFixture.with_parent_and_child("FAIL") do |session|
           expect_raises(Exception, "UNIQUE constraint failed: p.b") do
             UndoPointFixture.run(session, "INSERT INTO p VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING")
