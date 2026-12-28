@@ -649,6 +649,49 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
     end
   end
 
+  # C writes the old key of the row back without its index entry (#382, 2 B),
+  # and then misses it as the parent of c.
+  describe "a child whose parent key a trigger changed and the UPDATE writes back" do
+    list_of_statements = [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)",
+      "CREATE TRIGGER d AFTER DELETE ON c BEGIN UPDATE t SET b = 56 WHERE id = 3; END",
+      "INSERT INTO t VALUES (3, 3, 3), (4, 4, 4)",
+      "INSERT INTO c VALUES (3), (4)",
+      "UPDATE OR REPLACE t SET a = 4 WHERE id = 3",
+    ]
+    ReplaceDifferential.check_named("keeps its parent, and C refuses the statement", :c_refused_a_valid_key, list_of_statements)
+    ReplaceDifferential.check("has none when the UPDATE writes another key", list_of_statements.map(&.sub("SET a = 4 WHERE", "SET a = 4, b = 9 WHERE")))
+  end
+
+  # The row lost its parent to a REPLACE before (#382, 8.10); C stored it.
+  describe "an old row that keeps its missing key while its own key changes" do
+    setup = [
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(a) ON DELETE SET NULL)",
+      "INSERT INTO t VALUES (1, 1, 1, NULL), (2, 3, 4, 4)",
+      "PRAGMA foreign_keys = ON",
+    ]
+    ReplaceDifferential.check_named("is updated, and refused by C", :c_refused_a_valid_key, setup + ["UPDATE OR REPLACE t SET a = 1, b = 7 WHERE id = 2"])
+    ReplaceDifferential.check("is refused when it gets another missing key", setup + ["UPDATE OR REPLACE t SET a = 1, d = 8 WHERE id = 2"])
+  end
+
+  # The trigger moves row 2's key 2 to 51 before the REPLACE's cascade deletes
+  # the row. C's action takes the child of 2, whose trigger adds row 20 a second
+  # time; the engine's takes none, and the child of 2 is left without a parent.
+  describe "a cascade that runs for a key a trigger moved" do
+    ReplaceDifferential.check_named("is refused by both, for different errors", :c_refused_in_an_action_for_the_old_key, [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, d REFERENCES t(a) ON DELETE CASCADE)",
+      "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (1, 1, 1, NULL), (4, 4, 4, NULL), (2, 2, 2, 4)",
+      "INSERT INTO c VALUES (1), (2), (4)",
+      "CREATE TRIGGER r BEFORE DELETE ON t BEGIN UPDATE t SET b = 51 WHERE id = 2; END",
+      "CREATE TRIGGER s AFTER DELETE ON c BEGIN INSERT INTO t VALUES (20, 84, 7, NULL); END",
+      "UPDATE OR REPLACE t SET b = 4 WHERE id = 1",
+    ])
+  end
+
   describe "RAISE(IGNORE) in the replaced row's trigger" do
     ["BEFORE", "AFTER"].each do |time|
       ReplaceDifferential.check("ends a #{time} delete and leaves the checks to go on", [
