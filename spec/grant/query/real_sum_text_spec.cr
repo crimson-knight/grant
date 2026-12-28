@@ -42,6 +42,18 @@ module RealSumTextWalk
 end
 
 describe Grant::Query::RealSumText do
+  it "takes the sum of every column that is not a float, as text, on SQLite only" do
+    list_of_taken = [] of {Symbol, Symbol, Bool}
+    {:text, :none}.each do |cast|
+      {:integer, :float, :unknown}.each do |kind|
+        {true, false}.each do |on_sqlite|
+          list_of_taken << {cast, kind, on_sqlite} if Grant::Query::RealSumText.sum_of_decimals?(cast, kind, on_sqlite)
+        end
+      end
+    end
+    list_of_taken.should eq([{:text, :integer, true}, {:text, :unknown, true}])
+  end
+
   describe ".at_fifteen_digits" do
     it "reads every total of two and three amounts with two decimals as that total" do
       list_of_wrong_totals, count = RealSumTextWalk.wrong_totals(->Grant::Query::RealSumText.at_fifteen_digits(String))

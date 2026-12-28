@@ -78,7 +78,7 @@ describe "BigDecimal model columns on #{CURRENT_ADAPTER}" do
     {"10.10", "19.99", "30.00"}.each { |price| W6bPriceRow.create!(label: "a", price: BigDecimal.new(price)) }
     total = BigDecimal.new("60.09")
 
-    W6bPriceRow.sum(:price, as: BigDecimal).should eq total
+    W6bPriceRow.where(label: "a").sum(:price, as: BigDecimal).should eq total
     W6bPriceRow.group(:label).sum(:price).should eq({"a" => total})
     W6bPriceRow.where(label: ["a", "b"]).in_chunks(of: 1_u32).sum(:price).should eq total
     W6bPriceRow.sum("price * 1").should eq total

@@ -10,7 +10,15 @@ require "../strict_annotations"
 # sum at 15 digits with every release.
 module Grant::Query::RealSumText
   # The significant digits every decimal keeps in a REAL (`DBL_DIG`).
-  DIGITS = 15
+  DIGITS = 15_u8
+
+  # Whether a sum read with *cast* is one of decimals that SQLite wrote. *kind* is
+  # the declared kind of the column; a float column keeps every digit, also in
+  # the sums of its chunks, which are added up afterward.
+  @[TypeOnce]
+  def self.sum_of_decimals?(cast : Symbol, kind : Symbol, on_sqlite : Bool) : Bool
+    on_sqlite && cast == :text && kind != :float
+  end
 
   # *text* as SQLite wrote a sum, with a REAL of more than 15 significant digits
   # rounded to 15. An integer, a shorter REAL and an infinity stay as they are.
@@ -27,9 +35,9 @@ module Grant::Query::RealSumText
   # The digits of a REAL's *text* from its first nonzero digit on, without the
   # exponent; 0 for the text of an integer.
   @[TypeOnce]
-  private def self.significant_digits(text : String) : Int32
+  private def self.significant_digits(text : String) : UInt32
     mantissa, _, _ = text.partition('e')
-    return 0 unless mantissa.includes?('.')
-    mantissa.delete("-.").lstrip('0').size
+    return 0_u32 unless mantissa.includes?('.')
+    mantissa.delete("-.").lstrip('0').size.to_u32
   end
 end
