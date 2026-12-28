@@ -229,7 +229,7 @@ describe "Grant::SQLiteEngine::Query recursive triggers against C SQLite 3.51.0"
         "CREATE TRIGGER t_deep AFTER UPDATE ON t BEGIN UPDATE t SET n = n + 1 WHERE id = new.id; END",
       ]
       c, engine = RecursiveTriggerDifferentialFixture.error_on_both(setup, "UPDATE t SET n = n + 1")
-      c.should eq({Grant::SQLiteEngine::SQLError::ERROR, "too many levels of trigger recursion"})
+      c.should eq({Grant::SQLiteEngine::SQLError::ERROR, "triggers nested too deep"})
       engine.should eq(c)
     end
   else

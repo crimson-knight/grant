@@ -458,3 +458,46 @@ describe "Grant::SQLiteEngine::Query write statements" do
     end
   end
 end
+
+describe "SQLite 3.55 schema boundaries" do
+  if SQLiteEngineReferenceLibrary.linked?
+    {"", " WITHOUT ROWID"}.each do |suffix|
+      {"rowid", "OiD", "_ROWID_"}.each do |column|
+        it "checks ADD, DROP and both sides of RENAME for #{column}#{suffix}" do
+          WriteStatementsSpecFixture.run("aliases", [
+            "CREATE TABLE t(k INTEGER PRIMARY KEY, x)#{suffix}",
+            "INSERT INTO t VALUES(1, 2)",
+            "ALTER TABLE t DROP COLUMN #{column}",
+            "ALTER TABLE t RENAME COLUMN #{column} TO y",
+            "ALTER TABLE t RENAME COLUMN x TO #{column}",
+            "ALTER TABLE t ADD COLUMN #{column}",
+            "CREATE TABLE u(k INTEGER PRIMARY KEY, #{column}, x)#{suffix}",
+            "INSERT INTO u VALUES(1, 2, 3)",
+            "ALTER TABLE u RENAME COLUMN #{column} TO y",
+            "ALTER TABLE u DROP COLUMN #{column}",
+            "SELECT * FROM t", "SELECT * FROM u",
+          ]).should eq([] of String)
+        end
+      end
+    end
+
+    {"JOIN t b USING(x)", "JOIN u b USING(x)", "NATURAL JOIN u b", "JOIN u b USING(k)"}.each do |join|
+      it "checks a renamed column in #{join}" do
+        WriteStatementsSpecFixture.run("joins", [
+          "CREATE TABLE t(k, x)", "CREATE TABLE u(k, x)",
+          "CREATE VIEW v AS SELECT * FROM t a #{join}",
+          "ALTER TABLE t RENAME COLUMN x TO z",
+          "SELECT sql FROM sqlite_schema WHERE name = 'v'",
+          "SELECT * FROM v",
+        ]).should eq([] of String)
+      end
+    end
+
+    {43_u8, 44_u8}.each do |depth|
+      it "counts nested scalar expression heights at #{depth}" do
+        sql = "SELECT " + "(SELECT " * depth + "1" + ")" * depth
+        WriteStatementsSpecFixture.run("depth", [sql, "SELECT 1"]).should eq([] of String)
+      end
+    end
+  end
+end

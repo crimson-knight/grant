@@ -2,8 +2,8 @@ require "spec"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
-# ORDER BY, GROUP BY and LIMIT of a subquery read no query around it, as in C
-# SQLite 3.51.0 (resolveSelectStep). Results, errors and stored rows are
+# Only LIMIT and OFFSET hide outer names in resolveSelectStep.
+# Results, errors and stored rows are
 # compared. upsert_excluded_differential_spec.cr has the upserts.
 private TABLES = [
   "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)", "INSERT INTO t VALUES (3, 0, 1), (4, 0, 2)",
@@ -32,7 +32,8 @@ describe "SQLite engine: an outer row's name in a subquery" do
   {"ORDER BY" => "ORDER BY %s * x DESC LIMIT 1", "a later ORDER BY term" => "ORDER BY x, %s LIMIT 1", "GROUP BY" => "GROUP BY %s",
    "LIMIT" => "LIMIT %s", "OFFSET" => "LIMIT 1 OFFSET %s - 3", "a subquery inside ORDER BY" => "ORDER BY (SELECT %s) LIMIT 1",
   }.each do |place, clause|
-    matches_c "is refused in #{place}", "SELECT (SELECT x FROM u #{clause % "t.a"}) FROM t", "SELECT (SELECT x FROM u #{clause % "c"}) FROM t",
+    result = place.in?("LIMIT", "OFFSET") ? "is refused" : "resolves"
+    matches_c "#{result} in #{place}", "SELECT (SELECT x FROM u #{clause % "t.a"}) FROM t", "SELECT (SELECT x FROM u #{clause % "c"}) FROM t",
       "UPDATE t SET b = (SELECT x FROM u #{clause % "t.a"})"
   end
   matches_c "is refused in a compound's LIMIT and a recursive CTE's", "SELECT (SELECT x FROM u UNION ALL SELECT 1 LIMIT t.a) FROM t",

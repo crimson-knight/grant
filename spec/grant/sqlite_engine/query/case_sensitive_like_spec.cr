@@ -211,11 +211,11 @@ describe Grant::SQLiteEngine::Query::PragmaPlan do
 end
 
 # sqlite3GetBoolean reads the value as getSafetyLevel does: a leading digit
-# is read by sqlite3Atoi and cut to its low byte, a name is looked up, and
+# is read by sqlite3Atoi and compared to zero, a name is looked up, and
 # anything else is off.
 private module LikeSpellings
-  ON  = ["'0x10'", "1.5", "'1abc'", "2", "'yes'", "'on'"]
-  OFF = ["'full'", "-1", "'  1'", "4294967296", "256", "0.5", "''"]
+  ON  = ["'0x10'", "1.5", "'1abc'", "2", "256", "'yes'", "'on'"]
+  OFF = ["'full'", "-1", "'  1'", "4294967296", "0.5", "''"]
 
   def self.queries(list_of_values : Array(String)) : Array(String)
     list_of_values.flat_map { |value| ["PRAGMA case_sensitive_like = #{value}", "SELECT 'a' LIKE 'A'"] }
@@ -242,7 +242,7 @@ describe Grant::SQLiteEngine::Query::PragmaValue do
       end
     end
 
-    context "just past the boundary: spellings C reads as off ('full', a sign, a leading space, a low byte of 0)" do
+    context "just past the boundary: spellings C reads as off ('full', a sign, a leading space, overflow)" do
       it "leaves LIKE folding case, as C does" do
         grant, c = LikeDifferential.both(["PRAGMA case_sensitive_like = 1"] + LikeSpellings.queries(LikeSpellings::OFF))
         grant.should eq(c)
@@ -389,8 +389,7 @@ end
 # Indexes built while LIKE folded case go stale once case_sensitive_like is
 # on: h1's key and h2's WHERE call LIKE. REINDEX rebuilds the indexes it
 # names (sqlite3RefillIndex), and integrity_check reports what is stale.
-# A stale partial index (h2) is counted by 3.45's integrity_check and not
-# by 3.51.0's, so those rows run only against the pinned build.
+# The pinned integrity_check also counts surplus entries in h2.
 private module LikeReindex
   SETUP = [
     "CREATE TABLE h (a TEXT)",
@@ -433,9 +432,9 @@ describe Grant::SQLiteEngine::Query::ReindexPlan do
           grant, c = LikeReindex.outcomes([reindex])
           grant.should eq(c)
         end
-        # collationMatch reads only table columns: h1's key is an expression.
+        # collationMatch includes the expression and the appended rowid.
         grant, _ = LikeReindex.outcomes(["REINDEX BINARY"])
-        LikeReindex.integrity(grant).should end_with(%(["row 2 missing from index h1"]))
+        LikeReindex.integrity(grant).should end_with(%(["ok"]))
       end
 
       it "rebuilds a table's newest index first, so of two UNIQUE indexes that now collide the newer one fails, as in C" do
@@ -472,20 +471,20 @@ describe Grant::SQLiteEngine::Query::IntegrityCheck do
     end
 
     context "at the boundary: after REINDEX h1" do
-      it "reports ok, as C does, though h2 keeps a stale entry" do
-        pending!(SQLiteEngineReferenceLibrary.pending_reason("integrity_check of a partial index (3.45 counts its entries)")) unless SQLiteEngineReferenceLibrary.linked?
+      it "reports the surplus in h2 after h1 is repaired" do
+        pending!(SQLiteEngineReferenceLibrary.pending_reason("partial index entry count")) unless SQLiteEngineReferenceLibrary.linked?
         grant, c = LikeReindex.outcomes(["REINDEX h1"])
         grant.should eq(c)
-        LikeReindex.integrity(grant).should end_with(%(["ok"]))
+        LikeReindex.integrity(grant).should end_with(%(["wrong # of entries in index h2"]))
       end
     end
 
     context "just past the boundary: a partial index holding an entry its WHERE now refuses" do
-      it "does not count a partial index's entries, as C does not" do
-        pending!(SQLiteEngineReferenceLibrary.pending_reason("integrity_check of a partial index (3.45 counts its entries)")) unless SQLiteEngineReferenceLibrary.linked?
+      it "counts the entries even when there is no expression index" do
+        pending!(SQLiteEngineReferenceLibrary.pending_reason("partial index entry count")) unless SQLiteEngineReferenceLibrary.linked?
         grant, c = LikeReindex.outcomes(["DROP INDEX h1"])
         grant.should eq(c)
-        LikeReindex.integrity(grant).should_not contain("wrong # of entries")
+        LikeReindex.integrity(grant).should end_with(%(["wrong # of entries in index h2"]))
       end
     end
   end

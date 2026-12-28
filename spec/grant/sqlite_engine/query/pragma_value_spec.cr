@@ -80,10 +80,12 @@ describe Grant::SQLiteEngine::Query::PragmaValue do
       grant.should eq(c)
     end
 
-    context "at the boundary: 255 and 256, the 8 bits getSafetyLevel keeps" do
-      it "reads 255 as true and 256 as false" do
+    context "at the boundary: a nonzero number with a zero low byte" do
+      it "uses every bit through the largest signed integer" do
         Grant::SQLiteEngine::Query::PragmaValue.boolean("255", false).should be_true
-        Grant::SQLiteEngine::Query::PragmaValue.boolean("256", true).should be_false
+        Grant::SQLiteEngine::Query::PragmaValue.boolean("256", false).should be_true
+        Grant::SQLiteEngine::Query::PragmaValue.boolean("2147483647", false).should be_true
+        Grant::SQLiteEngine::Query::PragmaValue.boolean("2147483648", true).should be_false
       end
     end
 

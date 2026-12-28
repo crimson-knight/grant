@@ -142,7 +142,7 @@ private module QueryOnlyDifferential
     "reindex expr"       => ["DROP INDEX t_idx", "CREATE INDEX ei ON t (a + 1)", "PRAGMA query_only = 1", "REINDEX binary", "REINDEX nocase", "REINDEX t", "REINDEX"],
     "reindex wr"         => ["DROP INDEX t_idx", "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID", "CREATE TABLE w2 (k TEXT COLLATE NOCASE PRIMARY KEY, v) WITHOUT ROWID", "PRAGMA query_only = 1",
                      "REINDEX binary", "REINDEX nocase", "REINDEX rtrim", "REINDEX w", "REINDEX w2",
-                     # The key index also holds the other columns, as BINARY.
+                     # The key index holds the other columns with their own collations.
                      "PRAGMA query_only = 0", "DROP TABLE w", "DROP TABLE w2",
                      "CREATE TABLE w3 (k TEXT COLLATE NOCASE PRIMARY KEY, v) WITHOUT ROWID", "PRAGMA query_only = 1",
                      "REINDEX binary", "REINDEX nocase", "REINDEX rtrim",
@@ -371,10 +371,10 @@ describe Grant::SQLiteEngine::Query::VacuumIntoPlan do
     end
 
     context "at the boundary: VACUUM temp INTO before the temp database exists" do
-      it "prepares and does nothing, making no file, as C does" do
+      it "writes one empty page, as C does" do
         grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + ["VACUUM temp INTO 'DIR/copy.db'"])
         grant.should eq(c)
-        grant.last.should_not contain("copy.db")
+        grant.last.should contain("copy.db:4096")
       end
     end
 

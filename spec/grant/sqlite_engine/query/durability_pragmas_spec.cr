@@ -58,7 +58,7 @@ private module DurabilityDifferential
     begin
       expected = outcomes(Engine::LibSQLite3Engine.new, File.join(directory, "c.db"), list_of_statements)
       actual = outcomes(Engine::GrantEngine.new, File.join(directory, "grant.db"), list_of_statements)
-      expected.zip(actual).compact_map { |c, grant| c == grant ? nil : "C:     #{c}\n      Grant: #{grant}" }
+      expected.zip(actual).compact_map { |reference, grant| reference == grant ? nil : "C:     #{reference}\n      Grant: #{grant}" }
     ensure
       FileUtils.rm_rf(directory)
     end
@@ -66,12 +66,10 @@ private module DurabilityDifferential
 
   NAMES = %w[fullfsync checkpoint_fullfsync FullFsync CHECKPOINT_FULLFSYNC]
   # quoted words are values under test
-  VALUES = %w[0 1 2 on off ON Off yes no YES true false TRUE FALSE full extra normal 00 01 007 255 256 257 512 1024 65536
-    4294967296 2147483647 2147483648 99999999999 1.5 0.9 1e3 0x1 0x100 0x0 0xff -1 -0 +1 +0 'on' 'off' "yes" 'true' 'x'
-    '' '1' '0' '256' maybe o tru onn]
-  READS = ["PRAGMA fullfsync", "PRAGMA checkpoint_fullfsync", "PRAGMA synchronous", "SELECT * FROM pragma_fullfsync",
-           "SELECT * FROM pragma_checkpoint_fullfsync", "PRAGMA main.fullfsync", "PRAGMA main.checkpoint_fullfsync",
-           "SELECT fullfsync, checkpoint_fullfsync, synchronous FROM pragma_fullfsync, pragma_checkpoint_fullfsync(), pragma_synchronous"]
+  VALUES = ["0", "1", "2", "on", "off", "ON", "Off", "yes", "no", "YES", "true", "false", "TRUE", "FALSE", "full", "extra", "normal", "00", "01", "007", "255", "256", "257", "512", "1024", "65536", "4294967296", "2147483647", "2147483648", "99999999999", "1.5", "0.9", "1e3", "0x1", "0x100", "0x0", "0xff", "-1", "-0", "+1", "+0", "'on'", "'off'", "\"yes\"", "'true'", "'x'", "''", "'1'", "'0'", "'256'", "maybe", "o", "tru", "onn"]
+  READS  = ["PRAGMA fullfsync", "PRAGMA checkpoint_fullfsync", "PRAGMA synchronous", "SELECT * FROM pragma_fullfsync",
+            "SELECT * FROM pragma_checkpoint_fullfsync", "PRAGMA main.fullfsync", "PRAGMA main.checkpoint_fullfsync",
+            "SELECT fullfsync, checkpoint_fullfsync, synchronous FROM pragma_fullfsync, pragma_checkpoint_fullfsync(), pragma_synchronous"]
   OTHERS = ["BEGIN", "COMMIT", "ROLLBACK", "CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, body TEXT)",
             "INSERT INTO notes(body) VALUES ('kept')", "PRAGMA journal_mode=WAL", "PRAGMA journal_mode=DELETE",
             "SELECT count(*) FROM notes", "ATTACH ':memory:' AS side",
@@ -308,6 +306,12 @@ describe "Grant::SQLiteEngine PRAGMA fullfsync and checkpoint_fullfsync" do
         "wal commit wal normal", "wal commit wal normal",
         "close wal normal", "close database normal",
       ])
+    end
+
+    it "uses full syncs for 256 and normal syncs after overflow" do
+      normal = CountedConnection.list_of_sync_lines("PRAGMA synchronous=FULL")
+      CountedConnection.list_of_sync_lines("PRAGMA fullfsync=256").should eq(normal.map(&.sub("normal", "full")))
+      CountedConnection.list_of_sync_lines("PRAGMA fullfsync=2147483648").should eq(normal)
     end
 
     it "are all full ones with fullfsync on: database, journal, WAL and checkpoint" do

@@ -127,6 +127,13 @@ describe "SQLite engine: a statement prepared before its own connection changed 
           OwnSchemaChange::TWO_TABLES + ["BEGIN", "keep s: UPDATE a SET y = y + 1 RETURNING *", "step s", change, "step s", "reset s", "run s", "COMMIT", "run s"], journal_mode
       end
 
+      {"INSERT INTO a VALUES (5, 6), (7, 8)", "UPDATE a SET y = y + 1", "DELETE FROM a"}.each do |write|
+        {"ALTER TABLE a ADD COLUMN w", "CREATE INDEX i ON a(y)", "ALTER TABLE b ADD COLUMN w", "CREATE INDEX j ON b(z)", "ALTER TABLE a DROP COLUMN y"}.each do |ddl|
+          PreparedStatementScenarios.matches_c "#{ddl} during #{write} RETURNING and after reset",
+            OwnSchemaChange::TWO_TABLES + ["BEGIN", "keep w: #{write} RETURNING *", "step w", ddl, "reset w", ddl, "COMMIT", "SELECT * FROM a"], journal_mode
+        end
+      end
+
       PreparedStatementScenarios.matches_c "follows each level of nested savepoints",
         OwnSchemaChange::TWO_TABLES + ["keep s: SELECT * FROM a", "BEGIN", "SAVEPOINT p", "ALTER TABLE a ADD COLUMN w DEFAULT 9", "run s", "SAVEPOINT q", "ALTER TABLE a RENAME COLUMN x TO ex", "run s", "ROLLBACK TO q", "run s", "RELEASE q", "ROLLBACK TO p", "run s", "ALTER TABLE a ADD COLUMN u DEFAULT 8", "run s", "RELEASE p", "run s", "ROLLBACK", "run s"], journal_mode
 
