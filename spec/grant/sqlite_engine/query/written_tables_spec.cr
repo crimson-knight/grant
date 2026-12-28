@@ -185,7 +185,7 @@ describe Grant::SQLiteEngine::Query::Session do
     it "refuses a table that an open statement writes through a trigger, with SQLITE_LOCKED" do
       session = WrittenTablesFixture.session([{"a", "b"}])
       session.add_open_read(session.prepare("INSERT INTO a VALUES (1)"))
-      error = expect_raises(Grant::SQLiteEngine::Query::SQLError, "database table is locked") do
+      error = expect_raises(Grant::SQLiteEngine::SQLError, "database table is locked") do
         session.check_no_other_writer(WrittenTablesFixture.table(session, "b"))
       end
       error.result_code.should eq(6)
