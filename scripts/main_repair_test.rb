@@ -290,10 +290,12 @@ assert(workflow["permissions"]=={} && workflow.fetch("concurrency")=={"group"=>"
 text=read_workflow.call("pull-request-text")
 text_events=text["on"] || text.fetch(true)
 assert(text["name"]=="Pull request text" && text_events=={"pull_request"=>{"branches"=>["main"],"types"=>%w[edited closed]}},"edited and closed pull requests")
-assert(text["permissions"]=={} && text.fetch("jobs").values.all? { |job| !job.key?("permissions") && job["steps"].all? { |step| step.keys==["run"] } },"notice without permissions or source")
+notice={"runs-on"=>"ubuntu-24.04","timeout-minutes"=>5,"steps"=>[{"run"=>'echo "Main run report reads this pull request next."'}]}
+assert(text["permissions"]=={} && text["jobs"]=={"notice"=>notice},"notice without permissions or source")
 spec=read_workflow.call("spec")
 spec_events=spec["on"] || spec.fetch(true)
-assert(spec["name"]=="spec" && spec_events.key?("pull_request") && !(spec_events["pull_request"] || {}).key?("types"),"opened, updated and reopened pull requests")
+# Without a filter spec starts for every base, path and change of the commits.
+assert(spec["name"]=="spec" && spec_events.is_a?(Hash) && spec_events.fetch("pull_request",false).nil?,"opened, updated and reopened pull requests")
 refused=Dir["#{root}/.github/workflows/*.{yml,yaml}"].reject do |file|
   content=YAML.safe_load(File.read(file),aliases:true)
   events=content["on"] || content.fetch(true)
