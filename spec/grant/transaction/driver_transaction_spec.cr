@@ -200,6 +200,7 @@ describe Grant::Transaction::DriverTransaction do
               Note.create!(body: "inner")
               Note.list_of_committed.should be_empty
             end
+            raw.transaction { raise DB::Rollback.new }
           end
           Note.list_of_committed.should eq(["inner"])
           Note.transaction do
