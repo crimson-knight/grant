@@ -603,15 +603,20 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
   describe "a BEFORE DELETE trigger that rewrites the row" do
     ["", " DEFERRABLE INITIALLY DEFERRED"].each do |deferrable|
       {"DELETE FROM c WHERE id = 1", "INSERT OR REPLACE INTO c VALUES (1, 1, 'new')"}.each do |statement|
-        {"5" => "a missing parent", "2" => "another parent", "NULL" => "NULL"}.each do |value, description|
-          ReplaceDifferential.check("of the child to #{description}: #{statement}#{deferrable}", [
+        {"5" => "a missing parent", "2" => "another parent", "NULL" => "NULL"}.each do |value, new_parent|
+          description = "of the child to #{new_parent}: #{statement}#{deferrable}"
+          list_of_statements = [
             "PRAGMA foreign_keys = ON", "PRAGMA recursive_triggers = ON",
             "CREATE TABLE p(id INTEGER PRIMARY KEY)",
             "CREATE TABLE c(id INTEGER PRIMARY KEY, w REFERENCES p(id)#{deferrable}, v)",
             "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1, 1, 'old')",
             "CREATE TRIGGER r BEFORE DELETE ON c BEGIN UPDATE c SET w = #{value} WHERE id = old.id; END",
             statement,
-          ])
+          ]
+          # C counts the reference the trigger wrote as an orphan and, once the
+          # row is gone, still does (#382).
+          next ReplaceDifferential.check_named(description, ReplaceDifferential::Named::CRefusedAValidKey, list_of_statements) if value == "5"
+          ReplaceDifferential.check(description, list_of_statements)
         end
       end
       {"DELETE FROM p WHERE id = 1", "INSERT OR REPLACE INTO p VALUES (1, 1)"}.each do |statement|
@@ -634,6 +639,8 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
             it "#{description} is accepted, C refuses it" do
               ReplaceDifferential.last_errors(list_of_statements).should eq({"FOREIGN KEY constraint failed", nil})
             end
+          elsif statement.starts_with?("INSERT")
+            ReplaceDifferential.check_named(description, ReplaceDifferential::Named::CRefusedAValidKey, list_of_statements)
           else
             ReplaceDifferential.check(description, list_of_statements, compares_total_changes: !acts)
           end

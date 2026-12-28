@@ -296,17 +296,34 @@ module ReplaceDifferential
   end
 
   # Whether *sql*, which C refused for a foreign key, leaves C with the engine's
-  # rows and no orphan once the check is put off. For a COMMIT, C's rows are
-  # there already.
+  # rows and no orphan of an immediate key once the check is put off. For a
+  # COMMIT, C's rows are there already. After a trigger that moves a key of t,
+  # C's action takes the children of the key before it (#382, 8.4), so only the
+  # rows of t have to agree.
   private def self.c_leaves_no_orphan_either?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
     connection = pair.c_connection
     connection.query("SAVEPOINT put_off")
     connection.query("PRAGMA defer_foreign_keys = ON")
     return false if sql != "COMMIT" && connection.query(sql).error
-    live_difference(pair).nil? && connection.query("PRAGMA foreign_key_check").list_of_rows.empty?
+    same_rows = a_trigger_moves_a_key?(pair) ? list_of_live_rows(pair) == list_of_live_rows(pair, of_engine: true) : live_difference(pair).nil?
+    same_rows && !an_immediate_key_misses_a_parent?(pair, sql)
   ensure
     pair.c_connection.query("ROLLBACK TO put_off")
     pair.c_connection.query("RELEASE put_off")
+  end
+
+  private def self.a_trigger_moves_a_key?(pair : SQLiteWriteOracle::Pair) : Bool
+    schema_says?(pair, " BEFORE DELETE ON t % UPDATE t SET ") || schema_says?(pair, " BEFORE UPDATE ON t % UPDATE t SET ")
+  end
+
+  # Whether C finds a row without a parent that *sql* had to refuse: at a COMMIT
+  # any, before it one of a key that is not deferred.
+  private def self.an_immediate_key_misses_a_parent?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
+    pair.c_connection.query("PRAGMA foreign_key_check").list_of_rows.any? do |(child, _, parent, _)|
+      next true if sql == "COMMIT"
+      table = pair.session.write_table(child.to_s) || next true
+      table.list_of_foreign_keys.any? { |rule| rule.parent_table == parent && !rule.deferred? }
+    end
   end
 
   # The name of the difference an UPDATE of several rows makes in the first

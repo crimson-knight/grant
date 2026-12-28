@@ -166,12 +166,15 @@ module JournalWalk
       end
     end
 
-    # The statement, which computes a value past C's limit when it runs.
+    # The statement, which computes a value past C's limit when it runs. Its
+    # WHERE compares that value with a column: a test of constants alone counts
+    # as false in Grant's engine and gives the statement a journal it may do
+    # without (`UniqueKeyTerm`).
     def statement : String
       policy_words = policy.none? ? "" : " OR #{policy.to_s.upcase}"
       long = JournalFlags::TOO_LONG
       names, values = target.id? ? {"id, k, v", "7, 7, #{long}"} : {"k, v", "7, #{long}"}
-      where = "WHERE id #{kind.update_row? || kind.delete_row? ? "=" : ">"} 1 AND #{long} = 'y'"
+      where = "WHERE id #{kind.update_row? || kind.delete_row? ? "=" : ">"} 1 AND #{long} = v || 'y'"
       case kind
       in .insert_row?                then "INSERT#{policy_words} INTO t (#{names}) VALUES (#{values})"
       in .insert_rows?               then "INSERT#{policy_words} INTO t (#{names}) SELECT #{values}"

@@ -111,12 +111,14 @@ describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C
 end
 
 # TEXT '20' names INTEGER 20 of its own row. With ON UPDATE CASCADE the old row is
-# deleted first (#266, row 12), so only the new row can be the parent.
+# deleted first (#266, row 12), so only the new row can be the parent. A row that
+# keeps the reference it has lacked a parent for is no new orphan to the engine
+# (#399, foreign_key_orphan_difference_spec.cr), so the refused one takes another.
 describe "an UPDATE that gives an orphan a parent, itself" do
   {"", " ON UPDATE CASCADE"}.each do |action|
     table = ["CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, p TEXT REFERENCES t(u)#{action})", "INSERT INTO t VALUES (1, 10, '20')", "PRAGMA foreign_keys = ON"]
     ReplaceDifferential.check_accepted("is accepted with#{action.presence || " NO ACTION"}", table + ["UPDATE t SET u = 20 WHERE id = 1"])
-    ReplaceDifferential.check_refused("is refused one past its own key with#{action.presence || " NO ACTION"}", table + ["UPDATE t SET u = 21 WHERE id = 1"])
+    ReplaceDifferential.check_refused("is refused one past its own key with#{action.presence || " NO ACTION"}", table + ["UPDATE t SET u = 20, p = '21' WHERE id = 1"])
   end
 end
 

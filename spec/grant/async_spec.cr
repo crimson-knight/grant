@@ -72,7 +72,7 @@ describe "Async features" do
         coordinator = Grant::Async::Coordinator.new
         coordinator.add_all(Array.new(3) { |i| Grant::Async::Result.new { i } }).should eq(["result_1", "result_2", "result_3"])
         coordinator.wait_all
-        coordinator.all_completed?.should be_true
+        coordinator.any_failed?.should be_false
       end
 
       context "at the boundary: an empty list" do

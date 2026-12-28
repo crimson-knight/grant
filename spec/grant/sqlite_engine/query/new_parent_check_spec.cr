@@ -3,9 +3,12 @@ require "../../../support/sqlite_engine/foreign_key_truth"
 require "../../../support/sqlite_engine/replace_differential"
 
 # The parent of every new row is looked up, whatever the statement did before
-# (#421, #422). Only a foreign key's own SET NULL action goes without it (fkey.c
-# isSetNullAction). `same_table_reads_differential_spec.cr` holds the trigger
-# orders of #155.
+# (#421, #422). C SQLite 3.55.0 does so too, but it takes the reference an
+# UPDATE read off its count after the UPDATE's own REPLACE has cleared it, and
+# `PRAGMA defer_foreign_keys = OFF` sets that count to zero. So it still stores
+# rows without a parent there, which the engine refuses: a named difference
+# (#382, 8.2 and 8.6). `same_table_reads_differential_spec.cr` holds the trigger
+# orders of #155 beside C.
 private module NewParentFixture
   alias Query = Grant::SQLiteEngine::Query
 
@@ -40,9 +43,10 @@ private module NewParentFixture
   end
 
   # Registers one example: the last of *list_of_statements* is refused for a
-  # foreign key, or accepted; the rows left agree; and C does the same. Without
-  # *beside_c*, C's rows differ and only the truth is asked.
-  def self.check(description : String, refused : Bool, list_of_statements : Array(String), beside_c : Bool = true) : Nil
+  # foreign key, or accepted; the rows left agree; and C does the same, unless
+  # *c_keeps_an_orphan*. Without *beside_c*, C's rows differ and only the truth
+  # is asked.
+  def self.check(description : String, refused : Bool, list_of_statements : Array(String), beside_c : Bool = true, c_keeps_an_orphan : Bool = false) : Nil
     it "#{refused ? "refuses" : "accepts"} #{description}" do
       session = self.session
       list_of_statements[0...-1].each { |sql| run(session, sql) }
@@ -56,7 +60,7 @@ private module NewParentFixture
       if beside_c && SQLiteEngineReferenceLibrary.linked?
         result = ReplaceDifferential.run(list_of_statements)
         result.difference.should be_nil
-        result.list_of_named.should be_empty
+        result.list_of_named.should eq(c_keeps_an_orphan ? [ReplaceDifferential::Named::CKeptAnOrphan] : [] of ReplaceDifferential::Named)
       end
     end
   end
@@ -113,12 +117,13 @@ describe Grant::SQLiteEngine::Query::WriteRun do
 
         # The REPLACE deletes the parent of the row the UPDATE moves.
         next if action == "CASCADE"
+        c_keeps_an_orphan = action.starts_with?("SET")
         pair = table + ["INSERT INTO t VALUES (2, 2, NULL), (1, 1, 2)"]
-        NewParentFixture.check("an UPDATE onto the id of the row's own parent, #{key}", true, pair + ["UPDATE OR REPLACE t SET id = 2 WHERE id = 1"])
+        NewParentFixture.check("an UPDATE onto the id of the row's own parent, #{key}", true, pair + ["UPDATE OR REPLACE t SET id = 2 WHERE id = 1"], c_keeps_an_orphan: c_keeps_an_orphan)
         NewParentFixture.check("that UPDATE when it clears the reference, #{key}", false, pair + ["UPDATE OR REPLACE t SET id = 2, d = NULL WHERE id = 1"])
         NewParentFixture.check("that UPDATE when the row takes its parent's key, #{key}", false, pair + ["UPDATE OR REPLACE t SET id = 2, a = 2 WHERE id = 1"])
         {"(2, 2, 2), (4, 3, 2)", "(2, 2, NULL), (4, 3, 2)"}.each do |rows|
-          NewParentFixture.check("an UPDATE of the rows #{rows} to one id, #{key}", true, table + ["INSERT INTO t VALUES #{rows}", "UPDATE OR REPLACE t SET id = 3"])
+          NewParentFixture.check("an UPDATE of the rows #{rows} to one id, #{key}", true, table + ["INSERT INTO t VALUES #{rows}", "UPDATE OR REPLACE t SET id = 3"], c_keeps_an_orphan: c_keeps_an_orphan)
         end
       end
     end
@@ -129,7 +134,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
        "INSERT OR REPLACE INTO t VALUES (3, 1, 1, 2) ON CONFLICT(a) DO UPDATE SET d = 6"])
     {"SET NULL", "SET DEFAULT"}.each do |action|
       without_rowid = [on, "CREATE TABLE t(id PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE #{action}) WITHOUT ROWID", "INSERT INTO t VALUES (2, 2, 2), (1, 1, 2)"]
-      NewParentFixture.check("a WITHOUT ROWID UPDATE onto the key of the row's own parent, ON DELETE #{action}", true, without_rowid + ["UPDATE OR REPLACE t SET id = 2 WHERE id = 1"])
+      NewParentFixture.check("a WITHOUT ROWID UPDATE onto the key of the row's own parent, ON DELETE #{action}", true, without_rowid + ["UPDATE OR REPLACE t SET id = 2 WHERE id = 1"], c_keeps_an_orphan: true)
       NewParentFixture.check("that UPDATE when the row becomes its own parent, ON DELETE #{action}", false, without_rowid + ["UPDATE OR REPLACE t SET id = 2, d = 1 WHERE id = 1"])
     end
 
@@ -282,7 +287,7 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     stale = [on, "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, x REFERENCES p(id) ON DELETE SET NULL)", "PRAGMA recursive_triggers = ON",
              "CREATE TRIGGER r AFTER DELETE ON t BEGIN DELETE FROM p WHERE id = 7; END", "INSERT INTO p VALUES (7), (8)"]
     NewParentFixture.check("an UPDATE that writes back a reference its REPLACE cleared", true,
-      stale + ["INSERT INTO t VALUES (1, 7), (2, NULL)", "UPDATE OR REPLACE t SET id = 2 WHERE id = 1"])
+      stale + ["INSERT INTO t VALUES (1, 7), (2, NULL)", "UPDATE OR REPLACE t SET id = 2 WHERE id = 1"], c_keeps_an_orphan: true)
     NewParentFixture.check("an UPDATE whose reference its REPLACE leaves alone", false,
       stale + ["INSERT INTO t VALUES (1, 8), (2, NULL)", "UPDATE OR REPLACE t SET id = 2 WHERE id = 1"])
   end
@@ -312,16 +317,16 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     {"", " DEFERRABLE INITIALLY DEFERRED"}.each do |deferred|
       open = [NewParentFixture::ON, "CREATE TABLE t(id INTEGER PRIMARY KEY, d REFERENCES t(id)#{deferred})", "BEGIN", "PRAGMA defer_foreign_keys = ON",
               "INSERT INTO t VALUES (1, 9), (2, 8)", "PRAGMA defer_foreign_keys = OFF"]
-      NewParentFixture.check("the COMMIT that leaves both rows without a parent#{deferred}", true, open + ["COMMIT"])
-      NewParentFixture.check("the COMMIT that leaves one of them so#{deferred}", true, open + ["UPDATE t SET d = 1 WHERE id = 1", "COMMIT"])
+      NewParentFixture.check("the COMMIT that leaves both rows without a parent#{deferred}", true, open + ["COMMIT"], c_keeps_an_orphan: true)
+      NewParentFixture.check("the COMMIT that leaves one of them so#{deferred}", true, open + ["UPDATE t SET d = 1 WHERE id = 1", "COMMIT"], c_keeps_an_orphan: true)
       NewParentFixture.check("the COMMIT after both are repaired#{deferred}", false, open + ["UPDATE t SET d = 1", "COMMIT"])
       NewParentFixture.check("the COMMIT after both parents have come#{deferred}", false, open + ["INSERT INTO t VALUES (8, NULL), (9, NULL)", "COMMIT"])
       child = [NewParentFixture::ON, "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(x REFERENCES p(id)#{deferred})", "BEGIN", "PRAGMA defer_foreign_keys = ON",
                "INSERT INTO c VALUES (9)", "PRAGMA defer_foreign_keys = OFF"]
-      NewParentFixture.check("the COMMIT that leaves a row of another table without a parent#{deferred}", true, child + ["COMMIT"])
+      NewParentFixture.check("the COMMIT that leaves a row of another table without a parent#{deferred}", true, child + ["COMMIT"], c_keeps_an_orphan: true)
       NewParentFixture.check("the COMMIT after that row is deleted#{deferred}", false, child + ["DELETE FROM c", "COMMIT"])
       NewParentFixture.check("the COMMIT after the repair is rolled back#{deferred}", true,
-        open + ["SAVEPOINT s", "UPDATE t SET d = 1", "ROLLBACK TO s", "COMMIT"])
+        open + ["SAVEPOINT s", "UPDATE t SET d = 1", "ROLLBACK TO s", "COMMIT"], c_keeps_an_orphan: true)
     end
   end
 
