@@ -209,7 +209,10 @@ module Grant::SQLite3
         elsif error.is_a?(SQLiteEngine::Busy)
           fail(BUSY_CODE, "database is locked", error.extended_result_code)
         elsif error.is_a?(SQLiteEngine::ReadOnlyDatabase)
-          fail(READ_ONLY_CODE, "attempt to write a readonly database")
+          # sqlite3_backup_finish returns the extended code while the
+          # destination's sqlite3_errcode still reports SQLITE_READONLY.
+          fail(READ_ONLY_CODE, "attempt to write a readonly database", error.extended_result_code)
+          @extended_error_code
         elsif error.is_a?(SQLiteEngine::CorruptDatabase)
           fail(CORRUPT_CODE, "database disk image is malformed")
         elsif error.is_a?(File::AccessDeniedError)
@@ -487,7 +490,7 @@ module Grant::SQLite3
         SQLiteEngine::Query::Session::SQLITE_VERSION
       end
 
-      def create_function(name : String, argument_count : Int32, &block : Engine::UserFunction) : Int32
+      def create_function(name : String, argument_count : Int32, &_block : Engine::UserFunction) : Int32
         @error_code
       end
 
