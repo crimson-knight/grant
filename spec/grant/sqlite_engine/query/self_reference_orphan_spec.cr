@@ -4,13 +4,11 @@ require "../../../support/sqlite_engine/replace_workload"
 
 # An UPDATE or upsert of a row that refers to itself, while another row loses its
 # parent. The row's own reference must neither hide that orphan nor count as
-# one (#471, #414). C SQLite 3.51.0 gets some of these wrong, depending on the
-# index it reads the child rows through (#382), so each example states the right
-# answer and foreign_key_check confirms it.
+# one (#471, #414), whichever index the child rows are read through. Each example
+# states the right answer, and foreign_key_check and C SQLite confirm it.
 private module SelfReferenceFixture
   # Registers one example: the last of *list_of_statements* is refused for a
-  # foreign key, or accepted, and foreign_key_check agrees. Beside C, any
-  # difference is one of the two named ones.
+  # foreign key, or accepted, and foreign_key_check agrees, as does C.
   def self.check(description : String, refused : Bool, list_of_statements : Array(String)) : Nil
     it "#{refused ? "refuses" : "accepts"} #{description}" do
       last_error(list_of_statements).should eq(refused ? ForeignKeyTruth::REFUSED : nil)
@@ -18,7 +16,7 @@ private module SelfReferenceFixture
       if SQLiteEngineReferenceLibrary.linked?
         result = ReplaceDifferential.run(list_of_statements)
         result.difference.should be_nil
-        (result.list_of_named - [refused ? ReplaceDifferential::Named::CKeptAnOrphan : ReplaceDifferential::Named::CRefusedAValidKey]).should be_empty
+        result.list_of_named.should be_empty
       end
     end
   end

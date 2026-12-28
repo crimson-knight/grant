@@ -376,9 +376,8 @@ describe "a row that loses its parent beside one that never had any (#491)" do
   end
 
   describe "when the key's index has another collation than its column (#413)" do
-    # C compares a row's own key by its bytes, and any other row's by the index.
     LostParentFixture.check("a row names its own key in another case", accepted,
-      ["CREATE TABLE t(k TEXT NOT NULL, d TEXT REFERENCES t, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID", on, "INSERT INTO t VALUES ('b', 'B')"], outcome_in_c: refused)
+      ["CREATE TABLE t(k TEXT NOT NULL, d TEXT REFERENCES t, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID", on, "INSERT INTO t VALUES ('b', 'B')"])
     LostParentFixture.check("just past the boundary: it names a key no row has", refused,
       ["CREATE TABLE t(k TEXT NOT NULL, d TEXT REFERENCES t, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID", on, "INSERT INTO t VALUES ('b', 'C')"])
     LostParentFixture.check("the index ignores case, and the parent goes", refused,
@@ -413,13 +412,13 @@ describe "a row that loses its parent beside one that never had any (#491)" do
   describe "when '2' and 2 are in one key column without a type" do
     LostParentFixture.check("an upsert stores '2' beside the parent of 2", refused,
       ["CREATE TABLE t(id UNIQUE, a, d NUMERIC REFERENCES t(id))", "CREATE TRIGGER r AFTER UPDATE ON t BEGIN SELECT 1; END", "INSERT INTO t VALUES (2, 2, 2)", on,
-       "INSERT INTO t VALUES ('2', 3, 9) ON CONFLICT(id) DO UPDATE SET a = 7"], outcome_in_c: accepted)
+       "INSERT INTO t VALUES ('2', 3, 9) ON CONFLICT(id) DO UPDATE SET a = 7"])
   end
 
   describe "when the parent column has no type and the child is an INTEGER" do
     waiting = ["CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(x INTEGER REFERENCES p(a)#{LostParentFixture::DEFERRED})", on, "BEGIN", "INSERT INTO c VALUES (1)"]
 
-    LostParentFixture.check("a new parent holds the number as text", refused, waiting + ["INSERT INTO p VALUES ('1')", "COMMIT"], ["c|1"], outcome_in_c: accepted)
+    LostParentFixture.check("a new parent holds the number as text", refused, waiting + ["INSERT INTO p VALUES ('1')", "COMMIT"], ["c|1"])
     LostParentFixture.check("at the boundary: a new parent holds the number", accepted, waiting + ["INSERT INTO p VALUES (1)", "COMMIT"])
   end
 end

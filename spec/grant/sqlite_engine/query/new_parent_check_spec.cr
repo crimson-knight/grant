@@ -3,12 +3,9 @@ require "../../../support/sqlite_engine/foreign_key_truth"
 require "../../../support/sqlite_engine/replace_differential"
 
 # The parent of every new row is looked up, whatever the statement did before
-# (#421, #422). C SQLite 3.51.0 leaves the look-up out while a foreign key's own
-# SET NULL action is the newest program the statement has coded (fkey.c
-# isSetNullAction), and takes the reference an UPDATE read off its count after a
-# REPLACE has changed it, so it stores rows without a parent. The engine refuses
-# them: a named difference (#382). `same_table_reads_differential_spec.cr` holds
-# the trigger orders of #155 beside C.
+# (#421, #422). Only a foreign key's own SET NULL action goes without it (fkey.c
+# isSetNullAction). `same_table_reads_differential_spec.cr` holds the trigger
+# orders of #155.
 private module NewParentFixture
   alias Query = Grant::SQLiteEngine::Query
 
@@ -43,9 +40,8 @@ private module NewParentFixture
   end
 
   # Registers one example: the last of *list_of_statements* is refused for a
-  # foreign key, or accepted; the rows left agree; and beside C any difference
-  # is an orphan C kept or a valid statement C refused. Without *beside_c*, C's
-  # rows differ and only the truth is asked.
+  # foreign key, or accepted; the rows left agree; and C does the same. Without
+  # *beside_c*, C's rows differ and only the truth is asked.
   def self.check(description : String, refused : Bool, list_of_statements : Array(String), beside_c : Bool = true) : Nil
     it "#{refused ? "refuses" : "accepts"} #{description}" do
       session = self.session
@@ -60,7 +56,7 @@ private module NewParentFixture
       if beside_c && SQLiteEngineReferenceLibrary.linked?
         result = ReplaceDifferential.run(list_of_statements)
         result.difference.should be_nil
-        (result.list_of_named - [refused ? ReplaceDifferential::Named::CKeptAnOrphan : ReplaceDifferential::Named::CRefusedAValidKey]).should be_empty
+        result.list_of_named.should be_empty
       end
     end
   end

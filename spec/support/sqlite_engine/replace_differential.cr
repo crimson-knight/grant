@@ -72,7 +72,8 @@ module ReplaceDifferential
   # integrity_check; and the named differences, in order.
   record Result, difference : String?, error_count : UInt32, unsound_count : UInt32, list_of_named : Array(Named)
 
-  # Registers one example that runs *list_of_statements* on both sides. The
+  # Registers one example that runs *list_of_statements* on both sides, which
+  # agree with no named difference. The
   # spec file requires "spec"; a script that calls only `run` does not.
   #
   # C alone runs *list_of_c_statements* first, for rows the engine has no way
@@ -89,7 +90,27 @@ module ReplaceDifferential
       return
     end
     it description do
-      run(list_of_statements, list_of_c_statements, compares_total_changes).difference.should be_nil
+      result = run(list_of_statements, list_of_c_statements, compares_total_changes)
+      result.difference.should be_nil
+      result.list_of_named.should be_empty
+    end
+  end
+
+  # `check`, with the last statement accepted on both sides.
+  def self.check_accepted(description : String, list_of_statements : Array(String)) : Nil
+    check_last_error(description, nil, list_of_statements)
+  end
+
+  # `check`, with the last statement refused for a foreign key on both sides.
+  def self.check_refused(description : String, list_of_statements : Array(String)) : Nil
+    check_last_error(description, "FOREIGN KEY constraint failed", list_of_statements)
+  end
+
+  private def self.check_last_error(description : String, error : String?, list_of_statements : Array(String)) : Nil
+    check(description, list_of_statements)
+    return unless SQLiteEngineReferenceLibrary.linked?
+    it "#{description}: #{error || "no error"}" do
+      last_errors(list_of_statements).should eq({error, error})
     end
   end
 

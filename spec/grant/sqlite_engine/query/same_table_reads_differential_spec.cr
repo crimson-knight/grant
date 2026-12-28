@@ -1,6 +1,5 @@
 require "spec"
 require "../../../support/sqlite_engine/reference_library"
-require "../../../support/sqlite_engine/replace_differential"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # Expressions a write statement evaluates per row that read the target
@@ -111,22 +110,19 @@ module SameTableReadsDifferentialFixture
     ]
   end
 
-  # #153: isSetNullAction (fkey.c) skips the new-parent check when the
-  # newest trigger program the statement has coded is the foreign key's
-  # own SET NULL action. A REPLACE delete on a self-reference codes it, so
-  # C lets each new row of the statement keep a parent that is gone,
-  # unless the action's UPDATE codes a program after it (an UPDATE trigger
-  # on the key's column) or the statement codes no REPLACE.
+  # #153: a REPLACE delete on a self-reference codes the foreign key's own SET
+  # NULL action. The statement's new rows are still checked for a parent, with
+  # and without an UPDATE trigger that the action codes after it.
   def self.list_of_replace_set_null_scenarios : Array(TriggerScenario)
     three_rows = "INSERT INTO p VALUES (1, NULL, 0), (2, 1, 0), (3, NULL, 0), (4, 2, 0), (5, 2, 0)"
     two_rows = "UPDATE OR REPLACE p SET id = CASE id WHEN 2 THEN 1 ELSE id END WHERE id IN (2, 4)"
     three = "UPDATE OR REPLACE p SET id = CASE id WHEN 2 THEN 1 ELSE id END, n = coalesce(parent, -1) WHERE id IN (2, 4, 5)"
     finish = ["SELECT changes(), total_changes()", "SELECT * FROM p ORDER BY id"]
     list = [] of TriggerScenario
-    list << TriggerScenario.new("UPDATE OR REPLACE of two rows of a self-reference with ON DELETE SET NULL: C skips the check",
+    list << TriggerScenario.new("UPDATE OR REPLACE of two rows of a self-reference with ON DELETE SET NULL: C checks",
       self_reference("DELETE", "SET NULL") + [two_rows] + finish)
     {"SET NULL", "CASCADE", "SET DEFAULT"}.each do |action|
-      list << TriggerScenario.new("UPDATE OR REPLACE of three rows of a self-reference with ON DELETE #{action}#{": C skips the check" if action == "SET NULL"}",
+      list << TriggerScenario.new("UPDATE OR REPLACE of three rows of a self-reference with ON DELETE #{action}#{": C checks" if action == "SET NULL"}",
         self_reference("DELETE", action)[0, 2] + [three_rows, three] + finish)
     end
     list << TriggerScenario.new("UPDATE OR REPLACE with ON DELETE SET NULL and an UPDATE trigger on the key: C checks the parent",
@@ -134,7 +130,7 @@ module SameTableReadsDifferentialFixture
         "CREATE TRIGGER p_parent AFTER UPDATE OF parent ON p BEGIN SELECT 1; END",
         two_rows,
       ] + finish)
-    list << TriggerScenario.new("UPDATE OR REPLACE with ON DELETE SET NULL and an unrelated UPDATE trigger: C skips the check",
+    list << TriggerScenario.new("UPDATE OR REPLACE with ON DELETE SET NULL and an unrelated UPDATE trigger: C checks",
       self_reference("DELETE", "SET NULL") + [
         "CREATE TRIGGER p_n AFTER UPDATE OF n ON p BEGIN SELECT 1; END",
         "PRAGMA recursive_triggers = ON",
@@ -143,7 +139,7 @@ module SameTableReadsDifferentialFixture
       ] + finish)
     list << TriggerScenario.new("UPDATE OR REPLACE that codes no REPLACE: C checks the parent",
       self_reference("DELETE", "SET NULL") + ["UPDATE OR REPLACE p SET parent = 9 WHERE id = 2"] + finish)
-    list << TriggerScenario.new("INSERT OR REPLACE into a self-reference with ON DELETE SET NULL: C skips the check", [
+    list << TriggerScenario.new("INSERT OR REPLACE into a self-reference with ON DELETE SET NULL: C checks", [
       "PRAGMA foreign_keys = ON",
       "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL, n INTEGER)",
       "INSERT INTO p VALUES (1, NULL, 0), (2, 1, 0)",
@@ -154,17 +150,11 @@ module SameTableReadsDifferentialFixture
     list
   end
 
-  # Whether C skips the parent check of a new row in *scenario*, as its name
-  # says, and stores the orphan. The engine refuses it: a named difference
-  # (#421, #382).
-  def self.c_skips_a_check?(scenario : TriggerScenario) : Bool
-    scenario.name.matches?(/C skips|skips the check|skipped as|skipped check/)
-  end
-
-  # #155: the same skip reached by any program coding order. Each body
-  # deletes from the self-reference, which codes its ON DELETE SET NULL
-  # action; C skips the check of a later site's new rows only while that
-  # action is still the newest program the statement has coded.
+  # #155, #421: the orders in which a statement can code its programs. Each body
+  # deletes from the self-reference, which codes its ON DELETE SET NULL action.
+  # Only that action's own UPDATE goes without the look-up of a new parent
+  # (isSetNullAction reads the program being coded), so a missing parent is
+  # refused in every order.
   def self.list_of_coded_set_null_scenarios : Array(TriggerScenario)
     base = [
       "PRAGMA foreign_keys = ON",
@@ -175,11 +165,11 @@ module SameTableReadsDifferentialFixture
     finish = ["SELECT changes(), total_changes()", "SELECT * FROM p ORDER BY id", "SELECT * FROM log"]
     deletes = "DELETE FROM p WHERE id = 1000"
     list = [] of TriggerScenario
-    list << TriggerScenario.new("INSERT after a BEFORE INSERT trigger codes the SET NULL action: C skips the check",
+    list << TriggerScenario.new("INSERT after a BEFORE INSERT trigger codes the SET NULL action: C checks",
       base + ["CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{deletes}; END", "INSERT INTO p VALUES (5, 77, 0)"] + finish)
     list << TriggerScenario.new("UPDATE after a BEFORE UPDATE trigger codes the SET NULL action: the action's UPDATE codes the trigger again, C checks",
       base + ["CREATE TRIGGER p_bu BEFORE UPDATE ON p BEGIN #{deletes}; END", "UPDATE p SET parent = 77 WHERE id = 2"] + finish)
-    list << TriggerScenario.new("UPDATE OF n after a BEFORE UPDATE OF n trigger codes the SET NULL action: C skips the check",
+    list << TriggerScenario.new("UPDATE OF n after a BEFORE UPDATE OF n trigger codes the SET NULL action: C checks",
       base + ["CREATE TRIGGER p_bu BEFORE UPDATE OF n ON p BEGIN #{deletes}; END", "UPDATE p SET n = 9, parent = 77 WHERE id = 2"] + finish)
     list << TriggerScenario.new("INSERT whose trigger codes another program after the action: C checks",
       base + [
@@ -187,13 +177,13 @@ module SameTableReadsDifferentialFixture
         "CREATE TRIGGER log_ai AFTER INSERT ON log BEGIN SELECT 1; END",
         "INSERT INTO p VALUES (5, 77, 0)",
       ] + finish)
-    list << TriggerScenario.new("INSERT whose trigger writes another table whose trigger codes the action: C skips the check",
+    list << TriggerScenario.new("INSERT whose trigger writes another table whose trigger codes the action: C checks",
       base + [
         "CREATE TRIGGER log_bi BEFORE INSERT ON log BEGIN #{deletes}; END",
         "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN INSERT INTO log VALUES (1); END",
         "INSERT INTO p VALUES (5, 77, 0)",
       ] + finish)
-    list << TriggerScenario.new("a trigger body that deletes, then inserts a row with a missing parent: C skips the check",
+    list << TriggerScenario.new("a trigger body that deletes, then inserts a row with a missing parent: C checks",
       base + ["CREATE TRIGGER log_bi BEFORE INSERT ON log BEGIN #{deletes}; INSERT INTO p VALUES (6, 66, 0); END",
               "INSERT INTO log VALUES (1)"] + finish)
     list << TriggerScenario.new("a trigger body that inserts, then deletes: the insert is coded first, C checks",
@@ -201,7 +191,7 @@ module SameTableReadsDifferentialFixture
               "INSERT INTO log VALUES (1)"] + finish)
     list << TriggerScenario.new("an AFTER INSERT trigger codes the action after the INSERT's own check: C checks the INSERT",
       base + ["CREATE TRIGGER p_ai AFTER INSERT ON p BEGIN #{deletes}; END", "INSERT INTO p VALUES (5, 77, 0)"] + finish)
-    list << TriggerScenario.new("UPDATE whose AFTER UPDATE trigger codes the action first, for the column mask: C skips the check",
+    list << TriggerScenario.new("UPDATE whose AFTER UPDATE trigger codes the action first, for the column mask: C checks",
       base + ["CREATE TRIGGER p_au AFTER UPDATE OF n ON p BEGIN #{deletes}; END", "UPDATE p SET n = 3, parent = 77 WHERE id = 2"] + finish)
     list << TriggerScenario.new("UPDATE OR REPLACE whose REPLACE delete reuses the action a trigger coded, after another program: C checks",
       base + [
@@ -210,17 +200,17 @@ module SameTableReadsDifferentialFixture
         "INSERT INTO p VALUES (4, 2, 0)",
         "UPDATE OR REPLACE p SET id = 1, parent = 77 WHERE id = 4",
       ] + finish)
-    list << TriggerScenario.new("a trigger fired twice reuses its program: the second firing's row is skipped as the first's",
+    list << TriggerScenario.new("a trigger fired twice reuses its program: the second firing's row is checked as the first's",
       base + [
         "CREATE TRIGGER log_bi BEFORE INSERT ON log BEGIN #{deletes}; INSERT INTO p VALUES (new.x + 10, new.x + 70, 0); END",
         "INSERT INTO log VALUES (1), (2)",
       ] + finish)
-    list << TriggerScenario.new("an upsert's DO UPDATE after a BEFORE INSERT trigger codes the action: C skips its check",
+    list << TriggerScenario.new("an upsert's DO UPDATE after a BEFORE INSERT trigger codes the action: C checks",
       base + [
         "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{deletes}; END",
         "INSERT INTO p VALUES (2, 1, 0) ON CONFLICT(id) DO UPDATE SET parent = 88",
       ] + finish)
-    list << TriggerScenario.new("ON DELETE CASCADE from another table codes the child's trigger, whose body codes the action: C skips",
+    list << TriggerScenario.new("ON DELETE CASCADE from another table codes the child's trigger, whose body codes the action: C checks",
       base + [
         "CREATE TABLE q(id INTEGER PRIMARY KEY)",
         "INSERT INTO q VALUES (1)",
@@ -229,7 +219,7 @@ module SameTableReadsDifferentialFixture
         "CREATE TRIGGER r_bd BEFORE DELETE ON r BEGIN #{deletes}; INSERT INTO p VALUES (7, 99, 0); END",
         "DELETE FROM q WHERE id = 1",
       ] + finish)
-    list << TriggerScenario.new("ON UPDATE SET NULL coded by a trigger's UPDATE of the parent key: C skips the INSERT's check",
+    list << TriggerScenario.new("ON UPDATE SET NULL coded by a trigger's UPDATE of the parent key: C checks the INSERT",
       [
         "PRAGMA foreign_keys = ON",
         "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON UPDATE SET NULL, n INTEGER)",
@@ -238,7 +228,7 @@ module SameTableReadsDifferentialFixture
         "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN UPDATE p SET id = id + 100 WHERE id = 1000; END",
         "INSERT INTO p VALUES (5, 77, 0)",
       ] + finish)
-    list << TriggerScenario.new("recursive triggers: a REPLACE delete codes a DELETE trigger before the action: C skips the check",
+    list << TriggerScenario.new("recursive triggers: a REPLACE delete codes a DELETE trigger before the action: C checks",
       base + [
         "PRAGMA recursive_triggers = ON",
         "CREATE TRIGGER p_ad AFTER DELETE ON p BEGIN INSERT INTO log VALUES (old.id); END",
@@ -246,20 +236,20 @@ module SameTableReadsDifferentialFixture
         "INSERT INTO p VALUES (3, 2, 0)",
         "INSERT OR REPLACE INTO p VALUES (2, 55, 0)",
       ] + finish)
-    list << TriggerScenario.new("a WHEN that is false still codes the program: C skips the check",
+    list << TriggerScenario.new("a WHEN that is false still codes the program: C checks",
       base + ["CREATE TRIGGER p_bi BEFORE INSERT ON p WHEN 0 BEGIN #{deletes}; END", "INSERT INTO p VALUES (5, 77, 0)"] + finish)
-    list << TriggerScenario.new("a trigger that codes another program before the action: C skips the check",
+    list << TriggerScenario.new("a trigger that codes another program before the action: C checks",
       base + [
         "CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN INSERT INTO log VALUES (1); #{deletes}; END",
         "CREATE TRIGGER log_ai AFTER INSERT ON log BEGIN SELECT 1; END",
         "INSERT INTO p VALUES (5, 77, 0)",
       ] + finish)
-    list << TriggerScenario.new("SELECT and trigger-less INSERT steps after the action code nothing: C skips the check",
+    list << TriggerScenario.new("SELECT and trigger-less INSERT steps after the action code nothing: C checks",
       base + ["CREATE TRIGGER p_bi BEFORE INSERT ON p BEGIN #{deletes}; SELECT 1; INSERT INTO log VALUES (1); END",
               "INSERT INTO p VALUES (5, 77, 0)"] + finish)
     list << TriggerScenario.new("an upsert's DO UPDATE to a missing parent with no action coded: C checks",
       base + ["INSERT INTO p VALUES (2, 1, 0) ON CONFLICT(id) DO UPDATE SET parent = 88"] + finish)
-    list << TriggerScenario.new("deferred keys: a skipped check leaves nothing for COMMIT to find",
+    list << TriggerScenario.new("deferred keys: the check leaves the orphan for COMMIT to find",
       [
         "PRAGMA foreign_keys = ON",
         "CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED, n INTEGER)",
@@ -278,7 +268,7 @@ module SameTableReadsDifferentialFixture
   # sqlite3GenerateConstraintChecks codes the rowid check first, then the
   # indexes upsert clauses target, then the other indexes in list order
   # (REPLACE indexes last): an upsert's DO UPDATE coded before an index's
-  # REPLACE delete leaves the delete's SET NULL action the newest program.
+  # REPLACE delete leaves the delete's SET NULL action the last one coded.
   def self.list_of_constraint_order_scenarios(finish : Array(String), deletes : String) : Array(TriggerScenario)
     keyed = [
       "PRAGMA foreign_keys = ON",
@@ -295,9 +285,9 @@ module SameTableReadsDifferentialFixture
       "CREATE TRIGGER p_au AFTER UPDATE ON p BEGIN SELECT 1; END",
     ]
     list = [] of TriggerScenario
-    list << TriggerScenario.new("an upsert on one index before a REPLACE index's delete: C codes the DO UPDATE first and skips the check",
+    list << TriggerScenario.new("an upsert on one index before a REPLACE index's delete: C codes the DO UPDATE first and checks",
       keyed + ["INSERT INTO p VALUES (5, 77, 5, 2) ON CONFLICT(k) DO UPDATE SET k = excluded.k"] + finish)
-    list << TriggerScenario.new("INSERT OR REPLACE with an upsert on the rowid: C codes the DO UPDATE, then the index's REPLACE delete, and skips the check",
+    list << TriggerScenario.new("INSERT OR REPLACE with an upsert on the rowid: C codes the DO UPDATE, then the index's REPLACE delete, and checks",
       plain + ["INSERT OR REPLACE INTO p VALUES (5, 77, 2) ON CONFLICT(id) DO UPDATE SET u = excluded.u"] + finish)
     list << TriggerScenario.new("INSERT OR REPLACE with an upsert on an index: C codes the rowid's REPLACE delete first, then the DO UPDATE, and checks",
       plain + ["INSERT OR REPLACE INTO p VALUES (2, 77, 9) ON CONFLICT(u) DO UPDATE SET parent = excluded.parent"] + finish)
@@ -340,31 +330,31 @@ module SameTableReadsDifferentialFixture
   end
 
   # A write of a view codes its INSTEAD OF trigger programs like any
-  # trigger: one coded after the SET NULL action is the newest program.
+  # trigger, before or after the SET NULL action.
   def self.list_of_view_write_scenarios(base : Array(String), finish : Array(String), deletes : String) : Array(TriggerScenario)
     view = base + [
       "CREATE VIEW v AS SELECT x FROM log",
       "CREATE TABLE t2(x)",
     ]
     list = [] of TriggerScenario
-    list << TriggerScenario.new("a trigger body writes a view after the action: its INSTEAD OF program is the newest, C checks the body's insert",
+    list << TriggerScenario.new("a trigger body writes a view after the action: C checks the body's insert",
       view + [
         "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
         "CREATE TRIGGER t2_bi BEFORE INSERT ON t2 BEGIN #{deletes}; INSERT INTO v VALUES (1); INSERT INTO p VALUES (6, 66, 0); END",
         "INSERT INTO t2 VALUES (1)",
       ] + finish)
-    list << TriggerScenario.new("a trigger body writes a view before the action: C skips the body's insert",
+    list << TriggerScenario.new("a trigger body writes a view before the action: C checks the body's insert",
       view + [
         "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
         "CREATE TRIGGER t2_bi BEFORE INSERT ON t2 BEGIN INSERT INTO v VALUES (1); #{deletes}; INSERT INTO p VALUES (6, 66, 0); END",
         "INSERT INTO t2 VALUES (1)",
       ] + finish)
-    list << TriggerScenario.new("an INSTEAD OF trigger body deletes, then inserts a row with a missing parent: C skips the check",
+    list << TriggerScenario.new("an INSTEAD OF trigger body deletes, then inserts a row with a missing parent: C checks",
       view + [
         "CREATE TRIGGER v_ii INSTEAD OF INSERT ON v BEGIN #{deletes}; INSERT INTO p VALUES (6, 66, 0); END",
         "INSERT INTO v VALUES (1)",
       ] + finish)
-    list << TriggerScenario.new("an INSTEAD OF UPDATE trigger body deletes, then updates to a missing parent: C skips the check",
+    list << TriggerScenario.new("an INSTEAD OF UPDATE trigger body deletes, then updates to a missing parent: C checks",
       view + [
         "INSERT INTO log VALUES (1)",
         "CREATE TRIGGER v_iu INSTEAD OF UPDATE ON v BEGIN #{deletes}; UPDATE p SET n = 5, parent = 66 WHERE id = 2; END",
@@ -465,15 +455,7 @@ describe "Grant::SQLiteEngine::Query writes that read their own table against C 
            SameTableReadsDifferentialFixture.list_of_returning_order_scenarios +
            SameTableReadsDifferentialFixture.list_of_upsert_scenarios +
            SameTableReadsDifferentialFixture.list_of_foreign_key_scenarios
-    list_of_skips, list_of_matches = list.partition { |scenario| SameTableReadsDifferentialFixture.c_skips_a_check?(scenario) }
-    list_of_skips.each do |scenario|
-      it "refuses the orphan C stores: #{scenario.name}" do
-        result = ReplaceDifferential.run(scenario.list_of_statements.reject(&.includes?("total_changes()")))
-        result.difference.should be_nil
-        result.list_of_named.uniq.should eq([ReplaceDifferential::Named::CKeptAnOrphan])
-      end
-    end
-    list_of_matches.each do |scenario|
+    list.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
         work = File.join(Dir.tempdir, "grant-same-table-reads-#{Random::Secure.hex(6)}")
