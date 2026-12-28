@@ -1020,7 +1020,12 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.execute_begin(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options) : Nil
-    begin_statements(adapter, options).each { |statement| execute_control(conn, adapter, statement) }
+    send_begin(conn, adapter, begin_statements(adapter, options))
+  end
+
+  @[TypeOnce]
+  private def self.send_begin(conn : DB::Connection, adapter : Grant::Adapter::Base, statements : Array(String)) : Nil
+    statements.each { |statement| execute_control(conn, adapter, statement) }
     conn.grant_enter_transaction
   end
 
@@ -1074,35 +1079,50 @@ module Grant::Transaction
   def self.begin_manual(adapter : Grant::Adapter::Base, options : Options) : Handle
     if state = current_state_for?(adapter)
       raise Grant::TransactionIsolationError.new if options.isolation
-      name = state.next_savepoint_name
-      marks = savepoint_marks(state)
-      execute_control(state.connection, adapter, "SAVEPOINT #{name}")
-      publish_transaction_start(state, name)
-      handle = Handle.new(state, SavepointMarker.new(name, marks))
-      state.manual_savepoints << handle
-      return handle
+      return begin_manual_savepoint(state)
     end
 
-    owned = false
-    conn = Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?
-    unless conn
-      conn = adapter.database.checkout
-      owned = true
+    statements = begin_statements(adapter, options)
+    if conn = Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?
+      return begin_manual_real(conn, adapter, options, statements)
     end
 
+    begin_manual_real(adapter.database.checkout, adapter, options, statements, owned: true)
+  end
+
+  # Opens a savepoint of *state* that stays open until its handle ends it.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def self.begin_manual_savepoint(state : TransactionState) : Handle
+    name = state.next_savepoint_name
+    marks = savepoint_marks(state)
+    execute_control(state.connection, state.adapter, "SAVEPOINT #{name}")
+    publish_transaction_start(state, name)
+    handle = Handle.new(state, SavepointMarker.new(name, marks))
+    state.manual_savepoints << handle
+    handle
+  end
+
+  # Opens a real transaction on *conn* with *statements*. When *owned*, its end
+  # gives *conn* back to the pool.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def self.begin_manual_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, statements : Array(String), owned : Bool = false) : Handle
     begin
-      execute_begin(conn, adapter, options)
+      send_begin(conn, adapter, statements)
     rescue ex
       conn.release if owned
       raise ex
     end
 
-    new_state = TransactionState.new(conn, options, adapter)
-    new_state.manual = true
-    new_state.owns_connection = owned
-    fiber_stack.push(new_state)
-    publish_transaction_start(new_state, nil)
-    new_state.handle
+    state = TransactionState.new(conn, options, adapter)
+    state.manual = true
+    state.owns_connection = owned
+    fiber_stack.push(state)
+    publish_transaction_start(state, nil)
+    state.handle
   end
 
   # :nodoc:

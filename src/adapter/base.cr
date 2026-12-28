@@ -7,6 +7,7 @@ require "./error_translator"
 require "./placeholder_scanner"
 require "./server_version"
 require "./pool_support"
+require "./driver_transaction"
 require "../grant/advisory_lock"
 
 # The Base Adapter specifies the interface that will be used by the model
@@ -442,19 +443,19 @@ abstract class Grant::Adapter::Base
     return yield owned if owned
 
     open_pool_connection do |conn|
-      pins = (Fiber.current.grant_pinned_connections ||= {} of UInt64 => DB::Connection)
-      pins[object_id] = conn
+      pins = (Fiber.current.grant_pinned_connections ||= {} of Grant::Adapter::Base => DB::Connection)
+      pins[self] = conn
       begin
         yield conn
       ensure
-        pins.delete(object_id)
+        pins.delete(self)
       end
     end
   end
 
   # The connection `#with_connection` pinned for this fiber, if any.
   def pinned_connection? : DB::Connection?
-    Fiber.current.grant_pinned_connections.try(&.[object_id]?)
+    Fiber.current.grant_pinned_connections.try(&.[self]?)
   end
 
   # Always checks out a fresh connection from the pool, bypassing the

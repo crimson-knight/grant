@@ -1,0 +1,103 @@
+require "file_utils"
+
+# A model on a connection of its own, which notes the callbacks that ran. On
+# SQLite every example gets a new file.
+class DriverTransactionNote < Grant::Base
+  connection driver_transaction
+  table driver_transaction_notes
+
+  column id : Int64, primary: true
+  column body : String
+
+  # The bodies whose callback ran, in the order they ran.
+  class_getter list_of_committed = [] of String
+  class_getter list_of_rolled_back = [] of String
+
+  # Runs inside `after_commit`.
+  class_property on_commit : Proc(String, Nil)? = nil
+
+  after_commit :note_commit
+  after_rollback :note_rollback
+
+  def note_commit : Nil
+    DriverTransactionNote.list_of_committed << body
+    DriverTransactionNote.on_commit.try(&.call(body))
+  end
+
+  def note_rollback : Nil
+    DriverTransactionNote.list_of_rolled_back << body
+  end
+end
+
+module DriverTransactionDatabase
+  ADAPTER_CLASS = {
+    "pg"     => Grant::Adapter::Pg,
+    "mysql"  => Grant::Adapter::Mysql,
+    "sqlite" => Grant::Adapter::Sqlite,
+  }[CURRENT_ADAPTER]
+
+  class_getter url : String = ADAPTER_URL
+
+  def self.adapter : Grant::Adapter::Base
+    DriverTransactionNote.adapter
+  end
+
+  # A new table, and an empty record of callbacks.
+  def self.prepare(& : ->) : Nil
+    directory = nil.as(String?)
+    if CURRENT_ADAPTER == "sqlite"
+      directory = File.tempname("grant-driver-transaction")
+      Dir.mkdir_p(directory)
+      @@url = "sqlite3:#{File.join(directory, "notes.sqlite3")}"
+    end
+    Grant::ConnectionRegistry.establish_connection(database: "driver_transaction", adapter: ADAPTER_CLASS, url: url, role: :primary)
+    DriverTransactionNote.migrator.drop_and_create
+    DriverTransactionNote.list_of_committed.clear
+    DriverTransactionNote.list_of_rolled_back.clear
+    DriverTransactionNote.on_commit = nil
+    begin
+      yield
+    ensure
+      # An example that fails can leave its transaction on this fiber's stack
+      # and its locks on the connection, for which the DROP TABLE would wait.
+      left_open = Grant::Transaction.current_connection?(adapter)
+      Grant::Transaction.clear_fiber_stack
+      left_open.close if left_open
+      adapter.database.close
+      if directory
+        FileUtils.rm_rf(directory)
+      else
+        with_second_connection(&.exec("DROP TABLE driver_transaction_notes"))
+      end
+    end
+  end
+
+  def self.with_second_connection(& : DB::Database -> T) : T forall T
+    second = ADAPTER_CLASS.new(name: "driver_transaction_second", url: url)
+    begin
+      yield second.database
+    ensure
+      second.database.close
+    end
+  end
+
+  # The committed bodies in alphabetical order, read through another connection.
+  def self.stored : Array(String)
+    with_second_connection(&.query_all("SELECT body FROM driver_transaction_notes ORDER BY body", as: String))
+  end
+
+  def self.write_raw(connection : DB::Connection, body : String) : Nil
+    connection.exec("INSERT INTO driver_transaction_notes (body) VALUES ('#{body}')")
+  end
+
+  # Nothing is left open: *connection* takes a new crystal-db transaction and a
+  # save, each of which is stored at once.
+  def self.should_take_new_work(connection : DB::Connection) : Nil
+    DriverTransactionNote.transaction_open?.should be_false
+    before = stored
+    connection.transaction { write_raw(connection, "~next raw") }
+    stored.should eq(before + ["~next raw"])
+    DriverTransactionNote.create!(body: "~next save")
+    stored.should eq(before + ["~next raw", "~next save"])
+  end
+end
