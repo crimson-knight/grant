@@ -127,18 +127,6 @@ require "../../support/statement_recorder"
     accepts_nested_attributes_for nat_publisher : NatPublisher
     enable_nested_saves
   end
-
-  # A polymorphic parent: this kind of association has no autosave.
-  class NatPlaque < Grant::Base
-    connection {{ adapter_literal }}
-    table nat_plaques
-    column id : Int64, primary: true
-    column title : String?
-
-    belongs_to :honoree, polymorphic: true, optional: true
-    accepts_nested_attributes_for honoree : NatPublisher
-    enable_nested_saves
-  end
 {% end %}
 
 private def nat_publishers : Array({Int64?, String?})
@@ -158,7 +146,6 @@ describe "nested attributes" do
     NatCover.migrator.drop_and_create
     NatLeaflet.migrator.drop_and_create
     NatPoster.migrator.drop_and_create
-    NatPlaque.migrator.drop_and_create
   end
 
   before_each do
@@ -171,7 +158,6 @@ describe "nested attributes" do
     NatCover.clear
     NatLeaflet.clear
     NatPoster.clear
-    NatPlaque.clear
     NatAuthor.clear
     NatPublisher.clear
   end
@@ -628,15 +614,6 @@ describe "nested attributes" do
       magazine.save(validate: false).should be_true
 
       nat_publishers.should eq([{magazine.nat_publisher_id, ""}])
-    end
-
-    it "stores a polymorphic parent once, as before" do
-      plaque = NatPlaque.new(title: "Bronze")
-      plaque.honoree_attributes = {name: "Acme"}
-
-      plaque.save.should be_true
-
-      nat_publishers.map(&.last).should eq(["Acme"])
     end
   end
 

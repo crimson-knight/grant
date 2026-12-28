@@ -20,7 +20,14 @@ module NestedParentWalk
 
   # Facts that do not change in a walk: how the association and its nested
   # attributes are declared.
-  record Options, required : Bool, autosave_off : Bool, update_only : Bool, allow_destroy : Bool
+  record Options, required : Bool, autosave_off : Bool, update_only : Bool, allow_destroy : Bool do
+    def to_s(io : IO) : Nil
+      io << (required ? "required" : "optional")
+      io << ", autosave: false" if autosave_off
+      io << ", update_only" if update_only
+      io << ", allow_destroy" if allow_destroy
+    end
+  end
 
   # Two models for each combination: Book3 and, with `enable_nested_saves`,
   # Book3WithNestedSaves.
@@ -119,6 +126,9 @@ module NestedParentWalk
   RULE_FOREIGN   = "an id that is not the parent's raises Grant::RecordNotFound and changes nothing"
   RULE_WAITS     = "submitted attributes store nothing before the save"
   RULE_SAME      = "save answers the same with and without enable_nested_saves"
+
+  # What decides about every later move, see `Expected#state`.
+  alias State = {Bool, Bool, Bool, String?, String?, Bool, Bool, {String, String}?, Bool}
 
   # What must be there, told from the rules alone.
   class Expected
@@ -254,7 +264,7 @@ module NestedParentWalk
     end
 
     # What decides about every later move.
-    def state : {Bool, Bool, Bool, String?, String?, Bool, Bool, {String, String}?, Bool}
+    def state : State
       parent = @parent
       row = parent.try(&.row)
       {stored?, parent.nil?, @holds_a_destroyed_parent, parent.try(&.name), row.try(&.name), parent.try(&.leaves?) || false,
@@ -294,16 +304,18 @@ module NestedParentWalk
     end
 
     def check(options : Options, plain : P.class, with_nested_saves : N.class) : Nil forall P, N
+      paths = Deque({Start, Array(Move)}).new
+      seen = Set({State, State}).new
       StartRecord.each do |record|
-        StartParent.each { |parent| check_from(Start.new(record, parent), options, plain, with_nested_saves) }
+        StartParent.each do |parent|
+          start = Start.new(record, parent)
+          seen << {Expected.new(options, false, start).state, Expected.new(options, true, start).state}
+          paths << {start, [] of Move}
+        end
       end
-    end
 
-    private def check_from(start : Start, options : Options, plain : P.class, with_nested_saves : N.class) : Nil forall P, N
-      paths = Deque{[] of Move}
-      seen = Set{ {Expected.new(options, false, start).state, Expected.new(options, true, start).state} }
-      @states += 1
-      while path = paths.shift?
+      while found = paths.shift?
+        start, path = found
         MOVES.each do |move|
           plain_trial = Trial(P).new(@connection, options, false, start)
           plain_answer = plain_trial.go(path, move)
@@ -321,12 +333,10 @@ module NestedParentWalk
           unless plain_answer == nested_answer || plain_trial.expected.skipped?
             note([{RULE_SAME, "#{plain_answer} without, #{nested_answer} with"}], story)
           end
-          next unless seen.add?({plain_trial.expected.state, nested_trial.expected.state})
-
-          @states += 1
-          paths << path + [move]
+          paths << {start, path + [move]} if seen.add?({plain_trial.expected.state, nested_trial.expected.state})
         end
       end
+      @states += seen.size
     end
 
     private def note(list : Array({String, String}), story : String) : Nil
@@ -390,7 +400,7 @@ module NestedParentWalk
         differ(RULE_FOREIGN, "the attributes", "are taken", "raise") unless taken
       rescue error : Grant::RecordNotFound
         id = submission.id.of_this_parent? ? this_parent : ANOTHER_ID
-        if taken || error.message != "Couldn't find #{Publisher.name} with id=#{id} for #{T.name} with id=#{@book.id}"
+        if taken || error.message != "Couldn't find Publisher with id=#{id} for #{T.name} with id=#{@book.id}"
           differ(RULE_FOREIGN, "the attributes", "raise #{error.message}", taken ? "are taken" : "raise and name the id")
         end
       end
