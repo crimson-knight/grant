@@ -151,9 +151,12 @@ describe "Grant::SQLiteEngine::Query JSON functions that build and edit JSON" do
   end
 
   # C keeps the subtype when the subquery's plan hands the value over in a
-  # register (no sorter, no materialization); the engine's subquery rows are
-  # plain values, so json_array((SELECT json('[1]'))) holds a string.
-  pending "carries the JSON subtype out of a scalar subquery"
+  # register, and loses it in a sorter. json_subtype_differential_spec.cr
+  # compares every form with C.
+  it "carries the JSON subtype out of a scalar subquery" do
+    SQLiteQueryOracle.engine_query(session, "SELECT json_array((SELECT json('[1]'))), json_array((SELECT json('[1]') FROM t ORDER BY v LIMIT 1))").list_of_rows
+      .should eq([[%([[1]]), %(["[1]"])] of JsonWriteSpecFixture::V])
+  end
 
   unless SQLiteEngineReferenceLibrary.linked?
     pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on every statement")

@@ -30,18 +30,33 @@ module Grant::SQLiteEngine::Query
   # `(SELECT ...)` as a value: the first column of the first row, or NULL.
   class ScalarSubqueryExpr < SubqueryExpr
     @value : Value = nil
+    @subtype = 0_u8
+    @keeps_subtype = false
 
     def initialize(producer : Producer, outer_slots : Set(Int32), @result_affinity : ExpressionAffinity)
       super(producer, outer_slots)
     end
 
+    # collar: none, json_subtype_differential_spec.cr covers it against C
     def evaluate(frame : Frame) : Value
       return @value if cached?(frame)
       @producer.open(frame)
       row = @producer.next_row(frame)
       @value = row ? row[0]? : nil
+      @subtype = row ? @producer.subtype : 0_u8 if @keeps_subtype
       remember(frame)
       @value
+    end
+
+    # Makes the subquery hand over its value's subtype as well.
+    def keep_subtype : Nil
+      @keeps_subtype = true
+      @producer.keep_subtype
+    end
+
+    # C leaves the value in a register (SRT_Mem), subtype included.
+    def value_with_subtype(frame : Frame) : {Value, UInt8}
+      {evaluate(frame), @subtype}
     end
 
     def affinity : ExpressionAffinity
