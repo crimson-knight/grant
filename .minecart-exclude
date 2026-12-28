@@ -1,0 +1,8 @@
+bench
+docs
+examples
+spec
+scripts
+.github
+spec_disabled
+active_record_analysis
