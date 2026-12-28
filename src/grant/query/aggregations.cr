@@ -233,8 +233,8 @@ class Grant::Query::Builder(Model)
   # `{group key, value}` rows. The sum of a decimal column that SQLite returns as
   # text is read at the digits its decimals have (see `RealSumText`); the sum of
   # a float column keeps every digit.
-  # collar: none, #sum calls it on the relation of a block; w6b_bigdecimal_column_spec.cr and real_sum_text_spec.cr cover it
   @[TypeOnce]
+  # collar: none, #sum calls it on the relation of a block; w6b_bigdecimal_column_spec.cr and real_sum_text_spec.cr cover it
   protected def aggregate_rows(function : String, column : String, cast : Symbol, distinct : Bool) : AggregateRows
     aggregate_assembler = assembler
     sql = aggregate_assembler.aggregate_sql(function, column, cast, distinct)
