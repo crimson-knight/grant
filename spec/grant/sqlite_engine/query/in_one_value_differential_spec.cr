@@ -100,9 +100,11 @@ describe "SQLite engine: IN with one value" do
     list_of_depths = [TABLE.first]
     {"IN", "NOT IN"}.each do |operator|
       {996_u16, 997_u16, 998_u16, 999_u16}.each do |depth|
+        list_of_depths << "keep sum#{operator.delete(' ')}#{depth}: SELECT k FROM t WHERE k #{operator} (#{"1+" * depth}1)"
         list_of_depths << "keep #{operator.delete(' ')}#{depth}: SELECT k FROM t WHERE k #{operator} (#{"+" * depth}1)"
       end
     end
+    list_of_depths << "SELECT +++1, ++(-1), 'A' IN (+++('a' COLLATE NOCASE))"
     PreparedStatementScenarios.matches_c "the parser counts the implicit plus at the depth limit", list_of_depths
 
     it "trim keeps its built-in meaning until the scenario opts in" do
