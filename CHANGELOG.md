@@ -24,6 +24,13 @@
     on the same connection, then makes at its own end.
   - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
     raised there, as after a block that reaches its end.
+- #391: **Grant's SQLite engine now rolls back the transaction when a simple
+  INSERT runs out of AUTOINCREMENT keys.** Previously, a later COMMIT could
+  save earlier writes that SQLite discards. When SQLite gives the statement
+  its own journal, only that statement is undone. Both paths still report
+  `database or disk is full` (13). Direct callers of `Database#next_rowid`
+  now receive `Grant::SQLiteEngine::DatabaseFull` at this limit, instead of
+  `SQLError` with a floor and `LimitExceeded` without one. See [SQLite transaction recovery](docs/getting-started/database-setup.md#when-an-autoincrement-table-is-full).
 - #583: **Grant's SQLite engine no longer removes the log of a database that took the place of its own**, on macOS and
   Linux. When another file stood at the database's path, `close` deleted the `-wal` and `-shm` files by that path, and
   rows another program had saved to the new file were lost. It now asks first, as C SQLite does, and leaves both files.
