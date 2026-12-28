@@ -204,15 +204,22 @@ module Grant::NestedAttributes
       @[YAML::Field(ignore: true)]
       @_{{assoc_name.id}}_nested_parent_error : String?
 
+      # The parent that took submitted attributes last. It is saved also when
+      # the association was declared with `autosave: false`.
+      @[JSON::Field(ignore: true)]
+      @[YAML::Field(ignore: true)]
+      @_{{assoc_name.id}}_nested_parent : {{target_class.id}}?
+
       # A parent is built or updated in memory; the association's autosave
-      # validates and saves it before this record, also when the association
-      # was declared with `autosave: false`.
+      # validates and saves it before this record.
       private def _autosave_on_{{assoc_name.id}}? : Bool
         true
       end
 
       private def _autosave_off_{{assoc_name.id}}? : Bool
-        false
+        return false unless previous_def
+        nested_parent = @_{{assoc_name.id}}_nested_parent
+        nested_parent.nil? || !nested_parent.same?(_autosave_record_{{assoc_name.id}})
       end
 
       private def _autosave_validating_{{assoc_name.id}}? : Bool
@@ -234,6 +241,7 @@ module Grant::NestedAttributes
         current = nil if current && current.destroyed?
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
           self.{{assoc_name.id}} = current
+          @_{{assoc_name.id}}_nested_parent = current
           if destroy_requested && current.new_record?
             self.{{assoc_name.id}} = nil
           elsif destroy_requested
@@ -248,6 +256,7 @@ module Grant::NestedAttributes
           parent = {{target_class.id}}.new
           parent.set_attributes(assignable)
           self.{{assoc_name.id}} = parent
+          @_{{assoc_name.id}}_nested_parent = parent
         elsif update_only || attrs.has_key?("id")
           @_{{assoc_name.id}}_nested_parent_error = destroy_requested ? "Nested record is not associated with this record" : "Associated record not found for update_only nested attributes"
         end

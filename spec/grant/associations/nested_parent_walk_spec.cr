@@ -125,10 +125,11 @@ module NestedParentWalk
   RULE_MISSING   = "attributes for a parent that is not there store no parent, and with nested saves the record names them"
   RULE_FOREIGN   = "an id that is not the parent's raises Grant::RecordNotFound and changes nothing"
   RULE_WAITS     = "submitted attributes store nothing before the save"
+  RULE_LEFT      = "with autosave: false, a parent that took no submitted attributes is left alone"
   RULE_SAME      = "save answers the same with and without enable_nested_saves"
 
   # What decides about every later move, see `Expected#state`.
-  alias State = {Bool, Bool, Bool, String?, String?, Bool, Bool, {String, String}?, Bool}
+  alias State = {Bool, Bool, Bool, String?, String?, Bool, Bool, Bool, {String, String}?, Bool}
 
   # What must be there, told from the rules alone.
   class Expected
@@ -145,8 +146,10 @@ module NestedParentWalk
       property name : String
       property row : Row?
       property? leaves : Bool = false
+      # It took submitted attributes, or was built from them.
+      property? submitted : Bool
 
-      def initialize(@name : String, @row : Row? = nil)
+      def initialize(@name : String, @row : Row? = nil, @submitted : Bool = false)
       end
     end
 
@@ -204,13 +207,14 @@ module NestedParentWalk
       elsif @options.update_only && stored?
         @to_report = NOT_THERE
       else
-        @parent = Parent.new(submission.name)
+        @parent = Parent.new(submission.name, submitted: true)
         @holds_a_destroyed_parent = false
       end
       true
     end
 
     private def change(parent : Parent, name : String, destroys : Bool) : Nil
+      parent.submitted = true
       if destroys && parent.row.nil?
         @parent = nil
       elsif destroys
@@ -227,11 +231,12 @@ module NestedParentWalk
       @rule = RULE_REFUSED
       parent = @parent
       @errors << BLANK_NAME if parent && !parent.leaves? && parent.name.empty?
-      @errors << NO_PARENT if @options.required && parent.nil?
+      left_alone = parent && @options.autosave_off && !parent.submitted?
+      @errors << NO_PARENT if @options.required && (parent.nil? || (left_alone && parent.row.nil?))
       return false unless @errors.empty?
 
-      @rule = RULE_ONE_ROW
-      store(parent) if parent
+      @rule = left_alone ? RULE_LEFT : RULE_ONE_ROW
+      store(parent) if parent && !left_alone
       @linked = @parent.try(&.row)
       @stored = true
       if message = @to_report
@@ -268,6 +273,7 @@ module NestedParentWalk
       parent = @parent
       row = parent.try(&.row)
       {stored?, parent.nil?, @holds_a_destroyed_parent, parent.try(&.name), row.try(&.name), parent.try(&.leaves?) || false,
+       @options.autosave_off && parent.try(&.submitted?) == true,
        !row.nil? && row.same?(linked), @to_report, skipped?}
     end
   end
@@ -448,9 +454,7 @@ describe Grant::NestedAttributes do
       walk = NestedParentWalk::Walk.run
 
       walk.failures.should be_empty
-      walk.states.should eq(0_u16)
-      walk.cases.should eq(0_u32)
-      walk.skipped.should eq(0_u32)
+      {walk.states, walk.cases, walk.skipped}.should eq({0, 0, 0})
     end
   end
 end

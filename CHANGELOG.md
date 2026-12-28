@@ -7,7 +7,11 @@
   stored once, before the record. A parent destroyed through `_destroy` no longer leaves the error
   "Cannot destroy a destroyed ..." on the record.
   - Such a parent is saved before the record also when its association says `autosave: false`, as the guide
-    describes it. Before, it was not linked to the record.
+    describes it. Before, it was not linked to the record. A parent given as a record is still left alone there.
+  - A parent whose attributes are submitted again after `_destroy`, before the save, is kept: the last
+    submission counts. A new parent that is destroyed before it was ever saved is forgotten.
+  - With `update_only`, a parent that an earlier save destroyed counts as missing. The record's error says so,
+    or a new record gets a new parent. Before, the record got "Cannot save a destroyed ...".
   - **What to check in your app:** the second rows that were stored are still there. They have the same
     values as the first and no record that points at them.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**

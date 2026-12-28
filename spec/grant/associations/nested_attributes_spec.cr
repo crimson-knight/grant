@@ -424,6 +424,22 @@ describe "nested attributes" do
       nat_publishers.should eq([{NatPoster.find!(poster.id).nat_publisher_id, "Acme"}])
     end
 
+    it "leaves a parent given as a record alone with autosave: false" do
+      publisher = NatPublisher.create!(name: "Acme")
+      poster = NatPoster.new(title: "Large")
+      poster.nat_publisher_attributes = {name: "Zenith"}
+      poster.nat_publisher = publisher
+      publisher.name = "Changed"
+
+      poster.save.should be_true
+      nat_publishers.should eq([{poster.nat_publisher_id, "Acme"}])
+
+      poster.nat_publisher = NatPublisher.new(name: "New")
+      poster.save.should be_false
+      poster.errors["base"].should eq(["nat_publisher must exist"])
+      nat_publishers.should eq([{publisher.id, "Acme"}])
+    end
+
     it "stores one parent for a new record with update_only" do
       leaflet = NatLeaflet.new(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
