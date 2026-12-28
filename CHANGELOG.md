@@ -23,6 +23,14 @@
     ended. A `BEGIN` sent as SQL text and still open there is rolled back, and the block raises
     `Grant::SchemaTenantResetError`.
     See [Transactions opened by hand](docs/schema_tenancy.md#transactions-opened-by-hand).
+- #683: **`sum` of a decimal column is the exact total again with C SQLite 3.53 and newer.** SQLite keeps a
+  decimal as a binary number and began to write such numbers with up to 17 digits, so 10.10 + 19.99 + 30.00
+  read as 60.089999999999996. Grant now reads the sum of a decimal column at 15 digits, which is what a
+  SQLite decimal holds: plain, per group, as `BigDecimal`, and over the chunks of a long `IN` list.
+  - **Who is affected:** apps on Grant 0.23.4 to 0.32.5 that use SQLite through the C library, version 3.53
+    or newer, and call `sum` on a decimal column. The stored amounts are right; only the computed total is off.
+    PostgreSQL, MySQL, older SQLite versions and Grant's own SQLite engine are not affected.
+  - **What to do:** a total that your app saved from such a `sum` keeps its extra digits; compute it again.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**
   `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
   database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
