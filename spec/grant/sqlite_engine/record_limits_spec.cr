@@ -285,22 +285,31 @@ describe Grant::SQLiteEngine::StoredValue do
       Grant::SQLiteEngine::StoredValue.whole_number(3.0).should eq(3_i64)
     end
 
-    context "at the boundary: the largest double below 2^63 and its negative" do
+    context "at the boundary: -2^63 and the largest double below 2^63" do
       it "makes an INTEGER of each" do
         largest_below = Grant::SQLiteEngine::StoredValue::TWO_TO_THE_63.prev_float
         Grant::SQLiteEngine::StoredValue.whole_number(largest_below).should eq(largest_below.to_i64)
         Grant::SQLiteEngine::StoredValue.whole_number(-largest_below).should eq(-largest_below.to_i64)
+        lowest = Grant::SQLiteEngine::StoredValue.whole_number(-Grant::SQLiteEngine::StoredValue::TWO_TO_THE_63)
+        lowest.should be_a(Int64)
+        lowest.should eq(Int64::MIN)
       end
     end
 
-    context "just past the boundary: ±2^63, ±infinity, NaN and a fraction" do
-      it "keeps the REAL for ±2^63 and ±infinity" do
+    context "just past the boundary: 2^63, the double below -2^63, ±infinity, NaN and a fraction" do
+      it "keeps the REAL for 2^63, the double below -2^63 and ±infinity" do
         two_to_the_63 = Grant::SQLiteEngine::StoredValue::TWO_TO_THE_63
-        {two_to_the_63, -two_to_the_63, Float64::INFINITY, -Float64::INFINITY}.each do |real|
+        {two_to_the_63, (-two_to_the_63).prev_float, Float64::INFINITY, -Float64::INFINITY}.each do |real|
           stored = Grant::SQLiteEngine::StoredValue.whole_number(real)
           stored.should_not be_a(Int64)
           stored.should eq(real)
         end
+      end
+
+      it "keeps the REAL for a -2^63 that was read from text" do
+        stored = Grant::SQLiteEngine::StoredValue.whole_number(-Grant::SQLiteEngine::StoredValue::TWO_TO_THE_63, from_text: true)
+        stored.should_not be_a(Int64)
+        stored.should eq(-Grant::SQLiteEngine::StoredValue::TWO_TO_THE_63)
       end
 
       it "keeps NaN as NaN" do
