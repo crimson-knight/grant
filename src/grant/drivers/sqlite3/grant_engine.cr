@@ -420,7 +420,7 @@ module Grant::SQLite3
         end
         code = @last_code
         @last_code = Engine::OK_CODE
-        code == Engine::ROW_CODE || code == Engine::DONE_CODE ? Engine::OK_CODE : code
+        code == Engine::ROW_CODE || code == Engine::DONE_CODE ? @database.succeed : code
       end
 
       @finalized = false

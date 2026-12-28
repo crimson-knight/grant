@@ -45,31 +45,9 @@ module Grant::SQLiteEngine::Query
       name == CHECKPOINT_FULLFSYNC && Pager::DEFAULT_CHECKPOINT_FULLFSYNC
     end
 
-    # sqlite3GetBoolean with a default of off: a value that starts with a
-    # digit is on when the low byte of the integer it starts with is not
-    # zero; otherwise only on, yes and true (in any case) are on.
+    # Reads both flags with the same numeric and keyword rules as query_only.
     def self.flag?(text : String) : Bool
-      return false if text.empty?
-      return (leading_integer(text) & 0xff) != 0 if text[0].ascii_number?
-      {"on", "yes", "true"}.any? { |word| text.compare(word, case_insensitive: true) == 0 }
-    end
-
-    # sqlite3Atoi (sqlite3GetInt32) of text that starts with a digit: the
-    # decimal digits it starts with, or up to eight hexadecimal digits
-    # after 0x; 0 for a number past the 32-bit signed range.
-    private def self.leading_integer(text : String) : Int32
-      if text.size > 2 && text[0] == '0' && text[1].in?('x', 'X') && text[2].hex?
-        digits = text[2..].lstrip('0')
-        count = digits.each_char.take_while(&.hex?).size
-        return 0 if count > 8
-        number = count == 0 ? 0_i64 : digits[0, count].to_i64(16)
-        return number > Int32::MAX ? 0 : number.to_i32
-      end
-      digits = text.lstrip('0')
-      count = digits.each_char.take_while(&.ascii_number?).size
-      return 0 if count == 0 || count > 10
-      number = digits[0, count].to_i64
-      number > Int32::MAX ? 0 : number.to_i32
+      PragmaValue.boolean(text, false)
     end
   end
 end

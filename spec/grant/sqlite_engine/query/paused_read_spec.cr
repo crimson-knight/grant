@@ -356,11 +356,11 @@ describe "a SELECT paused while its connection writes" do
       end
 
       # C remembers that a statement wrote the schema cookie until the
-      # transaction ends, also for a DROP it then refused.
+      # transaction ends, including a DROP TABLE that removed a trigger before refusal.
       trigger = "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END"
       {
-        "a refused DROP INDEX"                      => {["BEGIN; DROP INDEX tb", "ROLLBACK"], "", 4},
-        "a refused DROP INDEX, to a savepoint"      => {["BEGIN; DROP INDEX tb", "SAVEPOINT s; ROLLBACK TO s"], "", 4},
+        "a refused DROP INDEX"                      => {["BEGIN; DROP INDEX tb", "ROLLBACK"], "", 101},
+        "a refused DROP INDEX, to a savepoint"      => {["BEGIN; DROP INDEX tb", "SAVEPOINT s; ROLLBACK TO s"], "", 101},
         "a refused DROP TABLE"                      => {["BEGIN; DROP TABLE t", "ROLLBACK"], "", 101},
         "a refused DROP TABLE with a trigger"       => {["BEGIN; DROP TABLE t", "ROLLBACK"], trigger, 4},
         "a change before the savepoint"             => {["BEGIN; CREATE TABLE n(x); SAVEPOINT s; DELETE FROM t; ROLLBACK TO s"], "", 4},

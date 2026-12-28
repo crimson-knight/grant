@@ -142,7 +142,7 @@ private module QueryOnlyDifferential
     "reindex expr"       => ["DROP INDEX t_idx", "CREATE INDEX ei ON t (a + 1)", "PRAGMA query_only = 1", "REINDEX binary", "REINDEX nocase", "REINDEX t", "REINDEX"],
     "reindex wr"         => ["DROP INDEX t_idx", "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID", "CREATE TABLE w2 (k TEXT COLLATE NOCASE PRIMARY KEY, v) WITHOUT ROWID", "PRAGMA query_only = 1",
                      "REINDEX binary", "REINDEX nocase", "REINDEX rtrim", "REINDEX w", "REINDEX w2",
-                     # The key index also holds the other columns, as BINARY.
+                     # The key index holds the other columns with their own collations.
                      "PRAGMA query_only = 0", "DROP TABLE w", "DROP TABLE w2",
                      "CREATE TABLE w3 (k TEXT COLLATE NOCASE PRIMARY KEY, v) WITHOUT ROWID", "PRAGMA query_only = 1",
                      "REINDEX binary", "REINDEX nocase", "REINDEX rtrim",
@@ -202,13 +202,8 @@ private module QueryOnlyDifferential
                  "PRAGMA query_only = 0", "VACUUM temp INTO 'DIR/q.db'", "VACUUM main INTO nocol"],
   }
 
-  # Scenarios another library answers otherwise: Apple's June 2025
-  # snapshot (VACUUM of an unknown schema, and its build options), an
-  # older release such as Ubuntu's 3.45 (PRAGMA optimize), and a newer one
-  # such as the 3.54.0 macOS 27 ships, whose REINDEX of a collation picks
-  # other indexes (#279): it rebuilds a rowid table's NOCASE or expression
-  # index for BINARY, and a WITHOUT ROWID key index by its other columns'
-  # own collations. They run only against the pinned 3.51.0.
+  # Changes to VACUUM temp INTO and collation matching in sqlite3Reindex
+  # make these scenarios specific to the pinned reference.
   REFERENCE_ONLY = {"vacuum into", "vacuum into off", "other statements", "pragmas optimize",
                     "reindex collations", "reindex expr", "reindex wr"}
 
@@ -216,6 +211,17 @@ private module QueryOnlyDifferential
   # otherwise than a plain integer parse would.
   SPELLINGS = ["'0x10'", "1.5", "'1abc'", "'full'", "-1", "'  1'", "4294967296", "256"]
   READONLY  = "8 attempt to write a readonly database"
+end
+
+describe "SQL errors during a STRICT schema change" do
+  it "reports the reference codes and leaves the table writable after each refusal" do
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("strict column checks")) unless SQLiteEngineReferenceLibrary.linked?
+    grant, reference = QueryOnlyDifferential.both(["CREATE TABLE t(a INT) STRICT", "INSERT INTO t VALUES(1)",
+                                                   "ALTER TABLE t ADD b INT DEFAULT 'x'", "ALTER TABLE t ADD c INT AS ('x')",
+                                                   "INSERT INTO t VALUES(2)", "SELECT * FROM t ORDER BY a"])
+    grant.should eq(reference)
+    grant[-2].should end_with(%(["1", "2"]))
+  end
 end
 
 describe Grant::SQLiteEngine::Query::Session do
@@ -371,10 +377,10 @@ describe Grant::SQLiteEngine::Query::VacuumIntoPlan do
     end
 
     context "at the boundary: VACUUM temp INTO before the temp database exists" do
-      it "prepares and does nothing, making no file, as C does" do
+      it "writes one empty page, as C does" do
         grant, c = QueryOnlyDifferential.both(QueryOnlyDifferential::SETUP + ["VACUUM temp INTO 'DIR/copy.db'"])
         grant.should eq(c)
-        grant.last.should_not contain("copy.db")
+        grant.last.should contain("copy.db:4096")
       end
     end
 
