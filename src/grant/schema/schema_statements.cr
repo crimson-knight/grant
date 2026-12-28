@@ -341,24 +341,31 @@ module Grant::Schema
 
     # collar: none, #execute_together reaches it; sqlite_index_text_spec.cr covers a failure there
     private def execute_in_savepoint(statements : Array(::String)) : Nil
-      @adapter.open(statements.first) do |db|
-        db.exec "SAVEPOINT grant_schema_batch"
+      @adapter.with_connection do |_|
+        execute_translated "SAVEPOINT grant_schema_batch"
         begin
-          statements.each { |sql| db.exec sql }
-          db.exec "RELEASE grant_schema_batch"
-        rescue ex
+          statements.each { |sql| execute_translated sql }
+          execute_translated "RELEASE grant_schema_batch"
+        rescue error
           begin
-            db.exec "ROLLBACK TO grant_schema_batch"
-            db.exec "RELEASE grant_schema_batch"
-          rescue DB::Error
-            # SQLite has rolled the transaction back itself; the original
-            # error is re-raised below.
+            execute_translated "ROLLBACK TO grant_schema_batch"
+            execute_translated "RELEASE grant_schema_batch"
+          rescue undo_error : Grant::ErrorBase
+            # SQLite has rolled the transaction back itself.
+            Log.debug(exception: undo_error) { "The savepoint of a schema change was gone" }
           end
-          raise ex
+          raise error
         end
       end
     ensure
       @adapter.reset_schema_caches!
+    end
+
+    # Raises a `Grant::ErrorBase`: the error class of the SQLite driver, which
+    # a block of several statements would see, is no `DB::Error`.
+    # collar: none, #execute_in_savepoint reaches it; sqlite_schema_batch_spec.cr covers a failure there
+    private def execute_translated(sql : ::String) : Nil
+      @adapter.open(sql, &.exec(sql))
     end
 
     # Runs the list of a table rebuild, in the open transaction or in one of its own.
