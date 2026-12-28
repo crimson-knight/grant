@@ -305,13 +305,14 @@ describe "a primary key the caller gives" do
       {% begin %}
         {%
           list_of_neighbors = {
-            %(JSON.parse(%({"title": "raw"})).as_h.transform_values(&.raw)) => false,
-            %(JSON.parse(%({"title": "any"})).as_h)                         => false,
-            %({"title" => "nested", "notes" => {"0" => "x"}})               => false,
-            %({"title" => "listed", "notes" => [{"body" => "x"}]})          => false,
-            %({"status" => GivenKeyStatus::Closed})                         => true,
-            %({"title" => "record", "owner" => GivenKeyCountry.new})        => true,
-            %({"title" => "enums", "list" => [GivenKeyStatus::Closed]})     => true,
+            %(JSON.parse(%({"title": "raw"})).as_h.transform_values(&.raw))                   => false,
+            %(JSON.parse(%({"title": "any"})).as_h)                                           => false,
+            %(YAML.parse("title: yaml").as_h.to_h { |field, value| {field.as_s, value.raw} }) => false,
+            %({"title" => "nested", "notes" => {"0" => "x"}})                                 => false,
+            %({"title" => "listed", "notes" => [{"body" => "x"}]})                            => false,
+            %({"status" => GivenKeyStatus::Closed})                                           => true,
+            %({"title" => "record", "owner" => GivenKeyCountry.new})                          => true,
+            %({"title" => "enums", "list" => [GivenKeyStatus::Closed]})                       => true,
           }
         %}
         {% for neighbor, from_the_app in list_of_neighbors %}
@@ -324,10 +325,16 @@ describe "a primary key the caller gives" do
             unless fresh.id == {{ from_the_app && key == "41_i64" ? "41_i64".id : nil }}
               list_of_broken_rules << "a new record takes a key only beside an app's value: #{ {{ neighbor }} }, id {{ key.id }}, got #{fresh.id.inspect}"
             end
+            if fresh.errors.any? { |error| error.field == "id" }
+              list_of_broken_rules << "a new record has no error on its key: #{ {{ neighbor }} }, id {{ key.id }}, got #{fresh.errors.map(&.to_s)}"
+            end
             saved = GivenKeyTicket.find!(saved_key)
             saved.assign_attributes(values)
             unless saved.id == saved_key
               list_of_broken_rules << "a saved record keeps its key: #{ {{ neighbor }} }, id {{ key.id }}, got #{saved.id.inspect}"
+            end
+            if saved.errors.any? { |error| error.field == "id" }
+              list_of_broken_rules << "a saved record has no error on its key: #{ {{ neighbor }} }, id {{ key.id }}, got #{saved.errors.map(&.to_s)}"
             end
             cases += 2_u8
           {% end %}
@@ -335,7 +342,7 @@ describe "a primary key the caller gives" do
       {% end %}
 
       list_of_broken_rules.should be_empty
-      cases.should eq(42_u8)
+      cases.should eq(48_u8)
     end
 
     context "at the boundary" do
