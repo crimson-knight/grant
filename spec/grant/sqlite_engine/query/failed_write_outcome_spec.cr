@@ -105,6 +105,18 @@ describe "a write that fails or skips its row (issue 522)" do
       {"SELECT id FROM t" => [] of String}, ["BEGIN", "COMMIT"])
   end
 
+  # sqlite3CompleteInsertion codes OP_IdxInsert ahead of OP_Insert, which sets
+  # the rowid before it looks for room.
+  describe "when a new row finds the database full, last_insert_rowid()" do
+    before = ->(type : String) { ["CREATE TABLE t(id INTEGER PRIMARY KEY, v#{type})", "INSERT INTO t VALUES (1, 'kept')", "PRAGMA max_page_count = 1"] }
+    insert = "INSERT INTO t VALUES (9, zeroblob(20000))"
+
+    FailedWriteFixture.check("at the boundary: names the new row when the table had no room", before.call(""), insert, "database or disk is full",
+      {"SELECT last_insert_rowid()" => ["9"], "SELECT id FROM t" => ["1"]})
+    FailedWriteFixture.check("just past the boundary: names the row before when an index had no room", before.call(" UNIQUE"), insert, "database or disk is full",
+      {"SELECT last_insert_rowid()" => ["1"], "SELECT id FROM t" => ["1"]})
+  end
+
   # sqlite3FkCheck: the immediate keys before the deferred ones, and in each
   # group the one declared last comes first.
   describe "when two parents lack the key" do

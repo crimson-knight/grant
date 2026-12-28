@@ -132,12 +132,11 @@ module Grant::SQLiteEngine::Query
       entry_list = @session.take_index_entry_list
       begin
         entries = index_entries_into(entry_list, table, row, rowid)
-        table.database.write_row(table.layout, rowid, row, entries, primary_slot: primary_slot(table, entries))
+        table.database.write_row(table.layout, rowid, row, entries, primary_slot: primary_slot(table, entries)) do |new_rowid|
+          @session.last_insert_rowid = new_rowid if @nested == 0 && !@silent
+        end
       ensure
         @session.give_back_index_entry_list(entry_list)
-      end
-      if rowid && @nested == 0 && !@silent
-        @session.last_insert_rowid = rowid
       end
       count_change
       capture_returning(rowid, row)

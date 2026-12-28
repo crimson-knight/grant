@@ -118,6 +118,15 @@ module Grant::SQLiteEngine
     # *primary_slot* counts the secondary entries preceding the primary key.
     def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)}),
                   *, primary_slot : UInt32 = 0_u32) : Nil
+      write_row(layout, rowid, row, list_of_entries, primary_slot: primary_slot) { }
+    end
+
+    # `#write_row` that yields the row's rowid when its index entries are in
+    # and the row itself comes next, which is when OP_Insert sets
+    # last_insert_rowid(): a row that finds no room still counts there. A
+    # WITHOUT ROWID row yields nothing.
+    def write_row(layout : TableLayout, rowid : Int64?, row : Array(Value), list_of_entries : Array({IndexLayout, Array(Value)}),
+                  *, primary_slot : UInt32 = 0_u32, & : Int64 ->) : Nil
       writer = btree_writer
       if rowid
         list_of_entries.each do |index, entry|
@@ -131,6 +140,7 @@ module Grant::SQLiteEngine
           position = positions.unsafe_fetch(index)
           position == alias_index ? nil : row[position]
         end
+        yield rowid
         writer.table_insert(layout.entry.root_page, rowid, record)
       else
         comparator = layout.comparator || raise Error.new("WITHOUT ROWID table #{layout.table_name} has no key order")
