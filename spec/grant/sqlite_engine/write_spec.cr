@@ -2,6 +2,7 @@ require "spec"
 require "file_utils"
 require "../../support/sqlite_engine/crash_file"
 require "../../support/sqlite_engine/file_check"
+require "../../support/sqlite_engine/reference_library"
 
 private alias Engine = Grant::SQLiteEngine
 
@@ -28,7 +29,7 @@ end
 private def sqlite3(path : String, sql : String) : String
   output = IO::Memory.new
   error = IO::Memory.new
-  status = Process.run("sqlite3", [path, sql], output: output, error: error)
+  status = Process.run(SQLiteEngineReferenceLibrary.shell_command, [path, sql], output: output, error: error)
   raise "sqlite3 failed: #{error}" unless status.success?
   output.to_s
 end
@@ -55,7 +56,7 @@ end
 # 1,100 statements are past the length of a Windows command line.
 private def sqlite3_transaction(path : String, list_of_statements : Array(String)) : Nil
   script = IO::Memory.new("PRAGMA secure_delete = 0;\nBEGIN;\n" + list_of_statements.join { |sql| "#{sql};\n" } + "COMMIT;\n")
-  Process.run("sqlite3", [path], input: script).success?.should be_true
+  Process.run(SQLiteEngineReferenceLibrary.shell_command, [path], input: script).success?.should be_true
 end
 
 describe Engine::RecordEncoder do
@@ -300,7 +301,7 @@ describe "Grant::SQLiteEngine writes" do
   it "reports Busy while the sqlite3 tool holds the write lock" do
     path = temporary_database("busy")
     sqlite3(path, "CREATE TABLE t(a); CREATE INDEX i ON t(a);")
-    holder = Process.new("sqlite3", [path], input: :pipe, output: :pipe, error: :pipe)
+    holder = Process.new(SQLiteEngineReferenceLibrary.shell_command, [path], input: :pipe, output: :pipe, error: :pipe)
     input = holder.input
     input.puts "BEGIN IMMEDIATE; INSERT INTO t VALUES (1); SELECT 'locked';"
     input.flush

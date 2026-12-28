@@ -1,6 +1,7 @@
 require "spec"
 require "file_utils"
 require "../../../src/grant/sqlite_engine"
+require "../../support/sqlite_engine/reference_library"
 
 # walformat.html §1's checksum, word by word, as the reference the engine's
 # four-lane checksum must match bit for bit.
@@ -154,7 +155,7 @@ describe "the SQLite engine's database file writes" do
     end
     database.close
     output = IO::Memory.new
-    Process.run("sqlite3", [path, "PRAGMA integrity_check; SELECT count(*), sum(length(body)) FROM t;"], output: output).success?.should be_true
+    Process.run(SQLiteEngineReferenceLibrary.shell_command, [path, "PRAGMA integrity_check; SELECT count(*), sum(length(body)) FROM t;"], output: output).success?.should be_true
     expected = (1..3_000).reject { |rowid| rowid % 3 == 1 }.sum { |rowid| (rowid - 2) % 7 == 0 ? "new #{rowid}".size : "row #{rowid} #{"b" * (rowid % 200)}".size }
     output.to_s.should eq("ok\n2000|#{expected}\n")
   end

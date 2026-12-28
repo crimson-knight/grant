@@ -89,6 +89,51 @@ module BTreePages
     IO::ByteFormat::BigEndian.decode(UInt32, file_after(:libsqlite3, "#{name}_count", script)[28, 4])
   end
 
+  # Three rows of 45-byte cells on page 3, the root of t: row 1 at offset
+  # 467, row 2 at 422, row 3 at 377, the start of the content area.
+  THREE_ROWS = ["CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)", "INSERT INTO t VALUES (1, zeroblob(40)), (2, zeroblob(40)), (3, zeroblob(40))"]
+  # The same without row 2, whose cell is now the page's one freeblock.
+  ONE_FREEBLOCK = THREE_ROWS + ["DELETE FROM t WHERE id = 2"]
+
+  # One row on page 3 with one overflow page; the number of that page is the
+  # last four bytes of page 3.
+  ONE_OVERFLOW_PAGE = ["CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)", "INSERT INTO t VALUES (1, zeroblob(500))"]
+
+  # *value* as the two bytes of a page's field.
+  def self.field(value : UInt16) : Bytes
+    Bytes[value >> 8, value & 0xFF]
+  end
+
+  # The result code and the file's bytes (without the writer's fields)
+  # after *engine* runs *sql* on the file C wrote with *script*, whose page
+  # 3 then had the bytes at each offset of *damage* replaced.
+  def self.after_damage(engine : Symbol, name : String, script : Array(String), damage : Hash(UInt16, Bytes), sql : String) : {Int32, String}
+    path = File.join(scratch, "#{name}_#{engine}_damaged.db")
+    File.write(path, file_after(:libsqlite3, name, succeeding(script)))
+    File.open(path, "r+b") do |file|
+      damage.each do |offset, bytes|
+        file.seek(2 * PAGE_SIZE + offset)
+        file.write(bytes)
+      end
+    end
+    database = open(engine, path)
+    run(database, "PRAGMA secure_delete = 0") if engine == :libsqlite3
+    code = database.exec(sql)
+    database.close
+    bytes = File.open(path, "rb", &.getb_to_end)
+    bytes[92, 8].fill(0_u8)
+    {code, bytes.hexstring}
+  end
+
+  # Runs *sql* on both engines after *damage*, expects the same bytes, and
+  # returns the result code both gave.
+  def self.code_after_damage(name : String, script : Array(String), damage : Hash(UInt16, Bytes), sql : String) : Int32
+    by_c = after_damage(:libsqlite3, name, script, damage, sql)
+    by_grant = after_damage(:grant, name, script, damage, sql)
+    by_grant.should eq(by_c)
+    by_grant.first
+  end
+
   # A table-leaf cell of a *size*-byte payload, rowid *rowid* (under 128).
   def self.cell(rowid : UInt8, size : UInt8, fill : UInt8 = 0xAA_u8) : Bytes
     size_bytes = size < 128 ? Bytes[size] : Bytes[0x80_u8 | (size >> 7), size & 0x7F_u8]
@@ -164,6 +209,19 @@ module BTreePages
       yield database, file_system
     ensure
       database.close
+    end
+  end
+
+  # The bytes `BTreeWriter#index_payload` gives for *key* in an index on
+  # table t of `memory_database` that holds *value* for the row 1.
+  def self.index_payload(value : Core::Value, key : Array(Core::Value)) : Bytes?
+    memory_database do |database, _file_system|
+      database.create_index("CREATE INDEX t_x ON t (x)")
+      database.insert("t", 1_i64, [value] of Core::Value)
+      root = database.schema.list_of_indexes.first.root_page
+      comparator = Core::KeyComparator.new([Core::KeyComparator::ASCENDING_BINARY], Core::TextEncoding::UTF8)
+      payload = Core::BTreeWriter.new(database.pager, Core::TextEncoding::UTF8).index_payload(root, key, comparator)
+      return payload.try(&.dup)
     end
   end
 
@@ -264,10 +322,49 @@ describe Grant::SQLiteEngine::BTreeWriter do
     end
   end
 
+  describe "#index_payload" do
+    it "returns the stored bytes of the entry" do
+      # Header size 3, the types of a one-byte integer and of 1, then 5.
+      BTreePages.index_payload(5_i64, [5_i64, 1_i64] of Grant::SQLiteEngine::Value).should eq(Bytes[3, 1, 9, 5])
+    end
+
+    context "at the boundary: an entry that goes on in overflow pages" do
+      it "returns all of it" do
+        text = "a" * 9000
+        payload = BTreePages.index_payload(text, [text, 1_i64] of Grant::SQLiteEngine::Value) || raise "no entry was found"
+        # A header of 5 bytes (its size, 18,013 in 3 bytes, the type of 1).
+        payload.size.should eq(9005)
+        String.new(payload[5..]).should eq(text)
+      end
+    end
+
+    context "just past the boundary: the same value in another row" do
+      it "is nil" do
+        BTreePages.index_payload(5_i64, [5_i64, 2_i64] of Grant::SQLiteEngine::Value).should be_nil
+      end
+    end
+  end
+
   describe "#index_delete" do
     it "deletes entries from leaves and interior pages as C does" do
       script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id % 4 <> 1"])
       BTreePages.differing_pages("index_delete", script).should be_empty
+    end
+
+    it "moves an entry of 3 bytes into the interior page without padding, as C does" do
+      # Keys of one byte, and 0 and 1, which take none: among 41 lengths of
+      # the table, key 2 is an entry of the interior root for one or more,
+      # and deleting it moves the entry of key 1 there.
+      list_of_moved = (60..100).select do |negatives|
+        rows = "CREATE TABLE w (k PRIMARY KEY) WITHOUT ROWID; WITH RECURSIVE n(i) AS (SELECT -#{negatives} UNION ALL SELECT i + 1 FROM n WHERE i < 120) INSERT INTO w SELECT i FROM n"
+        script = BTreePages.succeeding([rows, "DELETE FROM w WHERE k = 2"])
+        BTreePages.differing_pages("short_entry", script).should be_empty
+        root = BTreePages.file_after(:libsqlite3, "short_entry", script)[2 * BTreePages::PAGE_SIZE, BTreePages::PAGE_SIZE]
+        # An interior entry: a child page, payload size 2, header size 2,
+        # serial type 9 (the integer 1).
+        root[0] == 2_u8 && root.to_a.each_cons(3).any?([2_u8, 2_u8, 9_u8])
+      end
+      list_of_moved.should_not be_empty
     end
 
     context "at the boundary: one entry left" do
@@ -320,6 +417,134 @@ describe Grant::SQLiteEngine::BTreeWriter do
 end
 
 describe Grant::SQLiteEngine::PageEditor do
+  # The header fields of page 3: the first freeblock at byte 1, the content
+  # area at byte 5, the fragmented bytes at byte 7. A freeblock starts with
+  # the offset of the next one and its own size.
+  describe "#free_space" do
+    it "adds up the gap, the freeblocks and the fragments" do
+      editor = BTreePages.leaf
+      3.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+      editor.remove_cell(1)
+      # 512 bytes less the header (8), two pointers (4) and two cells (44).
+      editor.free_space.should eq(456)
+    end
+
+    context "at the boundary: the last chain and the last total C accepts" do
+      {
+        "a freeblock of 4 bytes"                              => {424_u16 => BTreePages.field(4_u16)},
+        "a freeblock that starts 4 bytes before the page end" => {1_u16 => BTreePages.field(508_u16), 508_u16 => Bytes[0, 0, 0, 4]},
+        "a freeblock that ends with the page"                 => {424_u16 => BTreePages.field(90_u16)},
+        "a freeblock at the start of the content area"        => {1_u16 => BTreePages.field(377_u16), 377_u16 => Bytes[0, 0, 0, 4]},
+        "two freeblocks 4 bytes apart"                        => {422_u16 => BTreePages.field(430_u16), 424_u16 => BTreePages.field(4_u16), 430_u16 => Bytes[0, 0, 0, 4]},
+        "free bytes that fill the page"                       => {7_u16 => Bytes[90]},
+      }.each do |shape, damage|
+        it "inserts a row beside #{shape}, as C does" do
+          BTreePages.code_after_damage("free_space", BTreePages::ONE_FREEBLOCK, damage, "INSERT INTO t VALUES (9, zeroblob(40))").should eq(0)
+        end
+      end
+    end
+
+    context "just past the boundary: the first chain and the first total C refuses" do
+      it "raises with the freeblock and its size" do
+        editor = BTreePages.leaf
+        2.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+        editor.remove_cell(0)
+        editor.data[BTreePages::PAGE_SIZE - 22 + 3] = 3_u8
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 490 of 3 bytes is shorter than 4") { editor.free_space }
+      end
+
+      {1, 468}.each do |offset|
+        it "raises when the pointer at #{offset} names a freeblock 3 bytes before the page end" do
+          editor = BTreePages.leaf
+          3.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+          editor.remove_cell(1)
+          editor.data[offset, 2].copy_from(BTreePages.field(509_u16))
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 509 is outside the page") { editor.free_space }
+        end
+      end
+
+      {
+        "a freeblock of 3 bytes"                              => {424_u16 => BTreePages.field(3_u16)},
+        "a freeblock that starts 3 bytes before the page end" => {1_u16 => BTreePages.field(509_u16)},
+        "a freeblock that ends 1 byte past the page"          => {424_u16 => BTreePages.field(91_u16)},
+        "a freeblock 1 byte above the content area"           => {1_u16 => BTreePages.field(376_u16), 376_u16 => Bytes[0, 0, 0, 4]},
+        "two freeblocks 3 bytes apart"                        => {422_u16 => BTreePages.field(429_u16), 424_u16 => BTreePages.field(4_u16), 429_u16 => Bytes[0, 0, 0, 4]},
+        "one free byte more than the page has"                => {7_u16 => Bytes[91]},
+      }.each do |shape, damage|
+        it "refuses to insert beside #{shape} and leaves the file as it was, as C does" do
+          BTreePages.code_after_damage("free_space", BTreePages::ONE_FREEBLOCK, damage, "INSERT INTO t VALUES (9, zeroblob(40))").should eq(11)
+        end
+      end
+    end
+  end
+
+  describe "#remove_cell" do
+    it "joins the cell's bytes to the freeblock beside it" do
+      editor = BTreePages.leaf
+      4.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+      editor.remove_cell(1)
+      editor.remove_cell(1)
+      BTreePages.freeblocks(editor).should eq([BTreePages::PAGE_SIZE - 3 * 22])
+      editor.list_of_cells.should eq([BTreePages.cell(0_u8, 20_u8), BTreePages.cell(3_u8, 20_u8)])
+    end
+
+    context "at the boundary: freeblocks that touch the cell, and a fragment the page counts" do
+      {
+        "the freeblock ends where the row starts" => { {} of UInt16 => Bytes, 1 },
+        "the freeblock starts where the row ends" => { {} of UInt16 => Bytes, 3 },
+        "one counted byte lies between the two"   => { {1_u16 => BTreePages.field(423_u16), 7_u16 => Bytes[1], 423_u16 => Bytes[0, 0, 0, 44]}, 3 },
+      }.each do |shape, (damage, row)|
+        it "deletes the row when #{shape}, as C does" do
+          BTreePages.code_after_damage("remove_cell", BTreePages::ONE_FREEBLOCK, damage, "DELETE FROM t WHERE id = #{row}").should eq(0)
+        end
+      end
+    end
+
+    context "just past the boundary: freeblocks that overlap the cell, lead back or leave the content area, and a fragment the page does not count" do
+      it "raises for a freeblock that names itself as the next, and keeps the cell" do
+        editor = BTreePages.leaf
+        3.times { |index| editor.insert_cell(index, BTreePages.cell(index.to_u8, 20_u8)) }
+        editor.remove_cell(1)
+        editor.data[468, 2].copy_from(BTreePages.field(468_u16))
+        expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblocks are out of order") { editor.remove_cell(0) }
+        editor.list_of_cells.first.should eq(BTreePages.cell(0_u8, 20_u8))
+      end
+
+      # Three cells of 22 bytes start at 490, 468 and 446; the middle one
+      # becomes the freeblock at 468.
+      {
+        {"freeblock 509 is outside the page", 1, 509_u16, 0},
+        {"freeblock 509 is outside the page", 468, 509_u16, 0},
+        {"freeblock 468 runs past the usable size", 470, 45_u16, 1},
+      }.each do |message, offset, value, index|
+        it "raises that #{message} for #{value} at #{offset}, and keeps every cell" do
+          editor = BTreePages.leaf
+          3.times { |number| editor.insert_cell(number, BTreePages.cell(number.to_u8, 20_u8)) }
+          editor.remove_cell(1)
+          editor.data[offset, 2].copy_from(BTreePages.field(value))
+          before = editor.data.dup
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, message) { editor.remove_cell(index) }
+          editor.data.should eq(before)
+        end
+      end
+
+      {
+        "the freeblock ends 1 byte into the row"           => { {424_u16 => BTreePages.field(46_u16)}, 1 },
+        "the freeblock starts 1 byte before its end"       => { {1_u16 => BTreePages.field(421_u16), 421_u16 => Bytes[0, 0, 0, 46]}, 3 },
+        "one uncounted byte lies between the two"          => { {1_u16 => BTreePages.field(423_u16), 423_u16 => Bytes[0, 0, 0, 44]}, 3 },
+        "the freeblock names itself as the next"           => { {422_u16 => BTreePages.field(422_u16)}, 1 },
+        "a freeblock starts 3 bytes before the page end"   => { {1_u16 => BTreePages.field(509_u16)}, 1 },
+        "the freeblock after it ends 1 byte past the page" => { {424_u16 => BTreePages.field(91_u16)}, 3 },
+        "the row starts 1 byte above the content area"     => { {5_u16 => BTreePages.field(378_u16)}, 3 },
+        "a freeblock lies above the content area"          => { {1_u16 => BTreePages.field(360_u16), 360_u16 => Bytes[0, 0, 0, 4]}, 3 },
+      }.each do |shape, (damage, row)|
+        it "refuses to delete the row when #{shape} and leaves the file as it was, as C does" do
+          BTreePages.code_after_damage("remove_cell", BTreePages::ONE_FREEBLOCK, damage, "DELETE FROM t WHERE id = #{row}").should eq(11)
+        end
+      end
+    end
+  end
+
   describe "#defragment" do
     it "packs the cells at the end of the page in cell order and leaves no freeblock" do
       editor = BTreePages.leaf
@@ -346,6 +571,20 @@ describe Grant::SQLiteEngine::PageEditor do
         BTreePages.freeblocks(editor).should be_empty
         BTreePages.content_start(editor).should eq(BTreePages::PAGE_SIZE - 15)
         editor.list_of_cells.should eq([list[0], list[2], list[4]])
+      end
+    end
+
+    context "just past the boundary: a first or second freeblock 3 bytes before the page end" do
+      {1, 468}.each do |offset|
+        it "raises for the pointer at #{offset}, and keeps every cell" do
+          editor = BTreePages.leaf
+          3.times { |number| editor.insert_cell(number, BTreePages.cell(number.to_u8, 20_u8)) }
+          editor.remove_cell(1)
+          editor.data[offset, 2].copy_from(BTreePages.field(509_u16))
+          before = editor.data.dup
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 509 is outside the page") { editor.defragment(0) }
+          editor.data.should eq(before)
+        end
       end
     end
 
@@ -499,6 +738,16 @@ describe Grant::SQLiteEngine::PageEditor do
       end
     end
 
+    context "at the boundary: an empty 65,536-byte page, whose content start is stored as 0" do
+      it "leaves the bytes before the target's header as they were" do
+        bytes = Bytes.new(65_536, 9_u8)
+        target = Grant::SQLiteEngine::PageEditor.new(bytes, 1_u32, 65_536)
+        BTreePages.leaf(3_u32, 65_536).copy_node_content_to(target)
+        target.cell_count.should eq(0)
+        bytes[0, 100].all?(9_u8).should be_true
+      end
+    end
+
     context "just past the boundary: a target smaller than the source's page" do
       it "raises" do
         source = BTreePages.leaf(3_u32)
@@ -626,6 +875,31 @@ describe Grant::SQLiteEngine::Pager do
             list.each { |number| pager.free_page(number) }
             IO::ByteFormat::BigEndian.decode(UInt32, pager.page_for_write(1_u32)[32, 4]).should eq(list.first)
             IO::ByteFormat::BigEndian.decode(UInt32, pager.page_for_write(list.first)[4, 4]).should eq(1016_u32)
+          end
+        end
+      end
+    end
+
+    context "at the boundary: an overflow chain that names page 2, a table's root" do
+      it "frees page 2, as C does" do
+        BTreePages.code_after_damage("free_page", BTreePages::ONE_OVERFLOW_PAGE, {508_u16 => Bytes[0, 0, 0, 2]}, "DELETE FROM t WHERE id = 1").should eq(0)
+      end
+    end
+
+    context "just past the boundary: page 1, or a page past the end of the file" do
+      it "leaves the file as it was when an overflow chain names page 1, as C does" do
+        BTreePages.code_after_damage("free_page", BTreePages::ONE_OVERFLOW_PAGE, {508_u16 => Bytes[0, 0, 0, 1]}, "DELETE FROM t WHERE id = 1").should eq(11)
+      end
+
+      {1_u32, 3_u32}.each do |number|
+        it "raises for page #{number} of 2 and frees nothing" do
+          BTreePages.memory_database do |database, _file_system|
+            database.transaction do |writer|
+              expect_raises(Grant::SQLiteEngine::CorruptDatabase, "database disk image is malformed: page #{number}: page #{number} cannot be freed") do
+                writer.pager.free_page(number)
+              end
+              writer.pager.header_field(36).should eq(0)
+            end
           end
         end
       end

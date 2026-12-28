@@ -914,7 +914,9 @@ module Grant::SQLiteEngine
 
     # Rolls back the journal of *path* when it is hot, under an EXCLUSIVE
     # lock, syncing the database in *sync_mode* (nil: no sync), and deletes
-    # it. Returns true when it rolled one back.
+    # it. Returns true when it did. A journal whose super-journal is gone
+    # belongs to a transaction that was saved, so it is deleted without
+    # being played back (pager_playback, see `SuperJournal`).
     protected def self.roll_back_hot_journal(file_system : FileSystem, path : String, file : DatabaseFile,
                                              sync_mode : SyncMode?) : Bool
       journal_path = RollbackJournal.path_for(path)
@@ -928,11 +930,14 @@ module Grant::SQLiteEngine
         return false unless file_system.exists?(journal_path)
         journal = file_system.open(journal_path)
         begin
-          RollbackJournal.play_back(journal, file, sync_mode)
+          super_journal = SuperJournal.name_in(journal)
+          saved = super_journal && !file_system.exists?(super_journal)
+          RollbackJournal.play_back(journal, file, sync_mode) unless saved
         ensure
           journal.close
         end
         file_system.delete(journal_path)
+        SuperJournal.delete_unless_needed(file_system, super_journal, journal_path) if super_journal
       ensure
         file.unlock(held)
       end
@@ -1633,8 +1638,12 @@ module Grant::SQLiteEngine
 
     # Puts *page_number* on the freelist: as a leaf of the first trunk when
     # it has room (SQLite leaves 8 slots unused for old readers), otherwise
-    # as a new first trunk.
+    # as a new first trunk. Raises for page 1 and for a page past the end
+    # of the file (freePage2): neither is ever free.
     def free_page(page_number : UInt32) : Nil
+      if page_number < 2 || page_number > @page_count
+        raise CorruptDatabase.new("page #{page_number} cannot be freed", page_number)
+      end
       page_one = page_for_write(1_u32)
       put_u32(page_one, FREELIST_COUNT_OFFSET, get_u32(page_one, FREELIST_COUNT_OFFSET) + 1)
       # freePage2 with BTS_SECURE_DELETE: the whole page is zeroed, and

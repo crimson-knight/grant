@@ -23,10 +23,13 @@ module Grant::SQLiteEngine
     getter? partial : Bool
     # The table columns the expression terms mention.
     getter list_of_expression_columns : Array(Int32)
+    # The key terms whose value SQL computes: an expression or a VIRTUAL
+    # column (C's bHasExpr).
+    getter list_of_computed_terms : Array(Int32)
 
     def initialize(@entry : SchemaEntry, @list_of_key_positions : Array(Int32), @list_of_tail_positions : Array(Int32),
                    @comparator : KeyComparator, @unique : Bool, @primary_key : Bool, @partial : Bool = false,
-                   @list_of_expression_columns : Array(Int32) = [] of Int32)
+                   @list_of_expression_columns : Array(Int32) = [] of Int32, @list_of_computed_terms : Array(Int32) = [] of Int32)
     end
 
     # Whether some key term is an expression.
@@ -50,6 +53,17 @@ module Grant::SQLiteEngine
     # UNIQUE index unless one of them holds a NULL.
     def key_count : Int32
       @list_of_key_positions.size
+    end
+
+    # Whether two entries hold equal values in every field but the computed
+    # terms (sqlite3VdbeFindIndexKey's mask).
+    def same_beside_computed_terms?(entry : Array(Value), other : Array(Value)) : Bool
+      return false unless entry.size == other.size
+      entry.each_index.all? do |field|
+        next true if @list_of_computed_terms.includes?(field)
+        column = @comparator.list_of_key_columns[field]? || KeyComparator::ASCENDING_BINARY
+        @comparator.compare_values(entry[field], other[field], column.collation) == 0
+      end
     end
 
     # The entry for a row: *values* are the row's columns in declared order
@@ -136,8 +150,11 @@ module Grant::SQLiteEngine
           columns << (entry.sql.nil? ? KeyColumn.new(key_column.collation, false) : key_column)
         end
       end
+      computed = (0...positions.size).select do |term|
+        positions[term] == EXPRESSION || table.list_of_columns[positions[term]].generated.virtual?
+      end
       primary = entry.sql.nil? && same_columns?(terms, table.list_of_primary_key_columns)
-      new(entry, positions, tail, KeyComparator.new(columns, encoding), unique, primary, partial, mentioned)
+      new(entry, positions, tail, KeyComparator.new(columns, encoding), unique, primary, partial, mentioned, computed)
     end
 
     private def self.same_columns?(terms : Array(IndexDefinition::KeyTerm), names : Array(String)) : Bool

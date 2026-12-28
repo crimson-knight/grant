@@ -651,7 +651,7 @@ module Grant::SQLiteEngine
 
     # Reads the frames into the wal-index, region by region, through a
     # private copy of each region (as wal.c does); returns the checksum
-    # after the last commit frame.
+    # after the last commit frame, or the log header's when there is none.
     private def recover_frames(size : Int64) : {UInt32, UInt32}
       committed = {0_u32, 0_u32}
       log_header = Bytes.new(HEADER_SIZE)
@@ -666,6 +666,9 @@ module Grant::SQLiteEngine
       @header.salt_bytes = log_header[16, 8]
       checksum = WriteAheadLog.checksum(log_header[0, 24], {0_u32, 0_u32}, big_endian)
       return committed unless checksum == {get_big_endian(log_header, 24), get_big_endian(log_header, 28)}
+      # A log without a committed frame starts its frames' checksums from
+      # the log header's.
+      committed = checksum
       if get_big_endian(log_header, 4) != FORMAT_VERSION
         raise Error.new("unable to open database file (WAL format version #{get_big_endian(log_header, 4)})")
       end
@@ -787,9 +790,8 @@ module Grant::SQLiteEngine
             # With this lock held no writer can start the log over. One that did
             # since the header was read had every frame of the old log in the
             # database already, so nothing is left to copy, and the frames
-            # counted here are not those of the new log. C has this check from
-            # 3.51.3 on (https://sqlite.org/wal.html#walresetbug); the version
-            # the engine follows elsewhere, 3.51.0, lacks it.
+            # counted here are not those of the new log, as in walCheckpoint
+            # (https://sqlite.org/wal.html#walresetbug).
             return mode.passive? if live_header.salt_bytes != @header.salt_bytes
             @index.write_u32(BACKFILL_ATTEMPTED, safe_frame)
             @log.sync(@checkpoint_sync_mode) unless @synchronous.off?

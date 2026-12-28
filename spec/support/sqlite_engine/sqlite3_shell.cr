@@ -1,3 +1,5 @@
+require "./reference_library"
+
 # A `sqlite3` process kept open on one database, so a spec can hold a C
 # SQLite transaction or read lock while the engine acts, and compare the
 # lock outcomes of the two. Each `run` sends SQL and returns what sqlite3
@@ -8,7 +10,7 @@ class SQLiteEngineShell
   @marker = 0
 
   def initialize(@path : String, *, busy_timeout : Int32 = 0)
-    @process = Process.new("sqlite3", [@path] of String, input: :pipe, output: :pipe, error: :pipe)
+    @process = Process.new(SQLiteEngineReferenceLibrary.shell_command, [@path] of String, input: :pipe, output: :pipe, error: :pipe)
     # sqlite3 writes errors to stderr; one reader fiber copies them into
     # the output channel in order with the results.
     @lines = Channel(String).new(1_024)

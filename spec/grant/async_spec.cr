@@ -66,6 +66,32 @@ describe "Async features" do
         coordinator.wait_all
       end
     end
+
+    describe "#add_all" do
+      it "gives every result an ID in the order of the list" do
+        coordinator = Grant::Async::Coordinator.new
+        coordinator.add_all(Array.new(3) { |i| Grant::Async::Result.new { i } }).should eq(["result_1", "result_2", "result_3"])
+        coordinator.wait_all
+        coordinator.any_failed?.should be_false
+      end
+
+      context "at the boundary: an empty list" do
+        it "waits for nothing" do
+          coordinator = Grant::Async::Coordinator.new
+          coordinator.add_all([] of Grant::Async::Result(Int32)).should be_empty
+          coordinator.wait_all
+          coordinator.size.should eq(0)
+        end
+      end
+
+      context "just past the boundary: one of the results fails" do
+        it "raises when the coordinator waits" do
+          coordinator = Grant::Async::Coordinator.new
+          coordinator.add_all([Grant::Async::Result(Int32).new { 1 }, Grant::Async::Result(Int32).new { raise "error 1" }])
+          expect_raises(Grant::Async::AsyncCoordinationError, "error 1") { coordinator.wait_all }
+        end
+      end
+    end
   end
 
   describe "Model async methods" do

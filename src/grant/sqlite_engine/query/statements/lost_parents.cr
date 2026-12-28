@@ -174,13 +174,6 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # Takes in the rows of *other*.
-    def add_all(other : LostParents) : Nil
-      other.each_key do |database, table_name, ordinal, rows|
-        rows.waiting.each { |row_name| add(database, table_name, ordinal, row_name) }
-      end
-    end
-
     # A point `undo_to` can go back to. Changes are kept from the first one on.
     def mark : UInt32
       @keeps_changes = true

@@ -1160,6 +1160,7 @@ module Grant::SQLiteEngine::Query
       end
 
       # jsonConvertTextToBlob: the JSONB, or nil when the text is malformed.
+      # collar: none, json_spec.cr covers it against C
       def convert : Bytes?
         z = @z
         i = translate(0)
@@ -1169,7 +1170,11 @@ module Grant::SQLiteEngine::Query
           end
           if z[i] != 0
             i += Json.json5_whitespace(z, i)
-            return if z[i] != 0
+            if z[i] != 0
+              # 3.55.0 reports where the text after the value begins.
+              @error_at = i
+              return
+            end
             @non_standard = true
           end
         end

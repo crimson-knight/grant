@@ -157,7 +157,8 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("there is already another table or index with this name: #{target}")
       end
       raise SQLError.new("object name reserved for internal use: #{target}") if target.downcase.starts_with?("sqlite_")
-      check_views("")
+      # C checks no view when this is on, which its rebuild procedure relies on.
+      check_views("") unless @session.legacy_alter_table?
       leave_lost_parents_unrepaired(target)
       @session.lost_parents.rename_table(database, old_name, target)
       replacement = SchemaAlteration.quoted(target)
@@ -170,7 +171,7 @@ module Grant::SQLiteEngine::Query
         type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
         next unless type.is_a?(String) && name.is_a?(String) && table_name.is_a?(String)
         own = table_name.compare(old_name, case_insensitive: true) == 0
-        new_sql = sql.is_a?(String) ? rename_in(sql, type, old_name, replacement, own) : sql
+        new_sql = sql.is_a?(String) ? rename_in(sql, type, old_name, replacement, own, type == "table" ? target : name) : sql
         new_object = name
         new_table = table_name
         if own
@@ -216,25 +217,49 @@ module Grant::SQLiteEngine::Query
     end
 
     # The stored statement with references to the table *old_name* renamed.
-    private def rename_in(sql : String, type : String, old_name : String, replacement : String, own : Bool) : String
+    # With legacy_alter_table on, C leaves the bodies of triggers and views as
+    # they are, and a REFERENCES too unless foreign_keys is on. A CHECK or an
+    # index that writes the old name before a column (`p.v`) then stops it, with
+    # an error that calls the table or index *label*.
+    private def rename_in(sql : String, type : String, old_name : String, replacement : String, own : Bool, label : String) : String
       tokens = SchemaAlteration.tokens(sql)
       replacements = {} of Int32 => String
+      table_index = table_index_of(tokens)
       tokens.each_with_index do |token, index|
         next unless token.same_name?(old_name)
-        named = table_reference?(tokens, index, type, own)
+        named = table_reference?(tokens, index, table_index, type, own, label)
         replacements[index] = replacement if named
       end
       SchemaAlteration.edit(sql, tokens, replacements)
     end
 
-    private def table_reference?(tokens : Array(SourceToken), index : Int32, type : String, own : Bool) : Bool
+    # The first ON of an index or a trigger stands before its table, which a
+    # trigger may write with its schema.
+    private def table_index_of(tokens : Array(SourceToken)) : Int32?
+      on_index = tokens.index(&.kind.on?) || return
+      tokens[on_index + 2]?.try(&.kind.dot?) ? on_index + 3 : on_index + 1
+    end
+
+    private def table_reference?(tokens : Array(SourceToken), index : Int32, table_index : Int32?, type : String, own : Bool, label : String) : Bool
       return false if index == 0
+      legacy = @session.legacy_alter_table?
       previous = tokens[index - 1].kind
-      return true if previous.references?
+      return !legacy || @session.foreign_keys? if previous.references?
       return type == "table" if own && (previous.table? || previous.exists?)
-      return type.in?("index", "trigger") if own && previous.on?
-      return false unless type.in?("trigger", "view")
+      return type.in?("index", "trigger") if own && index == table_index
+      if own && type != "trigger" && tokens[index + 1]?.try(&.kind.dot?)
+        refuse_table_before_column(tokens, index, type, label) if legacy && !@session.writable_schema?
+        return !legacy
+      end
+      return false if legacy || !type.in?("trigger", "view")
       source_reference?(tokens, index, previous, type == "trigger")
+    end
+
+    # C resolves `p.v` in a CHECK or an index against the new name only.
+    private def refuse_table_before_column(tokens : Array(SourceToken), index : Int32, type : String, label : String) : NoReturn
+      table_name = SQL::Parser.dequote(tokens[index].text)
+      column = tokens[index + 2]?.try { |token| SQL::Parser.dequote(token.text) }
+      raise SQLError.new("error in #{type} #{label} after rename: no such column: #{table_name}.#{column}")
     end
 
     private def source_reference?(tokens : Array(SourceToken), index : Int32, previous : SQL::TokenKind, trigger : Bool) : Bool

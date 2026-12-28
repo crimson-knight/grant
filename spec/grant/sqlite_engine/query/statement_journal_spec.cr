@@ -3,7 +3,7 @@ require "file_utils"
 require "../../../../src/grant/sqlite_engine"
 require "../../../support/sqlite_engine/file_check"
 
-# C's two flags for one statement, read from sqlite3.c 3.51.0. A journal
+# C's two flags for one statement, read from sqlite3.c 3.55.0. A journal
 # costs a write page images, so a write C runs without one must report
 # none; statement_journal_differential_spec.cr compares what a failure
 # leaves behind with C itself.
@@ -193,6 +193,25 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     it "takes an upsert of a parent's key for a multi-write" do
       Fixture.flags("INSERT INTO parent VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET id = 2").should eq({true, true})
       Fixture.flags("INSERT INTO parent VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = 2").should eq({false, false})
+    end
+
+    # OP_MustBeInt tests a rowid the statement gives. RETURNING makes one row
+    # a multi-write and OR IGNORE leaves no check ABORT, so the journal
+    # follows from that test alone.
+    it "gives one row a journal when it gives the rowid a value" do
+      Fixture.flags("INSERT OR IGNORE INTO plain VALUES (1, 2, 3) RETURNING a").should eq({true, true})
+      Fixture.flags("INSERT OR IGNORE INTO plain (a) VALUES (1) RETURNING a").should eq({true, false})
+      Fixture.flags("INSERT OR IGNORE INTO pair VALUES (1, 2, 3, 4) RETURNING c").should eq({true, false})
+    end
+
+    {"AFTER" => false, "BEFORE" => true}.each do |time, journal|
+      it "gives a NULL rowid #{journal ? "a" : "no"} journal when an #{time} INSERT trigger fires" do
+        Fixture.with_session do |session|
+          Fixture.run(session, "CREATE TRIGGER t #{time} INSERT ON plain BEGIN DELETE FROM plain WHERE a = 99; END")
+          Fixture.flags_in(session, "INSERT OR IGNORE INTO plain VALUES (NULL, 2, 3)").should eq({true, journal})
+          Fixture.flags_in(session, "INSERT OR IGNORE INTO plain (a, b) VALUES (2, 3)").should eq({true, false})
+        end
+      end
     end
 
     context "at the boundary: two rows" do
@@ -393,7 +412,7 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
                    "INSERT INTO ring#{(index + 1) % count} VALUES (1); INSERT INTO ring#{(index + 2) % count} VALUES (1); END"
         end
         found, time = Fixture.timed_flags(setup, "INSERT INTO ring0 VALUES (1)")
-        found.should eq({true, false})
+        found.should eq({true, true})
         time.should be < limit
       end
 
@@ -403,7 +422,7 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
           "y REFERENCES ring#{(index + 2) % count}(id) ON DELETE CASCADE)"
         end
         found, time = Fixture.timed_flags(setup, "DELETE FROM ring0 WHERE id = 1")
-        found.should eq({true, false})
+        found.should eq({true, true})
         time.should be < limit
       end
 
@@ -481,7 +500,8 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
       Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER w FROM plain WINDOW w AS (ORDER BY abs(a)))").should be_true
       Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER (PARTITION BY abs(a)) FROM plain)").should be_true
       Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER (ROWS abs(1) PRECEDING) FROM plain)").should be_true
-      Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER w FROM plain WINDOW w AS (ORDER BY a))").should be_false
+      # A window function counts, whatever its terms are.
+      Fixture.journal?("UPDATE plain SET a = (SELECT sum(b) OVER w FROM plain WINDOW w AS (ORDER BY a))").should be_true
     end
 
     it "reads the FROM and the RETURNING of a view's write" do
@@ -611,21 +631,21 @@ end
 
 describe Grant::SQLiteEngine::Query::InsertPlan do
   describe "#run" do
-    it "keeps the row before a failure that has no journal" do
-      rows_after_failures(["OFF"]).should eq([1])
+    it "loses the transaction to a full database without a journal" do
+      open_after_failures(["OFF"]).should eq([false])
     end
 
     context "at the boundary: recursive_triggers turns on between two runs" do
       it "works the journal out again" do
-        rows_after_failures(["OFF", "ON"]).should eq([1, 0])
+        open_after_failures(["OFF", "ON"]).should eq([false, true])
       end
     end
 
     context "just past the boundary: it turns off again" do
       it "goes back to none" do
-        counts = rows_after_failures(["ON", "ON", "OFF"])
-        counts.should eq([0, 0, 1])
-        counts.last.zero?.should be_false
+        list_of_answers = open_after_failures(["ON", "ON", "OFF"])
+        list_of_answers.should eq([true, true, false])
+        list_of_answers.last.should_not be_true
       end
     end
   end
@@ -745,21 +765,26 @@ private def children_of(table_name : String) : Array(String)
   end
 end
 
-# How many rows one prepared REPLACE of two rows leaves when its second
-# fails, for each setting of recursive_triggers in turn.
-private def rows_after_failures(settings : Array(String)) : Array(Int64)
+# Whether the transaction is still open after one prepared REPLACE of two rows
+# fills the database, for each setting of recursive_triggers in turn. With it
+# on, the recheck after the DELETE trigger gives the statement a journal, which
+# undoes the statement alone; without a journal the whole transaction goes.
+private def open_after_failures(settings : Array(String)) : Array(Bool)
   Fixture.with_session do |session|
-    session.prepare("CREATE TABLE t (id INTEGER PRIMARY KEY, a)").step
-    session.prepare("CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT 1; END").step
-    replace = session.prepare("INSERT OR REPLACE INTO t SELECT 1, 1 UNION ALL SELECT 'x', 2")
+    ["CREATE TABLE t (a UNIQUE, b)", "CREATE TRIGGER d AFTER DELETE ON t BEGIN SELECT 1; END",
+     "CREATE TABLE big (a, b)", "INSERT INTO big VALUES (1, 'x'), (2, zeroblob(100000))"].each { |statement| session.prepare(statement).step }
+    pages = session.prepare("PRAGMA page_count").all_rows[0][0]
+    session.prepare("PRAGMA max_page_count = #{pages}").step
+    replace = session.prepare("INSERT OR REPLACE INTO t SELECT a, b FROM big")
     settings.map do |setting|
       session.prepare("PRAGMA recursive_triggers = #{setting}").step
       session.prepare("BEGIN").step
-      expect_raises(Grant::SQLiteEngine::SQLError, "datatype mismatch") { replace.step }
+      expect_raises(Grant::SQLiteEngine::SQLError, "database or disk is full") { replace.step }
       replace.reset
-      count = session.prepare("SELECT count(*) FROM t").all_rows[0][0].as?(Int64) || raise "no count"
-      session.prepare("ROLLBACK").step
-      count
+      still_open = session.in_transaction?
+      session.prepare("SELECT count(*) FROM t").all_rows[0][0].should eq(0)
+      session.prepare("ROLLBACK").step if still_open
+      still_open
     end
   end
 end
