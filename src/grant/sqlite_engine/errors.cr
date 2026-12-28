@@ -70,8 +70,30 @@ module Grant::SQLiteEngine
 
   # Raised for a write to a database opened read-only.
   class ReadOnlyDatabase < Error
+    # SQLITE_READONLY.
+    EXTENDED_RESULT_CODE = 8
+
     def initialize(message : String = "attempt to write a readonly database")
       super(message)
+    end
+
+    # Returns SQLITE_READONLY (8) for an ordinary read-only database.
+    def extended_result_code : Int32
+      EXTENDED_RESULT_CODE
+    end
+  end
+
+  # Raised for a write to a database whose file was moved, deleted or
+  # replaced since it was opened (SQLITE_READONLY_DBMOVED). The write works
+  # again once the file is back; to use the file that stands there now, open
+  # it anew.
+  class DatabaseMoved < ReadOnlyDatabase
+    # SQLITE_READONLY_DBMOVED: SQLITE_READONLY | (4 << 8).
+    EXTENDED_RESULT_CODE = 1032
+
+    # Returns SQLITE_READONLY_DBMOVED (1032) for a moved database file.
+    def extended_result_code : Int32
+      EXTENDED_RESULT_CODE
     end
   end
 
