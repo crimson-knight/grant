@@ -386,7 +386,13 @@ module Grant::Schema
       # after ON may be written in another letter case than the table's.
       schema = SqliteTriggerText.quote(Naming.schema_of(table) || "main")
       sql = "SELECT sql FROM #{schema}.sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE ORDER BY rowid"
-      @adapter.open(&.query_all(sql, table.rpartition('.').last, as: ::String))
+      triggers = [] of ::String
+      @adapter.open do |db|
+        db.query_each(sql, table.rpartition('.').last) do |rows|
+          triggers << rows.read(::String)
+        end
+      end
+      triggers
     end
 
     def lookup_column(table : ::String, column : ::String) : ColumnInfo?

@@ -102,7 +102,12 @@ module Grant::Schema
     # leaves them alone. SQLite keeps none of these words.
     # collar: none, #own_transaction and #join_transaction reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def temp_trigger_texts : Array(::String)
-      texts = @adapter.open(&.query_all("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY rowid", as: ::String))
+      texts = [] of ::String
+      @adapter.open do |db|
+        db.query_each("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY rowid") do |rows|
+          texts << rows.read(::String)
+        end
+      end
       texts.map(&.sub(/\ACREATE\s+TRIGGER\s+/i, "CREATE TEMP TRIGGER IF NOT EXISTS "))
     end
 

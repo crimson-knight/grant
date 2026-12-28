@@ -353,10 +353,12 @@ if CURRENT_ADAPTER == "sqlite"
 
       it "raise with their own name when they name the removed column" do
         list = {
-          "of_q"   => ["CREATE TRIGGER of_q AFTER INSERT ON q BEGIN UPDATE p SET gone = new.w; END"],
-          "v1"     => ["CREATE VIEW v1 AS SELECT gone FROM p"],
-          "quoted" => [%(CREATE VIEW quoted AS SELECT "gone" FROM p)],
-          "onto"   => ["CREATE VIEW all_of_p AS SELECT * FROM p", "CREATE TRIGGER onto INSTEAD OF DELETE ON all_of_p BEGIN INSERT INTO log VALUES (old.gone); END"],
+          "of_q"        => ["CREATE TRIGGER of_q AFTER INSERT ON q BEGIN UPDATE p SET gone = new.w; END"],
+          "v1"          => ["CREATE VIEW v1 AS SELECT gone FROM p"],
+          "quoted"      => [%(CREATE VIEW quoted AS SELECT "gone" FROM p)],
+          "onto"        => ["CREATE VIEW all_of_p AS SELECT * FROM p", "CREATE TRIGGER onto INSTEAD OF DELETE ON all_of_p BEGIN INSERT INTO log VALUES (old.gone); END"],
+          "onto_insert" => ["CREATE VIEW all_of_p AS SELECT * FROM p", "CREATE TRIGGER onto_insert INSTEAD OF INSERT ON all_of_p BEGIN INSERT INTO log VALUES (new.gone); END"],
+          "onto_update" => ["CREATE VIEW all_of_p AS SELECT * FROM p", "CREATE TRIGGER onto_update INSTEAD OF UPDATE ON all_of_p BEGIN INSERT INTO log VALUES (old.gone); END"],
           # The first column of made is one that no INSERT may write.
           "on_made" => ["CREATE TABLE made(twice INTEGER AS (id * 2), id INTEGER)",
                         "CREATE TRIGGER on_made AFTER INSERT ON [made] BEGIN INSERT INTO log SELECT gone FROM p; END"],

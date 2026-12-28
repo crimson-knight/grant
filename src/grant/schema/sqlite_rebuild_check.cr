@@ -119,33 +119,46 @@ module Grant::Schema
       case header.event
       in .delete? then "DELETE FROM #{table} WHERE 0"
       in .insert?
-        column = first_column(schema, header.table)
+        column = first_column(schema, header.table) || return
         "INSERT INTO #{table} (#{column}) SELECT #{column} FROM #{table} WHERE 0"
       in .update?
         columns = header.update_columns
-        columns = [first_column(schema, header.table)] if columns.empty?
+        if columns.empty?
+          column = first_column(schema, header.table) || return
+          columns = [column]
+        end
         "UPDATE #{table} SET #{columns.join(", ") { |column| "#{column} = #{column}" }} WHERE 0"
       end
     end
 
     # The first column of *table* that a statement may write, quoted.
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
-    private def first_column(schema : ::String?, table : ::String) : ::String
+    private def first_column(schema : ::String?, table : ::String) : ::String?
       prefix = "#{schema}." if schema
       name = SqliteTriggerText.quote(SqliteTriggerText.unquote(table))
       # Grant's engine lists no columns for a view, whose columns are all alike here.
       column = column_names("PRAGMA #{prefix}table_info(#{name})").first?
-      column ||= @adapter.open(&.query("SELECT * FROM #{prefix}#{name} LIMIT 0", &.column_name(0)))
-      SqliteTriggerText.quote(column)
+      unless column
+        @adapter.open do |db|
+          db.query("SELECT * FROM #{prefix}#{name} LIMIT 0") do |rows|
+            column = rows.column_name(0)
+          end
+        end
+      end
+      column ? SqliteTriggerText.quote(column) : nil
     end
 
     # The names in the rows of `PRAGMA table_info`.
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def column_names(sql : ::String) : Array(::String)
-      @adapter.open(&.query_all(sql) do |rows|
-        rows.read # cid
-        rows.read(::String)
-      end)
+      names = [] of ::String
+      @adapter.open do |db|
+        db.query_each(sql) do |rows|
+          rows.read # cid
+          names << rows.read(::String)
+        end
+      end
+      names
     end
 
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
@@ -185,12 +198,18 @@ module Grant::Schema
     # The views first, because a trigger may read them.
     # collar: none, #before and #after reach it; sqlite_rebuild_triggers_spec.cr covers it there
     private def entries : Array(Entry)
-      %w[view trigger].flat_map do |type|
-        schemas.flat_map do |schema|
-          rows = @adapter.open(&.query_all("SELECT name, sql FROM #{SqliteTriggerText.quote(schema)}.sqlite_master WHERE type = ? AND sql IS NOT NULL ORDER BY rowid", type, as: {::String, ::String}))
-          rows.map { |name, sql| Entry.new(type, schema, name, sql) }
+      found = [] of Entry
+      %w[view trigger].each do |type|
+        schemas.each do |schema|
+          @adapter.open do |db|
+            db.query_each("SELECT name, sql FROM #{SqliteTriggerText.quote(schema)}.sqlite_master WHERE type = ? AND sql IS NOT NULL ORDER BY rowid", type) do |rows|
+              name, sql = rows.read(::String, ::String)
+              found << Entry.new(type, schema, name, sql)
+            end
+          end
         end
       end
+      found
     end
 
     # main, temp when the connection has one, and the attached databases.
