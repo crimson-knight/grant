@@ -67,11 +67,11 @@ module Grant::SQLiteEngine::Query
     end
 
     # applyNumericAffinity(pRec, 0): text that is entirely a number becomes
-    # that number; anything else is left alone.
+    # that number; anything else (including Inf) is left alone.
     def self.comparison_numeric(text : String) : Value
       parse = NumericText.ato_f(text)
-      return text if parse.kind <= 0
-      if parse.kind == 1
+      return text if parse.kind <= 0 || (parse.kind & 0x10) != 0
+      if (parse.kind & 2) == 0
         if integer = also_an_integer(text, parse.value)
           return integer
         end
@@ -91,20 +91,25 @@ module Grant::SQLiteEngine::Query
     # through a NUMERIC/INTEGER/REAL column or applyAffinity.
     def self.numeric_affinity(text : String) : Value
       parse = NumericText.ato_f(text)
-      return text if parse.kind <= 0
-      if parse.kind == 1
+      return text if parse.kind <= 0 || (parse.kind & 0x10) != 0
+      if (parse.kind & 2) == 0
         if integer = also_an_integer(text, parse.value)
           return integer
         end
       end
-      integer_affinity(parse.value)
+      integer_affinity(parse.value, from_text: true)
     end
 
-    # sqlite3VdbeIntegerAffinity for a REAL: whole values that fit strictly
-    # inside the Int64 range become integers.
-    def self.integer_affinity(real : Float64) : Value
+    # sqlite3VdbeIntegerAffinity(pMem, bFromText) for a REAL: whole values
+    # inside Int64 become integers, keeping -0.0 as REAL and (when parsed from
+    # text) keeping -2^63 as REAL.
+    def self.integer_affinity(real : Float64, from_text : Bool = false) : Value
       integer = NumericText.real_to_i64(real)
-      return integer if real == integer.to_f64 && integer > Int64::MIN && integer < Int64::MAX
+      if real == integer.to_f64 && integer < Int64::MAX &&
+         (!from_text || integer > Int64::MIN) &&
+         (integer != 0_i64 || (real.unsafe_as(UInt64) >> 63) == 0_u64)
+        return integer
+      end
       real
     end
 
@@ -115,7 +120,7 @@ module Grant::SQLiteEngine::Query
       if affinity.numeric?
         case value
         when Int64   then value
-        when Float64 then affinity <= ExpressionAffinity::Real ? integer_affinity(value) : value
+        when Float64 then affinity <= ExpressionAffinity::Real ? integer_affinity(value, from_text: false) : value
         when String  then numeric_affinity(value)
         else              value
         end
@@ -222,12 +227,12 @@ module Grant::SQLiteEngine::Query
     private def self.numeric_of_bytes(bytes : Bytes) : Int64 | Float64
       parse = NumericText.ato_f(bytes)
       if parse.kind <= 0
-        if parse.kind == 0
+        if (parse.kind & 2) == 0
           integer = NumericText.atoi64(bytes)
           return integer.value if integer.code <= 1
         end
         return parse.value
-      elsif parse.kind == 1
+      elsif (parse.kind & 2) == 0
         integer = NumericText.atoi64(bytes)
         return integer.value if integer.code == 0
       end
@@ -424,9 +429,9 @@ module Grant::SQLiteEngine::Query
 
     private def self.numerify_bytes(bytes : Bytes) : Value
       parse = NumericText.ato_f(bytes)
-      if parse.kind == 0 || parse.kind == 1
+      if (parse.kind & 2) == 0
         integer = NumericText.atoi64(bytes)
-        return integer.value if integer.code <= 1
+        return integer.value if integer.code < 2
       end
       rounded = NumericText.real_to_i64(parse.value)
       return rounded if NumericText.real_same_as_int?(parse.value, rounded)
