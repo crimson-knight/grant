@@ -317,6 +317,8 @@ describe "a primary key the caller gives" do
         {% for neighbor, from_the_app in list_of_neighbors %}
           {% for key in ["absent", "nil", "41_i64"] %}
             values = {{ neighbor.id }}{% if key != "absent" %}.merge({"id" => {{ key.id }}}){% end %}
+            # The rule reads the types of the Hash; the model has no such columns.
+            values = values.reject("notes", "owner", "list")
             fresh = GivenKeyTicket.new
             fresh.assign_attributes(values)
             unless fresh.id == {{ from_the_app && key == "41_i64" ? "41_i64".id : nil }}
