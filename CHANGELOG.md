@@ -93,6 +93,8 @@ Minimum Crystal: 1.19.0
     created, and create the missing ones again.
 - A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
   switched on again. Before, the error of the switch took its place.
+- #668: An installed copy of Grant leaves out the folders that only its own development needs, such as `spec` and
+  `docs`, once your Minecart reads `.minecart-exclude`. Older clients go on installing every file.
 - Grant now uses [Beryl 0.2.14](https://github.com/amberframework/beryl/releases/tag/v0.2.14).
   Applications that pin Beryl directly should select the same version.
   The MySQL development driver is [0.22.2](https://github.com/crimson-knight/crystal-mysql/pull/24).
@@ -255,6 +257,16 @@ Minimum Crystal: 1.19.0
     file give the storage error, such as `disk I/O error`, until the SELECT ends.
   - A rollback that storage refuses in WAL mode still raises and leaves the transaction open; a second
     ROLLBACK ends it.
+- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
+  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
+  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
+  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
+  and created again it could return rows of another table, or "database disk image is malformed" for a sound
+  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
+  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
+  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
+  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
+  app.
 - #550: On Grant's SQLite engine, restoring a backup into an open database
   (`Connection#dump`) no longer leaves other connections with the old contents.
   With a rollback journal, a connection that stayed open could keep its old
@@ -398,16 +410,6 @@ Minimum Crystal: 1.19.0
 - When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
   error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
   connection is back in the pool, like `after_commit` callbacks.
-- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
-  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
-  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
-  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
-  and created again it could return rows of another table, or "database disk image is malformed" for a sound
-  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
-  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
-  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
-  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
-  app.
 - #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
   in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
   for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a
