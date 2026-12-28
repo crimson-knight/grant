@@ -1160,6 +1160,7 @@ module Grant::SQLiteEngine::Query
       end
 
       # jsonConvertTextToBlob: the JSONB, or nil when the text is malformed.
+      # collar: none, json_spec.cr covers it against C
       def convert : Bytes?
         z = @z
         i = translate(0)
