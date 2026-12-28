@@ -119,10 +119,14 @@ module Grant::NestedAttributes
 
       # The association macro records its kind on the reader it generates.
       assoc_type = nil
+      # A polymorphic parent and one with a composite key have no autosave.
+      parent_has_autosave = false
       @type.methods.each do |candidate|
         if candidate.name.stringify == assoc_name.stringify
-          relationship = candidate.annotation(Grant::Relationship)
-          assoc_type = relationship[:type] if relationship
+          if relationship = candidate.annotation(Grant::Relationship)
+            assoc_type = relationship[:type]
+            parent_has_autosave = assoc_type == :belongs_to && !relationship[:polymorphic] && !relationship[:composite]
+          end
         end
       end
       reject = options[:reject_if]
@@ -226,11 +230,16 @@ module Grant::NestedAttributes
         attrs.each { |key, value| assignable[key] = value unless key == "id" || key == "_destroy" }
 
         current = self.{{assoc_name.id}}
+        # A parent that an earlier save destroyed is gone.
+        current = nil if current && current.destroyed?
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
           self.{{assoc_name.id}} = current
-          if destroy_requested
+          if destroy_requested && current.new_record?
+            self.{{assoc_name.id}} = nil
+          elsif destroy_requested
             current.mark_for_destruction
           else
+            current.reset_destruction
             current.set_attributes(assignable)
           end
         elsif id
@@ -239,7 +248,7 @@ module Grant::NestedAttributes
           parent = {{target_class.id}}.new
           parent.set_attributes(assignable)
           self.{{assoc_name.id}} = parent
-        elsif update_only
+        elsif update_only || attrs.has_key?("id")
           @_{{assoc_name.id}}_nested_parent_error = destroy_requested ? "Nested record is not associated with this record" : "Associated record not found for update_only nested attributes"
         end
       end
@@ -332,7 +341,7 @@ module Grant::NestedAttributes
       _nested_attributes_data[{{ assoc_name.stringify }}]?
     end
 
-    {% if assoc_type == :belongs_to %}
+    {% if parent_has_autosave %}
     # The association's autosave has stored, updated or destroyed the parent
     # before this record was written. Only an error is left to report.
     private def save_nested_{{assoc_name.id}} : Bool

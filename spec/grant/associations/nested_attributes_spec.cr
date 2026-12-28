@@ -127,6 +127,18 @@ require "../../support/statement_recorder"
     accepts_nested_attributes_for nat_publisher : NatPublisher
     enable_nested_saves
   end
+
+  # A polymorphic parent: this kind of association has no autosave.
+  class NatPlaque < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_plaques
+    column id : Int64, primary: true
+    column title : String?
+
+    belongs_to :honoree, polymorphic: true, optional: true
+    accepts_nested_attributes_for honoree : NatPublisher
+    enable_nested_saves
+  end
 {% end %}
 
 private def nat_publishers : Array({Int64?, String?})
@@ -146,6 +158,7 @@ describe "nested attributes" do
     NatCover.migrator.drop_and_create
     NatLeaflet.migrator.drop_and_create
     NatPoster.migrator.drop_and_create
+    NatPlaque.migrator.drop_and_create
   end
 
   before_each do
@@ -158,6 +171,7 @@ describe "nested attributes" do
     NatCover.clear
     NatLeaflet.clear
     NatPoster.clear
+    NatPlaque.clear
     NatAuthor.clear
     NatPublisher.clear
   end
@@ -465,6 +479,164 @@ describe "nested attributes" do
       leaflet.save.should be_true
       leaflet.errors.should be_empty
       nat_publishers.should eq([{leaflet.nat_publisher_id, "Zenith"}])
+    end
+
+    it "stores one parent through save! and update!" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+
+      magazine.save!.should be_true
+      magazine.update!(title: "Monthly").should be_true
+
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+    end
+
+    it "raises from save! for an invalid parent and stores nothing" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: ""}
+
+      error = expect_raises(Grant::RecordInvalid, "can't be blank") { magazine.save! }
+
+      error.message.to_s.scan("can't be blank").size.should eq(1)
+      nat_publishers.should be_empty
+      NatMagazine.count.should eq(0)
+    end
+
+    it "stores nothing while it only validates" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: ""}
+      magazine.valid?.should be_false
+      magazine.valid?.should be_false
+      magazine.errors["nat_publisher.name"].should eq(["can't be blank"])
+
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.valid?.should be_true
+      magazine.valid?.should be_true
+      nat_publishers.should be_empty
+
+      magazine.save.should be_true
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+    end
+
+    it "stores one parent when the record is saved again after a rollback" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+
+      NatMagazine.transaction do
+        magazine.save.should be_true
+        raise Grant::Transaction::Rollback.new
+      end
+      nat_publishers.should be_empty
+      NatMagazine.count.should eq(0)
+
+      magazine.save.should be_true
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+      NatMagazine.find!(magazine.id).nat_publisher_id.should eq(magazine.nat_publisher_id)
+    end
+
+    it "stores one parent on a connection held by with_connection" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+
+      NatMagazine.adapter.with_connection { |_| magazine.save.should be_true }
+
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+      NatMagazine.adapter.active_checkouts.should eq(0)
+    end
+
+    it "links the parent that was given last, as attributes or as a record" do
+      stored = NatPublisher.create!(name: "Stored")
+
+      first = NatMagazine.new(title: "Attributes last")
+      first.nat_publisher = stored
+      first.nat_publisher_attributes = {name: "Acme"}
+      first.save.should be_true
+      nat_publishers.should eq([{stored.id, "Stored"}, {first.nat_publisher_id, "Acme"}])
+
+      second = NatMagazine.new(title: "Record last")
+      second.nat_publisher_attributes = {name: "Zenith"}
+      second.nat_publisher = stored
+      second.save.should be_true
+      second.nat_publisher_id.should eq(stored.id)
+      nat_publishers.should eq([{stored.id, "Stored"}, {first.nat_publisher_id, "Acme"}])
+    end
+
+    it "stores only the last of two submissions before one save" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.nat_publisher_attributes = {name: "Zenith"}
+
+      magazine.save.should be_true
+
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Zenith"}])
+    end
+
+    it "keeps a parent that is submitted again after _destroy" do
+      publisher = NatPublisher.create!(name: "Acme")
+      magazine = NatMagazine.find!(NatMagazine.create!(title: "Weekly", nat_publisher_id: publisher.id).id)
+      magazine.nat_publisher_attributes = {id: publisher.id, _destroy: true}
+      magazine.nat_publisher_attributes = {id: publisher.id, name: "Zenith"}
+
+      magazine.save.should be_true
+
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
+      magazine.nat_publisher_id.should eq(publisher.id)
+    end
+
+    it "forgets a new parent that is destroyed before it is saved" do
+      leaflet = NatLeaflet.new(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.nat_publisher_attributes = {_destroy: true}
+
+      leaflet.save.should be_true
+
+      leaflet.errors.should be_empty
+      leaflet.nat_publisher.should be_nil
+      nat_publishers.should be_empty
+    end
+
+    it "treats a destroyed parent as missing" do
+      publisher = NatPublisher.create!(name: "Acme")
+      leaflet = NatLeaflet.create!(title: "Small", nat_publisher_id: publisher.id)
+      leaflet.nat_publisher_attributes = {_destroy: true}
+      leaflet.save.should be_true
+
+      leaflet.nat_publisher_attributes = {name: "Zenith"}
+      leaflet.save
+      leaflet.errors["nat_publisher"].should eq(["Associated record not found for update_only nested attributes"])
+      expect_raises(Grant::RecordNotFound, "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet") do
+        leaflet.nat_publisher_attributes = {id: publisher.id, name: "Zenith"}
+      end
+      nat_publishers.should be_empty
+      leaflet.nat_publisher_id.should be_nil
+    end
+
+    it "reports _destroy with a blank id" do
+      magazine = NatMagazine.create!(title: "Weekly")
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+
+      magazine.save
+
+      magazine.errors["nat_publisher"].should eq(["Nested record is not associated with this record"])
+      nat_publishers.should be_empty
+    end
+
+    it "stores an invalid parent once with validate: false" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: ""}
+
+      magazine.save(validate: false).should be_true
+
+      nat_publishers.should eq([{magazine.nat_publisher_id, ""}])
+    end
+
+    it "stores a polymorphic parent once, as before" do
+      plaque = NatPlaque.new(title: "Bronze")
+      plaque.honoree_attributes = {name: "Acme"}
+
+      plaque.save.should be_true
+
+      nat_publishers.map(&.last).should eq(["Acme"])
     end
   end
 
