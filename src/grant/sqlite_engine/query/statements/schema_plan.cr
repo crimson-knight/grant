@@ -11,18 +11,37 @@ module Grant::SQLiteEngine::Query
   class Session
     # OP_NoWriter checks only a writer on the same database and root page.
     # The driver removes a finished, reset or finalized query from this list.
-    def check_no_other_writer(info : TableInfo) : Nil
+    def check_no_other_writer(table : TableInfo) : Nil
       @list_of_open_reads.each do |query|
         producer = query.@compiled.producer
         next unless producer.is_a?(PlanProducer)
         plan = producer.@plan
         case plan
         when InsertPlan, UpdatePlan, DeletePlan
-          target = plan.@table.table_info
-          next unless target.database.same?(info.database) && target.entry.root_page == info.entry.root_page
-          raise SQLError.new("database table is locked", SQLError::LOCKED)
+          check_target(plan.@table.table_info, table)
+          if cache = plan.@trigger_programs
+            check_trigger_targets(cache, table)
+          end
         end
       end
+    end
+
+    # All subprograms for one statement share the cache. A recursive
+    # trigger therefore needs just one visit, as in sqlite3VdbeOtherWriter.
+    private def check_trigger_targets(cache : TriggerProgramCache, table : TableInfo) : Nil
+      cache.@programs.each_value do |program|
+        program.list_of_steps.each do |step|
+          case step
+          when InsertPlan, UpdatePlan, DeletePlan
+            check_target(step.@table.table_info, table)
+          end
+        end
+      end
+    end
+
+    private def check_target(target : TableInfo, table : TableInfo) : Nil
+      return unless target.database.same?(table.database) && target.entry.root_page == table.entry.root_page
+      raise SQLError.new("database table is locked", SQLError::LOCKED)
     end
   end
 
@@ -55,6 +74,12 @@ module Grant::SQLiteEngine::Query
       when SQL::CreateVirtualTable
         raise UnsupportedSQL.new("virtual tables (CREATE VIRTUAL TABLE)")
       end
+    end
+
+    # sqlite3FinishTrigger checks the finished list before installing it.
+    private def check_step_count(statement : SQL::CreateTrigger) : Nil
+      return if statement.body.size <= SQL::Limits::MAX_TRIGGER_STEPS
+      raise SQLError.new(%(trigger #{SchemaAlteration.quoted(statement.name.value)} contains too many steps))
     end
 
     private def check_schema_name(schema : SQL::Name?) : Nil
@@ -127,12 +152,14 @@ module Grant::SQLiteEngine::Query
     private def apply_change(statement : SQL::Statement, run : WriteRun) : Nil
       choose_target(statement)
       case statement
-      when SQL::CreateTable   then create_table(statement, run)
-      when SQL::CreateIndex   then create_index(statement, run)
-      when SQL::CreateView    then create_view(statement)
-      when SQL::CreateTrigger then create_trigger(statement)
-      when SQL::Drop          then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
-      when SQL::AlterTable    then SchemaAlteration.new(@session, run, statement, @text).perform
+      when SQL::CreateTable then create_table(statement, run)
+      when SQL::CreateIndex then create_index(statement, run)
+      when SQL::CreateView  then create_view(statement)
+      when SQL::CreateTrigger
+        check_step_count(statement)
+        create_trigger(statement)
+      when SQL::Drop       then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
+      when SQL::AlterTable then SchemaAlteration.new(@session, run, statement, @text).perform
       end
     end
 

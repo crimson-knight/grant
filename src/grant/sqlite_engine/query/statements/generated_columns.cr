@@ -202,6 +202,10 @@ module Grant::SQLiteEngine::Query
         @loop_message = %(generated column loop on "#{@table.list_of_column_names[position]}")
         return
       end
+      if in_progress.size >= SQL::Limits::MAX_EXPRESSION_DEPTH
+        @loop_message = "generated columns nested too deep"
+        return
+      end
       expression = @list_of_expressions[position] || return
       in_progress << position
       read_columns_of(expression, in_progress)

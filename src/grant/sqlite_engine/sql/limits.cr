@@ -10,6 +10,9 @@ module Grant::SQLiteEngine::SQL
     # SQLITE_MAX_EXPR_DEPTH: the tallest expression tree.
     MAX_EXPRESSION_DEPTH = 1_000
 
+    # SQLITE_MAX_TRIGGER_STEPS counts statements in one trigger body.
+    MAX_TRIGGER_STEPS = 65_000_u16
+
     # How deeply the parser recurses (nested parentheses, subqueries,
     # prefix operators) before it stops, so input cannot exhaust the stack.
     # C SQLite's parser stack grows on the heap instead, so text nested
