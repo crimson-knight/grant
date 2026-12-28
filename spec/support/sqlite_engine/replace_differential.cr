@@ -330,7 +330,7 @@ module ReplaceDifferential
   # row that makes one: the UPDATE is run again for the rows up to each id.
   # nil when that difference has no name.
   private def self.name_in_the_first_row(list_before : Array(String), sql : String, list_of_c_statements : Array(String)) : Named?
-    return unless sql.starts_with?("UPDATE") && !sql.matches?(/ WHERE id (=|<=) /)
+    return unless sql.starts_with?("UPDATE") && !sql.matches?(/ (WHERE|AND) id (=|<=) /)
     (1..40).each do |id|
       narrowed = "#{sql}#{sql.includes?(" WHERE ") ? " AND" : " WHERE"} id <= #{id}"
       result = run(list_before + [narrowed], list_of_c_statements, compares_total_changes: false)
