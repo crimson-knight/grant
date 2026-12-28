@@ -73,6 +73,17 @@ describe "BigDecimal model columns on #{CURRENT_ADAPTER}" do
     W6bPriceRow.find_by(price: BigDecimal.new("30")).not_nil!.label.should eq "c"
   end
 
+  # 10.10 + 19.99 + 30.00 is the REAL 60.089999999999996 on SQLite.
+  it "sums to the exact total per group, per chunk of an IN list, as BigDecimal and over an expression" do
+    {"10.10", "19.99", "30.00"}.each { |price| W6bPriceRow.create!(label: "a", price: BigDecimal.new(price)) }
+    total = BigDecimal.new("60.09")
+
+    W6bPriceRow.where(label: "a").sum(:price, as: BigDecimal).should eq total
+    W6bPriceRow.group(:label).sum(:price).should eq({"a" => total})
+    W6bPriceRow.where(label: ["a", "b"]).in_chunks(of: 1_u32).sum(:price).should eq total
+    W6bPriceRow.sum("price * 1").should eq total
+  end
+
   it "tracks changes and updates" do
     row = W6bPriceRow.create!(price: BigDecimal.new("1.00"))
     row.price_changed?.should be_false

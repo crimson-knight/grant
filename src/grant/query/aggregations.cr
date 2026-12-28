@@ -1,6 +1,7 @@
 require "../strict_annotations"
 require "./builder"
 require "./executors/aggregate"
+require "./real_sum_text"
 
 module Grant
   # The aggregate `Grant::Query::Builder#calculate` computes.
@@ -229,12 +230,19 @@ class Grant::Query::Builder(Model)
   end
 
   # Executes one aggregate statement (no IN-chunking) and returns its
-  # `{group key, value}` rows.
+  # `{group key, value}` rows. The sum of a decimal column that SQLite returns as
+  # text is read at the digits its decimals have (see `RealSumText`); the sum of
+  # a float column keeps every digit.
   @[TypeOnce]
   protected def aggregate_rows(function : String, column : String, cast : Symbol, distinct : Bool) : AggregateRows
     aggregate_assembler = assembler
     sql = aggregate_assembler.aggregate_sql(function, column, cast, distinct)
-    Grant::Query::Executor::Aggregate(Model).new(sql, aggregate_assembler.numbered_parameters, group_fields.size).run
+    rows = Grant::Query::Executor::Aggregate(Model).new(sql, aggregate_assembler.numbered_parameters, group_fields.size).run
+    return rows unless Grant::Query::RealSumText.sum_of_decimals?(cast, numeric_kind(column), Model.adapter.sqlite?)
+
+    rows.map do |key, value|
+      {key, value.is_a?(String) ? Grant::Query::RealSumText.at_fifteen_digits(value).as(Grant::Columns::Type) : value}
+    end
   end
 
   @[TypeOnce]

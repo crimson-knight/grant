@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #683: **`sum` of a decimal column is the exact total again with C SQLite 3.53 and newer.** SQLite keeps a
+  decimal as a binary number and began to write such numbers with up to 17 digits, so 10.10 + 19.99 + 30.00
+  read as 60.089999999999996. Grant now reads the sum of a decimal column at 15 digits, which is what a
+  SQLite decimal holds: plain, per group, as `BigDecimal`, and over the chunks of a long `IN` list. Sums of
+  `Float64` and integer columns, and sums on PostgreSQL and MySQL, are unchanged.
+  - **What can change for your app:** a total saved from an affected version keeps its extra digits; compute
+    it again. `avg`, `minimum`, `maximum` and `pluck` read the number itself and were not affected.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**
   `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
   database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
