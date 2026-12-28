@@ -220,7 +220,7 @@ describe Grant::SQLiteEngine::SuperJournal do
         end
       end
 
-      # Apple builds its library with a limit of 1,024 bytes.
+      # 512 is what SQLite has by default; the library of a system can be built with more.
       context "just past the boundary, at 513 bytes" do
         it_with_the_reference_library "returns nil" do
           name = "a/" * 250 + "b-mj0000009AB"
