@@ -104,6 +104,21 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
     end
   end
 
+  it "distinguishes é from É in trigger column lists and foreign key names" do
+    with_rename_table do |session|
+      session.prepare("CREATE TABLE accents(é TEXT UNIQUE, v TEXT)").step
+      session.prepare("CREATE TABLE child(É REFERENCES accents(é))").step
+      session.prepare("CREATE TABLE log(v TEXT)").step
+      session.prepare("CREATE TRIGGER watch AFTER UPDATE OF É ON accents BEGIN INSERT INTO log VALUES(OLD.é); END").step
+      session.prepare("ALTER TABLE accents RENAME COLUMN é TO value").step
+      rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='child'").should eq("CREATE TABLE child(É REFERENCES accents(value))")
+      rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='watch'").should eq("CREATE TRIGGER watch AFTER UPDATE OF É ON accents BEGIN INSERT INTO log VALUES(OLD.value); END")
+      session.prepare("INSERT INTO accents VALUES ('a','b')").step
+      session.prepare("UPDATE accents SET value='c'").step
+      rename_value(session, "SELECT count(*) FROM log").should eq(0)
+    end
+  end
+
   it "uses the accented index and WITH name during a journaled write" do
     with_rename_table do |session|
       session.prepare("CREATE UNIQUE INDEX é ON items(kind)").step

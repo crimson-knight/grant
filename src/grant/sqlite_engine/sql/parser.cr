@@ -213,6 +213,7 @@ module Grant::SQLiteEngine::SQL
       name_of(advance)
     end
 
+    # collar: none, Parser.parse_schema tracks each token occurrence in expression_children_spec.cr
     private def tracked_text(token : Token) : String
       # Ordinary parses intern repeated text. A rename needs a distinct
       # occurrence for each reference, including the same spelling twice.

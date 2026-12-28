@@ -305,20 +305,15 @@ if CURRENT_ADAPTER == "sqlite"
       end
     end
 
-    # On Grant's engine, ALTER TABLE ... RENAME COLUMN itself still changes the
-    # DESC and the collation in the index too, and fails (#450).
+    # A column and a SQL keyword may have the same spelling (#450).
     {
       {"desc", ["city", "desc"], {:city => :desc}},
       {"nocase", ["nocase COLLATE NOCASE", "city"], {} of Symbol => Symbol},
     }.each do |name, columns, order|
-      if GRANT_SQLITE_ENGINE == :grant
-        pending "renames a column named #{name} beside that word"
-      else
-        it "renames a column named #{name} beside that word" do
-          SqliteIndexText.renamed_condition(name, columns, order, nil).should be_nil
-        ensure
-          SqliteIndexText.create
-        end
+      it "renames a column named #{name} beside that word" do
+        SqliteIndexText.renamed_condition(name, columns, order, nil).should be_nil
+      ensure
+        SqliteIndexText.create
       end
     end
 

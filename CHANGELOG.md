@@ -135,15 +135,19 @@ Minimum Crystal: 1.19.0
   index, table or column changed.
   Before, they put it together from parts: `DESC` and `COLLATE` were lost, and
   for a column whose name needs quotes the old index was dropped and the new
-  one could not be made. The new index is now made before the old one is
-  dropped, and on SQLite the statements of one schema call are undone
-  together when one fails. While a rename runs, the file holds both indexes.
+  one could not be made. SQLite creates the replacement first unless the
+  names differ only in ASCII case. A failed SQLite rename rolls back both
+  changes. The same protection covers a table and its inline indexes,
+  multiple tables dropped together and both timestamp columns. A rebuild
+  retains its own transaction. An explicit batch still runs as supplied.
   Names are compared as SQLite does, which ignores the case of A to Z alone:
   `é` and `É` are two names. Grant's own engine still takes them for one in
   other places (#496).
 - #519: On SQLite, `rename_column` puts a text that equals the new name, such
   as `"mail"` in `WHERE kind <> "mail"`, in single quotes in the index it
-  makes again, as C SQLite does. Before, the text became the column. The dump
+  makes again. Grant's engine also resolves quoted text before changing
+  names in custom indexes, CHECK constraints, generated columns, views
+  and triggers. Before, the text became the column. The dump
   also keeps the order of a column named `desc`, an entry that is only
   `(NULL)`, `(TRUE)` or `(FALSE)`, and the quotes of a collation named like a
   word of SQL.

@@ -19,7 +19,7 @@ module SqliteNameRules
 
   def self.names : Array(Names)
     list = [Names.new("email", "mail", "EMAIL"), Names.new("null", "nil", "NULL"), Names.new("a\"b", "c\"d", "A\"B")]
-    # Grant's engine still renames `desc` beside DESC (#450) and takes é and É,
+    # Grant's engine still takes é and É,
     # or k and the sign for kelvin, for one name (#496).
     return list if GRANT_SQLITE_ENGINE == :grant
     list + [Names.new("desc", "asc", "DESC"), Names.new("é", "e", "É"), Names.new("é", "e", "É", true), Names.new("É", "é", "e"),
@@ -219,6 +219,10 @@ if CURRENT_ADAPTER == "sqlite"
     {
       "chained collation"         => %(CREATE INDEX dq_chain ON dq_source('email' COLLATE BINARY COLLATE NOCASE)),
       "concatenation"             => %(CREATE INDEX dq_concat ON dq_source((email || 'email') DESC)),
+      "default partial index"     => %(CREATE INDEX index_dq_source_on_email ON dq_source(email) WHERE kind <> "mail"),
+      "single collation"          => %(CREATE INDEX dq_single ON dq_source('email' COLLATE NOCASE)),
+      "stored generated column"   => %(CREATE TABLE dq_source(email TEXT, kind TEXT, label TEXT AS (email || "mail") STORED)),
+      "trigger insert list"       => %(CREATE TRIGGER dq_trigger AFTER INSERT ON dq_log BEGIN INSERT INTO dq_source(email, kind) VALUES (NEW.mail, "mail"); END),
       "partial index"             => %(CREATE INDEX dq_own ON dq_source(email DESC) WHERE kind <> "mail"),
       "expression index"          => %(CREATE INDEX dq_expr ON dq_source(lower(email || "mail") COLLATE NOCASE)),
       "plain index"               => %(CREATE INDEX dq_plain ON dq_source("email" COLLATE NOCASE ASC)),
@@ -248,8 +252,12 @@ if CURRENT_ADAPTER == "sqlite"
           expected = reference.call(catalog) || raise "C did not return its catalog"
           expected.empty?.should be_false
           actual.call(catalog).should eq(expected)
-          ["INSERT INTO dq_source(mail,kind) VALUES ('x','y')",
-           "UPDATE dq_source SET mail='z'", "SELECT * FROM dq_source", "SELECT * FROM dq_log"].each do |sql|
+          operations = ["INSERT INTO dq_source(mail,kind) VALUES ('x','y')", "UPDATE dq_source SET mail='z'"]
+          operations << "INSERT INTO dq_log VALUES ('u','v')" if definition.includes?("ON dq_log BEGIN")
+          operations << "SELECT * FROM dq_view" if kind == "view"
+          operations << "SELECT * FROM dq_source ORDER BY rowid"
+          operations << "SELECT * FROM dq_log ORDER BY rowid"
+          operations.each do |sql|
             rows = reference.call(sql) || raise "C refused #{sql}"
             actual.call(sql).should eq(rows), sql
           end
