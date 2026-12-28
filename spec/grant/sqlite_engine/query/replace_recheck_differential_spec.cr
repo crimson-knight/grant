@@ -59,7 +59,7 @@ module ReplaceRecheckFixture
   end
 end
 
-describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
+describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
   describe "the scripts of the issue" do
     ReplaceDifferential.check("a delete trigger puts the key back with recursive_triggers", [
       "CREATE TABLE p(a UNIQUE)",
@@ -281,30 +281,6 @@ describe "REPLACE rechecks its keys as C SQLite 3.51.0 does (#352)" do
     moved = own_row + ["INSERT INTO t VALUES (1, 1, 1, 7), (4, 4, 4, 4)", "UPDATE OR REPLACE t SET id = 4 WHERE id = 1"]
     ReplaceDifferential.check("passes when the rowid's REPLACE did not wait", moved)
     ReplaceRecheckFixture.fails_with("gives no error when the rowid's REPLACE did not wait", nil, moved)
-    # The engine runs a statement C does not, which stands for a fault: it replaces
-    # where C's first check refuses. The name asks for a recheck in C, so for a
-    # delete that can run something, and for a key that REPLACEs.
-    if SQLiteEngineReferenceLibrary.linked?
-      {
-        {"UPDATE OR REPLACE t SET b = 2 WHERE id = 1", "ON"}  => ReplaceDifferential::Named::CRefusedAValidUpdate,
-        {"UPDATE OR REPLACE t SET b = 2 WHERE id = 1", "OFF"} => nil,
-        {"UPDATE t SET b = 2 WHERE id = 1", "ON"}             => nil,
-        {"UPDATE t SET b = 2 WHERE id = 1", "OFF"}            => nil,
-      }.each do |(sql, foreign_keys), named|
-        it "#{named ? "gives" : "gives no"} name to a key C refuses in #{sql}, foreign_keys #{foreign_keys}" do
-          ReplaceDifferential.with_pair do |pair|
-            ["PRAGMA foreign_keys = #{foreign_keys}", "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)", "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)"].each do |setup|
-              {pair.c_step(setup), pair.engine_step(setup)}.each(&.outcome.error.should be_nil)
-            end
-            refused = pair.c_step("UPDATE t SET b = 2 WHERE id = 1").outcome.error
-            refused.should eq("UNIQUE constraint failed: t.b")
-            pair.engine_step("UPDATE OR REPLACE t SET b = 2 WHERE id = 1").outcome.error.should be_nil
-            ReplaceDifferential.named_difference(pair, sql, refused, nil, false, [] of String).should eq(named)
-          end
-        end
-      end
-    end
-
     # C's OP_Ne for the first key column jumps to "recheck passed", so it
     # refuses the other row only when every column before the last is the same.
     describe "in a WITHOUT ROWID table with a key of two columns" do

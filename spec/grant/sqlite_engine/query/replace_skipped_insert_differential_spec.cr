@@ -2,10 +2,9 @@ require "spec"
 require "../../../support/sqlite_engine/replace_differential"
 
 # An INSERT that another key skips or fails after a REPLACE could delete a row
-# (#352, #382). Without ON CONFLICT clauses every REPLACE comes last. With
-# clauses that take indexes alone, C checks the rowid after the last of those
-# and before the other keys, so a rowid's REPLACE deletes first. Then C loses
-# the row, or its index entries; the engine puts the row back.
+# (#352, #382). Every REPLACE comes last, with ON CONFLICT clauses or without
+# (ipkTop), so the key that stops the row is looked at before anything is
+# deleted, and no row is lost.
 #
 # None of SQLite's own test cases has ON CONFLICT clauses on a table whose keys
 # declare different actions: this file is the only spec that guards the shape,
@@ -43,7 +42,7 @@ module ReplaceSkippedInsertFixture
   end
 end
 
-describe "an INSERT another key stops after the rowid's REPLACE, against C SQLite 3.51.0 (#352)" do
+describe "an INSERT another key stops before the rowid's REPLACE, against C SQLite 3.55.0 (#352)" do
   ReplaceSkippedInsertFixture::FIRES.each do |fired, extras|
     ReplaceSkippedInsertFixture::WRAPPERS.each do |place, wrapper|
       describe "with #{fired}, #{place}" do
@@ -51,7 +50,7 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
           insert = "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) #{clause}"
           {"IGNORE", "FAIL"}.each do |action|
             script = ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT #{action}") + [ReplaceSkippedInsertFixture::ROWS] + extras + [wrapper, insert].compact
-            ReplaceDifferential.check_named("#{action} keeps the row, where C loses it or its entries: ON CONFLICT(a) #{clause}", :c_lost_the_row_of_a_skipped_insert, script)
+            ReplaceDifferential.check("#{action} keeps the row and its entries: ON CONFLICT(a) #{clause}", script)
             if SQLiteEngineReferenceLibrary.linked?
               it "#{action} changes no row: ON CONFLICT(a) #{clause}" do
                 children = fired == "a cascade" ? ["c 1", "c 2"] : [] of String
@@ -65,8 +64,7 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
               ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", action) + [ReplaceSkippedInsertFixture::ROWS] + extras + [wrapper, insert, "SELECT * FROM t"].compact)
           end
         end
-        # What C stores soundly stays: the replaced row held b itself, or
-        # nothing holds it.
+        # Nothing stops these: the replaced row held b itself, or nothing holds it.
         {"(1, 5, 1)", "(1, 5, 9)", "(8, 5, 2)", "(1, 1, 2)"}.each do |values|
           {"IGNORE", "FAIL"}.each do |action|
             ReplaceDifferential.check("#{action} ends as in C for #{values}",
@@ -78,12 +76,12 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
     end
   end
 
-  # RESTRICT refuses the delete at the REPLACE itself, before b is looked at, and
-  # nothing of the statement stays. Without the clause b is checked first.
+  # b is looked at before RESTRICT can refuse the delete, so a row that b stops
+  # ends by b's own action. One past it, b = 9 is free and RESTRICT refuses.
   ReplaceSkippedInsertFixture::WRAPPERS.each do |place, wrapper|
     {"IGNORE", "FAIL"}.each do |action|
       {" ON CONFLICT(a) DO NOTHING", " ON CONFLICT(a) DO UPDATE SET b = 9", ""}.each do |clause|
-        {"(1, 5, 2)", "(7, 7, 7), (1, 5, 2)", "(3, 5, 2)"}.each do |values|
+        {"(1, 5, 2)", "(7, 7, 7), (1, 5, 2)", "(3, 5, 2)", "(1, 5, 9)"}.each do |values|
           ReplaceDifferential.check("RESTRICT on the replaced row ends as in C, b #{action}, #{values}#{clause}, #{place}",
             ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT #{action}") + [
               "PRAGMA foreign_keys = ON", "CREATE TABLE c(x REFERENCES t(id) ON DELETE RESTRICT)", ReplaceSkippedInsertFixture::ROWS,
@@ -94,7 +92,26 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
     end
   end
 
-  describe "in the other orders, where every REPLACE comes last" do
+  if SQLiteEngineReferenceLibrary.linked?
+    describe "with an ON DELETE RESTRICT child of the row a REPLACE would delete" do
+      restrict = ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT IGNORE") + [
+        "PRAGMA foreign_keys = ON", "CREATE TABLE c(x REFERENCES t(id) ON DELETE RESTRICT)", ReplaceSkippedInsertFixture::ROWS, "INSERT INTO c VALUES (1)",
+      ]
+      rows = ["t 1|1|1", "t 2|2|2", "t 3|3|3", "c 1"]
+
+      it "skips a row whose b is taken without an error" do
+        result = ReplaceSkippedInsertFixture.engine_result(restrict + ["INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING"])
+        result.should eq({nil, 0_i64, rows, "ok"})
+      end
+
+      it "refuses the delete when b is free" do
+        result = ReplaceSkippedInsertFixture.engine_result(restrict + ["INSERT INTO t VALUES (1, 5, 9) ON CONFLICT(a) DO NOTHING"])
+        result.should eq({"FOREIGN KEY constraint failed", 0_i64, rows, "ok"})
+      end
+    end
+  end
+
+  describe "in the other orders" do
     {"" => " ON CONFLICT REPLACE", " WITHOUT ROWID" => " ON CONFLICT REPLACE"}.each do |without_rowid, id|
       {"IGNORE", "FAIL", "ABORT", "ROLLBACK"}.each do |action|
         {
@@ -154,11 +171,11 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
     end
 
     # The first row replaces row 3, whose child waits for COMMIT and whose
-    # trigger writes the log; the second is stopped after it deleted row 1.
+    # trigger writes the log; the second is stopped before it deletes row 1.
     describe "after an earlier row with its own REPLACE, trigger and deferred child" do
       {nil, "BEGIN", "SAVEPOINT s"}.each do |wrapper|
         {"IGNORE", "FAIL"}.each do |action|
-          it "#{action} takes back the second row's work alone#{", after #{wrapper}" if wrapper}" do
+          it "#{action} stops the second row alone#{", after #{wrapper}" if wrapper}" do
             ReplaceDifferential.with_pair do |pair|
               session = pair.session
               setup = ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT #{action}") + [
@@ -195,17 +212,18 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
       end
     end
 
-    # The trigger of the replaced row takes the key itself.
-    it "puts the row back when its own trigger caused the conflict" do
+    # The trigger of the replaced row takes the key itself, so the look at every
+    # key after the triggers refuses the statement, whatever b's own action.
+    it "keeps the row and fails when its own trigger caused the conflict" do
       script = ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT IGNORE") + [
         ReplaceSkippedInsertFixture::ROWS, "PRAGMA recursive_triggers = ON",
         "CREATE TRIGGER r AFTER DELETE ON t BEGIN INSERT INTO t VALUES (50, 50, 9); END",
         "BEGIN", "INSERT INTO t VALUES (1, 5, 9) ON CONFLICT(a) DO NOTHING",
       ]
-      ReplaceSkippedInsertFixture.engine_result(script).should eq({nil, 0_i64, ["t 1|1|1", "t 2|2|2", "t 3|3|3"], "ok"})
+      ReplaceSkippedInsertFixture.engine_result(script).should eq({"UNIQUE constraint failed: t.b", 0_i64, ["t 1|1|1", "t 2|2|2", "t 3|3|3"], "ok"})
     end
 
-    # RAISE(IGNORE) ends the delete where it is, and b still stops the row.
+    # b stops the row before the trigger with RAISE(IGNORE) could run.
     ["BEFORE", "AFTER"].each do |time|
       it "keeps the row when its #{time} DELETE trigger raises IGNORE" do
         script = ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT IGNORE") + [
@@ -218,9 +236,8 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
     end
   end
 
-  # #375 inside the undo point: a RAISE(IGNORE) in one child table's trigger ends
-  # that row's work, the other child table has its action, and the key that stops
-  # the INSERT takes all of it back.
+  # #375: the key that stops the INSERT is looked at before the delete, so
+  # neither child table's action runs, nor the trigger with RAISE(IGNORE).
   ["BEFORE", "AFTER"].each do |time|
     {"SET NULL" => "UPDATE", "CASCADE" => "DELETE"}.each do |action, event|
       {"IGNORE" => nil, "FAIL" => "UNIQUE constraint failed: t.b"}.each do |stops, error|
@@ -232,9 +249,9 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
           "BEGIN", "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING",
         ]
         description = "a #{time} trigger's RAISE(IGNORE) in ON DELETE #{action} before b #{stops} stops the row"
-        ReplaceDifferential.check_named("C loses the row: #{description}", :c_lost_the_row_of_a_skipped_insert, script)
+        ReplaceDifferential.check("the row stays as in C: #{description}", script)
         if SQLiteEngineReferenceLibrary.linked?
-          it "takes back both child tables: #{description}" do
+          it "leaves both child tables alone: #{description}" do
             rows = ["t 1|1|1", "t 2|2|2", "t 3|3|3", "c 1", "c 1", "c 2", "e 1", "e 1", "e 3"]
             ReplaceSkippedInsertFixture.engine_result(script).should eq({error, 0_i64, rows, "ok"})
           end
@@ -282,19 +299,16 @@ describe "an INSERT another key stops after the rowid's REPLACE, against C SQLit
     "INSERT INTO t VALUES (1, 5, 2, NULL) ON CONFLICT(a) DO NOTHING", "SELECT * FROM t",
   ])
 
-  # The comparison goes on from C's file after a named difference, so it ends
-  # where C damaged that file: here two indexes have no entry for row 1.
-  ReplaceDifferential.check_named("ends the comparison where C damaged its file", :c_lost_the_row_of_a_skipped_insert,
+  ReplaceDifferential.check("writes go on after a skipped row",
     ReplaceSkippedInsertFixture.table(" ON CONFLICT REPLACE", "", " ON CONFLICT IGNORE") + [
       ReplaceSkippedInsertFixture::ROWS, "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING", "BEGIN", "INSERT INTO t VALUES (8, 8, 8)", "COMMIT",
     ])
 
-  # An orphan the REPLACE's delete left for COMMIT goes with the undo.
-  ReplaceDifferential.check_named("takes back the deferred violations of the delete", :c_lost_the_row_of_a_skipped_insert, [
+  ReplaceDifferential.check("a skipped row leaves no deferred violation for COMMIT", [
     "PRAGMA foreign_keys = ON",
     "CREATE TABLE t(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE ON CONFLICT IGNORE)",
     "CREATE TABLE c(x REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)",
     "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)", "INSERT INTO c VALUES (1)",
-    "BEGIN", "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING",
+    "BEGIN", "INSERT INTO t VALUES (1, 5, 2) ON CONFLICT(a) DO NOTHING", "COMMIT", "SELECT * FROM t", "SELECT * FROM c",
   ])
 end
