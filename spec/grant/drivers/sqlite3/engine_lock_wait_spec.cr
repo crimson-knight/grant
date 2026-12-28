@@ -14,11 +14,9 @@ module EngineLockWaitSpec
   # whole timeout before it gives up, so a statement that waited takes at
   # least this long.
   TIMEOUT = 1.second
-  # A statement that came back sooner than AT_ONCE did not wait; one that
-  # took at least WAITED waited out the timeout. The gap between them is
-  # wide enough for a runner slowed down by kcov, where a statement that
-  # does not wait has taken 175 ms (#347), and a partial wait still falls
-  # in it and fails.
+  # Keep the time windows for C SQLite and the other lock comparisons.
+  # Under kcov even an uncontended Grant write can outlast both windows
+  # (#652). The deferred write observes that connection's handler too.
   AT_ONCE = TIMEOUT / 2
   WAITED  = TIMEOUT * 0.95
   # The busy_timeout PRAGMA argument for TIMEOUT, in milliseconds.
@@ -44,6 +42,36 @@ module EngineLockWaitSpec
   # Runs one statement and reports its result code (0 when it finished),
   # its integer rows, and whether it waited out the busy timeout.
   def self.attempt(database : Engine::Database, sql : String) : Outcome
+    measure(database, sql) { |elapsed| waited_by_time?(sql, elapsed) }
+  end
+
+  def self.waited_by_time?(sql : String, elapsed : Time::Span) : Bool
+    raise "#{sql} took #{elapsed.total_milliseconds} ms: neither at once nor a full wait" if elapsed > AT_ONCE && elapsed < WAITED
+    elapsed >= WAITED
+  end
+
+  def self.deferred_write(database : Engine::Database) : Outcome
+    sql = "INSERT INTO entries (label) VALUES ('deferred first write')"
+    return attempt(database, sql) unless database.is_a?(Engine::GrantEngine::Database)
+
+    list_of_decisions = [] of Bool
+    database.session.database.pager.busy_handler.observe_lock_wait(list_of_decisions) do
+      measure(database, sql) { |elapsed| waited_for_writer?(list_of_decisions, elapsed) }
+    end
+  end
+
+  def self.waited_for_writer?(list_of_decisions : Array(Bool), elapsed : Time::Span) : Bool
+    return false if list_of_decisions.empty?
+
+    # Eleven sleeps total 228 ms. Seven more of 100 ms and one of
+    # 72 ms consume the second. The next request must refuse the retry.
+    expected = Array(Bool).new(19_u8, true) << false
+    raise "unexpected busy retry sequence" unless list_of_decisions == expected
+    raise "busy timeout ended early" if elapsed < WAITED
+    true
+  end
+
+  private def self.measure(database : Engine::Database, sql : String, & : Time::Span -> Bool) : Outcome
     list_of_rows = [] of Array(Int64)
     started = Time.instant
     code, statement = database.prepare(sql)
@@ -56,9 +84,8 @@ module EngineLockWaitSpec
       statement.finalize_statement
       code = Engine::OK_CODE if code == Engine::DONE_CODE
     end
-    elapsed = Time.instant - started
-    raise "#{sql} took #{elapsed.total_milliseconds} ms: neither at once nor a full wait" if elapsed > AT_ONCE && elapsed < WAITED
-    Outcome.new(code, elapsed >= WAITED, list_of_rows)
+    waited = yield Time.instant - started
+    Outcome.new(code, waited, list_of_rows)
   end
 
   # The rows the connection itself sees at the end.
@@ -99,7 +126,95 @@ module EngineLockWaitSpec
   end
 end
 
+# A nil observer means this handler is outside the measured attempt. Keep
+# the trace through prepare, step and finalize, including any restarts.
+class Grant::SQLiteEngine::BusyWait::Handler
+  @list_of_lock_wait_decisions : Array(Bool)?
+
+  def observe_lock_wait(list_of_decisions : Array(Bool), & : -> ::EngineLockWaitSpec::Outcome) : ::EngineLockWaitSpec::Outcome
+    previous = @list_of_lock_wait_decisions
+    @list_of_lock_wait_decisions = list_of_decisions
+    yield
+  ensure
+    @list_of_lock_wait_decisions = previous
+  end
+
+  def waited_for_another_try? : Bool
+    decision = previous_def
+    if list_of_decisions = @list_of_lock_wait_decisions
+      list_of_decisions << decision
+    end
+    decision
+  end
+end
+
 describe "Grant::SQLite3 engine lock waits" do
+  describe "the deferred writer's busy handler" do
+    it "distinguishes a delayed success from one retry after release" do
+      {0_u16, 500_u16, 501_u16, 949_u16, 950_u16, 1001_u16}.each do |duration_ms|
+        EngineLockWaitSpec.waited_for_writer?([] of Bool, duration_ms.milliseconds).should be_false
+      end
+      expect_raises(Exception, "unexpected busy retry sequence") do
+        EngineLockWaitSpec.waited_for_writer?([true], Time::Span.zero)
+      end
+    end
+
+    it "requires the last retry, refusal and full elapsed time on a blocked write" do
+      list_of_decisions = Array(Bool).new(19_u8, true) << false
+      EngineLockWaitSpec.waited_for_writer?(list_of_decisions, 950_u16.milliseconds).should be_true
+      expect_raises(Exception, "busy timeout ended early") do
+        EngineLockWaitSpec.waited_for_writer?(list_of_decisions, 949_u16.milliseconds)
+      end
+      {Array(Bool).new(18_u8, true) << false, Array(Bool).new(20_u8, true) << false,
+       Array(Bool).new(19_u8, true), Array(Bool).new(18_u8, true) << false << true}.each do |decisions|
+        expect_raises(Exception, "unexpected busy retry sequence") do
+          EngineLockWaitSpec.waited_for_writer?(decisions, EngineLockWaitSpec::TIMEOUT)
+        end
+      end
+    end
+
+    it "keeps the time control at both edges for C SQLite" do
+      EngineLockWaitSpec.waited_by_time?("write", 500_u16.milliseconds).should be_false
+      {501_u16, 949_u16}.each do |duration_ms|
+        expect_raises(Exception, "neither at once nor a full wait") do
+          EngineLockWaitSpec.waited_by_time?("write", duration_ms.milliseconds)
+        end
+      end
+      EngineLockWaitSpec.waited_by_time?("write", 950_u16.milliseconds).should be_true
+    end
+
+    it "keeps each attempt separate across restarts, nested exits and later statements" do
+      handler = Grant::SQLiteEngine::BusyWait::Handler.new(1_u8.milliseconds)
+      other = Grant::SQLiteEngine::BusyWait::Handler.new(Time::Span.zero)
+      list_of_outer = [] of Bool
+      list_of_inner = [] of Bool
+      result = EngineLockWaitSpec::Outcome.new(Grant::SQLite3::Engine::OK_CODE, false, [] of Array(Int64))
+      handler.observe_lock_wait(list_of_outer) do
+        list_of_outer.should be_empty
+        handler.waited_for_another_try?.should be_true
+        list_of_outer.should eq [true]
+        handler.restart(Time::Span.zero)
+        other.waited_for_another_try?.should be_false
+        list_of_outer.should eq [true]
+        expect_raises(Exception, "statement ended") do
+          handler.observe_lock_wait(list_of_inner) do
+            handler.waited_for_another_try?.should be_false
+            list_of_inner.should eq [false]
+            raise "statement ended"
+          end
+        end
+        list_of_outer.should eq [true]
+        handler.waited_for_another_try?.should be_false
+        list_of_outer.should eq [true, false]
+        result
+      end.should eq result
+      handler.restart(1_u8.milliseconds)
+      handler.waited_for_another_try?.should be_true
+      list_of_outer.should eq [true, false]
+      list_of_inner.should eq [false]
+    end
+  end
+
   describe "a PRAGMA that reads no file" do
     it "runs at once while another connection holds the database exclusively, as C compiles it without the schema" do
       EngineLockWaitSpec.each_pair("DELETE") do |holder, _waiter, engine|
@@ -209,11 +324,11 @@ describe "Grant::SQLite3 engine lock waits" do
           EngineLockWaitSpec.run(holder, "BEGIN IMMEDIATE; INSERT INTO entries (label) VALUES ('held')")
           EngineLockWaitSpec.run(waiter, "BEGIN")
           2.times do |try|
-            outcome = EngineLockWaitSpec.attempt(waiter, "INSERT INTO entries (label) VALUES ('deferred first write')")
+            outcome = EngineLockWaitSpec.deferred_write(waiter)
             {engine, journal_mode, try, outcome.code, outcome.waited}.should eq({engine, journal_mode, try, 5, true})
           end
           EngineLockWaitSpec.run(holder, "COMMIT")
-          outcome = EngineLockWaitSpec.attempt(waiter, "INSERT INTO entries (label) VALUES ('deferred first write')")
+          outcome = EngineLockWaitSpec.deferred_write(waiter)
           {engine, journal_mode, outcome.code, outcome.waited}.should eq({engine, journal_mode, 0, false})
           EngineLockWaitSpec.run(waiter, "COMMIT")
           outcome = EngineLockWaitSpec.attempt(holder, "SELECT count(*) FROM entries")
