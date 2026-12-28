@@ -355,7 +355,7 @@ module Grant::SQLiteEngine::Query
           # rowid only after it has tried `excluded`.
           next if match && entry.excluded_row?
           table = entry.table
-          @session.column_rename.try(&.bound(column, table)) if table
+          @session.column_rename.try(&.bound(column, table))
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
           match = found

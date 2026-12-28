@@ -50,8 +50,10 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # Receives the table chosen by normal SELECT or DML name resolution.
-    def bound(column : SQL::Name, table : TableInfo) : Nil
+    # Receives the table chosen by normal name resolution. Derived
+    # columns of a view, subquery or CTE have no underlying table here.
+    def bound(column : SQL::Name, table : TableInfo?) : Nil
+      return unless table
       rename(column) if table.database.same?(@source.database) && SQL::Name.same?(table.name, @source.name)
     end
 
@@ -114,11 +116,22 @@ module Grant::SQLiteEngine::Query
         when SQL::CheckTableConstraint
           expression(constraint.expression, table)
         when SQL::PrimaryKeyTableConstraint, SQL::UniqueTableConstraint
-          constraint.columns.each { |term| expression(term.expression, table) }
+          constraint.columns.each { |term| key_expression(term.expression, table) }
         when SQL::ForeignKeyTableConstraint
           constraint.columns.each { |column| bound(column, table) }
           foreign_key(constraint.clause)
         end
+      end
+    end
+
+    # TableParsing accepts a single-quoted key through one COLLATE.
+    # Unlike a standalone index, its AST retains the literal node.
+    private def key_expression(node : SQL::Expression, table : TableInfo) : Nil
+      key = node.is_a?(SQL::Collate) ? node.operand : node
+      if key.is_a?(SQL::Literal) && key.kind.string?
+        bound(SQL::Name.new(SQL::Parser.dequote(key.text), key.text), table)
+      else
+        expression(node, table)
       end
     end
 
