@@ -39,6 +39,12 @@ describe Rules do
     end
   end
 
+  it Rules::COROUTINE do
+    8_u8.times do |facts|
+      Rules.coroutine?(facts.bit(0) == 1, facts.bit(1) == 1, facts.bit(2) == 1).should eq(facts.in?(5, 6, 7)), "VALUES: #{facts}"
+    end
+  end
+
   it Rules::LOOKUP do
     16_u8.times do |facts|
       Rules.lookup?(facts.bit(0) == 1, facts.bit(1) == 1, facts.bit(2) == 1, facts.bit(3) == 1).should eq(facts == 1), "paths: #{facts}"

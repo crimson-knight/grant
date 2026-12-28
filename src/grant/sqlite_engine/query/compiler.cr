@@ -21,8 +21,10 @@ module Grant::SQLiteEngine::Query
   # of the columns a FROM subquery exposes (sqlite3SubqueryColumnTypes);
   # *flattened* says SQLite reads such a subquery's columns straight from
   # its expressions (a UNION ALL compound), without REAL affinity.
+  # Membership reads the rightmost output expressions. Names and FROM
+  # columns still come from the leftmost core.
   record QueryPlan, producer : Producer, list_of_column_names : Array(String),
-    list_of_first_core_columns : Array(Expr), list_of_collations : Array(Collation),
+    list_of_first_core_columns : Array(Expr), list_of_in_columns : Array(Expr), list_of_collations : Array(Collation),
     list_of_affinities : Array(ExpressionAffinity), outer_slots : Set(Int32),
     list_of_column_affinities : Array(ExpressionAffinity), flattened : Bool = false,
     list_of_subquery_names : Array(String)? = nil
@@ -213,7 +215,7 @@ module Grant::SQLiteEngine::Query
       # The affinities serve as both lists: nothing changes them.
       affinities = core_plan.list_of_columns.map(&.affinity)
       subquery_names = core_plan.list_of_subquery_names if @query_depth > 1 || @top_level_subquery_names
-      QueryPlan.new(producer, core_plan.list_of_names, core_plan.list_of_columns, core_plan.list_of_collations,
+      QueryPlan.new(producer, core_plan.list_of_names, core_plan.list_of_columns, core_plan.list_of_in_columns, core_plan.list_of_collations,
         affinities, context.outer_slots, affinities, list_of_subquery_names: subquery_names)
     end
 
@@ -356,7 +358,7 @@ module Grant::SQLiteEngine::Query
       contexts.each { |context| propagate_correlation(context, parent) }
       names = plans[0].list_of_names
       names = Compiler.unique_names(plans[0].list_of_subquery_names) if wrapped
-      QueryPlan.new(producer, names, plans[0].list_of_columns, leftmost_collations,
+      QueryPlan.new(producer, names, plans[0].list_of_columns, plans.last.list_of_in_columns, leftmost_collations,
         plans.last.list_of_columns.map(&.affinity), contexts.reduce(Set(Int32).new) { |all, context| all | context.outer_slots },
         column_affinities, statement.operators.all?(&.union_all?), plans[0].list_of_subquery_names)
     end
@@ -532,6 +534,8 @@ module Grant::SQLiteEngine::Query
     class CorePlan
       getter producer : Producer
       getter list_of_columns : Array(Expr)
+      # Empty when SQLite projects the VALUES coroutine through SELECT *.
+      getter list_of_in_columns : Array(Expr)
       getter list_of_names : Array(String)
       # The syntax of each result column (its expression, alias and
       # source text), nil for a column of a `*` expansion.
@@ -540,7 +544,7 @@ module Grant::SQLiteEngine::Query
       # The collation of each result column (BINARY where it has none).
       getter list_of_collations : Array(Collation)
 
-      def initialize(@producer : Producer, @list_of_columns : Array(Expr), @list_of_names : Array(String),
+      def initialize(@producer : Producer, @list_of_columns : Array(Expr), @list_of_in_columns : Array(Expr), @list_of_names : Array(String),
                      @list_of_result_columns : Array(SQL::ExpressionColumn?), @list_of_sort_keys : Array(SortKey), @presorted : Bool = false,
                      list_of_collations : Array(Collation)? = nil)
         @list_of_collations = list_of_collations || @list_of_columns.map { |column| column.collation_sequence || Collation::Binary }
@@ -802,7 +806,7 @@ module Grant::SQLiteEngine::Query
       if table = simple_count_table(core, steps, order_by)
         producer = TableCountProducer.new(table.database, table)
       end
-      CorePlan.new(producer, expanded, names, result_columns, sort_keys, presorted, column_collations)
+      CorePlan.new(producer, expanded, expanded, names, result_columns, sort_keys, presorted, column_collations)
     end
 
     NO_ORDERING_TERMS = [] of SQL::OrderingTerm
@@ -881,6 +885,7 @@ module Grant::SQLiteEngine::Query
       step.entry.table
     end
 
+    # collar: none, compile_core reaches it; in_one_value_differential_spec.cr compares scans and seeks
     private def compile_values(core : SQL::ValuesClause, context : QueryContext, order_by : Array(SQL::OrderingTerm)) : CorePlan
       width = core.rows.first.size
       rows = core.rows.map do |row|
@@ -897,7 +902,22 @@ module Grant::SQLiteEngine::Query
       producer = ValuesProducer.new(rows)
       # C may read several rows from a co-routine, whose columns hold no mark.
       producer.carries_mark = rows.size == 1 && width == 1 && !plain_json? && mark_certain?(first[0], context)
-      CorePlan.new(producer, first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
+      CorePlan.new(producer, first, values_in_columns(core, rows, context), names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
+    end
+
+    # sqlite3MultiValues builds a coroutine from adjacent constant rows.
+    # Its SELECT * has no explicit COLLATE. A row that ends the coroutine
+    # starts a new rightmost SELECT and can pair with the following row.
+    private def values_in_columns(core : SQL::ValuesClause, rows : Array(Array(Expr)), context : QueryContext) : Array(Expr)
+      return rows.last if rows.size == 1 || context.ctes || @trigger_scope
+      coroutine = false
+      previous_eligible = false
+      core.rows.each_with_index do |row, index|
+        constant = row.all? { |value| parser_constant?(value) }
+        coroutine = InRules.coroutine?(coroutine, previous_eligible, constant)
+        previous_eligible = constant && rows[index].all?(&.affinity.none?)
+      end
+      coroutine ? Expr::NO_CHILDREN : rows.last
     end
 
     # generateColumnNames: the alias, else a column's declared name, else

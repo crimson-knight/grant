@@ -14,6 +14,14 @@ module Grant::SQLiteEngine::Query
     LOOKUP   = "A scalar membership uses the index collation only when every usable path seeks that term."
     RESTART  = "A prepared statement keeps its plan only with unchanged schema and LIKE registration."
 
+    COROUTINE = "A constant VALUES row extends a coroutine or pairs with a constant row of no affinity."
+
+    # Follows sqlite3MultiValues as each subsequent row arrives.
+    # collar: none, internal rule walked in in_rules_spec.cr
+    def self.coroutine?(running : Bool, previous_eligible : Bool, constant : Bool) : Bool
+      constant && (running || previous_eligible)
+    end
+
     # Tests a syntax node before the parser resolves identifiers.
     # collar: none, internal rule walked in in_rules_spec.cr
     def self.constant?(node : Node, constant_inputs : Bool, stable_function : Bool, replaced_like : Bool) : Bool

@@ -282,6 +282,16 @@ describe "SQLite engine: IN with one value" do
        "k IN (VALUES (t.n), ('a' COLLATE NOCASE))",
        "k IN (WITH w AS (SELECT 1) VALUES ('zz'), ('a' COLLATE NOCASE))"]
 
+    conditions_match_c "VALUES leaves and reenters the coroutine at a nonconstant row", [TABLE, INDEXED],
+      ["k IN (VALUES ('z'), ('b'), (lower(t.k) COLLATE NOCASE))",
+       "k IN (VALUES ('z'), ('b'), (t.n), ('a' COLLATE NOCASE))",
+       "k IN (VALUES ('z'), ('b'), (t.n), ('z'), ('a' COLLATE NOCASE))",
+       "k IN (VALUES ('z'), (CAST('b' AS TEXT)), ('a' COLLATE NOCASE))",
+       "k IN (VALUES ('z'), ('b'), ('a' COLLATE NOCASE))"]
+
+    conditions_match_c "a recursive CTE keeps the anchor name in a membership query", [TABLE, INDEXED],
+      ["k IN (WITH RECURSIVE w(v) AS (SELECT 'a' UNION ALL SELECT 'b' FROM w WHERE v = 'a') SELECT v COLLATE NOCASE FROM w)"]
+
     conditions_match_c "the last result governs membership after a third core", [TABLE, INDEXED],
       ["k IN (SELECT 'a' COLLATE NOCASE UNION SELECT 'A' UNION ALL SELECT 'z')",
        "k IN (SELECT 'z' UNION ALL SELECT 'b' UNION ALL SELECT 'a' COLLATE NOCASE)",

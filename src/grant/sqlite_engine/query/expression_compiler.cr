@@ -663,30 +663,24 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("sub-select returns #{width} columns - expected #{operands.size}")
       end
       affinities = operands.map_with_index do |left, index|
-        ValueSemantics.comparison_affinity(plan.list_of_affinities[index], left.affinity)
+        right = plan.list_of_in_columns[index]?
+        ValueSemantics.comparison_affinity(right ? right.affinity : ExpressionAffinity::None, left.affinity)
       end
       operands.each_with_index do |left, index|
         if left.explicit_collate?
           note_collation_use(left.unknown_collation)
-        elsif (column = plan.list_of_first_core_columns[index]?) && column.explicit_collate?
+        elsif (column = plan.list_of_in_columns[index]?) && column.explicit_collate?
           note_collation_use(column.unknown_collation)
         end
       end
       collations = operands.map_with_index do |left, index|
-        Query.binary_collation(left, plan.list_of_first_core_columns[index]?)
+        Query.binary_collation(left, plan.list_of_in_columns[index]?)
       end
       descending = operands.size == 1 && descending_index_for_in?(query, plan, operands[0], context)
       membership = InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
         nulls_from_first_entry_only: descending)
-      follow_index_lookup_of(membership) if membership.index_lookup_differs? && one_select?(query)
+      follow_index_lookup_of(membership) if membership.index_lookup_differs?
       membership
-    end
-
-    # Whether *query* is one SELECT or one row of VALUES. The set of any other
-    # is tested row by row.
-    private def one_select?(query : SQL::SelectStatement) : Bool
-      core = query.cores[0]
-      query.cores.size == 1 && !(core.is_a?(SQL::ValuesClause) && core.rows.size > 1)
     end
 
     # sqlite3FindInIndex: `x IN (SELECT col FROM table)` (one table, no
