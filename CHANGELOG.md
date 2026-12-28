@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- #595: **Foreign key checks could stay off.** After `return` or `break` out of a
+  `disable_referential_integrity` block, the checks were not switched on again: on SQLite and PostgreSQL
+  until the open transaction ended, on MySQL for that connection, which went back to the pool. They are now
+  switched on again, once, on every way out of the block.
+  - One case remains, a fault in Crystal 1.22.3: inside another `disable_referential_integrity` block, leave
+    the inner one with `next`. After `break` or `return` it can skip its switch, which the block around it,
+    on the same connection, then makes at its own end.
+  - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
+    raised there, as after a block that reaches its end.
+- #583: **Grant's SQLite engine no longer removes the log of a database that took the place of its own**, on macOS and
+  Linux. When another file stood at the database's path, `close` deleted the `-wal` and `-shm` files by that path, and
+  rows another program had saved to the new file were lost. It now asks first, as C SQLite does, and leaves both files.
+  - **What can change for your app:** a moved connection refuses to leave WAL mode or start a rollback journal,
+    including for a backup or restore. It reports "attempt to write a readonly database" (extended code 1032,
+    `SQLiteEngine::DatabaseMoved` in the engine). An empty database can still write its first table if a file
+    stands at the original path, even a zero-byte file. Reads, WAL writes and checkpoints continue as before.
+    Close the connection and reopen the path to use the replacement.
+  - Windows is as before.
+- A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
+  switched on again. Before, the error of the switch took its place.
+
 ## 0.32.6
 
 Minimum Crystal: 1.19.0
