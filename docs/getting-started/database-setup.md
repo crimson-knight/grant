@@ -336,6 +336,13 @@ db.exec("PRAGMA mmap_size = 268435456")     # 256MB memory-mapped I/O
 
 ### SQLite-Specific Considerations
 
+If you roll back a transaction while reading a SELECT on the same connection, the next
+row depends on how SQLite reads the data. A live table or index scan continues from
+its last key in the restored data, including when the scan runs backward. A completed
+sort keeps the rows it already collected. Reset the statement to read the restored
+results from the beginning. If the rollback undoes a schema change, the next use of
+a live cursor reports `abort due to ROLLBACK` (code 4, extended code 516).
+
 ```crystal
 # SQLite limitations to be aware of:
 # 1. No ALTER COLUMN - must recreate table
