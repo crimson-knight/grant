@@ -158,21 +158,35 @@ module Grant::SQLiteEngine
     end
 
     # Free bytes: the gap between the pointer array and the content area,
-    # the freeblocks and the fragments (btree.c's nFree).
+    # the freeblocks and the fragments (btreeComputeFreeSpace, C's nFree).
+    # Raises unless the freeblocks lie in the content area in ascending
+    # order, each of 4 bytes or more and at least 4 bytes past the one
+    # before, and the total fits the page.
     def free_space : Int32
-      total = content_start - pointer_array_end + @data[@header_offset + 7]
+      first_free = pointer_array_end
+      top = content_start
+      total = top + @data[@header_offset + 7]
       block = u16(@header_offset + 1)
-      steps = 0
-      while block != 0
-        raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block + 4 > @usable_size
-        steps += 1
-        raise CorruptDatabase.new("freeblock chain does not end", @number) if steps > @usable_size // 4
-        total += u16(block + 2)
-        following = u16(block)
-        raise CorruptDatabase.new("freeblocks are out of order", @number) if following != 0 && following <= block
-        block = following
+      if block != 0
+        raise CorruptDatabase.new("freeblock #{block} lies above the content area", @number) if block < top
+        loop do
+          raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block > @usable_size - 4
+          size = u16(block + 2)
+          raise CorruptDatabase.new("freeblock #{block} of #{size} bytes is shorter than 4", @number) if size < 4
+          total += size
+          following = u16(block)
+          if following == 0
+            raise CorruptDatabase.new("freeblock #{block} runs past the usable size", @number) if block + size > @usable_size
+            break
+          end
+          raise CorruptDatabase.new("freeblocks are out of order", @number) if following < block + size + 4
+          block = following
+        end
       end
-      total
+      unless first_free <= total <= @usable_size
+        raise CorruptDatabase.new("the free space does not fit the page", @number)
+      end
+      total - first_free
     end
 
     # Inserts *content* as cell *index*. Returns false, changing nothing,
@@ -372,7 +386,7 @@ module Grant::SQLiteEngine
         count -= free_cells(run, page_index, new_end.to_u16, (old_end - new_end).to_u16).to_i32
       end
       floor = pointers + new_count * 2
-      top = u16(@header_offset + 5)
+      top = content_start
       return rebuild_run(run, new_first.to_u16, new_count.to_u16) if top < floor || top > @usable_size
       if new_first < old_first
         added = Math.min(new_count, old_first - new_first)
@@ -393,7 +407,7 @@ module Grant::SQLiteEngine
       top = insert_cells(run, floor.to_u32, top.to_u32, (pointers + count * 2).to_u32, (new_first + count).to_u16, (new_count - count).to_u16).try(&.to_i32)
       return rebuild_run(run, new_first.to_u16, new_count.to_u16) unless top
       put_u16(@header_offset + 3, new_count)
-      put_u16(@header_offset + 5, top)
+      set_content_start(top)
     end
 
     private def rebuild_run(run : CellRun, first : UInt16, count : UInt16) : Nil
@@ -470,7 +484,7 @@ module Grant::SQLiteEngine
     # array at the target's header offset. Bytes between them keep what
     # the target held.
     def copy_node_content_to(target : PageEditor) : Nil
-      top = u16(@header_offset + 5)
+      top = content_start
       (target.data + top).copy_from((@data + top).to_unsafe, @usable_size - top)
       (target.data + target.header_offset).copy_from((@data + @header_offset).to_unsafe, pointer_array_end)
     end
@@ -539,35 +553,48 @@ module Grant::SQLiteEngine
 
     # freeSpace: returns *space* bytes at *start* to the freeblock chain,
     # merging with neighbors and with fragments between them, or to the gap
-    # when the span begins the content area.
+    # when the span begins the content area. Raises when the span overlaps
+    # a freeblock or lies outside the content area.
     private def free_space_at(start : Int32, space : Int32) : Nil
       finish = start + space
       pointer = @header_offset + 1
       following = u16(pointer)
       while following != 0 && following < start
+        raise CorruptDatabase.new("freeblocks are out of order", @number) if following <= pointer
         pointer = following
         following = u16(following)
       end
+      raise CorruptDatabase.new("freeblock #{following} is outside the page", @number) if following > @usable_size - 4
       fragments = 0
       if following != 0 && finish + 3 >= following
+        raise CorruptDatabase.new("the cell at #{start} overlaps freeblock #{following}", @number) if finish > following
         fragments = following - finish
         finish = following + u16(following + 2)
+        raise CorruptDatabase.new("freeblock #{following} runs past the usable size", @number) if finish > @usable_size
         following = u16(following)
       end
       if pointer > @header_offset + 1
         previous_end = pointer + u16(pointer + 2)
         if previous_end + 3 >= start
+          raise CorruptDatabase.new("the cell at #{start} overlaps freeblock #{pointer}", @number) if previous_end > start
           fragments += start - previous_end
           start = pointer
         end
       end
-      @data[@header_offset + 7] = (@data[@header_offset + 7].to_i32 - fragments).clamp(0, 255).to_u8
+      if fragments > @data[@header_offset + 7]
+        raise CorruptDatabase.new("the page counts fewer fragmented bytes than it holds", @number)
+      end
+      @data[@header_offset + 7] -= fragments.to_u8
       # secure_delete: the whole merged span is zeroed before its freeblock
       # header is written.
       (@data + start).to_unsafe.clear(finish - start) if @fast_secure
       # Compared with the raw field, as freeSpace does (0 on a 65,536-byte
       # page, where the span always becomes a freeblock).
-      if start <= u16(@header_offset + 5)
+      top = u16(@header_offset + 5)
+      if start <= top
+        if start < top || pointer != @header_offset + 1
+          raise CorruptDatabase.new("the cell at #{start} lies above the content area", @number)
+        end
         put_u16(@header_offset + 1, following)
         set_content_start(finish)
       else

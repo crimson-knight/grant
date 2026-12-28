@@ -1638,8 +1638,12 @@ module Grant::SQLiteEngine
 
     # Puts *page_number* on the freelist: as a leaf of the first trunk when
     # it has room (SQLite leaves 8 slots unused for old readers), otherwise
-    # as a new first trunk.
+    # as a new first trunk. Raises for page 1 and for a page past the end
+    # of the file (freePage2): neither is ever free.
     def free_page(page_number : UInt32) : Nil
+      if page_number < 2 || page_number > @page_count
+        raise CorruptDatabase.new("page #{page_number} cannot be freed", page_number)
+      end
       page_one = page_for_write(1_u32)
       put_u32(page_one, FREELIST_COUNT_OFFSET, get_u32(page_one, FREELIST_COUNT_OFFSET) + 1)
       # freePage2 with BTS_SECURE_DELETE: the whole page is zeroed, and
