@@ -35,7 +35,7 @@ end
 {% begin %}
   {% parent = {"pg" => "Grant::Adapter::Pg", "mysql" => "Grant::Adapter::Mysql"}[env("CURRENT_ADAPTER") || "sqlite"] || "Grant::Adapter::Sqlite" %}
   private class ForeignKeyProbe < {{ parent.id }}
-    getter restores : Int32 = 0
+    getter restores : UInt8 = 0_u8
     property? restore_fails : Bool = false
 
     protected def referential_integrity_on_sql : String?
@@ -43,7 +43,7 @@ end
     end
 
     protected def exec_control_statement(statement : String) : Nil
-      @restores += 1 if statement == referential_integrity_on_sql
+      @restores += 1_u8 if statement == referential_integrity_on_sql
       super
     end
   end
@@ -100,7 +100,7 @@ end
 
 # Two blocks of this method, one right inside the other, of the same type:
 # Crystal 1.22.3 skips the switch of the inner one at `break`.
-private def integrity_off_twice(probe : ForeignKeyProbe, held : Array(DB::Connection), restores_between : Array(Int32)) : Symbol?
+private def integrity_off_twice(probe : ForeignKeyProbe, held : Array(DB::Connection), restores_between : Array(UInt8)) : Symbol?
   probe.disable_referential_integrity do
     probe.disable_referential_integrity do
       held << open_connection_of(probe)
@@ -261,17 +261,17 @@ describe "Adapter test helpers" do
     it "enforces foreign keys again after the block" do
       adapter.disable_referential_integrity { }
 
-      expect_raises(Grant::InvalidForeignKey) do
+      expect_raises(Grant::InvalidForeignKey, /foreign key/i) do
         run "INSERT INTO o01_books (author_id, title) VALUES (999, 'orphan')"
       end
     end
 
     it "enforces foreign keys again after the block raised" do
-      expect_raises(Exception, "in block") do
-        adapter.disable_referential_integrity { raise "in block" }
+      expect_raises(ArgumentError, "in block") do
+        adapter.disable_referential_integrity { raise ArgumentError.new("in block") }
       end
 
-      expect_raises(Grant::InvalidForeignKey) do
+      expect_raises(Grant::InvalidForeignKey, /foreign key/i) do
         run "INSERT INTO o01_books (author_id, title) VALUES (999, 'orphan')"
       end
     end
@@ -297,7 +297,7 @@ describe "Adapter test helpers" do
           {% else %}
             integrity_off_{{ way_out.id }}(probe, held) { }.should eq(:left)
           {% end %}
-          probe.restores.should eq(1)
+          probe.restores.should eq(1_u8)
           checks_on?(held.first).should be_true
         end
       end
@@ -314,7 +314,7 @@ describe "Adapter test helpers" do
             held.first.should be(open_connection_of(probe))
             checks_on?(held.first).should be_true
           end
-          probe.restores.should eq(1)
+          probe.restores.should eq(1_u8)
         end
       end
 
@@ -326,7 +326,7 @@ describe "Adapter test helpers" do
           {% else %}
             transaction_and_integrity_off_{{ way_out.id }}(probe, held).should eq(:left)
           {% end %}
-          probe.restores.should eq(1)
+          probe.restores.should eq(1_u8)
           checks_on?(held.first).should be_true
           Grant::Transaction.current_connection?(probe).should be_nil
         end
@@ -336,9 +336,9 @@ describe "Adapter test helpers" do
     it "has the checks on again after a block around it, when break left the inner one" do
       with_probe do |probe|
         held = [] of DB::Connection
-        restores_between = [] of Int32
+        restores_between = [] of UInt8
         integrity_off_twice(probe, held, restores_between).should eq(:outer)
-        probe.restores.should eq(restores_between.first + 1)
+        probe.restores.should eq(restores_between.first + 1_u8)
         checks_on?(held.first).should be_true
       end
     end
@@ -348,7 +348,7 @@ describe "Adapter test helpers" do
         typeof(probe.disable_referential_integrity { 42 }).should eq(Union(Int32, Nil))
         probe.disable_referential_integrity { nil }.should be_nil
         probe.disable_referential_integrity { raise Grant::Transaction::Rollback.new }.should be_nil
-        probe.restores.should eq(2)
+        probe.restores.should eq(2_u8)
       end
     end
 
@@ -359,7 +359,7 @@ describe "Adapter test helpers" do
             probe.restore_fails = true
             held = [] of DB::Connection
             expect_raises(Grant::StatementInvalid, "SWITCH") { integrity_off_{{ way_out.id }}(probe, held) { } }
-            probe.restores.should eq(1)
+            probe.restores.should eq(1_u8)
           end
         end
       {% end %}
@@ -369,7 +369,7 @@ describe "Adapter test helpers" do
           probe.restore_fails = true
           held = [] of DB::Connection
           expect_raises(ArgumentError, "in block") { integrity_off_exception(probe, held) { } }
-          probe.restores.should eq(1)
+          probe.restores.should eq(1_u8)
         end
       end
     end
@@ -381,7 +381,7 @@ describe "Adapter test helpers" do
           taken = [] of ::Exception
           expect_raises(Grant::StatementInvalid, "SWITCH") { integrity_off_rescuing_restore(probe, taken) }
           taken.size.should eq(1)
-          probe.restores.should eq(1)
+          probe.restores.should eq(1_u8)
         end
       end
 
@@ -389,7 +389,7 @@ describe "Adapter test helpers" do
         with_probe do |probe|
           probe.restore_fails = true
           expect_raises(ArgumentError, "the block's own") { integrity_off_replacing_restore_error(probe) }
-          probe.restores.should eq(1)
+          probe.restores.should eq(1_u8)
         end
       end
     end
@@ -400,13 +400,23 @@ describe "Adapter test helpers" do
         it "raises the refused switch after a block that rescued a failed statement, on {{ way_out.id }}" do
           with_probe do |probe|
             held = [] of DB::Connection
-            fail_one = ->(connection : DB::Connection) { expect_raises(Exception, "no_such_column") { connection.exec("SELECT no_such_column") }; nil }
+            fail_one = ->(connection : DB::Connection) { expect_raises(Grant::PQ::PQError, "no_such_column") { connection.exec("SELECT no_such_column") }; nil }
             expect_raises(Grant::StatementInvalid, "aborted") { integrity_off_{{ way_out.id }}(probe, held, &fail_one) }
-            probe.restores.should eq(1)
+            probe.restores.should eq(1_u8)
             checks_on?(held.first).should be_true
           end
         end
       {% end %}
+
+      it "gives the caller the block's own error after a rescued failed statement" do
+        with_probe do |probe|
+          held = [] of DB::Connection
+          fail_one = ->(connection : DB::Connection) { expect_raises(Grant::PQ::PQError, "no_such_column") { connection.exec("SELECT no_such_column") }; nil }
+          expect_raises(ArgumentError, "in block") { integrity_off_exception(probe, held, &fail_one) }
+          probe.restores.should eq(1_u8)
+          checks_on?(held.first).should be_true
+        end
+      end
     end
 
     # The mark that a deadlock leaves refuses every statement of the block.
@@ -421,7 +431,7 @@ describe "Adapter test helpers" do
             {% else %}
               expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { integrity_off_{{ way_out.id }}(probe, held, &deadlock) }
             {% end %}
-            probe.restores.should eq(1)
+            probe.restores.should eq(1_u8)
             checks_on?(held.first).should be_true
           end
         end
