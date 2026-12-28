@@ -1,4 +1,4 @@
-# Builds C SQLite 3.51.0, the library Grant's engine is checked against, on
+# Builds C SQLite 3.55.0, the library Grant's engine is checked against, on
 # Windows from the amalgamation pinned by hash (the same zip the engine's
 # evidence pins): sqlite3.lib, static and built /MD to share the C runtime
 # DLL Crystal links, for the specs that link C SQLite, and sqlite3.exe for
@@ -9,9 +9,9 @@
 param([Parameter(Mandatory = $true)] [string] $Destination)
 $ErrorActionPreference = "Stop"
 
-$Name = "sqlite-amalgamation-3510000"
-$Url = "https://www.sqlite.org/2025/$Name.zip"
-$Sha256 = "1caf7116f2910600d04473ad69d37ec538fa62fa36adccd37b5e0e43647c98be"
+$Name = "sqlite-amalgamation-3550000"
+$Url = "https://www.sqlite.org/2026/$Name.zip"
+$Sha256 = "c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
 
 New-Item -ItemType Directory -Force -Path $Destination | Out-Null
 $Zip = Join-Path $Destination "$Name.zip"

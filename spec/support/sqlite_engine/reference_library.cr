@@ -1,8 +1,8 @@
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 
-# The C SQLite Grant's engine is checked against: 3.51.0, built with the
-# amalgamation's own defaults from sqlite-amalgamation-3510000.zip, sha256
-# 1caf7116f2910600d04473ad69d37ec538fa62fa36adccd37b5e0e43647c98be, which
+# The C SQLite Grant's engine is checked against: 3.55.0, built with the
+# amalgamation's own defaults from sqlite-amalgamation-3550000.zip, sha256
+# c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782, which
 # scripts/build_reference_sqlite.sh (macOS and Linux) and
 # scripts/windows/build_sqlite.ps1 build. A comparison whose answer depends on
 # the C library's release or build options runs only against it and is
@@ -13,8 +13,8 @@ require "../../../src/grant/drivers/sqlite3/libsqlite3"
 # (DEFAULT_CKPTFULLFSYNC, OMIT_LOAD_EXTENSION, MAX_PAGE_COUNT=1073741823,
 # legacy_alter_table on), so the source id is compared as well.
 module SQLiteEngineReferenceLibrary
-  VERSION_NUMBER = 3_051_000
-  SOURCE_ID      = "2025-11-04 19:38:17 fb2c931ae597f8d00a37574ff67aeed3eced4e5547f9120744ae4bfa8e74527b"
+  VERSION_NUMBER = 3_055_000
+  SOURCE_ID      = "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
 
   # Grant::LibSQLite3 above already links the reference library. The
   # source-ID check and the database driver must use that same link.
@@ -28,7 +28,7 @@ module SQLiteEngineReferenceLibrary
     linked_release? && source_id == SOURCE_ID
   end
 
-  # Whether the linked library reports release 3.51.0, whoever built it.
+  # Whether the linked library reports release 3.55.0, whoever built it.
   def self.linked_release? : Bool
     Grant::LibSQLite3.libversion_number == VERSION_NUMBER
   end
@@ -88,7 +88,7 @@ module SQLiteEngineReferenceLibrary
   # over.
   def self.shell_in(library_path : String) : String?
     name = {% if flag?(:windows) %} "sqlite3.exe" {% else %} "sqlite3" {% end %}
-    wanted = "3.51.0 #{SOURCE_ID}"
+    wanted = "3.55.0 #{SOURCE_ID}"
     library_path.split(Process::PATH_DELIMITER).each do |directory|
       next if directory.empty?
       candidate = File.join(directory, name)
@@ -103,12 +103,12 @@ module SQLiteEngineReferenceLibrary
   # The pending description of the sqlite3 shell's check of a file, without
   # the reference build's shell.
   def self.shell_pending_reason(what : String) : String
-    "#{what} needs the sqlite3 shell of C SQLite 3.51.0 as scripts/build_reference_sqlite.sh builds it " \
+    "#{what} needs the sqlite3 shell of C SQLite 3.55.0 as scripts/build_reference_sqlite.sh builds it " \
     "(none on CRYSTAL_LIBRARY_PATH reports #{SOURCE_ID})"
   end
 
   # The pending description of a comparison that needs the reference build.
   def self.pending_reason(what : String) : String
-    "#{what} needs C SQLite 3.51.0 as scripts/build_reference_sqlite.sh builds it (the linked libsqlite3 is #{linked_description})"
+    "#{what} needs C SQLite 3.55.0 as scripts/build_reference_sqlite.sh builds it (the linked libsqlite3 is #{linked_description})"
   end
 end
