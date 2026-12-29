@@ -233,7 +233,9 @@ describe Grant::Counters::DecimalColumn do
       row.increment!(:price, BigDecimal.new("1234567890123.454"))
       DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new("1234567890123.45"))
     end
-  elsif CURRENT_ADAPTER == "pg"
+  end
+
+  {% if env("CURRENT_ADAPTER") == "pg" %}
     it "leaves scale -1 to PostgreSQL and rejects scale 1001" do
       DecimalWalkRow.__decimal_column("below").should be_nil
       row = DecimalWalkRow.create!(below: BigDecimal.new(10))
@@ -243,7 +245,7 @@ describe Grant::Counters::DecimalColumn do
         DecimalWalkRow.exec("CREATE TABLE decimal_bad_scale (price NUMERIC(1000,1001))")
       end
     end
-  else
+  {% elsif env("CURRENT_ADAPTER") == "mysql" %}
     it "rejects MySQL scales -1 and 31" do
       expect_raises(Grant::StatementInvalid, "You have an error in your SQL syntax") do
         DecimalWalkRow.exec("CREATE TABLE decimal_bad_scale (price DECIMAL(65,-1))")
@@ -252,5 +254,5 @@ describe Grant::Counters::DecimalColumn do
         DecimalWalkRow.exec("CREATE TABLE decimal_bad_scale (price DECIMAL(65,31))")
       end
     end
-  end
+  {% end %}
 end
