@@ -44,9 +44,10 @@ module DecimalAmounts
     DecimalAmountItem.create!(price: BigDecimal.new("10.10"), views: 1_i64, score: 1.5)
   end
 
-  # What *column* holds in the record, and in its row.
+  # What *column* holds in the record, and in its row. By the name as a string,
+  # since `read_attribute` with a symbol gives the text of a decimal.
   def self.values(item : DecimalAmountItem, column : Symbol) : {Grant::Columns::Type, Grant::Columns::Type}
-    {item.read_attribute(column), DecimalAmountItem.find!(item.id!).read_attribute(column)}
+    {item.read_attribute(column.to_s), DecimalAmountItem.find!(item.id!).read_attribute(column.to_s)}
   end
 
   # Expects *sum* where *call* writes, and the old value everywhere else.
@@ -190,8 +191,8 @@ describe "Amounts added to a column" do
     refuses String, "", :price, ArgumentError, "Invalid decimal: \"\"", %w[update_counters]
     refuses Nil, nil, :price, ArgumentError, "Cannot add nil to the decimal column price", %w[update_counters]
     refuses Bool, true, :price, ArgumentError, "Cannot add true to the decimal column price", %w[update_counters]
-    refuses Time, Time.utc(2020, 1, 2, 3, 4, 5), :price, ArgumentError, "Cannot add 2020-01-02 03:04:05.0 UTC to the decimal column price", %w[update_counters]
-    refuses UUID, UUID.empty, :price, ArgumentError, "Cannot add UUID(00000000-0000-0000-0000-000000000000) to the decimal column price", %w[update_counters]
+    refuses Time, Time.utc(2020, 1, 2, 3, 4, 5), :price, ArgumentError, "Cannot add #{Time.utc(2020, 1, 2, 3, 4, 5).inspect} to the decimal column price", %w[update_counters]
+    refuses UUID, UUID.empty, :price, ArgumentError, "Cannot add #{UUID.empty.inspect} to the decimal column price", %w[update_counters]
     refuses Bytes, Bytes[1, 2], :price, ArgumentError, "Cannot add Bytes[1, 2] to the decimal column price", %w[update_counters]
     refuses Grant::Money, Grant::Money.new(exact("0.20"), "USD"), :price, ArgumentError, "Cannot add #{Grant::Money.new(exact("0.20"), "USD").inspect} to the decimal column price", %w[update_counters]
     refuses Grant::StoredDecimal, Grant::StoredDecimal.new(exact("0.20"), true), :price, ArgumentError, "Cannot add #{Grant::StoredDecimal.new(exact("0.20"), true).inspect} to the decimal column price", %w[update_counters]
@@ -202,8 +203,8 @@ describe "Amounts added to a column" do
     refuses Array(Float32), [1.5_f32], :price, ArgumentError, "Cannot add [1.5] to the decimal column price", %w[update_counters]
     refuses Array(Float64), [1.5], :price, ArgumentError, "Cannot add [1.5] to the decimal column price", %w[update_counters]
     refuses Array(Bool), [true], :price, ArgumentError, "Cannot add [true] to the decimal column price", %w[update_counters]
-    refuses Array(UUID), [UUID.empty], :price, ArgumentError, "Cannot add [UUID(00000000-0000-0000-0000-000000000000)] to the decimal column price", %w[update_counters]
-    refuses Array(Time), [Time.utc(2020, 1, 2)], :price, ArgumentError, "Cannot add [2020-01-02 00:00:00.0 UTC] to the decimal column price", %w[update_counters]
+    refuses Array(UUID), [UUID.empty], :price, ArgumentError, "Cannot add #{[UUID.empty]} to the decimal column price", %w[update_counters]
+    refuses Array(Time), [Time.utc(2020, 1, 2)], :price, ArgumentError, "Cannot add #{[Time.utc(2020, 1, 2)]} to the decimal column price", %w[update_counters]
     refuses Array(BigDecimal), [dec("0.5")], :price, ArgumentError, "Cannot add #{[dec("0.5")]} to the decimal column price", %w[update_counters]
     refuses Array(Grant::Decimal128), [exact("0.5")], :price, ArgumentError, "Cannot add #{[exact("0.5")]} to the decimal column price", %w[update_counters]
   end
