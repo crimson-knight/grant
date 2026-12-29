@@ -303,8 +303,10 @@ describe Grant::SQLiteEngine::BTreeWriter do
   end
 
   describe "#index_insert" do
-    it_with_the_reference_library "splits index pages as C does" do
-      BTreePages.differing_pages("index_insert", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {400, 400}])).should be_empty
+    context "with 400 rows, more than one page of entries" do
+      it_with_the_reference_library "splits index pages as C does" do
+        BTreePages.differing_pages("index_insert", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {400, 400}])).should be_empty
+      end
     end
 
     context "at the boundary: every key the same" do
@@ -346,9 +348,11 @@ describe Grant::SQLiteEngine::BTreeWriter do
   end
 
   describe "#index_delete" do
-    it_with_the_reference_library "deletes entries from leaves and interior pages as C does" do
-      script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id % 4 <> 1"])
-      BTreePages.differing_pages("index_delete", script).should be_empty
+    context "with 600 rows, three quarters of them deleted" do
+      it_with_the_reference_library "deletes entries from leaves and interior pages as C does" do
+        script = BTreePages.succeeding([BTreePages::INDEXED_ROWS % {600, 600}, "DELETE FROM e WHERE id % 4 <> 1"])
+        BTreePages.differing_pages("index_delete", script).should be_empty
+      end
     end
 
     it_with_the_reference_library "moves an entry of 3 bytes into the interior page without padding, as C does" do
@@ -1167,8 +1171,10 @@ end
 
 describe Grant::SQLiteEngine::Database do
   describe "#write_row" do
-    it_with_the_reference_library "inserts index entries before the row, as C does" do
-      BTreePages.differing_pages("write_row", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {500, 500}])).should be_empty
+    context "with 500 rows in a table with an index" do
+      it_with_the_reference_library "inserts index entries before the row, as C does" do
+        BTreePages.differing_pages("write_row", BTreePages.succeeding([BTreePages::INDEXED_ROWS % {500, 500}])).should be_empty
+      end
     end
 
     context "at the boundary: a NULL indexed value" do
@@ -1188,8 +1194,10 @@ describe Grant::SQLiteEngine::Database do
   end
 
   describe "#insert" do
-    it_with_the_reference_library "writes rows and index entries as C's INSERT does" do
-      BTreePages.api_differing_pages("api_insert", 400_i64).should be_empty
+    context "with 400 rows" do
+      it_with_the_reference_library "writes rows and index entries as C's INSERT does" do
+        BTreePages.api_differing_pages("api_insert", 400_i64).should be_empty
+      end
     end
 
     context "at the boundary: one row" do
@@ -1238,9 +1246,11 @@ end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#statement_journal=" do
-    it_with_the_reference_library "gives a multi-row statement inside a transaction the pages C gives it" do
-      script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0", "INSERT INTO u SELECT id + 1000, label || '-copy' FROM u", "COMMIT"])
-      BTreePages.differing_pages("statement_journal_multi", script).should be_empty
+    context "with a multi-row statement inside a transaction" do
+      it_with_the_reference_library "gives a multi-row statement inside a transaction the pages C gives it" do
+        script = BTreePages.succeeding([BTreePages::UNIQUE_ROWS % 300, "BEGIN", "DELETE FROM u WHERE id % 2 = 0", "INSERT INTO u SELECT id + 1000, label || '-copy' FROM u", "COMMIT"])
+        BTreePages.differing_pages("statement_journal_multi", script).should be_empty
+      end
     end
 
     context "at the boundary: a single-row statement, which needs no statement journal" do

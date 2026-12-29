@@ -228,10 +228,12 @@ end
 
 describe Grant::SQLiteEngine::Query::PragmaValue do
   describe ".boolean" do
-    it_with_the_reference_library "reads every spelling of PRAGMA case_sensitive_like as C's sqlite3GetBoolean does" do
-      grant, c = LikeDifferential.both(LikeSpellings.queries(LikeSpellings::ON + LikeSpellings::OFF))
-      grant.should eq(c)
-      LikeSpellings.answers(grant).should eq(["101  [\"0\"]"] * LikeSpellings::ON.size + ["101  [\"1\"]"] * LikeSpellings::OFF.size)
+    context "with every spelling, on and off" do
+      it_with_the_reference_library "reads every spelling of PRAGMA case_sensitive_like as C's sqlite3GetBoolean does" do
+        grant, c = LikeDifferential.both(LikeSpellings.queries(LikeSpellings::ON + LikeSpellings::OFF))
+        grant.should eq(c)
+        LikeSpellings.answers(grant).should eq(["101  [\"0\"]"] * LikeSpellings::ON.size + ["101  [\"1\"]"] * LikeSpellings::OFF.size)
+      end
     end
 
     context "at the boundary: spellings C reads as on" do

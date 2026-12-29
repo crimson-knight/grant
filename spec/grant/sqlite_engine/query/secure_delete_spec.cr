@@ -316,9 +316,11 @@ end
 
 describe Grant::SQLiteEngine::PageEditor do
   describe "#remove_cell" do
-    it_with_the_reference_library "zeroes the last cell of a page too under secure_delete, byte for byte as C" do
-      list = SecureDeleteDifferential.list("1", ["CREATE TABLE u (a, b)", "INSERT INTO u VALUES (1, 'only-secret')", "DELETE FROM u WHERE a = 1"])
-      SecureDeleteDifferential.differences(list).should be_empty
+    context "with secure_delete on and one row in the table" do
+      it_with_the_reference_library "zeroes the last cell of a page too under secure_delete, byte for byte as C" do
+        list = SecureDeleteDifferential.list("1", ["CREATE TABLE u (a, b)", "INSERT INTO u VALUES (1, 'only-secret')", "DELETE FROM u WHERE a = 1"])
+        SecureDeleteDifferential.differences(list).should be_empty
+      end
     end
 
     context "at the boundary: the last cell with secure_delete off" do
