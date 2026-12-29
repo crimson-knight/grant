@@ -180,21 +180,40 @@ end
 
 ### Manual Integration
 
-If you need more control over when nested attributes are saved, you can manually call the save methods:
+For manual saves, declare the associations and call their generated save methods after the owner saves. Each method checks for pending work. This example uses SQLite.
 
 ```crystal
+class Post < Grant::Base
+  connection sqlite
+  table guide_posts
+  column id : Int64, primary: true
+  column author_id : Int64?
+  column title : String
+end
+
+class Profile < Grant::Base
+  connection sqlite
+  table guide_profiles
+  column id : Int64, primary: true
+  column author_id : Int64?
+  column bio : String
+end
+
 class Author < Grant::Base
-  # ... setup ...
-  
-  def save(**args)
-    result = super
-    
-    if result && @_has_nested_attributes && !@_nested_attributes_data.empty?
-      save_nested_posts if @_nested_attributes_data["posts"]?
-      save_nested_profile if @_nested_attributes_data["profile"]?
-    end
-    
-    result
+  connection sqlite
+  table guide_authors
+  column id : Int64, primary: true
+  column name : String?
+  has_many :posts, class_name: Post, foreign_key: :author_id
+  has_one :profile, class_name: Profile, foreign_key: :author_id
+  accepts_nested_attributes_for posts : Post
+  accepts_nested_attributes_for profile : Profile
+
+  # Saves both associations after writing this author.
+  def save(**args) : Bool
+    return false unless super(**args)
+    posts_saved = save_nested_posts
+    save_nested_profile && posts_saved
   end
 end
 ```
@@ -206,7 +225,7 @@ end
    - A private save method (e.g., `save_nested_posts`)
    - Configuration for the nested attributes behavior
 
-2. When you set nested attributes, they're stored in `@_nested_attributes_data`
+2. Each accepted entry keeps its submitted fields, original position and whether it has been stored. For an unloaded association, assignment checks all submitted child IDs in one query. Validation and the nested write each look up all remaining IDs in one query. A loaded association supplies its own members. Call `reload_association` or `reset_association` after changing membership elsewhere. A child that has moved or disappeared stays pending with an association error.
 
 3. When `enable_nested_saves` is called, it sets up an `after_save` callback. A `belongs_to` parent does not wait for it: the parent is saved before the record, with or without `enable_nested_saves`. With `autosave: false` on the association, only a parent that took nested attributes is saved. Any other parent is treated as if there were no `accepts_nested_attributes_for`.
 
@@ -219,9 +238,9 @@ end
 
 5. Validation errors from nested records are propagated to the parent
 
-6. Each submitted record is stored once, however often the parent is saved. When one of them ends in an error, the others stay stored, and the next save tries only that one again. Its error keeps the position from the submission (`posts[2].title`). To correct it, submit attributes again: only for the records that are still missing, or with the ids of the ones that are stored by now.
+6. A retry skips entries already stored. If the first post succeeds and the next two fail, `posts_nested_attributes` and `nested_attributes_data["posts"]` return copies of just those two attribute hashes in order. Their errors still use positions 1 and 2. Once all posts succeed, the first reader returns `nil` and the second hash omits `"posts"`. Editing a returned array or hash leaves the submission unchanged. Use `posts_attributes=` to replace the pending posts. Include the IDs of stored posts you intend to update.
 
-7. A rollback takes back what the saves inside it stored, so the next save stores those records again. Attributes that you submit in the meantime count instead.
+7. A new child receives the saved owner's key before validation. If a transaction rolls back while a submission is still pending, its entries written in that transaction become eligible again. A replacement submission keeps its own progress.
 
 ## Limitations
 
