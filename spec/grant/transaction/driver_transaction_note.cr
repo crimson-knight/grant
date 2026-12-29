@@ -62,11 +62,7 @@ module DriverTransactionDatabase
     begin
       yield
     ensure
-      # An example that fails can leave its transaction on this fiber's stack
-      # and its locks on the connection, for which the DROP TABLE would wait.
-      left_open = Grant::Transaction.current_connection?(adapter)
-      Grant::Transaction.clear_fiber_stack
-      left_open.close if left_open
+      close_what_a_failed_example_left_open
       adapter.database.close
       if directory
         FileUtils.rm_rf(directory)
@@ -74,6 +70,14 @@ module DriverTransactionDatabase
         with_second_connection(&.exec("DROP TABLE IF EXISTS driver_transaction_notes"))
       end
     end
+  end
+
+  # An example that fails can leave its transaction on this fiber's stack and its
+  # locks on the connection, for which a DROP would wait.
+  private def self.close_what_a_failed_example_left_open : Nil
+    left_open = Grant::Transaction.current_connection?(adapter)
+    Grant::Transaction.clear_fiber_stack
+    left_open.close if left_open
   end
 
   # The connections of the pool that someone holds.
@@ -129,6 +133,7 @@ module DriverTransactionDatabase
     begin
       yield schema
     ensure
+      close_what_a_failed_example_left_open
       Grant::SchemaTenant.drop_schema(schema, adapter: adapter, cascade: true)
     end
   end

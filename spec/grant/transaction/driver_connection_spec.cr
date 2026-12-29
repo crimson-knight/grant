@@ -136,8 +136,12 @@ describe DB::Connection do
     it "opens crystal-db's own in a fiber that was not lent the connection" do
       NoteDatabase.prepare do
         Note.with_connection do |raw|
-          answer = Channel(DB::Transaction).new
-          spawn { answer.send(raw.transaction(&.itself) || raise "no transaction") }
+          answer = Channel(DB::Transaction | Exception | Nil).new
+          spawn do
+            answer.send(raw.transaction(&.itself))
+          rescue error
+            answer.send(error)
+          end
 
           answer.receive.should be_a(DB::TopLevelTransaction)
         end
