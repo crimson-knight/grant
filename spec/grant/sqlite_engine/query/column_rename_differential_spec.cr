@@ -50,8 +50,6 @@ module ColumnRenameForms
     "join-update-from-natural" => another_meaning("trigger x"),
     "update-of-view"           => another_meaning("trigger x"),
     "table-check-true"         => another_meaning("table c", new: "true"),
-    "rowid-name-becomes"       => another_meaning("view v", old: "kind", new: "rowid"),
-    "rowid-taken"              => another_meaning("view v", old: "a", new: "rowid"),
     # C renames and leaves a trigger that fails when it fires.
     "instead-insert" => "error in trigger x after rename: table v has no column named email",
     "broken-trigger" => "error in trigger x: table o has no column named gone",

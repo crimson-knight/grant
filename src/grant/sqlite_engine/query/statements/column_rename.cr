@@ -100,21 +100,22 @@ module Grant::SQLiteEngine::Query
     # Receives the FROM entry chosen by normal name resolution and the
     # column's position, nil for the rowid. A column of a view, a subquery or
     # a CTE has no table here. While a TEMP table has the renamed table's name,
-    # a statement of another schema that reads the name is refused.
+    # a statement of another schema that reads the name is refused. A `rowid`
+    # that means the renamed column stays, as in C.
     def bound(column : SQL::Name, entry : FromEntry, position : UInt32?) : Nil
       table = entry.table
       if table && SQL::Name.same?(table.name, @source.name) && !table.database.same?(@catalog) && !@catalog.same?(@session.temp_database)
         raise UnsupportedSQL.new("RENAME COLUMN #{@old}, while #{@session.schema_name_of(table.database)}.#{table.name} has the table's name,")
       end
-      position ||= rowid_alias_of(table) if table
       own = !table.nil? && source?(table) && position == @position
+      position ||= rowid_alias_of(table) if table
       report(column, Meaning.new(:source, entry.slot.to_u32, position), own ? replacement(column) : nil)
     end
 
     # Renames OLD and NEW only for a trigger attached to the source.
     # *position* is nil for the rowid.
     def trigger_column(column : SQL::Name, kind : Kind, position : UInt32?) : Nil
-      own = @trigger_on_source && (position || rowid_alias_of(@source)) == @position
+      own = @trigger_on_source && position == @position
       report(column, Meaning.new(kind, 0, position), own ? replacement(column) : nil)
     end
 
@@ -372,8 +373,9 @@ module Grant::SQLiteEngine::Query
     end
 
     private def table_column(column : SQL::Name, table : TableInfo) : Nil
-      position = position_in(table.list_of_column_names, column) || rowid_alias_of(table)
-      report(column, Meaning.new(:table, 0, position), source?(table) && position == @position ? replacement(column) : nil)
+      position = position_in(table.list_of_column_names, column)
+      own = source?(table) && position == @position
+      report(column, Meaning.new(:table, 0, position || rowid_alias_of(table)), own ? replacement(column) : nil)
     end
 
     private def expression(node : SQL::Expression, table : TableInfo) : Nil
