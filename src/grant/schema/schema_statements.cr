@@ -299,10 +299,11 @@ module Grant::Schema
     # A forced create has one target and keeps the entire replacement together.
     # Multiple drops check the catalog left by each preceding statement.
     private def execute_drops(list_of_tables : Array(::String), statements : Array(::String), allow_actions : Bool) : Nil
-      return execute_together(statements) unless dialect.sqlite? && !allow_actions
+      return execute_together(statements) unless dialect.sqlite?
       @adapter.with_connection do |db|
-        return execute_together(statements) if db.scalar("PRAGMA foreign_keys") == 0_i64
-        SqliteDropCheck.new(db).run(list_of_tables) do |_|
+        check = SqliteDropCheck.new(db, allow_actions)
+        return execute_together(statements) unless check.policy.checks?
+        check.run(list_of_tables) do |_|
           list_of_tables.size == 1 ? execute_together(statements) : execute(statements.shift)
         end
       end

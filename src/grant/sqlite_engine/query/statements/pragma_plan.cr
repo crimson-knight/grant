@@ -82,7 +82,8 @@ module Grant::SQLiteEngine::Query
       case name
       when "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"
         return [] of Array(Value) unless value
-        Catalog.rows("pragma_#{name}", value, @session, @statement.schema.try(&.value))
+        schema = @statement.schema.try(&.value) if name == "table_info" || name == "foreign_key_list"
+        Catalog.rows("pragma_#{name}", value, @session, schema)
       when "database_list"
         @session.database_list_rows
       when "table_list"

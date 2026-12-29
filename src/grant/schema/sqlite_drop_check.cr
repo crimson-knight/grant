@@ -1,3 +1,5 @@
+require "./sqlite_drop_policy"
+
 module Grant::Schema
   # Raised before a SQLite drop when another table still references its rows.
   class ReferencedTableError < Grant::ErrorBase
@@ -7,19 +9,17 @@ module Grant::Schema
   # Reads the live connection's catalogs. The adapter cache cannot distinguish
   # an attachment or a temporary table that shadows the same name in main.
   struct SqliteDropCheck
+    getter policy : SqliteDropPolicy
+
     # Uses the same connection for the catalogs, the savepoint and the drop.
-    def initialize(@db : DB::Connection)
+    def initialize(@db : DB::Connection, allow_actions : Bool = false)
+      @policy = SqliteDropPolicy.new(@db.scalar("PRAGMA foreign_keys") == 1_i64, allow_actions)
     end
 
     # Keeps the check and the drop in one snapshot, including when the caller
     # already has a transaction. A later refusal rolls back earlier names.
     # collar: none, this internal runner has its own #run examples in drop_table_spec.cr and is reached through #drop_table.
     def run(list_of_tables : Array(::String), & : ::String ->) : Nil
-      if @db.scalar("PRAGMA foreign_keys") == 0_i64
-        list_of_tables.each { |table| yield table }
-        return
-      end
-
       @db.exec "SAVEPOINT grant_drop_table"
       begin
         list_of_tables.each do |table|
@@ -50,7 +50,7 @@ module Grant::Schema
       list_of_schemas.unshift("temp") if list_of_schemas.delete("temp")
       list_of_schemas.each do |database|
         next unless dot.empty? || same_name?(database, schema)
-        catalog = quote(database)
+        catalog = SqliteStoredSql.quote_name(database)
         list_of_tables = @db.query_all("SELECT name FROM #{catalog}.sqlite_master WHERE type = 'table'", as: ::String)
         if parent = list_of_tables.find { |entry| same_name?(entry, bare) }
           check_children(catalog, parent, list_of_tables)
@@ -61,9 +61,8 @@ module Grant::Schema
 
     # collar: none, #drop_table in drop_table_spec.cr checks zero, one and several matching keys.
     private def check_children(catalog : ::String, parent : ::String, list_of_tables : Array(::String)) : Nil
-      list_of_actions = [] of ::String
+      facts = [] of SqliteDropPolicy::Key
       list_of_tables.each do |child|
-        next if child == parent
         # SQLite returns one row per column, grouped by key id and sequence.
         sql = "PRAGMA #{catalog}.foreign_key_list(#{Dialect::Sqlite.quote_literal(child)})"
         list_of_keys = @db.query_all(sql, as: {id: Int64, sequence: Int64, parent: ::String, column: ::String,
@@ -73,21 +72,20 @@ module Grant::Schema
           list_of_primary_keys = primary_key(catalog, parent) unless parts.first[:target]
           condition = parts.join(" AND ") do |part|
             target = part[:target] || (list_of_primary_keys && list_of_primary_keys[part[:sequence]]?) ||
-                     raise InvalidDefinition.new("Missing primary key column for #{quote(child)} referencing #{quote(parent)}")
+                     raise InvalidDefinition.new("Missing primary key column for #{SqliteStoredSql.quote_name(child)} referencing #{SqliteStoredSql.quote_name(parent)}")
             # The parent supplies the collation and affinity. Unary + removes
             # the child's affinity without converting the stored value.
-            "p.#{quote(target)} = +c.#{quote(part[:column])}"
+            "p.#{SqliteStoredSql.quote_name(target)} = +c.#{SqliteStoredSql.quote_name(part[:column])}"
           end
-          probe = "SELECT 1 FROM #{catalog}.#{quote(child)} AS c JOIN #{catalog}.#{quote(parent)} AS p ON #{condition} LIMIT 1"
-          if @db.query_one?(probe, as: Int64)
-            list_of_actions << "#{quote(child)} (ON DELETE #{parts.first[:on_delete]})"
-          end
+          probe = "SELECT 1 FROM #{catalog}.#{SqliteStoredSql.quote_name(child)} AS c JOIN #{catalog}.#{SqliteStoredSql.quote_name(parent)} AS p ON #{condition} LIMIT 1"
+          facts << {table: child, action: parts.first[:on_delete], self_reference: child == parent,
+                    matches: @db.query_one?(probe, as: Int64) == 1_i64}
         end
       end
+      list_of_actions = @policy.refusals(facts)
       return if list_of_actions.empty?
-      list_of_actions.uniq!
-      raise ReferencedTableError.new("Cannot drop #{catalog}.#{quote(parent)} with SQLite foreign keys on. " \
-                                     "Referencing rows in #{list_of_actions.sort!.join(", ")}. " \
+      raise ReferencedTableError.new("Cannot drop #{catalog}.#{SqliteStoredSql.quote_name(parent)} with SQLite foreign keys on. " \
+                                     "Referencing rows in #{list_of_actions.join(", ")}. " \
                                      "Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, " \
                                      "or pass allow_foreign_key_actions: true to drop_table.")
     end
@@ -100,11 +98,6 @@ module Grant::Schema
 
     private def same_name?(left : ::String, right : ::String) : Bool
       left.downcase(:ascii) == right.downcase(:ascii)
-    end
-
-    # A catalog identifier is a single part even when it contains a dot.
-    private def quote(identifier : ::String) : ::String
-      %("#{identifier.gsub('"', %(""))}")
     end
   end
 end
