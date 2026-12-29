@@ -70,6 +70,14 @@ module DriverTransactionWalk
     Disconnected
   end
 
+  # The class and the whole message of the error that the block raises.
+  def self.answer(& : -> _) : String
+    yield
+    "no error"
+  rescue error
+    "#{error.class}: #{error.message}"
+  end
+
   # Intercepts exactly one control statement. A refused command exercises a
   # real server error. Only the lost-answer case transmits the requested end.
   class InterruptEnd
@@ -102,20 +110,19 @@ describe "each way an end can fail" do
       it "observes the server and subsequent borrower after #{statement} #{failure}" do
         DriverTransactionDatabase.prepare do
           DriverTransactionNote.with_connection do |raw|
+            refusal = Walk.answer { raw.exec("SELECT * FROM driver_missing_for_refusal") }
             transaction = raw.begin_transaction
             DriverTransactionDatabase.write_raw(raw, "before")
             interruption = Walk::InterruptEnd.new(raw, statement, failure)
             RefusedStatement.listen(->interruption.answer(String)) do
-              message = if failure.refused?
-                          "driver_missing_for_refusal"
-                        elsif failure.unsent?
-                          "end was never sent"
-                        else
-                          "answer unavailable"
-                        end
-              expect_raises(Exception, message) do
-                statement == "COMMIT" ? transaction.commit : transaction.rollback
-              end
+              expected = if failure.refused?
+                           "Grant::StatementInvalid: #{refusal.partition(": ")[2]}"
+                         elsif failure.unsent?
+                           "DriverTransactionWalk::AppError: end was never sent"
+                         else
+                           "DriverTransactionWalk::AppError: answer unavailable"
+                         end
+              Walk.answer { statement == "COMMIT" ? transaction.commit : transaction.rollback }.should eq(expected)
             end
             interruption.triggered?.should be_true
             transaction.closed?.should be_true

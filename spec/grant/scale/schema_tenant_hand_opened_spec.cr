@@ -638,7 +638,7 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         TenantPool.open do |pool|
           used = nil.as(Grant::PG::Connection?)
           # The tenant already ended. This BEGIN belongs to the raw loan.
-          expect_raises(Grant::Transaction::LeftOpenError, "SQL transaction was still open") do
+          expect_raises(Grant::Transaction::LeftOpenError, "A SQL transaction was still open when the block ended. The connection was closed.") do
             pool.adapter.with_connection do
               pool.transaction { pool.in_tenant(ACME) { pool.store("of acme") } }
               used = pool.connection

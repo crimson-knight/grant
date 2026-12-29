@@ -82,7 +82,7 @@ describe "returning a lent connection" do
     it "4a settles a callback transaction after closing, callback raises = #{raises}" do
       NoteDatabase.prepare do
         closed = [] of Bool
-        expect_raises(Grant::Transaction::LeftOpenError, "was still open") do
+        expect_raises(Grant::Transaction::LeftOpenError, "A transaction opened with begin_transaction was still open when the block that lent its connection ended") do
           Note.with_connection do |raw|
             raw.begin_transaction
             Grant::Transaction.current_handle.after_rollback do

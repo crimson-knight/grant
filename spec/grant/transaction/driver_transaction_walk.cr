@@ -76,6 +76,15 @@ module DriverTransactionWalk
   class AppError < Exception
   end
 
+  LEFT_OPEN = "A transaction opened with begin_transaction was still open when the block that lent its connection ended, so it was rolled back. End it with commit or rollback before the block ends."
+
+  # What the app asked for, by the whole message of the database's refusal.
+  REFUSALS = {
+    "the database refused ROLLBACK" => Move::Undo,
+    "the database refused COMMIT"   => Move::Commit,
+    "the database refused RELEASE"  => Move::Commit,
+  }
+
   # One open block: how it was opened, whether an end of its own undoes its rows,
   # the number of the first transaction opened in it, and the rows written in it so
   # far. After `Forget` it is the rest of the code around it, up to the end by hand,
@@ -478,8 +487,8 @@ module DriverTransactionWalk
     private def open(move : Move, transaction : DB::Transaction?, raw : DB::Connection, opener : DB::Connection | BrokenConnection) : Nil
       open_block(move, transaction, raw, opener)
     rescue error
-      if refused = error.message.try(&.match(/the database refused (\w+)/))
-        @list_of_refused << (refused[1] == "ROLLBACK" ? Move::Undo : Move::Commit)
+      if refused = REFUSALS[error.message]?
+        @list_of_refused << refused
       elsif !@rescued
         raise error
       end
@@ -601,10 +610,10 @@ module DriverTransactionWalk
   end
 
   private def self.error_matches?(error : Exception?, plan : Plan) : Bool
-    return error.is_a?(Grant::Transaction::LeftOpenError) if plan.left_open?
+    return error.is_a?(Grant::Transaction::LeftOpenError) && error.message == LEFT_OPEN if plan.left_open?
     return error.nil? unless expected = plan.error
-    return error.is_a?(DB::Rollback) if expected.driver_undo?
-    return error.is_a?(Grant::Transaction::Rollback) if expected.grant_undo?
+    return error.is_a?(DB::Rollback) && error.message.nil? if expected.driver_undo?
+    return error.is_a?(Grant::Transaction::Rollback) && error.message.nil? if expected.grant_undo?
     error.is_a?(AppError) && error.message == "the app's own"
   end
 
