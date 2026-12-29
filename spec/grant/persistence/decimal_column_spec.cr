@@ -168,6 +168,12 @@ describe Grant::Counters::DecimalColumn do
       DecimalWalk.wrong_columns(change).should eq([:whole, :price, :rate, :ratio])
     end
 
+    it "keeps the 16th digit of a price, one past those that rule 5 promises" do
+      row = DecimalWalkRow.create!(price: BigDecimal.new("12345678901234.56"))
+      DecimalWalkRow.update_counters(row.id!, {:price => BigDecimal.new("0.01")})
+      DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new("12345678901234.57"))
+    end
+
     if CURRENT_ADAPTER == "sqlite"
       it "finds wrong rows when the sum is not rounded" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value[/TYPEOF\((.*?)\) = 'integer'/, 1], amounts} }
@@ -187,6 +193,13 @@ describe Grant::Counters::DecimalColumn do
       it "finds wrong rows when 15 digits are counted from the sum's first digit" do
         change = DecimalWalk.broken { |new_value, amounts, quoted| {new_value.gsub(/MAX\(ABS\((.+?)\), ABS\((.+?)\)\)(?=\))/, "ABS(\\1 + \\2)"), amounts} }
         DecimalWalk.wrong_columns(change).should contain(:ratio)
+      end
+
+      it "loses the 16th digit when 15 digits are cut without asking for them" do
+        row = DecimalWalkRow.create!(price: BigDecimal.new("12345678901234.56"))
+        change = DecimalWalk.broken { |new_value, amounts, _| {new_value.gsub(/WHEN ROUND\(.+? THEN/, "WHEN 1 THEN"), amounts} }
+        change.call(DecimalWalk::KINDS[1], BigDecimal.new("0.01"), [row.id!])
+        DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new("12345678901234.6"))
       end
 
       it "finds wrong rows when only the declared scale rounds" do
