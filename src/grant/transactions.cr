@@ -564,6 +564,7 @@ module Grant::Transactions
     operation = previous && previous.take_over?(object_id) ? previous : Grant::Autosave::Operation.new
     @_autosave_operation = operation
     operation.saving << object_id
+    _autosave_arrive(operation)
     guard_writes!
     guard_not_destroyed!("save")
     return true if self.class.suppressed?

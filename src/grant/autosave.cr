@@ -38,11 +38,31 @@ module Grant::Autosave
   @[YAML::Field(ignore: true)]
   @_autosave_staged : Hash(String, Array(Grant::Base))?
 
+  # What the save of a child does with its foreign key.
   # :nodoc:
   enum Key : UInt8
+    # Leaves the foreign key alone.
     Keep
+    # Copies the parent's key before the child is written.
     Take
+    # Copies it at the end of the call, once the parent has one.
     Wait
+  end
+
+  # What a record had to store when the call first met it. The later members
+  # outrank the earlier ones.
+  # :nodoc:
+  enum Arrival : UInt8
+    Unchanged
+    Changed
+    New
+
+    # Names the state of a record that is met now.
+    # collar: none, internal decision over plain values. See .of in autosave_circle_spec.cr for its every answer.
+    def self.of(new_record : Bool, changed : Bool) : Arrival
+      return New if new_record
+      changed ? Changed : Unchanged
+    end
   end
 
   # The options choose which neighbors a call reaches. Identity and timing
@@ -50,16 +70,19 @@ module Grant::Autosave
   # :nodoc:
   record Policy, autosaving : Bool, validating : Bool do
     # Selects a validation candidate before destruction filtering.
+    # collar: none, internal decision over plain values. See #checks? in autosave_circle_spec.cr for its every answer.
     def checks?(many : Bool, owner_new : Bool, target_new : Bool, changed : Bool) : Bool
       validating && (many ? owner_new || (autosaving ? changed : target_new) : changed)
     end
 
     # Selects a new record, a moved child or an autosaved change.
+    # collar: none, internal decision over plain values. See #saves? in autosave_circle_spec.cr for its every answer.
     def saves?(target_new : Bool, moved : Bool, changed : Bool) : Bool
       target_new || moved || (autosaving && changed)
     end
 
     # Requests validation at write time when the earlier check did not cover it.
+    # collar: none, internal decision over plain values. See #validate_write? in autosave_circle_spec.cr for its every answer.
     def validate_write?(parent : Bool, target_new : Bool, dirty : Bool) : Bool
       !(validating && (parent || target_new || dirty))
     end
@@ -68,29 +91,44 @@ module Grant::Autosave
   # :nodoc:
   module Rules
     # Only an active record already written can owe another write.
+    # collar: none, internal decision over plain values. See .defer? in autosave_circle_spec.cr for its every answer.
     def self.defer?(active : Bool, stored : Bool, changed : Bool) : Bool
       active && stored && changed
     end
 
-    # A parent stored by this call can fill an open link.
-    def self.take_key?(stored : Bool, open : Bool, available : Bool) : Bool
-      open && available && stored
+    # A parent that arrived new, or with a change that autosave stores, gives
+    # its key also over one that was given by hand.
+    # collar: none, internal decision over plain values. See .replaces? in autosave_circle_spec.cr for its every answer.
+    def self.replaces?(autosaving : Bool, arrival : Arrival) : Bool
+      arrival.new? || (autosaving && arrival.changed?)
     end
 
-    # Chooses when the assigned parent supplies the key.
-    def self.key(selected : Bool, active : Bool, fresh : Bool, fills_open_link : Bool) : Key
-      return Key::Take if (selected && !active) || fills_open_link
-      fresh && active ? Key::Wait : Key::Keep
+    # A parent that this call saves fills an open link, whichever of the two
+    # records is saved first. A parent that stays out of the call gives nothing.
+    # collar: none, internal decision over plain values. See .gives? in autosave_circle_spec.cr for its every answer.
+    def self.gives?(takes_part : Bool, open : Bool, replaces : Bool) : Bool
+      takes_part && (open || replaces)
+    end
+
+    # Chooses when the parent gives its key. Only a parent that is still being
+    # saved can get its key later.
+    # collar: none, internal decision over plain values. See .key in autosave_circle_spec.cr for its every answer.
+    def self.key(gives : Bool, active : Bool, known : Bool) : Key
+      return Key::Keep unless gives
+      active && !known ? Key::Wait : Key::Take
     end
 
     # Drains the waiting links once, at the last successful return.
+    # collar: none, internal decision over plain values. See .drain? in autosave_circle_spec.cr for its every answer.
     def self.drain?(finishing : Bool, idle : Bool, waiting : Bool) : Bool
       !finishing && idle && waiting
     end
 
-    # Identifies a validation failure on a return edge.
-    def self.hear?(own_failure : Bool, returns : Bool) : Bool
-      own_failure && returns
+    # An owner hears of its record's refusal when that record leads back to it.
+    # The refusal of a record outside of a circle stays an exception.
+    # collar: none, internal decision over plain values. See .hear? in autosave_circle_spec.cr for its every answer.
+    def self.hear?(own_failure : Bool, leads_back : Bool) : Bool
+      own_failure && leads_back
     end
   end
 
@@ -101,7 +139,10 @@ module Grant::Autosave
     getter saving = Set(UInt64).new
     getter stored = Set(UInt64).new
     getter later = [] of Proc(Nil)
+    getter arrivals = {} of UInt64 => Arrival
     getter? finishing = false
+    # True while a child asks what its parent brought into this call.
+    getter? recalling = false
     property refusal : Grant::RecordInvalid?
     # The record that autosave is about to save within this operation.
     property receiver : UInt64?
@@ -126,6 +167,19 @@ module Grant::Autosave
       true
     end
 
+    # Answers from what each active record had to store when the call met it,
+    # so that the order of the saves does not change the answer.
+    # collar: none, internal operation called from association callbacks. The circle walk compares both starting records.
+    def recall(& : -> Bool) : Bool
+      previous = recalling?
+      begin
+        @recalling = true
+        yield
+      ensure
+        @recalling = previous
+      end
+    end
+
     # The first path to a record owns its errors.
     def check?(id : UInt64) : Bool
       !checked.includes?(id)
@@ -137,10 +191,11 @@ module Grant::Autosave
       !saving.includes?(id) && (changed || !stored.includes?(id))
     end
 
-    # Only a parent stored here can fill an open link.
+    # Tells the check of a required parent that a parent stored here gives its
+    # key to the open link.
     # collar: none, internal operation called from association callbacks. See #take_key? in autosave_circle_spec.cr where a cover meets a publisher already saved by the book.
     def take_key?(id : UInt64, open : Bool, available : Bool) : Bool
-      Rules.take_key?(stored.includes?(id), open, available)
+      available && Rules.gives?(stored.includes?(id), open, false)
     end
 
     # Completes back links inside the outer transaction, once all keys exist.
@@ -185,25 +240,78 @@ module Grant::Autosave
     end
     @_autosave_operation = operation
     operation.receiver = object_id
+    # The errors that an earlier, refused call left behind are settled.
+    errors.clear unless operation.checked.includes?(object_id)
     # A record that a callback changed after its save is checked again.
     operation.checked.delete(object_id) if operation.stored.includes?(object_id)
     save!(validate: validate)
   rescue error : Grant::RecordInvalid
-    # A skipped validation can first fail in the child's save!. Only a
-    # return edge makes that refusal part of the owner's circle.
-    returns = loaded_associations.any? { |_, target| target.is_a?(Array) ? target.any?(&.same?(owner)) : target.same?(owner) }
-    if Rules.hear?(error.record.same?(self), returns)
+    # A skipped validation can first fail in the child's save!. The refusal
+    # belongs to the owner's own save when the child leads back to the owner.
+    if Rules.hear?(error.record.same?(self), _autosave_leads_to?(owner))
       autosaving ? owner._autosave_import_errors(name, self, nil) : owner.errors.add(name, "is invalid", :invalid)
       operation.refusal = error
     end
     raise error
   ensure
+    operation.receiver = nil
     @_autosave_operation = previous
+  end
+
+  # True when the associations in memory lead from this record to *target*,
+  # over any number of records.
+  # collar: none, #_autosave_save! alone asks it after a refusal. "a refusal that comes late" in autosave_circle_spec.cr covers it.
+  protected def _autosave_leads_to?(target : Grant::Base) : Bool
+    seen = Set{object_id}
+    waiting = [self] of Grant::Base
+    while record = waiting.pop?
+      record._autosave_each_held do |neighbor|
+        return true if neighbor.same?(target)
+        waiting << neighbor if seen.add?(neighbor.object_id)
+      end
+    end
+    false
+  end
+
+  # Yields each record that an association of this one holds in memory, the
+  # built and appended ones too.
+  # collar: none, #_autosave_leads_to? alone asks it. "ends when a built record leads back" in autosave_circle_spec.cr covers it.
+  protected def _autosave_each_held(& : Grant::Base ->) : Nil
+    loaded_associations.each_value do |held|
+      if held.is_a?(Array)
+        held.each { |record| yield record }
+      elsif held
+        yield held
+      end
+    end
+    @_autosave_staged.try(&.each_value { |built| built.each { |record| yield record } })
+  end
+
+  # Remembers what this record had to store when *operation* first met it.
+  # collar: none, #save and the association callbacks alone call this helper. The circle walk checks every key it decides.
+  protected def _autosave_arrive(operation : Operation) : Nil
+    operation.arrivals[object_id] ||= Arrival.of(new_record?, changed?)
+  end
+
+  # What *parent* has to store in the call. This record is left out: its own
+  # change, such as a key given by hand, is no change of the parent.
+  # collar: none, association callbacks alone call this helper. The circle walk checks every key it decides.
+  private def _autosave_arrival(operation : Operation, parent : Grant::Base) : Arrival
+    met = operation.arrivals[parent.object_id]? || Arrival.of(parent.new_record?, parent.changed?)
+    return met unless met.unchanged?
+    asked = @_autosave_checking
+    begin
+      @_autosave_checking = true
+      operation.recall { parent.changed_for_autosave? } ? Arrival::Changed : met
+    ensure
+      @_autosave_checking = asked
+    end
   end
 
   # A refused save takes the key back, so that the next save writes the link again.
   # collar: none, association callbacks alone call this helper. "links a child after a refused save is corrected" in autosave_circle_spec.cr covers it.
-  protected def _autosave_link!(foreign_key : String, key : Grant::Columns::Type) : Nil
+  protected def _autosave_link!(operation : Operation, foreign_key : String, key : Grant::Columns::Type) : Nil
+    _autosave_arrive(operation)
     enlist_transaction_record
     set_attributes({foreign_key => key})
     _autosave_linked
@@ -252,10 +360,15 @@ module Grant::Autosave
   # True when saving this record through an association would write something:
   # it is new, has unsaved changes or is marked for destruction.
   def changed_for_autosave? : Bool
-    return true if new_record? || changed? || marked_for_destruction?
-    # Loaded records can point back at each other; a record already being
-    # asked answers for its own changes only.
+    # Loaded records can point back at each other. A record that is already
+    # being asked has given its own answer.
     return false if @_autosave_checking
+    operation = @_autosave_operation
+    if operation && operation.recalling? && (arrival = operation.arrivals[object_id]?)
+      return true unless arrival.unchanged?
+    elsif new_record? || changed? || marked_for_destruction?
+      return true
+    end
     @_autosave_checking = true
     begin
       _autosave_nested_changed?
@@ -472,15 +585,17 @@ module Grant::AssociationOptions
             else
               policy = Grant::Autosave::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
               saves_parent = policy.saves?(record.new_record?, false, autosaving && record.changed_for_autosave?)
+              arrival = _autosave_arrival(operation, record)
               record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(true, record.new_record?, record.changed?)) if saves_parent
-              waits_for_parent = operation.saving.includes?(record.object_id)
-              # A parent saved here gives its key, also over one that was given by hand.
-              choice = Grant::Autosave::Rules.key(saves_parent, waits_for_parent, record.new_record?, _autosave_takes_key_{{ association_name.id }}?(record))
-              if choice.take?
-                self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
-              elsif choice.wait?
+              active = operation.saving.includes?(record.object_id)
+              takes_part = saves_parent || active || operation.stored.includes?(record.object_id)
+              gives = Grant::Autosave::Rules.gives?(takes_part, read_attribute({{ foreign_key }}).nil?, Grant::Autosave::Rules.replaces?(autosaving, arrival))
+              choice = Grant::Autosave::Rules.key(gives, active, !record.new_record? && !{{ record_key_read }}.nil?)
+              self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} }) if choice.take?
+              # The save of the parent can still change the key it is known by.
+              if active && !choice.keep?
                 operation.later << Proc(Nil).new do
-                  if operation.take_key?(record.object_id, read_attribute({{ foreign_key }}) != {{ record_key_read }}, !{{ record_key_read }}.nil?)
+                  if operation.stored.includes?(record.object_id) && read_attribute({{ foreign_key }}) != {{ record_key_read }}
                     self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
                     _autosave_save!(operation, self, {{ name }}, autosaving, false)
                   end
@@ -503,7 +618,7 @@ module Grant::AssociationOptions
               else
                 owner_key = {{ owner_key_read }}
                 key_changed = record.read_attribute({{ foreign_key }}) != owner_key
-                record._autosave_link!({{ foreign_key }}, owner_key) if key_changed
+                record._autosave_link!(operation, {{ foreign_key }}, owner_key) if key_changed
                 policy = Grant::Autosave::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
                 if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)
                   record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(false, record.new_record?, record.changed?))
@@ -530,7 +645,7 @@ module Grant::AssociationOptions
               destroyed_ids << record.object_id
             else
               key_changed = record.read_attribute({{ foreign_key }}) != owner_key
-              record._autosave_link!({{ foreign_key }}, owner_key) if key_changed
+              record._autosave_link!(operation, {{ foreign_key }}, owner_key) if key_changed
               policy = Grant::Autosave::Policy.new(autosaving, validated)
               if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)
                 record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(false, record.new_record?, record.changed?))

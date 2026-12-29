@@ -60,6 +60,7 @@ require "../../spec_helper"
     validates_presence_of :name
     has_many :acs_books, class_name: AcsBook, foreign_key: :acs_publisher_id
     has_one :acs_license, class_name: AcsLicense, foreign_key: :acs_publisher_id
+    has_one :acs_permit, class_name: AcsPermit, foreign_key: :acs_publisher_id
   end
 
   class AcsBook < Grant::Base
@@ -98,6 +99,18 @@ require "../../spec_helper"
     validates_presence_of :code
     belongs_to :acs_publisher, class_name: AcsPublisher, foreign_key: acs_publisher_id : Int64?, optional: true
     accepts_nested_attributes_for acs_publisher : AcsPublisher
+  end
+
+  # Reports submitted attributes whose publisher does not exist.
+  class AcsPermit < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_permits
+    column id : Int64, primary: true
+    column code : String?
+    validates_presence_of :code
+    belongs_to :acs_publisher, class_name: AcsPublisher, foreign_key: acs_publisher_id : Int64?, optional: true
+    accepts_nested_attributes_for acs_publisher : AcsPublisher, update_only: true
+    enable_nested_saves
   end
 
   class AcsTicket < Grant::Base
@@ -154,19 +167,106 @@ require "../../spec_helper"
     end
   end
 
+  # Known to others by its code. The save can assign the code, after it has
+  # saved the flagship.
+  class AcsHarbor < Grant::Base
+    include AcsCounts
+    connection {{ adapter_literal }}
+    table acs_harbors
+    column id : Int64, primary: true
+    column name : String?
+    column code : String?
+    property assigned_code : String?
+    belongs_to :acs_flagship, class_name: AcsBoat, foreign_key: acs_flagship_id : Int64?, optional: true, autosave: true
+    has_one :acs_berth, class_name: AcsBerth, foreign_key: :harbor_code, primary_key: :code
+    before_save :assign_the_code
+
+    private def assign_the_code : Nil
+      self.code = assigned_code if assigned_code
+    end
+  end
+
+  class AcsBoat < Grant::Base
+    include AcsCounts
+    connection {{ adapter_literal }}
+    table acs_boats
+    column id : Int64, primary: true
+    column name : String?
+    belongs_to :acs_harbor, class_name: AcsHarbor, foreign_key: harbor_code : String?, primary_key: :code, optional: true, autosave: true
+  end
+
+  # Must have a harbor, which it knows by the harbor's code.
+  class AcsBerth < Grant::Base
+    include AcsCounts
+    connection {{ adapter_literal }}
+    table acs_berths
+    column id : Int64, primary: true
+    column name : String?
+    belongs_to :acs_harbor, class_name: AcsHarbor, foreign_key: harbor_code : String?, primary_key: :code
+  end
+
+  # Holds the next station with the default options, from either kind of association.
+  class AcsStation < Grant::Base
+    include AcsCounts
+    connection {{ adapter_literal }}
+    table acs_stations
+    column id : Int64, primary: true
+    column name : String?
+    column acs_trunk_id : Int64?
+    validates_presence_of :name
+    belongs_to :acs_next, class_name: AcsStation, foreign_key: acs_next_id : Int64?, optional: true, inverse_of: false
+    has_one :acs_branch, class_name: AcsStation, foreign_key: :acs_trunk_id, inverse_of: false
+    has_many :acs_stops, class_name: AcsStation, foreign_key: :acs_trunk_id, inverse_of: false
+
+    def resting? : Bool
+      @_autosave_operation.nil?
+    end
+  end
+
+  # Goes on when its courier is interrupted, and remembers whom the call still waits for.
+  class AcsOffice < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_offices
+    column id : Int64, primary: true
+    column name : String?
+    getter awaited : UInt64? = 0_u64
+    around_save :carry_on
+    has_one :acs_courier, class_name: AcsCourier, foreign_key: :acs_office_id, autosave: true
+
+    private def carry_on(save : Proc(Nil)) : Nil
+      save.call
+    rescue AcsInterrupted
+      @awaited = @_autosave_operation.try(&.receiver)
+    end
+  end
+
+  class AcsCourier < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_couriers
+    column id : Int64, primary: true
+    column acs_office_id : Int64?
+
+    def save!(*, validate : Bool = true, skip_timestamps : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
+      raise AcsInterrupted.new("courier stopped")
+    end
+  end
+
   # Each save leaves a change behind, five times at most.
   class AcsSinger < Grant::Base
     connection {{ adapter_literal }}
     table acs_singers
     column id : Int64, primary: true
     column acs_singer_id : Int64?
+    column note : String?
     getter verses = 0_u8
     after_save :add_a_verse
     has_one :acs_reply, class_name: AcsSinger, foreign_key: :acs_singer_id, autosave: true
     has_many :acs_echoes, class_name: AcsSinger, foreign_key: :acs_singer_id, autosave: true
 
     private def add_a_verse : Nil
-      @verses += 1 if verses < 5_u8
+      return if verses >= 5_u8
+      @verses += 1
+      self.note = "verse #{verses}"
     end
   end
 
@@ -224,15 +324,41 @@ private def one_publisher_with_its_book : Nil
   AcsBook.all.to_a.map(&.acs_publisher_id).should eq([AcsPublisher.first!.id])
 end
 
+# Two saved people who hold each other, with nothing left to save.
+private def two_saved_people : {AcsPerson, AcsPerson, AcsPerson}
+  given = AcsPerson.create!(name: "Given")
+  ada, bea = AcsPerson.create!(name: "Ada"), AcsPerson.create!(name: "Bea")
+  ada.acs_mentor = bea
+  bea.acs_mentor = ada
+  ada.save!
+  bea.save!
+  {ada.changed?, bea.changed?}.should eq({false, false})
+  {given, ada, bea}
+end
+
+private def people : Array({String?, Int64?})
+  AcsPerson.order(id: :asc).to_a.map { |row| {row.name, row.acs_mentor_id} }
+end
+
+# The stations in a row, the last one without a name. *closed* leads back to the first.
+private def stations(size : UInt8, kind : Symbol, closed : Bool = true) : Array(AcsStation)
+  row = Array.new(size) { |index| AcsStation.new(name: index == size - 1_u8 ? nil : "Station #{index}") }
+  row.each_with_index do |station, index|
+    following = row[index + 1]? || (closed ? row.first : break)
+    kind == :belongs_to ? (station.acs_next = following) : (station.acs_branch = following)
+  end
+  row
+end
+
 describe "records that hold each other" do
   before_all do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof, AcsPermit, AcsHarbor, AcsBoat, AcsBerth, AcsStation, AcsOffice, AcsCourier] %}
       {{ model }}.migrator.drop_and_create
     {% end %}
   end
 
   before_each do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof, AcsPermit, AcsHarbor, AcsBoat, AcsBerth, AcsStation, AcsOffice, AcsCourier] %}
       {{ model }}.clear
     {% end %}
   end
@@ -372,9 +498,9 @@ describe "records that hold each other" do
         cover.acs_publisher = publisher
 
         saved = case saved_from
-                when 0 then publisher.save
-                when 1 then book.save
-                else        cover.save
+                when 0_u8 then publisher.save
+                when 1_u8 then book.save
+                else           cover.save
                 end
         saved.should be_true
         {publisher.checks, book.checks, cover.checks}.should eq({1_u8, 1_u8, 1_u8})
@@ -421,6 +547,136 @@ describe "records that hold each other" do
     end
   end
 
+  describe "two saved records" do
+    [true, false].each do |by_hand|
+      2_u8.times do |start|
+        it "are linked when the parent changed, over #{by_hand ? "a key given by hand" : "an empty key"}, from the #{start.zero? ? "parent" : "child"}" do
+          given, ada, bea = two_saved_people
+          ada.name = "Ada Lovelace"
+          bea.acs_mentor_id = by_hand ? given.id : nil
+          (start.zero? ? ada : bea).save.should be_true
+          people.should eq([{"Given", nil}, {"Ada Lovelace", bea.id}, {"Bea", ada.id}])
+          {ada.acs_mentor_id, bea.acs_mentor_id}.should eq({bea.id, ada.id})
+        end
+      end
+    end
+
+    2_u8.times do |start|
+      it "keep a key given by hand when the parent has nothing to save, from the #{start.zero? ? "parent" : "child"}" do
+        given, ada, bea = two_saved_people
+        bea.acs_mentor_id = given.id
+        (start.zero? ? ada : bea).save.should be_true
+        people.should eq([{"Given", nil}, {"Ada", bea.id}, {"Bea", given.id}])
+        bea.acs_mentor_id.should eq(given.id)
+      end
+
+      it "are linked by a code that the parent gets during the save, from the #{start.zero? ? "parent" : "child"}" do
+        harbor, boat = AcsHarbor.create!(name: "North"), AcsBoat.create!(name: "Gull")
+        harbor.acs_flagship = boat
+        boat.acs_harbor = harbor
+        harbor.save!
+        boat.harbor_code = "by hand"
+        harbor.assigned_code = "N-1"
+        harbor.name = "North Harbor"
+        (start.zero? ? harbor.save : boat.save).should be_true
+        AcsHarbor.all.to_a.map { |row| {row.name, row.code, row.acs_flagship_id} }.should eq([{"North Harbor", "N-1", boat.id}])
+        AcsBoat.all.to_a.map { |row| {row.name, row.harbor_code} }.should eq([{"Gull", "N-1"}])
+        boat.harbor_code.should eq("N-1")
+      end
+    end
+
+    it "are linked by the code that the parent has after its save" do
+      harbor, boat = AcsHarbor.create!(name: "North", code: "N-1"), AcsBoat.create!(name: "Gull")
+      harbor.acs_flagship = boat
+      boat.acs_harbor = harbor
+      harbor.assigned_code = "N-2"
+      harbor.save.should be_true
+      AcsHarbor.all.to_a.map(&.code).should eq(["N-2"])
+      AcsBoat.all.to_a.map(&.harbor_code).should eq(["N-2"])
+    end
+  end
+
+  describe "#changed_for_autosave?" do
+    it "counts a change of a partner that autosave stores" do
+      _, ada, bea = two_saved_people
+      bea.name = "Bea Miller"
+      ada.changed?.should be_false
+      ada.changed_for_autosave?.should be_true
+    end
+
+    context "at the boundary of a circle with nothing to save" do
+      it "asks each record once" do
+        _, ada, bea = two_saved_people
+        {ada.changed_for_autosave?, bea.changed_for_autosave?}.should eq({false, false})
+      end
+    end
+
+    context "just past the boundary, with an association that does not autosave" do
+      it "leaves the change of the partner out" do
+        first, second = AcsStation.create!(name: "First"), AcsStation.create!(name: "Second")
+        first.acs_next = second
+        first.save!
+        second.name = "Second Street"
+        first.changed_for_autosave?.should be_false
+      end
+    end
+  end
+
+  describe "a refusal that comes late, with the default options" do
+    [:belongs_to, :has_one].each do |kind|
+      [1_u8, 2_u8, 3_u8].each do |size|
+        it "ends the save of a circle of #{size} through #{kind}" do
+          message = size == 1_u8 ? "Name can't be blank" : (kind == :belongs_to ? "Acs next is invalid" : "Acs branch is invalid")
+          row = stations(size, kind)
+          row.first.save.should be_false
+          row.first.errors.full_messages.should eq([message])
+          row.last.errors.full_messages.should eq(["Name can't be blank"])
+          AcsStation.count.should eq(0)
+
+          row = stations(size, kind)
+          failure = expect_raises(Grant::RecordInvalid, "Validation failed: #{message}") { row.first.save! }
+          failure.message.should eq("Validation failed: #{message}")
+          failure.record.same?(row.first).should be_true
+          failure.record.errors.full_messages.should eq([message])
+          AcsStation.count.should eq(0)
+          row.all?(&.resting?).should be_true
+
+          row.last.name = "Terminus"
+          row.first.save.should be_true
+          row.first.errors.should be_empty
+          AcsStation.count.should eq(size)
+        end
+      end
+
+      it "ends when a built record leads back, after #{kind}" do
+        first, second = stations(3_u8, kind, closed: false).first(2)
+        kind == :belongs_to ? (second.acs_next = nil) : (second.acs_branch = nil)
+        built = second.acs_stops.build(name: nil)
+        kind == :belongs_to ? (built.acs_next = first) : (built.acs_branch = first)
+        first.save.should be_false
+        first.errors.full_messages.should eq([kind == :belongs_to ? "Acs next is invalid" : "Acs branch is invalid"])
+        second.errors.full_messages.should eq(["Acs stops is invalid"])
+        built.errors.full_messages.should eq(["Name can't be blank"])
+        AcsStation.count.should eq(0)
+
+        built.name = "Harbor"
+        first.save.should be_true
+        AcsStation.count.should eq(3)
+      end
+
+      it "stays an exception of the record at fault for three in a row through #{kind}" do
+        row = stations(3_u8, kind, closed: false)
+        failure = expect_raises(Grant::RecordInvalid, "Validation failed: Name can't be blank") { row.first.save }
+        failure.message.should eq("Validation failed: Name can't be blank")
+        failure.record.same?(row.last).should be_true
+        failure.record.errors.full_messages.should eq(["Name can't be blank"])
+        row.first.errors.should be_empty
+        AcsStation.count.should eq(0)
+        row.all?(&.resting?).should be_true
+      end
+    end
+  end
+
   describe "a required parent" do
     it "is missing for a child that must have a parent, with autosave: false" do
       ticket = AcsTicket.new
@@ -428,6 +684,23 @@ describe "records that hold each other" do
       ticket.save.should be_false
       ticket.errors["base"].should eq(["acs_publisher must exist"])
       {AcsTicket.count, AcsPublisher.count}.should eq({0, 0})
+    end
+
+    it "is missing while the parent saved in the same call has no value in the referenced column" do
+      harbor, berth = AcsHarbor.new(name: "North"), AcsBerth.new(name: "First")
+      harbor.acs_berth = berth
+      berth.acs_harbor = harbor
+      harbor.save.should be_false
+      berth.errors.full_messages.should eq(["acs_harbor must exist"])
+      harbor.errors.full_messages.should eq(["Acs berth is invalid"])
+      {harbor.saves, berth.saves}.should eq({1_u8, 0_u8})
+      {AcsHarbor.count, AcsBerth.count}.should eq({0, 0})
+
+      harbor.code = "N-1"
+      harbor.save.should be_true
+      {harbor.errors.size, berth.errors.size}.should eq({0, 0})
+      AcsHarbor.all.to_a.map { |row| {row.name, row.code} }.should eq([{"North", "N-1"}])
+      AcsBerth.all.to_a.map { |row| {row.name, row.harbor_code} }.should eq([{"First", "N-1"}])
     end
   end
 
@@ -461,7 +734,9 @@ describe "records that hold each other" do
       first.acs_reply = second
       second.acs_reply = first
       first.save.should be_true
-      {first.verses, second.verses}.should eq({2, 1})
+      {first.verses, second.verses}.should eq({2_u8, 1_u8})
+      {first.changed?, second.changed?}.should eq({true, true})
+      {AcsSinger.find!(first.id), AcsSinger.find!(second.id)}.map { |row| {row.note, row.acs_singer_id} }.should eq({ {"verse 1", second.id}, {nil, first.id} })
       AcsSinger.count.should eq(2)
     end
 
@@ -470,7 +745,9 @@ describe "records that hold each other" do
       first.acs_echoes << second
       second.acs_echoes << first
       first.save.should be_true
-      {first.verses, second.verses}.should eq({2, 1})
+      {first.verses, second.verses}.should eq({2_u8, 1_u8})
+      {first.changed?, second.changed?}.should eq({true, true})
+      {AcsSinger.find!(first.id), AcsSinger.find!(second.id)}.map { |row| {row.note, row.acs_singer_id} }.should eq({ {"verse 1", second.id}, {nil, first.id} })
       AcsSinger.count.should eq(2)
     end
   end
@@ -508,6 +785,40 @@ describe "records that hold each other" do
     license.code = "Z-2"
     publisher.save.should be_true
     AcsLicense.all.to_a.map { |row| {row.code, row.acs_publisher_id} }.should eq([{"Z-2", publisher.id}])
+  end
+
+  it "reports a missing publisher again after the save that gave one is rolled back" do
+    permit = AcsPermit.create!(code: "P-1")
+    permit.acs_publisher_attributes = {name: "Nobody"}
+    missing = "Acs publisher Associated record not found for update_only nested attributes"
+    permit.save.should be_true
+    permit.errors.full_messages.should eq([missing])
+
+    publisher = AcsPublisher.new(name: "Zenith")
+    publisher.acs_permit = permit
+    permit.code = nil
+    failure = expect_raises(Grant::RecordInvalid, "Validation failed: Code can't be blank") { publisher.save }
+    failure.message.should eq("Validation failed: Code can't be blank")
+    failure.record.same?(permit).should be_true
+    failure.record.errors.full_messages.should eq(["Code can't be blank"])
+    permit.acs_publisher_id.should be_nil
+
+    permit.code = "P-2"
+    permit.save.should be_true
+    permit.errors.full_messages.should eq([missing])
+
+    publisher.save.should be_true
+    permit.save.should be_true
+    permit.errors.should be_empty
+    AcsPermit.all.to_a.map { |row| {row.code, row.acs_publisher_id} }.should eq([{"P-2", publisher.id}])
+  end
+
+  it "waits for no one after a save! of the app's own stops early" do
+    office = AcsOffice.new(name: "Main")
+    office.acs_courier = AcsCourier.new
+    office.save.should be_true
+    office.awaited.should be_nil
+    {AcsOffice.count, AcsCourier.count}.should eq({1, 0})
   end
 
   it "starts again after a callback interrupts the inner save" do
@@ -548,7 +859,9 @@ describe "records that hold each other" do
     press.acs_first_proof = proof
     press.acs_proofs << proof
     failure = expect_raises(Grant::RecordInvalid, "Validation failed: Text can't be blank") { press.save }
+    failure.message.should eq("Validation failed: Text can't be blank")
     failure.record.same?(proof).should be_true
+    failure.record.errors.full_messages.should eq(["Text can't be blank"])
     {AcsPress.count, AcsProof.count}.should eq({0, 0})
   end
 
@@ -642,6 +955,36 @@ describe Grant::Autosave::Operation do
     end
   end
 
+  describe "#recall" do
+    it "marks the question and hands back its answer" do
+      operation = Grant::Autosave::Operation.new
+      asked = false
+      operation.recall { asked = operation.recalling? }.should be_true
+      asked.should be_true
+      operation.recalling?.should be_false
+    end
+
+    context "at the boundary of a question within a question" do
+      it "stays marked until the outer one ends" do
+        operation = Grant::Autosave::Operation.new
+        operation.recall do
+          operation.recall { false }.should be_false
+          operation.recalling?
+        end.should be_true
+        operation.recalling?.should be_false
+      end
+    end
+
+    context "just past the boundary, when the question raises" do
+      it "clears the mark" do
+        operation = Grant::Autosave::Operation.new
+        failure = expect_raises(AcsInterrupted, "stopped") { operation.recall { raise AcsInterrupted.new("stopped") } }
+        failure.message.should eq("stopped")
+        operation.recalling?.should be_false
+      end
+    end
+  end
+
   describe "#finish" do
     it "releases the last active save" do
       operation = Grant::Autosave::Operation.new
@@ -681,6 +1024,33 @@ describe Grant::Autosave::Policy do
       Grant::Autosave::Policy.new(false, true).checks?(false, false, false, true).should be_true
     end
 
+    it "answers every combination as the option table says" do
+      # many, owner new, target new, changed: with autosave unset, with autosave: true
+      [
+        {false, false, false, false, false, false},
+        {false, false, false, true, true, true},
+        {false, false, true, false, false, false},
+        {false, false, true, true, true, true},
+        {false, true, false, false, false, false},
+        {false, true, false, true, true, true},
+        {false, true, true, false, false, false},
+        {false, true, true, true, true, true},
+        {true, false, false, false, false, false},
+        {true, false, false, true, false, true},
+        {true, false, true, false, true, false},
+        {true, false, true, true, true, true},
+        {true, true, false, false, true, true},
+        {true, true, false, true, true, true},
+        {true, true, true, false, true, true},
+        {true, true, true, true, true, true},
+      ].each do |many, owner_new, target_new, changed, unset, on|
+        Grant::Autosave::Policy.new(false, true).checks?(many, owner_new, target_new, changed).should eq(unset)
+        Grant::Autosave::Policy.new(true, true).checks?(many, owner_new, target_new, changed).should eq(on)
+        Grant::Autosave::Policy.new(false, false).checks?(many, owner_new, target_new, changed).should be_false
+        Grant::Autosave::Policy.new(true, false).checks?(many, owner_new, target_new, changed).should be_false
+      end
+    end
+
     context "at the boundary of a new collection owner" do
       it "includes a stored child" do
         Grant::Autosave::Policy.new(false, true).checks?(true, true, false, false).should be_true
@@ -697,6 +1067,25 @@ describe Grant::Autosave::Policy do
   describe "#saves?" do
     it "saves a new partner when autosave is unset" do
       Grant::Autosave::Policy.new(false, false).saves?(true, false, true).should be_true
+    end
+
+    it "answers every combination as the option table says" do
+      # target new, moved, changed: with autosave unset, with autosave: true
+      [
+        {false, false, false, false, false},
+        {false, false, true, false, true},
+        {false, true, false, true, true},
+        {false, true, true, true, true},
+        {true, false, false, true, true},
+        {true, false, true, true, true},
+        {true, true, false, true, true},
+        {true, true, true, true, true},
+      ].each do |target_new, moved, changed, unset, on|
+        [true, false].each do |validating|
+          Grant::Autosave::Policy.new(false, validating).saves?(target_new, moved, changed).should eq(unset)
+          Grant::Autosave::Policy.new(true, validating).saves?(target_new, moved, changed).should eq(on)
+        end
+      end
     end
 
     context "at the boundary of a link change" do
@@ -718,6 +1107,25 @@ describe Grant::Autosave::Policy do
       Grant::Autosave::Policy.new(false, false).validate_write?(true, true, true).should be_true
     end
 
+    it "answers every combination as the option table says" do
+      # parent, target new, dirty: the answer with validate: true
+      [
+        {false, false, false, true},
+        {false, false, true, false},
+        {false, true, false, false},
+        {false, true, true, false},
+        {true, false, false, false},
+        {true, false, true, false},
+        {true, true, false, false},
+        {true, true, true, false},
+      ].each do |parent, target_new, dirty, wanted|
+        [true, false].each do |autosaving|
+          Grant::Autosave::Policy.new(autosaving, true).validate_write?(parent, target_new, dirty).should eq(wanted)
+          Grant::Autosave::Policy.new(autosaving, false).validate_write?(parent, target_new, dirty).should be_true
+        end
+      end
+    end
+
     context "at the boundary of a stored child with only nested changes" do
       it "requests a check on save" do
         Grant::Autosave::Policy.new(true, true).validate_write?(false, false, false).should be_true
@@ -727,6 +1135,160 @@ describe Grant::Autosave::Policy do
     context "just past the boundary with a change on the child itself" do
       it "keeps the earlier check" do
         Grant::Autosave::Policy.new(true, true).validate_write?(false, false, true).should be_false
+      end
+    end
+  end
+end
+
+describe Grant::Autosave::Arrival do
+  describe ".of" do
+    it "names a stored record with nothing to save" do
+      Grant::Autosave::Arrival.of(new_record: false, changed: false).unchanged?.should be_true
+    end
+
+    context "at the boundary of the first change" do
+      it "names a changed record" do
+        Grant::Autosave::Arrival.of(new_record: false, changed: true).changed?.should be_true
+      end
+    end
+
+    context "just past the boundary with no row yet" do
+      it "names a new record, changed or not" do
+        Grant::Autosave::Arrival.of(new_record: true, changed: false).new?.should be_true
+        Grant::Autosave::Arrival.of(new_record: true, changed: true).new?.should be_true
+        Grant::Autosave::Arrival.of(new_record: true, changed: true).changed?.should be_false
+      end
+    end
+  end
+end
+
+# Every answer of every rule, as literal values.
+describe Grant::Autosave::Rules do
+  describe ".defer?" do
+    it "owes another write to an active record that changed after its row was written" do
+      Grant::Autosave::Rules.defer?(active: true, stored: true, changed: true).should be_true
+    end
+
+    context "at the boundary where one of the three is missing" do
+      it "owes nothing" do
+        Grant::Autosave::Rules.defer?(active: false, stored: true, changed: true).should be_false
+        Grant::Autosave::Rules.defer?(active: true, stored: false, changed: true).should be_false
+        Grant::Autosave::Rules.defer?(active: true, stored: true, changed: false).should be_false
+      end
+    end
+
+    context "just past the boundary where two or three are missing" do
+      it "owes nothing" do
+        [{true, false, false}, {false, true, false}, {false, false, true}, {false, false, false}].each do |active, stored, changed|
+          Grant::Autosave::Rules.defer?(active, stored, changed).should be_false
+        end
+      end
+    end
+  end
+
+  describe ".replaces?" do
+    it "lets a new parent give its key, with autosave set or not" do
+      Grant::Autosave::Rules.replaces?(false, Grant::Autosave::Arrival::New).should be_true
+      Grant::Autosave::Rules.replaces?(true, Grant::Autosave::Arrival::New).should be_true
+    end
+
+    context "at the boundary of a changed parent" do
+      it "asks whether autosave stores the change" do
+        Grant::Autosave::Rules.replaces?(true, Grant::Autosave::Arrival::Changed).should be_true
+        Grant::Autosave::Rules.replaces?(false, Grant::Autosave::Arrival::Changed).should be_false
+      end
+    end
+
+    context "just past the boundary with an unchanged parent" do
+      it "leaves the given key alone" do
+        Grant::Autosave::Rules.replaces?(true, Grant::Autosave::Arrival::Unchanged).should be_false
+        Grant::Autosave::Rules.replaces?(false, Grant::Autosave::Arrival::Unchanged).should be_false
+      end
+    end
+  end
+
+  describe ".gives?" do
+    it "gives the key of a saved parent to an open link, or over a given key" do
+      [{true, false}, {false, true}, {true, true}].each do |open, replaces|
+        Grant::Autosave::Rules.gives?(true, open, replaces).should be_true
+      end
+    end
+
+    context "at the boundary of a given key that nothing replaces" do
+      it "leaves the key alone" do
+        Grant::Autosave::Rules.gives?(true, false, false).should be_false
+      end
+    end
+
+    context "just past the boundary, with a parent that stays out of the call" do
+      it "gives nothing" do
+        [{true, false}, {false, true}, {true, true}, {false, false}].each do |open, replaces|
+          Grant::Autosave::Rules.gives?(false, open, replaces).should be_false
+        end
+      end
+    end
+  end
+
+  describe ".key" do
+    it "takes the key of a parent that gives it" do
+      [{true, true}, {false, true}, {false, false}].each do |active, known|
+        Grant::Autosave::Rules.key(true, active, known).take?.should be_true
+      end
+    end
+
+    context "at the boundary of a parent whose key is still to come" do
+      it "waits" do
+        Grant::Autosave::Rules.key(true, true, false).wait?.should be_true
+      end
+    end
+
+    context "just past the boundary with a parent that gives nothing" do
+      it "keeps the key" do
+        [{true, true}, {true, false}, {false, true}, {false, false}].each do |active, known|
+          Grant::Autosave::Rules.key(false, active, known).keep?.should be_true
+          Grant::Autosave::Rules.key(false, active, known).take?.should be_false
+        end
+      end
+    end
+  end
+
+  describe ".drain?" do
+    it "runs the waiting writes when the last save returns" do
+      Grant::Autosave::Rules.drain?(finishing: false, idle: true, waiting: true).should be_true
+    end
+
+    context "at the boundary where a save is still active or nothing waits" do
+      it "runs nothing" do
+        [{false, true}, {true, false}, {false, false}].each do |idle, waiting|
+          Grant::Autosave::Rules.drain?(false, idle, waiting).should be_false
+        end
+      end
+    end
+
+    context "just past the boundary, while the waiting writes run" do
+      it "starts no second pass" do
+        [{true, true}, {false, true}, {true, false}, {false, false}].each do |idle, waiting|
+          Grant::Autosave::Rules.drain?(true, idle, waiting).should be_false
+        end
+      end
+    end
+  end
+
+  describe ".hear?" do
+    it "tells the owner about a record that leads back to it" do
+      Grant::Autosave::Rules.hear?(own_failure: true, leads_back: true).should be_true
+    end
+
+    context "at the boundary where the record leads elsewhere" do
+      it "leaves the exception to the caller" do
+        Grant::Autosave::Rules.hear?(own_failure: true, leads_back: false).should be_false
+      end
+    end
+
+    context "just past the boundary with the failure of another record" do
+      it "leaves the exception to the caller" do
+        Grant::Autosave::Rules.hear?(own_failure: false, leads_back: true).should be_false
+        Grant::Autosave::Rules.hear?(own_failure: false, leads_back: false).should be_false
       end
     end
   end

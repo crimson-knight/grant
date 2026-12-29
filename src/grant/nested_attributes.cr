@@ -276,7 +276,11 @@ module Grant::NestedAttributes
         {% else %}
           super
         {% end %}
+        return unless error = @_{{assoc_name.id}}_nested_parent_error
         _forget_nested_{{assoc_name.id}}_error_if_replaced
+        return if @_{{assoc_name.id}}_nested_parent_error
+        # A save that is rolled back takes the key back, and the error returns.
+        Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { @_{{assoc_name.id}}_nested_parent_error = error })
       end
 
       # Ends the error of a missing parent once the caller gave the foreign key

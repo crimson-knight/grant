@@ -398,12 +398,30 @@ The same rule applies to `has_one`, a self-reference and a circle of three.
 Each call to `valid?`, `save` or `save!` checks each record reached by
 validation once. When two paths reach an invalid record, the first path
 reports its errors. Validation and a refused save leave the rows unchanged.
-`valid?` and `save` return `false` on validation failure. `save!` raises
-`Grant::RecordInvalid`. Correct the record and call again to check it afresh.
+Correct the record and call again to check it afresh.
+
+In a circle, `valid?` and `save` return `false` for an invalid record, and
+`save!` raises `Grant::RecordInvalid`. This also holds with the default options,
+where a `has_one` or `belongs_to` partner is first checked when it is saved.
+Outside of a circle that late refusal is an exception, from `save` too: with
+three new records in a row, an invalid last one raises
+`Grant::RecordInvalid`. With `validate: true` on each association of the row it
+is checked first, and `save` returns `false`.
 
 A new record gets one row. A generated key can require a later update to
 complete a link, as when a record belongs to itself. A callback that changes
 a stored record can also require another write.
+
+A child that is saved together with its parent takes the parent's key:
+
+| The parent when the call starts | A foreign key set by hand | An empty foreign key |
+| --- | --- | --- |
+| New | gives way to the parent | is filled |
+| Changed, with `autosave: true` | gives way to the parent | is filled |
+| Nothing to save | stays | stays empty, unless the call saves the parent for another reason |
+
+It makes no difference which of the two records is saved. A required parent
+whose `primary_key:` column is still empty counts as missing.
 
 ## Testing Associations
 
