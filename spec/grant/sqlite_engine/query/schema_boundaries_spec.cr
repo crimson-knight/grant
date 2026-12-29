@@ -240,6 +240,35 @@ if SQLiteEngineReferenceLibrary.linked?
     end
   end
 
+  # These statements are new in SQLite 3.55.0 (#715). Until the engine runs them, each is refused before it writes.
+  describe "Statements that are new in SQLite 3.55.0" do
+    {
+      "ALTER TABLE p ALTER COLUMN b SET NOT NULL"                                         => %(near "ALTER": syntax error),
+      "ALTER TABLE p ALTER COLUMN b DROP NOT NULL"                                        => %(near "ALTER": syntax error),
+      "ALTER TABLE p ADD CONSTRAINT positive CHECK(a > 0)"                                => %(near "CONSTRAINT": syntax error),
+      "ALTER TABLE p DROP CONSTRAINT positive"                                            => %(near "CONSTRAINT": syntax error),
+      "ALTER TABLE p ADD CHECK(a > 0)"                                                    => %(near "CHECK": syntax error),
+      "REINDEX EXPRESSIONS"                                                               => "unable to identify the object to be reindexed",
+      "CREATE TEMP TRIGGER wide AFTER INSERT ON p BEGIN INSERT INTO aux.q VALUES(1); END" => "qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers",
+    }.each do |sql, message|
+      it "refuses #{sql} and leaves the file and the next write as they were" do
+        directory = File.tempname("new-statement")
+        pair = SQLiteWriteOracle::Pair.new(directory, "case")
+        begin
+          ["CREATE TABLE p(a, b)", "CREATE INDEX i ON p(a + 1)", "INSERT INTO p VALUES(1, 2)",
+           "ATTACH ':memory:' AS aux", "CREATE TABLE aux.q(x)"].each { |step| pair.step(step).should be_nil }
+          pair.engine_step(sql).outcome.error.should eq(message)
+          pair.file_difference.should be_nil
+          pair.step("INSERT INTO p VALUES(-1, NULL)").should be_nil
+          pair.file_difference.should be_nil
+        ensure
+          pair.close
+          FileUtils.rm_rf(directory)
+        end
+      end
+    end
+  end
+
   describe "Nested trigger preparation on an empty table" do
     it "compiles 1000 distinct programs, refuses the next and prepares again after a drop" do
       directory = File.tempname("trigger-depth")
