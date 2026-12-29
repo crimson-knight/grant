@@ -129,7 +129,7 @@ describe DB::Connection do
     if CURRENT_ADAPTER == "pg"
       it "opens a Grant transaction on the connection of a schema tenant block" do
         NoteDatabase.prepare do
-          with_schema("driver_transaction_tenant") do |schema|
+          NoteDatabase.with_tenant_schema do |schema|
             Grant::SchemaTenant.with(schema, adapter: NoteDatabase.adapter) do
               Note.with_connection do |raw|
                 raw.transaction do |transaction|
@@ -151,7 +151,7 @@ describe DB::Connection do
 
       it "opens crystal-db's own on a connection that a schema tenant block hides" do
         NoteDatabase.prepare do
-          with_schema("driver_transaction_tenant") do |schema|
+          NoteDatabase.with_tenant_schema do |schema|
             Note.with_connection do |raw|
               Grant::SchemaTenant.with(schema, adapter: NoteDatabase.adapter) do
                 raw.transaction { |transaction| transaction.should be_a(DB::TopLevelTransaction) }
@@ -163,16 +163,6 @@ describe DB::Connection do
       end
     end
   end
-end
-
-private def with_schema(schema : String, & : String ->) : Nil
-  adapter = NoteDatabase.adapter
-  Grant::SchemaTenant.drop_schema(schema, adapter: adapter, cascade: true)
-  Grant::SchemaTenant.create_schema(schema, adapter: adapter)
-  Grant::SchemaTenant.create_tables(schema, DriverTransactionNote)
-  yield schema
-ensure
-  Grant::SchemaTenant.drop_schema(schema, adapter: NoteDatabase.adapter, cascade: true)
 end
 
 describe Grant::Adapter::Base do

@@ -120,6 +120,19 @@ module DriverTransactionDatabase
     connection.exec("INSERT INTO driver_transaction_owned (owner_id) VALUES (42)")
   end
 
+  # A PostgreSQL schema with a table of its own for the model.
+  def self.with_tenant_schema(& : String ->) : Nil
+    schema = "driver_transaction_tenant"
+    Grant::SchemaTenant.drop_schema(schema, adapter: adapter, cascade: true)
+    Grant::SchemaTenant.create_schema(schema, adapter: adapter)
+    Grant::SchemaTenant.create_tables(schema, DriverTransactionNote)
+    begin
+      yield schema
+    ensure
+      Grant::SchemaTenant.drop_schema(schema, adapter: adapter, cascade: true)
+    end
+  end
+
   # Nothing is left open: *connection* takes a new crystal-db transaction and a
   # save, each of which is stored at once.
   def self.should_take_new_work(connection : DB::Connection) : Nil

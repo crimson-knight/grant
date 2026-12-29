@@ -93,6 +93,24 @@ module Grant::Transaction
     end
   end
 
+  # Raised when the block that lent a connection (`with_connection`, or
+  # `Grant::SchemaTenant.with`) ends while a transaction that `begin_transaction`
+  # opened on it is still open. The transaction was rolled back, with its
+  # savepoints. When the block raises an error of its own, that error reaches the
+  # caller and the rollback is logged.
+  #
+  # ```
+  # User.with_connection do |raw|
+  #   raw.begin_transaction
+  #   User.create!(name: "Ada")
+  # end # raises LeftOpenError, and Ada is not stored
+  # ```
+  class LeftOpenError < Grant::ErrorBase
+    def initialize(message : String = "A transaction opened with begin_transaction was still open when the block that lent its connection ended, so it was rolled back. End it with commit or rollback before the block ends.", cause : ::Exception? = nil)
+      super(message, cause)
+    end
+  end
+
   # Raised in place of COMMIT when the database has already given up the
   # transaction. PostgreSQL does that when a statement in it fails, also when the
   # app rescues the error or `destroy` returns `false` for it: it answers COMMIT

@@ -1,7 +1,8 @@
 require "./driver_transaction_note"
 
-# Every way to nest crystal-db's transaction, Grant's own, saves and raw writes
-# on one connection, up to a number of moves.
+# Every way to nest crystal-db's transaction, Grant's own, one that is begun by
+# hand and never ended, saves and raw writes on the connection that
+# `with_connection` lends, up to a number of moves.
 #
 # The facts are the open blocks and the rows written in each. `Plan` changes them
 # with plain arrays and knows nothing of Grant. `Run` makes the same moves on a
@@ -13,6 +14,7 @@ module DriverTransactionWalk
     records:   "A record is new again exactly when its save was undone.",
     errors:    "An error that no block and no rescue took reaches the caller, and nothing else does.",
     free:      "After the outermost end the connection has no transaction and takes a new one.",
+    left_open: "A transaction that was begun and never ended is undone when the block that lent its connection ends, and an error says so unless the block raises its own.",
   }
 
   enum Move
@@ -20,6 +22,7 @@ module DriverTransactionWalk
     OpenOnDriver  # tx.transaction, directly inside a crystal-db block
     OpenGrant     # Model.transaction, which joins
     OpenGrantNew  # Model.transaction(requires_new: true)
+    Forget        # raw.begin_transaction, and nothing ends it
     Save          # Model.create!
     Write         # raw.exec("INSERT ...")
     End           # the block ends normally
@@ -31,7 +34,7 @@ module DriverTransactionWalk
     RescuedFail
 
     def open? : Bool
-      value <= OpenGrantNew.value
+      value <= Forget.value
     end
 
     def rescued? : Bool
@@ -48,7 +51,9 @@ module DriverTransactionWalk
   end
 
   # One open block: how it was opened, whether an end of its own undoes its rows,
-  # and the rows written in it so far.
+  # and the rows written in it so far. After `Forget` it is the rest of the code
+  # around it, up to an `End` or an error: a savepoint left open goes with the
+  # transaction around it, and the outermost one with the lent connection.
   record Level, opened_by : Move, own_end : Bool, rows : Array(Int32) = [] of Int32
 
   # The expected outcome, from the rules alone.
@@ -58,17 +63,20 @@ module DriverTransactionWalk
     getter stored = [] of Int32
     getter list_of_undone = [] of Int32
     getter error : Move?
+    # Whether the outermost transaction was begun and never ended, and no error
+    # of the app reaches the end of the block that lent the connection.
+    getter? left_open : Bool = false
     getter number_of_rows : Int32 = 0
 
     def initialize
     end
 
-    def initialize(@levels, @list_of_saves, @stored, @list_of_undone, @error, @number_of_rows)
+    def initialize(@levels, @list_of_saves, @stored, @list_of_undone, @error, @left_open, @number_of_rows)
     end
 
     def copy : Plan
       levels = @levels.map { |level| Level.new(level.opened_by, level.own_end, level.rows.dup) }
-      Plan.new(levels, @list_of_saves.dup, @stored.dup, @list_of_undone.dup, @error, @number_of_rows)
+      Plan.new(levels, @list_of_saves.dup, @stored.dup, @list_of_undone.dup, @error, @left_open, @number_of_rows)
     end
 
     def allows?(move : Move) : Bool
@@ -84,13 +92,14 @@ module DriverTransactionWalk
     def make(move : Move) : Nil
       case move
       when .open?
-        @levels << Level.new(move, @levels.empty? || !move.open_grant?)
+        @levels << Level.new(move, @levels.empty? || !(move.open_grant? || move.forget?))
       when .save?, .write?
         @list_of_saves << @number_of_rows if move.save?
         @levels.last.rows << @number_of_rows
         @number_of_rows += 1
       when .end?
-        leave(undone: false)
+        @left_open = forgotten?(@levels.last)
+        leave(undone: @left_open)
       else
         raise_out(move.signal, move.rescued?)
       end
@@ -99,14 +108,20 @@ module DriverTransactionWalk
     private def raise_out(signal : Move, rescued : Bool) : Nil
       until @levels.empty?
         level = @levels.last
+        @left_open = rescued && forgotten?(level)
         leave(undone: level.own_end)
         return if takes?(level, signal) || rescued
       end
       @error = signal
     end
 
+    private def forgotten?(level : Level) : Bool
+      level.opened_by.forget? && level.own_end
+    end
+
     # A block takes the rollback signal of its own library.
     private def takes?(level : Level, signal : Move) : Bool
+      return false if level.opened_by.forget?
       by_grant = level.opened_by.open_grant? || level.opened_by.open_grant_new?
       by_grant ? signal.grant_undo? : signal.driver_undo?
     end
@@ -130,6 +145,7 @@ module DriverTransactionWalk
     records:   Fault::ForgetsRecords,
     errors:    Fault::RaisesItsOwnError,
     free:      Fault::StaysOpen,
+    left_open: Fault::GoesBackOpen,
   }
 
   enum Fault
@@ -138,6 +154,12 @@ module DriverTransactionWalk
     ForgetsRecords
     RaisesItsOwnError
     StaysOpen
+    GoesBackOpen
+
+    # Whether the end of `with_connection` finds nothing to undo.
+    def lends_without_looking? : Bool
+      stays_open? || goes_back_open?
+    end
   end
 
   # Stands in for the connection and hands out transactions with one fault.
@@ -195,37 +217,57 @@ module DriverTransactionWalk
     end
   end
 
-  # Makes the moves of one case on the database.
+  # Makes the moves of one case on the database, inside a `with_connection` of
+  # its own.
   class Run
     getter list_of_records = {} of Int32 => DriverTransactionNote
     getter error : Exception?
     # Whether an `after_commit` ran while a block was still open.
     getter? committed_early : Bool = false
+    getter lent : DB::Connection?
     @position : Int32 = 0
     @number_of_rows : Int32 = 0
     @rescued : Bool = false
 
-    def initialize(@raw : DB::Connection, @opener : DB::Connection | BrokenConnection, @moves : Array(Move))
+    def initialize(@moves : Array(Move), @fault : Fault?)
     end
 
     def perform : Nil
-      open(next_move, nil)
+      lend do |raw|
+        @lent = raw
+        fault = @fault
+        open(next_move, nil, raw, fault ? BrokenConnection.new(raw, fault) : raw)
+      end
     rescue error
       @error = error
     end
 
+    private def lend(& : DB::Connection ->) : Nil
+      adapter = DriverTransactionDatabase.adapter
+      if @fault.try(&.lends_without_looking?)
+        adapter.open_transaction_connection do |raw|
+          Fiber.current.grant_pinned_connections = {adapter => raw}
+          yield raw
+        ensure
+          Fiber.current.grant_pinned_connections = nil
+        end
+      else
+        adapter.with_connection { |raw| yield raw }
+      end
+    end
+
     # Makes the moves inside one block, up to the one that ends it. *transaction*
     # is what crystal-db yielded, when the block is one of its own.
-    private def fill(transaction : DB::Transaction?) : Nil
+    private def fill(transaction : DB::Transaction?, raw : DB::Connection, opener : DB::Connection | BrokenConnection) : Nil
       loop do
         move = next_move
         if move.open?
-          open(move, transaction)
+          open(move, transaction, raw, opener)
         elsif move.save?
           number = next_row
           @list_of_records[number] = DriverTransactionNote.create!(body: number.to_s)
         elsif move.write?
-          DriverTransactionDatabase.write_raw(@raw, next_row.to_s)
+          DriverTransactionDatabase.write_raw(raw, next_row.to_s)
         elsif move.end?
           return
         else
@@ -237,22 +279,25 @@ module DriverTransactionWalk
     end
 
     # The app's `rescue`, when it has one, stands right outside the block.
-    private def open(move : Move, transaction : DB::Transaction?) : Nil
-      open_block(move, transaction)
+    private def open(move : Move, transaction : DB::Transaction?, raw : DB::Connection, opener : DB::Connection | BrokenConnection) : Nil
+      open_block(move, transaction, raw, opener)
     rescue error
       raise error unless @rescued
       @rescued = false
     end
 
-    private def open_block(move : Move, transaction : DB::Transaction?) : Nil
+    private def open_block(move : Move, transaction : DB::Transaction?, raw : DB::Connection, opener : DB::Connection | BrokenConnection) : Nil
       if move.open_driver?
-        @opener.transaction { |inner| fill(inner) }
+        opener.transaction { |inner| fill(inner, raw, opener) }
       elsif move.open_on_driver? && transaction
-        transaction.transaction { |inner| fill(inner) }
+        transaction.transaction { |inner| fill(inner, raw, opener) }
       elsif move.open_grant?
-        DriverTransactionNote.transaction { fill(nil) }
+        DriverTransactionNote.transaction { fill(nil, raw, opener) }
+      elsif move.forget?
+        opener.begin_transaction
+        fill(nil, raw, opener)
       else
-        DriverTransactionNote.transaction(requires_new: true) { fill(nil) }
+        DriverTransactionNote.transaction(requires_new: true) { fill(nil, raw, opener) }
       end
     end
 
@@ -277,7 +322,7 @@ module DriverTransactionWalk
   # One outermost block after another, each with every continuation of at most
   # *limit* moves that ends all its blocks.
   def self.each_case(limit : Int32, &block : Array(Move), Plan ->) : Nil
-    {Move::OpenDriver, Move::OpenGrant}.each { |move| extend_case([] of Move, Plan.new, move, limit, block) }
+    {Move::OpenDriver, Move::OpenGrant, Move::Forget}.each { |move| extend_case([] of Move, Plan.new, move, limit, block) }
   end
 
   private def self.extend_case(moves : Array(Move), plan : Plan, move : Move, limit : Int32, block : Array(Move), Plan ->) : Nil
@@ -292,23 +337,29 @@ module DriverTransactionWalk
     moves.pop
   end
 
-  # Runs one case on *raw* and returns the names of the rules that it broke.
-  def self.broken_rules(raw : DB::Connection, moves : Array(Move), plan : Plan, opener : DB::Connection | BrokenConnection = raw) : Array(Symbol)
+  # Runs one case and returns the names of the rules that it broke.
+  def self.broken_rules(moves : Array(Move), plan : Plan, fault : Fault? = nil) : Array(Symbol)
     DriverTransactionNote.list_of_committed.clear
     DriverTransactionNote.list_of_rolled_back.clear
-    run = Run.new(raw, opener, moves)
+    run = Run.new(moves, fault)
     run.perform
 
-    free = free_again?(raw)
-    stored = raw.query_all("SELECT body FROM driver_transaction_notes", as: String).map(&.to_i).sort!
-    raw.exec("DELETE FROM driver_transaction_notes")
+    free = !Grant::Transaction.in_explicit_transaction?
+    Grant::Transaction.clear_fiber_stack
+    stored = [] of Int32
+    DriverTransactionNote.with_connection do |raw|
+      free = false unless raw.same?(run.lent) && free_again?(raw)
+      stored = raw.query_all("SELECT body FROM driver_transaction_notes", as: String).map(&.to_i).sort!
+      raw.exec("DELETE FROM driver_transaction_notes")
+    end
 
     broken = [] of Symbol
     broken << :stored unless stored == plan.stored.sort
     broken << :callbacks if run.committed_early? || !callbacks_match?(plan)
     broken << :records unless run.list_of_records.all? { |number, record| record.new_record? == !plan.stored.includes?(number) }
-    broken << :errors unless error_matches?(run.error, plan.error)
+    broken << :errors unless error_matches?(run.error, plan)
     broken << :free unless free
+    broken << :left_open unless !moves.first.forget? || (stored.empty? && error_matches?(run.error, plan))
     broken
   end
 
@@ -317,18 +368,18 @@ module DriverTransactionWalk
       DriverTransactionNote.list_of_rolled_back == plan.list_of_undone.map(&.to_s)
   end
 
-  private def self.error_matches?(error : Exception?, expected : Move?) : Bool
-    return error.nil? unless expected
+  private def self.error_matches?(error : Exception?, plan : Plan) : Bool
+    return error.is_a?(Grant::Transaction::LeftOpenError) if plan.left_open?
+    return error.nil? unless expected = plan.error
     return error.is_a?(DB::Rollback) if expected.driver_undo?
     return error.is_a?(Grant::Transaction::Rollback) if expected.grant_undo?
     error.is_a?(AppError) && error.message == "the app's own"
   end
 
-  # Whether Grant and the database have no open transaction, and a new one ends
-  # with a new row stored. Undoes one that was left open.
+  # Whether *raw* has no open transaction, and a new one ends with a new row
+  # stored. Undoes one that was left open.
   private def self.free_again?(raw : DB::Connection) : Bool
-    free = !Grant::Transaction.in_explicit_transaction? && !raw.grant_in_transaction?
-    Grant::Transaction.clear_fiber_stack
+    free = !raw.grant_in_transaction?
     raw.grant_leave_transaction
     # SQLite refuses a ROLLBACK without a transaction. The servers accept it, and
     # the rows are missing afterward when one was open.
@@ -348,14 +399,14 @@ module DriverTransactionWalk
 
   record Report, number_of_cases : Int32, list_of_failures : Array(String), broken : Set(Symbol)
 
-  # Runs every case of at most *limit* moves on the connection *raw*.
-  def self.walk(raw : DB::Connection, limit : Int32) : Report
+  # Runs every case of at most *limit* moves.
+  def self.walk(limit : Int32) : Report
     number_of_cases = 0
     failures = [] of String
     broken = Set(Symbol).new
     each_case(limit) do |moves, plan|
       number_of_cases += 1
-      rules = broken_rules(raw, moves, plan)
+      rules = broken_rules(moves, plan)
       next if rules.empty?
       broken.concat(rules)
       failures << describe_failure(moves, rules) if failures.size < 10
@@ -365,12 +416,11 @@ module DriverTransactionWalk
 
   # The first case of at most *limit* moves in which the version with the fault of
   # *rule* breaks it, or `nil`.
-  def self.first_failure(raw : DB::Connection, limit : Int32, rule : Symbol) : String?
-    opener = BrokenConnection.new(raw, FAULTS[rule])
+  def self.first_failure(limit : Int32, rule : Symbol) : String?
     failure = nil.as(String?)
     each_case(limit) do |moves, plan|
       next if failure
-      rules = broken_rules(raw, moves, plan, opener)
+      rules = broken_rules(moves, plan, FAULTS[rule])
       failure = describe_failure(moves, [rule]) if rules.includes?(rule)
     end
     failure

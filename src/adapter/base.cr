@@ -437,6 +437,10 @@ abstract class Grant::Adapter::Base
   # The connection is held for the whole block, so keep slow non-database work
   # out of it: a fiber that idles while holding a connection starves the pool.
   #
+  # A transaction opened with `begin_transaction` has to end before the block
+  # does: one that is still open is rolled back, and
+  # `Grant::Transaction::LeftOpenError` says so.
+  #
   # Written without `return`, for the reason that `Grant::Transaction.run` gives.
   def with_connection(& : DB::Connection -> T) : T forall T
     owned = Grant::SchemaTenant.current_connection?(self) ||
@@ -449,7 +453,7 @@ abstract class Grant::Adapter::Base
         pins = (Fiber.current.grant_pinned_connections ||= {} of Grant::Adapter::Base => DB::Connection)
         pins[self] = conn
         begin
-          yield conn
+          Grant::Transaction.undoing_what_is_left_open(conn) { yield conn }
         ensure
           pins.delete(self)
         end

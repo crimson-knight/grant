@@ -125,6 +125,65 @@ module Grant::Transaction
     handle
   end
 
+  # Runs the block that a lender of *connection* gives to the app. A transaction
+  # that `begin_transaction` opened on it and nothing ended is then rolled back,
+  # and the caller gets a `LeftOpenError`, or the block's own error if it raised.
+  #
+  # Once only, as in `.run`: after `return` or `break` an error raised further
+  # out passes here again, and one that the block rescued is raised again.
+  #
+  # :nodoc:
+  # collar: none, the lenders alone call it; driver_left_open_spec.cr covers its boundary through them.
+  def self.undoing_what_is_left_open(connection : DB::Connection, & : -> T) : T forall T
+    ended = false
+    block_error = nil.as(::Exception?)
+    left_open = nil.as(LeftOpenError?)
+    begin
+      yield
+    rescue ex : ::Exception
+      block_error = ex
+      raise ex
+    ensure
+      unless ended
+        ended = true
+        left_open = undo_left_open(connection)
+        if left_open && block_error
+          Grant::Log.warn(exception: left_open) { "Preserving block exception #{block_error.class} after its open transaction was rolled back" }
+        end
+      end
+      raise left_open if left_open && !block_error
+    end
+  end
+
+  # Rolls back the transaction that is open on *connection* and returns the error
+  # that tells of it, or `nil` when none is open. A connection that refuses the
+  # ROLLBACK is closed, so that the pool does not lend it again.
+  private def self.undo_left_open(connection : DB::Connection) : LeftOpenError?
+    return unless state = open_state_on?(connection)
+
+    callbacks = [] of Proc(Nil)
+    failure = nil.as(::Exception?)
+    begin
+      settle_real(state, Grant::Events::TransactionOutcome::Rollback, callbacks)
+    rescue ex : ::Exception
+      failure = ex
+      close_refusing(connection)
+    end
+    release_manual(state)
+    begin
+      run_due_callbacks(callbacks)
+    rescue ex : ::Exception
+      failure ||= ex
+    end
+    LeftOpenError.new(cause: failure)
+  end
+
+  private def self.close_refusing(connection : DB::Connection) : Nil
+    connection.close
+  rescue ex : DB::Error | IO::Error
+    Grant::Log.warn(exception: ex) { "Could not close a connection that refused a ROLLBACK" }
+  end
+
   private def self.open_state_on?(connection : DB::Connection) : TransactionState?
     Fiber.current.grant_transaction_stack.try(&.reverse_each.find(&.raw_connection.same?(connection)))
   end
