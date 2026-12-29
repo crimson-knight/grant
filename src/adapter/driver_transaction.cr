@@ -166,15 +166,11 @@ module Grant::Transaction
   private def self.undo_left_open(state : TransactionState) : NoReturn
     callbacks = [] of Proc(Nil)
     begin
-      begin
-        settle_real(state, Grant::Events::TransactionOutcome::Rollback, callbacks)
-      rescue ex
-        # So that the pool does not lend it again.
-        state.raw_connection.close
-        raise ex
-      ensure
-        release_manual(state)
-      end
+      settle_real(state, Grant::Events::TransactionOutcome::Rollback, callbacks)
+    rescue ex
+      # So that the pool does not lend it again.
+      state.raw_connection.close
+      raise ex
     ensure
       run_due_callbacks(callbacks)
     end
