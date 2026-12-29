@@ -29,31 +29,54 @@ module Grant::SQLiteEngine::Query
       when SQL::BinaryOperation then return binary_operation(value)
       when SQL::LikeOperation   then record_computed(:function_call)
       when SQL::Literal
-        record_computed(:function_call) if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
+        record_computed(:function_call) if current_time_literal?(value)
       when SQL::Raise           then record_computed(:raise_abort) if value.action.abort?
       when SQL::ColumnReference then column_read(value)
-      when SQL::Exists          then query(value.query, :exists)
-      when SQL::ScalarSubquery  then query(value.query, :one_row)
-      when SQL::InSelect        then query(value.query, :rows)
+      else
+        return if query_operand_skipped?(value)
+      end
+      ParameterScan::Walker.each_child(value) { |child| expression(child) }
+    end
+
+    private def current_time_literal?(value : SQL::Literal) : Bool
+      value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
+    end
+
+    private def query_operand_skipped?(value : SQL::Expression) : Bool
+      case value
+      when SQL::Exists         then query(value.query, :exists)
+      when SQL::ScalarSubquery then query(value.query, :one_row)
+      when SQL::InSelect       then query(value.query, :rows)
       when SQL::InTable
         value.arguments.try(&.each { |argument| expression(argument) })
         table_rows(value) unless value.arguments
       when SQL::InList
         # The parser replaces `x IN ()` with FALSE.
-        return if value.values.empty?
+        return value.values.empty?
       end
-      ParameterScan::Walker.each_child(value) { |child| expression(child) }
+      false
     end
 
     private def binary_operation(value : SQL::BinaryOperation) : Nil
       return if ConstantCondition.dropped_by_parser?(value)
-      simplified = ConstantCondition.simplified(value)
-      unless simplified.same?(value)
-        computing(:names) { operands(value) }
-        return expression(simplified)
+      return operands(value) if @computing.names?
+      retained = ConstantCondition.simplified(value, immediate: true) { |reference| bound_column?(reference) }
+      unless retained.same?(value)
+        discarded = retained.same?(value.left) ? value.right : value.left
+        computing(:names) { expression(discarded) }
+        return expression(retained)
       end
       record_computed(:function_call) if value.operator.extract? || value.operator.extract_text?
       operands(value)
+    end
+
+    private def bound_column?(reference : SQL::ColumnReference) : Bool
+      scope = @scope
+      while scope
+        return true if scope.finds?(reference) || aliased(scope, reference)
+        scope = scope.outer
+      end
+      false
     end
 
     private def operands(value : SQL::BinaryOperation) : Nil
@@ -202,7 +225,8 @@ module Grant::SQLiteEngine::Query
     private def trigger_row?(reference : SQL::ColumnReference) : Bool
       event, qualifier = @trigger_event, reference.table
       return false unless event && qualifier
-      return false unless (qualifier.same?("new") && !event.delete?) || (qualifier.same?("old") && !event.insert?)
+      available = (qualifier.same?("new") && !event.delete?) || (qualifier.same?("old") && !event.insert?)
+      return false unless available
       name = reference.column.value
       case target = @trigger_target
       in WriteTable then table_source(target.name, target.table_info, nil).names?(name)
@@ -245,7 +269,8 @@ module Grant::SQLiteEngine::Query
     # column of a query that C merges into the one around it.
     private def source_column(source : Source, position : Int32) : Nil
       return if settled?
-      return unless @computing.columns? || (source.kept_apart? && !@computing.names?)
+      return if @computing.names?
+      return unless @computing.columns? || source.kept_apart?
       if table = source.table
         virtual_column(table, table.list_of_columns[position])
       elsif source.computes?(position)

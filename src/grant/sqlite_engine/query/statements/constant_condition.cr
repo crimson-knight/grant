@@ -2,19 +2,30 @@ module Grant::SQLiteEngine::Query
   # The conditions C settles before the statement runs: beside a plain
   # number, TRUE, FALSE or an empty IN list, one side of an AND or OR is never computed.
   module ConstantCondition
-    # What C computes of *value* (sqlite3ExprSimplifiedAndOr): the side that
-    # decides an AND or OR, or *value* itself.
-    def self.simplified(value : SQL::Expression) : SQL::Expression
+    # Returns the operand C retains. The journal walks the immediate
+    # operand so that even a nested discarded branch contributes its names.
+    def self.simplified(value : SQL::Expression, immediate : Bool = false, &bound : SQL::ColumnReference -> Bool) : SQL::Expression
       return value unless value.is_a?(SQL::BinaryOperation) && (value.operator.and? || value.operator.or?)
-      left = simplified(value.left)
-      right = simplified(value.right)
-      if always?(left, true) || always?(right, false)
-        value.operator.and? ? right : left
-      elsif always?(right, true) || always?(left, false)
-        value.operator.and? ? left : right
+      left = simplified(value.left, &bound)
+      right = simplified(value.right, &bound)
+      a = truth_value(left, &bound)
+      b = truth_value(right, &bound)
+      if a == true || b == false
+        keep_left = value.operator.or?
+      elsif b == true || a == false
+        keep_left = value.operator.and?
       else
-        value
+        return value
       end
+      return keep_left ? value.left : value.right if immediate
+      keep_left ? left : right
+    end
+
+    private def self.truth_value(value : SQL::Expression, &bound : SQL::ColumnReference -> Bool) : Bool?
+      return literal_truth(value) unless value.is_a?(SQL::ColumnReference)
+      return if value.table
+      truth = value.column.truth_value
+      truth unless truth.nil? || bound.call(value)
     end
 
     # Whether C's parser replaces *value* with 0 before it looks at a name
@@ -24,7 +35,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def self.parsed_as_zero?(value : SQL::Expression) : Bool
-      return always?(value, false) if value.is_a?(SQL::Literal) || value.is_a?(SQL::InList)
+      return literal_truth(value) == false if value.is_a?(SQL::Literal) || value.is_a?(SQL::InList)
       value.is_a?(SQL::BinaryOperation) && value.operator.and? &&
         (parsed_as_zero?(value.left) || parsed_as_zero?(value.right)) && !calls_function?(value)
     end
@@ -40,19 +51,14 @@ module Grant::SQLiteEngine::Query
       ParameterScan::Walker.children(value).any? { |child| calls_function?(child) }
     end
 
-    # sqlite3ExprAlwaysTrue and sqlite3ExprAlwaysFalse, which *expected*
-    # chooses: a plain number of 32 bits, or the word TRUE or FALSE.
-    private def self.always?(value : SQL::Expression, expected : Bool) : Bool
+    # Literal constants are known before names resolve.
+    private def self.literal_truth(value : SQL::Expression) : Bool?
       case value
       when SQL::Literal
         number = value.text.to_i32?(prefix: true) if value.kind.integer?
-        !number.nil? && (number != 0) == expected
-      when SQL::ColumnReference
-        value.table.nil? && value.column.text.compare(expected ? "true" : "false", case_insensitive: true) == 0
+        number != 0 if number
       when SQL::InList
-        value.values.empty? && value.negated == expected
-      else
-        false
+        value.negated if value.values.empty?
       end
     end
   end

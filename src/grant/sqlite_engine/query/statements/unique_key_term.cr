@@ -72,7 +72,7 @@ module Grant::SQLiteEngine::Query
             condition(where.right)
           when .or?
             # A constant side is gone before the planner looks (exprAnalyze).
-            simplified = ConstantCondition.simplified(where)
+            simplified = ConstantCondition.simplified(where) { |reference| !own_position(reference).nil? }
             condition(simplified) unless simplified.same?(where) || explicit_collation(where)
           when .equal?, .double_equal?      then equality(where.left, where.right, is: false)
           when .is?, .is_not_distinct_from? then equality(where.left, where.right, is: true) unless null_or_truth?(where.right)
@@ -113,7 +113,7 @@ module Grant::SQLiteEngine::Query
 
       # TRUE or FALSE, which a column of that name comes before.
       private def truth?(value : SQL::ColumnReference) : Bool
-        value.table.nil? && value.column.text.downcase.in?("true", "false")
+        value.table.nil? && !value.column.truth_value.nil?
       end
 
       # The position of the written table's column *value* names, -1 for the
