@@ -46,17 +46,20 @@ describe "Dirty tracking before save" do
     post.title = "b"
     post.has_changes_to_save?.should be_true
 
-    # Warm up, then compare GC bytes across many calls.
+    # The counter covers the whole process, and the collector itself can add a few
+    # bytes to it. An allocation in the call costs at least 16 bytes each time, so
+    # less than one byte per call means that the call allocates nothing.
+    calls = 1000
     post.has_changes_to_save?
     GC.collect
     before = GC.stats.total_bytes
-    1000.times { post.has_changes_to_save? }
-    (GC.stats.total_bytes - before).should eq(0)
+    calls.times { post.has_changes_to_save? }
+    (GC.stats.total_bytes - before).should be < calls
 
     clean = F01Post.create!(title: "a")
     clean.has_changes_to_save?
     before = GC.stats.total_bytes
-    1000.times { clean.has_changes_to_save? }
-    (GC.stats.total_bytes - before).should eq(0)
+    calls.times { clean.has_changes_to_save? }
+    (GC.stats.total_bytes - before).should be < calls
   end
 end

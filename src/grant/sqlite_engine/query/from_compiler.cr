@@ -69,13 +69,14 @@ module Grant::SQLiteEngine::Query
                       context.list_of_entries.any?(&.column_index(name))
                     end
                   end
-          conditions = names.map do |name|
+          conditions = names.map_with_index do |name, name_index|
             left = context.list_of_entries.find(&.column_index(name))
             right_index = entry.column_index(name)
             left_index = left.try(&.column_index(name))
             unless left && right_index && left_index
               raise SQLError.new("cannot join using column #{name} - column not present in both tables")
             end
+            @session.column_rename.try(&.joined(using.try(&.[name_index]), left, left_index.to_u32, entry, right_index.to_u32))
             entry.merged_columns << right_index
             left_expression = left.table.try(&.rowid_alias) == left_index ? rowid_expression(left) : column_expression(left, left_index)
             right_expression = entry.table.try(&.rowid_alias) == right_index ? rowid_expression(entry) : column_expression(entry, right_index)
@@ -355,6 +356,19 @@ module Grant::SQLiteEngine::Query
       split == last ? nil : split + 1
     end
 
+    # Tells a running RENAME COLUMN what an ORDER BY name of a recursive CTE is:
+    # the alias of the result column at *position* of *core*, or its name again.
+    private def report_recursive_term(term : SQL::ColumnReference, core : SQL::SelectCore, position : UInt32) : Nil
+      rename = @session.column_rename || return
+      return unless core.is_a?(SQL::SelectClause) && core.columns.none?(SQL::AllColumns)
+      column = core.columns[position].as?(SQL::ExpressionColumn) || return
+      if column.alias_name
+        rename.aliased(term.column, position)
+      elsif (result = column.expression).is_a?(SQL::ColumnReference)
+        rename.repeated(term, result)
+      end
+    end
+
     # SF_Aggregate: the SELECT groups or calls an aggregate function.
     private def aggregate_core?(core : SQL::SelectCore) : Bool
       return false unless core.is_a?(SQL::SelectClause)
@@ -414,11 +428,16 @@ module Grant::SQLiteEngine::Query
           # resolveCompoundOrderBy matches a name against each SELECT's
           # result columns, leftmost first, not the CTE's column list.
           wanted = reference.column.value
-          position = initial_plan.list_of_column_names.index { |column_name| column_name.compare(wanted, case_insensitive: true) == 0 } ||
-                     recursive_plan.list_of_column_names.index { |column_name| column_name.compare(wanted, case_insensitive: true) == 0 }
+          core = query.cores[0]
+          position = initial_plan.list_of_column_names.index { |column_name| column_name.compare(wanted, case_insensitive: true) == 0 }
+          unless position
+            core = recursive_cores[0]
+            position = recursive_plan.list_of_column_names.index { |column_name| column_name.compare(wanted, case_insensitive: true) == 0 }
+          end
           unless position
             raise SQLError.new("#{Compiler.ordinal(term_index + 1)} ORDER BY term does not match any column in the result set")
           end
+          report_recursive_term(reference, core, position.to_u32)
         end
         raise UnsupportedSQL.new("ORDER BY expression in a recursive CTE") unless position
         sort_key(term, position, columns[position].collation)
