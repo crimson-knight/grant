@@ -26,6 +26,17 @@ class CreatePostsOutsideTransaction < Grant::Schema::Migration
   end
 end
 
+class RebuildPostsKeepingComments < Grant::Schema::Migration
+  migration_version 20261222000506
+
+  def up : Nil
+    execute "CREATE TABLE new_posts(id INTEGER PRIMARY KEY, title VARCHAR(50))"
+    execute "INSERT INTO new_posts SELECT id, title FROM posts"
+    drop_table :posts
+    execute "ALTER TABLE new_posts RENAME TO posts"
+  end
+end
+
 class DropPostsWithActions < Grant::Schema::Migration
   migration_version 20261222000505
   disable_ddl_transaction!
@@ -56,9 +67,13 @@ private def check_comments(db : DB::Connection) : Nil
   db.scalar("PRAGMA foreign_keys").should eq 1_i64
 end
 
+private def refusal_message(action : String = "CASCADE", parent : String = %("main"."posts"), child : String = %("comments")) : String
+  %(Cannot drop #{parent} with SQLite foreign keys on. Referencing rows in #{child} (ON DELETE #{action}). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
+end
+
 private def expect_drop_refusal(action : String = "CASCADE", parent : String = %("main"."posts"), child : String = %("comments"), &) : Nil
   error = expect_raises(Grant::Schema::ReferencedTableError, "Cannot drop") { yield }
-  error.message.should eq %(Cannot drop #{parent} with SQLite foreign keys on. Referencing rows in #{child} (ON DELETE #{action}). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
+  error.message.should eq refusal_message(action, parent, child)
 end
 
 private def check_refusal(action : String) : Array(String)
@@ -284,6 +299,31 @@ describe Grant::Schema::SchemaStatements do
         end
       end
 
+      it "keeps SQLite's own refusal when the author permits a restricted drop" do
+        with_drop_database do |_, db, statements|
+          seed_posts(db, "RESTRICT")
+          error = expect_raises(Grant::InvalidForeignKey, "FOREIGN KEY constraint failed") do
+            statements.drop_table(:posts, allow_foreign_key_actions: true)
+          end
+          error.message.should eq "FOREIGN KEY constraint failed"
+          db.exec "BEGIN"
+          check_comments(db)
+          db.scalar("SELECT title FROM posts").should eq "original"
+          db.exec "ROLLBACK"
+        end
+      end
+
+      it "runs the guide's copy and rename with the original child links" do
+        with_drop_database do |adapter, db, _|
+          seed_posts(db)
+          Grant::Schema::MigrationContext.for(adapter, RebuildPostsKeepingComments, verbose: false).migrate.should eq [20261222000506_i64]
+          db.query_all("SELECT id, title FROM posts", as: {Int64, String}).should eq [{7_i64, "original"}]
+          check_comments(db)
+          db.exec "BEGIN"
+          db.exec "ROLLBACK"
+        end
+      end
+
       it "observes a manual change to enforcement on this connection" do
         with_drop_database do |_, db, statements|
           seed_posts(db)
@@ -381,7 +421,8 @@ if CURRENT_ADAPTER == "sqlite"
         it "refuses before the replacement" do
           with_drop_database do |_, db, statements|
             seed_posts(db)
-            expect_drop_refusal { statements.create_table(:posts, force: true) { } }
+            error = expect_raises(Grant::Schema::ReferencedTableError, refusal_message) { statements.create_table(:posts, force: true) { } }
+            error.message.should eq refusal_message
             db.scalar("SELECT title FROM posts").should eq "original"
             check_comments(db)
           end
@@ -413,7 +454,8 @@ if CURRENT_ADAPTER == "sqlite"
         it "checks the explicit table name" do
           with_drop_database do |_, db, statements|
             seed_posts(db)
-            expect_drop_refusal { statements.drop_join_table(:a, :b, table_name: :posts) }
+            error = expect_raises(Grant::Schema::ReferencedTableError, refusal_message) { statements.drop_join_table(:a, :b, table_name: :posts) }
+            error.message.should eq refusal_message
             check_comments(db)
           end
         end
@@ -533,7 +575,8 @@ if CURRENT_ADAPTER == "sqlite"
             recorder = Grant::Schema::CommandRecorder.new
             recorder.drop_table(:posts) { }
             seed_posts(db)
-            expect_drop_refusal { recorder.commands.first.apply(statements) }
+            error = expect_raises(Grant::Schema::ReferencedTableError, refusal_message) { recorder.commands.first.apply(statements) }
+            error.message.should eq refusal_message
             check_comments(db)
           end
         end

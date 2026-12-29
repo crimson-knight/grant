@@ -8,13 +8,13 @@ module Grant::Schema
     def initialize(@enforced : Bool, @allowed : Bool)
     end
 
-    # Requires a catalog check only for an enforced drop without permission.
+    # collar: none, sqlite_drop_policy_spec.cr covers all four settings of these two flags.
     def checks? : Bool
       @enforced && !@allowed
     end
 
     # Lists each live external table and action once, in display order.
-    # An empty result permits the drop.
+    # collar: none, the result is a list. sqlite_drop_policy_spec.cr checks every list through three keys.
     def refusals(keys : Array(Key)) : Array(::String)
       actions = [] of ::String
       return actions unless checks?

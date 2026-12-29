@@ -297,7 +297,7 @@ module Grant::Schema
     end
 
     # A forced create has one target and keeps the entire replacement together.
-    # Multiple drops check the catalog left by each preceding statement.
+    # collar: none, #create_table and #drop_table in drop_table_spec.cr cover zero and one live reference per target.
     private def execute_drops(list_of_tables : Array(::String), statements : Array(::String), allow_actions : Bool) : Nil
       return execute_together(statements) unless dialect.sqlite?
       @adapter.with_connection do |db|

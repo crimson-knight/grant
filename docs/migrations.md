@@ -214,14 +214,43 @@ before sending the drop. The error lists each referencing table and its
 an attached database. The check also runs when Grant reverses `create_table`,
 replaces a table with `force:`, or runs `drop_join_table`.
 
-- To keep the child rows while rebuilding, use a normal migration or turn
-  enforcement off around the complete change as shown below. Restore it on
-  the same connection even if the change fails.
-- To let SQLite apply its actions, use
-  `drop_table :posts, allow_foreign_key_actions: true`. This can delete
-  comments with `ON DELETE CASCADE` or clear their post IDs with
-  `ON DELETE SET NULL`. SQLite can still reject the drop. The existing
-  `cascade:` option applies only to PostgreSQL.
+Suppose `posts(id, title)` has a primary key on `id`, and `comments.post_id`
+references it. Choose one of these migrations.
+
+**Keep the comments and their links.** Use Grant's normal migration
+transaction for the complete rebuild. Grant turns off enforcement before
+the transaction and restores the original setting afterward.
+
+```crystal
+class RebuildPostsKeepingComments < Grant::Schema::Migration
+  migration_version 20261222000506
+
+  def up : Nil
+    execute "CREATE TABLE new_posts(id INTEGER PRIMARY KEY, title VARCHAR(50))"
+    execute "INSERT INTO new_posts SELECT id, title FROM posts"
+    drop_table :posts
+    execute "ALTER TABLE new_posts RENAME TO posts"
+  end
+end
+```
+
+**Let SQLite apply its rules.** With enforcement on, this migration deletes
+matching comments for `ON DELETE CASCADE` or clears their post IDs for
+`ON DELETE SET NULL`. A `RESTRICT` constraint can still stop the drop.
+
+```crystal
+class DropPostsWithActions < Grant::Schema::Migration
+  migration_version 20261222000505
+  disable_ddl_transaction!
+
+  def up : Nil
+    drop_table :posts, allow_foreign_key_actions: true
+  end
+end
+```
+
+The `cascade:` option applies only to PostgreSQL. For a manual rebuild
+outside a transaction, see the enforcement steps below.
 
 An empty child table, a NULL key, an unmatched key and self-references
 alone leave the drop unchanged. `if_exists: true` still skips a missing table.
