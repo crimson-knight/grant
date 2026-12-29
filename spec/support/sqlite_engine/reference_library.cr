@@ -1,4 +1,3 @@
-require "spec"
 require "../../../src/grant/drivers/sqlite3/libsqlite3"
 
 # The C SQLite Grant's engine is checked against: 3.55.0, built with the
@@ -124,6 +123,8 @@ end
 # An example whose answer from C depends on the library's release or build:
 # it runs against the pinned reference build and is pending, with the linked
 # library named, everywhere else. The engine follows that one release only.
+# This file loads no test runner, since the random comparisons in scripts/ load
+# it too and read their own arguments: the spec brings `require "spec"`.
 def it_with_the_reference_library(description : String, file : String = __FILE__, line : Int32 = __LINE__,
                                   end_line : Int32 = __END_LINE__, &block)
   if SQLiteEngineReferenceLibrary.linked?

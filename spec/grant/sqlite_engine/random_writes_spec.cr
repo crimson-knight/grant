@@ -1,3 +1,4 @@
+require "spec"
 require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/write_driver"
 

@@ -40,6 +40,44 @@ module ReferenceShellFixture
   end
 end
 
+# The source files a program loads by relative path, itself included.
+module RequiredFiles
+  def self.of(path : String, list_of_paths = Set(String).new) : Set(String)
+    return list_of_paths unless list_of_paths.add?(path)
+    File.read(path).scan(/^\s*require "(\.{1,2}\/[^"]+)"/m) do |match|
+      required = File.expand_path(match[1], File.dirname(path))
+      [required.rchop(".cr") + ".cr", File.join(required, "#{File.basename(required)}.cr")].each do |file|
+        of(file, list_of_paths) if File.file?(file)
+      end
+    end
+    list_of_paths
+  end
+
+  def self.loads_the_test_runner?(path : String) : Bool
+    File.read(path).matches?(/^\s*require "spec"/m)
+  end
+end
+
+# A script that loads the test runner hands it the script's own arguments and
+# ends with "unknown argument" before it compares anything.
+describe "the programs in scripts/" do
+  it "load no test runner, neither directly nor through a support file" do
+    scripts = Dir.children(File.expand_path("../../../scripts", __DIR__)).select(&.ends_with?(".cr"))
+    scripts.should contain("sqlite_engine_upsert_differential.cr")
+    found = scripts.flat_map do |script|
+      files = RequiredFiles.of(File.expand_path("../../../scripts/#{script}", __DIR__))
+      files.select { |file| RequiredFiles.loads_the_test_runner?(file) }.map { |file| "#{script}: #{File.basename(file)}" }
+    end
+    found.should be_empty
+  end
+
+  it "are followed through their support files, and a file with the runner is found" do
+    files = RequiredFiles.of(File.expand_path("../../../scripts/sqlite_engine_replace_differential.cr", __DIR__))
+    files.map { |file| File.basename(file) }.should contain("reference_library.cr")
+    RequiredFiles.loads_the_test_runner?(__FILE__).should be_true
+  end
+end
+
 describe SQLiteEngineReferenceLibrary do
   describe ".shell_in" do
     it "finds the pinned shell listed after one that reports another source id" do
