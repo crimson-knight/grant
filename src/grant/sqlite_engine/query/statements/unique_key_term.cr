@@ -1,7 +1,9 @@
 module Grant::SQLiteEngine::Query
   # One AND term of a WHERE that sets a column of the written table equal to
   # a value no row of the table decides: what C's planner needs to see that
-  # a write names one row (whereScanNext with WO_EQ and WO_IS).
+  # a write names one row (whereScanNext with WO_EQ and WO_IS). An OR of two
+  # conditions that both hold the same term gives none here, though C finds it
+  # there (whereCombineDisjuncts).
   struct UniqueKeyTerm
     # The column's position, -1 for the rowid.
     getter position : Int32
@@ -26,8 +28,22 @@ module Grant::SQLiteEngine::Query
     def self.list(session : Session, table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression,
                   trigger_table : WriteTable? = nil, with_clause : SQL::WithClause? = nil) : Array(UniqueKeyTerm)
       reader = Reader.new(session, table, reference.alias_name.try(&.value) || table.name, trigger_table, with_clause)
-      reader.condition(where) unless reader.always_false?(where)
+      reader.condition(where)
       reader.list_of_terms
+    end
+
+    # What *value* is inside COLLATE and likely(), which only advise the
+    # planner (sqlite3ExprSkipCollateAndLikely).
+    def self.without_hint(value : SQL::Expression) : SQL::Expression
+      loop do
+        case value
+        when SQL::Collate then value = value.operand
+        when SQL::FunctionCall
+          return value unless value.name.value.downcase.in?("likely", "unlikely", "likelihood") && (first = value.arguments.first?)
+          value = first
+        else return value
+        end
+      end
     end
 
     # Whether *value* is a column of NEW or OLD.
@@ -39,9 +55,6 @@ module Grant::SQLiteEngine::Query
 
     # Reads the terms out of one WHERE.
     private class Reader
-      # A table a subquery reads, under the name its columns go by there.
-      private record InnerTable, name : String, table_info : TableInfo
-
       getter list_of_terms = [] of UniqueKeyTerm
 
       def initialize(@session : Session, @table : WriteTable, @table_name : String, @trigger_table : WriteTable?,
@@ -50,12 +63,17 @@ module Grant::SQLiteEngine::Query
 
       # sqlite3WhereSplit and exprAnalyze.
       def condition(where : SQL::Expression) : Nil
-        case where = without_hint(where)
+        case where = UniqueKeyTerm.without_hint(where)
         when SQL::BinaryOperation
+          return if ConstantCondition.dropped_by_parser?(where)
           case where.operator
           when .and?
             condition(where.left)
             condition(where.right)
+          when .or?
+            # A constant side is gone before the planner looks (exprAnalyze).
+            simplified = ConstantCondition.simplified(where)
+            condition(simplified) unless simplified.same?(where) || explicit_collation(where)
           when .equal?, .double_equal?      then equality(where.left, where.right, is: false)
           when .is?, .is_not_distinct_from? then equality(where.left, where.right, is: true) unless null_or_truth?(where.right)
           end
@@ -65,19 +83,6 @@ module Grant::SQLiteEngine::Query
           return if where.negated || value.nil? || where.values.size > 1 || where.operand.is_a?(SQL::RowValue) || !constant?(value)
           equality(where.operand, SQL::UnaryOperation.new(SQL::UnaryOperator::Plus, value), is: false)
         end
-      end
-
-      # Whether C may turn *where* into 0 (sqlite3ExprSimplifiedAndOr), which
-      # leaves no term to find a row by. Any constant but a true one counts:
-      # taking a WHERE for false gives the write a journal it may do without.
-      def always_false?(where : SQL::Expression) : Bool
-        if where.is_a?(SQL::BinaryOperation)
-          return always_false?(where.left) || always_false?(where.right) if where.operator.and?
-          return always_false?(where.left) && always_false?(where.right) if where.operator.or?
-        end
-        return false if where.is_a?(SQL::Literal) && where.kind.integer? && (where.to_sql.to_i64? || 0_i64) != 0
-        return false if where.is_a?(SQL::ColumnReference) && where.column.text.downcase == "true"
-        constant?(where)
       end
 
       private def equality(left : SQL::Expression, right : SQL::Expression, is : Bool) : Nil
@@ -91,21 +96,8 @@ module Grant::SQLiteEngine::Query
           while column.is_a?(SQL::Collate)
             column = column.operand
           end
-          next unless column.is_a?(SQL::ColumnReference) && (position = own_position(column)) && !reads_row?(value, [] of InnerTable)
+          next unless column.is_a?(SQL::ColumnReference) && (position = own_position(column)) && !reads_row?(value)
           @list_of_terms << UniqueKeyTerm.new(position, is, Collation.named?(collation), affinity_fits?(position, value))
-        end
-      end
-
-      # sqlite3ExprSkipCollateAndLikely.
-      private def without_hint(value : SQL::Expression) : SQL::Expression
-        loop do
-          case value
-          when SQL::Collate then value = value.operand
-          when SQL::FunctionCall
-            return value unless value.name.value.downcase.in?("likely", "unlikely", "likelihood") && (first = value.arguments.first?)
-            value = first
-          else return value
-          end
         end
       end
 
@@ -135,60 +127,20 @@ module Grant::SQLiteEngine::Query
         -1 if !@table.without_rowid? && RowidName.rowid?(@table.table_info, name)
       end
 
-      # WhereTerm.prereqRight: *value* reads the row being looked for.
-      # *list_of_inner* holds the tables of the subqueries around it.
-      private def reads_row?(value : SQL::Expression, list_of_inner : Array(InnerTable)) : Bool
+      # WhereTerm.prereqRight: *value* reads the row being looked for, here
+      # or in a subquery.
+      private def reads_row?(value : SQL::Expression) : Bool
         case value
-        when SQL::ColumnReference then return !inner?(value, list_of_inner) && !own_position(value).nil?
-        when SQL::Exists          then return query_reads_row?(value.query, list_of_inner)
-        when SQL::ScalarSubquery  then return query_reads_row?(value.query, list_of_inner)
-        when SQL::InSelect        then return true if query_reads_row?(value.query, list_of_inner)
+        when SQL::ColumnReference then return !own_position(value).nil?
+        when SQL::Exists          then return query_reads_row?(value.query)
+        when SQL::ScalarSubquery  then return query_reads_row?(value.query)
+        when SQL::InSelect        then return true if query_reads_row?(value.query)
         end
-        ParameterScan::Walker.children(value).any? { |child| reads_row?(child, list_of_inner) }
+        ParameterScan::Walker.children(value).any? { |child| reads_row?(child) }
       end
 
-      private def inner?(value : SQL::ColumnReference, list_of_inner : Array(InnerTable)) : Bool
-        qualifier = value.table
-        name = value.column.value
-        list_of_inner.any? do |inner|
-          next qualifier.same?(inner.name) if qualifier
-          !inner.table_info.column_index(name).nil? || (!inner.table_info.without_rowid? && RowidName.rowid?(inner.table_info, name))
-        end
-      end
-
-      # A subquery over anything but plain tables counts as reading the row,
-      # which gives the write a journal it may do without.
-      private def query_reads_row?(query : SQL::SelectStatement, list_of_inner : Array(InnerTable)) : Bool
-        return true if query.with_clause
-        query.cores.any? do |core|
-          case core
-          when SQL::SelectClause
-            next true unless core.windows.empty? && (list = inner_tables(core.from))
-            list += list_of_inner
-            list_of_values = core.columns.compact_map { |column| column.expression if column.is_a?(SQL::ExpressionColumn) }
-            list_of_values.concat(core.group_by).concat(query.order_by.map(&.expression))
-            list_of_values.concat([core.where, core.having].compact)
-            core.from.try { |from| list_of_values.concat(from.items.compact_map(&.on)) }
-            list_of_values.any? { |value| reads_row?(value, list) }
-          when SQL::ValuesClause
-            core.rows.any?(&.any? { |value| reads_row?(value, list_of_inner) })
-          else true
-          end
-        end
-      end
-
-      # The plain tables *from* reads, or nil when it reads something else.
-      private def inner_tables(from : SQL::From?) : Array(InnerTable)?
-        list = [] of InnerTable
-        from.try &.items.each do |source_item|
-          source = source_item.source
-          return unless source.is_a?(SQL::TableReference)
-          return if @with_clause.try(&.tables.any?(&.name.same?(source.name.value)))
-          table_info = @session.table(source.name.value, source.schema.try(&.value))
-          return unless table_info
-          list << InnerTable.new(source.alias_name.try(&.value) || source.name.value, table_info)
-        end
-        list
+      private def query_reads_row?(query : SQL::SelectStatement) : Bool
+        JournalCoding.new(@session, lists_every_reason: true).reads_row?(@table, @table_name, query, @with_clause)
       end
 
       # sqlite3ExprIsConstant as the parser asks it, before names resolve.

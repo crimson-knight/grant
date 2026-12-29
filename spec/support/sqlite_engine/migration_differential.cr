@@ -268,6 +268,7 @@ module MigrationDifferential
       c_path = File.realpath(pair.c_path)
       engine_path = File.realpath(pair.engine_path)
       outcome = result.outcome
+      return result if outcome.error
       rows = outcome.list_of_rows.map { |row| row.map { |value| value == c_path ? engine_path.as(Value) : value } }
       names = outcome.list_of_column_names
       names = [] of String if rows.empty? && MigrationDifferential.verb(sql) == "ALTER"

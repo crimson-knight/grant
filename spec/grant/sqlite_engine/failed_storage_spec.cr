@@ -166,6 +166,53 @@ describe "A commit when the automatic checkpoint after it fails" do
   end
 end
 
+describe "A write in a transaction when the storage fails" do
+  # C SQLite ends the transaction for every SQLITE_IOERR (sqlite3VdbeHalt).
+  # Here nothing of the statement has reached the file, so it goes alone.
+  it "undoes the statement that cannot read a page, and keeps the transaction" do
+    FailedStorage.with_two_connections("DELETE") do |path, connection, _, other, file_system|
+      FailedStorage.run(connection, "CREATE TABLE s(v)")
+      FailedStorage.run(connection, "INSERT INTO s SELECT 'r' || value || printf('%1000s', '') FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 40) SELECT value FROM n)")
+      connection.close
+      pager = Grant::SQLiteEngine::Pager.open_read_write(file_system, path)
+      connection = FailedStorage::C::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(pager, path))
+      {"BEGIN", "INSERT INTO t VALUES (2)"}.each { |sql| FailedStorage.run(connection, sql) }
+      reads = 0_u8
+      file_system.watcher = WatchedFileSystem::Watcher.new do |call, _|
+        next unless call.read?
+        reads += 1
+        raise IO::Error.from_os_error("Error reading", Errno::EIO) if reads == 5
+      end
+      expect_raises(Exception, "INSERT INTO t SELECT 100 + rowid FROM s WHERE length(v) > 0: 10 disk I/O error") do
+        FailedStorage.run(connection, "INSERT INTO t SELECT 100 + rowid FROM s WHERE length(v) > 0")
+      end
+      reads.should eq(5)
+      file_system.watcher = WatchedFileSystem::Watcher.new { |_call, _path| }
+      FailedStorage.run(connection, "SELECT a FROM t").should eq(["1", "2"])
+      {"INSERT INTO t VALUES (3)", "COMMIT"}.each { |sql| FailedStorage.run(connection, sql) }
+      other.close
+      connection.close
+      SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+    end
+  end
+
+  it "ends the transaction whose COMMIT cannot write" do
+    FailedStorage.with_two_connections("DELETE") do |path, connection, _, other, file_system|
+      {"BEGIN", "INSERT INTO t VALUES (2)"}.each { |sql| FailedStorage.run(connection, sql) }
+      file_system.watcher = WatchedFileSystem::Watcher.new do |call, file|
+        raise IO::Error.from_os_error("Error writing", Errno::EIO) if call.write? && file == path
+      end
+      expect_raises(Exception, "COMMIT: 10 disk I/O error") { FailedStorage.run(connection, "COMMIT") }
+      file_system.watcher = WatchedFileSystem::Watcher.new { |_call, _path| }
+      expect_raises(Exception, "COMMIT: 1 cannot commit - no transaction is active") { FailedStorage.run(connection, "COMMIT") }
+      FailedStorage.run(connection, "SELECT a FROM t").should eq(["1"])
+      other.close
+      connection.close
+      SQLiteFileCheck.expect_sound(path, {1})
+    end
+  end
+end
+
 describe "A restore when page 1 cannot be read after the copy" do
   it "lets go of the file, and the next statement reads the copy" do
     FailedStorage.with_two_connections("DELETE") do |path, connection, pager, other, file_system|

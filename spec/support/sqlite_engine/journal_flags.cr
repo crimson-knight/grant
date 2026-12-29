@@ -23,8 +23,10 @@ module JournalFlags
     fun get_autocommit = sqlite3_get_autocommit(database : SQLiteSQLOracle::LibOracle::Database) : Int32
   end
 
-  LIMIT_LENGTH =  0
-  TOO_BIG      = 18
+  LIMIT_LENGTH = 0
+  # How a statement ends that finds no page, or holds a value too long.
+  FULL    = 13
+  TOO_BIG = 18
 
   # An open in-memory C database that holds one schema.
   class Reference
@@ -34,17 +36,19 @@ module JournalFlags
       list_of_statements.each { |statement| run(statement) }
     end
 
-    # Whether C gives *statement*, which computes `TOO_LONG`, a statement
-    # journal. A value past the limit undoes the statement when it has one,
-    # and otherwise ends the open transaction (sqlite3VdbeHalt).
+    # Whether C gives *statement*, which computes `TOO_LONG` or needs a new
+    # page, a statement journal. Either failure undoes the statement when it
+    # has one, and otherwise ends the open transaction (sqlite3VdbeHalt).
     def journal?(statement : String) : Bool
       run("BEGIN")
+      run("PRAGMA max_page_count = 1")
       before = LibFlags.limit(@database, LIMIT_LENGTH, LENGTH_LIMIT)
       status = SQLiteSQLOracle::LibOracle.exec(@database, statement, nil, nil, nil)
-      raise "#{statement} ended with #{status}, #{String.new(SQLiteSQLOracle::LibOracle.errmsg(@database))}" unless status == TOO_BIG
+      raise "#{statement} ended with #{status}, #{String.new(SQLiteSQLOracle::LibOracle.errmsg(@database))}" unless status.in?(TOO_BIG, FULL)
       is_open = LibFlags.get_autocommit(@database) == 0
       LibFlags.limit(@database, LIMIT_LENGTH, before)
       run("ROLLBACK") if is_open
+      run("PRAGMA max_page_count = #{Int32::MAX}")
       is_open
     end
 
@@ -68,38 +72,52 @@ module JournalFlags
       list_of_statements.each { |statement| @session.prepare(statement).step }
     end
 
-    # Whether Grant gives *statement* a statement journal.
+    # Whether Grant gives *statement* a statement journal, by the walk that
+    # ends as soon as the answer is known.
     def journal?(statement : String) : Bool
-      coding = Query::JournalCoding.new(@session)
-      case write = SQL::Parser.parse(statement)
-      when SQL::Insert
-        table = table(write.table)
-        coding.insert(table, write, policy(write), Query::StatementJournal.source_positions(table, write),
-          Query::StatementJournal.several_rows?(write))
-      when SQL::Update
-        table = table(write.table)
-        list_of_positions = write.assignments.flat_map(&.columns).map do |name|
-          table.table_info.column_index(name.value) || table.rowid_alias || -1
-        end
-        coding.update(table, write, Query::ConflictAction.from(write.conflict), list_of_positions)
-      when SQL::Delete
-        coding.delete(table(write.table), write)
-      else
-        raise "expected a write: #{statement}"
-      end
-      coding.journal?
+      JournalFlags.analyze(@session, Query::JournalCoding.new(@session), statement).journal?
+    end
+
+    # Every reason Grant finds in *statement*, by the full walk of *coding*.
+    def reasons(statement : String, coding : Query::JournalCoding = Query::JournalCoding.new(@session, lists_every_reason: true)) : Array(Query::JournalReason)
+      JournalFlags.analyze(@session, coding, statement).reasons
     end
 
     def close : Nil
       @session.database.close
     end
+  end
 
-    private def policy(write : SQL::Insert) : Query::ConflictAction
-      write.verb.replace? ? Query::ConflictAction::Replace : Query::ConflictAction.from(write.conflict)
+  # Runs *coding* over *statement*, a write of a table or view.
+  def self.analyze(session : Query::Session, coding : Query::JournalCoding, statement : String) : Query::JournalCoding
+    case write = SQL::Parser.parse(statement)
+    when SQL::Insert
+      policy = write.verb.replace? ? Query::ConflictAction::Replace : Query::ConflictAction.from(write.conflict)
+      write_target(session, coding, write, write.table, policy) do |table|
+        coding.insert(table, write, policy, Query::StatementJournal.source_positions(table, write), Query::StatementJournal.several_rows?(write))
+      end
+    when SQL::Update
+      policy = Query::ConflictAction.from(write.conflict)
+      write_target(session, coding, write, write.table, policy) do |table|
+        list_of_positions = write.assignments.flat_map(&.columns).map do |name|
+          table.table_info.column_index(name.value) || table.rowid_alias || -1
+        end
+        coding.update(table, write, policy, list_of_positions)
+      end
+    when SQL::Delete
+      write_target(session, coding, write, write.table, Query::ConflictAction::Default) { |table| coding.delete(table, write) }
+    else
+      raise "expected a write: #{statement}"
     end
+    coding
+  end
 
-    private def table(reference : SQL::QualifiedTable) : Query::WriteTable
-      @session.write_table(reference.name.value) || raise "no table #{reference.name.value}"
+  private def self.write_target(session : Query::Session, coding : Query::JournalCoding, write : SQL::Statement, reference : SQL::QualifiedTable,
+                                policy : Query::ConflictAction, & : Query::WriteTable ->) : Nil
+    if view = session.view(reference.name.value)
+      coding.view_write(view, write, policy)
+    else
+      yield session.write_table(reference.name.value) || raise "no table #{reference.name.value}"
     end
   end
 end

@@ -2,6 +2,7 @@ require "spec"
 require "file_utils"
 require "../../../../src/grant/sqlite_engine"
 require "../../../support/sqlite_engine/file_check"
+require "../../../support/sqlite_engine/journal_flags"
 
 # C's two flags for one statement, read from sqlite3.c 3.55.0. A journal
 # costs a write page images, so a write C runs without one must report
@@ -70,35 +71,7 @@ private module StatementJournalFixture
 
   # The same in *session*, whose schema may hold more.
   def self.flags_in(session : Query::Session, sql : String) : {Bool, Bool}
-    coding = Query::JournalCoding.new(session)
-    case statement = SQL::Parser.parse(sql)
-    when SQL::Insert
-      override = statement.verb.replace? ? Query::ConflictAction::Replace : Query::ConflictAction.from(statement.conflict)
-      if view = session.view(statement.table.name.value)
-        coding.view_write(view, statement, override)
-      else
-        table = table(session, statement.table)
-        coding.insert(table, statement, override, Query::StatementJournal.source_positions(table, statement),
-          Query::StatementJournal.several_rows?(statement))
-      end
-    when SQL::Update
-      override = Query::ConflictAction.from(statement.conflict)
-      if view = session.view(statement.table.name.value)
-        coding.view_write(view, statement, override)
-      else
-        table = table(session, statement.table)
-        positions = statement.assignments.flat_map(&.columns).map { |name| table.table_info.column_index(name.value) || -1 }
-        coding.update(table, statement, override, positions)
-      end
-    when SQL::Delete
-      if view = session.view(statement.table.name.value)
-        coding.view_write(view, statement, Query::ConflictAction::Default)
-      else
-        coding.delete(table(session, statement.table), statement)
-      end
-    else
-      raise "expected a write: #{sql}"
-    end
+    coding = JournalFlags.analyze(session, Query::JournalCoding.new(session), sql)
     {coding.multi_write?, coding.journal?}
   end
 
@@ -374,6 +347,18 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     end
   end
 
+  # A program is compiled when it first fires, after the statement's own row
+  # was written; the statement's own foreign keys are prepared before it.
+  describe "a trigger that deletes the parents of a SET NULL key" do
+    {"INT" => true, "INT UNIQUE" => false}.each do |type, may_fail|
+      it "#{may_fail ? "can" : "cannot"} fail when the parent's column is #{type}" do
+        setup = ["CREATE TABLE referenced (k #{type})", "CREATE TABLE referring (y REFERENCES referenced(k) ON DELETE SET NULL)",
+                 "CREATE TRIGGER clears AFTER INSERT ON plain BEGIN DELETE FROM referenced; END"]
+        Fixture.timed_flags(setup, "INSERT INTO plain (a) VALUES (1)").first.should eq({true, may_fail})
+      end
+    end
+  end
+
   # Each part of the schema is walked once, so the analysis takes time in
   # step with the schema. A walk that repeats needs minutes for these, or
   # never ends.
@@ -505,10 +490,12 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     end
 
     it "reads the FROM and the RETURNING of a view's write" do
-      Fixture.journal?("UPDATE seen SET id = 2 FROM (SELECT abs(1) AS x)").should be_true
+      Fixture.journal?("UPDATE seen SET id = 2 FROM (SELECT abs(1) AS x) WHERE x > 0").should be_true
+      Fixture.journal?("UPDATE seen SET id = 2 FROM (SELECT DISTINCT abs(1) AS x)").should be_true
       Fixture.journal?("UPDATE seen SET id = 2 RETURNING abs(id)").should be_true
       Fixture.journal?("INSERT INTO seen (a) VALUES (1) RETURNING abs(a)").should be_true
       Fixture.journal?("DELETE FROM seen RETURNING abs(id)").should be_true
+      Fixture.journal?("UPDATE seen SET id = 2 FROM (SELECT abs(1) AS x)").should be_false
       Fixture.journal?("UPDATE seen SET id = 2 FROM plain RETURNING id").should be_false
       Fixture.journal?("DELETE FROM seen RETURNING id").should be_false
     end

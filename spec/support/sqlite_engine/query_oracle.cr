@@ -39,7 +39,15 @@ module SQLiteQueryOracle
 
   # The outcome of one query: its column names and rows, or C's error.
   record Outcome, list_of_column_names : Array(String), list_of_rows : Array(Array(Value)), error : String?,
-    list_of_ties : Array(Bool)
+    list_of_ties : Array(Bool) do
+    # The rows, of a query that worked. One that failed has none to show, and
+    # an empty list would pass for a table without rows.
+    def list_of_rows : Array(Array(Value))
+      message = @error
+      raise "the query failed: #{message}" if message
+      @list_of_rows
+    end
+  end
 
   class Connection
     getter handle : LibQueryOracle::Database

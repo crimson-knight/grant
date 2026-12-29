@@ -116,8 +116,11 @@ class TriggerDifferential
       record_unexpressed(pair, name, sql, expected, error)
       return
     end
-    @report.count("C errors") if expected.outcome.error
-    @report.count("rows compared", expected.outcome.list_of_rows.size.to_i64)
+    if expected.outcome.error
+      @report.count("C errors")
+    else
+      @report.count("rows compared", expected.outcome.list_of_rows.size.to_i64)
+    end
     if difference = step_difference(pair, sql, expected, actual)
       record_difference(pair, name, sql, expected, actual, difference)
     else

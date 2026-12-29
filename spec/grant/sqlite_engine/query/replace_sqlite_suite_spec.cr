@@ -213,7 +213,7 @@ module ReplaceSQLiteSuiteFixture
       return "#{statement.strip}: #{found}" if found
       return "#{statement.strip}: result code C #{expected_code}, engine #{actual_code}" if expected_code != actual_code
       error = actual.outcome.error
-      actual.outcome.list_of_rows.each { |row| values.concat(row.map(&.to_s)) }
+      actual.outcome.list_of_rows.each { |row| values.concat(row.map(&.to_s)) } unless error
     end
     return "error #{error.inspect}, the .test file has #{suite_case.error.inspect}" if error != suite_case.error
     "rows #{values}, the .test file has #{suite_case.list_of_values}" if error.nil? && values != suite_case.list_of_values
