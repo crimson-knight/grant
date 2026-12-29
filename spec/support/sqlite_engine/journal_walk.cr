@@ -1,10 +1,8 @@
 require "./journal_flags"
 
-# The one declaration of the facts that decide whether a write statement has
-# a statement journal, and the walk through every combination of them. The
-# reasons are the engine's own (`JournalReason`); when each one holds is
-# written here a second time, from C SQLite 3.55.0's source and held against
-# C itself (journal_walk_spec.cr), so it does not follow the engine's code.
+# Generates schemas and statements only. JournalCoding owns the predicates,
+# including those for nested writes. C's transaction state after failure
+# supplies the independent answer for every statement it can compile.
 module JournalWalk
   alias Reason = JournalFlags::Query::JournalReason
 
@@ -19,10 +17,6 @@ module JournalWalk
     UpdateRows
     DeleteRow
     DeleteRows
-
-    def inserts? : Bool
-      self <= UpsertRow
-    end
 
     def updates? : Bool
       update_row? || update_rows?
@@ -48,11 +42,6 @@ module JournalWalk
     Ignore
     Replace
     Rollback
-
-    # A constraint without a policy of its own aborts the statement.
-    def aborts? : Bool
-      none? || abort?
-    end
   end
 
   enum TableKind : UInt8
@@ -87,10 +76,6 @@ module JournalWalk
     SetNull
     Cascade
     DeferredCascade
-
-    def in_child? : Bool
-      child? || deferred_child?
-    end
 
     def in_parent? : Bool
       self >= NoAction
@@ -132,10 +117,6 @@ module JournalWalk
     # The upsert names the UNIQUE column.
     UpsertOnKey
 
-    def in_a_trigger? : Bool
-      trigger_raises? || trigger_fires_itself? || in_a_broken_trigger?
-    end
-
     def in_a_broken_trigger? : Bool
       trigger_is_broken? || trigger_reads_too_much?
     end
@@ -174,7 +155,12 @@ module JournalWalk
 
     def fits_together? : Bool
       return true if detail.none?
-      return false unless KEYS_BESIDE_A_DETAIL.includes?(foreign_key) && !child_trigger.calls_a_function?
+      return false if child_trigger.calls_a_function?
+      return false unless KEYS_BESIDE_A_DETAIL.includes?(foreign_key)
+      fits_trigger?
+    end
+
+    private def fits_trigger? : Bool
       case detail
       when .view?                                   then foreign_key.none? && (trigger.silent? || trigger.calls_a_function?)
       when .trigger_raises?, .trigger_fires_itself? then trigger.silent? || trigger.on_delete?
@@ -298,7 +284,7 @@ module JournalWalk
       in .insert_row?  then "INSERT#{policy_words} INTO #{name} (#{names}) VALUES (#{values})#{returning}"
       in .insert_rows? then "INSERT#{policy_words} INTO #{name} (#{names}) SELECT #{values}#{returning}"
       in .upsert_row?
-        "INSERT#{policy_words} INTO #{name} (#{names}) VALUES (#{values}) ON CONFLICT (#{takes_the_key? ? "k" : "id"}) DO UPDATE SET v = excluded.v#{returning}"
+        "INSERT#{policy_words} INTO #{name} (#{names}) VALUES (#{values}) ON CONFLICT (#{detail.upsert_on_key? ? "k" : "id"}) DO UPDATE SET v = excluded.v#{returning}"
       in .update_row?, .update_rows? then "UPDATE#{policy_words} #{name} SET #{column} = 7 #{where}#{returning}"
       in .delete_row?, .delete_rows? then "DELETE FROM #{name} #{where}#{returning}"
       end
@@ -312,218 +298,23 @@ module JournalWalk
     private def column : String
       {Target::Value => "v", Target::Key => "k", Target::Id => "id"}[target]
     end
-
-    # -------------------------------------------------------------- facts
-
-    # What the statement does to the table itself; a write of a view does
-    # none of it.
-    def inserts? : Bool
-      kind.inserts? && !detail.view?
-    end
-
-    def updates? : Bool
-      kind.updates? && !detail.view?
-    end
-
-    def deletes? : Bool
-      kind.deletes? && !detail.view?
-    end
-
-    def writes_several_rows? : Bool
-      (kind.insert_rows? || kind.update_rows? || kind.delete_rows?) && !detail.view?
-    end
-
-    def fires_its_own_trigger? : Bool
-      !detail.view? && (trigger.silent? || trigger.calls_a_function? || (trigger.on_delete? && deletes?))
-    end
-
-    # A program of the table's triggers runs, a REPLACE's among them.
-    def runs_its_own_program? : Bool
-      fires_its_own_trigger? || (trigger.on_delete? && may_replace?)
-    end
-
-    def moves_the_id? : Bool
-      updates? && target.id?
-    end
-
-    # The statement gives the rowid as a value.
-    def writes_a_rowid? : Bool
-      !table.without_rowid? && target.id? && (inserts? || updates?)
-    end
-
-    # A row of a WITHOUT ROWID table gets a new PRIMARY KEY.
-    def writes_a_primary_key? : Bool
-      table.without_rowid? && (inserts? || moves_the_id?)
-    end
-
-    def writes_v? : Bool
-      inserts? || (updates? && target.value?)
-    end
-
-    # Which conflict the DO UPDATE takes.
-    def takes_the_key? : Bool
-      detail.upsert_on_key?
-    end
-
-    def takes_the_id? : Bool
-      kind.upsert_row? && !takes_the_key?
-    end
-
-    # The DO UPDATE can run. It sets v, under ABORT.
-    def upsert_updates? : Bool
-      takes_the_key? || (takes_the_id? && (writes_a_rowid? || writes_a_primary_key?))
-    end
-
-    # The UNIQUE column is looked up: an UPDATE of the id makes new entries
-    # in every index.
-    def looks_up_the_key? : Bool
-      !table.rowid? && !takes_the_key? && (inserts? || (updates? && !target.value?))
-    end
-
-    def looks_up_the_id? : Bool
-      !takes_the_id? && (writes_a_rowid? || writes_a_primary_key?)
-    end
-
-    def may_replace? : Bool
-      policy.replace? && (looks_up_the_id? || looks_up_the_key?)
-    end
-
-    # A REPLACE by the rowid, which puts the new row in the old one's place.
-    def may_replace_by_rowid? : Bool
-      policy.replace? && looks_up_the_id? && writes_a_rowid?
-    end
-
-    # Deleting a row of the table sets off a trigger or foreign key work.
-    def replacing_runs_programs? : Bool
-      trigger.on_delete? || !foreign_key.none?
-    end
-
-    def has_an_index? : Bool
-      !table.rowid? || detail.index_on_expression? || detail.virtual_column?
-    end
-
-    # The id leaves the table, by a DELETE or a REPLACE.
-    def removes_the_id? : Bool
-      deletes? || may_replace?
-    end
-
-    # The foreign key's action writes the child rows.
-    def deletes_children? : Bool
-      removes_the_id? && (foreign_key.cascade? || foreign_key.deferred_cascade?)
-    end
-
-    def updates_children? : Bool
-      ((removes_the_id? || moves_the_id?) && (foreign_key.set_null? || foreign_key.set_default?)) ||
-        (moves_the_id? && (foreign_key.cascade? || foreign_key.deferred_cascade?))
-    end
-
-    def fires_a_child_trigger? : Bool
-      !child_trigger.none? && (deletes_children? || updates_children?)
-    end
-
-    # The table's triggers fire in a program the statement's plan leaves to
-    # the moment it runs: a REPLACE's delete or an upsert's UPDATE.
-    def fires_its_own_trigger_late? : Bool
-      (trigger.on_delete? && may_replace?) || ((trigger.silent? || trigger.calls_a_function?) && upsert_updates?)
-    end
   end
 
-  # When one reason holds for a case.
-  record Rule, reason : Reason, holds : Proc(Case, Bool) do
-    delegate sentence, to: reason
-  end
-
-  RULES = [
-    Rule.new(:several_rows, ->(item : Case) { item.writes_several_rows? || item.updates_children? }),
-    Rule.new(:returning, ->(item : Case) { item.detail.returning? }),
-    Rule.new(:own_trigger, ->(item : Case) do
-      item.fires_its_own_trigger? || (item.updates_children? && !item.child_trigger.none?) ||
-      (item.detail.trigger_fires_itself? && (item.runs_its_own_program? || item.fires_a_child_trigger?))
-    end),
-    Rule.new(:foreign_key_work, ->(item : Case) do
-      (item.deletes? && !item.foreign_key.none?) || (item.foreign_key.in_child? && ((item.updates? && item.target.value?) || item.upsert_updates?)) ||
-      (item.foreign_key.in_parent? && item.moves_the_id?) || item.updates_children?
-    end),
-    Rule.new(:view_write, ->(item : Case) { item.detail.view? }),
-    Rule.new(:replace_runs_programs, ->(item : Case) { item.may_replace? && item.replacing_runs_programs? }),
-    Rule.new(:replace_removes_entries, ->(item : Case) { item.may_replace_by_rowid? && !item.replacing_runs_programs? && item.has_an_index? }),
-    Rule.new(:index_computed_after_replace, ->(item : Case) do
-      item.detail.index_on_expression? && (item.inserts? || item.moves_the_id?) && (item.may_replace_by_rowid? || (item.policy.replace? && item.looks_up_the_key?))
-    end),
-    Rule.new(:function_call, ->(item : Case) do
-      item.detail.calls_a_function? || (item.trigger.calls_a_function? && (item.detail.view? || item.runs_its_own_program?)) ||
-      (item.child_trigger.calls_a_function? && item.fires_a_child_trigger?)
-    end),
-    Rule.new(:aggregate_function, ->(item : Case) { item.detail.aggregate? }),
-    Rule.new(:window_function, ->(item : Case) { item.detail.window? }),
-    Rule.new(:raise_abort, ->(item : Case) { item.detail.trigger_raises? && (item.runs_its_own_program? || item.fires_a_child_trigger?) }),
-    Rule.new(:limit_check, ->(item : Case) { item.detail.offset? }),
-    Rule.new(:rowid_given, ->(item : Case) { item.writes_a_rowid? }),
-    Rule.new(:strict_table, ->(item : Case) { item.table.strict? && (item.inserts? || item.updates?) }),
-    Rule.new(:strict_virtual_column, ->(item : Case) { item.table.strict? && item.detail.virtual_column? }),
-    Rule.new(:not_null, ->(item : Case) do
-      ((item.policy.aborts? || item.policy.replace?) && (item.writes_a_primary_key? || (item.detail.not_null? && item.writes_v?))) ||
-      (item.detail.not_null? && item.upsert_updates?)
-    end),
-    Rule.new(:check, ->(item : Case) do
-      item.detail.check? && (((item.policy.aborts? || item.policy.replace?) && item.writes_v?) || item.upsert_updates?)
-    end),
-    Rule.new(:key_taken, ->(item : Case) { item.policy.aborts? && (item.looks_up_the_id? || item.looks_up_the_key?) }),
-    # C checks the key again for an upsert that takes its conflict as well.
-    Rule.new(:key_recheck, ->(item : Case) { (item.may_replace? || (item.policy.replace? && item.takes_the_key?)) && item.replacing_runs_programs? }),
-    Rule.new(:upsert_through_other_key, ->(item : Case) { item.takes_the_key? && item.table.without_rowid? }),
-    Rule.new(:parent_removed, ->(item : Case) do
-      (item.removes_the_id? || item.moves_the_id?) &&
-      (item.foreign_key.no_action? || item.foreign_key.restrict? || item.foreign_key.set_default? ||
-       (!item.child_trigger.none? && (item.foreign_key.set_null? || item.foreign_key.cascade?)))
-    end),
-    Rule.new(:new_reference, ->(item : Case) do
-      (item.foreign_key.child? && item.writes_v?) || (item.updates_children? && (item.foreign_key.set_default? || item.foreign_key.cascade?))
-    end),
-    Rule.new(:restrict_action, ->(item : Case) { (item.foreign_key.restrict? || item.foreign_key.deferred_restrict?) && (item.removes_the_id? || item.moves_the_id?) }),
-    Rule.new(:program_fires_itself, ->(item : Case) do
-      item.detail.trigger_fires_itself? && (item.runs_its_own_program? || item.fires_a_child_trigger?)
-    end),
-    Rule.new(:step_does_not_compile, ->(item : Case) do
-      item.detail.trigger_is_broken? && (item.runs_its_own_program? || item.fires_a_child_trigger?)
-    end),
-    Rule.new(:late_program_fails, ->(item : Case) do
-      item.detail.in_a_broken_trigger? && (item.fires_its_own_trigger_late? || item.fires_a_child_trigger?)
-    end),
-  ]
-
-  # The reasons that hold for *item*.
-  def self.reasons(item : Case) : Array(Reason)
-    RULES.select(&.holds.call(item)).map(&.reason)
-  end
-
-  # Whether *list_of_reasons* give a statement a journal.
-  def self.journal?(list_of_reasons : Array(Reason)) : Bool
-    list_of_reasons.any?(&.writes_more?) && list_of_reasons.any?(&.may_fail?)
-  end
-
-  # Yields each case with Grant's engine over its schema. Each schema is
-  # built once.
-  def self.each_engine_case(& : JournalFlags::Engine, Case ->) : Nil
+  # A full pass through the production predicates and a separate pass
+  # through the fast path. Each schema belongs to a single iteration.
+  def self.each_answer(& : Case, Bool, Array(Reason), Bool? ->) : Nil
     Schema.all.each do |schema|
-      engine = JournalFlags::Engine.new(schema.list_of_statements)
+      statements = schema.list_of_statements
+      engine = JournalFlags::Engine.new(statements)
       begin
-        Case.all(schema).each { |item| yield engine, item }
+        reference = JournalFlags::Reference.new(statements) if schema.compiles_in_c? && SQLiteEngineReferenceLibrary.linked?
+        Case.all(schema).each do |item|
+          sql = item.statement
+          yield item, engine.journal?(sql), engine.reasons(sql), reference.try(&.journal?(sql))
+        end
       ensure
+        reference.try(&.close)
         engine.close
-      end
-    end
-  end
-
-  # The same with C, for the schemas it runs statements on.
-  def self.each_reference_case(& : JournalFlags::Reference, Case ->) : Nil
-    Schema.all.each do |schema|
-      next unless schema.compiles_in_c?
-      database = JournalFlags::Reference.new(schema.list_of_statements)
-      begin
-        Case.all(schema).each { |item| yield database, item }
-      ensure
-        database.close
       end
     end
   end
