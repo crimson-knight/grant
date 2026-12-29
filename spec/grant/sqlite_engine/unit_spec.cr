@@ -92,7 +92,7 @@ describe Grant::SQLiteEngine::TableDefinition do
       columns = definition.list_of_columns
       columns.map(&.default_value).first(4).should eq([-5_i64, "x'y", Bytes[0, 255], 1_i64] of Grant::SQLiteEngine::Value)
       columns[4].default_expression.should eq("CURRENT_TIMESTAMP")
-      columns[5].default_expression.should eq("( 1 + 1 )")
+      columns[5].default_expression.should eq("(1 + 1)")
       columns[6].generated.virtual?.should be_true
       definition.list_of_unique_constraints.should eq([["b", "c"]])
     end

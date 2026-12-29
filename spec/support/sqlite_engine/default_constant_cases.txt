@@ -1,0 +1,319 @@
+# What C SQLite 3.55.0 stores for a DEFAULT, by literal, column type and the
+# number of minus signs before the literal (none, one, two, three): what a row
+# older than the column reads, and after ` ~ ` what a newer row stores where that
+# differs. `!` starts an error. A word that is text takes no sign.
+# [terms] and [names] may follow DEFAULT without parentheses, terms with a sign.
+[terms]
+7 | BLOB | 7 | -7 | 7 | -7
+7 | TEXT | '7' | '-7' | '7' | '-7'
+7 | NUMERIC | 7 | -7 | 7 | -7
+7 | INTEGER | 7 | -7 | 7 | -7
+7 | REAL | 7.0 | -7.0 | 7.0 | -7.0
+0 | BLOB | 0 | 0 | 0 | 0
+0 | TEXT | '0' | '0' | '0' | '0'
+0 | NUMERIC | 0 | 0 | 0 | 0
+0 | INTEGER | 0 | 0 | 0 | 0
+0 | REAL | 0.0 | 0.0 | 0.0 | 0.0
+007 | BLOB | 7 | -7 | 7 | -7
+007 | TEXT | '7' | '-7' | '7' | '-7'
+007 | NUMERIC | 7 | -7 | 7 | -7
+007 | INTEGER | 7 | -7 | 7 | -7
+007 | REAL | 7.0 | -7.0 | 7.0 | -7.0
+1_000 | BLOB | 1000 | -1000 | 1000 | -1000
+1_000 | TEXT | '1000' | '-1000' | '1000' | '-1000'
+1_000 | NUMERIC | 1000 | -1000 | 1000 | -1000
+1_000 | INTEGER | 1000 | -1000 | 1000 | -1000
+1_000 | REAL | 1000.0 | -1000.0 | 1000.0 | -1000.0
+9223372036854775807 | BLOB | 9223372036854775807 | -9223372036854775807 | 9223372036854775807 | -9223372036854775807
+9223372036854775807 | TEXT | '9223372036854775807' | '-9223372036854775807' | '9223372036854775807' | '-9223372036854775807'
+9223372036854775807 | NUMERIC | 9223372036854775807 | -9223372036854775807 | 9223372036854775807 | -9223372036854775807
+9223372036854775807 | INTEGER | 9223372036854775807 | -9223372036854775807 | 9223372036854775807 | -9223372036854775807
+9223372036854775807 | REAL | 9.2233720368547758e+18 | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+9223372036854775808 | BLOB | 9.2233720368547758e+18 | -9223372036854775808 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+9223372036854775808 | TEXT | '9223372036854775808' ~ '9.2233720368547758e+18' | '-9223372036854775808' | '9.2233720368547758e+18' | '-9.2233720368547758e+18'
+9223372036854775808 | NUMERIC | 9.2233720368547758e+18 | -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+9223372036854775808 | INTEGER | 9.2233720368547758e+18 | -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+9223372036854775808 | REAL | 9.2233720368547758e+18 | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+9223372036854775809 | BLOB | 9.2233720368547758e+18 | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+9223372036854775809 | TEXT | '9223372036854775809' ~ '9.2233720368547758e+18' | '-9223372036854775809' ~ '-9.2233720368547758e+18' | '9.2233720368547758e+18' | '-9.2233720368547758e+18'
+9223372036854775809 | NUMERIC | 9.2233720368547758e+18 | -9.2233720368547758e+18 ~ -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+9223372036854775809 | INTEGER | 9.2233720368547758e+18 | -9.2233720368547758e+18 ~ -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+9223372036854775809 | REAL | 9.2233720368547758e+18 | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+99999999999999999999 | BLOB | 1.0e+20 | -1.0e+20 | 1.0e+20 | -1.0e+20
+99999999999999999999 | TEXT | '99999999999999999999' ~ '1.0e+20' | '-99999999999999999999' ~ '-1.0e+20' | '1.0e+20' | '-1.0e+20'
+99999999999999999999 | NUMERIC | 1.0e+20 | -1.0e+20 | 1.0e+20 | -1.0e+20
+99999999999999999999 | INTEGER | 1.0e+20 | -1.0e+20 | 1.0e+20 | -1.0e+20
+99999999999999999999 | REAL | 1.0e+20 | -1.0e+20 | 1.0e+20 | -1.0e+20
+9007199254740993 | BLOB | 9007199254740993 | -9007199254740993 | 9007199254740993 | -9007199254740993
+9007199254740993 | TEXT | '9007199254740993' | '-9007199254740993' | '9007199254740993' | '-9007199254740993'
+9007199254740993 | NUMERIC | 9007199254740993 | -9007199254740993 | 9007199254740993 | -9007199254740993
+9007199254740993 | INTEGER | 9007199254740993 | -9007199254740993 | 9007199254740993 | -9007199254740993
+9007199254740993 | REAL | 9007199254740992.0 | -9007199254740992.0 | 9007199254740992.0 | -9007199254740992.0
+1.50 | BLOB | 1.5 | -1.5 | 1.5 | -1.5
+1.50 | TEXT | '1.5' | '-1.5' | '1.5' | '-1.5'
+1.50 | NUMERIC | 1.5 | -1.5 | 1.5 | -1.5
+1.50 | INTEGER | 1.5 | -1.5 | 1.5 | -1.5
+1.50 | REAL | 1.5 | -1.5 | 1.5 | -1.5
+7.0 | BLOB | 7.0 | -7.0 | 7.0 | -7.0
+7.0 | TEXT | '7.0' | '-7.0' | '7' ~ '7.0' | '-7' ~ '-7.0'
+7.0 | NUMERIC | 7 | -7 | 7 | -7
+7.0 | INTEGER | 7 | -7 | 7 | -7
+7.0 | REAL | 7.0 | -7.0 | 7.0 | -7.0
+1e3 | BLOB | 1000.0 | -1000.0 | 1000.0 | -1000.0
+1e3 | TEXT | '1000.0' | '-1000.0' | '1000' ~ '1000.0' | '-1000' ~ '-1000.0'
+1e3 | NUMERIC | 1000 | -1000 | 1000 | -1000
+1e3 | INTEGER | 1000 | -1000 | 1000 | -1000
+1e3 | REAL | 1000.0 | -1000.0 | 1000.0 | -1000.0
+0.0 | BLOB | 0.0 | 0.0 | 0.0 | 0.0
+0.0 | TEXT | '0.0' | '0.0' | '0' ~ '0.0' | '0' ~ '0.0'
+0.0 | NUMERIC | 0 | 0.0 | 0 | 0
+0.0 | INTEGER | 0 | 0.0 | 0 | 0
+0.0 | REAL | 0.0 | 0.0 | 0.0 | 0.0
+5e-324 | BLOB | 4.9406564584124654e-324 | -4.9406564584124654e-324 | 4.9406564584124654e-324 | -4.9406564584124654e-324
+5e-324 | TEXT | '4.9406564584124654e-324' | '-4.9406564584124654e-324' | '4.9406564584124654e-324' | '-4.9406564584124654e-324'
+5e-324 | NUMERIC | 4.9406564584124654e-324 | -4.9406564584124654e-324 | 4.9406564584124654e-324 | -4.9406564584124654e-324
+5e-324 | INTEGER | 4.9406564584124654e-324 | -4.9406564584124654e-324 | 4.9406564584124654e-324 | -4.9406564584124654e-324
+5e-324 | REAL | 4.9406564584124654e-324 | -4.9406564584124654e-324 | 4.9406564584124654e-324 | -4.9406564584124654e-324
+9e999 | BLOB | 9.0e+999 | -9.0e+999 | 9.0e+999 | -9.0e+999
+9e999 | TEXT | 'Inf' | '-Inf' | 'Inf' | '-Inf'
+9e999 | NUMERIC | 9.0e+999 | -9.0e+999 | 9.0e+999 | -9.0e+999
+9e999 | INTEGER | 9.0e+999 | -9.0e+999 | 9.0e+999 | -9.0e+999
+9e999 | REAL | 9.0e+999 | -9.0e+999 | 9.0e+999 | -9.0e+999
+0x10 | BLOB | 16 | -16 | 16 | -16
+0x10 | TEXT | '16' | '-16' | '16' | '-16'
+0x10 | NUMERIC | 16 | -16 | 16 | -16
+0x10 | INTEGER | 16 | -16 | 16 | -16
+0x10 | REAL | 16.0 | -16.0 | 16.0 | -16.0
+0x7fffffffffffffff | BLOB | 9223372036854775807 | -9223372036854775807 | 9223372036854775807 | -9223372036854775807
+0x7fffffffffffffff | TEXT | '9223372036854775807' | '-9223372036854775807' | '9223372036854775807' | '-9223372036854775807'
+0x7fffffffffffffff | NUMERIC | 9223372036854775807 | -9223372036854775807 | 9223372036854775807 | -9223372036854775807
+0x7fffffffffffffff | INTEGER | 9223372036854775807 | -9223372036854775807 | 9223372036854775807 | -9223372036854775807
+0x7fffffffffffffff | REAL | 9.2233720368547758e+18 | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+0x8000000000000000 | BLOB | -9223372036854775808 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000 | -9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000
+0x8000000000000000 | TEXT | '-9223372036854775808' | '9.2233720368547758e+18' ~ !hex literal too big: -0x8000000000000000 | '-9.2233720368547758e+18' ~ !hex literal too big: -0x8000000000000000 | '9.2233720368547758e+18' ~ !hex literal too big: -0x8000000000000000
+0x8000000000000000 | NUMERIC | -9223372036854775808 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000 | -9223372036854775808 ~ !hex literal too big: -0x8000000000000000 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000
+0x8000000000000000 | INTEGER | -9223372036854775808 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000 | -9223372036854775808 ~ !hex literal too big: -0x8000000000000000 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000
+0x8000000000000000 | REAL | -9.2233720368547758e+18 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000 | -9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000 | 9.2233720368547758e+18 ~ !hex literal too big: -0x8000000000000000
+0xffffffffffffffff | BLOB | -1 | 1 | -1 | 1
+0xffffffffffffffff | TEXT | '-1' | '1' | '-1' | '1'
+0xffffffffffffffff | NUMERIC | -1 | 1 | -1 | 1
+0xffffffffffffffff | INTEGER | -1 | 1 | -1 | 1
+0xffffffffffffffff | REAL | -1.0 | 1.0 | -1.0 | 1.0
+0x0000000000000000a | BLOB | 10 | -10 | 10 | -10
+0x0000000000000000a | TEXT | '10' | '-10' | '10' | '-10'
+0x0000000000000000a | NUMERIC | 10 | -10 | 10 | -10
+0x0000000000000000a | INTEGER | 10 | -10 | 10 | -10
+0x0000000000000000a | REAL | 10.0 | -10.0 | 10.0 | -10.0
+'7' | BLOB | '7' | -7 | 7 | -7
+'7' | TEXT | '7' | '-7' | '7' | '-7'
+'7' | NUMERIC | 7 | -7 | 7 | -7
+'7' | INTEGER | 7 | -7 | 7 | -7
+'7' | REAL | 7.0 | -7.0 | 7.0 | -7.0
+'7.0' | BLOB | '7.0' | -7 ~ -7.0 | 7 ~ 7.0 | -7 ~ -7.0
+'7.0' | TEXT | '7.0' | '-7' ~ '-7.0' | '7' ~ '7.0' | '-7' ~ '-7.0'
+'7.0' | NUMERIC | 7 | -7 | 7 | -7
+'7.0' | INTEGER | 7 | -7 | 7 | -7
+'7.0' | REAL | 7.0 | -7.0 | 7.0 | -7.0
+'007.5' | BLOB | '007.5' | -7.5 | 7.5 | -7.5
+'007.5' | TEXT | '007.5' | '-7.5' | '7.5' | '-7.5'
+'007.5' | NUMERIC | 7.5 | -7.5 | 7.5 | -7.5
+'007.5' | INTEGER | 7.5 | -7.5 | 7.5 | -7.5
+'007.5' | REAL | 7.5 | -7.5 | 7.5 | -7.5
+'abc' | BLOB | 'abc' | 0 | 0 | 0
+'abc' | TEXT | 'abc' | '0' | '0' | '0'
+'abc' | NUMERIC | 'abc' | 0 | 0 | 0
+'abc' | INTEGER | 'abc' | 0 | 0 | 0
+'abc' | REAL | 'abc' | 0.0 | 0.0 | 0.0
+'12abc' | BLOB | '12abc' | -12 | 12 | -12
+'12abc' | TEXT | '12abc' | '-12' | '12' | '-12'
+'12abc' | NUMERIC | '12abc' | -12 | 12 | -12
+'12abc' | INTEGER | '12abc' | -12 | 12 | -12
+'12abc' | REAL | '12abc' | -12.0 | 12.0 | -12.0
+'' | BLOB | '' | 0 | 0 | 0
+'' | TEXT | '' | '0' | '0' | '0'
+'' | NUMERIC | '' | 0 | 0 | 0
+'' | INTEGER | '' | 0 | 0 | 0
+'' | REAL | '' | 0.0 | 0.0 | 0.0
+' 8 ' | BLOB | ' 8 ' | -8 | 8 | -8
+' 8 ' | TEXT | ' 8 ' | '-8' | '8' | '-8'
+' 8 ' | NUMERIC | 8 | -8 | 8 | -8
+' 8 ' | INTEGER | 8 | -8 | 8 | -8
+' 8 ' | REAL | 8.0 | -8.0 | 8.0 | -8.0
+'9223372036854775808' | BLOB | '9223372036854775808' | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+'9223372036854775808' | TEXT | '9223372036854775808' | '-9.2233720368547758e+18' | '9.2233720368547758e+18' | '-9.2233720368547758e+18'
+'9223372036854775808' | NUMERIC | 9.2233720368547758e+18 | -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+'9223372036854775808' | INTEGER | 9.2233720368547758e+18 | -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+'9223372036854775808' | REAL | 9.2233720368547758e+18 | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+'x''y' | BLOB | 'x''y' | 0 | 0 | 0
+'x''y' | TEXT | 'x''y' | '0' | '0' | '0'
+'x''y' | NUMERIC | 'x''y' | 0 | 0 | 0
+'x''y' | INTEGER | 'x''y' | 0 | 0 | 0
+'x''y' | REAL | 'x''y' | 0.0 | 0.0 | 0.0
+x'31' | BLOB | X'31' | -1 | 1 | -1
+x'31' | TEXT | X'31' | '-1' | '1' | '-1'
+x'31' | NUMERIC | X'31' | -1 | 1 | -1
+x'31' | INTEGER | X'31' | -1 | 1 | -1
+x'31' | REAL | X'31' | -1.0 | 1.0 | -1.0
+x'' | BLOB | X'' | 0 | 0 | 0
+x'' | TEXT | X'' | '0' | '0' | '0'
+x'' | NUMERIC | X'' | 0 | 0 | 0
+x'' | INTEGER | X'' | 0 | 0 | 0
+x'' | REAL | X'' | 0.0 | 0.0 | 0.0
+NULL | BLOB | NULL | NULL | NULL | NULL
+NULL | TEXT | NULL | NULL | NULL | NULL
+NULL | NUMERIC | NULL | NULL | NULL | NULL
+NULL | INTEGER | NULL | NULL | NULL | NULL
+NULL | REAL | NULL | NULL | NULL | NULL
+CURRENT_DATE | BLOB | !Cannot add a column with non-constant default
+CURRENT_DATE | TEXT | !Cannot add a column with non-constant default
+CURRENT_DATE | NUMERIC | !Cannot add a column with non-constant default
+CURRENT_DATE | INTEGER | !Cannot add a column with non-constant default
+CURRENT_DATE | REAL | !Cannot add a column with non-constant default
+[names]
+TRUE | BLOB | 1 | -1 | 1 | -1
+TRUE | TEXT | '1' | '-1' | '1' | '-1'
+TRUE | NUMERIC | 1 | -1 | 1 | -1
+TRUE | INTEGER | 1 | -1 | 1 | -1
+TRUE | REAL | 1.0 | -1.0 | 1.0 | -1.0
+FALSE | BLOB | 0 | 0 | 0 | 0
+FALSE | TEXT | '0' | '0' | '0' | '0'
+FALSE | NUMERIC | 0 | 0 | 0 | 0
+FALSE | INTEGER | 0 | 0 | 0 | 0
+FALSE | REAL | 0.0 | 0.0 | 0.0 | 0.0
+active | BLOB | 'active'
+active | TEXT | 'active'
+active | NUMERIC | 'active'
+active | INTEGER | 'active'
+active | REAL | 'active'
+"it's" | BLOB | 'it''s'
+"it's" | TEXT | 'it''s'
+"it's" | NUMERIC | 'it''s'
+"it's" | INTEGER | 'it''s'
+"it's" | REAL | 'it''s'
+"TRUE" | BLOB | 'TRUE'
+"TRUE" | TEXT | 'TRUE'
+"TRUE" | NUMERIC | 'TRUE'
+"TRUE" | INTEGER | 'TRUE'
+"TRUE" | REAL | 'TRUE'
+[calls]
+CAST('7.0' AS INTEGER) | BLOB | 7 | -7 | 7 | -7
+CAST('7.0' AS INTEGER) | TEXT | '7' | '-7' | '7' | '-7'
+CAST('7.0' AS INTEGER) | NUMERIC | 7 | -7 | 7 | -7
+CAST('7.0' AS INTEGER) | INTEGER | 7 | -7 | 7 | -7
+CAST('7.0' AS INTEGER) | REAL | 7.0 | -7.0 | 7.0 | -7.0
+CAST(1.5 AS TEXT) | BLOB | '1.5' | -1.5 | 1.5 | -1.5
+CAST(1.5 AS TEXT) | TEXT | '1.5' | '-1.5' | '1.5' | '-1.5'
+CAST(1.5 AS TEXT) | NUMERIC | 1.5 | -1.5 | 1.5 | -1.5
+CAST(1.5 AS TEXT) | INTEGER | 1.5 | -1.5 | 1.5 | -1.5
+CAST(1.5 AS TEXT) | REAL | 1.5 | -1.5 | 1.5 | -1.5
+CAST(9223372036854775808 AS TEXT) | BLOB | '9.2233720368547758e+18' | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+CAST(9223372036854775808 AS TEXT) | TEXT | '9.2233720368547758e+18' | '-9.2233720368547758e+18' | '9.2233720368547758e+18' | '-9.2233720368547758e+18'
+CAST(9223372036854775808 AS TEXT) | NUMERIC | 9.2233720368547758e+18 | -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+CAST(9223372036854775808 AS TEXT) | INTEGER | 9.2233720368547758e+18 | -9223372036854775808 | 9.2233720368547758e+18 | -9223372036854775808
+CAST(9223372036854775808 AS TEXT) | REAL | 9.2233720368547758e+18 | -9.2233720368547758e+18 | 9.2233720368547758e+18 | -9.2233720368547758e+18
+CAST(NULL AS TEXT) | BLOB | NULL | NULL | NULL | NULL
+CAST(NULL AS TEXT) | TEXT | NULL | NULL | NULL | NULL
+CAST(NULL AS TEXT) | NUMERIC | NULL | NULL | NULL | NULL
+CAST(NULL AS TEXT) | INTEGER | NULL | NULL | NULL | NULL
+CAST(NULL AS TEXT) | REAL | NULL | NULL | NULL | NULL
+CAST('abc' AS BLOB) | BLOB | X'616263' | 0 | 0 | 0
+CAST('abc' AS BLOB) | TEXT | X'616263' | '0' | '0' | '0'
+CAST('abc' AS BLOB) | NUMERIC | X'616263' | 0 | 0 | 0
+CAST('abc' AS BLOB) | INTEGER | X'616263' | 0 | 0 | 0
+CAST('abc' AS BLOB) | REAL | X'616263' | 0.0 | 0.0 | 0.0
+CAST('7' AS) | BLOB | 7 | -7 | 7 | -7
+CAST('7' AS) | TEXT | '7' | '-7' | '7' | '-7'
+CAST('7' AS) | NUMERIC | 7 | -7 | 7 | -7
+CAST('7' AS) | INTEGER | 7 | -7 | 7 | -7
+CAST('7' AS) | REAL | 7.0 | -7.0 | 7.0 | -7.0
+CAST(x'37' AS NUMERIC) | BLOB | 7 | -7 | 7 | -7
+CAST(x'37' AS NUMERIC) | TEXT | '7' | '-7' | '7' | '-7'
+CAST(x'37' AS NUMERIC) | NUMERIC | 7 | -7 | 7 | -7
+CAST(x'37' AS NUMERIC) | INTEGER | 7 | -7 | 7 | -7
+CAST(x'37' AS NUMERIC) | REAL | 7.0 | -7.0 | 7.0 | -7.0
+CAST(-'7' AS VARCHAR(20)) | BLOB | '-7' | 7 | -7 | 7
+CAST(-'7' AS VARCHAR(20)) | TEXT | '-7' | '7' | '-7' | '7'
+CAST(-'7' AS VARCHAR(20)) | NUMERIC | -7 | 7 | -7 | 7
+CAST(-'7' AS VARCHAR(20)) | INTEGER | -7 | 7 | -7 | 7
+CAST(-'7' AS VARCHAR(20)) | REAL | -7.0 | 7.0 | -7.0 | 7.0
+CAST(abs(7) AS TEXT) | BLOB | !Cannot add a column with non-constant default
+CAST(abs(7) AS TEXT) | TEXT | !Cannot add a column with non-constant default
+CAST(abs(7) AS TEXT) | NUMERIC | !Cannot add a column with non-constant default
+CAST(abs(7) AS TEXT) | INTEGER | !Cannot add a column with non-constant default
+CAST(abs(7) AS TEXT) | REAL | !Cannot add a column with non-constant default
+abs(7) | BLOB | !Cannot add a column with non-constant default
+abs(7) | TEXT | !Cannot add a column with non-constant default
+abs(7) | NUMERIC | !Cannot add a column with non-constant default
+abs(7) | INTEGER | !Cannot add a column with non-constant default
+abs(7) | REAL | !Cannot add a column with non-constant default
+(1, 2) | BLOB | !Cannot add a column with non-constant default
+(1, 2) | TEXT | !Cannot add a column with non-constant default
+(1, 2) | NUMERIC | !Cannot add a column with non-constant default
+(1, 2) | INTEGER | !Cannot add a column with non-constant default
+(1, 2) | REAL | !Cannot add a column with non-constant default
+[operators]
+0 AND 5 | BLOB | 0 | 0 | 0 | 0
+0 AND 5 | TEXT | '0' | '0' | '0' | '0'
+0 AND 5 | NUMERIC | 0 | 0 | 0 | 0
+0 AND 5 | INTEGER | 0 | 0 | 0 | 0
+0 AND 5 | REAL | 0.0 | 0.0 | 0.0 | 0.0
+5 AND (1 AND 0x0) | BLOB | 0 | 0 | 0 | 0
+5 AND (1 AND 0x0) | TEXT | '0' | '0' | '0' | '0'
+5 AND (1 AND 0x0) | NUMERIC | 0 | 0 | 0 | 0
+5 AND (1 AND 0x0) | INTEGER | 0 | 0 | 0 | 0
+5 AND (1 AND 0x0) | REAL | 0.0 | 0.0 | 0.0 | 0.0
+5 IN () | BLOB | 0 | 0 | 0 | 0
+5 IN () | TEXT | '0' | '0' | '0' | '0'
+5 IN () | NUMERIC | 0 | 0 | 0 | 0
+5 IN () | INTEGER | 0 | 0 | 0 | 0
+5 IN () | REAL | 0.0 | 0.0 | 0.0 | 0.0
+5 NOT IN () | BLOB | 1 | -1 | 1 | -1
+5 NOT IN () | TEXT | '1' | '-1' | '1' | '-1'
+5 NOT IN () | NUMERIC | 1 | -1 | 1 | -1
+5 NOT IN () | INTEGER | 1 | -1 | 1 | -1
+5 NOT IN () | REAL | 1.0 | -1.0 | 1.0 | -1.0
+1 AND 5 IN () | BLOB | 0 | 0 | 0 | 0
+1 AND 5 IN () | TEXT | '0' | '0' | '0' | '0'
+1 AND 5 IN () | NUMERIC | 0 | 0 | 0 | 0
+1 AND 5 IN () | INTEGER | 0 | 0 | 0 | 0
+1 AND 5 IN () | REAL | 0.0 | 0.0 | 0.0 | 0.0
+1+1 | BLOB | !Cannot add a column with non-constant default
+1+1 | TEXT | !Cannot add a column with non-constant default
+1+1 | NUMERIC | !Cannot add a column with non-constant default
+1+1 | INTEGER | !Cannot add a column with non-constant default
+1+1 | REAL | !Cannot add a column with non-constant default
+1 AND 1 | BLOB | !Cannot add a column with non-constant default
+1 AND 1 | TEXT | !Cannot add a column with non-constant default
+1 AND 1 | NUMERIC | !Cannot add a column with non-constant default
+1 AND 1 | INTEGER | !Cannot add a column with non-constant default
+1 AND 1 | REAL | !Cannot add a column with non-constant default
+0_0 AND 1 | BLOB | !Cannot add a column with non-constant default
+0_0 AND 1 | TEXT | !Cannot add a column with non-constant default
+0_0 AND 1 | NUMERIC | !Cannot add a column with non-constant default
+0_0 AND 1 | INTEGER | !Cannot add a column with non-constant default
+0_0 AND 1 | REAL | !Cannot add a column with non-constant default
+~5 | BLOB | !Cannot add a column with non-constant default
+~5 | TEXT | !Cannot add a column with non-constant default
+~5 | NUMERIC | !Cannot add a column with non-constant default
+~5 | INTEGER | !Cannot add a column with non-constant default
+~5 | REAL | !Cannot add a column with non-constant default
+NOT 1 | BLOB | !Cannot add a column with non-constant default
+NOT 1 | TEXT | !Cannot add a column with non-constant default
+NOT 1 | NUMERIC | !Cannot add a column with non-constant default
+NOT 1 | INTEGER | !Cannot add a column with non-constant default
+NOT 1 | REAL | !Cannot add a column with non-constant default
+7 COLLATE nocase | BLOB | !Cannot add a column with non-constant default
+7 COLLATE nocase | TEXT | !Cannot add a column with non-constant default
+7 COLLATE nocase | NUMERIC | !Cannot add a column with non-constant default
+7 COLLATE nocase | INTEGER | !Cannot add a column with non-constant default
+7 COLLATE nocase | REAL | !Cannot add a column with non-constant default
+NULL IS NULL | BLOB | !Cannot add a column with non-constant default
+NULL IS NULL | TEXT | !Cannot add a column with non-constant default
+NULL IS NULL | NUMERIC | !Cannot add a column with non-constant default
+NULL IS NULL | INTEGER | !Cannot add a column with non-constant default
+NULL IS NULL | REAL | !Cannot add a column with non-constant default
+5 IN (5) | BLOB | !Cannot add a column with non-constant default
+5 IN (5) | TEXT | !Cannot add a column with non-constant default
+5 IN (5) | NUMERIC | !Cannot add a column with non-constant default
+5 IN (5) | INTEGER | !Cannot add a column with non-constant default
+5 IN (5) | REAL | !Cannot add a column with non-constant default

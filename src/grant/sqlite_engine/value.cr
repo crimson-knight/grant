@@ -22,6 +22,12 @@ module Grant::SQLiteEngine
       Numeric
     end
 
+    # The affinity of CAST's type name, where no name at all means NUMERIC
+    # (sqlite3AffinityType).
+    def self.from_cast_type(type_name : String) : Affinity
+      type_name.empty? ? Numeric : from_declared_type(type_name)
+    end
+
     # Converts a value as SQLite does when it stores it in a column of this
     # affinity (datatype3.html §3). Used for DEFAULT values of columns that a
     # record predates (ALTER TABLE ADD COLUMN).

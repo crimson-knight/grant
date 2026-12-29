@@ -94,7 +94,7 @@ module Grant::SQLiteEngine::Query
                                  stored = record.unsafe_fetch(position)
                                  stored.is_a?(Int64) && column.affinity.real? ? stored.to_f64 : stored
                                else
-                                 default_for(column)
+                                 column.default_value
                                end
       end
       if (alias_index = rowid_alias) && rowid
@@ -165,7 +165,7 @@ module Grant::SQLiteEngine::Query
           value = header.value(position, encoding)
           value = value.to_f64 if value.is_a?(Int64) && @list_of_affinities.unsafe_fetch(column_index).real?
         else
-          value = default_for(@definition.list_of_columns[column_index])
+          value = @definition.list_of_columns[column_index].default_value
         end
         values.unsafe_put(column_index, value)
       end
@@ -189,21 +189,6 @@ module Grant::SQLiteEngine::Query
         values[alias_index] = rowid
       end
       values
-    end
-
-    # What a row written before the column was added reads in it (valueFromExpr).
-    # collar: none, added_column_default_differential_spec.cr covers it against C
-    private def default_for(column : ColumnDefinition) : Value
-      if expression = column.default_expression
-        raise UnsupportedSQL.new("DEFAULT #{expression} of #{name}.#{column.column_name} for a row written before the column was added")
-      end
-      literal = column.default_long_integer
-      return column.affinity.apply(literal) if literal && !column.affinity.blob?
-      if column.default_negated_text?
-        negated = ValueSemantics.arithmetic(ValueSemantics::Arithmetic::Subtract, 0_i64, column.default_value)
-        return column.affinity.apply(negated)
-      end
-      column.affinity.apply(column.default_value)
     end
   end
 end

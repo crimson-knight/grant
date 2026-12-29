@@ -37,6 +37,12 @@ module Grant::SQLiteEngine::SQL
       parser.parse_first
     end
 
+    # Parses a DEFAULT clause of a table in sqlite_schema, without its first
+    # word.
+    def self.parse_default(sql : String) : DefaultConstraint
+      new(sql).parse_default_alone
+    end
+
     # Parses every statement of *sql*.
     def self.parse_all(sql : String) : Array(Statement)
       new(sql).parse_every
@@ -74,6 +80,12 @@ module Grant::SQLiteEngine::SQL
       statement = parse_statement
       expect_statement_end
       statement
+    end
+
+    protected def parse_default_alone : DefaultConstraint
+      default = parse_default_value
+      syntax_error unless kind.end_of_input?
+      default
     end
 
     protected def parse_every : Array(Statement)

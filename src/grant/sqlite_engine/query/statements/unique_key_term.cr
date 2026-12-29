@@ -253,7 +253,7 @@ module Grant::SQLiteEngine::Query
         when SQL::Collate        then value_affinity(value.operand)
         when SQL::ScalarSubquery then nil
         when SQL::Cast
-          ExpressionAffinity.from(Affinity.from_declared_type(value.type_name.try(&.words.map(&.value).join(' ')) || ""))
+          ExpressionAffinity.from(Affinity.from_cast_type(value.type_name.try(&.declared_type) || ""))
         when SQL::ColumnReference then rowid_of_trigger_table?(value) ? ExpressionAffinity::Integer : ExpressionAffinity::None
         else                           ExpressionAffinity::None
         end

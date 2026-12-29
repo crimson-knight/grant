@@ -247,6 +247,19 @@ module Grant::SQLiteEngine::SQL
     # sqlite3AddDefaultValue does.
     private def parse_default(table : TableUnderConstruction, column : Int32) : ColumnConstraint
       expect(TokenKind::Default)
+      default = parse_default_value
+      if default.form.parenthesized? && !constant?(default.value)
+        action_error("default value of column [#{table.column_names[column]}] is not constant")
+      end
+      if table.generated_columns.includes?(column)
+        action_error("cannot use DEFAULT on a generated column")
+      end
+      table.defaulted_columns << column
+      default
+    end
+
+    # What follows the word DEFAULT.
+    private def parse_default_value : DefaultConstraint
       form = DefaultForm::Literal
       value = case kind
               when .left_paren?
@@ -268,13 +281,6 @@ module Grant::SQLiteEngine::SQL
                   syntax_error
                 end
               end
-      if form.parenthesized? && !constant?(value)
-        action_error("default value of column [#{table.column_names[column]}] is not constant")
-      end
-      if table.generated_columns.includes?(column)
-        action_error("cannot use DEFAULT on a generated column")
-      end
-      table.defaulted_columns << column
       DefaultConstraint.new(value, form)
     end
 
@@ -297,9 +303,7 @@ module Grant::SQLiteEngine::SQL
     private def constant?(expression : Expression) : Bool
       case expression
       when ColumnReference
-        expression.table.nil? && (expression.column.same?("true") || expression.column.same?("false")) &&
-          !expression.column.text.starts_with?('"') && !expression.column.text.starts_with?('`') &&
-          !expression.column.text.starts_with?('[')
+        expression.table.nil? && !expression.column.truth_value.nil?
       when Parameter, ScalarSubquery, Exists, InSelect, InTable, Raise
         false
       when Literal

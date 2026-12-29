@@ -391,7 +391,7 @@ module Grant::SQLiteEngine::Query
       if generated && generated.storage.try(&.same?("STORED"))
         raise SQLError.new("cannot add a STORED column")
       end
-      if default && !SchemaAlteration.constant_default?(default)
+      if default && SchemaAlteration.constant_default(default).nil?
         raise SQLError.new("Cannot add a column with non-constant default")
       end
       default_null = null_default?(default)
@@ -405,11 +405,7 @@ module Grant::SQLiteEngine::Query
 
     private def null_default?(default : SQL::DefaultConstraint?) : Bool
       return true unless default
-      value = default.value
-      while value.is_a?(SQL::UnaryOperation) && value.operator.plus?
-        value = value.operand
-      end
-      value.is_a?(SQL::Literal) && value.kind.null?
+      SchemaAlteration.constant_default(default).try(&.value.nil?) || false
     end
 
     # sqlite_check_type reads one old record for a literal default. For
@@ -435,15 +431,10 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("type mismatch on DEFAULT")
     end
 
-    # A default ALTER TABLE ADD COLUMN accepts: a literal, a signed number,
-    # or a name read as a string (sqlite3ValueFromExpr succeeds).
-    def self.constant_default?(default : SQL::DefaultConstraint) : Bool
-      value = default.value
-      while value.is_a?(SQL::UnaryOperation) && (value.operator.negate? || value.operator.plus?)
-        value = value.operand
-      end
-      return true if value.is_a?(SQL::ColumnReference)
-      value.is_a?(SQL::Literal) && !value.kind.current_time? && !value.kind.current_date? && !value.kind.current_timestamp?
+    # The constant that ALTER TABLE ADD COLUMN gives the rows of the table, or
+    # nil for a DEFAULT that it accepts only on an empty table.
+    def self.constant_default(default : SQL::DefaultConstraint) : DefaultConstant?
+      DefaultConstant.of(default.expression, Affinity::Blob)
     end
 
     # The column definition as the ALTER statement wrote it, from its name.

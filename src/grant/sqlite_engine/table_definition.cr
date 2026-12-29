@@ -18,20 +18,13 @@ module Grant::SQLiteEngine
     property? primary_key_descending = false
     property? not_null = false
     property generated = Generated::None
-    # The DEFAULT clause: a literal value, or the clause's text when it is an
-    # expression the reader does not evaluate (needed only for rows written
-    # before an ALTER TABLE ADD COLUMN).
+    # What a row reads in the column when it is older than the column
+    # (ALTER TABLE ADD COLUMN): the constant of its DEFAULT as the column's
+    # type stores it, and NULL without one.
     property default_value : Value = nil
+    # The DEFAULT clause as written when it is no constant, such as
+    # `CURRENT_TIMESTAMP` or `(1 + 1)`.
     property default_expression : String? = nil
-    # The text of an integer literal DEFAULT past 64 bits, with its minus sign
-    # (a plus sign is dropped). SQLite keeps such a default as text
-    # (valueFromExpr): a TEXT column reads it back as written, and a NUMERIC
-    # or INTEGER column converts it as text, which leaves -2^63 a REAL.
-    property default_long_integer : String? = nil
-    # `DEFAULT -'text'`: the default is the negated text (parse.y keeps
-    # TK_UMINUS over a string), so it reads as the text's numeric value
-    # negated.
-    property? default_negated_text = false
     # The column's COLLATE clause; BINARY when it has none.
     property collation = "BINARY"
 
@@ -73,12 +66,15 @@ module Grant::SQLiteEngine
     TABLE_CONSTRAINT_KEYWORDS  = %w[CONSTRAINT PRIMARY UNIQUE CHECK FOREIGN]
 
     def self.parse(sql : String) : TableDefinition
-      new(SchemaTokenizer.tokenize(sql))
+      new(sql, SchemaTokenizer.tokenize(sql))
     end
 
     @position = 0
 
-    private def initialize(@tokens : Array(SchemaTokenizer::Token))
+    # Each DEFAULT clause without its first word.
+    @list_of_defaults = [] of {ColumnDefinition, String}
+
+    private def initialize(@sql : String, @tokens : Array(SchemaTokenizer::Token))
       expect_keyword("CREATE")
       skip_keyword("TEMP") || skip_keyword("TEMPORARY")
       expect_keyword("TABLE")
@@ -98,6 +94,7 @@ module Grant::SQLiteEngine
       end
       expect_punctuation(')')
       table_options
+      read_defaults
       resolve_rowid_alias
     end
 
@@ -224,90 +221,30 @@ module Grant::SQLiteEngine
 
     # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
     private def default_clause(column : ColumnDefinition) : Nil
-      if current.punctuation?('(')
-        start = @position
+      first = current
+      if first.punctuation?('(')
         skip_parenthesized
-        unless literal_default?(column, start + 1, @position - 1)
-          column.default_expression = @tokens[start...@position].map(&.text).join(' ')
+      else
+        advance if first.punctuation?('-') || first.punctuation?('+')
+        advance
+      end
+      finish = @tokens[@position - 1].finish
+      @list_of_defaults << {column, @sql.byte_slice(first.start, finish - first.start)}
+    end
+
+    # The defaults wait for the end of the statement, which decides the type
+    # of an ANY column (STRICT).
+    # collar: none, TableDefinition.parse calls the private constructor. default_constant_spec.cr covers .parse.
+    private def read_defaults : Nil
+      @list_of_defaults.each do |column, sql|
+        if constant = Query::DefaultConstant.of(SQL::Parser.parse_default(sql).expression, column.affinity)
+          column.default_value = constant.value
+        else
+          column.default_expression = sql
         end
-        return
       end
-      sign = 1_i8
-      if current.punctuation?('-') || current.punctuation?('+')
-        sign = -1_i8 if advance.text == "-"
-      end
-      set_literal(column, advance, sign)
-    end
-
-    # A constant added in parentheses is also the value of a column
-    # missing from an older record. Preserve actual expressions as SQL.
-    # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
-    private def literal_default?(column : ColumnDefinition, first : Int32, finish : Int32) : Bool
-      while finish - first > 2 && @tokens[first].punctuation?('(') && @tokens[finish - 1].punctuation?(')')
-        first += 1
-        finish -= 1
-      end
-      sign = 1_i8
-      if finish - first == 2
-        return false unless @tokens[first].punctuation?('+') || @tokens[first].punctuation?('-')
-        sign = -1_i8 if @tokens[first].punctuation?('-')
-        first += 1
-      end
-      return false unless finish - first == 1
-      token = @tokens[first]
-      return false if token.kind.punctuation?
-      set_literal(column, token, sign)
-      true
-    end
-
-    # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
-    private def set_literal(column : ColumnDefinition, token : SchemaTokenizer::Token, sign : Int8) : Nil
-      if token.kind.number? && (digits = long_integer(token.text))
-        column.default_long_integer = sign == -1 ? "-#{digits}" : digits
-      end
-      column.default_value = case token.kind
-                             when .number? then signed_number(token.text, sign)
-                             when .text?
-                               column.default_negated_text = sign == -1
-                               token.text
-                             when .blob? then token.text.hexbytes? || malformed("bad blob literal x'#{token.text}'")
-                             else
-                               default_keyword(column, token)
-                             end
-    end
-
-    private def default_keyword(column : ColumnDefinition, token : SchemaTokenizer::Token) : Value
-      return if token.keyword?("NULL")
-      return 1_i64 if token.keyword?("TRUE")
-      return 0_i64 if token.keyword?("FALSE")
-      # CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and a bare identifier
-      # (which SQLite reads as a string) are kept as text to evaluate.
-      return token.text if token.kind.identifier?
-      column.default_expression = token.text
-      nil
-    end
-
-    # The digits of an integer literal that 64 bits do not hold.
-    # collar: none, TableDefinition.parse calls the private constructor. added_column_default_differential_spec.cr covers .parse.
-    private def long_integer(text : String) : String?
-      digits = text.delete('_')
-      digits if digits.to_i64?.nil? && digits.each_char.all?(&.ascii_number?)
-    end
-
-    # collar: none, TableDefinition.parse calls the private constructor. schema_boundaries_spec.cr covers .parse.
-    private def signed_number(text : String, sign : Int8) : Value
-      cleaned = text.delete('_')
-      if cleaned.starts_with?("0x") || cleaned.starts_with?("0X")
-        hex = cleaned[2..].to_u64?(16) || malformed("bad hex literal #{text}")
-        return hex.to_i64! &* sign
-      end
-      if integer = cleaned.to_i64?
-        return sign == 1 ? integer : -integer
-      end
-      # The one integer whose magnitude only fits negated.
-      return Int64::MIN if sign == -1 && cleaned == "9223372036854775808"
-      real = Affinity.parse_real_literal(cleaned) || malformed("bad number #{text}")
-      real * sign
+    rescue error : SQL::ParseError
+      malformed(error.message || "unreadable DEFAULT")
     end
 
     private def foreign_key_clause : Nil

@@ -75,6 +75,13 @@ module Grant::SQLiteEngine::SQL
       Name.same?(@value, other)
     end
 
+    # What a bare TRUE or FALSE means where no column can stand, or nil for
+    # any other name (sqlite3ExprIdToTrueFalse). Quotes make it a name.
+    def truth_value : Bool?
+      return true if Name.same?(@text, "true")
+      false if Name.same?(@text, "false")
+    end
+
     # True when SQLite takes *name* and *other* for one name: it ignores the
     # case of A to Z alone, so `é` and `É` are two names.
     # collar: none, a yes or no without bounds; name_spec.cr covers both
@@ -423,6 +430,13 @@ module Grant::SQLiteEngine::SQL
     # (parse.y's typetoken span), which C keeps as the column's declared
     # type: `DECIMAL(12, 10)` keeps its space.
     property source_text : String? = nil
+
+    # The words and numbers that decide the type's affinity.
+    def declared_type : String
+      words = @words.join(' ', &.value)
+      return words if @arguments.empty?
+      "#{words}(#{@arguments.join(',')})"
+    end
   end
 
   # The REFERENCES clause of a foreign key.
@@ -460,6 +474,16 @@ module Grant::SQLiteEngine::SQL
   end
 
   define_node DefaultConstraint, ColumnConstraint, value : Expression, form : DefaultForm
+
+  class DefaultConstraint
+    # What the clause gives a row: a word without parentheses, TRUE and FALSE
+    # aside, is that text (`DEFAULT active`), and `value` keeps it as written.
+    def expression : Expression
+      word = @value
+      return word unless @form.identifier? && word.is_a?(ColumnReference) && word.column.truth_value.nil?
+      Literal.new(LiteralKind::String, "'#{word.column.value.gsub("'", "''")}'")
+    end
+  end
 
   define_node CollateConstraint, ColumnConstraint, collation : Name
 

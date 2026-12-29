@@ -166,10 +166,10 @@ module Grant::SQLiteEngine::Query
         end
       when SQL::CaseExpression then compile_case(expression, context)
       when SQL::Cast
-        type_text = expression.type_name.try { |type_name| type_name_text(type_name) } || ""
+        type_text = expression.type_name.try(&.declared_type) || ""
         target = ValueSemantics::CastTarget.for_type(type_text)
         settle_mark(CastExpr.new(compile_expression(expression.operand, context), target,
-          ExpressionAffinity.from(Affinity.from_declared_type(type_text))), context)
+          ExpressionAffinity.from(Affinity.from_cast_type(type_text))), context)
       when SQL::Collate
         collated = compile_expression(expression.operand, context)
         raise SQLError.new("row value misused") if collated.is_a?(VectorExpr)
@@ -190,12 +190,6 @@ module Grant::SQLiteEngine::Query
       else
         raise UnsupportedSQL.new("expression #{expression.class.name}")
       end
-    end
-
-    private def type_name_text(type_name : SQL::TypeName) : String
-      words = type_name.words.map(&.value).join(' ')
-      return words if type_name.arguments.empty?
-      "#{words}(#{type_name.arguments.join(',')})"
     end
 
     # ---------------------------------------------------------- literals
@@ -221,8 +215,10 @@ module Grant::SQLiteEngine::Query
       digits = text.includes?('_') ? text.delete('_') : text
       if digits.size > 2 && digits[0] == '0' && digits[1].in?('x', 'X')
         hex = digits[2..]
-        raise SQLError.new("hex literal too big: #{negative ? "-" : ""}#{text}") if hex.size > 16
-        value = hex.to_u64(16).to_i64!
+        value = hex.lstrip('0').rjust(1, '0').to_u64?(16).try(&.to_i64!)
+        if value.nil? || (negative && value == Int64::MIN)
+          raise SQLError.new("hex literal too big: #{negative ? "-" : ""}#{text}")
+        end
         return negative ? 0_i64 &- value : value
       end
       parse = NumericText.atoi64(negative ? "-#{digits}" : digits)
