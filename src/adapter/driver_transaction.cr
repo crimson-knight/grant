@@ -302,7 +302,14 @@ abstract class DB::Connection
   # is a `Grant::Transaction::DriverTransaction`, so models and raw statements
   # share it. Any other connection gets crystal-db's own.
   def begin_transaction : Transaction
-    return previous_def if @transaction
-    Grant::Transaction.begin_on_lent_connection?(self) || previous_def
+    raise DB::Error.new("There is an existing transaction in this connection") if @transaction
+    if transaction = Grant::Transaction.begin_on_lent_connection?(self)
+      return transaction
+    end
+
+    # crystal-db's own lines. Behind `previous_def`, Crystal 1.22.3 would read its
+    # `Transaction` as Grant's for a variable of the type `Grant::PG::Connection`.
+    @transaction = true
+    create_transaction
   end
 end

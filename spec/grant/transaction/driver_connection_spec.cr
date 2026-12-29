@@ -171,6 +171,23 @@ describe DB::Connection do
     end
 
     if CURRENT_ADAPTER == "pg"
+      it "opens crystal-db's own for a connection whose variable has the driver's type" do
+        NoteDatabase.prepare do
+          connection = Grant::PG.connect_with_grant_driver(NoteDatabase.url)
+          typeof(connection).should eq(Grant::PG::Connection)
+          begin
+            transaction = connection.begin_transaction
+            transaction.should be_a(DB::TopLevelTransaction)
+            transaction.rollback
+            connection.transaction { NoteDatabase.write_raw(connection, "saved") }
+          ensure
+            connection.close
+          end
+
+          NoteDatabase.stored.should eq(["saved"])
+        end
+      end
+
       it "opens a Grant transaction on the connection of a schema tenant block" do
         NoteDatabase.prepare do
           NoteDatabase.with_tenant_schema do |schema|
