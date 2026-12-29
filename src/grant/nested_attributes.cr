@@ -67,16 +67,13 @@ module Grant::NestedAttributes
 
     private def save_all_nested_attributes
       return true unless @_has_nested_attributes
-      return true if _nested_attributes_data.empty?
 
       success = true
 
-      # Process each association's nested attributes
+      # A rolled-back callback can leave a missing parent to report even
+      # after the form was released. Child writers skip absent lists.
       {% for method in @type.methods.select(&.name.starts_with?("save_nested_")) %}
-        {% assoc_name = method.name.gsub(/^save_nested_/, "") %}
-        if _nested_attributes_data.has_key?({{ assoc_name.stringify }})
-          success = {{ method.name.id }} && success
-        end
+        success = {{ method.name.id }} && success
       {% end %}
 
       finish_nested_submission if success
