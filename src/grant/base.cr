@@ -1061,7 +1061,7 @@ abstract class Grant::Base
         @forced_changes.try &.delete(attribute_name)
         # A watched column keeps a copy, so a later in-place edit of the live
         # value is still detected.
-        dirty_tracking_hashes[0][attribute_name] = baseline_dirty_value(attribute_name, read_attribute(attribute_name).as(DirtyValue))
+        dirty_tracking_hashes[0][attribute_name] = baseline_dirty_value(attribute_name, __stored_dirty_value(attribute_name))
       end
     end
 

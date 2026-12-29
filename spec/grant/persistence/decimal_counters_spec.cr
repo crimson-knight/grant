@@ -19,6 +19,8 @@ require "../../support/write_sql_capture"
     {% end %}
     column views : Int64?
     column score : Float64?
+    column fee : Grant::Decimal128?, precision: 15, scale: 2
+    column stock : Int16?
     column counted_at : Time?
     timestamps
   end
@@ -68,7 +70,9 @@ module DecimalCounterCalls
   # Adds *amount* to *column* of *item* through one of the five calls.
   def self.add(call : String, item, column : Symbol, amount : Amount) : Nil
     if call == "update_counters"
-      item.class.update_counters(item.id!, {column => amount}).should eq(1_i64)
+      # MySQL counts no row whose sum rounds to the value it had.
+      expected_rows = CURRENT_ADAPTER == "mysql" ? 0_i64..1_i64 : 1_i64..1_i64
+      expected_rows.should contain(item.class.update_counters(item.id!, {column => amount}))
     elsif call == "increment!"
       item.increment!(column, amount)
     elsif call == "decrement!"
@@ -348,7 +352,7 @@ describe "Adding to a decimal column" do
 
     context "just past the boundary: a BigDecimal amount for a column that holds no decimal" do
       it "raises and keeps the value" do
-        item = DecimalCounterItem.new(views: 1, score: 1.5)
+        item = DecimalCounterItem.new(views: 1_i64, score: 1.5)
         {:views, :score}.each do |column|
           expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to #{column}, which holds no decimal") { item.increment(column, dec("0.2")) }
         end
@@ -368,6 +372,15 @@ describe "Adding to a decimal column" do
       DecimalCounterCalls.expect_sum("increment!", item, :price, dec("10.30"))
     end
 
+    it "takes the sum as the value that later changes start from" do
+      item = DecimalCounterItem.create!(price: dec("10.10"))
+      item.increment!(:price, dec("0.20"))
+      item.price = dec("10.50")
+      item.price_change.should eq({dec("10.30"), dec("10.50")})
+      item.price = dec("10.30")
+      item.changed?.should be_false
+    end
+
     context "at the boundary: a total of 15 digits" do
       it "stores it exactly" do
         DecimalCounterCalls.expect_sum_of("increment!", :price, "9999999999999.98", dec("0.01"), "9999999999999.99")
@@ -376,10 +389,26 @@ describe "Adding to a decimal column" do
 
     context "just past the boundary: a BigDecimal amount for a column that holds no decimal" do
       it "raises and changes neither the record nor the row" do
-        item = DecimalCounterItem.create!(views: 1)
+        item = DecimalCounterItem.create!(views: 1_i64)
         expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to views, which holds no decimal") { item.increment!(:views, dec("0.2")) }
         DecimalCounterCalls.expect_sum("increment!", item, :views, 1_i64)
       end
+    end
+  end
+
+  describe "update_columns" do
+    it "stores a value of each type that has a converter, from which later changes start" do
+      item = DecimalCounterItem.create!(price: dec("10.10"), fee: Grant::Decimal128.parse("1.10"), stock: 1_i16)
+      changed = {price: dec("10.30"), fee: Grant::Decimal128.parse("1.30"), stock: 3_i16}
+      item.update_columns(**changed).should be_true
+      item.changed?.should be_false
+      row = DecimalCounterItem.find!(item.id!)
+      {price: row.price, fee: row.fee, stock: row.stock}.should eq(changed)
+
+      item.price, item.fee, item.stock = dec("0"), Grant::Decimal128.parse("0"), 0_i16
+      item.changed.sort.should eq(%w[fee price stock])
+      item.price, item.fee, item.stock = changed.values
+      item.changed?.should be_false
     end
   end
 

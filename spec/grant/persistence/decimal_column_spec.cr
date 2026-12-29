@@ -94,6 +94,8 @@ module DecimalWalk
           row = DecimalWalkRow.new
           row.write_attribute(kind.column, units.try { |number| decimal(number * 100, kind) })
           row.save!
+          # SQLite reads the text that a save binds past 2^53 as a REAL.
+          DecimalWalkRow.where(id: row.id!).update_all("whole = #{units}") if units && kind.scale == 0
           row
         end
         states = STORED.map { |units| {(units || 0_i128) * 100, true} }
@@ -158,7 +160,7 @@ describe Grant::Counters::DecimalColumn do
       it "gives the exact sum in memory and in the row for {{kind.id}}" do
         list_of_wrong_answers, count = DecimalWalk.wrong_answers(DecimalWalk::KINDS[{{index}}], DecimalWalk::UPDATE_COUNTERS)
         list_of_wrong_answers.should be_empty
-        expected_count = CURRENT_ADAPTER == "sqlite" ? {1080, 0, 0, 0} : {1080, 1080, 1080, 648}
+        expected_count = CURRENT_ADAPTER == "sqlite" ? {1080, 984, 984, 592} : {1080, 1080, 1080, 648}
         count.should eq(expected_count[{{index}}])
       end
     {% end %}

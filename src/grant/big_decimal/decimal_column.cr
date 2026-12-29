@@ -17,9 +17,6 @@ struct Grant::Counters::DecimalColumn
   # The decimals of the largest `ROUND` in SQLite. A smaller sum stays a REAL.
   SQLITE_ROUND_LIMIT = 30_u8
 
-  # The most decimals a MySQL `DECIMAL` has.
-  MYSQL_SCALE_LIMIT = 30_u8
-
   # *name* is the column's name and *scale* its declared `scale:`, from -1000 to
   # 1000 as in PostgreSQL, whose scale -2 rounds to hundreds. It is nil without one.
   def initialize(@name : String, @scale : Int16?)
@@ -40,9 +37,7 @@ struct Grant::Counters::DecimalColumn
     stored = "COALESCE(#{quoted}, 0)"
     return sqlite_assignment(stored, exact_amount, index) if adapter.sqlite?
 
-    placeholder = adapter.parameter_placeholder(index.to_i32)
-    placeholder = "CAST(#{placeholder} AS DECIMAL(65, #{MYSQL_SCALE_LIMIT}))" if adapter.mysql?
-    {"#{stored} + #{placeholder}", [text(exact_amount)]}
+    {"#{stored} + #{adapter.parameter_placeholder(index.to_i32)}", [text(exact_amount)]}
   end
 
   @[TypeOnce]
@@ -104,11 +99,12 @@ struct Grant::Counters::DecimalColumn
     end
   end
 
-  # A whole amount without a decimal point, so that SQLite adds it as an integer.
+  # A whole amount without a decimal point ("0", not "0.00"), so that SQLite
+  # adds it as an integer.
   @[TypeOnce]
   # collar: none, #assignment calls it; "#assignment" in decimal_column_spec.cr covers whole amounts
   private def text(amount : BigDecimal) : String
-    amount.integer? ? amount.to_big_i.to_s : amount.to_s
+    amount.zero? || amount.integer? ? amount.to_big_i.to_s : amount.to_s
   end
 end
 
