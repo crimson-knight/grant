@@ -1398,6 +1398,24 @@ describe "nested attributes" do
         end
       end
 
+      it "cancels a later submission back to the caller on {{ model }}", tags: "parent700" do
+        parent = NatPublisher.create!(name: "Original")
+        caller = NatPublisher.create!(name: "Caller")
+        owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: parent.id)
+        owner.nat_publisher_attributes = {id: parent.id, name: "First"}
+        {{ model }}.transaction do
+          owner.save.should be_true
+          owner.nat_publisher = caller
+          owner.nat_publisher_attributes = {id: caller.id, name: "Second"}
+          raise Grant::Transaction::Rollback.new
+        end
+        owner.nat_publisher.should_not(be_nil).name.should eq("Second")
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+        owner.save.should be_true
+        {{ model }}.find!(owner.id).nat_publisher_id.should eq(caller.id)
+        nat_publishers.should eq([{parent.id, "Original"}, {caller.id, "Caller"}])
+      end
+
       {:caller, :submission}.each do |change|
         it "keeps the later #{change} on {{ model }} after rollback", tags: "parent700" do
           parent = NatPublisher.create!(name: "Original")
