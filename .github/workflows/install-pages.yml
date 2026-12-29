@@ -44,13 +44,30 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      # The noble-updates index keeps only the newest sqlite build, so this pin
-      # fails once Ubuntu publishes the next one. To move it: read the new
-      # version with `apt-cache policy sqlite3` (or the failing log), read its
-      # changelog at https://launchpad.net/ubuntu/+source/sqlite3, then change
-      # all three packages here to that version in one pull request.
+      # Ubuntu's package index keeps only the newest SQLite build, and Launchpad
+      # keeps every build. So the three packages come from Launchpad, each checked
+      # against its SHA-256 before anything is installed. To move them: read the
+      # changelog at https://launchpad.net/ubuntu/+source/sqlite3, then change the
+      # version and the three sums together; the sums stand in Ubuntu's index
+      # (`apt-cache show sqlite3 libsqlite3-0 libsqlite3-dev`).
       - name: Install SQLite
-        run: sudo apt-get update && sudo apt-get install -y --allow-downgrades libsqlite3-0=3.45.1-1ubuntu2.12 libsqlite3-dev=3.45.1-1ubuntu2.12 sqlite3=3.45.1-1ubuntu2.12
+        env:
+          SQLITE_BUILD: 3.45.1-1ubuntu2.15
+        run: |
+          mkdir "$RUNNER_TEMP/sqlite"
+          cd "$RUNNER_TEMP/sqlite"
+          for name in libsqlite3-0 libsqlite3-dev sqlite3; do
+            curl --fail --silent --show-error --location --retry 5 --retry-all-errors --max-time 120 \
+              --output "$name.deb" "https://launchpad.net/ubuntu/+archive/primary/+files/${name}_${SQLITE_BUILD}_amd64.deb"
+          done
+          sha256sum --check --strict <<'SUMS'
+          56085db09d8aa11091fcc7d419df102a77ef4fefa8a197724069db2ca6d1df79  libsqlite3-0.deb
+          0977d549f71dae143b3d47dbff6d2cdcf0dc2ed7b2883b76116b45e2e1df142a  libsqlite3-dev.deb
+          e0439770dd06a17a17d7d92fa20fc92a983ef7bb9f421dd87774a2bf8aa7c60a  sqlite3.deb
+          SUMS
+          sudo apt-get update
+          sudo apt-get install -y --allow-downgrades ./libsqlite3-0.deb ./libsqlite3-dev.deb ./sqlite3.deb
+          test "$(dpkg-query --show --showformat='${Version} ' libsqlite3-0 libsqlite3-dev sqlite3)" = "$SQLITE_BUILD $SQLITE_BUILD $SQLITE_BUILD "
 
       # The pages use crystal-alpha and Minecart, at reviewed tap commits. Their
       # Homebrew dependencies come from the Homebrew API, so before installing,
