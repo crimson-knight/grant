@@ -59,10 +59,13 @@ module Grant::SQLiteEngine::Query
       SQLError.new("bad JSON path: '#{path.gsub('\'', "''")}'")
     end
 
+    # A path that goes MAX_DEPTH elements deep (JSON_LOOKUP_TOODEEP).
     def self.path_too_deep : SQLError
       SQLError.new("JSON path too deep")
     end
 
+    # A JSONB value nested past MAX_DEPTH, met while it is written as text or
+    # merged (JSTRING_TOODEEP, JSON_MERGE_TOODEEP).
     def self.nested_too_deep : SQLError
       SQLError.new("JSON nested too deep")
     end
@@ -391,7 +394,7 @@ module Grant::SQLiteEngine::Query
       end
 
       # jsonTranslateBlobToText of the element at *index*; returns the index
-      # after it. Malformed JSONB sets the flag in *output*.
+      # after it. Malformed or too deep JSONB sets the flag in *output*.
       def render(index : Int32, output : TextOutput, depth : UInt16 = 0) : Int32
         header, size = payload_size(index)
         if header == 0
@@ -445,11 +448,11 @@ module Grant::SQLiteEngine::Query
           output.write_byte('['.ord.to_u8)
           j = payload
           finish = j + size
-          if depth + 1 > MAX_DEPTH
-            output.too_deep = true
-          end
+          # From UInt16::MAX the first container has depth 0 (Editor#first_depth).
+          depth &+= 1
+          output.too_deep = true if depth > MAX_DEPTH
           while j < finish && !output.error?
-            j = render(j, output, depth + 1)
+            j = render(j, output, depth)
             output.write_byte(','.ord.to_u8)
           end
           output.malformed = true if j > finish
@@ -460,11 +463,11 @@ module Grant::SQLiteEngine::Query
           output.write_byte('{'.ord.to_u8)
           j = payload
           finish = j + size
-          if depth + 1 > MAX_DEPTH
-            output.too_deep = true
-          end
+          # From UInt16::MAX the first container has depth 0 (Editor#first_depth).
+          depth &+= 1
+          output.too_deep = true if depth > MAX_DEPTH
           while j < finish && !output.error?
-            j = render(j, output, depth + 1)
+            j = render(j, output, depth)
             output.write_byte((count & 1) == 1 ? ','.ord.to_u8 : ':'.ord.to_u8)
             count += 1
           end

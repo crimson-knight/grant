@@ -26,6 +26,10 @@ module Grant::SQLiteEngine::Query
       # The bytes the last edits added (negative: removed) that enclosing
       # containers have not yet counted (JsonParse.delta).
       property delta = 0
+      # The depth json.c renders the edited value from (JsonParse.iDepth):
+      # one above the top after an edit that built containers, which
+      # jsonCreateEditSubstructure counts out without having counted them in.
+      getter first_depth = 0_u16
 
       @bytes : Bytes
       @edit = Edit::None
@@ -47,6 +51,7 @@ module Grant::SQLiteEngine::Query
         @edit = edit
         @insertion = insertion
         @delta = 0
+        @first_depth = 0_u16
         lookup(0, path, 1, 0)
       end
 
@@ -192,6 +197,7 @@ module Grant::SQLiteEngine::Query
       private def create_edit_substructure(path : Bytes0, at : Int32, depth : UInt16) : {Int32, Bytes}
         return {0, @insertion} if path[at] == 0
         return {LOOKUP_TOODEEP, Bytes.empty} if depth + 1 >= MAX_DEPTH
+        @first_depth = UInt16::MAX
         substructure = Editor.new(Bytes[path[at] == '.'.ord ? OBJECT : ARRAY])
         code = substructure.apply_from(@edit, path, at, @insertion, depth + 1)
         {code, substructure.to_bytes}
