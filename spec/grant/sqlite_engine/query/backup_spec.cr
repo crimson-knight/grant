@@ -7,6 +7,7 @@ require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/file_check"
+require "../../../support/sqlite_engine/watched_file_system"
 
 # Copies databases with `Engine::Database#backup_to` and `VACUUM INTO`
 # through Grant's engine and libsqlite3, in every pairing of the two, and
@@ -298,12 +299,25 @@ describe "restoring after a page size change" do
       BackupDifferential.create_copy(path, 65536_u32, 1_u8)
       BackupDifferential.create_copy(source, 65536_u32, 3_u8)
       File.open(path, "r+") do |file|
-        target = BackupDifferential.open(BackupDifferential::ENGINES["grant"], path)
+        files = WatchedFileSystem.new
+        pager = Grant::SQLiteEngine::Pager.open_read_write(files, path)
+        target = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(pager, path))
         begin
           BackupDifferential.check_copy(target, 65536_u32, 1_u8)
           file.truncate
           file.size.should eq(0)
+          # A rewrite could hide a first page created at the default size.
+          journals = 0_u8
+          files.watcher = WatchedFileSystem::Watcher.new do |call, _|
+            if call.create_journal?
+              journals += 1
+              pager.in_write_transaction?.should be_true
+              pager.current_page_size.should eq(65536_u32)
+            end
+          end
           target.restore_from_file(source).should eq(0)
+          journals.should eq(1_u8)
+          pager.in_write_transaction?.should be_false
           BackupDifferential.check_copy(target, 65536_u32, 3_u8)
           BackupDifferential.exec(target, "BEGIN IMMEDIATE; ROLLBACK")
         ensure
