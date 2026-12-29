@@ -74,7 +74,9 @@ SHARDS=shards-alpha scripts/crystal-floor.sh release-check vX.Y.Z
 
 `SHARDS` names the program that installs the test app; it is `shards` when
 unset. When a dependency has no tag yet, publish its release first: Grant's own
-specs install it by commit and stay green without the tag.
+specs install it by commit and stay green without the tag. A repository has 60
+seconds to answer and each install 300; the check then stops and names the
+dependency.
 
 If the release workflow fails, fix `main`, delete the tag
 (`git push origin :refs/tags/vX.Y.Z`), and tag again.
