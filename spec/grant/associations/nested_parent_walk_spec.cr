@@ -152,8 +152,9 @@ module NestedParentWalk
 
   alias Move = Submission | GivenParent | Step | Form
 
-  # The full walk already checks every option. Keep both rollback routes
-  # distinct until their next move, including a cancellation or a retry.
+  # Keep all six starts and all option combinations. The smaller alphabet
+  # keeps rollback histories separate for cancellation and retry. The original
+  # walk checks reloads, direct key edits, invalid input and foreign IDs.
   FORM_MOVES = [Step::Save, Step::TakeAway, GivenParent::Unchanged, GivenParent::New,
                 Submission.new(SubmittedId::None, false, true),
                 Submission.new(SubmittedId::OfThisParent, false, true),
@@ -533,10 +534,8 @@ module NestedParentWalk
       Publisher.adapter.with_connection do |connection|
         walk = new(connection, forms)
         {% for bits in COMBINATIONS %}
-          if !forms || {{ bits == 16 || bits == 18 }}
-            walk.check(Options.new(required: {{ (bits & 1) > 0 }}, autosave_off: {{ (bits & 2) > 0 }}, validates: {{ (bits & 4) > 0 }},
-              update_only: {{ (bits & 8) > 0 }}, allow_destroy: {{ (bits & 16) > 0 }}), Book{{ bits }}, Book{{ bits }}WithNestedSaves)
-          end
+          walk.check(Options.new(required: {{ (bits & 1) > 0 }}, autosave_off: {{ (bits & 2) > 0 }}, validates: {{ (bits & 4) > 0 }},
+            update_only: {{ (bits & 8) > 0 }}, allow_destroy: {{ (bits & 16) > 0 }}), Book{{ bits }}, Book{{ bits }}WithNestedSaves)
         {% end %}
         walk
       end
@@ -600,7 +599,10 @@ module NestedParentWalk
       trial.wrong.clear
       answer = trial.make(move)
       @cases += 1
-      note(@forms ? trial.wrong.map { |rule, detail| {RULE_CANCEL, "#{rule}: #{detail}"} } : trial.wrong, "#{nested_saves ? "with" : "without"} nested saves, #{options}, #{start}: #{(path + [move]).join(", ")}") unless trial.wrong.empty?
+      unless trial.wrong.empty?
+        differences = @forms ? trial.wrong.map { |rule, detail| {RULE_CANCEL, "#{rule}: #{detail}"} } : trial.wrong
+        note(differences, "#{nested_saves ? "with" : "without"} nested saves, #{options}, #{start}: #{(path + [move]).join(", ")}")
+      end
       Outcome.new(answer, trial.expected.state, trial.wrong.empty?)
     end
 
@@ -811,7 +813,7 @@ describe Grant::NestedAttributes do
     it "takes back a rolled-back parent with an empty list", tags: "cancel700" do
       walk = NestedParentWalk::Walk.run(forms: true)
       walk.failures.should be_empty
-      {walk.states, walk.cases, walk.skipped}.should eq({0_u16, 0_u32, 0_u32})
+      {walk.states, walk.cases, walk.skipped}.should eq({222_u16, 4_020_u32, 420_u32})
     end
 
     it "keeps every rule after every move" do
