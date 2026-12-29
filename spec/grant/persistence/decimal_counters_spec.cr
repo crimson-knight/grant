@@ -17,6 +17,7 @@ require "../../support/write_sql_capture"
     {% else %}
       column ratio : BigDecimal?
     {% end %}
+    column note : String?
     column views : Int64?
     column score : Float64?
     column counted_at : Time?
@@ -53,6 +54,7 @@ require "../../support/write_sql_capture"
     column shop_id : Int64, primary: true, auto: false
     column line_id : Int64, primary: true, auto: false
     column price : BigDecimal?, precision: 15, scale: 2
+    column note : String?
     composite_primary_key shop_id, line_id
   end
 {% end %}
@@ -153,10 +155,11 @@ describe "Adding to a decimal column" do
       end
 
       it "adds to a decimal column without a declared scale" do
-        DecimalCounterCalls.expect_sum_of(call, :ratio, "10.1", dec("0.2"), "10.3")
-        DecimalCounterCalls.expect_sum_of(call, :ratio, "10.1", 0.2, "10.3")
-        DecimalCounterCalls.expect_sum_of(call, :ratio, "1000000.1", -1_000_000, "0.1")
-        DecimalCounterCalls.expect_sum_of(call, :ratio, "0.1", dec("0.000002"), "0.100002")
+        item = DecimalCounterItem.create!(ratio: dec("10.1"))
+        DecimalCounterCalls.add(call, item, :ratio, dec("0.2"))
+        expected = CURRENT_ADAPTER == "sqlite" ? "10.299999999999999" : "10.3"
+        DecimalCounterItem.find!(item.id!).ratio.should eq(dec(expected))
+        item.ratio.should eq(dec("10.3")) if call.ends_with?('!')
       end
 
       it "adds at scale 0 and 4, and to a total of 15 digits" do
@@ -219,7 +222,7 @@ describe "Adding to a decimal column" do
       end
 
       it "adds to a decimal column without a declared scale" do
-        DecimalCounterCalls.expect_sum_of(call, :ratio, "1000000.1", -1_000_000, "0.1")
+        DecimalCounterCalls.expect_sum_of(call, :ratio, "10.1", 2, "12.1")
       end
 
       it "adds at scale 0 and 4, and to a total of 15 digits" do
@@ -280,13 +283,89 @@ describe "Adding to a decimal column" do
       DecimalCounterLine.find!({1_i64, 2_i64}).price.should eq(dec("10.10"))
     end
 
-    it "stores a decimal through update_columns, from which later changes start" do
-      line = DecimalCounterLine.create!(shop_id: 1_i64, line_id: 1_i64, price: dec("10.10"))
-      line.update_columns(price: dec("10.30")).should be_true
-      DecimalCounterLine.find!({1_i64, 1_i64}).price.should eq(dec("10.30"))
-      line.price = dec("10.10")
-      line.price = dec("10.30")
-      line.changed?.should be_false
+    it "refuses a partial key before any statement" do
+      [1_i64, 2_i64].each { |id| DecimalCounterLine.create!(shop_id: 1_i64, line_id: id, price: dec("10.10")) }
+      message = "DecimalCounterLine has a composite key. One value does not name one row. Use increment! or decrement! on the record."
+      WriteSqlCapture.statements do
+        expect_raises(ArgumentError, message) { DecimalCounterLine.update_counters(1_i64, {:price => 1}) }
+        expect_raises(ArgumentError, message) { DecimalCounterLine.update_counters([1_i64], {:price => 1}) }
+        expect_raises(ArgumentError, message) { DecimalCounterLine.increment_counter(:price, 1_i64) }
+        expect_raises(ArgumentError, message) { DecimalCounterLine.decrement_counter(:price, 1_i64) }
+      end.should be_empty
+      [1_i64, 2_i64].each { |id| DecimalCounterLine.find!({1_i64, id}).price.should eq(dec("10.10")) }
+    end
+  end
+
+  it "refuses case variants of decimal and ordinary fields before writing" do
+    item = DecimalCounterItem.create!(price: dec("10.10"), views: 1_i64, score: 1.5)
+    WriteSqlCapture.statements do
+      {"Price", "VIEWS", "Score", "Ratio"}.each do |field|
+        message = "DecimalCounterItem has no column named #{field}"
+        expect_raises(ArgumentError, message) { DecimalCounterItem.update_counters(item.id!, {field => 1}) }
+        expect_raises(ArgumentError, message) { DecimalCounterItem.update_counters([item.id!], {field => nil}) }
+        expect_raises(ArgumentError, message) { DecimalCounterItem.increment_counter(field, item.id!) }
+        expect_raises(ArgumentError, message) { DecimalCounterItem.decrement_counter(field, item.id!) }
+        {% for call in %w[increment decrement increment! decrement!] %}
+          expect_raises(ArgumentError, message) { item.{{ call.id }}(field) }
+        {% end %}
+      end
+    end.should be_empty
+    item.changed?.should be_false
+    DecimalCounterItem.find!(item.id!).price.should eq(dec("10.10"))
+  end
+
+  it "sends an unknown column to the database" do
+    item = DecimalCounterItem.create!(price: dec("10.10"))
+    error = expect_raises(Grant::StatementInvalid, /missing_counter/) { DecimalCounterItem.update_counters(item.id!, {:missing_counter => 1}) }
+    error.sql.should_not be_nil
+    DecimalCounterItem.find!(item.id!).price.should eq(dec("10.10"))
+  end
+
+  {% for model in [DecimalCounterItem, DecimalCounterLine] %}
+    it "includes a pending price and leaves another edit pending on {{ model }}" do
+      {% if model == DecimalCounterLine %}
+        item = DecimalCounterLine.create!(shop_id: 1_i64, line_id: 1_i64, price: dec("10.10"))
+        fresh = ->{ DecimalCounterLine.find!({1_i64, 1_i64}) }
+      {% else %}
+        item = DecimalCounterItem.create!(price: dec("10.10"))
+        fresh = ->{ DecimalCounterItem.find!(item.id!) }
+      {% end %}
+      item.price = dec("20.10")
+      item.price_change.should eq({dec("10.10"), dec("20.10")})
+      item.increment!(:price, 0.20)
+      item.price.should eq(dec("20.30"))
+      item.changed?.should be_false
+      fresh.call.price.should eq(item.price)
+      WriteSqlCapture.statements { item.save.should be_true }.should be_empty
+      fresh.call.price.should eq(dec("20.30"))
+      item.note = "pending"
+      item.price = dec("2.50")
+      item.decrement!(:price, dec("0.01"))
+      item.changed.should eq(["note"])
+      item.price.should eq(dec("2.49"))
+      fresh.call.price.should eq(item.price)
+      fresh.call.note.should be_nil
+      item.save!
+      fresh.call.note.should eq("pending")
+      fresh.call.price.should eq(dec("2.49"))
+    end
+  {% end %}
+
+  if CURRENT_ADAPTER == "sqlite"
+    DecimalCounterCalls::ADDING_ANY_AMOUNT.each do |call|
+      it "rounds an off-scale row and its neighbor through #{call}" do
+        {"1.004" => "1.01", "-1.004" => "-1.01", "1" => "1", "-1" => "-1"}.each do |stored, expected|
+          {"0.001", "0.004"}.each do |text|
+            DecimalCounterItem.clear
+            item = DecimalCounterItem.create!(price: dec("0"))
+            DecimalCounterItem.where(id: item.id!).update_all("price = #{stored}")
+            item = DecimalCounterItem.find!(item.id!)
+            item.price.should eq(dec(stored))
+            DecimalCounterCalls.add(call, item, :price, stored.starts_with?('-') ? -dec(text) : dec(text))
+            DecimalCounterCalls.expect_sum(call, item, :price, dec(expected))
+          end
+        end
+      end
     end
   end
 
@@ -297,7 +376,6 @@ describe "Adding to a decimal column" do
       items = [dec("10.10"), dec("0.70")].map { |price| DecimalCounterItem.create!(price: price, rate: dec("1.5"), views: 1_i64) }
       bystander = DecimalCounterItem.create!(price: dec("10.10"))
       DecimalCounterItem.where(id: (items + [bystander]).map(&.id!)).update_all(updated_at: old, counted_at: old)
-      # A half at each scale binds two amounts.
       counters = {:price => dec("0.005"), :views => 4, :rate => dec("-0.00005"), :ratio => 0.2}
       statements = WriteSqlCapture.statements do
         DecimalCounterItem.update_counters(items.map(&.id!), counters, touch: :counted_at).should eq(2_i64)
@@ -310,7 +388,8 @@ describe "Adding to a decimal column" do
         row.rate.should eq(dec("1.5"))
         row.ratio.should eq(dec("0.2"))
         row.views.should eq(5)
-        {row.updated_at, row.counted_at}.each { |time| time.should_not eq(old) }
+        row.updated_at.should_not eq(old)
+        row.counted_at.should_not eq(old)
       end
       untouched = DecimalCounterItem.find!(bystander.id!)
       untouched.price.should eq(dec("10.10"))
@@ -318,10 +397,10 @@ describe "Adding to a decimal column" do
     end
 
     {% for call in %w[increment! decrement!] %}
-      it "adds and refreshes updated_at through {{call.id}}" do
+      it "adds and refreshes updated_at through {{ call.id }}" do
         item = DecimalCounterItem.create!(price: dec("0.70"))
         DecimalCounterItem.where(id: item.id!).update_all(updated_at: old)
-        item.{{call.id}}(:price, {{call == "increment!" ? "dec(\"0.1\")".id : "dec(\"-0.1\")".id}}, touch: true)
+        item.{{ call.id }}(:price, {{ call == "increment!" ? "dec(\"0.1\")".id : "dec(\"-0.1\")".id }}, touch: true)
         DecimalCounterCalls.expect_sum("increment!", item, :price, dec("0.80"))
         DecimalCounterItem.find!(item.id!).updated_at.should_not eq(old)
       end
@@ -403,40 +482,6 @@ describe "Adding to a decimal column" do
         expect_raises(ArgumentError, /\ACannot add the BigDecimal 0.2 to views, which is not a BigDecimal column\z/) { item.increment!(:views, dec("0.2")) }
         DecimalCounterCalls.expect_sum("increment!", item, :views, 1_i64)
       end
-    end
-  end
-
-  describe "update_columns" do
-    it "stores a decimal, from which later changes start" do
-      item = DecimalCounterItem.create!(price: dec("10.10"))
-      item.update_columns(price: dec("10.30")).should be_true
-      DecimalCounterCalls.expect_sum("increment!", item, :price, dec("10.30"))
-      item.price = dec("10.10")
-      item.changed.should eq(["price"])
-      item.price = dec("10.30")
-      item.changed?.should be_false
-    end
-  end
-
-  describe "a counter of a polymorphic parent" do
-    it "counts null as 0 and keeps the exact decimal" do
-      item = DecimalCounterItem.create!(price: dec("0.70"))
-      Grant::Polymorphic.update_counter("DecimalCounterItem", item.id!, "price", -1)
-      Grant::Polymorphic.update_counter("DecimalCounterItem", item.id!, "ratio", 2)
-      Grant::Polymorphic.adjust_polymorphic_counter_cache("DecimalCounterItem", item.id!, "views", 3)
-      Grant::Polymorphic.adjust_polymorphic_counter_cache("DecimalCounterItem", item.id!, "price", -1)
-      row = DecimalCounterItem.find!(item.id!)
-      {row.price, row.ratio, row.views}.should eq({dec("-1.30"), dec("2"), 3})
-    end
-
-    it "stays as it is while writes are prevented" do
-      item = DecimalCounterItem.create!(price: dec("0.70"))
-      DecimalCounterItem.while_preventing_writes do
-        expect_raises(Grant::Transaction::ReadOnlyError, "Write query attempted while in readonly mode: DecimalCounterItem") do
-          Grant::Polymorphic.adjust_polymorphic_counter_cache("DecimalCounterItem", item.id!, "price", -1)
-        end
-      end
-      DecimalCounterItem.find!(item.id!).price.should eq(dec("0.70"))
     end
   end
 

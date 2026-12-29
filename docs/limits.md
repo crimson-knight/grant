@@ -135,26 +135,29 @@ adapter unless a row says otherwise. Each `Spec` cite is the `it` that proves th
 
 ### Amounts added to a `BigDecimal` column
 
-The amount and the column of `increment`, `decrement`, `increment!`, `decrement!`, `update_counters`,
-`increment_counter` and `decrement_counter`. The specs of the five calls that write run on all three databases.
+For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000 on PostgreSQL or 0–30 on MySQL, Grant rounds the exact sum once, half away from zero. Null counts as zero.
+SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
+On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
 
-| Call | Types that compile, each with a row in `spec/grant/persistence/decimal_amounts_spec.cr` |
+SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30.
+
+`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone. Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`.
+
+| Call | Supported amounts for exact sums |
 |---|---|
-| `increment!`, `decrement!` | `Int8`, `Int16`, `Int32`, `Int64`, `Float32`, `Float64`, `BigDecimal`, `Grant::Decimal128` |
-| `update_counters` | the same, and decimal text; every other type of a column compiles and is refused |
-| `increment_counter`, `decrement_counter` | `Int32` |
-| `increment` | those of `increment!`, and `Int128`, `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128` |
-| `decrement` | those of `decrement!`, and `Int128` |
+| `increment!`, `decrement!` | Int8, Int16, Int32, Int64, finite Float32 or Float64, BigDecimal |
+| `update_counters` | Same, plus decimal text |
+| `increment_counter`, `decrement_counter` | Int32 |
+| `increment` | As for `increment!`, plus Int128 and unsigned integers through UInt128 |
+| `decrement` | As for `decrement!`, plus Int128 |
 
 | Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
 |---|---|---|---|---|---|---|
-| Amount: a type of the table above | no lower end in Grant: the smallest value of each type proven; the column's own size applies | no upper end in Grant: the largest value of each type proven | NaN, both infinities, `nil`, `true`; text that is no number | `ArgumentError`, `Cannot add NaN to the decimal column price`; `Invalid decimal: "ten"`; before any statement, and the record keeps its value | `src/grant/big_decimal/decimal_column.cr:101-113` | `spec/grant/persistence/decimal_amounts_spec.cr:180, :211`, `spec/grant/persistence/decimal_column_spec.cr:292, :300` |
-| Amount that `decrement` and `decrement!` take away | one above the smallest value of an integer type | the largest value of the type | the smallest value of an integer type: `Int64::MIN` | `OverflowError`, `Arithmetic overflow`; before any statement, and the record keeps its value | `src/grant/transactions.cr:1013, :1031` | `spec/grant/persistence/decimal_amounts_spec.cr:211, :248` |
-| Column of a `BigDecimal` or `Grant::Decimal128` amount, in the calls on a record | - | - | a column of another type | `ArgumentError`, `Cannot add the BigDecimal 0.2 to views, which is not a BigDecimal column`; before any statement, and the record keeps its value | `src/grant/transactions.cr:929-931` | `spec/grant/persistence/decimal_amounts_spec.cr:259`, `spec/grant/persistence/decimal_counters_spec.cr:364` |
-| Amount past the declared `scale:` | the nearest amount with that scale | the nearest amount with that scale | a half: 0.005 at scale 2 | no error: the sum is rounded as an assignment rounds it, half away from zero | `src/grant/big_decimal/decimal_column.cr:91-97` | `spec/grant/persistence/decimal_column_spec.cr:348, :354`, `spec/grant/persistence/decimal_counters_spec.cr:171, :356` |
-| Digits that SQLite keeps exact in a sum with decimals | 1 | 15, counted from the first digit of the larger number: 9999999999999.98 + 0.01 | the 16th: as right as its REAL, 12345678901234.56 + 0.01 is ...34.57 | no error; PostgreSQL and MySQL keep every digit of the column | `src/grant/big_decimal/decimal_column.cr:72-85` | `spec/grant/persistence/decimal_column_spec.cr:178, :200`, `spec/grant/persistence/decimal_counters_spec.cr:395` |
-| Declared `scale:` (`Int16`) | -2 on PostgreSQL (hundreds); 0 on every database | 30, the last one of SQLite's `ROUND` and of MySQL's `DECIMAL`; larger ones on PostgreSQL | 31; no `scale:` | no error: SQLite rounds the sum at the 15th digit | `src/grant/big_decimal/decimal_column.cr:72-85` | `spec/grant/persistence/decimal_column_spec.cr:365, :359`, `spec/grant/persistence/decimal_counters_spec.cr:162` |
-| Number of the amount's placeholder (`UInt32`), which reaches the end only when the scope's conditions bind tens of thousands of values | 1 | 65535, the last one of PostgreSQL and MySQL; 65534 when a half binds two | 0; 65536 | `ArgumentError`, `A placeholder has a number from 1 to 65535, not 65536`; before any statement | `src/grant/big_decimal/decimal_column.cr:65-68` | `spec/grant/persistence/decimal_column_spec.cr:331, :340` |
+| Declared scale | 0 | SQLite 15, PostgreSQL 1000, MySQL 30 | Missing, SQLite −1 or 16, PostgreSQL −1 | Ordinary addition. PostgreSQL rejects 1001 and MySQL rejects −1 and 31 with `Grant::StatementInvalid` | `src/grant/big_decimal/decimal_column.cr:81-100` | `decimal_column_spec.cr`, “walks every sum”, “keeps the main statement”, “leaves scale -1”, “rejects MySQL scales” |
+| SQLite amount after rounding | −9223372036854775808 | 9223372036854775807 | One past either end or a 16-digit fraction | `ArgumentError` with the amount and limit | `src/grant/big_decimal/decimal_column.cr:33-44` | `decimal_column_spec.cr`, “keeps both signed endpoints”, “refuses both oversized endpoints” |
+| Amount type | Minimum of the type | Maximum within the database limits | NaN, infinity, nil, true, empty or invalid text in `update_counters` | `ArgumentError`, e.g. `Invalid decimal: "ten"` | `src/grant/big_decimal/decimal_column.cr:17-28` | `decimal_amounts_spec.cr`, “a decimal column” |
+| Signed integer for record subtraction | Minimum plus one | Maximum | Minimum has no opposite of the same type | `OverflowError`, `Arithmetic overflow` | `src/grant/transactions.cr:1025-1039` | `decimal_amounts_spec.cr`, “the smallest integer has no opposite” |
+| Field for a BigDecimal amount on a record | Declared decimal | Same | Integer or float field | `ArgumentError` naming the field | `src/grant/transactions.cr:920-945` | `decimal_amounts_spec.cr`, “a column of another type” |
 
 ### Batches and common table expressions
 

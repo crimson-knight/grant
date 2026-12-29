@@ -1054,7 +1054,7 @@ abstract class Grant::Base
 
     # Clears pending changes for columns written by a callback-free persistence
     # helper, without disturbing other unsaved changes or previous_changes.
-    private def clear_dirty_tracking_for(attribute_names : Array(String))
+    private def clear_dirty_tracking_for(attribute_names : Array(String), *, counter : String? = nil)
       ensure_dirty_tracking_initialized
       attribute_names.each do |attribute_name|
         dirty_tracking_hashes[1].delete(attribute_name)
@@ -1062,7 +1062,7 @@ abstract class Grant::Base
         value = read_attribute(attribute_name)
         {% if Grant::BIG_DECIMAL_SUPPORT %}
           # A save keeps the text of a decimal as the baseline as well.
-          value = value.to_s if value.is_a?(BigDecimal) && self.class.__decimal_column(attribute_name)
+          value = value.to_s if attribute_name == counter && value.is_a?(BigDecimal) && self.class.__decimal_declaration(attribute_name).kind.big?
         {% end %}
         # A watched column keeps a copy, so a later in-place edit of the live
         # value is still detected.

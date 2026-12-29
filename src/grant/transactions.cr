@@ -899,8 +899,7 @@ module Grant::Transactions
   # Increments the in-memory value of a numeric *field* by *by* (default `1`)
   # **without persisting**. Returns `self` so calls can be chained. A `nil`
   # current value is treated as `0`. Raises if the field is non-numeric. A
-  # `BigDecimal` column takes an integer, a float, a `BigDecimal` or a
-  # `Grant::Decimal128` (docs/limits.md lists the types) and holds
+  # `BigDecimal` column takes an integer, a float or a `BigDecimal` and holds
   # the exact sum, rounded to its `scale:` as on assignment.
   #
   # ```
@@ -918,18 +917,30 @@ module Grant::Transactions
     self
   end
 
-  # Adds *by* to the value in memory of *attribute_name*; null counts as 0.
-  private def __add_to_attribute(attribute_name : String, by) : Nil
+  # Returns the delta to write. A pending decimal edit is part of the delta
+  # from the value originally read, even if the edit itself was to null.
+  private def __add_to_attribute(attribute_name : String, by)
+    self.class.__check_counter_name(attribute_name)
     current = read_attribute(attribute_name)
     raise ArgumentError.new("Cannot increment non-numeric attribute #{attribute_name}") unless current.is_a?(Number) || current.nil?
     {% if Grant::BIG_DECIMAL_SUPPORT %}
-      if decimal_column = self.class.__decimal_column(attribute_name)
-        return write_attribute(attribute_name, decimal_column.sum(current.as?(BigDecimal), by))
+      if self.class.__decimal_declaration(attribute_name).kind.big?
+        decimal = self.class.__decimal_column(attribute_name)
+        amount = Grant::Counters::DecimalColumn.amount(attribute_name, by)
+        decimal.checked(amount) if decimal
+        sum = (current.as?(BigDecimal) || BigDecimal.new(0)) + amount
+        change = attribute_change_to_be_saved(attribute_name)
+        write_attribute(attribute_name, sum)
+        if decimal && change
+          original = Grant::Converters::Decimal.from_db(change[0]) || BigDecimal.new(0)
+          return decimal.rounded(sum) - original
+        end
+        return by
       end
       raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(BigDecimal)
     {% end %}
-    raise ArgumentError.new("Cannot add the Grant::Decimal128 #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(Grant::Decimal128)
     write_attribute(attribute_name, (current.nil? ? 0 : current) + by)
+    by
   end
 
   # Increments a numeric *field* by *by* (default `1`) and persists only that
@@ -972,7 +983,7 @@ module Grant::Transactions
       raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{attribute_name} is read only")
     end
 
-    __add_to_attribute(attribute_name, by)
+    delta = __add_to_attribute(attribute_name, by)
     primary_key_value = self.primary_key_value.as(Grant::Columns::Type)
 
     query = if self.class.__multitenant?
@@ -984,9 +995,10 @@ module Grant::Transactions
     touched_columns = self.class.__counter_touch_columns(touch)
     affected = self.class.__apply_counter_update(
       query.where(self.class.primary_name, :eq, primary_key_value),
-      {attribute_name => by},
+      {attribute_name => delta},
       touch,
-      touch_time
+      touch_time,
+      from_record: true
     )
     if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
       row_is_in_scope = self.class.__tenant_write_scope
@@ -998,7 +1010,7 @@ module Grant::Transactions
     end
 
     touched_columns.each { |column_name| write_attribute(column_name, touch_time) }
-    clear_dirty_tracking_for([attribute_name] + touched_columns)
+    clear_dirty_tracking_for([attribute_name] + touched_columns, counter: attribute_name)
     self
   end
 
@@ -1011,13 +1023,7 @@ module Grant::Transactions
   # user.decrement(:login_count, by: 2) # -2 in memory only
   # ```
   def decrement(field : Symbol | String, by = 1) : self
-    increment(field, __negative(by))
-  end
-
-  # The amount that takes *by* away. `Grant::Decimal128` has no unary minus.
-  # collar: none, #decrement and #decrement! call it; the table in decimal_amounts_spec.cr has a row for every type of amount
-  private def __negative(by)
-    by.is_a?(Grant::Decimal128) ? Grant::Decimal128.zero - by : -by
+    increment(field, -by)
   end
 
   # Decrements a numeric *field* by *by* (default `1`) and atomically persists
@@ -1029,7 +1035,7 @@ module Grant::Transactions
   # user.decrement!(:login_count) # -1 and UPDATE
   # ```
   def decrement!(field : Symbol | String, by = 1, touch : Bool | Symbol | Array(Symbol) = false) : self
-    increment!(field, __negative(by), touch)
+    increment!(field, -by, touch)
   end
 
   # Flips the in-memory boolean value of *field* **without persisting**. Returns

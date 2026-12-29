@@ -298,8 +298,8 @@ Post.where(published: true).update_all(
   "view_count = view_count + 1"
 )
 
-# A decimal column on SQLite: round the sum to the column's scale
-Item.where(on_sale: false).update_all("price = ROUND(price + 0.2, 2)")
+# Round this SQLite price to its two declared places
+Item.where(id: 1).update_all("price = ROUND(price + 0.2, 2)")
 
 # Conditional updates
 User.where("last_login < ?", [30.days.ago])
@@ -307,6 +307,14 @@ User.where("last_login < ?", [30.days.ago])
 ```
 
 ### Increment and Decrement
+
+For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000 on PostgreSQL or 0–30 on MySQL, Grant rounds the exact sum once, half away from zero. Null counts as zero.
+SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
+On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
+
+`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone. SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30.
+
+See [BigDecimal columns](models-and-columns.md#bigdecimal-columns) for raw SQL and repair.
 
 ```crystal
 # Increment a numeric column
@@ -323,8 +331,7 @@ post.increment!(:view_count)
 post.decrement(:stock_quantity)
 post.decrement!(:stock_quantity, 10)
 
-# A BigDecimal column takes an integer, a float or a BigDecimal and holds the
-# exact decimal afterward (10.10 + 0.20 is 10.30), on every database
+# With scale 2, a price of 10.10 becomes 10.30
 item.increment!(:price, BigDecimal.new("0.20"))
 
 # Toggle boolean

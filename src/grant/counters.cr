@@ -3,7 +3,7 @@ require "./timestamps"
 
 # Atomic counter updates. `col = COALESCE(col, 0) + n` runs in the database, so
 # concurrent writers never lose an increment, and an id list is a single
-# `WHERE pk IN (...)` statement. A `BigDecimal` column holds the exact decimal
+# `WHERE pk IN (...)` statement. A scaled `BigDecimal` column holds the exact decimal
 # afterward (see `Grant::Counters::DecimalColumn`).
 #
 # ```
@@ -18,6 +18,7 @@ module Grant::Counters
     # overload for *counters* and *touch*. Returns the number of rows changed.
     def update_counters(id : Grant::Querying::IdValue, counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false) : Int64 forall K, T
       guard_writes!
+      __require_single_counter_key
       __apply_counter_update(current_scope.where(primary_name, :eq, id.as(Grant::Columns::Type)), counters, touch)
     end
 
@@ -25,11 +26,10 @@ module Grant::Counters
     # `UPDATE ... WHERE pk IN (...)` statement.
     #
     # *counters* maps a column to a signed delta (positive adds, negative
-    # subtracts; a NULL column counts as zero). A `BigDecimal` column takes an
-    # `Int8`, `Int16`, `Int32`, `Int64`, a float, a `BigDecimal`, a
-    # `Grant::Decimal128` or decimal text, and the row then holds the
-    # exact sum at the column's `scale:`. Anything else, NaN, an infinity and nil
-    # raise `ArgumentError` there. Unlike earlier versions this
+    # subtracts; a NULL column counts as zero). A scaled `BigDecimal` column takes an
+    # `Int8`, `Int16`, `Int32`, `Int64`, a float, a `BigDecimal` or
+    # decimal text. It rounds the sum once, half away from zero. Invalid
+    # text, NaN, infinities and nil raise `ArgumentError`. Unlike earlier versions this
     # does not bump `updated_at` unless asked, matching ActiveRecord: pass
     # `touch: true` to refresh the model's update timestamp columns in the same
     # statement, or a column name (or names) to refresh those as well.
@@ -40,6 +40,7 @@ module Grant::Counters
     # ```
     def update_counters(ids : Array(I), counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false) : Int64 forall I, K, T
       guard_writes!
+      __require_single_counter_key
       return 0_i64 if ids.empty?
 
       # One statement per slice keeps very long lists under the bind-parameter
@@ -51,12 +52,26 @@ module Grant::Counters
       affected
     end
 
+    private def __require_single_counter_key : Nil
+      return unless self.responds_to?(:composite_primary_key?) && self.composite_primary_key?
+      raise ArgumentError.new("#{name} has a composite key. One value does not name one row. Use increment! or decrement! on the record.")
+    end
+
+    # :nodoc:
+    # Refuses case variants before a case-insensitive database resolves them.
+    def __check_counter_name(column : String) : Nil
+      return if __column_ordinal(column) >= 0
+      if fields.any? { |field| field.compare(column, case_insensitive: true) == 0 }
+        raise ArgumentError.new("#{name} has no column named #{column}")
+      end
+    end
+
     # Runs the counter `UPDATE` against the rows *query* selects. Shared by
     # `update_counters` and the record-level `increment!` / `decrement!`, which
     # scope *query* to a single primary key.
     #
     # :nodoc:
-    def __apply_counter_update(query, counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false, time : Time = Grant::Timestamps.current_time) : Int64 forall K, T
+    def __apply_counter_update(query, counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false, time : Time = Grant::Timestamps.current_time, *, from_record : Bool = false) : Int64 forall K, T
       return 0_i64 if counters.empty?
 
       assembler = query.assembler
@@ -68,20 +83,23 @@ module Grant::Counters
       placeholder_index = where_parameters.size
 
       counters.each do |column, delta|
-        column_name = quote(column.to_s)
+        field = column.to_s
+        __check_counter_name(field)
+        column_name = quote(field)
+        placeholder_index += 1
+        placeholder = adapter.parameter_placeholder(placeholder_index)
         {% if Grant::BIG_DECIMAL_SUPPORT %}
-          if decimal_column = __decimal_column(column.to_s)
-            # SQLite numbers its placeholders from the first of the SET values.
-            index = ((adapter.sqlite? ? set_values.size : placeholder_index) + 1).to_u32
-            new_value, list_of_amounts = decimal_column.assignment(adapter, column_name, delta, index)
-            set_clause << "#{column_name} = #{new_value}"
-            set_values.concat(list_of_amounts)
-            placeholder_index += list_of_amounts.size
+          if !delta.is_a?(Grant::Decimal128) && (decimal = __decimal_column(field))
+            amount = Grant::Counters::DecimalColumn.amount(field, delta)
+            # A record checked the caller's amount before changing memory.
+            # Its pending edit can make the internal difference wider than Int64.
+            decimal.checked(amount) unless from_record
+            expression = decimal.assignment(column_name, placeholder)
+            set_clause << "#{column_name} = #{expression}"
+            set_values << amount.to_s
             next
           end
         {% end %}
-        placeholder_index += 1
-        placeholder = adapter.parameter_placeholder(placeholder_index)
         # The signed minimum fits the bind, but its magnitude does not.
         set_clause << "#{column_name} = COALESCE(#{column_name}, 0) + #{placeholder}"
         set_values << delta

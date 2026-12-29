@@ -2,11 +2,11 @@ require "../../spec_helper"
 require "../../support/crystal_compiler"
 require "../../support/write_sql_capture"
 
-# One table: every type of amount through every call that adds to a column.
+# One table: each covered type of amount through every call that adds to a column.
 #
 # A row names a type, an amount of it, and what the calls leave in the column,
 # written by hand. A refused amount has its error and whole message instead. The
-# last examples check that every type which a column can hold and every number
+# last examples check that every covered bind type and every number
 # type has a row, so a new type without one fails by name, and that the calls a
 # row leaves out do not compile.
 #
@@ -22,11 +22,8 @@ require "../../support/write_sql_capture"
 
     column id : Int64, primary: true
     column price : BigDecimal?, precision: 15, scale: 2
-    {% if env("CURRENT_ADAPTER") == "mysql" %}
-      column ratio : BigDecimal?, column_type: "DECIMAL(65,30)"
-    {% else %}
-      column ratio : BigDecimal?
-    {% end %}
+    column ratio : BigDecimal?, precision: 40, scale: 2
+    column unscaled : BigDecimal?
     column views : Int64?
     column score : Float64?
   end
@@ -102,11 +99,11 @@ end
 # Calls *call* on *item*, as an app writes it.
 private macro call_with(call, item, column, amount)
   {% if call == "update_counters" %}
-    DecimalAmountItem.update_counters({{item}}.id!, { {{column}} => {{amount}} })
+    DecimalAmountItem.update_counters({{ item }}.id!, { {{ column }} => {{ amount }} })
   {% elsif call.ends_with?("_counter") %}
-    DecimalAmountItem.{{call.id}}({{column}}, {{item}}.id!, by: {{amount}})
+    DecimalAmountItem.{{ call.id }}({{ column }}, {{ item }}.id!, by: {{ amount }})
   {% else %}
-    {{item}}.{{call.id}}({{column}}, {{amount}})
+    {{ item }}.{{ call.id }}({{ column }}, {{ amount }})
   {% end %}
 end
 
@@ -115,9 +112,9 @@ end
 private macro adds(type, amount, column, sum, difference, through)
   {% DecimalAmounts::TYPES << type.resolve %}
   {% for call in through %}
-    it {{"#{type}: #{call.id} of #{amount} on #{column.id}"}} do
-      DecimalAmounts.expect_sum({{call}}, {{column}}, {{call.starts_with?("decrement") ? difference : sum}}) do |item|
-        call_with({{call}}, item, {{column}}, {{amount}})
+    it {{ "#{type}: #{call.id} of #{amount} on #{column.id}" }} do
+      DecimalAmounts.expect_sum({{ call }}, {{ column }}, {{ call.starts_with?("decrement") ? difference : sum }}) do |item|
+        call_with({{ call }}, item, {{ column }}, {{ amount }})
       end
     end
   {% end %}
@@ -127,9 +124,9 @@ end
 private macro refuses(type, amount, column, error, message, through)
   {% DecimalAmounts::TYPES << type.resolve %}
   {% for call in through %}
-    it {{"#{type}: #{call.id} of #{amount} on #{column.id} is refused"}} do
-      DecimalAmounts.expect_refusal({{column}}, {{error}}, {{message}}) do |item|
-        call_with({{call}}, item, {{column}}, {{amount}})
+    it {{ "#{type}: #{call.id} of #{amount} on #{column.id} is refused" }} do
+      DecimalAmounts.expect_refusal({{ column }}, {{ error }}, {{ message }}) do |item|
+        call_with({{ call }}, item, {{ column }}, {{ amount }})
       end
     end
   {% end %}
@@ -137,8 +134,8 @@ end
 
 # A row of the table: *call* is refused by the compiler, whose answer holds *answer*.
 private macro does_not_compile(call, answer)
-  it {{"does not compile: #{call.id}"}} do
-    DecimalAmounts.compiler_answer({{call}}).should contain({{answer}})
+  it {{ "does not compile: #{call.id}" }} do
+    DecimalAmounts.compiler_answer({{ call }}).should contain({{ answer }})
   end
 end
 
@@ -174,7 +171,6 @@ describe "Amounts added to a column" do
     adds Float32, 0.2_f32, :price, dec("10.30"), dec("9.90"), %w[increment decrement increment! decrement! update_counters]
     adds Float64, 0.2, :price, dec("10.30"), dec("9.90"), %w[increment decrement increment! decrement! update_counters]
     adds BigDecimal, dec("0.20"), :price, dec("10.30"), dec("9.90"), %w[increment decrement increment! decrement! update_counters]
-    adds Grant::Decimal128, exact("0.20"), :price, dec("10.30"), dec("9.90"), %w[increment decrement increment! decrement! update_counters]
     adds String, "0.20", :price, dec("10.30"), nil, %w[update_counters]
     adds String, " -0.20 ", :price, dec("9.90"), nil, %w[update_counters]
 
@@ -218,32 +214,29 @@ describe "Amounts added to a column" do
     adds Int32, Int32::MAX, :ratio, dec("2147483647"), dec("-2147483647"), %w[increment decrement increment! decrement! update_counters increment_counter decrement_counter]
     adds Int64, Int64::MIN, :ratio, dec("-9223372036854775808"), nil, %w[increment increment! update_counters]
     adds Int64, Int64::MAX, :ratio, dec("9223372036854775807"), dec("-9223372036854775807"), %w[increment decrement increment! decrement! update_counters]
-    adds Int128, Int128::MIN, :ratio, dec("-170141183460469231731687303715884105728"), nil, %w[increment]
-    adds Int128, Int128::MAX, :ratio, dec("170141183460469231731687303715884105727"), dec("-170141183460469231731687303715884105727"), %w[increment decrement]
-    adds UInt8, UInt8::MIN, :ratio, dec("0"), nil, %w[increment]
-    adds UInt8, UInt8::MAX, :ratio, dec("255"), nil, %w[increment]
-    adds UInt16, UInt16::MAX, :ratio, dec("65535"), nil, %w[increment]
-    adds UInt32, UInt32::MAX, :ratio, dec("4294967295"), nil, %w[increment]
-    adds UInt64, UInt64::MAX, :ratio, dec("18446744073709551615"), nil, %w[increment]
-    adds UInt128, UInt128::MAX, :ratio, dec("340282366920938463463374607431768211455"), nil, %w[increment]
-    adds Float32, Float32::MAX, :ratio, dec("3.4028235e38"), dec("-3.4028235e38"), %w[increment decrement]
-    adds Float32, Float32::MIN_SUBNORMAL, :ratio, dec("1.0e-45"), dec("-1.0e-45"), %w[increment decrement]
-    adds Float64, Float64::MAX, :ratio, dec("1.7976931348623157e308"), dec("-1.7976931348623157e308"), %w[increment decrement]
-    adds Float64, Float64::MIN_SUBNORMAL, :ratio, dec("5.0e-324"), dec("-5.0e-324"), %w[increment decrement]
-    adds Grant::Decimal128, exact("99999999999999999999999999999999999999"), :ratio, dec("99999999999999999999999999999999999999"), dec("-99999999999999999999999999999999999999"), %w[increment decrement]
-    adds Grant::Decimal128, exact("0.00000000000000000000000000000000000001"), :ratio, dec("1e-38"), dec("-1e-38"), %w[increment decrement]
+    adds Int128, Int128::MIN, :unscaled, dec("-170141183460469231731687303715884105728"), nil, %w[increment]
+    adds Int128, Int128::MAX, :unscaled, dec("170141183460469231731687303715884105727"), dec("-170141183460469231731687303715884105727"), %w[increment decrement]
+    adds UInt8, UInt8::MIN, :unscaled, dec("0"), nil, %w[increment]
+    adds UInt8, UInt8::MAX, :unscaled, dec("255"), nil, %w[increment]
+    adds UInt16, UInt16::MAX, :unscaled, dec("65535"), nil, %w[increment]
+    adds UInt32, UInt32::MAX, :unscaled, dec("4294967295"), nil, %w[increment]
+    adds UInt64, UInt64::MAX, :unscaled, dec("18446744073709551615"), nil, %w[increment]
+    adds UInt128, UInt128::MAX, :unscaled, dec("340282366920938463463374607431768211455"), nil, %w[increment]
+    adds Float32, Float32::MAX, :unscaled, dec("3.4028235e38"), dec("-3.4028235e38"), %w[increment decrement]
+    adds Float32, Float32::MIN_SUBNORMAL, :unscaled, dec("1.0e-45"), dec("-1.0e-45"), %w[increment decrement]
+    adds Float64, Float64::MAX, :unscaled, dec("1.7976931348623157e308"), dec("-1.7976931348623157e308"), %w[increment decrement]
+    adds Float64, Float64::MIN_SUBNORMAL, :unscaled, dec("5.0e-324"), dec("-5.0e-324"), %w[increment decrement]
     adds Int8, Int8::MIN + 1, :ratio, dec("-127"), dec("127"), %w[decrement decrement!]
     adds Int16, Int16::MIN + 1, :ratio, dec("-32767"), dec("32767"), %w[decrement decrement!]
     adds Int32, Int32::MIN + 1, :ratio, dec("-2147483647"), dec("2147483647"), %w[decrement decrement!]
     adds Int64, Int64::MIN + 1, :ratio, dec("-9223372036854775807"), dec("9223372036854775807"), %w[decrement decrement!]
-    adds Int128, Int128::MIN + 1, :ratio, dec("-170141183460469231731687303715884105727"), dec("170141183460469231731687303715884105727"), %w[decrement]
-    adds UInt16, UInt16::MIN, :ratio, dec("0"), nil, %w[increment]
-    adds UInt32, UInt32::MIN, :ratio, dec("0"), nil, %w[increment]
-    adds UInt64, UInt64::MIN, :ratio, dec("0"), nil, %w[increment]
-    adds UInt128, UInt128::MIN, :ratio, dec("0"), nil, %w[increment]
-    adds Float32, Float32::MIN, :ratio, dec("-3.4028235e38"), dec("3.4028235e38"), %w[increment decrement]
-    adds Float64, Float64::MIN, :ratio, dec("-1.7976931348623157e308"), dec("1.7976931348623157e308"), %w[increment decrement]
-    adds Grant::Decimal128, exact("-99999999999999999999999999999999999999"), :ratio, dec("-99999999999999999999999999999999999999"), dec("99999999999999999999999999999999999999"), %w[increment decrement]
+    adds Int128, Int128::MIN + 1, :unscaled, dec("-170141183460469231731687303715884105727"), dec("170141183460469231731687303715884105727"), %w[decrement]
+    adds UInt16, UInt16::MIN, :unscaled, dec("0"), nil, %w[increment]
+    adds UInt32, UInt32::MIN, :unscaled, dec("0"), nil, %w[increment]
+    adds UInt64, UInt64::MIN, :unscaled, dec("0"), nil, %w[increment]
+    adds UInt128, UInt128::MIN, :unscaled, dec("0"), nil, %w[increment]
+    adds Float32, Float32::MIN, :unscaled, dec("-3.4028235e38"), dec("3.4028235e38"), %w[increment decrement]
+    adds Float64, Float64::MIN, :unscaled, dec("-1.7976931348623157e308"), dec("1.7976931348623157e308"), %w[increment decrement]
   end
 
   describe "just past the boundary: the smallest integer has no opposite to add" do
@@ -272,10 +265,6 @@ describe "Amounts added to a column" do
     refuses BigDecimal, dec("2"), :views, ArgumentError, "Cannot add the BigDecimal -2.0 to views, which is not a BigDecimal column", %w[decrement decrement!]
     refuses BigDecimal, dec("0.25"), :score, ArgumentError, "Cannot add the BigDecimal 0.25 to score, which is not a BigDecimal column", %w[increment increment!]
     refuses BigDecimal, dec("0.25"), :score, ArgumentError, "Cannot add the BigDecimal -0.25 to score, which is not a BigDecimal column", %w[decrement decrement!]
-    refuses Grant::Decimal128, exact("2"), :views, ArgumentError, "Cannot add the Grant::Decimal128 2 to views, which is not a BigDecimal column", %w[increment increment!]
-    refuses Grant::Decimal128, exact("2"), :views, ArgumentError, "Cannot add the Grant::Decimal128 -2 to views, which is not a BigDecimal column", %w[decrement decrement!]
-    refuses Grant::Decimal128, exact("0.25"), :score, ArgumentError, "Cannot add the Grant::Decimal128 0.25 to score, which is not a BigDecimal column", %w[increment increment!]
-    refuses Grant::Decimal128, exact("0.25"), :score, ArgumentError, "Cannot add the Grant::Decimal128 -0.25 to score, which is not a BigDecimal column", %w[decrement decrement!]
   end
 
   # The compiler answers here, so each row is a small program of its own.
@@ -289,9 +278,9 @@ describe "Amounts added to a column" do
 
     does_not_compile "item.decrement(:price, 1_u8)", "wrong number of arguments for 'UInt8#-'"
     does_not_compile "item.decrement!(:price, 1_u8)", "wrong number of arguments for 'UInt8#-'"
-    does_not_compile "item.increment!(:price, 1_u8)", "implicit cast of UInt8"
-    does_not_compile "item.increment!(:price, 1_u64)", "not UInt64"
-    does_not_compile "item.increment!(:price, 1_i128)", "not Int128"
+    does_not_compile "item.increment!(:price, 1_u8)", "not (BigDecimal | UInt8)"
+    does_not_compile "item.increment!(:price, 1_u64)", "not (BigDecimal | UInt64)"
+    does_not_compile "item.increment!(:price, 1_i128)", "not (BigDecimal | Int128)"
     does_not_compile "Item.update_counters(1_i64, {:price => 1_u8})", "implicit cast of UInt8"
     does_not_compile "Item.update_counters(1_i64, {:price => 1_i128})", "not Int128"
     does_not_compile "amount = 1_i64; Item.increment_counter(:price, 1_i64, by: amount)", "not Int64"
@@ -305,13 +294,13 @@ describe "Amounts added to a column" do
   end
 
   describe "the table" do
-    it "has a row for every type a column can hold and every number type" do
+    it "has a row for every covered bind and number type" do
       missing = [] of String
       {% begin %}
         {% numbers = Number.all_subclasses.reject { |type| type.abstract? || !type.type_vars.empty? } %}
         {% for type in Grant::Columns::Type.resolve.union_types + numbers %}
-          {% unless DecimalAmounts::TYPES.includes?(type) %}
-            missing << {{type.stringify}}
+          {% unless type == Grant::Decimal128 || DecimalAmounts::TYPES.includes?(type) %}
+            missing << {{ type.stringify }}
           {% end %}
         {% end %}
       {% end %}

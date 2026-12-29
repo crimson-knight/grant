@@ -92,6 +92,11 @@ class Grant::SQLite3::Connection < DB::Connection
       check(engine_database, engine_database.create_function("regexp", SQLite3::RegexpFunction::ARGUMENT_COUNT, &regexp_function))
     {% end %}
 
+    {% if Grant.has_constant?(:BIG_DECIMAL_SUPPORT) && Grant::BIG_DECIMAL_SUPPORT %}
+      addition = Engine::UserFunction.new { |args| Grant::Counters::DecimalColumn.sqlite_sum(args[0], args[1], args[2]) }
+      check(engine_database, engine_database.create_function("grant_decimal_add", 3, &addition))
+    {% end %}
+
     if pragma_statement = sqlite3_options.pragma_statement
       check(engine_database, engine_database.exec(pragma_statement))
     end

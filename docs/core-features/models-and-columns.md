@@ -239,72 +239,36 @@ filter by currency first.
 
 ### BigDecimal columns
 
-`require "grant/big_decimal"` before `grant` turns on `BigDecimal` columns. An
-assignment rounds the value to the declared `scale:`, half away from zero. MySQL
-makes a column without `precision:` and `scale:` a `DECIMAL(10, 0)`; give it a
-`column_type:` such as `"DECIMAL(65,30)"` when it has to keep decimals.
+Require `grant/big_decimal` before `grant`. For example, declare a price in cents with `column price : BigDecimal, precision: 12, scale: 2`.
 
-```crystal
-class Item < Grant::Base
-  connection sqlite
-  column id : Int64, primary: true
-  column price : BigDecimal, precision: 12, scale: 2
-  column ratio : BigDecimal?
-end
-```
+For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000 on PostgreSQL or 0–30 on MySQL, Grant rounds the exact sum once, half away from zero. Null counts as zero.
+SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
+On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
 
-**Adding.** `increment`, `decrement`, `increment!`, `decrement!` and
-`update_counters` take an `Int8`, `Int16`, `Int32`, `Int64`, `Float32`,
-`Float64`, `BigDecimal` or `Grant::Decimal128` (`update_counters` also decimal
-text), and `increment_counter` and `decrement_counter` an `Int32`. A float counts
-as the shortest decimal that names it, so `0.2` is 0.2. The row and the record
-hold the exact sum, rounded like an assignment. An amount that is no number, such
-as NaN, raises `ArgumentError`, and nothing changes. [Limits](../limits.md) lists
-every type and call.
+Use a signed integer through Int64, a finite Float32 or Float64, or a BigDecimal. `update_counters` also takes decimal text. `increment_counter` and `decrement_counter` take Int32. `increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone.
+
+Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`. See [counter limits](../limits.md#amounts-added-to-a-bigdecimal-column) for details.
+
+SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30.
 
 ```crystal
 item = Item.create!(price: BigDecimal.new("10.10"))
-item.increment!(:price, BigDecimal.new("0.20")).price         # => 10.3
-Item.update_counters(item.id!, {:price => BigDecimal.new("-0.20")})
-Item.where(price: BigDecimal.new("10.10")).exists?            # => true
+item.increment!(:price, BigDecimal.new("0.20")).price # => 10.30
+Item.where(price: BigDecimal.new("10.30")).select
 ```
 
-**SQLite keeps about 15 digits.** It has no exact decimal type: a whole number
-is a 64-bit integer, and any other decimal is an 8-byte float (a REAL), which
-holds 15 digits. Grant's additions store the exact decimal there as well:
-
-- when the sum of whole numbers fits 64 bits;
-- otherwise, when neither the stored number nor the amount has a digit past the
-  15th, counted from the first digit of the larger one. 10.1 + 0.2 and
-  1000000.1 - 1000000 are exact.
-
-This holds with and without a declared scale. Past those 15 digits a declared
-scale still rounds the sum, and a column without one keeps SQLite's own sum. Use
-`Grant::Decimal128` when you need more digits on SQLite.
-
-**SQL that you write** runs as it is. On SQLite `price + 0.2` is a sum of floats:
-from 10.10 it stores 10.299999999999999, and `where(price: BigDecimal.new("10.30"))`
-does not find the row. Round the sum to the column's scale:
+**Raw SQL** runs as written. On SQLite, round the sum for this two-place price.
 
 ```crystal
 Item.where(id: 1).update_all("price = ROUND(price + 0.2, 2)")
 ```
 
-This is exact while the digits before the decimal point and the scale together
-are 15 or fewer.
-
-**Repair old rows on SQLite.** Rows that `update_counters` of an older Grant or
-such SQL changed can hold a float beside the decimal. List them first, then round
-them, with the scale of the column:
+**Repair existing rows on SQLite.** List the affected rows first. Check that rounding to two places is appropriate for each price before running the update.
 
 ```crystal
-affected = Item.where("price <> ROUND(price, 2)")
-affected.select.each { |item| puts "#{item.id}: #{item.price}" }
-affected.update_all("price = ROUND(price, 2)")
+Item.where("price <> ROUND(price, 2)").select
+Item.where("price <> ROUND(price, 2)").update_all("price = ROUND(price, 2)")
 ```
-
-For a column without a declared scale, use the number of decimals that your
-values have; rounding removes every digit after it.
 
 ## Primary Keys
 
