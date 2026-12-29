@@ -7,7 +7,7 @@ require "../../../../../../src/grant/drivers/pg/pg_ext/big_rational"
 require "../../../../../../src/grant/drivers/pg/pg_ext/big_decimal"
 
 private def n(nd, w, s, ds, d)
-  Grant::PG::Numeric.new(nd.to_i16, w.to_i16, s.to_i16, ds.to_i16, d.map(&.to_i16))
+  Grant::PG::Numeric.new(nd.to_u16, w.to_i16, s.to_i16, ds.to_i16, d.map(&.to_i16))
 end
 
 private def br(n, d)

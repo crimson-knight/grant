@@ -1,11 +1,12 @@
 require "../../strict_annotations"
+require "../decimal_reading"
 
 module Grant::Query::Executor
   @[TypeBound(Model, Grant::Base)]
   class Grouped(Model)
     include Shared
 
-    def initialize(@sql : String, @group_count : Int32, @args = [] of Grant::Columns::Type)
+    def initialize(@sql : String, @keys : Array(Grant::Query::DecimalReading::Declaration), @args = [] of Grant::Columns::Type)
     end
 
     @[TypeOnce]
@@ -18,8 +19,7 @@ module Grant::Query::Executor
         adapter.open(@sql, @args, Model.name) do |db|
           db.query @sql, args: adapter.normalize_bind_values(@args) do |rows|
             rows.each do
-              key = [] of Grant::Columns::Type
-              @group_count.times { key << rows.read(Grant::Columns::Type) }
+              key = Grant::Query::DecimalReading.read_row(rows, @keys)
               results[key] = rows.read(Int64)
             end
           end

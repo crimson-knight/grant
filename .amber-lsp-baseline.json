@@ -593,9 +593,6 @@
       "library/public-method-has-spec": 4,
       "library/public-return-type": 2
     },
-    "src/grant/encryption/migration_helpers.cr": {
-      "library/unchecked-cast": 1
-    },
     "src/grant/encryption/query_extensions.cr": {
       "library/unchecked-cast": 2
     },
@@ -606,7 +603,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/error.cr": {
-      "library/public-method-has-spec": 16,
+      "library/public-method-has-spec": 6,
       "library/public-return-type": 5,
       "library/unchecked-cast": 1
     },
@@ -1212,7 +1209,7 @@
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/record_columns.cr": {
-      "library/public-method-has-spec": 14
+      "library/public-method-has-spec": 12
     },
     "src/grant/sqlite_engine/query/row_sources.cr": {
       "library/public-method-has-spec": 4

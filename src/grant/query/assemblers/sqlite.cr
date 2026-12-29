@@ -14,6 +14,21 @@ module Grant::Query::Assembler
       "CAST(#{expression} AS REAL)"
     end
 
+    # SQLite compares the text of a decimal character by character, so "9.5"
+    # comes after "100.5". A key that starts with the place of the point, always
+    # three digits, compares the amounts: "102" + "9.5" and "104" + "100.5".
+    # Below zero the longer amount is the smaller one.
+    @[Override]
+    @[TypeOnce]
+    # collar: none, #aggregate_expression calls it; decimal_pluck_spec.cr covers amounts of any length and sign
+    protected def decimal_text_extremum_sql(function : String, column : String) : String
+      key = "(100 + instr(#{column} || '.', '.')) || #{column}"
+      below_zero = "CASE WHEN #{column} LIKE '-%' THEN #{key} END"
+      from_zero = "CASE WHEN #{column} NOT LIKE '-%' THEN #{key} END"
+      first, second = function == "MIN" ? {"MAX(#{below_zero})", "MIN(#{from_zero})"} : {"MAX(#{from_zero})", "MIN(#{below_zero})"}
+      "COALESCE(substr(#{first}, 4), substr(#{second}, 4))"
+    end
+
     # SQLite exposes the human-readable plan via `EXPLAIN QUERY PLAN`. The bare
     # `EXPLAIN` form emits VDBE bytecode, which is rarely useful; SQLite has no
     # PG-style `ANALYZE`, so the keyword is the same regardless of *analyze*.

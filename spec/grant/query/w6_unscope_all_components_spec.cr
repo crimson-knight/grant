@@ -225,7 +225,7 @@ describe "unscope for every relation component" do
     end
   end
 
-  describe Grant::Query::Builder do
+  describe "Grant::Query::Builder" do
     describe "#select" do
       it "keeps both matching rows for an unfiltered include" do
         relation = W6usAuthor.includes(:notes)
