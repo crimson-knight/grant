@@ -115,7 +115,7 @@ describe "a full file when Grant keeps an extra statement journal" do
   FailedWriteFixture.recovery("the same equality on both sides of OR", setup,
     "UPDATE t SET a=abs(a), v=#{Shapes::LONG} WHERE id=1 OR id=1")
   FailedWriteFixture.recovery("an expression index", setup + ["CREATE INDEX sx ON s(abs(a))"], "#{insert} WHERE abs(a)=2")
-  FailedWriteFixture.recovery("an indexed LIKE range", setup + ["CREATE INDEX sb ON s(b COLLATE NOCASE)"], "#{insert} WHERE b LIKE 'ab%'")
+  FailedWriteFixture.recovery("an indexed LIKE range", setup + ["PRAGMA case_sensitive_like = 1", "CREATE INDEX sb ON s(b)"], "#{insert} WHERE b LIKE 'ab%'")
   FailedWriteFixture.recovery("an aggregate in a discarded ORDER BY", setup,
     "#{insert} WHERE EXISTS (SELECT 1 FROM s AS o WHERE EXISTS (SELECT a FROM t ORDER BY sum(o.a)))")
 end

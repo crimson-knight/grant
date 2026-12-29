@@ -326,7 +326,7 @@ describe "Whether a statement writes more than one thing, next to C SQLite 3.55.
 end
 
 describe "Boolean names from a query source" do
-  {"CREATE VIEW w AS SELECT a AS false FROM s", "WITH w AS (SELECT a AS false FROM s)"}.each do |definition|
+  {"CREATE VIEW w(\"false\") AS SELECT a FROM s", "WITH w(\"false\") AS (SELECT a FROM s)"}.each do |definition|
     view = definition.starts_with?("CREATE")
     Rules.check("false from #{definition} can reach abs", true, view ? Rules::PLAIN + [definition] : Rules::PLAIN,
       "#{view ? "" : definition} INSERT INTO t(a, v) SELECT false AND abs(false), #{Rules::LONG} FROM w")

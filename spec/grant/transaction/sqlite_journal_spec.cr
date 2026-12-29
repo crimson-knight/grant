@@ -19,7 +19,7 @@ if CURRENT_ADAPTER == "sqlite"
           write.call
           EarlyExitDatabase.stored.should eq(["original", "earlier"])
         else
-          expect_raises(Grant::SQLite3::Exception, "cannot commit - no transaction is active") { write.call }
+          expect_raises(Grant::StatementInvalid, "cannot commit - no transaction is active") { write.call }
           EarlyExitDatabase.stored.should eq(["original"])
         end
         EarlyExitDatabase.should_be_settled
