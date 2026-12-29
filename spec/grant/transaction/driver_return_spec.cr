@@ -362,6 +362,14 @@ if CURRENT_ADAPTER == "mysql"
           raw.closed?.should be_true
           expect_raises(Grant::StatementInvalid, "prepared statement protocol") { Note.exec("BEGIN") }
           check_next_borrower
+
+          # A list of schema statements is judged by all of them, not by its first.
+          raw = Note.with_connection(&.itself)
+          expect_raises(Grant::Transaction::LeftOpenError, "still open") do
+            Grant::Schema::AdapterStatements.new(Note.adapter).execute_batch(["DELETE FROM driver_transaction_notes", "CALL driver_transaction_begins()"])
+          end
+          raw.closed?.should be_true
+          check_next_borrower
         ensure
           NoteDatabase.with_second_connection(&.checkout(&.unprepared.exec("DROP PROCEDURE driver_transaction_begins")))
         end

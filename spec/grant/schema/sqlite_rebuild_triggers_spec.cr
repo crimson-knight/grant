@@ -113,10 +113,8 @@ module SqliteRebuildTriggers
 
     # True when no SQLite transaction is open on this connection.
     def no_open_transaction? : Bool
-      @adapter.with_connection do |connection|
-        connection.exec("BEGIN")
-        connection.exec("ROLLBACK")
-      end
+      @adapter.open(&.exec("BEGIN"))
+      @adapter.open(&.exec("ROLLBACK"))
       true
     rescue Grant::StatementInvalid
       false
