@@ -1105,7 +1105,7 @@
       "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/key_comparator.cr": {
-      "library/public-method-has-spec": 5
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/memory_file_system.cr": {
       "library/public-method-has-spec": 3
@@ -1133,20 +1133,20 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/sqlite_engine/query/btree_cursor.cr": {
-      "library/public-method-has-spec": 5
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/catalog.cr": {
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/collation.cr": {
-      "library/public-method-has-spec": 7
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/compiler.cr": {
       "library/public-method-has-spec": 2,
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/condition_logic.cr": {
-      "library/public-method-has-spec": 5
+      "library/public-method-has-spec": 4
     },
     "src/grant/sqlite_engine/query/date_time.cr": {
       "library/public-method-has-spec": 15
@@ -1167,7 +1167,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/sqlite_engine/query/expressions.cr": {
-      "library/public-method-has-spec": 12,
+      "library/public-method-has-spec": 11,
       "library/swallowed-rescue": 1
     },
     "src/grant/sqlite_engine/query/from_compiler.cr": {
@@ -1213,7 +1213,7 @@
       "library/public-method-has-spec": 6
     },
     "src/grant/sqlite_engine/query/producers.cr": {
-      "library/public-method-has-spec": 14,
+      "library/public-method-has-spec": 12,
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/record_columns.cr": {
@@ -1314,7 +1314,7 @@
       "library/public-method-has-spec": 9
     },
     "src/grant/sqlite_engine/query/value_semantics.cr": {
-      "library/public-method-has-spec": 22
+      "library/public-method-has-spec": 21
     },
     "src/grant/sqlite_engine/query/virtual_columns.cr": {
       "library/public-method-has-spec": 3

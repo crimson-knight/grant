@@ -11,19 +11,29 @@ private module JournalRuleFixture
   # INSERT ... SELECT writes several rows, and into this table it has nothing
   # to abort for.
   PLAIN = ["CREATE TABLE t (id INTEGER PRIMARY KEY, a, v)", "CREATE TABLE s (a)", "INSERT INTO s VALUES (1), (2)"]
+  VIEWS = [
+    "CREATE TABLE g (id INTEGER PRIMARY KEY, a, f AS (abs(a)))", "CREATE VIEW w AS SELECT a, abs(a) AS f FROM s",
+    "CREATE VIEW u AS SELECT abs(a) AS a FROM s UNION ALL SELECT a FROM s", "CREATE VIEW u_where AS SELECT a FROM s WHERE a > 0 UNION ALL SELECT a FROM s",
+  ]
 
-  # Registers one example: whether *statement* has a statement journal in
-  # Grant, and in C (*in_c*).
-  def self.check(description : String, expected : Bool, list_of_statements : Array(String), statement : String, in_c : Bool = expected) : Nil
+  # Registers one example: whether *statement* has a statement journal, in
+  # Grant and in C.
+  def self.check(description : String, expected : Bool, list_of_statements : Array(String), statement : String) : Nil
     it "#{expected ? "a journal" : "no journal"}: #{description}" do
       answer(JournalFlags::Engine, list_of_statements, statement).should eq(expected)
-      answer(JournalFlags::Reference, list_of_statements, statement).should eq(in_c) if SQLiteEngineReferenceLibrary.linked?
+      answer(JournalFlags::Reference, list_of_statements, statement).should eq(expected) if SQLiteEngineReferenceLibrary.linked?
     end
   end
 
   # The same for a statement that selects *value* for each row of s.
-  def self.check_value(value : String, expected : Bool, in_c : Bool = expected) : Nil
-    check("SELECT #{value}", expected, PLAIN, "INSERT INTO t(a, v) SELECT #{value}, #{LONG} FROM s", in_c)
+  def self.check_value(value : String, expected : Bool) : Nil
+    check("SELECT #{value}", expected, PLAIN, "INSERT INTO t(a, v) SELECT #{value}, #{LONG} FROM s")
+  end
+
+  # The same for a value computed in a database that has views and a VIRTUAL
+  # column f, which is computed by a function.
+  def self.check_view(value : String, expected : Bool) : Nil
+    check("SELECT #{value}", expected, PLAIN + VIEWS, "INSERT INTO t(a, v) SELECT #{value}, #{LONG} FROM s")
   end
 
   private def self.answer(side : JournalFlags::Engine.class | JournalFlags::Reference.class, list_of_statements : Array(String), statement : String) : Bool
@@ -69,16 +79,123 @@ describe "Whether a statement may abort, next to C SQLite 3.55.0" do
   end
 
   describe "a window function (windowAggStep, windowAggFinal, windowCheckValue)" do
-    {"row_number() OVER ()", "sum(a) OVER ()", "ntile(2) OVER ()", "lag(a) OVER ()"}.each { |value| Rules.check_value(value, true) }
-    # C leaves these out; a journal too many loses no row.
-    Rules.check_value("first_value(a) OVER ()", true, in_c: false)
-    Rules.check_value("min(a) OVER (ORDER BY a ROWS CURRENT ROW)", true, in_c: false)
+    {"row_number() OVER ()", "sum(a) OVER ()", "ntile(2) OVER ()", "lag(a) OVER ()", "last_value(a) OVER ()", "nth_value(a, 1) OVER ()"}.each do |value|
+      Rules.check_value(value, true)
+    end
+
+    # windowReturnOneRow reads first_value() from the frame's first entry.
+    {"()" => false, "(ORDER BY a)" => false, "(ORDER BY a RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)" => false,
+     "(ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)" => true, "(ORDER BY a ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)" => true,
+     "(ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS)" => true, "(PARTITION BY abs(a))" => true, "(ORDER BY abs(a))" => true}.each do |window, expected|
+      Rules.check_value("first_value(a) OVER #{window}", expected)
+    end
+    Rules.check_value("first_value(abs(a)) OVER ()", true)
+
+    # windowInitAccum leaves min() and max() to the ordered entries when the
+    # frame starts at the current row.
+    {"()" => true, "(ORDER BY a)" => true, "(ORDER BY a ROWS CURRENT ROW)" => false, "(ORDER BY a GROUPS CURRENT ROW)" => false,
+     "(ORDER BY a RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)" => false, "(ORDER BY a ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)" => true,
+     "(ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES)" => true}.each do |window, expected|
+      {"min", "max"}.each { |function| Rules.check_value("#{function}(a) OVER #{window}", expected) }
+    end
+    Rules.check_value("count(a) OVER (ORDER BY a ROWS CURRENT ROW)", true)
+    Rules.check_value("max(a) FILTER (WHERE a > 0) OVER (ORDER BY a ROWS CURRENT ROW)", false)
+    Rules.check_value("max(a) FILTER (WHERE abs(a) > 0) OVER (ORDER BY a ROWS CURRENT ROW)", true)
+
+    {"min(a) OVER w FROM s WINDOW w AS (ORDER BY a ROWS CURRENT ROW)" => false, "min(a) OVER w FROM s WINDOW w AS (ORDER BY a)" => true,
+     "min(a) OVER (w ROWS CURRENT ROW) FROM s WINDOW w AS (ORDER BY a)" => false, "a FROM s WINDOW w AS (ORDER BY abs(a))" => false}.each do |query, expected|
+      Rules.check("SELECT #{query}", expected, plain, "INSERT INTO t(v, a) SELECT #{long}, #{query}")
+    end
   end
 
-  describe "an EXISTS, whose result columns and ORDER BY C drops" do
-    Rules.check_value("EXISTS (SELECT a FROM s)", false)
-    Rules.check_value("EXISTS (SELECT abs(a) FROM s)", true, in_c: false)
-    Rules.check_value("EXISTS (SELECT a FROM s ORDER BY abs(a))", true, in_c: false)
+  # sqlite3Select drops the ORDER BY, and SRT_Exists stores no column.
+  describe "an EXISTS, which asks for a row and not for its values" do
+    {"a FROM s", "abs(a) FROM s", "a FROM s ORDER BY abs(a)", "DISTINCT abs(a) FROM s", "abs(a) FROM s LIMIT 1", "abs(1) FROM s GROUP BY a", "count(*) FROM s",
+     "a FROM s GROUP BY a ORDER BY sum(a)", "(SELECT abs(1)) FROM s", "abs(first_value(a) OVER ()) FROM s", "a FROM s ORDER BY row_number() OVER ()"}.each do |query|
+      Rules.check_value("EXISTS (SELECT #{query})", false)
+    end
+    {"a FROM s WHERE abs(a) > 0", "abs(a) FROM s LIMIT 2", "abs(a) FROM s LIMIT 1 OFFSET 0", "a FROM s GROUP BY abs(a)", "a FROM s GROUP BY a HAVING abs(a) > 0",
+     "sum(a) FROM s", "abs(count(*)) FROM s", "row_number() OVER () FROM s", "first_value(abs(a)) OVER () FROM s"}.each do |query|
+      Rules.check_value("EXISTS (SELECT #{query})", true)
+    end
+    # multiSelect: UNION ALL and UNION hand the wish down; the others, and
+    # what stands left of them, need the values.
+    {"UNION ALL" => false, "UNION" => false, "EXCEPT" => true, "INTERSECT" => true}.each do |operator, expected|
+      Rules.check_value("EXISTS (SELECT abs(a) FROM s #{operator} SELECT a FROM s)", expected)
+      Rules.check_value("EXISTS (SELECT a FROM s #{operator} SELECT abs(a) FROM s)", expected)
+    end
+    Rules.check_value("EXISTS (SELECT abs(a) FROM s UNION ALL SELECT a FROM s EXCEPT SELECT 1)", true)
+    Rules.check_value("EXISTS (VALUES (abs(1)))", false)
+    Rules.check_value("EXISTS (VALUES (abs(1)), (2))", true)
+  end
+
+  describe "the ORDER BY of other queries" do
+    Rules.check_value("(SELECT a FROM s ORDER BY abs(a))", true)
+    # The query around it sorts, so a subquery need not, unless it is an
+    # aggregate or MATERIALIZED.
+    Rules.check_value("(SELECT a FROM (SELECT a FROM s ORDER BY abs(a)) ORDER BY a)", false)
+    Rules.check_value("(SELECT a FROM (SELECT a FROM s GROUP BY a ORDER BY abs(a)) ORDER BY a)", true)
+    Rules.check_value("(WITH c AS (SELECT a FROM s ORDER BY abs(a)) SELECT a FROM c ORDER BY a)", false)
+    Rules.check_value("(WITH c AS MATERIALIZED (SELECT a FROM s ORDER BY abs(a)) SELECT a FROM c ORDER BY a)", true)
+    Rules.check_value("a IN (SELECT a FROM s ORDER BY abs(a))", true)
+    # SRT_Discard: a trigger's SELECT returns its rows to nobody.
+    {"a FROM s ORDER BY abs(a)" => false, "a FROM s ORDER BY abs(a) LIMIT 1" => false, "a FROM s ORDER BY row_number() OVER ()" => false,
+     "abs(a) FROM s" => true, "a FROM s WHERE abs(a) > 0" => true}.each do |query, expected|
+      Rules.check("a trigger runs SELECT #{query}", expected, plain + ["CREATE TRIGGER t_after AFTER INSERT ON t BEGIN SELECT #{query}; END"],
+        "INSERT INTO t(a, v) VALUES (7, #{long})")
+    end
+  end
+
+  # sqlite3ExprSimplifiedAndOr, and sqlite3PExprInOp for the empty list.
+  describe "a condition the parser settles" do
+    {"0 AND abs(a)", "abs(a) AND 0", "1 OR abs(a)", "FALSE AND abs(a)", "TRUE OR abs(a)", "(a AND 0) AND abs(a)", "2147483647 OR abs(a)", "abs(a) IN ()", "1 IN () AND abs(a)", "1 NOT IN () OR abs(a)"}.each do |value|
+      Rules.check_value(value, false)
+    end
+    {"1 AND abs(a)", "0 OR abs(a)", "1 IN () OR abs(a)", "NULL AND abs(a)", "0.0 AND abs(a)", "2147483648 OR abs(a)", "(a AND 0) OR abs(a)", "abs(a) IN (1)", "CASE WHEN 0 THEN abs(a) END", "coalesce(1, abs(a))"}.each do |value|
+      Rules.check_value(value, true)
+    end
+    # sqlite3WhereSplit takes the terms of a WHERE apart before that.
+    {"WHERE 0 AND abs(a)" => true, "WHERE 1 OR abs(a)" => false, "WHERE NOT (0 AND abs(a))" => false}.each do |clause, expected|
+      Rules.check(clause, expected, plain, "INSERT INTO t(a, v) SELECT a, #{long} FROM s UNION ALL SELECT a, 1 FROM s #{clause}")
+    end
+  end
+
+  # disableUnusedSubqueryResultColumns and flattenSubquery.
+  describe "a column of a view or subquery that nobody reads" do
+    {"(SELECT a FROM w)" => false, "(SELECT f FROM w)" => true, "EXISTS (SELECT f FROM w)" => false, "EXISTS (SELECT 1 FROM w WHERE f)" => true,
+     "(SELECT a FROM (SELECT a, abs(a) AS f FROM s LIMIT 9))" => false, "(SELECT a FROM (SELECT DISTINCT a, abs(a) AS f FROM s))" => true,
+     "(WITH c AS (SELECT a, abs(a) AS f FROM s) SELECT a FROM c)" => false, "(WITH c AS (SELECT a, abs(a) AS f FROM s) SELECT f FROM c)" => true,
+     "(WITH c AS MATERIALIZED (SELECT a, abs(a) AS f FROM s) SELECT a FROM c)" => true, "(WITH c AS (SELECT abs(a) FROM s) SELECT 1)" => false,
+     "(SELECT a FROM g)" => false, "(SELECT f FROM g)" => true, "EXISTS (SELECT f FROM g)" => false, "(SELECT a FROM g WHERE f = 1)" => true}.each do |value, expected|
+      Rules.check_view(value, expected)
+    end
+  end
+
+  # countOfViewOptimization adds the counts of the arms.
+  describe "count(*) of a view" do
+    {"u" => false, "w" => false, "s" => false, "(w)" => false, "(SELECT * FROM w)" => false, "(SELECT * FROM u)" => false, "u_where" => true, "s WHERE 1" => true, "s, s" => true,
+     "(SELECT a FROM s LIMIT 5)" => true, "(SELECT 1)" => true, "(SELECT DISTINCT a FROM s)" => true, "(SELECT a FROM s GROUP BY a)" => true, "(SELECT count(*) FROM s)" => true,
+     "s LIMIT 1 OFFSET 0" => true, "s ORDER BY abs(1)" => false, "s ORDER BY count(*)" => false, "s ORDER BY sum(a)" => true,
+     "(SELECT a FROM s ORDER BY a)" => true, "(SELECT a FROM s ORDER BY a) ORDER BY 1" => false, "u ORDER BY 1" => true,
+     "(WITH c AS (SELECT a FROM s) SELECT a FROM c)" => false, "(SELECT a FROM s UNION ALL SELECT a FROM s)" => false, "(SELECT a FROM s UNION SELECT a FROM s)" => true,
+     "u WHERE a > 0" => true}.each do |source, expected|
+      Rules.check_view("(SELECT count(*) FROM #{source})", expected)
+    end
+    {"c AS (SELECT * FROM w)" => false, "c AS (SELECT * FROM u)" => false, "c AS MATERIALIZED (SELECT * FROM s)" => true,
+     "c AS (SELECT a FROM s UNION ALL SELECT a FROM s)" => true}.each do |common_table, expected|
+      Rules.check_view("(WITH #{common_table} SELECT count(*) FROM c)", expected)
+    end
+  end
+
+  # xferOptimization copies the records, and computes and checks nothing.
+  describe "INSERT ... SELECT * from a table of the same shape" do
+    # The copy computes no long value, but needs a second page.
+    row = "INSERT INTO n VALUES #{(1..5).map { |id| "(#{id}, 7, '#{"x" * 1200}')" }.join(", ")}"
+    shape = "(id INTEGER PRIMARY KEY, a NOT NULL, v CHECK (abs(length(v)) > 0))"
+    tables = ["CREATE TABLE n #{shape}", "CREATE TABLE x #{shape}", row]
+    Rules.check("the copy, OR ROLLBACK", false, tables, "INSERT OR ROLLBACK INTO x SELECT * FROM n")
+    Rules.check("a rowid that is taken aborts it", true, tables, "INSERT INTO x SELECT * FROM n")
+    Rules.check("with a WHERE it is no copy", true, tables, "INSERT OR ROLLBACK INTO x SELECT * FROM n WHERE id > 0")
   end
 
   describe "the rowid an INSERT gives (OP_MustBeInt in sqlite3Insert)" do
@@ -143,6 +260,18 @@ describe "Whether a statement may abort, next to C SQLite 3.55.0" do
   end
 end
 
+describe "Whether a write of a view may fail, next to C SQLite 3.55.0" do
+  tables = Rules::PLAIN + ["CREATE VIEW seen AS SELECT a FROM s",
+                           "CREATE TRIGGER seen_update INSTEAD OF UPDATE ON seen BEGIN SELECT 1; END",
+                           "CREATE TRIGGER seen_delete INSTEAD OF DELETE ON seen BEGIN SELECT 1; END"]
+  {"UPDATE seen SET a = #{Rules::LONG} FROM (SELECT abs(1) AS x)" => false, "UPDATE seen SET a = #{Rules::LONG} FROM (SELECT abs(1) AS x) WHERE x > 0" => true,
+   "UPDATE seen SET a = #{Rules::LONG} FROM (SELECT DISTINCT abs(1) AS x)" => true, "UPDATE seen SET a = #{Rules::LONG} WHERE seen.a > 0" => false,
+   "UPDATE seen SET a = #{Rules::LONG} WHERE abs(seen.a) > 0" => true,
+   "DELETE FROM seen WHERE a <> #{Rules::LONG}" => false, "DELETE FROM seen WHERE a <> #{Rules::LONG} AND abs(a)" => true}.each do |statement, expected|
+    Rules.check(statement.gsub(Rules::LONG, "a long value"), expected, tables, statement)
+  end
+end
+
 describe "Whether a statement writes more than one thing, next to C SQLite 3.55.0" do
   # An index is visited newest first, so the one created before the UNIQUE
   # index is computed after its REPLACE (sqlite3GenerateConstraintChecks).
@@ -153,6 +282,26 @@ describe "Whether a statement writes more than one thing, next to C SQLite 3.55.
       insert = "INSERT OR REPLACE INTO r(a, b, v) VALUES (7, 7, #{Rules::LONG})"
       Rules.check("#{index}, then the UNIQUE index", expected, [table, index, unique], insert)
       Rules.check("the UNIQUE index, then #{index}", false, [table, unique, index], insert)
+    end
+  end
+
+  # WHERE_ONEROW: a key set equal to a value that no row of the table decides.
+  # abs() lets every statement here fail.
+  describe "a WHERE that names one row beside a constant (exprAnalyze)" do
+    {"id = 1 OR 0" => false, "false OR id = 1" => false, "(id = 1 AND 0) OR id = 2" => false, "a IN () OR id = 1" => false, "id = 1 AND 1" => false,
+     "id = 1 OR 1" => true, "id = 1 OR NULL" => true, "id = 1 OR 0.0" => true}.each do |where, expected|
+      Rules.check("WHERE #{where}", expected, Rules::PLAIN + ["INSERT INTO t VALUES (1, 7, 7), (2, 8, 8)"], "UPDATE t SET a = abs(a), v = #{Rules::LONG} WHERE #{where}")
+    end
+  end
+
+  describe "a WHERE that names one row by a subquery" do
+    tables = Rules::PLAIN + ["INSERT INTO t VALUES (1, 1, 1)", "CREATE VIEW one AS SELECT 1 AS n"]
+    {"1" => false, "(SELECT max(n) FROM one)" => false, "(SELECT n FROM (SELECT 1 AS n))" => false, "(WITH c(n) AS (SELECT 1) SELECT n FROM c)" => false,
+     "(SELECT count(*) OVER () FROM one)" => false, "EXISTS (SELECT 1 FROM one ORDER BY n)" => false, "(WITH c(n) AS (SELECT t.a) SELECT 1)" => false,
+     # These read a, of the row the WHERE looks for.
+     "(SELECT a FROM one)" => true, "(SELECT n FROM (SELECT t.a AS n))" => true, "(WITH c(n) AS (SELECT t.a) SELECT n FROM c)" => true,
+     "(SELECT count(*) OVER (ORDER BY t.a) FROM one)" => true, "EXISTS (SELECT 1 FROM one ORDER BY t.a)" => true, "(SELECT 1 WHERE 1 OR t.a)" => true}.each do |value, expected|
+      Rules.check("WHERE id = #{value}", expected, tables, "UPDATE t SET a = abs(a), v = #{Rules::LONG} WHERE id = #{value}")
     end
   end
 end
