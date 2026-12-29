@@ -27,7 +27,7 @@ module RenamedJoinWalk
   # *query* is the source with `{c}` for the renamed column; *keeps_the_name*:
   # its column is still called `x` afterward.
   record Source, name : String, query : String, with : String = "", stored : String? = nil,
-    is_the_table : Bool = false, keeps_the_name : Bool = false
+    is_the_table : Bool = false, keeps_the_name : Bool = false, opposite : String = "p"
 
   LIST_OF_SOURCES = [
     Source.new("the table", "t AS a", is_the_table: true),
@@ -129,7 +129,7 @@ module RenamedJoinWalk
     end
 
     def list_of_texts(column : String) : Array(String)
-      from = side.text.gsub(/\{j\} (\{s\}|p)/) { join.text($1) }.gsub("{s}", source.query)
+      from = side.text.gsub(/\{j\} (\{s\}|p)/) { join.text($1 == "p" ? source.opposite : $1) }.gsub("{s}", source.query)
       query = "#{source.with}SELECT count(*) AS n FROM #{from}"
       [source.stored, place.statement.gsub("{q}", query)].compact.map(&.gsub("{c}", column))
     end
@@ -139,6 +139,9 @@ module RenamedJoinWalk
       before = reading(run)
       failed = run.call(RENAME).as?(ColumnRenameWalk::Failure)
       stored = rows(run, "SELECT sql FROM sqlite_schema WHERE type IN ('view', 'trigger') ORDER BY rowid")
+      table = rows(run, "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 't'")
+      expected = failed ? "CREATE TABLE t(k, x)" : "CREATE TABLE t(k, z)"
+      raise "stored table: #{table}" unless table == [[expected].inspect]
       Answer.new(failed.try(&.message), stored.map(&.[2..-3]), before, reading(run))
     end
 
@@ -164,6 +167,15 @@ module RenamedJoinWalk
     LIST_OF_SOURCES.each do |source|
       Side.each { |side| Join.each { |join| LIST_OF_PLACES.each { |place| yield Case.new(source, side, join, place) } } }
     end
+    {Join::Using, Join::UsingAnotherColumn}.each do |join|
+      column = join.using? ? "x" : "k"
+      query = "SELECT #{column} FROM u"
+      [Source.new("opposite a subquery", "t", is_the_table: true, opposite: "(#{query}) AS b"),
+       Source.new("opposite a CTE", "t", with: "WITH b AS (#{query}) ", is_the_table: true, opposite: "b"),
+       Source.new("opposite a view", "t", stored: "CREATE VIEW b AS #{query}", is_the_table: true, opposite: "b")].each do |source|
+        yield Case.new(source, Side::OnlyOnTheLeft, join, LIST_OF_PLACES.first)
+      end
+    end
   end
 
   # The rules, in words, that *answer* breaks for *facts*. *error* is the one the
@@ -177,6 +189,10 @@ module RenamedJoinWalk
       in .changed? then "A join that would compare other columns is not passed over"
       in .renamed? then "A join of other columns does not stop the rename"
       end
+    end
+    if facts.source.opposite != "p"
+      expected = facts.join.using? ? ["[2]"] : ["[3]"]
+      list_of_rules << "The view counts exactly the matching rows" unless answer.rows_before == expected && answer.rows_after == expected
     end
     column = answer.error ? "x" : "z"
     list_of_rules << "A renamed column has its new name everywhere, and a refused one its old name" unless answer.list_of_texts == facts.list_of_texts(column)

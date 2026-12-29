@@ -19,18 +19,18 @@ private def expect_no_broken_rule(expected_error : RenamedJoinWalk::Case -> Stri
     end
   end
   fail broken.map { |rule, example| "#{rule}: #{example}" }.join("\n\n") unless broken.empty?
-  visited.should eq(1188_u32)
+  visited.should eq(1194_u32)
 end
 
 describe "RENAME COLUMN of a joined column" do
-  it "keeps every rule in all 1188 combinations" do
+  it "keeps every rule in all 1194 combinations" do
     expect_no_broken_rule(->(facts : RenamedJoinWalk::Case) { facts.error_of_grant }) do |facts|
       ColumnRenameWalk.in_grant { |run| facts.answer(&run) }
     end
   end
 
   if SQLiteEngineReferenceLibrary.linked?
-    it "has the rules of C SQLite 3.55.0 in all 1188 combinations" do
+    it "has the rules of C SQLite 3.55.0 in all 1194 combinations" do
       expect_no_broken_rule(->(facts : RenamedJoinWalk::Case) { facts.error_of_c }) do |facts|
         ColumnRenameWalk.in_c { |run| facts.answer(&run) }
       end
