@@ -761,8 +761,9 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
     ])
 
     # Row 1 is a child of the row 3 it replaces. C's action for a = 3 deletes row
-    # 1 in the middle of its own UPDATE.
-    ReplaceDifferential.check_named("is refused by C alone, whose action deletes the row that the UPDATE moves", :c_refused_in_an_action_for_the_old_key, [
+    # 1 in the middle of its own UPDATE. The UPDATE of row 1 alone shows it, and
+    # no row is left without its parent there.
+    ReplaceDifferential.check_named("is refused by C alone, whose action deletes the row that the UPDATE moves", :c_refused_a_valid_key, [
       "PRAGMA foreign_keys = ON",
       "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE CASCADE)",
       "INSERT INTO t VALUES (3, 3, NULL), (1, 1, 3), (2, 2, NULL)",
