@@ -110,7 +110,11 @@ describe "A PostgreSQL array of times" do
       same_as_alone?("timestamptz", [time_at.call(-57_599), time_at.call(57_599)]).should be_true
 
       {-57_600, 57_600}.each do |offset|
-        expect_raises(Grant::StatementInvalid, "time zone displacement out of range") { PgTimeArrayRow.create!(seen_at: [time_at.call(offset)]) }
+        text = %("2026-01-02T03:04:05.000001000#{offset < 0 ? "-" : "+"}16:00")
+        message = "Could not process PgTimeArrayRow: time zone displacement out of range: #{text}"
+        expect_raises(Grant::RecordNotSaved, message) { PgTimeArrayRow.create!(seen_at: [time_at.call(offset)]) }
+          .message.should eq(message)
+        PgTimeArrayRow.count.should eq(0)
       end
     end
 
