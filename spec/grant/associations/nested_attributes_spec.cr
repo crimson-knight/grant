@@ -52,6 +52,7 @@ require "../../support/statement_recorder"
     column id : Int64, primary: true
     column nat_author_id : Int64?
     column bio : String?
+    column label : String?
   end
 
   class NatPublisher < Grant::Base
@@ -87,6 +88,20 @@ require "../../support/statement_recorder"
     accepts_nested_attributes_for nat_publisher : NatPublisher, allow_destroy: true
     accepts_nested_attributes_for nat_articles : NatArticle, allow_destroy: true
     accepts_nested_attributes_for nat_cover : NatCover
+    enable_nested_saves
+  end
+
+  class NatAutoMagazine < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_magazines
+    column id : Int64, primary: true
+    column title : String?
+    belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true, autosave: true
+    has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id, autosave: true
+    has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id, autosave: true
+    accepts_nested_attributes_for nat_articles : NatArticle
+    accepts_nested_attributes_for nat_cover : NatCover
+    accepts_nested_attributes_for nat_publisher : NatPublisher
     enable_nested_saves
   end
 
@@ -1328,6 +1343,92 @@ describe "nested attributes" do
           NatArticle.refusing = NatCover.refusing = false
         end
       end
+    end
+  end
+
+  describe "isolated nested validation" do
+    {true, false}.each do |loaded|
+      {% for owner_type in [NatMagazine, NatAutoMagazine] %}
+        {% for item in [{"nat_cover", NatCover, "color"}, {"nat_articles", NatArticle, "title"}] %}
+          {% association = item[0] %}
+          {% child = item[1] %}
+          {% field = item[2] %}
+          {% for replacement in ["empty", "update", "retry", "discard"] %}
+            it "isolates {{ owner_type }} {{ association.id }} {{ replacement.id }} loaded=#{loaded}" do
+              owner = {{ owner_type }}.create!(title: "Weekly")
+              child = {{ child }}.create!(nat_magazine_id: owner.id, {{ field.id }}: "Original")
+              if loaded
+                {% if association == "nat_articles" %}
+                  held = owner.reload_nat_articles.records_for_ids([child.id] of Grant::Columns::Type).first
+                {% else %}
+                  held = owner.reload_nat_cover
+                {% end %}
+              end
+              owner.{{ association.id }}_attributes = {id: child.id, {{ field.id }}: "Pending"}
+              validation = StatementRecorder.statements { owner.valid?.should be_true }
+              StatementRecorder.count(validation, "SELECT", {{ association == "nat_cover" ? "nat_covers" : "nat_articles" }}).should eq(loaded ? 0 : 1)
+              held.{{ field.id }}.should eq("Original") if held
+              {% if replacement == "retry" || replacement == "discard" %}
+                {{ child }}.refusing = true
+                owner.save
+                nat_errors(owner).should eq([{"{{ association.id }}.base", "refused"}])
+                {{ child }}.find!(child.id).{{ field.id }}.should eq("Original")
+                {{ child }}.refusing = false
+              {% end %}
+              {% if replacement == "empty" || replacement == "discard" %}
+                owner.{{ association.id }}_attributes = [] of Hash(String, String)
+                expected = "Original"
+              {% elsif replacement == "update" %}
+                owner.{{ association.id }}_attributes = {id: child.id, {{ field.id }}: "Corrected"}
+                expected = "Corrected"
+              {% else %}
+                expected = "Pending"
+              {% end %}
+              owner.save.should be_true
+              owner.errors.should be_empty
+              {{ child }}.find!(child.id).{{ field.id }}.should eq(expected)
+            ensure
+              {{ child }}.refusing = false
+            end
+          {% end %}
+        {% end %}
+
+        it "isolates {{ owner_type }} publisher loaded=#{loaded}" do
+          parent = NatPublisher.create!(name: "Original")
+          owner = {{ owner_type }}.create!(title: "Weekly", nat_publisher_id: parent.id)
+          held = owner.reload_nat_publisher if loaded
+          owner.nat_publisher_attributes = {id: parent.id, name: "Pending"}
+          owner.valid?.should be_true
+          owner.nat_publisher_attributes = [] of Hash(String, String)
+          owner.save.should be_true
+          NatPublisher.find!(parent.id).name.should eq("Original")
+          held.name.should eq("Original") if held
+        end
+      {% end %}
+    end
+
+    it "keeps application edits on a loaded collection member" do
+      owner = NatAuthor.create!(name: "One")
+      post = NatPost.create!(nat_author_id: owner.id, title: "Old", body: "Stored")
+      owner.reload_nat_posts
+      held = owner.nat_posts.records_for_ids([post.id] of Grant::Columns::Type).first
+      held.body = "Application"
+      owner.nat_posts_attributes = {id: post.id, title: "New"}
+      owner.valid?.should be_true
+      owner.save.should be_true
+      NatPost.find!(post.id).body.should eq("Application")
+    end
+
+    it "leaves application edits on a loaded singular record to its owner" do
+      owner = NatAuthor.create!(name: "One")
+      profile = NatProfile.create!(nat_author_id: owner.id, bio: "Stored")
+      held = owner.reload_nat_profile.should_not be_nil
+      held.bio = "Application"
+      owner.nat_profile_attributes = {id: profile.id, label: "Nested"}
+      owner.valid?.should be_true
+      owner.save.should be_true
+      NatProfile.find!(profile.id).bio.should eq("Stored")
+      held.bio.should eq("Application")
     end
   end
 
