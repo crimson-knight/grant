@@ -887,7 +887,7 @@
       "library/public-method-has-spec": 6
     },
     "src/grant/scale/schema_tenant.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/scale/streaming.cr": {
       "library/public-method-has-spec": 2
@@ -1413,7 +1413,7 @@
       "library/typed-raise": 1
     },
     "src/grant/transaction.cr": {
-      "library/public-method-has-spec": 12,
+      "library/public-method-has-spec": 11,
       "library/swallowed-rescue": 1,
       "library/typed-raise": 1
     },

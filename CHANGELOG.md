@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.32.6 (2026-12-29)
+
+Minimum Crystal: 1.19.0
+
+- #653: **PostgreSQL schema tenancy: a `save` inside `Grant::SchemaTenant.with` kept its row when a callback
+  raised** (or raised `Grant::Transaction::Rollback`), with everything the callbacks had written. The `BEGIN` of
+  the save was never sent there. A refused save now stores nothing, as outside the block. Saves inside a
+  `Model.transaction { }` were not affected.
+  - **What to check in your app:** tenant tables may hold rows whose save raised in a callback.
+  - A failed statement in a nested `SchemaTenant.with` inside a transaction now raises its own error, and the
+    outer block goes on after the rollback. Before, PostgreSQL's "current transaction is aborted" came in its
+    place.
+  - A `save` in the block whose callback rescues a failed statement now stores nothing, as outside the block:
+    it answers `false`, or raises `Grant::Transaction::AbortedError` when no later statement runs before the
+    `COMMIT`. In a callback of a model `Note`, run a statement that may fail in
+    `Note.transaction(requires_new: true) { ... }`, with the `rescue` around that block.
+- **PostgreSQL schema tenancy: at the end of a transaction or savepoint, the connection has the path of the
+  `Grant::SchemaTenant.with` block that uses it**, also when the block that began it is another one. A
+  connection goes back to the pool with the default path.
+  - **What can change for your app:** `commit` and `rollback` of a transaction that began before the tenant's
+    block raise `Grant::Transaction::TenantBlockOpenError` inside it. End it after the block, or begin it inside.
+  - A `begin_transaction` handle that is still open at the end of the block keeps its connection until it is
+    ended. A `BEGIN` sent as SQL text and still open there is rolled back, and the block raises
+    `Grant::SchemaTenantResetError`.
+    See [Transactions opened by hand](docs/schema_tenancy.md#transactions-opened-by-hand).
 - #683: **`sum` of a decimal column is the exact total again with C SQLite 3.53 and newer.** SQLite keeps a
   decimal as a binary number and began to write such numbers with up to 17 digits, so 10.10 + 19.99 + 30.00
   read as 60.089999999999996. Grant now reads the sum of a decimal column at 15 digits, which is what a
@@ -10,6 +35,8 @@
     or newer, and call `sum` on a decimal column. The stored amounts are right; only the computed total is off.
     PostgreSQL, MySQL, older SQLite versions and Grant's own SQLite engine are not affected.
   - **What to do:** a total that your app saved from such a `sum` keeps its extra digits; compute it again.
+  - **Still open, on PostgreSQL (#681):** `min`, `max`, `pluck`, `pick` and `group` by a decimal column raise
+    `DB::ColumnTypeMismatchError`, as in 0.32.5. Reading the records, `sum`, `avg` and `order` work there.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**
   `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
   database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
@@ -68,11 +95,8 @@
     created, and create the missing ones again.
 - A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
   switched on again. Before, the error of the switch took its place.
-
-## 0.32.6
-
-Minimum Crystal: 1.19.0
-
+- #668: An installed copy of Grant leaves out the folders that only its own development needs, such as `spec` and
+  `docs`, once your Minecart reads `.minecart-exclude`. Older clients go on installing every file.
 - Grant now uses [Beryl 0.2.14](https://github.com/amberframework/beryl/releases/tag/v0.2.14).
   Applications that pin Beryl directly should select the same version.
   The MySQL development driver is [0.22.2](https://github.com/crimson-knight/crystal-mysql/pull/24).
@@ -235,6 +259,16 @@ Minimum Crystal: 1.19.0
     file give the storage error, such as `disk I/O error`, until the SELECT ends.
   - A rollback that storage refuses in WAL mode still raises and leaves the transaction open; a second
     ROLLBACK ends it.
+- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
+  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
+  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
+  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
+  and created again it could return rows of another table, or "database disk image is malformed" for a sound
+  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
+  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
+  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
+  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
+  app.
 - #550: On Grant's SQLite engine, restoring a backup into an open database
   (`Connection#dump`) no longer leaves other connections with the old contents.
   With a rollback journal, a connection that stayed open could keep its old
@@ -378,16 +412,6 @@ Minimum Crystal: 1.19.0
 - When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
   error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
   connection is back in the pool, like `after_commit` callbacks.
-- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
-  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
-  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
-  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
-  and created again it could return rows of another table, or "database disk image is malformed" for a sound
-  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
-  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
-  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
-  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
-  app.
 - #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
   in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
   for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a

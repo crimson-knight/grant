@@ -1,5 +1,37 @@
 require "../../spec_helper"
 
+describe Grant::Transaction do
+  describe ".innermost_handle_for?" do
+    it "gives the open transaction's handle" do
+      Parent.transaction do
+        Grant::Transaction.innermost_handle_for?(Parent.adapter).should be(Parent.current_transaction)
+      end
+    end
+
+    context "at the boundary: a savepoint opened with begin_transaction is the last one open" do
+      it "gives that savepoint's handle, and the transaction's own after its rollback" do
+        Parent.transaction do
+          savepoint = Parent.connection.begin_transaction
+          Grant::Transaction.innermost_handle_for?(Parent.adapter).should be(savepoint)
+
+          savepoint.rollback
+          Grant::Transaction.innermost_handle_for?(Parent.adapter).should be(Parent.current_transaction)
+        end
+      end
+    end
+
+    context "just past the boundary: the transaction has ended" do
+      it "gives nil, and the handle accepts no commit" do
+        handle = Parent.connection.begin_transaction
+        handle.rollback
+
+        Grant::Transaction.innermost_handle_for?(Parent.adapter).should be_nil
+        expect_raises(Grant::Transaction::NotOpenError) { handle.commit }
+      end
+    end
+  end
+end
+
 describe Grant::Transaction::Handle do
   describe "with no open transaction" do
     it "is a closed null handle that runs after_commit immediately" do
