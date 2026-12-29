@@ -113,9 +113,11 @@ module Grant::SQLiteEngine::Query
     end
 
     # Renames OLD and NEW only for a trigger attached to the source.
-    # *position* is nil for the rowid.
+    # *position* is nil for the rowid and for the INTEGER PRIMARY KEY that is
+    # it; the written name tells the two apart.
     def trigger_column(column : SQL::Name, kind : Kind, position : UInt32?) : Nil
-      own = @trigger_on_source && position == @position
+      same_column = position ? position == @position : SQL::Name.same?(column, @old)
+      own = @trigger_on_source && same_column
       report(column, Meaning.new(kind, 0, position), own ? replacement(column) : nil)
     end
 
