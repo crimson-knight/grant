@@ -84,10 +84,11 @@ private class Outcome
   getter events = [] of Symbol
   property error : Exception?
 
-  def write : Nil
+  # The save has a savepoint of its own, whose lines the log accepts.
+  def write(log : FailingTransactionLog) : Nil
     EarlyExitNote.current_transaction.after_commit { events << :commit }
     EarlyExitNote.current_transaction.after_rollback { events << :rollback }
-    note.save.should be_true
+    log.accept { note.save.should be_true }
   end
 
   def rescue_error(& : ->) : Nil
@@ -97,9 +98,9 @@ private class Outcome
   end
 end
 
-private def run_in_block(example : Case, outcome : Outcome) : Nil
+private def run_in_block(example : Case, outcome : Outcome, log : FailingTransactionLog) : Nil
   EarlyExitNote.transaction(requires_new: true) do
-    outcome.write
+    outcome.write(log)
     case example.ending
     in .normal?    then nil
     in .rollback?  then raise Grant::Transaction::Rollback.new
@@ -108,9 +109,9 @@ private def run_in_block(example : Case, outcome : Outcome) : Nil
   end
 end
 
-private def run_by_hand(example : Case, outcome : Outcome) : Nil
+private def run_by_hand(example : Case, outcome : Outcome, log : FailingTransactionLog) : Nil
   handle = EarlyExitNote.connection.begin_transaction
-  outcome.write
+  outcome.write(log)
   return handle.rollback unless example.ending.normal?
 
   begin
@@ -128,9 +129,9 @@ private def run_by_hand(example : Case, outcome : Outcome) : Nil
 end
 
 private def run(example : Case, outcome : Outcome) : Nil
-  FailingTransactionLog.refuse(example.refused_statements, example.failure) do
+  FailingTransactionLog.refuse(example.refused_statements, example.failure) do |log|
     outcome.rescue_error do
-      example.route.by_hand? ? run_by_hand(example, outcome) : run_in_block(example, outcome)
+      example.route.by_hand? ? run_by_hand(example, outcome, log) : run_in_block(example, outcome, log)
     end
   end
 end
