@@ -38,7 +38,11 @@ private def should_be_as_before(lent : DB::Connection) : Nil
   rescue error
     answer.send(error)
   end
-  answer.receive.should be(lent)
+
+  served = answer.receive
+  raise served if served.is_a?(Exception)
+  # `should be` would print the whole connection.
+  served.same?(lent).should be_true, "another connection served the fiber"
 end
 
 # A transaction begun by hand on a lent connection ends before the block does.

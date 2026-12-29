@@ -25,7 +25,8 @@ private def refuse_release(raw : DB::Connection) : Nil
     Note.list_of_rolled_back.should eq(["undone"])
   else
     name = Grant::Transaction.current_state?.try(&.manual_savepoints.last?).try(&.savepoint?).try(&.name)
-    raw.exec("RELEASE SAVEPOINT #{name}")
+    # MySQL takes this statement only unprepared.
+    raw.unprepared.exec("RELEASE SAVEPOINT #{name}")
     expect_raises(Grant::StatementInvalid, /savepoint/i) { transaction.commit }
   end
   transaction.closed?.should be_true
