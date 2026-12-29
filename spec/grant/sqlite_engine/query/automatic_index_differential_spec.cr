@@ -80,6 +80,33 @@ describe "Automatic indexes against the SQLite reference library" do
     ]).should be_empty
   end
 
+  it "preserves collation spelling and first order on a promoted primary tree" do
+    automatic_index_differences("CREATE TABLE p(a COLLATE nocase UNIQUE, b, UNIQUE(a COLLATE rtrim), PRIMARY KEY(a COLLATE NOCASE DESC)) WITHOUT ROWID", [
+      "PRAGMA index_xinfo(p)",
+      "INSERT INTO p VALUES ('a',1)",
+      "INSERT INTO p VALUES ('A',2)",
+      "INSERT INTO p VALUES ('a ',3)",
+      "SELECT * FROM p",
+    ]).should be_empty
+  end
+
+  it "checks the actions of a converted integer key after the column constraints" do
+    automatic_index_differences("CREATE TABLE p(a INTEGER COLLATE NOCASE, b, PRIMARY KEY(a COLLATE BINARY DESC) ON CONFLICT IGNORE, UNIQUE(a COLLATE BINARY)) WITHOUT ROWID", [
+      "CREATE TABLE bad(a INTEGER PRIMARY KEY ON CONFLICT REPLACE UNIQUE ON CONFLICT ABORT) WITHOUT ROWID",
+      "INSERT INTO p VALUES ('a',1),('A',2)",
+      "SELECT * FROM p",
+    ]).should be_empty
+  end
+
+  it "distinguishes a column UNIQUE from a table key when dropping a column" do
+    automatic_index_differences("CREATE TABLE p(a UNIQUE, b, UNIQUE(a COLLATE NOCASE))", [
+      "ALTER TABLE p DROP COLUMN a",
+      "INSERT INTO p VALUES ('a',1)",
+      "INSERT INTO p VALUES ('A',2)",
+      "SELECT * FROM p",
+    ]).should be_empty
+  end
+
   it "checks IGNORE before REPLACE for separate collations" do
     automatic_index_differences("CREATE TABLE p(a COLLATE NOCASE UNIQUE ON CONFLICT IGNORE, b, UNIQUE(a COLLATE BINARY) ON CONFLICT REPLACE)", [
       "INSERT INTO p VALUES ('a',1),('a',2),('A',3)",
