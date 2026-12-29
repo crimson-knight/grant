@@ -156,11 +156,21 @@ module Grant::SQLiteEngine
           columns << (entry.sql.nil? ? KeyColumn.new(key_column.collation, false) : key_column)
         end
       end
-      computed = (0...positions.size).select do |term|
-        positions[term] == EXPRESSION || table.list_of_columns[positions[term]].generated.virtual?
-      end.map(&.to_u16)
+      computed = computed_terms(entry, positions, table)
       primary = entry.sql.nil? && same_columns?(terms, table.list_of_primary_key_columns)
       new(entry, positions, tail, KeyComparator.new(columns, encoding), unique, primary, partial, mentioned, computed)
+    end
+
+    private def self.computed_terms(entry : SchemaEntry, positions : Array(Int32), table : TableDefinition) : Array(UInt16)
+      computed = [] of UInt16
+      positions.each_with_index do |column, term|
+        next unless column == EXPRESSION || table.list_of_columns[column].generated.virtual?
+        if term > UInt16::MAX
+          raise SchemaError.new("index #{entry.object_name} computed term position #{term} exceeds #{UInt16::MAX}")
+        end
+        computed << term.to_u16
+      end
+      computed
     end
 
     private def self.same_columns?(terms : Array(IndexDefinition::KeyTerm), names : Array(String)) : Bool

@@ -667,3 +667,32 @@ describe Grant::SQLiteEngine::Query::IntegrityCheck do
     end
   end
 end
+
+describe "REINDEX expressions resolves a name in Grant" do
+  {"expressions", "ExPrEsSiOnS"}.each do |word|
+    {"h" => "expressions", "expressions" => "h", "h_missing" => "other"}.each do |table, index|
+      it "resolves #{word} with table #{table} and index #{index}" do
+        setup = ["CREATE TABLE #{table}(a TEXT)", "CREATE INDEX #{index} ON #{table}(a LIKE 'x%')",
+                 "INSERT INTO #{table} VALUES ('Xy')", "PRAGMA case_sensitive_like = 1"]
+        check = "PRAGMA integrity_check"
+        reindex = "REINDEX #{word}"
+        results = LikeDifferential.run(LikeDifferential::Engine::GrantEngine.new, setup + [check, reindex, check])
+        stale = %(#{check} => 101  ["row 1 missing from index #{index}"])
+        results[-3].should eq(stale)
+        if index == "other"
+          results[-2].should eq("#{reindex} => 1 unable to identify the object to be reindexed")
+          results.last.should eq(stale)
+        else
+          results[-2].should eq("#{reindex} => 101  []")
+          results.last.should eq(%(#{check} => 101  ["ok"]))
+        end
+      end
+    end
+
+    it "refuses the unknown collation #{word} and leaves no object by that name" do
+      sql = "SELECT 'x' = 'X' COLLATE #{word}"
+      results = LikeDifferential.run(LikeDifferential::Engine::GrantEngine.new, [sql, "REINDEX #{word}"])
+      results.should eq(["#{sql} => 1 no such collation sequence: #{word}", "REINDEX #{word} => 1 unable to identify the object to be reindexed"])
+    end
+  end
+end

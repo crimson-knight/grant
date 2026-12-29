@@ -240,7 +240,7 @@ if SQLiteEngineReferenceLibrary.linked?
     end
   end
 
-  # These statements are new in SQLite 3.55.0 (#715). Until the engine runs them, each is refused before it writes.
+  # These statements are new in SQLite 3.55.0 (#715). This schema has no object named expressions.
   describe "Statements that are new in SQLite 3.55.0" do
     {
       "ALTER TABLE p ALTER COLUMN b SET NOT NULL"                                         => %(near "ALTER": syntax error),
