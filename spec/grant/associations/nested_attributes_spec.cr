@@ -127,10 +127,73 @@ require "../../support/statement_recorder"
     accepts_nested_attributes_for nat_publisher : NatPublisher
     enable_nested_saves
   end
+
+  # NatPoster again: without nested attributes, and both with `validate: true`.
+  {% for name, nested in {NatPlainPoster: false, NatCheckedPoster: true, NatPlainCheckedPoster: false} %}
+    class {{ name.id }} < Grant::Base
+      connection {{ adapter_literal }}
+      table nat_posters
+      column id : Int64, primary: true
+      column title : String?
+
+      belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, autosave: false{% if name != "NatPlainPoster" %}, validate: true{% end %}
+      {% if nested %}
+        accepts_nested_attributes_for nat_publisher : NatPublisher
+        enable_nested_saves
+      {% end %}
+    end
+  {% end %}
+
+  # NatLeaflet with a key of two columns, which has its own `reload`.
+  class NatEdition < Grant::Base
+    include Grant::CompositePrimaryKey
+    connection {{ adapter_literal }}
+    table nat_editions
+    column region_id : Int64, primary: true, auto: false
+    column number : Int64, primary: true, auto: false
+    composite_primary_key region_id, number
+
+    belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true, autosave: false
+    accepts_nested_attributes_for nat_publisher : NatPublisher, update_only: true
+    enable_nested_saves
+  end
 {% end %}
 
 private def nat_publishers : Array({Int64?, String?})
   NatPublisher.order(:id).map { |publisher| {publisher.id, publisher.name} }
+end
+
+NAT_NOT_FOUND = "Associated record not found for update_only nested attributes"
+
+# What the save of a new *poster* with this *publisher* answers, reports and
+# stores: the posters with whether they point at the publisher, and the names
+# of the publishers.
+private def nat_outcome(poster : T, publisher : NatPublisher) : {Bool, Array({String, String}), Array(Bool), Array(String?)} forall T
+  poster.nat_publisher = publisher
+  answer = poster.save
+  errors = poster.errors.map { |error| {error.field.to_s, error.message.to_s} }
+  posters = T.order(:id).map { |stored| !publisher.id.nil? && stored.nat_publisher_id == publisher.id }
+  {answer, errors, posters, nat_publishers.map(&.last)}
+end
+
+# The outcome for one model alone in the tables.
+private def nat_outcome_alone(poster : T, &) : {Bool, Array({String, String}), Array(Bool), Array(String?)} forall T
+  NatPoster.clear
+  NatPublisher.clear
+  nat_outcome(poster, yield)
+end
+
+# A stored publisher, then changed in memory only.
+private def nat_changed_publisher(name : String) : NatPublisher
+  publisher = NatPublisher.create!(name: "Acme")
+  publisher.name = name
+  publisher
+end
+
+private def nat_marked_publisher : NatPublisher
+  publisher = NatPublisher.create!(name: "Acme")
+  publisher.mark_for_destruction
+  publisher
 end
 
 describe "nested attributes" do
@@ -146,6 +209,7 @@ describe "nested attributes" do
     NatCover.migrator.drop_and_create
     NatLeaflet.migrator.drop_and_create
     NatPoster.migrator.drop_and_create
+    NatEdition.migrator.drop_and_create
   end
 
   before_each do
@@ -158,6 +222,7 @@ describe "nested attributes" do
     NatCover.clear
     NatLeaflet.clear
     NatPoster.clear
+    NatEdition.clear
     NatAuthor.clear
     NatPublisher.clear
   end
@@ -481,6 +546,171 @@ describe "nested attributes" do
       leaflet.save.should be_true
       leaflet.errors.should be_empty
       nat_publishers.should eq([{leaflet.nat_publisher_id, "Zenith"}])
+    end
+
+    it "takes an invalid parent given as a record with autosave: false as without nested attributes" do
+      expected = {true, [] of {String, String}, [true], ["Acme"] of String?}
+
+      nat_outcome_alone(NatPlainPoster.new(title: "Large")) { nat_changed_publisher("") }.should eq(expected)
+      nat_outcome_alone(NatPoster.new(title: "Large")) { nat_changed_publisher("") }.should eq(expected)
+    end
+
+    it "calls that parent invalid with validate: true, as without nested attributes" do
+      expected = {false, [{"nat_publisher", "is invalid"}], [] of Bool, ["Acme"] of String?}
+
+      nat_outcome_alone(NatPlainCheckedPoster.new(title: "Large")) { nat_changed_publisher("") }.should eq(expected)
+      nat_outcome_alone(NatCheckedPoster.new(title: "Large")) { nat_changed_publisher("") }.should eq(expected)
+    end
+
+    it "takes a changed or marked parent given as a record with autosave: false as without nested attributes" do
+      expected = {true, [] of {String, String}, [true], ["Acme"] of String?}
+
+      nat_outcome_alone(NatPlainCheckedPoster.new(title: "Large")) { nat_changed_publisher("Zenith") }.should eq(expected)
+      nat_outcome_alone(NatCheckedPoster.new(title: "Large")) { nat_changed_publisher("Zenith") }.should eq(expected)
+      nat_outcome_alone(NatPlainPoster.new(title: "Large")) { nat_marked_publisher }.should eq(expected)
+      nat_outcome_alone(NatPoster.new(title: "Large")) { nat_marked_publisher }.should eq(expected)
+    end
+
+    it "takes a new parent given as a record with autosave: false as without nested attributes" do
+      missing = [{"base", "nat_publisher must exist"}]
+      nat_outcome_alone(NatPlainPoster.new(title: "Large")) { NatPublisher.new(name: "") }.should eq({false, missing, [] of Bool, [] of String?})
+      nat_outcome_alone(NatPoster.new(title: "Large")) { NatPublisher.new(name: "") }.should eq({false, missing, [] of Bool, [] of String?})
+
+      plain = nat_outcome_alone(NatPlainCheckedPoster.new(title: "Large")) { NatPublisher.new(name: "") }
+      plain[1].should contain({"nat_publisher", "is invalid"})
+      nat_outcome_alone(NatCheckedPoster.new(title: "Large")) { NatPublisher.new(name: "") }.should eq(plain)
+    end
+
+    it "names the errors of a submitted parent with autosave: false and validate: true" do
+      poster = NatCheckedPoster.new(title: "Large")
+      poster.nat_publisher_attributes = {name: ""}
+
+      poster.save.should be_false
+
+      poster.errors.map { |error| {error.field.to_s, error.message.to_s} }.should eq([{"nat_publisher.name", "can't be blank"}])
+      nat_publishers.should be_empty
+    end
+
+    it "reports a missing parent on every save until a record is given" do
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      2.times do
+        leaflet.save
+        leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+      end
+
+      publisher = NatPublisher.create!(name: "Zenith")
+      leaflet.nat_publisher = publisher
+      leaflet.save.should be_true
+      leaflet.errors.should be_empty
+      NatLeaflet.find!(leaflet.id).nat_publisher_id.should eq(publisher.id)
+    end
+
+    it "reports a missing parent until nil is given" do
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.nat_publisher = nil
+
+      leaflet.save.should be_true
+
+      leaflet.errors.should be_empty
+    end
+
+    it "reports a missing parent until the foreign key gets a new value" do
+      publisher = NatPublisher.create!(name: "Zenith")
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.nat_publisher_id = publisher.id
+      leaflet.nat_publisher_id = nil
+      leaflet.save
+      leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+
+      leaflet.nat_publisher_id = publisher.id
+      leaflet.save.should be_true
+      leaflet.errors.should be_empty
+
+      leaflet.nat_publisher_id = nil
+      leaflet.save.should be_true
+      leaflet.errors.should be_empty
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
+    end
+
+    it "reports a missing parent until the key of a destroyed parent is replaced" do
+      leaflet = NatLeaflet.create!(title: "Small", nat_publisher_id: NatPublisher.create!(name: "Acme").id)
+      leaflet.nat_publisher_attributes = {_destroy: true}
+      leaflet.save.should be_true
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.save
+      leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+
+      publisher = NatPublisher.create!(name: "Zenith")
+      leaflet.nat_publisher_id = publisher.id
+      leaflet.save.should be_true
+
+      leaflet.errors.should be_empty
+      NatLeaflet.find!(leaflet.id).nat_publisher_id.should eq(publisher.id)
+    end
+
+    it "reports a missing parent also after the save has written the key of the parent it holds" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+
+      NatMagazine.transaction do
+        magazine.save
+        magazine.errors["nat_publisher"].should eq(["Nested record is not associated with this record"])
+        raise Grant::Transaction::Rollback.new
+      end
+      2.times do
+        magazine.save
+        magazine.errors["nat_publisher"].should eq(["Nested record is not associated with this record"])
+      end
+
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+    end
+
+    it "reports a missing parent until the record is reloaded" do
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.save
+      leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+
+      leaflet.reload
+
+      leaflet.nat_publisher_nested_attributes.should be_nil
+      leaflet.save.should be_true
+      leaflet.errors.should be_empty
+    end
+
+    it "forgets a submitted parent with reload" do
+      poster = NatPoster.create!(title: "Large", nat_publisher_id: NatPublisher.create!(name: "Acme").id)
+      poster.nat_publisher_attributes = {id: poster.nat_publisher_id, name: "Zenith"}
+      publisher = poster.nat_publisher
+
+      poster.reload
+      poster.nat_publisher = publisher
+      poster.save.should be_true
+
+      nat_publishers.should eq([{poster.nat_publisher_id, "Acme"}])
+    end
+
+    it "forgets a missing and a submitted parent with the reload of a composite key" do
+      edition = NatEdition.create!(region_id: 1_i64, number: 2_i64)
+      edition.nat_publisher_attributes = {name: "Acme"}
+      edition.save
+      edition.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+
+      edition.reload
+      edition.save.should be_true
+      edition.errors.should be_empty
+
+      publisher = NatPublisher.create!(name: "Acme")
+      edition.nat_publisher = publisher
+      edition.nat_publisher_attributes = {name: "Zenith"}
+      edition.reload
+      edition.nat_publisher = publisher
+      edition.save.should be_true
+      nat_publishers.should eq([{publisher.id, "Acme"}])
     end
 
     it "stores one parent through save! and update!" do
