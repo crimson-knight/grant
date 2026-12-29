@@ -442,7 +442,8 @@ describe Grant::NestedAttributes do
     it "checks the first and last save and rejects either neighbor" do
       {1_u8, 4_u8}.each { |number| NestedSubmissionWalk::Walk.save_number(number).should eq(number) }
       {0_u8, 5_u8}.each do |number|
-        expect_raises(ArgumentError, "save number must be 1 through 4") { NestedSubmissionWalk::Walk.save_number(number) }
+        error = expect_raises(ArgumentError, "save number must be 1 through 4") { NestedSubmissionWalk::Walk.save_number(number) }
+        error.message.should eq("save number must be 1 through 4")
       end
     end
 
@@ -459,7 +460,8 @@ describe Grant::NestedAttributes do
         entry.position.should eq(position)
       end
       {-1_i64, 4_294_967_296_i64}.each do |outside|
-        expect_raises(OverflowError, "Arithmetic overflow") { Grant::NestedAttributes::Entry.new(fields, outside.to_u32) }
+        error = expect_raises(OverflowError, "Arithmetic overflow") { Grant::NestedAttributes::Entry.new(fields, outside.to_u32) }
+        error.message.should eq("Arithmetic overflow")
       end
     end
 
@@ -469,9 +471,10 @@ describe Grant::NestedAttributes do
       expected = NestedSubmissionWalk::Expected.new
       {NestedSubmissionWalk::Kind::Update, NestedSubmissionWalk::Kind::Destroy}.each do |kind|
         entry = NestedSubmissionWalk::Entry.new(0_u32, "note1", kind, "new")
-        expect_raises(ArgumentError, "#{NestedSubmissionWalk::RULE_MEMBER}: missing note1 for #{kind} (#{walked})") do
+        error = expect_raises(ArgumentError, "#{NestedSubmissionWalk::RULE_MEMBER}: missing note1 for #{kind} (#{walked})") do
           expected.row_index(expected.notes, entry, walked)
         end
+        error.message.should eq("#{NestedSubmissionWalk::RULE_MEMBER}: missing note1 for #{kind} (#{walked})")
       end
     end
 

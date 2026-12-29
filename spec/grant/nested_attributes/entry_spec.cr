@@ -66,9 +66,10 @@ describe Grant::NestedAttributes::Entry do
     context "just past the boundary: position above UInt32::MAX" do
       it "rejects an overflowing position before any mark" do
         fields = {"title" => "Lead"} of String => Grant::Columns::Type
-        expect_raises(OverflowError, "Arithmetic overflow") do
+        error = expect_raises(OverflowError, "Arithmetic overflow") do
           Grant::NestedAttributes::Entry.new(fields, 4_294_967_296_i64.to_u32).mark_stored(nil)
         end
+        error.message.should eq("Arithmetic overflow")
       end
     end
   end

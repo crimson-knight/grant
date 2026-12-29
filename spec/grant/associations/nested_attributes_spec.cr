@@ -324,20 +324,22 @@ describe "nested attributes" do
       other = NatAuthor.create!(name: "b")
       foreign = NatPost.create!(nat_author_id: other.id, title: "theirs", body: "b")
 
-      error = expect_raises(Grant::RecordNotFound) do
+      message = "Couldn't find NatPost with id=#{foreign.id} for NatAuthor with id=#{author.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         author.nat_posts_attributes = [{id: foreign.id, title: "hijacked"}]
       end
-      error.message.to_s.should contain("NatPost")
-      error.message.to_s.should contain(foreign.id.to_s)
+      error.message.should eq(message)
       NatPost.find!(foreign.id).title.should eq("theirs")
     end
 
     it "raises for an id that does not exist at all" do
       author = NatAuthor.create!(name: "a")
 
-      expect_raises(Grant::RecordNotFound) do
+      message = "Couldn't find NatPost with id=999999 for NatAuthor with id=#{author.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         author.nat_posts_attributes = [{id: 999_999, title: "ghost"}]
       end
+      error.message.should eq(message)
     end
 
     it "resolves all ids with one IN query" do
@@ -466,9 +468,11 @@ describe "nested attributes" do
       book = NatBook.create!(title: "Guide", nat_publisher_id: mine.id)
 
       book = NatBook.find!(book.id)
-      expect_raises(Grant::RecordNotFound) do
+      message = "Couldn't find NatPublisher with id=#{theirs.id} for NatBook with id=#{book.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         book.nat_publisher_attributes = {id: theirs.id, name: "hijacked"}
       end
+      error.message.should eq(message)
       NatPublisher.find!(theirs.id).name.should eq("theirs")
     end
 
@@ -704,9 +708,11 @@ describe "nested attributes" do
       publisher = NatPublisher.create!(name: "Zenith")
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
-      expect_raises(Grant::RecordNotFound, "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet with id=#{leaflet.id}") do
+      message = "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet with id=#{leaflet.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         leaflet.nat_publisher_attributes = {id: publisher.id, name: "Acme"}
       end
+      error.message.should eq(message)
 
       leaflet.save.should be_true
 
@@ -934,9 +940,9 @@ describe "nested attributes" do
       magazine = NatMagazine.new(title: "Weekly")
       magazine.nat_publisher_attributes = {name: ""}
 
-      error = expect_raises(Grant::RecordInvalid, "can't be blank") { magazine.save! }
-
-      error.message.to_s.scan("can't be blank").size.should eq(1)
+      message = "Validation failed: Nat publisher name can't be blank"
+      error = expect_raises(Grant::RecordInvalid, message) { magazine.save! }
+      error.message.should eq(message)
       nat_publishers.should be_empty
       NatMagazine.count.should eq(0)
     end
@@ -1043,9 +1049,11 @@ describe "nested attributes" do
       leaflet.nat_publisher_attributes = {name: "Zenith"}
       leaflet.save
       leaflet.errors["nat_publisher"].should eq(["Associated record not found for update_only nested attributes"])
-      expect_raises(Grant::RecordNotFound, "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet") do
+      message = "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet with id=#{leaflet.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         leaflet.nat_publisher_attributes = {id: publisher.id, name: "Zenith"}
       end
+      error.message.should eq(message)
       nat_publishers.should be_empty
       leaflet.nat_publisher_id.should be_nil
     end
@@ -1467,6 +1475,59 @@ describe "nested attributes" do
         NatArticle.refused = nil
       end
     end
+  end
+
+  {% for item in [{"nat_articles", NatArticle, "title"}, {"nat_cover", NatCover, "color"}] %}
+    {% association = item[0] %}
+    {% child = item[1] %}
+    {% field = item[2] %}
+    {:foreign, :unknown, :several}.each do |kind|
+      it "preserves pending {{ association.id }} after a refused replacement, kind=#{kind}" do
+        owner = NatMagazine.create!(title: "One")
+        other = NatMagazine.create!(title: "Two")
+        mine = {{ child }}.create!(nat_magazine_id: owner.id, {{ field.id }}: "Old")
+        foreign = {{ child }}.create!(nat_magazine_id: other.id, {{ field.id }}: "Other")
+        owner.{{ association.id }}_attributes = {id: mine.id, {{ field.id }}: "Pending"}
+        ids = [kind == :unknown ? 999_999_i64 : foreign.id]
+        ids << 999_999_i64 if kind == :several
+        message = "Couldn't find {{ child }} with id=#{ids.join(", ")} for NatMagazine with id=#{owner.id}"
+        error = expect_raises(Grant::RecordNotFound, message) do
+          owner.{{ association.id }}_attributes = ([mine.id] + ids).map { |id| {id: id, {{ field.id }}: "Rejected"} }
+        end
+        error.message.should eq(message)
+        owner.save.should be_true
+        {{ child }}.find!(mine.id).{{ field.id }}.should eq("Pending")
+        {{ child }}.find!(foreign.id).{{ field.id }}.should eq("Other")
+      end
+    end
+  {% end %}
+
+  it "stores the second submission under its own id after a refused removal" do
+    owner = NatMagazine.create!(title: "Weekly")
+    first = NatArticle.create!(nat_magazine_id: owner.id, title: "First")
+    second = NatArticle.create!(nat_magazine_id: owner.id, title: "Second")
+    owner.nat_articles_attributes = {id: first.id, _destroy: true}
+    NatArticle.refusing = true
+    owner.save
+    nat_errors(owner).should eq([{"nat_articles.base", "refused"}])
+    NatArticle.refusing = false
+    owner.nat_articles_attributes = {id: second.id, title: "Edited"}
+    owner.save.should be_true
+    NatArticle.order(:id).map(&.title).should eq(["First", "Edited"])
+  ensure
+    NatArticle.refusing = false
+  end
+
+  it "refuses a missing or malformed form and preserves pending work" do
+    owner = NatMagazine.create!(title: "One")
+    owner.nat_articles_attributes = {title: "Pending"}
+    {nil, "invalid"}.each do |input|
+      message = "Nested attributes must be an Array, Hash, or NamedTuple"
+      error = expect_raises(ArgumentError, message) { owner.nat_articles_attributes = input }
+      error.message.should eq(message)
+    end
+    owner.save.should be_true
+    NatArticle.all.map(&.title).should eq(["Pending"])
   end
 
   describe "limit" do
