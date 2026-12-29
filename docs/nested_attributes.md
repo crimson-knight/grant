@@ -244,6 +244,8 @@ end
 
 8. An explicit empty list cancels pending work for that association. If an ID check raises `Grant::RecordNotFound`, the previous child submission stays pending. A child callback that refuses an update adds its error to the owner. Check the owner's errors after saving, then correct the problem and save again.
 
+9. After a transaction or savepoint rolls back, you can retry the staged `belongs_to` parent or cancel it with an empty list. For example, if a book already has a publisher, canceling a rolled-back publisher update keeps the original name. Canceling a rolled-back replacement keeps the original publisher ID. A later assignment or cancellation still applies. After commit, an empty list keeps the saved link. A missing parent is reported again if the callback that supplied its key rolls back.
+
 ## Limitations
 
 - Associations must be defined before calling `accepts_nested_attributes_for`
