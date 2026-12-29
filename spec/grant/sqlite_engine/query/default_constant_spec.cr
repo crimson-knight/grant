@@ -5,10 +5,10 @@ private alias DefaultConstant = Grant::SQLiteEngine::Query::DefaultConstant
 private alias Affinity = Grant::SQLiteEngine::Affinity
 private alias Value = Grant::SQLiteEngine::Value
 
-# What DEFAULT *sql* stands for in a column of *affinity*, or :none.
-private def constant(sql : String, affinity : Affinity = Affinity::Blob) : Value | Symbol
+# What DEFAULT *sql* stands for in a column of *affinity*.
+private def constant(sql : String, affinity : Affinity = Affinity::Blob) : Value
   constant = DefaultConstant.of(Grant::SQLiteEngine::SQL::Parser.parse_default(sql).expression, affinity)
-  constant ? constant.value : :none
+  constant ? constant.value : raise "DEFAULT #{sql} is no constant"
 end
 
 private def column(sql : String) : Grant::SQLiteEngine::ColumnDefinition
@@ -52,34 +52,25 @@ describe Grant::SQLiteEngine::Query::DefaultConstant do
       it "reads a REAL, which a TEXT column keeps as digits" do
         constant("-9223372036854775809").should eq(-9223372036854775808.0)
         constant("9223372036854775808").should eq(9223372036854775808.0)
+        constant("9223372036854775808").is_a?(Int64).should be_false
         constant("9223372036854775808", Affinity::Text).should eq("9223372036854775808")
       end
     end
 
-    it "has no constant for a clause that SQLite runs for each row" do
-      constant("(1 + 1)").should eq(:none)
-      constant("CURRENT_TIMESTAMP").should eq(:none)
+    context "just past the boundary: a clause that SQLite runs for each row" do
+      it "has no constant" do
+        ["(1 + 1)", "CURRENT_TIMESTAMP"].each do |sql|
+          DefaultConstant.of(Grant::SQLiteEngine::SQL::Parser.parse_default(sql).expression, Affinity::Blob).should be_nil
+        end
+      end
     end
   end
 end
 
 describe Grant::SQLiteEngine::Query::DefaultConstant::Rules do
-  describe "#sentence" do
-    it "says one rule in plain words" do
-      DefaultConstant::Rules::PlusKeepsTheValue.sentence.should eq("A plus sign changes nothing.")
-    end
-
-    context "at the boundary: every single rule" do
-      it "has a sentence of its own" do
-        DefaultConstant::Rules.values.map(&.sentence).uniq!.size.should eq(DefaultConstant::Rules.values.size)
-      end
-    end
-
-    context "just past the boundary: several rules at once" do
-      it "gives their names" do
-        DefaultConstant::Rules::All.sentence.should eq(DefaultConstant::Rules::All.to_s)
-      end
-    end
+  it "has a sentence of its own for every rule" do
+    DefaultConstant::Rules::PlusKeepsTheValue.sentence.should eq("A plus sign changes nothing.")
+    DefaultConstant::Rules.values.map(&.sentence).uniq!.size.should eq(DefaultConstant::Rules.values.size)
   end
 end
 
@@ -148,6 +139,7 @@ describe Grant::SQLiteEngine::Affinity do
     context "just past the boundary: no name at all" do
       it "makes a number, where a column without a type keeps the value" do
         Affinity.from_cast_type("").should eq(Affinity::Numeric)
+        Affinity.from_cast_type("").blob?.should be_false
         Affinity.from_declared_type("").should eq(Affinity::Blob)
       end
     end

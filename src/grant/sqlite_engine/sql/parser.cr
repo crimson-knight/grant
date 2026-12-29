@@ -82,6 +82,7 @@ module Grant::SQLiteEngine::SQL
       statement
     end
 
+    # collar: none, .parse_default reaches it; default_constant_spec.cr covers it there
     protected def parse_default_alone : DefaultConstraint
       default = parse_default_value
       syntax_error unless kind.end_of_input?

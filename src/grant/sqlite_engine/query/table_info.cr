@@ -74,6 +74,7 @@ module Grant::SQLiteEngine::Query
     # the alias column, REAL affinity restored on whole numbers SQLite
     # stored as integers, and DEFAULT values for columns the record
     # predates.
+    # collar: none, only a row source calls it; default_constant_differential_spec.cr reads the rows older than a column through it
     def row_from(rowid : Int64?, record : Array(Value)) : Array(Value)
       count = @list_of_column_names.size
       if @in_place && record.size == count
@@ -156,6 +157,7 @@ module Grant::SQLiteEngine::Query
     # Writes the columns at stored *positions* from the record *header*
     # into *values* (one slot per column), as `decode_row` does, and the
     # rowid alias.
+    # collar: none, only a row source calls it; default_constant_differential_spec.cr reads the rows older than a column through it
     def fill_columns(header : RecordHeader, rowid : Int64, positions : Array(Int32), encoding : TextEncoding,
                      values : Array(Value)) : Nil
       stored_order = @stored_order

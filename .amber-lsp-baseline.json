@@ -845,7 +845,7 @@
       "library/unsynchronized-class-variable": 3
     },
     "src/grant/querying.cr": {
-      "library/public-method-has-spec": 10,
+      "library/public-method-has-spec": 9,
       "library/public-return-type": 6,
       "library/unchecked-cast": 2
     },
@@ -1145,7 +1145,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/date_time.cr": {
-      "library/public-method-has-spec": 15
+      "library/public-method-has-spec": 14
     },
     "src/grant/sqlite_engine/query/date_time_functions.cr": {
       "library/public-method-has-spec": 10,
@@ -1209,7 +1209,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/producers.cr": {
-      "library/public-method-has-spec": 14,
+      "library/public-method-has-spec": 13,
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/record_columns.cr": {
@@ -1222,7 +1222,7 @@
       "library/public-method-has-spec": 3
     },
     "src/grant/sqlite_engine/query/scalar_functions.cr": {
-      "library/public-method-has-spec": 17
+      "library/public-method-has-spec": 16
     },
     "src/grant/sqlite_engine/query/scan_tests.cr": {
       "library/public-method-has-spec": 4
@@ -1297,7 +1297,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/sqlite_engine/query/statements/write_run.cr": {
-      "library/public-method-has-spec": 11,
+      "library/public-method-has-spec": 10,
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/write_table.cr": {

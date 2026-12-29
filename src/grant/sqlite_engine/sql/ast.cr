@@ -77,6 +77,7 @@ module Grant::SQLiteEngine::SQL
 
     # What a bare TRUE or FALSE means where no column can stand, or nil for
     # any other name (sqlite3ExprIdToTrueFalse). Quotes make it a name.
+    # collar: none, a yes, a no or neither, without bounds; default_constant_spec.cr covers the three
     def truth_value : Bool?
       return true if Name.same?(@text, "true")
       false if Name.same?(@text, "false")
@@ -432,6 +433,7 @@ module Grant::SQLiteEngine::SQL
     property source_text : String? = nil
 
     # The words and numbers that decide the type's affinity.
+    # collar: none, every type has words; default_constant_differential_spec.cr covers it against C
     def declared_type : String
       words = @words.join(' ', &.value)
       return words if @arguments.empty?
@@ -478,6 +480,7 @@ module Grant::SQLiteEngine::SQL
   class DefaultConstraint
     # What the clause gives a row: a word without parentheses, TRUE and FALSE
     # aside, is that text (`DEFAULT active`), and `value` keeps it as written.
+    # collar: none, one of two forms, without bounds; default_constant_spec.cr covers both
     def expression : Expression
       word = @value
       return word unless @form.identifier? && word.is_a?(ColumnReference) && word.column.truth_value.nil?

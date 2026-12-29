@@ -455,6 +455,7 @@ module Grant::SQLiteEngine::Query
     # NEW of a BEFORE INSERT trigger: the row with its columns' affinity
     # (or STRICT check) and generated columns, and the rowid it will have
     # when one was given, else -1.
+    # collar: none, only INSERT calls it; rowid_value_differential_spec.cr and triggers_spec.cr cover it against C
     def new_row_before_insert(table : WriteTable, row : Array(Value), explicit_rowid : Value) : {Int64?, Array(Value)}
       copy = row.dup
       rowid = nil.as(Int64?)

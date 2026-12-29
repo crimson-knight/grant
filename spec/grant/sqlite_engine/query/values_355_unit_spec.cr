@@ -123,9 +123,10 @@ describe Grant::SQLiteEngine::Query::Json::Document do
     end
 
     context "just past the boundary: a path of 1000 steps, and a bad path" do
-      it "returns LOOKUP_TOODEEP and LOOKUP_PATHERROR" do
+      it "finds nothing, and returns LOOKUP_TOODEEP and LOOKUP_PATHERROR" do
         JsonNesting.each do |nesting|
           document = deep_document(nesting, 1000_u16)
+          document.lookup(0, Q::Json::Bytes0.new(nesting.path(1000_u16).lchop('$').to_slice)).positive?.should be_false
           document.lookup(0, Q::Json::Bytes0.new(nesting.path(1000_u16).lchop('$').to_slice)).should eq(Q::Json::LOOKUP_TOODEEP)
           document.lookup(0, Q::Json::Bytes0.new(nesting.path(1_u16).lchop('$').to_slice), depth: 999_u16).should eq(Q::Json::LOOKUP_TOODEEP)
         end
@@ -158,8 +159,12 @@ describe Grant::SQLiteEngine::Query::Json::Document do
     end
 
     context "just past the boundary: 1001 containers" do
-      it "marks the output too deep" do
+      it "marks the output too deep, and not malformed" do
         JsonNesting.each do |nesting|
+          output = Q::Json::TextOutput.new
+          deep_document(nesting, 1001_u16).render(0, output)
+          {output.too_deep?, output.malformed?}.should eq({true, false})
+          output.malformed?.should be_false
           rendered(deep_document(nesting, 2_u16), 999_u16)[1].should be_true
           rendered(deep_document(nesting, 1_u16), 1000_u16)[1].should be_true
         end

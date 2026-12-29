@@ -74,6 +74,7 @@ module Grant::SQLiteEngine
     # Each DEFAULT clause without its first word.
     @list_of_defaults = [] of {ColumnDefinition, String}
 
+    # collar: none, .parse reaches it; default_constant_spec.cr covers it there
     private def initialize(@sql : String, @tokens : Array(SchemaTokenizer::Token))
       expect_keyword("CREATE")
       skip_keyword("TEMP") || skip_keyword("TEMPORARY")

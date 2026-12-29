@@ -306,6 +306,7 @@ module Grant::SQLiteEngine
         @real_columns = (0...@column_count).select { |index| definition.list_of_columns[index].affinity.real? }
       end
 
+      # collar: none, #rows, #each_row and #find_row reach it; default_constant_spec.cr reads older rows through it
       def map(rowid : Int64?, record : Array(Value)) : Array(Value)
         return map_in_place(rowid, record) if @in_place && record.size == @column_count
         values = Array(Value).new(@column_count, nil)

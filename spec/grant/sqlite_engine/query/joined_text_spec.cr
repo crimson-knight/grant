@@ -12,11 +12,6 @@ private def join(arguments : Array(Value), separator : String = "") : String
   JoinedText.of(arguments, separator, JoinedTextWalk::LIMIT)
 end
 
-private def refuse(arguments : Array(Value), separator : String = "") : Nil
-  error = expect_raises(SQLError, /\Astring or blob too big\z/) { join(arguments, separator) }
-  error.result_code.should eq(SQLError::TOO_BIG)
-end
-
 # *value* as a SQL literal.
 private def literal(value : Value) : String
   case value
@@ -94,10 +89,15 @@ describe Grant::SQLiteEngine::Query::JoinedText do
 
     context "just past the boundary: a text of 31 bytes" do
       it "refuses it, whether texts, characters of several bytes or separators pass 30" do
-        refuse(["a" * 31] of Value)
-        refuse(["€" * 10, "a"] of Value)
-        refuse(["a" * 15, "b" * 15] of Value, "-")
-        refuse(["", "", ""] of Value, "s" * 16)
+        [
+          {["a" * 31] of Value, ""},
+          {["€" * 10, "a"] of Value, ""},
+          {["a" * 15, "b" * 15] of Value, "-"},
+          {["", "", ""] of Value, "s" * 16},
+        ].each do |arguments, separator|
+          error = expect_raises(SQLError, /\Astring or blob too big\z/) { join(arguments, separator) }
+          error.result_code.should eq(SQLError::TOO_BIG)
+        end
       end
     end
   end

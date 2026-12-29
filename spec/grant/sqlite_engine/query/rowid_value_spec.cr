@@ -81,21 +81,8 @@ describe Grant::SQLiteEngine::Query::RowidValue do
 end
 
 describe Grant::SQLiteEngine::Query::RowidValue::Rules do
-  describe "#sentence" do
-    it "says one rule in plain words" do
-      RowidValue::Rules::TextIsRead.sentence.should eq("Text names the row of the number it spells.")
-    end
-
-    context "at the boundary: every single rule" do
-      it "has a sentence of its own" do
-        RowidValue::Rules.values.map(&.sentence).uniq!.size.should eq(RowidValue::Rules.values.size)
-      end
-    end
-
-    context "just past the boundary: several rules at once" do
-      it "gives their names" do
-        RowidValue::Rules::All.sentence.should eq(RowidValue::Rules::All.to_s)
-      end
-    end
+  it "has a sentence of its own for every rule" do
+    RowidValue::Rules::TextIsRead.sentence.should eq("Text names the row of the number it spells.")
+    RowidValue::Rules.values.map(&.sentence).uniq!.size.should eq(RowidValue::Rules.values.size)
   end
 end

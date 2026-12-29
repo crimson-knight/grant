@@ -245,6 +245,7 @@ module Grant::SQLiteEngine::SQL
     # `DEFAULT literal`, `DEFAULT +|- literal`, `DEFAULT (expression)` or
     # `DEFAULT identifier` (parse.y ccons), checked as build.c's
     # sqlite3AddDefaultValue does.
+    # collar: none, .parse reaches it; default_constant_differential_spec.cr covers it against C
     private def parse_default(table : TableUnderConstruction, column : Int32) : ColumnConstraint
       expect(TokenKind::Default)
       default = parse_default_value
@@ -259,6 +260,7 @@ module Grant::SQLiteEngine::SQL
     end
 
     # What follows the word DEFAULT.
+    # collar: none, .parse and .parse_default reach it; default_constant_spec.cr covers it there
     private def parse_default_value : DefaultConstraint
       form = DefaultForm::Literal
       value = case kind
@@ -300,6 +302,7 @@ module Grant::SQLiteEngine::SQL
 
     # expr.c, sqlite3ExprIsConstantOrFunction outside a schema reparse: no
     # column (TRUE and FALSE excepted), parameter, subquery or window.
+    # collar: none, .parse reaches it; default_constant_differential_spec.cr covers it against C
     private def constant?(expression : Expression) : Bool
       case expression
       when ColumnReference

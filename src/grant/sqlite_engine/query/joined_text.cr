@@ -12,6 +12,7 @@ module Grant::SQLiteEngine::Query
       FullLengthFits
 
       # The rule in plain words.
+      # collar: none, plain words without bounds; joined_text_spec.cr reads the sentence of every rule
       def sentence : String
         case self
         when NullAddsNothing   then "a NULL adds no text and no separator"

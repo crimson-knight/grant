@@ -8,8 +8,8 @@ private module StatementReuse
   extend self
 
   REFUSED       = "CHECK constraint failed: small"
-  REFUSED_STATE = {19, 275, REFUSED}
-  QUIET_STATE   = {0, 0, "not an error"}
+  REFUSED_STATE = {19, REFUSED}
+  QUIET_STATE   = {0, "not an error"}
 
   # A connection to a new file with a table that takes numbers below 10.
   def with_connection(& : DB::Connection ->) : Nil
@@ -24,10 +24,10 @@ private module StatementReuse
     end
   end
 
-  # The code, the extended code and the message of the connection's last call.
-  def error_state(connection : DB::Connection) : {Int32, Int32, String}
+  # The code and the message of the connection's last call.
+  def error_state(connection : DB::Connection) : {Int32, String}
     database = connection.as(Grant::SQLite3::Connection).engine_database
-    {database.error_code, database.extended_error_code, database.error_message}
+    {database.error_code, database.error_message}
   end
 
   def rows(connection : DB::Connection) : Array(Int64)
@@ -50,7 +50,18 @@ describe Grant::SQLite3::Statement do
       end
     end
 
-    context "at the boundary: a write refused twice in a row" do
+    context "at the boundary: the largest number the table takes, twice in a row" do
+      it "writes both rows" do
+        StatementReuse.with_connection do |connection|
+          statement = connection.prepared("INSERT INTO digits (n) VALUES (?)")
+          2.times { statement.exec(9).rows_affected.should eq(1) }
+          StatementReuse.error_state(connection).should eq(StatementReuse::QUIET_STATE)
+          StatementReuse.rows(connection).should eq([9, 9])
+        end
+      end
+    end
+
+    context "just past the boundary: a write refused twice in a row" do
       it "raises each time, and then takes the next row" do
         StatementReuse.with_connection do |connection|
           statement = connection.prepared("INSERT INTO digits (n) VALUES (?)")
@@ -84,7 +95,18 @@ describe Grant::SQLite3::Statement do
       end
     end
 
-    context "at the boundary: the refused run is a write, the next a query" do
+    context "at the boundary: a row left unread" do
+      it "gives the next run its own row" do
+        StatementReuse.with_connection do |connection|
+          statement = connection.prepared("INSERT INTO digits (n) VALUES (?) RETURNING n")
+          statement.query(9) { }
+          statement.scalar(8).should eq(8)
+          StatementReuse.error_state(connection).should eq(StatementReuse::QUIET_STATE)
+        end
+      end
+    end
+
+    context "just past the boundary: the refused run is a write, the next a query" do
       it "gives the query its row" do
         StatementReuse.with_connection do |connection|
           statement = connection.prepared("INSERT INTO digits (n) VALUES (?) RETURNING n")

@@ -211,6 +211,7 @@ module Grant::SQLiteEngine::Query
 
     # An integer literal: decimal digits past the Int64 range read as a
     # REAL (codeInteger); hexadecimal is a 64-bit two's complement pattern.
+    # collar: none, only the compiler calls it; default_constant_differential_spec.cr covers every literal and sign against C
     def literal_integer(text : String, negative : Bool) : Value
       digits = text.includes?('_') ? text.delete('_') : text
       if digits.size > 2 && digits[0] == '0' && digits[1].in?('x', 'X')

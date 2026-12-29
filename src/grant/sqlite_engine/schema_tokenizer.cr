@@ -46,6 +46,7 @@ module Grant::SQLiteEngine
       scan
     end
 
+    # collar: none, .tokenize reaches it; default_constant_spec.cr and schema_boundaries_spec.cr cover it there
     private def scan : Nil
       while @reader.has_next?
         next if skip_trivia

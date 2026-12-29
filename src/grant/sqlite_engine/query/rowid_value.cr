@@ -12,6 +12,7 @@ module Grant::SQLiteEngine::Query
       WrittenTextIsAnInteger
 
       # The rule in plain words, for one rule alone.
+      # collar: none, plain words without bounds; rowid_value_spec.cr reads the sentence of every rule
       def sentence : String
         case self
         when TextIsRead             then "Text names the row of the number it spells."

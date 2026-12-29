@@ -226,17 +226,17 @@ module Grant::SQLiteEngine::Query
       return unless statement.is_a?(SQL::CreateView) || statement.is_a?(SQL::CreateTrigger)
       list_of_joins = [] of SQL::FromItem
       add_joins(statement, list_of_joins)
-      if item = list_of_joins.reverse_each.find { |join| @joins[join]? }
-        reason = natural?(item) ? "participates in a NATURAL JOIN" : "appears in a USING clause"
-        place = statement.is_a?(SQL::CreateTrigger) ? "within TRIGGER" : (natural?(item) ? "in VIEW" : "of VIEW")
+      if last_join = list_of_joins.reverse_each.find { |join| @joins[join]? }
+        reason = natural?(last_join) ? "participates in a NATURAL JOIN" : "appears in a USING clause"
+        place = statement.is_a?(SQL::CreateTrigger) ? "within TRIGGER" : (natural?(last_join) ? "in VIEW" : "of VIEW")
         raise SQLError.new("cannot rename #{@old} because it #{reason} #{place} #{statement.name.value}")
       end
       return if list_of_joins.all? { |join| !natural?(join) || @joins.has_key?(join) }
       raise UnsupportedSQL.new("RENAME COLUMN #{@old}, with a NATURAL join that Grant's engine does not resolve, in #{@label}")
     end
 
-    private def natural?(item : SQL::FromItem) : Bool
-      item.join.try(&.keywords.includes?("NATURAL")) || false
+    private def natural?(joined : SQL::FromItem) : Bool
+      joined.join.try(&.keywords.includes?("NATURAL")) || false
     end
 
     # Adds the joins of every SELECT in *node*, in the order C's walk meets
@@ -261,12 +261,12 @@ module Grant::SQLiteEngine::Query
     private def add_joins_of_select(query : SQL::SelectStatement, core : SQL::SelectCore, last : Bool, found : Array(SQL::FromItem)) : Nil
       select_clause = core.as?(SQL::SelectClause)
       from = select_clause.try(&.from)
-      if items = from.try(&.items)
-        found.concat(items.reverse)
+      if list_of_joined = from.try(&.items)
+        found.concat(list_of_joined.reverse)
       end
       add_joins_of_parts([query.with_clause], found) if last
       if select_clause
-        add_joins_of_parts(select_clause.columns + [select_clause.where] + (items || [] of SQL::FromItem).map(&.on) + select_clause.group_by + [select_clause.having], found)
+        add_joins_of_parts(select_clause.columns + [select_clause.where] + (list_of_joined || [] of SQL::FromItem).map(&.on) + select_clause.group_by + [select_clause.having], found)
       else
         add_joins(core, found)
       end
@@ -279,7 +279,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def add_joins_of_sources(from : SQL::From?, found : Array(SQL::FromItem)) : Nil
-      from.try(&.items.each { |item| add_joins(item.source, found) })
+      from.try(&.items.each { |joined| add_joins(joined.source, found) })
     end
 
     # The names of *statement* that spell the old column are each reported or

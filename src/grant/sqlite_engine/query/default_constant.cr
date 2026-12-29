@@ -18,6 +18,7 @@ module Grant::SQLiteEngine::Query
       EmptyListIsKnown
 
       # The rule in plain words, for one rule alone.
+      # collar: none, plain words without bounds; default_constant_spec.cr reads the sentence of every rule
       def sentence : String
         case self
         when PlusKeepsTheValue       then "A plus sign changes nothing."
