@@ -19,6 +19,7 @@ class ScatterPageRow < Grant::Base
   column price : BigDecimal?
   column rate : BigDecimal?
   column ratio : Float64?
+  column share : Grant::Decimal128?, precision: 12, scale: 2
 end
 
 {% begin %}
@@ -32,6 +33,7 @@ end
     column price : BigDecimal?
     column rate : BigDecimal?
     column ratio : Float64?
+    column share : Grant::Decimal128?, precision: 12, scale: 2
   end
 {% end %}
 
@@ -41,7 +43,7 @@ private def with_page_shards(&) : Nil
       Grant::ConnectionRegistry.establish_connection("scatter_page", one.url, :primary, :one)
       Grant::ConnectionRegistry.establish_connection("scatter_page", two.url, :primary, :two)
       {one, two, M03Fixture.adapter}.each do |target|
-        target.open(&.exec("CREATE TABLE scatter_page_rows (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, score BIGINT, price NUMERIC(30,2), rate NUMERIC(20,6), ratio DOUBLE PRECISION)"))
+        target.open(&.exec("CREATE TABLE scatter_page_rows (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, score BIGINT, price NUMERIC(30,2), rate NUMERIC(20,6), ratio DOUBLE PRECISION, share NUMERIC(12,2))"))
       end
       # The two large prices differ past the digits of a Float64.
       prices = {"9.00", "10.00", "100.00", "NULL", "-5.00", "90071992547409931.01", "90071992547409931.02", "-20.00"}
@@ -54,7 +56,7 @@ private def with_page_shards(&) : Nil
       {"NULL", "1", "2", "NULL", "1", "2", "1", "2"}.each_with_index do |score, index|
         id = index + 1
         target = id.odd? ? one : two
-        sql = "INSERT INTO scatter_page_rows VALUES (#{id}, #{id.odd? ? 1 : 2}, #{score}, #{prices[index]}, #{rates[index]}, #{ratios[index]})"
+        sql = "INSERT INTO scatter_page_rows VALUES (#{id}, #{id.odd? ? 1 : 2}, #{score}, #{prices[index]}, #{rates[index]}, #{ratios[index]}, #{score})"
         target.open(&.exec(sql))
         M03Fixture.adapter.open(&.exec(sql))
       end
@@ -140,6 +142,31 @@ describe "Sharded pages against the same rows on one table" do
     with_page_shards do
       ScatterPageRow.max(:ratio).to_s.should eq(SinglePageRow.max(:ratio).to_s)
       ScatterPageRow.min(:ratio).to_s.should eq(SinglePageRow.min(:ratio).to_s)
+    end
+  end
+
+  it "gives the decimals of every shard in the type of the column" do
+    with_page_shards do
+      rows = ScatterPageRow.order(:id)
+      plain = SinglePageRow.order(:id)
+      amounts = rows.pluck(:price, :share)
+      amounts.map(&.first).should eq(plain.select.map(&.price))
+      amounts.compact_map(&.first).each(&.should(be_a(BigDecimal)))
+      amounts.map(&.last).should eq(plain.select.map(&.share))
+      amounts.compact_map(&.last).each(&.should(be_a(Grant::Decimal128)))
+      # The ordered pluck of one column across shards is a flat list without NULL.
+      rows.pluck(:share).should eq(plain.select.compact_map(&.share))
+      ScatterPageRow.max(:price).should eq(plain.select.compact_map(&.price).max)
+      ScatterPageRow.min(:price).should eq(BigDecimal.new("-20"))
+      ScatterPageRow.max(:share).should eq(plain.select.compact_map(&.share).max)
+      ScatterPageRow.min(:share).should be_a(Grant::Decimal128)
+      # Each share occurs on both shards, and is one key.
+      counts = ScatterPageRow.group(:share).count
+      counts.should eq(SinglePageRow.group(:share).count)
+      raise "expected one count per share" unless counts.is_a?(Hash)
+      counts.size.should eq(3)
+      counts.each_key { |key| key.should be_a(Grant::Decimal128) unless key.nil? }
+      ScatterPageRow.group(:share).max(:price).should eq(SinglePageRow.group(:share).max(:price))
     end
   end
 
