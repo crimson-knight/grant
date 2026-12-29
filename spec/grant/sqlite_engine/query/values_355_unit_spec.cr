@@ -158,11 +158,11 @@ describe Grant::SQLiteEngine::Query::Json::Document do
       end
     end
 
-    context "just past the boundary: 1001 containers" do
+    context "just past the boundary: the 1001st container, counted from the start depth" do
       it "marks the output too deep, and not malformed" do
         JsonNesting.each do |nesting|
           output = Q::Json::TextOutput.new
-          deep_document(nesting, 1001_u16).render(0, output)
+          deep_document(nesting, 1000_u16).render(0, output, 1_u16)
           {output.too_deep?, output.malformed?}.should eq({true, false})
           output.malformed?.should be_false
           rendered(deep_document(nesting, 2_u16), 999_u16)[1].should be_true
