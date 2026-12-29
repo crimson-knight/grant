@@ -148,24 +148,6 @@ module SQLiteEngineHotJournal
     io.to_slice
   end
 
-  # *journal* with the record that names the super-journal *name* at its end,
-  # as writeSuperJournal puts it at the next sector: the number of the page
-  # that holds the lock bytes, the name, its length, its checksum and the
-  # magic. *length*, *checksum* and *magic* stand in for the right ones.
-  def self.with_super_journal(journal : Bytes, name : Bytes, page_size : UInt32, length : UInt32 = name.size.to_u32,
-                              checksum : UInt32 = name.sum(0_u32), magic : Bytes = MAGIC) : Bytes
-    offset = header_offset(journal.size.to_i64, PAGER_SECTOR_SIZE.to_i64)
-    named = Bytes.new(offset + 4 + name.size + 16)
-    named.copy_from(journal.to_unsafe, journal.size)
-    record = named[offset..]
-    put_u32(record, 0, 0x4000_0000_u32 // page_size + 1)
-    record[4, name.size].copy_from(name)
-    put_u32(record, 4 + name.size, length)
-    put_u32(record, 8 + name.size, checksum)
-    record[12 + name.size, 8].copy_from(magic)
-    named
-  end
-
   def self.get_u32(bytes : Bytes, offset : Int64) : UInt32
     IO::ByteFormat::BigEndian.decode(UInt32, bytes[offset, 4])
   end
