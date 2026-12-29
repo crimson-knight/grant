@@ -34,7 +34,7 @@ module CompoundStreamWalk
       end
       if @arm.fails
         @trace << "fail #{@place}"
-        raise Query::SQLError.new("SELECT #{@place} fails")
+        raise Grant::SQLiteEngine::SQLError.new("SELECT #{@place} fails")
       end
       @trace << "end #{@place}"
       nil
@@ -72,7 +72,7 @@ module CompoundStreamWalk
       list_of_rows << "row #{row[0]}.#{row[1]}"
     end
     list_of_rows
-  rescue error : Query::SQLError
+  rescue error : Grant::SQLiteEngine::SQLError
     (list_of_rows || [] of String) << error.message.to_s
   end
 
