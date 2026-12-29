@@ -162,6 +162,15 @@ module BTreePages
     list
   end
 
+  # A leaf of 65,536 bytes, the largest page: two cells below a freeblock
+  # of 4 bytes, which starts at 65,532 and ends with the page.
+  def self.largest_leaf : Core::PageEditor
+    editor = leaf(2_u32, 65_536)
+    3.times { |index| editor.insert_cell(index, cell(index.to_u8, 2_u8)) }
+    editor.remove_cell(0)
+    editor
+  end
+
   def self.content_start(editor : Core::PageEditor) : UInt16
     IO::ByteFormat::BigEndian.decode(UInt16, editor.data[editor.header_offset + 5, 2])
   end
@@ -448,6 +457,30 @@ describe Grant::SQLiteEngine::PageEditor do
       end
     end
 
+    context "at the boundary: a freeblock 4 bytes before the end of a 65,536-byte page" do
+      it "counts it" do
+        editor = BTreePages.largest_leaf
+        BTreePages.freeblocks(editor).should eq([65_532_u16])
+        # 65,536 bytes less the header (8), two pointers (4) and two cells (8).
+        editor.free_space.should eq(65_516)
+      end
+    end
+
+    context "just past the boundary: a pointer 3 bytes before the end of a 65,536-byte page, and the largest pointer" do
+      {65_533_u16, 65_535_u16}.each do |offset|
+        it "raises that freeblock #{offset} is outside the page, whichever method reads it" do
+          editor = BTreePages.largest_leaf
+          editor.data[1, 2].copy_from(BTreePages.field(offset))
+          before = editor.data.dup
+          message = "freeblock #{offset} is outside the page"
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, message) { editor.free_space }
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, message) { editor.remove_cell(0) }
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, message) { editor.defragment(0) }
+          editor.data.should eq(before)
+        end
+      end
+    end
+
     context "just past the boundary: the first chain and the first total C refuses" do
       it "raises with the freeblock and its size" do
         editor = BTreePages.leaf
@@ -490,6 +523,16 @@ describe Grant::SQLiteEngine::PageEditor do
       editor.remove_cell(1)
       BTreePages.freeblocks(editor).should eq([BTreePages::PAGE_SIZE - 3 * 22])
       editor.list_of_cells.should eq([BTreePages.cell(0_u8, 20_u8), BTreePages.cell(3_u8, 20_u8)])
+    end
+
+    context "at the boundary: a cell beside the freeblock that ends at 65,536" do
+      it "joins the two" do
+        editor = BTreePages.largest_leaf
+        editor.remove_cell(0)
+        BTreePages.freeblocks(editor).should eq([65_528_u16])
+        editor.data[65_528, 8].should eq(Bytes[0, 0, 0, 8, 0, 0, 0, 4])
+        editor.list_of_cells.should eq([BTreePages.cell(2_u8, 2_u8)])
+      end
     end
 
     context "at the boundary: freeblocks that touch the cell, and a fragment the page counts" do
@@ -575,6 +618,16 @@ describe Grant::SQLiteEngine::PageEditor do
         BTreePages.freeblocks(editor).should be_empty
         BTreePages.content_start(editor).should eq(BTreePages::PAGE_SIZE - 15)
         editor.list_of_cells.should eq([list[0], list[2], list[4]])
+      end
+    end
+
+    context "at the boundary: a freeblock that ends at 65,536" do
+      it "slides the cells to the end of the page" do
+        editor = BTreePages.largest_leaf
+        editor.defragment(0)
+        BTreePages.freeblocks(editor).should be_empty
+        BTreePages.content_start(editor).should eq(65_528_u16)
+        editor.list_of_cells.should eq([BTreePages.cell(1_u8, 2_u8), BTreePages.cell(2_u8, 2_u8)])
       end
     end
 

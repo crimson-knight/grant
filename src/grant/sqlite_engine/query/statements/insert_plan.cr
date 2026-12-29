@@ -80,6 +80,10 @@ module Grant::SQLiteEngine::Query
       if (upsert = @upsert) && (scope = @session.trigger_scope)
         upsert.list_of_clauses.each(&.trigger_scope=(scope))
       end
+      if upsert && @session.column_rename
+        # A row that conflicts compiles these; a rename has to see their names.
+        upsert.list_of_clauses.each { |clause| clause.program(@session, @table) if clause.do_update? }
+      end
       if returning = @statement.returning
         # RETURNING names the table, never its alias (C resolves it
         # against the table itself).

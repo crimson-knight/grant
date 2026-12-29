@@ -251,8 +251,7 @@ module Grant::SQLiteEngine::Query
           index = document.lookup(0, Json::Bytes0.new(root.to_slice), 1)
           if index < 0
             return if index == Json::LOOKUP_NOTFOUND
-            raise Json.path_too_deep if index == Json::LOOKUP_TOODEEP
-            raise Json.malformed if index == Json::LOOKUP_ERROR
+            # jsonEachFilter names the path whatever stopped it.
             raise Json.bad_path(root)
           end
           if document.label > 0
@@ -354,7 +353,7 @@ module Grant::SQLiteEngine::Query
       if quote
         label_type = document.type_at(@index)
         @path << ".\""
-        i = 0
+        i = 0_u32
         while i < size
           byte = label[i]
           if byte == '\\'.ord && label_type != Json::TEXTRAW && i + 1 < size

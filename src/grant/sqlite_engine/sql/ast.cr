@@ -7,6 +7,25 @@ module Grant::SQLiteEngine::SQL
     def to_sql : String
       String.build { |io| Printer.new(io).print(self) }
     end
+
+    # The nodes in this node's fields, in the order the fields are declared.
+    # Unlike `Expression#children` it enters subqueries, ORDER BY and windows.
+    # collar: none, a tree of any shape; child_nodes_spec.cr covers each kind of field
+    abstract def child_nodes : Array(Node)
+
+    # Adds *value* to *found* when it is a node, and the nodes of a list.
+    protected def self.add_nodes(value : Node, found : Array(Node)) : Nil
+      found << value
+    end
+
+    # :ditto:
+    protected def self.add_nodes(value : Array, found : Array(Node)) : Nil
+      value.each { |element| add_nodes(element, found) }
+    end
+
+    # A name, a flag, a number or nil holds no node.
+    protected def self.add_nodes(value, found : Array(Node)) : Nil
+    end
   end
 
   # Declares a node class: a getter per field, a constructor taking every
@@ -21,6 +40,15 @@ module Grant::SQLiteEngine::SQL
       end
 
       def_equals_and_hash {{fields.map { |field| "@#{field.var}".id }.splat}}
+
+      # :inherit:
+      def child_nodes : Array(Node)
+        found = [] of Node
+        {% for field in fields %}
+          Node.add_nodes(@{{field.var}}, found)
+        {% end %}
+        found
+      end
     end
   end
 
@@ -29,18 +57,43 @@ module Grant::SQLiteEngine::SQL
   struct Name
     getter value : String
     getter text : String
+    # Where the name starts in the statement's text, in bytes; nil for a name
+    # the engine made up. Names compare by what they say, not by their place.
+    getter start : UInt32?
 
-    def initialize(@value : String, @text : String)
+    def initialize(@value : String, @text : String, @start : UInt32? = nil)
     end
+
+    def_equals_and_hash @value, @text
 
     def self.bare(value : String) : Name
       new(value, value)
     end
 
-    # True when the name equals *other*, ignoring ASCII case, as SQLite
-    # compares identifiers.
+    # True when the name equals *other*, as SQLite compares identifiers.
     def same?(other : String) : Bool
-      @value.compare(other, case_insensitive: true) == 0
+      Name.same?(@value, other)
+    end
+
+    # What a bare TRUE or FALSE means where no column can stand, or nil for
+    # any other name (sqlite3ExprIdToTrueFalse). Quotes make it a name.
+    # collar: none, a yes, a no or neither, without bounds; default_constant_spec.cr covers the three
+    def truth_value : Bool?
+      return true if Name.same?(@text, "true")
+      false if Name.same?(@text, "false")
+    end
+
+    # True when SQLite takes *name* and *other* for one name: it ignores the
+    # case of A to Z alone, so `é` and `É` are two names.
+    # collar: none, a yes or no without bounds; name_spec.cr covers both
+    def self.same?(name : String, other : String) : Bool
+      name.compare(other, case_insensitive: true, options: Unicode::CaseOptions::ASCII) == 0
+    end
+
+    # *name* as a key: the same for every way to write one name.
+    # collar: none, a name has no bounds; name_spec.cr covers its forms
+    def self.key(name : String) : String
+      name.downcase(Unicode::CaseOptions::ASCII)
     end
   end
 
@@ -378,6 +431,14 @@ module Grant::SQLiteEngine::SQL
     # (parse.y's typetoken span), which C keeps as the column's declared
     # type: `DECIMAL(12, 10)` keeps its space.
     property source_text : String? = nil
+
+    # The words and numbers that decide the type's affinity.
+    # collar: none, every type has words; default_constant_differential_spec.cr covers it against C
+    def declared_type : String
+      words = @words.join(' ', &.value)
+      return words if @arguments.empty?
+      "#{words}(#{@arguments.join(',')})"
+    end
   end
 
   # The REFERENCES clause of a foreign key.
@@ -415,6 +476,17 @@ module Grant::SQLiteEngine::SQL
   end
 
   define_node DefaultConstraint, ColumnConstraint, value : Expression, form : DefaultForm
+
+  class DefaultConstraint
+    # What the clause gives a row: a word without parentheses, TRUE and FALSE
+    # aside, is that text (`DEFAULT active`), and `value` keeps it as written.
+    # collar: none, one of two forms, without bounds; default_constant_spec.cr covers both
+    def expression : Expression
+      word = @value
+      return word unless @form.identifier? && word.is_a?(ColumnReference) && word.column.truth_value.nil?
+      Literal.new(LiteralKind::String, "'#{word.column.value.gsub("'", "''")}'")
+    end
+  end
 
   define_node CollateConstraint, ColumnConstraint, collation : Name
 

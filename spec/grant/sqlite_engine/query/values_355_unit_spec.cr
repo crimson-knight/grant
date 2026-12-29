@@ -1,5 +1,6 @@
 require "spec"
 require "../../../../src/grant/sqlite_engine"
+require "../../../support/sqlite_engine/json_nesting"
 
 # Direct unit and boundary specs for the public methods added or changed
 # for SQLite 3.55.0 value semantics.
@@ -87,6 +88,19 @@ describe Grant::SQLiteEngine::Query::Json do
   end
 end
 
+# JSONB of *depth* containers around 1.
+private def deep_document(nesting : JsonNesting, depth : UInt16) : Q::Json::Document
+  blob = Q::Json::Parser.new(nesting.text(depth).to_slice).convert || raise "parse failed"
+  Q::Json::Document.new(blob)
+end
+
+# The document as text from *depth* on, and whether it was called too deep.
+private def rendered(document : Q::Json::Document, depth : UInt16 = 0_u16) : {String, Bool}
+  output = Q::Json::TextOutput.new
+  document.render(0, output, depth)
+  {output.to_s, output.too_deep?}
+end
+
 describe Grant::SQLiteEngine::Query::Json::Document do
   describe "#lookup" do
     it "finds nested object and array elements by path" do
@@ -97,20 +111,27 @@ describe Grant::SQLiteEngine::Query::Json::Document do
       doc.sql_value(found).should eq(20_i64)
     end
 
-    context "at the boundary: nesting right at MAX_DEPTH" do
-      it "finds an element within MAX_DEPTH" do
-        blob = Q::Json::Parser.new(%({"a":1}).to_slice).convert || raise "parse failed"
-        doc = Q::Json::Document.new(blob)
-        doc.lookup(0, Q::Json::Bytes0.new(".a".to_slice), depth: Q::Json::MAX_DEPTH - 2).should be > 0
+    context "at the boundary: a path of 999 steps" do
+      it "finds the element, from the top and from depth 998" do
+        JsonNesting.each do |nesting|
+          document = deep_document(nesting, 1000_u16)
+          found = document.lookup(0, Q::Json::Bytes0.new(nesting.path(999_u16).lchop('$').to_slice))
+          document.text_at(found).should eq(nesting.text(1_u16))
+          document.lookup(0, Q::Json::Bytes0.new(nesting.path(1_u16).lchop('$').to_slice), depth: 998_u16).should be > 0
+        end
       end
     end
 
-    context "just past the boundary: depth past MAX_DEPTH and bad path" do
-      it "returns LOOKUP_TOODEEP or LOOKUP_PATHERROR" do
-        blob = Q::Json::Parser.new(%({"a":1}).to_slice).convert || raise "parse failed"
-        doc = Q::Json::Document.new(blob)
-        doc.lookup(0, Q::Json::Bytes0.new(".a".to_slice), depth: Q::Json::MAX_DEPTH).should eq(Q::Json::LOOKUP_TOODEEP)
-        doc.lookup(0, Q::Json::Bytes0.new(".a[x]".to_slice)).should_not be >= 0
+    context "just past the boundary: a path of 1000 steps, and a bad path" do
+      it "finds nothing, and returns LOOKUP_TOODEEP and LOOKUP_PATHERROR" do
+        JsonNesting.each do |nesting|
+          document = deep_document(nesting, 1000_u16)
+          document.lookup(0, Q::Json::Bytes0.new(nesting.path(1000_u16).lchop('$').to_slice)).positive?.should be_false
+          document.lookup(0, Q::Json::Bytes0.new(nesting.path(1000_u16).lchop('$').to_slice)).should eq(Q::Json::LOOKUP_TOODEEP)
+          document.lookup(0, Q::Json::Bytes0.new(nesting.path(1_u16).lchop('$').to_slice), depth: 999_u16).should eq(Q::Json::LOOKUP_TOODEEP)
+        end
+        document = deep_document(JsonNesting::Arrays, 1_u16)
+        document.lookup(0, Q::Json::Bytes0.new("[x]".to_slice)).should eq(Q::Json::LOOKUP_PATHERROR)
       end
     end
   end
@@ -124,24 +145,29 @@ describe Grant::SQLiteEngine::Query::Json::Document do
       output.to_s.should eq("[1,1.8446744073709552e+19]")
     end
 
-    context "at the boundary: depth just below MAX_DEPTH" do
-      it "renders cleanly without setting too_deep" do
-        blob = Q::Json::Parser.new("1".to_slice).convert || raise "parse failed"
-        doc = Q::Json::Document.new(blob)
-        output = Q::Json::TextOutput.new
-        doc.render(0, output, Q::Json::MAX_DEPTH - 1)
-        output.too_deep?.should be_false
-        output.to_s.should eq("1")
+    context "at the boundary: 1000 containers" do
+      it "writes all of them, and one more from depth 999" do
+        JsonNesting.each do |nesting|
+          rendered(deep_document(nesting, 1000_u16)).should eq({nesting.text(1000_u16), false})
+          rendered(deep_document(nesting, 1_u16), 999_u16).should eq({nesting.text(1_u16), false})
+        end
+      end
+
+      it "leaves a value without containers alone at any depth" do
+        rendered(deep_document(JsonNesting::Arrays, 0_u16), 1000_u16).should eq({"1", false})
       end
     end
 
-    context "just past the boundary: depth above MAX_DEPTH" do
-      it "marks output too_deep" do
-        blob = Q::Json::Parser.new("[1]".to_slice).convert || raise "parse failed"
-        doc = Q::Json::Document.new(blob)
-        output = Q::Json::TextOutput.new
-        doc.render(0, output, Q::Json::MAX_DEPTH + 1)
-        output.too_deep?.should_not be_false
+    context "just past the boundary: the 1001st container, counted from the start depth" do
+      it "marks the output too deep, and not malformed" do
+        JsonNesting.each do |nesting|
+          output = Q::Json::TextOutput.new
+          deep_document(nesting, 1000_u16).render(0, output, 1_u16)
+          {output.too_deep?, output.malformed?}.should eq({true, false})
+          output.malformed?.should be_false
+          rendered(deep_document(nesting, 2_u16), 999_u16)[1].should be_true
+          rendered(deep_document(nesting, 1_u16), 1000_u16)[1].should be_true
+        end
       end
     end
   end

@@ -539,10 +539,13 @@ module Grant::SQLiteEngine
     end
 
     # The values a row stores, column by column: STRICT type checks, or the
-    # column affinity's conversion.
+    # column affinity's conversion. The INTEGER PRIMARY KEY holds the rowid
+    # that its value names (`Query::RowidValue.written`), or the value itself.
     private def stored_row(definition : TableDefinition, values : Array(Value)) : Array(Value)
       columns = definition.list_of_columns
+      alias_index = definition.rowid_alias_index
       values.map_with_index do |value, position|
+        next Query::RowidValue.written(value) || value if position == alias_index
         column = columns[position]
         if definition.strict?
           StoredValue.for_strict_column(column.declared_type, "#{definition.table_name}.#{column.column_name}", value)

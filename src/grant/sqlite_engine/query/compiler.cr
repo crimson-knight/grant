@@ -300,15 +300,7 @@ module Grant::SQLiteEngine::Query
     # one or more UNION operators (no EXCEPT/INTERSECT, and no UNION before
     # a UNION ALL).
     private def union_and_union_all?(operators : Array(SQL::CompoundOperator)) : Bool
-      index = operators.size - 1
-      while index >= 0 && operators[index].union?
-        index -= 1
-      end
-      while index >= 0
-        return false unless operators[index].union_all?
-        index -= 1
-      end
-      true
+      operators.reverse_each.skip_while(&.union?).all?(&.union_all?)
     end
 
     # unionWithLimitOne: rightmost operator is UNION, no OFFSET, and LIMIT
@@ -483,11 +475,15 @@ module Grant::SQLiteEngine::Query
           break if position
           if expression.is_a?(SQL::ColumnReference) && expression.table.nil?
             position = CorePlan.alias_position(plan.list_of_result_columns, expression.column.value)
-            break if position
+            if position
+              @session.column_rename.try(&.aliased(expression.column, position.to_u32))
+              break
+            end
           end
           plan.list_of_result_columns.each_with_index do |result_column, column|
             syntax = result_column.try(&.expression)
             if syntax && syntax == expression
+              @session.column_rename.try(&.repeated(expression, syntax))
               position = column
               break
             end
@@ -497,8 +493,12 @@ module Grant::SQLiteEngine::Query
       # resolveOrderByTermToExprList: a column reference resolves against
       # each SELECT's FROM and matches a result column naming that column.
       if position.nil? && expression.is_a?(SQL::ColumnReference)
+        rename = @session.column_rename
+        settled = rename.try(&.number_of_reports)
         plans.each_with_index do |plan, plan_index|
           break if position
+          # The SELECT tried before had no such column: its report is void.
+          rename.forget_after(settled) if rename && settled
           resolved = begin
             compile_expression(expression, contexts[plan_index])
           rescue SQLError
@@ -754,6 +754,7 @@ module Grant::SQLiteEngine::Query
         position = integer_term(expression, expanded.size, "ORDER", term_index)
         if position.nil? && expression.is_a?(SQL::ColumnReference) && expression.table.nil?
           position = CorePlan.alias_position(result_columns, expression.column.value)
+          @session.column_rename.try(&.aliased(expression.column, position.to_u32)) if position
         end
         if position
           key_expression = expanded[position]

@@ -46,6 +46,17 @@ describe Grant::SQLiteEngine::IndexLayout do
       layout.same_beside_computed_terms?(IndexLayouts.entry("Ada", "ada", 7_i64), IndexLayouts.entry("Ada", "ADA", 7_i64)).should be_true
     end
 
+    context "at the boundary: the last of 2,000 terms, C's most, is the computed one" do
+      it "passes over that term and no other" do
+        layout = IndexLayouts.of("CREATE INDEX g_index ON g (#{"s, " * 1999}lower(s))")
+        layout.list_of_computed_terms.should eq([1999_u16])
+        entry = Array(Grant::SQLiteEngine::Value).new(2000, "ada") << 7_i64
+        layout.same_beside_computed_terms?(entry, entry.dup.tap(&.[]=(1999, "eve"))).should be_true
+        layout.same_beside_computed_terms?(entry, entry.dup.tap(&.[]=(1998, "eve"))).should be_false
+        layout.same_beside_computed_terms?(entry, entry.dup.tap(&.[]=(2000, 8_i64))).should be_false
+      end
+    end
+
     context "at the boundary: another field with other bytes, equal under its collation" do
       it "is true" do
         layout = IndexLayouts.of("CREATE INDEX g_index ON g (s, lower(s))")

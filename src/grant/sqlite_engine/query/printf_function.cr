@@ -283,7 +283,7 @@ module Grant::SQLiteEngine::Query
 
       # Moves *length* bytes at *start* right by *spaces* bytes and fills
       # the gap with ASCII spaces (for right-justified %j/%J).
-      def shift_right(start : UInt32, length : Int64, spaces : Int64) : Nil
+      def shift_right(start : UInt32, length : UInt32, spaces : UInt32) : Nil
         Slice.new(@buffer + start, length).move_to(Slice.new(@buffer + start + spaces, length))
         Slice.new(@buffer + start, spaces).fill(' '.ord.to_u8)
       end
@@ -738,10 +738,9 @@ module Grant::SQLiteEngine::Query
           @output.append("null".to_slice) if quoted
         else
           @output.append_byte('"'.ord.to_u8) if quoted
-          limit = precision < 0 ? 0x7fffffff_i64 : precision
-          limit = text.size.to_i64 if text.size < limit
-          copied = 0_i64
-          index = 0_i64
+          limit = 0 <= precision < text.size ? precision.to_u32 : text.size.to_u32
+          copied = 0_u32
+          index = 0_u32
           while index < limit
             byte = text.unsafe_fetch(index)
             if byte <= 0x1f_u8 || byte == '"'.ord || byte == '\\'.ord
@@ -764,12 +763,12 @@ module Grant::SQLiteEngine::Query
           @output.append_byte('"'.ord.to_u8) if quoted
         end
         if width > 0 && !@output.failed?
-          written = @output.size.to_i64 - start.to_i64
+          written = @output.size - start
           if width > written
-            spaces = width - written
-            @output.append_repeated(' '.ord.to_u8, spaces.to_u64)
+            spaces = width.to_u64 - written
+            @output.append_repeated(' '.ord.to_u8, spaces)
             if !left_justify && written > 0 && !@output.failed?
-              @output.shift_right(start, written, spaces)
+              @output.shift_right(start, written, spaces.to_u32)
             end
           end
         end

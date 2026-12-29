@@ -1,3 +1,5 @@
+require "./column_rename"
+
 module Grant::SQLiteEngine::Query
   # ALTER TABLE: RENAME TO, RENAME COLUMN, ADD COLUMN and DROP COLUMN
   # (lang_altertable.html). The stored CREATE statements are edited token
@@ -103,9 +105,7 @@ module Grant::SQLiteEngine::Query
       @session.lost_parents.renumber(database, table_name, list_of_ordinals)
     end
 
-    # renameColumnFunc and the DROP COLUMN schema test also rewrite and
-    # check trigger bodies, which the engine does not do: a change to a
-    # column that a trigger on (or naming) the table also names is refused.
+    # DROP COLUMN still refuses a column named in a trigger body.
     private def refuse_column_change_under_triggers(table_name : String, column_name : String) : Nil
       database.schema.list_of_entries.each do |candidate|
         next unless candidate.object_type == "trigger"
@@ -113,7 +113,7 @@ module Grant::SQLiteEngine::Query
         tokens = SchemaAlteration.tokens(sql)
         named = candidate.table_name.compare(table_name, case_insensitive: true) == 0 || tokens.any?(&.same_name?(table_name))
         next unless named && tokens.any?(&.same_name?(column_name))
-        raise UnsupportedSQL.new("ALTER TABLE ... #{@statement.action.is_a?(SQL::DropColumn) ? "DROP" : "RENAME"} COLUMN #{column_name} of table #{table_name}, which trigger #{candidate.object_name} names")
+        raise UnsupportedSQL.new("ALTER TABLE ... DROP COLUMN #{column_name} of table #{table_name}, which trigger #{candidate.object_name} names")
       end
     end
 
@@ -227,7 +227,7 @@ module Grant::SQLiteEngine::Query
       table_index = table_index_of(tokens)
       tokens.each_with_index do |token, index|
         next unless token.same_name?(old_name)
-        named = table_reference?(tokens, index, table_index, type, own, label)
+        named = table_reference?(tokens, index.to_u32, table_index, type, own, label)
         replacements[index] = replacement if named
       end
       SchemaAlteration.edit(sql, tokens, replacements)
@@ -235,12 +235,12 @@ module Grant::SQLiteEngine::Query
 
     # The first ON of an index or a trigger stands before its table, which a
     # trigger may write with its schema.
-    private def table_index_of(tokens : Array(SourceToken)) : Int32?
-      on_index = tokens.index(&.kind.on?) || return
+    private def table_index_of(tokens : Array(SourceToken)) : UInt32?
+      on_index = tokens.index(&.kind.on?).try(&.to_u32) || return
       tokens[on_index + 2]?.try(&.kind.dot?) ? on_index + 3 : on_index + 1
     end
 
-    private def table_reference?(tokens : Array(SourceToken), index : Int32, table_index : Int32?, type : String, own : Bool, label : String) : Bool
+    private def table_reference?(tokens : Array(SourceToken), index : UInt32, table_index : UInt32?, type : String, own : Bool, label : String) : Bool
       return false if index == 0
       legacy = @session.legacy_alter_table?
       previous = tokens[index - 1].kind
@@ -256,13 +256,13 @@ module Grant::SQLiteEngine::Query
     end
 
     # C resolves `p.v` in a CHECK or an index against the new name only.
-    private def refuse_table_before_column(tokens : Array(SourceToken), index : Int32, type : String, label : String) : NoReturn
+    private def refuse_table_before_column(tokens : Array(SourceToken), index : UInt32, type : String, label : String) : NoReturn
       table_name = SQL::Parser.dequote(tokens[index].text)
       column = tokens[index + 2]?.try { |token| SQL::Parser.dequote(token.text) }
       raise SQLError.new("error in #{type} #{label} after rename: no such column: #{table_name}.#{column}")
     end
 
-    private def source_reference?(tokens : Array(SourceToken), index : Int32, previous : SQL::TokenKind, trigger : Bool) : Bool
+    private def source_reference?(tokens : Array(SourceToken), index : UInt32, previous : SQL::TokenKind, trigger : Bool) : Bool
       return true if trigger && (previous.into? || previous.update?)
       return true if previous.from? || previous.join_keyword? || previous.join?
       return true if previous.comma? && view_from_list?(tokens, index)
@@ -270,19 +270,19 @@ module Grant::SQLiteEngine::Query
     end
 
     # True when the comma before *index* separates FROM items.
-    private def view_from_list?(tokens : Array(SourceToken), index : Int32) : Bool
-      depth = 0
-      position = index - 1
-      while position >= 0
+    private def view_from_list?(tokens : Array(SourceToken), index : UInt32) : Bool
+      depth = 0_u32
+      (0_u32...index).reverse_each do |position|
         token = tokens[position]
         depth += 1 if token.kind.right_paren?
-        depth -= 1 if token.kind.left_paren?
-        return false if depth < 0
+        if token.kind.left_paren?
+          return false if depth == 0
+          depth -= 1
+        end
         if depth == 0
           return true if token.kind.from?
           return false if token.kind.select? || token.kind.where? || token.kind.on?
         end
-        position -= 1
       end
       false
     end
@@ -294,94 +294,25 @@ module Grant::SQLiteEngine::Query
     private def rename_column(entry : SchemaEntry, old_name : SQL::Name, new_name : SQL::Name) : Nil
       old_column = old_name.value
       info = @session.table(entry.object_name, @schema_name) || raise SQLError.new("no such table: #{entry.object_name}")
-      position = info.column_index(old_column)
+      position = info.column_index(old_column).try(&.to_u32)
       raise SQLError.new(%(no such column: "#{old_name.text}")) unless position
       target = new_name.value
       check_alias(info, old_column, "rename from")
       check_alias(info, target, "rename to")
       check_views("")
-      check_join_keys(info, info.list_of_column_names[position])
-      refuse_column_change_under_triggers(entry.object_name, old_column)
-      if info.list_of_column_names.each_with_index.any? { |column, index| index != position && column.compare(target, case_insensitive: true) == 0 }
+      renames = [] of ColumnRename
+      if temporary = @session.temp_database
+        rewrite_columns(temporary, info, position, new_name, renames) unless temporary.same?(database) || temporary.page_count == 0
+      end
+      rewrite_columns(database, info, position, new_name, renames)
+      # C finds a second column of the new name once it reads the stored text again.
+      if info.list_of_column_names.each_with_index.any? { |column, index| index != position && SQL::Name.same?(column, target) }
         raise SQLError.new("error in table #{entry.object_name} after rename: duplicate column name: #{target}")
       end
-      new_quoted = new_name.text != new_name.value || new_name.text.empty? || new_name.text[0].in?('"', '`', '[', '\'')
-      table_name = entry.object_name
-      rewrite_column_names(table_name, old_column, target, new_quoted)
       @session.reset_schema
       check_indexes_after("after rename")
-    end
-
-    private def rewrite_column_names(table_name : String, old_column : String, target : String, new_quoted : Bool) : Nil
-      database.rewrite_schema_rows do |record|
-        type, name, record_table, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
-        next unless type.is_a?(String) && sql.is_a?(String) && record_table.is_a?(String)
-        own = record_table.compare(table_name, case_insensitive: true) == 0
-        new_sql = if own && type == "table"
-                    column_in_table(sql, old_column, target, new_quoted, table_name)
-                  elsif own && type == "index"
-                    column_in_index(sql, old_column, target, new_quoted)
-                  elsif type == "table"
-                    column_in_references(sql, table_name, old_column, target, new_quoted)
-                  elsif type == "view"
-                    column_in_view(sql, table_name, old_column, target, new_quoted)
-                  else
-                    sql
-                  end
-        next if new_sql == sql
-        [type, name, record_table, root, new_sql] of Value
-      end
-    end
-
-    # A USING key names the first matching source on the left and the
-    # source on the right. NATURAL synthesizes those keys from common names.
-    private def check_join_keys(altered_table : TableInfo, column : String) : Nil
-      database.schema.list_of_entries.each do |entry|
-        next unless entry.object_type.in?("view", "trigger")
-        sql = entry.sql || next
-        case statement = SQL::Parser.parse_schema(sql)
-        when SQL::CreateView
-          check_select_joins(statement.query, altered_table, column, entry)
-        when SQL::CreateTrigger
-          statement.body.each do |step|
-            check_select_joins(step, altered_table, column, entry) if step.is_a?(SQL::SelectStatement)
-          end
-        end
-      end
-    end
-
-    private def check_select_joins(query : SQL::SelectStatement, altered_table : TableInfo, column : String, entry : SchemaEntry) : Nil
-      query.with_clause.try &.tables.each { |cte| check_select_joins(cte.query, altered_table, column, entry) }
-      query.cores.each do |core|
-        next unless core.is_a?(SQL::SelectClause)
-        from = core.from || next
-        check_sources(from, altered_table, column, entry)
-      end
-    end
-
-    private def check_sources(from : SQL::From, altered_table : TableInfo, column : String, entry : SchemaEntry) : Nil
-      left = nil
-      from.items.each do |join_source|
-        source = join_source.source
-        if source.is_a?(SQL::SubquerySource)
-          check_select_joins(source.query, altered_table, column, entry)
-        end
-        next unless source.is_a?(SQL::TableReference)
-        right = @session.table(source.name.value, @schema_name) || next
-        next unless right.column_index(column)
-        if left && (left.entry.root_page == altered_table.entry.root_page || right.entry.root_page == altered_table.entry.root_page)
-          refuse_join_key(join_source, column, entry)
-        end
-        left ||= right
-      end
-    end
-
-    private def refuse_join_key(join_source : SQL::FromItem, column : String, entry : SchemaEntry) : Nil
-      natural = join_source.join.try &.keywords.any? { |word| word.upcase == "NATURAL" }
-      return unless natural || join_source.using.try(&.any?(&.same?(column)))
-      reason = natural ? "participates in a NATURAL JOIN" : "appears in a USING clause"
-      location = entry.object_type == "trigger" ? "within TRIGGER" : (natural ? "in VIEW" : "of VIEW")
-      raise SQLError.new("cannot rename #{column} because it #{reason} #{location} #{entry.object_name}")
+      renamed = @session.table(entry.object_name, @schema_name) || raise SQLError.new("no such table: #{entry.object_name}")
+      renames.each(&.verify(renamed))
     end
 
     # renameTestSchema with double-quoted strings off: every index must
@@ -396,93 +327,20 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def column_replacement(token : SourceToken, target : String, new_quoted : Bool) : String
-      plain = !new_quoted && !token.quoted? && SchemaPlan.identifier(target) == target
-      plain ? target : SchemaAlteration.quoted(target)
-    end
-
-    # Column names in the table's own CREATE: each column-name position at
-    # the top of the column list, and names inside constraint expressions
-    # and key lists (not inside REFERENCES to another table).
-    private def column_in_table(sql : String, old_column : String, target : String, new_quoted : Bool, table_name : String) : String
-      tokens = SchemaAlteration.tokens(sql)
-      replacements = {} of Int32 => String
-      depth = 0_u32
-      column_start = false
-      foreign_depth : UInt32? = nil
-      tokens.each_with_index do |token, index|
-        case token.kind
-        when .left_paren?
-          depth += 1
-          column_start = depth == 1
-          next
-        when .right_paren?
-          foreign_depth = nil if depth == foreign_depth
-          depth -= 1
-          next
-        when .comma?
-          column_start = depth == 1
-          next
-        end
-        if token.kind.references?
-          referenced = tokens[index + 1]?
-          foreign_depth = referenced && !referenced.same_name?(table_name) ? depth + 1 : nil
-        end
-        at_start = column_start
-        column_start = false if at_start
-        next unless at_start || local_column?(depth, foreign_depth)
-        replacements[index] = column_replacement(token, target, new_quoted) if token.same_name?(old_column)
+    # Resolves every row against the pre-ALTER catalog. The database writes
+    # the replacements only after the complete pass succeeds.
+    private def rewrite_columns(catalog : Database, source : TableInfo, position : UInt32, target : SQL::Name, renames : Array(ColumnRename)) : Nil
+      catalog.rewrite_schema_rows do |record|
+        name = record[1]?
+        sql = record[4]?
+        next unless name.is_a?(String) && sql.is_a?(String)
+        next if SQL::Name.key(name).starts_with?("sqlite_") || sql.starts_with?("CREATE VIRTUAL ")
+        rename = ColumnRename.new(@session, catalog, source, position, target, "#{record[0]?} #{name}")
+        renames << rename
+        edited = rename.rewrite(sql)
+        next if edited == sql
+        [record[0]?, name, record[2]?, record[3]?, edited] of Value
       end
-      SchemaAlteration.edit(sql, tokens, replacements)
-    end
-
-    private def local_column?(depth : UInt32, foreign_depth : UInt32?) : Bool
-      depth >= 2 && (foreign_depth.nil? || depth < foreign_depth)
-    end
-
-    # Column names in an index of the table: its key list and WHERE.
-    private def column_in_index(sql : String, old_column : String, target : String, new_quoted : Bool) : String
-      tokens = SchemaAlteration.tokens(sql)
-      replacements = {} of Int32 => String
-      on = tokens.index(&.kind.on?) || return sql
-      tokens.each_with_index do |token, index|
-        next if index <= on + 1
-        replacements[index] = column_replacement(token, target, new_quoted) if token.same_name?(old_column)
-      end
-      SchemaAlteration.edit(sql, tokens, replacements)
-    end
-
-    # Column references in a view that reads the table (renameColumnFunc
-    # walks the view's SELECT; names used as aliases or functions stay).
-    private def column_in_view(sql : String, table_name : String, old_column : String, target : String, new_quoted : Bool) : String
-      tokens = SchemaAlteration.tokens(sql)
-      return sql unless tokens.any?(&.same_name?(table_name))
-      replacements = {} of Int32 => String
-      tokens.each_with_index do |token, index|
-        next unless token.same_name?(old_column)
-        previous = index > 0 ? tokens[index - 1] : nil
-        next if previous && (previous.kind == SQL::TokenKind::As || previous.kind.view?)
-        next if tokens[index + 1]?.try(&.kind.left_paren?)
-        replacements[index] = column_replacement(token, target, new_quoted)
-      end
-      SchemaAlteration.edit(sql, tokens, replacements)
-    end
-
-    # `REFERENCES table(old)` in another table's CREATE.
-    private def column_in_references(sql : String, table_name : String, old_column : String, target : String, new_quoted : Bool) : String
-      tokens = SchemaAlteration.tokens(sql)
-      replacements = {} of Int32 => String
-      tokens.each_with_index do |token, index|
-        next unless token.kind.references? && tokens[index + 1]?.try(&.same_name?(table_name))
-        open = tokens[index + 2]?
-        next unless open && open.kind.left_paren?
-        position = index + 3
-        while (inner = tokens[position]?) && !inner.kind.right_paren?
-          replacements[position] = column_replacement(inner, target, new_quoted) if inner.same_name?(old_column)
-          position += 1
-        end
-      end
-      SchemaAlteration.edit(sql, tokens, replacements)
     end
 
     # --- ADD COLUMN ---------------------------------------------------------
@@ -533,7 +391,7 @@ module Grant::SQLiteEngine::Query
       if generated && generated.storage.try(&.same?("STORED"))
         raise SQLError.new("cannot add a STORED column")
       end
-      if default && !SchemaAlteration.constant_default?(default)
+      if default && SchemaAlteration.constant_default(default).nil?
         raise SQLError.new("Cannot add a column with non-constant default")
       end
       default_null = null_default?(default)
@@ -547,11 +405,7 @@ module Grant::SQLiteEngine::Query
 
     private def null_default?(default : SQL::DefaultConstraint?) : Bool
       return true unless default
-      value = default.value
-      while value.is_a?(SQL::UnaryOperation) && value.operator.plus?
-        value = value.operand
-      end
-      value.is_a?(SQL::Literal) && value.kind.null?
+      SchemaAlteration.constant_default(default).try(&.value.nil?) || false
     end
 
     # sqlite_check_type reads one old record for a literal default. For
@@ -577,15 +431,10 @@ module Grant::SQLiteEngine::Query
       raise SQLError.new("type mismatch on DEFAULT")
     end
 
-    # A default ALTER TABLE ADD COLUMN accepts: a literal, a signed number,
-    # or a name read as a string (sqlite3ValueFromExpr succeeds).
-    def self.constant_default?(default : SQL::DefaultConstraint) : Bool
-      value = default.value
-      while value.is_a?(SQL::UnaryOperation) && (value.operator.negate? || value.operator.plus?)
-        value = value.operand
-      end
-      return true if value.is_a?(SQL::ColumnReference)
-      value.is_a?(SQL::Literal) && !value.kind.current_time? && !value.kind.current_date? && !value.kind.current_timestamp?
+    # The constant that ALTER TABLE ADD COLUMN gives the rows of the table, or
+    # nil for a DEFAULT that it accepts only on an empty table.
+    def self.constant_default(default : SQL::DefaultConstraint) : DefaultConstant?
+      DefaultConstant.of(default.expression, Affinity::Blob)
     end
 
     # The column definition as the ALTER statement wrote it, from its name.
@@ -595,23 +444,23 @@ module Grant::SQLiteEngine::Query
       start = add + 1
       start += 1 if tokens[start]?.try(&.kind.column?)
       first = tokens[start]? || raise Error.new("ADD COLUMN without a column")
-      finish = fragment_end(tokens.last.finish)
-      @text.byte_slice(first.start, finish - first.start)
+      finish = fragment_end(tokens.last.finish.to_u32)
+      @text.byte_slice(first.start, finish.to_i32 - first.start)
     end
 
     # alterRtrimFragment keeps a closed block comment but drops a trailing
     # comment that would swallow the closing parenthesis of CREATE TABLE.
     # The tokenizer has already consumed every quoted value and identifier.
-    private def fragment_end(finish : Int32) : Int32
+    private def fragment_end(finish : UInt32) : UInt32
       offset = finish
       while offset < @text.bytesize
         case @text.byte_at(offset)
         when '/'.ord
-          closing = @text.byte_index("*/", offset + 2) || break
-          finish = offset = closing + 2
+          closing = @text.byte_index("*/", offset.to_i32 + 2) || break
+          finish = offset = closing.to_u32 + 2
         when '-'.ord
-          newline = @text.byte_index('\n', offset) || break
-          offset = newline + 1
+          newline = @text.byte_index('\n', offset.to_i32) || break
+          offset = newline.to_u32 + 1
         else
           offset += 1
         end
@@ -762,7 +611,8 @@ module Grant::SQLiteEngine::Query
     end
 
     # The view of *entry* resolved as a query in main reads it, failing as
-    # "error in view NAME[ MOMENT]: MESSAGE".
+    # "error in view NAME[ MOMENT]: MESSAGE", or as unsupported SQL that names
+    # the view.
     private def check_view(entry : SchemaEntry, moment : String) : Nil
       return unless database.same?(@session.database)
       return unless @session.view(entry.object_name)
@@ -770,6 +620,8 @@ module Grant::SQLiteEngine::Query
       Compiler.new(@session).compile(query) if query
     rescue error : SQLError
       raise SQLError.new("error in view #{entry.object_name}#{moment.empty? ? "" : " #{moment}"}: #{error.message}")
+    rescue error : UnsupportedSQL
+      raise UnsupportedSQL.new("#{error.construct} in view #{entry.object_name}")
     end
 
     # The first indexed name of *entry* that is no column of its table.

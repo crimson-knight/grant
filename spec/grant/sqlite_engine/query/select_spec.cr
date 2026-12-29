@@ -261,8 +261,8 @@ module SelectSpecFixture
     # column read afterwards is decoded then.
     {"SELECT name, id, age, score FROM users WHERE age > ? AND score > ? ORDER BY id DESC", [20_i64, 1_i64] of Grant::SQLiteEngine::Value},
     # 3.55.0 value semantics: 17-digit REAL-to-text round-trip, round()
-    # without n==0 special case, CAST('Inf' AS REAL), -0.0 and -2^63 under
-    # INTEGER affinity, unionWithLimitOne, and concat length limit.
+    # without n==0 special case, CAST('Inf' AS REAL), and -0.0 and -2^63 under
+    # INTEGER affinity, and unionWithLimitOne.
     {"SELECT CAST(0.1 AS TEXT), CAST(1.0 / 3.0 AS TEXT), CAST(1.7976931348623157e308 AS TEXT), CAST(5e-324 AS TEXT), quote(1.0 / 3.0)", [] of Grant::SQLiteEngine::Value},
     {"SELECT round(0.49999999999999994), round(-0.49999999999999994), round(-0.1), typeof(round(-0.1)), round(4503599627370495.5)", [] of Grant::SQLiteEngine::Value},
     {"SELECT CAST('Inf' AS REAL), CAST('-Inf' AS REAL), CAST('+Infinity' AS REAL), CAST('Inf' AS NUMERIC), 'Inf' + 0", [] of Grant::SQLiteEngine::Value},

@@ -39,7 +39,8 @@ module Grant::SQLiteEngine::Query
     # The expression `table_name.column_name` reads, or nil when the name
     # is neither NEW nor OLD or the row has no such column. The INTEGER
     # PRIMARY KEY and the rowid names read the rowid.
-    def resolve(table_name : String, column_name : String) : Expr?
+    # collar: none, a name is a column, a rowid name or neither; column_rename_spec.cr reaches it through #trigger_column
+    def resolve(table_name : String, column_name : String) : TriggerColumnExpr?
       trigger_row = if table_name.compare("new", case_insensitive: true) == 0
                       @new_row
                     elsif table_name.compare("old", case_insensitive: true) == 0
@@ -61,6 +62,9 @@ module Grant::SQLiteEngine::Query
   # no affinity of its own (sqlite3ExprAffinity reads only TK_COLUMN),
   # except the rowid's INTEGER; it compares with the column's collation.
   class TriggerColumnExpr < Expr
+    # The column's position, -1 for the rowid.
+    getter column : Int32
+
     def initialize(@trigger_row : TriggerRow, @column : Int32)
     end
 
@@ -451,13 +455,14 @@ module Grant::SQLiteEngine::Query
     # NEW of a BEFORE INSERT trigger: the row with its columns' affinity
     # (or STRICT check) and generated columns, and the rowid it will have
     # when one was given, else -1.
+    # collar: none, only INSERT calls it; rowid_value_differential_spec.cr and triggers_spec.cr cover it against C
     def new_row_before_insert(table : WriteTable, row : Array(Value), explicit_rowid : Value) : {Int64?, Array(Value)}
       copy = row.dup
       rowid = nil.as(Int64?)
       alias_index = table.rowid_alias
       unless table.without_rowid?
         candidate = alias_index ? row[alias_index] : explicit_rowid
-        rowid = candidate.nil? ? -1_i64 : WriteRun.must_be_int(candidate)
+        rowid = candidate.nil? ? -1_i64 : RowidValue.written!(candidate)
       end
       with_affinity(table, copy, rowid)
       {rowid, copy}

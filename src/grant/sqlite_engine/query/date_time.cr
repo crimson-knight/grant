@@ -354,15 +354,15 @@ module Grant::SQLiteEngine::Query
     end
 
     # daysOfMonth: the number of days in *month* of *year*.
-    def self.days_of_month(year : Int32, month : Int32) : Int32
+    def self.days_of_month(year : Int32, month : Int32) : UInt8
       if (1 << month) & 0x15aa != 0
-        31
+        31_u8
       elsif month != 2
-        30
+        30_u8
       elsif year.remainder(4) == 0 && (year.remainder(100) != 0 || year.remainder(400) == 0)
-        29
+        29_u8
       else
-        28
+        28_u8
       end
     end
 
@@ -687,7 +687,7 @@ module Grant::SQLiteEngine::Query
       @timezone_minutes = 0
       @has_valid_julian_day = false
       if unit.same_word?("month")
-        @day = DateTime.days_of_month(@year, @month)
+        @day = DateTime.days_of_month(@year, @month).to_i32
         @floor_days = 0
         false
       elsif unit.same_word?("year")

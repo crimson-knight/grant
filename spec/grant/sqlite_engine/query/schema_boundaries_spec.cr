@@ -190,7 +190,7 @@ describe Grant::SQLiteEngine::TableDefinition do
       it "retains the expression instead of treating it as one constant" do
         definition = Grant::SQLiteEngine::TableDefinition.parse("CREATE TABLE t(a DEFAULT (7+1))")
         definition.list_of_columns.first.default_value.should_not eq(7_i64)
-        definition.list_of_columns.first.default_expression.should eq("( 7 + 1 )")
+        definition.list_of_columns.first.default_expression.should eq("(7+1)")
       end
     end
   end
@@ -198,7 +198,7 @@ end
 
 if SQLiteEngineReferenceLibrary.linked?
   describe Grant::SQLiteEngine::Query::SchemaAlteration do
-    describe ".constant_default?" do
+    describe ".constant_default" do
       setup = ["CREATE TABLE t(a)", "INSERT INTO t VALUES(1)"]
       it "accepts a literal on a populated table" do
         schema_result("ALTER TABLE t ADD b DEFAULT 7", setup).should be_nil

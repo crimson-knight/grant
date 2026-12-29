@@ -84,7 +84,7 @@ module Grant::SQLiteEngine::Query
       blob = editor.to_bytes
       document = Document.new(blob, editor.non_standard?)
       output = TextOutput.new
-      document.render(0, output)
+      document.render(0, output, editor.first_depth)
       raise nested_too_deep if output.too_deep?
       raise malformed if output.malformed?
       text = output.to_s

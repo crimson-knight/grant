@@ -166,7 +166,7 @@ module Grant::SQLiteEngine
       first_free = pointer_array_end
       top = content_start
       total = top + @data[@header_offset + 7]
-      block = freeblock_at(@header_offset + 1)
+      block = freeblock_at(first_freeblock_pointer)
       if block != 0
         raise CorruptDatabase.new("freeblock #{block} lies above the content area", @number) if block < top
         loop do
@@ -277,7 +277,7 @@ module Grant::SQLiteEngine
       pointers = pointers.to_i32
       count = count.to_i32
       return false unless @data[@header_offset + 7].to_i32 <= max_fragments
-      first = freeblock_at(@header_offset + 1)
+      first = freeblock_at(first_freeblock_pointer)
       return false if first == 0
       second = freeblock_at(first)
       return false unless second == 0 || u16(second) == 0
@@ -549,23 +549,24 @@ module Grant::SQLiteEngine
     # when the span begins the content area. Raises when the span overlaps
     # a freeblock or lies outside the content area.
     private def free_space_at(start : Int32, space : Int32) : Nil
+      start = start.to_u32
       finish = start + space
-      pointer = @header_offset + 1
+      pointer = first_freeblock_pointer
       following = freeblock_at(pointer)
       while following != 0 && following < start
         raise CorruptDatabase.new("freeblocks are out of order", @number) if following <= pointer
         pointer = following
         following = freeblock_at(following)
       end
-      fragments = 0
+      fragments = 0_u32
       if following != 0 && finish + 3 >= following
         raise CorruptDatabase.new("the cell at #{start} overlaps freeblock #{following}", @number) if finish > following
         fragments = following - finish
         finish = following + u16(following + 2)
         raise CorruptDatabase.new("freeblock #{following} runs past the usable size", @number) if finish > @usable_size
-        following = u16(following)
+        following = u16(following).to_u32
       end
-      if pointer > @header_offset + 1
+      if pointer > first_freeblock_pointer
         previous_end = pointer + u16(pointer + 2)
         if previous_end + 3 >= start
           raise CorruptDatabase.new("the cell at #{start} overlaps freeblock #{pointer}", @number) if previous_end > start
@@ -584,11 +585,11 @@ module Grant::SQLiteEngine
       # page, where the span always becomes a freeblock).
       top = u16(@header_offset + 5)
       if start <= top
-        if start < top || pointer != @header_offset + 1
+        if start < top || pointer != first_freeblock_pointer
           raise CorruptDatabase.new("the cell at #{start} lies above the content area", @number)
         end
-        put_u16(@header_offset + 1, following)
-        set_content_start(finish)
+        put_u16(first_freeblock_pointer, following)
+        set_content_start(finish.to_i32)
       else
         put_u16(pointer, start)
         put_u16(start, following)
@@ -598,18 +599,24 @@ module Grant::SQLiteEngine
 
     # The freeblock the pointer at *offset* names, 0 for none. Raises when
     # its 4-byte header would run past the page: the one place the engine
-    # checks this, for every walk along the chain.
-    private def freeblock_at(offset : Int32) : Int32
-      block = u16(offset)
+    # checks this, for every walk along the chain. UInt32 because a freeblock
+    # may end at 65,536.
+    private def freeblock_at(offset : UInt32) : UInt32
+      block = u16(offset).to_u32
       raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block > @usable_size - 4
       block
     end
 
-    private def u16(offset : Int32) : Int32
+    # Where the page's header holds the first freeblock.
+    private def first_freeblock_pointer : UInt32
+      @header_offset.to_u32 + 1
+    end
+
+    private def u16(offset : Int32 | UInt32) : Int32
       (@data[offset].to_i32 << 8) | @data[offset + 1]
     end
 
-    private def put_u16(offset : Int32, value : Int32) : Nil
+    private def put_u16(offset : Int32 | UInt32, value : Int32 | UInt32) : Nil
       @data[offset] = (value >> 8).to_u8!
       @data[offset + 1] = value.to_u8!
     end

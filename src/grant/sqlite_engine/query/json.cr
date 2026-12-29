@@ -59,10 +59,13 @@ module Grant::SQLiteEngine::Query
       SQLError.new("bad JSON path: '#{path.gsub('\'', "''")}'")
     end
 
+    # A path that goes MAX_DEPTH elements deep (JSON_LOOKUP_TOODEEP).
     def self.path_too_deep : SQLError
       SQLError.new("JSON path too deep")
     end
 
+    # A JSONB value nested past MAX_DEPTH, met while it is written as text or
+    # merged (JSTRING_TOODEEP, JSON_MERGE_TOODEEP).
     def self.nested_too_deep : SQLError
       SQLError.new("JSON nested too deep")
     end
@@ -71,23 +74,23 @@ module Grant::SQLiteEngine::Query
     # (decimal or JSON5 hex) into an Int64 if it fits, else a Float64.
     # Returns {0, ival, 0.0} for integer, {1, 0, rval} for double,
     # {2, 0, 0.0} for syntax error.
-    def self.convert_integer(text : Bytes) : {Int32, Int64, Float64}
+    def self.convert_integer(text : Bytes) : {UInt8, Int64, Float64}
       size = text.size
-      return {2, 0_i64, 0.0} if size == 0
-      k = 0
+      return {2_u8, 0_i64, 0.0} if size == 0
+      k = 0_u32
       negative = false
       if text[0] == '-'.ord
         negative = true
-        k = 1
+        k = 1_u32
       elsif text[0] == '+'.ord
-        k = 1
+        k = 1_u32
       end
       magnitude = 0_u64
       overflow = 1.0
       if k + 2 < size && text[k] == '0'.ord && (text[k + 1] == 'x'.ord || text[k + 1] == 'X'.ord)
         k += 2
         while k < size
-          return {2, 0_i64, 0.0} unless hex_digit?(text[k])
+          return {2_u8, 0_i64, 0.0} unless hex_digit?(text[k])
           if (magnitude >> 60) != 0_u64
             overflow *= 16.0
           else
@@ -96,11 +99,11 @@ module Grant::SQLiteEngine::Query
           k += 1
         end
       elsif k >= size
-        return {2, 0_i64, 0.0}
+        return {2_u8, 0_i64, 0.0}
       else
         while k < size
           byte = text[k]
-          return {2, 0_i64, 0.0} if byte < '0'.ord || byte > '9'.ord
+          return {2_u8, 0_i64, 0.0} if byte < '0'.ord || byte > '9'.ord
           if (magnitude >> 60) != 0_u64
             overflow *= 10.0
           else
@@ -112,11 +115,11 @@ module Grant::SQLiteEngine::Query
       if overflow > 1.0 || (magnitude > 0x7fffffffffffffff_u64 && (!negative || magnitude > 0x8000000000000000_u64))
         real = overflow * magnitude.to_f64
         real = -real if negative
-        return {1, 0_i64, real}
+        return {1_u8, 0_i64, real}
       end
       integer = magnitude.unsafe_as(Int64)
       integer = -integer if negative && magnitude != 0x8000000000000000_u64
-      {0, integer, 0.0}
+      {0_u8, integer, 0.0}
     end
 
     # sqlite3CtypeMap classes.
@@ -391,7 +394,7 @@ module Grant::SQLiteEngine::Query
       end
 
       # jsonTranslateBlobToText of the element at *index*; returns the index
-      # after it. Malformed JSONB sets the flag in *output*.
+      # after it. Malformed or too deep JSONB sets the flag in *output*.
       def render(index : Int32, output : TextOutput, depth : UInt16 = 0) : Int32
         header, size = payload_size(index)
         if header == 0
@@ -419,11 +422,11 @@ module Grant::SQLiteEngine::Query
         when FLOAT5
           return malformed_at(index, header, size, output) if size == 0
           text = @blob[payload, size]
-          k = 0
+          k = 0_u32
           if text[0] == '-'.ord
             output.write_byte('-'.ord.to_u8)
             return malformed_at(index, header, size, output) if size <= 1
-            k = 1
+            k = 1_u32
           end
           output.write_byte('0'.ord.to_u8) if text[k]? == '.'.ord
           while k < size
@@ -445,11 +448,11 @@ module Grant::SQLiteEngine::Query
           output.write_byte('['.ord.to_u8)
           j = payload
           finish = j + size
-          if depth + 1 > MAX_DEPTH
-            output.too_deep = true
-          end
+          # From UInt16::MAX the first container has depth 0 (Editor#first_depth).
+          depth &+= 1
+          output.too_deep = true if depth > MAX_DEPTH
           while j < finish && !output.error?
-            j = render(j, output, depth + 1)
+            j = render(j, output, depth)
             output.write_byte(','.ord.to_u8)
           end
           output.malformed = true if j > finish
@@ -460,11 +463,11 @@ module Grant::SQLiteEngine::Query
           output.write_byte('{'.ord.to_u8)
           j = payload
           finish = j + size
-          if depth + 1 > MAX_DEPTH
-            output.too_deep = true
-          end
+          # From UInt16::MAX the first container has depth 0 (Editor#first_depth).
+          depth &+= 1
+          output.too_deep = true if depth > MAX_DEPTH
           while j < finish && !output.error?
-            j = render(j, output, depth + 1)
+            j = render(j, output, depth)
             output.write_byte((count & 1) == 1 ? ','.ord.to_u8 : ':'.ord.to_u8)
             count += 1
           end

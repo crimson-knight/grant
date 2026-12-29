@@ -394,8 +394,9 @@ module Grant::SQLiteEngine::Query
       Real
 
       # sqlite3AffinityType: the affinity of a declared type name.
+      # collar: none, every text is a type; default_constant_differential_spec.cr covers it against C
       def self.for_type(type_name : String) : CastTarget
-        case Affinity.from_declared_type(type_name)
+        case Affinity.from_cast_type(type_name)
         in .integer? then Integer
         in .text?    then Text
         in .blob?    then Blob

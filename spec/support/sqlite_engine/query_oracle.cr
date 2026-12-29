@@ -105,7 +105,10 @@ module SQLiteQueryOracle
       when Int64   then LibQueryOracle.bind_int64(statement, index, value)
       when Float64 then LibQueryOracle.bind_double(statement, index, value)
       when String  then LibQueryOracle.bind_text(statement, index, value, value.bytesize, TRANSIENT)
-      when Bytes   then LibQueryOracle.bind_blob(statement, index, value.to_unsafe.as(Void*), value.size, TRANSIENT)
+      when Bytes
+        # A null pointer would bind NULL in place of an empty blob.
+        pointer = value.empty? ? "".to_unsafe : value.to_unsafe
+        LibQueryOracle.bind_blob(statement, index, pointer.as(Void*), value.size, TRANSIENT)
       end
     end
 

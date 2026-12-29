@@ -400,31 +400,6 @@ module Grant::SQLiteEngine::Query
       context.result_value(arguments, best)
     end
 
-    # collar: none, select_spec.cr covers it against C
-    def self.concat(arguments : Array(Value), separator : String?) : Value
-      separator_size = separator ? separator.bytesize.to_i64 : 0_i64
-      total = 0_i64
-      non_null = 0_i64
-      arguments.each do |argument|
-        next if argument.nil?
-        total += byte_size(argument).to_i64
-        non_null += 1
-      end
-      total += (non_null - 1) * separator_size if non_null > 1
-      raise SQLError.new("string or blob too big", SQLError::TOO_BIG) if total > Limits::MAX_VALUE_BYTES
-      String.build do |io|
-        any = false
-        arguments.each do |argument|
-          next if argument.nil?
-          piece = text(argument)
-          next unless piece
-          io << separator if any && separator && !separator.empty?
-          io << piece
-          any = true
-        end
-      end
-    end
-
     def self.char(arguments : Array(Value)) : Value
       io = IO::Memory.new
       arguments.each do |argument|
@@ -522,10 +497,10 @@ module Grant::SQLiteEngine::Query
         define("abs", 1, 1) { |arguments, _| abs(arguments[0]) },
         define("changes", 0, 0) { |_, context| context.session.changes },
         define("char", 0, -1) { |arguments, _| char(arguments) },
-        define("concat", 1, -1) { |arguments, _| concat(arguments, nil) },
+        define("concat", 1, -1) { |arguments, _| JoinedText.of(arguments) },
         define("concat_ws", 2, -1) do |arguments, _|
           separator = text(arguments[0])
-          separator ? concat(arguments[1..], separator) : nil
+          separator ? JoinedText.of(arguments[1..], separator) : nil
         end,
         define("format", 0, -1) { |arguments, _| PrintfFunction.format_arguments(arguments, "format") },
         define("glob", 2, 2) { |arguments, _| like(arguments, glob: true) },

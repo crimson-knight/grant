@@ -640,29 +640,23 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # LIMIT and OFFSET (OP_MustBeInt: each must be an integer after NUMERIC
-  # affinity, or the statement fails with "datatype mismatch"; a negative
-  # LIMIT means no limit and a negative OFFSET none).
+  # LIMIT and OFFSET (OP_MustBeInt: each must be a value that could be
+  # written as a rowid, or the statement fails with "datatype mismatch"; a
+  # negative LIMIT means no limit and a negative OFFSET none).
   class LimitProducer < Producer
     @remaining = -1_i64
 
     def initialize(@input : Producer, @limit : Expr, @offset : Expr?)
     end
 
-    def self.integer_or_mismatch(value : Value) : Int64
-      converted = ValueSemantics.apply_affinity(value, ExpressionAffinity::Numeric)
-      return converted if converted.is_a?(Int64)
-      raise SQLError.new("datatype mismatch", SQLError::MISMATCH)
-    end
-
     def open(frame : Frame) : Nil
-      @remaining = LimitProducer.integer_or_mismatch(@limit.evaluate(frame))
+      @remaining = RowidValue.written!(@limit.evaluate(frame))
       # computeLimitRegisters: LIMIT 0 jumps past the whole query before
       # the OFFSET is read or a row is computed.
       return if @remaining == 0
       skip = 0_i64
       if offset = @offset
-        skip = Math.max(LimitProducer.integer_or_mismatch(offset.evaluate(frame)), 0_i64)
+        skip = Math.max(RowidValue.written!(offset.evaluate(frame)), 0_i64)
       end
       @input.open(frame)
       while skip > 0
@@ -754,12 +748,14 @@ module Grant::SQLiteEngine::Query
   # With an ORDER BY (*ordered*), SQLite merges the sorted operands and keeps
   # the first of equal rows (multiSelectOrderBy), ordered by the ORDER BY
   # terms and then the remaining columns (*list_of_merge_keys*); the sort
-  # that follows puts the rows in order.
+  # that follows puts the rows in order. UNION ALL alone without an ORDER BY
+  # holds no rows: each SELECT opens when its first row is asked for.
   class CompoundProducer < Producer
     @rows = [] of Array(Value)
     @position = 0
-    @streaming = false
-    @stream_index = 0
+    @streaming : Bool
+    # The SELECT whose rows are being given, and whether it is open.
+    @stream_index = 0_u32
     @stream_opened = false
 
     def initialize(@list_of_inputs : Array(Producer), @list_of_operators : Array(SQL::CompoundOperator),
@@ -770,7 +766,7 @@ module Grant::SQLiteEngine::Query
 
     def open(frame : Frame) : Nil
       if @streaming
-        @stream_index = 0
+        @stream_index = 0_u32
         @stream_opened = false
         return
       end
@@ -844,7 +840,7 @@ module Grant::SQLiteEngine::Query
       kept.values
     end
 
-    # collar: none, select_spec.cr and folded_aggregate_differential_spec.cr cover it against C
+    # collar: none, select_spec.cr and compound_stream_spec.cr cover it against C
     def next_row(frame : Frame) : Array(Value)?
       if @streaming
         while @stream_index < @list_of_inputs.size
@@ -890,10 +886,10 @@ module Grant::SQLiteEngine::Query
       limit = -1_i64
       skip = 0_i64
       if limit_expression = @limit
-        limit = LimitProducer.integer_or_mismatch(limit_expression.evaluate(frame))
+        limit = RowidValue.written!(limit_expression.evaluate(frame))
       end
       if offset_expression = @offset
-        skip = Math.max(LimitProducer.integer_or_mismatch(offset_expression.evaluate(frame)), 0_i64)
+        skip = Math.max(RowidValue.written!(offset_expression.evaluate(frame)), 0_i64)
       end
       @seen = @union_all ? nil : Set(Array(EqualityKey)).new
       @queue = Deque(Array(Value)).new

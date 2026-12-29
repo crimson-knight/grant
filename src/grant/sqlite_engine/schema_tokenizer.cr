@@ -13,7 +13,8 @@ module Grant::SQLiteEngine
       Punctuation
     end
 
-    record Token, kind : Kind, text : String do
+    # `start` and `finish` are the bytes of the statement that hold the token.
+    record Token, kind : Kind, text : String, start : UInt32 = 0_u32, finish : UInt32 = 0_u32 do
       # True for a bare word equal to *keyword*, ignoring case.
       def keyword?(keyword : String) : Bool
         @kind.word? && @text.compare(keyword, case_insensitive: true) == 0
@@ -45,10 +46,13 @@ module Grant::SQLiteEngine
       scan
     end
 
+    # collar: none, .tokenize reaches it; default_constant_spec.cr and schema_boundaries_spec.cr cover it there
     private def scan : Nil
       while @reader.has_next?
         next if skip_trivia
-        @tokens << next_token(@reader.current_char)
+        start = @reader.pos.to_u32
+        token = next_token(@reader.current_char)
+        @tokens << token.copy_with(start: start, finish: @reader.pos.to_u32)
       end
     end
 
