@@ -219,6 +219,10 @@ end
 
 5. Validation errors from nested records are propagated to the parent
 
+6. Each submitted record is stored once, however often the parent is saved. When one of them ends in an error, the others stay stored, and the next save tries only that one again. Its error keeps the position from the submission (`posts[2].title`). To correct it, submit attributes again: only for the records that are still missing, or with the ids of the ones that are stored by now.
+
+7. A rollback takes back what the saves inside it stored, so the next save stores those records again. Attributes that you submit in the meantime count instead.
+
 ## Limitations
 
 - Associations must be defined before calling `accepts_nested_attributes_for`
