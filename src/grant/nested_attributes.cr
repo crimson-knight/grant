@@ -213,11 +213,6 @@ module Grant::NestedAttributes
       @[YAML::Field(ignore: true)]
       @_{{assoc_name.id}}_nested_parent_saved_key : Grant::Columns::Type = nil
 
-      # The parent in memory at the submission that found no parent to change.
-      @[JSON::Field(ignore: true)]
-      @[YAML::Field(ignore: true)]
-      @_{{assoc_name.id}}_nested_parent_beside : {{target_class.id}}?
-
       # The parent that took submitted attributes last. It is saved also when
       # the association was declared with `autosave: false`.
       @[JSON::Field(ignore: true)]
@@ -263,7 +258,6 @@ module Grant::NestedAttributes
         @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }}))
         @_{{assoc_name.id}}_nested_parent = nil
         @_{{assoc_name.id}}_nested_parent_error = nil
-        @_{{assoc_name.id}}_nested_parent_beside = nil
       end
 
       # Only `previous_def` writes the foreign key for this record's own save.
@@ -274,15 +268,13 @@ module Grant::NestedAttributes
         @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
       end
 
-      # Ends the error of a missing parent once the caller replaced the parent:
-      # by another foreign key, or by a new parent, which has no key yet.
+      # Ends the error of a missing parent once the caller gave the foreign key
+      # another value.
       private def _forget_nested_{{assoc_name.id}}_error_if_replaced : Nil
         return unless @_{{assoc_name.id}}_nested_parent_error
         foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
-        same_key = foreign_key == @_{{assoc_name.id}}_nested_parent_key || foreign_key == @_{{assoc_name.id}}_nested_parent_saved_key
-        held = _autosave_record_{{assoc_name.id}}
-        new_parent = !held.nil? && held.new_record? && !held.same?(@_{{assoc_name.id}}_nested_parent_beside)
-        @_{{assoc_name.id}}_nested_parent_error = nil if new_parent || !same_key
+        return if foreign_key == @_{{assoc_name.id}}_nested_parent_key || foreign_key == @_{{assoc_name.id}}_nested_parent_saved_key
+        @_{{assoc_name.id}}_nested_parent_error = nil
       end
 
       private def assign_nested_{{assoc_name.id}}_parent(attrs : Hash(String, Grant::Columns::Type)?) : Nil
@@ -325,7 +317,6 @@ module Grant::NestedAttributes
           foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
           @_{{assoc_name.id}}_nested_parent_key = foreign_key
           @_{{assoc_name.id}}_nested_parent_saved_key = foreign_key
-          @_{{assoc_name.id}}_nested_parent_beside = current
         end
       end
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}

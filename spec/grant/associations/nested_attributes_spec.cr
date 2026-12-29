@@ -59,7 +59,7 @@ require "../../support/statement_recorder"
     table nat_publishers
     column id : Int64, primary: true
     column name : String?
-    has_many :nat_leaflets, class_name: NatLeaflet, foreign_key: :nat_publisher_id
+    has_many :nat_leaflets, class_name: NatLeaflet, foreign_key: :nat_publisher_id, validate: false
     validates_presence_of :name
   end
 

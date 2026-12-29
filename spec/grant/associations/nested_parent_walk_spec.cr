@@ -142,9 +142,6 @@ module NestedParentWalk
     ResetParent
     # `mark_for_destruction` on the stored parent in memory
     MarkParent
-    # A new parent takes the record as its child, as `new_publisher.books << book`
-    # does: the record holds the parent, and its key stays.
-    FromTheOtherSide
   end
 
   alias Move = Submission | GivenParent | Step
@@ -180,7 +177,7 @@ module NestedParentWalk
   # What decides about every later move, see `Expected#state`.
   record State, stored : Bool, in_memory : Bool, parent : ParentState?, holds_a_destroyed_parent : Bool,
     has_a_key : Bool, linked : Bool, key_is_stored : Bool, key_is_the_parents : Bool, to_report : {String, String}?,
-    beside : Bool, skipped : Bool
+    skipped : Bool
 
   # What must be there, told from the rules alone.
   class Expected
@@ -235,8 +232,6 @@ module NestedParentWalk
     # The record still holds the parent that a save destroyed, and its id.
     getter? holds_a_destroyed_parent : Bool = false
     @to_report : {String, String}? = nil
-    # The parent in memory when the attributes to report were submitted.
-    @beside : Parent? = nil
 
     def initialize(@options : Options, @nested_saves : Bool, start : Start)
       @stored = start.record.stored?
@@ -284,11 +279,10 @@ module NestedParentWalk
         @holds_a_destroyed_parent || !parent.try(&.row).nil?
       elsif move.is_a?(Step)
         case move
-        in .save?, .take_away?, .replace_key?, .reload_parent?, .reset_parent?, .from_the_other_side?
-          true
-        in .reload?               then stored?
-        in .reload_and_give_back? then stored? && !parent.nil?
-        in .mark_parent?          then !held.try(&.row).nil?
+        in .save?, .take_away?, .replace_key?, .reload_parent?, .reset_parent? then true
+        in .reload?                                                            then stored?
+        in .reload_and_give_back?                                              then stored? && !parent.nil?
+        in .mark_parent?                                                       then !held.try(&.row).nil?
         end
       else
         true
@@ -339,12 +333,6 @@ module NestedParentWalk
       held.try(&.leaves = true)
     end
 
-    def from_the_other_side : Nil
-      @held = Parent.new("Built")
-      @in_memory = true
-      @holds_a_destroyed_parent = false
-    end
-
     # Says whether the attributes are taken; false means that they raise.
     def submit(submission : Submission) : Bool
       @to_report = nil
@@ -371,7 +359,6 @@ module NestedParentWalk
       else
         hold(Parent.new(submission.name, submitted: true))
       end
-      @beside = @held
       true
     end
 
@@ -400,7 +387,6 @@ module NestedParentWalk
       end
       return false unless @errors.empty?
 
-      @to_report = nil if parent && parent.row.nil? && !parent.same?(@beside)
       @rule = RULE_ONE_ROW unless left_alone
       store(parent) if parent && !left_alone
       @linked = @key
@@ -443,7 +429,7 @@ module NestedParentWalk
       State.new(stored: stored?, in_memory: @in_memory, parent: @held.try(&.state(@options.autosave_off)),
         holds_a_destroyed_parent: @holds_a_destroyed_parent, has_a_key: !@key.nil?, linked: !linked.nil?,
         key_is_stored: @key.same?(linked), key_is_the_parents: @key.same?(@held.try(&.row)), to_report: @to_report,
-        beside: !@to_report.nil? && !@held.nil? && @held.same?(@beside), skipped: skipped?)
+        skipped: skipped?)
     end
   end
 
@@ -657,9 +643,6 @@ module NestedParentWalk
       in .mark_parent?
         expected.mark_parent
         @book.publisher.try(&.mark_for_destruction)
-      in .from_the_other_side?
-        expected.from_the_other_side
-        @book.set_loaded_association("publisher", Publisher.new(name: "Built"))
       end
     end
 
