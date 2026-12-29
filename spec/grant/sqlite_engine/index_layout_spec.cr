@@ -25,6 +25,26 @@ describe Grant::SQLiteEngine::IndexLayout do
       IndexLayouts.of("CREATE INDEX g_index ON g (s, lower(s), v, k)").list_of_computed_terms.should eq([1, 2])
     end
 
+    {2000_u16, 2001_u16, UInt16::MAX}.each do |position|
+      it "keeps the computed term at position #{position} distinct from the rowid" do
+        layout = IndexLayouts.of("CREATE INDEX g_index ON g (#{"s," * position}lower(s))")
+        layout.key_count.should eq(position.to_u32 + 1)
+        layout.list_of_computed_terms.should eq([position])
+        values = Array(Grant::SQLiteEngine::Value).new(layout.key_count, "a") << 7_i64
+        other = values.dup
+        other[position] = "b"
+        layout.same_beside_computed_terms?(values, other).should be_true
+        other[layout.key_count] = 8_i64
+        layout.same_beside_computed_terms?(values, other).should be_false
+      end
+    end
+
+    it "refuses the first computed position outside the mask's range" do
+      expect_raises(Grant::SQLiteEngine::SchemaError, "index g_index computed term position 65536 exceeds 65535") do
+        IndexLayouts.of("CREATE INDEX g_index ON g (#{"s," * 65_536_u32}v)")
+      end
+    end
+
     context "at the boundary: a PRIMARY KEY or UNIQUE constraint's own index, which has no computed term" do
       it "names none" do
         IndexLayouts.of(nil, "sqlite_autoindex_g_1").list_of_computed_terms.should be_empty
