@@ -182,6 +182,9 @@ module Grant::NestedAttributes
 
       entries = Grant::NestedAttributes::Entry.submission(processed_attrs)
       {% if assoc_type == :belongs_to %}
+        # A filtered parent leaves the current assignment in force. An
+        # explicit empty list cancels the staged parent.
+        return if entries.empty? && !(attributes.is_a?(Array) && attributes.empty?)
         assign_nested_{{ assoc_name.id }}_parent(entries.first?)
       {% elsif assoc_type == :has_many || assoc_type == :has_one %}
         load_nested_{{ assoc_name.id }}_records(entries, assigning: true)
@@ -309,7 +312,7 @@ module Grant::NestedAttributes
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
           @_{{ assoc_name.id }}_before_submission = current unless replacing
           original = @_{{ assoc_name.id }}_before_submission
-          current = (original || current).clone
+          current = (destroy_requested || current.new_record? ? current : original || current).clone
           self.{{ assoc_name.id }} = current
           @_{{ assoc_name.id }}_nested_parent = current
           if destroy_requested && current.new_record?
