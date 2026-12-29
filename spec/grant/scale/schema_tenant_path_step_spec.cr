@@ -6,8 +6,8 @@ private alias Step = Grant::SchemaTenant::PathStep
 private alias Decision = Proc(Moment, Facts, Step)
 
 private DEFAULT            = "default"
-private NESTED_BLOCKS      = 2
-private TRANSACTION_LEVELS = 3
+private NESTED_BLOCKS      = 2_u8
+private TRANSACTION_LEVELS = 3_u8
 
 # The facts: one connection as PostgreSQL and Grant see it.
 private record Situation,
@@ -61,8 +61,8 @@ end
 # Makes every allowed move from every situation it reaches, the shortest roads
 # first, and asks *decision* wherever Grant asks `path_step`.
 private class Walk
-  getter count_of_situations = 0
-  getter count_of_moves = 0
+  getter count_of_situations = 0_u16
+  getter count_of_moves = 0_u16
   getter set_of_steps = Set(Step).new
 
   def initialize(@decision : Decision)
@@ -98,9 +98,9 @@ private class Walk
       moves << {"begin", now.copy_with(list_of_saved_paths: now.list_of_saved_paths + [now.path], owned_by_a_handle: now.owned_by_a_handle || now.pooled, pooled: false)}
     end
     unless now.list_of_saved_paths.empty?
-      innermost = now.list_of_saved_paths.size - 1
+      innermost = now.list_of_saved_paths.size.to_u8 - 1
       moves << {"commit", commit(now, innermost)} << {"roll back", roll_back(now, innermost)}
-      moves << {"roll back the whole transaction", roll_back(now, 0)} if innermost > 0
+      moves << {"roll back the whole transaction", roll_back(now, 0_u8)} if innermost > 0
     end
     # A connection without a mark has no tenant's path to give back.
     moves << {"begin with SQL text", now.copy_with(left_open: true)} if now.marked && !now.transaction_open?
@@ -125,18 +125,18 @@ private class Walk
     end
   end
 
-  private def refused?(now : Situation, level : Int32) : Bool
+  private def refused?(now : Situation, level : UInt8) : Bool
     level == 0 && step(now, Moment::BeforeAnEnd, now.owned_by_a_handle).refuse?
   end
 
-  private def commit(now : Situation, level : Int32) : Situation
+  private def commit(now : Situation, level : UInt8) : Situation
     return now if refused?(now, level)
 
     ended(now.copy_with(list_of_saved_paths: now.list_of_saved_paths.first(level)))
   end
 
   # Also the end of a COMMIT that the server refuses.
-  private def roll_back(now : Situation, level : Int32) : Situation
+  private def roll_back(now : Situation, level : UInt8) : Situation
     return now if refused?(now, level)
 
     undone = now.copy_with(path: now.list_of_saved_paths[level], list_of_saved_paths: now.list_of_saved_paths.first(level))
@@ -177,7 +177,7 @@ describe Grant::SchemaTenant do
     it "keeps every rule in every situation" do
       walk = Walk.new(Decision.new { |moment, facts| Grant::SchemaTenant.path_step(moment, facts) })
       walk.set_of_steps.should eq(Step.values.to_set)
-      {walk.count_of_situations, walk.count_of_moves}.should eq({667, 3261})
+      {walk.count_of_situations, walk.count_of_moves}.should eq({667_u16, 3261_u16})
     end
 
     context "at the boundary, a transaction that owns the connection of a block" do
