@@ -345,8 +345,8 @@ if CURRENT_ADAPTER == "mysql"
     it "asks after a statement of its own that can begin a transaction" do
       NoteDatabase.prepare do
         NoteDatabase.with_second_connection do |second|
-          second.checkout(&.unprepared.exec("DROP PROCEDURE IF EXISTS driver_transaction_begins"))
-          second.checkout(&.unprepared.exec("CREATE PROCEDURE driver_transaction_begins() BEGIN START TRANSACTION; INSERT INTO driver_transaction_notes (body) VALUES ('lost'); END"))
+          second.using_connection(&.unprepared.exec("DROP PROCEDURE IF EXISTS driver_transaction_begins"))
+          second.using_connection(&.unprepared.exec("CREATE PROCEDURE driver_transaction_begins() BEGIN START TRANSACTION; INSERT INTO driver_transaction_notes (body) VALUES ('lost'); END"))
         end
         begin
           raw = Note.with_connection(&.itself)
@@ -371,7 +371,7 @@ if CURRENT_ADAPTER == "mysql"
           raw.closed?.should be_true
           check_next_borrower
         ensure
-          NoteDatabase.with_second_connection(&.checkout(&.unprepared.exec("DROP PROCEDURE driver_transaction_begins")))
+          NoteDatabase.with_second_connection(&.using_connection(&.unprepared.exec("DROP PROCEDURE driver_transaction_begins")))
         end
       end
     end
