@@ -5,11 +5,11 @@ require "log"
 class FailingTransactionLog < Log::Backend
   # Binds a backend that raises *failure* for each statement that starts with one
   # of *refused*, yields it, and unbinds it after the block.
-  def self.refuse(refused : Array(String), failure : ::Exception, &block : FailingTransactionLog ->) : Nil
+  def self.refuse(refused : Array(String), failure : ::Exception, & : FailingTransactionLog ->) : Nil
     backend = new(refused, failure)
     Log.builder.bind("grant.transaction", Log::Severity::Debug, backend)
     begin
-      block.call(backend)
+      yield backend
     ensure
       Log.builder.unbind("grant.transaction", Log::Severity::Debug, backend)
     end
