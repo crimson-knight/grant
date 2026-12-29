@@ -253,6 +253,12 @@ module Grant::Sharding
       execution.pluck(column)
     end
 
+    # `#pluck` of one column is a flat list here, so `async_pluck` gives that list.
+    # :nodoc:
+    def pluck_one(column : Symbol | String) : Array(Grant::Columns::Type)
+      pluck(column)
+    end
+
     # Several columns per row across the targeted shards, ordered and paged
     # over the merged rows.
     def pluck(*fields : Symbol | String) : Array(Array(Grant::Columns::Type))
