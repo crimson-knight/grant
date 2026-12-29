@@ -1283,6 +1283,54 @@ describe "nested attributes" do
     end
   end
 
+  describe "mixed associations" do
+    {true, false}.each do |article_refused|
+      {:rollback, :savepoint, :commit, :replace, :during}.each do |ending|
+        it "keeps the mixed submission through #{ending} with article refusal #{article_refused}" do
+          owner = NatMagazine.create!(title: "Weekly")
+          owner.nat_articles_attributes = [{title: "Article"}]
+          owner.nat_cover_attributes = {color: "Blue"}
+          NatArticle.refusing = article_refused
+          NatCover.refusing = !article_refused
+          failed = article_refused ? "nat_articles" : "nat_cover"
+          attempt = -> {
+            owner.save(validate: false)
+            nat_errors(owner).should eq([{"#{failed}.base", "refused"}])
+            {NatArticle.count, NatCover.count}.should eq(article_refused ? {0, 1} : {1, 0})
+            if ending == :during
+              owner.nat_articles_attributes = [{title: "Replacement"}]
+            end
+            raise Grant::Transaction::Rollback.new unless ending == :commit
+          }
+          NatMagazine.transaction do
+            if ending == :savepoint
+              NatMagazine.transaction(requires_new: true) { attempt.call }
+              NatMagazine.count.should eq(1)
+            else
+              attempt.call
+            end
+          end
+          if ending == :commit
+            owner.nested_attributes_data.keys.should eq([failed])
+          else
+            {NatArticle.count, NatCover.count}.should eq({0, 0})
+            owner.nested_attributes_data.keys.sort!.should eq(["nat_articles", "nat_cover"])
+          end
+          NatArticle.refusing = NatCover.refusing = false
+          owner.nat_articles_attributes = [{title: "Replacement"}] if ending == :replace
+          owner.errors.clear
+          owner.save(validate: false).should be_true
+          expected = ending == :replace || ending == :during ? "Replacement" : "Article"
+          NatArticle.all.map(&.title).should eq([expected])
+          NatCover.all.map(&.color).should eq(["Blue"])
+          owner.nested_attributes_data.should be_empty
+        ensure
+          NatArticle.refusing = NatCover.refusing = false
+        end
+      end
+    end
+  end
+
   describe "limit" do
     it "stores as many records as the limit" do
       author = NatAuthor.new(name: "a")

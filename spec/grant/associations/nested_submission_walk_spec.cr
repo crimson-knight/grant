@@ -172,8 +172,8 @@ module NestedSubmissionWalk
     def roll_back : Nil
       kept = @kept.pop
       @notes, @covers, @move = kept[:notes], kept[:covers], kept[:move]
-      @covers_left = kept[:covers_left] unless covers_left.empty?
-      unless notes_left.empty?
+      unless notes_left.empty? && covers_left.empty?
+        @covers_left = kept[:covers_left]
         @notes_left = @notes_submitted.same?(kept[:submitted]) ? kept[:notes_left] : @notes_submitted
       end
     end
