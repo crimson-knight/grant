@@ -456,10 +456,10 @@ module Grant::SQLiteEngine::Query
       while offset < @text.bytesize
         case @text.byte_at(offset)
         when '/'.ord
-          closing = @text.byte_index("*/", offset + 2) || break
+          closing = @text.byte_index("*/", offset.to_i32 + 2) || break
           finish = offset = closing.to_u32 + 2
         when '-'.ord
-          newline = @text.byte_index('\n', offset) || break
+          newline = @text.byte_index('\n', offset.to_i32) || break
           offset = newline.to_u32 + 1
         else
           offset += 1
