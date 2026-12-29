@@ -48,12 +48,15 @@ module AutosaveCircleWalk
     column friend_id : Int64?
     validates_presence_of :name
 
+    # `inverse_of: false` leaves each record with the one association that the
+    # circle names. Records loaded from both sides stand in
+    # autosave_circle_spec.cr, "records that hold each other".
     {% for autosave in ["unset", "on", "off"] %}
       {% for validate in ["checked", "unchecked"] %}
         {% suffix = "#{autosave.id}_#{validate.id}" %}
         {% options = "validate: #{validate == "checked"}" + (autosave == "unset" ? "" : ", autosave: #{autosave == "on"}") %}
-        has_many has_many_{{ suffix.id }} : Node, foreign_key: :owner_id, {{ options.id }}
-        has_one has_one_{{ suffix.id }} : Node, foreign_key: :owner_id, {{ options.id }}
+        has_many has_many_{{ suffix.id }} : Node, foreign_key: :owner_id, inverse_of: false, {{ options.id }}
+        has_one has_one_{{ suffix.id }} : Node, foreign_key: :owner_id, inverse_of: false, {{ options.id }}
         belongs_to owner_{{ suffix.id }} : Node, foreign_key: owner_id : Int64?, optional: true, {{ options.id }}
         belongs_to friend_{{ suffix.id }} : Node, foreign_key: friend_id : Int64?, optional: true, {{ options.id }}
       {% end %}
@@ -238,12 +241,13 @@ module AutosaveCircleWalk
       id = index.to_u64
       return true unless @operation.write?(id, @dirty[index])
       @operation.saving << id
-      list_of_writes[index] += 1
       edge = @edges[index]
       other = following(index)
       if edge.kind.belongs_to?
         return false unless visit(index, other, false)
       end
+      # A parent is stored first, so a refused parent ends the save before `count_save`.
+      list_of_writes[index] += 1
       @dirty[index] = @new[index] = false
       @operation.stored << id
       unless edge.kind.belongs_to? || edge.autosave.off?
@@ -378,7 +382,10 @@ module AutosaveCircleWalk
       else
         nodes.size.to_u8.times do |index|
           next if expected.list_of_writes[index].zero?
-          id = nodes[index].id || raise Endless.new(RULE_STORED)
+          unless id = nodes[index].id
+            differ(RULE_STORED, edges, states, move, "record #{index} has no row")
+            next
+          end
           owner = expected.list_of_owners[index]
           friend = expected.list_of_friends[index]
           before[id] = {name(index, states[index]), owner && nodes[owner].id, friend && nodes[friend].id}

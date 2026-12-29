@@ -197,7 +197,7 @@ require "../../spec_helper"
     column acs_press_id : Int64?
     column text : String?
     validates_presence_of :text
-    after_create :lose_the_text
+    after_save :lose_the_text
 
     private def lose_the_text : Nil
       self.text = nil
@@ -453,6 +453,21 @@ describe "records that hold each other" do
     book.errors.should be_empty
     publisher.errors.should be_empty
     one_publisher_with_its_book
+  end
+
+  it "links a child after a refused save is corrected" do
+    license = AcsLicense.create!(code: "Z-1")
+    publisher = AcsPublisher.new(name: "Zenith")
+    publisher.acs_license = license
+    license.acs_publisher = publisher
+    license.code = nil
+    publisher.save.should be_false
+    publisher.errors.full_messages.should eq(["Acs license is invalid"])
+    license.acs_publisher_id.should be_nil
+    AcsPublisher.count.should eq(0)
+    license.code = "Z-2"
+    publisher.save.should be_true
+    AcsLicense.all.to_a.map { |row| {row.code, row.acs_publisher_id} }.should eq([{"Z-2", publisher.id}])
   end
 
   it "starts again after a callback interrupts the inner save" do

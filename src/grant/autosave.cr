@@ -116,6 +116,13 @@ module Grant::Autosave
     @_autosave_operation = previous
   end
 
+  # A refused save takes the key back, so that the next save writes the link again.
+  # collar: none, association callbacks alone call this helper. "links a child after a refused save is corrected" in autosave_circle_spec.cr covers it.
+  protected def _autosave_link!(foreign_key : String, key : Grant::Columns::Type) : Nil
+    enlist_transaction_record
+    set_attributes({foreign_key => key})
+  end
+
   # Flags this record to be destroyed when the owner that autosaves it
   # (`autosave: true`) is saved. The record stays in the association until then.
   def mark_for_destruction : Nil
@@ -407,7 +414,7 @@ module Grant::AssociationOptions
               else
                 owner_key = {{owner_key_read}}
                 key_changed = record.read_attribute({{foreign_key}}) != owner_key
-                record.set_attributes({ {{foreign_key}} => owner_key }) if key_changed
+                record._autosave_link!({{foreign_key}}, owner_key) if key_changed
                 if record.new_record? || key_changed || (autosaving && record.changed_for_autosave?)
                   record._autosave_save!(operation, self, {{ name }}, autosaving, !(_autosave_validating_{{ association_name.id }}? && (record.new_record? || record.changed?)))
                 end
@@ -433,7 +440,7 @@ module Grant::AssociationOptions
               destroyed_ids << record.object_id
             else
               key_changed = record.read_attribute({{foreign_key}}) != owner_key
-              record.set_attributes({ {{foreign_key}} => owner_key }) if key_changed
+              record._autosave_link!({{foreign_key}}, owner_key) if key_changed
               if record.new_record? || key_changed || (autosaving && record.changed_for_autosave?)
                 record._autosave_save!(operation, self, {{ name }}, autosaving, !(validated && (record.new_record? || record.changed?)))
                 saved_any = true
