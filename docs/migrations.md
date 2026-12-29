@@ -247,7 +247,10 @@ The calls in the next section that make a new table keep each constraint and ind
 |---|---|
 | Nothing: its name is only in a text such as `'email'`, a comment or a longer word | Keeps the constraint or index |
 | A table's `UNIQUE`, `CHECK` or `FOREIGN KEY`, or an index | Removes it with the column, and logs one line about it at `warn` |
-| The primary key, or another column's own `CHECK`, generated value or `REFERENCES` | Raises `Grant::Schema::InvalidDefinition`; the table stays as it was |
+| A table's `PRIMARY KEY (...)`, or another column's own `CHECK`, generated value or `REFERENCES` | Raises `Grant::Schema::InvalidDefinition`; the table stays as it was |
+
+A column with `PRIMARY KEY` in its own definition, such as `id INTEGER PRIMARY KEY`, is removed without an error,
+and the table then has no primary key.
 
 ### Triggers and views when Grant rebuilds a SQLite table
 
