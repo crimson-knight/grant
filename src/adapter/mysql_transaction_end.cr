@@ -81,16 +81,21 @@ end
 
 # A ping cannot read past the rows of an earlier command. The driver returns
 # its result from the statement and calls do_close after draining the rows.
-class MySql::ResultSet
-  # :nodoc:
-  def initialize(statement, column_count)
-    previous_def
-    @conn.grant_reading_rows = true
-  end
-
+class MySql::Statement
   # :nodoc:
   # collar: none, driver_return_spec.cr checks the result boundary via with_connection.
-  def do_close
+  protected def perform_query(args : Enumerable) : MySql::ResultSet
+    result = previous_def
+    conn.grant_reading_rows = true
+    result
+  end
+end
+
+# Releases the response flag once the driver's close has drained the rows.
+class MySql::ResultSet
+  # :nodoc:
+  # collar: none, driver_return_spec.cr checks the result boundary via with_connection.
+  def do_close : Nil
     previous_def
   ensure
     @conn.grant_reading_rows = false
@@ -98,16 +103,21 @@ class MySql::ResultSet
 end
 
 # The unprepared protocol returns a separate result type.
-class MySql::TextResultSet
-  # :nodoc:
-  def initialize(statement, column_count)
-    previous_def
-    @conn.grant_reading_rows = true
-  end
-
+class MySql::UnpreparedStatement
   # :nodoc:
   # collar: none, driver_return_spec.cr checks the result boundary via with_connection.
-  def do_close
+  protected def perform_query(args : Enumerable) : DB::ResultSet
+    result = previous_def
+    conn.grant_reading_rows = true
+    result
+  end
+end
+
+# Releases the response flag once the driver's close has drained the rows.
+class MySql::TextResultSet
+  # :nodoc:
+  # collar: none, driver_return_spec.cr checks the result boundary via with_connection.
+  def do_close : Nil
     previous_def
   ensure
     @conn.grant_reading_rows = false

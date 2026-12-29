@@ -130,7 +130,7 @@ module Grant::Transaction
     if action.refuse? || (owner && !connection.grant_transaction_state)
       raise DB::Error.new("There is an existing transaction in this connection")
     end
-    return unless adapter && !action.driver?
+    return if action.driver? || !adapter
 
     handle = if action.savepoint? && (state = connection.grant_transaction_state)
                nested = begin_manual_savepoint(state)
@@ -190,7 +190,7 @@ module Grant::Transaction
       if action.discard?
         discard(connection)
         callbacks.concat(finalize_rollback(state))
-        raise DB::Error.new("Transaction state unavailable at return")
+        raise state.adapter.translate_exception(DB::ConnectionLost.new(connection))
       end
       settle_real(state, Grant::Events::TransactionOutcome::Rollback, callbacks)
     rescue error

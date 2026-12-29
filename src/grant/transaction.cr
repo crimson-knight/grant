@@ -962,9 +962,18 @@ module Grant::Transaction
           if action.undo?
             log_failed_rollback("COMMIT") { abort_real(state, callbacks) }
           else
-            discard(connection) if action.discard?
-            connection.grant_leave_transaction
-            callbacks.concat(finalize_rollback(state))
+            begin
+              if action.discard?
+                discard(connection)
+              else
+                # Deferred key checks can end the transaction on the server.
+                # PostgreSQL also undid any search_path changes inside it.
+                connection.grant_leave_transaction
+                Grant::SchemaTenant.set_path_after_rollback(state.adapter, connection, goes_back: state.owns_connection?)
+              end
+            ensure
+              callbacks.concat(finalize_rollback(state))
+            end
           end
         ensure
           raise commit_error
@@ -998,7 +1007,6 @@ module Grant::Transaction
     connection = state.raw_connection
     if state.adapter.unread_result?(connection)
       discard(connection)
-      connection.grant_leave_transaction
       return
     end
 
@@ -1007,8 +1015,15 @@ module Grant::Transaction
     rescue error
       answer = state.adapter.server_transaction_state(connection)
       action = ConnectionRule.decide(ConnectionRule::Holder::Current, true, answer, ConnectionRule::Move::Rollback)
-      discard(connection) if action.discard?
-      raise error
+      begin
+        if action.discard?
+          discard(connection)
+        else
+          Grant::SchemaTenant.set_path_after_rollback(state.adapter, connection, goes_back: state.owns_connection?)
+        end
+      ensure
+        raise error
+      end
     ensure
       connection.grant_leave_transaction
     end
