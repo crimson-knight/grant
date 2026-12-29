@@ -556,6 +556,8 @@ module Grant::NestedAttributes
 
             if record
                 record.mark_for_destruction
+                # An earlier save may have been refused, too.
+                record.errors.clear
                 if record.destroy
                   changed_association = true
                 else
