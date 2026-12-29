@@ -191,7 +191,7 @@ describe Grant::Counters::DecimalColumn do
       end
 
       it "finds wrong rows when 15 digits are counted from the sum's first digit" do
-        change = DecimalWalk.broken { |new_value, amounts, quoted| {new_value.gsub(/MAX\(ABS\((.+?)\), ABS\((.+?)\)\)(?=\))/, "ABS(\\1 + \\2)"), amounts} }
+        change = DecimalWalk.broken { |new_value, amounts, _| {new_value.gsub(/MAX\(ABS\((.+?)\), ABS\((.+?)\)\)\), 18\)/, "ABS(\\1 + \\2)), 18)"), amounts} }
         DecimalWalk.wrong_columns(change).should contain(:ratio)
       end
 
