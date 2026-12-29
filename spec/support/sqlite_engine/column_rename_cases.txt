@@ -1,0 +1,464 @@
+# Statements that name a renamed column, one group per form, for
+# column_rename_differential_spec.cr. `## tables` holds the statements every
+# case starts with. A case is `# name`, the statements that store something, and
+# the ALTER when it is another one than `ALTER TABLE t RENAME COLUMN email TO mail`.
+## tables
+CREATE TABLE t(id INTEGER PRIMARY KEY, email TEXT UNIQUE, kind TEXT)
+CREATE TABLE o(email TEXT, v TEXT)
+CREATE TABLE log(v TEXT, w TEXT)
+INSERT INTO t VALUES (1, 'a', 'k'), (2, 'b', 'l'), (3, 'mail', 'email')
+INSERT INTO o VALUES ('a', 'w'), ('c', 'k')
+# up-target
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(email) DO NOTHING; END
+# up-target-where
+CREATE UNIQUE INDEX px ON t(kind) WHERE email IS NOT NULL
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(kind) WHERE email IS NOT NULL DO NOTHING; END
+# up-set-right
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(id) DO UPDATE SET kind = email || excluded.email || t.email; END
+# up-set-where
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(id) DO UPDATE SET kind = 'b' WHERE t.email <> "mail" AND excluded.email > email; END
+# up-reviewer
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(email) DO UPDATE SET email = excluded.email WHERE t.email <> "mail"; END
+# up-alias
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email) SELECT NEW.v ON CONFLICT DO UPDATE SET kind = (SELECT o.email FROM o WHERE o.email = excluded.email); END
+# up-two-clauses
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(id) DO NOTHING ON CONFLICT(email) DO UPDATE SET email = excluded.email WHERE t.email <> 'z'; END
+# up-collate-target
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(email COLLATE BINARY) DO NOTHING; END
+# up-row-set
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(email) DO UPDATE SET (email, kind) = (excluded.email, email); END
+# up-other-table
+CREATE UNIQUE INDEX ou ON o(email)
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email, v) VALUES (NEW.v, 'a') ON CONFLICT(email) DO UPDATE SET email = excluded.email WHERE o.email <> "email"; END
+# up-dq-text-email
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT("email") DO UPDATE SET "email" = excluded."email" WHERE "t"."email" <> 'email'; END
+# up-where-new
+CREATE TRIGGER x AFTER INSERT ON t BEGIN INSERT INTO t(email, kind) VALUES (NEW.kind, 'a') ON CONFLICT(email) DO UPDATE SET email = NEW.email WHERE excluded.email <> NEW.email; END
+# up-target-expr-index
+CREATE UNIQUE INDEX lx ON t(lower(email))
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email, kind) VALUES (NEW.v, 'a') ON CONFLICT(lower(email)) DO NOTHING; END
+# insert-list
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email) VALUES (NEW.v); END
+# insert-select
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email) SELECT email FROM t WHERE email = NEW.v ORDER BY email LIMIT 1; END
+# insert-select-alias
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email) SELECT a.email FROM t AS a JOIN o ON o.email = a.email; END
+# update-set
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET email = email || t.email WHERE email = NEW.v; END
+# update-from
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = t.email FROM t WHERE t.email = o.email; END
+# update-from-target
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET email = o.email FROM o WHERE t.email = o.email; END
+# update-from-subquery
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = s.email FROM (SELECT email FROM t) AS s WHERE s.email = o.email; END
+# update-from-subquery-alias
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = s.e FROM (SELECT email AS e FROM t) AS s WHERE s.e = o.email; END
+# update-from-on
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE log SET v = o.v FROM o JOIN t ON t.email = o.email WHERE log.v = o.email; END
+# update-from-using
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE log SET v = o.v FROM o JOIN t USING(email) WHERE log.v = o.v; END
+# update-row
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET (email, kind) = (kind, email); END
+# update-row-select
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET (email, kind) = (SELECT email, v FROM o); END
+# delete
+CREATE TRIGGER x AFTER INSERT ON log BEGIN DELETE FROM t WHERE email = NEW.v OR t.email IN (SELECT email FROM o); END
+# step-select
+CREATE TRIGGER x AFTER INSERT ON log BEGIN SELECT RAISE(ABORT, 'email') FROM t WHERE email = NEW.v; END
+# raise-expr
+CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT RAISE(ABORT, NEW.email); END
+# when
+CREATE TRIGGER x AFTER UPDATE ON t WHEN NEW.email <> OLD.email AND NEW."email" <> 'email' BEGIN INSERT INTO log VALUES (OLD.email, NEW.kind); END
+# when-subquery
+CREATE TRIGGER x AFTER UPDATE ON t WHEN EXISTS (SELECT 1 FROM t WHERE email = OLD.email) BEGIN INSERT INTO log VALUES (1, 2); END
+# update-of
+CREATE TRIGGER x AFTER UPDATE OF kind, email ON t BEGIN INSERT INTO log VALUES (OLD.email, NEW.kind); END
+# update-of-other
+CREATE TRIGGER x AFTER UPDATE OF email ON o BEGIN INSERT INTO log VALUES (OLD.email, NEW.v); END
+# trigger-with-select
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email) SELECT * FROM (WITH c(email) AS (SELECT email FROM t) SELECT email FROM c); END
+# trigger-in-select-with
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = (WITH c AS (SELECT email AS e FROM t) SELECT e FROM c); END
+# trigger-unused-with
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = (WITH c AS (SELECT email AS e FROM t) SELECT 1); END
+# trigger-in-table
+CREATE TABLE one(email TEXT)
+CREATE TRIGGER x AFTER INSERT ON log WHEN NEW.v IN one BEGIN SELECT 1; END
+# view-trigger-instead
+CREATE VIEW v AS SELECT email AS e, kind FROM t
+CREATE TRIGGER x INSTEAD OF INSERT ON v BEGIN INSERT INTO t(email) VALUES (NEW.e); END
+# view-trigger-instead-same-name
+CREATE VIEW v AS SELECT email, kind FROM t
+CREATE TRIGGER x INSTEAD OF UPDATE OF email ON v BEGIN UPDATE t SET email = NEW.email WHERE email = OLD.email; END
+# view-trigger-instead-named-cols
+CREATE VIEW v(email, k) AS SELECT email, kind FROM t
+CREATE TRIGGER x INSTEAD OF UPDATE OF email ON v BEGIN UPDATE t SET email = NEW.email WHERE email = OLD.email; END
+# view-simple
+CREATE VIEW v AS SELECT email, t.email, "email", [email], `email`, main.t.email, 'email' FROM t
+# view-text
+CREATE VIEW v AS SELECT "mail", "nothing", email FROM t
+# view-on-view
+CREATE VIEW v AS SELECT email FROM t
+CREATE VIEW w AS SELECT email FROM v
+# view-on-view-dq
+CREATE VIEW v AS SELECT email FROM t
+CREATE VIEW w AS SELECT "email" FROM v
+# view-on-view-alias
+CREATE VIEW v AS SELECT email AS email FROM t
+CREATE VIEW w AS SELECT email FROM v
+# view-on-view-star
+CREATE VIEW v AS SELECT * FROM t
+CREATE VIEW w AS SELECT email FROM v
+# view-on-view-order
+CREATE VIEW v AS SELECT email FROM t
+CREATE VIEW w AS SELECT 1 AS one FROM v ORDER BY "email"
+# view-columns
+CREATE VIEW v(email) AS SELECT email FROM t
+CREATE VIEW w AS SELECT email FROM v
+# view-using
+CREATE VIEW v AS SELECT t.kind, o.v FROM t JOIN o USING(email)
+# view-using-both
+CREATE VIEW v AS SELECT email FROM t AS a JOIN t AS b USING(email)
+# view-using-text
+CREATE VIEW v AS SELECT 1 FROM t JOIN o USING("email")
+# view-natural
+CREATE VIEW v AS SELECT t.kind, o.v FROM t NATURAL JOIN o
+# view-natural-other-shared
+CREATE TABLE p(email TEXT, kind TEXT)
+CREATE VIEW v AS SELECT count(*) FROM t NATURAL JOIN p
+# view-natural-gain
+CREATE TABLE p(mail TEXT, kind TEXT)
+CREATE VIEW v AS SELECT count(*) FROM t NATURAL JOIN p
+# view-natural-other-column
+CREATE TABLE p(kind TEXT)
+CREATE VIEW v AS SELECT count(*) FROM t NATURAL JOIN p
+# view-on
+CREATE VIEW v AS SELECT 1 FROM t JOIN o ON t.email = o.email LEFT JOIN log ON log.v = t.email
+# view-ambiguous-after
+CREATE TABLE p(mail TEXT)
+CREATE VIEW v AS SELECT email, mail FROM t, p
+# view-capture-inner
+CREATE TABLE p(mail TEXT)
+CREATE VIEW v AS SELECT (SELECT email FROM p) FROM t
+# view-order-group-having
+CREATE VIEW v AS SELECT kind, count(*) AS c FROM t WHERE email > 'a' GROUP BY email, kind HAVING max(email) > 'b' ORDER BY email DESC, max(email)
+# view-order-alias
+CREATE VIEW v AS SELECT kind AS email FROM t ORDER BY email
+# view-alias-where
+CREATE VIEW v AS SELECT kind AS email FROM t WHERE email = 'x' GROUP BY email
+# view-order-collate
+CREATE VIEW v AS SELECT kind FROM t ORDER BY email COLLATE NOCASE
+# view-compound
+CREATE VIEW v AS SELECT email FROM t UNION SELECT email FROM o ORDER BY email
+# view-compound-second
+CREATE VIEW v AS SELECT v FROM o UNION ALL SELECT email FROM t ORDER BY v
+# view-compound-order-second
+CREATE VIEW v AS SELECT v FROM o UNION ALL SELECT email FROM t ORDER BY email
+# view-compound-order-expr
+CREATE VIEW v AS SELECT lower(email) FROM t UNION ALL SELECT email FROM o ORDER BY lower(email)
+# view-compound-order-alias
+CREATE VIEW v AS SELECT kind AS email FROM t UNION ALL SELECT email FROM t ORDER BY email
+# view-compound-order-collate
+CREATE VIEW v AS SELECT email FROM t UNION SELECT v FROM o ORDER BY email COLLATE NOCASE
+# view-compound-order-qualified
+CREATE VIEW v AS SELECT email FROM t UNION SELECT v FROM o ORDER BY t.email
+# view-compound-order-right
+CREATE VIEW v AS SELECT email FROM o UNION SELECT email FROM t ORDER BY email
+# view-values-compound
+CREATE VIEW v AS VALUES('email') UNION ALL SELECT email FROM t
+# view-with
+CREATE VIEW v AS WITH c AS (SELECT email FROM t) SELECT email FROM c
+# view-with-columns
+CREATE VIEW v AS WITH c(email) AS (SELECT email FROM t) SELECT email, c.email FROM c
+# view-with-unused
+CREATE VIEW v AS WITH c AS (SELECT email FROM t) SELECT 1
+# view-with-twice
+CREATE VIEW v AS WITH c AS (SELECT email AS e FROM t) SELECT a.e FROM c AS a, c AS b
+# view-with-shadow
+CREATE VIEW v AS WITH t AS (SELECT 1 AS email) SELECT email, t.email FROM t
+# view-with-recursive
+CREATE VIEW v AS WITH RECURSIVE c(email, n) AS (SELECT email, 1 FROM t UNION ALL SELECT c.email || t.email, n+1 FROM c JOIN t ON n < 3 AND t.email = c.email) SELECT email FROM c
+# view-with-name
+CREATE VIEW v AS WITH email AS (SELECT email FROM t) SELECT * FROM email
+# view-with-nested
+CREATE VIEW v AS WITH a AS (WITH b AS (SELECT email AS e FROM t) SELECT e FROM b) SELECT e FROM a
+# view-subquery
+CREATE VIEW v AS SELECT (SELECT email FROM o WHERE o.email = t.email), s.email FROM t, (SELECT email FROM t) AS s
+# view-subquery-alias
+CREATE VIEW v AS SELECT (SELECT email FROM o WHERE o.email = t.email), s.email FROM t, (SELECT email AS email FROM t) AS s
+# view-in-exists
+CREATE VIEW v AS SELECT 1 FROM t WHERE email IN (SELECT email FROM o) AND EXISTS (SELECT 1 FROM o WHERE o.email = t.email) AND email IN ('email', kind)
+# view-functions
+CREATE VIEW v AS SELECT group_concat(DISTINCT email), count(email) FILTER (WHERE email > 'a'), CASE email WHEN 'a' THEN email ELSE email END, CAST(email AS TEXT), email LIKE 'a' ESCAPE 'x', email BETWEEN email AND email, email IS NULL, -email FROM t
+# view-agg-order
+CREATE VIEW v AS SELECT group_concat(kind, ',' ORDER BY email) FROM t
+# view-window
+CREATE VIEW v AS SELECT sum(id) OVER (PARTITION BY email ORDER BY email) FROM t
+# view-window-named
+CREATE VIEW v AS SELECT sum(id) OVER w FROM t WINDOW w AS (PARTITION BY email ORDER BY t.email)
+# view-window-unused
+CREATE VIEW v AS SELECT id FROM t WINDOW w AS (PARTITION BY email)
+# view-json-table
+CREATE VIEW v AS SELECT value FROM t, json_each(t.email)
+# view-limit
+CREATE VIEW v AS SELECT kind FROM t LIMIT (SELECT count(email) FROM t)
+# view-row-value
+CREATE VIEW v AS SELECT 1 FROM t WHERE (email, kind) = (SELECT email, v FROM o)
+# view-nested-join
+CREATE VIEW v AS SELECT t.email FROM t JOIN (o JOIN log ON o.email = log.v) ON t.email = o.email
+# view-right-join
+CREATE VIEW v AS SELECT t.email FROM o RIGHT JOIN t ON t.email = o.email
+# view-alias-is-email
+CREATE VIEW v AS SELECT email.email FROM t AS email
+# view-indexed-by
+CREATE INDEX email ON t(kind)
+CREATE VIEW v AS SELECT kind FROM t INDEXED BY email WHERE kind = 'a'
+# view-function-email
+CREATE TABLE email(email TEXT)
+CREATE VIEW v AS SELECT email.email, t.email FROM email, t
+# index-plain
+CREATE INDEX i ON t(email, kind DESC, "email" COLLATE NOCASE)
+# index-partial
+CREATE INDEX i ON t(kind) WHERE email > 'a' AND t.email <> "mail"
+# index-expr
+CREATE INDEX i ON t(lower(email), kind || 'email')
+# index-other-table
+CREATE INDEX i ON o(email)
+# table-check
+CREATE TABLE c(email TEXT CHECK(email <> 'email'), k TEXT, CHECK(length(email) > 0 AND c.email <> "mail"))
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-generated
+CREATE TABLE c(email TEXT, k TEXT GENERATED ALWAYS AS (email || 'x') STORED, j AS (lower(email)) VIRTUAL)
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-keys
+CREATE TABLE c(email TEXT, k TEXT, PRIMARY KEY(email, k), UNIQUE("email" COLLATE NOCASE), UNIQUE('email', k)) WITHOUT ROWID
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-self-fk
+CREATE TABLE c(email TEXT UNIQUE, k TEXT REFERENCES c(email), FOREIGN KEY(email) REFERENCES c(email))
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-other-fk
+CREATE TABLE c(email TEXT REFERENCES t(email), FOREIGN KEY(email) REFERENCES o(email), FOREIGN KEY(email) REFERENCES t(email))
+# table-default
+CREATE TABLE c(email TEXT, k TEXT DEFAULT email, j TEXT DEFAULT "email", h TEXT DEFAULT 'email')
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-type-name
+CREATE TABLE c(email email, k email(3) CONSTRAINT email NOT NULL)
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-ipk
+CREATE TABLE c(email INTEGER, k TEXT, PRIMARY KEY(email))
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-autoincrement
+CREATE TABLE c(email INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT CHECK(rowid > 0 AND email > 0))
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-check-other-email
+CREATE TABLE c(email TEXT CHECK(email > ''))
+# rowid-alias
+CREATE VIEW v AS SELECT id, rowid, t.oid FROM t
+ALTER TABLE t RENAME COLUMN id TO key
+# rowid-name-becomes
+CREATE VIEW v AS SELECT rowid FROM t
+ALTER TABLE t RENAME COLUMN kind TO rowid
+# rowid-column
+CREATE TABLE c(rowid TEXT, k TEXT)
+CREATE VIEW v AS SELECT rowid FROM c
+ALTER TABLE c RENAME COLUMN rowid TO mail
+# returning
+CREATE TRIGGER x AFTER INSERT ON log BEGIN DELETE FROM t WHERE email = 'a' RETURNING email; END
+# temp-trigger2
+CREATE TEMP TRIGGER x AFTER INSERT ON t BEGIN INSERT INTO t(email) VALUES (NEW.email) ON CONFLICT(email) DO NOTHING; END
+# temp-table-same-name
+CREATE TEMP TABLE t(email TEXT)
+CREATE VIEW v AS SELECT email FROM t
+ALTER TABLE main.t RENAME COLUMN email TO mail
+# temp-table-same-name-trigger
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET kind = email WHERE email = NEW.v; INSERT INTO t(email) VALUES (NEW.v) ON CONFLICT(email) DO UPDATE SET kind = email; END
+CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, email TEXT, kind TEXT)
+ALTER TABLE main.t RENAME COLUMN email TO mail
+# temp-table-same-name-trigger-reads
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o SELECT email, kind FROM t; END
+CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, email TEXT, kind TEXT)
+ALTER TABLE main.t RENAME COLUMN email TO mail
+# temp-table-same-name-other
+CREATE TABLE s(email TEXT)
+CREATE VIEW v AS SELECT email FROM s
+CREATE TEMP TABLE s(email TEXT)
+# temp-table-beside-schema-view
+CREATE VIEW v AS SELECT name FROM sqlite_schema WHERE name = 'email'
+CREATE TEMP TABLE s(email TEXT)
+# quoted-new
+CREATE VIEW v AS SELECT email, "email" FROM t
+ALTER TABLE t RENAME COLUMN email TO "mail"
+# keyword-new
+CREATE VIEW v AS SELECT email, "email" FROM t
+ALTER TABLE t RENAME COLUMN email TO "order"
+# broken-trigger
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(gone) SELECT email FROM t; END
+# insert-default
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t DEFAULT VALUES; END
+# replace-into
+CREATE TRIGGER x AFTER INSERT ON log BEGIN REPLACE INTO t(email) VALUES (NEW.v); END
+# insert-alias
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email) SELECT s.email FROM (SELECT email FROM o) s; END
+# delete-indexed
+CREATE INDEX email ON t(kind)
+CREATE TRIGGER x AFTER INSERT ON log BEGIN DELETE FROM t INDEXED BY email WHERE kind = 'a'; END
+# update-of-missing
+CREATE TRIGGER x AFTER UPDATE OF gone, email ON t BEGIN SELECT 1; END
+# set-same-twice
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET email = kind || email, email = 'z' || email; END
+# up-set-same-twice
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(email) VALUES (NEW.v) ON CONFLICT(email) DO UPDATE SET email = excluded.email || 'q', email = excluded.email; END
+# up-set-subquery-using
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email) VALUES (NEW.v) ON CONFLICT DO UPDATE SET v = (SELECT v FROM o JOIN t USING(email)); END
+# view-natural-star
+CREATE VIEW v AS SELECT * FROM t NATURAL JOIN o
+# view-using-star
+CREATE TABLE p(kind TEXT)
+CREATE VIEW v AS SELECT email FROM t JOIN p USING(kind)
+# view-using-coalesced
+CREATE VIEW v AS SELECT email FROM o JOIN t USING(email)
+# rowid-trigger
+CREATE TRIGGER x AFTER UPDATE ON t WHEN NEW.rowid > OLD.id BEGIN UPDATE t SET rowid = NEW.rowid WHERE rowid = OLD._rowid_; UPDATE t SET id = 3 WHERE id = 3; INSERT INTO t(rowid) VALUES (NEW.id); END
+ALTER TABLE t RENAME COLUMN id TO key
+# rowid-upsert
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(rowid, kind) VALUES (1, 'a') ON CONFLICT(rowid) DO UPDATE SET kind = excluded.rowid || rowid || t.id; END
+ALTER TABLE t RENAME COLUMN id TO key
+# rowid-index
+CREATE INDEX i ON t(kind) WHERE id > 0
+ALTER TABLE t RENAME COLUMN id TO key
+# rowid-check
+CREATE TABLE c(id INTEGER PRIMARY KEY, k TEXT, CHECK(rowid > 0), CHECK(c.oid <> 3))
+ALTER TABLE c RENAME COLUMN id TO key
+# rowid-other
+CREATE VIEW v AS SELECT rowid, t.email FROM t
+# update-of-view
+CREATE VIEW v AS SELECT email, kind FROM t
+CREATE TRIGGER x INSTEAD OF UPDATE OF email ON v BEGIN SELECT 1; END
+# order-dq-compound
+CREATE VIEW v AS SELECT email FROM t UNION SELECT v FROM o ORDER BY "email"
+# order-dq-compound-second
+CREATE VIEW v AS SELECT kind FROM t UNION SELECT email FROM o ORDER BY "email"
+# swallowed-order
+CREATE VIEW v AS SELECT email, kind AS mail FROM t ORDER BY email
+# swallowed-order-compound
+CREATE VIEW v AS SELECT email, kind AS mail FROM t UNION SELECT 1, 2 ORDER BY email
+# where-alias-swallow
+CREATE VIEW v AS SELECT kind AS mail FROM t WHERE email = 'x' GROUP BY email
+# span
+CREATE VIEW v AS SELECT email || 'x' FROM t
+CREATE VIEW w AS SELECT "email || 'x'" FROM v
+# broken-insert-table
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO gone VALUES (NEW.v); END
+# broken-column
+CREATE TRIGGER x AFTER INSERT ON log BEGIN DELETE FROM t WHERE gone = 1; END
+# using-three
+CREATE TABLE p(email TEXT, z TEXT)
+CREATE VIEW v AS SELECT count(*) FROM t JOIN o ON 1 JOIN p USING(email)
+# rowid-taken
+CREATE TABLE q(a TEXT, b TEXT)
+CREATE VIEW v AS SELECT rowid FROM q
+ALTER TABLE q RENAME COLUMN a TO rowid
+# sq-names
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t('email') VALUES (NEW.v); UPDATE t SET 'email' = 'email'; END
+# fk-nocase
+CREATE TABLE c(a TEXT REFERENCES T(EMAIL))
+# update-of-dup
+CREATE TRIGGER x AFTER UPDATE OF email, EMAIL ON t BEGIN SELECT 1; END
+# view-true
+CREATE TABLE b("true" TEXT)
+CREATE VIEW v AS SELECT "true", true, b.true FROM b
+ALTER TABLE b RENAME COLUMN "true" TO mail
+# instead-insert
+CREATE VIEW v AS SELECT email, kind FROM t
+CREATE TRIGGER y INSTEAD OF INSERT ON v BEGIN SELECT 1; END
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO v(email) VALUES ('a'); END
+# in-self
+CREATE VIEW v AS SELECT 1 FROM t WHERE kind IN (SELECT email FROM t AS b WHERE b.email = t.email)
+# keyword-column
+CREATE TABLE k(row TEXT, "desc" TEXT)
+CREATE TRIGGER x AFTER UPDATE OF row ON k FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.row, OLD."desc"); END
+CREATE INDEX i ON k(row DESC, "desc" DESC)
+ALTER TABLE k RENAME COLUMN row TO line
+# keyword-column2
+CREATE TABLE k(row TEXT, "desc" TEXT)
+CREATE TRIGGER x AFTER UPDATE OF row ON k FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.row, OLD."desc"); END
+CREATE INDEX i ON k(row DESC, "desc" DESC)
+ALTER TABLE k RENAME COLUMN "desc" TO line
+# view-in-table
+CREATE TABLE o1(email TEXT)
+CREATE VIEW v AS SELECT 1 FROM t WHERE email IN o1
+# temp-trigger-on-main
+CREATE TEMP TRIGGER x AFTER INSERT ON log BEGIN UPDATE t SET kind = email || t.email WHERE email = NEW.v; END
+# step-exists-insert
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email, v) SELECT NEW.v, email FROM t WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.email = t.email); END
+# up-other-table-from-column
+CREATE UNIQUE INDEX ou ON o(email)
+CREATE TRIGGER x AFTER INSERT ON t BEGIN INSERT INTO o(email, v) VALUES (NEW.email, 'a') ON CONFLICT(email) DO UPDATE SET email = excluded.email || NEW.email, v = (SELECT email FROM t WHERE t.email = o.email) WHERE o.email <> 'z'; END
+# view-dup-columns
+CREATE VIEW v AS SELECT email, kind AS mail FROM t
+CREATE VIEW w AS SELECT mail FROM v
+# table-check-true
+CREATE TABLE c(email TEXT, k TEXT CHECK(true AND k <> 'x'))
+ALTER TABLE c RENAME COLUMN email TO "true"
+# rename-case-only
+CREATE VIEW v AS SELECT email FROM t
+ALTER TABLE t RENAME COLUMN email TO EMAIL
+# insert-values-column
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO o(email) VALUES ((SELECT email FROM t LIMIT 1)); END
+# view-compound-order-tried
+CREATE VIEW v AS SELECT v FROM o UNION ALL SELECT email FROM t ORDER BY email
+# view-compound-order-kept
+CREATE VIEW v AS SELECT kind FROM t UNION ALL SELECT email FROM o ORDER BY email
+# view-recursive-order
+CREATE VIEW v AS WITH RECURSIVE c(n) AS (SELECT email FROM t UNION ALL SELECT n || 'x' FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+# view-recursive-order-alias
+CREATE VIEW v AS WITH RECURSIVE c(n) AS (SELECT kind AS email FROM t UNION ALL SELECT n || 'x' FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+# view-recursive-order-star
+CREATE VIEW v AS WITH RECURSIVE c(n, m) AS (SELECT * FROM o UNION ALL SELECT n || 'x', m FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+# view-recursive-order-star-own
+CREATE TABLE p(email TEXT)
+CREATE VIEW v AS WITH RECURSIVE c(n) AS (SELECT * FROM p UNION ALL SELECT n || 'x' FROM c WHERE length(n) < 3 ORDER BY email) SELECT n FROM c
+ALTER TABLE p RENAME COLUMN email TO mail
+# view-having-alias
+CREATE VIEW v AS SELECT kind AS email, count(*) AS n FROM o JOIN t ON 1 GROUP BY kind HAVING t.email > ''
+# view-order-star
+CREATE VIEW v AS SELECT * FROM t ORDER BY email
+# view-distinct-order
+CREATE VIEW v AS SELECT DISTINCT email FROM t ORDER BY lower(email), t.email
+# view-both-tables-have-name
+CREATE TABLE authors(id INTEGER PRIMARY KEY, name TEXT)
+CREATE TABLE books(id INTEGER PRIMARY KEY, author_id INT, name TEXT, title TEXT)
+CREATE VIEW shelf AS SELECT authors.name AS author, books.name AS book FROM books JOIN authors ON authors.id = books.author_id
+INSERT INTO authors VALUES(1, 'Ann')
+INSERT INTO books VALUES(1, 1, 'right', 'wrong')
+ALTER TABLE authors RENAME COLUMN name TO title
+# view-both-tables-have-name-aliased
+CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT)
+CREATE TABLE users(id INTEGER PRIMARY KEY, team_id INT, name TEXT)
+CREATE VIEW v AS SELECT u.name AS person, t.name AS team FROM users u JOIN teams t ON t.id = u.team_id
+ALTER TABLE teams RENAME COLUMN name TO label
+# view-inner-table-has-name
+CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT)
+CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)
+CREATE VIEW v AS SELECT name FROM users WHERE id IN (SELECT id FROM teams)
+ALTER TABLE teams RENAME COLUMN name TO label
+# view-table-named-as-column
+CREATE TABLE status(status TEXT)
+CREATE VIEW v AS SELECT status FROM status
+ALTER TABLE status RENAME COLUMN status TO state
+# table-check-text
+CREATE TABLE c(id INTEGER PRIMARY KEY, email TEXT, channel TEXT CHECK(channel IN ('email', 'sms')))
+INSERT INTO c VALUES (1, 'a@x', 'email'), (2, 'b@x', 'sms')
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-default-text-in-parentheses
+CREATE TABLE c(id INTEGER PRIMARY KEY, email TEXT, channel TEXT DEFAULT ('email'))
+INSERT INTO c(email) VALUES ('a@x')
+ALTER TABLE c RENAME COLUMN email TO mail
+# table-generated-text
+CREATE TABLE c(email TEXT, channel TEXT, g TEXT AS (channel || 'email'), h TEXT AS (channel || 'email') STORED)
+INSERT INTO c VALUES ('a@x', 'b')
+ALTER TABLE c RENAME COLUMN email TO mail
+# index-where-text
+CREATE UNIQUE INDEX i ON t(kind) WHERE kind <> 'email'
+# index-column-in-single-quotes
+CREATE INDEX i ON t('email')

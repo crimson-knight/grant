@@ -8,10 +8,11 @@ module Grant::SQLiteEngine::Query
 
     # True when *expression* calls an aggregate function outside any
     # subquery.
+    # collar: none, a yes or no without bounds; json_write_functions_spec.cr covers both through SELECT
     def contains_aggregate?(expression : SQL::Expression) : Bool
       case expression
       when SQL::FunctionCall
-        name = expression.name.value.downcase
+        name = SQL::Name.key(expression.name.value)
         if expression.over.nil? && expression.over_name.nil? && AGGREGATE_NAMES.includes?(name)
           return true unless name.in?("min", "max") && expression.arguments.size != 1
         end
@@ -42,50 +43,8 @@ module Grant::SQLiteEngine::Query
 
     # The sub-expressions of an expression, not entering subqueries.
     def children_of(expression : SQL::Expression) : Array(SQL::Expression)
-      case expression
-      when SQL::UnaryOperation  then [expression.operand] of SQL::Expression
-      when SQL::BinaryOperation then [expression.left, expression.right] of SQL::Expression
-      when SQL::LikeOperation
-        list = [expression.operand, expression.pattern] of SQL::Expression
-        if escape = expression.escape
-          list << escape
-        end
-        list
-      when SQL::NullTest then [expression.operand] of SQL::Expression
-      when SQL::Between  then [expression.operand, expression.low, expression.high] of SQL::Expression
-      when SQL::InList   then [expression.operand] + expression.values
-      when SQL::InSelect then [expression.operand] of SQL::Expression
-      when SQL::InTable  then [expression.operand] of SQL::Expression
-      when SQL::Cast     then [expression.operand] of SQL::Expression
-      when SQL::Collate  then [expression.operand] of SQL::Expression
-      when SQL::RowValue then expression.elements
-      when SQL::FunctionCall
-        list = expression.arguments.dup
-        if filter = expression.filter
-          list << filter
-        end
-        list
-      when SQL::CaseExpression
-        list = [] of SQL::Expression
-        if operand = expression.operand
-          list << operand
-        end
-        expression.branches.each do |branch|
-          list << branch.condition
-          list << branch.result
-        end
-        if else_result = expression.else_result
-          list << else_result
-        end
-        list
-      else
-        NO_SUB_EXPRESSIONS
-      end
+      expression.children
     end
-
-    # The sub-expressions of a name, literal or parameter, shared: nothing
-    # adds to it.
-    NO_SUB_EXPRESSIONS = [] of SQL::Expression
 
     # An error resolveExprStep records and walks on past (it counts nNcErr):
     # sqlite3ErrorMsg keeps the last message, so of these the last one in
@@ -297,20 +256,26 @@ module Grant::SQLiteEngine::Query
       end
       current = context
       while current
-        if found = resolve_in(current, column_name, table_name, schema_database)
+        if found = resolve_in(current, reference.column, table_name, schema_database)
           mark_correlated(context, current, found)
           return found
         end
         # lookupName tries NEW and OLD at each level whose FROM has no match.
         if table_name && schema_name.nil? && (scope = @trigger_scope)
           if found = scope.resolve(table_name, column_name)
+            if rename = @session.column_rename
+              kind = SQL::Name.same?(table_name, "new") ? ColumnRename::Kind::New : ColumnRename::Kind::Old
+              rename.trigger_column(reference.column, kind, found.column < 0 ? nil : found.column.to_u32)
+            end
             return found
           end
         end
         if table_name.nil? && current.aliases_visible?
           # lookupName checks each enclosing query's result aliases too
           # (NC_UEList), and resolveAlias copies the aliased expression in.
-          if alias_entry = current.list_of_aliases.find { |entry| entry[0].compare(column_name, case_insensitive: true) == 0 }
+          if position = current.list_of_aliases.index { |entry| SQL::Name.same?(entry[0], column_name) }
+            alias_entry = current.list_of_aliases[position]
+            @session.column_rename.try(&.aliased(reference.column, position.to_u32))
             if (!current.aggregates_allowed? || current.inside_aggregate_call?) && contains_aggregate?(alias_entry[1])
               raise SQLError.new("misuse of aliased aggregate #{alias_entry[0]}")
             end
@@ -332,12 +297,16 @@ module Grant::SQLiteEngine::Query
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
         # SQLite's double-quoted string literal fallback (DQS).
+        @session.column_rename.try(&.literal(reference.column))
         return ConstantExpr.new(column_name)
       end
       if table_name.nil?
         # sqlite3ExprIdToTrueFalse: an unresolved TRUE or FALSE is 1 or 0.
-        return TrueFalseExpr.new(true) if column_name.compare("true", case_insensitive: true) == 0
-        return TrueFalseExpr.new(false) if column_name.compare("false", case_insensitive: true) == 0
+        truth = SQL::Name.same?(column_name, "true")
+        if truth || SQL::Name.same?(column_name, "false")
+          @session.column_rename.try(&.constant(reference.column))
+          return TrueFalseExpr.new(truth)
+        end
       end
       unresolved_column(schema_name, table_name, column_name)
     end
@@ -378,8 +347,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # lookupName within one query level.
-    private def resolve_in(context : QueryContext, column_name : String, table_name : String?,
+    private def resolve_in(context : QueryContext, column : SQL::Name, table_name : String?,
                            schema_database : Database? = nil) : Expr?
+      column_name = column.value
       # One pass over the FROM entries, with no list of candidates or
       # matches: every statement resolves each of its column names here.
       match = nil
@@ -393,6 +363,7 @@ module Grant::SQLiteEngine::Query
           # rowid only after it has tried `excluded`.
           next if match && entry.excluded_row?
           table = entry.table
+          @session.column_rename.try(&.bound(column, entry, index.to_u32))
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
           match = found
@@ -402,15 +373,21 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("ambiguous column name: #{table_name ? "#{table_name}.#{column_name}" : column_name}")
       end
       return match if match
-      if ROWID_NAMES.includes?(column_name.downcase)
+      if ROWID_NAMES.includes?(SQL::Name.key(column_name))
         with_rowid = nil
         context.list_of_entries.each do |entry|
           next unless candidate_entry?(entry, table_name, schema_database) && entry.has_rowid?
-          return rowid_expression(entry) if entry.excluded_row?
+          if entry.excluded_row?
+            with_rowid = entry
+            break
+          end
           raise SQLError.new("ambiguous column name: #{column_name}") if with_rowid
           with_rowid = entry
         end
-        return rowid_expression(with_rowid) if with_rowid
+        if with_rowid
+          @session.column_rename.try(&.bound(column, with_rowid, nil))
+          return rowid_expression(with_rowid)
+        end
       end
       nil
     end
@@ -421,7 +398,7 @@ module Grant::SQLiteEngine::Query
     private def candidate_entry?(entry : FromEntry, table_name : String?, schema_database : Database?) : Bool
       return false if entry.excluded_row? && (table_name.nil? || schema_database)
       return false if schema_database && !schema_database.same?(entry.database)
-      table_name.nil? || entry.match_name.compare(table_name, case_insensitive: true) == 0
+      table_name.nil? || SQL::Name.same?(entry.match_name, table_name)
     end
 
     # ---------------------------------------------------------- operators
@@ -769,7 +746,7 @@ module Grant::SQLiteEngine::Query
 
     private def compile_function_call(call : SQL::FunctionCall, context : QueryContext) : Expr
       name = call.name.value
-      lower = name.downcase
+      lower = SQL::Name.key(name)
       if call.over || call.over_name
         raise UnsupportedSQL.new("window function #{name}()")
       end

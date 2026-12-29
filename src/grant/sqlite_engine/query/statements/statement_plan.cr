@@ -291,15 +291,17 @@ module Grant::SQLiteEngine::Query
       @run_frame ||= program.frame_for_run(list_of_parameters)
     end
 
-    def program(run : WriteRun, table : WriteTable) : RowProgram
+    # The expressions of SET and the WHERE after it, compiled once over the row
+    # in the table and the refused one.
+    def program(session : Session, table : WriteTable) : RowProgram
       @program ||= begin
         assignments = @assignments || raise Error.new("DO NOTHING has no assignments")
         existing = PseudoTable.new(@target_name, table.table_info, outermost_only: true)
         # Its own name here, since the target can be named `excluded` too.
         excluded = PseudoTable.new("excluded row", table.table_info, outermost_only: true)
         excluded.excluded_row = true
-        run.session.with_trigger_scope(@trigger_scope) do
-          RowProgram.new(run.session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where, refuses_aggregates: true)
+        session.with_trigger_scope(@trigger_scope) do
+          RowProgram.new(session, RowProgram.columns(assignments.list_of_expressions), [existing, excluded], @where, refuses_aggregates: true)
         end
       end
     end
