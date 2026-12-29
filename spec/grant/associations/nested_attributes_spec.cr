@@ -1117,6 +1117,13 @@ describe "nested attributes" do
   end
 
   describe "limit" do
+    it "stores as many records as the limit" do
+      author = NatAuthor.new(name: "a")
+      author.nat_posts_attributes = (1..5).map { |i| {title: "p#{i}", body: "b"} }
+      author.save.should be_true
+      NatPost.where(nat_author_id: author.id).count.should eq(5)
+    end
+
     it "raises for more records than the limit" do
       author = NatAuthor.new(name: "a")
       expect_raises(ArgumentError, /Maximum 5 records/) do
