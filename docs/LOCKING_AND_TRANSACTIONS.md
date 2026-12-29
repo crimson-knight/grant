@@ -307,6 +307,9 @@ none is open.
 unsaved changes, so they raise `Grant::UnsavedChangesLockError` for a changed
 record. Pass `force: true` to discard the changes on purpose.
 
+Attributes submitted for a `belongs_to` parent (`publisher_attributes=`) are no change of
+the record itself: they are discarded without an error, as with `reload`.
+
 ### Block-Based Locking
 
 Automatically handle transactions and locking:
