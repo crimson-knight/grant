@@ -7,7 +7,8 @@ require "../strict_annotations"
 #
 # 1. The new value is the exact sum, rounded to the declared `scale:` as an
 #    assignment rounds it, half away from zero. Null counts as 0.
-# 2. PostgreSQL and MySQL add decimals exactly, so they get the amount as it is.
+# 2. PostgreSQL and MySQL add decimals exactly. They get the amount as text,
+#    since MySQL adds a bound float in floating point.
 # 3. SQLite keeps a whole decimal as an integer and adds those exactly.
 # 4. SQLite keeps any other decimal as a REAL, right to 15 digits. Its sum is
 #    rounded at the scale, or at the 15th digit counted from the first digit of

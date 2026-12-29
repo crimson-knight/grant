@@ -153,6 +153,7 @@ describe "Adding to a decimal column" do
 
       it "adds to a decimal column without a declared scale" do
         DecimalCounterCalls.expect_sum_of(call, :ratio, "10.1", dec("0.2"), "10.3")
+        DecimalCounterCalls.expect_sum_of(call, :ratio, "10.1", 0.2, "10.3")
         DecimalCounterCalls.expect_sum_of(call, :ratio, "1000000.1", -1_000_000, "0.1")
         DecimalCounterCalls.expect_sum_of(call, :ratio, "0.1", dec("0.000002"), "0.100002")
       end
