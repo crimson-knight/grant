@@ -1426,7 +1426,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/validators.cr": {
-      "library/public-method-has-spec": 15,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 7,
       "library/unchecked-cast": 1
     },
