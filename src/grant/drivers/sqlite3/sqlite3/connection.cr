@@ -81,6 +81,8 @@ class Grant::SQLite3::Connection < DB::Connection
     raise DB::ConnectionRefused.new(cause: error)
   end
 
+  # Checks the open, then registers the functions and settings of the connection.
+  # collar: none, .open_engine_database calls it. decimal_column_spec.cr uses the decimal function on both engines.
   private def self.set_up_engine_database(engine_database : Engine::Database, open_code : Int32, sqlite3_options : Options) : Nil
     check(engine_database, open_code)
     # The `REGEXP` SQL function is opt-in: `require "grant/regex"` defines
@@ -90,6 +92,11 @@ class Grant::SQLite3::Connection < DB::Connection
       # Engine::UserFunction (a block literal is typed by its body).
       regexp_function = Engine::UserFunction.new { |arguments| SQLite3::RegexpFunction.call(arguments) }
       check(engine_database, engine_database.create_function("regexp", SQLite3::RegexpFunction::ARGUMENT_COUNT, &regexp_function))
+    {% end %}
+
+    {% if Grant.has_constant?(:BIG_DECIMAL_SUPPORT) && Grant::BIG_DECIMAL_SUPPORT %}
+      addition = Engine::UserFunction.new { |args| Grant::Counters::DecimalColumn.sqlite_sum(args[0], args[1], args[2]) }
+      check(engine_database, engine_database.create_function("grant_decimal_add", 3, &addition))
     {% end %}
 
     if pragma_statement = sqlite3_options.pragma_statement
