@@ -637,7 +637,7 @@ module DriverTransactionWalk
     raw.exec("DELETE FROM driver_transaction_notes WHERE body = '-1'").rows_affected == 1 && !raw.grant_in_transaction?
   end
 
-  record Report, number_of_cases : UInt16, list_of_failures : Array(String), broken : Set(Symbol)
+  record Report, number_of_cases : UInt16, list_of_failures : Array(String)
 
   # Runs every case of at most *limit* moves from *list_of_moves*.
   def self.walk(limit : UInt8, list_of_moves : Array(Move) = Move.values) : Report
@@ -649,11 +649,12 @@ module DriverTransactionWalk
         number_of_cases += 1
         rules = broken_rules(moves, plan)
         next if rules.empty?
+        # The first ten cases, and the first case of each rule after them.
+        failures << describe_failure(moves, rules) if failures.size < 10 || !rules.all? { |rule| broken.includes?(rule) }
         broken.concat(rules)
-        failures << describe_failure(moves, rules) if failures.size < 10
       end
     end
-    Report.new(number_of_cases, failures, broken)
+    Report.new(number_of_cases, failures)
   end
 
   # The first case of at most *limit* moves in which the version with the fault of
