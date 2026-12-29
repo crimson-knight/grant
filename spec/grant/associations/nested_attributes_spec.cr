@@ -698,6 +698,20 @@ describe "nested attributes" do
       nat_publishers.should eq([{publisher.id, "Zenith"}])
     end
 
+    it "keeps a foreign key that is given after a save destroyed the parent" do
+      publisher = NatPublisher.create!(name: "Zenith")
+      leaflet = NatLeaflet.create!(title: "Small", nat_publisher_id: NatPublisher.create!(name: "Acme").id)
+      leaflet.nat_publisher_attributes = {_destroy: true}
+      leaflet.save.should be_true
+      leaflet.nat_publisher_id = publisher.id
+
+      2.times do
+        leaflet.save.should be_true
+        NatLeaflet.find!(leaflet.id).nat_publisher_id.should eq(publisher.id)
+      end
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
+    end
+
     it "reports a missing parent until the key is replaced, also when the save destroys the new parent" do
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
