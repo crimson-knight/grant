@@ -95,7 +95,8 @@ module Grant::Transaction
   # The adapter that lent *connection* to this fiber, or `nil`: its statements
   # run on that connection now, because of an open transaction, a schema tenant
   # block or `with_connection`. A schema tenant block that took a connection of
-  # its own hides the one that `with_connection` pinned before it.
+  # its own hides the one that `with_connection` pinned before it. The search looks
+  # at one connection for each database that this fiber has pinned.
   #
   # :nodoc:
   # collar: none, DB::Connection#begin_transaction alone asks it; "#begin_transaction" in driver_connection_spec.cr covers its boundary.
@@ -111,8 +112,8 @@ module Grant::Transaction
     lender unless tenant && tenant.adapter.same?(lender)
   end
 
-  # Only a connection lent to this fiber enters Grant. Check the owner before
-  # any statement, including when the owner is still waiting for BEGIN.
+  # Only a connection lent to this fiber enters Grant. The owner is noted before
+  # its `BEGIN` goes out, so the rule refuses a second one on the way as well.
   #
   # :nodoc:
   # collar: none, DB::Connection#begin_transaction alone calls it; see .lender_of?.
@@ -126,10 +127,8 @@ module Grant::Transaction
              else
                ConnectionRule::Holder::Nobody
              end
-    action = ConnectionRule.decide(holder, !!owner, ServerState::Unknown, ConnectionRule::Move::Begin)
-    if action.refuse? || (owner && !connection.grant_transaction_state)
-      raise DB::Error.new("There is an existing transaction in this connection")
-    end
+    action = ConnectionRule.decide(holder, note_on(connection), ConnectionRule::Move::Begin) { ServerState::Unknown }
+    raise DB::Error.new("There is an existing transaction in this connection") if action.refuse?
     return if action.driver? || !adapter
 
     handle = if action.savepoint? && (state = connection.grant_transaction_state)
@@ -137,21 +136,29 @@ module Grant::Transaction
                nested.leave_level = enter_level(state)
                nested
              else
-               begin_manual_real(connection, adapter, Options.new, DRIVER_BEGIN)
+               begin_manual_real(connection, adapter, Options.new, DRIVER_BEGIN, by_driver: true)
              end
     DriverTransaction.new(connection, handle)
   end
 
-  # Runs the block that a lender of *connection* gives to the app. A transaction
-  # that `begin_transaction` opened on it and nothing ended is then rolled back,
-  # and the caller gets a `LeftOpenError`, or the block's own error if it raised.
+  private def self.note_on(connection : DB::Connection) : ConnectionRule::Note
+    return ConnectionRule::Note::Nothing unless connection.grant_transaction_owner
+    return ConnectionRule::Note::Starting unless state = connection.grant_transaction_state
+
+    state.begun_by_driver? ? ConnectionRule::Note::Driver : ConnectionRule::Note::Grant
+  end
+
+  # Runs the block that a lender of *connection* gives to the app, whose end is
+  # *move*. A transaction that is still open there and has to end with the block
+  # is rolled back, and the caller gets a `LeftOpenError`, or the block's own error
+  # if it raised.
   #
   # Once only, as in `.run`: after `return` or `break` an error raised further
   # out passes here again, and one that the block rescued is raised again.
   #
   # :nodoc:
   # collar: none, the lenders alone call it; driver_left_open_spec.cr covers its boundary through them.
-  def self.undoing_what_is_left_open(connection : DB::Connection, & : -> T) : T forall T
+  def self.undoing_what_is_left_open(adapter : Grant::Adapter::Base, connection : DB::Connection, move : ConnectionRule::Move, & : -> T) : T forall T
     ended = false
     block_error = nil.as(::Exception?)
     left_open = nil.as(LeftOpenError?)
@@ -164,9 +171,7 @@ module Grant::Transaction
       unless ended
         ended = true
         begin
-          if state = open_state_on?(connection)
-            undo_left_open(state)
-          end
+          check_return(adapter, connection, move)
         rescue ex : LeftOpenError
           left_open = ex
           if block_error
@@ -178,14 +183,44 @@ module Grant::Transaction
     end
   end
 
-  # Rolls back *state* and raises the error that tells of it, whose cause is what
-  # went wrong on the way.
-  # collar: none, .undoing_what_is_left_open alone calls it; see there.
-  private def self.undo_left_open(state : TransactionState) : NoReturn
+  # Carries out what the rule says of *connection* at *move*, the end of a loan or
+  # the return to the pool. Raises a `LeftOpenError` for a transaction that had to
+  # be undone.
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises all three server answers.
+  def self.check_return(adapter : Grant::Adapter::Base, connection : DB::Connection, move : ConnectionRule::Move = ConnectionRule::Move::GiveBack) : Nil
+    state = open_state_on?(connection)
+    action = ConnectionRule.decide(ConnectionRule::Holder::Current, note_on(connection), move) do
+      server_state_at_return(adapter, connection, noted: !!state)
+    end
+    return if action.pool? || action.pass? || action.keep?
+
+    undo_left_open(state, action) if state
+    discard(connection)
+    if action.warn?
+      Grant::Log.warn { "Closed a connection whose server transaction state was unknown" }
+    else
+      raise LeftOpenError.new("A SQL transaction was still open when the block ended. The connection was closed.")
+    end
+  end
+
+  # Unread rows come first, for every database: the next statement would read them
+  # as its own answer. Only then may MySQL spare its question.
+  # collar: none, driver_return_spec.cr leaves rows unread with and without a loan and counts the questions.
+  private def self.server_state_at_return(adapter : Grant::Adapter::Base, connection : DB::Connection, noted : Bool) : ServerState
+    return ServerState::Unknown if adapter.unread_result?(connection)
+    return ServerState::None if adapter.mysql? && !connection.grant_needs_probe? && !noted
+
+    adapter.server_transaction_state(connection)
+  end
+
+  # Ends *state* with a ROLLBACK, or by closing its connection when *action* is
+  # `Discard`, and raises the error that tells of it. Its cause is what went wrong
+  # on the way.
+  # collar: none, .check_return alone calls it; driver_left_open_spec.cr covers it through the lenders.
+  private def self.undo_left_open(state : TransactionState, action : ConnectionRule::Action) : NoReturn
     callbacks = [] of Proc(Nil)
     connection = state.raw_connection
-    server = state.adapter.server_transaction_state(connection)
-    action = ConnectionRule.decide(ConnectionRule::Holder::Current, true, server, ConnectionRule::Move::GiveBack)
     begin
       if action.discard?
         discard(connection)
@@ -203,9 +238,7 @@ module Grant::Transaction
       begin
         run_due_callbacks(callbacks)
       ensure
-        # Close before running a second generation of callbacks. The pin
-        # still points at this connection, so reentry stops at the close.
-        check_return(state.adapter, connection, after_callbacks: true) if open_state_on?(connection)
+        close_after_callbacks(connection)
       end
     end
     raise LeftOpenError.new
@@ -215,37 +248,17 @@ module Grant::Transaction
     raise LeftOpenError.new(cause: ex)
   end
 
-  # Makes the last decision before release. A confirmed MySQL end or a
-  # checkout without a raw statement needs no extra network round trip.
-  # :nodoc:
-  # collar: none, driver_return_spec.cr exercises all three server answers.
-  def self.check_return(adapter : Grant::Adapter::Base, connection : DB::Connection, after_callbacks : Bool = false) : Nil
+  # A callback can begin a transaction, because the connection is still lent. One
+  # that it left open ends with the connection, so that the callbacks which are due
+  # then find it closed and cannot begin another.
+  # collar: none, .undo_left_open alone calls it; "4a" in driver_return_spec.cr covers it.
+  private def self.close_after_callbacks(connection : DB::Connection) : Nil
+    action = ConnectionRule.decide(ConnectionRule::Holder::Current, note_on(connection), ConnectionRule::Move::AfterCallbacks) { ServerState::Unknown }
+    return unless action.discard?
+
     state = open_state_on?(connection)
-    if state && !after_callbacks
-      undo_left_open(state)
-    end
-    server = server_state_at_return(adapter, connection, noted: !!state)
-    move = after_callbacks ? ConnectionRule::Move::AfterCallbacks : ConnectionRule::Move::GiveBack
-    action = ConnectionRule.decide(ConnectionRule::Holder::Current, !!state, server, move)
-    return if action.pool?
     discard(connection)
-    if action.warn?
-      Grant::Log.warn { "Closed a connection whose server transaction state was unknown" }
-    elsif state
-      run_due_callbacks(finalize_rollback(state))
-    else
-      raise LeftOpenError.new("A SQL transaction was still open when the block ended. The connection was closed.")
-    end
-  end
-
-  # Unread rows come first, for every database: the next statement would read them
-  # as its own answer. Only then may MySQL spare its question.
-  # collar: none, driver_return_spec.cr leaves rows unread with and without a loan and counts the questions.
-  private def self.server_state_at_return(adapter : Grant::Adapter::Base, connection : DB::Connection, noted : Bool) : ServerState
-    return ServerState::Unknown if adapter.unread_result?(connection)
-    return ServerState::None if adapter.mysql? && !connection.grant_needs_probe? && !noted
-
-    adapter.server_transaction_state(connection)
+    run_due_callbacks(finalize_rollback(state)) if state
   end
 
   private def self.discard(connection : DB::Connection) : Nil
@@ -263,7 +276,8 @@ module Grant::Transaction
 
   # Makes *state* the innermost transaction, also when one on another connection
   # was opened inside it, and lets plain blocks and saves join it. Returns what
-  # undoes this.
+  # undoes this. The stack has one entry for each connection on which this fiber has
+  # a transaction open, and the search starts at the innermost.
   # collar: none, .begin_on_lent_connection? alone calls it; "blocks inside each other" in driver_transaction_spec.cr covers it.
   private def self.enter_level(state : TransactionState) : Proc(Nil)
     was_joinable = state.joinable?

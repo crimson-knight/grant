@@ -477,8 +477,9 @@ describe "the owner and the last server answer" do
 end
 
 describe "transaction decision storage" do
-  it "keeps holder, move, server state and action to one byte each" do
+  it "keeps holder, note, move, server state and action to one byte each" do
     sizeof(Grant::Transaction::ConnectionRule::Holder).should eq(1)
+    sizeof(Grant::Transaction::ConnectionRule::Note).should eq(1)
     sizeof(Grant::Transaction::ConnectionRule::Move).should eq(1)
     sizeof(Grant::Transaction::ServerState).should eq(1)
     sizeof(Grant::Transaction::ConnectionRule::Action).should eq(1)

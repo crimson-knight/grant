@@ -7,13 +7,12 @@ require "./driver_transaction_note"
 # ends that the database refuses, up to a number of moves.
 #
 # The facts are the open blocks, the rows written in each and the transactions
-# that are open. `Plan` changes them with plain arrays and knows nothing of Grant.
+# that are open. `Plan` changes them with plain arrays. It is written from what an
+# app is promised (which rows, callbacks, records and errors), and asks Grant's
+# rules nowhere, so that a wrong rule cannot excuse itself.
 # `Run` makes the same moves on a database and compares the open transactions with
 # its `Plan` after each one; `.broken_rules` compares the rest at the end.
 module DriverTransactionWalk
-  alias Rule = Grant::Transaction::ConnectionRule
-  alias Server = Grant::Transaction::ServerState
-
   RULES = {
     stored:    "A row is stored exactly when every transaction around it ended normally. One in a savepoint that the database refuses to keep and to undo belongs to the transaction around it.",
     callbacks: "after_commit runs once for each stored save, after the outermost end, and after_rollback once for each undone save.",
@@ -184,7 +183,9 @@ module DriverTransactionWalk
     end
 
     private def open(move : Move) : Nil
-      @levels << Level.new(move, Rule.own_end?(!@levels.empty?, !(move.open_grant? || move.forget?)), @number_of_handles)
+      # Inside another block these two end with that one.
+      joins = !@levels.empty? && (move.open_grant? || move.forget?)
+      @levels << Level.new(move, !joins, @number_of_handles)
       return unless move.with_handle?
       @list_of_open << @number_of_handles
       @number_of_handles += 1
@@ -228,10 +229,8 @@ module DriverTransactionWalk
 
       @refusing = nil
       @list_of_refused << (undone ? Move::Undo : Move::Commit)
-      if @levels.size == 1
-        answer = refusing.refuse_ends? ? Server::Open : Server::None
-        @loses_connection = Rule.decide(Rule::Holder::Current, true, answer, Rule::Move::Rollback).discard?
-      end
+      # A transaction whose ROLLBACK was refused is still open on the server.
+      @loses_connection = refusing.refuse_ends? if @levels.size == 1
       # A ROLLBACK follows a refused COMMIT. When it is refused as well, the rows of
       # a savepoint stay with the transaction around it.
       leave(undone: refusing.refuse_commit? || @levels.size == 1)
@@ -274,7 +273,7 @@ module DriverTransactionWalk
     callbacks: Fault::LosesCallbacks,
     records:   Fault::ForgetsRecords,
     errors:    Fault::RaisesItsOwnError,
-    free:      Fault::StaysOpen,
+    free:      Fault::ForgetsWithoutRollback,
     left_open: Fault::GoesBackOpen,
     handles:   Fault::ListsAnEndedSavepoint,
     refused:   Fault::RaisesTheSecondRefusal,
@@ -285,14 +284,14 @@ module DriverTransactionWalk
     LosesCallbacks
     ForgetsRecords
     RaisesItsOwnError
-    StaysOpen
+    ForgetsWithoutRollback
     GoesBackOpen
     ListsAnEndedSavepoint
     RaisesTheSecondRefusal
 
     # Whether the end of `with_connection` finds nothing to undo.
     def lends_without_looking? : Bool
-      stays_open? || goes_back_open?
+      forgets_without_rollback? || goes_back_open?
     end
   end
 
@@ -321,13 +320,23 @@ module DriverTransactionWalk
     end
 
     def commit : Nil
-      return close if @fault.stays_open? && !@nested
+      return forget if @fault.forgets_without_rollback? && !@nested
       state.pending_callbacks.clear if @fault.loses_callbacks?
       @fault.lists_an_ended_savepoint? && @nested ? commit_and_list_again : @intact.commit
       close
     rescue error
       raise error unless @fault.raises_the_second_refusal?
       raise DB::Error.new("the database refused ROLLBACK")
+    end
+
+    # Clears each note that Grant has of the transaction, and sends nothing.
+    private def forget : Nil
+      state.close
+      Grant::Transaction.clear_fiber_stack
+      connection.grant_transaction_state = nil
+      connection.grant_transaction_owner = nil
+      connection.grant_leave_transaction
+      close
     end
 
     private def commit_and_list_again : Nil
@@ -342,7 +351,7 @@ module DriverTransactionWalk
     end
 
     def rollback : Nil
-      return commit if @fault.stays_open? || (@fault.keeps_undone_rows? && @nested)
+      return commit if @fault.forgets_without_rollback? || (@fault.keeps_undone_rows? && @nested)
       state.pending_callbacks.clear if @fault.loses_callbacks?
       state.list_of_record_rollback_actions.clear if @fault.forgets_records?
       @intact.rollback
@@ -617,8 +626,8 @@ module DriverTransactionWalk
     error.is_a?(AppError) && error.message == "the app's own"
   end
 
-  # Whether *raw* has no open transaction, and a new one ends with a new row
-  # stored. Undoes one that was left open.
+  # Whether *raw* is open and its server says that it has no transaction. It only
+  # looks, so it goes before anything that would repair the session.
   def self.clean_session?(raw : DB::Connection) : Bool
     !raw.closed? && DriverTransactionDatabase.adapter.server_transaction_state(raw).none?
   end
@@ -666,68 +675,92 @@ module DriverTransactionWalk
   end
 end
 
-# The small product of holder, note, server and move. Assertions use the
-# promises, independently of the action selected by the production table.
+# The rule at each boundary of a transaction, for every holder, note, move and
+# answer of the server. The promises are written out here, without the table.
 module DriverTransactionWalk
-  enum FaultAtReturn
-    IgnoresOwner
-    PoolsRawBegin
-    TrustsUnknown
-    SkipsUndo
-    RepeatsCallbacks
-    KeepsFailedRollback
-    SkipsCommitRecovery
+  private alias Rule = Grant::Transaction::ConnectionRule
+  private alias Server = Grant::Transaction::ServerState
+
+  # One question to the table, its answer, and whether it asked the server.
+  record Boundary, holder : Rule::Holder, note : Rule::Note, move : Rule::Move, server : Server, action : Rule::Action, asked : Bool do
+    # Whether a transaction is open that Grant knows of.
+    def noted? : Bool
+      note.grant? || note.driver?
+    end
+
+    def to_s(io : IO) : Nil
+      io << "holder " << holder << ", note " << note << ", at " << move << ", server " << server << ": " << action
+    end
   end
 
-  RETURN_RULES = {
-    FaultAtReturn::IgnoresOwner        => :owner,
-    FaultAtReturn::PoolsRawBegin       => :raw_begin,
-    FaultAtReturn::TrustsUnknown       => :unknown,
-    FaultAtReturn::SkipsUndo           => :forgotten,
-    FaultAtReturn::RepeatsCallbacks    => :callback,
-    FaultAtReturn::KeepsFailedRollback => :failed_rollback,
-    FaultAtReturn::SkipsCommitRecovery => :failed_commit,
+  BOUNDARY_RULES = {
+    "Nobody begins on a connection where BEGIN is under way, or in a transaction that another fiber holds." => ->(at : Boundary) {
+      !at.move.begin? || at.action.refuse? == (at.note.starting? || (at.noted? && !at.holder.current?))
+    },
+    "The fiber that holds the connection starts a transaction, or a savepoint of the open one." => ->(at : Boundary) {
+      !at.move.begin? || !at.holder.current? || at.note.starting? || (at.noted? ? at.action.savepoint? : at.action.start?)
+    },
+    "On a connection that nobody lent, crystal-db begins its own transaction." => ->(at : Boundary) {
+      at.action.driver? == (at.move.begin? && at.note.nothing? && !at.holder.current?)
+    },
+    "A connection goes back to the pool exactly when nothing is noted and its server has no transaction." => ->(at : Boundary) {
+      at.action.pool? == (at.move.give_back? && at.note.nothing? && at.server.none?)
+    },
+    "A connection that comes back with a transaction of SQL text is closed." => ->(at : Boundary) {
+      !(at.move.give_back? && at.note.nothing? && at.server.open?) || at.action.discard?
+    },
+    "A connection that comes back in an unknown state is closed with a warning." => ->(at : Boundary) {
+      at.action.warn? == (at.move.give_back? && at.note.nothing? && at.server.unknown?)
+    },
+    "After a failed COMMIT, a transaction that is still open is rolled back." => ->(at : Boundary) {
+      !at.move.commit? || at.note.starting? || at.action == {Rule::Action::Settle, Rule::Action::Undo, Rule::Action::Discard}[at.server.value]
+    },
+    "After a failed ROLLBACK, the connection stays only when its server has no transaction." => ->(at : Boundary) {
+      !at.move.rollback? || at.note.starting? || at.action == {Rule::Action::Settle, Rule::Action::Discard, Rule::Action::Discard}[at.server.value]
+    },
+    "A transaction that is still open when its loan ends is undone, by closing the connection when its state is unknown." => ->(at : Boundary) {
+      ends_with_the_loan = at.noted? && (at.move.end_loan? || at.move.give_back? || (at.move.end_tenant? && at.note.driver?))
+      !ends_with_the_loan || (at.server.unknown? ? at.action.discard? : at.action.undo?)
+    },
+    "Only a transaction of Grant's `begin_transaction` goes on after the tenant block it began in." => ->(at : Boundary) {
+      at.action.keep? == (at.move.end_tenant? && at.note.grant?)
+    },
+    "What a callback left open ends with the connection." => ->(at : Boundary) {
+      !(at.move.after_callbacks? && at.noted?) || at.action.discard?
+    },
+    "While BEGIN is under way, every end closes the connection." => ->(at : Boundary) {
+      at.move.begin? || !at.note.starting? || at.action.discard?
+    },
+    "The end of a block has nothing to do when nothing is noted." => ->(at : Boundary) {
+      at.action.pass? == (at.note.nothing? && (at.move.end_loan? || at.move.end_tenant? || at.move.after_callbacks?))
+    },
+    "The server is asked only where its answer matters." => ->(at : Boundary) {
+      matters = at.move.commit? || at.move.rollback? || at.move.give_back? || (at.noted? && at.move.end_loan?) || (at.note.driver? && at.move.end_tenant?)
+      at.asked == (matters && !at.note.starting?)
+    },
   }
 
-  def self.walk_returns(fault : FaultAtReturn? = nil) : {UInt8, Set(Symbol)}
-    cases = 0_u8
-    broken = Set(Symbol).new
+  # Asks the table every question. Gives their number, and each answer that breaks
+  # a rule, with that rule.
+  def self.walk_boundaries : Tuple(UInt8, Array(String))
+    number_of_questions = 0_u8
+    broken = [] of String
     Rule::Holder.each do |holder|
-      {false, true}.each do |noted|
-        Server.each do |server|
-          Rule::Move.each do |move|
-            cases += 1
-            action = Rule.decide(holder, noted, server, move)
-            if move.begin?
-              action = Rule::Action::Driver if fault == FaultAtReturn::IgnoresOwner
-              broken << :owner if holder.other? && noted && !action.refuse?
-              broken << :idle if !holder.current? && !noted && !action.driver?
-              broken << :driver if holder.current? && !(noted ? action.savepoint? : action.start?)
-            elsif move.commit? || move.rollback?
-              action = Rule::Action::Settle if move.rollback? && fault == FaultAtReturn::KeepsFailedRollback
-              action = Rule::Action::Discard if move.commit? && fault == FaultAtReturn::SkipsCommitRecovery
-              broken << :confirmed if server.none? && !action.settle?
-              broken << :failed_rollback if move.rollback? && !server.none? && !action.discard?
-              broken << :failed_commit if move.commit? && server.open? && !action.undo?
-              broken << :unknown if server.unknown? && !action.discard?
-            elsif !noted
-              action = Rule::Action::Pool if fault == FaultAtReturn::PoolsRawBegin || fault == FaultAtReturn::TrustsUnknown
-              broken << :clean if server.none? && !action.pool?
-              broken << :raw_begin if server.open? && !action.discard?
-              broken << :unknown if server.unknown? && !action.warn?
-            elsif move.after_callbacks?
-              action = Rule::Action::Undo if fault == FaultAtReturn::RepeatsCallbacks
-              broken << :callback unless action.discard?
-            else
-              action = Rule::Action::Pool if fault == FaultAtReturn::SkipsUndo
-              broken << :forgotten if server.open? && !action.undo?
-              broken << :ended if server.none? && !action.settle?
-              broken << :unknown if server.unknown? && !action.discard?
+      Rule::Note.each do |note|
+        Rule::Move.each do |move|
+          Server.each do |server|
+            number_of_questions += 1
+            asked = false
+            action = Rule.decide(holder, note, move) do
+              asked = true
+              server
             end
+            at = Boundary.new(holder, note, move, server, action, asked)
+            BOUNDARY_RULES.each { |rule, holds| broken << "#{rule} #{at}" unless holds.call(at) }
           end
         end
       end
     end
-    {cases, broken}
+    {number_of_questions, broken}
   end
 end

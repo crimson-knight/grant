@@ -234,6 +234,10 @@ module Grant::Transaction
     # True when opened through the manual `begin_transaction` API.
     property? manual : Bool = false
 
+    # True when crystal-db's `begin_transaction` or `transaction` opened it.
+    # :nodoc:
+    property? begun_by_driver : Bool = false
+
     # Manually opened savepoint handles, innermost last.
     getter manual_savepoints = [] of Handle
 
@@ -638,7 +642,7 @@ module Grant::Transaction
 
     if options.independent && !owns_connection
       run_real(adapter, options) { yield }
-    elsif ConnectionRule.own_end?(true, options.independent || options.requires_new || !state.joinable?)
+    elsif options.independent || options.requires_new || !state.joinable?
       run_savepoint(state, options.joinable, nil) { yield }
     else
       run_joined { yield }
@@ -928,6 +932,7 @@ module Grant::Transaction
         rescue error
           settle_error = error
           raise error unless raised
+          Grant::Log.warn(exception: error) { "Preserving the block's own error after its rollback failed" }
         end
       end
     end
@@ -964,8 +969,9 @@ module Grant::Transaction
       rescue commit_error
         begin
           connection = state.raw_connection
-          answer = state.adapter.server_transaction_state(connection)
-          action = ConnectionRule.decide(ConnectionRule::Holder::Current, true, answer, ConnectionRule::Move::Commit)
+          action = ConnectionRule.decide(ConnectionRule::Holder::Current, note_on(connection), ConnectionRule::Move::Commit) do
+            state.adapter.server_transaction_state(connection)
+          end
           if action.undo?
             log_failed_rollback("COMMIT") { abort_real(state, callbacks) }
           else
@@ -1023,8 +1029,9 @@ module Grant::Transaction
         send_rollback(connection, state.adapter, "ROLLBACK") { }
       end
     rescue error
-      answer = state.adapter.server_transaction_state(connection)
-      action = ConnectionRule.decide(ConnectionRule::Holder::Current, true, answer, ConnectionRule::Move::Rollback)
+      action = ConnectionRule.decide(ConnectionRule::Holder::Current, note_on(connection), ConnectionRule::Move::Rollback) do
+        state.adapter.server_transaction_state(connection)
+      end
       begin
         if action.discard?
           discard(connection)
@@ -1240,9 +1247,9 @@ module Grant::Transaction
   end
 
   # Opens a real transaction on *conn* with *statements*. When *owned*, its end
-  # gives *conn* back to the pool.
+  # gives *conn* back to the pool. *by_driver* notes that crystal-db asked for it.
   @[TypeOnce]
-  private def self.begin_manual_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, statements : Array(String), owned : Bool = false) : Handle
+  private def self.begin_manual_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, statements : Array(String), owned : Bool = false, by_driver : Bool = false) : Handle
     conn.grant_transaction_owner = Fiber.current
     begin
       send_begin(conn, adapter, statements)
@@ -1253,6 +1260,7 @@ module Grant::Transaction
     end
 
     state = TransactionState.new(conn, options, adapter)
+    state.begun_by_driver = by_driver
     conn.grant_transaction_state = state
     state.manual = true
     state.owns_connection = owned
@@ -1337,6 +1345,22 @@ module Grant::Transaction
     return unless state.owns_connection?
 
     state.adapter.give_back(state.raw_connection)
+  end
+
+  # Whether a handle of Grant's `begin_transaction` still has a transaction open on
+  # *connection*, which the outermost tenant block is about to give back to the
+  # pool. The transaction owns the connection from then on, as one that began
+  # outside every block does.
+  # :nodoc:
+  @[TypeOnce]
+  def self.keep_connection?(connection : DB::Connection) : Bool
+    return false if connection.closed?
+    action = ConnectionRule.decide(ConnectionRule::Holder::Current, note_on(connection), ConnectionRule::Move::EndTenant) { ServerState::Unknown }
+    state = open_state_on?(connection) if action.keep?
+    return false unless state
+
+    state.owns_connection = true
+    true
   end
 
   # Runs *block* inside a named savepoint of the open transaction on *adapter*.

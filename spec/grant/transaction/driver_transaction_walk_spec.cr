@@ -2,6 +2,7 @@ require "../../spec_helper"
 require "./driver_transaction_walk"
 
 private alias Walk = DriverTransactionWalk
+private alias Rule = Grant::Transaction::ConnectionRule
 
 # The most moves in one case, the moves to take them from, and how many cases that
 # makes. A server answers over a socket, so it gets fewer.
@@ -33,30 +34,32 @@ describe "crystal-db's transaction and Grant's in every order on one connection"
 end
 
 describe "the decisions at a transaction boundary" do
-  it "checks every holder, note, server answer and move" do
-    cases, broken = Walk.walk_returns
-    cases.should eq(90)
+  it "keeps every rule for each holder, note, move and answer of the server" do
+    number_of_questions, broken = Walk.walk_boundaries
     broken.should be_empty
+    number_of_questions.should eq(252)
   end
 
-  Walk::RETURN_RULES.each do |fault, rule|
-    it "detects #{fault} by the #{rule} rule" do
-      Walk.walk_returns(fault)[1].should contain(rule)
+  it "refuses a fiber that was lent nothing, whatever is noted" do
+    {Rule::Note::Starting, Rule::Note::Grant, Rule::Note::Driver}.each do |note|
+      Rule.decide(Rule::Holder::Nobody, note, Rule::Move::Begin) { raise "asked the server" }.should eq(Rule::Action::Refuse)
     end
   end
 
-  it "fails the free rule when the note is cleared and no ROLLBACK is sent" do
+  it "refuses to begin while BEGIN is under way on the same fiber" do
     DriverTransactionDatabase.prepare do
-      database = DriverTransactionDatabase.adapter.database
-      database.using_connection do |raw|
-        CURRENT_ADAPTER == "mysql" ? raw.unprepared.exec("BEGIN") : raw.exec("BEGIN")
-        raw.grant_enter_transaction
-        DriverTransactionDatabase.write_raw(raw, "lost")
-        raw.grant_leave_transaction
-        Walk.clean_session?(raw).should be_false, Walk::RULES[:free]
-        raw.close
+      raw = DriverTransactionNote.with_connection(&.itself)
+      answers = [] of String
+      begin_too = ->(statement : String) do
+        answers << Walk.answer { raw.begin_transaction } if statement.starts_with?("BEGIN") && answers.size < 2
+        nil
       end
-      DriverTransactionDatabase.stored.should be_empty
+      RefusedStatement.listen(begin_too) do
+        DriverTransactionNote.transaction { DriverTransactionNote.create!(body: "not lent") }
+        DriverTransactionNote.with_connection(&.transaction { DriverTransactionNote.create!(body: "lent") })
+      end
+      answers.should eq(["DB::Error: There is an existing transaction in this connection"] * 2)
+      DriverTransactionDatabase.stored.should eq(["lent", "not lent"])
       DriverTransactionDatabase.number_of_held_connections.should eq(0)
     end
   end

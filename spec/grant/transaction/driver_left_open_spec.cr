@@ -344,7 +344,7 @@ describe Grant::Transaction::LeftOpenError do
           NoteDatabase.with_tenant_schema do |schema|
             expect_raises(IndexError, "the block failed") do
               Grant::SchemaTenant.with(schema, adapter: NoteDatabase.adapter) do
-                Grant.connection("driver_transaction").begin_transaction
+                Note.with_connection(&.begin_transaction)
                 Note.create!(body: "undone")
                 raise IndexError.new("the block failed")
               end

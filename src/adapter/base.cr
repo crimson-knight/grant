@@ -480,7 +480,7 @@ abstract class Grant::Adapter::Base
         pins[self] = conn
         conn.grant_lent = true
         begin
-          Grant::Transaction.undoing_what_is_left_open(conn) { yield conn }
+          Grant::Transaction.undoing_what_is_left_open(self, conn, Grant::Transaction::ConnectionRule::Move::EndLoan) { yield conn }
         ensure
           pins.delete(self)
         end
@@ -568,9 +568,13 @@ abstract class Grant::Adapter::Base
       unless returned
         returned = true
         @active_checkouts.sub(1)
-        connection.close if aged?(connection)
-        connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
-        give_back(connection, failed)
+        # A handle that was opened in a tenant's block and is still open keeps the
+        # connection, and gives it back at its end.
+        unless connection.grant_had_tenant_path? && Grant::Transaction.keep_connection?(connection)
+          connection.close if aged?(connection)
+          connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
+          give_back(connection, failed)
+        end
       end
     end
   end

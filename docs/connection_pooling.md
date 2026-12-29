@@ -217,6 +217,11 @@ User.with_connection do |raw|
 end # raises Grant::Transaction::LeftOpenError, and Ada is not stored
 ```
 
+This is the work of the outermost block, the one that took the connection from
+the pool. A `with_connection` inside it, or inside an open transaction, uses the
+same connection and leaves it as it is: a savepoint that you open there and do not
+end goes on, and ends with the transaction around it.
+
 When the block raises an error of its own, that error reaches you instead, and
 the rollback is logged as a warning. The pool translates an escaping
 `IO::Error` to `Grant::ConnectionFailed`.
