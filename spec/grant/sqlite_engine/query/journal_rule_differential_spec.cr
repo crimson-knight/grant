@@ -324,3 +324,38 @@ describe "Whether a statement writes more than one thing, next to C SQLite 3.55.
     end
   end
 end
+
+describe "Boolean names from a query source" do
+  {"CREATE VIEW w AS SELECT a AS false FROM s", "WITH w AS (SELECT a AS false FROM s)"}.each do |definition|
+    view = definition.starts_with?("CREATE")
+    Rules.check("false from #{definition} can reach abs", true, view ? Rules::PLAIN + [definition] : Rules::PLAIN,
+      "#{view ? "" : definition} INSERT INTO t(a, v) SELECT false AND abs(false), #{Rules::LONG} FROM w")
+  end
+end
+
+private class CountingJournal < JournalFlags::Query::JournalCoding
+  getter visits = 0_u32
+
+  private def expression(value : JournalFlags::SQL::Expression) : Nil
+    @visits += 1
+    super
+  end
+end
+
+describe "journal expression visits" do
+  it "visits each operand once through twenty nested simplifications" do
+    engine = JournalFlags::Engine.new(Rules::PLAIN)
+    begin
+      value = "v"
+      counts = (1_u8..20_u8).map do
+        value = "((#{value} AND 1) + 0)"
+        coding = CountingJournal.new(engine.session, lists_every_reason: true)
+        engine.reasons("UPDATE t SET v = #{value}", coding)
+        coding.visits
+      end
+      counts.should eq((1_u32..20_u32).map { |depth| 1_u32 + 4_u32 * depth })
+    ensure
+      engine.close
+    end
+  end
+end

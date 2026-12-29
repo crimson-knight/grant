@@ -177,3 +177,22 @@ describe "a write that fails or skips its row (issue 522)" do
       {"SELECT a, b FROM t" => ["21|21"], orphans => [] of String})
   end
 end
+
+describe "Boolean names in a failed UPDATE" do
+  oversized = "CASE id WHEN 2 THEN zeroblob(1000000001) ELSE 7 END"
+  {"false" => "false", "t.false" => "false", %("false") => "false", "true" => "true"}.each do |term, column|
+    before = ["CREATE TABLE t(id INTEGER PRIMARY KEY, #{column} INTEGER, v)",
+              "INSERT INTO t VALUES (1,0,1), (2,1,2)", "BEGIN", "INSERT INTO t VALUES (3,0,3)"]
+    FailedWriteFixture.check("#{term} names the column and preserves the earlier INSERT", before,
+      "UPDATE t SET v = #{oversized} WHERE #{term} OR id = 1", "string or blob too big",
+      {"SELECT * FROM t ORDER BY id" => ["1|0|1", "2|1|2", "3|0|3"]}, ["COMMIT"])
+  end
+
+  before = ["CREATE TABLE t(id INTEGER PRIMARY KEY, v)", "INSERT INTO t VALUES (1,1),(2,2)", "BEGIN", "INSERT INTO t VALUES (3,3)"]
+  FailedWriteFixture.check("false leaves one key when the name is missing", before,
+    "UPDATE t SET v = zeroblob(1000000001) WHERE false OR id = 1", "string or blob too big",
+    {"SELECT * FROM t ORDER BY id" => ["1|1", "2|2"]}, ["BEGIN", "COMMIT"])
+  FailedWriteFixture.check("true admits both keys when the name is missing", before,
+    "UPDATE t SET v = #{oversized} WHERE true OR id = 1", "string or blob too big",
+    {"SELECT * FROM t ORDER BY id" => ["1|1", "2|2", "3|3"]}, ["COMMIT"])
+end
