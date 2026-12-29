@@ -107,6 +107,23 @@ require "../../support/statement_recorder"
     enable_nested_saves
   end
 
+  # Exercises the generated methods directly, as in the manual guide.
+  class NatManualMagazine < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_magazines
+    column id : Int64, primary: true
+    column title : String?
+    has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id
+    has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id
+    accepts_nested_attributes_for nat_articles : NatArticle
+    accepts_nested_attributes_for nat_cover : NatCover
+
+    # Tries each association once and reports both results.
+    def store_children : {Bool, Bool}
+      {save_nested_nat_articles, save_nested_nat_cover}
+    end
+  end
+
   class NatArticle < Grant::Base
     class_property? refusing = false
     before_save :refuse
@@ -1468,6 +1485,32 @@ describe "nested attributes" do
   end
 
   describe "mixed associations" do
+    it "retries both manual writers after one refusal and rollback", tags: "parent700" do
+      owner = NatManualMagazine.create!(title: "Manual")
+      owner.nat_articles_attributes = {title: "Lead"}
+      owner.nat_cover_attributes = {color: "Blue"}
+      submitted = owner.nested_attributes_data
+      NatCover.refusing = true
+      NatManualMagazine.transaction do
+        owner.store_children.should eq({true, false})
+        nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
+        {NatArticle.count, NatCover.count}.should eq({1, 0})
+        owner.nested_attributes_data.keys.should eq(["nat_cover"])
+        raise Grant::Transaction::Rollback.new
+      end
+      {NatArticle.count, NatCover.count}.should eq({0, 0})
+      owner.nested_attributes_data.should eq(submitted)
+      NatCover.refusing = false
+      owner.errors.clear
+      owner.store_children.should eq({true, true})
+      owner.nested_attributes_data.should be_empty
+      owner.store_children.should eq({true, true})
+      NatArticle.all.map { |article| {article.nat_magazine_id, article.title} }.should eq([{owner.id, "Lead"}])
+      NatCover.all.map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{owner.id, "Blue"}])
+    ensure
+      NatCover.refusing = false
+    end
+
     {true, false}.each do |article_refused|
       {:rollback, :savepoint, :commit, :replace, :during}.each do |ending|
         it "keeps the mixed submission through #{ending} with article refusal #{article_refused}" do
