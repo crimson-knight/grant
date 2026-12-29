@@ -300,15 +300,7 @@ module Grant::SQLiteEngine::Query
     # one or more UNION operators (no EXCEPT/INTERSECT, and no UNION before
     # a UNION ALL).
     private def union_and_union_all?(operators : Array(SQL::CompoundOperator)) : Bool
-      index = operators.size - 1
-      while index >= 0 && operators[index].union?
-        index -= 1
-      end
-      while index >= 0
-        return false unless operators[index].union_all?
-        index -= 1
-      end
-      true
+      operators.reverse_each.skip_while(&.union?).all?(&.union_all?)
     end
 
     # unionWithLimitOne: rightmost operator is UNION, no OFFSET, and LIMIT

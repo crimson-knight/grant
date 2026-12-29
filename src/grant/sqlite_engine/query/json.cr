@@ -74,23 +74,23 @@ module Grant::SQLiteEngine::Query
     # (decimal or JSON5 hex) into an Int64 if it fits, else a Float64.
     # Returns {0, ival, 0.0} for integer, {1, 0, rval} for double,
     # {2, 0, 0.0} for syntax error.
-    def self.convert_integer(text : Bytes) : {Int32, Int64, Float64}
+    def self.convert_integer(text : Bytes) : {UInt8, Int64, Float64}
       size = text.size
-      return {2, 0_i64, 0.0} if size == 0
-      k = 0
+      return {2_u8, 0_i64, 0.0} if size == 0
+      k = 0_u32
       negative = false
       if text[0] == '-'.ord
         negative = true
-        k = 1
+        k = 1_u32
       elsif text[0] == '+'.ord
-        k = 1
+        k = 1_u32
       end
       magnitude = 0_u64
       overflow = 1.0
       if k + 2 < size && text[k] == '0'.ord && (text[k + 1] == 'x'.ord || text[k + 1] == 'X'.ord)
         k += 2
         while k < size
-          return {2, 0_i64, 0.0} unless hex_digit?(text[k])
+          return {2_u8, 0_i64, 0.0} unless hex_digit?(text[k])
           if (magnitude >> 60) != 0_u64
             overflow *= 16.0
           else
@@ -99,11 +99,11 @@ module Grant::SQLiteEngine::Query
           k += 1
         end
       elsif k >= size
-        return {2, 0_i64, 0.0}
+        return {2_u8, 0_i64, 0.0}
       else
         while k < size
           byte = text[k]
-          return {2, 0_i64, 0.0} if byte < '0'.ord || byte > '9'.ord
+          return {2_u8, 0_i64, 0.0} if byte < '0'.ord || byte > '9'.ord
           if (magnitude >> 60) != 0_u64
             overflow *= 10.0
           else
@@ -115,11 +115,11 @@ module Grant::SQLiteEngine::Query
       if overflow > 1.0 || (magnitude > 0x7fffffffffffffff_u64 && (!negative || magnitude > 0x8000000000000000_u64))
         real = overflow * magnitude.to_f64
         real = -real if negative
-        return {1, 0_i64, real}
+        return {1_u8, 0_i64, real}
       end
       integer = magnitude.unsafe_as(Int64)
       integer = -integer if negative && magnitude != 0x8000000000000000_u64
-      {0, integer, 0.0}
+      {0_u8, integer, 0.0}
     end
 
     # sqlite3CtypeMap classes.
@@ -422,11 +422,11 @@ module Grant::SQLiteEngine::Query
         when FLOAT5
           return malformed_at(index, header, size, output) if size == 0
           text = @blob[payload, size]
-          k = 0
+          k = 0_u32
           if text[0] == '-'.ord
             output.write_byte('-'.ord.to_u8)
             return malformed_at(index, header, size, output) if size <= 1
-            k = 1
+            k = 1_u32
           end
           output.write_byte('0'.ord.to_u8) if text[k]? == '.'.ord
           while k < size

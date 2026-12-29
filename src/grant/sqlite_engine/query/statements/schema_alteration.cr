@@ -227,7 +227,7 @@ module Grant::SQLiteEngine::Query
       table_index = table_index_of(tokens)
       tokens.each_with_index do |token, index|
         next unless token.same_name?(old_name)
-        named = table_reference?(tokens, index, table_index, type, own, label)
+        named = table_reference?(tokens, index.to_u32, table_index, type, own, label)
         replacements[index] = replacement if named
       end
       SchemaAlteration.edit(sql, tokens, replacements)
@@ -235,12 +235,12 @@ module Grant::SQLiteEngine::Query
 
     # The first ON of an index or a trigger stands before its table, which a
     # trigger may write with its schema.
-    private def table_index_of(tokens : Array(SourceToken)) : Int32?
-      on_index = tokens.index(&.kind.on?) || return
+    private def table_index_of(tokens : Array(SourceToken)) : UInt32?
+      on_index = tokens.index(&.kind.on?).try(&.to_u32) || return
       tokens[on_index + 2]?.try(&.kind.dot?) ? on_index + 3 : on_index + 1
     end
 
-    private def table_reference?(tokens : Array(SourceToken), index : Int32, table_index : Int32?, type : String, own : Bool, label : String) : Bool
+    private def table_reference?(tokens : Array(SourceToken), index : UInt32, table_index : UInt32?, type : String, own : Bool, label : String) : Bool
       return false if index == 0
       legacy = @session.legacy_alter_table?
       previous = tokens[index - 1].kind
@@ -256,13 +256,13 @@ module Grant::SQLiteEngine::Query
     end
 
     # C resolves `p.v` in a CHECK or an index against the new name only.
-    private def refuse_table_before_column(tokens : Array(SourceToken), index : Int32, type : String, label : String) : NoReturn
+    private def refuse_table_before_column(tokens : Array(SourceToken), index : UInt32, type : String, label : String) : NoReturn
       table_name = SQL::Parser.dequote(tokens[index].text)
       column = tokens[index + 2]?.try { |token| SQL::Parser.dequote(token.text) }
       raise SQLError.new("error in #{type} #{label} after rename: no such column: #{table_name}.#{column}")
     end
 
-    private def source_reference?(tokens : Array(SourceToken), index : Int32, previous : SQL::TokenKind, trigger : Bool) : Bool
+    private def source_reference?(tokens : Array(SourceToken), index : UInt32, previous : SQL::TokenKind, trigger : Bool) : Bool
       return true if trigger && (previous.into? || previous.update?)
       return true if previous.from? || previous.join_keyword? || previous.join?
       return true if previous.comma? && view_from_list?(tokens, index)
@@ -270,19 +270,19 @@ module Grant::SQLiteEngine::Query
     end
 
     # True when the comma before *index* separates FROM items.
-    private def view_from_list?(tokens : Array(SourceToken), index : Int32) : Bool
-      depth = 0
-      position = index - 1
-      while position >= 0
+    private def view_from_list?(tokens : Array(SourceToken), index : UInt32) : Bool
+      depth = 0_u32
+      (0_u32...index).reverse_each do |position|
         token = tokens[position]
         depth += 1 if token.kind.right_paren?
-        depth -= 1 if token.kind.left_paren?
-        return false if depth < 0
+        if token.kind.left_paren?
+          return false if depth == 0
+          depth -= 1
+        end
         if depth == 0
           return true if token.kind.from?
           return false if token.kind.select? || token.kind.where? || token.kind.on?
         end
-        position -= 1
       end
       false
     end
@@ -444,23 +444,23 @@ module Grant::SQLiteEngine::Query
       start = add + 1
       start += 1 if tokens[start]?.try(&.kind.column?)
       first = tokens[start]? || raise Error.new("ADD COLUMN without a column")
-      finish = fragment_end(tokens.last.finish)
-      @text.byte_slice(first.start, finish - first.start)
+      finish = fragment_end(tokens.last.finish.to_u32)
+      @text.byte_slice(first.start, finish.to_i32 - first.start)
     end
 
     # alterRtrimFragment keeps a closed block comment but drops a trailing
     # comment that would swallow the closing parenthesis of CREATE TABLE.
     # The tokenizer has already consumed every quoted value and identifier.
-    private def fragment_end(finish : Int32) : Int32
+    private def fragment_end(finish : UInt32) : UInt32
       offset = finish
       while offset < @text.bytesize
         case @text.byte_at(offset)
         when '/'.ord
           closing = @text.byte_index("*/", offset + 2) || break
-          finish = offset = closing + 2
+          finish = offset = closing.to_u32 + 2
         when '-'.ord
           newline = @text.byte_index('\n', offset) || break
-          offset = newline + 1
+          offset = newline.to_u32 + 1
         else
           offset += 1
         end

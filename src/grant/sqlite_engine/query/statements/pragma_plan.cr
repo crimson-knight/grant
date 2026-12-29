@@ -414,7 +414,7 @@ module Grant::SQLiteEngine::Query
       database = table.database
       indexes = table.list_of_index_layouts
       indexes = indexes.reject(&.partial?) if @quick
-      counts = Hash(String, Int64).new(0_i64)
+      counts = Hash(String, UInt64).new(0_u64)
       run = WriteRun.new(@session, [] of Value)
       previous_key = nil
       run.cursor_rows(table) do |rowid, row|
@@ -438,9 +438,9 @@ module Grant::SQLiteEngine::Query
       check_counts(database, indexes, counts, problems)
     end
 
-    private def check_counts(database : Database, indexes : Array(IndexLayout), counts : Hash(String, Int64), problems : Array(String)) : Nil
+    private def check_counts(database : Database, indexes : Array(IndexLayout), counts : Hash(String, UInt64), problems : Array(String)) : Nil
       indexes.each do |index|
-        entries = 0_i64
+        entries = 0_u64
         database.each_index_entry(index.entry) { entries += 1 }
         if entries != counts[index.entry.object_name]
           problems << "wrong # of entries in index #{index.entry.object_name}"

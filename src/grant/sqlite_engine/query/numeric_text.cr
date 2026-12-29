@@ -73,7 +73,7 @@ module Grant::SQLiteEngine::Query
 
     @[AlwaysInline]
     # collar: none, only ato_f calls it; select_spec.cr and printf_spec.cr cover it against C
-    private def self.byte_at(bytes : Bytes, position : Int32) : UInt8
+    private def self.byte_at(bytes : Bytes, position : UInt32) : UInt8
       position < bytes.size ? bytes.unsafe_fetch(position) : 0_u8
     end
 
@@ -190,7 +190,7 @@ module Grant::SQLiteEngine::Query
     # sqlite3AtoF for UTF-8 bytes (stops at NUL, as C strings do).
     # collar: none, select_spec.cr and printf_spec.cr cover it against C
     def self.ato_f(bytes : Bytes) : RealParse
-      position = 0
+      position = 0_u32
       while space?(byte_at(bytes, position))
         position += 1
       end
@@ -451,7 +451,7 @@ module Grant::SQLiteEngine::Query
         round = max_round if round > max_round
         if round == 17
           if digits[15] == '9'.ord && digits[14] == '9'.ord
-            jj = 14
+            jj = 14_u8
             while jj > 0 && digits[jj - 1] == '9'.ord
               jj -= 1
             end
@@ -459,7 +459,7 @@ module Grant::SQLiteEngine::Query
                    1_u64
                  else
                    acc = (digits[0] - 0x30_u8).to_u64
-                   kk = 1
+                   kk = 1_u8
                    while kk < jj
                      acc = acc * 10_u64 + (digits[kk] - 0x30_u8).to_u64
                      kk += 1
@@ -467,21 +467,21 @@ module Grant::SQLiteEngine::Query
                    acc + 1_u64
                  end
             if real == fp10_convert2(v2, (exponent + count - jj).to_i64)
-              round = jj + 1
+              round = jj.to_i32 + 1
             end
           elsif decimal_point >= count || (digits[15] == '0'.ord && digits[14] == '0'.ord && digits[13] == '0'.ord)
-            jj = 13
+            jj = 13_u8
             while digits[jj - 1] == '0'.ord
               jj -= 1
             end
             v2 = (digits[0] - 0x30_u8).to_u64
-            kk = 1
+            kk = 1_u8
             while kk < jj
               v2 = v2 * 10_u64 + (digits[kk] - 0x30_u8).to_u64
               kk += 1
             end
             if real == fp10_convert2(v2, (exponent + count - jj).to_i64)
-              round = jj + 1
+              round = jj.to_i32 + 1
             end
           end
         end

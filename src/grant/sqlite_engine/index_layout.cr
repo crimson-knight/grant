@@ -1,3 +1,5 @@
+require "bit_array"
+
 module Grant::SQLiteEngine
   # How the writer builds and orders the entries of one index of a table
   # (fileformat2.html §2.5, sqlite3CreateIndex): the table columns of its key
@@ -25,11 +27,15 @@ module Grant::SQLiteEngine
     getter list_of_expression_columns : Array(Int32)
     # The key terms whose value SQL computes: an expression or a VIRTUAL
     # column (C's bHasExpr).
-    getter list_of_computed_terms : Array(Int32)
+    getter list_of_computed_terms : Array(UInt16)
+    # One bit per key term, set for the computed ones.
+    private getter computed_mask : BitArray do
+      BitArray.new(key_count).tap { |mask| @list_of_computed_terms.each { |term| mask[term] = true } }
+    end
 
     def initialize(@entry : SchemaEntry, @list_of_key_positions : Array(Int32), @list_of_tail_positions : Array(Int32),
                    @comparator : KeyComparator, @unique : Bool, @primary_key : Bool, @partial : Bool = false,
-                   @list_of_expression_columns : Array(Int32) = [] of Int32, @list_of_computed_terms : Array(Int32) = [] of Int32)
+                   @list_of_expression_columns : Array(Int32) = [] of Int32, @list_of_computed_terms : Array(UInt16) = [] of UInt16)
     end
 
     # Whether some key term is an expression.
@@ -60,7 +66,7 @@ module Grant::SQLiteEngine
     def same_beside_computed_terms?(entry : Array(Value), other : Array(Value)) : Bool
       return false unless entry.size == other.size
       entry.each_index.all? do |field|
-        next true if @list_of_computed_terms.includes?(field)
+        next true if computed_mask[field]?
         column = @comparator.list_of_key_columns[field]? || KeyComparator::ASCENDING_BINARY
         @comparator.compare_values(entry[field], other[field], column.collation) == 0
       end
@@ -152,7 +158,7 @@ module Grant::SQLiteEngine
       end
       computed = (0...positions.size).select do |term|
         positions[term] == EXPRESSION || table.list_of_columns[positions[term]].generated.virtual?
-      end
+      end.map(&.to_u16)
       primary = entry.sql.nil? && same_columns?(terms, table.list_of_primary_key_columns)
       new(entry, positions, tail, KeyComparator.new(columns, encoding), unique, primary, partial, mentioned, computed)
     end

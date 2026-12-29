@@ -82,6 +82,9 @@ module PrintfSpecFixture
       exact.call(call_of("%#{edge - 1}d", 1_i64)),
       modeled.call(call_of("%#{edge}d", 1_i64), at_limit),
       exact.call(call_of("%#{edge + 1}d", 1_i64)),
+      # JSON text, then the spaces that pad it, moved before it or not.
+      exact.call(call_of("%#{edge - 1}j", "x")), exact.call(call_of("%#{edge + 1}j", "x")),
+      exact.call(call_of("%-#{edge - 1}J", "x")), exact.call(call_of("%-#{edge + 1}J", "x")),
       # A third append after the padding and the digit.
       exact.call(call_of("%#{edge - 4}d%s", 1_i64, "abc")),
       modeled.call(call_of("%#{edge - 3}d%s", 1_i64, "abc"), edge % 8 == 0 ? too_big : "text #{edge}"),
@@ -185,7 +188,8 @@ module PrintfSpecFixture
     "printf('%1000000000f', 1.5)", "length(printf('%.100000000f', 1.5))",
     "length(printf('%.100000001f', 1.5))", "length(printf('%.2147483647f', 0.25))", "length(printf('%.*c', 1000000, 'é'))",
     "length(printf('%1000000d', 7))", "length(printf('%-1000000s|', 'x'))", "substr(printf('%.1000f', 1e-300), -20)",
-    "printf('%.*q', 2147483647, 'it''s')",
+    "printf('%.*q', 2147483647, 'it''s')", "printf('%2147483647j', 'it''s')", "printf('%-*J', 2147483647, 'x')",
+    "printf('%.2147483647j|%.*J', 'it''s', 2147483647, 'x')", "length(printf('%1000000j|%-1000000J|', 'x', 'y'))",
     # A refused form after a step where C stops (a scratch buffer past the
     # limit): C gives NULL.
     "printf('%.1000000000d%n', 1)", "printf('%.1000000000d%T', 1)", "printf('%,.749999999d%p', 1)",

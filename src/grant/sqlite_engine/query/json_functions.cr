@@ -353,7 +353,7 @@ module Grant::SQLiteEngine::Query
       if quote
         label_type = document.type_at(@index)
         @path << ".\""
-        i = 0
+        i = 0_u32
         while i < size
           byte = label[i]
           if byte == '\\'.ord && label_type != Json::TEXTRAW && i + 1 < size
