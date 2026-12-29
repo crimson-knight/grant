@@ -1,4 +1,5 @@
 require "../../spec_helper"
+require "../../support/refused_statement"
 require "./driver_transaction_note"
 
 private alias Note = DriverTransactionNote
@@ -67,6 +68,31 @@ end
 # On every road on which a transaction ends, its handle, Grant's list of open
 # savepoints and crystal-db's transaction object say the same afterward.
 describe "an end that the database refuses" do
+  it "is logged when it is the ROLLBACK after an error of the block, which reaches the caller" do
+    NoteDatabase.prepare do
+      error = IndexError.new("the block failed")
+      refusal = DB::Error.new("the database refused ROLLBACK")
+      refuse = ->(statement : String) { raise refusal if statement == "ROLLBACK" }
+      Log.capture("grant") do |logs|
+        expect_raises(IndexError, "the block failed") do
+          RefusedStatement.listen(refuse) do
+            Note.transaction do
+              Note.create!(body: "undone")
+              raise error
+            end
+          end
+        end.should be(error)
+
+        logs.check(:warn, "Preserving the block's own error after its rollback failed")
+        cause = logs.entry.exception
+        cause.should be_a(Grant::StatementInvalid)
+        cause.try(&.cause).should be(refusal)
+      end
+
+      should_have_undone_everything
+    end
+  end
+
   describe "a savepoint of crystal-db's transaction" do
     it "has ended after a commit when neither RELEASE nor ROLLBACK TO works, and the caller gets the error of RELEASE" do
       NoteDatabase.prepare do
