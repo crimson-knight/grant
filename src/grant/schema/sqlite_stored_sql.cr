@@ -225,7 +225,7 @@ module Grant::Schema
       entries(create_sql).first.each do |tokens|
         next if tokens.empty?
         break if TABLE_CONSTRAINTS.any? { |word| tokens.first.keyword?(word) }
-        depth = 0
+        depth = 0_u32
         declared = nil.as(::String?)
         tokens.each_with_index do |token, position|
           case token.text
@@ -320,7 +320,7 @@ module Grant::Schema
     # The position of the parenthesis that closes the first one.
     # collar: none, .index_parts reaches it; sqlite_index_text_spec.cr covers it there
     private def self.closing(tokens : Array(Token)) : UInt32?
-      depth = 0
+      depth = 0_u32
       tokens.each_with_index do |token, position|
         depth += 1 if token.text == "("
         depth -= 1 if token.text == ")"
@@ -337,7 +337,7 @@ module Grant::Schema
       open = tokens.index { |token| token.text == "(" }
       return {list_of_entries, [] of Token} unless open
       close = closing(tokens[open..]).try { |place| open + place } || tokens.size
-      depth = 0
+      depth = 0_u32
       entry = [] of Token
       tokens[(open + 1)...close].each do |token|
         depth += 1 if token.text == "("

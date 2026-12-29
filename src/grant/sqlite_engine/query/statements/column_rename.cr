@@ -35,8 +35,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # What a name means: a kind, the FROM entry or level it was found in, and
-    # the column's position there (nil: a rowid that is no column).
-    record Meaning, kind : Kind, place : Int32, column : Int32?
+    # the column's position there (nil: a rowid that is no column). A view can
+    # have more columns than fit a UInt16.
+    record Meaning, kind : Kind, place : UInt32, column : UInt32?
 
     # One settled name, by where it starts (nil: a NATURAL join's column, which
     # is not written), and the text to put there (nil: it stays).
@@ -52,7 +53,7 @@ module Grant::SQLiteEngine::Query
     # Records the catalog being edited, the exact table being altered, the
     # *position* of its renamed column, and what messages call the statement
     # ("trigger copies").
-    def initialize(@session : Session, @catalog : Database, @source : TableInfo, @position : Int32, @target : SQL::Name, @label : String)
+    def initialize(@session : Session, @catalog : Database, @source : TableInfo, @position : UInt32, @target : SQL::Name, @label : String)
       @old = @source.list_of_column_names[@position]
     end
 
@@ -91,25 +92,25 @@ module Grant::SQLiteEngine::Query
     # column's position, nil for the rowid. A column of a view, a subquery or
     # a CTE has no table here. While a TEMP table has the renamed table's name,
     # a statement of another schema that reads the name is refused.
-    def bound(column : SQL::Name, entry : FromEntry, position : Int32?) : Nil
+    def bound(column : SQL::Name, entry : FromEntry, position : UInt32?) : Nil
       table = entry.table
       if table && SQL::Name.same?(table.name, @source.name) && !table.database.same?(@catalog) && !@catalog.same?(@session.temp_database)
         raise UnsupportedSQL.new("RENAME COLUMN #{@old}, while #{@session.schema_name_of(table.database)}.#{table.name} has the table's name,")
       end
-      position ||= table.try(&.rowid_alias)
+      position ||= rowid_alias_of(table) if table
       own = !table.nil? && source?(table) && position == @position
-      report(column, Meaning.new(:source, entry.slot, position), own ? replacement(column) : nil)
+      report(column, Meaning.new(:source, entry.slot.to_u32, position), own ? replacement(column) : nil)
     end
 
     # Renames OLD and NEW only for a trigger attached to the source.
-    # *position* is -1 for the rowid.
-    def trigger_column(column : SQL::Name, kind : Kind, position : Int32) : Nil
-      own = @trigger_on_source && (position < 0 ? @source.rowid_alias : position) == @position
+    # *position* is nil for the rowid.
+    def trigger_column(column : SQL::Name, kind : Kind, position : UInt32?) : Nil
+      own = @trigger_on_source && (position || rowid_alias_of(@source)) == @position
       report(column, Meaning.new(kind, 0, position), own ? replacement(column) : nil)
     end
 
     # A name that is the alias of the result column at *position*.
-    def aliased(column : SQL::Name, position : Int32) : Nil
+    def aliased(column : SQL::Name, position : UInt32) : Nil
       report(column, Meaning.new(:alias, 0, position), nil)
     end
 
@@ -120,11 +121,11 @@ module Grant::SQLiteEngine::Query
 
     # The columns a join compares; *column* is the name after USING, which C
     # leaves as it is, and nil for a NATURAL join.
-    def joined(column : SQL::Name?, left : FromEntry, left_position : Int32, right : FromEntry, right_position : Int32) : Nil
+    def joined(column : SQL::Name?, left : FromEntry, left_position : UInt32, right : FromEntry, right_position : UInt32) : Nil
       start = column.try { |name| @positions[name.text]? }
       return if column && start.nil?
       [{left, left_position}, {right, right_position}].each do |(entry, position)|
-        @reports << Report.new(start, 0_u32, Meaning.new(:joined, entry.slot, position), nil)
+        @reports << Report.new(start, 0_u32, Meaning.new(:joined, entry.slot.to_u32, position), nil)
       end
     end
 
@@ -158,8 +159,12 @@ module Grant::SQLiteEngine::Query
       table.database.same?(@source.database) && SQL::Name.same?(table.name, @source.name)
     end
 
-    private def position_in(list_of_column_names : Array(String), column : SQL::Name) : Int32?
-      list_of_column_names.index { |name| column.same?(name) }
+    private def position_in(list_of_column_names : Array(String), column : SQL::Name) : UInt32?
+      list_of_column_names.index { |name| column.same?(name) }.try(&.to_u32)
+    end
+
+    private def rowid_alias_of(table : TableInfo) : UInt32?
+      table.rowid_alias.try(&.to_u32)
     end
 
     # Plain where both the old name here and the new name in the ALTER are
@@ -281,7 +286,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def table_column(column : SQL::Name, table : TableInfo) : Nil
-      position = position_in(table.list_of_column_names, column) || table.rowid_alias
+      position = position_in(table.list_of_column_names, column) || rowid_alias_of(table)
       report(column, Meaning.new(:table, 0, position), source?(table) && position == @position ? replacement(column) : nil)
     end
 

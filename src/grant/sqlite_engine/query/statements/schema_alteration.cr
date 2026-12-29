@@ -268,7 +268,7 @@ module Grant::SQLiteEngine::Query
     private def rename_column(entry : SchemaEntry, old_name : SQL::Name, new_name : SQL::Name) : Nil
       old_column = old_name.value
       info = @session.table(entry.object_name, @schema_name) || raise SQLError.new("no such table: #{entry.object_name}")
-      position = info.column_index(old_column)
+      position = info.column_index(old_column).try(&.to_u32)
       raise SQLError.new(%(no such column: "#{old_name.text}")) unless position
       check_views("")
       target = new_name.value
@@ -300,7 +300,7 @@ module Grant::SQLiteEngine::Query
 
     # Resolves every row against the pre-ALTER catalog. The database writes
     # the replacements only after the complete pass succeeds.
-    private def rewrite_columns(catalog : Database, source : TableInfo, position : Int32, target : SQL::Name, renames : Array(ColumnRename)) : Nil
+    private def rewrite_columns(catalog : Database, source : TableInfo, position : UInt32, target : SQL::Name, renames : Array(ColumnRename)) : Nil
       catalog.rewrite_schema_rows do |record|
         name = record[1]?
         sql = record[4]?

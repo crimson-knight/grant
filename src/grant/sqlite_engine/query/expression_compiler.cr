@@ -265,7 +265,7 @@ module Grant::SQLiteEngine::Query
           if found = scope.resolve(table_name, column_name)
             if rename = @session.column_rename
               kind = SQL::Name.same?(table_name, "new") ? ColumnRename::Kind::New : ColumnRename::Kind::Old
-              rename.trigger_column(reference.column, kind, found.column)
+              rename.trigger_column(reference.column, kind, found.column < 0 ? nil : found.column.to_u32)
             end
             return found
           end
@@ -275,7 +275,7 @@ module Grant::SQLiteEngine::Query
           # (NC_UEList), and resolveAlias copies the aliased expression in.
           if position = current.list_of_aliases.index { |entry| SQL::Name.same?(entry[0], column_name) }
             alias_entry = current.list_of_aliases[position]
-            @session.column_rename.try(&.aliased(reference.column, position))
+            @session.column_rename.try(&.aliased(reference.column, position.to_u32))
             if (!current.aggregates_allowed? || current.inside_aggregate_call?) && contains_aggregate?(alias_entry[1])
               raise SQLError.new("misuse of aliased aggregate #{alias_entry[0]}")
             end
@@ -363,7 +363,7 @@ module Grant::SQLiteEngine::Query
           # rowid only after it has tried `excluded`.
           next if match && entry.excluded_row?
           table = entry.table
-          @session.column_rename.try(&.bound(column, entry, index))
+          @session.column_rename.try(&.bound(column, entry, index.to_u32))
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
           match = found

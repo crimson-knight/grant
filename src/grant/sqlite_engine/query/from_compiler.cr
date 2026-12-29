@@ -76,7 +76,7 @@ module Grant::SQLiteEngine::Query
             unless left && right_index && left_index
               raise SQLError.new("cannot join using column #{name} - column not present in both tables")
             end
-            @session.column_rename.try(&.joined(using.try(&.[name_index]), left, left_index, entry, right_index))
+            @session.column_rename.try(&.joined(using.try(&.[name_index]), left, left_index.to_u32, entry, right_index.to_u32))
             entry.merged_columns << right_index
             left_expression = left.table.try(&.rowid_alias) == left_index ? rowid_expression(left) : column_expression(left, left_index)
             right_expression = entry.table.try(&.rowid_alias) == right_index ? rowid_expression(entry) : column_expression(entry, right_index)
@@ -358,7 +358,7 @@ module Grant::SQLiteEngine::Query
 
     # Tells a running RENAME COLUMN what an ORDER BY name of a recursive CTE is:
     # the alias of the result column at *position* of *core*, or its name again.
-    private def report_recursive_term(term : SQL::ColumnReference, core : SQL::SelectCore, position : Int32) : Nil
+    private def report_recursive_term(term : SQL::ColumnReference, core : SQL::SelectCore, position : UInt32) : Nil
       rename = @session.column_rename || return
       return unless core.is_a?(SQL::SelectClause) && core.columns.none?(SQL::AllColumns)
       column = core.columns[position].as?(SQL::ExpressionColumn) || return
@@ -437,7 +437,7 @@ module Grant::SQLiteEngine::Query
           unless position
             raise SQLError.new("#{Compiler.ordinal(term_index + 1)} ORDER BY term does not match any column in the result set")
           end
-          report_recursive_term(reference, core, position)
+          report_recursive_term(reference, core, position.to_u32)
         end
         raise UnsupportedSQL.new("ORDER BY expression in a recursive CTE") unless position
         sort_key(term, position, columns[position].collation)

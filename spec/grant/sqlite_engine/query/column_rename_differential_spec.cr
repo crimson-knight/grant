@@ -32,7 +32,7 @@ module ColumnRenameForms
     "unsupported SQL: RENAME COLUMN #{old} TO #{new}, which changes what a name means in #{place}"
   end
 
-  private def self.not_resolved(byte : Int32, place : String) : String
+  private def self.not_resolved(byte : UInt32, place : String) : String
     "unsupported SQL: RENAME COLUMN email, named at byte #{byte} where Grant's engine does not resolve it, in #{place}"
   end
 

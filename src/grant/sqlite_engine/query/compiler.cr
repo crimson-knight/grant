@@ -443,7 +443,7 @@ module Grant::SQLiteEngine::Query
           if expression.is_a?(SQL::ColumnReference) && expression.table.nil?
             position = CorePlan.alias_position(plan.list_of_result_columns, expression.column.value)
             if position
-              @session.column_rename.try(&.aliased(expression.column, position))
+              @session.column_rename.try(&.aliased(expression.column, position.to_u32))
               break
             end
           end
@@ -721,7 +721,7 @@ module Grant::SQLiteEngine::Query
         position = integer_term(expression, expanded.size, "ORDER", term_index)
         if position.nil? && expression.is_a?(SQL::ColumnReference) && expression.table.nil?
           position = CorePlan.alias_position(result_columns, expression.column.value)
-          @session.column_rename.try(&.aliased(expression.column, position)) if position
+          @session.column_rename.try(&.aliased(expression.column, position.to_u32)) if position
         end
         if position
           key_expression = expanded[position]
