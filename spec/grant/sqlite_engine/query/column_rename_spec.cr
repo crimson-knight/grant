@@ -81,6 +81,66 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
       end
     end
 
+    context "at the boundary of a table's columns" do
+      it "renames the only column, and the last one of the most a table can have" do
+        with_rename_table do |session|
+          session.prepare("CREATE TABLE narrow(email)").step
+          session.prepare("ALTER TABLE narrow RENAME COLUMN email TO mail").step
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='narrow'").should eq("CREATE TABLE narrow(mail)")
+          others = Array.new(RenameEngine::Limits::MAX_COLUMNS - 1) { |number| "c#{number}" }.join(", ")
+          session.prepare("CREATE TABLE wide(#{others}, email)").step
+          session.prepare("CREATE VIEW v AS SELECT email FROM wide").step
+          session.prepare("ALTER TABLE wide RENAME COLUMN email TO mail").step
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='wide'").should eq("CREATE TABLE wide(#{others}, mail)")
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='v'").should eq("CREATE VIEW v AS SELECT mail FROM wide")
+        end
+      end
+    end
+
+    context "just past the boundary of a table's columns" do
+      it "has no table to rename, since CREATE TABLE refuses it" do
+        with_rename_table do |session|
+          names = Array.new(RenameEngine::Limits::MAX_COLUMNS + 1) { |number| "c#{number}" }.join(", ")
+          expect_raises(RenameEngine::SQLError, "too many columns on wide") { session.prepare("CREATE TABLE wide(#{names})").step }
+        end
+      end
+    end
+
+    it "follows an ORDER BY name to a result column past the 65,536th" do
+      with_rename_table do |session|
+        # Each number once: a view's equal names are told apart by counting up.
+        results = String.build { |text| (UInt16::MAX.to_u32 + 1).times { |number| text << number << ", " } }
+        session.prepare("CREATE VIEW v AS SELECT #{results}email AS e FROM items ORDER BY e").step
+        session.prepare("ALTER TABLE items RENAME COLUMN email TO mail").step
+        rename_value(session, "SELECT sql = 'CREATE VIEW v AS SELECT #{results}mail AS e FROM items ORDER BY e' FROM sqlite_schema WHERE name='v'").should eq(1_i64)
+      end
+    end
+
+    # Each answer is that of C SQLite 3.51.0.
+    {
+      "a column the table does not have" => {"gone TO mail", %(no such column: "gone")},
+      "an empty old name"                => {"\"\" TO mail", %(no such column: """")},
+      "a new name another column has"    => {"email TO kind", "error in table items after rename: duplicate column name: kind"},
+      "a missing new name"               => {"email TO", "incomplete input"},
+    }.each do |input, (names, message)|
+      it "refuses #{input} and keeps the table" do
+        with_rename_table do |session|
+          expect_raises(RenameEngine::SQLError, message) { session.prepare("ALTER TABLE items RENAME COLUMN #{names}").step }
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='items'").should eq("CREATE TABLE items(email TEXT PRIMARY KEY, kind TEXT)")
+        end
+      end
+    end
+
+    it "takes the name the column has, the same name in another case, and an empty name" do
+      with_rename_table do |session|
+        {"email" => "email", "EMAIL" => "EMAIL", %("") => %(""), "mail" => %("mail")}.each do |target, written|
+          column = rename_value(session, "SELECT name FROM pragma_table_info('items') WHERE cid = 0")
+          session.prepare(%(ALTER TABLE items RENAME COLUMN "#{column}" TO #{target})).step
+          rename_value(session, "SELECT sql FROM sqlite_schema WHERE name='items'").should eq("CREATE TABLE items(#{written} TEXT PRIMARY KEY, kind TEXT)")
+        end
+      end
+    end
+
     it "renames references across tables while preserving the child column" do
       with_rename_table do |session|
         session.prepare("CREATE TABLE child(email REFERENCES items(email))").step

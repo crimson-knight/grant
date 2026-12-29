@@ -629,6 +629,12 @@ describe Grant::Schema::SqliteStoredSql do
       stored.column_collations("").should be_empty
     end
 
+    it "reads what a text with one parenthesis too few or too many still says" do
+      stored.column_collations("CREATE TABLE t(a TEXT, b TEXT COLLATE NOCASE").should eq({"b" => "NOCASE"})
+      stored.column_collations("CREATE TABLE t(a TEXT COLLATE NOCASE)), b COLLATE RTRIM").should eq({"a" => "NOCASE"})
+      stored.column_collations("CREATE TABLE t)(").should be_empty
+    end
+
     it "tells é from É" do
       stored.column_collations("CREATE TABLE t(é TEXT COLLATE NOCASE, É TEXT, KEY TEXT COLLATE RTRIM)").should eq({"é" => "NOCASE", "key" => "RTRIM"})
     end
