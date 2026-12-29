@@ -119,7 +119,7 @@ private def seed_parents(count : UInt32) : Nil
   InChunkCeilingParent.insert_all(rows, returning: [] of Symbol)
 end
 
-describe Grant::Query::Builder do
+describe "Grant::Query::Builder" do
   before_all do
     InChunkCeilingParent.migrator.drop_and_create
     InChunkCeilingItem.migrator.drop_and_create

@@ -39,6 +39,16 @@ describe "async queries" do
     end
   end
 
+  describe "async_pluck" do
+    it "gives the values of the column for a relation and for the model, NULL included" do
+      AsyncQ05Item.create(name: nil, score: 40)
+      AsyncQ05Item.where("score > ?", 15).order(:score).async_pluck(:name).wait.should eq ["b", "c", nil]
+      AsyncQ05Item.where("score > ?", 15).order(:score).async_pluck("score").wait.should eq [20, 30, 40]
+      AsyncQ05Item.async_pluck(:name).wait.size.should eq 4
+      AsyncQ05Item.where(name: "zzz").async_pluck(:name).wait.should be_empty
+    end
+  end
+
   describe "async_pick" do
     it "picks the first value of a column, ordered by key" do
       AsyncQ05Item.async_pick(:name).wait.should eq "a"

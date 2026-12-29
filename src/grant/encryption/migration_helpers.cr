@@ -237,6 +237,7 @@ module Grant::Encryption
     # Yields the table's rows in primary-key order, *batch_size* at a time, as
     # `{key, first_column_text, second_column_text}` (one query per batch,
     # `WHERE pk > last`). *current* may equal *source*.
+    # collar: none, the three public helpers call it; migration_helpers_spec.cr covers batch sizes of 1, the largest and none
     private def self.each_batch(
       model_class : Grant::Base.class,
       source : String,
@@ -269,7 +270,8 @@ module Grant::Encryption
         adapter.open(sql, arguments, model_class.name) do |db|
           db.query(sql, args: adapter.normalize_bind_values(arguments)) do |result|
             result.each do
-              key = result.read.as(Grant::Columns::Type)
+              # As the database stores it, because the next statements bind it.
+              key = Grant::Query::DecimalReading.read(result, Grant::Query::DecimalReading::Declaration.new)
               plain = result.read(String?)
               other = names.size == 3 ? result.read(String?) : plain
               rows << {key, plain, other}

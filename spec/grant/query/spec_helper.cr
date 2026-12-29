@@ -2,6 +2,8 @@ require "spec"
 require "db"
 require "../../../src/grant/drivers/pg/pg"
 require "../../../src/grant/drivers/sqlite3/sqlite3"
+# As in spec/spec_helper.cr, before Grant: a spec group may start with this file.
+require "../../../src/grant/big_decimal"
 require "../../../src/grant"
 require "../../../src/adapter/**"
 require "../../../src/grant/locking"

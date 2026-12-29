@@ -121,6 +121,34 @@ module Grant::Columns
       {% end %}
     end
 
+    # What the column *name* declares about a decimal: `Grant::Decimal128` and
+    # `Grant::Money` with their precision and scale, `BigDecimal`, or nothing.
+    # A converter of the application stores what it likes, so its column
+    # declares nothing.
+    #
+    # :nodoc:
+    # collar: none, DecimalReading.declaration alone asks it; decimal_reading_spec.cr reads the answer for a column of every kind
+    def __decimal_declaration(name : String) : Grant::Query::DecimalReading::Declaration
+      {% begin %}
+        case name
+        {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
+          {% ann = column.annotation(Grant::Column) %}
+          {% converter = ann[:converter] %}
+          {% family = converter.is_a?(Generic) ? converter.name.stringify : converter.stringify %}
+          {% if ["Grant::Converters::Decimal128Column", "Grant::Converters::MoneyColumn"].includes?(family) %}
+            when {{column.name.stringify}}
+              Grant::Query::DecimalReading::Declaration.new(:fixed, {{ann[:precision]}}_u8, {{ann[:scale]}}_u8)
+          {% elsif family == "Grant::Converters::Decimal" %}
+            when {{column.name.stringify}}
+              Grant::Query::DecimalReading::Declaration.new(:big)
+          {% end %}
+        {% end %}
+        else
+          Grant::Query::DecimalReading::Declaration.new
+        end
+      {% end %}
+    end
+
     # Maps the columns of *result* to this model's columns once, so hydrating
     # many rows from one result set does not repeat the work per row.
     #
