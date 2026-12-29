@@ -561,7 +561,8 @@ module Grant::Transactions
   # ```
   def save(*, validate : Bool = true, skip_timestamps : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
     previous = @_autosave_operation
-    operation = @_autosave_operation ||= Grant::Autosave::Operation.new
+    operation = previous && previous.take_over?(object_id) ? previous : Grant::Autosave::Operation.new
+    @_autosave_operation = operation
     operation.saving << object_id
     guard_writes!
     guard_not_destroyed!("save")

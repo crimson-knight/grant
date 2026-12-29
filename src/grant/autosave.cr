@@ -47,6 +47,17 @@ module Grant::Autosave
     getter later = [] of Proc(Nil)
     getter? finishing = false
     property refusal : Grant::RecordInvalid?
+    # The record that autosave is about to save within this operation.
+    property receiver : UInt64?
+
+    # True once for the save that autosave asked for. A save that the app calls
+    # in a callback gets false: it is a call of its own, and checks the record.
+    # collar: none, #save alone asks it. "checks a save that a callback of the record calls" in autosave_circle_spec.cr covers it.
+    def take_over?(id : UInt64) : Bool
+      return false unless receiver == id
+      @receiver = nil
+      true
+    end
 
     # The first path to a record owns its errors.
     def check?(id : UInt64) : Bool
@@ -89,6 +100,9 @@ module Grant::Autosave
       return
     end
     @_autosave_operation = operation
+    operation.receiver = object_id
+    # A record that a callback changed after its save is checked again.
+    operation.checked.delete(object_id) if operation.stored.includes?(object_id)
     save!(validate: validate)
   rescue error : Grant::RecordInvalid
     # A skipped validation can first fail in the child's save!. Only a

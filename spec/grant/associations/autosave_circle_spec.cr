@@ -164,6 +164,45 @@ require "../../spec_helper"
     end
   end
 
+  # Its first save calls a second one that has no name to store.
+  class AcsDraft < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_drafts
+    column id : Int64, primary: true
+    column name : String?
+    validates_presence_of :name
+    getter second_save : Bool?
+    after_create :save_without_a_name
+
+    private def save_without_a_name : Nil
+      self.name = nil
+      @second_save = save
+    end
+  end
+
+  # Two associations hold the same proof, which loses its text in after_create.
+  class AcsPress < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_presses
+    column id : Int64, primary: true
+    column name : String?
+    has_one :acs_first_proof, class_name: AcsProof, foreign_key: :acs_press_id, autosave: true, validate: false
+    has_many :acs_proofs, class_name: AcsProof, foreign_key: :acs_press_id, autosave: true, validate: false
+  end
+
+  class AcsProof < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_proofs
+    column id : Int64, primary: true
+    column acs_press_id : Int64?
+    column text : String?
+    validates_presence_of :text
+    after_create :lose_the_text
+
+    private def lose_the_text : Nil
+      self.text = nil
+    end
+  end
 {% end %}
 
 private def publisher_and_book(name : String? = "Zenith", title : String? = "Small") : {AcsPublisher, AcsBook}
@@ -181,13 +220,13 @@ end
 
 describe "records that hold each other" do
   before_all do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof] %}
       {{ model }}.migrator.drop_and_create
     {% end %}
   end
 
   before_each do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof] %}
       {{ model }}.clear
     {% end %}
   end
@@ -428,6 +467,23 @@ describe "records that hold each other" do
     {publisher.checks, book.checks}.should eq({2_u8, 2_u8})
     {publisher.saves, book.saves}.should eq({2_u8, 2_u8})
     one_publisher_with_its_book
+  end
+
+  it "checks a save that a callback of the record calls" do
+    draft = AcsDraft.new(name: "First")
+    draft.save.should be_true
+    draft.second_save.should be_false
+    draft.errors.full_messages.should eq(["Name can't be blank"])
+    AcsDraft.all.to_a.map(&.name).should eq(["First"])
+  end
+
+  it "checks a record again when a callback changed it after its save" do
+    press, proof = AcsPress.new(name: "Offset"), AcsProof.new(text: "First")
+    press.acs_first_proof = proof
+    press.acs_proofs << proof
+    failure = expect_raises(Grant::RecordInvalid, "Validation failed: Text can't be blank") { press.save }
+    failure.record.same?(proof).should be_true
+    {AcsPress.count, AcsProof.count}.should eq({0, 0})
   end
 
   it "runs an explicit valid? in a callback as a separate call" do
