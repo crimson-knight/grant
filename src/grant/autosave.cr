@@ -38,6 +38,62 @@ module Grant::Autosave
   @[YAML::Field(ignore: true)]
   @_autosave_staged : Hash(String, Array(Grant::Base))?
 
+  # :nodoc:
+  enum Key : UInt8
+    Keep
+    Take
+    Wait
+  end
+
+  # The options choose which neighbors a call reaches. Identity and timing
+  # then decide what remains to be done for that particular record.
+  # :nodoc:
+  record Policy, autosaving : Bool, validating : Bool do
+    # Selects a validation candidate before destruction filtering.
+    def checks?(many : Bool, owner_new : Bool, target_new : Bool, changed : Bool) : Bool
+      validating && (many ? owner_new || (autosaving ? changed : target_new) : changed)
+    end
+
+    # Selects a new record, a moved child or an autosaved change.
+    def saves?(target_new : Bool, moved : Bool, changed : Bool) : Bool
+      target_new || moved || (autosaving && changed)
+    end
+
+    # Requests validation at write time when the earlier check did not cover it.
+    def validate_write?(parent : Bool, target_new : Bool, dirty : Bool) : Bool
+      !(validating && (parent || target_new || dirty))
+    end
+  end
+
+  # :nodoc:
+  module Rules
+    # Only an active record already written can owe another write.
+    def self.defer?(active : Bool, stored : Bool, changed : Bool) : Bool
+      active && stored && changed
+    end
+
+    # A parent stored by this call can fill an open link.
+    def self.take_key?(stored : Bool, open : Bool, available : Bool) : Bool
+      open && available && stored
+    end
+
+    # Chooses when the assigned parent supplies the key.
+    def self.key(selected : Bool, active : Bool, fresh : Bool, fills_open_link : Bool) : Key
+      return Key::Take if (selected && !active) || fills_open_link
+      fresh && active ? Key::Wait : Key::Keep
+    end
+
+    # Drains the waiting links once, at the last successful return.
+    def self.drain?(finishing : Bool, idle : Bool, waiting : Bool) : Bool
+      !finishing && idle && waiting
+    end
+
+    # Identifies a validation failure on a return edge.
+    def self.hear?(own_failure : Bool, returns : Bool) : Bool
+      own_failure && returns
+    end
+  end
+
   # Keeps identities for one validation or save, including its callbacks.
   # :nodoc:
   class Operation
@@ -84,14 +140,14 @@ module Grant::Autosave
     # Only a parent stored here can fill an open link.
     # collar: none, internal operation called from association callbacks. See #take_key? in autosave_circle_spec.cr where a cover meets a publisher already saved by the book.
     def take_key?(id : UInt64, open : Bool, available : Bool) : Bool
-      open && available && stored.includes?(id)
+      Rules.take_key?(stored.includes?(id), open, available)
     end
 
     # Completes back links inside the outer transaction, once all keys exist.
     # collar: none, internal operation called from association callbacks. See #finish in autosave_circle_spec.cr where a generated key completes a self reference.
     def finish(id : UInt64) : Nil
       saving.delete(id)
-      return if finishing? || !saving.empty? || later.empty?
+      return unless Rules.drain?(finishing?, saving.empty?, !later.empty?)
       @finishing = true
       later.each(&.call)
     end
@@ -104,7 +160,7 @@ module Grant::Autosave
   # Checks this record once within *operation*. It goes through `valid?`, so
   # that a `valid?` of the app's own decides here as it does everywhere.
   # collar: none, #save and the association callbacks alone call this helper. "asks a valid? of the app's own" in autosave_circle_spec.cr covers it.
-  protected def _autosave_valid?(operation : Operation, context : Symbol | Array(Symbol) | Nil = nil) : Bool
+  protected def _autosave_valid?(operation : Operation, context : (Symbol | Array(Symbol))? = nil) : Bool
     return true unless operation.check?(object_id)
     previous = @_autosave_operation
     begin
@@ -122,7 +178,7 @@ module Grant::Autosave
   protected def _autosave_save!(operation : Operation, owner : Grant::Base, name : String, autosaving : Bool, validate : Bool) : Nil
     previous = @_autosave_operation
     unless operation.write?(object_id, changed?)
-      if operation.stored.includes?(object_id) && changed?
+      if Rules.defer?(operation.saving.includes?(object_id), operation.stored.includes?(object_id), changed?)
         operation.later << Proc(Nil).new { _autosave_save!(operation, owner, name, autosaving, false) if changed? }
       end
       return
@@ -135,7 +191,8 @@ module Grant::Autosave
   rescue error : Grant::RecordInvalid
     # A skipped validation can first fail in the child's save!. Only a
     # return edge makes that refusal part of the owner's circle.
-    if error.record.same?(self) && loaded_associations.any? { |_, target| target.is_a?(Array) ? target.any?(&.same?(owner)) : target.same?(owner) }
+    returns = loaded_associations.any? { |_, target| target.is_a?(Array) ? target.any?(&.same?(owner)) : target.same?(owner) }
+    if Rules.hear?(error.record.same?(self), returns)
       autosaving ? owner._autosave_import_errors(name, self, nil) : owner.errors.add(name, "is invalid", :invalid)
       operation.refusal = error
     end
@@ -288,20 +345,20 @@ module Grant::AssociationOptions
 
       # The association's options, as methods so `accepts_nested_attributes_for`
       # can switch autosave on for the associations it feeds.
-      private def _autosave_on_{{association_name.id}}? : Bool
-        {{autosave_on}}
+      private def _autosave_on_{{ association_name.id }}? : Bool
+        {{ autosave_on }}
       end
 
-      private def _autosave_off_{{association_name.id}}? : Bool
-        {{autosave_off}}
+      private def _autosave_off_{{ association_name.id }}? : Bool
+        {{ autosave_off }}
       end
 
-      private def _autosave_validating_{{association_name.id}}? : Bool
-        {{validating}}
+      private def _autosave_validating_{{ association_name.id }}? : Bool
+        {{ validating }}
       end
 
-      private def _autosave_indexed_{{association_name.id}}? : Bool
-        {{indexed}}
+      private def _autosave_indexed_{{ association_name.id }}? : Bool
+        {{ indexed }}
       end
 
       {% if autosave_on %}
@@ -314,9 +371,9 @@ module Grant::AssociationOptions
             return true if super
           {% end %}
           {% if association_type == :has_many %}
-            _autosave_records_{{association_name.id}}.any?(&.changed_for_autosave?)
+            _autosave_records_{{ association_name.id }}.any?(&.changed_for_autosave?)
           {% else %}
-            (record = _autosave_record_{{association_name.id}}) ? record.changed_for_autosave? : false
+            (record = _autosave_record_{{ association_name.id }}) ? record.changed_for_autosave? : false
           {% end %}
         end
       {% end %}
@@ -324,65 +381,60 @@ module Grant::AssociationOptions
       {% if association_type == :has_many %}
         # Every record the association holds in memory: the loaded target plus
         # the ones built or appended on it.
-        private def _autosave_records_{{association_name.id}} : Array({{target_class.id}})
-          records = [] of {{target_class.id}}
+        private def _autosave_records_{{ association_name.id }} : Array({{ target_class.id }})
+          records = [] of {{ target_class.id }}
           # Identity set, so a large loaded target is deduplicated in linear time.
           seen = Set(UInt64).new
-          if association_loaded?({{name}}) && (loaded = get_loaded_association({{name}}).as?(Array(Grant::Base)))
+          if association_loaded?({{ name }}) && (loaded = get_loaded_association({{ name }}).as?(Array(Grant::Base)))
             loaded.each do |candidate|
-              record = candidate.as?({{target_class.id}})
+              record = candidate.as?({{ target_class.id }})
               records << record if record && seen.add?(record.object_id)
             end
           end
-          _autosave_staged({{name}}).each do |candidate|
-            record = candidate.as?({{target_class.id}})
+          _autosave_staged({{ name }}).each do |candidate|
+            record = candidate.as?({{ target_class.id }})
             records << record if record && seen.add?(record.object_id)
           end
           records
         end
       {% else %}
-        private def _autosave_record_{{association_name.id}} : {{target_class.id}}?
-          if association_loaded?({{name}})
-            get_loaded_association({{name}}).as?({{target_class.id}})
+        private def _autosave_record_{{ association_name.id }} : {{ target_class.id }}?
+          if association_loaded?({{ name }})
+            get_loaded_association({{ name }}).as?({{ target_class.id }})
           end
         end
       {% end %}
 
-      private def _validate_associated_{{association_name.id}} : Nil
+      private def _validate_associated_{{ association_name.id }} : Nil
         return unless operation = @_autosave_operation
-        return unless _autosave_validating_{{association_name.id}}?
-        autosaving = _autosave_on_{{association_name.id}}?
+        return unless _autosave_validating_{{ association_name.id }}?
+        autosaving = _autosave_on_{{ association_name.id }}?
+        policy = Grant::Autosave::Policy.new(autosaving, true)
         {% if association_type == :has_many %}
-          candidates = _autosave_records_{{association_name.id}}.select do |record|
-            if new_record?
-              true
-            elsif autosaving
-              record.changed_for_autosave?
-            else
-              record.new_record?
-            end
+          candidates = _autosave_records_{{ association_name.id }}.select do |record|
+            policy.checks?(true, new_record?, record.new_record?, autosaving && record.changed_for_autosave?)
           end
           candidates.each_with_index do |record, position|
             next if record.destroyed? || (autosaving && record.marked_for_destruction?)
-            record._grant_skip_nested_owner_foreign_key_validation({{foreign_key}}) if new_record?
+            record._grant_skip_nested_owner_foreign_key_validation({{ foreign_key }}) if new_record?
             next if record._autosave_valid?(operation)
             if autosaving
-              _autosave_import_errors({{name}}, record, _autosave_indexed_{{association_name.id}}? ? position : nil)
+              _autosave_import_errors({{ name }}, record, _autosave_indexed_{{ association_name.id }}? ? position : nil)
             else
-              errors.add({{name}}, "is invalid", :invalid)
+              errors.add({{ name }}, "is invalid", :invalid)
             end
           end
         {% else %}
-          if record = _autosave_record_{{association_name.id}}
-            if record.changed_for_autosave? && !record.destroyed? && !(autosaving && record.marked_for_destruction?)
+          if record = _autosave_record_{{ association_name.id }}
+            if policy.checks?(false, new_record?, record.new_record?, record.changed_for_autosave?) && !record.destroyed? && !(autosaving && record.marked_for_destruction?)
               {% if association_type == :has_one %}
-                record._grant_skip_nested_owner_foreign_key_validation({{foreign_key}}) if new_record?
+                record._grant_skip_nested_owner_foreign_key_validation({{ foreign_key }}) if new_record?
               {% end %}
               unless record._autosave_valid?(operation)
                 if autosaving
-                  _autosave_import_errors({{name}}, record, nil)
+                  _autosave_import_errors({{ name }}, record, nil)
                 else
-                  errors.add({{name}}, "is invalid", :invalid)
+                  errors.add({{ name }}, "is invalid", :invalid)
                 end
               end
             end
@@ -390,14 +442,14 @@ module Grant::AssociationOptions
         {% end %}
       end
 
-      validate_method :_validate_associated_{{association_name.id}}
+      validate_method :_validate_associated_{{ association_name.id }}
 
       {% if association_type == :belongs_to %}
         # True while a new parent waits on this record: saving the record saves
         # the parent first, so a missing key is no reason to fail validation.
-        def _{{association_name.id}}_assigned_for_autosave? : Bool
-          return false if _autosave_off_{{association_name.id}}?
-          return false unless record = _autosave_record_{{association_name.id}}
+        def _{{ association_name.id }}_assigned_for_autosave? : Bool
+          return false if _autosave_off_{{ association_name.id }}?
+          return false unless record = _autosave_record_{{ association_name.id }}
           record.new_record? || _autosave_takes_key_{{ association_name.id }}?(record)
         end
 
@@ -406,28 +458,30 @@ module Grant::AssociationOptions
           operation.take_key?(record.object_id, read_attribute({{ foreign_key }}).nil?, !{{ record_key_read }}.nil?)
         end
 
-        private def _autosave_before_save_{{association_name.id}} : Nil
+        private def _autosave_before_save_{{ association_name.id }} : Nil
           return unless (operation = @_autosave_operation) && !operation.finishing?
-          return if _autosave_off_{{association_name.id}}?
-          if record = _autosave_record_{{association_name.id}}
-            autosaving = _autosave_on_{{association_name.id}}?
+          return if _autosave_off_{{ association_name.id }}?
+          if record = _autosave_record_{{ association_name.id }}
+            autosaving = _autosave_on_{{ association_name.id }}?
             if autosaving && record.marked_for_destruction?
               # A key that was given after an earlier save destroyed the parent stays.
-              unless record.destroyed? && self.read_attribute({{foreign_key}}).to_s != {{record_key_read}}.to_s
-                clear_nullable_attribute({{foreign_key}})
+              unless record.destroyed? && self.read_attribute({{ foreign_key }}).to_s != {{ record_key_read }}.to_s
+                clear_nullable_attribute({{ foreign_key }})
               end
               record.destroy if record.persisted?
             else
-              saves_parent = record.new_record? || (autosaving && record.changed_for_autosave?)
-              record._autosave_save!(operation, self, {{ name }}, autosaving, !_autosave_validating_{{ association_name.id }}?) if saves_parent
+              policy = Grant::Autosave::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
+              saves_parent = policy.saves?(record.new_record?, false, autosaving && record.changed_for_autosave?)
+              record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(true, record.new_record?, record.changed?)) if saves_parent
               waits_for_parent = operation.saving.includes?(record.object_id)
               # A parent saved here gives its key, also over one that was given by hand.
-              if (saves_parent && !waits_for_parent) || _autosave_takes_key_{{ association_name.id }}?(record)
-                self.set_attributes({ {{foreign_key}} => {{record_key_read}} })
-              elsif record.new_record? && waits_for_parent
+              choice = Grant::Autosave::Rules.key(saves_parent, waits_for_parent, record.new_record?, _autosave_takes_key_{{ association_name.id }}?(record))
+              if choice.take?
+                self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
+              elsif choice.wait?
                 operation.later << Proc(Nil).new do
                   if operation.take_key?(record.object_id, read_attribute({{ foreign_key }}) != {{ record_key_read }}, !{{ record_key_read }}.nil?)
-                    self.set_attributes({ {{foreign_key}} => {{record_key_read}} })
+                    self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
                     _autosave_save!(operation, self, {{ name }}, autosaving, false)
                   end
                 end
@@ -436,61 +490,63 @@ module Grant::AssociationOptions
           end
         end
 
-        before_save :_autosave_before_save_{{association_name.id}}
+        before_save :_autosave_before_save_{{ association_name.id }}
       {% elsif association_type == :has_one %}
-        private def _autosave_after_save_{{association_name.id}} : Nil
+        private def _autosave_after_save_{{ association_name.id }} : Nil
           return unless (operation = @_autosave_operation) && !operation.finishing?
-          return if _autosave_off_{{association_name.id}}?
-          if record = _autosave_record_{{association_name.id}}
+          return if _autosave_off_{{ association_name.id }}?
+          if record = _autosave_record_{{ association_name.id }}
             unless record.destroyed?
-              autosaving = _autosave_on_{{association_name.id}}?
+              autosaving = _autosave_on_{{ association_name.id }}?
               if autosaving && record.marked_for_destruction?
                 record.destroy if record.persisted?
               else
-                owner_key = {{owner_key_read}}
-                key_changed = record.read_attribute({{foreign_key}}) != owner_key
-                record._autosave_link!({{foreign_key}}, owner_key) if key_changed
-                if record.new_record? || key_changed || (autosaving && record.changed_for_autosave?)
-                  record._autosave_save!(operation, self, {{ name }}, autosaving, !(_autosave_validating_{{ association_name.id }}? && (record.new_record? || record.changed?)))
+                owner_key = {{ owner_key_read }}
+                key_changed = record.read_attribute({{ foreign_key }}) != owner_key
+                record._autosave_link!({{ foreign_key }}, owner_key) if key_changed
+                policy = Grant::Autosave::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
+                if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)
+                  record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(false, record.new_record?, record.changed?))
                 end
               end
             end
           end
         end
 
-        after_save :_autosave_after_save_{{association_name.id}}
+        after_save :_autosave_after_save_{{ association_name.id }}
       {% else %}
-        private def _autosave_after_save_{{association_name.id}} : Nil
+        private def _autosave_after_save_{{ association_name.id }} : Nil
           return unless (operation = @_autosave_operation) && !operation.finishing?
-          return if _autosave_off_{{association_name.id}}?
-          autosaving = _autosave_on_{{association_name.id}}?
-          validated = _autosave_validating_{{association_name.id}}?
-          owner_key = {{owner_key_read}}
+          return if _autosave_off_{{ association_name.id }}?
+          autosaving = _autosave_on_{{ association_name.id }}?
+          validated = _autosave_validating_{{ association_name.id }}?
+          owner_key = {{ owner_key_read }}
           saved_any = false
           destroyed_ids = Set(UInt64).new
-          _autosave_records_{{association_name.id}}.each do |record|
+          _autosave_records_{{ association_name.id }}.each do |record|
             next if record.destroyed?
             if autosaving && record.marked_for_destruction?
               record.destroy if record.persisted?
               destroyed_ids << record.object_id
             else
-              key_changed = record.read_attribute({{foreign_key}}) != owner_key
-              record._autosave_link!({{foreign_key}}, owner_key) if key_changed
-              if record.new_record? || key_changed || (autosaving && record.changed_for_autosave?)
-                record._autosave_save!(operation, self, {{ name }}, autosaving, !(validated && (record.new_record? || record.changed?)))
+              key_changed = record.read_attribute({{ foreign_key }}) != owner_key
+              record._autosave_link!({{ foreign_key }}, owner_key) if key_changed
+              policy = Grant::Autosave::Policy.new(autosaving, validated)
+              if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)
+                record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(false, record.new_record?, record.changed?))
                 saved_any = true
               end
             end
           end
           unless destroyed_ids.empty?
-            if association_loaded?({{name}}) && (loaded = get_loaded_association({{name}}).as?(Array(Grant::Base)))
+            if association_loaded?({{ name }}) && (loaded = get_loaded_association({{ name }}).as?(Array(Grant::Base)))
               loaded.reject! { |candidate| destroyed_ids.includes?(candidate.object_id) }
             end
           end
-          _autosave_unstage_saved({{name}}) if saved_any
+          _autosave_unstage_saved({{ name }}) if saved_any
         end
 
-        after_save :_autosave_after_save_{{association_name.id}}
+        after_save :_autosave_after_save_{{ association_name.id }}
       {% end %}
     end
   end
