@@ -26,14 +26,15 @@ module ReplaceSkippedInsertFixture
   end
 
   # The engine alone: the error of the last statement, changes() after it, the
-  # rows of t, c and log, and what C's integrity_check says of the file.
+  # rows of t, c, e and log, where they exist, and what C's integrity_check says of the file.
   def self.engine_result(list_of_statements : Array(String)) : {String?, Int64, Array(String), String}
     ReplaceDifferential.with_pair do |pair|
       last = list_of_statements.map { |sql| ReplaceDifferential.engine_step(pair, sql).first }.last
       ReplaceDifferential.engine_step(pair, "COMMIT") if pair.session.in_transaction?
       connection = SQLiteQueryOracle::Connection.new(pair.engine_path)
       begin
-        rows = ["t", "c", "e", "log"].flat_map { |name| connection.query("SELECT * FROM #{name}").list_of_rows.map { |row| "#{name} #{row.join("|")}" } }
+        list_of_tables = connection.query("SELECT name FROM sqlite_schema WHERE type = 'table'").list_of_rows.map(&.first.to_s)
+        rows = (["t", "c", "e", "log"] & list_of_tables).flat_map { |name| connection.query("SELECT * FROM #{name}").list_of_rows.map { |row| "#{name} #{row.join("|")}" } }
         {last.outcome.error, last.changes, rows, connection.query("PRAGMA integrity_check").list_of_rows.first.first.to_s}
       ensure
         connection.close
