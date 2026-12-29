@@ -237,6 +237,39 @@ its values and adds them as `Grant::Decimal128`, raising
 a column on SQLite raises `ArgumentError`. A Money column sums its amounts;
 filter by currency first.
 
+### BigDecimal columns
+
+Require `grant/big_decimal` before `grant`. For example, declare a price in cents with `column price : BigDecimal, precision: 12, scale: 2`.
+
+For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000 on PostgreSQL or 0–30 on MySQL, Grant rounds the exact sum once, half away from zero. Null counts as zero.
+SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
+On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
+
+Use a signed integer through Int64, a finite Float32 or Float64, or a BigDecimal. `update_counters` also takes decimal text. `increment_counter` and `decrement_counter` take Int32. `increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column.
+
+Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`. See [counter limits](../limits.md#amounts-added-to-a-bigdecimal-column) for details.
+
+SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
+
+```crystal
+item = Item.create!(price: BigDecimal.new("10.10"))
+item.increment!(:price, BigDecimal.new("0.20")).price # => 10.30
+Item.where(price: BigDecimal.new("10.30")).select
+```
+
+**Raw SQL** runs as written. On SQLite, round the sum for this two-place price.
+
+```crystal
+Item.where(id: 1).update_all("price = ROUND(price + 0.2, 2)")
+```
+
+**Repair existing rows on SQLite.** List the affected rows first. Check that rounding to two places is appropriate for each price before running the update.
+
+```crystal
+Item.where("price <> ROUND(price, 2)").select
+Item.where("price <> ROUND(price, 2)").update_all("price = ROUND(price, 2)")
+```
+
 ## Primary Keys
 
 ### Standard Primary Key

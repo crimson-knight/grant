@@ -10,6 +10,21 @@ class Grant::Query::Builder(Model)
   # ```
   # User.where(active: false).update_all("login_count = login_count + 1")
   # ```
+  #
+  # The fragment runs exactly as it is written. SQLite adds the decimals of a
+  # `BigDecimal` column as REALs, so 10.10 + 0.20 is stored as 10.299999999999999
+  # unless the fragment rounds the sum to the column's scale:
+  #
+  # ```
+  # Item.where(id: 1).update_all("price = ROUND(price + 0.2, 2)")
+  # ```
+  #
+  # This repairs rows that an addition without `ROUND` has changed:
+  #
+  # ```
+  # Item.where("price <> ROUND(price, 2)").select # lists them
+  # Item.where("price <> ROUND(price, 2)").update_all("price = ROUND(price, 2)")
+  # ```
   def update_all(assignments : String)
     return DB::ExecResult.new(0_i64, 0_i64) if is_none?
 
