@@ -141,9 +141,9 @@ else
   diff <(echo "$grouped") <(echo "$present") >&2 || true
 fi
 
-# A spec that requires only a local spec_helper (spec/grant/query/spec_helper.cr)
-# loads Grant without BigDecimal support, and spec/spec_helper.cr then refuses
-# to compile in the same program. Such a spec builds beside one that loads
+# A spec that requires src/grant.cr alone (response_recovery_spec.cr) loads
+# Grant without BigDecimal support, and spec/spec_helper.cr then refuses to
+# compile in the same program. Such a spec builds beside one that loads
 # spec/spec_helper.cr only when that one comes first, so in no group may the
 # first spec that loads Grant be one of them while a later one loads
 # spec/spec_helper.cr (specs that load neither are passed over).
@@ -160,9 +160,10 @@ relative_requires() {
 }
 
 # Prints how SPEC_FILE (relative to the repository) loads Grant, following
-# relative requires: "main" when it reaches spec/spec_helper.cr, "own" when it
-# reaches src/grant.cr (which settles BigDecimal support) without it, "none"
-# otherwise.
+# relative requires: "main" when it reaches spec/spec_helper.cr, or
+# src/grant/big_decimal.cr before src/grant.cr as that helper does; "own" when
+# it reaches src/grant.cr (which settles BigDecimal support) without them;
+# "none" otherwise.
 how_grant_is_loaded() {
   local list_of_pending=("$repository/$1") visited=" " file required reaches_grant=false
   while [ "${#list_of_pending[@]}" -gt 0 ]; do
@@ -171,6 +172,7 @@ how_grant_is_loaded() {
     case "$visited" in *" $file "*) continue ;; esac
     visited="$visited$file "
     [ "$file" = "$repository/spec/spec_helper.cr" ] && { echo main; return; }
+    [ "$file" = "$repository/src/grant/big_decimal.cr" ] && ! $reaches_grant && { echo main; return; }
     case "$file" in "$repository/src/grant.cr") reaches_grant=true; continue ;; "$repository/src/"*) continue ;; esac
     [ -f "$file" ] || continue
     while read -r required; do

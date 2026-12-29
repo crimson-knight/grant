@@ -9,8 +9,10 @@ module Grant::PG
 
       ten_k = BigInt.new(10_000)
       num = digits.reduce(BigInt.new(0)) { |a, i| a*ten_k + BigInt.new(i) }
-      den = ten_k**(ndigits - 1 - weight)
-      quot = BigRational.new(num, den)
+      exponent = ndigits.to_i32 - 1 - weight
+      # Groups of zeros at the end are not sent, so the point of a whole number
+      # can lie past the last group.
+      quot = exponent < 0 ? BigRational.new(num * ten_k**(-exponent), 1) : BigRational.new(num, ten_k**exponent)
       neg? ? -quot : quot
     end
   end

@@ -203,6 +203,30 @@ bind the column's stored form, so they compare exactly on every database
 which PostgreSQL and MySQL compare exactly; on SQLite compare against the
 stored form yourself (`Invoice.coerce_exact_decimal_value("subtotal", value)`).
 
+**Reading without the records.** `pluck`, `pick`, `async_pluck`, `ids`, `min`,
+`max` and the keys of `group` give a decimal column in its own type, with the
+same digits that the record has, on every database: a `Grant::Decimal128` at the
+column scale, a `BigDecimal` for a `BigDecimal` column, and the amount of a
+`Grant::Money` column as a `Grant::Decimal128`. The column is known by its name,
+by `table.column`, and through a joined association.
+
+```crystal
+Invoice.order(:id).pluck(:subtotal)  # => [[19.99], [5.00]], each a Grant::Decimal128
+Invoice.max(:subtotal)               # => 19.99
+Invoice.group(:subtotal).count       # => {5.00 => 1, 19.99 => 1}
+```
+
+- An expression (`pluck("subtotal * 2")`) and a column that no model declares
+  have no type of their own. PostgreSQL and MySQL give the exact decimal, as a
+  `BigDecimal` when the app has BigDecimal support and as a `Grant::Decimal128`
+  otherwise. SQLite gives the stored form: 3998 for `19.99 * 2` at scale 2.
+- A stored value that the type cannot hold raises `Grant::DecimalReadError`,
+  which names the value and the reason: `NaN`, more than 38 digits, or a digit
+  past the scale in a `Grant::Decimal128`, and a floating-point number in the
+  column of a SQLite database. The connection stays usable. Cast the column to
+  read such a value as text: `pluck("CAST(subtotal AS TEXT)")`, or `AS CHAR` on
+  MySQL.
+
 **Sums.** `sum(:subtotal)` (and `sum(:subtotal, as: Grant::Decimal128)`) is an
 exact `Grant::Decimal128` at the column scale. PostgreSQL and MySQL sum
 NUMERIC/DECIMAL exactly. On SQLite an `INTEGER` column sums coefficients
