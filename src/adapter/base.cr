@@ -509,7 +509,7 @@ abstract class Grant::Adapter::Base
     translating_errors(sql, binds) do
       loop do
         return checked_out(sql, binds) do |conn|
-          conn.grant_lent = true unless sql
+          conn.grant_lent = sql.nil? || !Grant::Adapter::PoolSupport.leaves_no_transaction?(sql)
           yield conn
         end
       rescue ex : ::DB::ConnectionLost

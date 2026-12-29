@@ -235,6 +235,17 @@ describe "returning a lent connection" do
     end
   end
 
+  if CURRENT_ADAPTER != "mysql"
+    it "discards a connection after a BEGIN sent as a statement of its own" do
+      NoteDatabase.prepare do
+        lent = Note.with_connection(&.itself)
+        expect_raises(Grant::Transaction::LeftOpenError, "still open") { Note.exec("BEGIN") }
+        lent.closed?.should be_true
+        check_next_borrower
+      end
+    end
+  end
+
   it "keeps the database's behavior for driver BEGIN after raw BEGIN" do
     NoteDatabase.prepare do
       Note.with_connection do |raw|
@@ -328,6 +339,48 @@ if CURRENT_ADAPTER == "mysql"
         raw.probe_count.should eq(2)
         raw.closed?.should be_true
         check_next_borrower
+      end
+    end
+
+    it "asks after a statement of its own that can begin a transaction" do
+      NoteDatabase.prepare do
+        NoteDatabase.with_second_connection do |second|
+          second.checkout(&.unprepared.exec("DROP PROCEDURE IF EXISTS driver_transaction_begins"))
+          second.checkout(&.unprepared.exec("CREATE PROCEDURE driver_transaction_begins() BEGIN START TRANSACTION; INSERT INTO driver_transaction_notes (body) VALUES ('lost'); END"))
+        end
+        begin
+          raw = Note.with_connection(&.itself)
+          raise "Expected a MySQL connection" unless raw.is_a?(MySql::Connection)
+          raw.probe_count = 0_u8
+          Note.create!(body: "kept").update!(body: "changed")
+          Note.where(body: "changed").delete_all
+          raw.probe_count.should eq(0)
+          expect_raises(Grant::Transaction::LeftOpenError, "still open") do
+            Note.exec("CALL driver_transaction_begins()")
+          end
+          raw.probe_count.should eq(1)
+          raw.closed?.should be_true
+          expect_raises(Grant::StatementInvalid, "prepared statement protocol") { Note.exec("BEGIN") }
+          check_next_borrower
+        ensure
+          NoteDatabase.with_second_connection(&.checkout(&.unprepared.exec("DROP PROCEDURE driver_transaction_begins")))
+        end
+      end
+    end
+  end
+end
+
+describe Grant::Adapter::PoolSupport do
+  describe ".leaves_no_transaction?" do
+    it "knows the statements that end with their own work" do
+      {"SELECT 1", " \n\tselect 1", "INSERT INTO a VALUES (1)", "UPDATE a SET b = 1", "delete from a", "REPLACE INTO a VALUES (1)", "WITH a AS (SELECT 1) SELECT * FROM a", "SHOW TABLES", "EXPLAIN SELECT 1", "SELECT(1)"}.each do |sql|
+        Grant::Adapter::PoolSupport.leaves_no_transaction?(sql).should be_true, sql
+      end
+    end
+
+    it "asks after every other text" do
+      {"", " ", "BEGIN", "START TRANSACTION", "CALL a()", "SET autocommit = 0", "SELECTED", "/* a */ SELECT 1"}.each do |sql|
+        Grant::Adapter::PoolSupport.leaves_no_transaction?(sql).should be_false, sql
       end
     end
   end

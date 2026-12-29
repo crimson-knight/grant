@@ -226,7 +226,10 @@ on that connection gets `DB::Error` before BEGIN. The same rule applies while
 BEGIN is pending. An idle loan still uses crystal-db in the other fiber.
 
 End a transaction started with SQL text in the same block. If it is still open,
-Grant closes the connection and raises `LeftOpenError`. If the database cannot
+Grant closes the connection and raises `LeftOpenError`. The same goes for a
+`BEGIN` sent by itself with `Model.exec`: put it inside `with_connection`, or use
+`Model.transaction`. On SQLite an in-memory database ends with its connection.
+Grant relies on the server's autocommit mode, so leave it on. If the database cannot
 confirm that a session is idle, Grant discards it. A rollback callback can use
 the connection during cleanup. If it leaves another transaction open, Grant
 closes the connection before running that transaction's rollback callbacks.

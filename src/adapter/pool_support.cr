@@ -60,6 +60,15 @@ module Grant
         end
       end
 
+      # True when *sql* begins with one of the words after which MySQL is not
+      # asked for an open transaction, since none of these statements can begin
+      # one that outlives it. Any other statement can, such as `CALL`.
+      # :nodoc:
+      # collar: none, driver_return_spec.cr checks each word and the inputs beside them.
+      def self.leaves_no_transaction?(sql : String) : Bool
+        sql.matches?(/\A\s*(?:select|insert|update|delete|replace|with|show|explain)\b/i)
+      end
+
       # The pause before retry number *attempt* (0-based): *base* doubled per
       # attempt, capped at `MAX_BACKOFF`.
       def self.backoff(base : Time::Span, attempt : Int32) : Time::Span
