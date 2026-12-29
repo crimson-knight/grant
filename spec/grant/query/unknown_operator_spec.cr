@@ -17,7 +17,7 @@ private def conditions(operator : Symbol, value : Grant::Columns::Type) : Array(
   [UnknownOperatorItem.where(:id, operator, value), first.and(:id, operator, value), first.or(:id, operator, value)]
 end
 
-describe Grant::Query::Builder do
+describe "Grant::Query::Builder" do
   before_all { UnknownOperatorItem.migrator.drop_and_create }
 
   before_each do

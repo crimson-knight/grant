@@ -1,4 +1,5 @@
 require "../../strict_annotations"
+require "../decimal_reading"
 require "../order_key"
 
 module Grant::Query::Executor
@@ -15,6 +16,7 @@ module Grant::Query::Executor
 
       start_time = Time.instant
       results = [] of Array(Grant::Columns::Type)
+      declarations = Grant::Query::DecimalReading.declarations(Model, @fields)
 
       begin
         adapter = Model.adapter
@@ -24,12 +26,7 @@ module Grant::Query::Executor
           adapter.open(@sql, @args, Model.name) do |db|
             db.query @sql, args: adapter.normalize_bind_values(@args) do |rs|
               rs.each do
-                row = [] of Grant::Columns::Type
-                @fields.each do |_|
-                  # Read values in order - rs.read advances to next column automatically
-                  row << rs.read(Grant::Columns::Type)
-                end
-                rows << row
+                rows << Grant::Query::DecimalReading.read_row(rs, declarations)
               end
             end
           end
@@ -57,14 +54,14 @@ module Grant::Query::Executor
       log @sql, @args
       start_time = Time.instant
       adapter = Model.adapter
-      plucked = @fields.size - width.to_i32
+      declarations = Grant::Query::DecimalReading.declarations(Model, @fields.first(@fields.size - width.to_i32))
       copy = Proc(Tuple(Rows, Rows), Tuple(Rows, Rows)).new { |batch| {batch[0].map(&.dup), batch[1].dup} }
       rows, order_values = Grant::QueryCache.fetch(adapter, @sql, @args, Model.name, copy) do
         batch = Rows.new
         values = Rows.new
         reader = Proc(DB::ResultSet, Nil).new do |result|
           result.each do
-            batch << Array(Grant::Columns::Type).new(plucked) { result.read(Grant::Columns::Type) }
+            batch << Grant::Query::DecimalReading.read_row(result, declarations)
             values << Array(Grant::Columns::Type).new(width) { Grant::Query::OrderKey.read(result) }
           end
         end

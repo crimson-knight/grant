@@ -20,6 +20,14 @@ class MigEncLegacy < Grant::Base
   encrypts :ssn
 end
 
+class MigEncDecimalKey < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table mig_enc_decimal_keys
+
+  column code : Grant::Decimal128, primary: true, precision: 12, scale: 2, auto: false
+  encrypts ssn : String, deterministic: true
+end
+
 def mig_enc_reset
   MigEncTransparent.migrator.drop_and_create
   MigEncLegacy.migrator.drop_and_create
@@ -131,6 +139,23 @@ describe Grant::Encryption::MigrationHelpers do
   describe "batch_size" do
     old_primary = Base64.strict_encode("old_primary_key_32_bytes_long!!!".to_slice)
     old_determ = Base64.strict_encode("old_determ_key_32_bytes_long!!!!".to_slice)
+
+    it "finds every row of a table with a decimal key, one batch of 1 at a time" do
+      on_sqlite = CURRENT_ADAPTER == "sqlite"
+      mig_enc_exec("DROP TABLE IF EXISTS mig_enc_decimal_keys")
+      mig_enc_exec("CREATE TABLE mig_enc_decimal_keys (code #{on_sqlite ? "INTEGER" : "DECIMAL(12, 2)"} PRIMARY KEY, ssn VARCHAR(255))")
+      begin
+        ["1.50", "2.25", "10.00"].each { |code| mig_enc_exec("INSERT INTO mig_enc_decimal_keys VALUES (#{on_sqlite ? code.delete('.') : code}, '000-00-#{code}')") }
+
+        helpers.encrypt_column(MigEncDecimalKey, :ssn, batch_size: 1, progress: false).should eq(3)
+        rows = MigEncDecimalKey.order(:code).select
+        rows.map(&.ssn).should eq(["000-00-1.50", "000-00-2.25", "000-00-10.00"])
+        rows.map(&.code.to_s).should eq(["1.50", "2.25", "10.00"])
+        helpers.decrypt_column(MigEncDecimalKey, :ssn, batch_size: 2, progress: false).should eq(3)
+      ensure
+        mig_enc_exec("DROP TABLE IF EXISTS mig_enc_decimal_keys")
+      end
+    end
 
     it "encrypts five rows in batches of 2" do
       5.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }
