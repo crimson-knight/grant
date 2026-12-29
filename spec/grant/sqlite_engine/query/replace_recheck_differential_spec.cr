@@ -463,6 +463,30 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
     end
   end
 
+  # The trigger moves the first row to another key and takes the key b = 7. C
+  # finds the row gone from its old key and skips it (#382); the second row was
+  # replaced.
+  moved = [
+    "PRAGMA foreign_keys = ON",
+    "CREATE TABLE t(id INTEGER, a UNIQUE, b UNIQUE, PRIMARY KEY(id, a)) WITHOUT ROWID",
+    "CREATE TABLE c(x REFERENCES t(b) ON DELETE SET NULL)",
+    "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)",
+    "INSERT INTO c VALUES (2)",
+    "CREATE TRIGGER r AFTER UPDATE ON c BEGIN UPDATE t SET a = 55 WHERE id = 1; INSERT INTO t VALUES (21, 86, 7); END",
+    "UPDATE OR REPLACE t SET a = 2, b = 7 WHERE id IN (1, 2)",
+  ]
+  ReplaceDifferential.check_named("a key taken while a trigger moves the row is refused where C skips the row", :c_skipped_a_row_it_should_refuse, moved)
+
+  # Two rows share id = 2: only the whole key names the one C skips.
+  shared = [
+    "PRAGMA foreign_keys = ON",
+    "CREATE TABLE t(id INTEGER, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, d REFERENCES t(a) ON DELETE CASCADE, PRIMARY KEY(id, b)) WITHOUT ROWID",
+    "INSERT INTO t VALUES (2, 4, 4, NULL), (3, 3, 3, NULL), (2, 2, 2, 3)",
+    "CREATE TRIGGER r AFTER DELETE ON t WHEN old.id = 2 BEGIN INSERT INTO t VALUES (24, 80, 2, NULL); END",
+    "UPDATE t SET a = 3 WHERE id IN (2, 3)",
+  ]
+  ReplaceDifferential.check_named("a key taken while a cascade deletes one of two rows with its id is refused where C skips the row", :c_skipped_a_row_it_should_refuse, shared)
+
   # C computes each index's WHERE and key among the checks, in their order, so
   # a failing expression can come before or after a REPLACE's delete. Its
   # statement journal brings a deleted row back.
@@ -689,6 +713,21 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
       "CREATE TRIGGER r BEFORE DELETE ON t BEGIN UPDATE t SET b = 51 WHERE id = 2; END",
       "CREATE TRIGGER s AFTER DELETE ON c BEGIN INSERT INTO t VALUES (20, 84, 7, NULL); END",
       "UPDATE OR REPLACE t SET b = 4 WHERE id = 1",
+    ])
+
+    # C's action deletes both children of row 2's old key, and the second one's
+    # trigger adds row 21 again; the engine's deletes none, and meets b = 2 once
+    # row 3 is replaced.
+    ReplaceDifferential.check_named("is refused by both, for two UNIQUE keys", :c_refused_in_an_action_for_the_old_key, [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (2, 2, 2), (3, 3, 3)",
+      "INSERT INTO c VALUES (2), (2), (3)",
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TRIGGER r BEFORE DELETE ON t WHEN old.id = 2 BEGIN UPDATE t SET b = 50 WHERE id = 2; END",
+      "CREATE TRIGGER s AFTER DELETE ON c BEGIN INSERT INTO t VALUES (21, 87, 2); END",
+      "INSERT OR REPLACE INTO t VALUES (2, 3, 2)",
     ])
 
     # C stops at the second row 27 with FAIL, which reports the foreign key, and

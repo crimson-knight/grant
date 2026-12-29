@@ -53,7 +53,8 @@ module ReplaceDifferential
     # trigger moved a key of t, C's action ran for the key before it, and the
     # triggers of that action met a UNIQUE key first (#382, 8.4). The errors
     # differ; for a key with ON CONFLICT FAIL, C reports the foreign key too,
-    # and only last_insert_rowid() differs.
+    # and only last_insert_rowid() differs. Or C's action met one UNIQUE key and
+    # the engine another.
     CRefusedInAnActionForTheOldKey
     # A FAIL outside a transaction left a deferred violation, which C undoes
     # and the engine commits (#381).
@@ -171,6 +172,7 @@ module ReplaceDifferential
         if found
           named = named_difference(pair, sql, expected.outcome.error, actual.outcome.error, in_transaction)
           named ||= name_in_the_first_row(list_of_statements[0...position], sql, list_of_c_statements)
+          named ||= name_row_by_row(list_of_statements[0...position], sql, list_of_c_statements)
         end
         if named
           list_of_named << named
@@ -298,7 +300,7 @@ module ReplaceDifferential
       list_of_old_orphans = sql == "COMMIT" ? [] of String : live_foreign_key_violations(pair)
       return unless c_leaves_no_orphan_either?(pair, sql, list_of_old_orphans) && engine_commits_a_sound_file?(pair)
       Named::CRefusedAValidKey if foreign_key_violations(pair.engine_path).in?([] of String, list_of_old_orphans)
-    elsif engine_error == "FOREIGN KEY constraint failed" && c_error.try(&.starts_with?(unique))
+    elsif c_error != engine_error && c_error.try(&.starts_with?(unique)) && (engine_error == "FOREIGN KEY constraint failed" || engine_error.try(&.starts_with?(unique)))
       Named::CRefusedInAnActionForTheOldKey if a_trigger_moves_a_key?(pair) && live_difference(pair).nil? && engine_commits_a_sound_file?(pair)
     elsif c_error == "FOREIGN KEY constraint failed" && engine_error == c_error
       return unless a_trigger_moves_a_key?(pair) && live_difference(pair).nil? && engine_commits_a_sound_file?(pair)
@@ -371,6 +373,33 @@ module ReplaceDifferential
     end
   end
 
+  # The same for a row that `id` alone does not name, or whose key a trigger
+  # moved: the UPDATE is run again as one UPDATE for each row it found, by the
+  # whole key the row had when the statement began.
+  private def self.name_row_by_row(list_before : Array(String), sql : String, list_of_c_statements : Array(String)) : Named?
+    return unless match = sql.match(/\A(UPDATE .*?)(?: WHERE (.*))?\z/)
+    list_of_updates = keys_in_t(list_before, match[2]? || "1", list_of_c_statements).map { |key| "#{match[1]} WHERE #{key}" }
+    return if list_of_updates == [sql]
+    named_before = run(list_before, list_of_c_statements, compares_total_changes: false).list_of_named.size
+    list_of_updates.each_index do |index|
+      result = run(list_before + list_of_updates[0..index], list_of_c_statements, compares_total_changes: false)
+      return if result.difference
+      return result.list_of_named.last if result.list_of_named.size > named_before
+    end
+  end
+
+  # A WHERE clause for the key of each row of t that *where* finds in C after
+  # *list_before*, in the order of the keys.
+  private def self.keys_in_t(list_before : Array(String), where : String, list_of_c_statements : Array(String)) : Array(String)
+    with_pair do |pair|
+      (list_of_c_statements + list_before).each { |sql| pair.c_step(sql) }
+      list_of_names = pair.c_connection.query("SELECT name FROM pragma_table_info('t') WHERE pk > 0 ORDER BY pk").list_of_rows.map(&.first.to_s)
+      next [] of String if list_of_names.empty?
+      key = list_of_names.map { |name| "'#{name} = ' || quote(#{name})" }.join(" || ' AND ' || ")
+      pair.c_connection.query("SELECT #{key} FROM t WHERE #{where} ORDER BY #{list_of_names.join(", ")}").list_of_rows.map(&.first.to_s)
+    end
+  end
+
   private def self.without_rowid?(pair : SQLiteWriteOracle::Pair) : Bool
     pair.session.write_table("t").try(&.without_rowid?) || false
   end
@@ -378,7 +407,7 @@ module ReplaceDifferential
   # Whether C, whose file is sound, changed no row in the UPDATE of one row
   # that just ended (for `id <= N`: whether row N is gone).
   private def self.c_skipped_the_updated_row?(pair : SQLiteWriteOracle::Pair, sql : String) : Bool
-    return false unless row = sql.match(/^UPDATE .* id (=|<=) (\d+)$/)
+    return false unless row = sql.match(/^UPDATE .* id (=|<=) (\d+)( AND \w+ = \S+)?$/)
     changes = pair.c_connection.query("SELECT changes()").list_of_rows
     gone = !sql.includes?(" SET id") && pair.c_connection.query("SELECT id FROM t NOT INDEXED WHERE id = #{row[2]}").list_of_rows.empty?
     (gone || (row[1] == "=" && changes == [[0_i64] of Value])) && c_is_sound?(pair)
