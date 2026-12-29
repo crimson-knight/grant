@@ -29,7 +29,7 @@ module Grant::SQLiteEngine::Query
 
     TYPE_NAMES = {"null", "true", "false", "integer", "integer", "real", "real", "text", "text", "text", "text", "array", "object"}
 
-    MAX_DEPTH    =        1000
+    MAX_DEPTH    =    1000_u16
     INVALID_CHAR = 0x99999_u32
 
     # jsonLookupStep's failures (JSON_LOOKUP_ERROR, _NOTFOUND, _PATHERROR, _TOODEEP).
