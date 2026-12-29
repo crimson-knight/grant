@@ -357,7 +357,7 @@
       "library/unchecked-cast": 6
     },
     "src/grant/association_loader.cr": {
-      "library/public-method-has-spec": 12,
+      "library/public-method-has-spec": 9,
       "library/unchecked-cast": 3
     },
     "src/grant/association_registry.cr": {
@@ -890,14 +890,14 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/schema/alter_table.cr": {
-      "library/public-method-has-spec": 74,
+      "library/public-method-has-spec": 73,
       "library/public-return-type": 12
     },
     "src/grant/schema/column_info.cr": {
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/command_recorder.cr": {
-      "library/public-method-has-spec": 97,
+      "library/public-method-has-spec": 92,
       "library/public-return-type": 66
     },
     "src/grant/schema/constraint_catalog.cr": {
@@ -918,7 +918,7 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/schema/index_definition.cr": {
-      "library/public-method-has-spec": 13
+      "library/public-method-has-spec": 12
     },
     "src/grant/schema/internal_metadata.cr": {
       "library/public-method-has-spec": 2,
@@ -960,7 +960,7 @@
       "library/public-method-has-spec": 8
     },
     "src/grant/schema/table_rebuild.cr": {
-      "library/public-method-has-spec": 15
+      "library/public-method-has-spec": 6
     },
     "src/grant/schema/verify.cr": {
       "library/public-method-has-spec": 2

@@ -176,9 +176,169 @@ module Grant::Schema
       raise InvalidDefinition.new("Cannot read #{owner}, which may use '#{name}': #{error.message}")
     end
 
-    private def self.parsed_index(create_sql : ::String, name : ::String) : Grant::SQLiteEngine::SQL::CreateIndex?
-      owner = "the index '#{Grant::SQLiteEngine::CreateStatement.index(create_sql).object_name}'"
+    private def self.parsed_index(create_sql : ::String, name : ::String, owner : ::String = index_owner(create_sql)) : Grant::SQLiteEngine::SQL::CreateIndex?
       parsed(create_sql, name, create_sql.partition('(').last, owner).as?(Grant::SQLiteEngine::SQL::CreateIndex)
+    end
+
+    # The index *create_sql* as an error or a log line names it.
+    # collar: none, one text for each index; sqlite_column_use_spec.cr covers it through SqliteColumnUse
+    def self.index_owner(create_sql : ::String) : ::String
+      "the index '#{Grant::SQLiteEngine::CreateStatement.index(create_sql).object_name}'"
+    end
+
+    # True when an entry or the condition of *create_sql*, a CREATE INDEX,
+    # names the column *name*. The table has that column, so a word in double
+    # quotes names it too. A text, a comment, a function or another table's
+    # name does not.
+    # collar: none, SQL text has no bounds; sqlite_column_use_spec.cr covers its forms through SqliteColumnUse
+    def self.names_column?(create_sql : ::String, name : ::String, owner : ::String) : Bool
+      index = parsed_index(create_sql, name, owner) || return false
+      references(index).any?(&.column.same?(name))
+    end
+
+    # What comes before the condition in `.condition_index`.
+    CONDITION_START = "CREATE INDEX i ON t (1) WHERE ("
+
+    # A CREATE INDEX with the key list *entries* of a table constraint, so that
+    # one reader answers for both. The line end closes a `--` comment.
+    def self.key_index(entries : ::String) : ::String
+      "CREATE INDEX i ON t (#{entries}\n)"
+    end
+
+    # A CREATE INDEX with *expression*, of a CHECK or a generated column, as its condition.
+    def self.condition_index(expression : ::String) : ::String
+      "#{CONDITION_START}#{expression}\n)"
+    end
+
+    # *text*, a column or constraint, with `t.a` in its expressions written as
+    # `a`. An expression there can name columns of its own table only, and the
+    # table has another name while Grant rebuilds it.
+    # collar: none, SQL text has no bounds; sqlite_column_use_spec.cr covers its forms
+    def self.without_qualifiers(text : ::String, table : ::String, owner : ::String) : ::String
+      found = [] of {UInt32, UInt32, ::String}
+      parentheses(text) do |tokens, inside, words, start|
+        next unless words.last?.try { |word| word.keyword?("CHECK") || word.keyword?("AS") } && inside.includes?('.')
+        index = parsed_index(condition_index(inside), table, owner) || next
+        shift = CONDITION_START.bytesize.to_u32
+        references(index).each do |reference|
+          first = (reference.schema || reference.table).try(&.start) || next
+          name = reference.column
+          finish = name.start || next
+          # `t.'a'` names the column; `'a'` alone would be a text.
+          column = ""
+          if name.text.starts_with?('\'')
+            column = quote_name(name.value)
+            finish += name.text.bytesize
+          end
+          found << {start + first - shift, start + finish - shift, column}
+        end
+      end
+      replace(text, found)
+    end
+
+    # Yields for each outermost pair of parentheses in *text*: all its tokens,
+    # the text inside the pair, the tokens before it, and where that text starts, in
+    # bytes. AUTOINCREMENT, which a primary key may end with, is left out.
+    # collar: none, SqliteColumnUse reaches it; sqlite_column_use_spec.cr covers it there
+    def self.parentheses(text : ::String, & : Array(Token), ::String, Array(Token), UInt32 ->) : Nil
+      tokens = Grant::SQLiteEngine::CreateStatement.tokenize(text)
+      depth = 0_u32
+      open = 0_u32
+      tokens.each_with_index do |token, position|
+        if token.text == "("
+          open = position.to_u32 if depth == 0
+          depth += 1
+        elsif token.text == ")" && depth > 0
+          depth -= 1
+          next if depth > 0
+          last = tokens[position - 1]
+          start = tokens[open].finish
+          finish = last.keyword?("AUTOINCREMENT") ? last.start : token.start
+          yield tokens, text.byte_slice(start, finish - start), tokens[0...open], start.to_u32
+        end
+      end
+    end
+
+    # The text inside the first parentheses of *text*, or nil without them.
+    # collar: none, .parentheses does the work; table_rebuild_scanner_spec.cr covers it through Scanner.check_expression
+    def self.first_parentheses(text : ::String) : ::String?
+      parentheses(text) { |_, inside| return inside }
+    end
+
+    # The columns of the first list in *text*, a UNIQUE or FOREIGN KEY, by `SQL::Name.key`.
+    # An entry of more than one word is given as it is written.
+    # collar: none, SQL text has no bounds; table_rebuild_scanner_spec.cr covers its forms through Scanner.fk_columns
+    def self.key_columns(text : ::String) : Array(::String)
+      entries(text).first.reject(&.empty?).map do |tokens|
+        words = unwrap(tokens)
+        Grant::SQLiteEngine::SQL::Name.key(words.size == 1 ? unquote(words.first.text) : text_of(text, tokens))
+      end
+    end
+
+    # A column or table constraint in a CREATE TABLE, and the comments
+    # written before and after it.
+    record TableItem, text : ::String, before : ::String, after : ::String
+
+    # The columns and constraints of *create_sql* in order, and what follows
+    # the closing parenthesis; nil when it has no closed parentheses.
+    # collar: none, SQL text has no bounds; table_rebuild_spec.cr covers its forms
+    def self.table_items(create_sql : ::String) : {Array(TableItem), ::String}?
+      tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
+      open = tokens.index { |token| token.text == "(" } || return
+      close = open + (closing(tokens[open..]) || return)
+      items = [] of TableItem
+      depth = 0_u32
+      first = open + 1
+      done = tokens[open].finish
+      (open + 1).upto(close) do |position|
+        token = tokens[position]
+        if depth == 0 && token.text.in?(",", ")")
+          constraints(tokens[first...position]).each do |words|
+            items << TableItem.new(text_of(create_sql, words), create_sql.byte_slice(done, words.first.start - done).strip, "")
+            done = words.last.finish
+          end
+          comment = create_sql.byte_slice(done, token.start - done).strip
+          items[-1] = items.last.copy_with(after: comment) unless comment.empty? || items.empty?
+          first = position + 1
+          done = token.finish
+        else
+          depth += 1 if token.text == "("
+          depth -= 1 if token.text == ")"
+        end
+      end
+      {items, create_sql.byte_slice(tokens[close].finish).strip}
+    end
+
+    # True for a word that starts a table constraint where a column could stand.
+    # collar: none, a yes or no without bounds; sqlite_column_use_spec.cr covers both through SqliteColumnUse
+    def self.table_constraint?(token : Token) : Bool
+      TABLE_CONSTRAINTS.any? { |word| token.keyword?(word) }
+    end
+
+    # *entry* of a CREATE TABLE as its constraints: SQLite takes `CHECK (a) CHECK (b)`,
+    # without a comma, as two table constraints. A column keeps all of its own.
+    # collar: none, .table_items reaches it; table_rebuild_spec.cr covers it there
+    private def self.constraints(entry : Array(Token)) : Array(Array(Token))
+      return [] of Array(Token) if entry.empty?
+      return [entry] unless table_constraint?(entry.first)
+      groups = [[] of Token]
+      depth = 0_u32
+      complete = false
+      entry.each do |token|
+        if depth == 0 && table_constraint?(token)
+          groups << [] of Token if complete
+          complete = !token.keyword?("CONSTRAINT")
+        end
+        depth += 1 if token.text == "("
+        depth -= 1 if token.text == ")"
+        groups.last << token
+      end
+      # A name at the end with no constraint after it names nothing.
+      unless complete || groups.size == 1
+        name = groups.pop
+        groups.last.concat(name)
+      end
+      groups
     end
 
     private def self.without_quotes(text : ::String) : ::String
@@ -224,7 +384,7 @@ module Grant::Schema
       collations = {} of ::String => ::String
       entries(create_sql).first.each do |tokens|
         next if tokens.empty?
-        break if TABLE_CONSTRAINTS.any? { |word| tokens.first.keyword?(word) }
+        break if table_constraint?(tokens.first)
         depth = 0_u32
         declared = nil.as(::String?)
         tokens.each_with_index do |token, position|
