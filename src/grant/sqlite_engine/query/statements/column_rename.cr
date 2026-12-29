@@ -116,7 +116,7 @@ module Grant::SQLiteEngine::Query
     # *position* is nil for the rowid and for the INTEGER PRIMARY KEY that is
     # it; the written name tells the two apart.
     def trigger_column(column : SQL::Name, kind : Kind, position : UInt32?) : Nil
-      same_column = position ? position == @position : SQL::Name.same?(column, @old)
+      same_column = position ? position == @position : column.same?(@old)
       own = @trigger_on_source && same_column
       report(column, Meaning.new(kind, 0, position), own ? replacement(column) : nil)
     end
