@@ -457,7 +457,7 @@ module Grant::SQLiteEngine::Query
       alias_index = table.rowid_alias
       unless table.without_rowid?
         candidate = alias_index ? row[alias_index] : explicit_rowid
-        rowid = candidate.nil? ? -1_i64 : WriteRun.must_be_int(candidate)
+        rowid = candidate.nil? ? -1_i64 : RowidValue.written!(candidate)
       end
       with_affinity(table, copy, rowid)
       {rowid, copy}

@@ -640,29 +640,23 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # LIMIT and OFFSET (OP_MustBeInt: each must be an integer after NUMERIC
-  # affinity, or the statement fails with "datatype mismatch"; a negative
-  # LIMIT means no limit and a negative OFFSET none).
+  # LIMIT and OFFSET (OP_MustBeInt: each must be a value that could be
+  # written as a rowid, or the statement fails with "datatype mismatch"; a
+  # negative LIMIT means no limit and a negative OFFSET none).
   class LimitProducer < Producer
     @remaining = -1_i64
 
     def initialize(@input : Producer, @limit : Expr, @offset : Expr?)
     end
 
-    def self.integer_or_mismatch(value : Value) : Int64
-      converted = ValueSemantics.apply_affinity(value, ExpressionAffinity::Numeric)
-      return converted if converted.is_a?(Int64)
-      raise SQLError.new("datatype mismatch", SQLError::MISMATCH)
-    end
-
     def open(frame : Frame) : Nil
-      @remaining = LimitProducer.integer_or_mismatch(@limit.evaluate(frame))
+      @remaining = RowidValue.written!(@limit.evaluate(frame))
       # computeLimitRegisters: LIMIT 0 jumps past the whole query before
       # the OFFSET is read or a row is computed.
       return if @remaining == 0
       skip = 0_i64
       if offset = @offset
-        skip = Math.max(LimitProducer.integer_or_mismatch(offset.evaluate(frame)), 0_i64)
+        skip = Math.max(RowidValue.written!(offset.evaluate(frame)), 0_i64)
       end
       @input.open(frame)
       while skip > 0
@@ -890,10 +884,10 @@ module Grant::SQLiteEngine::Query
       limit = -1_i64
       skip = 0_i64
       if limit_expression = @limit
-        limit = LimitProducer.integer_or_mismatch(limit_expression.evaluate(frame))
+        limit = RowidValue.written!(limit_expression.evaluate(frame))
       end
       if offset_expression = @offset
-        skip = Math.max(LimitProducer.integer_or_mismatch(offset_expression.evaluate(frame)), 0_i64)
+        skip = Math.max(RowidValue.written!(offset_expression.evaluate(frame)), 0_i64)
       end
       @seen = @union_all ? nil : Set(Array(EqualityKey)).new
       @queue = Deque(Array(Value)).new

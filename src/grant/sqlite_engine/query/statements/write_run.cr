@@ -114,7 +114,7 @@ module Grant::SQLiteEngine::Query
           rowid = new_rowid(table)
           rowid_is_new = true
         else
-          rowid = WriteRun.must_be_int(candidate)
+          rowid = RowidValue.written!(candidate)
         end
         row[alias_index] = rowid if alias_index
         # autoIncStep: the new rowid counts toward sqlite_sequence before
@@ -172,14 +172,6 @@ module Grant::SQLiteEngine::Query
       else
         @changes += 1
       end
-    end
-
-    # OP_MustBeInt for a rowid: integers stay, reals and text that hold an
-    # integer exactly convert, anything else is "datatype mismatch".
-    def self.must_be_int(value : Value) : Int64
-      converted = ValueSemantics.apply_affinity(value, ExpressionAffinity::Integer)
-      return converted if converted.is_a?(Int64)
-      raise SQLError.new("datatype mismatch", SQLError::MISMATCH)
     end
 
     private def new_rowid(table : WriteTable) : Int64
@@ -936,11 +928,11 @@ module Grant::SQLiteEngine::Query
           if list_of_changed.includes?(alias_index)
             # OP_MustBeInt: an UPDATE that sets the INTEGER PRIMARY KEY to
             # NULL is "datatype mismatch".
-            rowid = WriteRun.must_be_int(new_row[alias_index])
+            rowid = RowidValue.written!(new_row[alias_index])
           end
           new_row[alias_index] = rowid
         elsif list_of_changed.includes?(-1)
-          rowid = WriteRun.must_be_int(explicit_rowid)
+          rowid = RowidValue.written!(explicit_rowid)
         end
       end
       fill_virtual_columns(table, old_row, old_rowid)
@@ -1569,9 +1561,8 @@ module Grant::SQLiteEngine::Query
       elsif @key.primary_key?
         database.primary_key_exists?(@parent.layout, key_values(values))
       else
-        value = ValueSemantics.apply_affinity(values[0], ExpressionAffinity::Integer)
-        return false unless value.is_a?(Int64)
-        database.row_exists?(@parent.layout, value)
+        rowid = RowidValue.written(values[0])
+        !rowid.nil? && database.row_exists?(@parent.layout, rowid)
       end
     end
 
@@ -1580,7 +1571,8 @@ module Grant::SQLiteEngine::Query
     def self_reference?(row : Array(Value), values : Array(Value)) : Bool
       return false unless @rule.parent_table.compare(@rule.child_table, case_insensitive: true) == 0
       if @key.rowid?
-        return ValueSemantics.compare(row[@list_of_parent_positions[0]], key_values(values)[0]) == 0
+        rowid = RowidValue.written(values[0])
+        return !rowid.nil? && row[@list_of_parent_positions[0]] == rowid
       end
       keys = key_values(values)
       @list_of_parent_positions.each_with_index.all? do |position, term|
