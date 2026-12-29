@@ -518,8 +518,7 @@
       "library/public-return-type": 1
     },
     "src/grant/dirty.cr": {
-      "library/public-method-has-spec": 9,
-      "library/unchecked-cast": 5
+      "library/public-method-has-spec": 5
     },
     "src/grant/drivers/pg/pg.cr": {
       "library/swallowed-rescue": 1

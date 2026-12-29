@@ -214,7 +214,7 @@ module Grant::Dirty
     if change = @changed_attributes.try(&.[name.to_s]?)
       change[0]
     else
-      read_attribute(name.to_s).as(Grant::Base::DirtyValue)
+      current_dirty_value(name.to_s)
     end
   end
 
@@ -245,7 +245,7 @@ module Grant::Dirty
     if change = saved_change_to_attribute(name)
       change[0]
     else
-      read_attribute(name.to_s).as(Grant::Base::DirtyValue)
+      current_dirty_value(name.to_s)
     end
   end
 
@@ -266,7 +266,7 @@ module Grant::Dirty
   def attribute_will_change!(name : String | Symbol) : Nil
     refresh_dirty
     attribute_name = prepare_serialized_attribute(name.to_s)
-    current = read_attribute(attribute_name).as(Grant::Base::DirtyValue)
+    current = current_dirty_value(attribute_name)
     originals, pending, _ = dirty_tracking_hashes
     unless pending.has_key?(attribute_name)
       original = originals[attribute_name]? || snapshot_dirty_value(current)
@@ -285,7 +285,7 @@ module Grant::Dirty
     (names || pending.keys).each do |attribute_name|
       pending.delete(attribute_name)
       @forced_changes.try &.delete(attribute_name)
-      originals[attribute_name] = snapshot_dirty_value(read_attribute(attribute_name).as(Grant::Base::DirtyValue))
+      originals[attribute_name] = snapshot_dirty_value(current_dirty_value(attribute_name))
     end
   end
 
@@ -349,6 +349,21 @@ module Grant::Dirty
     filter.is_a?(Unfiltered) || value == filter
   end
 
+  # The value of *name* in the form that change tracking keeps, as the setters
+  # and a save do: what a column with a converter stores, else the value itself,
+  # or its text when `DirtyValue` has no place for its type.
+  # collar: none, the methods of this module and clear_dirty_tracking_for call it; "The value that change tracking keeps" in tracked_value_spec.cr walks every kind of column
+  private def current_dirty_value(name : String) : Grant::Base::DirtyValue
+    {% for ivar in @type.instance_vars %}
+      {% ann = ivar.annotation(Grant::Column) %}
+      {% if ann && ann[:converter] %}
+        return {{ann[:converter]}}.to_db(@{{ivar.name.id}}).as(Grant::Base::DirtyValue) if name == {{ivar.name.stringify}}
+      {% end %}
+    {% end %}
+    value = read_attribute(name)
+    value.is_a?(Grant::Base::DirtyValue) ? value : value.to_s
+  end
+
   # Independent copy of a mutable value; scalars are returned as is.
   private def snapshot_dirty_value(value : Grant::Base::DirtyValue) : Grant::Base::DirtyValue
     case value
@@ -372,6 +387,7 @@ module Grant::Dirty
   # Brings the pending changes up to date with values changed in place:
   # attributes flagged by `attribute_will_change!` and, when the model opted
   # in, watched columns compared against their snapshot.
+  # collar: none, every reader of changes calls it; "The value that change tracking keeps" in tracked_value_spec.cr walks every kind of column
   private def refresh_dirty : Nil
     if forced = @forced_changes
       unless forced.empty?
@@ -379,7 +395,7 @@ module Grant::Dirty
         forced.each do |attribute_name|
           prepare_serialized_attribute(attribute_name)
           if change = pending[attribute_name]?
-            pending[attribute_name] = {change[0], snapshot_dirty_value(read_attribute(attribute_name).as(Grant::Base::DirtyValue))}
+            pending[attribute_name] = {change[0], snapshot_dirty_value(current_dirty_value(attribute_name))}
           end
         end
       end

@@ -898,7 +898,8 @@ module Grant::Transactions
 
   # Increments the in-memory value of a numeric *field* by *by* (default `1`)
   # **without persisting**. Returns `self` so calls can be chained. A `nil`
-  # current value is treated as `0`. Raises if the field is non-numeric. A
+  # current value is treated as the zero of the column's own type, so the sum
+  # has that type. Raises if the field is non-numeric. A
   # `BigDecimal` column takes an integer, a float or a `BigDecimal` and holds
   # the exact sum, rounded to its `scale:` as on assignment.
   #
@@ -938,8 +939,20 @@ module Grant::Transactions
       end
       raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(BigDecimal)
     {% end %}
-    write_attribute(attribute_name, (current.nil? ? 0 : current) + by)
+    write_attribute(attribute_name, (current.nil? ? __zero_of(attribute_name) : current) + by)
     by
+  end
+
+  # The number that an empty *column* counts from: the zero of its own type, so
+  # that the sum has this type too. Every other column counts from an `Int32`.
+  private def __zero_of(column : String) : Int8 | Int16 | Int32 | Int64 | Float32 | Float64
+    {% for number in [Int8, Int16, Int64, Float32, Float64] %}
+      {% columns = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:setter_type].resolve == number.resolve } %}
+      {% unless columns.empty? %}
+        return {{number}}.zero if { {{columns.map(&.name.stringify).splat}} }.includes?(column)
+      {% end %}
+    {% end %}
+    0
   end
 
   # Runs one counter step. When it fails, a record whose counter is a decimal
@@ -1027,7 +1040,7 @@ module Grant::Transactions
     end
 
     touched_columns.each { |column_name| write_attribute(column_name, touch_time) }
-    clear_dirty_tracking_for([attribute_name] + touched_columns, counter: attribute_name)
+    clear_dirty_tracking_for([attribute_name] + touched_columns)
     self
   end
 
