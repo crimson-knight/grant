@@ -165,13 +165,17 @@ end
 
 NAT_NOT_FOUND = "Associated record not found for update_only nested attributes"
 
+private def nat_errors(record : Grant::Base) : Array({String, String})
+  record.errors.map { |error| {error.field.to_s, error.message.to_s} }
+end
+
 # What the save of a new *poster* with this *publisher* answers, reports and
 # stores: the posters with whether they point at the publisher, and the names
 # of the publishers.
 private def nat_outcome(poster : T, publisher : NatPublisher) : {Bool, Array({String, String}), Array(Bool), Array(String?)} forall T
   poster.nat_publisher = publisher
   answer = poster.save
-  errors = poster.errors.map { |error| {error.field.to_s, error.message.to_s} }
+  errors = nat_errors(poster)
   posters = T.order(:id).map { |stored| !publisher.id.nil? && stored.nat_publisher_id == publisher.id }
   {answer, errors, posters, nat_publishers.map(&.last)}
 end
@@ -596,7 +600,7 @@ describe "nested attributes" do
 
       poster.save.should be_false
 
-      poster.errors.map { |error| {error.field.to_s, error.message.to_s} }.should eq([{"nat_publisher.name", "can't be blank"}])
+      nat_errors(poster).should eq([{"nat_publisher.name", "can't be blank"}])
       nat_publishers.should be_empty
     end
 
@@ -604,8 +608,8 @@ describe "nested attributes" do
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
       2.times do
-        leaflet.save
-        leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+        leaflet.save.should be_true
+        nat_errors(leaflet).should eq([{"nat_publisher", NAT_NOT_FOUND}])
       end
 
       publisher = NatPublisher.create!(name: "Zenith")
@@ -623,6 +627,7 @@ describe "nested attributes" do
       leaflet.save.should be_true
 
       leaflet.errors.should be_empty
+      nat_publishers.should be_empty
     end
 
     it "reports a missing parent until other attributes are submitted" do
@@ -636,6 +641,7 @@ describe "nested attributes" do
       leaflet.save.should be_true
 
       leaflet.errors.should be_empty
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
     end
 
     it "reports a missing parent until the foreign key gets a new value" do
@@ -644,8 +650,8 @@ describe "nested attributes" do
       leaflet.nat_publisher_attributes = {name: "Acme"}
       leaflet.nat_publisher_id = publisher.id
       leaflet.nat_publisher_id = nil
-      leaflet.save
-      leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+      leaflet.save.should be_true
+      nat_errors(leaflet).should eq([{"nat_publisher", NAT_NOT_FOUND}])
 
       leaflet.nat_publisher_id = publisher.id
       leaflet.save.should be_true
@@ -662,8 +668,8 @@ describe "nested attributes" do
       leaflet.nat_publisher_attributes = {_destroy: true}
       leaflet.save.should be_true
       leaflet.nat_publisher_attributes = {name: "Acme"}
-      leaflet.save
-      leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+      leaflet.save.should be_true
+      nat_errors(leaflet).should eq([{"nat_publisher", NAT_NOT_FOUND}])
 
       publisher = NatPublisher.create!(name: "Zenith")
       leaflet.nat_publisher_id = publisher.id
@@ -679,13 +685,13 @@ describe "nested attributes" do
       magazine.nat_publisher_attributes = {id: "", _destroy: true}
 
       NatMagazine.transaction do
-        magazine.save
-        magazine.errors["nat_publisher"].should eq(["Nested record is not associated with this record"])
+        magazine.save.should be_true
+        nat_errors(magazine).should eq([{"nat_publisher", "Nested record is not associated with this record"}])
         raise Grant::Transaction::Rollback.new
       end
       2.times do
-        magazine.save
-        magazine.errors["nat_publisher"].should eq(["Nested record is not associated with this record"])
+        magazine.save.should be_true
+        nat_errors(magazine).should eq([{"nat_publisher", "Nested record is not associated with this record"}])
       end
 
       nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
@@ -694,14 +700,15 @@ describe "nested attributes" do
     it "reports a missing parent until the record is reloaded" do
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
-      leaflet.save
-      leaflet.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+      leaflet.save.should be_true
+      nat_errors(leaflet).should eq([{"nat_publisher", NAT_NOT_FOUND}])
 
       leaflet.reload
 
       leaflet.nat_publisher_nested_attributes.should be_nil
       leaflet.save.should be_true
       leaflet.errors.should be_empty
+      nat_publishers.should be_empty
     end
 
     it "forgets a submitted parent with reload" do
@@ -719,8 +726,8 @@ describe "nested attributes" do
     it "forgets a missing and a submitted parent with the reload of a composite key" do
       edition = NatEdition.create!(region_id: 1_i64, number: 2_i64)
       edition.nat_publisher_attributes = {name: "Acme"}
-      edition.save
-      edition.errors["nat_publisher"].should eq([NAT_NOT_FOUND])
+      edition.save.should be_true
+      nat_errors(edition).should eq([{"nat_publisher", NAT_NOT_FOUND}])
 
       edition.reload
       edition.save.should be_true
