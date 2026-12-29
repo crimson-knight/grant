@@ -184,6 +184,15 @@ describe Grant::Counters::DecimalColumn do
         DecimalWalkRow.where(id: row.id!).where("price = -9223372036854775808").count.should eq(1)
       end
 
+      it "keeps a whole sum exact up to the largest 64-bit integer, and makes a REAL past it" do
+        row = DecimalWalkRow.create!(price: BigDecimal.new(0))
+        DecimalWalkRow.where(id: row.id!).update_all("price = 9223372036854775806")
+        DecimalWalkRow.update_counters(row.id!, {:price => 1})
+        DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new("9223372036854775807"))
+        DecimalWalkRow.update_counters(row.id!, {:price => 1})
+        DecimalWalkRow.where(id: row.id!).where("TYPEOF(price) = 'real'").count.should eq(1)
+      end
+
       it "finds wrong rows when the sum is not rounded" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value[/TYPEOF\((.*?)\) = 'integer'/, 1], amounts} }
         DecimalWalk.wrong_columns(change).should eq([:price, :rate, :ratio])
