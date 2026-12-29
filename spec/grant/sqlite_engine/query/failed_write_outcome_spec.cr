@@ -157,6 +157,15 @@ describe "a write that fails or skips its row (issue 522)" do
       "INSERT INTO c VALUES (1, 1)", mismatch % "q", {"SELECT * FROM c" => [] of String})
   end
 
+  # The trigger's program is compiled after the row was written.
+  describe "when a trigger deletes the parents of a SET NULL key" do
+    referring = [on, "CREATE TABLE t (a)", "CREATE TABLE c (z REFERENCES p(x) ON DELETE SET NULL)", "CREATE TRIGGER clears AFTER INSERT ON t BEGIN DELETE FROM p; END"]
+
+    FailedWriteFixture.check("at the boundary: the parent has no key, and the row that fired the trigger is gone",
+      referring + ["CREATE TABLE p (x)", "BEGIN", "INSERT INTO p VALUES (1)"], "INSERT INTO t VALUES (1)", %(foreign key mismatch - "c" referencing "p"),
+      {"SELECT * FROM t" => [] of String, "SELECT * FROM p" => ["1"]}, ["COMMIT"])
+  end
+
   # sqlite3FkRequired: a changed key of a table that refers to itself deletes
   # the old row first, so every key is checked (#386).
   describe "when an UPDATE changes a key of a table that refers to itself" do

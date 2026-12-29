@@ -347,6 +347,18 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     end
   end
 
+  # A program is compiled when it first fires, after the statement's own row
+  # was written; the statement's own foreign keys are prepared before it.
+  describe "a trigger that deletes the parents of a SET NULL key" do
+    {"INT" => true, "INT UNIQUE" => false}.each do |type, may_fail|
+      it "#{may_fail ? "can" : "cannot"} fail when the parent's column is #{type}" do
+        setup = ["CREATE TABLE referenced (k #{type})", "CREATE TABLE referring (y REFERENCES referenced(k) ON DELETE SET NULL)",
+                 "CREATE TRIGGER clears AFTER INSERT ON plain BEGIN DELETE FROM referenced; END"]
+        Fixture.timed_flags(setup, "INSERT INTO plain (a) VALUES (1)").first.should eq({true, may_fail})
+      end
+    end
+  end
+
   # Each part of the schema is walked once, so the analysis takes time in
   # step with the schema. A walk that repeats needs minutes for these, or
   # never ends.
