@@ -27,7 +27,7 @@ module Grant::PG
         read(io, Int16)
       end
 
-      def read_u16(io) : UInt16
+      def read_u16(io : IO) : UInt16
         read(io, UInt16)
       end
 

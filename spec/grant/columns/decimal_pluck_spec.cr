@@ -307,6 +307,21 @@ describe "a decimal column read without its model on #{CURRENT_ADAPTER}" do
     end
   end
 
+  describe "the exact sum of a decimal column" do
+    it "is one Decimal128 at the scale of the column, whole and chunk by chunk" do
+      {"small" => "Grant::Decimal128 149.98", "wide" => "Grant::Decimal128 149.9800"}.each do |column, total|
+        shown(PluckedPrice.sum(column)).should eq(total)
+        shown(PluckedPrice.where(id: [1_i64, 2_i64, 3_i64, 4_i64, 5_i64]).in_chunks(of: 1_u32).sum(column)).should eq(total)
+      end
+    end
+
+    it "stands beside the sum and the average of a whole number in chunks" do
+      rows = PluckedPrice.where(id: [1_i64, 2_i64, 3_i64, 4_i64]).in_chunks(of: 1_u32)
+      rows.sum(:score).to_s.should eq("4")
+      rows.avg(:score).should eq(1.0)
+    end
+  end
+
   describe "a decimal column as the key of a group" do
     it "is one key per amount, in the type of the column" do
       LIST_OF_COLUMNS.each do |column|
@@ -317,6 +332,7 @@ describe "a decimal column read without its model on #{CURRENT_ADAPTER}" do
         groups(rows.count).should eq(counted)
         groups(rows.count(:id)).should eq(counted)
         groups(rows.sum(:score)).keys.sort!.should eq(names.sort)
+        groups(rows.sum(:small)).should eq({names[0] => "Grant::Decimal128 9.50", names[1] => "Grant::Decimal128 39.98", names[2] => "Grant::Decimal128 100.50"})
         groups(rows.avg(:score)).keys.sort!.should eq(names.sort)
         groups(rows.max(:id)).should eq({names[0] => "Int64 4", names[1] => "Int64 2", names[2] => "Int64 3"})
         groups(rows.min(column)).each { |key, value| value.should eq(key) }
@@ -495,6 +511,14 @@ describe "a decimal that its column cannot hold on #{CURRENT_ADAPTER}" do
     it "refuses a text that is no number" do
       add.call("amount", "'seven'")
       refuses.call("amount", "Cannot read the decimal seven: it is not a number").should eq(9)
+    end
+
+    it "refuses a text that is no number in the sum of a wide column" do
+      add.call("amount", "'seven'")
+      message = "Cannot read the decimal seven: it is not a number. To get it as text, cast it: pluck(\"CAST(price AS TEXT)\"), on MySQL CHAR instead of TEXT"
+      error = expect_raises(Grant::DecimalReadError, message) { PluckedLimit.sum(:amount) }
+      error.message.should eq(message)
+      PluckedLimit.all.pluck(:label).should eq([["row"]])
     end
   end
 
