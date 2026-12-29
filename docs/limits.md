@@ -141,7 +141,7 @@ On SQLite the amount, rounded to the scale for validation, must fit Int64 if who
 
 SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
 
-`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone. Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`.
+`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column. Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`.
 
 | Call | Supported amounts for exact sums |
 |---|---|

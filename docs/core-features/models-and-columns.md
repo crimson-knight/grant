@@ -245,7 +245,7 @@ For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000
 SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
 On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
 
-Use a signed integer through Int64, a finite Float32 or Float64, or a BigDecimal. `update_counters` also takes decimal text. `increment_counter` and `decrement_counter` take Int32. `increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone.
+Use a signed integer through Int64, a finite Float32 or Float64, or a BigDecimal. `update_counters` also takes decimal text. `increment_counter` and `decrement_counter` take Int32. `increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column.
 
 Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`. See [counter limits](../limits.md#amounts-added-to-a-bigdecimal-column) for details.
 
