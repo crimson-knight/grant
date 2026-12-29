@@ -458,10 +458,9 @@
       "library/typed-raise": 3
     },
     "src/grant/composite_primary_key/transactions.cr": {
-      "library/public-method-has-spec": 1,
       "library/public-return-type": 1,
-      "library/typed-raise": 2,
-      "library/unchecked-cast": 3
+      "library/typed-raise": 1,
+      "library/unchecked-cast": 2
     },
     "src/grant/connection.cr": {
       "library/public-method-has-spec": 10,
@@ -1011,7 +1010,7 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/sharding/model.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 4,
       "library/public-return-type": 1,
       "library/typed-raise": 1
     },
@@ -1409,10 +1408,10 @@
       "library/typed-raise": 1
     },
     "src/grant/transactions.cr": {
-      "library/public-method-has-spec": 7,
+      "library/public-method-has-spec": 5,
       "library/public-return-type": 1,
-      "library/typed-raise": 5,
-      "library/unchecked-cast": 8
+      "library/typed-raise": 3,
+      "library/unchecked-cast": 6
     },
     "src/grant/type.cr": {
       "library/public-method-has-spec": 9,
