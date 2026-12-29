@@ -230,7 +230,72 @@ module NestedSubmissionWalk
     end
   end
 
+  # Direct evidence from SQLite. A position belongs to this particular list:
+  # replacing a list inside a transaction starts with an empty set on rollback.
+  class Witness
+    getter inputs = {} of String => Array(Entry)
+    @written = Set({String, UInt32}).new
+    @snapshot : {Hash(String, Array(Entry)), Set({String, UInt32}), Bool}?
+    @deleted = false
+
+    def submit(association : String, entries : Array(Entry)) : Nil
+      inputs[association] = entries
+      @written.reject! { |position| position[0] == association }
+    end
+
+    def delete_note : Nil
+      @deleted = true
+    end
+
+    def begin_transaction : Nil
+      @snapshot = {inputs.dup, @written.dup, @deleted}
+    end
+
+    def roll_back : Nil
+      snapshot = @snapshot
+      raise "missing witness snapshot" unless snapshot
+      previous, written, @deleted = snapshot
+      @written = written.select! { |position| inputs[position[0]]?.try(&.same?(previous[position[0]]?)) || false }
+      @snapshot = nil
+    end
+
+    # Transfers and outside edits can hide a successful write. Only a save
+    # adds evidence. An outside deletion cannot prove a requested destroy.
+    def observe(association : String, rows : Array(Row), refused : Set(String)) : Nil
+      return unless entries = inputs[association]?
+      entries.each do |entry|
+        next if refused.includes?(entry.name)
+        next if association == "notes" && @deleted && entry.fixture_id == 101 && entry.kind.destroy?
+        @written << {association, entry.position} if written?(entry, rows)
+      end
+    end
+
+    private def written?(entry : Entry, rows : Array(Row)) : Bool
+      if entry.kind.create?
+        return rows.any? { |row| row[1] == 1 && row[2] == entry.name && row[3] == entry.text && row[4] == "form" }
+      end
+      row = rows.find { |candidate| candidate[0] == entry.fixture_id }
+      return row.nil? if entry.kind.destroy?
+      row == {entry.fixture_id, 1_i64, entry.name, entry.text, "here"}
+    end
+
+    def pending(association : String) : Array(Payload)
+      return [] of Payload unless entries = inputs[association]?
+      entries.compact_map do |entry|
+        {entry.position, entry.attributes} unless @written.includes?({association, entry.position})
+      end
+    end
+
+    # Once released, the whole form stays released even if a later rollback
+    # removes its rows. A partial submission retains every original position.
+    def release : Nil
+      inputs.clear
+      @written.clear
+    end
+  end
+
   class Walk
+    @witness = Witness.new
     getter failures = [] of String
     getter cases = 0_u32
     getter saves = 0_u32
@@ -297,6 +362,7 @@ module NestedSubmissionWalk
             @connection.exec("INSERT INTO walk_owners(id, title) VALUES (2, 'Two')")
             @connection.exec("UPDATE walk_notes SET owner_id = 2 WHERE name = 'note1'")
           when .delete?, .delete_and_replace?
+            @witness.delete_note
             @connection.exec("DELETE FROM walk_notes WHERE name = 'note1'")
           when .edit?
             @connection.exec("UPDATE walk_notes SET text = 'outside' WHERE name = 'note1'")
@@ -337,6 +403,7 @@ module NestedSubmissionWalk
     private def start(walked : Case) : Nil
       {"walk_owners", "walk_notes", "walk_covers"}.each { |table| @connection.exec("DELETE FROM #{table}") }
       @expected = Expected.new
+      @witness = Witness.new
       notes = [Entry.new(0_u32, "note1", walked.first, "new"), Entry.new(1_u32, "note2", walked.second, "new")]
       cover = Entry.new(0_u32, "cover", walked.cover, "new")
       @owner = Owner.new(title: "One")
@@ -347,6 +414,8 @@ module NestedSubmissionWalk
         add_row("walk_covers", cover, true) unless cover.kind.create?
       end
       submit_notes(notes)
+      compare(walked, "after submitting notes", RULE_MEMBER, RULE_LEFT)
+      @witness.submit("cover", [cover])
       @expected.submit("cover", [cover])
       @owner.cover_attributes = cover.attributes
       compare(walked, "at submission", RULE_MEMBER, RULE_LEFT)
@@ -358,16 +427,19 @@ module NestedSubmissionWalk
     end
 
     private def submit_notes(entries : Array(Entry)) : Nil
+      @witness.submit("notes", entries)
       @expected.submit("notes", entries)
       @owner.notes_attributes = entries.map(&.attributes)
     end
 
     private def rolled_back(walked : Case, & : ->) : Nil
+      @witness.begin_transaction
       @expected.begin_transaction
       Owner.transaction(requires_new: true) do
         yield
         raise Grant::Transaction::Rollback.new
       end
+      @witness.roll_back
       @expected.roll_back
       compare(walked, "after the rollback", RULE_ROLLBACK, RULE_ROLLBACK)
     end
@@ -385,49 +457,55 @@ module NestedSubmissionWalk
       names = NestedSubmissionWalk.refused
       names.clear
       {"note1", "note2", "cover"}.each_with_index { |name, bit| names << name if refused.bit(bit) == 1 }
-      attempts = {"notes" => @expected.pending("notes"), "cover" => @expected.pending("cover")}
       @expected.save(names, walked)
       @owner.save
       row_rule = @expected.move.none? ? RULE_ONCE : RULE_MEMBER
       row_rule = RULE_TARGET if number >= 2 && walked.move.changes_id?
-      compare(walked, "after save #{number}", row_rule, RULE_LEFT, attempts)
+      compare(walked, "after save #{number}", row_rule, RULE_LEFT, names)
       errors = @owner.errors.map { |error| {error.field.to_s, error.message.to_s} }
       differ(walked, RULE_REPORTED, "errors after save #{number}", errors, @expected.errors) if errors != @expected.errors
     end
 
-    private def compare(walked : Case, moment : String, rule_for_rows : String, rule_for_left : String, attempts : Hash(String, Array(Entry))? = nil) : Nil
+    private def compare(walked : Case, moment : String, rule_for_rows : String, rule_for_left : String, refused : Set(String)? = nil) : Nil
+      pending = {} of String => Array(Fields)
       {"walk_notes" => @expected.notes, "walk_covers" => @expected.covers}.each do |table, expected|
         rows = @connection.query_all("SELECT id, owner_id, name, text, origin FROM #{table} ORDER BY id", as: {Int64, Int64, String, String, String})
         differ(walked, rule_for_rows, "#{table} #{moment}", rows, expected) if rows != expected
         association = table == "walk_notes" ? "notes" : "cover"
-        entries = @owner.@_nested_attributes_data.try(&.[association]?)
-        actual = [] of Payload
-        entries.try &.each do |entry|
-          actual << {entry.position, entry.attributes} unless entry.stored?
-        end
-        wanted = @expected.pending(association).map { |entry| {entry.position, entry.attributes} }
-        if attempts
-          missing = attempts[association].compact_map do |entry|
-            {entry.position, entry.attributes} unless written?(entry, rows, association)
-          end
-          differ(walked, RULE_LEFT, "#{association} from rows #{moment}", wanted, missing) if wanted != missing
-        end
-        differ(walked, rule_for_left, "#{association} left #{moment}", actual, wanted) if actual != wanted
+        @witness.observe(association, rows, refused) if refused
+        wanted = @witness.pending(association)
+        pending[association] = wanted.map(&.last) unless wanted.empty?
+        check_pending(walked, moment, rule_for_left, association, wanted)
       end
+      public_form = @owner.nested_attributes_data
+      differ(walked, rule_for_left, "public form #{moment}", public_form, pending) if public_form != pending
+      @witness.release if refused && pending.empty?
+      check_retained(walked, moment, rule_for_left)
     end
 
-    # A missing row counts as a destroy only if it belonged to this owner
-    # before the attempt. A replacement has the same name and text.
-    private def written?(entry : Entry, rows : Array(Row), association : String) : Bool
-      if entry.kind.create?
-        return rows.any? { |row| row[1] == 1 && row[2] == entry.name && row[3] == entry.text && row[4] == "form" }
+    private def check_pending(walked : Case, moment : String, rule : String, association : String, wanted : Array(Payload)) : Nil
+      predicted = @expected.pending(association).map { |entry| {entry.position, entry.attributes} }
+      differ(walked, rule, "predicted #{association} #{moment}", predicted, wanted) if predicted != wanted
+      entries = @owner.@_nested_attributes_data.try(&.[association]?)
+      actual = [] of Payload
+      entries.try &.each do |entry|
+        actual << {entry.position, entry.attributes} unless entry.stored?
       end
-      row = rows.find { |candidate| candidate[0] == entry.fixture_id }
-      if entry.kind.destroy?
-        outside_delete = association == "notes" && entry.fixture_id == 101 && @expected.move.delete?
-        return row.nil? && !outside_delete
+      differ(walked, rule, "#{association} left #{moment}", actual, wanted) if actual != wanted
+      reader = association == "notes" ? @owner.notes_nested_attributes : @owner.cover_nested_attributes
+      fields = wanted.map(&.last) unless wanted.empty?
+      differ(walked, rule, "#{association} reader #{moment}", reader, fields) if reader != fields
+    end
+
+    private def check_retained(walked : Case, moment : String, rule : String) : Nil
+      retained = @owner.@_nested_attributes_data || {} of String => Array(Progress)
+      inputs = @witness.inputs
+      differ(walked, rule, "held associations #{moment}", retained.keys, inputs.keys) if retained.keys != inputs.keys
+      inputs.each do |name, entries|
+        actual = (retained[name]? || [] of Progress).map { |entry| {entry.position, entry.attributes} }
+        wanted = entries.map { |entry| {entry.position, entry.attributes} }
+        differ(walked, rule, "held #{name} #{moment}", actual, wanted) if actual != wanted
       end
-      row == {entry.fixture_id, 1_i64, entry.name, entry.text, "here"}
     end
 
     # Keeps the first twenty counterexamples.
