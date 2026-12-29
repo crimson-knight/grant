@@ -217,19 +217,22 @@ end
     before_all { TenantPool.create_tenants }
     after_all { TenantPool.drop_tenants }
 
-    # PostgreSQL's ROLLBACK brings back the path of the time of BEGIN.
-    it "leaves the path of the block in place" do
+    # PostgreSQL's ROLLBACK brings back the path of the time of BEGIN, here the outer block's.
+    it "leaves the path of the inner block in place" do
       TenantPool.open do |pool|
-        handle = pool.begin_transaction
         pool.in_tenant(TenantPool::ACME) do
-          pool.store("undone")
-          FailingTransactionLog.refuse(["ROLLBACK"], ArgumentError.new("the log is full")) do
-            expect_raises(ArgumentError, "the log is full") { handle.rollback }
+          handle = pool.begin_transaction
+          pool.in_tenant(TenantPool::BETA) do
+            pool.store("undone")
+            FailingTransactionLog.refuse(["ROLLBACK"], ArgumentError.new("the log is full")) do
+              expect_raises(ArgumentError, "the log is full") { handle.rollback }
+            end
+            pool.current_schema.should eq(TenantPool::BETA)
+            pool.store("kept")
           end
           pool.current_schema.should eq(TenantPool::ACME)
-          pool.store("kept")
         end
-        pool.stored(TenantPool::ACME).should eq(["kept"])
+        pool.stored(TenantPool::BETA).should eq(["kept"])
         pool.should_have_default_paths
       end
     end
