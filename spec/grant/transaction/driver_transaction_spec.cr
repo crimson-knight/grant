@@ -20,15 +20,13 @@ private def refuse_release(raw : DB::Connection) : Nil
   transaction = raw.begin_transaction
   if CURRENT_ADAPTER == "pg"
     Note.create!(body: "undone")
-    expect_raises(Exception, /no_such_table/) { raw.exec("SELECT * FROM no_such_table") }
-    expect_raises(Grant::StatementInvalid, /current transaction is aborted/) { transaction.commit }
+    expect_raises(Grant::PQ::PQError, %(relation "no_such_table" does not exist)) { raw.exec("SELECT * FROM no_such_table") }
+    expect_raises(Grant::StatementInvalid, "current transaction is aborted") { transaction.commit }
     Note.list_of_rolled_back.should eq(["undone"])
   else
-    name = Grant::Transaction.current_state?.try(&.manual_savepoints.last?).try(&.savepoint?).try(&.name)
-    release = "RELEASE SAVEPOINT #{name}"
-    # MySQL takes it only unprepared, and the SQLite driver has no such statements.
-    CURRENT_ADAPTER == "mysql" ? raw.unprepared.exec(release) : raw.exec(release)
-    expect_raises(Grant::StatementInvalid, /savepoint/i) { transaction.commit }
+    handle = Grant::Transaction.innermost_handle_for?(NoteDatabase.adapter).should_not(be_nil)
+    name = NoteDatabase.take_savepoint_away(raw, handle)
+    expect_raises(Grant::StatementInvalid, NoteDatabase.no_savepoint(name)) { transaction.commit }
   end
   transaction.closed?.should be_true
 end
@@ -396,7 +394,7 @@ describe Grant::Transaction::DriverTransaction do
               NoteDatabase.write_row_without_owner(raw)
 
               Log.capture("grant", :warn) do |logs|
-                expect_raises(Grant::InvalidForeignKey, /foreign key/i) { transaction.commit }
+                expect_raises(Grant::InvalidForeignKey, NoteDatabase::BROKEN_KEY) { transaction.commit }
                 logs.empty
               end
 
@@ -415,7 +413,7 @@ describe Grant::Transaction::DriverTransaction do
         NoteDatabase.prepare do
           NoteDatabase.with_deferred_key do
             Note.with_connection do |raw|
-              expect_raises(Grant::InvalidForeignKey, /foreign key/i) do
+              expect_raises(Grant::InvalidForeignKey, NoteDatabase::BROKEN_KEY) do
                 raw.transaction do
                   Note.create!(body: "undone")
                   NoteDatabase.write_row_without_owner(raw)

@@ -36,6 +36,9 @@ module DriverTransactionDatabase
     "sqlite" => Grant::Adapter::Sqlite,
   }[CURRENT_ADAPTER]
 
+  # What the database says of a COMMIT after `.write_row_without_owner`.
+  BROKEN_KEY = CURRENT_ADAPTER == "pg" ? %(violates foreign key constraint "driver_transaction_owned_owner_id_fkey") : "FOREIGN KEY constraint failed"
+
   class_getter url : String = ADAPTER_URL
 
   def self.adapter : Grant::Adapter::Base
@@ -117,6 +120,35 @@ module DriverTransactionDatabase
         second.exec("DROP TABLE driver_transaction_owned")
         second.exec("DROP TABLE driver_transaction_owners")
       end
+    end
+  end
+
+  # What the database says of a savepoint that it does not have.
+  def self.no_savepoint(name : String) : String
+    case CURRENT_ADAPTER
+    when "pg"    then %(savepoint "#{name}" does not exist)
+    when "mysql" then "SAVEPOINT #{name} does not exist"
+    else              "no such savepoint: #{name}"
+    end
+  end
+
+  # Releases *savepoint* with SQL text, so the database refuses each statement
+  # about it that Grant sends. Returns its name.
+  def self.take_savepoint_away(connection : DB::Connection, savepoint : Grant::Transaction::Handle) : String
+    name = savepoint.savepoint?.should_not(be_nil).name
+    # MySQL takes it only unprepared, and the SQLite driver has no such statements.
+    release = "RELEASE SAVEPOINT #{name}"
+    CURRENT_ADAPTER == "mysql" ? connection.unprepared.exec(release) : connection.exec(release)
+    name
+  end
+
+  # Expects the error of the first statement about a transaction after
+  # `.lose_connection`, which is *on_sqlite* there.
+  def self.expect_lost_connection(on_sqlite : String, & : ->) : Nil
+    if CURRENT_ADAPTER == "sqlite"
+      expect_raises(Grant::StatementInvalid, on_sqlite) { yield }
+    else
+      expect_raises(Grant::ConnectionFailed, "Could not connect to the database") { yield }
     end
   end
 

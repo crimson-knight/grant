@@ -25,7 +25,6 @@ module Grant::Transaction
     # the transaction around it. When the database refuses, the work is undone.
     def commit : Nil
       refuse_a_second_end
-      @closed = true
       begin
         @handle.commit
       rescue refusal
@@ -40,14 +39,13 @@ module Grant::Transaction
     # Undoes the work of this transaction or savepoint.
     def rollback : Nil
       refuse_a_second_end
-      @closed = true
       @handle.rollback
     end
 
     # True after `#commit`, `#rollback` or `#close`, also one that raised, and
     # after the end of the transaction around this one.
     def closed? : Bool
-      @closed || @handle.closed?
+      @handle.closed?
     end
 
     # Opens a savepoint of the transaction on this connection.

@@ -105,7 +105,7 @@ describe DB::Connection do
       NoteDatabase.prepare do
         Note.with_connection do |raw|
           NoteDatabase.lose_connection(raw, "BEGIN")
-          expect_raises(Grant::ErrorBase, /Could not connect|cannot start a transaction|killed|lost|closed/i) { raw.begin_transaction }
+          NoteDatabase.expect_lost_connection(on_sqlite: "cannot start a transaction within a transaction") { raw.begin_transaction }
           Note.transaction_open?.should be_false
           raw.exec("ROLLBACK") if CURRENT_ADAPTER == "sqlite"
         end
@@ -288,7 +288,7 @@ describe Grant::Transaction do
           Note.with_connection do |raw|
             raw.transaction do
               options = Grant::Transaction::Options.new(isolation: Grant::Transaction::IsolationLevel::Serializable)
-              expect_raises(Grant::TransactionIsolationError, /isolation/i) do
+              expect_raises(Grant::TransactionIsolationError, "Cannot set the isolation level of a nested transaction") do
                 Grant::Transaction.begin_manual(NoteDatabase.adapter, options)
               end
               Note.create!(body: "saved")

@@ -316,7 +316,7 @@ module Grant::Transaction
   # queues when it was opened, so rolling back to it can undo only its work.
   record SavepointMarker,
     name : String,
-    marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32),
+    marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32),
     started_at : Time::Instant = Time.instant
 
   # Public view of a transaction: what `Model.current_transaction` returns and
@@ -397,14 +397,16 @@ module Grant::Transaction
     end
 
     # Commits a transaction opened with `Connection#begin_transaction`
-    # (releases the savepoint for a nested manual handle).
+    # (releases the savepoint for a nested manual handle). When the database
+    # refuses to release a savepoint, the handle stays open for `#rollback`.
     @[TypeOnce]
     def commit : Nil
       Grant::Transaction.commit_manual(self)
     end
 
     # Rolls back a transaction opened with `Connection#begin_transaction`
-    # (rolls back to the savepoint for a nested manual handle).
+    # (rolls back to the savepoint for a nested manual handle). The handle has
+    # ended afterward, also when the database refuses.
     @[TypeOnce]
     def rollback : Nil
       Grant::Transaction.rollback_manual(self)
@@ -729,6 +731,7 @@ module Grant::Transaction
   # callbacks that are due now to *callbacks*.
   @[TypeOnce]
   private def self.settle_savepoint(state : TransactionState, savepoint : SavepointMarker, outcome : Grant::Events::TransactionOutcome, previous_joinable : Bool, callbacks : Array(Proc(Nil))) : Nil
+    end_manual_savepoints(state, savepoint.marks[:handles])
     if outcome.commit?
       begin
         execute_control(state.connection, state.adapter, "RELEASE SAVEPOINT #{savepoint.name}")
@@ -778,7 +781,7 @@ module Grant::Transaction
   # work's commit: its record snapshots are discarded and the after_commit
   # closures enqueued since *marks* are returned for the caller to run.
   @[TypeOnce]
-  private def self.take_released_savepoint_callbacks(state : TransactionState, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32)) : Array(Proc(Nil))
+  private def self.take_released_savepoint_callbacks(state : TransactionState, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32)) : Array(Proc(Nil))
     released_records = state.list_of_record_rollback_actions.size - marks[:records]
     state.list_of_record_rollback_actions.pop(released_records) if released_records > 0
 
@@ -788,11 +791,12 @@ module Grant::Transaction
   end
 
   @[TypeOnce]
-  private def self.savepoint_marks(state : TransactionState) : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32)
+  private def self.savepoint_marks(state : TransactionState) : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32)
     {
       callbacks: state.pending_callbacks.size,
       records:   state.list_of_record_rollback_actions.size,
       after_all: state.after_all_commit_callbacks.size,
+      handles:   state.manual_savepoints.size,
     }
   end
 
@@ -806,7 +810,7 @@ module Grant::Transaction
   # sent, so the first error stays the caller's, and the callbacks wait for the
   # end of the transaction, when the connection takes statements again.
   @[TypeOnce]
-  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32)) : Nil
+  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32)) : Nil
     ended = !state.ended_by.nil?
     unless ended
       execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}")
@@ -982,6 +986,7 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.leave_stack(state : TransactionState) : Nil
+    end_manual_savepoints(state, 0)
     stack = fiber_stack
     stack.delete(state)
     clear_fiber_stack if stack.empty?
@@ -1178,10 +1183,8 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
-      leave_level(handle)
       execute_control(state.connection, state.adapter, "RELEASE SAVEPOINT #{savepoint.name}")
-      handle.settle
-      state.manual_savepoints.delete(handle)
+      end_manual_savepoints(state, savepoint.marks[:handles])
       publish_transaction_end(state, Grant::Events::TransactionOutcome::Commit, savepoint.started_at, savepoint.name)
       take_released_savepoint_callbacks(state, savepoint.marks).each(&.call) unless state.joinable?
       return
@@ -1198,10 +1201,9 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
-      leave_level(handle)
+      # First, so that the handle has ended whatever the database answers.
+      end_manual_savepoints(state, savepoint.marks[:handles])
       rollback_to_savepoint(state, savepoint.name, savepoint.marks)
-      handle.settle
-      state.manual_savepoints.delete(handle)
       publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
       return
     end
@@ -1210,13 +1212,16 @@ module Grant::Transaction
     settle_manual(state, Grant::Events::TransactionOutcome::Rollback)
   end
 
-  # Comes before the statement that ends the savepoint of *handle*. Runs once, also
-  # when that statement fails and another end follows.
+  # Ends the savepoint handles of *state* from position *mark* on: the database
+  # ends a savepoint with the one around it. Innermost first, because each undoes
+  # what its own start changed.
   @[TypeOnce]
-  private def self.leave_level(handle : Handle) : Nil
-    return unless leave_level = handle.leave_level
-    handle.leave_level = nil
-    leave_level.call
+  private def self.end_manual_savepoints(state : TransactionState, mark : Int32) : Nil
+    while state.manual_savepoints.size > mark
+      handle = state.manual_savepoints.pop
+      handle.settle
+      handle.leave_level.try(&.call)
+    end
   end
 
   # Settles a manual transaction, gives its connection back and runs the
@@ -1243,8 +1248,6 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.release_manual(state : TransactionState) : Nil
-    state.manual_savepoints.each(&.settle)
-    state.manual_savepoints.clear
     return unless state.owns_connection?
 
     Grant::SchemaTenant.reset_path_at_return(state.adapter, state.raw_connection)

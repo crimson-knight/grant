@@ -554,8 +554,9 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
           expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
             pool.in_tenant(ACME) { handle = pool.begin_transaction }
           end
-          handle.try(&.open?).should be_false
-          expect_raises(Grant::Transaction::NotOpenError) { handle.try(&.commit) }
+          handle = handle.should_not(be_nil)
+          handle.open?.should be_false
+          expect_raises(Grant::Transaction::NotOpenError, "No open transaction") { handle.commit }
           pool.should_have_default_paths
         end
       end

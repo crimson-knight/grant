@@ -23,27 +23,10 @@ Minimum Crystal: 1.19.0
   connection goes back to the pool with the default path.
   - **What can change for your app:** `commit` and `rollback` of a transaction that began before the tenant's
     block raise `Grant::Transaction::TenantBlockOpenError` inside it. End it after the block, or begin it inside.
-  - A transaction that began in the block and is still open at its end is rolled back. The block raises
-    `Grant::Transaction::LeftOpenError` when `begin_transaction` opened it, and
-    `Grant::SchemaTenantResetError` for a `BEGIN` sent as SQL text.
+  - A `begin_transaction` handle that is still open at the end of the block keeps its connection until it is
+    ended. A `BEGIN` sent as SQL text and still open there is rolled back, and the block raises
+    `Grant::SchemaTenantResetError`.
     See [Transactions opened by hand](docs/schema_tenancy.md#transactions-opened-by-hand).
-- #591: **crystal-db's `transaction` and Grant's now work as one on the connection that `with_connection`
-  yields.** Inside `raw.transaction`, a save on PostgreSQL and MySQL was stored although the block failed
-  later, and so was raw work in a `raw.transaction` inside a failed `Model.transaction`. SQLite raised
-  `cannot start a transaction within a transaction`. Now `raw.transaction` and `raw.begin_transaction` open a
-  Grant transaction there, or a savepoint when one is open, so a failed block stores nothing. The same holds
-  on the connection of a schema tenant block. Connections that you take from a pool handle or from `DB.open`
-  keep crystal-db's own transaction. See [Pinning one connection](docs/connection_pooling.md#pinning-one-connection).
-  - **What can change for your app:** a save inside `raw.transaction` is stored when that block ends, and its
-    `after_commit` runs then. When the database refuses the COMMIT, the error is Grant's, for example
-    `Grant::InvalidForeignKey`. On PostgreSQL, a block that rescues a failed statement and goes on now raises
-    `Grant::Transaction::AbortedError` at its end; before, it stored nothing without an error.
-  - `raw.begin_transaction` returns a `Grant::Transaction::DriverTransaction`, which is a `DB::Transaction`.
-    Closing it while it is open rolls it back.
-  - A transaction that `begin_transaction` opened, on `raw` or on `Grant.connection`, and that is still open
-    when the `with_connection` or schema tenant block around it ends is now rolled back, and
-    `Grant::Transaction::LeftOpenError` says so. Before, it stayed open on a connection of the pool. End it with
-    `commit` or `rollback` inside the block.
 - #683: **`sum` of a decimal column is the exact total again with C SQLite 3.53 and newer.** SQLite keeps a
   decimal as a binary number and began to write such numbers with up to 17 digits, so 10.10 + 19.99 + 30.00
   read as 60.089999999999996. Grant now reads the sum of a decimal column at 15 digits, which is what a

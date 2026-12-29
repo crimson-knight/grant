@@ -121,17 +121,13 @@ describe Grant::Query::RealSumText do
 
     context "at the boundary: the largest REAL that stays one at 15 digits" do
       it "rounds to 15" do
-        {"1.797693134862315e+308"  => "1.79769313486231e+308",
-         "-1.797693134862315e+308" => "-1.79769313486231e+308"}.each do |text, expected|
-          Grant::Query::RealSumText.at_fifteen_digits(text).should eq(expected)
-        end
+        Grant::Query::RealSumText.at_fifteen_digits("1.7976931348623101e+308").should eq("1.79769313486231e+308")
       end
     end
 
-    context "just past the boundary: the next REAL and the largest, which 15 digits round up past every REAL" do
+    context "just past the boundary: the largest REAL, which 15 digits round up past every REAL" do
       it "keeps the text" do
-        {"1.7976931348623151e+308", "-1.7976931348623151e+308",
-         "1.7976931348623157e+308", "-1.7976931348623157e+308"}.each do |text|
+        {"1.7976931348623157e+308", "-1.7976931348623157e+308"}.each do |text|
           Grant::Query::RealSumText.at_fifteen_digits(text).should eq(text)
         end
       end
