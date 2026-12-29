@@ -336,6 +336,12 @@ end
 private class CountingJournal < JournalFlags::Query::JournalCoding
   getter visits = 0_u32
 
+  # Reads an ordinal through the planner without allocating its columns.
+  def ordinal(value : String) : UInt32?
+    query = JournalFlags::SQL::Parser.parse("SELECT 1 ORDER BY #{value}").as?(JournalFlags::SQL::SelectStatement) || raise "expected SELECT"
+    result_place(query.order_by.first.expression, query.cores.first, by_name: true)
+  end
+
   private def expression(value : JournalFlags::SQL::Expression) : Nil
     @visits += 1
     super
@@ -343,6 +349,21 @@ private class CountingJournal < JournalFlags::Query::JournalCoding
 end
 
 describe "journal expression visits" do
+  it "recognizes ordinals through the largest signed array size" do
+    engine = JournalFlags::Engine.new(Rules::PLAIN)
+    begin
+      coding = CountingJournal.new(engine.session)
+      coding.ordinal("0").should be_nil
+      coding.ordinal("1").should eq(0_u32)
+      coding.ordinal("2147483647").should eq(2147483646_u32)
+      coding.ordinal("2147483648").should be_nil
+      coding.ordinal("4294967296").should be_nil
+      coding.ordinal("missing").should be_nil
+    ensure
+      engine.close
+    end
+  end
+
   it "visits each operand once through twenty nested simplifications" do
     engine = JournalFlags::Engine.new(Rules::PLAIN)
     begin

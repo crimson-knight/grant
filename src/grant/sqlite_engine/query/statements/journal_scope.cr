@@ -41,7 +41,7 @@ module Grant::SQLiteEngine::Query
 
     # One column of a query's result: an expression, or the column of a
     # source that `*` stands for.
-    alias ResultValue = SQL::Expression | {Source, Int32}
+    alias ResultValue = SQL::Expression | {Source, UInt32}
 
     # Where the names of one query's expressions are looked up (NameContext):
     # what its FROM reads, then the queries around it.
@@ -88,7 +88,11 @@ module Grant::SQLiteEngine::Query
 
       def initialize(@source_name : String, @list_of_column_names : Array(String), @table : WriteTable? = nil, @table_info : TableInfo? = nil,
                      @list_of_results = [] of {Scope, Array(ResultValue)}, @kept_apart : Bool = false)
-        @list_of_computed = Set(Int32).new
+        @list_of_computed = Set(UInt32).new
+        @positions = {} of String => UInt32
+        @list_of_column_names.each_with_index do |column_name, position|
+          @positions[SQL::Name.key(column_name)] ||= position.to_u32
+        end
       end
 
       # The same rows under another name.
@@ -102,8 +106,9 @@ module Grant::SQLiteEngine::Query
         qualifier.nil? || qualifier.same?(@source_name)
       end
 
-      def position(column_name : String) : Int32?
-        @list_of_column_names.index { |candidate| candidate.compare(column_name, case_insensitive: true) == 0 }
+      # Returns the first matching position, including expanded SELECT lists.
+      def position(column_name : String) : UInt32?
+        @positions[SQL::Name.key(column_name)]?
       end
 
       # Whether *reference* names a column of this source, or its rowid.
@@ -112,13 +117,14 @@ module Grant::SQLiteEngine::Query
       end
 
       # Whether *column_name* is a column here, or the rowid.
-      def names?(column_name : String) : Bool
+      def names?(column_name : String, place : UInt32? = position(column_name)) : Bool
         table_info = @table_info
-        !position(column_name).nil? || (!table_info.nil? && !table_info.without_rowid? && RowidName.rowid?(table_info, column_name))
+        !place.nil? || (!table_info.nil? && !table_info.without_rowid? && RowidName.rowid?(table_info, column_name))
       end
 
       # Marks the column at *position* as computed. False when it was.
-      def computes?(position : Int32) : Bool
+      def computes?(position : UInt32) : Bool
+        return false if position >= @list_of_column_names.size
         @list_of_computed.add?(position)
       end
     end

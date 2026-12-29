@@ -206,12 +206,16 @@ module Grant::SQLiteEngine::Query
       scope = @scope
       return trigger_column(reference) unless scope
       while scope
-        list_of_sources = scope.list_of_sources.select(&.holds?(reference))
-        unless list_of_sources.empty?
+        found = false
+        scope.list_of_sources.each do |source|
+          next unless source.named?(reference.table)
+          position = source.position(reference.column.value)
+          next unless source.names?(reference.column.value, position)
+          found = true
           @reads_row = true if scope.same?(@row_scope)
-          list_of_sources.each { |source| source.position(reference.column.value).try { |position| source_column(source, position) } }
-          return
+          source_column(source, position) if position
         end
+        return if found
         return trigger_column(reference) if scope.in_trigger? && trigger_row?(reference)
         if value = aliased(scope, reference)
           return aliased_value(scope, value)
@@ -267,7 +271,7 @@ module Grant::SQLiteEngine::Query
 
     # Reading a VIRTUAL column computes it, and so does reading the result
     # column of a query that C merges into the one around it.
-    private def source_column(source : Source, position : Int32) : Nil
+    private def source_column(source : Source, position : UInt32) : Nil
       return if settled?
       return if @computing.names?
       return unless @computing.columns? || source.kept_apart?
@@ -457,7 +461,7 @@ module Grant::SQLiteEngine::Query
         name = source.name.value
         schema = source.schema
         index = @list_of_with_clauses.rindex(&.any?(&.name.same?(name))) if schema.nil?
-        return counted_common_table?(name, index, sorted) if index
+        return counted_common_table?(name, index.to_u32, sorted) if index
         view = @session.view(name) if schema.nil? || schema.same?("main")
         return !@session.table(name, schema.try(&.value)).nil? unless view
         counted_by_parts?(view.query, sorted, NO_WITH_CLAUSES)
@@ -467,10 +471,10 @@ module Grant::SQLiteEngine::Query
     end
 
     # C merges a WITH table of one SELECT into the query that reads it.
-    private def counted_common_table?(name : String, index : Int32, sorted : Bool) : Bool
+    private def counted_common_table?(name : String, index : UInt32, sorted : Bool) : Bool
       common_table = @list_of_with_clauses[index].find(&.name.same?(name))
       return false if common_table.nil? || common_table.materialization.materialized? || common_table.query.cores.size > 1
-      counted_by_parts?(common_table.query, sorted, @list_of_with_clauses[0..index])
+      counted_by_parts?(common_table.query, sorted, @list_of_with_clauses[0..index.to_i32])
     end
 
     # The queries being looked through for the tables they count.
@@ -573,7 +577,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def every_column(source : Source) : Nil
-      source.list_of_column_names.each_index { |position| source_column(source, position) }
+      source.list_of_column_names.each_index { |position| source_column(source, position.to_u32) }
     end
 
     # The ORDER BY of a query: a term can stand for a result column.
@@ -606,21 +610,21 @@ module Grant::SQLiteEngine::Query
 
     # The place, from 0, of the result column that *term* of an ORDER BY or
     # GROUP BY stands for: by its number, or by its alias (*by_name*).
-    private def result_place(term : SQL::Expression, core : SQL::SelectCore, by_name : Bool) : Int32?
+    private def result_place(term : SQL::Expression, core : SQL::SelectCore, by_name : Bool) : UInt32?
       while term.is_a?(SQL::Collate)
         term = term.operand
       end
       if term.is_a?(SQL::Literal) && term.kind.integer?
-        number = term.text.to_i32?(prefix: true)
-        return number && number > 0 ? number - 1 : nil
+        number = term.text.to_u32?(prefix: true)
+        return number && 0 < number <= Int32::MAX ? number - 1 : nil
       end
       return unless by_name && term.is_a?(SQL::ColumnReference) && term.table.nil? && core.is_a?(SQL::SelectClause)
       name = term.column.value
-      core.columns.index { |column| column.is_a?(SQL::ExpressionColumn) && column.alias_name.try(&.same?(name)) }
+      core.columns.index { |column| column.is_a?(SQL::ExpressionColumn) && column.alias_name.try(&.same?(name)) }.try(&.to_u32)
     end
 
     # Computes the result column at *place* of *core* once more.
-    private def result_column(place : Int32, scope : Scope, core : SQL::SelectCore) : Nil
+    private def result_column(place : UInt32, scope : Scope, core : SQL::SelectCore) : Nil
       saved_scope, @scope = @scope, scope
       saved_aliases, scope.list_of_aliases = scope.list_of_aliases, [] of SQL::ResultColumn
       list = core.is_a?(SQL::SelectClause) ? result_values(scope, core.columns) : values_row(core)
@@ -700,7 +704,7 @@ module Grant::SQLiteEngine::Query
     private def natural_columns(scope : Scope) : Nil
       scope.list_of_sources.each do |source|
         source.list_of_column_names.each_with_index do |column_name, position|
-          source_column(source, position) if scope.list_of_sources.any? { |other| !other.same?(source) && other.position(column_name) }
+          source_column(source, position.to_u32) if scope.list_of_sources.any? { |other| !other.same?(source) && other.position(column_name) }
         end
       end
     end
@@ -729,7 +733,7 @@ module Grant::SQLiteEngine::Query
           list << {column.alias_value || own_name || "", value}
         when SQL::AllColumns
           scope.list_of_sources.select(&.named?(column.table)).each do |source|
-            source.list_of_column_names.each_with_index { |column_name, position| list << {column_name, {source, position}} }
+            source.list_of_column_names.each_with_index { |column_name, position| list << {column_name, {source, position.to_u32}} }
           end
         end
       end

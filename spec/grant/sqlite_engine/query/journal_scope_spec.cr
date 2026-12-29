@@ -89,6 +89,24 @@ describe Grant::SQLiteEngine::Query::JournalCoding::Source do
       Fixture.source.position("n").should eq(0)
     end
 
+    it "keeps the first ASCII match and distinguishes non-ASCII letters" do
+      source = Fixture::Coding::Source.new("s", ["N", "n", "é", "É"])
+      source.position("n").should eq(0_u32)
+      source.position("é").should eq(2_u32)
+      source.renamed("t").position("É").should eq(3_u32)
+    end
+
+    it "retains distinct expanded positions on both sides of 65535" do
+      columns = Array(String).new(65_535, "a") + ["b", "c"]
+      source = Fixture::Coding::Source.new("s", columns)
+      source.position("B").should eq(65_535_u32)
+      source.position("C").should eq(65_536_u32)
+      source.computes?(65_535_u32).should be_true
+      source.computes?(65_536_u32).should be_true
+      source.renamed("t").computes?(65_535_u32).should be_false
+      source.computes?(65_537_u32).should be_false
+    end
+
     context "at the boundary: the last column, in another case" do
       it "is its place" do
         Fixture.source.position("TOTAL").should eq(1)

@@ -466,6 +466,17 @@ describe Grant::SQLiteEngine::PageEditor do
       end
     end
 
+    it "refuses an end at 65537 without wrapping or changing the page" do
+      editor = BTreePages.largest_leaf
+      editor.free_space.should eq(65_516)
+      editor.data[65_534, 2].copy_from(BTreePages.field(5_u16))
+      before = editor.data.dup
+      expect_raises(Grant::SQLiteEngine::CorruptDatabase, "freeblock 65532 runs past the usable size") { editor.free_space }
+      editor.data.should eq(before)
+      editor.data[65_534, 2].copy_from(BTreePages.field(4_u16))
+      editor.free_space.should eq(65_516)
+    end
+
     context "just past the boundary: a pointer 3 bytes before the end of a 65,536-byte page, and the largest pointer" do
       {65_533_u16, 65_535_u16}.each do |offset|
         it "raises that freeblock #{offset} is outside the page, whichever method reads it" do
