@@ -30,9 +30,10 @@ module Grant::SQLiteEngine::SQL
     # Parses a CREATE statement read from sqlite_schema, where SQLite's own
     # names (sqlite_sequence, sqlite_stat1) are allowed (sqlite3CheckObjectName
     # skips the check while the schema loads).
-    def self.parse_schema(sql : String) : Statement?
+    def self.parse_schema(sql : String, positions : Hash(String, UInt32)? = nil) : Statement?
       parser = new(sql)
       parser.reading_schema = true
+      parser.positions = positions
       parser.parse_first
     end
 
@@ -55,6 +56,9 @@ module Grant::SQLiteEngine::SQL
     @has_with = false
     # Inside a trigger body, which SQLite parses but does not resolve.
     @in_trigger = false
+    # RENAME COLUMN tracks token identity so a nested view or trigger whose
+    # source happens to use the same byte offsets cannot edit this statement.
+    protected property positions : Hash(String, UInt32)? = nil
     protected property? reading_schema = false
 
     protected def initialize(sql : String)
@@ -209,9 +213,20 @@ module Grant::SQLiteEngine::SQL
       name_of(advance)
     end
 
+    # collar: none, Parser.parse_schema tracks each token occurrence in expression_children_spec.cr
+    private def tracked_text(token : Token) : String
+      # Ordinary parses intern repeated text. A rename needs a distinct
+      # occurrence for each reference, including the same spelling twice.
+      positions = @positions
+      return text(token) unless positions
+      raw = @tokenizer.text(token)
+      positions[raw] = token.start.to_u32
+      raw
+    end
+
     private def name_of(token : Token) : Name
-      raw = text(token)
-      Name.new(Parser.dequote(raw), raw)
+      raw = tracked_text(token)
+      Name.new(Parser.dequote(raw), raw, token.start.to_u32)
     end
 
     # sqlite3Dequote: removes the quotes around "x", `x`, [x] or 'x' and
