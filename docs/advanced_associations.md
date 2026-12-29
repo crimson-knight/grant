@@ -420,8 +420,8 @@ A child that is saved together with its parent takes the parent's key:
 | Changed, with `autosave: true` | gives way to the parent | is filled |
 | Nothing to save | stays | stays empty, unless the call saves the parent for another reason |
 
-It makes no difference which of the two records is saved. A required parent
-whose `primary_key:` column is still empty counts as missing.
+It makes no difference which of the two records is saved. In a circle, a
+required parent whose `primary_key:` column is still empty counts as missing.
 
 ## Testing Associations
 

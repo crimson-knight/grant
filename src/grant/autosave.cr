@@ -130,6 +130,13 @@ module Grant::Autosave
     def self.hear?(own_failure : Bool, leads_back : Bool) : Bool
       own_failure && leads_back
     end
+
+    # The check of a child passes without a key when its parent is saved in the
+    # same call. The child is refused when that parent then has no key to give.
+    # collar: none, internal decision over plain values. See .refuse? in autosave_circle_spec.cr for its every answer.
+    def self.refuse?(promised : Bool, open : Bool) : Bool
+      promised && open
+    end
   end
 
   # Keeps identities for one validation or save, including its callbacks.
@@ -140,6 +147,11 @@ module Grant::Autosave
     getter stored = Set(UInt64).new
     getter later = [] of Proc(Nil)
     getter arrivals = {} of UInt64 => Arrival
+    # The required parents that a check let pass without a key, by child and association.
+    getter promised = Set({UInt64, String}).new
+    # Tells the owner that had a record saved about its refusal. The answer is
+    # that owner, or nil when the record does not lead back to it.
+    getter holders = {} of UInt64 => Proc(Grant::Base?)
     getter? finishing = false
     # True while a child asks what its parent brought into this call.
     getter? recalling = false
@@ -239,6 +251,7 @@ module Grant::Autosave
       return
     end
     @_autosave_operation = operation
+    operation.holders[object_id] ||= Proc(Grant::Base?).new { _autosave_tell(owner, name, autosaving, true) } unless owner.same?(self)
     operation.receiver = object_id
     # The errors that an earlier, refused call left behind are settled.
     errors.clear unless operation.checked.includes?(object_id)
@@ -248,14 +261,36 @@ module Grant::Autosave
   rescue error : Grant::RecordInvalid
     # A skipped validation can first fail in the child's save!. The refusal
     # belongs to the owner's own save when the child leads back to the owner.
-    if Rules.hear?(error.record.same?(self), _autosave_leads_to?(owner))
-      autosaving ? owner._autosave_import_errors(name, self, nil) : owner.errors.add(name, "is invalid", :invalid)
-      operation.refusal = error
-    end
+    operation.refusal = error if _autosave_tell(owner, name, autosaving, error.record.same?(self))
     raise error
   ensure
     operation.receiver = nil
     @_autosave_operation = previous
+  end
+
+  # Puts the refusal of this record on *owner*, when it is the owner's to hear.
+  # collar: none, #_autosave_save! and #_autosave_refuse! alone call this helper. The circle walk checks every error it adds.
+  private def _autosave_tell(owner : Grant::Base, name : String, autosaving : Bool, own_failure : Bool) : Grant::Base?
+    return unless Rules.hear?(own_failure, _autosave_leads_to?(owner))
+    autosaving ? owner._autosave_import_errors(name, self, nil) : owner.errors.add(name, "is invalid", :invalid)
+    owner
+  end
+
+  # Refuses this record because its required parent *name* has no key to give.
+  # At the end of the call the saves of its owners have returned, so each of
+  # them hears of it here.
+  # collar: none, the before_save of a belongs_to alone calls this helper. "a required parent" in autosave_circle_spec.cr covers it.
+  private def _autosave_refuse!(operation : Operation, name : String) : NoReturn
+    errors.add(:base, "#{name} must exist")
+    refused : Grant::Base = self
+    heard = true
+    while operation.finishing? && heard && (tell = operation.holders.delete(refused.object_id))
+      owner = tell.call
+      owner ? (refused = owner) : (heard = false)
+    end
+    failure = Grant::RecordInvalid.new(refused)
+    operation.refusal = failure if heard
+    raise failure
   end
 
   # True when the associations in memory lead from this record to *target*,
@@ -563,12 +598,18 @@ module Grant::AssociationOptions
         def _{{ association_name.id }}_assigned_for_autosave? : Bool
           return false if _autosave_off_{{ association_name.id }}?
           return false unless record = _autosave_record_{{ association_name.id }}
-          record.new_record? || _autosave_takes_key_{{ association_name.id }}?(record)
+          return false unless record.new_record? || _autosave_takes_key_{{ association_name.id }}?(record)
+          @_autosave_operation.try(&.promised.add({object_id, {{ name }}}))
+          true
         end
 
         private def _autosave_takes_key_{{ association_name.id }}?(record : {{ target_class.id }}) : Bool
           return false unless operation = @_autosave_operation
           operation.take_key?(record.object_id, read_attribute({{ foreign_key }}).nil?, !{{ record_key_read }}.nil?)
+        end
+
+        private def _autosave_lacks_{{ association_name.id }}?(operation : Grant::Autosave::Operation) : Bool
+          Grant::Autosave::Rules.refuse?(operation.promised.includes?({object_id, {{ name }}}), read_attribute({{ foreign_key }}).nil?)
         end
 
         private def _autosave_before_save_{{ association_name.id }} : Nil
@@ -599,7 +640,10 @@ module Grant::AssociationOptions
                     self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
                     _autosave_save!(operation, self, {{ name }}, autosaving, false)
                   end
+                  _autosave_refuse!(operation, {{ name }}) if _autosave_lacks_{{ association_name.id }}?(operation)
                 end
+              elsif _autosave_lacks_{{ association_name.id }}?(operation) && record._autosave_leads_to?(self)
+                _autosave_refuse!(operation, {{ name }})
               end
             end
           end

@@ -178,6 +178,7 @@ require "../../spec_helper"
     column code : String?
     property assigned_code : String?
     belongs_to :acs_flagship, class_name: AcsBoat, foreign_key: acs_flagship_id : Int64?, optional: true, autosave: true
+    belongs_to :acs_pilot, class_name: AcsPilot, foreign_key: acs_pilot_id : Int64?, optional: true, autosave: true
     has_one :acs_berth, class_name: AcsBerth, foreign_key: :harbor_code, primary_key: :code
     before_save :assign_the_code
 
@@ -202,6 +203,17 @@ require "../../spec_helper"
     table acs_berths
     column id : Int64, primary: true
     column name : String?
+    belongs_to :acs_harbor, class_name: AcsHarbor, foreign_key: harbor_code : String?, primary_key: :code
+  end
+
+  # Must have a harbor as well, and the harbor saves its pilot before itself.
+  class AcsPilot < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_pilots
+
+    column id : Int64, primary: true
+    column name : String?
+
     belongs_to :acs_harbor, class_name: AcsHarbor, foreign_key: harbor_code : String?, primary_key: :code
   end
 
@@ -352,13 +364,13 @@ end
 
 describe "records that hold each other" do
   before_all do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof, AcsPermit, AcsHarbor, AcsBoat, AcsBerth, AcsStation, AcsOffice, AcsCourier] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof, AcsPermit, AcsHarbor, AcsBoat, AcsBerth, AcsPilot, AcsStation, AcsOffice, AcsCourier] %}
       {{ model }}.migrator.drop_and_create
     {% end %}
   end
 
   before_each do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof, AcsPermit, AcsHarbor, AcsBoat, AcsBerth, AcsStation, AcsOffice, AcsCourier] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket, AcsDraft, AcsPress, AcsProof, AcsPermit, AcsHarbor, AcsBoat, AcsBerth, AcsPilot, AcsStation, AcsOffice, AcsCourier] %}
       {{ model }}.clear
     {% end %}
   end
@@ -702,6 +714,78 @@ describe "records that hold each other" do
       AcsHarbor.all.to_a.map { |row| {row.name, row.code} }.should eq([{"North", "N-1"}])
       AcsBerth.all.to_a.map { |row| {row.name, row.harbor_code} }.should eq([{"First", "N-1"}])
     end
+
+    it "is missing in the same way when the child is saved" do
+      harbor, berth = AcsHarbor.new(name: "North"), AcsBerth.new(name: "First")
+      harbor.acs_berth = berth
+      berth.acs_harbor = harbor
+      berth.save.should be_false
+      berth.errors.full_messages.should eq(["acs_harbor must exist"])
+      harbor.errors.should be_empty
+      failure = expect_raises(Grant::RecordInvalid, "Validation failed: acs_harbor must exist") { berth.save! }
+      failure.message.should eq("Validation failed: acs_harbor must exist")
+      failure.record.same?(berth).should be_true
+      failure.record.errors.full_messages.should eq(["acs_harbor must exist"])
+      {AcsHarbor.count, AcsBerth.count}.should eq({0, 0})
+
+      harbor.code = "N-1"
+      berth.save.should be_true
+      berth.errors.should be_empty
+      AcsHarbor.all.to_a.map { |row| {row.name, row.code} }.should eq([{"North", "N-1"}])
+      AcsBerth.all.to_a.map { |row| {row.name, row.harbor_code} }.should eq([{"First", "N-1"}])
+    end
+
+    ["harbor", "pilot"].each do |saved|
+      it "is missing at the end of the call when the parent waited for its child, from the #{saved}" do
+        harbor, pilot = AcsHarbor.new(name: "North"), AcsPilot.new(name: "Ada")
+        harbor.acs_pilot = pilot
+        pilot.acs_harbor = harbor
+        (saved == "harbor" ? harbor.save : pilot.save).should be_false
+        pilot.errors.full_messages.should eq(["acs_harbor must exist"])
+        harbor.errors.full_messages.should eq(saved == "harbor" ? ["Acs pilot base acs_harbor must exist"] : [] of String)
+        {AcsHarbor.count, AcsPilot.count}.should eq({0, 0})
+
+        harbor.code = "N-1"
+        (saved == "harbor" ? harbor.save : pilot.save).should be_true
+        {harbor.errors.size, pilot.errors.size}.should eq({0, 0})
+        AcsHarbor.all.to_a.map { |row| {row.code, row.acs_pilot_id} }.should eq([{"N-1", pilot.id}])
+        AcsPilot.all.to_a.map { |row| {row.name, row.harbor_code} }.should eq([{"Ada", "N-1"}])
+      end
+    end
+
+    it "is heard by every owner of the circle at the end of the call" do
+      boat, harbor, pilot = AcsBoat.new(name: "Gull"), AcsHarbor.new(name: "North"), AcsPilot.new(name: "Ada")
+      boat.acs_harbor = harbor
+      harbor.acs_flagship = boat
+      harbor.acs_pilot = pilot
+      pilot.acs_harbor = harbor
+      boat.save.should be_false
+      pilot.errors.full_messages.should eq(["acs_harbor must exist"])
+      harbor.errors.full_messages.should eq(["Acs pilot base acs_harbor must exist"])
+      boat.errors.full_messages.should eq(["Acs harbor acs pilot base acs_harbor must exist"])
+      {AcsBoat.count, AcsHarbor.count, AcsPilot.count}.should eq({0, 0, 0})
+    end
+
+    it "stays an exception for an owner outside of the circle" do
+      boat, harbor, pilot = AcsBoat.new(name: "Gull"), AcsHarbor.new(name: "North"), AcsPilot.new(name: "Ada")
+      boat.acs_harbor = harbor
+      harbor.acs_pilot = pilot
+      pilot.acs_harbor = harbor
+      failure = expect_raises(Grant::RecordInvalid, "Validation failed: Acs pilot base acs_harbor must exist") { boat.save }
+      failure.message.should eq("Validation failed: Acs pilot base acs_harbor must exist")
+      failure.record.same?(harbor).should be_true
+      failure.record.errors.full_messages.should eq(["Acs pilot base acs_harbor must exist"])
+      boat.errors.should be_empty
+      {AcsBoat.count, AcsHarbor.count, AcsPilot.count}.should eq({0, 0, 0})
+    end
+
+    it "is no matter for a save without validation" do
+      harbor, berth = AcsHarbor.new(name: "North"), AcsBerth.new(name: "First")
+      harbor.acs_berth = berth
+      berth.acs_harbor = harbor
+      berth.save(validate: false).should be_true
+      AcsBerth.all.to_a.map { |row| {row.name, row.harbor_code} }.should eq([{"First", nil}])
+    end
   end
 
   describe "a child whose callback changes the owner that is being saved" do
@@ -819,6 +903,18 @@ describe "records that hold each other" do
     office.save.should be_true
     office.awaited.should be_nil
     {AcsOffice.count, AcsCourier.count}.should eq({1, 0})
+  end
+
+  it "links a waiting record when the save of another one is suppressed" do
+    harbor, boat, berth = AcsHarbor.new(name: "North"), AcsBoat.new(name: "Gull"), AcsBerth.new(name: "First")
+    harbor.acs_flagship = boat
+    boat.acs_harbor = harbor
+    harbor.acs_berth = berth
+    harbor.assigned_code = "N-1"
+    AcsBerth.suppress { harbor.save }.should be_true
+    AcsHarbor.all.to_a.map { |row| {row.code, row.acs_flagship_id} }.should eq([{"N-1", boat.id}])
+    AcsBoat.all.to_a.map { |row| {row.name, row.harbor_code} }.should eq([{"Gull", "N-1"}])
+    AcsBerth.count.should eq(0)
   end
 
   it "starts again after a callback interrupts the inner save" do
@@ -1289,6 +1385,25 @@ describe Grant::Autosave::Rules do
       it "leaves the exception to the caller" do
         Grant::Autosave::Rules.hear?(own_failure: false, leads_back: true).should be_false
         Grant::Autosave::Rules.hear?(own_failure: false, leads_back: false).should be_false
+      end
+    end
+  end
+
+  describe ".refuse?" do
+    it "refuses a child whose check counted on a key that the parent lacks" do
+      Grant::Autosave::Rules.refuse?(promised: true, open: true).should be_true
+    end
+
+    context "at the boundary where the key came" do
+      it "accepts the child" do
+        Grant::Autosave::Rules.refuse?(promised: true, open: false).should be_false
+      end
+    end
+
+    context "just past the boundary without a required parent" do
+      it "accepts the child" do
+        Grant::Autosave::Rules.refuse?(promised: false, open: true).should be_false
+        Grant::Autosave::Rules.refuse?(promised: false, open: false).should be_false
       end
     end
   end
