@@ -243,18 +243,34 @@ describe "Grant::SQLite3 engine lock waits" do
       end
     end
 
-    it "tells a PRAGMA's name without the parser" do
-      names = Grant::SQLiteEngine::Query::PragmaFileAccess
-      names.name_in("PRAGMA busy_timeout=5000").should eq "busy_timeout"
-      names.name_in("  pragma Main . Synchronous = FULL;").should eq "synchronous"
-      names.name_in("PRAGMA wal_checkpoint(TRUNCATE)").should eq "wal_checkpoint"
-      names.name_in("PRAGMATIC x").should be_nil
-      names.name_in("SELECT 1").should be_nil
-      names.name_in("PRAGMA \"busy_timeout\"").should be_nil
-      names.compile_reads_schema?("busy_timeout").should be_false
-      names.compile_reads_schema?("journal_mode").should be_true
-      names.run_reads_file?("fullfsync").should be_false
-      names.run_reads_file?("user_version").should be_true
+    names = Grant::SQLiteEngine::Query::PragmaFileAccess
+
+    # collar: none, SQL text has no bounds
+    describe ".name_in" do
+      it "tells a PRAGMA's name without the parser" do
+        names.name_in("PRAGMA busy_timeout=5000").should eq "busy_timeout"
+        names.name_in("  pragma Main . Synchronous = FULL;").should eq "synchronous"
+        names.name_in("PRAGMA wal_checkpoint(TRUNCATE)").should eq "wal_checkpoint"
+        names.name_in("PRAGMATIC x").should be_nil
+        names.name_in("SELECT 1").should be_nil
+        names.name_in("PRAGMA \"busy_timeout\"").should be_nil
+      end
+    end
+
+    # collar: none, a PRAGMA's name has no bounds
+    describe ".compile_reads_schema?" do
+      it "tells the PRAGMAs that load the schema from the settings of a connection" do
+        names.compile_reads_schema?("busy_timeout").should be_false
+        names.compile_reads_schema?("journal_mode").should be_true
+      end
+    end
+
+    # collar: none, a PRAGMA's name has no bounds
+    describe ".run_reads_file?" do
+      it "tells the PRAGMAs that read a page from those that touch no file" do
+        names.run_reads_file?("fullfsync").should be_false
+        names.run_reads_file?("user_version").should be_true
+      end
     end
   end
 

@@ -1242,9 +1242,6 @@
     "src/grant/sqlite_engine/query/statements/pragma_extras.cr": {
       "library/public-method-has-spec": 2
     },
-    "src/grant/sqlite_engine/query/statements/pragma_file_access.cr": {
-      "library/public-method-has-spec": 3
-    },
     "src/grant/sqlite_engine/query/statements/pragma_optimize.cr": {
       "library/public-method-has-spec": 1
     },
