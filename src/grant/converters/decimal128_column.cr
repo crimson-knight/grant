@@ -1,4 +1,8 @@
 module Grant::Converters
+  # The most digits of a decimal column that SQLite keeps as an `INTEGER`. A
+  # column with a larger `precision:` is `TEXT` there.
+  SQLITE_INTEGER_DIGITS = 18_u8
+
   # Stores a `Grant::Decimal128` column declared with `precision:` *P* and
   # `scale:` *S*. Every value is kept at scale *S* exactly; nothing rounds.
   #
@@ -17,7 +21,7 @@ module Grant::Converters
 
     # Whether SQLite keeps this column as an `INTEGER` coefficient.
     def stored_as_integer? : Bool
-      P <= 18
+      P <= SQLITE_INTEGER_DIGITS
     end
 
     def to_db(value : Grant::Decimal128?) : Grant::Columns::Type
