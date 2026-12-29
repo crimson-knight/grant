@@ -63,16 +63,27 @@ module DecimalStepWalk
 end
 
 describe Grant::Counters::DecimalStep do
-  describe ".decide" do
-    DecimalStepWalk::SCALES.each do |scale|
-      it "walks every stored value, edit and amount, and the step after it, at scale #{scale.inspect}" do
-        DecimalStepWalk.walk(scale).should eq(9408)
+  DecimalStepWalk::SCALES.each do |scale|
+    it "walks every stored value, edit and amount, and the step after it, at scale #{scale.inspect}" do
+      DecimalStepWalk.walk(scale).should eq(9408)
+    end
+  end
+
+  context "at the boundary" do
+    {0 => "20.00", 1000 => "20.40"}.each do |scale, sum|
+      it "rounds the sum once at scale #{scale}, and adds the difference from the stored value" do
+        edit = DecimalStepWalk::Step::Edit.new(BigDecimal.new("15.90"))
+        step = DecimalStepWalk::Step.decide(scale, BigDecimal.new("10.10"), edit, BigDecimal.new("4.50"))
+        step.remembered.should eq(BigDecimal.new(sum))
+        step.difference.should eq(BigDecimal.new(sum) - BigDecimal.new("10.10"))
       end
     end
+  end
 
-    it "rounds to a scale that no database column can hold, as the setter does" do
-      edit = Grant::Counters::DecimalStep::Edit.new(BigDecimal.new(20))
-      step = Grant::Counters::DecimalStep.decide(-1, BigDecimal.new(10), edit, BigDecimal.new(4))
+  context "just past the boundary" do
+    it "rounds to scale -1, which SQLite and MySQL columns do not have, as the setter does" do
+      edit = DecimalStepWalk::Step::Edit.new(BigDecimal.new(20))
+      step = DecimalStepWalk::Step.decide(-1, BigDecimal.new(10), edit, BigDecimal.new(4))
       step.remembered.should eq(BigDecimal.new(20))
       step.difference.should eq(BigDecimal.new(10))
     end
