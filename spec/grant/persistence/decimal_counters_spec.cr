@@ -393,6 +393,16 @@ describe "Adding to a decimal column" do
       row = DecimalCounterItem.find!(item.id!)
       {row.price, row.ratio, row.views}.should eq({dec("-1.30"), dec("2"), 3})
     end
+
+    it "stays as it is while writes are prevented" do
+      item = DecimalCounterItem.create!(price: dec("0.70"))
+      DecimalCounterItem.while_preventing_writes do
+        expect_raises(Grant::Transaction::ReadOnlyError, "Write query attempted while in readonly mode: DecimalCounterItem") do
+          Grant::Polymorphic.adjust_polymorphic_counter_cache("DecimalCounterItem", item.id!, "price", -1)
+        end
+      end
+      DecimalCounterItem.find!(item.id!).price.should eq(dec("0.70"))
+    end
   end
 
   describe "the guide's SQL for update_all" do
