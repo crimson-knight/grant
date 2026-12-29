@@ -5,7 +5,7 @@
 #
 # The rules are walked over every combination in memory. The script itself runs
 # in a folder of its own, against small Git repositories that stand in for
-# GitHub. A stand-in for the `shards` program records the apps; two tests run
+# GitHub. A stand-in for the `shards` program records the apps; three tests run
 # the real one, which SHARDS names (`shards` when unset).
 require 'fileutils'
 require 'minitest/autorun'
@@ -13,7 +13,6 @@ require 'open3'
 require 'rbconfig'
 require 'shellwords'
 require 'socket'
-require 'timeout'
 require 'tmpdir'
 require_relative 'dependency_tags'
 
@@ -34,8 +33,6 @@ class DependencyTagsTest < Minitest::Test
     'only names that look like it' => [%w[V vV0 vV-rc old/vV v9].map { |name| "#{PINNED}\trefs/tags/#{name}\n" }.join, nil],
     'among others' => ["#{OTHER}\trefs/tags/v0.0.1\n#{PINNED}\trefs/tags/vV\n#{OTHER}\trefs/tags/v9\n", PINNED]
   }.freeze
-  # Why there are no tags to read.
-  UNREAD = ['cannot be read', 'did not come within 60 seconds'].freeze
   EXACT = %w[7 1.2.3 1.2.3-beta.1].freeze
   VERSIONS = [nil, '', *EXACT, '1.', '1.2.3-', '1.2.3-beta_1', "1.2.3\n", '~> 1.2', '>= 1.2.3', '1.2.3, < 2', '*', 'v1.2.3'].freeze
 
@@ -55,7 +52,7 @@ class DependencyTagsTest < Minitest::Test
 
   def test_every_combination_of_version_commit_source_and_tags
     cases = 0
-    VERSIONS.product([nil, PINNED], [%w[github someone/driver], ['git', URL], [nil, nil]], [*LISTINGS.keys, *UNREAD]) do |version, commit, (source, address), listing|
+    VERSIONS.product([nil, PINNED], [%w[github someone/driver], ['git', URL], [nil, nil]], [*LISTINGS.keys, 'cannot be read']) do |version, commit, (source, address), listing|
       cases += 1
       text, tagged = LISTINGS[listing]
       wanted = expected(version, commit, source, listing, tagged)
@@ -69,7 +66,7 @@ class DependencyTagsTest < Minitest::Test
       wanted ? assert_equal(wanted, actual, where) : assert_nil(actual, where)
       assert_equal EXACT.include?(version) && source ? 1 : 0, asked, where
     end
-    assert_equal 756, cases
+    assert_equal 672, cases
   end
 
   # The rules in the order in which a person would read shard.yml.
@@ -77,7 +74,7 @@ class DependencyTagsTest < Minitest::Test
     return 'names no version' if [nil, ''].include?(version)
     return "names the version #{version}; name one exact version" unless EXACT.include?(version)
     return 'names no github or git source' if source.nil?
-    return "the tags of #{URL} #{listing}" if UNREAD.include?(listing)
+    return "the tags of #{URL} #{listing}" if listing == 'cannot be read'
     return "#{URL} has no tag v#{version}" if tagged.nil? && commit.nil?
     return "#{URL} has no tag v#{version} (shard.yml pins the commit #{PINNED})" if tagged.nil?
     return "the tag v#{version} is the commit #{OTHER}, and shard.yml pins #{PINNED}" if commit && tagged == OTHER
@@ -224,73 +221,50 @@ class DependencyTagsTest < Minitest::Test
     end
   end
 
-  # Git connects and gets no answer, or it stops before it connects.
-  def test_a_repository_that_does_not_answer_ends_at_the_limit
-    server = TCPServer.new('127.0.0.1', 0)
-    address = "git://127.0.0.1:#{server.addr[1]}/driver.git"
-    shard('', "development_dependencies:\n  driver: {git: \"#{address}\", version: 1.0.0}\n")
-    late = [1, "driver 1.0.0: the tags of #{address} did not come within 1 seconds\n"]
-    assert_equal late, run_script(limits: 'tags_within: 1')
-    wait_for_the_end_of_a_connection(server, 20)
-
-    program('git', "echo $$ > #{quoted('running')}\nexec sleep 600\n")
-    assert_equal late, run_script(limits: 'tags_within: 1', programs: "#{@root}:#{ENV['PATH']}")
-    assert_ended 1
-    error = assert_raises(Timeout::Error) { wait_for_the_end_of_a_connection(server, 1) }
-    assert_equal 'no program connected and ended within 1 seconds', error.message
+  # Git prints a list and fails, or something ends it.
+  def test_a_list_of_tags_counts_only_when_git_succeeds
+    shard('', "development_dependencies:\n  driver: {github: someone/driver, version: 1.0.0}\n")
+    ['exit 1', 'kill -KILL $$'].each do |end_of_git|
+      program('git', "printf '#{PINNED}\\trefs/tags/v1.0.0\\n'\n#{end_of_git}\n")
+      assert_equal [1, "\ndriver 1.0.0: the tags of #{URL} cannot be read\n"], run_script(settings: { 'PATH' => "#{@root}:#{ENV['PATH']}" }), end_of_git
+    end
     assert_empty apps
+  end
+
+  # Git and the installer write down what they are told about Git.
+  def test_git_gives_up_a_silent_repository_after_a_minute_or_after_the_time_of_the_caller
+    shard('', "development_dependencies:\n  driver: {github: someone/driver, version: 1.0.0}\n")
+    note = "echo \"$GIT_HTTP_LOW_SPEED_LIMIT $GIT_HTTP_LOW_SPEED_TIME $GIT_TERMINAL_PROMPT\" >> #{quoted('told')}\n"
+    program('git', "#{note}printf '#{PINNED}\\trefs/tags/v1.0.0\\n'\n")
+    installer(note)
+    [[nil, nil, '1 60 0'], ['', '', '1 60 0'], [nil, '7', '1 7 0'], ['5', nil, '5 60 0'], ['5', '7', '5 7 0']].each do |limit, time, told|
+      settings = { 'PATH' => "#{@root}:#{ENV['PATH']}", 'GIT_HTTP_LOW_SPEED_LIMIT' => limit, 'GIT_HTTP_LOW_SPEED_TIME' => time, 'GIT_TERMINAL_PROMPT' => '1' }
+      assert_equal 0, run_script(settings: settings).first
+      assert_equal [told, told], File.read(path('told')).lines.map(&:chomp)
+      FileUtils.rm(path('told'))
+    end
+  end
+
+  # The server takes each connection and never answers. The real Git gives up
+  # after one second here, first in the script and then in the real installer.
+  def test_a_repository_that_stays_silent_is_given_up
+    server = TCPServer.new('127.0.0.1', 0)
+    address = "http://127.0.0.1:#{server.addr[1]}/base.git"
+    second = { 'GIT_HTTP_LOW_SPEED_TIME' => '1' }
+    shard('', "development_dependencies:\n  base: {git: \"#{address}\", version: 1.0.0}\n")
+    status, output = run_script(settings: second)
+    assert_equal 1, status, output
+    assert_includes output, 'Operation too slow'
+    assert output.end_with?("base 1.0.0: the tags of #{address} cannot be read\n"), output
+
+    published('driver', "dependencies:\n  base: {git: \"#{address}\", version: 1.0.0}\n", '1.0.0')
+    shard('', "development_dependencies:\n  driver: {github: someone/driver, version: 1.0.0}\n")
+    status, output = run_script(shards: REAL_SHARDS, settings: second)
+    assert_equal 1, status, output
+    assert_includes output, 'Operation too slow'
+    assert output.end_with?("An app with this Grant and driver 1.0.0 does not install\n"), output
   ensure
     server&.close
-  end
-
-  # Reading returns when the other end is gone.
-  def wait_for_the_end_of_a_connection(server, seconds)
-    Timeout.timeout(seconds, Timeout::Error, "no program connected and ended within #{seconds} seconds") do
-      client = server.accept
-      client.read
-    ensure
-      client&.close
-    end
-  end
-
-  # The installer waits for a program of its own, and either ends when it is
-  # asked to or only when it is forced to.
-  def test_an_install_that_does_not_finish_ends_at_the_limit_with_its_children
-    repository('driver') { |git| git.call('tag', 'v1.0.0') }
-    shard('', "development_dependencies:\n  driver: {github: someone/driver, version: 1.0.0}\n")
-    ['', "trap '' TERM\n"].each do |habit|
-      installer("#{habit}sleep 600 &\necho $$ $! > #{quoted('running')}\nwait\nwait\n")
-      assert_equal [1, "driver 1.0.0: published as v1.0.0\nAn app with this Grant and driver 1.0.0 did not install within 2 seconds\n"],
-                   run_script(limits: 'install_within: 2')
-      assert_ended 2
-    end
-  end
-
-  # The signal comes before the script has the number of the installer it just
-  # started, while the installer runs, or a second time while the installer ends.
-  def test_an_interruption_ends_the_installer_with_its_children
-    repository('driver') { |git| git.call('tag', 'v1.0.0') }
-    shard('', "development_dependencies:\n  driver: {github: someone/driver, version: 1.0.0}\n")
-    waits = "sleep 600 &\necho $$ $! > #{quoted('running')}\n"
-    signals = %w[INT TERM HUP]
-    signals.zip(signals.rotate) do |signal, another|
-      stubborn = "trap '' TERM\n#{waits}trap 'kill -#{another} $PPID' TERM\nkill -#{signal} $PPID\nwhile :; do wait; done\n"
-      [["#{waits}wait\n", signal], ["#{waits}kill -#{signal} $PPID\nwait\n", nil], [stubborn, nil]].each do |habit, at_the_start|
-        installer(habit)
-        assert_equal ["ended by SIG#{signal}", "driver 1.0.0: published as v1.0.0\n"], run_script(limits: 'install_within: 600', at_the_start: at_the_start), habit
-        assert_ended 2
-      end
-    end
-  end
-
-  def test_an_interruption_between_two_programs_is_handled_as_before
-    handlers = LimitedCommand::INTERRUPTIONS.map { |name| [name, proc {}] }.to_h
-    before = handlers.map { |name, handler| [name, trap(name, handler)] }.to_h
-    assert LimitedCommand.run('true', seconds: 20).success?
-    assert_raises(Errno::ENOENT) { LimitedCommand.run(path('missing'), seconds: 20) }
-  ensure
-    after = before.map { |name, handler| [name, trap(name, handler)] }.to_h
-    assert_equal handlers, after
   end
 
   # Both use the real installer. Grant pins one commit of `base`, as it does for
@@ -344,28 +318,9 @@ class DependencyTagsTest < Minitest::Test
     File.chmod(0o755, path(name))
   end
 
-  # The *count* programs that wrote their numbers down are gone.
-  def assert_ended(count)
-    programs = File.read(path('running')).split.map(&:to_i)
-    assert_equal count, programs.size
-    assert_empty(programs.select { |number| running?(number) })
-    FileUtils.rm(path('running'))
-  end
-
   # What each app asked the stand-in installer for, in the order of the installs.
   def apps
     Dir.children(path('installed')).sort_by(&:to_i).map { |name| YAML.safe_load(File.read(path("installed/#{name}")))['dependencies'] }
-  end
-
-  # A program that has ended can keep its number for a moment.
-  def running?(program)
-    100.times do
-      Process.kill(0, program)
-      sleep 0.02
-    end
-    true
-  rescue Errno::ESRCH
-    false
   end
 
   def shard(*blocks)
@@ -404,36 +359,16 @@ class DependencyTagsTest < Minitest::Test
     commits
   end
 
-  # Sends the check a signal before it learns the number of the installer that it
-  # has just started.
-  INTERRUPTED_START = <<~RUBY
-    Process.singleton_class.prepend(Module.new do
-      def spawn(*words, **options)
-        number = super
-        return number unless words.include?('install')
-
-        sleep 0.01 until File.size?('%<running>s')
-        Process.kill(:%<signal>s, Process.pid)
-        sleep 0.1
-        number
-      end
-    end)
-  RUBY
-
   # The exit status or the signal that ended the script, and what it printed. Git
   # reads @hub in place of GitHub, and the real installer keeps its copies in
-  # @root. *limits* starts the check with other time limits than the script's own.
-  def run_script(*words, shards: path('shards'), limits: nil, at_the_start: nil, programs: ENV['PATH'])
-    hub = { 'GIT_CONFIG_COUNT' => '1', 'GIT_CONFIG_KEY_0' => "url.file://#{@hub}/.insteadOf", 'GIT_CONFIG_VALUE_0' => 'https://github.com/' }
-    start = [path('scripts/dependency_tags.rb'), *words]
-    if limits
-      before = at_the_start ? format(INTERRUPTED_START, running: path('running'), signal: at_the_start) : ''
-      start = ['-r', start.first, '-e', "#{before}DependencyTagsCheck.new(ARGV.first, #{limits}).run", File.realpath(@root)]
-    end
-    # A script that keeps no limit of its own ends here.
-    within = limits ? 15 : 120
-    Open3.popen2e({ 'SHARDS' => shards, 'SHARDS_CACHE_PATH' => path('cache'), 'PATH' => programs }.merge(hub), RbConfig.ruby, *start) do |_, output, script|
-      Process.kill(:KILL, script.pid) unless script.join(within)
+  # @root. *settings* are environment variables; Git's own are unset otherwise.
+  def run_script(*words, shards: path('shards'), settings: {})
+    git = { 'GIT_CONFIG_COUNT' => '1', 'GIT_CONFIG_KEY_0' => "url.file://#{@hub}/.insteadOf", 'GIT_CONFIG_VALUE_0' => 'https://github.com/',
+            'GIT_HTTP_LOW_SPEED_LIMIT' => nil, 'GIT_HTTP_LOW_SPEED_TIME' => nil, 'GIT_TERMINAL_PROMPT' => nil }
+    start = [RbConfig.ruby, path('scripts/dependency_tags.rb'), *words]
+    Open3.popen2e({ 'SHARDS' => shards, 'SHARDS_CACHE_PATH' => path('cache') }.merge(git, settings), *start, pgroup: true) do |_, output, script|
+      # A test fails here when the script waits for ever.
+      Process.kill(:KILL, -script.pid) unless script.join(120)
       ended = script.value
       [ended.exitstatus || "ended by SIG#{Signal.signame(ended.termsig)}", output.read]
     end

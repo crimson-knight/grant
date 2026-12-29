@@ -10,14 +10,15 @@
 # 2. An app that asks for this Grant and for a driver by its version installs,
 #    once for each development dependency (the drivers an app adds itself).
 #
-# Each question to a repository and each install ends after a time limit, with
-# every program it started.
+# A repository that stays silent over HTTP for a minute is given up, here and in
+# the install: Git has a limit for that. Any other program that hangs ends with
+# the job of the release workflow, or by hand.
 #
 # scripts/crystal-floor.sh release-check runs it. Step 2 uses the program named
 # by the environment variable SHARDS (`shards` when unset).
 # Ruby 2.6 or later, standard library only.
 require 'json'
-require 'tempfile'
+require 'open3'
 require 'tmpdir'
 require 'yaml'
 
@@ -137,80 +138,12 @@ module DependencyTags
   private_class_method :null?
 end
 
-# Runs a program for a limited time.
-module LimitedCommand
-  Result = Struct.new(:output, :error, :success) do
-    alias_method :success?, :success
-  end
-
-  # What a person, a closed terminal or a stopped job sends to end this script.
-  INTERRUPTIONS = %w[INT TERM HUP].freeze
-
-  module_function
-
-  # What *words* printed and whether it succeeded, or nil when it was still
-  # running after *seconds*. The program leads a process group, so that all that
-  # it started ends with it, at the limit and when this script is interrupted.
-  def run(*words, seconds:, env: {}, chdir: Dir.pwd)
-    Tempfile.create('output') do |output|
-      Tempfile.create('error') do |error|
-        done = nil
-        holding_interruptions do |interrupted|
-          group = Process.spawn(env, *words, in: File::NULL, out: output.path, err: error.path, chdir: chdir, pgroup: true)
-          leader = Process.detach(group)
-          limit = now + seconds
-          nil until leader.join(0.05) || interrupted.call || now > limit
-          if leader.alive?
-            end_group(group)
-          else
-            done = Result.new(output.read, error.read, leader.value.success?)
-          end
-        end
-        return done
-      end
-    end
-  end
-
-  # An interruption while the block runs is only noted, so that it cannot come
-  # between the start of a program and its end; the block can ask for it. It
-  # ends this script after the block.
-  def holding_interruptions
-    noted = nil
-    before = {}
-    INTERRUPTIONS.each { |name| before[name] = trap(name) { noted ||= name } }
-    yield -> { noted }
-  ensure
-    before.each { |name, handler| trap(name, handler) }
-    raise SignalException, "SIG#{noted}" if noted
-  end
-  private_class_method :holding_interruptions
-
-  def now
-    Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  end
-  private_class_method :now
-
-  # Asks first, so that a program can remove its unfinished files. A signal can
-  # miss a program that is just being started, so it is sent until none is left.
-  def end_group(group)
-    [:TERM, :KILL].each do |signal|
-      100.times do
-        Process.kill(signal, -group)
-        sleep 0.02
-      end
-    end
-  rescue Errno::ESRCH, Errno::EPERM
-    nil # No program of the group is left.
-  end
-  private_class_method :end_group
-end
-
 class DependencyTagsCheck
-  # The limits for one repository's tags and for one install, in seconds.
-  def initialize(root, tags_within: 60, install_within: 300)
+  # Git gives up a transfer that stays under 1 byte a second for 60 seconds.
+  SILENCE = { 'GIT_HTTP_LOW_SPEED_LIMIT' => '1', 'GIT_HTTP_LOW_SPEED_TIME' => '60' }.freeze
+
+  def initialize(root)
     @root = root
-    @tags_within = tags_within
-    @install_within = install_within
     @shard = DependencyTags.read_shard(File.read(File.join(root, 'shard.yml'), encoding: 'UTF-8'))
     @drivers = DependencyTags.dependencies(@shard, 'development_dependencies')
   end
@@ -229,13 +162,18 @@ class DependencyTagsCheck
 
   private
 
+  # What Git is told here and, through the installer, in the install. A limit
+  # that the caller has set stays. Git asks for no password.
+  def for_git
+    SILENCE.select { |name, _| ENV[name].to_s.empty? }.merge('GIT_TERMINAL_PROMPT' => '0')
+  end
+
   # The tags with their commits, or a text that says why there are none to read.
   def published_tags(dependency)
-    listing = LimitedCommand.run('git', 'ls-remote', '--tags', '--', dependency.url, seconds: @tags_within, env: { 'GIT_TERMINAL_PROMPT' => '0' })
-    return "did not come within #{@tags_within} seconds" if listing.nil?
-    return DependencyTags.tags(listing.output) if listing.success?
+    listing, error, status = Open3.capture3(for_git, 'git', 'ls-remote', '--tags', '--', dependency.url)
+    return DependencyTags.tags(listing) if status.success?
 
-    warn listing.error
+    warn error
     'cannot be read'
   end
 
@@ -255,10 +193,8 @@ class DependencyTagsCheck
 
   # What the installer printed, and what went wrong, if anything did.
   def install_in(app)
-    done = LimitedCommand.run(ENV['SHARDS'] || 'shards', 'install', '--skip-postinstall', '--skip-executables', seconds: @install_within, chdir: app)
-    return ['', "did not install within #{@install_within} seconds"] if done.nil?
-
-    [done.output + done.error, ('does not install' unless done.success?)]
+    output, status = Open3.capture2e(for_git, ENV['SHARDS'] || 'shards', 'install', '--skip-postinstall', '--skip-executables', chdir: app)
+    [output, ('does not install' unless status.success?)]
   rescue Errno::ENOENT => e
     ["#{e.message}; name the program in SHARDS\n", 'does not install']
   end
