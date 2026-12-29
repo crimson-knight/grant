@@ -1300,3 +1300,68 @@ describe "nested attributes" do
     end
   end
 end
+
+describe Grant::NestedAttributes::Entry do
+  describe "#mark_stored" do
+    it "records one rollback action for a successful write" do
+      entry = Grant::NestedAttributes::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
+      NatMagazine.transaction do
+        state = Grant::Transaction.current_state_for?(NatMagazine.transaction_adapter)
+        raise "missing magazine transaction" unless state
+        before = state.list_of_record_rollback_actions.size.to_u32
+        entry.stored?.should be_false
+        entry.mark_stored(state)
+        entry.stored?.should be_true
+        state.list_of_record_rollback_actions.size.to_u32.should eq(before + 1_u32)
+        raise Grant::Transaction::Rollback.new
+      end
+      entry.stored?.should be_false
+      entry.position.should eq(0_u32)
+    end
+
+    context "at the boundary of a commit" do
+      it "keeps the mark after the transaction ends" do
+        entry = Grant::NestedAttributes::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), UInt32::MAX)
+        NatMagazine.transaction do
+          entry.mark_stored(Grant::Transaction.current_state_for?(NatMagazine.transaction_adapter))
+        end
+        entry.stored?.should be_true
+        entry.position.should eq(UInt32::MAX)
+      end
+    end
+
+    context "just past the boundary of the position type" do
+      it "rejects an overflowing position before any mark" do
+        fields = {"title" => "Lead"} of String => Grant::Columns::Type
+        expect_raises(OverflowError, "Arithmetic overflow") do
+          Grant::NestedAttributes::Entry.new(fields, 4_294_967_296_i64.to_u32).mark_stored(nil)
+        end
+      end
+    end
+  end
+
+  describe "#pending_copy" do
+    it "keeps edits to one copy out of the next" do
+      fields = {"title" => "Lead"} of String => Grant::Columns::Type
+      entry = Grant::NestedAttributes::Entry.new(fields, 0_u32)
+      copy = entry.pending_copy.should_not be_nil
+      copy["title"] = "Edited"
+      entry.pending_copy.should eq({"title" => "Lead"})
+    end
+
+    context "at the boundary of an empty entry" do
+      it "returns the pending empty hash" do
+        entry = Grant::NestedAttributes::Entry.new(({} of String => Grant::Columns::Type), 0_u32)
+        entry.pending_copy.should eq({} of String => Grant::Columns::Type)
+      end
+    end
+
+    context "just past the boundary of a successful write" do
+      it "omits a stored entry" do
+        entry = Grant::NestedAttributes::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
+        entry.mark_stored(nil)
+        entry.pending_copy.should be_nil
+      end
+    end
+  end
+end
