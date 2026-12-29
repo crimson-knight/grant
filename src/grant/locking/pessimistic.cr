@@ -157,6 +157,7 @@ module Grant::Locking::Pessimistic
     clear_before_type_cast
     self.new_record = false
     clear_loaded_associations
+    _forget_nested_parents
     ensure_dirty_tracking_initialized
     original_attributes, changed_attributes, previous_changes = dirty_tracking_hashes
     original_attributes.clear
