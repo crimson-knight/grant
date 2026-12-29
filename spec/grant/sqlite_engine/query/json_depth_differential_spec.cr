@@ -134,4 +134,11 @@ describe "JSON next to the nesting limit of 1000" do
       answers.expect("SELECT json_type(jsonb_patch(#{nesting.jsonb_sql(depth)}, #{nesting.jsonb_sql(depth, "2")}))", JsonDepth.up_to(last, depth, nesting.json_type, JsonDepth::NESTED))
     end
   end
+
+  StatedAnswers.check "adds JSONB objects of 1001 levels under a new name, and an array of any depth" do |answers|
+    JsonDepth.each(answers) do |nesting, depth|
+      last = nesting.objects? ? 1001_u16 : JsonDepth::DEPTHS.end
+      answers.expect("SELECT json_type(jsonb_patch('{}', #{nesting.jsonb_sql(depth, "2")}))", JsonDepth.up_to(last, depth, nesting.json_type, JsonDepth::NESTED))
+    end
+  end
 end
