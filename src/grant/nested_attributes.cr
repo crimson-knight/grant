@@ -268,6 +268,19 @@ module Grant::NestedAttributes
         @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
       end
 
+      # An owner that takes this record as its child gives it the foreign key,
+      # which ends the error of a missing parent. It can come while this record
+      # waits in its own save, so the check above has passed by then.
+      # collar: none, association callbacks alone call this helper. "reports a missing parent until a new publisher takes the record as its child" in nested_attributes_spec.cr covers it.
+      protected def _autosave_link!(foreign_key : String, key : Grant::Columns::Type) : Nil
+        {% if @type.methods.any? { |candidate| candidate.name == "_autosave_link!" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+        _forget_nested_{{assoc_name.id}}_error_if_replaced
+      end
+
       # Ends the error of a missing parent once the caller gave the foreign key
       # another value.
       private def _forget_nested_{{assoc_name.id}}_error_if_replaced : Nil
