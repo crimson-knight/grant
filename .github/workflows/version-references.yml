@@ -26,6 +26,8 @@ jobs:
         run: ruby scripts/changelog.rb check
       - name: Test the changelog script
         run: ruby scripts/changelog_test.rb
+      - name: Test the dependency check of a release
+        run: ruby scripts/dependency_tags_test.rb
       - name: Check the install pages' Grant pins
         run: ruby scripts/install_pins.rb check
       - name: Test the pin script

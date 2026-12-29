@@ -24,7 +24,7 @@ class ChangelogTest < Minitest::Test
   def setup
     @root = Dir.mktmpdir
     FileUtils.mkdir_p(path('scripts'))
-    %w[changelog.rb crystal-floor.sh].each { |name| FileUtils.cp(File.join(__dir__, name), path('scripts')) }
+    %w[changelog.rb crystal-floor.sh dependency_tags.rb].each { |name| FileUtils.cp(File.join(__dir__, name), path('scripts')) }
     put('CHANGELOG.md', HEAD + OLDER)
     put('shard.yml', "name: grant\nversion: 1.1.0\ncrystal: \">= 1.20.1, < 2.0.0\"\n")
     put('docs/unreleased/README.md', "# About\n")
