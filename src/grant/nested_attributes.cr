@@ -255,7 +255,7 @@ module Grant::NestedAttributes
       end
 
       private def _{{assoc_name.id}}_nested_foreign_key : Array(Grant::Columns::Type)
-        [{% for column in foreign_key_columns %}read_attribute({{column}}).as(Grant::Columns::Type), {% end %}]
+        [{% for column in foreign_key_columns %}read_attribute({{column}}), {% end %}] of Grant::Columns::Type
       end
 
       private def assign_nested_{{assoc_name.id}}_parent(attrs : Hash(String, Grant::Columns::Type)?) : Nil

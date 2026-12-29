@@ -471,8 +471,6 @@ module NestedParentWalk
           plain = go(without, options, false, start, path, move) unless going.with_nested_saves?
           nested = go(with_nested_saves, options, true, start, path, move) unless going.without_nested_saves?
           next unless plain || nested
-          # Nothing is known of a record that broke a rule.
-          next unless (plain.nil? || plain.holds) && (nested.nil? || nested.holds)
 
           nexts = [{going, plain.try(&.state), nested.try(&.state)}]
           if plain && nested
@@ -482,6 +480,9 @@ module NestedParentWalk
               note([{RULE_SAME, "#{plain.answer} without, #{nested.answer} with"}], "#{options}, #{start}: #{(path + [move]).join(", ")}")
             end
           end
+
+          # Nothing is known of a record that broke a rule.
+          next unless (plain.nil? || plain.holds) && (nested.nil? || nested.holds)
           nexts.each { |found_now| paths << {found_now[0], start, path + [move]} if seen.add?(found_now) }
         end
       end
