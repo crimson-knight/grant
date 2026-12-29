@@ -95,9 +95,10 @@ module DriverTransactionDatabase
     end
   end
 
-  # The committed bodies in alphabetical order, read through another connection.
+  # The committed bodies, read through another connection. Sorted here, by bytes,
+  # because each server sorts text by its own collation.
   def self.stored : Array(String)
-    with_second_connection(&.query_all("SELECT body FROM driver_transaction_notes ORDER BY body", as: String))
+    with_second_connection(&.query_all("SELECT body FROM driver_transaction_notes", as: String)).sort
   end
 
   def self.write_raw(connection : DB::Connection, body : String) : Nil

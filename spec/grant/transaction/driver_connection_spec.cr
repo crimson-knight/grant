@@ -63,7 +63,7 @@ describe DB::Connection do
         Note.transaction do
           NoteDatabase.adapter.database.transaction do |transaction|
             transaction.should be_a(DB::TopLevelTransaction)
-            transaction.connection.exec("SELECT 1")
+            transaction.connection.scalar("SELECT 1")
             transaction.transaction { |inner| inner.should be_a(DB::SavePointTransaction) }
           end
           Note.create!(body: "saved")
