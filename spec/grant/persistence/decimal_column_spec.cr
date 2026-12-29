@@ -177,6 +177,13 @@ describe Grant::Counters::DecimalColumn do
     end
 
     if CURRENT_ADAPTER == "sqlite"
+      it "adds a fraction to the smallest 64-bit integer, as a REAL" do
+        row = DecimalWalkRow.create!(price: BigDecimal.new(0))
+        DecimalWalkRow.where(id: row.id!).update_all("price = -9223372036854775807 - 1")
+        DecimalWalkRow.update_counters(row.id!, {:price => BigDecimal.new("0.5")})
+        DecimalWalkRow.where(id: row.id!).where("price = -9223372036854775808").count.should eq(1)
+      end
+
       it "finds wrong rows when the sum is not rounded" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value[/TYPEOF\((.*?)\) = 'integer'/, 1], amounts} }
         DecimalWalk.wrong_columns(change).should eq([:price, :rate, :ratio])

@@ -60,8 +60,9 @@ struct Grant::Counters::DecimalColumn
   # collar: none, #sqlite_assignment calls it; the walk in decimal_column_spec.cr runs its SQL
   private def sqlite_sum(stored : String, added : String) : String
     sum = "#{stored} + #{added}"
-    # The decimals up to the 15th digit of the larger number.
-    decimals = "14 - CAST(SUBSTR(PRINTF('%.14e', MAX(ABS(#{stored}), ABS(#{added}))), 18) AS INTEGER)"
+    # The decimals up to the 15th digit of the larger number. As a REAL, since
+    # ABS raises for the smallest integer.
+    decimals = "14 - CAST(SUBSTR(PRINTF('%.14e', MAX(ABS(#{stored} + 0.0), ABS(#{added}))), 18) AS INTEGER)"
     both_end_there = "ROUND(#{stored}, #{decimals}) = #{stored} AND ROUND(#{added}, #{decimals}) = #{added} + 0"
     scale = @scale
     if scale && scale <= SQLITE_ROUND_LIMIT
