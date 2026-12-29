@@ -1,4 +1,5 @@
 require "../../spec_helper"
+require "../../support/refused_statement"
 require "./driver_transaction_note"
 
 # Every way to nest crystal-db's transaction, Grant's own, one that is begun by
@@ -359,23 +360,12 @@ module DriverTransactionWalk
     end
   end
 
-  # Stands in for a database that refuses an end. Grant logs each statement about
-  # a transaction right before it sends it, and an error raised here takes the way
-  # of one that the database gives.
-  class RefusingDatabase < Log::Backend
+  # Stands in for a database that refuses an end, see `RefusedStatement`.
+  class RefusingDatabase
     property refusing : Move?
 
-    def initialize
-      super(:direct)
-    end
-
     def listen(& : -> T) : T forall T
-      Log.builder.bind("grant.transaction", Log::Severity::Debug, self)
-      begin
-        yield
-      ensure
-        Log.builder.unbind("grant.transaction", Log::Severity::Debug, self)
-      end
+      RefusedStatement.listen(->answer(String)) { yield }
     end
 
     # A save takes a savepoint of its own, which ends as it should: the refusal is
@@ -390,9 +380,9 @@ module DriverTransactionWalk
       end
     end
 
-    def write(entry : Log::Entry) : Nil
+    private def answer(statement : String) : Nil
       return unless refusing = @refusing
-      word = entry.message.split(' ').first
+      word = statement.split(' ').first
       if word.in?("COMMIT", "RELEASE")
         @refusing = nil if refusing.refuse_commit?
       elsif word == "ROLLBACK" && refusing.refuse_ends?

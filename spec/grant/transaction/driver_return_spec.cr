@@ -1,33 +1,25 @@
 require "log/spec"
 require "../../spec_helper"
+require "../../support/failing_transaction_log"
+require "../../support/refused_statement"
 require "./driver_transaction_note"
 
 private alias Note = DriverTransactionNote
 private alias NoteDatabase = DriverTransactionDatabase
 
-private class FailingLog < Log::Backend
-  property word : String?
-
-  def initialize(@failure : ::Exception = IO::Error.new("No space left on device"))
-    super(:direct)
-  end
-
-  def write(entry : Log::Entry) : Nil
-    return unless word = @word
-    return unless entry.message == word
-    @word = nil
-    raise @failure
-  end
+# What fails at the outer ROLLBACK. When the database refuses it, the transaction
+# stays open there. When a log backend raises, Grant sends it all the same.
+private enum Failing
+  Database
+  Log
 end
 
-private def with_failing_log(word : String, failure : ::Exception = IO::Error.new("No space left on device"), & : ->) : Nil
-  backend = FailingLog.new(failure)
-  backend.word = word
-  Log.builder.bind("grant.transaction", Log::Severity::Debug, backend)
-  begin
-    yield
-  ensure
-    Log.builder.unbind("grant.transaction", Log::Severity::Debug, backend)
+private def with_failing_rollback(failing : Failing, failure : ::Exception, &block : ->) : Nil
+  if failing.log?
+    FailingTransactionLog.refuse(["ROLLBACK"], failure) { block.call }
+  else
+    refuse = ->(statement : String) : Nil { raise failure if statement == "ROLLBACK" }
+    RefusedStatement.listen(refuse) { block.call }
   end
 end
 
@@ -108,48 +100,50 @@ describe "returning a lent connection" do
     end
   end
 
-  {"5e block", "5f lent", "5h manual", "driver"}.each do |route|
-    it "discards a live connection after unsent ROLLBACK through #{route}" do
-      NoteDatabase.prepare do
-        lent = nil.as(DB::Connection?)
-        work = -> do
-          Note.transaction do
-            Note.with_connection { |raw| lent = raw }
-            Note.create!(body: "undone")
-            raise Grant::Transaction::Rollback.new
-          end
-        end
-        expect_raises(ArgumentError, "the log is full") do
-          with_failing_log("ROLLBACK", ArgumentError.new("the log is full")) do
-            case route
-            when "5e block"
-              work.call
-            when "5f lent"
-              Note.with_connection { work.call }
-            when "5h manual"
-              handle = Note.connection.begin_transaction
+  Failing.each do |failing|
+    {"5e block", "5f lent", "5h manual", "driver"}.each do |route|
+      it "stores nothing later when the #{failing.to_s.downcase} fails at ROLLBACK, through #{route}" do
+        NoteDatabase.prepare do
+          lent = nil.as(DB::Connection?)
+          work = -> do
+            Note.transaction do
               Note.with_connection { |raw| lent = raw }
               Note.create!(body: "undone")
-              handle.rollback
-            else
-              Note.with_connection do |raw|
-                lent = raw
-                tx = raw.begin_transaction
-                NoteDatabase.write_raw(raw, "undone")
-                tx.rollback
+              raise Grant::Transaction::Rollback.new
+            end
+          end
+          expect_raises(ArgumentError, "it is full") do
+            with_failing_rollback(failing, ArgumentError.new("it is full")) do
+              case route
+              when "5e block"
+                work.call
+              when "5f lent"
+                Note.with_connection { work.call }
+              when "5h manual"
+                handle = Note.connection.begin_transaction
+                Note.with_connection { |raw| lent = raw }
+                Note.create!(body: "undone")
+                handle.rollback
+              else
+                Note.with_connection do |raw|
+                  lent = raw
+                  tx = raw.begin_transaction
+                  NoteDatabase.write_raw(raw, "undone")
+                  tx.rollback
+                end
               end
             end
           end
+          lent.should_not(be_nil).closed?.should eq(failing.database?)
+          check_next_borrower
         end
-        lent.should_not(be_nil).closed?.should be_true
-        check_next_borrower
       end
     end
   end
 
   it "5g closes before an app rescues inside the lending block" do
     NoteDatabase.prepare do
-      with_failing_log("ROLLBACK") do
+      with_failing_rollback(Failing::Database, IO::Error.new("No space left on device")) do
         Note.with_connection do |raw|
           expect_raises(IO::Error, "No space left on device") do
             Note.transaction do
@@ -331,8 +325,8 @@ if CURRENT_ADAPTER == "mysql"
         raw.probe_count.should eq(0)
         Note.with_connection(&.scalar("SELECT 1"))
         raw.probe_count.should eq(1)
-        expect_raises(ArgumentError, "the log is full") do
-          with_failing_log("ROLLBACK", ArgumentError.new("the log is full")) do
+        expect_raises(ArgumentError, "it is full") do
+          with_failing_rollback(Failing::Database, ArgumentError.new("it is full")) do
             Note.with_connection(&.begin_transaction.rollback)
           end
         end

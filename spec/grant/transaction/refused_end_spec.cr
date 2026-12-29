@@ -163,6 +163,25 @@ describe "an end that the database refuses" do
         end
       end
     end
+
+    it "has ended after a rollback whose after_rollback callback raises" do
+      NoteDatabase.prepare do
+        Note.with_connection do |raw|
+          outer = Note.connection.begin_transaction
+          inner = Note.connection.begin_transaction
+          Note.create!(body: "inner")
+          Note.current_transaction.after_rollback { raise ArgumentError.new("the callback failed") }
+
+          expect_raises(ArgumentError, "the callback failed") { inner.rollback }
+          should_have_ended(inner)
+          should_list
+
+          outer.commit
+          NoteDatabase.stored.should be_empty
+          NoteDatabase.should_take_new_work(raw)
+        end
+      end
+    end
   end
 
   # The first statement after the loss shows which error that is. A second one gets

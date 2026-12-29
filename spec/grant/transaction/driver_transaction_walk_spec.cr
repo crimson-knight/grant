@@ -72,15 +72,14 @@ module DriverTransactionWalk
 
   # Intercepts exactly one control statement. A refused command exercises a
   # real server error. Only the lost-answer case transmits the requested end.
-  class InterruptEnd < Log::Backend
+  class InterruptEnd
     getter? triggered = false
 
     def initialize(@connection : DB::Connection, @statement : String, @failure : EndFailure)
-      super(:direct)
     end
 
-    def write(entry : Log::Entry) : Nil
-      return if triggered? || entry.message != @statement
+    def answer(statement : String) : Nil
+      return if triggered? || statement != @statement
       @triggered = true
       case @failure
       in .refused?
@@ -106,8 +105,7 @@ describe "each way an end can fail" do
             transaction = raw.begin_transaction
             DriverTransactionDatabase.write_raw(raw, "before")
             interruption = Walk::InterruptEnd.new(raw, statement, failure)
-            Log.builder.bind("grant.transaction", Log::Severity::Debug, interruption)
-            begin
+            RefusedStatement.listen(->interruption.answer(String)) do
               message = if failure.refused?
                           "driver_missing_for_refusal"
                         elsif failure.unsent?
@@ -118,8 +116,6 @@ describe "each way an end can fail" do
               expect_raises(Exception, message) do
                 statement == "COMMIT" ? transaction.commit : transaction.rollback
               end
-            ensure
-              Log.builder.unbind("grant.transaction", Log::Severity::Debug, interruption)
             end
             interruption.triggered?.should be_true
             transaction.closed?.should be_true
