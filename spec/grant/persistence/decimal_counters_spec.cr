@@ -1,0 +1,399 @@
+require "../../spec_helper"
+require "../../support/write_sql_capture"
+
+{% begin %}
+  {% adapter_literal = (env("CURRENT_ADAPTER") || "sqlite").id %}
+
+  class DecimalCounterItem < Grant::Base
+    connection {{ adapter_literal }}
+    table decimal_counter_items
+
+    column id : Int64, primary: true
+    column price : BigDecimal?, precision: 15, scale: 2
+    column whole : BigDecimal?, precision: 15, scale: 0
+    column rate : BigDecimal?, precision: 15, scale: 4
+    {% if env("CURRENT_ADAPTER") == "mysql" %}
+      column ratio : BigDecimal?, column_type: "DECIMAL(65,30)"
+    {% else %}
+      column ratio : BigDecimal?
+    {% end %}
+    column views : Int64?
+    column score : Float64?
+    column counted_at : Time?
+    timestamps
+  end
+
+  class DecimalCounterTenantItem < Grant::Base
+    connection {{ adapter_literal }}
+    table decimal_counter_tenant_items
+
+    column id : Int64, primary: true
+    column tenant_id : Int64?
+    column price : BigDecimal?, precision: 15, scale: 2
+    multitenant :tenant_id
+  end
+
+  # One key column, and every statement about a record names both columns.
+  class DecimalCounterPart < Grant::Base
+    connection {{ adapter_literal }}
+    table decimal_counter_parts
+
+    column id : Int64, primary: true
+    column shop_id : Int64
+    column price : BigDecimal?, precision: 15, scale: 2
+    query_constraints :shop_id, :id
+  end
+
+  class DecimalCounterLine < Grant::Base
+    include Grant::CompositePrimaryKey
+
+    connection {{ adapter_literal }}
+    table decimal_counter_lines
+
+    column shop_id : Int64, primary: true, auto: false
+    column line_id : Int64, primary: true, auto: false
+    column price : BigDecimal?, precision: 15, scale: 2
+    composite_primary_key shop_id, line_id
+  end
+{% end %}
+
+# The five calls that add to a column in SQL.
+module DecimalCounterCalls
+  alias Amount = BigDecimal | Float64 | Int32
+
+  ADDING_ANY_AMOUNT = {"update_counters", "increment!", "decrement!"}
+  ADDING_INTEGERS   = {"increment_counter", "decrement_counter"}
+  ALL               = ADDING_ANY_AMOUNT + ADDING_INTEGERS
+
+  # Adds *amount* to *column* of *item* through one of the five calls.
+  def self.add(call : String, item, column : Symbol, amount : Amount) : Nil
+    if call == "update_counters"
+      item.class.update_counters(item.id!, {column => amount}).should eq(1_i64)
+    elsif call == "increment!"
+      item.increment!(column, amount)
+    elsif call == "decrement!"
+      item.decrement!(column, -amount)
+    elsif amount.is_a?(Int32)
+      added = call == "increment_counter" ? item.class.increment_counter(column, item.id!, by: amount) : item.class.decrement_counter(column, item.id!, by: -amount)
+      added.should eq(1_i64)
+    else
+      raise "#{call} takes integers only"
+    end
+  end
+
+  # Expects *sum* in the row, which is found by it, and in the record's memory
+  # when the call changed the record.
+  def self.expect_sum(call : String, item, column : Symbol, sum : BigDecimal | Int64 | Float64) : Nil
+    item.class.where(id: item.id!).first!.read_attribute(column.to_s).should eq(sum)
+    item.class.where(column, :eq, sum).select.map(&.id!).should eq([item.id!])
+    return unless call.ends_with?('!')
+    item.read_attribute(column.to_s).should eq(sum)
+    item.changed?.should be_false
+  end
+
+  # Stores *stored*, adds *amount* through *call* and expects *sum*.
+  def self.check(call : String, column : Symbol, stored : String?, amount : Amount, sum : String) : Nil
+    DecimalCounterItem.clear
+    item = DecimalCounterItem.new
+    item.write_attribute(column, stored.try { |text| BigDecimal.new(text) })
+    item.save!
+    add(call, item, column, amount)
+    expect_sum(call, item, column, BigDecimal.new(sum))
+  end
+end
+
+private def dec(text : String) : BigDecimal
+  BigDecimal.new(text)
+end
+
+describe "Adding to a decimal column" do
+  before_all do
+    DecimalCounterItem.migrator.drop_and_create
+    DecimalCounterTenantItem.migrator.drop_and_create
+    DecimalCounterPart.migrator.drop_and_create
+    DecimalCounterLine.migrator.drop_and_create
+  end
+
+  before_each do
+    DecimalCounterItem.clear
+    DecimalCounterTenantItem.unscoped.delete_all
+    DecimalCounterPart.clear
+    DecimalCounterLine.clear
+  end
+
+  DecimalCounterCalls::ADDING_ANY_AMOUNT.each do |call|
+    describe "through #{call}" do
+      it "adds a fraction: 10.10 + 0.20" do
+        DecimalCounterCalls.check(call, :price, "10.10", dec("0.20"), "10.30")
+        DecimalCounterCalls.check(call, :price, "10.10", 0.2, "10.30")
+        DecimalCounterCalls.check(call, :price, "10.10", 2, "12.10")
+      end
+
+      it "adds a negative amount, to a negative result as well" do
+        DecimalCounterCalls.check(call, :price, "10.30", dec("-0.20"), "10.10")
+        DecimalCounterCalls.check(call, :price, "0.10", -0.3, "-0.20")
+        DecimalCounterCalls.check(call, :price, "-1.10", dec("-2.20"), "-3.30")
+        DecimalCounterCalls.check(call, :price, "10.30", dec("-10.30"), "0")
+      end
+
+      it "adds 0.01 a thousand times to exactly 10.00" do
+        item = DecimalCounterItem.create!(price: dec("0"))
+        DecimalCounterItem.transaction do
+          1000.times { DecimalCounterCalls.add(call, item, :price, dec("0.01")) }
+        end
+        DecimalCounterCalls.expect_sum(call, item, :price, dec("10.00"))
+      end
+
+      it "counts a null column as 0" do
+        DecimalCounterCalls.check(call, :price, nil, dec("0.20"), "0.20")
+        DecimalCounterCalls.check(call, :ratio, nil, -0.3, "-0.3")
+      end
+
+      it "adds to a decimal column without a declared scale" do
+        DecimalCounterCalls.check(call, :ratio, "10.1", dec("0.2"), "10.3")
+        DecimalCounterCalls.check(call, :ratio, "1000000.1", -1_000_000, "0.1")
+        DecimalCounterCalls.check(call, :ratio, "0.1", dec("0.000002"), "0.100002")
+      end
+
+      it "adds at scale 0 and 4, and to a total of 15 digits" do
+        DecimalCounterCalls.check(call, :whole, "10", dec("2.5"), "13")
+        DecimalCounterCalls.check(call, :whole, "-10", dec("-2.5"), "-13")
+        DecimalCounterCalls.check(call, :whole, "999999999999998", 1, "999999999999999")
+        DecimalCounterCalls.check(call, :rate, "10.1001", dec("0.2"), "10.3001")
+        DecimalCounterCalls.check(call, :rate, "99999999999.9997", dec("0.0002"), "99999999999.9999")
+        DecimalCounterCalls.check(call, :price, "9999999999999.70", dec("0.29"), "9999999999999.99")
+      end
+
+      it "rounds an amount past the scale as an assignment does" do
+        DecimalCounterCalls.check(call, :price, "1.01", dec("0.005"), "1.02")
+        DecimalCounterCalls.check(call, :price, "1.01", dec("-0.005"), "1.01")
+        DecimalCounterCalls.check(call, :price, "-1.01", dec("-0.005"), "-1.02")
+        DecimalCounterCalls.check(call, :price, "1.01", dec("0.0049"), "1.01")
+      end
+
+      it "leaves integer and float columns as they were" do
+        item = DecimalCounterItem.create!(views: 9_007_199_254_740_993, score: 1.5)
+        DecimalCounterCalls.add(call, item, :views, 2)
+        DecimalCounterCalls.expect_sum(call, item, :views, 9_007_199_254_740_995)
+        DecimalCounterCalls.add(call, item, :score, 0.25)
+        DecimalCounterCalls.expect_sum(call, item, :score, 1.75)
+      end
+
+      it "refuses an amount that is no number, before any change" do
+        item = DecimalCounterItem.create!(price: dec("10.10"))
+        {Float64::NAN, Float64::INFINITY}.each do |amount|
+          expect_raises(ArgumentError, "to the decimal column price") { DecimalCounterCalls.add(call, item, :price, amount) }
+        end
+        DecimalCounterCalls.expect_sum("increment!", item, :price, dec("10.10"))
+      end
+    end
+  end
+
+  # These two take an `Int32`.
+  DecimalCounterCalls::ADDING_INTEGERS.each do |call|
+    describe "through #{call}" do
+      it "adds a whole amount to a fraction: 10.10 + 2" do
+        DecimalCounterCalls.check(call, :price, "10.10", 2, "12.10")
+      end
+
+      it "adds a negative amount, to a negative result as well" do
+        DecimalCounterCalls.check(call, :price, "10.30", -2, "8.30")
+        DecimalCounterCalls.check(call, :price, "0.70", -1, "-0.30")
+      end
+
+      it "adds 1 a thousand times to 0.01" do
+        item = DecimalCounterItem.create!(price: dec("0.01"))
+        DecimalCounterItem.transaction do
+          1000.times { DecimalCounterCalls.add(call, item, :price, 1) }
+        end
+        DecimalCounterCalls.expect_sum(call, item, :price, dec("1000.01"))
+      end
+
+      it "counts a null column as 0" do
+        DecimalCounterCalls.check(call, :price, nil, 2, "2")
+      end
+
+      it "adds to a decimal column without a declared scale" do
+        DecimalCounterCalls.check(call, :ratio, "1000000.1", -1_000_000, "0.1")
+      end
+
+      it "adds at scale 0 and 4, and to a total of 15 digits" do
+        DecimalCounterCalls.check(call, :whole, "999999999999998", 1, "999999999999999")
+        DecimalCounterCalls.check(call, :rate, "0.7001", -1, "-0.2999")
+        DecimalCounterCalls.check(call, :price, "9999999999998.99", 1, "9999999999999.99")
+      end
+
+      it "leaves integer and float columns as they were" do
+        item = DecimalCounterItem.create!(views: 9_007_199_254_740_993, score: 1.5)
+        DecimalCounterCalls.add(call, item, :views, 2)
+        DecimalCounterCalls.expect_sum(call, item, :views, 9_007_199_254_740_995)
+        DecimalCounterCalls.add(call, item, :score, 2)
+        DecimalCounterCalls.expect_sum(call, item, :score, 3.5)
+      end
+    end
+  end
+
+  DecimalCounterCalls::ALL.each do |call|
+    describe "through #{call}" do
+      it "changes only its own row of a model with query constraints" do
+        other = DecimalCounterPart.create!(shop_id: 2_i64, price: dec("0.70"))
+        part = DecimalCounterPart.create!(shop_id: 1_i64, price: dec("0.70"))
+        DecimalCounterCalls.add(call, part, :price, -1)
+        DecimalCounterCalls.expect_sum(call, part, :price, dec("-0.30"))
+        DecimalCounterPart.where(id: other.id!).first!.price.should eq(dec("0.70"))
+      end
+
+      it "changes only the row of the current tenant" do
+        other = Grant::Tenant.with(2_i64) { DecimalCounterTenantItem.create!(price: dec("0.70")) }
+        Grant::Tenant.with(1_i64) do
+          item = DecimalCounterTenantItem.create!(price: dec("0.70"))
+          DecimalCounterCalls.add(call, item, :price, -1)
+          DecimalCounterCalls.expect_sum(call, item, :price, dec("-0.30"))
+        end
+        Grant::Tenant.with(2_i64) { DecimalCounterTenantItem.find!(other.id!).price.should eq(dec("0.70")) }
+      end
+
+      it "keeps the exact decimal in a row that the guide's repair changed" do
+        item = DecimalCounterItem.create!(price: dec("0.70"))
+        DecimalCounterItem.where(id: item.id!).update_all("price = price + 0.1")
+        DecimalCounterItem.where("price <> ROUND(price, 2)").update_all("price = ROUND(price, 2)")
+        item.reload
+        DecimalCounterCalls.add(call, item, :price, -1)
+        DecimalCounterCalls.expect_sum(call, item, :price, dec("-0.20"))
+      end
+    end
+  end
+
+  describe "with a composite primary key" do
+    it "adds through increment! and decrement! to the row of the whole key" do
+      DecimalCounterLine.create!(shop_id: 1_i64, line_id: 2_i64, price: dec("10.10"))
+      line = DecimalCounterLine.create!(shop_id: 1_i64, line_id: 1_i64, price: dec("10.10"))
+      line.increment!(:price, dec("0.20")).price.should eq(dec("10.30"))
+      DecimalCounterLine.find!({1_i64, 1_i64}).price.should eq(dec("10.30"))
+      line.decrement!(:price, 0.3).price.should eq(dec("10"))
+      DecimalCounterLine.find!({1_i64, 1_i64}).price.should eq(dec("10"))
+      DecimalCounterLine.find!({1_i64, 2_i64}).price.should eq(dec("10.10"))
+    end
+  end
+
+  describe "with touch:" do
+    old = Time.utc(2020, 1, 2, 3, 4, 5)
+
+    it "binds every value of the statement in its place" do
+      items = [dec("10.10"), dec("0.70")].map { |price| DecimalCounterItem.create!(price: price, rate: dec("1.5"), views: 1) }
+      bystander = DecimalCounterItem.create!(price: dec("10.10"))
+      DecimalCounterItem.where(id: (items + [bystander]).map(&.id!)).update_all(updated_at: old, counted_at: old)
+      # A half at each scale binds two amounts.
+      counters = {:price => dec("0.005"), :views => 4, :rate => dec("-0.00005"), :ratio => 0.2}
+      statements = WriteSqlCapture.statements do
+        DecimalCounterItem.update_counters(items.map(&.id!), counters, touch: :counted_at).should eq(2_i64)
+      end
+      statements.size.should eq(1)
+
+      items.map { |item| DecimalCounterItem.find!(item.id!).price }.should eq([dec("10.11"), dec("0.71")])
+      items.each do |item|
+        row = DecimalCounterItem.find!(item.id!)
+        row.rate.should eq(dec("1.5"))
+        row.ratio.should eq(dec("0.2"))
+        row.views.should eq(5)
+        {row.updated_at, row.counted_at}.each { |time| time.should_not eq(old) }
+      end
+      untouched = DecimalCounterItem.find!(bystander.id!)
+      untouched.price.should eq(dec("10.10"))
+      untouched.updated_at.should eq(old)
+    end
+
+    {% for call in %w[increment! decrement!] %}
+      it "adds and refreshes updated_at through {{call.id}}" do
+        item = DecimalCounterItem.create!(price: dec("0.70"))
+        DecimalCounterItem.where(id: item.id!).update_all(updated_at: old)
+        item.{{call.id}}(:price, {{call == "increment!" ? "dec(\"0.1\")".id : "dec(\"-0.1\")".id}}, touch: true)
+        DecimalCounterCalls.expect_sum("increment!", item, :price, dec("0.80"))
+        DecimalCounterItem.find!(item.id!).updated_at.should_not eq(old)
+      end
+    {% end %}
+
+    it "adds and refreshes updated_at through increment_counter and decrement_counter" do
+      item = DecimalCounterItem.create!(price: dec("0.70"))
+      DecimalCounterItem.where(id: item.id!).update_all(updated_at: old)
+      DecimalCounterItem.decrement_counter(:price, item.id!, by: 2, touch: true)
+      DecimalCounterCalls.expect_sum("decrement_counter", item, :price, dec("-1.30"))
+      DecimalCounterItem.find!(item.id!).updated_at.should_not eq(old)
+      DecimalCounterItem.where(id: item.id!).update_all(updated_at: old)
+      DecimalCounterItem.increment_counter(:price, item.id!, touch: true)
+      DecimalCounterCalls.expect_sum("increment_counter", item, :price, dec("-0.30"))
+      DecimalCounterItem.find!(item.id!).updated_at.should_not eq(old)
+    end
+  end
+
+  describe "in memory" do
+    it "increment and decrement give the value that is stored" do
+      {dec("0.20"), 0.2}.each do |amount|
+        item = DecimalCounterItem.new(price: dec("10.10"))
+        item.increment(:price, amount).price.should eq(dec("10.30"))
+        item.decrement(:price, amount).price.should eq(dec("10.10"))
+        item.increment(:price).price.should eq(dec("11.10"))
+        item.decrement("price", 2).price.should eq(dec("9.10"))
+        item.increment(:ratio, amount).ratio.should eq(dec("0.2"))
+      end
+    end
+
+    it "rounds to the scale, and saves through increment! on a new record" do
+      item = DecimalCounterItem.new(price: dec("1.01"))
+      item.increment!(:price, dec("0.005")).persisted?.should be_true
+      DecimalCounterCalls.expect_sum("increment!", item, :price, dec("1.02"))
+    end
+
+    it "refuses a BigDecimal amount for a column that holds no decimal" do
+      item = DecimalCounterItem.create!(views: 1, score: 1.5)
+      {:views, :score}.each do |column|
+        {"increment", "increment!"}.each do |call|
+          expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to #{column}, which holds no decimal") do
+            call == "increment" ? item.increment(column, dec("0.2")) : item.increment!(column, dec("0.2"))
+          end
+        end
+      end
+      item.changed?.should be_false
+      {item.views, item.score}.should eq({1, 1.5})
+    end
+  end
+
+  describe "a counter of a polymorphic parent" do
+    it "counts null as 0 and keeps the exact decimal" do
+      item = DecimalCounterItem.create!(price: dec("0.70"))
+      Grant::Polymorphic.update_counter("DecimalCounterItem", item.id!, "price", -1)
+      Grant::Polymorphic.update_counter("DecimalCounterItem", item.id!, "ratio", 2)
+      Grant::Polymorphic.adjust_polymorphic_counter_cache("DecimalCounterItem", item.id!, "views", 3)
+      Grant::Polymorphic.adjust_polymorphic_counter_cache("DecimalCounterItem", item.id!, "price", -1)
+      row = DecimalCounterItem.find!(item.id!)
+      {row.price, row.ratio, row.views}.should eq({dec("-1.30"), dec("2"), 3})
+    end
+  end
+
+  describe "the guide's SQL for update_all" do
+    it "adds the exact decimal in its safe form" do
+      item = DecimalCounterItem.create!(price: dec("10.10"))
+      DecimalCounterItem.where(id: item.id!).update_all("price = ROUND(price + 0.2, 2)")
+      DecimalCounterItem.where(price: dec("10.30")).select.map(&.id!).should eq([item.id!])
+    end
+
+    it "lists exactly the affected rows, and each is found by its decimal after the repair" do
+      right = [dec("10.30"), dec("-0.20"), dec("9999999999999.99"), nil].map { |price| DecimalCounterItem.create!(price: price) }
+      changed = {"10.10" => "0.2", "0.10" => "0.7", "-0.70" => "-0.1"}.map do |price, amount|
+        item = DecimalCounterItem.create!(price: dec(price))
+        DecimalCounterItem.where(id: item.id!).update_all("price = price + #{amount}")
+        item
+      end
+      affected = CURRENT_ADAPTER == "sqlite" ? changed.map(&.id!) : [] of Int64
+
+      DecimalCounterItem.where("price <> ROUND(price, 2)").select.map(&.id!).sort!.should eq(affected)
+      DecimalCounterItem.where("price <> ROUND(price, 2)").update_all("price = ROUND(price, 2)")
+
+      DecimalCounterItem.where("price <> ROUND(price, 2)").select.should be_empty
+      DecimalCounterItem.where(price: dec("10.30")).select.map(&.id!).sort!.should eq([right[0].id!, changed[0].id!])
+      DecimalCounterItem.where(price: dec("0.80")).select.map(&.id!).should eq([changed[1].id!])
+      DecimalCounterItem.where(price: dec("-0.80")).select.map(&.id!).should eq([changed[2].id!])
+      DecimalCounterItem.where(price: dec("9999999999999.99")).select.map(&.id!).should eq([right[2].id!])
+    end
+  end
+end
