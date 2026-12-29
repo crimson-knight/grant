@@ -54,6 +54,11 @@ require "../../support/write_sql_capture"
     column shop_id : Int64, primary: true, auto: false
     column line_id : Int64, primary: true, auto: false
     column price : BigDecimal?, precision: 15, scale: 2
+    {% if env("CURRENT_ADAPTER") == "mysql" %}
+      column ratio : BigDecimal?, column_type: "DECIMAL(65,30)"
+    {% else %}
+      column ratio : BigDecimal?
+    {% end %}
     column note : String?
     composite_primary_key shop_id, line_id
   end
@@ -106,6 +111,14 @@ module DecimalCounterCalls
     expect_sum(call, item, column, BigDecimal.new(sum))
   end
 end
+
+# The stored value, the pending edit, the sum with 0.20, and that sum in the
+# floating-point arithmetic SQLite uses for a column without a scale.
+private PENDING_EDITS = {
+  {"10.10", "20.10", "20.30", "20.299999999999997"},
+  {"10.10", nil, "0.20", "0.1999999999999993"},
+  {nil, "20.10", "20.30", "20.3"},
+}
 
 private def dec(text : String) : BigDecimal
   BigDecimal.new(text)
@@ -349,6 +362,57 @@ describe "Adding to a decimal column" do
       fresh.call.note.should eq("pending")
       fresh.call.price.should eq(dec("2.49"))
     end
+
+    {% for column in %w[price ratio] %}
+      PENDING_EDITS.each do |(stored, edited, sum, sqlite_sum)|
+        it "stores the pending edit of {{ column.id }} from #{stored || "null"} to #{edited || "null"} on {{ model }}" do
+          {0.20, dec("0.20")}.each_with_index do |amount, index|
+            {{ model }}.clear
+            item = {{ model }}.new(note: "old", {{ column.id }}: stored.try { |text| dec(text) })
+            {% if model == DecimalCounterLine %}
+              item.shop_id, item.line_id = 1_i64, 1_i64
+            {% end %}
+            item.save!
+            item.note = "pending"
+            item.{{ column.id }} = edited.try { |text| dec(text) }
+            index.zero? ? item.increment!(:{{ column.id }}, amount) : item.decrement!(:{{ column.id }}, -amount)
+            item.{{ column.id }}.should eq(dec(sum))
+            item.changed.should eq(["note"])
+            in_row = {{ column == "ratio" }} && CURRENT_ADAPTER == "sqlite" ? sqlite_sum : sum
+            {{ model }}.first!.{{ column.id }}.should eq(dec(in_row))
+            item.save!
+            {{ model }}.first!.{{ column.id }}.should eq(dec(in_row))
+            {{ model }}.first!.note.should eq("pending")
+          end
+        end
+      end
+
+      it "adds the amount alone after the stored {{ column.id }} is assigned back on {{ model }}" do
+        item = {{ model }}.new({{ column.id }}: dec("10"))
+        {% if model == DecimalCounterLine %}
+          item.shop_id, item.line_id = 1_i64, 1_i64
+        {% end %}
+        item.save!
+        item.{{ column.id }} = dec("12")
+        item.{{ column.id }} = dec("10")
+        item.decrement!(:{{ column.id }}, 2)
+        item.{{ column.id }}.should eq(dec("8"))
+        {{ model }}.first!.{{ column.id }}.should eq(dec("8"))
+      end
+
+      it "keeps what another writer added to {{ column.id }} during a pending edit on {{ model }}" do
+        item = {{ model }}.new({{ column.id }}: dec("10"))
+        {% if model == DecimalCounterLine %}
+          item.shop_id, item.line_id = 1_i64, 1_i64
+        {% end %}
+        item.save!
+        item.{{ column.id }} = dec("20")
+        {{ model }}.first!.increment!(:{{ column.id }}, 1)
+        item.increment!(:{{ column.id }}, 2)
+        item.{{ column.id }}.should eq(dec("22"))
+        {{ model }}.first!.{{ column.id }}.should eq(dec("23"))
+      end
+    {% end %}
   {% end %}
 
   if CURRENT_ADAPTER == "sqlite"

@@ -249,7 +249,7 @@ Use a signed integer through Int64, a finite Float32 or Float64, or a BigDecimal
 
 Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`. See [counter limits](../limits.md#amounts-added-to-a-bigdecimal-column) for details.
 
-SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30.
+SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
 
 ```crystal
 item = Item.create!(price: BigDecimal.new("10.10"))

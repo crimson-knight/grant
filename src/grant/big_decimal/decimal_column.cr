@@ -76,25 +76,31 @@ end
 
 module Grant::Counters::ClassMethods
   # :nodoc:
-  # Returns the rule only for a supported, explicitly scaled BigDecimal.
-  # collar: none, model counters call it. decimal_column_spec.cr checks missing and adjacent scales on real columns.
-  def __decimal_column(column : String) : Grant::Counters::DecimalColumn?
+  # The declared scale of a BigDecimal column, which its setter rounds to on
+  # every database, or nil.
+  # collar: none, a record's counter step calls it. decimal_column_spec.cr reads it for missing and unsupported scales.
+  def __decimal_scale(column : String) : Int32?
     {% for ivar in @type.instance_vars %}
       {% ann = ivar.annotation(Grant::Column) %}
       {% if ann && ann[:scale] && ann[:converter] && ann[:converter].stringify.gsub(/^::/, "") == "Grant::Converters::Decimal" %}
-        if column == {{ ivar.name.stringify }}
-          scale = {{ ann[:scale] }}
-          limit = if adapter.sqlite?
-                    Grant::Counters::DecimalColumn::SQLITE_SCALE
-                  elsif adapter.postgres?
-                    Grant::Counters::DecimalColumn::POSTGRES_SCALE
-                  else
-                    Grant::Counters::DecimalColumn::MYSQL_SCALE
-                  end
-          return Grant::Counters::DecimalColumn.new(scale.to_u16, adapter.sqlite?) if 0 <= scale <= limit
-        end
+        return {{ ann[:scale] }}.to_i32 if column == {{ ivar.name.stringify }}
       {% end %}
     {% end %}
     nil
+  end
+
+  # :nodoc:
+  # Returns the rule only for a scale that the model's database supports.
+  # collar: none, model counters call it. decimal_column_spec.cr checks each limit and the scale past it.
+  def __decimal_column(column : String) : Grant::Counters::DecimalColumn?
+    return unless scale = __decimal_scale(column)
+    limit = if adapter.sqlite?
+              Grant::Counters::DecimalColumn::SQLITE_SCALE
+            elsif adapter.postgres?
+              Grant::Counters::DecimalColumn::POSTGRES_SCALE
+            else
+              Grant::Counters::DecimalColumn::MYSQL_SCALE
+            end
+    Grant::Counters::DecimalColumn.new(scale.to_u16, adapter.sqlite?) if 0 <= scale <= limit
   end
 end

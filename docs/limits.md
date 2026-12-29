@@ -139,7 +139,7 @@ For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000
 SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
 On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
 
-SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30.
+SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
 
 `increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone. Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`.
 
@@ -153,11 +153,11 @@ SQLite adds in floating point when the scale is missing or outside 0–15, so 10
 
 | Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
 |---|---|---|---|---|---|---|
-| Declared scale | 0 | SQLite 15, PostgreSQL 1000, MySQL 30 | Missing, SQLite −1 or 16, PostgreSQL −1 | Ordinary addition. PostgreSQL rejects 1001 and MySQL rejects −1 and 31 with `Grant::StatementInvalid` | `src/grant/big_decimal/decimal_column.cr:81-100` | `decimal_column_spec.cr`, “walks every sum”, “keeps the main statement”, “leaves scale -1”, “rejects MySQL scales” |
+| Declared scale | 0 | SQLite 15, PostgreSQL 1000, MySQL 30 | Missing, −1, SQLite 16, PostgreSQL 1001, MySQL 31 | Ordinary addition, with the record still rounded to the declared scale. In a table definition PostgreSQL rejects 1001 and MySQL rejects −1 and 31 with `Grant::StatementInvalid` | `src/grant/big_decimal/decimal_column.cr:82-105` | `decimal_column_spec.cr`, “walks every sum”, “has no rule at scale -1”, “stores a pending edit past both scale limits”, “keeps the main statement”, “leaves scale -1”, “rejects MySQL scales” |
 | SQLite amount after rounding | −9223372036854775808 | 9223372036854775807 | One past either end or a 16-digit fraction | `ArgumentError` with the amount and limit | `src/grant/big_decimal/decimal_column.cr:33-44` | `decimal_column_spec.cr`, “keeps both signed endpoints”, “refuses both oversized endpoints” |
-| Amount type | Minimum of the type | Maximum within the database limits | NaN, infinity, nil, true, empty or invalid text in `update_counters` | `ArgumentError`, e.g. `Invalid decimal: "ten"` | `src/grant/big_decimal/decimal_column.cr:17-28` | `decimal_amounts_spec.cr`, “a decimal column” |
-| Signed integer for record subtraction | Minimum plus one | Maximum | Minimum has no opposite of the same type | `OverflowError`, `Arithmetic overflow` | `src/grant/transactions.cr:1025-1039` | `decimal_amounts_spec.cr`, “the smallest integer has no opposite” |
-| Field for a BigDecimal amount on a record | Declared decimal | Same | Integer or float field | `ArgumentError` naming the field | `src/grant/transactions.cr:920-945` | `decimal_amounts_spec.cr`, “a column of another type” |
+| Amount type | Minimum of the type | Maximum within the database limits | NaN, infinity, nil, true, empty or invalid text in `update_counters` | `ArgumentError`, e.g. `Invalid decimal: "ten"` | `src/grant/big_decimal/decimal_column.cr:17-29` | `decimal_amounts_spec.cr`, “a decimal column” |
+| Signed integer for record subtraction | Minimum plus one | Maximum | Minimum has no opposite of the same type | `OverflowError`, `Arithmetic overflow` | `src/grant/transactions.cr:1024-1038` | `decimal_amounts_spec.cr`, “the smallest integer has no opposite” |
+| Field for a BigDecimal amount on a record | Declared decimal | Same | Integer or float field | `ArgumentError` naming the field | `src/grant/transactions.cr:922-945` | `decimal_amounts_spec.cr`, “a column of another type” |
 
 ### Batches and common table expressions
 

@@ -917,8 +917,8 @@ module Grant::Transactions
     self
   end
 
-  # Returns the delta to write. A pending decimal edit is part of the delta
-  # from the value originally read, even if the edit itself was to null.
+  # Returns the amount for the row. A pending edit of a decimal is read before
+  # the assignment, which can clear it, and becomes part of that amount.
   private def __add_to_attribute(attribute_name : String, by)
     self.class.__check_counter_name(attribute_name)
     current = read_attribute(attribute_name)
@@ -928,14 +928,13 @@ module Grant::Transactions
         decimal = self.class.__decimal_column(attribute_name)
         amount = Grant::Counters::DecimalColumn.amount(attribute_name, by)
         decimal.checked(amount) if decimal
-        sum = (current.as?(BigDecimal) || BigDecimal.new(0)) + amount
+        value = current.as?(BigDecimal)
         change = attribute_change_to_be_saved(attribute_name)
-        write_attribute(attribute_name, sum)
-        if decimal && change
-          original = Grant::Converters::Decimal.from_db(change[0]) || BigDecimal.new(0)
-          return decimal.rounded(sum) - original
-        end
-        return by
+        stored = change ? Grant::Converters::Decimal.from_db(change[0]) : value
+        edit = Grant::Counters::DecimalStep::Edit.new(value) if change
+        step = Grant::Counters::DecimalStep.decide(self.class.__decimal_scale(attribute_name), stored, edit, amount)
+        write_attribute(attribute_name, step.remembered)
+        return step.difference || by
       end
       raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(BigDecimal)
     {% end %}

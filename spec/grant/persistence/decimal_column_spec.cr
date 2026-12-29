@@ -15,6 +15,22 @@ require "../../support/test_connection"
     column largest : BigDecimal?, scale: 2147483647
   end
 
+  # Reads two columns of DecimalWalkRow's table with the scales next to the
+  # limits of this database, which some databases refuse in a table definition.
+  class DecimalPastLimitRow < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table decimal_walk_rows
+    column id : Int64, primary: true
+    column whole : BigDecimal?, scale: -1
+    {% if env("CURRENT_ADAPTER") == "pg" %}
+      column price : BigDecimal?, scale: 1001
+    {% elsif env("CURRENT_ADAPTER") == "mysql" %}
+      column price : BigDecimal?, scale: 31
+    {% else %}
+      column price : BigDecimal?, scale: 16
+    {% end %}
+  end
+
   class DecimalWalkRow < Grant::Base
     connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
     table decimal_walk_rows
@@ -91,21 +107,27 @@ module DecimalWalk
             count += 1
           end
 
-          row = DecimalWalkRow.find!(row.id!)
-          row.write_attribute(field, decimal(500_i128, scale))
-          row.note = "pending"
-          row.increment!(column, decimal(amount, scale))
-          target = decimal(expected(500_i128 + amount), scale)
-          row.read_attribute(field).should eq(target), RULE_SAME
-          row.changed.should eq(["note"]), RULE_SAME
-          fresh = DecimalWalkRow.find!(row.id!)
-          fresh.read_attribute(field).should eq(target), RULE_SAME
-          fresh.note.should eq("old")
-          row.save!
-          fresh = DecimalWalkRow.find!(row.id!)
-          fresh.read_attribute(field).should eq(target), RULE_SAME
-          fresh.note.should eq("pending")
-          count += 1
+          {500_i128, nil}.each do |edit|
+            row = DecimalWalkRow.find!(row.id!)
+            row.write_attribute(field, edit.try { |value| decimal(value, scale) })
+            row.note = "pending #{edit}"
+            parts = edit || 0_i128
+            2.times do
+              row.increment!(column, decimal(amount, scale))
+              parts = expected(parts + amount)
+              target = decimal(parts, scale)
+              row.read_attribute(field).should eq(target), RULE_SAME
+              row.changed.should eq(["note"]), RULE_SAME
+              fresh = DecimalWalkRow.find!(row.id!)
+              fresh.read_attribute(field).should eq(target), RULE_SAME
+              fresh.note.should_not eq(row.note)
+              count += 1
+            end
+            row.save!
+            fresh = DecimalWalkRow.find!(row.id!)
+            fresh.read_attribute(field).should eq(decimal(parts, scale)), RULE_SAME
+            fresh.note.should eq(row.note)
+          end
         end
       end
     end
@@ -123,13 +145,43 @@ describe Grant::Counters::DecimalColumn do
   DecimalWalk::COLUMNS.each do |column, scale|
     it "walks every sum and pending edit at #{column} scale #{scale}" do
       DecimalWalkRow.__decimal_column(column.to_s).should_not be_nil
-      DecimalWalk.walk(column, scale).should eq(CURRENT_ADAPTER == "sqlite" ? 672 : 448)
+      DecimalWalk.walk(column, scale).should eq(CURRENT_ADAPTER == "sqlite" ? 1176 : 784)
     end
   end
 
   it "checks scale before narrowing at both Int32 limits and across UInt16 maximum" do
     {"smallest", "last", "past", "largest"}.each do |field|
       DecimalScaleProbe.__decimal_column(field).should be_nil
+    end
+  end
+
+  it "has no rule at scale -1 and one past the last scale of this database" do
+    {"whole" => -1, "price" => DecimalWalk::EDGE.to_i32 + 1}.each do |field, scale|
+      DecimalPastLimitRow.__decimal_scale(field).should eq(scale)
+      DecimalPastLimitRow.__decimal_column(field).should be_nil
+    end
+    DecimalWalkRow.__decimal_scale("edge").should eq(DecimalWalk::EDGE)
+    DecimalWalkRow.__decimal_scale("unscaled").should be_nil
+    DecimalWalkRow.__decimal_scale("note").should be_nil
+  end
+
+  it "stores a pending edit past both scale limits, and an edit taken back leaves no change" do
+    {
+      "whole" => {"10", "20", "4", "20", "30"},
+      "price" => {"10.5", "20.25", "0.5", "20.75", "30"},
+    }.each do |field, texts|
+      stored, edit, amount, sum, later = texts.map { |text| BigDecimal.new(text) }
+      id = DecimalWalkRow.create!(note: "past").id!
+      DecimalWalkRow.where(id: id).update_all("#{field} = #{stored}")
+      row = DecimalPastLimitRow.find!(id)
+      row.write_attribute(field, edit)
+      row.increment!(field, amount)
+      row.read_attribute(field).should eq(sum)
+      row.changed?.should be_false
+      DecimalPastLimitRow.find!(id).read_attribute(field).should eq(sum)
+      row.write_attribute(field, later)
+      row.write_attribute(field, sum)
+      row.changed?.should be_false
     end
   end
 
@@ -173,6 +225,19 @@ describe Grant::Counters::DecimalColumn do
         DecimalWalkRow.where(id: row.id!).update_all("#{column} = 10.1")
         DecimalWalkRow.update_counters(row.id!, {column => BigDecimal.new("0.2")})
         DecimalWalkRow.find!(row.id!).read_attribute(column.to_s).should eq(BigDecimal.new("10.299999999999999"))
+      end
+    end
+
+    it "stores the cent added to an edit of a very large value at scale 2, and loses it without a scale" do
+      cent = BigDecimal.new("0.01")
+      {"price" => cent, "unscaled" => BigDecimal.new(0)}.each do |field, stored|
+        id = DecimalWalkRow.create!(note: "large").id!
+        DecimalWalkRow.where(id: id).update_all("#{field} = 1000000000000000")
+        row = DecimalWalkRow.find!(id)
+        row.write_attribute(field, nil)
+        row.increment!(field, cent)
+        row.read_attribute(field).should eq(cent)
+        DecimalWalkRow.find!(id).read_attribute(field).should eq(stored)
       end
     end
 
@@ -232,6 +297,17 @@ describe Grant::Counters::DecimalColumn do
       row = DecimalWalkRow.create!(price: BigDecimal.new(0))
       row.increment!(:price, BigDecimal.new("1234567890123.454"))
       DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new("1234567890123.45"))
+    end
+  end
+
+  if CURRENT_ADAPTER != "sqlite"
+    it "adds a pending edit of 24 digits exactly" do
+      row = DecimalWalkRow.create!(price: BigDecimal.new("1234567890123456789012.34"))
+      row = DecimalWalkRow.find!(row.id!)
+      row.price = BigDecimal.new("9876543210987654321098.76")
+      row.increment!(:price, BigDecimal.new("0.01"))
+      row.price.should eq(BigDecimal.new("9876543210987654321098.77"))
+      DecimalWalkRow.find!(row.id!).price.should eq(row.price)
     end
   end
 
