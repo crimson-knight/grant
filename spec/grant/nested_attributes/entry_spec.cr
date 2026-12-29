@@ -39,6 +39,36 @@ describe Grant::NestedAttributes::Entry do
     end
   end
 
+  describe "#assignable" do
+    it "copies byte storage on input, read and assignment" do
+      buffer = Bytes[1_u8, 2_u8]
+      fields = {"body" => buffer} of String => Grant::Columns::Type
+      entry = Grant::NestedAttributes::Entry.new(fields, 0_u32)
+      buffer[0] = 3_u8
+      {entry.assignable, entry.pending_copy.should_not(be_nil)}.each do |copy|
+        bytes = copy["body"].should be_a(Bytes)
+        bytes[1] = 4_u8
+      end
+      entry.assignable["body"].should eq(Bytes[1_u8, 2_u8])
+    end
+
+    context "at the boundary of the submitted data" do
+      it "keeps an empty array and a nil field" do
+        fields = {"tags" => [] of String, "description" => nil} of String => Grant::Columns::Type
+        Grant::NestedAttributes::Entry.new(fields, 0_u32).assignable.should eq(fields)
+      end
+    end
+
+    context "just past the boundary of assignable fields" do
+      it "keeps id and destroy only in the submission" do
+        fields = {"id" => 1_i64, "_destroy" => true} of String => Grant::Columns::Type
+        entry = Grant::NestedAttributes::Entry.new(fields, 0_u32)
+        entry.assignable.should be_empty
+        entry.pending_copy.should eq(fields)
+      end
+    end
+  end
+
   describe "#pending_copy" do
     it "keeps edits to one copy out of the next" do
       fields = {"title" => "Lead"} of String => Grant::Columns::Type

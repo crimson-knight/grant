@@ -109,10 +109,14 @@ require "../../support/statement_recorder"
     class_property? refusing = false
     before_save :refuse
     before_destroy :refuse
+    class_property refused : NatArticle?
+    column tags : Array(String)?, converter: Grant::Converters::Json(Array(String), String), column_type: "TEXT"
 
     # Lets the first article through during a partial save.
     private def refuse : Nil
-      abort!("refused") if NatArticle.refusing? && title != "Lead"
+      return unless NatArticle.refusing? && title != "Lead"
+      NatArticle.refused = self
+      abort!("refused")
     end
 
     connection {{ adapter_literal }}
@@ -1429,6 +1433,39 @@ describe "nested attributes" do
       owner.save.should be_true
       NatProfile.find!(profile.id).bio.should eq("Stored")
       held.bio.should eq("Application")
+    end
+  end
+
+  describe "mutable submissions" do
+    {:input, :association, :data, :child}.each do |route|
+      it "protects a submitted array from edits through #{route}" do
+        owner = NatMagazine.create!(title: "Weekly")
+        tags = ["original"]
+        owner.nat_articles_attributes = [{title: "Lead", tags: ["lead"]}, {title: "Hold", tags: tags}]
+        copy = case route
+               when :association then owner.nat_articles_nested_attributes.should_not(be_nil)[1]["tags"]
+               when :data        then owner.nested_attributes_data["nat_articles"][1]["tags"]
+               else                   tags
+               end
+        copy.should be_a(Array(String))
+        copy << "extra" if copy.is_a?(Array(String)) && route != :child
+        owner.nat_articles_nested_attributes.should_not(be_nil).last["tags"].should eq(["original"])
+        NatArticle.refusing = true
+        owner.save
+        nat_errors(owner).should eq([{"nat_articles.base", "refused"}])
+        NatArticle.all.map(&.title).should eq(["Lead"])
+        if route == :child
+          refused = NatArticle.refused.should_not be_nil
+          refused.tags.should_not(be_nil) << "extra"
+        end
+        owner.nat_articles_nested_attributes.should_not(be_nil).last["tags"].should eq(["original"])
+        NatArticle.refusing = false
+        owner.save.should be_true
+        NatArticle.order(:id).map(&.tags).should eq([["lead"], ["original"]])
+      ensure
+        NatArticle.refusing = false
+        NatArticle.refused = nil
+      end
     end
   end
 
