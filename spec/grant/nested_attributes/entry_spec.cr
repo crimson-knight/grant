@@ -18,7 +18,7 @@ describe Grant::NestedAttributes::Entry do
       entry.position.should eq(0_u32)
     end
 
-    context "at the boundary of a commit" do
+    context "at the boundary: the transaction commits" do
       it "keeps the mark after the transaction ends" do
         entry = Grant::NestedAttributes::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), UInt32::MAX)
         Chat.transaction do
@@ -29,7 +29,7 @@ describe Grant::NestedAttributes::Entry do
       end
     end
 
-    context "just past the boundary of the position type" do
+    context "just past the boundary: position above UInt32::MAX" do
       it "rejects an overflowing position before any mark" do
         fields = {"title" => "Lead"} of String => Grant::Columns::Type
         expect_raises(OverflowError, "Arithmetic overflow") do
@@ -48,14 +48,14 @@ describe Grant::NestedAttributes::Entry do
       entry.pending_copy.should eq({"title" => "Lead"})
     end
 
-    context "at the boundary of an empty entry" do
+    context "at the boundary: an empty entry" do
       it "returns the pending empty hash" do
         entry = Grant::NestedAttributes::Entry.new(({} of String => Grant::Columns::Type), 0_u32)
         entry.pending_copy.should eq({} of String => Grant::Columns::Type)
       end
     end
 
-    context "just past the boundary of a successful write" do
+    context "just past the boundary: a successful write" do
       it "omits a stored entry" do
         entry = Grant::NestedAttributes::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
         entry.mark_stored(nil)
