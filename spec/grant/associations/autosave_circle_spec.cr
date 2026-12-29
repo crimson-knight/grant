@@ -501,6 +501,7 @@ describe "records that hold each other" do
     license.acs_publisher = publisher
     license.code = nil
     publisher.save.should be_false
+    publisher.resting?.should be_true
     publisher.errors.full_messages.should eq(["Acs license is invalid"])
     license.acs_publisher_id.should be_nil
     AcsPublisher.count.should eq(0)
@@ -555,6 +556,7 @@ describe "records that hold each other" do
     publisher, book = publisher_and_book
     publisher.ask_again = true
     publisher.valid?.should be_true
+    publisher.resting?.should be_true
     {publisher.checks, book.checks}.should eq({2_u8, 2_u8})
     publisher.copies.size.should eq(2)
     publisher.copies.each do |copy|
