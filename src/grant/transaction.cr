@@ -810,12 +810,12 @@ module Grant::Transaction
   # When the server has ended the transaction, this savepoint is gone: nothing is
   # sent, so the first error stays the caller's, and the callbacks wait for the
   # end of the transaction, when the connection takes statements again.
+  # `after_all` blocks need no pruning then: no commit follows that would run them.
   #
   # The block completes the caller's own part, see `send_rollback`.
   private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: UInt32), & : ->) : Nil
     if state.ended_by
       restore_savepoint_records(state, marks[:records])
-      prune_after_all(state, marks[:after_all])
       yield
       return
     end
