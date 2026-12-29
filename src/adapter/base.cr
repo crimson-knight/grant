@@ -956,7 +956,9 @@ abstract class Grant::Adapter::Base
 
   # Atomically adds *amount* to one column for rows matching *where_clause*.
   # The `where_clause` includes its WHERE keyword. Its placeholders and
-  # parameters are shifted after the amount parameter for PostgreSQL.
+  # parameters are shifted after the amount parameter for PostgreSQL. It knows
+  # the column by name only, so SQLite adds a decimal as a REAL; a model's
+  # `update_counters` stores the exact decimal.
   def increment_with_where(
     table_name : String,
     field_name : String,

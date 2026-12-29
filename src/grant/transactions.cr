@@ -898,7 +898,9 @@ module Grant::Transactions
 
   # Increments the in-memory value of a numeric *field* by *by* (default `1`)
   # **without persisting**. Returns `self` so calls can be chained. A `nil`
-  # current value is treated as `0`. Raises if the field is non-numeric.
+  # current value is treated as `0`. Raises if the field is non-numeric. A
+  # `BigDecimal` column takes an integer, a float or a `BigDecimal` and holds
+  # the exact sum, rounded to its `scale:` as on assignment.
   #
   # ```
   # class User < Grant::Base
@@ -911,11 +913,21 @@ module Grant::Transactions
   # user.save                           # persist the change
   # ```
   def increment(field : Symbol | String, by = 1) : self
-    current = read_attribute(field.to_s)
-    raise "Cannot increment non-numeric attribute #{field}" unless current.is_a?(Number) || current.nil?
-    new_value = (current.nil? ? 0 : current) + by
-    write_attribute(field.to_s, new_value.as(Grant::Columns::Type))
+    __add_to_attribute(field.to_s, by)
     self
+  end
+
+  # Adds *by* to the value in memory of *attribute_name*; null counts as 0.
+  private def __add_to_attribute(attribute_name : String, by) : Nil
+    current = read_attribute(attribute_name)
+    raise "Cannot increment non-numeric attribute #{attribute_name}" unless current.is_a?(Number) || current.nil?
+    {% if Grant::BIG_DECIMAL_SUPPORT %}
+      if decimal_column = self.class.__decimal_column(attribute_name)
+        return write_attribute(attribute_name, decimal_column.sum(current.as?(BigDecimal), by))
+      end
+      raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which holds no decimal") if by.is_a?(BigDecimal)
+    {% end %}
+    write_attribute(attribute_name, ((current.nil? ? 0 : current) + by).as(Grant::Columns::Type))
   end
 
   # Increments a numeric *field* by *by* (default `1`) and persists only that
@@ -958,11 +970,7 @@ module Grant::Transactions
       raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{attribute_name} is read only")
     end
 
-    current_value = read_attribute(attribute_name)
-    raise "Cannot increment non-numeric attribute #{field}" unless current_value.is_a?(Number) || current_value.nil?
-
-    updated_value = (current_value.nil? ? 0 : current_value) + by
-    write_attribute(attribute_name, updated_value.as(Grant::Columns::Type))
+    __add_to_attribute(attribute_name, by)
     primary_key_value = self.primary_key_value.as(Grant::Columns::Type)
 
     query = if self.class.__multitenant?

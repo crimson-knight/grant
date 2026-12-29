@@ -84,28 +84,9 @@ module Grant::Polymorphic
       end
     end
 
-    # Updates a counter on a polymorphic target through a compile-time
-    # dispatch table, retaining each target model's primary-key and adapter
-    # behavior even though the association is typed as Grant::Base.
+    # Adds *amount* to a counter on a polymorphic target.
     def self.update_counter(type_name : String, id : Int64, column_name : String, amount : Int32) : Nil
-      case type_name
-      {% for name, klass in REGISTERED_TYPES %}
-      when {{name}}
-        {% if name == "Grant::Base" || name.starts_with?("Validators::") || name.starts_with?("Spec::") %}
-          nil
-        {% elsif (resolved = klass.resolve?) && resolved.abstract? %}
-          nil
-        {% else %}
-          quoted_column = {{klass}}.quote(column_name)
-          operator = amount > 0 ? "+" : "-"
-          {{klass}}.where({{klass}}.primary_name, :eq, id)
-            .update_all("#{quoted_column} = #{quoted_column} #{operator} #{amount.abs}")
-          nil
-        {% end %}
-      {% end %}
-      else
-        nil
-      end
+      adjust_polymorphic_counter_cache(type_name, id, column_name, amount)
     end
 
     # Touches a polymorphic target through concrete model dispatch so its
@@ -172,9 +153,8 @@ module Grant::Polymorphic
         {% elsif (resolved = klass.resolve?) && resolved.abstract? %}
           nil
         {% else %}
-          quoted_column = {{klass}}.quote(column)
-          {{klass}}.where({{klass}}.primary_name, :eq, id)
-            .update_all("#{quoted_column} = COALESCE(#{quoted_column}, 0) + #{delta}")
+          {{klass}}.guard_writes!
+          {{klass}}.__apply_counter_update({{klass}}.where({{klass}}.primary_name, :eq, id), {column => delta})
         {% end %}
       {% end %}
       else

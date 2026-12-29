@@ -275,12 +275,8 @@ module Grant::CompositePrimaryKey::Transactions
       raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{attribute_name} is read only")
     end
 
-    current_value = read_attribute(attribute_name)
-    raise "Cannot increment non-numeric attribute #{field}" unless current_value.is_a?(Number) || current_value.nil?
-
     scope = __key_scope
-    updated_value = (current_value.nil? ? 0 : current_value) + by
-    write_attribute(attribute_name, updated_value.as(Grant::Columns::Type))
+    __add_to_attribute(attribute_name, by)
 
     touch_time = Grant::Timestamps.current_time
     touched_columns = self.class.__counter_touch_columns(touch)

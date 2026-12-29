@@ -298,6 +298,9 @@ Post.where(published: true).update_all(
   "view_count = view_count + 1"
 )
 
+# A decimal column on SQLite: round the sum to the column's scale
+Item.where(on_sale: false).update_all("price = ROUND(price + 0.2, 2)")
+
 # Conditional updates
 User.where("last_login < ?", [30.days.ago])
     .update_all(active: false)
@@ -319,6 +322,10 @@ post.increment!(:view_count)
 # Decrement
 post.decrement(:stock_quantity)
 post.decrement!(:stock_quantity, 10)
+
+# A BigDecimal column takes an integer, a float or a BigDecimal and holds the
+# exact decimal afterward (10.10 + 0.20 is 10.30), on every database
+item.increment!(:price, BigDecimal.new("0.20"))
 
 # Toggle boolean
 user = User.find(1)

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- #685: **Adding to a `BigDecimal` column stores the exact decimal on SQLite, and `increment` and `decrement`
+  work on it.** `update_counters`, `increment_counter` and `decrement_counter` added in SQLite's binary numbers,
+  so 10.10 + 0.20 was stored as 10.299999999999999 and `where(price: BigDecimal.new("10.30"))` did not find the
+  row. `increment`, `decrement` and their `!` forms raised `TypeCastError` on every database, and a `BigDecimal`
+  amount did not compile. All of them now give the exact decimal, rounded to the column's `scale:` like an
+  assignment.
+  - **Who is affected:** apps with `BigDecimal` columns. Rows on SQLite that these calls, or your own
+    `update_all("price = price + 0.2")`, changed can be off in the last digits. PostgreSQL and MySQL stored the
+    right decimal, and integer, float, `Grant::Decimal128` and `Grant::Money` columns are not affected.
+  - **What to do:** on SQLite, list and then repair such rows with the two statements in
+    [BigDecimal columns](docs/core-features/models-and-columns.md#bigdecimal-columns). A SQL text of your own
+    needs `ROUND(price + 0.2, 2)`.
+  - **What can change for your app:** `update_counters` refuses `nil`, NaN, an infinity and text that is no
+    decimal for such a column with `ArgumentError`; before, some of these emptied the column.
+    `Grant::Polymorphic.update_counter` counts an empty column as 0, as the other calls do.
 - #683: **`sum` of a decimal column is the exact total again with C SQLite 3.53 and newer.** SQLite keeps a
   decimal as a binary number and began to write such numbers with up to 17 digits, so 10.10 + 19.99 + 30.00
   read as 60.089999999999996. Grant now reads the sum of a decimal column at 15 digits, which is what a

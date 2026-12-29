@@ -364,8 +364,15 @@ Post.update_counters(post_id, {
   :shares => -1
 })
 
-# Also updates updated_at timestamp automatically
+# Refresh updated_at in the same statement
+Post.update_counters(post_id, {:views => 1}, touch: true)
+
+# A BigDecimal column holds the exact decimal afterward
+Item.update_counters(item_id, {:price => BigDecimal.new("0.20")})
 ```
+
+See [BigDecimal columns](core-features/models-and-columns.md#bigdecimal-columns)
+for the amounts such a column takes and what SQLite can hold.
 
 ## Migration from ActiveRecord
 

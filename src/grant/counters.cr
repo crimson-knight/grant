@@ -3,7 +3,8 @@ require "./timestamps"
 
 # Atomic counter updates. `col = COALESCE(col, 0) + n` runs in the database, so
 # concurrent writers never lose an increment, and an id list is a single
-# `WHERE pk IN (...)` statement.
+# `WHERE pk IN (...)` statement. A `BigDecimal` column holds the exact decimal
+# afterward (see `Grant::Counters::DecimalColumn`).
 #
 # ```
 # Post.update_counters(1, {:views_count => 1, :likes_count => -1})
@@ -24,7 +25,10 @@ module Grant::Counters
     # `UPDATE ... WHERE pk IN (...)` statement.
     #
     # *counters* maps a column to a signed delta (positive adds, negative
-    # subtracts; a NULL column counts as zero). Unlike earlier versions this
+    # subtracts; a NULL column counts as zero). A `BigDecimal` column takes an
+    # integer, a float, a `BigDecimal` or decimal text, and the row then holds the
+    # exact sum at the column's `scale:`. Anything else, NaN, an infinity and nil
+    # raise `ArgumentError` there. Unlike earlier versions this
     # does not bump `updated_at` unless asked, matching ActiveRecord: pass
     # `touch: true` to refresh the model's update timestamp columns in the same
     # statement, or a column name (or names) to refresh those as well.
@@ -64,6 +68,17 @@ module Grant::Counters
 
       counters.each do |column, delta|
         column_name = quote(column.to_s)
+        {% if Grant::BIG_DECIMAL_SUPPORT %}
+          if decimal_column = __decimal_column(column.to_s)
+            # SQLite numbers its placeholders from the first of the SET values.
+            index = (adapter.sqlite? ? set_values.size : placeholder_index) + 1
+            new_value, list_of_amounts = decimal_column.assignment(adapter, column_name, delta, index)
+            set_clause << "#{column_name} = #{new_value}"
+            set_values.concat(list_of_amounts)
+            placeholder_index += list_of_amounts.size
+            next
+          end
+        {% end %}
         placeholder_index += 1
         placeholder = adapter.parameter_placeholder(placeholder_index)
         # The signed minimum fits the bind, but its magnitude does not.
