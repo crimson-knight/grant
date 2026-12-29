@@ -20,6 +20,8 @@ module Grant::NestedAttributes
     end
 
     # Yields the attributes that are left to store, with their position.
+    #
+    # collar: none, save_all_nested_attributes and the validation call it; nested_submission_walk_spec.cr walks it over every set of stored and refused records
     def each_left(& : Hash(String, Grant::Columns::Type), Int32 ->) : Nil
       @attributes.each_with_index do |attributes, position|
         yield attributes, position unless @stored[position]
@@ -42,7 +44,7 @@ module Grant::NestedAttributes
 
     # Takes back what was stored since *flags* were read.
     def take_back_to(flags : Array(Bool)) : Nil
-      @stored = flags.dup
+      @stored = flags
     end
   end
 
