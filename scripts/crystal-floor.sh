@@ -17,8 +17,9 @@
 #       Grant. Reads lib/<name>/shard.yml, so run `shards install` first.
 #   scripts/crystal-floor.sh release-check <tag>
 #       Fail unless <tag> is "v" + shard.yml `version`, and CHANGELOG.md has a
-#       section for that version with a line `Minimum Crystal: <floor>`, and no
-#       changelog entry is left in docs/unreleased/.
+#       section for that version with a line `Minimum Crystal: <floor>`, no
+#       changelog entry is left in docs/unreleased/, and an app can install
+#       every dependency by its version (scripts/dependency_tags.rb).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -133,6 +134,7 @@ release_check() {
   [ "$declared" = "$grant_floor" ] ||
     fail "CHANGELOG.md section $version says Minimum Crystal: $declared, but shard.yml says $grant_floor"
   ruby scripts/changelog.rb released || fail "the release left changelog entries out"
+  ruby scripts/dependency_tags.rb || fail "an app cannot install what shard.yml asks for"
 
   echo "tag $tag matches shard.yml version $version; CHANGELOG.md declares Minimum Crystal: $declared"
 }
@@ -143,7 +145,7 @@ case "${1:-}" in
   check-deps) check_deps ;;
   release-check) release_check "${2:-}" ;;
   *)
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac
