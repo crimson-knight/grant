@@ -218,6 +218,8 @@ order.save! # => Also saves line_items, invoice, and customer
 1. **Validation** (`validate:`, on by default for `has_many`): before anything is written, the new (or, with `autosave: true`, changed) records are validated. With `autosave: true` their errors are copied onto the owner as `posts.title`; without it the owner gets one `posts` "is invalid" error. `index_errors: true` keys them by position (`posts[0].title`). An invalid record makes `owner.save` return `false` and nothing is saved.
 2. **Saving**: `belongs_to` targets are saved before the owner, `has_one` and `has_many` targets after it has its key. Only new or changed records are touched; loaded records that did not change cost nothing.
 3. **Records built on the association** (`owner.posts.build`) are saved with the owner.
+4. **A stored record that gets a new owner** is saved with that owner, because its key changes. It is validated first, with the records it holds.
+5. **A `belongs_to` parent that is new when you assign it** may be saved on its own before the child. The child takes its key on the next save, unless you gave the child another key in the meantime.
 
 ```crystal
 class Blog < Grant::Base
@@ -391,10 +393,10 @@ For large associations, consider:
 
 ### Circular Dependencies
 
-Be careful with bidirectional autosave:
+Two records may hold each other, and a row of records may lead back to the
+first one:
 
 ```crystal
-# This can cause infinite loops
 class User < Grant::Base
   has_one :profile, autosave: true
 end
@@ -402,7 +404,18 @@ end
 class Profile < Grant::Base
   belongs_to :user, autosave: true
 end
+
+user = User.new(name: "Jane")
+profile = Profile.new(bio: "Writer")
+user.profile = profile
+profile.user = user
+
+user.save    # stores the user and the profile once, linked
+profile.save # does the same from the other side
 ```
+
+`valid?` asks each record of such a circle once. An invalid one is reported once,
+and nothing is stored. `validates_associated` follows the same rule.
 
 ## Testing Associations
 

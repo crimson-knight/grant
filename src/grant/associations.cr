@@ -247,6 +247,7 @@ module Grant::Associations
       else
         clear_nullable_attribute({{foreign_key_name}})
       end
+      _autosave_await_key({{method_name.stringify}}, !parent.nil? && parent.read_attribute({{primary_key_name}}).nil?)
       set_loaded_association({{method_name.stringify}}, parent)
     end
 

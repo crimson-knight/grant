@@ -37,6 +37,7 @@ module Grant::RecordCopy
   # timestamps or cached associations.
   #
   # :nodoc:
+  # collar: none, #dup and #clone alone call it; dup_clone_spec.cr and autosave_circle_spec.cr cover it there.
   def __reset_for_copy(fresh_identity : Bool) : Nil
     @original_attributes = @original_attributes.try(&.dup)
     @changed_attributes = @changed_attributes.try(&.dup)
@@ -45,6 +46,7 @@ module Grant::RecordCopy
     @aggregation_changes = @aggregation_changes.try(&.dup)
     @_pending_commit_callbacks = @_pending_commit_callbacks.try(&.dup)
     @errors = nil
+    _autosave_reset_for_copy
 
     {% for ivar in @type.instance_vars %}
       {% if ivar.annotation(Grant::Column) && ivar.type.union_types.any?(&.name.starts_with?("Array(")) %}

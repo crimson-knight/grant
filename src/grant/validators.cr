@@ -704,13 +704,13 @@ module Grant::Validators
         when Nil
           true
         when Array
-          associated.all? { |item| item.valid? }
+          associated.all? { |item| item._being_validated? || item.valid? }
         when Grant::AssociationCollection
-          associated.to_a.all? { |item| item.valid? }
+          associated.to_a.all? { |item| item._being_validated? || item.valid? }
         when Grant::LoadedAssociationCollection
-          associated.to_a.all? { |item| item.valid? }
+          associated.to_a.all? { |item| item._being_validated? || item.valid? }
         else
-          associated.valid?
+          associated._being_validated? || associated.valid?
         end
       end
     {% end %}
@@ -1262,6 +1262,17 @@ module Grant::Validators
   @[TypeOnce]
   def validation_contexts : Array(Symbol)
     @validation_contexts || [] of Symbol
+  end
+
+  # True until the running `valid?` of this record has finished. Two records can
+  # validate each other, or a row of them can lead back to the first. A record
+  # that validates its associated records passes over one that is being
+  # validated: that one reports its own errors, once.
+  #
+  # :nodoc:
+  @[TypeOnce]
+  def _being_validated? : Bool
+    !@validation_contexts.nil?
   end
 
   # True while validation is running in *context*. Used by `on:` conditions on
