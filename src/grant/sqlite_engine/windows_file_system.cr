@@ -313,6 +313,9 @@
       # winLock: moves this handle's locks up from `lock_level` to *level*.
       # Returns false when another handle holds a conflicting lock.
       private def take_locks(level : LockLevel) : Bool
+        # winLock upgrades SHARED on the shared range alone. Taking
+        # RESERVED here would hide a hot journal from other openers (#581).
+        return take_exclusive_lock if @lock_level.shared? && level.exclusive?
         unless @holds_read_lock || @holds_exclusive_lock
           return false unless take_read_lock_through_pending
           return true if level.shared?
@@ -333,11 +336,15 @@
           end
         end
         return true if level.pending?
+        take_exclusive_lock
+      end
+
+      # LockFileEx requires dropping the read lock before taking the
+      # same range exclusively. On refusal winLock tries to restore it.
+      private def take_exclusive_lock : Bool
         release_read_lock
         @holds_exclusive_lock = WindowsHandle.lock(@handle, SHARED_FIRST, SHARED_SIZE, exclusive: true)
         return true if @holds_exclusive_lock
-        # Readers are still there: take the read lock back and, from SHARED,
-        # drop the RESERVED and PENDING bytes this call took.
         @holds_read_lock = WindowsHandle.lock(@handle, SHARED_FIRST, SHARED_SIZE, exclusive: false)
         release_locks(@lock_level) if @lock_level < LockLevel::Reserved
         false

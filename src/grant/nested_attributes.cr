@@ -473,6 +473,8 @@ module Grant::NestedAttributes
         rescue ex : Grant::RecordNotFound
           raise ex
         rescue ex
+          state = Grant::Transaction.current_state_for?({{target_class}}.transaction_adapter)
+          raise ex if Grant::Transaction.error_that_ended?(state, ex)
           Log.error { "Error processing nested attributes for {{ assoc_name.id }}: #{ex.message}" }
           self.errors << Grant::Error.new("{{ assoc_name.id }}", ex.message.to_s)
           success = false
