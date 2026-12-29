@@ -415,8 +415,13 @@ module NestedParentWalk
 
     private def save : Bool
       expected_answer = expected.save
-      answer = @book.save
       rule = expected.rule
+      begin
+        answer = @book.save
+      rescue error
+        differ(rule, "save", "raises #{error.message}", expected_answer)
+        return false
+      end
       differ(rule, "save", answer, expected_answer) if answer != expected_answer
       if table.map(&.first) != expected.table.map(&.first)
         differ(rule, "the parents", table, expected.table)
