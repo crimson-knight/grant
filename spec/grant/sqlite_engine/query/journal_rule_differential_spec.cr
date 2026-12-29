@@ -18,10 +18,10 @@ private module JournalRuleFixture
 
   # Registers one example: whether *statement* has a statement journal, in
   # Grant and in C.
-  def self.check(description : String, expected : Bool, list_of_statements : Array(String), statement : String) : Nil
+  def self.check(description : String, expected : Bool, list_of_statements : Array(String), statement : String, reference : Bool = expected) : Nil
     it "#{expected ? "a journal" : "no journal"}: #{description}" do
       answer(JournalFlags::Engine, list_of_statements, statement).should eq(expected)
-      answer(JournalFlags::Reference, list_of_statements, statement).should eq(expected) if SQLiteEngineReferenceLibrary.linked?
+      answer(JournalFlags::Reference, list_of_statements, statement).should eq(reference) if SQLiteEngineReferenceLibrary.linked?
     end
   end
 
@@ -328,8 +328,14 @@ end
 describe "Boolean names from a query source" do
   {"CREATE VIEW w(\"false\") AS SELECT a FROM s", "WITH w(\"false\") AS (SELECT a FROM s)"}.each do |definition|
     view = definition.starts_with?("CREATE")
-    Rules.check("false from #{definition} can reach abs", true, view ? Rules::PLAIN + [definition] : Rules::PLAIN,
-      "#{view ? "" : definition} INSERT INTO t(a, v) SELECT false AND abs(false), #{Rules::LONG} FROM w")
+    setup = view ? Rules::PLAIN + [definition] : Rules::PLAIN
+    insert = "#{view ? "" : definition} INSERT INTO t(a, v) SELECT"
+    # Grant resolves the source column before folding. In this AND the
+    # reference ends the transaction. Its OR keeps the journal too.
+    Rules.check("false from #{definition} can reach abs", true, setup,
+      "#{insert} false AND abs(false), #{Rules::LONG} FROM w", reference: false)
+    Rules.check("false from #{definition} beside OR", true, setup,
+      "#{insert} false OR abs(false), #{Rules::LONG} FROM w")
   end
 end
 
@@ -375,6 +381,9 @@ describe "journal expression visits" do
         coding.visits
       end
       counts.should eq((1_u32..20_u32).map { |depth| 1_u32 + 4_u32 * depth })
+      names = CountingJournal.new(engine.session, lists_every_reason: true)
+      engine.reasons("UPDATE t SET v = 1 OR #{value}", names)
+      names.visits.should eq(83_u32)
     ensure
       engine.close
     end
