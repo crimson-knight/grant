@@ -813,7 +813,7 @@ describe Grant::NestedAttributes do
     it "takes back a rolled-back parent with an empty list", tags: "cancel700" do
       walk = NestedParentWalk::Walk.run(forms: true)
       walk.failures.should be_empty
-      {walk.states, walk.cases, walk.skipped}.should eq({222_u16, 4_020_u32, 420_u32})
+      {walk.states, walk.cases, walk.skipped}.should eq({3_876_u16, 53_640_u32, 5_280_u32})
     end
 
     it "keeps every rule after every move" do

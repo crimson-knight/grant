@@ -66,14 +66,18 @@ module Grant::NestedAttributes
     after_save :save_all_nested_attributes
 
     private def save_all_nested_attributes
-      return true unless @_has_nested_attributes
+      return true unless @_has_nested_attributes && @_nested_attributes_data
 
       success = true
 
       # A rolled-back callback can leave a missing parent to report even
-      # after the form was released. Child writers skip absent lists.
+      # after the form was released. Keep other absent writers idle.
       {% for method in @type.methods.select(&.name.starts_with?("save_nested_")) %}
-        success = {{ method.name.id }} && success
+        {% assoc_name = method.name.gsub(/^save_nested_/, "") %}
+        {% parent = @type.methods.any? { |candidate| candidate.name == "_forget_nested_#{assoc_name.id}_error_if_replaced" } %}
+        if _nested_attributes_data.has_key?({{ assoc_name.stringify }}){% if parent %} || @_{{ assoc_name.id }}_nested_parent_error.try(&.message){% end %}
+          success = {{ method.name.id }} && success
+        end
       {% end %}
 
       finish_nested_submission if success
@@ -273,7 +277,7 @@ module Grant::NestedAttributes
         staged = @_{{ assoc_name.id }}_nested_parent
         original = @_{{ assoc_name.id }}_before_submission
         if staged && staged.same?(_autosave_record_{{ assoc_name.id }}) && (original || staged.new_record?)
-          if state = Grant::Transaction.current_state_for?(self.class.transaction_adapter)
+          if state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
             state.list_of_record_rollback_actions << Proc(Nil).new do
               if staged.same?(@_{{ assoc_name.id }}_nested_parent) && staged.same?(_autosave_record_{{ assoc_name.id }})
                 @_{{ assoc_name.id }}_before_submission = original
@@ -296,7 +300,7 @@ module Grant::NestedAttributes
         end
         previous_def
         @_{{ assoc_name.id }}_before_submission = nil
-        if error = @_{{ assoc_name.id }}_nested_parent_error
+        if (error = @_{{ assoc_name.id }}_nested_parent_error) && error.message
           saved_key, message = error.saved_key, error.message
           if state = Grant::Transaction.current_state_for?(self.class.transaction_adapter)
             state.list_of_record_rollback_actions << Proc(Nil).new do
