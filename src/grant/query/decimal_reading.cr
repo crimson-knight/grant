@@ -88,9 +88,7 @@ module Grant::Query::DecimalReading
   def self.read(result : ::DB::ResultSet, declaration : Declaration) : Grant::Columns::Type
     index = result.next_column_index
     found = driver_value(result)
-    # Named, because Crystal 1.19 and 1.21 give `read` only the types found
-    # here, and an Array of those is no Array(Grant::Columns::Type).
-    return value(found, declaration).as(Grant::Columns::Type) if found.is_a?(DriverValue)
+    return value(found, declaration) if found.is_a?(DriverValue)
 
     raise ::DB::ColumnTypeMismatchError.new(
       context: "#{result.class}#read",
@@ -99,6 +97,15 @@ module Grant::Query::DecimalReading
       column_type: found.class.to_s,
       expected_type: Grant::Columns::Type.to_s
     )
+  end
+
+  # The next columns of *result*, one for each of *declarations*. The array
+  # names its type, because Crystal 1.19 and 1.21 give `.read` only the types it
+  # finds, and an Array of those is no Array(Grant::Columns::Type).
+  @[TypeOnce]
+  # collar: none, the executors call it; decimal_pluck_spec.cr covers it on every database
+  def self.read_row(result : ::DB::ResultSet, declarations : Array(Declaration)) : Array(Grant::Columns::Type)
+    Array(Grant::Columns::Type).new(declarations.size) { |index| read(result, declarations[index]) }
   end
 
   # The one decision: *found*, as the driver gives it, in the type that

@@ -26,7 +26,7 @@ module Grant::Query::Executor
           adapter.open(@sql, @args, Model.name) do |db|
             db.query @sql, args: adapter.normalize_bind_values(@args) do |rs|
               rs.each do
-                rows << declarations.map { |declaration| Grant::Query::DecimalReading.read(rs, declaration) }
+                rows << Grant::Query::DecimalReading.read_row(rs, declarations)
               end
             end
           end
@@ -61,7 +61,7 @@ module Grant::Query::Executor
         values = Rows.new
         reader = Proc(DB::ResultSet, Nil).new do |result|
           result.each do
-            batch << declarations.map { |declaration| Grant::Query::DecimalReading.read(result, declaration) }
+            batch << Grant::Query::DecimalReading.read_row(result, declarations)
             values << Array(Grant::Columns::Type).new(width) { Grant::Query::OrderKey.read(result) }
           end
         end

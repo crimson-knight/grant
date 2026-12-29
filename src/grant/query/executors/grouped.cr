@@ -19,7 +19,7 @@ module Grant::Query::Executor
         adapter.open(@sql, @args, Model.name) do |db|
           db.query @sql, args: adapter.normalize_bind_values(@args) do |rows|
             rows.each do
-              key = @keys.map { |declaration| Grant::Query::DecimalReading.read(rows, declaration) }
+              key = Grant::Query::DecimalReading.read_row(rows, @keys)
               results[key] = rows.read(Int64)
             end
           end
