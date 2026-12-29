@@ -25,8 +25,9 @@ private def refuse_release(raw : DB::Connection) : Nil
     Note.list_of_rolled_back.should eq(["undone"])
   else
     name = Grant::Transaction.current_state?.try(&.manual_savepoints.last?).try(&.savepoint?).try(&.name)
-    # MySQL takes this statement only unprepared.
-    raw.unprepared.exec("RELEASE SAVEPOINT #{name}")
+    release = "RELEASE SAVEPOINT #{name}"
+    # MySQL takes it only unprepared, and the SQLite driver has no such statements.
+    CURRENT_ADAPTER == "mysql" ? raw.unprepared.exec(release) : raw.exec(release)
     expect_raises(Grant::StatementInvalid, /savepoint/i) { transaction.commit }
   end
   transaction.closed?.should be_true
