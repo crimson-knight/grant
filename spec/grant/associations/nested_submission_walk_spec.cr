@@ -196,7 +196,7 @@ module NestedSubmissionWalk
       refusals = 0_u8..7_u8
       {true, false}.each do |owner_is_new|
         kinds = owner_is_new ? [Kind::Create] : Kind.values
-        Array.each_product(kinds, kinds, kinds) do |(first, second, cover)|
+        Indexable.each_cartesian([kinds, kinds, kinds]) do |(first, second, cover)|
           Ending.each do |ending|
             {true, false}.each do |submitted_between|
               refusals.each do |refused_first|
