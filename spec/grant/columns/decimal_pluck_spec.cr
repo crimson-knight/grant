@@ -309,7 +309,7 @@ describe "a decimal column read without its model on #{CURRENT_ADAPTER}" do
 
   describe "the exact sum of a decimal column" do
     it "is one Decimal128 at the scale of the column, whole and chunk by chunk" do
-      {"small" => "Grant::Decimal128 149.98", "wide" => "Grant::Decimal128 149.9800"}.each do |column, total|
+      {"small" => "#{Grant::Decimal128} 149.98", "wide" => "#{Grant::Decimal128} 149.9800"}.each do |column, total|
         shown(PluckedPrice.sum(column)).should eq(total)
         shown(PluckedPrice.where(id: [1_i64, 2_i64, 3_i64, 4_i64, 5_i64]).in_chunks(of: 1_u32).sum(column)).should eq(total)
       end
@@ -317,7 +317,7 @@ describe "a decimal column read without its model on #{CURRENT_ADAPTER}" do
 
     it "stands beside the sum and the average of a whole number in chunks" do
       rows = PluckedPrice.where(id: [1_i64, 2_i64, 3_i64, 4_i64]).in_chunks(of: 1_u32)
-      rows.sum(:score).to_s.should eq("4")
+      rows.sum(:score).should eq(4)
       rows.avg(:score).should eq(1.0)
     end
   end
@@ -332,7 +332,7 @@ describe "a decimal column read without its model on #{CURRENT_ADAPTER}" do
         groups(rows.count).should eq(counted)
         groups(rows.count(:id)).should eq(counted)
         groups(rows.sum(:score)).keys.sort!.should eq(names.sort)
-        groups(rows.sum(:small)).should eq({names[0] => "Grant::Decimal128 9.50", names[1] => "Grant::Decimal128 39.98", names[2] => "Grant::Decimal128 100.50"})
+        groups(rows.sum(:small)).should eq({names[0] => "#{Grant::Decimal128} 9.50", names[1] => "#{Grant::Decimal128} 39.98", names[2] => "#{Grant::Decimal128} 100.50"})
         groups(rows.avg(:score)).keys.sort!.should eq(names.sort)
         groups(rows.max(:id)).should eq({names[0] => "Int64 4", names[1] => "Int64 2", names[2] => "Int64 3"})
         groups(rows.min(column)).each { |key, value| value.should eq(key) }
