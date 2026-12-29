@@ -7,6 +7,16 @@ module Grant::NestedAttributes
     getter position : UInt32
     getter? stored = false
 
+    # Each accepted assignment starts fresh, with independent marks at the submitted positions.
+    def self.submission(fields : Array(Hash(String, Grant::Columns::Type))) : Array(Entry)
+      fields.map_with_index { |attributes, position| new(attributes, position.to_u32) }
+    end
+
+    # The owner releases the entire form when every association is done.
+    def self.finished?(submission : Hash(String, Array(Entry))) : Bool
+      submission.all? { |_, entries| entries.all?(&.stored?) }
+    end
+
     # Starts a pending record at its original position.
     def initialize(attributes : Hash(String, Grant::Columns::Type), @position : UInt32)
       @attributes = copy_fields(attributes)
@@ -15,9 +25,11 @@ module Grant::NestedAttributes
     # Marks this entry until its write rolls back, even if the form is replaced.
     #
     # collar: none, generated save methods call this internal helper. entry_spec.cr checks commit and rollback.
-    def mark_stored(state : Grant::Transaction::TransactionState?) : Nil
+    def mark_stored(rollback_actions : Array(Proc(Nil))?) : Nil
+      return if stored?
       @stored = true
-      state.list_of_record_rollback_actions << Proc(Nil).new { @stored = false } if state
+      # A rollback undoes only the mark that this write set.
+      rollback_actions << Proc(Nil).new { @stored = false } if rollback_actions
     end
 
     # Copies the fields still visible to the caller.

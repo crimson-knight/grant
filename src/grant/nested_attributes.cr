@@ -180,7 +180,7 @@ module Grant::NestedAttributes
         raise ArgumentError.new("Nested attributes must be an Array, Hash, or NamedTuple")
       end
 
-      entries = processed_attrs.map_with_index { |attrs, position| Grant::NestedAttributes::Entry.new(attrs, position.to_u32) }
+      entries = Grant::NestedAttributes::Entry.submission(processed_attrs)
       {% if assoc_type == :belongs_to %}
         assign_nested_{{ assoc_name.id }}_parent(entries.first?)
       {% elsif assoc_type == :has_many || assoc_type == :has_one %}
@@ -447,9 +447,8 @@ module Grant::NestedAttributes
       _forget_nested_{{ assoc_name.id }}_error_if_replaced
       unless message = @_{{ assoc_name.id }}_nested_parent_error
         if entries = _nested_attributes_data[{{ assoc_name.stringify }}]?
-          entries.each do |entry|
-            entry.mark_stored(Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)) unless entry.stored?
-          end
+          state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
+          entries.each { |entry| entry.mark_stored(state.try(&.list_of_record_rollback_actions)) }
         end
         finish_nested_submission unless _grant_nested_saves_enabled?
         return true
@@ -559,7 +558,8 @@ module Grant::NestedAttributes
           success = false
         end
         if success
-          entry.mark_stored(Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter))
+          state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
+          entry.mark_stored(state.try(&.list_of_record_rollback_actions))
         else
           left += 1
         end
@@ -622,8 +622,8 @@ module Grant::NestedAttributes
 
   # A rollback can still undo a completed association beside a refused one.
   private def finish_nested_submission : Nil
-    data = _nested_attributes_data
-    data.clear if data.all? { |_, entries| entries.all?(&.stored?) }
+    submission = _nested_attributes_data
+    submission.clear if Entry.finished?(submission)
   end
 
   private def pending_nested_attributes(entries : Array(Entry)) : Array(Hash(String, Grant::Columns::Type))?
@@ -633,12 +633,12 @@ module Grant::NestedAttributes
 
   # Returns a detached view of the attributes left to store.
   def nested_attributes_data : Hash(String, Array(Hash(String, Grant::Columns::Type)))
-    data = {} of String => Array(Hash(String, Grant::Columns::Type))
+    pending_by_name = {} of String => Array(Hash(String, Grant::Columns::Type))
     _nested_attributes_data.each do |name, entries|
       if pending = pending_nested_attributes(entries)
-        data[name] = pending
+        pending_by_name[name] = pending
       end
     end
-    data
+    pending_by_name
   end
 end

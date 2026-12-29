@@ -1,6 +1,40 @@
 require "../../spec_helper"
 
 describe Grant::NestedAttributes::Entry do
+  describe ".submission" do
+    it "replaces the id while an old write can still roll back" do
+      actions = [] of Proc(Nil)
+      first = Grant::NestedAttributes::Entry.submission([{"id" => 1_i64} of String => Grant::Columns::Type])
+      first.first.mark_stored(actions)
+      second = Grant::NestedAttributes::Entry.submission([{"id" => 2_i64} of String => Grant::Columns::Type])
+      second.first.stored?.should be_false
+      second.first.mark_stored(nil)
+      actions.reverse_each(&.call)
+      first.first.stored?.should be_false
+      second.first.stored?.should be_true
+      second.first.attributes["id"].should eq(2_i64)
+    end
+  end
+
+  describe ".finished?" do
+    it "finishes at the last write and reopens only the rolled back entry" do
+      actions = [] of Proc(Nil)
+      submission = {} of String => Array(Grant::NestedAttributes::Entry)
+      Grant::NestedAttributes::Entry.finished?(submission).should be_true
+      fields = [{"title" => "Lead"} of String => Grant::Columns::Type]
+      submission["articles"] = Grant::NestedAttributes::Entry.submission(fields)
+      submission["cover"] = Grant::NestedAttributes::Entry.submission(fields)
+      submission["articles"].first.mark_stored(nil)
+      Grant::NestedAttributes::Entry.finished?(submission).should be_false
+      submission["cover"].first.mark_stored(actions)
+      Grant::NestedAttributes::Entry.finished?(submission).should be_true
+      actions.reverse_each(&.call)
+      Grant::NestedAttributes::Entry.finished?(submission).should be_false
+      submission["articles"].first.stored?.should be_true
+      submission["cover"].first.stored?.should be_false
+    end
+  end
+
   describe "#mark_stored" do
     it "records one rollback action for a successful write" do
       entry = Grant::NestedAttributes::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
@@ -9,7 +43,7 @@ describe Grant::NestedAttributes::Entry do
         raise "missing transaction" unless state
         before = state.list_of_record_rollback_actions.size.to_u32
         entry.stored?.should be_false
-        entry.mark_stored(state)
+        entry.mark_stored(state.list_of_record_rollback_actions)
         entry.stored?.should be_true
         state.list_of_record_rollback_actions.size.to_u32.should eq(before + 1_u32)
         raise Grant::Transaction::Rollback.new
@@ -22,7 +56,7 @@ describe Grant::NestedAttributes::Entry do
       it "keeps the mark after the transaction ends" do
         entry = Grant::NestedAttributes::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), UInt32::MAX)
         Chat.transaction do
-          entry.mark_stored(Grant::Transaction.current_state_for?(Chat.transaction_adapter))
+          entry.mark_stored(Grant::Transaction.current_state_for?(Chat.transaction_adapter).try(&.list_of_record_rollback_actions))
         end
         entry.stored?.should be_true
         entry.position.should eq(UInt32::MAX)
