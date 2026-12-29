@@ -748,12 +748,14 @@ module Grant::SQLiteEngine::Query
   # With an ORDER BY (*ordered*), SQLite merges the sorted operands and keeps
   # the first of equal rows (multiSelectOrderBy), ordered by the ORDER BY
   # terms and then the remaining columns (*list_of_merge_keys*); the sort
-  # that follows puts the rows in order.
+  # that follows puts the rows in order. UNION ALL alone without an ORDER BY
+  # holds no rows: each SELECT opens when its first row is asked for.
   class CompoundProducer < Producer
     @rows = [] of Array(Value)
     @position = 0
-    @streaming = false
-    @stream_index = 0
+    @streaming : Bool
+    # The SELECT whose rows are being given, and whether it is open.
+    @stream_index = 0_u32
     @stream_opened = false
 
     def initialize(@list_of_inputs : Array(Producer), @list_of_operators : Array(SQL::CompoundOperator),
@@ -764,7 +766,7 @@ module Grant::SQLiteEngine::Query
 
     def open(frame : Frame) : Nil
       if @streaming
-        @stream_index = 0
+        @stream_index = 0_u32
         @stream_opened = false
         return
       end
@@ -838,7 +840,7 @@ module Grant::SQLiteEngine::Query
       kept.values
     end
 
-    # collar: none, select_spec.cr and folded_aggregate_differential_spec.cr cover it against C
+    # collar: none, select_spec.cr and compound_stream_spec.cr cover it against C
     def next_row(frame : Frame) : Array(Value)?
       if @streaming
         while @stream_index < @list_of_inputs.size
