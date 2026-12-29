@@ -110,7 +110,9 @@ module Grant::Aggregations
     #   a LIMIT on it would change nothing).
     # - *cast* `:text` returns the aggregate as text, so exact integers and
     #   decimals reach Crystal without a lossy driver conversion; `:double`
-    #   returns a double precision number; `:none` leaves the driver type.
+    #   returns a double precision number; `:decimal_text` takes MIN or MAX by
+    #   amount of a decimal column that SQLite keeps as text; `:none` leaves
+    #   the driver type.
     # - *distinct* aggregates over distinct values (`SUM(DISTINCT x)`,
     #   `COUNT(DISTINCT x)`), never over a subquery of full rows.
     @[TypeOnce]
@@ -165,7 +167,10 @@ module Grant::Aggregations
     end
 
     @[TypeOnce]
+    # collar: none, #aggregate_sql calls it; decimal_pluck_spec.cr and the aggregate specs cover every cast
     private def aggregate_expression(function : String, argument : String, cast : Symbol) : String
+      return decimal_text_extremum_sql(function, argument) if cast == :decimal_text
+
       expression = "#{function}(#{argument})"
       case cast
       when :text   then "CAST(#{expression} AS #{text_cast_type})"
@@ -184,6 +189,13 @@ module Grant::Aggregations
     @[TypeOnce]
     protected def double_cast_sql(expression : String) : String
       "CAST(#{expression} AS DOUBLE PRECISION)"
+    end
+
+    # The smallest or largest amount of *column*, a decimal column that SQLite
+    # keeps as text. The servers compare it as a number already.
+    @[TypeOnce]
+    protected def decimal_text_extremum_sql(function : String, column : String) : String
+      "#{function}(#{column})"
     end
 
     # A column name, `table.column` of the model or a joined table, or a trusted
@@ -211,6 +223,7 @@ module Grant::Aggregations
     @[TypeOnce]
     def pluck(column : Symbol | String) : Array(Grant::Columns::Type)
       results = [] of Grant::Columns::Type
+      declaration = Grant::Query::DecimalReading.declaration(Model, column.to_s)
       sql = build_sql do |s|
         s << "SELECT #{aggregate_field(column)}"
         s << "FROM #{table_name}"
@@ -225,7 +238,7 @@ module Grant::Aggregations
       adapter.open(sql, numbered_parameters, Model.name) do |db|
         db.query(sql, args: adapter.normalize_bind_values(numbered_parameters)) do |rs|
           rs.each do
-            value = rs.read(Grant::Columns::Type)
+            value = Grant::Query::DecimalReading.read(rs, declaration)
             results << value unless value.nil?
           end
         end
@@ -236,6 +249,7 @@ module Grant::Aggregations
 
     # Pick with query conditions
     @[TypeOnce]
+    # collar: none, a query of its own that takes any column name; decimal_pluck_spec.cr covers a decimal, NULL and no row
     def pick(column : Symbol | String) : Grant::Columns::Type?
       sql = build_sql do |s|
         s << "SELECT #{aggregate_field(column)}"
@@ -251,7 +265,7 @@ module Grant::Aggregations
       adapter.open(sql, numbered_parameters, Model.name) do |db|
         db.query(sql, args: adapter.normalize_bind_values(numbered_parameters)) do |rs|
           if rs.move_next
-            result = rs.read(Grant::Columns::Type)
+            result = Grant::Query::DecimalReading.read(rs, Grant::Query::DecimalReading.declaration(Model, column.to_s))
           end
         end
       end
