@@ -727,8 +727,9 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.undo_savepoint(state : TransactionState, savepoint : SavepointMarker) : Nil
-    rollback_to_savepoint(state, savepoint.name, savepoint.marks)
-    publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+    rollback_to_savepoint(state, savepoint.name, savepoint.marks) do
+      publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+    end
   end
 
   # Empties *callbacks* before it runs them, so an error raised by one of them
@@ -782,17 +783,23 @@ module Grant::Transaction
   # When the server has ended the transaction, this savepoint is gone: nothing is
   # sent, so the first error stays the caller's, and the callbacks wait for the
   # end of the transaction, when the connection takes statements again.
-  @[TypeOnce]
-  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32)) : Nil
-    ended = !state.ended_by.nil?
-    unless ended
-      execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}")
-      Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection)
+  #
+  # The block completes the caller's own part, see `send_rollback`.
+  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32), & : ->) : Nil
+    if state.ended_by
+      restore_savepoint_records(state, marks[:records])
+      prune_after_all(state, marks[:after_all])
+      yield
+      return
     end
-    restore_savepoint_records(state, marks[:records])
-    prune_after_all(state, marks[:after_all])
-    return if ended
-    fire_savepoint_rollback_callbacks(state, marks[:callbacks])
+
+    send_rollback(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}") do
+      Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection)
+      restore_savepoint_records(state, marks[:records])
+      prune_after_all(state, marks[:after_all])
+      fire_savepoint_rollback_callbacks(state, marks[:callbacks])
+      yield
+    end
   end
 
   @[TypeOnce]
@@ -951,8 +958,9 @@ module Grant::Transaction
     state.raw_connection.grant_leave_transaction
     return if state.begin_pending?
 
-    execute_control(state.raw_connection, state.adapter, "ROLLBACK")
-    Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection, goes_back: state.owns_connection?)
+    send_rollback(state.raw_connection, state.adapter, "ROLLBACK") do
+      Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection, goes_back: state.owns_connection?)
+    end
   ensure
     callbacks.concat(finalize_rollback(state))
   end
@@ -1007,12 +1015,31 @@ module Grant::Transaction
     callbacks
   end
 
+  # Writes *statement* to the transaction log and sends it. When a log backend
+  # raises, the statement is not sent, and the caller gets the error.
+  @[TypeOnce]
+  private def self.execute_control(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String) : Nil
+    Grant::Logs::Transaction.debug { statement }
+    send_control(conn, adapter, statement)
+  end
+
+  # Writes *statement*, a ROLLBACK, to the transaction log and sends it, also when
+  # a log backend raises: unsent, it would leave the transaction open on a
+  # connection that goes back to the pool, and the next commit there would store
+  # its rows. The block completes the rollback; then the caller gets the backend's
+  # error.
+  private def self.send_rollback(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String, & : ->) : Nil
+    Grant::Logs::Transaction.debug { statement }
+  ensure
+    send_control(conn, adapter, statement)
+    yield
+  end
+
   # crystal-mysql's prepared-statement protocol does not implement transaction
   # control commands. Route those statements over COM_QUERY for MySQL; the
   # other adapters accept them through the normal DB execution path.
   @[TypeOnce]
-  private def self.execute_control(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String) : Nil
-    Grant::Logs::Transaction.debug { statement }
+  private def self.send_control(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String) : Nil
     if adapter.mysql?
       conn.unprepared.exec(statement)
     else
@@ -1158,10 +1185,11 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
-      rollback_to_savepoint(state, savepoint.name, savepoint.marks)
-      handle.settle
-      state.manual_savepoints.delete(handle)
-      publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+      rollback_to_savepoint(state, savepoint.name, savepoint.marks) do
+        handle.settle
+        state.manual_savepoints.delete(handle)
+        publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+      end
       return
     end
 
