@@ -592,7 +592,7 @@ module Grant::Transactions
       begin
         if validate
           save_context = context || ((@{{primary_key.name.id}} && !new_record?) ? :update : :create)
-          unless _valid_in_operation?(operation, context: save_context)
+          unless _autosave_valid?(operation, save_context)
             @last_save_failed_validation = true
             save_succeeded = false
             return

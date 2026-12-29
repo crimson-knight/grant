@@ -91,6 +91,12 @@ module AutosaveCircleWalk
       @validations = @saves = 0_u8
     end
 
+    # A record that takes over its own errors would copy them for ever.
+    def _autosave_import_errors(association : String, record : Grant::Base, index : Int32?) : Nil
+      raise Endless.new(RULE_ENDS) if record.same?(self)
+      super
+    end
+
     private def count_validation : Nil
       raise Endless.new(RULE_ENDS) if (@validations += 1) > 3_u8
     end
@@ -171,6 +177,7 @@ module AutosaveCircleWalk
     @new : Array(Bool)
     @dirty : Array(Bool)
     @operation = Grant::Autosave::Operation.new
+    @steps = 0_u8
 
     def initialize(@edges : Array(Edge), @states : Array(State))
       size = @states.size.to_u8
@@ -208,7 +215,13 @@ module AutosaveCircleWalk
       false
     end
 
+    # Three records take fewer than 32 steps, so more of them is a circle without an end.
+    private def step : Nil
+      raise Endless.new(RULE_ENDS) if (@steps += 1) > 32_u8
+    end
+
     private def check(index : UInt8) : Nil
+      step
       return unless @operation.check?(index.to_u64)
       @operation.checked << index.to_u64
       list_of_checks[index] += 1
@@ -238,6 +251,7 @@ module AutosaveCircleWalk
     end
 
     private def write(index : UInt8) : Bool
+      step
       id = index.to_u64
       return true unless @operation.write?(id, @dirty[index])
       @operation.saving << id
@@ -301,6 +315,9 @@ module AutosaveCircleWalk
 
   # Runs one circle after the other and collects what differs, by rule.
   class Walk
+    # The whole walk needs about 23 MB.
+    LARGEST_HEAP = 2_u64 * 1024 * 1024 * 1024
+
     getter cases : UInt32 = 0_u32
     getter failures : Hash(String, Array(String)) = {} of String => Array(String)
 
@@ -343,6 +360,7 @@ module AutosaveCircleWalk
     private def check(edges : Array(Edge), states : Array(State)) : Nil
       Move.each do |move|
         @cases += 1
+        raise Endless.new("the walk holds more than 2 GB") if GC.stats.heap_size > LARGEST_HEAP
         nodes = build(edges, states)
         next if verify(nodes, edges, states, move)
         repaired = states.map do |state|

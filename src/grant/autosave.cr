@@ -49,6 +49,8 @@ module Grant::Autosave
     property refusal : Grant::RecordInvalid?
     # The record that autosave is about to save within this operation.
     property receiver : UInt64?
+    # The record that `_autosave_valid?` is about to check within this operation.
+    property candidate : UInt64?
 
     # True once for the save that autosave asked for. A save that the app calls
     # in a callback gets false: it is a call of its own, and checks the record.
@@ -56,6 +58,15 @@ module Grant::Autosave
     def take_over?(id : UInt64) : Bool
       return false unless receiver == id
       @receiver = nil
+      true
+    end
+
+    # The same for the check of a record: a `valid?` that the app calls in a
+    # callback gets false.
+    # collar: none, #valid? alone asks it. "runs an explicit valid? in a callback as a separate call" in autosave_circle_spec.cr covers it.
+    def take_over_check?(id : UInt64) : Bool
+      return false unless candidate == id
+      @candidate = nil
       true
     end
 
@@ -89,6 +100,23 @@ module Grant::Autosave
   @[JSON::Field(ignore: true)]
   @[YAML::Field(ignore: true)]
   @_autosave_operation : Operation?
+
+  # Checks this record once within *operation*. It goes through `valid?`, so
+  # that a `valid?` of the app's own decides here as it does everywhere.
+  # collar: none, #save and the association callbacks alone call this helper. "asks a valid? of the app's own" in autosave_circle_spec.cr covers it.
+  protected def _autosave_valid?(operation : Operation, context : Symbol | Array(Symbol) | Nil = nil) : Bool
+    return true unless operation.check?(object_id)
+    previous = @_autosave_operation
+    begin
+      @_autosave_operation = operation
+      operation.checked << object_id
+      operation.candidate = object_id
+      context ? valid?(context: context) : valid?
+    ensure
+      operation.candidate = nil
+      @_autosave_operation = previous
+    end
+  end
 
   # collar: none, association callbacks alone call this helper. The circle walk checks every save count and refusal.
   protected def _autosave_save!(operation : Operation, owner : Grant::Base, name : String, autosaving : Bool, validate : Bool) : Nil
@@ -331,7 +359,7 @@ module Grant::AssociationOptions
           candidates.each_with_index do |record, position|
             next if record.destroyed? || (autosaving && record.marked_for_destruction?)
             record._grant_skip_nested_owner_foreign_key_validation({{foreign_key}}) if new_record?
-            next if record._valid_in_operation?(operation)
+            next if record._autosave_valid?(operation)
             if autosaving
               _autosave_import_errors({{name}}, record, _autosave_indexed_{{association_name.id}}? ? position : nil)
             else
@@ -344,7 +372,7 @@ module Grant::AssociationOptions
               {% if association_type == :has_one %}
                 record._grant_skip_nested_owner_foreign_key_validation({{foreign_key}}) if new_record?
               {% end %}
-              unless record._valid_in_operation?(operation)
+              unless record._autosave_valid?(operation)
                 if autosaving
                   _autosave_import_errors({{name}}, record, nil)
                 else

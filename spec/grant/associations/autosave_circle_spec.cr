@@ -71,6 +71,12 @@ require "../../spec_helper"
     validates_presence_of :title
     belongs_to :acs_publisher, class_name: AcsPublisher, foreign_key: acs_publisher_id : Int64?, autosave: true
     has_one :acs_cover, class_name: AcsCover, foreign_key: :acs_book_id, autosave: true
+    property? recalled = false
+
+    # A rule of the app's own, beside the validators.
+    def valid?(skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
+      super && !recalled?
+    end
   end
 
   class AcsCover < Grant::Base
@@ -514,6 +520,17 @@ describe "records that hold each other" do
     book.save!.should be_true
     {publisher.checks, book.checks}.should eq({2_u8, 2_u8})
     {publisher.saves, book.saves}.should eq({2_u8, 2_u8})
+    one_publisher_with_its_book
+  end
+
+  it "asks a valid? of the app's own, from either side" do
+    publisher, book = publisher_and_book
+    book.recalled = true
+    {book.valid?, book.save, publisher.valid?, publisher.save}.should eq({false, false, false, false})
+    publisher.errors.full_messages.should eq(["Acs books is invalid"])
+    {AcsPublisher.count, AcsBook.count}.should eq({0, 0})
+    book.recalled = false
+    publisher.save.should be_true
     one_publisher_with_its_book
   end
 

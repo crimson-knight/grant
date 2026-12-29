@@ -1063,12 +1063,8 @@ module Grant::Validators
   # record.valid?(context: [:create, :publish])
   # ```
   def valid?(skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
-    _valid_in_operation?(Grant::Autosave::Operation.new, skip_normalization, context)
-  end
-
-  protected def _valid_in_operation?(operation : Grant::Autosave::Operation, skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
     previous = @_autosave_operation
-    return true unless operation.check?(object_id)
+    operation = previous && previous.take_over_check?(object_id) ? previous : Grant::Autosave::Operation.new
     operation.checked << object_id
     @_autosave_operation = operation
     # A value that could not be converted to its column's type was recorded
