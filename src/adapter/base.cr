@@ -7,6 +7,7 @@ require "./error_translator"
 require "./placeholder_scanner"
 require "./server_version"
 require "./pool_support"
+require "./driver_transaction"
 require "../grant/advisory_lock"
 
 # The Base Adapter specifies the interface that will be used by the model
@@ -443,26 +444,34 @@ abstract class Grant::Adapter::Base
   #
   # The connection is held for the whole block, so keep slow non-database work
   # out of it: a fiber that idles while holding a connection starves the pool.
+  #
+  # A transaction opened with `begin_transaction` has to end before the block
+  # does: one that is still open is rolled back, and
+  # `Grant::Transaction::LeftOpenError` says so.
+  #
+  # Written without `return`, for the reason that `Grant::Transaction.run` gives.
   def with_connection(& : DB::Connection -> T) : T forall T
     owned = Grant::SchemaTenant.current_connection?(self) ||
             Grant::Transaction.current_connection?(self) ||
             pinned_connection?
-    return yield owned if owned
-
-    open_pool_connection do |conn|
-      pins = (Fiber.current.grant_pinned_connections ||= {} of UInt64 => DB::Connection)
-      pins[object_id] = conn
-      begin
-        yield conn
-      ensure
-        pins.delete(object_id)
+    if owned
+      yield owned
+    else
+      open_transaction_connection do |conn|
+        pins = (Fiber.current.grant_pinned_connections ||= {} of Grant::Adapter::Base => DB::Connection)
+        pins[self] = conn
+        begin
+          Grant::Transaction.undoing_what_is_left_open(conn) { yield conn }
+        ensure
+          pins.delete(self)
+        end
       end
     end
   end
 
   # The connection `#with_connection` pinned for this fiber, if any.
   def pinned_connection? : DB::Connection?
-    Fiber.current.grant_pinned_connections.try(&.[object_id]?)
+    Fiber.current.grant_pinned_connections.try(&.[self]?)
   end
 
   # Always checks out a fresh connection from the pool, bypassing the
@@ -490,9 +499,9 @@ abstract class Grant::Adapter::Base
     end
   end
 
-  # Checks out a connection of its own for a transaction. Nothing is retried once
-  # the block has started, and there is no `return` around the block (see
-  # `Grant::Transaction.run`).
+  # Checks out a connection for a whole transaction or `#with_connection` block.
+  # Nothing is retried once the block has started, and there is no `return`
+  # around the block (see `Grant::Transaction.run`).
   #
   # :nodoc:
   def open_transaction_connection(& : DB::Connection -> T) : T forall T

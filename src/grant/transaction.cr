@@ -93,6 +93,24 @@ module Grant::Transaction
     end
   end
 
+  # Raised when the block that lent a connection (`with_connection`, or
+  # `Grant::SchemaTenant.with`) ends while a transaction that `begin_transaction`
+  # opened on it is still open. The transaction was rolled back, with its
+  # savepoints. When the block raises an error of its own, that error reaches the
+  # caller and the rollback is logged.
+  #
+  # ```
+  # User.with_connection do |raw|
+  #   raw.begin_transaction
+  #   User.create!(name: "Ada")
+  # end # raises LeftOpenError, and Ada is not stored
+  # ```
+  class LeftOpenError < Grant::ErrorBase
+    def initialize(message : String = "A transaction opened with begin_transaction was still open when the block that lent its connection ended, so it was rolled back. End it with commit or rollback before the block ends.", cause : ::Exception? = nil)
+      super(message, cause)
+    end
+  end
+
   # Raised in place of COMMIT when the database has already given up the
   # transaction. PostgreSQL does that when a statement in it fails, also when the
   # app rescues the error or `destroy` returns `false` for it: it answers COMMIT
@@ -316,6 +334,11 @@ module Grant::Transaction
     getter state : TransactionState?
     @savepoint : SavepointMarker?
     @settled : Bool = false
+
+    # Undoes what the start of a savepoint changed for this fiber.
+    #
+    # :nodoc:
+    property leave_level : Proc(Nil)? = nil
 
     # :nodoc:
     def initialize(@state : TransactionState?)
@@ -1047,7 +1070,12 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.execute_begin(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options) : Nil
-    begin_statements(adapter, options).each { |statement| execute_control(conn, adapter, statement) }
+    send_begin(conn, adapter, begin_statements(adapter, options))
+  end
+
+  @[TypeOnce]
+  private def self.send_begin(conn : DB::Connection, adapter : Grant::Adapter::Base, statements : Array(String)) : Nil
+    statements.each { |statement| execute_control(conn, adapter, statement) }
     conn.grant_enter_transaction
   end
 
@@ -1101,35 +1129,46 @@ module Grant::Transaction
   def self.begin_manual(adapter : Grant::Adapter::Base, options : Options) : Handle
     if state = current_state_for?(adapter)
       raise Grant::TransactionIsolationError.new if options.isolation
-      name = state.next_savepoint_name
-      marks = savepoint_marks(state)
-      execute_control(state.connection, adapter, "SAVEPOINT #{name}")
-      publish_transaction_start(state, name)
-      handle = Handle.new(state, SavepointMarker.new(name, marks))
-      state.manual_savepoints << handle
-      return handle
+      return begin_manual_savepoint(state)
     end
 
-    owned = false
-    conn = Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?
-    unless conn
-      conn = adapter.database.checkout
-      owned = true
+    statements = begin_statements(adapter, options)
+    if conn = Grant::SchemaTenant.current_connection?(adapter) || adapter.pinned_connection?
+      return begin_manual_real(conn, adapter, options, statements)
     end
 
+    begin_manual_real(adapter.database.checkout, adapter, options, statements, owned: true)
+  end
+
+  # Opens a savepoint of *state* that stays open until its handle ends it.
+  @[TypeOnce]
+  private def self.begin_manual_savepoint(state : TransactionState) : Handle
+    name = state.next_savepoint_name
+    marks = savepoint_marks(state)
+    execute_control(state.connection, state.adapter, "SAVEPOINT #{name}")
+    publish_transaction_start(state, name)
+    handle = Handle.new(state, SavepointMarker.new(name, marks))
+    state.manual_savepoints << handle
+    handle
+  end
+
+  # Opens a real transaction on *conn* with *statements*. When *owned*, its end
+  # gives *conn* back to the pool.
+  @[TypeOnce]
+  private def self.begin_manual_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, statements : Array(String), owned : Bool = false) : Handle
     begin
-      execute_begin(conn, adapter, options)
+      send_begin(conn, adapter, statements)
     rescue ex
       conn.release if owned
       raise ex
     end
 
-    new_state = TransactionState.new(conn, options, adapter)
-    new_state.manual = true
-    new_state.owns_connection = owned
-    fiber_stack.push(new_state)
-    publish_transaction_start(new_state, nil)
-    new_state.handle
+    state = TransactionState.new(conn, options, adapter)
+    state.manual = true
+    state.owns_connection = owned
+    fiber_stack.push(state)
+    publish_transaction_start(state, nil)
+    state.handle
   end
 
   # :nodoc:
@@ -1139,6 +1178,7 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
+      leave_level(handle)
       execute_control(state.connection, state.adapter, "RELEASE SAVEPOINT #{savepoint.name}")
       handle.settle
       state.manual_savepoints.delete(handle)
@@ -1158,6 +1198,7 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
+      leave_level(handle)
       rollback_to_savepoint(state, savepoint.name, savepoint.marks)
       handle.settle
       state.manual_savepoints.delete(handle)
@@ -1167,6 +1208,15 @@ module Grant::Transaction
 
     raise NotOpenError.new("Transaction was not opened with begin_transaction") unless state.manual?
     settle_manual(state, Grant::Events::TransactionOutcome::Rollback)
+  end
+
+  # Comes before the statement that ends the savepoint of *handle*. Runs once, also
+  # when that statement fails and another end follows.
+  @[TypeOnce]
+  private def self.leave_level(handle : Handle) : Nil
+    return unless leave_level = handle.leave_level
+    handle.leave_level = nil
+    leave_level.call
   end
 
   # Settles a manual transaction, gives its connection back and runs the

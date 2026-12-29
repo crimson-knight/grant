@@ -55,6 +55,9 @@ module Grant
     # end
     # ```
     #
+    # A transaction opened with `begin_transaction` has to end before the
+    # outermost block does, as in `with_connection`.
+    #
     # Pass `adapter: Model.adapter` when an application has multiple database
     # connections and the default connection is not the tenant database.
     def self.with(schema : String, adapter : Grant::Adapter::Base? = nil, & : -> T) : T forall T
@@ -322,7 +325,8 @@ module Grant
             close_on_failure: true
           ) do
             connection.exec(search_path_sql(adapter, schema))
-            yield
+            # Comes before the reset, which a later ROLLBACK would undo.
+            Grant::Transaction.undoing_what_is_left_open(connection) { yield }
           end
         ensure
           clear_current_context(context)

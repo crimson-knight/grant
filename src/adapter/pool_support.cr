@@ -365,8 +365,8 @@ abstract class DB::Connection
 end
 
 class Fiber
-  # Fiber-local map of the connections `Adapter#with_connection` pinned, keyed
-  # by adapter object id.
+  # Fiber-local map from an adapter to the connection that its `#with_connection`
+  # pinned.
   # :nodoc:
-  property grant_pinned_connections : Hash(UInt64, DB::Connection)?
+  property grant_pinned_connections : Hash(Grant::Adapter::Base, DB::Connection)?
 end
