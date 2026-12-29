@@ -375,6 +375,15 @@ describe "records that hold each other" do
       first.save!
       cover.save!
       AcsCover.first!.acs_publisher_id.should be_nil
+
+      second = AcsPublisher.new(name: "Second")
+      third = AcsPublisher.create!(name: "Third")
+      other_cover = AcsCover.new(title: "Red")
+      other_cover.acs_publisher = second
+      other_cover.acs_publisher = third
+      second.save!
+      other_cover.save!
+      AcsCover.find!(other_cover.id).acs_publisher_id.should eq(third.id)
     end
 
     it "gives its key to a clone, and none to a dup" do
