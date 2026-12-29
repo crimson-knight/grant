@@ -21,19 +21,22 @@ module Changelog
   # What stops a command, in words for its author.
   class Refused < StandardError; end
 
-  POINTER = 'The entries of the next release are the files in `docs/unreleased/`.'
+  USAGE = 'usage: ruby scripts/changelog.rb check | release YYYY-MM-DD | released'
+  FOLDER = 'docs/unreleased'
+  POINTER = "The entries of the next release are the files in `#{FOLDER}/`."
   OPEN_SECTION = "\n## Unreleased\n\n#{POINTER}\n\n"
   OPEN_SECTION_ALONE = /#{Regexp.escape(OPEN_SECTION)}(?=## |\z)/.freeze
   ENTRY_NAME = /\A([1-9][0-9]*)(?:-[a-z0-9]+)*\.md\z/.freeze
 
   module_function
 
-  # The reason why this file is no entry, or nil when it is one.
+  # The rule that this file breaks, or nil when it is an entry.
   def fault_in_entry(name, text)
-    return "#{name}: name it ISSUE.md or ISSUE-word.md" unless name.match?(ENTRY_NAME)
+    return "#{name}: name it ISSUE.md or ISSUE-word.md" unless name.valid_encoding? && name.match?(ENTRY_NAME)
     return "#{name}: is not UTF-8" unless text.valid_encoding?
     return "#{name}: starts with \"- \"" unless text.start_with?('- ')
-    return "#{name}: ends with one line break" unless text.match?(/[^\s]\n\z/)
+    return "#{name}: ends with one line break" unless text.end_with?("\n") && !text.end_with?("\n\n")
+    return "#{name}: has no space at the end of a line" if text.match?(/[^\S\n]$/)
     return "#{name}: indents every line below a \"- \" line by two spaces" unless text.lines.all? { |line| line.match?(/\A(?:- |  |\n)/) }
 
     nil
@@ -43,7 +46,7 @@ module Changelog
   def list_of_faults(changelog, entries)
     faults = entries.sort.map { |name, text| fault_in_entry(name, text) }.compact
     unless changelog.match?(OPEN_SECTION_ALONE) && changelog.scan(/^## Unreleased/).size == 1
-      faults << "CHANGELOG.md: keep \"## Unreleased\" with only its line \"#{POINTER}\"; an entry is a file in docs/unreleased/"
+      faults << "CHANGELOG.md: keep \"## Unreleased\" with only its line \"#{POINTER}\"; an entry is a file in #{FOLDER}/"
     end
     faults
   end
@@ -52,7 +55,7 @@ module Changelog
   def released(changelog, entries, version:, date:, floor:)
     faults = list_of_faults(changelog, entries)
     raise Refused, faults.join("\n") unless faults.empty?
-    raise Refused, 'docs/unreleased/ has no entry to release' if entries.empty?
+    raise Refused, "#{FOLDER}/ has no entry to release" if entries.empty?
     raise Refused, "CHANGELOG.md already has a section for #{version}" if changelog.match?(/^## \[?v?#{Regexp.escape(version)}\]?(?:\s|$)/)
 
     body = entries.sort_by { |name, _| [name[ENTRY_NAME, 1].to_i, name] }.map(&:last).join
@@ -62,11 +65,31 @@ module Changelog
 
   # A date as it stands in a heading; the calendar has to know it.
   def date(text)
-    raise Refused, 'usage: ruby scripts/changelog.rb release YYYY-MM-DD' unless text.to_s.match?(/\A\d{4}-\d{2}-\d{2}\z/)
+    raise Refused, USAGE unless text.match?(/\A\d{4}-\d{2}-\d{2}\z/)
 
     Date.strptime(text, '%Y-%m-%d').to_s
   rescue ArgumentError
     raise Refused, "#{text} is no date"
+  end
+
+  # The version in this shard.yml.
+  def version(shard)
+    shard_value(shard, 'version')[/\A[0-9A-Za-z.+-]+\z/] || raise(Refused, 'shard.yml has no version')
+  end
+
+  # The `>=` bound of `crystal:`, as `scripts/crystal-floor.sh floor` reads it.
+  def floor(shard)
+    shard_value(shard, 'crystal')[/.*>=\s*([0-9]+\.[0-9]+\.[0-9]+)/, 1] || raise(Refused, 'shard.yml has no crystal: ">= X.Y.Z"')
+  end
+
+  # The value of a top-level key without its quotes, or an empty text.
+  def shard_value(shard, key)
+    shard[/^#{key}:[ \t]*['"]?([^'"\n]*)['"]?[ \t]*$/, 1].to_s.strip
+  end
+
+  # "1 entry waits", "2 entries wait".
+  def count(entries, one, many)
+    "#{entries.size} #{entries.size == 1 ? one : many}"
   end
 
   # The repository at *root*: reads the files, and writes what `released` says.
@@ -75,66 +98,87 @@ module Changelog
       @root = root
     end
 
+    # Runs the command that *words* name, and returns what it says.
+    def run(words)
+      case words.first
+      when 'check' then return check if words.size == 1
+      when 'released' then return released if words.size == 1
+      when 'release' then return release(words.last) if words.size == 2
+      end
+      raise Refused, USAGE
+    end
+
     def check
-      faults = Changelog.list_of_faults(changelog, entries)
+      faults = Changelog.list_of_faults(read('CHANGELOG.md'), entries)
       raise Refused, faults.join("\n") unless faults.empty?
 
-      "#{entries.size} changelog entries wait in docs/unreleased/"
+      "#{Changelog.count(entries, 'changelog entry waits', 'changelog entries wait')} in #{FOLDER}/"
     end
 
     def released
       check
-      raise Refused, "waiting in docs/unreleased/: #{entries.keys.sort.join(', ')}" unless entries.empty?
+      raise Refused, "waiting in #{FOLDER}/: #{entries.keys.sort.join(', ')}" unless entries.empty?
 
       'no changelog entry waits'
     end
 
     def release(date)
       waiting = entries
-      version = shard_value(/^version: *"?([0-9A-Za-z.+-]+)"?$/, 'version')
-      floor = shard_value(/^crystal: *["']?>= *([0-9]+\.[0-9]+\.[0-9]+)/, 'crystal: ">= X.Y.Z"')
-      text = Changelog.released(changelog, waiting, version: version, date: Changelog.date(date), floor: floor)
-      # Whole or not at all; the entry files go only after the section is there.
-      File.write("#{path('CHANGELOG.md')}.new", text)
-      File.rename("#{path('CHANGELOG.md')}.new", path('CHANGELOG.md'))
-      waiting.each_key { |name| File.delete(path('docs/unreleased', name)) }
-      "#{waiting.size} entries are now in the section for #{version}"
+      shard = read('shard.yml')
+      version = Changelog.version(shard)
+      write(Changelog.released(read('CHANGELOG.md'), waiting, version: version, date: Changelog.date(date), floor: Changelog.floor(shard)))
+      waiting.each_key { |name| delete("#{FOLDER}/#{name}") }
+      "#{Changelog.count(waiting, 'entry is', 'entries are')} now in the section for #{version}"
     end
 
     private
 
-    def path(*parts)
-      File.join(@root, *parts)
+    def path(name)
+      File.join(@root, name)
     end
 
-    def read(*parts)
-      File.read(path(*parts), encoding: 'UTF-8')
-    end
-
-    def changelog
-      read('CHANGELOG.md')
-    end
-
+    # The files that wait, by name. A folder among them is refused here.
     def entries
-      names = Dir.exist?(path('docs/unreleased')) ? Dir.children(path('docs/unreleased')) : []
-      (names - ['README.md']).map { |name| [name, read('docs/unreleased', name)] }.to_h
+      names = attempt(FOLDER, 'read') { Dir.children(path(FOLDER), encoding: 'UTF-8') } - ['README.md']
+      names.map { |name| [name, contents("#{FOLDER}/#{name}")] }.to_h
     end
 
-    def shard_value(pattern, label)
-      read('shard.yml')[pattern, 1] || raise(Refused, "shard.yml has no #{label}")
+    def read(name)
+      text = contents(name)
+      raise Refused, "#{name}: is not UTF-8" unless text.valid_encoding?
+
+      text
+    end
+
+    def contents(name)
+      attempt(name, 'read') { File.read(path(name), encoding: 'UTF-8') }
+    end
+
+    # Whole or not at all; the entry files go only after the section is there.
+    def write(changelog)
+      attempt('CHANGELOG.md', 'written') do
+        File.write(path('CHANGELOG.md.new'), changelog)
+        File.rename(path('CHANGELOG.md.new'), path('CHANGELOG.md'))
+      end
+    end
+
+    def delete(name)
+      attempt(name, 'deleted; CHANGELOG.md has its text') { File.delete(path(name)) }
+    end
+
+    def attempt(name, action)
+      yield
+    rescue Errno::ENOENT
+      raise Refused, "#{name}: is missing"
+    rescue SystemCallError
+      raise Refused, "#{name}: cannot be #{action}"
     end
   end
 end
 
 if $PROGRAM_NAME == __FILE__
-  repository = Changelog::Repository.new(File.expand_path('..', __dir__))
   begin
-    case ARGV.first
-    when 'check' then puts repository.check
-    when 'release' then puts repository.release(ARGV[1])
-    when 'released' then puts repository.released
-    else raise Changelog::Refused, 'usage: ruby scripts/changelog.rb check | release YYYY-MM-DD | released'
-    end
+    puts Changelog::Repository.new(File.expand_path('..', __dir__)).run(ARGV)
   rescue Changelog::Refused => e
     warn e.message
     exit 1
