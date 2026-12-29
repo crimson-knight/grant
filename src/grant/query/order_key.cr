@@ -1,4 +1,5 @@
 require "../strict_annotations"
+require "./decimal_reading"
 
 # :nodoc:
 # Reads the ORDER BY values that a merge of several result sets compares.
@@ -9,11 +10,7 @@ require "../strict_annotations"
 # `Float64`. Both adapters add `read_with_exact_decimal` to their result sets,
 # which keeps every digit and compares as a number.
 module Grant::Query::OrderKey
-  {% if Grant::BIG_DECIMAL_SUPPORT %}
-    alias ExactDecimal = ::BigDecimal
-  {% else %}
-    alias ExactDecimal = Grant::Decimal128
-  {% end %}
+  alias ExactDecimal = DecimalReading::ExactDecimal
 
   # Raised for an ORDER BY value that cannot be compared outside its database.
   class UnsupportedValueError < Grant::ErrorBase
@@ -22,26 +19,23 @@ module Grant::Query::OrderKey
   # The next column of *result* as a value the merge can compare.
   # collar: none, only the merging executors call it; order_key_spec.cr (reading the key of a row) covers it with both limits.
   def self.read(result : ::DB::ResultSet) : Grant::Columns::Type
-    value = result.responds_to?(:read_with_exact_decimal) ? result.read_with_exact_decimal : result.read
+    value = DecimalReading.driver_value(result)
+    return decimal(value.text) if value.is_a?(DecimalReading::ServerDecimal)
     return value if value.is_a?(Grant::Columns::Type)
     raise UnsupportedValueError.new("Cannot merge rows ordered by a #{value.class} value; order by a number, text, time, boolean or UUID column")
   end
 
-  {% if Grant::BIG_DECIMAL_SUPPORT %}
-    # The exact number written as *text* by a NUMERIC or DECIMAL column. NaN
-    # raises.
-    @[TypeOnce]
-    def self.decimal(text : String) : ExactDecimal
-      ::BigDecimal.new(text)
-    rescue InvalidBigDecimalException
+  # The exact number written as *text* by a NUMERIC or DECIMAL column. NaN
+  # raises, and so does a number past 38 digits without BigDecimal support.
+  @[TypeOnce]
+  # collar: none, .read calls it; order_key_spec.cr covers it with both limits
+  def self.decimal(text : String) : ExactDecimal
+    DecimalReading.exact(text)
+  rescue Grant::DecimalReadError
+    {% if Grant::BIG_DECIMAL_SUPPORT %}
       raise UnsupportedValueError.new("Cannot merge rows ordered by the decimal #{text}")
-    end
-  {% else %}
-    # The exact number written as *text* by a NUMERIC or DECIMAL column. NaN
-    # and a number past 38 digits raise.
-    @[TypeOnce]
-    def self.decimal(text : String) : ExactDecimal
-      Grant::Decimal128.parse?(text) || raise UnsupportedValueError.new("Cannot merge rows ordered by the decimal #{text}; without `require \"big\"` before Grant it holds up to 38 digits")
-    end
-  {% end %}
+    {% else %}
+      raise UnsupportedValueError.new("Cannot merge rows ordered by the decimal #{text}; without `require \"big\"` before Grant it holds up to 38 digits")
+    {% end %}
+  end
 end

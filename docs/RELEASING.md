@@ -58,15 +58,26 @@ fails if any of these fails:
 - `CHANGELOG.md` has a section for that version with a
   `Minimum Crystal:` line equal to the `shard.yml` floor, and no entry file
   waits in `docs/unreleased/`;
+- every dependency in `shard.yml`, the drivers included, names one version
+  that is published: its repository has the tag `vX.Y.Z`, on the commit that
+  `shard.yml` pins. An app that asks for this Grant and for a driver by its
+  version installs (`scripts/dependency_tags.rb`);
 - the tag's exact commit passes the full `spec.yml` matrix, including both
   MySQL and PostgreSQL versions, both SQLite implementations, the four link
   checks, Windows, the floor version and the coverage check.
 
-Run the first two checks locally before tagging:
+Run the first three checks locally before tagging:
 
 ```sh
-scripts/crystal-floor.sh release-check vX.Y.Z
+SHARDS=shards-alpha scripts/crystal-floor.sh release-check vX.Y.Z
 ```
+
+`SHARDS` names the program that installs the test app; it is `shards` when
+unset. When a dependency has no tag yet, publish its release first: Grant's own
+specs install it by commit and stay green without the tag. Git gives up a
+repository that stays silent over HTTP for 60 seconds
+(`GIT_HTTP_LOW_SPEED_TIME` sets another time), and `shards` asks three times;
+the check then stops and names the dependency.
 
 If the release workflow fails, fix `main`, delete the tag
 (`git push origin :refs/tags/vX.Y.Z`), and tag again.

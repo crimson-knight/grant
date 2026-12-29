@@ -374,7 +374,7 @@ module Grant
       @[TypeOnce]
       def async_pluck(column : Symbol | String) : AsyncResult(Array(Grant::Columns::Type))
         AsyncResult(Array(Grant::Columns::Type)).new do
-          pluck(column)
+          pluck_one(column)
         end
       end
 

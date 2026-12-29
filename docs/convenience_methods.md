@@ -33,6 +33,9 @@ ordered_names = User.order(created_at: :desc).pluck(:name)
 users_in_age_range = User.where(age: 25..35).pluck(:name)
 ```
 
+A decimal column comes in the type and with the digits that the record has. See
+[Exact Decimals and Money](core-features/models-and-columns.md#exact-decimals-and-money).
+
 ### pick
 
 Extract column values from the first record only. This is equivalent to `limit(1).pluck(...).first?`.
