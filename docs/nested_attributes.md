@@ -208,7 +208,9 @@ end
 
 2. When you set nested attributes, they're stored in `@_nested_attributes_data`
 
-3. When `enable_nested_saves` is called, it sets up an `after_save` callback. A `belongs_to` parent does not wait for it: the parent is saved before the record, with or without `enable_nested_saves`.
+3. When `enable_nested_saves` is called, it sets up an `after_save` callback. A `belongs_to` parent does not wait for it: the parent is saved before the record, with or without `enable_nested_saves`. With `autosave: false` on the association, only a parent that took nested attributes is saved. Any other parent is treated as if there were no `accepts_nested_attributes_for`.
+
+   Attributes for a `belongs_to` parent that the record does not have are reported as an error on the record by every save (with `enable_nested_saves`). That ends when the record gets another parent, through `publisher=` or the foreign key, when attributes are submitted again, and with `reload`. `reload` also discards the attributes submitted for the parent.
 
 4. After the parent record saves successfully, the callback processes all nested attributes:
    - Creates new records (unless `update_only: true`)
