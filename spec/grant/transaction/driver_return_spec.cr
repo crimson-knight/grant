@@ -387,7 +387,7 @@ describe Grant::Adapter::PoolSupport do
 
     context "at the boundary, a statement that ends with its own work" do
       it "asks nothing" do
-        {"SELECT 1", " \n\tselect 1", "INSERT INTO a VALUES (1)", "UPDATE a SET b = 1", "delete from a", "REPLACE INTO a VALUES (1)", "WITH a AS (SELECT 1) SELECT * FROM a", "SHOW TABLES", "EXPLAIN SELECT 1", "SELECT(1)"}.each do |sql|
+        {"SELECT 1", " \n\tselect 1", "INSERT INTO a VALUES (1)", "UPDATE a SET b = 1", "delete from a", "REPLACE INTO a VALUES (1)", "WITH a AS (SELECT 1) SELECT * FROM a", "SHOW TABLES", "EXPLAIN SELECT 1", "SELECT(1)", "SELECT", "\v\fselect 1"}.each do |sql|
           Grant::Adapter::PoolSupport.leaves_no_transaction?(sql).should be_true, sql
         end
       end
@@ -395,7 +395,7 @@ describe Grant::Adapter::PoolSupport do
 
     context "just past the boundary, any other text" do
       it "asks" do
-        {"", " ", "BEGIN", "START TRANSACTION", "CALL a()", "SET autocommit = 0", "SELECTED", "/* a */ SELECT 1"}.each do |sql|
+        {"", " ", "BEGIN", "START TRANSACTION", "CALL a()", "SET autocommit = 0", "SELECTED", "SELECT_1", "SELECT1", "SELECTé", "/* a */ SELECT 1"}.each do |sql|
           Grant::Adapter::PoolSupport.leaves_no_transaction?(sql).should be_false, sql
         end
       end

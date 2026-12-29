@@ -31,6 +31,8 @@ module Grant
 
       private START = Time.instant
 
+      private WORDS_WITHOUT_A_TRANSACTION = {"select", "insert", "update", "delete", "replace", "with", "show", "explain"}
+
       # Milliseconds since the process started, on the monotonic clock. Cheap to
       # store in an atomic and immune to wall-clock changes.
       def self.ticks : Int64
@@ -66,7 +68,21 @@ module Grant
       # :nodoc:
       # collar: none, driver_return_spec.cr checks each word and the inputs beside them.
       def self.leaves_no_transaction?(sql : String) : Bool
-        sql.matches?(/\A\s*(?:select|insert|update|delete|replace|with|show|explain)\b/i)
+        start = 0
+        while start < sql.bytesize && sql.byte_at(start).unsafe_chr.ascii_whitespace?
+          start += 1
+        end
+        finish = start
+        while finish < sql.bytesize && word_byte?(sql.byte_at(finish))
+          finish += 1
+        end
+        WORDS_WITHOUT_A_TRANSACTION.includes?(sql.byte_slice(start, finish - start).downcase)
+      end
+
+      # A letter outside ASCII belongs to the word, so that word is unknown.
+      # collar: none, .leaves_no_transaction? alone calls it; driver_return_spec.cr has a word with each kind of byte after it
+      private def self.word_byte?(byte : UInt8) : Bool
+        byte >= 0x80_u8 || byte === '_' || byte.unsafe_chr.ascii_alphanumeric?
       end
 
       # The pause before retry number *attempt* (0-based): *base* doubled per
