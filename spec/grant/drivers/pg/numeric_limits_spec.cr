@@ -124,7 +124,7 @@ describe Numeric do
     context "just past the boundary: a result below zero in its unsigned type" do
       it "raises on a difference below zero, which to_i32 allows" do
         numeric = decode_text("10000")
-        expect_raises(OverflowError) { numeric.ndigits - 1 - numeric.weight }
+        expect_raises(OverflowError, "Arithmetic overflow") { numeric.ndigits - 1 - numeric.weight }
         (numeric.ndigits.to_i32 - 1 - numeric.weight).should eq(-1)
       end
     end
