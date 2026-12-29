@@ -256,18 +256,18 @@ describe "Whether a statement may abort, next to C SQLite 3.55.0" do
   # table around the query, for the columns that the row has.
   describe "a trigger step that writes a table called old or new" do
     {"old", "new"}.each do |name|
-      tables = plain + ["CREATE TABLE #{name} (c, a AS (abs(c)), f AS (abs(c)))", "CREATE VIEW w AS SELECT a FROM s"]
+      tables = ["CREATE TABLE r (a, b)", "INSERT INTO r VALUES (1, 2), (2, 3)", "CREATE TABLE #{name} (c, a AS (abs(c)), f AS (abs(c)))", "CREATE VIEW w AS SELECT a FROM r"]
       step = ->(column : String) { "BEGIN DELETE FROM #{name} WHERE EXISTS (SELECT 1 WHERE #{name}.#{column} = 77); END" }
       {"a" => false, "f" => true}.each do |column, expected|
         Rules.check("an UPDATE of a table with the column a reads #{name}.#{column}", expected,
-          tables + ["CREATE TRIGGER s_after AFTER UPDATE ON s #{step.call(column)}"], "UPDATE s SET b = #{long}")
+          tables + ["CREATE TRIGGER r_after AFTER UPDATE ON r #{step.call(column)}"], "UPDATE r SET b = #{long}")
         Rules.check("an UPDATE of a view with the column a reads #{name}.#{column}", expected,
           tables + ["CREATE TRIGGER w_instead INSTEAD OF UPDATE ON w #{step.call(column)}"], "UPDATE w SET a = #{long}")
       end
       Rules.check("an INSERT reads #{name}.a, and has no row OLD", name == "old",
-        tables + ["CREATE TRIGGER s_after AFTER INSERT ON s #{step.call("a")}"], "INSERT INTO s VALUES (1, 1), (2, #{long})")
+        tables + ["CREATE TRIGGER r_after AFTER INSERT ON r #{step.call("a")}"], "INSERT INTO r VALUES (1, 1), (2, #{long})")
       Rules.check("a DELETE reads #{name}.a, and has no row NEW", name == "new",
-        tables + ["CREATE TRIGGER s_after AFTER DELETE ON s #{step.call("a")}"], "DELETE FROM s WHERE b <> #{long}")
+        tables + ["CREATE TRIGGER r_after AFTER DELETE ON r #{step.call("a")}"], "DELETE FROM r WHERE b <> #{long}")
     end
   end
 
