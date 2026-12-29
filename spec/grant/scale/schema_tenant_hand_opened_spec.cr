@@ -535,7 +535,7 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
           list_of_undone = [] of DB::Transaction
           pool.in_tenant(ACME) do
             list_of_kept << pool.begin_transaction
-            pool.store("of Grant's handle")
+            pool.store("of the handle")
           end
           pool.adapter.pool_stat.busy.should eq(1)
 
@@ -553,7 +553,7 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
 
           list_of_kept.map(&.open?).should eq([true])
           list_of_kept.each(&.commit)
-          pool.stored(ACME).should eq(["of Grant's handle"])
+          pool.stored(ACME).should eq(["of the handle"])
           pool.should_have_default_paths
         end
       end

@@ -1,3 +1,4 @@
+require "log/spec"
 require "../../spec_helper"
 require "../../support/refused_statement"
 require "./driver_transaction_note"
@@ -84,9 +85,7 @@ describe "an end that the database refuses" do
         end.should be(error)
 
         logs.check(:warn, "Preserving the block's own error after its rollback failed")
-        cause = logs.entry.exception
-        cause.should be_a(Grant::StatementInvalid)
-        cause.try(&.cause).should be(refusal)
+        logs.entry.exception.should be(refusal)
       end
 
       should_have_undone_everything
