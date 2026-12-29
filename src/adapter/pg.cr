@@ -21,6 +21,12 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
     super || (connection.is_a?(Grant::PG::Connection) && connection.transaction_aborted?)
   end
 
+  # Whether a transaction is open on *connection*, also one begun with SQL text,
+  # by the state the server sent with its latest answer. Sends nothing.
+  def transaction_open?(connection : DB::Connection) : Bool
+    connection.is_a?(Grant::PG::Connection) && connection.transaction_open?
+  end
+
   # Normalize PostgreSQL-specific values after the driver has decoded them.
   # Numeric and geometric values use strings to preserve their exact text;
   # arrays use the driver's text representation when their element types are

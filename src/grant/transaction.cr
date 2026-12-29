@@ -128,6 +128,16 @@ module Grant::Transaction
     end
   end
 
+  # Raised by `Handle#commit` and `Handle#rollback` while a
+  # `Grant::SchemaTenant.with` block uses the connection that the transaction gives
+  # back to the pool at its end. Nothing was sent, and the transaction is still
+  # open: end it after the block.
+  class TenantBlockOpenError < Grant::ErrorBase
+    def initialize(schema : String)
+      super("The transaction was not ended: the tenant block of #{schema.inspect} still uses its connection. End the transaction after the block, or begin it inside the block.")
+    end
+  end
+
   # Raised when a savepoint name is not a safe SQL identifier.
   class InvalidSavepointNameError < Grant::ErrorBase
   end
@@ -444,6 +454,17 @@ module Grant::Transaction
       return state if state.adapter.same?(adapter)
     end
     nil
+  end
+
+  # Returns the handle that a ROLLBACK on *adapter* would take back first: the
+  # last savepoint opened with `begin_transaction`, otherwise the innermost open
+  # transaction, or `nil` without one.
+  # :nodoc:
+  @[TypeOnce]
+  def self.innermost_handle_for?(adapter : Grant::Adapter::Base) : Handle?
+    state = current_state_for?(adapter)
+    return unless state
+    state.manual_savepoints.last? || state.handle
   end
 
   # Returns the `Handle` of the innermost open transaction, or a null handle.
@@ -764,7 +785,10 @@ module Grant::Transaction
   @[TypeOnce]
   private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32)) : Nil
     ended = !state.ended_by.nil?
-    execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}") unless ended
+    unless ended
+      execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}")
+      Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection)
+    end
     restore_savepoint_records(state, marks[:records])
     prune_after_all(state, marks[:after_all])
     return if ended
@@ -925,7 +949,10 @@ module Grant::Transaction
   @[TypeOnce]
   private def self.abort_real(state : TransactionState, callbacks : Array(Proc(Nil))) : Nil
     state.raw_connection.grant_leave_transaction
-    execute_control(state.raw_connection, state.adapter, "ROLLBACK") unless state.begin_pending?
+    return if state.begin_pending?
+
+    execute_control(state.raw_connection, state.adapter, "ROLLBACK")
+    Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection, goes_back: state.owns_connection?)
   ensure
     callbacks.concat(finalize_rollback(state))
   end
@@ -1146,6 +1173,12 @@ module Grant::Transaction
   # callbacks that are due.
   @[TypeOnce]
   private def self.settle_manual(state : TransactionState, outcome : Grant::Events::TransactionOutcome) : Nil
+    # The end gives the connection back, and the tenant's block goes on with it.
+    step = Grant::SchemaTenant.path_step_on(state.raw_connection, state.adapter, Grant::SchemaTenant::PathMoment::BeforeAnEnd, goes_back: state.owns_connection?)
+    if step.refuse? && (schema = Grant::SchemaTenant.schema_on?(state.raw_connection))
+      raise TenantBlockOpenError.new(schema)
+    end
+
     callbacks = [] of Proc(Nil)
     begin
       begin
@@ -1162,7 +1195,24 @@ module Grant::Transaction
   private def self.release_manual(state : TransactionState) : Nil
     state.manual_savepoints.each(&.settle)
     state.manual_savepoints.clear
-    state.connection.release if state.owns_connection?
+    return unless state.owns_connection?
+
+    Grant::SchemaTenant.reset_path_at_return(state.adapter, state.raw_connection)
+    state.raw_connection.release
+  end
+
+  # Whether a handle of this fiber still has a transaction open on *connection*,
+  # which the caller is about to give back to the pool. The transaction owns the
+  # connection from then on, as one that began outside every block does.
+  # :nodoc:
+  @[TypeOnce]
+  def self.keep_connection?(connection : DB::Connection) : Bool
+    return false if connection.closed?
+
+    state = stack_for_current_fiber?.try(&.find { |open| open.manual? && open.open? && open.raw_connection.same?(connection) })
+    return false unless state
+    state.owns_connection = true
+    true
   end
 
   # Runs *block* inside a named savepoint of the open transaction on *adapter*.
