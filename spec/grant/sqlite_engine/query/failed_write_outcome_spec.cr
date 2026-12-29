@@ -196,3 +196,12 @@ describe "Boolean names in a failed UPDATE" do
     "UPDATE t SET v = #{oversized} WHERE true OR id = 1", "string or blob too big",
     {"SELECT * FROM t ORDER BY id" => ["1|1", "2|2", "3|3"]}, ["COMMIT"])
 end
+
+describe "a single VALUES row that exceeds the length limit" do
+  before = ["CREATE TABLE t(v)", "BEGIN", "INSERT INTO t VALUES (1)"]
+  insert = "INSERT INTO t(v) VALUES (zeroblob(1000000001))"
+  FailedWriteFixture.check("RETURNING keeps the transaction", before, "#{insert} RETURNING v", "string or blob too big",
+    {"SELECT v FROM t" => ["1"]}, ["COMMIT"])
+  FailedWriteFixture.check("the plain INSERT ends the transaction", before, insert, "string or blob too big",
+    {"SELECT v FROM t" => [] of String}, ["BEGIN", "COMMIT"])
+end

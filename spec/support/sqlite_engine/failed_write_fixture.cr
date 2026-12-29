@@ -45,3 +45,48 @@ module FailedWriteFixture
     end
   end
 end
+
+module FailedWriteFixture
+  private def self.recovery_error(action : String, grant : Bool) : String?
+    if action == "BEGIN"
+      "cannot start a transaction within a transaction" if grant
+    elsif !grant
+      "cannot commit - no transaction is active"
+    end
+  end
+
+  # Exercises both recovery paths from a fresh transaction on each engine.
+  def self.recovery(description : String, setup : Array(String), statement : String) : Nil
+    {"COMMIT", "BEGIN"}.each do |action|
+      it "#{description} followed by #{action}" do
+        ReplaceDifferential.with_pair do |pair|
+          {true, false}.each do |grant|
+            next unless grant || SQLiteEngineReferenceLibrary.linked?
+            step = ->(sql : String) { grant ? ReplaceDifferential.engine_step(pair, sql) : ReplaceDifferential.c_step(pair, sql) }
+            (setup + ["PRAGMA max_page_count = 1", "BEGIN", "INSERT INTO kept VALUES (1)"]).each do |sql|
+              {sql, step.call(sql).first.outcome.error}.should eq({sql, nil})
+            end
+            failed, code = step.call(statement)
+            open = grant ? pair.session.in_transaction? : !pair.autocommit?
+            {grant, code, failed.outcome.error, open}.should eq({grant, 13, "database or disk is full", grant})
+            result, status = step.call(action)
+            error = recovery_error(action, grant)
+            {status, result.outcome.error}.should eq({error ? 1 : 0, error})
+            if action == "BEGIN"
+              step.call("INSERT INTO kept VALUES (2)").first.outcome.error.should be_nil unless grant
+              step.call("COMMIT").first.outcome.error.should be_nil
+            end
+            (grant ? pair.session.in_transaction? : !pair.autocommit?).should be_false
+            kept = grant ? ["1"] : (action == "BEGIN" ? ["2"] : [] of String)
+            {"SELECT a FROM kept" => kept, "SELECT * FROM t ORDER BY id" => ["1|1|1", "2|2|2"],
+             "SELECT * FROM s ORDER BY a" => ["1|'abc'", "2|'abd'"], "PRAGMA integrity_check" => ["'ok'"]}.each do |sql, expected|
+              outcome = step.call(sql).first.outcome
+              outcome.error.should be_nil
+              outcome.list_of_rows.map(&.join('|') { |value| literal(value) }).should eq(expected)
+            end
+          end
+        end
+      end
+    end
+  end
+end

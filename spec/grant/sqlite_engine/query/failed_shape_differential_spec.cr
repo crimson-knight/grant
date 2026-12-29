@@ -106,3 +106,16 @@ describe "a write that fails while it holds a value C leaves out" do
     end
   end
 end
+
+describe "a full file when Grant keeps an extra statement journal" do
+  setup = ["CREATE TABLE kept(a)", "CREATE TABLE t(id INTEGER PRIMARY KEY, a, v)", "INSERT INTO t VALUES (1,1,1),(2,2,2)",
+           "CREATE TABLE s(a, b TEXT)", "INSERT INTO s VALUES (1,'abc'),(2,'abd')"]
+  insert = "INSERT INTO t(a, v) SELECT s.a, CASE s.a WHEN 2 THEN #{Shapes::LONG} ELSE 1 END FROM s"
+  FailedWriteFixture.recovery("a redundant LEFT JOIN", setup, "#{insert} LEFT JOIN t AS r ON r.id=s.a AND abs(s.a)=1")
+  FailedWriteFixture.recovery("the same equality on both sides of OR", setup,
+    "UPDATE t SET a=abs(a), v=#{Shapes::LONG} WHERE id=1 OR id=1")
+  FailedWriteFixture.recovery("an expression index", setup + ["CREATE INDEX sx ON s(abs(a))"], "#{insert} WHERE abs(a)=2")
+  FailedWriteFixture.recovery("an indexed LIKE range", setup + ["CREATE INDEX sb ON s(b COLLATE NOCASE)"], "#{insert} WHERE b LIKE 'ab%'")
+  FailedWriteFixture.recovery("an aggregate in a discarded ORDER BY", setup,
+    "#{insert} WHERE EXISTS (SELECT 1 FROM s AS o WHERE EXISTS (SELECT a FROM t ORDER BY sum(o.a)))")
+end
