@@ -92,7 +92,7 @@ module DecimalCounterCalls
   end
 
   # Stores *stored*, adds *amount* through *call* and expects *sum*.
-  def self.check(call : String, column : Symbol, stored : String?, amount : Amount, sum : String) : Nil
+  def self.expect_sum_of(call : String, column : Symbol, stored : String?, amount : Amount, sum : String) : Nil
     DecimalCounterItem.clear
     item = DecimalCounterItem.new
     item.write_attribute(column, stored.try { |text| BigDecimal.new(text) })
@@ -124,16 +124,16 @@ describe "Adding to a decimal column" do
   DecimalCounterCalls::ADDING_ANY_AMOUNT.each do |call|
     describe "through #{call}" do
       it "adds a fraction: 10.10 + 0.20" do
-        DecimalCounterCalls.check(call, :price, "10.10", dec("0.20"), "10.30")
-        DecimalCounterCalls.check(call, :price, "10.10", 0.2, "10.30")
-        DecimalCounterCalls.check(call, :price, "10.10", 2, "12.10")
+        DecimalCounterCalls.expect_sum_of(call, :price, "10.10", dec("0.20"), "10.30")
+        DecimalCounterCalls.expect_sum_of(call, :price, "10.10", 0.2, "10.30")
+        DecimalCounterCalls.expect_sum_of(call, :price, "10.10", 2, "12.10")
       end
 
       it "adds a negative amount, to a negative result as well" do
-        DecimalCounterCalls.check(call, :price, "10.30", dec("-0.20"), "10.10")
-        DecimalCounterCalls.check(call, :price, "0.10", -0.3, "-0.20")
-        DecimalCounterCalls.check(call, :price, "-1.10", dec("-2.20"), "-3.30")
-        DecimalCounterCalls.check(call, :price, "10.30", dec("-10.30"), "0")
+        DecimalCounterCalls.expect_sum_of(call, :price, "10.30", dec("-0.20"), "10.10")
+        DecimalCounterCalls.expect_sum_of(call, :price, "0.10", -0.3, "-0.20")
+        DecimalCounterCalls.expect_sum_of(call, :price, "-1.10", dec("-2.20"), "-3.30")
+        DecimalCounterCalls.expect_sum_of(call, :price, "10.30", dec("-10.30"), "0")
       end
 
       it "adds 0.01 a thousand times to exactly 10.00" do
@@ -145,30 +145,30 @@ describe "Adding to a decimal column" do
       end
 
       it "counts a null column as 0" do
-        DecimalCounterCalls.check(call, :price, nil, dec("0.20"), "0.20")
-        DecimalCounterCalls.check(call, :ratio, nil, -0.3, "-0.3")
+        DecimalCounterCalls.expect_sum_of(call, :price, nil, dec("0.20"), "0.20")
+        DecimalCounterCalls.expect_sum_of(call, :ratio, nil, -0.3, "-0.3")
       end
 
       it "adds to a decimal column without a declared scale" do
-        DecimalCounterCalls.check(call, :ratio, "10.1", dec("0.2"), "10.3")
-        DecimalCounterCalls.check(call, :ratio, "1000000.1", -1_000_000, "0.1")
-        DecimalCounterCalls.check(call, :ratio, "0.1", dec("0.000002"), "0.100002")
+        DecimalCounterCalls.expect_sum_of(call, :ratio, "10.1", dec("0.2"), "10.3")
+        DecimalCounterCalls.expect_sum_of(call, :ratio, "1000000.1", -1_000_000, "0.1")
+        DecimalCounterCalls.expect_sum_of(call, :ratio, "0.1", dec("0.000002"), "0.100002")
       end
 
       it "adds at scale 0 and 4, and to a total of 15 digits" do
-        DecimalCounterCalls.check(call, :whole, "10", dec("2.5"), "13")
-        DecimalCounterCalls.check(call, :whole, "-10", dec("-2.5"), "-13")
-        DecimalCounterCalls.check(call, :whole, "999999999999998", 1, "999999999999999")
-        DecimalCounterCalls.check(call, :rate, "10.1001", dec("0.2"), "10.3001")
-        DecimalCounterCalls.check(call, :rate, "99999999999.9997", dec("0.0002"), "99999999999.9999")
-        DecimalCounterCalls.check(call, :price, "9999999999999.70", dec("0.29"), "9999999999999.99")
+        DecimalCounterCalls.expect_sum_of(call, :whole, "10", dec("2.5"), "13")
+        DecimalCounterCalls.expect_sum_of(call, :whole, "-10", dec("-2.5"), "-13")
+        DecimalCounterCalls.expect_sum_of(call, :whole, "999999999999998", 1, "999999999999999")
+        DecimalCounterCalls.expect_sum_of(call, :rate, "10.1001", dec("0.2"), "10.3001")
+        DecimalCounterCalls.expect_sum_of(call, :rate, "99999999999.9997", dec("0.0002"), "99999999999.9999")
+        DecimalCounterCalls.expect_sum_of(call, :price, "9999999999999.70", dec("0.29"), "9999999999999.99")
       end
 
       it "rounds an amount past the scale as an assignment does" do
-        DecimalCounterCalls.check(call, :price, "1.01", dec("0.005"), "1.02")
-        DecimalCounterCalls.check(call, :price, "1.01", dec("-0.005"), "1.01")
-        DecimalCounterCalls.check(call, :price, "-1.01", dec("-0.005"), "-1.02")
-        DecimalCounterCalls.check(call, :price, "1.01", dec("0.0049"), "1.01")
+        DecimalCounterCalls.expect_sum_of(call, :price, "1.01", dec("0.005"), "1.02")
+        DecimalCounterCalls.expect_sum_of(call, :price, "1.01", dec("-0.005"), "1.01")
+        DecimalCounterCalls.expect_sum_of(call, :price, "-1.01", dec("-0.005"), "-1.02")
+        DecimalCounterCalls.expect_sum_of(call, :price, "1.01", dec("0.0049"), "1.01")
       end
 
       it "leaves integer and float columns as they were" do
@@ -193,12 +193,12 @@ describe "Adding to a decimal column" do
   DecimalCounterCalls::ADDING_INTEGERS.each do |call|
     describe "through #{call}" do
       it "adds a whole amount to a fraction: 10.10 + 2" do
-        DecimalCounterCalls.check(call, :price, "10.10", 2, "12.10")
+        DecimalCounterCalls.expect_sum_of(call, :price, "10.10", 2, "12.10")
       end
 
       it "adds a negative amount, to a negative result as well" do
-        DecimalCounterCalls.check(call, :price, "10.30", -2, "8.30")
-        DecimalCounterCalls.check(call, :price, "0.70", -1, "-0.30")
+        DecimalCounterCalls.expect_sum_of(call, :price, "10.30", -2, "8.30")
+        DecimalCounterCalls.expect_sum_of(call, :price, "0.70", -1, "-0.30")
       end
 
       it "adds 1 a thousand times to 0.01" do
@@ -210,17 +210,17 @@ describe "Adding to a decimal column" do
       end
 
       it "counts a null column as 0" do
-        DecimalCounterCalls.check(call, :price, nil, 2, "2")
+        DecimalCounterCalls.expect_sum_of(call, :price, nil, 2, "2")
       end
 
       it "adds to a decimal column without a declared scale" do
-        DecimalCounterCalls.check(call, :ratio, "1000000.1", -1_000_000, "0.1")
+        DecimalCounterCalls.expect_sum_of(call, :ratio, "1000000.1", -1_000_000, "0.1")
       end
 
       it "adds at scale 0 and 4, and to a total of 15 digits" do
-        DecimalCounterCalls.check(call, :whole, "999999999999998", 1, "999999999999999")
-        DecimalCounterCalls.check(call, :rate, "0.7001", -1, "-0.2999")
-        DecimalCounterCalls.check(call, :price, "9999999999998.99", 1, "9999999999999.99")
+        DecimalCounterCalls.expect_sum_of(call, :whole, "999999999999998", 1, "999999999999999")
+        DecimalCounterCalls.expect_sum_of(call, :rate, "0.7001", -1, "-0.2999")
+        DecimalCounterCalls.expect_sum_of(call, :price, "9999999999998.99", 1, "9999999999999.99")
       end
 
       it "leaves integer and float columns as they were" do
@@ -326,8 +326,8 @@ describe "Adding to a decimal column" do
     end
   end
 
-  describe "in memory" do
-    it "increment and decrement give the value that is stored" do
+  describe "#increment" do
+    it "gives the value that is stored, and #decrement takes it back" do
       {dec("0.20"), 0.2}.each do |amount|
         item = DecimalCounterItem.new(price: dec("10.10"))
         item.increment(:price, amount).price.should eq(dec("10.30"))
@@ -338,23 +338,48 @@ describe "Adding to a decimal column" do
       end
     end
 
-    it "rounds to the scale, and saves through increment! on a new record" do
-      item = DecimalCounterItem.new(price: dec("1.01"))
-      item.increment!(:price, dec("0.005")).persisted?.should be_true
-      DecimalCounterCalls.expect_sum("increment!", item, :price, dec("1.02"))
+    context "at the boundary: a half at the scale" do
+      it "rounds the sum away from zero" do
+        DecimalCounterItem.new(price: dec("1.01")).increment(:price, dec("0.005")).price.should eq(dec("1.02"))
+        DecimalCounterItem.new(price: dec("1.01")).increment(:price, dec("0.0049")).price.should eq(dec("1.01"))
+        DecimalCounterItem.new(price: dec("-1.01")).decrement(:price, dec("0.005")).price.should eq(dec("-1.02"))
+      end
     end
 
-    it "refuses a BigDecimal amount for a column that holds no decimal" do
-      item = DecimalCounterItem.create!(views: 1, score: 1.5)
-      {:views, :score}.each do |column|
-        {"increment", "increment!"}.each do |call|
-          expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to #{column}, which holds no decimal") do
-            call == "increment" ? item.increment(column, dec("0.2")) : item.increment!(column, dec("0.2"))
-          end
+    context "just past the boundary: a BigDecimal amount for a column that holds no decimal" do
+      it "raises and keeps the value" do
+        item = DecimalCounterItem.new(views: 1, score: 1.5)
+        {:views, :score}.each do |column|
+          expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to #{column}, which holds no decimal") { item.increment(column, dec("0.2")) }
         end
+        {item.views, item.score}.should eq({1, 1.5})
       end
-      item.changed?.should be_false
-      {item.views, item.score}.should eq({1, 1.5})
+    end
+
+    it "refuses a column that holds no number" do
+      expect_raises(ArgumentError, "Cannot increment non-numeric attribute counted_at") { DecimalCounterItem.new(counted_at: Time.utc).increment(:counted_at) }
+    end
+  end
+
+  describe "#increment!" do
+    it "saves a new record with the sum" do
+      item = DecimalCounterItem.new(price: dec("10.10"))
+      item.increment!(:price, dec("0.20")).persisted?.should be_true
+      DecimalCounterCalls.expect_sum("increment!", item, :price, dec("10.30"))
+    end
+
+    context "at the boundary: a total of 15 digits" do
+      it "stores it exactly" do
+        DecimalCounterCalls.expect_sum_of("increment!", :price, "9999999999999.98", dec("0.01"), "9999999999999.99")
+      end
+    end
+
+    context "just past the boundary: a BigDecimal amount for a column that holds no decimal" do
+      it "raises and changes neither the record nor the row" do
+        item = DecimalCounterItem.create!(views: 1)
+        expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to views, which holds no decimal") { item.increment!(:views, dec("0.2")) }
+        DecimalCounterCalls.expect_sum("increment!", item, :views, 1_i64)
+      end
     end
   end
 

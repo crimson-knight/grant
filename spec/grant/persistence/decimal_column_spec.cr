@@ -196,6 +196,17 @@ describe Grant::Counters::DecimalColumn do
     end
   end
 
+  describe "the declaration of a column" do
+    it "is the BigDecimal column with its scale, and nil for any other column" do
+      {:whole, :price, :rate, :ratio}.each do |column|
+        DecimalWalkRow.__decimal_column(column.to_s).should be_a(Grant::Counters::DecimalColumn)
+      end
+      DecimalWalkRow.__decimal_column("price").should eq(Grant::Counters::DecimalColumn.new("price", 2_i16))
+      DecimalWalkRow.__decimal_column("ratio").should eq(Grant::Counters::DecimalColumn.new("ratio", nil))
+      {"id", "Price", "missing", ""}.each { |column| DecimalWalkRow.__decimal_column(column).should be_nil }
+    end
+  end
+
   describe "#sum" do
     it "adds an amount of any kind to the stored decimal" do
       stored = BigDecimal.new("10.1")
@@ -255,25 +266,21 @@ describe Grant::Counters::DecimalColumn do
       end
     end
 
-    context "just past the boundary: beside a half" do
-      it "binds the nearest amount" do
-        price.assignment(sqlite, "price", BigDecimal.new("0.0049"), 1).last.should eq(["0"])
-        price.assignment(sqlite, "price", BigDecimal.new("0.0051"), 1).last.should eq(["0.01"])
-      end
+    it "binds the nearest amount beside a half" do
+      price.assignment(sqlite, "price", BigDecimal.new("0.0049"), 1).last.should eq(["0"])
+      price.assignment(sqlite, "price", BigDecimal.new("0.0051"), 1).last.should eq(["0.01"])
     end
 
-    context "at the boundary: scale 30, the last one that SQLite rounds to" do
-      it "rounds at the scale" do
-        new_value, _ = Grant::Counters::DecimalColumn.new("price", 30_i16).assignment(sqlite, "price", 1, 1)
-        new_value.should contain("MIN(30, ")
-      end
+    it "rounds at scale 30, the last one of SQLite's ROUND, and past it at the 15th digit" do
+      without_a_scale = Grant::Counters::DecimalColumn.new("price", nil).assignment(sqlite, "price", 1, 1).first
+      Grant::Counters::DecimalColumn.new("price", 30_i16).assignment(sqlite, "price", 1, 1).first.should contain("MIN(30, ")
+      Grant::Counters::DecimalColumn.new("price", 31_i16).assignment(sqlite, "price", 1, 1).first.should eq(without_a_scale)
     end
 
-    context "just past the boundary: scale 31" do
-      it "rounds at the 15th digit" do
-        new_value, _ = Grant::Counters::DecimalColumn.new("price", 31_i16).assignment(sqlite, "price", 1, 1)
-        new_value.should_not contain("31")
-        new_value.should eq(Grant::Counters::DecimalColumn.new("price", nil).assignment(sqlite, "price", 1, 1).first)
+    context "just past the boundary: an amount that is no decimal" do
+      it "raises and names the column" do
+        expect_raises(ArgumentError, "Cannot add NaN to the decimal column price") { price.assignment(sqlite, "price", Float64::NAN, 1) }
+        expect_raises(ArgumentError, "Invalid decimal: \"ten\"") { price.assignment(sqlite, "price", "ten", 1) }
       end
     end
   end

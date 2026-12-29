@@ -71,7 +71,7 @@ module Grant::Counters
         {% if Grant::BIG_DECIMAL_SUPPORT %}
           if decimal_column = __decimal_column(column.to_s)
             # SQLite numbers its placeholders from the first of the SET values.
-            index = (adapter.sqlite? ? set_values.size : placeholder_index) + 1
+            index = ((adapter.sqlite? ? set_values.size : placeholder_index) + 1).to_u16
             new_value, list_of_amounts = decimal_column.assignment(adapter, column_name, delta, index)
             set_clause << "#{column_name} = #{new_value}"
             set_values.concat(list_of_amounts)

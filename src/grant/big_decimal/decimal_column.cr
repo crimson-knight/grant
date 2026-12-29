@@ -1,4 +1,5 @@
 require "../counters"
+require "../strict_annotations"
 
 # :nodoc:
 # How an amount is added to a `BigDecimal` column: in memory for the record, and
@@ -25,23 +26,28 @@ struct Grant::Counters::DecimalColumn
   end
 
   # The value in memory after *amount* is added; the setter rounds it.
+  # collar: none, Transactions#increment and #increment! alone call it; "#sum" in decimal_column_spec.cr covers its boundary
   def sum(stored : BigDecimal?, amount : Grant::Columns::Type | Number) : BigDecimal
     (stored || BigDecimal.new(0)) + exact(amount)
   end
 
   # The SQL of the new value of the *quoted* column, and the texts that its
-  # placeholders bind. The first placeholder has the number *index*.
-  def assignment(adapter : Grant::Adapter::Base, quoted : String, amount : Grant::Columns::Type | Number, index : Int32) : {String, Array(String)}
+  # placeholders bind. The first placeholder has the number *index*, at most
+  # 65535, the last one of PostgreSQL and MySQL.
+  # collar: none, __apply_counter_update alone calls it; "#assignment" in decimal_column_spec.cr covers its boundary
+  def assignment(adapter : Grant::Adapter::Base, quoted : String, amount : Grant::Columns::Type | Number, index : UInt16) : {String, Array(String)}
     exact_amount = exact(amount)
     stored = "COALESCE(#{quoted}, 0)"
     return sqlite_assignment(stored, exact_amount, index) if adapter.sqlite?
 
-    placeholder = adapter.parameter_placeholder(index)
+    placeholder = adapter.parameter_placeholder(index.to_i32)
     placeholder = "CAST(#{placeholder} AS DECIMAL(65, #{MYSQL_SCALE_LIMIT}))" if adapter.mysql?
     {"#{stored} + #{placeholder}", [text(exact_amount)]}
   end
 
-  private def sqlite_assignment(stored : String, amount : BigDecimal, index : Int32) : {String, Array(String)}
+  @[TypeOnce]
+  # collar: none, #assignment calls it; "#assignment" in decimal_column_spec.cr covers a half and its neighbors
+  private def sqlite_assignment(stored : String, amount : BigDecimal, index : UInt16) : {String, Array(String)}
     lower, upper = neighbors(amount)
     if lower == upper
       added = "?#{index}"
@@ -54,6 +60,8 @@ struct Grant::Counters::DecimalColumn
     {sqlite_sum(stored, added), list_of_texts}
   end
 
+  @[TypeOnce]
+  # collar: none, #sqlite_assignment calls it; the walk in decimal_column_spec.cr runs its SQL
   private def sqlite_sum(stored : String, added : String) : String
     sum = "#{stored} + #{added}"
     # The decimals up to the 15th digit of the larger number.
@@ -70,6 +78,8 @@ struct Grant::Counters::DecimalColumn
 
   # The two amounts with the column's scale that are nearest to *amount*, the
   # lower one first. They differ only when *amount* is halfway between them.
+  @[TypeOnce]
+  # collar: none, #sqlite_assignment calls it; "#assignment" in decimal_column_spec.cr covers a half and its neighbors
   private def neighbors(amount : BigDecimal) : {BigDecimal, BigDecimal}
     return {amount, amount} unless scale = @scale
     away = amount.round(scale, mode: :ties_away)
@@ -79,6 +89,7 @@ struct Grant::Counters::DecimalColumn
   end
 
   # *amount* as a decimal: a float is the shortest decimal that names it.
+  # collar: none, #sum and #assignment call it; "#sum" in decimal_column_spec.cr covers each kind of amount
   private def exact(amount : Grant::Columns::Type | Number) : BigDecimal
     if amount.is_a?(BigDecimal)
       amount
@@ -94,6 +105,8 @@ struct Grant::Counters::DecimalColumn
   end
 
   # A whole amount without a decimal point, so that SQLite adds it as an integer.
+  @[TypeOnce]
+  # collar: none, #assignment calls it; "#assignment" in decimal_column_spec.cr covers whole amounts
   private def text(amount : BigDecimal) : String
     amount.integer? ? amount.to_big_i.to_s : amount.to_s
   end
@@ -104,6 +117,7 @@ module Grant::Counters::ClassMethods
   # Grant stores as a decimal, else nil.
   #
   # :nodoc:
+  # collar: none, __apply_counter_update and #increment ask it; "the declaration of a column" in decimal_column_spec.cr reads each kind of column
   def __decimal_column(column : String) : Grant::Counters::DecimalColumn?
     {% for ivar in @type.instance_vars %}
       {% ann = ivar.annotation(Grant::Column) %}

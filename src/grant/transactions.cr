@@ -920,7 +920,7 @@ module Grant::Transactions
   # Adds *by* to the value in memory of *attribute_name*; null counts as 0.
   private def __add_to_attribute(attribute_name : String, by) : Nil
     current = read_attribute(attribute_name)
-    raise "Cannot increment non-numeric attribute #{attribute_name}" unless current.is_a?(Number) || current.nil?
+    raise ArgumentError.new("Cannot increment non-numeric attribute #{attribute_name}") unless current.is_a?(Number) || current.nil?
     {% if Grant::BIG_DECIMAL_SUPPORT %}
       if decimal_column = self.class.__decimal_column(attribute_name)
         return write_attribute(attribute_name, decimal_column.sum(current.as?(BigDecimal), by))
