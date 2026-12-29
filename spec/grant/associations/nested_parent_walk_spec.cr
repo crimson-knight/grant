@@ -352,6 +352,7 @@ module NestedParentWalk
       parent = @parent
       left_alone = parent && @options.autosave_off && !parent.submitted?
       @rule = left_alone ? RULE_LEFT : RULE_REFUSED
+      @errors << NO_PARENT if @options.required && @key.nil? && (parent.nil? || left_alone)
       if parent && parent.name.empty?
         if left_alone
           @errors << IS_INVALID if @options.validates
@@ -359,7 +360,6 @@ module NestedParentWalk
           @errors << BLANK_NAME
         end
       end
-      @errors << NO_PARENT if @options.required && @key.nil? && (parent.nil? || left_alone)
       return false unless @errors.empty?
 
       @rule = RULE_ONE_ROW unless left_alone
