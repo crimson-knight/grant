@@ -730,6 +730,47 @@ describe "REPLACE rechecks its keys as C SQLite 3.55.0 does (#352)" do
       "INSERT OR REPLACE INTO t VALUES (2, 3, 2)",
     ])
 
+    # C's action deletes the child of row 3's old key, and its trigger moves the
+    # key of row 1 away from child 1. The engine's action finds no child of row 3,
+    # whose child gets its parent back; the delete of row 1 takes child 1 along.
+    ReplaceDifferential.check_named("is refused by C alone, whose action leaves an orphan", :c_refused_in_an_action_for_the_old_key, [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)",
+      "CREATE TABLE c(x REFERENCES t(b) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (1, 1, 1), (3, 3, 3)",
+      "INSERT INTO c VALUES (1), (3)",
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TRIGGER r BEFORE DELETE ON t WHEN old.id = 3 BEGIN SELECT 1; UPDATE t SET b = 50 WHERE id = 3; END",
+      "CREATE TRIGGER s AFTER DELETE ON c WHEN old.x = 3 BEGIN UPDATE t SET b = 53 WHERE id = 1; END",
+      "INSERT OR REPLACE INTO t VALUES (3, 1, 3)",
+    ])
+
+    # C's action deletes the child of row 3's old key, and its trigger meets
+    # a = 4. The engine's finds no child, and goes on to the key of the index.
+    ReplaceDifferential.check_named("is refused by both, for a UNIQUE key and for a failing expression", :c_refused_in_an_action_for_the_old_key, [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, e)",
+      "CREATE INDEX plain_e ON t(json_extract(e, '$'))",
+      "CREATE TABLE c(x REFERENCES t(a) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (3, 3, '1'), (4, 4, '1')",
+      "INSERT INTO c VALUES (3)",
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TRIGGER r BEFORE DELETE ON t BEGIN SELECT 1; UPDATE t SET a = 53 WHERE id = 3; END",
+      "CREATE TRIGGER s AFTER DELETE ON c BEGIN INSERT INTO t VALUES (25, 4, '1'); END",
+      "INSERT OR REPLACE INTO t VALUES (3, 5, '{bad')",
+    ])
+
+    # Row 1 is a child of the row 3 it replaces. C's action for a = 3 deletes row
+    # 1 in the middle of its own UPDATE.
+    ReplaceDifferential.check_named("is refused by C alone, whose action deletes the row that the UPDATE moves", :c_refused_in_an_action_for_the_old_key, [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, d REFERENCES t(a) ON DELETE CASCADE)",
+      "INSERT INTO t VALUES (3, 3, NULL), (1, 1, 3), (2, 2, NULL)",
+      "PRAGMA recursive_triggers = ON",
+      "CREATE TRIGGER r BEFORE DELETE ON t WHEN old.a = 3 BEGIN SELECT 1; UPDATE t SET a = 56 WHERE id = 3; END",
+      "UPDATE OR REPLACE t SET id = 3 WHERE id IN (1, 2)",
+    ])
+
     # C stops at the second row 27 with FAIL, which reports the foreign key, and
     # the engine at the end of the statement: last_insert_rowid() is 2 and 1.
     list_of_statements = [

@@ -49,12 +49,12 @@ module ReplaceDifferential
     # foreign key though no row is left without its parent (#471, #382), or
     # none but an old row that keeps its missing key (#382, 9.3).
     CRefusedAValidKey
-    # Both refused the statement and kept every row, at different points: a
-    # trigger moved a key of t, C's action ran for the key before it, and the
-    # triggers of that action met a UNIQUE key first (#382, 8.4). The errors
-    # differ; for a key with ON CONFLICT FAIL, C reports the foreign key too,
-    # and only last_insert_rowid() differs. Or C's action met one UNIQUE key and
-    # the engine another.
+    # A trigger moved a key of t, C's action ran for the key before it, and its
+    # triggers met a UNIQUE key or left a child without its parent (#382, 8.4).
+    # The engine's action runs for the key the row has now, so the engine takes
+    # the statement or refuses it at another point; both keep every row of a
+    # statement they refuse. For a key with ON CONFLICT FAIL, C reports the
+    # foreign key too, and only last_insert_rowid() differs.
     CRefusedInAnActionForTheOldKey
     # A FAIL outside a transaction left a deferred violation, which C undoes
     # and the engine commits (#381).
@@ -173,6 +173,7 @@ module ReplaceDifferential
           named = named_difference(pair, sql, expected.outcome.error, actual.outcome.error, in_transaction)
           named ||= name_in_the_first_row(list_of_statements[0...position], sql, list_of_c_statements)
           named ||= name_row_by_row(list_of_statements[0...position], sql, list_of_c_statements)
+          named ||= name_for_the_old_key(pair, list_of_statements[0..position], expected.outcome.error, actual.outcome.error, list_of_c_statements)
         end
         if named
           list_of_named << named
@@ -375,17 +376,35 @@ module ReplaceDifferential
 
   # The same for a row that `id` alone does not name, or whose key a trigger
   # moved: the UPDATE is run again as one UPDATE for each row it found, by the
-  # whole key the row had when the statement began.
+  # whole key the row had when the statement began. An UPDATE that already names
+  # one key has no answer here, also when C's file holds that key twice.
   private def self.name_row_by_row(list_before : Array(String), sql : String, list_of_c_statements : Array(String)) : Named?
     return unless match = sql.match(/\A(UPDATE .*?)(?: WHERE (.*))?\z/)
     list_of_updates = keys_in_t(list_before, match[2]? || "1", list_of_c_statements).map { |key| "#{match[1]} WHERE #{key}" }
-    return if list_of_updates == [sql]
+    return if list_of_updates.includes?(sql)
     named_before = run(list_before, list_of_c_statements, compares_total_changes: false).list_of_named.size
     list_of_updates.each_index do |index|
       result = run(list_before + list_of_updates[0..index], list_of_c_statements, compares_total_changes: false)
       return if result.difference
       return result.list_of_named.last if result.list_of_named.size > named_before
     end
+  end
+
+  # The name of a refusal in C that needs a trigger that moves a key of t: without
+  # the trigger's UPDATE, the same statements end alike on both sides. The
+  # engine's file is sound, and has no orphan when the engine took the statement.
+  # The trigger's body holds another statement too.
+  private def self.name_for_the_old_key(pair : SQLiteWriteOracle::Pair, list_of_statements : Array(String), c_error : String?,
+                                        engine_error : String?, list_of_c_statements : Array(String)) : Named?
+    return unless c_error && (c_error == "FOREIGN KEY constraint failed" || c_error.starts_with?("UNIQUE constraint failed: "))
+    return unless a_trigger_moves_a_key?(pair)
+    return if engine_error && live_difference(pair)
+    return unless engine_commits_a_sound_file?(pair)
+    return if engine_error.nil? && !foreign_key_violations(pair.engine_path).empty?
+    list_without_moves = list_of_statements.map do |sql|
+      sql.matches?(/\ACREATE TRIGGER .* BEFORE (DELETE|UPDATE) ON t /) ? sql.gsub(/ UPDATE t SET [^;]*;/, "") : sql
+    end
+    Named::CRefusedInAnActionForTheOldKey if run(list_without_moves, list_of_c_statements, compares_total_changes: false).difference.nil?
   end
 
   # A WHERE clause for the key of each row of t that *where* finds in C after
