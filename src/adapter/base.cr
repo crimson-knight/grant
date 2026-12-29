@@ -543,14 +543,10 @@ abstract class Grant::Adapter::Base
       unless returned
         returned = true
         @active_checkouts.sub(1)
-        # A handle that was opened in a tenant's block and is still open keeps the
-        # connection, and gives it back at its end.
-        unless connection.grant_had_tenant_path? && Grant::Transaction.keep_connection?(connection)
-          connection.close if aged?(connection)
-          connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
-          Grant::SchemaTenant.reset_path_at_return(self, connection)
-          connection.release
-        end
+        connection.close if aged?(connection)
+        connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
+        Grant::SchemaTenant.reset_path_at_return(self, connection)
+        connection.release
       end
     end
   end

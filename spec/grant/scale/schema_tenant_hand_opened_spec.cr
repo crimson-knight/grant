@@ -4,6 +4,8 @@ require "../../support/tenant_pool"
 private ACME = TenantPool::ACME
 private BETA = TenantPool::BETA
 
+private LEFT_OPEN = "begin_transaction was still open when the block that lent its connection ended"
+
 private class BlockError < Grant::ErrorBase
 end
 
@@ -98,6 +100,22 @@ private def rows_after_undoing(opened : Place, ended : Place, savepoint : Bool =
   list_of_rows_left.first
 end
 
+# Opens a handle in ACME's block or in BETA's inside it, and ends it nowhere. Gives
+# the rows of ACME and of BETA after the blocks.
+private def rows_after_leaving_open(opened : Place) : Tuple(Array(String), Array(String))
+  list_of_rows_left = [] of Tuple(Array(String), Array(String))
+  {1_u8, 2_u8}.each do |connections|
+    TenantPool.open(connections) do |pool|
+      expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) { visit(pool, opened, Place::AfterTheBlocks, Ending::Commit) }
+      pool.adapter.pool_stat.busy.should eq(0)
+      list_of_rows_left << {pool.stored(ACME), pool.stored(BETA)}
+      pool.should_have_default_paths
+    end
+  end
+  list_of_rows_left.uniq!.size.should eq(1)
+  list_of_rows_left.first
+end
+
 # Runs *work* in a fiber of its own, and gives what it raised.
 private def in_a_fiber(&work : ->) : Channel(::Exception?)
   finished = Channel(::Exception?).new(1)
@@ -141,8 +159,8 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         rows_after_undoing(Place::Inner, Place::Outer).should eq({["first", "end of outer"], [] of String})
       end
 
-      it "opened in the inner block and ended after the blocks" do
-        rows_after_undoing(Place::Inner, Place::AfterTheBlocks).should eq({["first"], [] of String})
+      it "opened in the inner block and still open after the blocks, which raise" do
+        rows_after_leaving_open(Place::Inner).should eq({["first"], [] of String})
       end
 
       it "opened in the outer block and ended in the inner block" do
@@ -153,8 +171,8 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         rows_after_undoing(Place::Outer, Place::Outer).should eq({["end of outer"], [] of String})
       end
 
-      it "opened in the outer block and ended after the blocks" do
-        rows_after_undoing(Place::Outer, Place::AfterTheBlocks).should eq({[] of String, [] of String})
+      it "opened in the outer block and still open after the blocks, which raise" do
+        rows_after_leaving_open(Place::Outer).should eq({[] of String, [] of String})
       end
 
       it "opened before the blocks and ended after them" do
@@ -270,9 +288,10 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         end
       end
 
-      it "that outlived one tenant's block, refuses to end in the next one" do
+      it "that began before two tenants' blocks, refuses to end in the second one too" do
         TenantPool.open do |pool|
-          handle = pool.in_tenant(ACME) { pool.begin_transaction.tap { pool.store("of acme") } }
+          handle = pool.begin_transaction
+          pool.in_tenant(ACME) { pool.store("of acme") }
           pool.in_tenant(BETA) do
             expect_raises(Grant::Transaction::TenantBlockOpenError, %(the tenant block of "#{BETA}" still uses its connection)) { handle.commit }
             pool.store("of beta")
@@ -387,17 +406,17 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         end
       end
 
-      it "leaves the only block, and the handle's rollback gives the connection back" do
+      it "leaves the only block with its own error, and the transaction is rolled back" do
         TenantPool.open do |pool|
           handle = nil.as(Grant::Transaction::Handle?)
-          expect_raises(Grant::StatementInvalid, "current transaction is aborted") do
+          expect_raises(Grant::StatementInvalid, "division by zero") do
             pool.in_tenant(ACME) do
               handle = pool.begin_transaction
               pool.store("undone")
               pool.execute("SELECT 1/0")
             end
           end
-          handle.try(&.rollback)
+          handle.try(&.open?).should be_false
           pool.stored(ACME).should be_empty
           pool.should_have_default_paths
         end
@@ -467,7 +486,8 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
 
       it "closes the connection when it goes back to the pool" do
         TenantPool.open do |pool|
-          handle = pool.in_tenant(ACME) { pool.begin_transaction }
+          handle = pool.begin_transaction
+          pool.in_tenant(ACME) { pool.store("undone") }
           used = pool.connection
           used.refused_statement = "RESET search_path"
           handle.rollback
@@ -478,7 +498,8 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
 
       it "gives the closed connection back when the server ends the session before the ROLLBACK" do
         TenantPool.open do |pool|
-          handle = pool.in_tenant(ACME) { pool.begin_transaction.tap { pool.store("undone") } }
+          handle = pool.begin_transaction
+          pool.in_tenant(ACME) { pool.store("undone") }
           used = pool.connection
           pool.execute("SET LOCAL idle_in_transaction_session_timeout = '20ms'")
           sleep 200.milliseconds
@@ -527,13 +548,43 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
     end
 
     describe "a handle that nobody ended" do
-      it "keeps its connection out of the pool, and the others have the default path" do
-        TenantPool.open(2_u8) do |pool|
-          handle = pool.in_tenant(ACME) { pool.begin_transaction.tap { pool.store("not committed") } }
-          pool.adapter.pool_stat.busy.should eq(1)
-          pool.adapter.open_pool_connection(&.query_one("SHOW search_path", as: String)).should eq(%("$user", public))
+      it "has ended after the block, and cannot commit any more" do
+        TenantPool.open do |pool|
+          handle = nil.as(Grant::Transaction::Handle?)
+          expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
+            pool.in_tenant(ACME) { handle = pool.begin_transaction }
+          end
+          handle.try(&.open?).should be_false
+          expect_raises(Grant::Transaction::NotOpenError) { handle.try(&.commit) }
+          pool.should_have_default_paths
+        end
+      end
+
+      it "runs its after_rollback block with the path of the outer block" do
+        TenantPool.open do |pool|
+          expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
+            pool.in_tenant(ACME) do
+              handle = pool.in_tenant(BETA) { pool.begin_transaction.tap { pool.store("undone") } }
+              handle.after_rollback { pool.store("told") }
+            end
+          end
+          pool.stored(ACME).should eq(["told"])
+          pool.stored(BETA).should be_empty
+          pool.should_have_default_paths
+        end
+      end
+
+      it "leaves the block's own error as it is, with no other beside it" do
+        TenantPool.open do |pool|
+          raised = expect_raises(BlockError, "of the block") do
+            pool.in_tenant(ACME) do
+              pool.begin_transaction
+              pool.store("undone")
+              raise BlockError.new("of the block")
+            end
+          end
+          raised.cleanup_error.should be_nil
           pool.stored(ACME).should be_empty
-          handle.rollback
           pool.should_have_default_paths
         end
       end
@@ -541,14 +592,15 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
       it "gives a closed connection back" do
         TenantPool.open do |pool|
           handle = nil.as(Grant::Transaction::Handle?)
-          expect_raises(Grant::SchemaTenantResetError, "Could not reset PostgreSQL search_path before returning the tenant connection") do
+          raised = expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
             pool.in_tenant(ACME) do
               handle = pool.begin_transaction
               pool.connection.close
             end
           end
+          raised.cause.should be_a(Grant::ConnectionFailed)
+          raised.cleanup_error.should be_a(Grant::SchemaTenantResetError)
           pool.adapter.pool_stat.busy.should eq(0)
-          expect_raises(Grant::ConnectionFailed, "Could not connect to the database") { handle.try(&.rollback) }
           handle.try(&.open?).should be_false
           pool.should_have_default_paths
         end
@@ -721,14 +773,16 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         end
       end
 
-      it "leaves the connection to a transaction that ends after it" do
+      it "rolls back a transaction that a tenant's block used and that is still open at its end" do
         TenantPool.open do |pool|
-          handle = pool.adapter.with_connection do
-            pool.begin_transaction.tap { pool.in_tenant(ACME) { pool.store("of acme") } }
+          expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
+            pool.adapter.with_connection do
+              pool.begin_transaction
+              pool.in_tenant(ACME) { pool.store("undone") }
+            end
           end
-          pool.adapter.pool_stat.busy.should eq(1)
-          handle.commit
-          pool.stored(ACME).should eq(["of acme"])
+          pool.adapter.pool_stat.busy.should eq(0)
+          pool.stored(ACME).should be_empty
           pool.should_have_default_paths
         end
       end
@@ -754,12 +808,11 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         end
       end
 
-      it "gives the connection back once after `return`" do
+      it "rolls the open transaction back after `return`, and gives the connection back once" do
         TenantPool.open do |pool|
-          handle = returned_handle(pool)
+          expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) { returned_handle(pool) }
+          pool.adapter.pool_stat.busy.should eq(0)
           pool.stored(ACME).should be_empty
-          handle.commit
-          pool.stored(ACME).should eq(["of acme"])
           pool.should_have_default_paths
         end
       end
@@ -856,55 +909,6 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
               connection.exec("ROLLBACK")
               pool.adapter.transaction_open?(connection).should be_false
             end
-          end
-        end
-      end
-    end
-  end
-
-  describe Grant::Transaction do
-    before_all { TenantPool.create_tenants }
-    after_all { TenantPool.drop_tenants }
-
-    describe ".keep_connection?" do
-      it "is true while a handle of this fiber is open on the connection, which its end gives back" do
-        TenantPool.open do |pool|
-          handle = pool.adapter.with_connection do |connection|
-            pool.begin_transaction.tap do
-              pool.in_tenant(ACME) { pool.store("undone") }
-              Grant::Transaction.keep_connection?(connection).should be_true
-            end
-          end
-          pool.adapter.pool_stat.busy.should eq(1)
-          handle.rollback
-          pool.should_have_default_paths
-        end
-      end
-
-      context "at the boundary: the handle has ended" do
-        it "is false for the ended handle" do
-          TenantPool.open do |pool|
-            pool.adapter.with_connection do |connection|
-              pool.begin_transaction.rollback
-              Grant::Transaction.keep_connection?(connection).should be_false
-            end
-            pool.should_have_default_paths
-          end
-        end
-      end
-
-      context "just past the boundary: the connection is closed" do
-        it "is false, and the handle cannot commit" do
-          TenantPool.open do |pool|
-            pool.adapter.with_connection do |connection|
-              handle = pool.begin_transaction
-              pool.store("lost")
-              connection.close
-              Grant::Transaction.keep_connection?(connection).should be_false
-              expect_raises(Grant::ConnectionFailed, "Could not connect to the database") { handle.commit }
-            end
-            pool.stored("public").should be_empty
-            pool.should_have_default_paths
           end
         end
       end

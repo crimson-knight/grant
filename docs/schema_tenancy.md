@@ -104,9 +104,14 @@ Grant::SchemaTenant.with("acme") do
 end
 ```
 
-- A handle that is still open when its outer block ends keeps the connection. Its
-  `commit` or `rollback` gives the connection back to the pool with the default
-  path, so end every handle.
+- A transaction that began in the outer block, or in a block inside it, and is
+  still open when the outer block ends is rolled back. The connection goes back to
+  the pool with the default path, and the block raises
+  `Grant::Transaction::LeftOpenError`. When the block raises an error of its own,
+  that error reaches you instead, and the rollback is logged as a warning.
+- When the outer block runs inside a transaction, a handle from the block is a
+  savepoint of that transaction. It can end after the block, and ends with the
+  transaction at the latest.
 - A transaction that began before the block owns the connection that the block
   uses. Ending it inside the block raises
   `Grant::Transaction::TenantBlockOpenError`, and the transaction stays open: end it

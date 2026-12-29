@@ -23,9 +23,9 @@ Minimum Crystal: 1.19.0
   connection goes back to the pool with the default path.
   - **What can change for your app:** `commit` and `rollback` of a transaction that began before the tenant's
     block raise `Grant::Transaction::TenantBlockOpenError` inside it. End it after the block, or begin it inside.
-  - A `begin_transaction` handle that is still open at the end of the block keeps its connection until it is
-    ended. A `BEGIN` sent as SQL text and still open there is rolled back, and the block raises
-    `Grant::SchemaTenantResetError`.
+  - A transaction that began in the block and is still open at its end is rolled back. The block raises
+    `Grant::Transaction::LeftOpenError` when `begin_transaction` opened it, and
+    `Grant::SchemaTenantResetError` for a `BEGIN` sent as SQL text.
     See [Transactions opened by hand](docs/schema_tenancy.md#transactions-opened-by-hand).
 - #591: **crystal-db's `transaction` and Grant's now work as one on the connection that `with_connection`
   yields.** Inside `raw.transaction`, a save on PostgreSQL and MySQL was stored although the block failed

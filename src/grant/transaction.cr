@@ -1251,20 +1251,6 @@ module Grant::Transaction
     state.raw_connection.release
   end
 
-  # Whether a handle of this fiber still has a transaction open on *connection*,
-  # which the caller is about to give back to the pool. The transaction owns the
-  # connection from then on, as one that began outside every block does.
-  # :nodoc:
-  @[TypeOnce]
-  def self.keep_connection?(connection : DB::Connection) : Bool
-    return false if connection.closed?
-
-    state = stack_for_current_fiber?.try(&.find { |open| open.manual? && open.open? && open.raw_connection.same?(connection) })
-    return false unless state
-    state.owns_connection = true
-    true
-  end
-
   # Runs *block* inside a named savepoint of the open transaction on *adapter*.
   # Raises `NotOpenError` when none is open.
   def self.with_savepoint(adapter : Grant::Adapter::Base, name : String?, & : -> T) : T? forall T
