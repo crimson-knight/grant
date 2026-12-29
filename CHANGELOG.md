@@ -2,52 +2,6 @@
 
 ## Unreleased
 
-- #476: On SQLite, `rename_index`, `rename_table` and `rename_column` make the
-  index again from the text the database keeps, with only the new name of the
-  index, table or column changed.
-  Before, they put it together from parts: `DESC` and `COLLATE` were lost, and
-  for a column whose name needs quotes the old index was dropped and the new
-  one could not be made. SQLite creates the replacement first unless the
-  names differ only in ASCII case or a predicate names the table being
-  renamed. In those cases the old index is dropped first so the name or
-  qualifier can change. A failed SQLite rename rolls back both
-  changes. The same protection covers a table and its inline indexes,
-  multiple tables dropped together and both timestamp columns. A rebuild
-  retains its own transaction. An explicit batch still runs as supplied.
-  Names are compared as SQLite does, which ignores the case of A to Z alone:
-  `é` and `É` are two names. Grant's own engine still takes them for one in
-  other places (#496).
-- #519: On SQLite, `rename_column` puts a text that equals the new name, such
-  as `"mail"` in `WHERE kind <> "mail"`, in single quotes in the index it makes
-  again. Grant's engine also resolves quoted text before changing names in
-  custom indexes, CHECK constraints, generated columns, views and triggers.
-  Before, the text became the column. A rename on Grant's engine now reaches
-  every clause of an upsert in a trigger; before, the trigger kept the old name
-  there and failed at its next use. A view or trigger that uses the old name
-  where Grant's engine does not read it, or where the new name would mean
-  something else, ends the rename with `unsupported SQL` and the view's or
-  trigger's name, and the schema stays as it was. The dump also keeps the order
-  of a column named `desc`, an entry that is only `(NULL)`, `(TRUE)` or
-  `(FALSE)`, and the quotes of a collation named like a word of SQL.
-- #457: On SQLite, the schema dump keeps the collation of an index column.
-  Before, a UNIQUE index on `email COLLATE NOCASE` came back as one on
-  `email`, so it began to take values that differ only in case; a rename did
-  the same. `add_index` with `"email COLLATE NOCASE"` now writes
-  `(email COLLATE NOCASE)` where it wrote `((email COLLATE NOCASE))`. C
-  SQLite reads the two alike; Grant's own engine sorts the older form by
-  BINARY and the new one by NOCASE, as C does. The dump also keeps `DESC` on
-  an expression, and can be loaded when a column's name needs quotes.
-  Upgrade note: on Grant's own engine, `index_exists?(:users, :email)` is now
-  true for such an index, as it is with C SQLite, so a migration that asks
-  can skip a step. Compare each index in your schema dump, and each one a
-  migration renamed, with the migration that made it. Loading a dump, or
-  adding the index again, on Grant's engine makes it UNIQUE without regard to
-  case, so rows that differ only in case then conflict.
-- #477: On SQLite, the schema dump has a column's own collation, as
-  `t.text "email", collation: "NOCASE"`. Before, it was left out, so a table
-  made from the dump compared the column by BINARY, and a UNIQUE index on it
-  took values that differ only in case. Upgrade note: dump the schema again.
-
 ## 0.32.6 (2026-12-29)
 
 Minimum Crystal: 1.19.0
