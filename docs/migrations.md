@@ -238,6 +238,20 @@ rebuilds a table itself, it does that for you: see [Triggers and views](#trigger
 Then run `PRAGMA foreign_key_check`. With the keys off, nothing else reports a row whose parent was not
 copied.
 
+### Constraints and indexes when Grant rebuilds a SQLite table
+
+The calls in the next section that make a new table keep each constraint and index as it is written. Only
+`remove_column` takes some away, by what uses the removed column:
+
+| What uses the column | What `remove_column` does |
+|---|---|
+| Nothing: its name is only in a text such as `'email'`, a comment or a longer word | Keeps the constraint or index |
+| A table's `UNIQUE`, `CHECK` or `FOREIGN KEY`, or an index | Removes it with the column, and logs one line about it at `warn` |
+| A table's `PRIMARY KEY (...)`, or another column's own `CHECK`, generated value or `REFERENCES` | Raises `Grant::Schema::InvalidDefinition`; the table stays as it was |
+
+A column with `PRIMARY KEY` in its own definition, such as `id INTEGER PRIMARY KEY`, is removed without an error,
+and the table then has no primary key.
+
 ### Triggers and views when Grant rebuilds a SQLite table
 
 SQLite cannot change most parts of a table in place, so `change_column`, `change_column_default`,

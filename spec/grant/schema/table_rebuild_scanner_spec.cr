@@ -1,49 +1,55 @@
 require "../../spec_helper"
-require "../../support/pcre2_only_pattern"
 
 private alias Scanner = Grant::Schema::TableRebuild::Scanner
 
-# {text, name} => whether the text uses the name as an identifier.
-private MENTION_EXAMPLES = {
-  {"email", "email"}                            => true,
-  {"EMAIL", "email"}                            => true,
-  {"CHECK (email <> '')", "email"}              => true,
-  {"CHECK (\"email\" <> '')", "email"}          => true,
-  {"CHECK (`email` <> '')", "email"}            => true,
-  {"CHECK ([email] <> '')", "email"}            => true,
-  {"UNIQUE (email, name)", "name"}              => true,
-  {"UNIQUE (email,name)", "name"}               => true,
-  {"FOREIGN KEY (author_id) REFERENCES a", "a"} => true,
-  {"email\n", "email"}                          => true,
-  {"lower(email)", "email"}                     => true,
-  {"CHECK (email_address <> '')", "email"}      => false,
-  {"CHECK (work_email <> '')", "email"}         => false,
-  {"CHECK (email2 <> '')", "email"}             => false,
-  {"CHECK (\"email\"x <> '')", "email"}         => true,
-  {"CHECK (x\"email\" <> '')", "email"}         => true,
-  {"CHECK (émail <> '')", "mail"}               => false,
-  {"", "email"}                                 => false,
-  {"CHECK (a.b > 0)", "a.b"}                    => true,
-  {"CHECK (axb > 0)", "a.b"}                    => false,
-  {"price > 0 AND price < 10", "price"}         => true,
-  {"\"price", "price"}                          => true,
-  {"price\"", "price"}                          => true,
-}
-
 describe Grant::Schema::TableRebuild::Scanner do
-  it "finds a name used as an identifier and passes over one inside a longer word" do
-    MENTION_EXAMPLES.each do |(text, name), mentioned|
-      Scanner.mentions?(text, name).should eq(mentioned), "for #{name.inspect} in #{text.inspect}"
+  describe ".fk_columns" do
+    it "gives the columns of the first list" do
+      Scanner.fk_columns("CONSTRAINT c FOREIGN KEY (author_id, kind) REFERENCES a (id, kind)").should eq(["author_id", "kind"])
+    end
+
+    it "reads names as SQLite does, with A to Z in lowercase" do
+      Scanner.fk_columns(%q[UNIQUE ("Author", `B c`, [D,e], 'f' COLLATE NOCASE DESC, "É") -- (x)]).should eq(["author", "b c", "d,e", "'f' collate nocase desc", "É"])
+      Scanner.fk_columns("FOREIGN KEY /* (x) */ (a) REFERENCES t").should eq(["a"])
+    end
+
+    context "at the boundary: one column" do
+      it "gives it" { Scanner.fk_columns("UNIQUE (a)").should eq(["a"]) }
+    end
+
+    context "just past the boundary: no column" do
+      it "gives none" { Scanner.fk_columns("UNIQUE ()").should be_empty }
     end
   end
 
-  it "answers as the lookaround pattern of Grant 0.25.0 answered" do
-    list_of_checked_examples = MENTION_EXAMPLES.compact_map do |(text, name), mentioned|
-      pattern_of_grant_0_25_0 = PCRE2OnlyPattern.compile?(%q((?<![\w])["`\[]?) + Regex.escape(name) + %q(["`\]]?(?![\w])), Regex::Options::IGNORE_CASE)
-      next unless pattern_of_grant_0_25_0
-      text.matches?(pattern_of_grant_0_25_0).should eq(mentioned), "for #{name.inspect} in #{text.inspect}"
-      text
+  describe "the condition of a CHECK" do
+    it "is the text inside the first parentheses that are not in a comment or a name" do
+      {
+        "CONSTRAINT c CHECK (a > 0 AND (b < ')'))"   => "a > 0 AND (b < ')')",
+        %q{CONSTRAINT "c (1)" /* ( */ CHECK (a > 0)} => "a > 0",
+        "CHECK ()"                                   => "",
+        "a > 0"                                      => "a > 0",
+      }.each { |text, expected| Scanner.check_expression(text).should eq(expected), text }
     end
-    pending!("this Regex engine does not run lookaround; build with -Duse_pcre2") if list_of_checked_examples.empty?
+  end
+
+  describe ".normalize" do
+    it "gives one form to two spellings of a condition" do
+      Scanner.normalize("( Price>0\n AND /* always */ kind = 'A' )").should eq(Scanner.normalize("price > 0 and kind='A'"))
+    end
+
+    it "keeps texts, and letters outside A to Z, as they are" do
+      Scanner.normalize("kind = 'A'").should_not eq(Scanner.normalize("kind = 'a'"))
+      Scanner.normalize("kind = 'a  b'").should_not eq(Scanner.normalize("kind = 'a b'"))
+      Scanner.normalize("É > 0").should_not eq(Scanner.normalize("é > 0"))
+    end
+
+    context "at the boundary: one word" do
+      it "gives the word" { Scanner.normalize("((A))").should eq("a") }
+    end
+
+    context "just past the boundary: no word" do
+      it "is empty" { Scanner.normalize(" -- a").should be_empty }
+    end
   end
 end
