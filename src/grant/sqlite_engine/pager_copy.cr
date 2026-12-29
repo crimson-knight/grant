@@ -21,7 +21,9 @@ module Grant::SQLiteEngine
     # WAL-mode database whose page size differs from the source's, as C does.
     def replace_contents_with(source : Pager, *, counts_on : Bool = false) : Nil
       raise Error.new("source and destination must be distinct") if same?(source)
-      raise Error.new("destination database is in use") if @in_write_transaction || @read_depth > 0
+      if refusal = CopyPath.conflict(@in_write_transaction || @read_depth > 0)
+        raise refusal
+      end
       raise Busy.new if source.in_write_transaction?
       source.with_read_lock do
         begin_copy(source)
@@ -50,9 +52,30 @@ module Grant::SQLiteEngine
       end
     end
 
+    private enum CopyPath : UInt8
+      WritePages
+      RewriteFile
+
+      # Refuses an active destination before attempting to take its writer.
+      def self.conflict(active : Bool) : Error?
+        Error.new("destination database is in use") if active
+      end
+
+      # Chooses from the locked snapshot. A WAL can store only its own page size.
+      def self.choose(target : UInt32, source : UInt32, wal : Bool, reading : Bool) : CopyPath | Error
+        if refusal = conflict(reading)
+          return refusal
+        end
+        return WritePages if target == source
+        return ReadOnlyDatabase.new if wal
+        RewriteFile
+      end
+    end
+
     private def copy_pages_of(source : Pager, counts_on : Bool) : Nil
-      if @page_size != source.page_size
-        raise ReadOnlyDatabase.new if wal_mode?
+      path = CopyPath.choose(current_page_size, source.current_page_size, wal_mode?, @read_depth > 0)
+      raise path if path.is_a?(Error)
+      if path.rewrite_file?
         rewrite_with_pages_of(source, counts_on)
       else
         write_pages_of(source, counts_on)

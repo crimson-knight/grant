@@ -120,7 +120,7 @@ private module BackupDifferential
   def self.create_copy(path : String, page_size : UInt32, row : UInt8) : Nil
     database = open(ENGINES["c"], path)
     begin
-      exec(database, "PRAGMA page_size = #{page_size}; CREATE TABLE t(a INTEGER UNIQUE); INSERT INTO t VALUES (#{row})")
+      exec(database, "PRAGMA page_size = #{page_size}; CREATE TABLE t(a INTEGER UNIQUE, b TEXT); INSERT INTO t VALUES (#{row}, 'row #{row}')")
     ensure
       database.close
     end
@@ -158,10 +158,30 @@ private module BackupDifferential
   def self.check_files(path : String, source : String, saved : UInt8) : Nil
     SQLiteFileCheck.expect_sound(path, {saved})
     SQLiteFileCheck.expect_sound(source, {3})
+    check_shell(path, saved)
+  end
+
+  # Run in another process so checking the first restore keeps our locks intact.
+  def self.check_shell(path : String, saved : UInt8) : Nil
     if shell = SQLiteEngineReferenceLibrary.shell
       output = IO::Memory.new
-      Process.run(shell, [path, "PRAGMA integrity_check"], output: output).success?.should be_true
-      output.to_s.lines.should eq(["ok"])
+      Process.run(shell, [path, "PRAGMA integrity_check; SELECT a FROM t"], output: output).success?.should be_true
+      output.to_s.lines.should eq(["ok", saved.to_s])
+    end
+  end
+
+  def self.attempt_restore(target : Engine::Database, other : Engine::Database, source : String, file : File, busy : Bool, refused : Bool) : Nil
+    if busy
+      exec(other, "BEGIN IMMEDIATE")
+      check_refusal(target, source, file, 5, "database is locked")
+      exec(other, "ROLLBACK")
+    end
+    if refused
+      check_refusal(target, source, file, 8, "attempt to write a readonly database")
+      # The rejected copy must release its WAL writer.
+      exec(other, "BEGIN IMMEDIATE; ROLLBACK")
+    else
+      target.restore_from_file(source).should eq(0)
     end
   end
 
@@ -171,6 +191,7 @@ private module BackupDifferential
       path = File.join(directory, "target.db")
       source = File.join(directory, "backup.db")
       middle = File.join(directory, "middle.db")
+      retry_path = File.join(directory, "retry.db")
       source_size = busy && wal ? new_size : old_size
       create_copy(path, old_size, 1_u8)
       create_copy(source, source_size, 3_u8)
@@ -179,6 +200,9 @@ private module BackupDifferential
       refused = wal && source_size != new_size
       saved = refused ? middle_row : 3_u8
       size = refused ? new_size : source_size
+      # A WAL retry needs the same rows packed at the locked size.
+      retry_row = refused ? 3_u8 : 4_u8
+      create_copy(retry_path, size, retry_row)
       File.open(path) do |file|
         target = open(engine, path)
         reader = open(engine, path)
@@ -191,25 +215,20 @@ private module BackupDifferential
           if wal
             outcome(other, "PRAGMA journal_mode = WAL").should eq(%(code=101  [["t:wal"]]))
           end
-          if busy
-            exec(other, "BEGIN IMMEDIATE")
-            check_refusal(target, source, file, 5, "database is locked")
-            exec(other, "ROLLBACK")
-          end
-          if refused
-            check_refusal(target, source, file, 8, "attempt to write a readonly database")
-            # The rejected copy must release its WAL writer.
-            exec(other, "BEGIN IMMEDIATE; ROLLBACK")
-          else
-            target.restore_from_file(source).should eq(0)
-          end
+          attempt_restore(target, other, source, file, busy, refused)
+          check_shell(path, saved)
           {target, reader, other}.each { |connection| check_copy(connection, size, saved) }
+          # Exercise the same handle again, including after a refusal.
+          target.restore_from_file(retry_path).should eq(0)
+          {target, reader, other}.each { |connection| check_copy(connection, size, retry_row) }
+          exec(other, "BEGIN IMMEDIATE; ROLLBACK")
           outcome(target, "PRAGMA journal_mode").should eq(%(code=101  [["t:#{wal ? "wal" : "delete"}"]]))
         ensure
           {other, reader, target}.each(&.close)
         end
       end
-      check_files(path, source, saved)
+      check_files(path, source, retry_row)
+      SQLiteFileCheck.expect_sound(retry_path, {retry_row})
       list_of_results = content(path)
     end
     list_of_results
@@ -259,7 +278,7 @@ private module BackupDifferential
 end
 
 describe "restoring after a page size change" do
-  { {1024_u32, 4096_u32}, {512_u32, 65536_u32}, {65536_u32, 512_u32} }.each do |old_size, new_size|
+  { {1024_u32, 4096_u32}, {4096_u32, 1024_u32}, {1024_u32, 1024_u32}, {512_u32, 65536_u32}, {65536_u32, 512_u32} }.each do |old_size, new_size|
     {false, true}.each do |vacuum|
       {false, true}.each do |wal|
         it "matches C after #{vacuum ? "VACUUM" : "another restore"} from #{old_size} to #{new_size} in #{wal ? "WAL" : "rollback"} mode" do
@@ -269,6 +288,29 @@ describe "restoring after a page size change" do
           actual.should eq(expected)
         end
       end
+    end
+  end
+
+  it "takes the backup size when the target was emptied after the last read" do
+    BackupDifferential.in_directory("emptied-target") do |directory|
+      path = File.join(directory, "target.db")
+      source = File.join(directory, "backup.db")
+      BackupDifferential.create_copy(path, 65536_u32, 1_u8)
+      BackupDifferential.create_copy(source, 65536_u32, 3_u8)
+      File.open(path, "r+") do |file|
+        target = BackupDifferential.open(BackupDifferential::ENGINES["grant"], path)
+        begin
+          BackupDifferential.check_copy(target, 65536_u32, 1_u8)
+          file.truncate
+          file.size.should eq(0)
+          target.restore_from_file(source).should eq(0)
+          BackupDifferential.check_copy(target, 65536_u32, 3_u8)
+          BackupDifferential.exec(target, "BEGIN IMMEDIATE; ROLLBACK")
+        ensure
+          target.close
+        end
+      end
+      BackupDifferential.check_files(path, source, 3_u8)
     end
   end
 
