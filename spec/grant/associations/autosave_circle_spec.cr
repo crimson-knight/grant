@@ -382,6 +382,39 @@ describe "records that hold each other" do
     end
   end
 
+  describe "a foreign key that was given by hand" do
+    it "gives way to the new parent in memory, also in a circle" do
+      given = AcsPerson.create!(name: "Given")
+      ada, bea = AcsPerson.new(name: "Ada"), AcsPerson.new(name: "Bea")
+      ada.acs_mentor = bea
+      bea.acs_mentor = ada
+      ada.acs_mentor_id = given.id
+      bea.acs_mentor_id = given.id
+      ada.save.should be_true
+      {AcsPerson.find!(ada.id).acs_mentor_id, AcsPerson.find!(bea.id).acs_mentor_id}.should eq({bea.id, ada.id})
+    end
+
+    it "gives way to a changed parent in memory" do
+      given, zenith = AcsPublisher.create!(name: "Given"), AcsPublisher.create!(name: "Zenith")
+      book = AcsBook.new(title: "Small")
+      book.acs_publisher = zenith
+      zenith.name = "Zenith Press"
+      book.acs_publisher_id = given.id
+      book.save.should be_true
+      AcsBook.find!(book.id).acs_publisher_id.should eq(zenith.id)
+      AcsPublisher.find!(zenith.id).name.should eq("Zenith Press")
+    end
+
+    it "stays when the parent in memory has nothing to save" do
+      given, zenith = AcsPublisher.create!(name: "Given"), AcsPublisher.create!(name: "Zenith")
+      book = AcsBook.new(title: "Small")
+      book.acs_publisher = zenith
+      book.acs_publisher_id = given.id
+      book.save.should be_true
+      AcsBook.find!(book.id).acs_publisher_id.should eq(given.id)
+    end
+  end
+
   describe "a required parent" do
     it "is missing for a child that must have a parent, with autosave: false" do
       ticket = AcsTicket.new

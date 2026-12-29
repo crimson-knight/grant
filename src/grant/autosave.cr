@@ -70,10 +70,10 @@ module Grant::Autosave
       !saving.includes?(id) && (changed || !stored.includes?(id))
     end
 
-    # Only a key generated here can fill an empty link.
+    # Only a parent stored here can fill an open link.
     # collar: none, internal operation called from association callbacks. See #take_key? in autosave_circle_spec.cr where a cover meets a publisher already saved by the book.
-    def take_key?(id : UInt64, empty : Bool, available : Bool) : Bool
-      empty && available && stored.includes?(id)
+    def take_key?(id : UInt64, open : Bool, available : Bool) : Bool
+      open && available && stored.includes?(id)
     end
 
     # Completes back links inside the outer transaction, once all keys exist.
@@ -384,14 +384,15 @@ module Grant::AssociationOptions
               end
               record.destroy if record.persisted?
             else
-              if record.new_record? || (autosaving && record.changed_for_autosave?)
-                record._autosave_save!(operation, self, {{ name }}, autosaving, !_autosave_validating_{{ association_name.id }}?)
-              end
-              if _autosave_takes_key_{{ association_name.id }}?(record)
+              saves_parent = record.new_record? || (autosaving && record.changed_for_autosave?)
+              record._autosave_save!(operation, self, {{ name }}, autosaving, !_autosave_validating_{{ association_name.id }}?) if saves_parent
+              waits_for_parent = operation.saving.includes?(record.object_id)
+              # A parent saved here gives its key, also over one that was given by hand.
+              if (saves_parent && !waits_for_parent) || _autosave_takes_key_{{ association_name.id }}?(record)
                 self.set_attributes({ {{foreign_key}} => {{record_key_read}} })
-              elsif record.new_record? && operation.saving.includes?(record.object_id)
+              elsif record.new_record? && waits_for_parent
                 operation.later << Proc(Nil).new do
-                  if operation.take_key?(record.object_id, read_attribute({{ foreign_key }}).nil?, !{{ record_key_read }}.nil?)
+                  if operation.take_key?(record.object_id, read_attribute({{ foreign_key }}) != {{ record_key_read }}, !{{ record_key_read }}.nil?)
                     self.set_attributes({ {{foreign_key}} => {{record_key_read}} })
                     _autosave_save!(operation, self, {{ name }}, autosaving, false)
                   end
