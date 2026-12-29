@@ -218,7 +218,18 @@ end # raises Grant::Transaction::LeftOpenError, and Ada is not stored
 ```
 
 When the block raises an error of its own, that error reaches you instead, and
-the rollback is logged as a warning.
+the rollback is logged as a warning. The pool translates an escaping
+`IO::Error` to `Grant::ConnectionFailed`.
+
+A second fiber that calls `raw.begin_transaction` while Grant owns a transaction
+on that connection gets `DB::Error` before BEGIN. The same rule applies while
+BEGIN is pending. An idle loan still uses crystal-db in the other fiber.
+
+End a transaction started with SQL text in the same block. If it is still open,
+Grant closes the connection and raises `LeftOpenError`. If the database cannot
+confirm that a session is idle, Grant discards it. A rollback callback can use
+the connection during cleanup. If it leaves another transaction open, Grant
+closes the connection before running that transaction's rollback callbacks.
 
 Inside another block that holds a connection, a transaction or a lock, leave this one with `next`, not
 `break` or `return`; see [Nested Transactions](LOCKING_AND_TRANSACTIONS.md#nested-transactions).

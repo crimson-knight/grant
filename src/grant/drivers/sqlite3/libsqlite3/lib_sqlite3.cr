@@ -127,6 +127,7 @@ module Grant
       fun clear_bindings = {{ symbol_prefix + "sqlite3_clear_bindings" }}(stmt : Statement) : Int32
       fun column_name = {{ symbol_prefix + "sqlite3_column_name" }}(stmt : Statement, idx : Int32) : UInt8*
       fun last_insert_rowid = {{ symbol_prefix + "sqlite3_last_insert_rowid" }}(db : SQLite3) : Int64
+      fun get_autocommit = {{ symbol_prefix + "sqlite3_get_autocommit" }}(db : SQLite3) : Int32
       fun changes = {{ symbol_prefix + "sqlite3_changes" }}(db : SQLite3) : Int32
   
       fun finalize = {{ symbol_prefix + "sqlite3_finalize" }}(stmt : Statement) : Int32

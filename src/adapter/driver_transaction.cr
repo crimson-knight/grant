@@ -1,4 +1,5 @@
 require "db"
+require "./connection_rule"
 
 module Grant::Transaction
   # What crystal-db's `begin_transaction` and `transaction` hand out on a
@@ -22,7 +23,8 @@ module Grant::Transaction
     end
 
     # Stores the work: a real transaction commits, and a savepoint becomes part of
-    # the transaction around it. When the database refuses, the work is undone.
+    # the transaction around it. A refused release triggers a rollback attempt.
+    # If both fail, the outer transaction decides the fate of those rows.
     def commit : Nil
       refuse_a_second_end
       begin
@@ -109,18 +111,35 @@ module Grant::Transaction
     lender unless tenant && tenant.adapter.same?(lender)
   end
 
-  # Opens a manual transaction on *connection*, which *adapter* lent to this
-  # fiber, or a savepoint when one is open on it.
+  # Only a connection lent to this fiber enters Grant. Check the owner before
+  # any statement, including when the owner is still waiting for BEGIN.
   #
   # :nodoc:
   # collar: none, DB::Connection#begin_transaction alone calls it; see .lender_of?.
-  def self.begin_manual_on(connection : DB::Connection, adapter : Grant::Adapter::Base) : Handle
-    state = open_state_on?(connection)
-    return begin_manual_real(connection, adapter, Options.new, DRIVER_BEGIN) unless state
+  def self.begin_on_lent_connection?(connection : DB::Connection) : DriverTransaction?
+    owner = connection.grant_transaction_owner
+    adapter = lender_of?(connection)
+    holder = if owner && !owner.same?(Fiber.current)
+               ConnectionRule::Holder::Other
+             elsif adapter
+               ConnectionRule::Holder::Current
+             else
+               ConnectionRule::Holder::Nobody
+             end
+    action = ConnectionRule.decide(holder, !!owner, ServerState::Unknown, ConnectionRule::Move::Begin)
+    if action.refuse? || (owner && !connection.grant_transaction_state)
+      raise DB::Error.new("There is an existing transaction in this connection")
+    end
+    return unless adapter && !action.driver?
 
-    handle = begin_manual_savepoint(state)
-    handle.leave_level = enter_level(state)
-    handle
+    handle = if action.savepoint? && (state = connection.grant_transaction_state)
+               nested = begin_manual_savepoint(state)
+               nested.leave_level = enter_level(state)
+               nested
+             else
+               begin_manual_real(connection, adapter, Options.new, DRIVER_BEGIN)
+             end
+    DriverTransaction.new(connection, handle)
   end
 
   # Runs the block that a lender of *connection* gives to the app. A transaction
@@ -145,8 +164,9 @@ module Grant::Transaction
       unless ended
         ended = true
         begin
-          state = open_state_on?(connection)
-          undo_left_open(state) if state
+          if state = open_state_on?(connection)
+            undo_left_open(state)
+          end
         rescue ex : LeftOpenError
           left_open = ex
           if block_error
@@ -163,14 +183,30 @@ module Grant::Transaction
   # collar: none, .undoing_what_is_left_open alone calls it; see there.
   private def self.undo_left_open(state : TransactionState) : NoReturn
     callbacks = [] of Proc(Nil)
+    connection = state.raw_connection
+    server = state.adapter.server_transaction_state(connection)
+    action = ConnectionRule.decide(ConnectionRule::Holder::Current, true, server, ConnectionRule::Move::GiveBack)
     begin
+      if action.discard?
+        discard(connection)
+        callbacks.concat(finalize_rollback(state))
+        raise DB::Error.new("Transaction state unavailable at return")
+      end
       settle_real(state, Grant::Events::TransactionOutcome::Rollback, callbacks)
-    rescue ex
-      # So that the pool does not lend it again.
-      state.raw_connection.close
-      raise ex
+    rescue error
+      begin
+        run_due_callbacks(callbacks)
+      ensure
+        raise error
+      end
     ensure
-      run_due_callbacks(callbacks)
+      begin
+        run_due_callbacks(callbacks)
+      ensure
+        # Close before running a second generation of callbacks. The pin
+        # still points at this connection, so reentry stops at the close.
+        check_return(state.adapter, connection, after_callbacks: true) if open_state_on?(connection)
+      end
     end
     raise LeftOpenError.new
   rescue ex : LeftOpenError
@@ -179,14 +215,50 @@ module Grant::Transaction
     raise LeftOpenError.new(cause: ex)
   end
 
+  # Makes the last decision before release. A confirmed MySQL end or a
+  # checkout without a raw statement needs no extra network round trip.
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises all three server answers.
+  def self.check_return(adapter : Grant::Adapter::Base, connection : DB::Connection, after_callbacks : Bool = false) : Nil
+    state = open_state_on?(connection)
+    if state && !after_callbacks
+      undo_left_open(state)
+    end
+    server = if adapter.mysql? && !connection.grant_needs_probe? && !state
+               ServerState::None
+             else
+               adapter.server_transaction_state(connection)
+             end
+    move = after_callbacks ? ConnectionRule::Move::AfterCallbacks : ConnectionRule::Move::GiveBack
+    action = ConnectionRule.decide(ConnectionRule::Holder::Current, !!state, server, move)
+    return if action.pool?
+    discard(connection)
+    if action.warn?
+      Grant::Log.warn { "Closed a connection whose server transaction state was unknown" }
+    elsif state
+      run_due_callbacks(finalize_rollback(state))
+    else
+      raise LeftOpenError.new("A SQL transaction was still open when the block ended. The connection was closed.")
+    end
+  end
+
+  private def self.discard(connection : DB::Connection) : Nil
+    connection.grant_discarded = true
+    connection.grant_leave_transaction
+    connection.close
+  ensure
+    connection.context.discard(connection) unless connection.closed?
+  end
+
+  # collar: none, driver_return_spec.cr checks ownership through begin_transaction.
   private def self.open_state_on?(connection : DB::Connection) : TransactionState?
-    Fiber.current.grant_transaction_stack.try(&.reverse_each.find(&.raw_connection.same?(connection)))
+    connection.grant_transaction_state if connection.grant_transaction_owner.same?(Fiber.current)
   end
 
   # Makes *state* the innermost transaction, also when one on another connection
   # was opened inside it, and lets plain blocks and saves join it. Returns what
   # undoes this.
-  # collar: none, .begin_manual_on alone calls it; "blocks inside each other" in driver_transaction_spec.cr covers it.
+  # collar: none, .begin_on_lent_connection? alone calls it; "blocks inside each other" in driver_transaction_spec.cr covers it.
   private def self.enter_level(state : TransactionState) : Proc(Nil)
     was_joinable = state.joinable?
     state.joinable = true
@@ -210,9 +282,7 @@ abstract class DB::Connection
   # is a `Grant::Transaction::DriverTransaction`, so models and raw statements
   # share it. Any other connection gets crystal-db's own.
   def begin_transaction : Transaction
-    lender = Grant::Transaction.lender_of?(self) unless @transaction
-    return previous_def unless lender
-
-    Grant::Transaction::DriverTransaction.new(self, Grant::Transaction.begin_manual_on(self, lender))
+    return previous_def if @transaction
+    Grant::Transaction.begin_on_lent_connection?(self) || previous_def
   end
 end

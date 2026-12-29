@@ -15,6 +15,21 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
 
   QUOTING_CHAR = '`'
 
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises this through the adapter return path.
+  def unread_result?(connection : DB::Connection) : Bool
+    connection.is_a?(MySql::Connection) && connection.grant_reading_rows?
+  end
+
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises this through the adapter return path.
+  def server_transaction_state(connection : DB::Connection) : Grant::Transaction::ServerState
+    return Grant::Transaction::ServerState::Unknown unless connection.is_a?(MySql::Connection) && !connection.closed? && !unread_result?(connection)
+    answer = connection.grant_with_session_statements { connection.grant_transaction_open_on_server? }
+    return Grant::Transaction::ServerState::Unknown if answer.nil?
+    answer ? Grant::Transaction::ServerState::Open : Grant::Transaction::ServerState::None
+  end
+
   def mysql? : Bool
     true
   end

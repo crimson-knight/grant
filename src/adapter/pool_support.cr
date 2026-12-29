@@ -307,6 +307,18 @@ abstract class DB::Connection
   # :nodoc:
   getter grant_transaction_ended_by : ::Exception? = nil
 
+  # Reserved before the first BEGIN can yield, including a deferred BEGIN.
+  # :nodoc:
+  property grant_transaction_owner : Fiber?
+  # :nodoc:
+  property grant_transaction_state : Grant::Transaction::TransactionState?
+  # :nodoc:
+  property? grant_lent : Bool = false
+  # :nodoc:
+  property? grant_needs_probe : Bool = false
+  # :nodoc:
+  property? grant_discarded : Bool = false
+
   # True between the `BEGIN` and the end of a Grant transaction.
   # :nodoc:
   getter? grant_in_transaction : Bool = false
@@ -321,6 +333,7 @@ abstract class DB::Connection
   def grant_leave_transaction : Nil
     @grant_transaction_ended_by = nil
     @grant_in_transaction = false
+    @grant_needs_probe = false
   end
 
   # Notes that the server rolled back the open transaction at *error*. Results in
@@ -348,7 +361,9 @@ abstract class DB::Connection
   end
 
   # :nodoc:
+  # collar: none, driver_return_spec.cr tests raw.exec before and after discard.
   def build(query)
+    raise DB::Error.new("Connection discarded after transaction cleanup") if grant_discarded?
     @grant_last_sql = query if query.is_a?(String)
     super
   end

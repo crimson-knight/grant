@@ -42,6 +42,13 @@ class Grant::Adapter::Sqlite < Grant::Adapter::Base
 
   QUOTING_CHAR = '"'
 
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises this through the adapter return path.
+  def server_transaction_state(connection : DB::Connection) : Grant::Transaction::ServerState
+    return Grant::Transaction::ServerState::Unknown unless connection.is_a?(Grant::SQLite3::Connection) && !connection.closed?
+    connection.engine_database.in_transaction? ? Grant::Transaction::ServerState::Open : Grant::Transaction::ServerState::None
+  end
+
   def sqlite? : Bool
     true
   end

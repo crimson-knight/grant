@@ -249,7 +249,7 @@ describe Grant::Transaction::LeftOpenError do
       end
     end
 
-    it "closes a connection that refuses the ROLLBACK" do
+    it "reuses only a session confirmed idle after the server already rolled back" do
       NoteDatabase.prepare do
         lent = nil.as(DB::Connection?)
         error = expect_raises(LeftOpenError, LEFT_OPEN) do
@@ -262,10 +262,11 @@ describe Grant::Transaction::LeftOpenError do
         end
 
         error.cause.should_not be_nil
-        lent.should_not(be_nil).closed?.should be_true
+        # SQLite ran ROLLBACK itself. The server drivers lost the session.
+        lent.should_not(be_nil).closed?.should eq(CURRENT_ADAPTER != "sqlite")
         Note.list_of_rolled_back.should eq(["undone"])
         Note.with_connection do |raw|
-          raw.should_not be(lent)
+          raw.same?(lent).should eq(CURRENT_ADAPTER == "sqlite")
           NoteDatabase.should_take_new_work(raw)
         end
       end

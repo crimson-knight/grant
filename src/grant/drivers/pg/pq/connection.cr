@@ -52,6 +52,9 @@ module Grant::PQ
     @mutex = Mutex.new
     @established = false
 
+    # A Sync or simple query has gone out and its ReadyForQuery is outstanding.
+    getter? awaiting_ready = false
+
     # The server's transaction state from its latest ReadyForQuery.
     getter transaction_status : Frame::ReadyForQuery::Status = Frame::ReadyForQuery::Status::Idle
     @count_of_generated_statement_names = 0
@@ -390,6 +393,7 @@ module Grant::PQ
     end
 
     private def handle_async_frames(frame : Frame::ReadyForQuery)
+      @awaiting_ready = false
       @transaction_status = frame.transaction_status
       false
     end
@@ -696,6 +700,7 @@ module Grant::PQ
     end
 
     def send_query_message(query)
+      @awaiting_ready = true
       write_chr 'Q'
       write_i32 query.bytesize + 4 + 1
       soc << query
@@ -772,6 +777,7 @@ module Grant::PQ
     end
 
     def send_sync_message
+      @awaiting_ready = true
       write_chr 'S'
       write_i32 4
       soc.flush

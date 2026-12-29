@@ -316,7 +316,7 @@ module Grant::Transaction
   # queues when it was opened, so rolling back to it can undo only its work.
   record SavepointMarker,
     name : String,
-    marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32),
+    marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: UInt32),
     started_at : Time::Instant = Time.instant
 
   # Public view of a transaction: what `Model.current_transaction` returns and
@@ -638,7 +638,7 @@ module Grant::Transaction
 
     if options.independent && !owns_connection
       run_real(adapter, options) { yield }
-    elsif options.independent || options.requires_new || !state.joinable?
+    elsif ConnectionRule.own_end?(true, options.independent || options.requires_new || !state.joinable?)
       run_savepoint(state, options.joinable, nil) { yield }
     else
       run_joined { yield }
@@ -781,7 +781,7 @@ module Grant::Transaction
   # work's commit: its record snapshots are discarded and the after_commit
   # closures enqueued since *marks* are returned for the caller to run.
   @[TypeOnce]
-  private def self.take_released_savepoint_callbacks(state : TransactionState, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32)) : Array(Proc(Nil))
+  private def self.take_released_savepoint_callbacks(state : TransactionState, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: UInt32)) : Array(Proc(Nil))
     released_records = state.list_of_record_rollback_actions.size - marks[:records]
     state.list_of_record_rollback_actions.pop(released_records) if released_records > 0
 
@@ -791,12 +791,12 @@ module Grant::Transaction
   end
 
   @[TypeOnce]
-  private def self.savepoint_marks(state : TransactionState) : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32)
+  private def self.savepoint_marks(state : TransactionState) : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: UInt32)
     {
       callbacks: state.pending_callbacks.size,
       records:   state.list_of_record_rollback_actions.size,
       after_all: state.after_all_commit_callbacks.size,
-      handles:   state.manual_savepoints.size,
+      handles:   ConnectionRule.handle_mark(state.manual_savepoints.size.to_u32),
     }
   end
 
@@ -810,7 +810,7 @@ module Grant::Transaction
   # sent, so the first error stays the caller's, and the callbacks wait for the
   # end of the transaction, when the connection takes statements again.
   @[TypeOnce]
-  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: Int32)) : Nil
+  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32, handles: UInt32)) : Nil
     ended = !state.ended_by.nil?
     unless ended
       execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}")
@@ -920,7 +920,7 @@ module Grant::Transaction
           settle_real(state, outcome, callbacks)
         rescue error
           settle_error = error
-          raise error
+          raise error unless raised
         end
       end
     end
@@ -928,8 +928,15 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.open_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options) : TransactionState
-    execute_begin(conn, adapter, options) unless options.lazy_begin
+    conn.grant_transaction_owner = Fiber.current
+    begin
+      execute_begin(conn, adapter, options) unless options.lazy_begin
+    rescue error
+      conn.grant_transaction_owner = nil
+      raise error
+    end
     state = TransactionState.new(conn, options, adapter)
+    conn.grant_transaction_state = state
     state.defer_begin! if options.lazy_begin
     fiber_stack.push(state)
     publish_transaction_start(state, nil) unless options.lazy_begin
@@ -949,7 +956,16 @@ module Grant::Transaction
         send_commit(state) unless state.begin_pending?
       rescue commit_error
         begin
-          log_failed_rollback("COMMIT") { abort_real(state, callbacks) }
+          connection = state.raw_connection
+          answer = state.adapter.server_transaction_state(connection)
+          action = ConnectionRule.decide(ConnectionRule::Holder::Current, true, answer, ConnectionRule::Move::Commit)
+          if action.undo?
+            log_failed_rollback("COMMIT") { abort_real(state, callbacks) }
+          else
+            discard(connection) if action.discard?
+            connection.grant_leave_transaction
+            callbacks.concat(finalize_rollback(state))
+          end
         ensure
           raise commit_error
         end
@@ -964,6 +980,9 @@ module Grant::Transaction
   # and no error, or with success (MySQL), so that is asked first.
   @[TypeOnce]
   private def self.send_commit(state : TransactionState) : Nil
+    if state.adapter.unread_result?(state.raw_connection)
+      raise DB::Error.new("Cannot commit with an unread result")
+    end
     if state.adapter.transaction_aborted?(state.raw_connection)
       error = state.ended_by
       raise error ? AbortedError.ended_by(error) : AbortedError.new
@@ -975,21 +994,40 @@ module Grant::Transaction
   # Issues ROLLBACK and settles the state, also when ROLLBACK itself fails.
   @[TypeOnce]
   private def self.abort_real(state : TransactionState, callbacks : Array(Proc(Nil))) : Nil
-    state.raw_connection.grant_leave_transaction
     return if state.begin_pending?
+    connection = state.raw_connection
+    if state.adapter.unread_result?(connection)
+      discard(connection)
+      connection.grant_leave_transaction
+      return
+    end
 
-    execute_control(state.raw_connection, state.adapter, "ROLLBACK")
-    Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection, goes_back: state.owns_connection?)
+    begin
+      connection.grant_with_session_statements { execute_control(connection, state.adapter, "ROLLBACK") }
+    rescue error
+      answer = state.adapter.server_transaction_state(connection)
+      action = ConnectionRule.decide(ConnectionRule::Holder::Current, true, answer, ConnectionRule::Move::Rollback)
+      discard(connection) if action.discard?
+      raise error
+    ensure
+      connection.grant_leave_transaction
+    end
+    Grant::SchemaTenant.set_path_after_rollback(state.adapter, connection, goes_back: state.owns_connection?)
   ensure
     callbacks.concat(finalize_rollback(state))
   end
 
   @[TypeOnce]
   private def self.leave_stack(state : TransactionState) : Nil
-    end_manual_savepoints(state, 0)
-    stack = fiber_stack
-    stack.delete(state)
-    clear_fiber_stack if stack.empty?
+    end_manual_savepoints(state, 0_u32)
+    connection = state.raw_connection
+    owner = connection.grant_transaction_owner || Fiber.current
+    if stack = owner.grant_transaction_stack
+      stack.delete(state)
+      owner.grant_transaction_stack = nil if stack.empty?
+    end
+    connection.grant_transaction_state = nil
+    connection.grant_transaction_owner = nil
     state.close
   end
 
@@ -1161,14 +1199,17 @@ module Grant::Transaction
   # gives *conn* back to the pool.
   @[TypeOnce]
   private def self.begin_manual_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options, statements : Array(String), owned : Bool = false) : Handle
+    conn.grant_transaction_owner = Fiber.current
     begin
       send_begin(conn, adapter, statements)
     rescue ex
-      conn.release if owned
+      conn.grant_transaction_owner = nil
+      adapter.give_back(conn, failed: true) if owned
       raise ex
     end
 
     state = TransactionState.new(conn, options, adapter)
+    conn.grant_transaction_state = state
     state.manual = true
     state.owns_connection = owned
     fiber_stack.push(state)
@@ -1216,8 +1257,8 @@ module Grant::Transaction
   # ends a savepoint with the one around it. Innermost first, because each undoes
   # what its own start changed.
   @[TypeOnce]
-  private def self.end_manual_savepoints(state : TransactionState, mark : Int32) : Nil
-    while state.manual_savepoints.size > mark
+  private def self.end_manual_savepoints(state : TransactionState, mark : UInt32) : Nil
+    while state.manual_savepoints.size > mark.to_i
       handle = state.manual_savepoints.pop
       handle.settle
       handle.leave_level.try(&.call)
@@ -1250,8 +1291,7 @@ module Grant::Transaction
   private def self.release_manual(state : TransactionState) : Nil
     return unless state.owns_connection?
 
-    Grant::SchemaTenant.reset_path_at_return(state.adapter, state.raw_connection)
-    state.raw_connection.release
+    state.adapter.give_back(state.raw_connection)
   end
 
   # Runs *block* inside a named savepoint of the open transaction on *adapter*.

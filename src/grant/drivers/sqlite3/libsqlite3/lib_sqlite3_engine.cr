@@ -31,6 +31,11 @@
           {code, PreparedStatement.new(statement)}
         end
 
+        # Reports the handle's current autocommit mode.
+        def in_transaction? : Bool
+          LibSQLite3.get_autocommit(@handle) == 0
+        end
+
         def changes : Int64
           LibSQLite3.changes(@handle).to_i64
         end

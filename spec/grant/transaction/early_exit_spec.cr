@@ -240,7 +240,7 @@ require "./sql_recorder"
 
     describe "when the end itself fails" do
       {% for way_out, code in ways_out %}
-        # The connection is gone, so both COMMIT and the ROLLBACK after it fail.
+        # The database already rolled back or the session is gone. Neither takes a second end.
         it "hands the COMMIT error to the caller with {{ way_out.id }}" do
           EarlyExitDatabase.prepare do
             events = [] of Symbol
@@ -258,7 +258,7 @@ require "./sql_recorder"
               end
             end
             statements.count("COMMIT").should eq(1)
-            statements.count("ROLLBACK").should eq(1)
+            statements.count("ROLLBACK").should eq(0)
             events.should eq([:rollback])
             EarlyExitDatabase.stored.should be_empty
             EarlyExitDatabase.should_be_settled
