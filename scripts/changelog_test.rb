@@ -119,6 +119,14 @@ class ChangelogTest < Minitest::Test
     assert_equal before, files
   end
 
+  def test_release_check_refuses_a_tag_while_an_app_cannot_install_a_dependency
+    put('CHANGELOG.md', "#{HEAD}## 1.1.0 (2026-03-04)\n\nMinimum Crystal: 1.20.1\n\n#{OLDER}")
+    put('shard.yml', "version: 1.1.0\ncrystal: \">= 1.20.1\"\ndependencies:\n  other:\n    github: someone/other\n")
+    before = files
+    assert_equal [1, "no changelog entry waits\nother: names no version\n::error::an app cannot install what shard.yml asks for\n"], release_check('v1.1.0')
+    assert_equal before, files
+  end
+
   def test_a_shard_without_a_version_or_a_floor
     put('docs/unreleased/1.md', "- #1: One.\n")
     crystal = 'crystal: ">= 1.20.1, < 2.0.0"'
