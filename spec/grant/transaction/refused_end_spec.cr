@@ -4,6 +4,8 @@ require "./driver_transaction_note"
 private alias Note = DriverTransactionNote
 private alias NoteDatabase = DriverTransactionDatabase
 
+private LEFT_OPEN = /begin_transaction was still open .+ commit or rollback before the block ends/
+
 private def innermost_handle : Grant::Transaction::Handle
   Grant::Transaction.innermost_handle_for?(NoteDatabase.adapter).should_not(be_nil)
 end
@@ -51,6 +53,16 @@ private def should_end_the_outer(transaction : DB::Transaction | Grant::Transact
   Grant::Transaction.current_state_for?(NoteDatabase.adapter).should be_nil
 end
 
+# After the loss of a connection with a transaction open: the save in it is undone,
+# and the pool lends a connection that works.
+private def should_have_undone_everything : Nil
+  Grant::Transaction.current_state_for?(NoteDatabase.adapter).should be_nil
+  Note.list_of_rolled_back.should eq(["undone"])
+  NoteDatabase.stored.should be_empty
+  NoteDatabase.number_of_held_connections.should eq(0)
+  Note.with_connection { |raw| NoteDatabase.should_take_new_work(raw) }
+end
+
 # On every road on which a transaction ends, its handle, Grant's list of open
 # savepoints and crystal-db's transaction object say the same afterward.
 describe "an end that the database refuses" do
@@ -85,7 +97,7 @@ describe "an end that the database refuses" do
           name = ""
           handle = nil.as(Grant::Transaction::Handle?)
 
-          error = expect_raises(Grant::StatementInvalid, "savepoint") do
+          error = expect_raises(Grant::StatementInvalid, /savepoint/i) do
             outer.transaction do
               handle = innermost_handle
               Note.create!(body: "inner")
@@ -152,9 +164,41 @@ describe "an end that the database refuses" do
     end
   end
 
+  # The first statement after the loss shows which error that is. A second one gets
+  # whatever is left of the socket, so each example ends one transaction itself.
   describe "a connection that is lost" do
-    {% for end_of_outer in %w(commit rollback) %}
-      it "ends the savepoint at its commit, and the transaction at its {{ end_of_outer.id }}" do
+    it "ends the savepoint at its commit, and the transaction with the block that lent the connection" do
+      NoteDatabase.prepare do
+        list_of_transactions = [] of DB::Transaction
+        list_of_handles = [] of Grant::Transaction::Handle
+        expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
+          Note.with_connection do |raw|
+            outer = raw.begin_transaction
+            list_of_handles << innermost_handle
+            Note.create!(body: "undone")
+            inner = outer.begin_transaction
+            savepoint = innermost_handle
+            list_of_handles << savepoint
+            list_of_transactions << outer << inner
+            NoteDatabase.lose_connection(raw, "ROLLBACK")
+
+            name = savepoint.savepoint?.should_not(be_nil).name
+            NoteDatabase.expect_lost_connection(on_sqlite: NoteDatabase.no_savepoint(name)) { inner.commit }
+            should_have_ended(inner)
+            should_have_ended(savepoint)
+            should_list
+            outer.closed?.should be_false
+          end
+        end
+
+        list_of_transactions.each { |transaction| should_have_ended(transaction) }
+        list_of_handles.each { |handle| should_have_ended(handle) }
+        should_have_undone_everything
+      end
+    end
+
+    {% for way_out in %w(commit rollback) %}
+      it "ends the transaction at its {{ way_out.id }}, with the savepoint in it" do
         NoteDatabase.prepare do
           Note.with_connection do |raw|
             outer = raw.begin_transaction
@@ -164,23 +208,15 @@ describe "an end that the database refuses" do
             savepoint = innermost_handle
             NoteDatabase.lose_connection(raw, "ROLLBACK")
 
-            name = savepoint.savepoint?.should_not(be_nil).name
-            NoteDatabase.expect_lost_connection(on_sqlite: NoteDatabase.no_savepoint(name)) { inner.commit }
-            should_have_ended(inner)
-            should_have_ended(savepoint)
-            should_list
-            outer.closed?.should be_false
+            NoteDatabase.expect_lost_connection(on_sqlite: "cannot {{ way_out.id }} - no transaction is active") { outer.{{ way_out.id }} }
 
-            NoteDatabase.expect_lost_connection(on_sqlite: "cannot {{ end_of_outer.id }} - no transaction is active") { outer.{{ end_of_outer.id }} }
             should_have_ended(outer)
             should_have_ended(whole)
-            Grant::Transaction.current_state_for?(NoteDatabase.adapter).should be_nil
-            Note.list_of_rolled_back.should eq(["undone"])
+            should_have_ended(inner)
+            should_have_ended(savepoint)
           end
 
-          NoteDatabase.stored.should be_empty
-          NoteDatabase.number_of_held_connections.should eq(0)
-          Note.with_connection { |raw| NoteDatabase.should_take_new_work(raw) }
+          should_have_undone_everything
         end
       end
     {% end %}
@@ -298,7 +334,7 @@ describe "a savepoint that is open when the one around it ends" do
     NoteDatabase.prepare do
       list_of_transactions = [] of DB::Transaction
       list_of_handles = [] of Grant::Transaction::Handle
-      expect_raises(Grant::Transaction::LeftOpenError, /begin_transaction was still open .+ commit or rollback before the block ends/) do
+      expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
         Note.with_connection do |raw|
           3.times do
             list_of_transactions << raw.begin_transaction
