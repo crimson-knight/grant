@@ -29,7 +29,7 @@ end
 # values as its elements bound one by one.
 private def same_as_alone?(type : String, list_of_times : Array(Time)) : Bool
   placeholders = (2..list_of_times.size + 1).map { |number| "$#{number}::#{type}" }.join(", ")
-  arguments = [list_of_times.as(Array(Time) | Time)]
+  arguments = [list_of_times] of Array(Time) | Time
   list_of_times.each { |time| arguments << time }
   PgTimeArrayRow.adapter.open do |db|
     db.query_one("SELECT $1::#{type}[] = ARRAY[#{placeholders}]", args: arguments, as: Bool)
@@ -57,6 +57,19 @@ describe "A PostgreSQL array of times" do
       row.seen_at = [FIRST, SECOND]
       row.save!
       saved_times(row).should eq([FIRST, SECOND])
+    end
+
+    it "stores and finds one microsecond, the smallest step, and the largest fraction" do
+      list_of_times = {0, 1_000, 999_999_000}.map { |nanosecond| Time.utc(2026, 1, 2, 3, 4, 5, nanosecond: nanosecond) }.to_a
+      row = PgTimeArrayRow.create!(title: "a", seen_at: list_of_times)
+
+      saved_times(row).should eq(list_of_times)
+      PgTimeArrayRow.create!(title: "b", seen_at: [list_of_times[0]])
+      PgTimeArrayRow.where.array_contains(:seen_at, [list_of_times[1]]).select.map(&.title).should eq(["a"])
+    end
+
+    it "rounds a nanosecond past a microsecond as for a time bound alone" do
+      same_as_alone?("timestamp", {1, 499, 501, 999_999_999}.map { |nanosecond| Time.utc(2026, 1, 2, 3, 4, 5, nanosecond: nanosecond) }.to_a).should be_true
     end
 
     it "keeps the microseconds through insert_all" do
@@ -90,6 +103,15 @@ describe "A PostgreSQL array of times" do
 
     it "gives a date[] the days of the times bound alone, at offsets from UTC" do
       same_as_alone?("date", times_at_offsets).should be_true
+    end
+
+    it "takes the largest offsets PostgreSQL reads and passes on its error one second further" do
+      time_at = ->(offset : Int32) { Time.local(2026, 1, 2, 3, 4, 5, nanosecond: 1_000, location: Time::Location.fixed(offset)) }
+      same_as_alone?("timestamptz", [time_at.call(-57_599), time_at.call(57_599)]).should be_true
+
+      {-57_600, 57_600}.each do |offset|
+        expect_raises(Grant::StatementInvalid, "time zone displacement out of range") { PgTimeArrayRow.create!(seen_at: [time_at.call(offset)]) }
+      end
     end
 
     it "keeps NULL elements, the fractions of both dimensions and an empty array" do

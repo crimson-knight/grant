@@ -126,7 +126,8 @@ module Grant::PQ
       io << (value ? 't' : 'f')
     end
 
-    def self.encode_array(io, value : Time)
+    # Writes a time as a quoted element, with the text of the same time bound alone.
+    def self.encode_array(io : IO, value : Time) : Nil
       io << '"' << time_text(value) << '"'
     end
 

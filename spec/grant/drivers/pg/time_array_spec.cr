@@ -5,9 +5,9 @@ private def encoded_text(value) : String
   String.new(Grant::PQ::Param.encode(value).slice)
 end
 
-private def moment(nanosecond : Int32, offset_seconds : Int32 = 0) : Time
+private def moment(nanosecond : UInt32, offset_seconds : Int32 = 0) : Time
   location = offset_seconds.zero? ? Time::Location::UTC : Time::Location.fixed(offset_seconds)
-  Time.local(2026, 1, 2, 3, 4, 5, nanosecond: nanosecond, location: location)
+  Time.local(2026, 1, 2, 3, 4, 5, nanosecond: nanosecond.to_i32, location: location)
 end
 
 # A `Time` bound alone and a `Time` inside an array take the same text.
@@ -43,6 +43,11 @@ describe Grant::PQ::Param do
       it "keeps the seconds of an offset" do
         encoded_text([moment(6_000, -(4 * 3600 + 56 * 60 + 2))]).should eq(%({"2026-01-02T03:04:05.000006000-04:56:02"}))
       end
+
+      it "writes the smallest offset and both of the largest ones a location takes" do
+        encoded_text([moment(0, 1), moment(0, -89_999), moment(0, 93_599)])
+          .should eq(%({"2026-01-02T03:04:05.000000000+00:00:01","2026-01-02T03:04:05.000000000-24:59:59","2026-01-02T03:04:05.000000000+25:59:59"}))
+      end
     end
 
     context "at the boundary: the first and last instant a Time holds" do
@@ -66,8 +71,7 @@ describe Grant::PQ::Param do
 
   describe ".encode_array" do
     it "writes an array of times with its fractions" do
-      String.new(Grant::PQ::Param.encode(Grant::PQ::Param.encode_array([moment(6_000)])).slice)
-        .should eq(%({"2026-01-02T03:04:05.000006000Z"}))
+      Grant::PQ::Param.encode_array([moment(6_000)]).should eq(%({"2026-01-02T03:04:05.000006000Z"}))
     end
 
     context "at the boundary: nil elements and nested arrays" do

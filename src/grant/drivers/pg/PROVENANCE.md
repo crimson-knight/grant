@@ -20,3 +20,6 @@ named prepared statements (`pg/statement.cr`, `pg/connection.cr`, `pq/connection
 
 `Numeric#to_s` (`pg/numeric.cr`) keeps every digit of the last group; upstream 0.30.0
 cuts digits when the scale is above 4 and not a multiple of 4.
+
+`Param.encode_array` (`pq/param.cr`) writes a `Time` with its fraction of a second, as
+`Param.encode` does; upstream 0.30.0 leaves the fraction out.
