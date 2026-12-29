@@ -168,7 +168,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonTranslateBlobToPrettyText; returns the index after the element.
     # collar: none, only pretty calls it; json_write_functions_spec.cr covers it against C
-    private def self.pretty_text(document : Json::Document, index : Int32, output : Json::TextOutput, indent : String, depth : Int32) : Int32
+    private def self.pretty_text(document : Json::Document, index : Int32, output : Json::TextOutput, indent : String, depth : UInt16) : Int32
       header, size = document.payload_size(index)
       if header == 0
         output.malformed = true

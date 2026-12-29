@@ -286,7 +286,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonLookupStep without edits: the index of the element *path*
       # (after the "$") names, or a LOOKUP_ code.
-      def lookup(root : Int32, path : Bytes0, at : Int32 = 0, label : Int32 = 0, depth : Int32 = 0) : Int32
+      def lookup(root : Int32, path : Bytes0, at : Int32 = 0, label : Int32 = 0, depth : UInt16 = 0) : Int32
         if path[at] == 0
           @label = label
           return root
@@ -392,7 +392,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonTranslateBlobToText of the element at *index*; returns the index
       # after it. Malformed JSONB sets the flag in *output*.
-      def render(index : Int32, output : TextOutput, depth : Int32 = 0) : Int32
+      def render(index : Int32, output : TextOutput, depth : UInt16 = 0) : Int32
         header, size = payload_size(index)
         if header == 0
           output.malformed = true

@@ -189,7 +189,7 @@ module Grant::SQLiteEngine::Query
       # past a missing element: the value itself at the path's end, else
       # new containers down to it. The lookup code and the bytes.
       # collar: none, only lookup calls it; json_write_functions_spec.cr covers it against C
-      private def create_edit_substructure(path : Bytes0, at : Int32, depth : Int32) : {Int32, Bytes}
+      private def create_edit_substructure(path : Bytes0, at : Int32, depth : UInt16) : {Int32, Bytes}
         return {0, @insertion} if path[at] == 0
         return {LOOKUP_TOODEEP, Bytes.empty} if depth + 1 >= MAX_DEPTH
         substructure = Editor.new(Bytes[path[at] == '.'.ord ? OBJECT : ARRAY])
@@ -197,7 +197,7 @@ module Grant::SQLiteEngine::Query
         {code, substructure.to_bytes}
       end
 
-      protected def apply_from(edit : Edit, path : Bytes0, at : Int32, insertion : Bytes, depth : Int32 = 0) : Int32
+      protected def apply_from(edit : Edit, path : Bytes0, at : Int32, insertion : Bytes, depth : UInt16 = 0) : Int32
         @edit = edit
         @insertion = insertion
         lookup(0, path, at, 0, depth)
@@ -205,7 +205,7 @@ module Grant::SQLiteEngine::Query
 
       # jsonLookupStep with eEdit set.
       # collar: none, only apply calls it; json_write_functions_spec.cr covers it against C
-      private def lookup(root : Int32, path : Bytes0, at : Int32, label : Int32, depth : Int32 = 0) : Int32
+      private def lookup(root : Int32, path : Bytes0, at : Int32, label : Int32, depth : UInt16 = 0) : Int32
         if path[at] == 0
           header, size = payload_size(root)
           size += header
@@ -358,7 +358,7 @@ module Grant::SQLiteEngine::Query
       # jsonMergePatch (RFC 7396): merges the element at *patch_at* of
       # *patch* into the element at *target*. Raises on too-deep nesting;
       # returns false when either is malformed JSONB.
-      def merge_patch(target : Int32, patch : Document, patch_at : Int32, depth : Int32 = 0) : Bool
+      def merge_patch(target : Int32, patch : Document, patch_at : Int32, depth : UInt16 = 0) : Bool
         if patch.type_at(patch_at) != OBJECT
           header, size = patch.payload_size(patch_at)
           patch_size = header + size

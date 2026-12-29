@@ -407,9 +407,9 @@ module Grant::SQLiteEngine::Query
     private def column_in_table(sql : String, old_column : String, target : String, new_quoted : Bool, table_name : String) : String
       tokens = SchemaAlteration.tokens(sql)
       replacements = {} of Int32 => String
-      depth = 0
+      depth = 0_u32
       column_start = false
-      foreign_depth = -1
+      foreign_depth : UInt32? = nil
       tokens.each_with_index do |token, index|
         case token.kind
         when .left_paren?
@@ -417,7 +417,7 @@ module Grant::SQLiteEngine::Query
           column_start = depth == 1
           next
         when .right_paren?
-          foreign_depth = -1 if depth == foreign_depth
+          foreign_depth = nil if depth == foreign_depth
           depth -= 1
           next
         when .comma?
@@ -426,7 +426,7 @@ module Grant::SQLiteEngine::Query
         end
         if token.kind.references?
           referenced = tokens[index + 1]?
-          foreign_depth = referenced && !referenced.same_name?(table_name) ? depth + 1 : -1
+          foreign_depth = referenced && !referenced.same_name?(table_name) ? depth + 1 : nil
         end
         at_start = column_start
         column_start = false if at_start
@@ -436,8 +436,8 @@ module Grant::SQLiteEngine::Query
       SchemaAlteration.edit(sql, tokens, replacements)
     end
 
-    private def local_column?(depth : Int32, foreign_depth : Int32) : Bool
-      depth >= 2 && (foreign_depth < 0 || depth < foreign_depth)
+    private def local_column?(depth : UInt32, foreign_depth : UInt32?) : Bool
+      depth >= 2 && (foreign_depth.nil? || depth < foreign_depth)
     end
 
     # Column names in an index of the table: its key list and WHERE.
