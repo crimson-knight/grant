@@ -8,6 +8,10 @@ The entries of the next release are the files in `docs/unreleased/`.
 
 Minimum Crystal: 1.19.0
 
+With Amber 2.0.0-beta.26, stay on Grant 0.32.5 until Amber 2.0.0-beta.26.1 is out. Grant 0.32.6 requires
+Beryl 0.2.14, and that Amber release allows only 0.2.10. Until then, an app that uses `Grant::SchemaTenant`
+wraps each `save` inside its block in `Model.transaction { }` and uses that form in place of `begin_transaction`.
+
 - #653: **PostgreSQL schema tenancy: a `save` inside `Grant::SchemaTenant.with` kept its row when a callback
   raised** (or raised `Grant::Transaction::Rollback`), with everything the callbacks had written. The `BEGIN` of
   the save was never sent there. A refused save now stores nothing, as outside the block. Saves inside a
