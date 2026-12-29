@@ -9,7 +9,9 @@ shows how to install both. Create a project (`crystal-alpha init app my_app`,
 then `cd my_app`), add this library to the dependencies in its `shard.yml`, and
 run `minecart install`. This can be used with any framework but was originally
 designed to work with the amber framework in mind. This library will work
-with Kemal or any other framework as well.
+with Kemal or any other framework as well. In an Amber app, first read the newest
+section of the [changelog](../CHANGELOG.md): it names the Amber release that
+needs another Grant version.
 
 ```yaml
 dependencies:
