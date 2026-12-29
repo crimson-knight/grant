@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "!docs/unreleased/**"
       - "README.md"
       - "shard.yml"
       - "scripts/install_pages*"
@@ -20,6 +21,7 @@ on:
   pull_request:
     paths:
       - "docs/**"
+      - "!docs/unreleased/**"
       - "README.md"
       - "shard.yml"
       - "scripts/install_pages*"

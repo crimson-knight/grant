@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+The entries of the next release are the files in `docs/unreleased/`.
+
 ## 0.32.6 (2026-12-29)
 
 Minimum Crystal: 1.19.0
