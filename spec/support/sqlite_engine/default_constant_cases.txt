@@ -1,7 +1,7 @@
 # What C SQLite 3.55.0 stores for a DEFAULT, by literal, column type and the
 # number of minus signs before the literal (none, one, two, three): what a row
 # older than the column reads, and after ` ~ ` what a newer row stores where that
-# differs. `!` starts an error. A word that is text takes no sign.
+# differs. `-0.0` is the REAL with its sign bit set. `!` starts an error. A word that is text takes no sign.
 # [terms] and [names] may follow DEFAULT without parentheses, terms with a sign.
 [terms]
 7 | BLOB | 7 | -7 | 7 | -7
@@ -64,11 +64,11 @@
 1e3 | NUMERIC | 1000 | -1000 | 1000 | -1000
 1e3 | INTEGER | 1000 | -1000 | 1000 | -1000
 1e3 | REAL | 1000.0 | -1000.0 | 1000.0 | -1000.0
-0.0 | BLOB | 0.0 | 0.0 | 0.0 | 0.0
+0.0 | BLOB | 0.0 | -0.0 | 0.0 | -0.0 ~ 0.0
 0.0 | TEXT | '0.0' | '0.0' | '0' ~ '0.0' | '0' ~ '0.0'
-0.0 | NUMERIC | 0 | 0.0 | 0 | 0
-0.0 | INTEGER | 0 | 0.0 | 0 | 0
-0.0 | REAL | 0.0 | 0.0 | 0.0 | 0.0
+0.0 | NUMERIC | 0 | -0.0 | 0 | 0
+0.0 | INTEGER | 0 | -0.0 | 0 | 0
+0.0 | REAL | 0.0 | -0.0 | 0.0 | 0.0
 5e-324 | BLOB | 4.9406564584124654e-324 | -4.9406564584124654e-324 | 4.9406564584124654e-324 | -4.9406564584124654e-324
 5e-324 | TEXT | '4.9406564584124654e-324' | '-4.9406564584124654e-324' | '4.9406564584124654e-324' | '-4.9406564584124654e-324'
 5e-324 | NUMERIC | 4.9406564584124654e-324 | -4.9406564584124654e-324 | 4.9406564584124654e-324 | -4.9406564584124654e-324

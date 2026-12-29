@@ -13,6 +13,7 @@ module Grant::SQLiteEngine::Query
       LongIntegerIsText
       CastConverts
       TypeConverts
+      RealComesLast
       FalseEndsAnAnd
       EmptyListIsKnown
 
@@ -26,6 +27,7 @@ module Grant::SQLiteEngine::Query
         when LongIntegerIsText       then "An integer that 64 bits do not hold is text until the column's type reads it."
         when CastConverts            then "A CAST converts its value before the column's type does."
         when TypeConverts            then "The column's type converts the value."
+        when RealComesLast           then "A REAL column keeps a whole number an integer until every sign is read."
         when FalseEndsAnAnd          then "An AND with the number 0 on one side is 0."
         when EmptyListIsKnown        then "Nothing is in an empty list."
         else                              to_s
@@ -41,6 +43,11 @@ module Grant::SQLiteEngine::Query
     # The constant that *expression* stands for in a column of *affinity*, or
     # nil when SQLite has to run it: a call, any other operator, a time of day.
     def self.of(expression : SQL::Expression, affinity : Affinity, rules : Rules = Rules::All) : DefaultConstant?
+      return read(expression, affinity, rules) unless affinity.real? && rules.real_comes_last?
+      read(expression, Affinity::Integer, rules).try { |constant| typed(constant.value, affinity, rules) }
+    end
+
+    private def self.read(expression : SQL::Expression, affinity : Affinity, rules : Rules) : DefaultConstant?
       case expression
       when SQL::Literal         then of_literal(expression, affinity, rules)
       when SQL::UnaryOperation  then of_signed(expression, affinity, rules)
@@ -91,7 +98,7 @@ module Grant::SQLiteEngine::Query
       operand = signed.operand
       case signed.operator
       when .plus?
-        of(operand, affinity, rules) if rules.plus_keeps_the_value?
+        read(operand, affinity, rules) if rules.plus_keeps_the_value?
       when .negate?
         # The parser drops a plus sign that follows a minus sign.
         while operand.is_a?(SQL::UnaryOperation) && operand.operator.plus?
@@ -101,7 +108,7 @@ module Grant::SQLiteEngine::Query
            (operand.kind.float? || operand.kind.integer? && !hexadecimal?(operand.text))
           return of_literal(operand, affinity, rules, sign: "-")
         end
-        of(operand, affinity, rules).try { |constant| negated(constant.value, affinity, rules) }
+        read(operand, affinity, rules).try { |constant| negated(constant.value, affinity, rules) }
       end
     end
 
@@ -118,7 +125,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def self.of_cast(cast : SQL::Cast, affinity : Affinity, rules : Rules) : DefaultConstant?
-      constant = of(cast.operand, Affinity::Blob, rules) || return
+      constant = read(cast.operand, Affinity::Blob, rules) || return
       return typed(constant.value, affinity, rules) unless rules.cast_converts?
       typed(ValueSemantics.cast(constant.value, ValueSemantics::CastTarget.for_type(cast.type_name.try(&.declared_type) || "")), affinity, rules)
     end

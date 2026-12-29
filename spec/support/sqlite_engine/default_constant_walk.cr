@@ -119,6 +119,8 @@ module DefaultConstantWalk
   end
 
   private def self.same?(value : Value, other : Value) : Bool
+    # -0.0 equals 0.0, and differs from it in the file.
+    return value.unsafe_as(UInt64) == other.unsafe_as(UInt64) if value.is_a?(Float64) && other.is_a?(Float64)
     value.class == other.class && value == other
   end
 end

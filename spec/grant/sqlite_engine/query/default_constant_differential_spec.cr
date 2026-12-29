@@ -5,9 +5,10 @@ private alias Walk = DefaultConstantWalk
 private alias Value = Grant::SQLiteEngine::Value
 
 # What *value* becomes when an UPDATE stores it again in a column of *type*: a
-# whole REAL turns into an INTEGER where the type prefers one.
+# whole REAL turns into an INTEGER where the type prefers one, except -0.0.
 private def stored_again(value : Value, type : String) : Value
   return value unless value.is_a?(Float64) && type.in?("NUMERIC", "INTEGER")
+  return value if value == 0 && value.sign_bit == -1
   whole = value >= -(2.0 ** 63) && value < 2.0 ** 63 && value.floor == value
   whole ? value.to_i64 : value
 end
