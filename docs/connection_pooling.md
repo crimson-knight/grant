@@ -205,7 +205,20 @@ end
 ```
 
 After `raw.begin_transaction`, end the transaction yourself, with `commit` or
-`rollback`, before the `with_connection` block ends.
+`rollback`, before the `with_connection` block ends. The same goes for
+`User.connection.begin_transaction` inside the block. A transaction that is
+still open when the block ends is rolled back, and the block raises
+`Grant::Transaction::LeftOpenError`:
+
+```crystal
+User.with_connection do |raw|
+  raw.begin_transaction
+  User.create!(name: "Ada")
+end # raises Grant::Transaction::LeftOpenError, and Ada is not stored
+```
+
+When the block raises an error of its own, that error reaches you instead, and
+the rollback is logged as a warning.
 
 Inside another block that holds a connection, a transaction or a lock, leave this one with `next`, not
 `break` or `return`; see [Nested Transactions](LOCKING_AND_TRANSACTIONS.md#nested-transactions).

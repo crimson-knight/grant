@@ -15,6 +15,10 @@
     `Grant::Transaction::AbortedError` at its end; before, it stored nothing without an error.
   - `raw.begin_transaction` returns a `Grant::Transaction::DriverTransaction`, which is a `DB::Transaction`.
     Closing it while it is open rolls it back.
+  - A transaction that `begin_transaction` opened, on `raw` or on `Grant.connection`, and that is still open
+    when the `with_connection` or schema tenant block around it ends is now rolled back, and
+    `Grant::Transaction::LeftOpenError` says so. Before, it stayed open on a connection of the pool. End it with
+    `commit` or `rollback` inside the block.
 - #554: **A new record stores the primary key it is given beside an enum value or an association object.**
   `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
   database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
