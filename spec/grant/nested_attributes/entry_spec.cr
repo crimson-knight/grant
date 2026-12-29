@@ -2,6 +2,46 @@ require "../../spec_helper"
 
 describe Grant::NestedAttributes::Entry do
   describe ".submission" do
+    context "at the boundary of an empty replacement" do
+      it "replaces all entries with none" do
+        Grant::NestedAttributes::Entry.submission([] of Hash(String, Grant::Columns::Type)).should be_empty
+      end
+    end
+
+    context "just past the boundary of the last field" do
+      it "assigns consecutive positions only to the given fields" do
+        fields = {"id" => 1_i64} of String => Grant::Columns::Type
+        list = Grant::NestedAttributes::Entry.submission([fields, fields])
+        list.map(&.position).should eq([0_u32, 1_u32])
+        list[2]?.should be_nil
+      end
+    end
+
+    it "matches a fresh submission for every ordered subset of four IDs and replacement" do
+      ids = [1_i64, 2_i64, 3_i64, 4_i64]
+      forms = [] of Array(Hash(String, Grant::Columns::Type))
+      (0_u8..4_u8).each do |length|
+        ids.each_permutation(length) do |order|
+          forms << order.map { |id| {"id" => id, "title" => "Title #{id}"} of String => Grant::Columns::Type }
+        end
+      end
+      forms.size.should eq(65)
+      forms.each do |before|
+        forms.each do |after|
+          undo = [] of Proc(Nil)
+          old = Grant::NestedAttributes::Entry.submission(before)
+          old.map(&.pending_copy).should eq(before)
+          old.each(&.mark_stored(undo))
+          old.compact_map(&.pending_copy).should be_empty
+          current = Grant::NestedAttributes::Entry.submission(after)
+          current.map(&.pending_copy).should eq(after)
+          undo.reverse_each(&.call)
+          old.map(&.pending_copy).should eq(before)
+          current.map(&.pending_copy).should eq(after)
+        end
+      end
+    end
+
     it "replaces the id while an old write can still roll back" do
       actions = [] of Proc(Nil)
       first = Grant::NestedAttributes::Entry.submission([{"id" => 1_i64} of String => Grant::Columns::Type])
@@ -17,6 +57,23 @@ describe Grant::NestedAttributes::Entry do
   end
 
   describe ".finished?" do
+    context "at the boundary of an empty association" do
+      it "has nothing to write" do
+        Grant::NestedAttributes::Entry.finished?({"articles" => [] of Grant::NestedAttributes::Entry}).should be_true
+      end
+    end
+
+    context "just past the boundary of a complete submission" do
+      it "keeps a single replacement pending" do
+        fields = [{"title" => "Lead"} of String => Grant::Columns::Type]
+        submission = {"articles" => Grant::NestedAttributes::Entry.submission(fields)}
+        submission["articles"].first.mark_stored(nil)
+        Grant::NestedAttributes::Entry.finished?(submission).should be_true
+        submission["articles"] = Grant::NestedAttributes::Entry.submission(fields)
+        Grant::NestedAttributes::Entry.finished?(submission).should be_false
+      end
+    end
+
     it "finishes at the last write and reopens only the rolled back entry" do
       actions = [] of Proc(Nil)
       submission = {} of String => Array(Grant::NestedAttributes::Entry)

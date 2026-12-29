@@ -56,6 +56,7 @@ module Grant::NestedAttributes
     private alias Scalar = String | Bool | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 | UUID | Time | Decimal | Grant::Money | Grant::StoredDecimal
 
     # A column added to the union must choose its copy behavior here.
+    # collar: none, the constructor and generated readers share this helper. entry_spec.cr checks bytes and the field boundary.
     private def copy_fields(fields : Hash(String, Grant::Columns::Type)) : Hash(String, Grant::Columns::Type)
       fields.transform_values do |value|
         case value

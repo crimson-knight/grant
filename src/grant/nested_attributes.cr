@@ -624,6 +624,7 @@ module Grant::NestedAttributes
   end
 
   # A rollback can still undo a completed association beside a refused one.
+  # collar: none, generated save callbacks finish the form. nested_attributes_spec.cr checks the last write and an empty replacement.
   private def finish_nested_submission : Nil
     submission = _nested_attributes_data
     submission.clear if Entry.finished?(submission)

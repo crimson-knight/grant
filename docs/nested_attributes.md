@@ -225,7 +225,7 @@ end
    - A private save method (e.g., `save_nested_posts`)
    - Configuration for the nested attributes behavior
 
-2. Each accepted entry keeps its submitted fields, original position and whether it has been stored. For an unloaded association, assignment checks all submitted child IDs in one query. Validation and the nested write each look up all remaining IDs in one query. A loaded association supplies its own members. Call `reload_association` or `reset_association` after changing membership elsewhere. A child that has moved or disappeared stays pending with an association error.
+2. Each accepted entry keeps its submitted fields, original position and whether it has been stored. For an unloaded association, assignment checks all submitted child IDs in one query. Validation and the nested write each look up all remaining IDs in one query. A loaded association supplies its own members without another membership query. Validation uses a private record, so a later autosave cannot write a discarded update. When updating by ID, a loaded collection member contributes its unsaved edits. A singular child starts from its stored fields. The association's own autosave can still save edits you made directly. Call `reload_association` or `reset_association` after changing membership elsewhere. A child that has moved or disappeared stays pending with an association error.
 
 3. When `enable_nested_saves` is called, it sets up an `after_save` callback. A `belongs_to` parent does not wait for it: the parent is saved before the record, with or without `enable_nested_saves`. With `autosave: false` on the association, only a parent that took nested attributes is saved. Any other parent is treated as if there were no `accepts_nested_attributes_for`.
 
@@ -238,9 +238,11 @@ end
 
 5. Validation errors from nested records are propagated to the parent
 
-6. A retry skips entries already stored. If the first post succeeds and the next two fail, `posts_nested_attributes` and `nested_attributes_data["posts"]` return copies of just those two attribute hashes in order. Their errors still use positions 1 and 2. Once all posts succeed, the first reader returns `nil` and the second hash omits `"posts"`. Editing a returned array or hash leaves the submission unchanged. Use `posts_attributes=` to replace the pending posts. Include the IDs of stored posts you intend to update.
+6. A retry skips entries already stored. If the first post succeeds and the next two fail, `posts_nested_attributes` and `nested_attributes_data["posts"]` return copies of just those two attribute hashes in order. Their errors still use positions 1 and 2. Once all posts succeed, the first reader returns `nil` and the second hash omits `"posts"`. The submission copies mutable values, including arrays and byte buffers, on input and again for each reader and child. Editing any of these copies leaves the pending work unchanged. Use `posts_attributes=` to replace the pending posts. Include the IDs of stored posts you intend to update.
 
-7. A new child receives the saved owner's key before validation. If a transaction rolls back while a submission is still pending, its entries written in that transaction become eligible again. A replacement submission keeps its own progress.
+7. A new child receives the saved owner's key before validation. If a transaction rolls back while a submission is still pending, its entries written in that transaction become eligible again. For example, if an article succeeds and its cover fails, a commit leaves just the cover pending. A rollback or savepoint rollback makes both pending. The owner releases the submission when every association succeeds. A later rollback of a fully completed form does not restore that form. A replacement submission keeps its own progress.
+
+8. An explicit empty list cancels pending work for that association. If an ID check raises `Grant::RecordNotFound`, the previous child submission stays pending. A child callback that refuses an update adds its error to the owner. Check the owner's errors after saving, then correct the problem and save again.
 
 ## Limitations
 
