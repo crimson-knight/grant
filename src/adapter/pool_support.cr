@@ -31,6 +31,8 @@ module Grant
 
       private START = Time.instant
 
+      private WORDS_WITHOUT_A_TRANSACTION = {"select", "insert", "update", "delete", "replace", "with", "show", "explain"}
+
       # Milliseconds since the process started, on the monotonic clock. Cheap to
       # store in an atomic and immune to wall-clock changes.
       def self.ticks : Int64
@@ -58,6 +60,29 @@ module Grant
         else
           false
         end
+      end
+
+      # True when *sql* begins with one of the words after which MySQL is not
+      # asked for an open transaction, since none of these statements can begin
+      # one that outlives it. Any other statement can, such as `CALL`.
+      # :nodoc:
+      # collar: none, driver_return_spec.cr checks each word and the inputs beside them.
+      def self.leaves_no_transaction?(sql : String) : Bool
+        start = 0
+        while start < sql.bytesize && sql.byte_at(start).unsafe_chr.ascii_whitespace?
+          start += 1
+        end
+        finish = start
+        while finish < sql.bytesize && word_byte?(sql.byte_at(finish))
+          finish += 1
+        end
+        WORDS_WITHOUT_A_TRANSACTION.includes?(sql.byte_slice(start, finish - start).downcase)
+      end
+
+      # A letter outside ASCII belongs to the word, so that word is unknown.
+      # collar: none, .leaves_no_transaction? alone calls it; driver_return_spec.cr has a word with each kind of byte after it
+      private def self.word_byte?(byte : UInt8) : Bool
+        byte >= 0x80_u8 || byte === '_' || byte.unsafe_chr.ascii_alphanumeric?
       end
 
       # The pause before retry number *attempt* (0-based): *base* doubled per
@@ -307,6 +332,18 @@ abstract class DB::Connection
   # :nodoc:
   getter grant_transaction_ended_by : ::Exception? = nil
 
+  # Reserved before the first BEGIN can yield, including a deferred BEGIN.
+  # :nodoc:
+  property grant_transaction_owner : Fiber?
+  # :nodoc:
+  property grant_transaction_state : Grant::Transaction::TransactionState?
+  # :nodoc:
+  property? grant_lent : Bool = false
+  # :nodoc:
+  property? grant_needs_probe : Bool = false
+  # :nodoc:
+  property? grant_discarded : Bool = false
+
   # True between the `BEGIN` and the end of a Grant transaction.
   # :nodoc:
   getter? grant_in_transaction : Bool = false
@@ -321,6 +358,7 @@ abstract class DB::Connection
   def grant_leave_transaction : Nil
     @grant_transaction_ended_by = nil
     @grant_in_transaction = false
+    @grant_needs_probe = false
   end
 
   # Notes that the server rolled back the open transaction at *error*. Results in
@@ -348,7 +386,9 @@ abstract class DB::Connection
   end
 
   # :nodoc:
+  # collar: none, driver_return_spec.cr tests raw.exec before and after discard.
   def build(query)
+    raise DB::Error.new("Connection discarded after transaction cleanup") if grant_discarded?
     @grant_last_sql = query if query.is_a?(String)
     super
   end
@@ -365,8 +405,8 @@ abstract class DB::Connection
 end
 
 class Fiber
-  # Fiber-local map of the connections `Adapter#with_connection` pinned, keyed
-  # by adapter object id.
+  # Fiber-local map from an adapter to the connection that its `#with_connection`
+  # pinned.
   # :nodoc:
-  property grant_pinned_connections : Hash(UInt64, DB::Connection)?
+  property grant_pinned_connections : Hash(Grant::Adapter::Base, DB::Connection)?
 end

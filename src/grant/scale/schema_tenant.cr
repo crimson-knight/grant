@@ -55,6 +55,11 @@ module Grant
     # end
     # ```
     #
+    # A transaction opened with `begin_transaction` has to end before the
+    # outermost block does, as in `with_connection`: one that is still open is
+    # rolled back, and `Grant::Transaction::LeftOpenError` says so. When the block
+    # runs inside a transaction, it is a savepoint that ends with it at the latest.
+    #
     # Pass `adapter: Model.adapter` when an application has multiple database
     # connections and the default connection is not the tenant database.
     def self.with(schema : String, adapter : Grant::Adapter::Base? = nil, & : -> T) : T forall T
@@ -192,7 +197,7 @@ module Grant
     # Decides which path a connection gets now, from values only.
     # :nodoc:
     #
-    # collar: none, it answers from values and raises nothing; schema_tenant_path_step_spec.cr states its rules, walks every situation and catches five wrong answers.
+    # collar: none, it answers from values and raises nothing; schema_tenant_path_step_spec.cr states its rules, walks every situation and catches six wrong answers.
     def self.path_step(moment : PathMoment, facts : PathFacts) : PathStep
       case moment
       in .before_an_end?
@@ -322,7 +327,8 @@ module Grant
             close_on_failure: true
           ) do
             connection.exec(search_path_sql(adapter, schema))
-            yield
+            # Comes before the reset, which PostgreSQL refuses after a failed statement.
+            Grant::Transaction.undoing_what_is_left_open(connection) { yield }
           end
         ensure
           clear_current_context(context)

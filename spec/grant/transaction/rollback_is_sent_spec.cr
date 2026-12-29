@@ -3,9 +3,9 @@ require "../../support/failing_transaction_log"
 require "./early_exit_note"
 
 # The rule: work that was rolled back is never stored. A log backend that raises
-# at the line of a ROLLBACK does not keep the ROLLBACK from the database; its error
-# reaches the caller once the rollback is complete: its events, callbacks, records and
-# handle are those of any other rollback.
+# at the line of a ROLLBACK does not keep the ROLLBACK from the database. Its error
+# reaches the caller once the rollback is complete, unless the app's own error ended
+# the transaction. Events, callbacks, records and handle are those of any other rollback.
 
 private class AppError < Exception
 end
@@ -62,6 +62,9 @@ private record Case, level : Level, route : Route, ending : Ending, refused : Re
 
   # The class and the message of what the caller gets.
   def error : String?
+    # The app's error came first. After a savepoint, whose transaction goes on, the
+    # app hears that its end had an error.
+    return "AppError: the app failed" if ending.app_error? && level.transaction?
     log_error = ending.normal? ? refused.keep? : refused.undo?
     return ending.app_error? ? "AppError: the app failed" : nil unless log_error
     return "ArgumentError: #{FULL_LOG}" if failure.is_a?(ArgumentError)

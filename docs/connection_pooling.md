@@ -192,5 +192,47 @@ Every Grant statement of the fiber on that adapter, and any transaction opened
 inside the block, uses the pinned connection. The block holds a pool connection
 for its whole run: keep slow non-database work out of it.
 
+`raw.transaction` and `raw.begin_transaction` open a Grant transaction, so raw
+statements and saves are stored together or not at all:
+
+```crystal
+User.with_connection do |raw|
+  raw.transaction do
+    raw.exec("INSERT INTO audits (note) VALUES ('new user')")
+    User.create!(name: "Ada")
+  end # stores both rows, or neither when the block raises
+end
+```
+
+After `raw.begin_transaction`, end the transaction yourself, with `commit` or
+`rollback`, before the `with_connection` block ends. The same goes for
+`User.connection.begin_transaction` inside the block. A transaction that is
+still open when the block ends is rolled back, and the block raises
+`Grant::Transaction::LeftOpenError`:
+
+```crystal
+User.with_connection do |raw|
+  raw.begin_transaction
+  User.create!(name: "Ada")
+end # raises Grant::Transaction::LeftOpenError, and Ada is not stored
+```
+
+When the block raises an error of its own, that error reaches you instead, and
+the rollback is logged as a warning. The pool translates an escaping
+`IO::Error` to `Grant::ConnectionFailed`.
+
+A second fiber that calls `raw.begin_transaction` while Grant owns a transaction
+on that connection gets `DB::Error` before BEGIN. The same rule applies while
+BEGIN is pending. An idle loan still uses crystal-db in the other fiber.
+
+End a transaction started with SQL text in the same block. If it is still open,
+Grant closes the connection and raises `LeftOpenError`. The same goes for a
+`BEGIN` sent by itself with `Model.exec`: put it inside `with_connection`, or use
+`Model.transaction`. On SQLite an in-memory database ends with its connection.
+Grant relies on the server's autocommit mode, so leave it on. If the database cannot
+confirm that a session is idle, Grant discards it. A rollback callback can use
+the connection during cleanup. If it leaves another transaction open, Grant
+closes the connection before running that transaction's rollback callbacks.
+
 Inside another block that holds a connection, a transaction or a lock, leave this one with `next`, not
 `break` or `return`; see [Nested Transactions](LOCKING_AND_TRANSACTIONS.md#nested-transactions).
