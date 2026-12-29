@@ -108,10 +108,13 @@ module Grant::SQLiteEngine::Query
 
       # Whether *reference* names a column of this source, or its rowid.
       def holds?(reference : SQL::ColumnReference) : Bool
-        return false unless named?(reference.table)
+        named?(reference.table) && names?(reference.column.value)
+      end
+
+      # Whether *column_name* is a column here, or the rowid.
+      def names?(column_name : String) : Bool
         table_info = @table_info
-        !position(reference.column.value).nil? ||
-          (!table_info.nil? && !table_info.without_rowid? && RowidName.rowid?(table_info, reference.column.value))
+        !position(column_name).nil? || (!table_info.nil? && !table_info.without_rowid? && RowidName.rowid?(table_info, column_name))
       end
 
       # Marks the column at *position* as computed. False when it was.

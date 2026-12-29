@@ -391,7 +391,7 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
               elsif !call.allocator_decides? || PrintfSpecFixture::EXACT_ALLOCATOR_SIZES
                 placeholders = (1..arguments.size).join(", ") { |index| "?#{index}" }
                 expected = oracle.query("SELECT printf(#{placeholders})", arguments)
-                expected_token = PrintfSpecFixture.outcome_token(expected.list_of_rows.first?.try(&.first?), expected.error)
+                expected_token = PrintfSpecFixture.outcome_token((expected.list_of_rows.first?.try(&.first?) unless expected.error), expected.error)
                 "#{label}: C #{expected_token}, engine #{actual_token}" unless expected_token == actual_token
               end
             end

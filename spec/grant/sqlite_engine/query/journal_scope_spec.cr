@@ -65,6 +65,25 @@ describe Grant::SQLiteEngine::Query::JournalCoding::Source do
     end
   end
 
+  describe "#names?" do
+    it "is true for one of its columns" do
+      Fixture.source.names?("n").should be_true
+    end
+
+    context "at the boundary: its last column, in another case" do
+      it "is true" do
+        Fixture.source.names?("TOTAL").should be_true
+      end
+    end
+
+    context "just past the boundary: a name it lacks, or the rowid of a subquery" do
+      it "is false" do
+        Fixture.source.names?("other").should be_false
+        Fixture.source.names?("rowid").should be_false
+      end
+    end
+  end
+
   describe "#position" do
     it "is the column's place" do
       Fixture.source.position("n").should eq(0)

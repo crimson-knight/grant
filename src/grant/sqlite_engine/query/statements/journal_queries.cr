@@ -189,7 +189,7 @@ module Grant::SQLiteEngine::Query
           list_of_sources.each { |source| source.position(reference.column.value).try { |position| source_column(source, position) } }
           return
         end
-        return trigger_column(reference) if scope.in_trigger? && UniqueKeyTerm.trigger_row?(reference)
+        return trigger_column(reference) if scope.in_trigger? && trigger_row?(reference)
         if value = aliased(scope, reference)
           return aliased_value(scope, value)
         end
@@ -197,9 +197,30 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Whether *reference* names a column of NEW or OLD. A table called `old`
+    # around the query gives the columns that the trigger's row lacks.
+    private def trigger_row?(reference : SQL::ColumnReference) : Bool
+      event, qualifier = @trigger_event, reference.table
+      return false unless event && qualifier
+      return false unless (qualifier.same?("new") && !event.delete?) || (qualifier.same?("old") && !event.insert?)
+      name = reference.column.value
+      case target = @trigger_target
+      in WriteTable then table_source(target.name, target.table_info, nil).names?(name)
+      in ViewInfo   then view_names(target).names?(name)
+      in Nil        then false
+      end
+    end
+
+    # The names of *view*'s columns, with nothing computed.
+    private def view_names(view : ViewInfo) : Source
+      names = Source.new(view.name, [] of String)
+      computing(:names) { names = view_source(view, sorts_itself: false) }
+      names
+    end
+
     # NEW and OLD are rows already loaded.
     private def trigger_column(reference : SQL::ColumnReference) : Nil
-      table = @trigger_table
+      table = @trigger_target.as?(WriteTable)
       return unless @in_trigger && table && reference.table.try(&.same?("old"))
       position = table.table_info.column_index(reference.column.value)
       @old_mask |= column_mask(position) if position && position != table.rowid_alias

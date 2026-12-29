@@ -549,10 +549,13 @@ module ReplaceDifferential
     {StepResult.new(outcome, session.changes, session.last_insert_rowid, session.total_changes - before), code}
   end
 
-  # The rows of t as C's connection, or the engine's, sees them.
+  # The rows of t as C's connection, or the engine's, sees them. Before the
+  # workload creates t, the message of the refused query stands for them.
   private def self.list_of_live_rows(pair : SQLiteWriteOracle::Pair, of_engine : Bool = false) : Array(String)
     sql = "SELECT * FROM t NOT INDEXED"
     outcome = of_engine ? engine_step(pair, sql).first.outcome : pair.c_connection.query(sql)
+    message = outcome.error
+    return [message] if message
     outcome.list_of_rows.map { |row| SQLiteQueryOracle.row_token(row) }
   end
 

@@ -252,6 +252,25 @@ describe "Whether a statement may abort, next to C SQLite 3.55.0" do
     Rules.check("it writes another table", false, plain + [trigger % "s"], "INSERT INTO t(a, v) VALUES (7, #{long})")
   end
 
+  # lookupName: a query inside the step finds the trigger's row before the
+  # table around the query, for the columns that the row has.
+  describe "a trigger step that writes a table called old or new" do
+    {"old", "new"}.each do |name|
+      tables = plain + ["CREATE TABLE #{name} (c, a AS (abs(c)), f AS (abs(c)))", "CREATE VIEW w AS SELECT a FROM s"]
+      step = ->(column : String) { "BEGIN DELETE FROM #{name} WHERE EXISTS (SELECT 1 WHERE #{name}.#{column} = 77); END" }
+      {"a" => false, "f" => true}.each do |column, expected|
+        Rules.check("an UPDATE of a table with the column a reads #{name}.#{column}", expected,
+          tables + ["CREATE TRIGGER s_after AFTER UPDATE ON s #{step.call(column)}"], "UPDATE s SET b = #{long}")
+        Rules.check("an UPDATE of a view with the column a reads #{name}.#{column}", expected,
+          tables + ["CREATE TRIGGER w_instead INSTEAD OF UPDATE ON w #{step.call(column)}"], "UPDATE w SET a = #{long}")
+      end
+      Rules.check("an INSERT reads #{name}.a, and has no row OLD", name == "old",
+        tables + ["CREATE TRIGGER s_after AFTER INSERT ON s #{step.call("a")}"], "INSERT INTO s VALUES (1, 1), (2, #{long})")
+      Rules.check("a DELETE reads #{name}.a, and has no row NEW", name == "new",
+        tables + ["CREATE TRIGGER s_after AFTER DELETE ON s #{step.call("a")}"], "DELETE FROM s WHERE b <> #{long}")
+    end
+  end
+
   describe "RAISE (sqlite3ExprCodeTarget)" do
     {"RAISE(ABORT, 'no')" => true, "RAISE(FAIL, 'no')" => false, "RAISE(ROLLBACK, 'no')" => false, "RAISE(IGNORE)" => false}.each do |raise_call, expected|
       Rules.check(raise_call, expected, plain + ["CREATE TRIGGER t_after AFTER INSERT ON t WHEN new.a > 100 BEGIN SELECT #{raise_call}; END"],

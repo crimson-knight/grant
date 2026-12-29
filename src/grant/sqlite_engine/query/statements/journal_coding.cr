@@ -48,9 +48,12 @@ module Grant::SQLiteEngine::Query
     @old_masks = {} of {UInt64, ConflictAction} => UInt32
     # The OLD columns the program being coded has read so far (Parse.oldmask).
     @old_mask : UInt32 = 0_u32
-    # The table whose trigger is being coded: what NEW and OLD name. Nil
-    # outside a trigger and in a view's.
-    @trigger_table : WriteTable? = nil
+    # The table or view whose trigger is being coded: what NEW and OLD name.
+    # Nil outside a trigger.
+    @trigger_target : WriteTable | ViewInfo | Nil = nil
+    # Whether that trigger is for INSERT, which has no OLD, or for DELETE,
+    # which has no NEW. Nil outside a trigger.
+    @trigger_event : SQL::TriggerEvent? = nil
     # Whether a trigger's program is being coded, so NEW and OLD are rows.
     @in_trigger : Bool = false
     # The foreign key whose SET NULL action is the program being coded, or
@@ -236,7 +239,7 @@ module Grant::SQLiteEngine::Query
 
     private def view_triggers(view : ViewInfo, event : SQL::TriggerEvent, list_of_names : Array(String)?, override : ConflictAction) : Nil
       @session.list_of_triggers_on(view.name, @session.database).each do |trigger|
-        trigger_program(trigger, nil, override) if trigger.event == event && trigger.fires_for?(list_of_names)
+        trigger_program(trigger, view, override) if trigger.event == event && trigger.fires_for?(list_of_names)
       end
     end
 
@@ -565,20 +568,21 @@ module Grant::SQLiteEngine::Query
     # each conflict policy. Returns the OLD columns the program reads, which
     # is every column when it is reached again before it ends. A trigger that
     # reaches itself can nest too deep (getRowTrigger).
-    private def trigger_program(trigger : TriggerDefinition, table : WriteTable?, override : ConflictAction) : UInt32
+    private def trigger_program(trigger : TriggerDefinition, target : WriteTable | ViewInfo, override : ConflictAction) : UInt32
       key = {trigger.object_id, override}
       if mask = @old_masks[key]?
         record(:program_fires_itself) if @list_of_open_triggers.includes?(trigger.object_id)
         return mask
       end
       @old_masks[key] = EVERY_COLUMN
-      check_late_program(trigger, table, override) if table && @fires_late
+      check_late_program(trigger, target, override) if target.is_a?(WriteTable) && @fires_late
       schema = trigger.database.same?(@session.temp_database) ? nil : @session.schema_name_of(trigger.database)
       saved_scope, saved_with_clauses = @scope, @list_of_with_clauses
       @scope, @list_of_with_clauses = nil, NO_WITH_CLAUSES
       saved_common_tables, @common_tables = @common_tables, {} of {UInt64, Scope?, Bool, Bool} => Source
-      saved_mask, saved_trigger_table, saved_in_trigger = @old_mask, @trigger_table, @in_trigger
-      @old_mask, @trigger_table, @in_trigger = 0_u32, table, true
+      saved_mask, saved_trigger_target, saved_in_trigger = @old_mask, @trigger_target, @in_trigger
+      @old_mask, @trigger_target, @in_trigger = 0_u32, target, true
+      saved_event, @trigger_event = @trigger_event, trigger.event
       saved_set_null, @set_null_coded = @set_null_coded, nil
       @list_of_open_triggers << trigger.object_id
       begin
@@ -587,8 +591,8 @@ module Grant::SQLiteEngine::Query
         @old_masks[key] = @old_mask
       ensure
         @scope, @list_of_with_clauses, @common_tables = saved_scope, saved_with_clauses, saved_common_tables
-        @old_mask, @trigger_table, @in_trigger = saved_mask, saved_trigger_table, saved_in_trigger
-        @set_null_coded = saved_set_null
+        @old_mask, @trigger_target, @in_trigger = saved_mask, saved_trigger_target, saved_in_trigger
+        @set_null_coded, @trigger_event = saved_set_null, saved_event
         @list_of_open_triggers.pop
       end
     end
@@ -661,7 +665,7 @@ module Grant::SQLiteEngine::Query
     private def one_row?(table : WriteTable, reference : SQL::QualifiedTable, where : SQL::Expression?, indexed_by : SQL::Name?,
                          not_indexed : Bool, with_clause : SQL::WithClause?) : Bool
       return false unless where
-      list_of_terms = UniqueKeyTerm.list(@session, table, reference, where, @trigger_table, with_clause)
+      list_of_terms = UniqueKeyTerm.list(@session, table, reference, where, @trigger_target.as?(WriteTable), with_clause)
       return false if list_of_terms.empty?
       names_rowid = list_of_terms.any? { |term| term.position < 0 }
       if indexed_by
