@@ -24,6 +24,7 @@ require 'yaml'
 module DependencyTags
   # The keys of shard.yml that hold a source this script can ask for tags.
   SOURCES = %w[github git].freeze
+  FIELDS = [*SOURCES, 'version', 'commit'].freeze
   ONE_VERSION = /\A\d+(\.\d+)*(-[0-9A-Za-z.-]+)?\z/.freeze
 
   # The ways to write YAML's null, without quotes: `name:`, `name: ~`.
@@ -66,10 +67,17 @@ module DependencyTags
   # The dependencies in one block of shard.yml. Every value is read as text, so
   # an unquoted `version: 0.10` stays 0.10. A block is a mapping, or it is left
   # out or null; every other shape is refused, as is a field that is not one text.
+  # Any other field (`branch`, `tag`, `path`, another host) chooses code that
+  # this check does not compare, so it is refused, as are two sources.
   def dependencies(shard, block)
     fields_of(shard[block], block).map do |name, value|
       fields = fields_of(value, "#{name} in #{block}")
-      source = SOURCES.find { |key| fields.key?(key) }
+      sources = SOURCES & fields.keys
+      unknown = fields.keys - FIELDS
+      unknown = sources if sources.size > 1
+      raise Unreadable, "#{name} in #{block} names #{unknown.join(' and ')}; name one source (#{SOURCES.join(' or ')}), a version and, if wanted, a commit" unless unknown.empty?
+
+      source = sources.first
       texts = [source, 'version', 'commit'].map do |key|
         raise Unreadable, "#{key} of #{name} in #{block} is not one text" if fields.key?(key) && !fields[key].is_a?(String)
 

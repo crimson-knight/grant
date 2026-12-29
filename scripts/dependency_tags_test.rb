@@ -190,6 +190,16 @@ class DependencyTagsTest < Minitest::Test
     assert_equal 180, cases
   end
 
+  # The other fields that shards reads, and two sources at once.
+  def test_a_field_that_chooses_other_code_stops_the_release
+    others = %w[path gitlab bitbucket codeberg hg fossil branch tag].map { |field| [field, "    #{field}: x\n"] }
+    [*others, ['github and git', "    git: x\n"]].product(%w[dependencies development_dependencies]) do |(named, line), block|
+      driver = "#{block}:\n  driver:\n    github: a/b\n    version: 1.2.3\n    commit: c\n"
+      assert_equal [['a/b', '1.2.3', 'c']], read(driver, block)
+      assert_equal [:stopped, "driver in #{block} names #{named}; name one source (github or git), a version and, if wanted, a commit"], read(driver + line, block)
+    end
+  end
+
   # The address, version and commit of each dependency, or why it stopped.
   def read(text, block)
     DependencyTags.dependencies(DependencyTags.read_shard(text), block).map { |found| [found.address, found.version, found.commit] }
