@@ -59,6 +59,12 @@ module Grant::PG
       @connection.transaction_status.error?
     end
 
+    # Whether a transaction is open on the server, by the state it sent with its
+    # latest answer. Sends nothing.
+    def transaction_open? : Bool
+      @connection.in_transaction?
+    end
+
     # :nodoc:
     def closed? : Bool
       super || @connection.soc.closed?
