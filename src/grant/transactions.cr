@@ -1015,6 +1015,7 @@ module Grant::Transactions
   end
 
   # The amount that takes *by* away. `Grant::Decimal128` has no unary minus.
+  # collar: none, #decrement and #decrement! call it; the table in decimal_amounts_spec.cr has a row for every type of amount
   private def __negative(by)
     by.is_a?(Grant::Decimal128) ? Grant::Decimal128.zero - by : -by
   end
