@@ -43,7 +43,7 @@ private module JournalWalkFixture
   # Change the actual decision, using the same input that C ran. A broken
   # trigger cannot run in C, so its preparation reasons have only the
   # complete Grant pass as a control.
-  def self.check_fault(reason : JournalWalk::Reason, drop : Bool) : Nil
+  def self.fault_matches?(reason : JournalWalk::Reason, drop : Bool) : Bool
     list = list_of_answers
     witness = list.find do |answer|
       next false if SQLiteEngineReferenceLibrary.linked? && answer.reference.nil?
@@ -59,7 +59,7 @@ private module JournalWalkFixture
       found = engine.reasons(witness.item.statement, coding)
       found.includes?(reason).should eq(!drop), reason.sentence
       expected = witness.reference.nil? ? witness.fast : witness.reference
-      coding.journal?.should_not eq(expected), "#{reason.sentence} #{witness.item}"
+      coding.journal? == expected
     ensure
       engine.close
     end
@@ -70,8 +70,8 @@ private alias Fixture = JournalWalkFixture
 
 describe Grant::SQLiteEngine::Query::JournalCoding do
   describe "#reasons" do
-    it "yields exactly the flags that the fast pass decides" do
-      Fixture.list_of_answers.reject { |answer| answer.fast == answer.journal? }.first(5).map(&.item.to_s).should eq([] of String)
+    it "lists each reason once in declaration order" do
+      Fixture.list_of_answers.all? { |answer| answer.reasons == answer.reasons.uniq.sort_by(&.value) }.should be_true
     end
 
     context "at the boundary: every declared fact is walked" do
@@ -91,17 +91,21 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     context "just past the boundary: the engine has one fault" do
       JournalWalk::Reason.each do |reason|
         it "detects an omitted reason: #{reason.sentence}" do
-          Fixture.check_fault(reason, drop: true)
+          Fixture.fault_matches?(reason, drop: true).should be_false, reason.sentence
         end
 
         it "detects a spurious reason: #{reason.sentence}" do
-          Fixture.check_fault(reason, drop: false)
+          Fixture.fault_matches?(reason, drop: false).should be_false, reason.sentence
         end
       end
     end
   end
 
   describe "#journal?" do
+    it "requires both flags on the complete pass" do
+      Fixture.list_of_answers.reject { |answer| answer.fast == answer.journal? }.should be_empty
+    end
+
     if SQLiteEngineReferenceLibrary.linked?
       it "matches C's transaction state after the failure" do
         list = Fixture.list_of_answers.reject(&.reference.nil?)
@@ -123,7 +127,7 @@ describe Grant::SQLiteEngine::Query::JournalCoding do
     context "just past the boundary: one reason does not count" do
       JournalWalk::Reason.each do |reason|
         it "changes an answer without the reason: #{reason.sentence}" do
-          Fixture.list_of_answers.any?(&.depends_on?(reason)).should be_true
+          Fixture.list_of_answers.none?(&.depends_on?(reason)).should be_false
         end
       end
     end

@@ -8,11 +8,11 @@ module Grant::SQLiteEngine::Query
       return value unless value.is_a?(SQL::BinaryOperation) && (value.operator.and? || value.operator.or?)
       left = simplified(value.left, &bound)
       right = simplified(value.right, &bound)
-      a = truth_value(left, &bound)
-      b = truth_value(right, &bound)
-      if a == true || b == false
+      left_truth = truth_value(left, &bound)
+      right_truth = truth_value(right, &bound)
+      if left_truth == true || right_truth == false
         keep_left = value.operator.or?
-      elsif b == true || a == false
+      elsif right_truth == true || left_truth == false
         keep_left = value.operator.and?
       else
         return value

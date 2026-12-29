@@ -11,7 +11,7 @@ private module ConstantConditionFixture
   end
 
   def self.simplified(sql : String) : String
-    Condition.simplified(expression(sql)).to_sql
+    Condition.simplified(expression(sql)) { false }.to_sql
   end
 
   def self.dropped?(sql : String) : Bool
@@ -31,6 +31,12 @@ describe Grant::SQLiteEngine::Query::ConstantCondition do
       end
     end
 
+    it "keeps a bound name even in a nested condition" do
+      value = Fixture.expression("(FaLsE OR a) AND 1")
+      Fixture::Condition.simplified(value, &.column.same?("false")).to_sql.should contain("FaLsE")
+      Fixture::Condition.simplified(value) { false }.to_sql.should eq("a")
+    end
+
     context "at the boundary: the largest number of 32 bits" do
       it "counts as true" do
         Fixture.simplified("2147483647 OR a").should eq("2147483647")
@@ -42,7 +48,7 @@ describe Grant::SQLiteEngine::Query::ConstantCondition do
       it "is the whole condition" do
         ["2147483648 OR a", "0.0 AND a", "NULL AND a", "'0' AND a", "a AND b", "a IN (1) OR b"].each do |sql|
           value = Fixture.expression(sql)
-          Fixture::Condition.simplified(value).should be(value), sql
+          Fixture::Condition.simplified(value) { false }.should be(value), sql
         end
         Fixture.simplified("NULL AND a").should_not eq("NULL")
       end
