@@ -245,7 +245,7 @@ module Grant::SQLiteEngine
       path = file_system.full_path(path)
       file = file_system.open(path)
       begin
-        unless file.lock(LockLevel::Shared)
+        unless lock_for_open(file_system, path, file)
           unread = new(file, nil, unread: true)
           unread.attach_writer(file_system, path, file, page_size, text_encoding, cache_pages)
           unread.synchronous = synchronous
@@ -253,10 +253,6 @@ module Grant::SQLiteEngine
           return unread
         end
         pager = begin
-          # No PRAGMA has been read yet, so a journal found here is rolled
-          # back with the strongest sync: a C connection that sets
-          # fullfsync before its first read rolls back the same way.
-          roll_back_hot_journal(file_system, path, file, SyncMode::Full)
           wal_path = WriteAheadLog.path_for(path)
           delete_stale_log(file_system, path, file)
           opened = new(file, nil, log_pending: file_system.exists?(wal_path))
@@ -283,6 +279,19 @@ module Grant::SQLiteEngine
         file.close
         raise error
       end
+    end
+
+    # A refused recovery must release SHARED so another opener can finish.
+    # Leave the pager unread in either contention case. The first statement
+    # retries under its busy handler, once busy_timeout can be set.
+    private def self.lock_for_open(file_system : FileSystem, path : String, file : DatabaseFile) : Bool
+      return false unless file.lock(LockLevel::Shared)
+      # Before the first PRAGMA use the strongest sync, as with fullfsync.
+      roll_back_hot_journal(file_system, path, file, SyncMode::Full)
+      true
+    rescue Busy
+      file.unlock(LockLevel::None)
+      false
     end
 
     # pagerOpenWalIfPresent: a `-wal` beside a database with no page is stale.
@@ -541,8 +550,10 @@ module Grant::SQLiteEngine
 
     # Closes the files. In WAL mode the last connection to the database (the
     # one that gets its EXCLUSIVE lock) checkpoints the WAL and removes the
-    # `-wal` and `-shm` files, as sqlite3WalClose does. The locks and the
-    # files go whatever the rollback or that checkpoint raises
+    # `-wal` and `-shm` files, as sqlite3WalClose does. A moved database
+    # (`DatabaseFile#moved_from?`, C's databaseIsUnmoved) gets no checkpoint
+    # and keeps both files, as they may be a new database's by now. The locks
+    # and the files go whatever the rollback or that checkpoint raises
     # (sqlite3PagerClose).
     def close : Nil
       rollback if @in_write_transaction
@@ -562,7 +573,7 @@ module Grant::SQLiteEngine
       return unless file && log
       @wal_log = nil
       log.end_read
-      log.close(file, exclusive: lock_alone(file, log))
+      log.close(file, exclusive: !file.moved_from?(@path) && lock_alone(file, log))
     end
 
     # Takes EXCLUSIVE when no other connection has the database or its log
@@ -773,6 +784,9 @@ module Grant::SQLiteEngine
         raise Error.new("cannot change out of wal mode from within a transaction")
       end
       file = writer_file
+      # Ahead of the close, which removes the log by its path. C asks only at
+      # the header write after it (sqlite3PagerCloseWal).
+      raise DatabaseMoved.new if file.moved_from?(@path)
       was_reading = log.reading?
       log.end_read
       unless lock_alone(file, log)
@@ -908,6 +922,10 @@ module Grant::SQLiteEngine
       held = file.lock_level
       raise Busy.new("database is locked (a hot journal needs an exclusive lock)") unless file.lock(LockLevel::Exclusive)
       begin
+        # Windows releases SHARED during the upgrade. Another opener
+        # may have finished recovery in that gap. Opening would recreate
+        # its journal, so check again under EXCLUSIVE as SQLite does.
+        return false unless file_system.exists?(journal_path)
         journal = file_system.open(journal_path)
         begin
           RollbackJournal.play_back(journal, file, sync_mode)
@@ -1745,9 +1763,21 @@ module Grant::SQLiteEngine
 
     # pager_open_journal, at the transaction's first changed page.
     private def start_journal : Nil
-      journal = writer_file_system.create_journal(RollbackJournal.path_for(@path))
+      journal = create_journal_file
       page_size = @page_size > 0 ? @page_size : @new_page_size
       @journal_writer.start(journal, page_size, @original_page_count, @synchronous, sync_mode)
+    end
+
+    # A new, empty rollback journal. Raises `DatabaseMoved` for a moved
+    # database, whose journal would lie beside another file. As in C, one with
+    # no page at the transaction's start counts as unmoved, unless nothing
+    # stands at the path. C reads the file mode (findCreateFileMode), so a
+    # zero-byte replacement counts here even though FileSystem#exists? skips it.
+    private def create_journal_file : DatabaseFile
+      if writer_file.moved_from?(@path) && (@original_page_count > 0 || !File.exists?(@path))
+        raise DatabaseMoved.new
+      end
+      writer_file_system.create_journal(RollbackJournal.path_for(@path))
     end
 
     # pager_end_transaction: closes and deletes the journal, which commits

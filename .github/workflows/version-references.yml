@@ -22,9 +22,24 @@ jobs:
         run: ruby scripts/version_references.rb check
       - name: Test the check
         run: ruby scripts/version_references_test.rb
+      - name: Check the changelog entries
+        run: ruby scripts/changelog.rb check
+      - name: Test the changelog script
+        run: ruby scripts/changelog_test.rb
       - name: Check the install pages' Grant pins
         run: ruby scripts/install_pins.rb check
       - name: Test the pin script
         run: ruby scripts/install_pins_test.rb
       - name: Test the shared-server spec harness (naming and hostile names; the database tests skip without admin logins)
         run: ruby scripts/shared_server_specs_test.rb
+      - name: Check the declared runtime package subset
+        run: |
+          dest=$(mktemp -d)
+          trap 'rm -rf "$dest"' EXIT
+          git archive HEAD | tar -x -C "$dest"
+          while IFS= read -r root; do
+            rm -rf -- "${dest:?}/${root:?}"
+          done < .minecart-exclude
+          ruby scripts/check_package.rb "$dest"
+      - name: Test the package check script
+        run: ruby scripts/check_package_test.rb

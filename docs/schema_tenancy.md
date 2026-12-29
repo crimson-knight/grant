@@ -73,8 +73,11 @@ fiber-local context. Grant's adapter open path checks that context for reads,
 writes, calculations, eager loads, and streaming queries, so those statements
 all use the pinned connection.
 
-Transactions start and finish on that same connection. Nested schema switches
-set the inner path on it and restore the outer path when they return. A nested
+Transactions start and finish on that same connection. A `save` in the block has
+its own transaction, as it does outside: when a callback raises, the row and
+everything the callbacks wrote are taken back. Nested schema switches set the
+inner path on the connection and restore the outer path when they return, also
+when a failed statement ends the transaction around them. A nested
 `requires_new: true` transaction uses a savepoint while schema tenancy owns the
 connection; a separately committed transaction on another connection would
 not preserve the scoped search path.
@@ -84,6 +87,37 @@ connection lease ends, including when the block or a transaction raises. If
 PostgreSQL cannot reset it, Grant closes the connection so the pool cannot
 reuse it with unknown session state, and raises `SchemaTenantResetError`.
 Concurrent fibers have independent contexts and pinned connections.
+
+### Transactions opened by hand
+
+A handle from `begin_transaction` can end in another block than the one it began
+in, by commit or by rollback. The connection then has the path of the block that
+uses it:
+
+```crystal
+Grant::SchemaTenant.with("acme") do
+  handle = Grant::SchemaTenant.with("beta") do
+    Invoice.connection.begin_transaction.tap { Invoice.create!(number: "INV-200") }
+  end
+  handle.rollback
+  Invoice.create!(number: "INV-100") # stored in acme
+end
+```
+
+- A handle that is still open when its outer block ends keeps the connection. Its
+  `commit` or `rollback` gives the connection back to the pool with the default
+  path, so end every handle.
+- A transaction that began before the block owns the connection that the block
+  uses. Ending it inside the block raises
+  `Grant::Transaction::TenantBlockOpenError`, and the transaction stays open: end it
+  after the block, or begin it inside.
+- If the path cannot be set after a rollback, Grant closes the connection and
+  raises `SchemaTenantResetError`, and the block accepts no further statement.
+- Grant sets the path itself, so use a nested `SchemaTenant.with` to change it.
+  Grant does not read transaction commands in SQL text: end a transaction with its
+  handle or its block, because after a `ROLLBACK` sent as text the path is the one
+  PostgreSQL restores. A transaction begun with SQL text and still open at the end
+  of the outer block is rolled back, and the block raises `SchemaTenantResetError`.
 
 The tenant schema is first in the path and `public` is second. Models declared
 with `schema_tenant_excluded` use `public.<table>` in Grant-generated SQL,

@@ -119,9 +119,13 @@ module Grant::Schema
     # The WHERE predicate of a partial index.
     getter where : String?
     getter expression : Bool
+    # The `CREATE INDEX` text the database keeps (SQLite), or nil. It holds
+    # what the other fields leave out: each column's COLLATE and DESC.
+    getter create_sql : String?
 
     def initialize(@table_name : String, @name : String, @columns : Array(String),
-                   @unique : Bool = false, @where : String? = nil, @expression : Bool = false)
+                   @unique : Bool = false, @where : String? = nil, @expression : Bool = false,
+                   @create_sql : String? = nil)
     end
 
     def unique? : Bool

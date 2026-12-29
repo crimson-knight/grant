@@ -155,11 +155,12 @@ module Grant::SQLiteEngine::Query
     # the expressions belong to. *returning* marks a RETURNING list, whose
     # subqueries over the table written run again for each row.
     # *refuses_aggregates* marks a SET or RETURNING list, where an aggregate
-    # belongs in a subquery.
+    # belongs in a subquery. *plain_json* marks an expression whose value an
+    # index can hold (`Compiler#plain_json?`).
     def initialize(@session : Session, columns : Array(SQL::ResultColumn), @list_of_pseudo_tables : Array(PseudoTable),
                    where : SQL::Expression? = nil, @deterministic_context : String? = nil,
                    with_clause : SQL::WithClause? = nil, returning : Bool = false,
-                   refuses_aggregates : Bool = false)
+                   refuses_aggregates : Bool = false, plain_json : Bool = false)
       items = @list_of_pseudo_tables.map_with_index do |pseudo, index|
         join = index == 0 ? nil : SQL::JoinOperator.new(true, [] of String)
         SQL::FromItem.new(join, SQL::TableReference.new(nil, SQL::Name.bare(pseudo.name), nil, nil, false), nil, nil)
@@ -173,6 +174,7 @@ module Grant::SQLiteEngine::Query
       @list_of_pseudo_tables.each { |pseudo| compiler.pseudo_tables[pseudo.name.downcase] = pseudo }
       compiler.returning_table = @list_of_pseudo_tables.first?.try(&.table) if returning
       compiler.refuses_aggregates = refuses_aggregates || returning
+      compiler.plain_json = plain_json
       @compiled = compiler.compile(statement)
       @list_of_column_names = @compiled.list_of_column_names
     end

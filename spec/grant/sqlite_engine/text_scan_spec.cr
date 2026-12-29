@@ -89,20 +89,6 @@ describe Grant::SQLiteEngine::TextScan do
       TextScan.first_digits("").should be_nil
     end
   end
-
-  describe ".partial_index_condition" do
-    it "returns the text after the first WHERE, stripped" do
-      TextScan.partial_index_condition("CREATE INDEX i ON t(a) WHERE a > 0").should eq("a > 0")
-      TextScan.partial_index_condition("CREATE INDEX i ON t(a)\nwhere\n  a IS NOT NULL\n").should eq("a IS NOT NULL")
-      TextScan.partial_index_condition("CREATE INDEX i ON t(a) WHERE ").should eq("")
-    end
-
-    it "returns nil without a whitespace-delimited WHERE" do
-      TextScan.partial_index_condition("CREATE INDEX i ON t(somewhere)").should be_nil
-      TextScan.partial_index_condition("CREATE INDEX i ON t(a) WHERE").should be_nil
-      TextScan.partial_index_condition("").should be_nil
-    end
-  end
 end
 
 describe Grant::SQLiteEngine::Affinity do

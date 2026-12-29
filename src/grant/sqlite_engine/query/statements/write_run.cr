@@ -782,7 +782,7 @@ module Grant::SQLiteEngine::Query
     private def key_expression_program(table : WriteTable, rule : IndexRule) : RowProgram
       table.key_expression_programs[rule.layout.entry.object_name] ||= begin
         pseudo = PseudoTable.new(table.name, table.table_info)
-        RowProgram.new(@session, RowProgram.columns(rule.list_of_key_expressions), [pseudo], deterministic_context: "an index")
+        RowProgram.new(@session, RowProgram.columns(rule.list_of_key_expressions), [pseudo], deterministic_context: "an index", plain_json: true)
       end
     end
 
@@ -908,7 +908,7 @@ module Grant::SQLiteEngine::Query
       return true unless where
       program = table.partial_programs[index.entry.object_name] ||= begin
         pseudo = PseudoTable.new(table.name, table.table_info)
-        RowProgram.new(@session, RowProgram.columns([where] of SQL::Expression), [pseudo], deterministic_context: "an index")
+        RowProgram.new(@session, RowProgram.columns([where] of SQL::Expression), [pseudo], deterministic_context: "an index", plain_json: true)
       end
       pseudo = program.list_of_pseudo_tables[0]
       pseudo.row = row
@@ -940,7 +940,7 @@ module Grant::SQLiteEngine::Query
     # *proposed* at *proposed_rowid* (nil in a WITHOUT ROWID table).
     private def upsert_update(table : WriteTable, target : {Int64?, Array(Value)}, proposed_rowid : Int64?, proposed : Array(Value),
                               clause : UpsertClause) : CheckResult
-      program = clause.program(self, table)
+      program = clause.program(@session, table)
       existing_pseudo, excluded_pseudo = program.list_of_pseudo_tables
       existing_pseudo.row = target[1]
       existing_pseudo.rowid = target[0]
