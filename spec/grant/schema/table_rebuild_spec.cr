@@ -101,6 +101,23 @@ describe Grant::Schema::TableRebuild do
       expect_raises(Grant::Schema::InvalidDefinition, "Cannot remove 'b': it is part of the primary key of 't'") { rebuild("a INT, b INT, PRIMARY KEY (a, b)").remove_column("b") }
     end
 
+    it "changes nothing when it raises, and can take out another column afterward" do
+      change = rebuild("a INT, b INT, c INT, UNIQUE (b), PRIMARY KEY (a, b), CHECK (b > 0)", ["CREATE INDEX i ON t(b)", "CREATE INDEX j ON t(c)"])
+      expect_raises(Grant::Schema::InvalidDefinition, "Cannot remove 'b': it is part of the primary key of 't'") { change.remove_column("b") }
+      texts(change).should eq(["a INT", "b INT", "c INT", "UNIQUE (b)", "PRIMARY KEY (a, b)", "CHECK (b > 0)"])
+      change.removed_columns.should be_empty
+
+      change.remove_column("c")
+      statements = [] of String
+      lines = [] of String
+      Log.capture("grant", :warn) do |logs|
+        statements = change.statements
+        logs.@entries.each { |entry| lines << entry.message }
+      end
+      statements.select(&.starts_with?("CREATE INDEX")).should eq(["CREATE INDEX i ON t(b)"])
+      lines.should eq(["Removing the column 'c' of 't' also removes the index 'j', which uses it"])
+    end
+
     context "at the boundary: a constraint that names it by its last entry" do
       it "takes it out" do
         change = rebuild("a INT, b INT, UNIQUE (a, B)")

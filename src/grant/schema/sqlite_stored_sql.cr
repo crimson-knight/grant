@@ -286,7 +286,7 @@ module Grant::Schema
       tokens = Grant::SQLiteEngine::CreateStatement.tokenize(create_sql)
       open = tokens.index { |token| token.text == "(" } || return
       close = open + (closing(tokens[open..]) || return)
-      items = [] of TableItem
+      list_of_items = [] of TableItem
       depth = 0_u32
       first = open + 1
       done = tokens[open].finish
@@ -294,11 +294,11 @@ module Grant::Schema
         token = tokens[position]
         if depth == 0 && token.text.in?(",", ")")
           constraints(tokens[first...position]).each do |words|
-            items << TableItem.new(text_of(create_sql, words), create_sql.byte_slice(done, words.first.start - done).strip, "")
+            list_of_items << TableItem.new(text_of(create_sql, words), create_sql.byte_slice(done, words.first.start - done).strip, "")
             done = words.last.finish
           end
           comment = create_sql.byte_slice(done, token.start - done).strip
-          items[-1] = items.last.copy_with(after: comment) unless comment.empty? || items.empty?
+          list_of_items[-1] = list_of_items.last.copy_with(after: comment) unless comment.empty? || list_of_items.empty?
           first = position + 1
           done = token.finish
         else
@@ -306,7 +306,7 @@ module Grant::Schema
           depth -= 1 if token.text == ")"
         end
       end
-      {items, create_sql.byte_slice(tokens[close].finish).strip}
+      {list_of_items, create_sql.byte_slice(tokens[close].finish).strip}
     end
 
     # True for a word that starts a table constraint where a column could stand.

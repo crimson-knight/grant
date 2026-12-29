@@ -52,7 +52,7 @@ module SqliteRebuildWalk
 
   RULE_KEEPS     = "what does not name the column, or not the column that goes, stays as it is written"
   RULE_GOES      = "a table constraint or index that names the column goes with it, and the log has one line about each"
-  RULE_STOPS     = "a primary key, another column's CHECK or a trigger that names the column stops the change, and nothing changes"
+  RULE_STOPS     = "a primary key, another column's CHECK or a trigger that names the column stops the change with an error that says so, and nothing changes"
   RULE_VALUES    = "every other column keeps its values"
   RULE_BEHAVIOR  = "the table stores and refuses the same rows as C's"
   RULE_NEW_WORKS = "the constraint that the change adds refuses a row"
@@ -155,14 +155,14 @@ module SqliteRebuildWalk
       items << "ref_id INTEGER"
       items.concat table_constraints unless bare
       return false unless side.call("CREATE TABLE #{schema}.walk(#{items.join(", ")})")
-      SEEDS.each_with_index(1) { |value, id| side.call(insert(id, value, text_columns)) || raise "#{self}: no row" }
+      SEEDS.each_with_index(1) { |value, id| side.call(insert(id.to_u8, value, text_columns)) || raise "#{self}: no row" }
       return false unless bare || object.nil? || side.call(object.to_s)
       side.call("PRAGMA foreign_keys = ON")
       true
     end
 
     # A row with *value* in every column. é and É hold two values.
-    def insert(id : Int32, value : String, columns : Array(String), ref_id : UInt8? = nil) : String
+    def insert(id : UInt8, value : String, columns : Array(String), ref_id : UInt8? = nil) : String
       values = columns.map { |name| name == names.other_case ? "'#{value}s'" : "'#{value}'" }
       "INSERT INTO #{schema}.walk(id, ref_id, #{columns.join(", ")}) VALUES (#{id}, #{ref_id || "NULL"}, #{values.join(", ")})"
     end
@@ -171,7 +171,7 @@ module SqliteRebuildWalk
     def picture(side : Side, columns : Array(String)) : Picture
       rows = side.call("SELECT id, ref_id, #{columns.join(", ")} FROM #{schema}.walk ORDER BY id") || raise "#{self}: no rows"
       objects = side.call("SELECT type, name FROM #{schema}.sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'walk_%' ORDER BY type, name") || raise "#{self}: no catalog"
-      Picture.new(rows, objects, PROBES.map { |value| probe(side, insert(9, value, columns)) })
+      Picture.new(rows, objects, PROBES.map { |value| probe(side, insert(9_u8, value, columns)) })
     end
 
     # What the row of *sql* leads to: the texts a trigger wrote, or a refusal.
@@ -192,6 +192,19 @@ module SqliteRebuildWalk
       return [object.to_s.sub("#{schema}.rule", "rule")] if object
       texts = place.column_check? ? ["CHECK (#{condition})"] : table_constraints
       texts.map(&.gsub("#{schema}.walk.", "").gsub(" walk.", " ").gsub("(walk.", "("))
+    end
+
+    # True when *message* is the refusal of a change that this place stops, down to the table and the names in it.
+    def refusal?(message : String) : Bool
+      table = schema == "main" ? "walk" : "side.walk"
+      case place
+      when .primary_key?  then message == "Cannot remove '#{names.removed}': it is part of the primary key of '#{table}'"
+      when .column_check? then message == "Cannot remove '#{names.removed}': the definition of the column 'mark' of '#{table}' uses it"
+      when .trigger?
+        message.starts_with?("Cannot change 'walk': the trigger 'rule' would no longer work (no such column: ") &&
+          message.includes?(%(Run DROP TRIGGER "#{schema}"."rule" before this change))
+      else false
+      end
     end
 
     # True when C's DROP COLUMN takes the column *name* out of a new table on *side*.
@@ -276,7 +289,7 @@ module SqliteRebuildWalk
     columns = cell.text_columns
     text_before = cell.text(actual)
     removes = cell.change.remove_column?
-    row = cell.insert(9, "b3", columns - [cell.names.removed])
+    row = cell.insert(9_u8, "b3", columns - [cell.names.removed])
     before = cell.probe(reference, row)
     dropped = removes && cell.drops?(reference, cell.names.removed)
     # C 3.55.0 refuses to drop a column that a trigger names. 3.51.0 drops it, and the trigger then fails or reads a text.
@@ -299,7 +312,8 @@ module SqliteRebuildWalk
     end
     if stops
       counts.stopped += 1
-      unless raised.is_a?(Grant::Schema::InvalidDefinition) && cell.text(actual) == text_before && warned.empty?
+      refused = raised.is_a?(Grant::Schema::InvalidDefinition) && cell.refusal?(raised.message.to_s)
+      unless refused && cell.text(actual) == text_before && warned.empty?
         failures << "#{cell}: #{RULE_STOPS}: #{raised.inspect}"
         return
       end
@@ -325,7 +339,7 @@ module SqliteRebuildWalk
     failures << "#{cell}: #{RULE_VALUES}\n  Grant #{found.rows}\n  C     #{expected.rows}" unless found.rows == expected.rows
     failures << "#{cell}: #{RULE_BEHAVIOR}\n  Grant #{found.objects} #{found.probes}\n  C     #{expected.objects} #{expected.probes}" unless found.objects == expected.objects && found.probes == expected.probes
     return unless cell.change.add_foreign_key? || cell.change.add_check?
-    failures << "#{cell}: #{RULE_NEW_WORKS}" unless cell.probe(actual, cell.insert(9, "b3", columns, ref_id: 7_u8)) == "refused"
+    failures << "#{cell}: #{RULE_NEW_WORKS}" unless cell.probe(actual, cell.insert(9_u8, "b3", columns, ref_id: 7_u8)) == "refused"
   end
 
   # For each change, the combinations that C cannot create, kept, kept where C drops no column at all, gone and stopped.

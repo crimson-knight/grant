@@ -71,9 +71,9 @@ module Grant::Schema
           end
           kind_of_item = KINDS.find { |word, _| words.first?.try(&.keyword?(word)) }.try(&.last) || :constraint
         end
-        item = new(kind_of_item, name, text.strip)
-        item.surround(before, after)
-        item
+        item_read = new(kind_of_item, name, text.strip)
+        item_read.surround(before, after)
+        item_read
       end
 
       # The first word of each table constraint, without its name.
@@ -114,8 +114,8 @@ module Grant::Schema
 
     def initialize(@table : ::String, create_sql : ::String, @index_sqls : Array(::String) = [] of ::String,
                    @trigger_sqls : Array(::String) = [] of ::String)
-      items, @suffix = SqliteStoredSql.table_items(create_sql) || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
-      @items = items.map { |item| Item.read(item.text, item.before, item.after) }
+      list_of_items, @suffix = SqliteStoredSql.table_items(create_sql) || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
+      @items = list_of_items.map { |table_item| Item.read(table_item.text, table_item.before, table_item.after) }
       @original_columns = column_names.map { |name| Grant::SQLiteEngine::SQL::Name.key(name) }.to_set
     end
 
@@ -125,40 +125,40 @@ module Grant::Schema
     end
 
     def add_column(text : ::String) : Nil
-      item = Item.read(text)
-      raise InvalidDefinition.new("Column '#{item.name}' already exists in '#{@table}'") if find_column(item.name_or_empty)
+      column = Item.read(text)
+      raise InvalidDefinition.new("Column '#{column.name}' already exists in '#{@table}'") if find_column(column.name_or_empty)
       # Columns go before the table-level constraints.
       position = @items.index { |existing| existing.kind != :column } || @items.size
-      @items.insert(position, item)
+      @items.insert(position, column)
     end
 
     # Takes out the column *name*, with each table constraint and index that
-    # names it (`SqliteColumnUse`). Raises when the primary key names it.
+    # names it (`SqliteColumnUse`). Raises when the primary key names it, and
+    # changes nothing then.
     # collar: none, SQL text has no bounds; table_rebuild_spec.cr covers its forms
     def remove_column(name : ::String) : Nil
-      item = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
-      @items.delete(item)
-      @removed_columns << name
-      @items.reject! do |other|
-        next false if other.kind == :column
-        outcome = SqliteColumnUse.of_item(other.text, bare_table, name, other.owner)
+      column = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
+      constraints = @items.select do |constraint|
+        next false if constraint.kind == :column
+        outcome = SqliteColumnUse.of_item(constraint.text, bare_table, name, constraint.owner)
         raise InvalidDefinition.new("Cannot remove '#{name}': it is part of the primary key of '#{@table}'") if outcome.stops?
-        @gone_with_a_column << {name, other.owner} if outcome.goes?
         outcome.goes?
       end
-      @index_sqls = @index_sqls.reject do |sql|
-        goes = SqliteColumnUse.of_index(sql, name).goes?
-        @gone_with_a_column << {name, SqliteStoredSql.index_owner(sql)} if goes
-        goes
-      end
+      indexes = @index_sqls.select { |sql| SqliteColumnUse.of_index(sql, name).goes? }
+      owners = constraints.map(&.owner) + indexes.map { |sql| SqliteStoredSql.index_owner(sql) }
+      # Every text is read by now, so nothing after this line raises.
+      @items -= constraints << column
+      @index_sqls -= indexes
+      @removed_columns << name
+      owners.each { |owner| @gone_with_a_column << {name, owner} }
     end
 
     # Replaces the definition of column *name*; *block* gets the old text and
     # returns the new one.
     def change_column(name : ::String, & : ::String -> ::String) : Nil
-      item = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
-      item.text = yield item.text
-      item.name = name
+      column = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
+      column.text = yield column.text
+      column.name = name
     end
 
     def add_constraint(text : ::String) : Nil
@@ -256,10 +256,10 @@ module Grant::Schema
     # collar: none, .statements reaches it; table_rebuild_spec.cr covers it there
     private def check_other_columns : Nil
       gone = @removed_columns.reject { |name| find_column(name) }
-      column_items.each do |item|
+      column_items.each do |column|
         gone.each do |name|
-          next unless SqliteColumnUse.of_item(item.text, bare_table, name, item.owner).stops?
-          raise InvalidDefinition.new("Cannot remove '#{name}': the definition of the column '#{item.name}' of '#{@table}' uses it")
+          next unless SqliteColumnUse.of_item(column.text, bare_table, name, column.owner).stops?
+          raise InvalidDefinition.new("Cannot remove '#{name}': the definition of the column '#{column.name}' of '#{@table}' uses it")
         end
       end
     end
@@ -268,16 +268,16 @@ module Grant::Schema
       @table.rpartition('.').last
     end
 
-    private def named?(item : Item, name : ::String?) : Bool
-      own = item.name
+    private def named?(item_with_name : Item, name : ::String?) : Bool
+      own = item_with_name.name
       return false if own.nil? || name.nil?
       Grant::SQLiteEngine::SQL::Name.same?(own, name)
     end
 
-    # True when the first list of *item*, a UNIQUE or FOREIGN KEY, is *columns*.
+    # True when the first list of *constraint*, a UNIQUE or FOREIGN KEY, is *columns*.
     # collar: none, a yes or no without bounds; table_rebuild_spec.cr covers both
-    private def lists?(item : Item, columns : Array(::String)?) : Bool
-      columns ? Scanner.fk_columns(item.text) == columns.map { |name| Grant::SQLiteEngine::SQL::Name.key(name) } : false
+    private def lists?(constraint : Item, columns : Array(::String)?) : Bool
+      columns ? Scanner.fk_columns(constraint.text) == columns.map { |name| Grant::SQLiteEngine::SQL::Name.key(name) } : false
     end
 
     # `CREATE INDEX "name"` => `CREATE INDEX "schema"."name"`, so the index
@@ -293,7 +293,7 @@ module Grant::Schema
     end
 
     private def find_column(name : ::String) : Item?
-      column_items.find { |item| named?(item, name) }
+      column_items.find { |column| named?(column, name) }
     end
 
     # Text scanning helpers that respect quotes and nested parentheses.
