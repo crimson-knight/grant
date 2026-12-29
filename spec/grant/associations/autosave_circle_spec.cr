@@ -674,3 +674,60 @@ describe Grant::Autosave::Operation do
     end
   end
 end
+
+describe Grant::Autosave::Policy do
+  describe "#checks?" do
+    it "checks a changed singular target with validation enabled" do
+      Grant::Autosave::Policy.new(false, true).checks?(false, false, false, true).should be_true
+    end
+
+    context "at the boundary of a new collection owner" do
+      it "includes a stored child" do
+        Grant::Autosave::Policy.new(false, true).checks?(true, true, false, false).should be_true
+      end
+    end
+
+    context "just past the boundary of a stored collection owner" do
+      it "leaves a stored child alone when autosave is unset" do
+        Grant::Autosave::Policy.new(false, true).checks?(true, false, false, true).should be_false
+      end
+    end
+  end
+
+  describe "#saves?" do
+    it "saves a new partner when autosave is unset" do
+      Grant::Autosave::Policy.new(false, false).saves?(true, false, true).should be_true
+    end
+
+    context "at the boundary of a link change" do
+      it "writes the moved child" do
+        Grant::Autosave::Policy.new(false, false).saves?(false, true, true).should be_true
+      end
+    end
+
+    context "just past the boundary with the same link" do
+      it "requires autosave for an ordinary change" do
+        Grant::Autosave::Policy.new(false, false).saves?(false, false, true).should be_false
+        Grant::Autosave::Policy.new(true, false).saves?(false, false, true).should be_true
+      end
+    end
+  end
+
+  describe "#validate_write?" do
+    it "checks a parent on save when validation was deferred" do
+      Grant::Autosave::Policy.new(false, false).validate_write?(true, true, true).should be_true
+    end
+
+    context "at the boundary of a stored child with only nested changes" do
+      it "requests a check on save" do
+        Grant::Autosave::Policy.new(true, true).validate_write?(false, false, false).should be_true
+      end
+    end
+
+    context "just past the boundary with a change on the child itself" do
+      it "keeps the earlier check" do
+        Grant::Autosave::Policy.new(true, true).validate_write?(false, false, true).should be_false
+      end
+    end
+  end
+end
