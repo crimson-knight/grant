@@ -82,6 +82,13 @@ module Grant::ConvenienceMethods(Model)
     pluck_single(field_names)
   end
 
+  # The values of one column as a flat list, for `async_pluck`. A sharded
+  # relation has its own, because its `pluck` of one column is flat already.
+  # :nodoc:
+  def pluck_one(column : Symbol | String) : Array(Grant::Columns::Type)
+    pluck(column).map(&.first)
+  end
+
   # Executes a single pluck query from already-stringified field names. Builds a
   # fresh assembler each call so per-chunk parameters do not accumulate.
   protected def pluck_single(field_names : Array(String)) : Array(Array(Grant::Columns::Type))

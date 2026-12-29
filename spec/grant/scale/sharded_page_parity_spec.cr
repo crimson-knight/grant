@@ -156,6 +156,11 @@ describe "Sharded pages against the same rows on one table" do
       amounts.compact_map(&.last).each(&.should(be_a(Grant::Decimal128)))
       # The ordered pluck of one column across shards is a flat list without NULL.
       rows.pluck(:share).should eq(plain.select.compact_map(&.share))
+      rows.async_pluck(:share).wait.should eq(rows.pluck(:share))
+      rows.offset(1).pick(:share).should eq(plain.offset(1).pick(:share))
+      rows.offset(1).pick(:share).try(&.first).should be_a(Grant::Decimal128)
+      rows.offset(1).async_pick(:price).wait.should eq(BigDecimal.new("10"))
+      rows.where(id: 99_i64).pick(:share).should be_nil
       ScatterPageRow.max(:price).should eq(plain.select.compact_map(&.price).max)
       ScatterPageRow.min(:price).should eq(BigDecimal.new("-20"))
       ScatterPageRow.max(:share).should eq(plain.select.compact_map(&.share).max)
