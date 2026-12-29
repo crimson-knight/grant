@@ -2,6 +2,7 @@ require "./base"
 require "../grant/schema/column_info"
 require "mysql"
 require "./registry"
+require "./mysql_transaction_end"
 
 # crystal-mysql 0.17.0 does not register the protocol JSON type (245), so its
 # result-set decoder raises before Grant can normalize the returned text. This
@@ -366,9 +367,9 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
   # The errno of a server error. crystal-mysql 0.22.1 gives it as `code`; an
   # older driver only has the server's message. Error 1290 (refused by a
   # server option such as `--read-only`) stays untranslated with both.
-  private def errno(ex : MySql::Connection::PacketError) : Int32?
+  def self.errno(ex : MySql::Connection::PacketError) : Int32?
     code = ex.responds_to?(:code) ? ex.code : nil
-    return Mysql.errno_for_message(ex.message) unless code
+    return errno_for_message(ex.message) unless code
     return if code == 1290
 
     code.to_i32
@@ -430,7 +431,7 @@ class Grant::Adapter::Mysql < Grant::Adapter::Base
 
   def translate_exception(ex : ::Exception, sql : String? = nil, binds = nil) : ::Exception
     if ex.is_a?(MySql::Connection::PacketError)
-      if kind = Mysql.error_kind(errno(ex))
+      if kind = Mysql.error_kind(Mysql.errno(ex))
         return Grant::Adapter::ErrorTranslator.build(kind, ex.message, sql, binds, ex)
       end
       return Grant::StatementInvalid.new(ex.message, sql, binds, ex)
@@ -627,13 +628,13 @@ class MySql::ResultSet
     end
   end
 
-  # Reads a DECIMAL as an exact number and every other column as `read` does.
+  # Reads a DECIMAL as its exact text and every other column as `read` does.
   # :nodoc:
-  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (reading the key of a row) and sharded_page_parity_spec.cr cover it on MySQL.
+  # collar: none, DecimalReading.driver_value alone calls it; order_key_spec.cr (reading the key of a row) and decimal_pluck_spec.cr cover it on MySQL.
   def read_with_exact_decimal
     mysql_read do |row_packet, column|
       if column.column_type == MySql::Type::NewDecimal
-        Grant::Query::OrderKey.decimal(row_packet.read_lenenc_string)
+        Grant::Query::DecimalReading::ServerDecimal.new(row_packet.read_lenenc_string)
       else
         value = column.column_type.read(row_packet)
         value.is_a?(Bytes) && column.character_set != 63 ? ::String.new(value) : value
@@ -656,12 +657,12 @@ class MySql::TextResultSet
   end
 
   # :nodoc:
-  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (reading the key of a row) and sharded_page_parity_spec.cr cover it on MySQL.
+  # collar: none, DecimalReading.driver_value alone calls it; order_key_spec.cr (reading the key of a row) and decimal_pluck_spec.cr cover it on MySQL.
   def read_with_exact_decimal
     mysql_read do |row_packet, column, length|
       text = row_packet.read_string(length)
       if column.column_type == MySql::Type::NewDecimal
-        Grant::Query::OrderKey.decimal(text)
+        Grant::Query::DecimalReading::ServerDecimal.new(text)
       else
         value = column.column_type.parse(text)
         value.is_a?(Bytes) && column.character_set != 63 ? ::String.new(value) : value

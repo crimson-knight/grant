@@ -408,7 +408,7 @@ module Grant::Query::Assembler
         s << offset
       end
 
-      Executor::Grouped(Model).new(sql, group_expressions.size, numbered_parameters)
+      Executor::Grouped(Model).new(sql, @query.group_declarations, numbered_parameters)
     end
 
     @[Override]

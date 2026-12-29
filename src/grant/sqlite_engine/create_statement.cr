@@ -9,7 +9,7 @@ module Grant::SQLiteEngine
   struct CreateStatement
     record Token, text : String, start : Int32, finish : Int32 do
       def keyword?(keyword : String) : Bool
-        @text.compare(keyword, case_insensitive: true) == 0
+        @text.compare(keyword, case_insensitive: true, options: Unicode::CaseOptions::ASCII) == 0
       end
     end
 

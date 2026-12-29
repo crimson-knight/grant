@@ -9,18 +9,20 @@ shows how to install both. Create a project (`crystal-alpha init app my_app`,
 then `cd my_app`), add this library to the dependencies in its `shard.yml`, and
 run `minecart install`. This can be used with any framework but was originally
 designed to work with the amber framework in mind. This library will work
-with Kemal or any other framework as well.
+with Kemal or any other framework as well. In an Amber app, first read the newest
+section of the [changelog](../CHANGELOG.md): it names the Amber release that
+needs another Grant version.
 
 ```yaml
 dependencies:
   grant:
     github: crimson-knight/grant
-    commit: 5e6e3dbd77194c699ac4da30b0fc57a4cb7dba4b # v0.32.5
+    commit: 2d187a4f2e6a9daa7664a34aa90c6786dc3f46b2 # v0.32.6
 
   # Only MySQL needs a driver shard; PostgreSQL and SQLite drivers ship inside Grant.
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
+    commit: afe68eb535ab65347aaf4ad1b46409a05f6214d5 # v0.22.2
 ```
 
 `minecart install` writes `shard.lock` with each dependency's version and

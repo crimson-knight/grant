@@ -259,8 +259,10 @@ On PostgreSQL a failed statement ends the whole transaction, even when its error
 block, or its `return` or `break`, rolls back and raises `Grant::Transaction::AbortedError`. Run a statement
 that may fail in `transaction(requires_new: true)` and rescue its error outside that block. `save` and
 `create!` do this themselves; `destroy` does not, and returns `false` when the database refuses its statement.
-On MySQL a deadlock ends the whole transaction and Grant does not notice it yet (#627): let the
-error leave the outermost transaction, rescue it there and run the whole transaction again.
+On MySQL a deadlock ends the whole transaction, savepoints included: let `Grant::Deadlocked` leave the
+outermost transaction, rescue it there and run the whole transaction again. When it is rescued inside, every
+further statement is refused and the end of the block raises `AbortedError`. Errors 1205 (lock wait timeout) and
+1206 (lock table full) do the same when the server rolled the transaction back.
 
 ### Independent Transactions
 
@@ -280,7 +282,8 @@ has written; after that its write fails with a busy or locked error.
 
 A block that holds a transaction, a savepoint, a connection or an advisory lock can stand inside another
 such block, also with a loop or a yielding method in between. Leave the inner one with `next`. This goes for
-`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock` and `SchemaTenant.with`:
+`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock`, `SchemaTenant.with` and
+`disable_referential_integrity`:
 
 ```crystal
 User.transaction do
@@ -295,9 +298,8 @@ end
 
 This is a fault in Crystal 1.22.3: after `break` or `return` the inner block can stay open. Later saves on
 that fiber are then lost, or the connection or the advisory lock stays taken.
-
-Leave a `disable_referential_integrity` block with `next` as well, nested or not. After `return` or `break`
-the checks stay off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
+An inner `disable_referential_integrity` block can then skip its switch back; one around it on the same
+connection switches the checks on at its own end.
 
 ## Isolation Levels
 

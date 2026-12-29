@@ -18,8 +18,10 @@ class SQLiteEngineShell
   end
 
   # Runs *sql* and returns the lines sqlite3 printed for it, errors
-  # prefixed with "error: ".
-  def run(sql : String) : Array(String)
+  # prefixed with "error: ". Pass `drain_errors: false` when releasing a lock
+  # on a signal so the caller can read the release time right when the marker
+  # lands, without waiting for late stderr lines.
+  def run(sql : String, *, drain_errors : Bool = true) : Array(String)
     @marker += 1
     marker = "-- marker #{@marker} --"
     @process.input.puts(sql)
@@ -36,14 +38,16 @@ class SQLiteEngineShell
       break if line == marker
       collected << line
     end
-    # Errors arrive on their own pipe; give a late one a moment to land.
-    sleep 20.milliseconds
-    while extra = (select
-          when received = @lines.receive then received
-          else
-            nil
-          end)
-      collected << extra
+    if drain_errors
+      # Errors arrive on their own pipe; give a late one a moment to land.
+      sleep 20.milliseconds
+      while extra = (select
+            when received = @lines.receive then received
+            else
+              nil
+            end)
+        collected << extra
+      end
     end
     collected
   end

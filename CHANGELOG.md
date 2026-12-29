@@ -2,11 +2,126 @@
 
 ## Unreleased
 
-- #501: On both SQLite engines, `drop_table` raises `Grant::Schema::ReferencedTableError`
-  before a drop with foreign keys on and live references from another table.
-  To accept SQLite's delete actions, pass `allow_foreign_key_actions: true`.
-  See [Dropping a SQLite table](docs/migrations.md#dropping-a-sqlite-table) for how to preserve the rows.
+The entries of the next release are the files in `docs/unreleased/`.
 
+## 0.32.6 (2026-12-29)
+
+Minimum Crystal: 1.19.0
+
+With Amber 2.0.0-beta.26, stay on Grant 0.32.5 until Amber 2.0.0-beta.26.1 is out. Grant 0.32.6 requires
+Beryl 0.2.14, and that Amber release allows only 0.2.10. Until then, an app that uses `Grant::SchemaTenant`
+follows "Until you update" on the [0.32.6 release page](https://github.com/crimson-knight/grant/releases/tag/v0.32.6).
+
+- #653: **PostgreSQL schema tenancy: a `save` inside `Grant::SchemaTenant.with` kept its row when a callback
+  raised** (or raised `Grant::Transaction::Rollback`), with everything the callbacks had written. The `BEGIN` of
+  the save was never sent there. A refused save now stores nothing, as outside the block. Saves inside a
+  `Model.transaction { }` were not affected.
+  - **What to check in your app:** tenant tables may hold rows whose save raised in a callback.
+  - A failed statement in a nested `SchemaTenant.with` inside a transaction now raises its own error, and the
+    outer block goes on after the rollback. Before, PostgreSQL's "current transaction is aborted" came in its
+    place.
+  - A `save` in the block whose callback rescues a failed statement now stores nothing, as outside the block:
+    it answers `false`, or raises `Grant::Transaction::AbortedError` when no later statement runs before the
+    `COMMIT`. In a callback of a model `Note`, run a statement that may fail in
+    `Note.transaction(requires_new: true) { ... }`, with the `rescue` around that block.
+- **PostgreSQL schema tenancy: at the end of a transaction or savepoint, the connection has the path of the
+  `Grant::SchemaTenant.with` block that uses it**, also when the block that began it is another one. A
+  connection goes back to the pool with the default path.
+  - **What can change for your app:** `commit` and `rollback` of a transaction that began before the tenant's
+    block raise `Grant::Transaction::TenantBlockOpenError` inside it. End it after the block, or begin it inside.
+  - A `begin_transaction` handle that is still open at the end of the block keeps its connection until it is
+    ended. A `BEGIN` sent as SQL text and still open there is rolled back, and the block raises
+    `Grant::SchemaTenantResetError`.
+    See [Transactions opened by hand](docs/schema_tenancy.md#transactions-opened-by-hand).
+- #683: **`sum` of a decimal column is the exact total again with C SQLite 3.53 and newer.** SQLite keeps a
+  decimal as a binary number and began to write such numbers with up to 17 digits, so 10.10 + 19.99 + 30.00
+  read as 60.089999999999996. Grant now reads the sum of a decimal column at 15 digits, which is what a
+  SQLite decimal holds: plain, per group, as `BigDecimal`, and over the chunks of a long `IN` list.
+  - **Who is affected:** apps on Grant 0.23.4 to 0.32.5 that use SQLite through the C library, version 3.53
+    or newer, and call `sum` on a decimal column. The stored amounts are right; only the computed total is off.
+    PostgreSQL, MySQL, older SQLite versions and Grant's own SQLite engine are not affected.
+  - **What to do:** a total that your app saved from such a `sum` keeps its extra digits; compute it again.
+  - **Still open, on PostgreSQL (#681):** `min`, `max`, `pluck`, `pick` and `group` by a decimal column raise
+    `DB::ColumnTypeMismatchError`, as in 0.32.5. Reading the records, `sum`, `avg` and `order` work there.
+- #554: **A new record stores the primary key it is given beside an enum value or an association object.**
+  `create!(id: 41_i64)` stored 41, but `create!(id: 41_i64, status: Status::Closed)` dropped the key and the
+  database handed out another one; the same held in `new`, `create` and their `Hash` and block forms.
+  - **Check first: a `Hash` from a request that you merge with an enum value or a record now also stores its
+    `id`.** Take `id` out of it before the merge. Parsed JSON or YAML and form data that you pass on as they
+    are behave as before.
+  - **These calls saved a row under a new key and are refused now**, beside an enum value or a record: a key
+    that is taken; a key that does not convert, such as `"id" => ""` from an empty form field, or `41` for an
+    `Int64` key; and `create(other.to_h)` for a model with an enum column, because the copy brings the key of
+    the stored row. Leave the key out of these.
+  - On PostgreSQL a given key does not move the sequence; see
+    [A primary key you give](docs/crud.md#a-primary-key-you-give). `update` and `assign_attributes` of a saved
+    record behave as before.
+- #595: **Foreign key checks could stay off.** After `return` or `break` out of a
+  `disable_referential_integrity` block, the checks were not switched on again: on SQLite and PostgreSQL
+  until the open transaction ended, on MySQL for that connection, which went back to the pool. They are now
+  switched on again, once, on every way out of the block.
+  - One case remains, a fault in Crystal 1.22.3: inside another `disable_referential_integrity` block, leave
+    the inner one with `next`. After `break` or `return` it can skip its switch, which the block around it,
+    on the same connection, then makes at its own end.
+  - **What can change for your app:** when the switch back fails at a `return` or `break`, its error is
+    raised there, as after a block that reaches its end.
+- #391: **Grant's SQLite engine now rolls back the transaction when a simple
+  INSERT runs out of AUTOINCREMENT keys.** Previously, a later COMMIT could
+  save earlier writes that SQLite discards. When SQLite gives the statement
+  its own journal, only that statement is undone. Both paths still report
+  `database or disk is full` (13). Direct callers of `Database#next_rowid`
+  now receive `Grant::SQLiteEngine::DatabaseFull` at this limit, instead of
+  `SQLError` with a floor and `LimitExceeded` without one. See [SQLite transaction recovery](docs/getting-started/database-setup.md#when-an-autoincrement-table-is-full).
+- #583: **Grant's SQLite engine no longer removes the log of a database that took the place of its own**, on macOS and
+  Linux. When another file stood at the database's path, `close` deleted the `-wal` and `-shm` files by that path, and
+  rows another program had saved to the new file were lost. It now asks first, as C SQLite does, and leaves both files.
+  - **What can change for your app:** a moved connection refuses to leave WAL mode or start a rollback journal,
+    including for a backup or restore. It reports "attempt to write a readonly database" (extended code 1032,
+    `SQLiteEngine::DatabaseMoved` in the engine). An empty database can still write its first table if a file
+    stands at the original path, even a zero-byte file. Reads, WAL writes and checkpoints continue as before.
+    Close the connection and reopen the path to use the replacement.
+  - Windows is as before.
+- #500, #507: **A SQLite table lost its triggers when a migration rebuilt it**, without an error. `change_column`,
+  `change_column_default`, `remove_column`, `add_foreign_key` and every other call that rebuilds the table now
+  keep its triggers, with the same text and in the same order. The same calls failed on a table that a view reads
+  (`error in view v: no such table`); they work now, and the view stays. A rebuild outside a migration also puts
+  `PRAGMA foreign_keys` back to what it was; until now it was always on afterward.
+  On Grant's SQLite engine, `ALTER TABLE ... RENAME TO` with `PRAGMA legacy_alter_table` on now leaves views, the
+  bodies of triggers and, with foreign keys off, `REFERENCES` as they are, as C SQLite does.
+  With the setting on or off, it now renames the table in a trigger `ON main.posts` too, and in a table's own `CHECK` or
+  index that writes `posts.column`; with the setting on, the latter stops the rename, as in C SQLite.
+  - **What can change for your app:** a trigger or view that cannot work on the new table, for example because it
+    names the removed column, stops the change with `Grant::Schema::InvalidDefinition`. The error names it, and
+    nothing is changed. See
+    [Triggers and views](docs/migrations.md#triggers-and-views-when-grant-rebuilds-a-sqlite-table).
+  - **What can change for your app:** a connection with foreign keys off keeps them off after such a change. Run
+    `PRAGMA foreign_keys = ON` yourself if your code relied on the change to switch them on.
+  - **What to check in your app:** a trigger that an earlier migration removed this way does not come back by
+    itself. Compare `SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'` with the triggers you
+    created, and create the missing ones again.
+- A MySQL schema load whose block raised reports that error also when the foreign key checks cannot be
+  switched on again. Before, the error of the switch took its place.
+- #668: An installed copy of Grant leaves out the folders that only its own development needs, such as `spec` and
+  `docs`, once your Minecart reads `.minecart-exclude`. Older clients go on installing every file.
+- Grant now uses [Beryl 0.2.14](https://github.com/amberframework/beryl/releases/tag/v0.2.14).
+  Applications that pin Beryl directly should select the same version.
+  The MySQL development driver is [0.22.2](https://github.com/crimson-knight/crystal-mysql/pull/24).
+  The install checks use Agent Crystal 1.22.3-incremental-12 and Minecart 2025.11.25.14.
+
+- #581: **Opening the same SQLite file after a crash could show uncommitted rows.**
+  With a rollback journal, a program using Grant's SQLite engine could look like a
+  live writer while it was starting recovery. Another program, including one using
+  C SQLite, could then read a partly written file. Now one program restores the
+  journal. A competing statement waits up to `busy_timeout` or returns
+  `database is locked` (code 5). It can retry on the same connection.
+- #617: Grant's own SQLite engine now syncs the folder of a `-wal` file at the first sync of that file,
+  as C SQLite does. Before, a power cut could leave a new `-wal` file without its name, and with it
+  lose every COMMIT stored there since it was created, also with `synchronous = FULL`. A folder that
+  cannot be opened or synced is passed over. `synchronous = OFF` syncs neither. On Windows nothing changes.
+- #606: **A SELECT left open across ROLLBACK could return changes that were undone.**
+  Grant's SQLite engine now scans a table or index backward when it supplies the requested
+  order. After rollback the scan continues from its last key in the restored data.
+  A query that already sorted all its rows keeps those results, as in C SQLite.
 - #172: **Background health checks can be turned off**, for an app with a local SQLite file or one whose
   servers are watched by another tool. `Grant.settings.health_checks_enabled = false` turns them off for
   every connection established after it (one with a `url_provider` reads the setting when it is first
@@ -81,6 +196,37 @@
   `:not_a_number`.
 - #333: A test fixture whose id is not an `Int64` or a `UUID` is named with its
   file and label.
+- #447: JSON from a scalar subquery stays JSON on Grant's SQLite engine.
+  `json_set(doc, '$.tags', (SELECT json_group_array(name) FROM tags ...))`
+  stored `{"tags":"[\"a\",\"b\"]"}`, a text in place of the array, with no
+  error; it now stores `{"tags":["a","b"]}`. The same holds for JSON that
+  passes through `nullif`, `min`, `max`, unary `+` or `CAST(... AS TEXT)`.
+  - **As C SQLite does it:** a subquery with an aggregate and no GROUP BY,
+    whatever else it holds; one that reads a single table without ORDER BY or
+    GROUP BY; one without a FROM; and UNION ALL of these.
+  - **Still text, as in 0.32.2:** a value from a subquery whose rows are sorted,
+    joined or grouped, such as the latest comment by
+    `ORDER BY created DESC LIMIT 1`. C gives JSON or text there, depending on
+    the plan it picks.
+  - **Also still text:** a value read from a table that has an index with an
+    expression, a VIRTUAL column or a function in its WHERE, and these forms
+    inside such an index or a VIRTUAL column (#538). No index needs a
+    `REINDEX` for this change.
+  - **To get JSON in every case**, put `json()` around the subquery:
+    `json_object('last', json((SELECT ... ORDER BY created DESC LIMIT 1)))`.
+    The value must be valid JSON.
+  - Rows written earlier keep the text. Find them with
+    `json_type(doc, '$.tags') = 'text'` and, where the text was meant as JSON,
+    run `UPDATE posts SET doc = json_set(doc, '$.tags', json(doc ->> '$.tags'))`
+    on those rows.
+  - A STORED column that uses one of these forms keeps the text until its row
+    is updated: `UPDATE posts SET doc = doc`, naming the column it reads,
+    refreshes all. If the column is UNIQUE, do this before the app writes to
+    the table: until then a duplicate of an old row is accepted, and the
+    `UPDATE` then stops with "UNIQUE constraint failed". Delete one row of the
+    pair and run it again.
+  - A CHECK written around the old text refuses new rows, and updates of the
+    columns it reads.
 - #584: **A write refused because of one SQLite file kept the others locked.** On Grant's own SQLite engine, with a
   second file attached, a single write, `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` that failed with `database is locked`
   because the attached file was busy left the main file locked. Other programs could not write to it until the same
@@ -119,6 +265,28 @@
     file give the storage error, such as `disk I/O error`, until the SELECT ends.
   - A rollback that storage refuses in WAL mode still raises and leaves the transaction open; a second
     ROLLBACK ends it.
+- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
+  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
+  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
+  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
+  and created again it could return rows of another table, or "database disk image is malformed" for a sound
+  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
+  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
+  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
+  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
+  app.
+- #550: On Grant's SQLite engine, restoring a backup into an open database
+  (`Connection#dump`) no longer leaves other connections with the old contents.
+  With a rollback journal, a connection that stayed open could keep its old
+  pages, and its next write put old rows back over the restored ones, with no
+  error and a clean `integrity_check`. In every journal mode, a statement
+  prepared before the restore could use another table or column. The restored
+  file now counts on from its own change counter and schema cookie, as in C. A
+  restore into a connection that has a SELECT open between two rows is now
+  refused with "destination database is in use", as in C; before, it went ahead. A connection that
+  has the restored file attached (`ATTACH`) is not covered: it can still answer
+  old rows or write into the wrong table (#489), and a statement can fail after
+  `DETACH` and `ATTACH` (#505).
 - #592: **On PostgreSQL a transaction could report success and store nothing.** When a statement failed inside
   a transaction and the app rescued its error, PostgreSQL had already given up the transaction, but the block
   (or `commit` on a manual transaction) returned normally and `after_commit` callbacks ran. It now rolls back,
@@ -126,9 +294,21 @@
   callback rescues a failed statement raises it as well, and so do a `destroy` of a record with a
   `dependent: :destroy` association whose callback does that, and a transaction or a `destroy_all` in which
   `destroy` returned `false` because the database refused a statement. To keep the other work, run a statement
-  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. MySQL and SQLite
-  are unchanged: on MySQL a deadlock still ends the whole transaction without this error (#627), so rescue
-  its error outside the outermost transaction.
+  that may fail in `transaction(requires_new: true)` and rescue its error outside that block. SQLite is
+  unchanged; for a deadlock on MySQL see #627.
+- #627: **On MySQL a transaction that rescued a deadlock went on without a transaction.** MySQL rolls back the
+  whole transaction at a deadlock, savepoints included. A block that rescued the error stored each later
+  statement on its own, lost the earlier ones and reported success. Now every further statement of that
+  transaction raises `Grant::StatementInvalid` and is not sent, and the end of the block (or `commit` on a
+  manual transaction) runs the `after_rollback` callbacks and raises `Grant::Transaction::AbortedError`. A lock
+  wait timeout (error 1205) and a full lock table (error 1206) do the same when the server rolled the
+  transaction back; for the timeout that takes `innodb_rollback_on_timeout=ON`.
+  Let the error leave the outermost block, then run the whole block again. See
+  [Deadlocks](docs/LOCKING_AND_TRANSACTIONS.md#deadlocks).
+  - **What can change for your app:** a deadlock inside `requires_new`, `save`, `update!`, `create!` or
+    `destroy!` now arrives as `Grant::Deadlocked`. Before, it was `Grant::StatementInvalid` with "SAVEPOINT does
+    not exist", or `Grant::RecordNotDestroyed`. `destroy` inside a transaction raises it instead of returning
+    `false`. PostgreSQL and SQLite are unchanged.
 - #643: **A rollback to a savepoint could keep changes in one SQLite file.** On Grant's own SQLite engine, with a
   second file attached, a write inside a savepoint could be refused with `database is locked` because the attached
   file was busy. The transaction stayed open, but `ROLLBACK TO` then kept what the later writes had changed, and
@@ -238,16 +418,6 @@ Minimum Crystal: 1.19.0
 - When COMMIT or RELEASE SAVEPOINT fails and the rollback after it fails too, the caller now gets the first
   error, and the second one is logged. `after_rollback` callbacks after an exception now run once the
   connection is back in the pool, like `after_commit` callbacks.
-- #373: **On SQLite, a query sent again after a schema change in the same transaction could use the old
-  table.** On Grant's own SQLite engine this took a transaction, such as a migration, that ran a query, changed
-  the schema and ran the same query again on that connection. Until COMMIT the query kept its old plan:
-  `SELECT *` left out a new column or showed a renamed one under its old name, and after a table was dropped
-  and created again it could return rows of another table, or "database disk image is malformed" for a sound
-  file. A query first sent after the change kept the undone columns after ROLLBACK or ROLLBACK TO. Each query
-  is now prepared again before its first step when its connection changed main, TEMP or an attached file. Once
-  main gets a table with the name of an attached file's table, a query that gives the name alone reads the one
-  in main, also inside the transaction; `aux.name` goes on naming the attached one. You need no change in your
-  app.
 - #552: On PostgreSQL, a long list of integers, texts or UUIDs that has to stay
   in one statement now travels as one array, `"id" = ANY($1)`, and so does a list
   for a `Grant::Decimal128` or `Grant::Money` column, exactly. Reads ordered by a

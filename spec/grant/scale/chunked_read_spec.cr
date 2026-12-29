@@ -42,7 +42,7 @@ private def ordered_items : Grant::Query::Builder(ChunkedReadItem)
   ChunkedReadItem.where(id: [4_i64, 1_i64, 5_i64, 2_i64, 3_i64]).order(score: :desc).order(:id)
 end
 
-describe Grant::Query::Builder do
+describe "Grant::Query::Builder" do
   before_all do
     ChunkedReadItem.adapter.name.split(':').first.should eq(CURRENT_ADAPTER)
     {% if env("CURRENT_ADAPTER") == "pg" %}

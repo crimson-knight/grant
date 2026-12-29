@@ -10,6 +10,14 @@ class W6bPriceRow < Grant::Base
   column price : BigDecimal, precision: 12, scale: 2
   column discount : BigDecimal?, precision: 5, scale: 2
   column ratio : BigDecimal?
+  column rate : BigDecimal?, precision: 10, scale: 4
+
+  # Stores one row per price and returns their exact total.
+  def self.add_prices(label : String, prices : Array(String)) : BigDecimal
+    prices.sum(BigDecimal.new(0)) do |price|
+      create!(label: label, price: BigDecimal.new(price)).price
+    end
+  end
 end
 
 describe "BigDecimal model columns on #{CURRENT_ADAPTER}" do
@@ -71,6 +79,68 @@ describe "BigDecimal model columns on #{CURRENT_ADAPTER}" do
     W6bPriceRow.where(price: BigDecimal.new("19.99")).exists?.should be_true
     W6bPriceRow.where(price: BigDecimal.new("19.98")).exists?.should be_false
     W6bPriceRow.find_by(price: BigDecimal.new("30")).not_nil!.label.should eq "c"
+  end
+
+  # Each total is compared with the one that `BigDecimal` adds up in memory. As
+  # REALs, the numbers SQLite stores, every one of these totals is off in the
+  # 16th or 17th digit: 10.10 + 19.99 + 30.00 is 60.089999999999996.
+  describe "sums to the exact total" do
+    it "adds 10.10, 19.99 and 30.00 to 60.09" do
+      W6bPriceRow.add_prices("a", ["10.10", "19.99", "30.00"])
+      W6bPriceRow.sum(:price).should eq BigDecimal.new("60.09")
+    end
+
+    it "as BigDecimal, per group, per chunk of an IN list, and over an expression" do
+      total = W6bPriceRow.add_prices("a", ["10.10", "19.99", "30.00"])
+      other_total = W6bPriceRow.add_prices("b", ["0.10", "0.20"])
+
+      W6bPriceRow.where(label: "a").sum(:price, as: BigDecimal).should eq total
+      W6bPriceRow.group(:label).sum(:price).should eq({"a" => total, "b" => other_total})
+      W6bPriceRow.where(label: ["a", "b"]).in_chunks(of: 1_u32).sum(:price).should eq total + other_total
+      W6bPriceRow.sum("price * 1").should eq total + other_total
+    end
+
+    it "with a HAVING clause" do
+      total = W6bPriceRow.add_prices("a", ["10.10", "19.99", "30.00"])
+      W6bPriceRow.add_prices("b", ["0.10", "0.20"])
+      W6bPriceRow.group(:label).having("SUM(price) > ?", 60_i64).sum(:price).should eq({"a" => total})
+    end
+
+    it "of negative amounts" do
+      total = W6bPriceRow.add_prices("a", ["-10.10", "-19.99", "-30.00"])
+      W6bPriceRow.sum(:price).should eq total
+    end
+
+    it "of a column with null values, and 0 when every value is null" do
+      W6bPriceRow.add_prices("a", ["1.00", "2.00", "3.00", "4.00"])
+      W6bPriceRow.sum(:discount).should eq 0
+
+      list_of_discounts = {"0.10", "0.20"}.map { |discount| BigDecimal.new(discount) }
+      W6bPriceRow.order(:id).limit(2).select.each_with_index do |row, index|
+        row.update!(discount: list_of_discounts[index])
+      end
+      W6bPriceRow.sum(:discount).should eq list_of_discounts.sum
+    end
+
+    it "of amounts with four decimals" do
+      list_of_rates = {"1.0725", "2.1003", "0.0007"}.map { |rate| BigDecimal.new(rate) }
+      list_of_rates.each { |rate| W6bPriceRow.create!(price: BigDecimal.new("1"), rate: rate) }
+      W6bPriceRow.sum(:rate).should eq list_of_rates.sum
+    end
+  end
+
+  it "takes the average of the same rows" do
+    total = W6bPriceRow.add_prices("a", ["10.10", "19.99", "30.00"])
+    W6bPriceRow.avg(:price).as(Float64).should be_close(total.to_f64 / 3, 1e-12)
+    W6bPriceRow.where(label: ["a", "b"]).in_chunks(of: 1_u32).avg(:price).as(Float64).should be_close(total.to_f64 / 3, 1e-12)
+  end
+
+  it "takes the smallest and the largest amount of the same rows" do
+    W6bPriceRow.add_prices("a", ["10.10", "19.99", "30.00"])
+    W6bPriceRow.min(:price).should eq BigDecimal.new("10.1")
+    W6bPriceRow.min(:price).should be_a BigDecimal
+    W6bPriceRow.max(:price).should eq BigDecimal.new("30")
+    W6bPriceRow.max(:price).should be_a BigDecimal
   end
 
   it "tracks changes and updates" do

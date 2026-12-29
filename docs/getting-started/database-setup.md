@@ -216,7 +216,7 @@ MySQL needs a driver shard beside Grant in `shard.yml`
 dependencies:
   mysql:
     github: crimson-knight/crystal-mysql
-    commit: af23fd727a01de4ce0c920c03fbe556d23b7f620 # v0.22.1
+    commit: afe68eb535ab65347aaf4ad1b46409a05f6214d5 # v0.22.2
 ```
 
 ### Connection URLs
@@ -336,6 +336,13 @@ db.exec("PRAGMA mmap_size = 268435456")     # 256MB memory-mapped I/O
 
 ### SQLite-Specific Considerations
 
+If you roll back a transaction while reading a SELECT on the same connection, the next
+row depends on how SQLite reads the data. A live table or index scan continues from
+its last key in the restored data, including when the scan runs backward. A completed
+sort keeps the rows it already collected. Reset the statement to read the restored
+results from the beginning. If the rollback undoes a schema change, the next use of
+a live cursor reports `abort due to ROLLBACK` (code 4, extended code 516).
+
 ```crystal
 # SQLite limitations to be aware of:
 # 1. No ALTER COLUMN - must recreate table
@@ -353,6 +360,20 @@ class Setting < Grant::Base
   column preferences : JSON::Any
 end
 ```
+
+### When an AUTOINCREMENT table is full
+
+Once an `AUTOINCREMENT` table has committed the key `9223372036854775807`,
+an insert that asks SQLite to assign the next key fails with
+`database or disk is full` (code 13). Deleting the row leaves the sequence
+at its limit.
+
+On both SQLite engines, a simple single-row insert that hits this limit
+rolls back the whole transaction, including earlier writes and savepoints.
+The connection can start a new transaction immediately. If SQLite gave
+the statement its own journal, as it does for a two-row insert with a
+default `UNIQUE` check, only that statement rolls back. The transaction
+stays open and you can still commit or roll back its earlier writes.
 
 ## Environment-Based Configuration
 

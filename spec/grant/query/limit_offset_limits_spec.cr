@@ -40,7 +40,7 @@ end
 
 private ALL_POSITIONS = [1_i64, 2_i64, 3_i64, 4_i64, 5_i64]
 
-describe Grant::Query::Builder do
+describe "Grant::Query::Builder" do
   before_each { seed_limit_offset_items }
 
   describe "#limit" do

@@ -37,8 +37,10 @@ module EarlyExitDatabase
       yield
     ensure
       # An example that fails can leave its transaction on this fiber's stack
-      # and its locks on the connection.
+      # and its locks on the connection, for which the DROP TABLE would wait.
+      left_open = Grant::Transaction.current_connection?(EarlyExitNote.adapter)
       Grant::Transaction.clear_fiber_stack
+      left_open.close if left_open
       EarlyExitNote.adapter.database.close
       if directory
         FileUtils.rm_rf(directory)
@@ -64,8 +66,13 @@ module EarlyExitDatabase
 
   # Runs *statement* on the open transaction's own connection.
   def self.send_raw(statement : String) : Nil
-    connection = Grant::Transaction.current_connection?(EarlyExitNote.adapter) || raise "no open transaction"
+    connection = open_connection
     CURRENT_ADAPTER == "mysql" ? connection.unprepared.exec(statement) : connection.exec(statement)
+  end
+
+  # The connection that the open transaction holds.
+  def self.open_connection : DB::Connection
+    Grant::Transaction.current_connection?(EarlyExitNote.adapter) || raise "no open transaction"
   end
 
   # Nothing is left open: the stack is empty, a save commits at once, and a new

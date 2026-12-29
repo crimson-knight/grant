@@ -142,12 +142,20 @@ abstract class Grant::Adapter::Base
   end
 
   # Whether the database has given up the transaction open on *connection*, so
-  # that it can only be rolled back. Sends nothing. `false` here; PostgreSQL
-  # gives up a transaction when a statement in it fails. MySQL rolls one back at
-  # a deadlock, which this does not report (#627).
+  # that it can only be rolled back. Sends nothing. MySQL rolls a transaction
+  # back at a deadlock, and its connection keeps that error. PostgreSQL also
+  # gives one up when a statement in it fails.
   #
   # :nodoc:
   def transaction_aborted?(connection : DB::Connection) : Bool
+    !connection.grant_transaction_ended_by.nil?
+  end
+
+  # Whether the database has a transaction open on *connection*. Sends nothing.
+  # Only PostgreSQL answers it, for `Grant::SchemaTenant`; `false` here.
+  #
+  # :nodoc:
+  def transaction_open?(connection : DB::Connection) : Bool
     false
   end
 
@@ -526,9 +534,14 @@ abstract class Grant::Adapter::Base
       unless returned
         returned = true
         @active_checkouts.sub(1)
-        connection.close if aged?(connection)
-        connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
-        connection.release
+        # A handle that was opened in a tenant's block and is still open keeps the
+        # connection, and gives it back at its end.
+        unless connection.grant_had_tenant_path? && Grant::Transaction.keep_connection?(connection)
+          connection.close if aged?(connection)
+          connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
+          Grant::SchemaTenant.reset_path_at_return(self, connection)
+          connection.release
+        end
       end
     end
   end
@@ -645,9 +658,14 @@ abstract class Grant::Adapter::Base
   # may be inserted in any order as long as the set is consistent when the
   # transaction ends. MySQL switches `FOREIGN_KEY_CHECKS` off for the session.
   #
-  # Leave the block early with `next`. After `return` or `break` the checks stay
-  # off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for
-  # that connection.
+  # The checks are switched on again, once, on every way out of the block: its
+  # end, `next`, `return`, `break` and an exception. A block that raised gives
+  # the caller its own error; when the switch back fails as well, that is
+  # logged. After a block that did not raise, its failure is raised.
+  #
+  # Inside another `disable_referential_integrity` block, leave this one with
+  # `next`: at `break` or `return` Crystal 1.22.3 can skip its switch, which
+  # the block around it, on the same connection, then makes at its own end.
   #
   # ```
   # adapter.disable_referential_integrity do
@@ -661,20 +679,45 @@ abstract class Grant::Adapter::Base
 
     Grant::Transaction.run(self, Grant::Transaction::Options.new) do
       exec_control_statement(referential_integrity_off_sql)
-      value = begin
-        yield
-      rescue ex
+      restore = Proc(Nil).new { restore_referential_integrity }
+      run_then_restore_referential_integrity(restore) { yield }
+    end
+  end
+
+  # Runs *block*, then *restore*, which switches the foreign key checks on again,
+  # and returns the block's value. For Grant's own use.
+  # :nodoc:
+  def run_then_restore_referential_integrity(restore : Proc(Nil), & : -> T) : T forall T
+    restored = false
+    restore_error = nil.as(::Exception?)
+    raised = false
+
+    begin
+      yield
+    rescue ex
+      raised = true
+      raise ex
+    ensure
+      # Crystal runs this at a `return` or `break` itself, where the block's own
+      # `rescue` is still active: an error raised here goes to it first, and then
+      # this is reached a second time. *restored* keeps the restore to one time.
+      # When that `rescue` took the error of the restore, it is raised again.
+      if restored
+        if error = restore_error
+          raise error unless raised
+        end
+      else
+        restored = true
         begin
-          restore_referential_integrity
-        rescue restore_error
+          restore.call
+        rescue error
+          restore_error = error
+          raise error unless raised
           # The block's error is the one to report; an aborted transaction
           # (PostgreSQL) rejects the restore and resets the setting anyway.
-          Grant::Log.warn(exception: restore_error) { "Could not restore referential integrity after a failed block" }
+          Grant::Log.warn(exception: error) { "Could not restore referential integrity after a failed block" }
         end
-        raise ex
       end
-      restore_referential_integrity
-      value
     end
   end
 
@@ -724,7 +767,11 @@ abstract class Grant::Adapter::Base
 
   private def restore_referential_integrity : Nil
     if statement = referential_integrity_on_sql
-      exec_control_statement(statement)
+      if connection = Grant::Transaction.current_connection?(self)
+        connection.grant_with_session_statements { exec_control_statement(statement) }
+      else
+        exec_control_statement(statement)
+      end
     end
   end
 

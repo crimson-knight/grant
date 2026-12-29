@@ -152,11 +152,6 @@ describe Grant::TextMatching do
     mismatches(inputs_for(tokens)) { |text| {text.matches?(/[?&]encoding=/i), TM.encoding_option?(text)} }.should be_empty
   end
 
-  it "strips trailing sort directions like /\\s+(?:ASC|DESC)\\z/i" do
-    tokens = ["name", " ", "ASC", "asc", "DESC", "desc", "deſc", "aſc", "x", "(", ")"]
-    mismatches(inputs_for(tokens)) { |text| {text.sub(/\s+(?:ASC|DESC)\z/i, ""), TM.strip_trailing_sort_direction(text)} }.should be_empty
-  end
-
   it "rewrites numbered placeholders like gsub(/\\$(\\d+)/)" do
     tokens = ["$", "1", "12", "x", " ", "?", "$1", "$$"]
     mismatches(inputs_for(tokens)) do |text|

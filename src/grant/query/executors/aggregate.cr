@@ -1,6 +1,7 @@
 # crystal: strict
 
 require "../../strict_annotations"
+require "../decimal_reading"
 
 module Grant::Query::Executor
   alias AggregateRow = Tuple(Array(Grant::Columns::Type), Grant::Columns::Type)
@@ -8,12 +9,13 @@ module Grant::Query::Executor
   # Runs an aggregate query that returns the group key columns (none for an
   # ungrouped aggregate) followed by one aggregate value, and returns one
   # `{key, value}` pair per row. A grouped aggregate is one GROUP BY statement,
-  # never a query per key.
+  # never a query per key. *keys* says what the model declares about each group
+  # key column, and *value* what it declares about a minimum or maximum.
   @[TypeBound(Model, Grant::Base)]
   class Aggregate(Model)
     include Shared
 
-    def initialize(@sql : String, @args : Array(Grant::Columns::Type), @group_count : Int32)
+    def initialize(@sql : String, @args : Array(Grant::Columns::Type), @keys : Array(Grant::Query::DecimalReading::Declaration), @value : Grant::Query::DecimalReading::Declaration)
     end
 
     def run : Array(AggregateRow)
@@ -30,9 +32,8 @@ module Grant::Query::Executor
           adapter.open(@sql, @args, Model.name) do |db|
             db.query @sql, args: adapter.normalize_bind_values(@args) do |rs|
               rs.each do
-                key = Array(Grant::Columns::Type).new(@group_count)
-                @group_count.times { key << rs.read(Grant::Columns::Type) }
-                fresh << {key, rs.read(Grant::Columns::Type)}
+                key = Grant::Query::DecimalReading.read_row(rs, @keys)
+                fresh << {key, Grant::Query::DecimalReading.read(rs, @value)}
               end
             end
           end
