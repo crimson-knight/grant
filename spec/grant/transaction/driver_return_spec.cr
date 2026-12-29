@@ -372,6 +372,11 @@ end
 
 describe Grant::Adapter::PoolSupport do
   describe ".leaves_no_transaction?" do
+    it "tells an INSERT from a CALL" do
+      Grant::Adapter::PoolSupport.leaves_no_transaction?("INSERT INTO a VALUES (1)").should be_true
+      Grant::Adapter::PoolSupport.leaves_no_transaction?("CALL a()").should be_false
+    end
+
     context "at the boundary, a statement that ends with its own work" do
       it "asks nothing" do
         {"SELECT 1", " \n\tselect 1", "INSERT INTO a VALUES (1)", "UPDATE a SET b = 1", "delete from a", "REPLACE INTO a VALUES (1)", "WITH a AS (SELECT 1) SELECT * FROM a", "SHOW TABLES", "EXPLAIN SELECT 1", "SELECT(1)"}.each do |sql|
