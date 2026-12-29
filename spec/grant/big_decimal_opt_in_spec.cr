@@ -155,6 +155,8 @@ describe "BigDecimal support behind require \"grant/big_decimal\"" do
   describe "without the opt-in" do
     it "stores numbers, sums them and links no GMP" do
       build = build_on_default_path(<<-'CR')
+        require "../support/decimal_reading_walk"
+
         class DecimalFreeLedger < Grant::Base
           connection primary
           table big_decimal_opt_in_default_ledgers
@@ -164,6 +166,7 @@ describe "BigDecimal support behind require \"grant/big_decimal\"" do
           column ratio : Float64
           column rebate : Float64?
           column units : Int32?
+          column price : Grant::Decimal128?, precision: 12, scale: 2
         end
 
         DecimalFreeLedger.migrator.drop_and_create
@@ -190,6 +193,18 @@ describe "BigDecimal support behind require \"grant/big_decimal\"" do
         end
         puts "chunked: #{DecimalFreeLedger.where(id: ids).in_chunks(of: 1).sum(:cents)} #{DecimalFreeLedger.where(id: ids).in_chunks(of: 1).sum(:ratio)}"
         puts "average: #{DecimalFreeLedger.avg(:ratio)}"
+
+        first.update!(price: Grant::Decimal128.parse("19.99"))
+        shown = ->(value : Grant::Columns::Type) { "#{value.class} #{value}" }
+        puts "decimal pluck: #{DecimalFreeLedger.order(:id).pluck(:price).map { |row| shown.call(row.first) }}"
+        puts "decimal extremum: #{shown.call(DecimalFreeLedger.min(:price))}, #{shown.call(DecimalFreeLedger.max(:price))}"
+        groups = DecimalFreeLedger.where(id: first.id).group(:price).max(:price)
+        raise "expected one entry per group" unless groups.is_a?(Hash(Grant::Columns::Type, Grant::Columns::Type))
+        puts "decimal group: #{groups.map { |key, value| [shown.call(key), shown.call(value)] }}"
+        puts "decimal expression: #{shown.call(DecimalFreeLedger.where(id: first.id).pluck("price * 2").first.first)}"
+        reader = DecimalReadingWalk::Reader.new { |found, declaration| Grant::Query::DecimalReading.value(found, declaration) }
+        readings, wrong = DecimalReadingWalk.every_declaration(reader)
+        puts "rules without big: #{DecimalReadingWalk.cases.size} cases, #{readings} readings, broken: #{DecimalReadingWalk.broken_rules(reader).values + wrong}"
         DecimalFreeLedger.migrator.drop
         CR
       build.built.should be_true, build.compiler_output
@@ -210,6 +225,12 @@ describe "BigDecimal support behind require \"grant/big_decimal\"" do
         output.should contain("fractional as Int64: 1.75 does not fit Int64 exactly")
         output.should contain("chunked: 9007199254741003 1.75")
         output.should contain("average: 0.875")
+        output.should contain(%(decimal pluck: ["Mica::Decimal128 19.99", "Nil "]))
+        output.should contain("decimal extremum: Mica::Decimal128 19.99, Mica::Decimal128 19.99")
+        output.should contain(%(decimal group: [["Mica::Decimal128 19.99", "Mica::Decimal128 19.99"]]))
+        output.should contain("decimal expression: #{CURRENT_ADAPTER == "sqlite" ? "Int64 3998" : "Mica::Decimal128 39.98"}")
+        # The rules of decimal_reading_spec.cr, walked by a build without big.
+        output.should match(/rules without big: 1\d\d cases, 12630 readings, broken: \[\]$/m)
 
         library_lister = {% if flag?(:darwin) %} {"otool", ["-L"]} {% else %} {"ldd", [] of String} {% end %}
         listed, libraries = output_of(library_lister[0], library_lister[1] + [build.binary_path])

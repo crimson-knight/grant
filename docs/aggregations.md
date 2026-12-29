@@ -79,6 +79,10 @@ highest_premium = Product.where(category: "premium").max(:price)
 latest_login = User.max(:last_login_at)
 ```
 
+`min` and `max` of a decimal column give the type of the column, as the record
+does: a `BigDecimal` or a `Grant::Decimal128`. See
+[Exact Decimals and Money](core-features/models-and-columns.md#exact-decimals-and-money).
+
 ### Pluck
 
 Extract values from a specific column as an array:
@@ -224,6 +228,9 @@ sales_by_category = Product.joins(:orders)
 
 # Count by status
 orders_by_status = Order.group(:status).count
+
+# A decimal column gives one key per amount, in the type of the column
+products_by_price = Product.group(:price).count
 ```
 
 ### Having Clauses

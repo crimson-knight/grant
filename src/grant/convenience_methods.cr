@@ -68,9 +68,15 @@ module Grant::ConvenienceMethods(Model)
   # User.all.pluck(:id) # => [[1], [2], [3]]
   # ```
   def pluck(*fields : Symbol | String) : Array(Array(Grant::Columns::Type))
+    pluck_fields(fields.to_a.map(&.to_s))
+  end
+
+  # `#pluck` of the named fields. `#pluck_one` and `#pick` read through it,
+  # because a sharded relation gives one column of `pluck` as a flat list.
+  protected def pluck_fields(field_names : Array(String)) : Array(Array(Grant::Columns::Type))
     return [] of Array(Grant::Columns::Type) if is_none?
 
-    field_names = fields.to_a.map { |field| resolve_column_alias(field.to_s) }
+    field_names = field_names.map { |name| resolve_column_alias(name) }
     field_names.each do |name|
       Grant::Query::SqlExpression.validate!(name, "pluck expression") unless Grant::Query::SqlExpression.identifier?(name)
     end
@@ -80,6 +86,12 @@ module Grant::ConvenienceMethods(Model)
     end
 
     pluck_single(field_names)
+  end
+
+  # The values of one column as a flat list, for `async_pluck`.
+  # :nodoc:
+  def pluck_one(column : Symbol | String) : Array(Grant::Columns::Type)
+    pluck_fields([column.to_s]).map(&.first)
   end
 
   # Executes a single pluck query from already-stringified field names. Builds a
@@ -106,7 +118,7 @@ module Grant::ConvenienceMethods(Model)
   # User.where(active: false).pick(:id) # => nil  (when no rows match)
   # ```
   def pick(*fields : Symbol | String) : Array(Grant::Columns::Type)?
-    limit(1).pluck(*fields).first?
+    limit(1).pluck_fields(fields.to_a.map(&.to_s)).first?
   end
 
   # Returns a copy of this relation carrying a SQL comment.

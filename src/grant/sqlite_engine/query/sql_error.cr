@@ -8,6 +8,7 @@ module Grant::SQLiteEngine
     BUSY       =  5
     LOCKED     =  6
     INTERRUPT  =  9
+    SCHEMA     = 17
     TOO_BIG    = 18
     CONSTRAINT = 19
     MISMATCH   = 20

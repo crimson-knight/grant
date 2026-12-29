@@ -77,11 +77,17 @@ module Grant::Schema
     end
 
     # The column as it appears in `CREATE TABLE` / `ADD COLUMN`.
+    # collar: none, it writes SQL text, without bounds; sqlite_index_text_spec.cr covers its collation
     def to_sql(dialect : Dialect) : ::String
       String.build do |io|
         io << dialect.quote(@name) << ' ' << sql_type(dialect)
         if collation = @collation
-          io << " COLLATE " << (dialect.pg? ? dialect.quote(collation) : collation)
+          io << " COLLATE "
+          case dialect
+          in .pg?     then io << dialect.quote(collation)
+          in .sqlite? then io << SqliteStoredSql.collation_name(collation)
+          in .mysql?  then io << collation
+          end
         end
         io << " NOT NULL" unless @null
         if clause = default_clause(dialect)

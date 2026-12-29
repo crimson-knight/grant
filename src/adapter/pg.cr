@@ -18,7 +18,13 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
   # Whether a failed statement has aborted the transaction open on *connection*,
   # by the state the server sent with its latest answer. Sends nothing.
   def transaction_aborted?(connection : DB::Connection) : Bool
-    connection.is_a?(Grant::PG::Connection) && connection.transaction_aborted?
+    super || (connection.is_a?(Grant::PG::Connection) && connection.transaction_aborted?)
+  end
+
+  # Whether a transaction is open on *connection*, also one begun with SQL text,
+  # by the state the server sent with its latest answer. Sends nothing.
+  def transaction_open?(connection : DB::Connection) : Bool
+    connection.is_a?(Grant::PG::Connection) && connection.transaction_open?
   end
 
   # Normalize PostgreSQL-specific values after the driver has decoded them.
@@ -563,6 +569,16 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
     when "d" then Grant::Schema::ReferentialAction::SetDefault
     else          Grant::Schema::ReferentialAction::NoAction
     end
+  end
+end
+
+class Grant::PG::ResultSet
+  # Reads a NUMERIC as its exact text and every other column as `read` does.
+  # :nodoc:
+  # collar: none, DecimalReading.driver_value alone calls it; order_key_spec.cr (reading the key of a row) and decimal_pluck_spec.cr cover it on PostgreSQL.
+  def read_with_exact_decimal
+    value = read
+    value.is_a?(Grant::PG::Numeric) ? Grant::Query::DecimalReading::ServerDecimal.new(value.to_s) : value
   end
 end
 

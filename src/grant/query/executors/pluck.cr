@@ -1,4 +1,6 @@
 require "../../strict_annotations"
+require "../decimal_reading"
+require "../order_key"
 
 module Grant::Query::Executor
   @[TypeBound(Model, Grant::Base)]
@@ -14,6 +16,7 @@ module Grant::Query::Executor
 
       start_time = Time.instant
       results = [] of Array(Grant::Columns::Type)
+      declarations = Grant::Query::DecimalReading.declarations(Model, @fields)
 
       begin
         adapter = Model.adapter
@@ -23,12 +26,7 @@ module Grant::Query::Executor
           adapter.open(@sql, @args, Model.name) do |db|
             db.query @sql, args: adapter.normalize_bind_values(@args) do |rs|
               rs.each do
-                row = [] of Grant::Columns::Type
-                @fields.each do |_|
-                  # Read values in order - rs.read advances to next column automatically
-                  row << rs.read(Grant::Columns::Type)
-                end
-                rows << row
+                rows << Grant::Query::DecimalReading.read_row(rs, declarations)
               end
             end
           end
@@ -44,6 +42,38 @@ module Grant::Query::Executor
       end
 
       results
+    end
+
+    private alias Rows = Array(Array(Grant::Columns::Type))
+
+    # Reads the last *width* columns of every row into *keys* as the ORDER BY
+    # values of a merge, and returns the rows without them.
+    # :nodoc:
+    @[TypeOnce]
+    def run_with_order_keys(width : UInt32, keys : Array(Array(Grant::Columns::Type))) : Array(Array(Grant::Columns::Type))
+      log @sql, @args
+      start_time = Time.instant
+      adapter = Model.adapter
+      declarations = Grant::Query::DecimalReading.declarations(Model, @fields.first(@fields.size - width.to_i32))
+      copy = Proc(Tuple(Rows, Rows), Tuple(Rows, Rows)).new { |batch| {batch[0].map(&.dup), batch[1].dup} }
+      rows, order_values = Grant::QueryCache.fetch(adapter, @sql, @args, Model.name, copy) do
+        batch = Rows.new
+        values = Rows.new
+        reader = Proc(DB::ResultSet, Nil).new do |result|
+          result.each do
+            batch << Grant::Query::DecimalReading.read_row(result, declarations)
+            values << Array(Grant::Columns::Type).new(width) { Grant::Query::OrderKey.read(result) }
+          end
+        end
+        adapter.run_query(@sql, @args, Model.name, reader)
+        {batch, values}
+      end
+      keys.concat(order_values)
+      log_query_with_timing(@sql, @args, Time.instant - start_time, rows.size, Model.name)
+      rows
+    rescue e
+      Grant::Logs::SQL.error { "Pluck query failed - #{@sql} [#{Model.name}] [fields: #{@fields.join(", ")}] - #{e.message}" }
+      raise e
     end
   end
 end

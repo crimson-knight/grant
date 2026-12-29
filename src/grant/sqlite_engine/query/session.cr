@@ -2,11 +2,16 @@ module Grant::SQLiteEngine::Query
   # A view: its column names (when the CREATE VIEW lists them) and query.
   record ViewInfo, name : String, list_of_column_names : Array(String)?, query : SQL::SelectStatement
 
-  # The schema cookies of a connection's databases: main, temp (nil until
-  # it exists), and the attached ones in attach order (nil with none
-  # attached, so the common stamp allocates nothing). Statements and the
-  # session's schema cache compare stamps to see a schema change.
-  record SchemaStamp, main : UInt32?, temp : UInt32?, list_of_attached : Array(UInt32?)?
+  # What tells one schema of a file from another: the committed cookie (nil
+  # for a file without a page), and how often this connection changed the
+  # schema itself, which the cookie shows only after COMMIT.
+  record FileStamp, cookie : UInt32?, own_changes : UInt32
+
+  # The schemas of a connection's databases: main, temp (nil until it
+  # exists), and the attached ones in attach order (nil with none attached,
+  # so the common stamp allocates nothing). Statements and the session's
+  # schema cache compare stamps to see a schema change.
+  record SchemaStamp, main : FileStamp, temp : FileStamp?, list_of_attached : Array(FileStamp)?
 
   # A connection to one database for running SQL: the schema as the
   # compiler sees it, the functions the application registered, and the
@@ -79,7 +84,7 @@ module Grant::SQLiteEngine::Query
     # changes with the main file's.
     def temp_database! : Database
       database = @temp_database ||= Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
-      join_secondary_writes if @database.pager.in_write_transaction?
+      join_one_write(database) if @database.pager.in_write_transaction?
       database
     end
 
@@ -139,15 +144,21 @@ module Grant::SQLiteEngine::Query
       if file.empty? || file == ":memory:"
         return Database.new(Pager.open_read_write(MemoryFileSystem.new, ":memory:"))
       end
-      begin
-        pager = Pager.open_read_write(FileSystem.native, file)
-        begin
-          Database.new(pager, File.realpath(file))
-        rescue error
-          pager.close
-          raise error
-        end
+      pager = begin
+        Pager.open_read_write(FileSystem.native, file)
       rescue Error | IO::Error
+        raise SQLError.new("unable to open database: #{file}")
+      end
+      begin
+        if !@database.pager.in_write_transaction? && pager.header.nil?
+          wait_while_busy(@database.pager.busy_handler) { pager.with_read_lock { } }
+        end
+        Database.new(pager, File.realpath(file))
+      rescue error : SQLError
+        pager.close
+        raise error
+      rescue Error | IO::Error
+        pager.close
         raise SQLError.new("unable to open database: #{file}")
       end
     end
@@ -164,7 +175,6 @@ module Grant::SQLiteEngine::Query
       database = @list_of_attached[position][1]
       raise SQLError.new("database #{name} is locked") if database.pager.in_write_transaction?
       @list_of_attached.delete_at(position)
-      forget_secondary_marks(database)
       begin
         database.close
       ensure
@@ -217,13 +227,17 @@ module Grant::SQLiteEngine::Query
       @list_of_attached.each { |(_, database)| yield database }
     end
 
-    # The schema cookie of every database, main first: a statement compiled
-    # under other cookies compiles again.
+    # The stamp of every database, main first: a statement compiled under
+    # another one compiles again.
     def schema_stamp : SchemaStamp
-      main = @database.header.try(&.schema_cookie)
-      temp = @temp_database.try(&.header).try(&.schema_cookie)
-      return SchemaStamp.new(main, temp, nil) if @list_of_attached.empty?
-      SchemaStamp.new(main, temp, @list_of_attached.map { |(_, database)| database.header.try(&.schema_cookie) })
+      main_stamp = file_stamp(@database)
+      temp_stamp = @temp_database.try { |database| file_stamp(database) }
+      return SchemaStamp.new(main_stamp, temp_stamp, nil) if @list_of_attached.empty?
+      SchemaStamp.new(main_stamp, temp_stamp, @list_of_attached.map { |(_, database)| file_stamp(database) })
+    end
+
+    private def file_stamp(database : Database) : FileStamp
+      FileStamp.new(database.header.try(&.schema_cookie), database.own_schema_changes)
     end
 
     def initialize(@database : Database)

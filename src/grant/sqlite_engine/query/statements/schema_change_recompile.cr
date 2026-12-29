@@ -2,7 +2,8 @@ module Grant::SQLiteEngine::Query
   # A prepared statement compiled before the schema changed (its tables
   # dropped and created again, so their root pages moved) compiles again
   # from its text when it next starts, as sqlite3_step re-prepares on
-  # SQLITE_SCHEMA. The schema cookies of the main and temp databases tell.
+  # SQLITE_SCHEMA, also while the transaction that changed it is open. The
+  # stamps of the connection's databases tell (`SchemaStamp`).
   class PreparedQuery
     @sql = ""
     @compiled_schema_cookie : SchemaStamp? = nil

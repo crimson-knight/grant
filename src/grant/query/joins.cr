@@ -266,17 +266,21 @@ class Grant::Query::Builder(Model)
     return if clauses.empty?
     return add_join_clause(clauses.first) if clauses.size == 1
 
-    stage_join_requests do |staged|
-      clauses.each { |clause| staged.add_join_clause(clause) }
-    end
+    staged = chain_copy
+    clauses.each { |clause| staged.add_join_clause(clause) }
+    publish_join_requests(staged)
   end
 
-  # Placement checks run during insertion. Publish the changed clauses only
-  # after the last step succeeds. chain_copy keeps the receiver's arrays
-  # marked shared and preserves the concrete sharded builder on the copy.
-  private def stage_join_requests(& : self ->) : Nil
-    staged = chain_copy
-    yield staged
+  # Takes over the joins of *staged*, a `chain_copy` of this relation, once
+  # its last step succeeded: placement checks run during insertion, so a
+  # refused clause leaves this relation as it was. chain_copy keeps the
+  # receiver's arrays marked shared and preserves the concrete sharded
+  # builder on the copy.
+  #
+  # Callers make the copy themselves. Yielding it as `self` crashes Crystal
+  # 1.21.0 ("BUG: trying to downcast") when the receiver is a plain Builder
+  # of a sharded model.
+  private def publish_join_requests(staged : Grant::Query::Builder(Model)) : Nil
     @join_clauses = staged.join_clauses
     @notes = staged.@notes
     @distinct = staged.distinct?

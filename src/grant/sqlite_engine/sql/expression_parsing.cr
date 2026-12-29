@@ -202,6 +202,7 @@ module Grant::SQLiteEngine::SQL
       end
     end
 
+    # collar: none, expression_children_spec.cr checks token identity through Parser.parse_schema
     private def parse_primary : Expression
       token = peek
       case token.kind
@@ -227,7 +228,7 @@ module Grant::SQLiteEngine::SQL
           parse_column_path
         else
           advance
-          Literal.new(LiteralKind::String, text(token))
+          Literal.new(LiteralKind::String, tracked_text(token))
         end
       else
         syntax_error unless idj?(token.kind)

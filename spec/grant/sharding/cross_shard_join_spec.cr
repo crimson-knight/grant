@@ -151,6 +151,60 @@ describe "Cross-shard join detection" do
     relation.unscope(:eager_load).to_sql.should eq(before)
   end
 
+  describe "#merge_builder" do
+    it "imports a colocated posts join" do
+      relation = S02JoinAuthor.all
+      source = Grant::Query::Builder(S02JoinAuthor).new(relation.db_type)
+      relation.merge_builder(source.left_joins!(:posts)).to_sql.should eq(S02JoinAuthor.left_joins(:posts).to_sql)
+    end
+
+    context "at the boundary of shared join ownership" do
+      it "keeps an explicit request for the same eager join" do
+        relation = S02JoinAuthor.eager_load(:posts)
+        source = Grant::Query::Builder(S02JoinAuthor).new(relation.db_type)
+        relation.merge_builder(source.left_joins!(:posts))
+        relation.unscope(:eager_load).to_sql.should eq(S02JoinAuthor.left_joins(:posts).to_sql)
+      end
+    end
+
+    context "just past the boundary of colocated joins" do
+      it "keeps eager ownership through a refused merge_builder and accepts a colocated retry" do
+        relation = S02JoinAuthor.eager_load(:posts)
+        before = relation.to_sql
+        source = Grant::Query::Builder(S02JoinAuthor).new(relation.db_type)
+        source.left_joins!(:posts, :ratings)
+        expect_raises(Grant::Sharding::CrossShardJoinError, /S02JoinRating does not share the shard key/) do
+          relation.merge_builder(source)
+        end
+        relation.to_sql.should eq(before)
+        relation.distinct?.should be_true
+        relation.eager_load_associations.should eq([:posts])
+        relation.includes_associations.should be_empty
+        relation.unscope(:eager_load).to_sql.should eq(S02JoinAuthor.all.to_sql)
+
+        valid = Grant::Query::Builder(S02JoinAuthor).new(relation.db_type)
+        valid.left_joins!(:posts)
+        relation.merge_builder(valid)
+        relation.unscope(:eager_load).to_sql.should eq(S02JoinAuthor.left_joins(:posts).to_sql)
+      end
+
+      it "keeps filters and association lists intact on refusal" do
+        relation = S02JoinAuthor.all
+        before = relation.to_sql
+        source = Grant::Query::Builder(S02JoinAuthor).new(relation.db_type)
+        source.where!(id: 1_i64).includes!(:posts).preload!(:posts).eager_load!(:ratings)
+        expect_raises(Grant::Sharding::CrossShardJoinError, /S02JoinRating does not share the shard key/) do
+          relation.merge_builder(source)
+        end
+        relation.to_sql.should eq(before)
+        relation.distinct?.should be_false
+        relation.eager_load_associations.should be_empty
+        relation.includes_associations.should be_empty
+        relation.preload_associations.should be_empty
+      end
+    end
+  end
+
   it "refuses a join to a table it cannot place" do
     expect_raises(Grant::Sharding::CrossShardJoinError, /placement is unknown/) do
       S02JoinAuthor.joins("s02_join_elsewhere", on: "s02_join_elsewhere.author_id = s02_join_authors.id")

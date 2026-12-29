@@ -212,9 +212,7 @@
 
       getter lock_level : LockLevel = LockLevel::None
 
-      # The locks this handle holds on the operating system. They can run
-      # ahead of `lock_level`: a refused EXCLUSIVE from RESERVED keeps the
-      # PENDING byte, as winLock does, so new readers wait for the writer.
+      # The locks this handle holds on the operating system.
       @holds_read_lock = false
       @holds_reserved_lock = false
       @holds_pending_lock = false
@@ -273,6 +271,7 @@
       def lock(level : LockLevel) : Bool
         return true if level <= @lock_level
         @shared_locks.synchronize do
+          return false if level.exclusive? && @lock_level.reserved? && !hold_pending_lock
           return false if @shared_locks.refuses?(self, level)
           return false unless take_locks(level)
           @lock_level = level
@@ -300,9 +299,23 @@
         false
       end
 
+      # winLock on the way from RESERVED to EXCLUSIVE: takes the PENDING byte
+      # and keeps it when readers refuse the rest, so those readers finish and
+      # no new one starts, in this process or in another. Returns false, with
+      # RESERVED kept, when another handle holds the byte.
+      private def hold_pending_lock : Bool
+        return false unless take_locks(LockLevel::Pending)
+        @lock_level = LockLevel::Pending
+        @shared_locks.set(self, LockLevel::Pending)
+        true
+      end
+
       # winLock: moves this handle's locks up from `lock_level` to *level*.
       # Returns false when another handle holds a conflicting lock.
       private def take_locks(level : LockLevel) : Bool
+        # winLock upgrades SHARED on the shared range alone. Taking
+        # RESERVED here would hide a hot journal from other openers (#581).
+        return take_exclusive_lock if @lock_level.shared? && level.exclusive?
         unless @holds_read_lock || @holds_exclusive_lock
           return false unless take_read_lock_through_pending
           return true if level.shared?
@@ -323,11 +336,15 @@
           end
         end
         return true if level.pending?
+        take_exclusive_lock
+      end
+
+      # LockFileEx requires dropping the read lock before taking the
+      # same range exclusively. On refusal winLock tries to restore it.
+      private def take_exclusive_lock : Bool
         release_read_lock
         @holds_exclusive_lock = WindowsHandle.lock(@handle, SHARED_FIRST, SHARED_SIZE, exclusive: true)
         return true if @holds_exclusive_lock
-        # Readers are still there: take the read lock back and, from SHARED,
-        # drop the RESERVED and PENDING bytes this call took.
         @holds_read_lock = WindowsHandle.lock(@handle, SHARED_FIRST, SHARED_SIZE, exclusive: false)
         release_locks(@lock_level) if @lock_level < LockLevel::Reserved
         false

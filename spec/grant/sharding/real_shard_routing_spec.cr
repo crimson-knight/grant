@@ -74,6 +74,28 @@ describe "Sharded query routing over two real SQLite shard files" do
     end
   end
 
+  it "caps the shard prefix before addition overflows and keeps the original query" do
+    relation = S02RoutedThing.where(:id, :lt, 9_i64).order(:id)
+    before = relation.to_sql
+    page = relation.limit(Int64::MAX).offset(1)
+    statements = StatementRecorder.statements do
+      page.select.map(&.id!).should eq((2_i64..8_i64).to_a)
+      page.pluck(:id).should eq((2_i64..8_i64).to_a)
+    end
+    selects = statements.select(&.includes?("s02_routed_things"))
+    selects.size.should eq(4)
+    selects.each do |sql|
+      sql.upcase.should contain("LIMIT #{Int64::MAX}")
+      sql.upcase.should_not contain("OFFSET")
+    end
+    relation.to_sql.should eq(before)
+    relation.limit(3).offset(2).last.try(&.id).should eq(5_i64)
+    relation.limit(0).exists?.should be_false
+    relation.limit(0).last.should be_nil
+    relation.offset(8).last.should be_nil
+    relation.offset(7).pluck(:id).should eq([8_i64])
+  end
+
   it "orders by several columns across shards" do
     S02RoutedThing.order(tenant_id: :desc, id: :asc).limit(4).select.map(&.id).should eq [2_i64, 4_i64, 6_i64, 8_i64]
   end

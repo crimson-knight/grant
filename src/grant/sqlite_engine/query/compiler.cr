@@ -334,8 +334,12 @@ module Grant::SQLiteEngine::Query
       merge_keys = keys + (0...width).reject { |index| keys.any? { |key| key.position == index } }.map do |index|
         SortKey.new(index, collations[index], false, true)
       end
-      producer = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
-        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey).as(Producer)
+      compound = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
+        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey)
+      # Each SELECT of a UNION ALL without ORDER BY hands its rows on as they
+      # come. Every other compound can sort them or fill a temporary table.
+      compound.carries_mark = ordering.empty? && statement.operators.all?(&.union_all?)
+      producer : Producer = compound
       if wrapped && column_affinities.any?(&.real?)
         producer = RealAffinityProducer.new(producer, column_affinities.map(&.real?))
       end
@@ -438,11 +442,15 @@ module Grant::SQLiteEngine::Query
           break if position
           if expression.is_a?(SQL::ColumnReference) && expression.table.nil?
             position = CorePlan.alias_position(plan.list_of_result_columns, expression.column.value)
-            break if position
+            if position
+              @session.column_rename.try(&.aliased(expression.column, position.to_u32))
+              break
+            end
           end
           plan.list_of_result_columns.each_with_index do |result_column, column|
             syntax = result_column.try(&.expression)
             if syntax && syntax == expression
+              @session.column_rename.try(&.repeated(expression, syntax))
               position = column
               break
             end
@@ -452,8 +460,12 @@ module Grant::SQLiteEngine::Query
       # resolveOrderByTermToExprList: a column reference resolves against
       # each SELECT's FROM and matches a result column naming that column.
       if position.nil? && expression.is_a?(SQL::ColumnReference)
+        rename = @session.column_rename
+        settled = rename.try(&.number_of_reports)
         plans.each_with_index do |plan, plan_index|
           break if position
+          # The SELECT tried before had no such column: its report is void.
+          rename.forget_after(settled) if rename && settled
           resolved = begin
             compile_expression(expression, contexts[plan_index])
           rescue SQLError
@@ -709,6 +721,7 @@ module Grant::SQLiteEngine::Query
         position = integer_term(expression, expanded.size, "ORDER", term_index)
         if position.nil? && expression.is_a?(SQL::ColumnReference) && expression.table.nil?
           position = CorePlan.alias_position(result_columns, expression.column.value)
+          @session.column_rename.try(&.aliased(expression.column, position.to_u32)) if position
         end
         if position
           key_expression = expanded[position]
@@ -785,8 +798,12 @@ module Grant::SQLiteEngine::Query
       presorted = aggregation ? groups_give_order?(aggregation, sort_keys, extras, expanded.size) : ordered
       column_collations = expanded.map { |column| column.collation_sequence || Collation::Binary }
       row = codes_result ? expanded : Array(Expr).new(expanded.size, ConstantExpr.new(nil))
-      producer : Producer = CoreProducer.new(source, where, row, extras, aggregation, distinct, column_collations,
+      core_producer = CoreProducer.new(source, where, row, extras, aggregation, distinct, column_collations,
         streaming: !aggregation.nil? && ordered)
+      if @query_depth > 1 && expanded.size == 1
+        core_producer.carries_mark = core_keeps_mark?(core, expanded[0], context, steps, aggregate, !order_by.empty?)
+      end
+      producer : Producer = core_producer
       if table = simple_count_table(core, steps, order_by)
         producer = TableCountProducer.new(table.database, table)
       end
@@ -882,7 +899,10 @@ module Grant::SQLiteEngine::Query
         raise UnsupportedSQL.new("ORDER BY expression on VALUES") unless position
         sort_key(term, position, Collation::Binary)
       end
-      CorePlan.new(ValuesProducer.new(rows), first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
+      producer = ValuesProducer.new(rows)
+      # C may read several rows from a co-routine, whose columns hold no mark.
+      producer.carries_mark = rows.size == 1 && width == 1 && !plain_json? && mark_certain?(first[0], context)
+      CorePlan.new(producer, first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
     end
 
     # generateColumnNames: the alias, else a column's declared name, else

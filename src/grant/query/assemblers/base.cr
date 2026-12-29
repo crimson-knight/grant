@@ -311,6 +311,9 @@ module Grant::Query::Assembler
     def limit
       @limit ||= if limit = @query.limit
                    "LIMIT #{limit}"
+                 elsif @query.offset && !is_a?(Grant::Query::Assembler::Pg)
+                   # SQLite and MySQL require a limit alongside OFFSET.
+                   "LIMIT #{Int64::MAX}"
                  end
     end
 
@@ -405,7 +408,7 @@ module Grant::Query::Assembler
         s << offset
       end
 
-      Executor::Grouped(Model).new(sql, group_expressions.size, numbered_parameters)
+      Executor::Grouped(Model).new(sql, @query.group_declarations, numbered_parameters)
     end
 
     @[Override]

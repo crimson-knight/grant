@@ -104,8 +104,8 @@ require "../spec_helper"
     end
 
     context "offset" do
-      it "adds offset for select query" do
-        sql = "select #{query_fields} from table order by id desc offset 8"
+      it "renders the required unbounded limit for an offset-only select" do
+        sql = "select #{query_fields} from table order by id desc limit 9223372036854775807 offset 8"
         sqlite_builder.offset(8).raw_sql.should match ignore_whitespace sql
       end
 

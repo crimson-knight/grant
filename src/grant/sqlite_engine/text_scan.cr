@@ -114,18 +114,6 @@ module Grant::SQLiteEngine
       finish == bytes.size
     end
 
-    # The condition of a partial index: the text after the first `WHERE`
-    # (any case) with whitespace on both sides in *create_sql*, stripped
-    # (`create_sql[/\sWHERE\s+(.*)\z/mi, 1]?.try(&.strip)`), or nil.
-    def self.partial_index_condition(create_sql : String) : String?
-      bytes = create_sql.to_slice
-      (0...bytes.size - 6).each do |start|
-        next unless whitespace_byte?(bytes[start]) && whitespace_byte?(bytes[start + 6])
-        next unless same_bytes?(bytes, start + 1, "WHERE".to_slice, true)
-        return create_sql.byte_slice(start + 7).strip
-      end
-    end
-
     # The first run of ASCII digits in *text* (`text.match(/\d+/)`), or nil.
     def self.first_digits(text : String) : String?
       bytes = text.to_slice

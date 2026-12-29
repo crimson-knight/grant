@@ -245,7 +245,7 @@ module Grant::SQLiteEngine
       path = file_system.full_path(path)
       file = file_system.open(path)
       begin
-        unless file.lock(LockLevel::Shared)
+        unless lock_for_open(file_system, path, file)
           unread = new(file, nil, unread: true)
           unread.attach_writer(file_system, path, file, page_size, text_encoding, cache_pages)
           unread.synchronous = synchronous
@@ -253,10 +253,6 @@ module Grant::SQLiteEngine
           return unread
         end
         pager = begin
-          # No PRAGMA has been read yet, so a journal found here is rolled
-          # back with the strongest sync: a C connection that sets
-          # fullfsync before its first read rolls back the same way.
-          roll_back_hot_journal(file_system, path, file, SyncMode::Full)
           wal_path = WriteAheadLog.path_for(path)
           delete_stale_log(file_system, path, file)
           opened = new(file, nil, log_pending: file_system.exists?(wal_path))
@@ -283,6 +279,19 @@ module Grant::SQLiteEngine
         file.close
         raise error
       end
+    end
+
+    # A refused recovery must release SHARED so another opener can finish.
+    # Leave the pager unread in either contention case. The first statement
+    # retries under its busy handler, once busy_timeout can be set.
+    private def self.lock_for_open(file_system : FileSystem, path : String, file : DatabaseFile) : Bool
+      return false unless file.lock(LockLevel::Shared)
+      # Before the first PRAGMA use the strongest sync, as with fullfsync.
+      roll_back_hot_journal(file_system, path, file, SyncMode::Full)
+      true
+    rescue Busy
+      file.unlock(LockLevel::None)
+      false
     end
 
     # pagerOpenWalIfPresent: a `-wal` beside a database with no page is stale.
@@ -493,6 +502,10 @@ module Grant::SQLiteEngine
         @held_pages &+= 1 unless page_number == 1
         return cached
       end
+      check_rollback_was_not_refused
+      # An attached file is read without a lock (#498). Its first read after a
+      # refused rollback takes one, which rolls the journal back.
+      with_read_lock { } if @pages_unknown && @read_depth == 0 && !@in_write_transaction
       check_page_number(page_number)
       spill_when_full
       @held_pages &+= 1 unless page_number == 1
@@ -537,8 +550,10 @@ module Grant::SQLiteEngine
 
     # Closes the files. In WAL mode the last connection to the database (the
     # one that gets its EXCLUSIVE lock) checkpoints the WAL and removes the
-    # `-wal` and `-shm` files, as sqlite3WalClose does. The locks and the
-    # files go whatever the rollback or that checkpoint raises
+    # `-wal` and `-shm` files, as sqlite3WalClose does. A moved database
+    # (`DatabaseFile#moved_from?`, C's databaseIsUnmoved) gets no checkpoint
+    # and keeps both files, as they may be a new database's by now. The locks
+    # and the files go whatever the rollback or that checkpoint raises
     # (sqlite3PagerClose).
     def close : Nil
       rollback if @in_write_transaction
@@ -558,7 +573,7 @@ module Grant::SQLiteEngine
       return unless file && log
       @wal_log = nil
       log.end_read
-      log.close(file, exclusive: lock_alone(file, log))
+      log.close(file, exclusive: !file.moved_from?(@path) && lock_alone(file, log))
     end
 
     # Takes EXCLUSIVE when no other connection has the database or its log
@@ -694,6 +709,7 @@ module Grant::SQLiteEngine
       else
         file.unlock(LockLevel::None)
         @read_lock_yielded = false
+        @refused_rollback = nil
       end
     end
 
@@ -768,6 +784,9 @@ module Grant::SQLiteEngine
         raise Error.new("cannot change out of wal mode from within a transaction")
       end
       file = writer_file
+      # Ahead of the close, which removes the log by its path. C asks only at
+      # the header write after it (sqlite3PagerCloseWal).
+      raise DatabaseMoved.new if file.moved_from?(@path)
       was_reading = log.reading?
       log.end_read
       unless lock_alone(file, log)
@@ -903,6 +922,10 @@ module Grant::SQLiteEngine
       held = file.lock_level
       raise Busy.new("database is locked (a hot journal needs an exclusive lock)") unless file.lock(LockLevel::Exclusive)
       begin
+        # Windows releases SHARED during the upgrade. Another opener
+        # may have finished recovery in that gap. Opening would recreate
+        # its journal, so check again under EXCLUSIVE as SQLite does.
+        return false unless file_system.exists?(journal_path)
         journal = file_system.open(journal_path)
         begin
           RollbackJournal.play_back(journal, file, sync_mode)
@@ -934,6 +957,7 @@ module Grant::SQLiteEngine
       file = @file
       raise ReadOnlyDatabase.new unless file
       raise Error.new("a write transaction is already open") if @in_write_transaction
+      check_rollback_was_not_refused
       begin_read(file) if @read_depth == 0 || @read_lock_yielded
       if log = @wal_log
         begin
@@ -958,8 +982,11 @@ module Grant::SQLiteEngine
         file.unlock(LockLevel::None) if @read_depth == 0
         raise Busy.new
       end
-      if exclusive && !file.lock(LockLevel::Exclusive)
-        file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
+      # sqlite3PagerBegin: the wait for the readers holds RESERVED and PENDING.
+      # Refused, a connection with an open SELECT keeps both until that SELECT
+      # ends (unlockBtreeIfUnused).
+      if exclusive && !BusyWait.attempt(@busy_handler) { file.lock(LockLevel::Exclusive) }
+        file.unlock(LockLevel::None) if @read_depth == 0
         raise Busy.new
       end
       check_no_log_beside { file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None) }
@@ -1186,10 +1213,55 @@ module Grant::SQLiteEngine
       file.write_at(size - @page_size, Bytes.new(@page_size))
     end
 
-    # Ends the open write transaction without writing anything.
+    # Ends the open write transaction and undoes its changes. When storage
+    # refuses that with a rollback journal, the changes are gone here all the
+    # same, and the journal undoes them in the file at the next access; the
+    # refusal is not raised, as sqlite3RollbackAll and sqlite3PagerClose
+    # leave it out. In WAL mode it is raised.
     def rollback : Nil
       file = writer_file
       return unless @in_write_transaction
+      begin
+        undo_transaction(file)
+      rescue error : IO::Error
+        raise error if @wal_log
+        leave_to_journal(file, error)
+      end
+    end
+
+    # pager_error, then pager_unlock: closes the journal without deleting it
+    # and forgets every page, so that the next read, here or in another
+    # connection, finds the journal and rolls it back. A journal not synced
+    # yet is not hot, and then the file holds none of the changes. While a
+    # statement of this connection still reads, the lock stays and no page is
+    # read (`@refused_rollback`).
+    private def leave_to_journal(file : DatabaseFile, error : IO::Error) : Nil
+      if journal = @journal_writer.journal
+        @journal_writer.finish
+        begin
+          journal.close
+        rescue IO::Error
+        end
+      end
+      @refused_rollback = error if @read_depth > 0
+      forget_pages
+      # The schema may be that of the undone transaction (pager_reset).
+      @generation += 1
+      finish_transaction(file)
+    end
+
+    # The error of a rollback that storage refused while statements read, until
+    # the last of them ends (PAGER_ERROR and pPager->errCode).
+    @refused_rollback : IO::Error? = nil
+
+    # getPageError: raises the error of a refused rollback.
+    private def check_rollback_was_not_refused : Nil
+      if error = @refused_rollback
+        raise error
+      end
+    end
+
+    private def undo_transaction(file : DatabaseFile) : Nil
       # Page 1 as the transaction left it, changed or taken by a spill.
       written_first_page = @dirty[1_u32]? || @spilled[1_u32]?
       written_cookie = written_first_page ? get_u32(written_first_page, SCHEMA_COOKIE_OFFSET) : nil
@@ -1211,7 +1283,7 @@ module Grant::SQLiteEngine
         @cache.clear
         @generation += 1
       else
-        restored_first_page = read_page_after_rollback(1_u32)
+        restored_first_page = read_page(1_u32)
         @header = DatabaseHeader.parse(restored_first_page)
         # The schema caches go only when the transaction changed the schema
         # (C resets the schema on rollback only after DBFLAG_SchemaChange);
@@ -1273,14 +1345,9 @@ module Grant::SQLiteEngine
       if log = @wal_log
         log.end_write
         end_read(file) if @read_depth == 0
-      else
+      elsif @refused_rollback.nil?
         file.unlock(@read_depth > 0 ? LockLevel::Shared : LockLevel::None)
       end
-    end
-
-    private def read_page_after_rollback(page_number : UInt32) : Bytes
-      @cache.delete(page_number)
-      read_page(page_number)
     end
 
     # Starts a statement inside the write transaction: a failed statement
@@ -1638,7 +1705,9 @@ module Grant::SQLiteEngine
     # calling the statement's busy handler while another connection reads
     # (syncJournal's sqlite3PagerExclusiveLock, pager_wait_on_lock); still
     # refused, the spill is skipped and the pages stay in memory, as C's
-    # sqlite3PcacheFetchStress ignores SQLITE_BUSY. With the lock it syncs
+    # sqlite3PcacheFetchStress ignores SQLITE_BUSY; the file keeps the
+    # PENDING lock that the refused request took, so new readers stay out
+    # until the transaction ends. With the lock it syncs
     # the journal's segment and starts the next one (syncJournal). The
     # pages leave the changed pages at the next `#start_change`
     # (`#spill_pages`); while they wait no new spill starts.
@@ -1684,19 +1753,31 @@ module Grant::SQLiteEngine
 
     # Keeps *page_number*'s original bytes for the transaction and appends
     # them to the journal. The page waits for the next sync before a spill
-    # writes it.
+    # writes it. An append that raises keeps no image, so that the next change
+    # of the page appends it again.
     private def journal_original(page_number : UInt32, buffer : Bytes) : Nil
-      image = image_of(buffer)
-      @journal_images[page_number] = image
-      @journal_writer.append(page_number, image)
+      @journal_writer.append(page_number, buffer)
+      @journal_images[page_number] = image_of(buffer)
       @unsynced[page_number] = buffer
     end
 
     # pager_open_journal, at the transaction's first changed page.
     private def start_journal : Nil
-      journal = writer_file_system.create_journal(RollbackJournal.path_for(@path))
+      journal = create_journal_file
       page_size = @page_size > 0 ? @page_size : @new_page_size
       @journal_writer.start(journal, page_size, @original_page_count, @synchronous, sync_mode)
+    end
+
+    # A new, empty rollback journal. Raises `DatabaseMoved` for a moved
+    # database, whose journal would lie beside another file. As in C, one with
+    # no page at the transaction's start counts as unmoved, unless nothing
+    # stands at the path. C reads the file mode (findCreateFileMode), so a
+    # zero-byte replacement counts here even though FileSystem#exists? skips it.
+    private def create_journal_file : DatabaseFile
+      if writer_file.moved_from?(@path) && (@original_page_count > 0 || !File.exists?(@path))
+        raise DatabaseMoved.new
+      end
+      writer_file_system.create_journal(RollbackJournal.path_for(@path))
     end
 
     # pager_end_transaction: closes and deletes the journal, which commits

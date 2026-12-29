@@ -94,7 +94,10 @@ private module CommitSteps
       session = Engine::Query::Session.new(database)
       session.list_of_attached << {"aux", open(aux_path, file_system)}
       session.reset_schema
-      {"BEGIN", "UPDATE main.t SET a = 2", "UPDATE aux.t SET a = 2"}.each { |sql| run(session, sql) }
+      # One transaction before it gives both WALs their header, which has a
+      # sync of its own.
+      list_of_statements = ["BEGIN", "UPDATE main.t SET a = 1", "UPDATE aux.t SET a = 1", "COMMIT", "BEGIN", "UPDATE main.t SET a = 2", "UPDATE aux.t SET a = 2"]
+      list_of_statements.each { |sql| run(session, sql) }
       yield session, file_system, path, aux_path
       session.close_attached
       database.close
@@ -343,25 +346,14 @@ describe Grant::SQLiteEngine::Query::Session do
     end
 
     context "when the rollback of a failed COMMIT fails as well" do
-      it "keeps the transaction open, and a ROLLBACK undoes both files once the drive works" do
+      it "undoes both files, and another COMMIT or ROLLBACK is refused once the drive works" do
         CommitSteps.with_changes_in_two_files(main_row: 1_u8, aux_row: 1_u8) do |session, file_system, _, _|
           CommitSteps.refuse_sync(file_system, "aux.db", once: false)
           expect_raises(IO::Error, "sync of aux.db refused") { session.commit_transaction }
-          session.in_transaction?.should be_true
-          file_system.watcher = WatchedFileSystem::Watcher.new { |_call, _file| }
-          CommitSteps.run(session, "ROLLBACK")
           session.in_transaction?.should be_false
-        end
-      end
-
-      # The behavior #580 is to repair: a COMMIT must be refused here.
-      it "stores only the second file with another COMMIT once the drive works" do
-        CommitSteps.with_changes_in_two_files(main_row: 1_u8, aux_row: 2_u8) do |session, file_system, _, _|
-          CommitSteps.refuse_sync(file_system, "aux.db", once: false)
-          expect_raises(IO::Error, "sync of aux.db refused") { session.commit_transaction }
           file_system.watcher = WatchedFileSystem::Watcher.new { |_call, _file| }
-          session.commit_transaction
-          session.in_transaction?.should be_false
+          expect_raises(Grant::SQLiteEngine::SQLError, "cannot commit - no transaction is active") { session.commit_transaction }
+          expect_raises(Grant::SQLiteEngine::SQLError, "cannot rollback - no transaction is active") { CommitSteps.run(session, "ROLLBACK") }
         end
       end
     end

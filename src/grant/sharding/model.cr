@@ -253,12 +253,23 @@ module Grant::Sharding
   end
 
   class ShardedQueryBuilder(Model)
+    # Validates the entire incoming join list before merge_builder changes
+    # filters, associations or ownership of an existing eager join.
+    def merge_builder(other : Grant::Query::Builder(Model)) : self
+      other.join_clauses.each { |clause| check_join_placement!(clause) }
+      super
+    end
+
     # Guards every join: the joined table must be stored on the same shards,
     # by the same shard key, as this relation's rows. Raw join fragments are
     # trusted as written.
     protected def add_join_clause(clause : Grant::Query::JoinSupport::Clause) : Nil
-      ensure_colocated!(clause[:table]) unless clause[:type] == :raw
+      check_join_placement!(clause)
       super
+    end
+
+    private def check_join_placement!(clause : Grant::Query::JoinSupport::Clause) : Nil
+      ensure_colocated!(clause[:table]) unless clause[:type] == :raw
     end
 
     private def ensure_colocated!(joined_table : String) : Nil

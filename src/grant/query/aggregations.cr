@@ -1,6 +1,7 @@
 require "../strict_annotations"
 require "./builder"
 require "./executors/aggregate"
+require "./real_sum_text"
 
 module Grant
   # The aggregate `Grant::Query::Builder#calculate` computes.
@@ -229,12 +230,38 @@ class Grant::Query::Builder(Model)
   end
 
   # Executes one aggregate statement (no IN-chunking) and returns its
-  # `{group key, value}` rows.
+  # `{group key, value}` rows. The sum of a decimal column that SQLite returns as
+  # text is read at the digits its decimals have (see `RealSumText`); the sum of
+  # a float column keeps every digit. A group key, a minimum and a maximum of a
+  # decimal column come in the type of the column (see `DecimalReading`).
   @[TypeOnce]
+  # collar: none, #sum calls it on the relation of a block; w6b_bigdecimal_column_spec.cr and real_sum_text_spec.cr cover it
   protected def aggregate_rows(function : String, column : String, cast : Symbol, distinct : Bool) : AggregateRows
     aggregate_assembler = assembler
+    declaration = extremum_declaration(function, column)
+    cast = :decimal_text if declaration.text_on_sqlite?
     sql = aggregate_assembler.aggregate_sql(function, column, cast, distinct)
-    Grant::Query::Executor::Aggregate(Model).new(sql, aggregate_assembler.numbered_parameters, group_fields.size).run
+    rows = Grant::Query::Executor::Aggregate(Model).new(sql, aggregate_assembler.numbered_parameters, group_declarations, declaration).run
+    return rows unless Grant::Query::RealSumText.sum_of_decimals?(cast, numeric_kind(column), Model.adapter.sqlite?)
+
+    rows.map { |key, value| {key, Grant::Query::RealSumText.at_fifteen_digits(value)} }
+  end
+
+  # What the model declares about each GROUP BY column.
+  @[TypeOnce]
+  # collar: none, #aggregate_rows and the grouped count of the assembler call it; decimal_pluck_spec.cr covers it
+  protected def group_declarations : Array(Grant::Query::DecimalReading::Declaration)
+    Grant::Query::DecimalReading.declarations(Model, group_fields.map(&.[:field]))
+  end
+
+  # A minimum or maximum has the type of its column; COUNT, SUM and AVG have
+  # their own.
+  @[TypeOnce]
+  # collar: none, #aggregate_rows calls it; decimal_pluck_spec.cr covers every function
+  private def extremum_declaration(function : String, column : String) : Grant::Query::DecimalReading::Declaration
+    return Grant::Query::DecimalReading::Declaration.new unless function == "MIN" || function == "MAX"
+
+    Grant::Query::DecimalReading.declaration(Model, column)
   end
 
   @[TypeOnce]
@@ -447,7 +474,9 @@ class Grant::Query::Builder(Model)
       {% if Grant::BIG_DECIMAL_SUPPORT %}
         text.to_i64? || begin
           decimal = BigDecimal.new(text)
-          raise ArgumentError.new("#{text} does not fit Int64 exactly") unless decimal == decimal.trunc && decimal.abs <= Int64::MAX
+          unless decimal == decimal.trunc && decimal >= Int64::MIN && decimal <= Int64::MAX
+            raise ArgumentError.new("#{text} does not fit Int64 exactly")
+          end
           decimal.to_i64
         end
       {% else %}
