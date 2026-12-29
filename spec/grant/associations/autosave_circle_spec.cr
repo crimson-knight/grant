@@ -56,6 +56,13 @@ require "../../spec_helper"
     accepts_nested_attributes_for acs_publisher : AcsPublisher
   end
 
+  class AcsTicket < Grant::Base
+    connection {{ adapter_literal }}
+    table acs_tickets
+    column id : Int64, primary: true
+    belongs_to :acs_publisher, class_name: AcsPublisher, foreign_key: acs_publisher_id : Int64?, autosave: false
+  end
+
   class AcsPerson < Grant::Base
     connection {{ adapter_literal }}
     table acs_people
@@ -168,13 +175,13 @@ end
 
 describe "records that hold each other" do
   before_all do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsSticker, AcsLicense, AcsPerson, AcsPartner, AcsDepot, AcsShelf, AcsCrate, AcsSinger] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsSticker, AcsLicense, AcsPerson, AcsPartner, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
       {{model}}.migrator.drop_and_create
     {% end %}
   end
 
   before_each do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsSticker, AcsLicense, AcsPerson, AcsPartner, AcsDepot, AcsShelf, AcsCrate, AcsSinger] %}
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsSticker, AcsLicense, AcsPerson, AcsPartner, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
       {{model}}.clear
     {% end %}
   end
@@ -328,6 +335,14 @@ describe "records that hold each other" do
       first.save!
       second.save!
       AcsPartner.find!(second.id).acs_partner_id.should be_nil
+    end
+
+    it "is missing for a child that must have a parent, with autosave: false" do
+      ticket = AcsTicket.new
+      ticket.acs_publisher = AcsPublisher.new(name: "Zenith")
+      ticket.save.should be_false
+      ticket.errors["base"].should eq(["acs_publisher must exist"])
+      {AcsTicket.count, AcsPublisher.count}.should eq({0, 0})
     end
 
     it "gives its key once: a key that is cleared after the save stays cleared" do
