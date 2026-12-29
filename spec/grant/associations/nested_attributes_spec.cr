@@ -1421,6 +1421,26 @@ describe "nested attributes" do
       {% end %}
     end
 
+    {% for owner_type in [NatBook, NatPoster, NatAutoMagazine] %}
+      it "cancels only unsaved parent changes on {{ owner_type }}" do
+        parent = NatPublisher.create!(name: "Original")
+        owner = {{ owner_type }}.create!(title: "Weekly", nat_publisher_id: parent.id)
+        held = owner.reload_nat_publisher.should_not be_nil
+        owner.nat_publisher_attributes = {id: parent.id, name: "Discarded"}
+        owner.valid?.should be_true
+        held.name.should eq("Original")
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+        owner.save.should be_true
+        NatPublisher.find!(parent.id).name.should eq("Original")
+        owner.nat_publisher_attributes = {id: parent.id, name: "Saved"}
+        owner.save.should be_true
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+        owner.save.should be_true
+        {{ owner_type }}.find!(owner.id).nat_publisher_id.should eq(parent.id)
+        NatPublisher.find!(parent.id).name.should eq("Saved")
+      end
+    {% end %}
+
     it "keeps application edits on a loaded collection member" do
       owner = NatAuthor.create!(name: "One")
       post = NatPost.create!(nat_author_id: owner.id, title: "Old", body: "Stored")

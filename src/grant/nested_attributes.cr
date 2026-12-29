@@ -287,7 +287,9 @@ module Grant::NestedAttributes
       private def assign_nested_{{ assoc_name.id }}_parent(entry : Grant::NestedAttributes::Entry?) : Nil
         @_{{ assoc_name.id }}_nested_parent_error = nil
         staged = @_{{ assoc_name.id }}_nested_parent
-        replacing = staged && staged.same?(_autosave_record_{{ assoc_name.id }}) && _nested_attributes_data[{{ assoc_name.stringify }}]?.try(&.any? { |entry| !entry.stored? })
+        # Parent autosave can finish without the nested after_save callback.
+        original = @_{{ assoc_name.id }}_before_submission
+        replacing = staged && staged.same?(_autosave_record_{{ assoc_name.id }}) && (staged.new_record? || !original.nil?)
         unless entry
           if replacing
             self.{{ assoc_name.id }} = @_{{ assoc_name.id }}_before_submission
@@ -311,8 +313,8 @@ module Grant::NestedAttributes
         end
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
           @_{{ assoc_name.id }}_before_submission = current unless replacing
-          original = @_{{ assoc_name.id }}_before_submission
-          current = (destroy_requested || current.new_record? ? current : original || current).clone
+          current = original if replacing && original && !destroy_requested && !current.new_record?
+          current = current.clone
           self.{{ assoc_name.id }} = current
           @_{{ assoc_name.id }}_nested_parent = current
           if destroy_requested && current.new_record?

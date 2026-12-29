@@ -21,7 +21,8 @@ describe Grant::NestedAttributes::Entry do
       ids = [1_i64, 2_i64, 3_i64, 4_i64]
       forms = [] of Array(Hash(String, Grant::Columns::Type))
       (0_u8..4_u8).each do |length|
-        ids.each_permutation(length) do |order|
+        # The iterator decrements its index past zero, even for the empty form.
+        ids.each_permutation(length.to_i) do |order|
           forms << order.map { |id| {"id" => id, "title" => "Title #{id}"} of String => Grant::Columns::Type }
         end
       end
