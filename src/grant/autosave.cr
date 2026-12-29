@@ -149,6 +149,12 @@ module Grant::Autosave
   protected def _autosave_link!(foreign_key : String, key : Grant::Columns::Type) : Nil
     enlist_transaction_record
     set_attributes({foreign_key => key})
+    _autosave_linked
+  end
+
+  # Runs after an owner gave this record its key. Each
+  # `accepts_nested_attributes_for` a `belongs_to` association adds its own.
+  private def _autosave_linked : Nil
   end
 
   # Flags this record to be destroyed when the owner that autosaves it
