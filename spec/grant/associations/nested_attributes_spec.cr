@@ -1428,6 +1428,27 @@ describe "nested attributes" do
       {% end %}
     {% end %}
 
+    it "accepts a caller key equal to a rolled-back autosave key", tags: "parent700" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "First"}
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+      saved_key = nil
+      NatMagazine.transaction do
+        magazine.save.should be_true
+        saved_key = magazine.nat_publisher_id
+        nat_errors(magazine).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
+        raise Grant::Transaction::Rollback.new
+      end
+      magazine.nat_publisher_id.should be_nil
+      key = saved_key.should_not be_nil
+      NatPublisher.create!(id: key, name: "Given")
+      magazine.nat_publisher_id = key
+      magazine.reload_nat_publisher
+      magazine.save.should be_true
+      magazine.errors.should be_empty
+      NatMagazine.find!(magazine.id).nat_publisher_id.should eq(key)
+    end
+
     it "reports a missing parent again when the callback key rolls back", tags: "parent700" do
       publisher = NatPublisher.create!(name: "House")
       journal = NatJournal.create!(title: "Monthly")
