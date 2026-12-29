@@ -528,7 +528,9 @@ module DriverTransactionWalk
       open = @plan.list_of_open
       # Number 0 is the transaction itself, unless `Model.transaction` opened that.
       savepoints = @moves.first.open_grant? ? open : open - [0_u8]
-      listed = Grant::Transaction.current_state_for?(DriverTransactionDatabase.adapter).try(&.manual_savepoints) || [] of Grant::Transaction::Handle
+      # After the end of the transaction its own list is read, which is empty then.
+      state = Grant::Transaction.current_state_for?(DriverTransactionDatabase.adapter) || @list_of_handles.first?.try(&.[1].state)
+      listed = state.try(&.manual_savepoints) || [] of Grant::Transaction::Handle
       @handles_agree &&= listed.size == savepoints.size &&
                          savepoints.zip(listed).all? { |number, handle| handle.same?(@list_of_handles[number][1]) } &&
                          @list_of_handles.each_with_index.all? { |(transaction, handle), number|

@@ -20,6 +20,7 @@ end
 
 private def should_have_ended(handle : Grant::Transaction::Handle) : Nil
   handle.open?.should be_false
+  handle.state.should_not(be_nil).manual_savepoints.should_not contain(handle)
   expect_raises(Grant::Transaction::NotOpenError, "No open transaction") { handle.commit }
   expect_raises(Grant::Transaction::NotOpenError, "No open transaction") { handle.rollback }
 end
