@@ -942,6 +942,22 @@ module Grant::Transactions
     by
   end
 
+  # Runs one counter step. When it fails, a record whose counter is a decimal
+  # column gets back what it held before: the next step writes a pending change
+  # too, so a repeated call would add the amount of the failed one as well.
+  private def __keep_decimal_when_step_fails(attribute_name : String, & : -> Nil) : Nil
+    undo = nil
+    {% if Grant::BIG_DECIMAL_SUPPORT %}
+      undo = __transaction_rollback_action if self.class.__decimal_declaration(attribute_name).kind.big?
+    {% end %}
+    begin
+      yield
+    rescue error
+      undo.try &.call
+      raise error
+    end
+  end
+
   # Increments a numeric *field* by *by* (default `1`) and persists only that
   # counter with an atomic database update. Other pending changes remain dirty.
   # Validations and save callbacks are skipped. Returns `self`.
@@ -982,7 +998,6 @@ module Grant::Transactions
       raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{attribute_name} is read only")
     end
 
-    delta = __add_to_attribute(attribute_name, by)
     primary_key_value = self.primary_key_value.as(Grant::Columns::Type)
 
     query = if self.class.__multitenant?
@@ -992,19 +1007,22 @@ module Grant::Transactions
             end
     touch_time = Grant::Timestamps.current_time
     touched_columns = self.class.__counter_touch_columns(touch)
-    affected = self.class.__apply_counter_update(
-      query.where(self.class.primary_name, :eq, primary_key_value),
-      {attribute_name => delta},
-      touch,
-      touch_time,
-      from_record: true
-    )
-    if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
-      row_is_in_scope = self.class.__tenant_write_scope
-        .where(self.class.primary_name, :eq, primary_key_value)
-        .exists?
-      unless row_is_in_scope
-        raise Grant::TenantMismatchError.new("#{self.class.name} row #{primary_key_value} is outside the current tenant.")
+    __keep_decimal_when_step_fails(attribute_name) do
+      delta = __add_to_attribute(attribute_name, by)
+      affected = self.class.__apply_counter_update(
+        query.where(self.class.primary_name, :eq, primary_key_value),
+        {attribute_name => delta},
+        touch,
+        touch_time,
+        from_record: true
+      )
+      if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
+        row_is_in_scope = self.class.__tenant_write_scope
+          .where(self.class.primary_name, :eq, primary_key_value)
+          .exists?
+        unless row_is_in_scope
+          raise Grant::TenantMismatchError.new("#{self.class.name} row #{primary_key_value} is outside the current tenant.")
+        end
       end
     end
 

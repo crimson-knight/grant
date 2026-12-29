@@ -285,6 +285,17 @@ describe "Adding to a decimal column" do
     end
   end
 
+  it "keeps the record as it was when its row moved to another tenant" do
+    Grant::Tenant.with(1_i64) do
+      item = DecimalCounterTenantItem.create!(price: dec("0.70"))
+      DecimalCounterTenantItem.unscoped { DecimalCounterTenantItem.exec("UPDATE decimal_counter_tenant_items SET tenant_id = 2") }
+      expect_raises(Grant::TenantMismatchError, "DecimalCounterTenantItem row #{item.id!} is outside the current tenant.") do
+        item.increment!(:price, dec("0.50"))
+      end
+      {item.price, item.changed?}.should eq({dec("0.70"), false})
+    end
+  end
+
   describe "with a composite primary key" do
     it "adds through increment! and decrement! to the row of the whole key" do
       DecimalCounterLine.create!(shop_id: 1_i64, line_id: 2_i64, price: dec("10.10"))
@@ -398,6 +409,35 @@ describe "Adding to a decimal column" do
         item.decrement!(:{{ column.id }}, 2)
         item.{{ column.id }}.should eq(dec("8"))
         {{ model }}.first!.{{ column.id }}.should eq(dec("8"))
+      end
+
+      {nil, "20.10"}.each do |edited|
+        it "adds to {{ column.id }} once when a failed call is repeated on {{ model }}, pending edit #{edited || "none"}" do
+          item = {{ model }}.new({{ column.id }}: dec("10"), note: "old")
+          {% if model == DecimalCounterLine %}
+            item.shop_id, item.line_id = 1_i64, 1_i64
+          {% end %}
+          item.save!
+          {{ model }}.exec("UPDATE {{ model.name.underscore.id }}s SET {{ column.id }} = 10.25")
+          item = {{ model }}.first!
+          item.note = "pending"
+          item.{{ column.id }} = dec(edited) if edited
+          before = {item.{{ column.id }}, item.changes}
+          {{ model }}.exec("ALTER TABLE {{ model.name.underscore.id }}s RENAME TO decimal_counter_away")
+          begin
+            expect_raises(Grant::StatementInvalid, /{{ model.name.underscore.id }}s/) { item.increment!(:{{ column.id }}, dec("0.50")) }
+          ensure
+            {{ model }}.exec("ALTER TABLE decimal_counter_away RENAME TO {{ model.name.underscore.id }}s")
+          end
+          {item.{{ column.id }}, item.changes}.should eq(before)
+          expect_raises(ArgumentError, "{{ model }} has no column named missing") { item.increment!(:{{ column.id }}, dec("0.50"), touch: :missing) }
+          {item.{{ column.id }}, item.changes}.should eq(before)
+          item.increment!(:{{ column.id }}, dec("0.50"))
+          sum = dec(edited || "10.25") + dec("0.50")
+          item.{{ column.id }}.should eq(sum)
+          item.changed.should eq(["note"])
+          {{ model }}.first!.{{ column.id }}.should eq(sum)
+        end
       end
 
       it "keeps what another writer added to {{ column.id }} during a pending edit on {{ model }}" do
