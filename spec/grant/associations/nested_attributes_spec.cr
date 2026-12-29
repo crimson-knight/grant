@@ -85,6 +85,8 @@ require "../../support/statement_recorder"
     belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true
     has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id
     has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id
+    has_many :covers, class_name: NatCover, foreign_key: :nat_magazine_id
+    accepts_nested_attributes_for covers : NatCover
     accepts_nested_attributes_for nat_publisher : NatPublisher, allow_destroy: true
     accepts_nested_attributes_for nat_articles : NatArticle, allow_destroy: true
     accepts_nested_attributes_for nat_cover : NatCover
@@ -1528,6 +1530,18 @@ describe "nested attributes" do
     end
     owner.save.should be_true
     NatArticle.all.map(&.title).should eq(["Pending"])
+  end
+
+  {1_u8, 10_u8}.each do |amount|
+    it "counts required owner lookups for #{amount} creations" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.covers_attributes = Array.new(amount.to_i) { |index| {color: "Blue #{index}"} }
+      validation = StatementRecorder.statements { owner.valid?.should be_true }
+      write = StatementRecorder.statements { owner.save(validate: false).should be_true }
+      NatCover.count.should eq(amount)
+      StatementRecorder.count(validation, "SELECT", "nat_magazines").should eq(amount)
+      StatementRecorder.count(write, "SELECT", "nat_magazines").should eq(amount)
+    end
   end
 
   describe "limit" do
