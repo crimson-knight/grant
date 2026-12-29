@@ -480,6 +480,15 @@ describe "nested attributes" do
       NatCover.order(:id).map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{magazine.id, "red"}])
     end
 
+    it "updates a parent that took attributes also with autosave: false" do
+      poster = NatPoster.create!(title: "Large", nat_publisher_id: NatPublisher.create!(name: "Acme").id)
+      poster.nat_publisher_attributes = {id: poster.nat_publisher_id, name: "Zenith"}
+
+      poster.save.should be_true
+
+      nat_publishers.should eq([{poster.nat_publisher_id, "Zenith"}])
+    end
+
     it "stores one required parent, also with autosave: false on the association" do
       poster = NatPoster.new(title: "Large")
       poster.nat_publisher_attributes = {name: "Acme"}
@@ -610,6 +619,19 @@ describe "nested attributes" do
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
       leaflet.nat_publisher = nil
+
+      leaflet.save.should be_true
+
+      leaflet.errors.should be_empty
+    end
+
+    it "reports a missing parent until other attributes are submitted" do
+      publisher = NatPublisher.create!(name: "Zenith")
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      expect_raises(Grant::RecordNotFound, "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet with id=#{leaflet.id}") do
+        leaflet.nat_publisher_attributes = {id: publisher.id, name: "Acme"}
+      end
 
       leaflet.save.should be_true
 

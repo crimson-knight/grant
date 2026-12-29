@@ -155,6 +155,7 @@ module NestedParentWalk
 
   RULE_ONE_ROW   = "one submitted new parent is one row, however often the record is saved"
   RULE_LAST      = "the record points at the parent that was given last"
+  RULE_HOLDS     = "the record in memory holds the parent that was given last, as it was given"
   RULE_REFUSED   = "a refused save leaves both tables as they were, and its error stands on the record once"
   RULE_DESTROYED = "a destroyed parent is gone and leaves no error"
   RULE_MISSING   = "attributes for a parent that is not there store no parent, and with nested saves the record names them"
@@ -217,11 +218,12 @@ module NestedParentWalk
     getter? skipped : Bool = false
     # The row that the foreign key in memory names.
     @key : Row? = nil
-    # The record holds *parent* in memory; else it reads the one of its key.
-    @in_memory : Bool = false
-    @parent : Parent? = nil
+    # The record holds `held` in memory; else it reads the parent of its key.
+    getter? in_memory : Bool = false
+    # The parent in memory.
+    getter held : Parent? = nil
     # The record still holds the parent that a save destroyed, and its id.
-    @holds_a_destroyed_parent : Bool = false
+    getter? holds_a_destroyed_parent : Bool = false
     @to_report : {String, String}? = nil
 
     def initialize(@options : Options, @nested_saves : Bool, start : Start)
@@ -244,14 +246,14 @@ module NestedParentWalk
 
     # The parent that the record answers with.
     private def parent : Parent?
-      return @parent if @in_memory
+      return @held if @in_memory
       row = @key
       Parent.new(row.name, row) if row
     end
 
     private def hold(parent : Parent?) : Nil
       @in_memory = true
-      @parent = parent
+      @held = parent
       @key = parent.try(&.row)
       @holds_a_destroyed_parent = false
       @to_report = nil
@@ -296,7 +298,7 @@ module NestedParentWalk
 
     def reload : Nil
       @in_memory = false
-      @parent = nil
+      @held = nil
       @holds_a_destroyed_parent = false
       @key = linked
       @to_report = nil
@@ -349,7 +351,7 @@ module NestedParentWalk
     # Says what the save answers.
     def save : Bool
       @errors.clear
-      parent = @parent
+      parent = @held
       left_alone = parent && @options.autosave_off && !parent.submitted?
       @rule = left_alone ? RULE_LEFT : RULE_REFUSED
       @errors << NO_PARENT if @options.required && @key.nil? && (parent.nil? || left_alone)
@@ -378,7 +380,7 @@ module NestedParentWalk
       if row && parent.leaves?
         @rule = RULE_DESTROYED
         @rows.delete(row)
-        @parent = nil
+        @held = nil
         @key = nil
         @holds_a_destroyed_parent = true
       elsif row
@@ -399,7 +401,7 @@ module NestedParentWalk
 
     # What decides about every later move.
     def state : State
-      State.new(stored: stored?, in_memory: @in_memory, parent: @parent.try(&.state(@options.autosave_off)),
+      State.new(stored: stored?, in_memory: @in_memory, parent: @held.try(&.state(@options.autosave_off)),
         holds_a_destroyed_parent: @holds_a_destroyed_parent, has_a_key: !@key.nil?, linked: !linked.nil?,
         key_is_stored: @key.same?(linked), to_report: @to_report, skipped: skipped?)
     end
@@ -418,7 +420,8 @@ module NestedParentWalk
       WithNestedSaves
     end
 
-    record Outcome, answer : Bool?, state : State
+    # `holds` says that every rule holds after the move.
+    record Outcome, answer : Bool?, state : State, holds : Bool
 
     # Below 4,000 for the 24 combinations.
     getter states : UInt16 = 0_u16
@@ -468,6 +471,8 @@ module NestedParentWalk
           plain = go(without, options, false, start, path, move) unless going.with_nested_saves?
           nested = go(with_nested_saves, options, true, start, path, move) unless going.without_nested_saves?
           next unless plain || nested
+          # Nothing is known of a record that broke a rule.
+          next unless (plain.nil? || plain.holds) && (nested.nil? || nested.holds)
 
           nexts = [{going, plain.try(&.state), nested.try(&.state)}]
           if plain && nested
@@ -498,7 +503,7 @@ module NestedParentWalk
       answer = trial.make(move)
       @cases += 1
       note(trial.wrong, "#{nested_saves ? "with" : "without"} nested saves, #{options}, #{start}: #{(path + [move]).join(", ")}") unless trial.wrong.empty?
-      Outcome.new(answer, trial.expected.state)
+      Outcome.new(answer, trial.expected.state, trial.wrong.empty?)
     end
 
     private def note(list : Array({String, String}), story : String) : Nil
@@ -534,8 +539,17 @@ module NestedParentWalk
     # Makes one move and notes what is wrong after it. Gives the answer of a
     # save.
     def make(move : Move) : Bool?
-      return save if move == Step::Save
+      answer = nil
+      if move == Step::Save
+        answer = save
+      else
+        change(move)
+      end
+      compare_held
+      answer
+    end
 
+    private def change(move : Move) : Nil
       if move.is_a?(Submission)
         submit(move)
       elsif move.is_a?(GivenParent)
@@ -545,7 +559,20 @@ module NestedParentWalk
         step(move)
       end
       differ(RULE_WAITS, "the parents", table.to_s, expected.table.to_s) if table != expected.table
-      nil
+    end
+
+    # Two paths that lead to one `State` count as one, so the parent in memory
+    # has to be what the state says.
+    private def compare_held : Nil
+      held = @book.association_loaded?("publisher") ? @book.get_loaded_association("publisher").as?(Publisher) : nil
+      expected_parent = expected.held
+      if expected_parent
+        actual = held.try { |publisher| {publisher.name, publisher.new_record?, publisher.marked_for_destruction?, publisher.destroyed?} }
+        wanted = {expected_parent.name, expected_parent.row.nil?, expected_parent.leaves?, false}
+        differ(RULE_HOLDS, "name, new, marked and destroyed", actual.to_s, wanted.to_s) if actual != wanted
+      elsif held && (expected.in_memory? || held.destroyed?) && !(expected.holds_a_destroyed_parent? && held.destroyed?)
+        differ(RULE_HOLDS, "the parent in memory", "#{held.name}#{", destroyed" if held.destroyed?}", "none")
+      end
     end
 
     private def publisher(given : GivenParent) : Publisher

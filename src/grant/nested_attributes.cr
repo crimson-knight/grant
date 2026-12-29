@@ -240,7 +240,8 @@ module Grant::NestedAttributes
         previous_def
       end
 
-      # Forgets the submitted attributes and the parent that took them.
+      # Forgets the submitted attributes and the parent that took them. Without
+      # attributes there is no missing parent to report.
       #
       # :nodoc:
       def _autosave_reset_for_reload : Nil
@@ -250,7 +251,6 @@ module Grant::NestedAttributes
           super
         {% end %}
         @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }}))
-        @_{{assoc_name.id}}_nested_parent_error = nil
         @_{{assoc_name.id}}_nested_parent = nil
       end
 
