@@ -195,8 +195,7 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # The PRIMARY KEY index of a WITHOUT ROWID table takes the autoindex
-    # number the stored autoindexes leave free.
+    # The table b-tree keeps its original automatic index number.
     private def self.without_rowid_key_name(table : WriteTable) : String
       "sqlite_autoindex_#{table.name}_#{table.definition.primary_index_number}"
     end
@@ -208,6 +207,7 @@ module Grant::SQLiteEngine::Query
       return [] of Array(Value) unless table
       rows = [] of Array(Value)
       key_columns = layout.comparator.list_of_key_columns
+      spellings = automatic_collations(table.definition, layout) if extended
       layout.list_of_key_positions.each_with_index do |position, key_index|
         expression = position == IndexLayout::EXPRESSION
         column_number = position.to_i64
@@ -215,16 +215,17 @@ module Grant::SQLiteEngine::Query
         row = [key_index.to_i64, column_number, column_name] of Value
         if extended
           key = key_columns[key_index]
-          row << (key.descending ? 1_i64 : 0_i64) << key.collation.to_s.upcase << 1_i64
+          collation = spellings ? spellings[key_index] : key.collation.to_s.upcase
+          row << (key.descending ? 1_i64 : 0_i64) << collation << 1_i64
         end
         rows << row
       end
       return rows unless extended
       sequence = layout.key_count
       layout.list_of_tail_positions.each_with_index do |position, tail_index|
-        key = key_columns[layout.key_count + tail_index]? || KeyColumn.new(Collation::Binary, false)
+        key = key_columns[layout.key_count + tail_index]
         rows << [sequence.to_i64, position.to_i64, table.list_of_column_names[position],
-                 key.descending ? 1_i64 : 0_i64, key.collation.to_s.upcase, 0_i64] of Value
+                 key.descending ? 1_i64 : 0_i64, (spellings ? spellings[sequence] : key.collation.to_s.upcase), 0_i64] of Value
         sequence += 1
       end
       unless table.without_rowid?
@@ -233,25 +234,52 @@ module Grant::SQLiteEngine::Query
       rows
     end
 
+    # The comparator uses enums. PRAGMA reports the original spelling, even
+    # for a primary column appended to a key with a different collation.
+    # collar: none, index_info calls it in automatic_index_differential_spec.cr
+    private def self.automatic_collations(definition : TableDefinition, layout : IndexLayout) : Array(String)?
+      return if layout.entry.sql
+      number = layout.entry.object_name.rpartition('_').last.to_u32? || return
+      terms = definition.list_of_unique_constraint_terms[number - 1]
+      list = terms.map_with_index do |term, offset|
+        term.collation || definition.list_of_columns[layout.list_of_key_positions[offset]].collation
+      end
+      if primary = definition.primary_index_number
+        definition.primary_key_positions.each do |offset|
+          term = definition.list_of_unique_constraint_terms[primary - 1][offset]
+          column = term.column_name || next
+          position = definition.column_index(column) || next
+          next unless layout.list_of_tail_positions[list.size - terms.size]? == position
+          collation = term.collation || definition.list_of_columns[position].collation
+          next unless layout.comparator.list_of_key_columns[list.size].collation == Collation.named?(collation)
+          list << collation
+        end
+      end
+      list
+    end
+
     # A WITHOUT ROWID primary index is the table itself. It has no schema row.
     private def self.primary_index_info(name : String, session : Session, extended : Bool) : Array(Array(Value))
       rows = [] of Array(Value)
       prefix = "sqlite_autoindex_"
-      key = SQL::Name.key(name)
-      candidate = key.starts_with?(prefix) ? name[prefix.size..].rpartition('_').first : name
+      candidate = SQL::Name.key(name).starts_with?(prefix) ? name[prefix.size..].rpartition('_').first : name
       table = session.table(candidate)
-      return rows unless table && table.without_rowid?
+      return rows unless table
       definition = table.definition
-      return rows unless SQL::Name.same?(name, table.name) || SQL::Name.same?(name, "#{prefix}#{table.name}_#{definition.primary_index_number}")
-      keys = IndexLayout.primary_key_columns(definition)
+      return rows unless definition.without_rowid?
+      number = definition.primary_index_number || return rows
+      return rows unless SQL::Name.same?(name, table.name) || SQL::Name.same?(name, "#{prefix}#{table.name}_#{number}")
+      terms = definition.list_of_unique_constraint_terms[number - 1]
+      keys = definition.primary_key_positions
       definition.stored_column_order.each_with_index do |position, offset|
         column = definition.list_of_columns[position]
-        term = keys[offset]?
-        break unless extended || term
+        term = keys[offset]?.try { |key| terms[key] }
         row = [offset.to_i64, position.to_i64, column.column_name] of Value
         if extended
-          row << (term && term[1].descending ? 1_i64 : 0_i64)
-          row << (term ? term[1].collation.to_s.upcase : column.collation) << (term ? 1_i64 : 0_i64)
+          row << (term.try(&.descending) ? 1_i64 : 0_i64)
+          row << (term.try(&.collation) || column.collation) << (term ? 1_i64 : 0_i64)
+        elsif term.nil?
+          break
         end
         rows << row
       end
