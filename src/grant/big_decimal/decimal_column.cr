@@ -113,7 +113,7 @@ module Grant::Counters::ClassMethods
   # Grant stores as a decimal, else nil.
   #
   # :nodoc:
-  # collar: none, __apply_counter_update and #increment ask it; "the declaration of a column" in decimal_column_spec.cr reads each kind of column
+  # collar: none, __apply_counter_update, #increment and clear_dirty_tracking_for ask it; "the declaration of a column" in decimal_column_spec.cr reads each kind of column
   def __decimal_column(column : String) : Grant::Counters::DecimalColumn?
     {% for ivar in @type.instance_vars %}
       {% ann = ivar.annotation(Grant::Column) %}

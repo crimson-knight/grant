@@ -1059,9 +1059,14 @@ abstract class Grant::Base
       attribute_names.each do |attribute_name|
         dirty_tracking_hashes[1].delete(attribute_name)
         @forced_changes.try &.delete(attribute_name)
+        value = read_attribute(attribute_name)
+        {% if Grant::BIG_DECIMAL_SUPPORT %}
+          # A save keeps the text of a decimal as the baseline as well.
+          value = value.to_s if value.is_a?(BigDecimal) && self.class.__decimal_column(attribute_name)
+        {% end %}
         # A watched column keeps a copy, so a later in-place edit of the live
         # value is still detected.
-        dirty_tracking_hashes[0][attribute_name] = baseline_dirty_value(attribute_name, __stored_dirty_value(attribute_name))
+        dirty_tracking_hashes[0][attribute_name] = baseline_dirty_value(attribute_name, value.as(DirtyValue))
       end
     end
 

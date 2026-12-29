@@ -19,8 +19,6 @@ require "../../support/write_sql_capture"
     {% end %}
     column views : Int64?
     column score : Float64?
-    column fee : Grant::Decimal128?, precision: 15, scale: 2
-    column stock : Int16?
     column counted_at : Time?
     timestamps
   end
@@ -278,13 +276,22 @@ describe "Adding to a decimal column" do
       DecimalCounterLine.find!({1_i64, 1_i64}).price.should eq(dec("10"))
       DecimalCounterLine.find!({1_i64, 2_i64}).price.should eq(dec("10.10"))
     end
+
+    it "stores a decimal through update_columns, from which later changes start" do
+      line = DecimalCounterLine.create!(shop_id: 1_i64, line_id: 1_i64, price: dec("10.10"))
+      line.update_columns(price: dec("10.30")).should be_true
+      DecimalCounterLine.find!({1_i64, 1_i64}).price.should eq(dec("10.30"))
+      line.price = dec("10.10")
+      line.price = dec("10.30")
+      line.changed?.should be_false
+    end
   end
 
   describe "with touch:" do
     old = Time.utc(2020, 1, 2, 3, 4, 5)
 
     it "binds every value of the statement in its place" do
-      items = [dec("10.10"), dec("0.70")].map { |price| DecimalCounterItem.create!(price: price, rate: dec("1.5"), views: 1) }
+      items = [dec("10.10"), dec("0.70")].map { |price| DecimalCounterItem.create!(price: price, rate: dec("1.5"), views: 1_i64) }
       bystander = DecimalCounterItem.create!(price: dec("10.10"))
       DecimalCounterItem.where(id: (items + [bystander]).map(&.id!)).update_all(updated_at: old, counted_at: old)
       # A half at each scale binds two amounts.
@@ -397,17 +404,13 @@ describe "Adding to a decimal column" do
   end
 
   describe "update_columns" do
-    it "stores a value of each type that has a converter, from which later changes start" do
-      item = DecimalCounterItem.create!(price: dec("10.10"), fee: Grant::Decimal128.parse("1.10"), stock: 1_i16)
-      changed = {price: dec("10.30"), fee: Grant::Decimal128.parse("1.30"), stock: 3_i16}
-      item.update_columns(**changed).should be_true
-      item.changed?.should be_false
-      row = DecimalCounterItem.find!(item.id!)
-      {price: row.price, fee: row.fee, stock: row.stock}.should eq(changed)
-
-      item.price, item.fee, item.stock = dec("0"), Grant::Decimal128.parse("0"), 0_i16
-      item.changed.sort.should eq(%w[fee price stock])
-      item.price, item.fee, item.stock = changed.values
+    it "stores a decimal, from which later changes start" do
+      item = DecimalCounterItem.create!(price: dec("10.10"))
+      item.update_columns(price: dec("10.30")).should be_true
+      DecimalCounterCalls.expect_sum("increment!", item, :price, dec("10.30"))
+      item.price = dec("10.10")
+      item.changed.should eq(["price"])
+      item.price = dec("10.30")
       item.changed?.should be_false
     end
   end

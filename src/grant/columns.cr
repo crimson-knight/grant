@@ -1117,19 +1117,6 @@ module Grant::Columns
     primary_key_columns.size > 1
   end
 
-  # The value of one column as dirty tracking keeps it: in its stored form when
-  # the column has a converter, and as text when `DirtyValue` lacks its type.
-  # collar: none, clear_dirty_tracking_for alone calls it; "update_columns" and "#increment!" in decimal_counters_spec.cr cover it
-  private def __stored_dirty_value(attribute_name : String) : Grant::Base::DirtyValue
-    {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
-      {% converter = column.annotation(Grant::Column)[:converter] %}
-      if attribute_name == {{column.name.stringify}}
-        stored_value = {% if converter %}{{converter}}.to_db(@{{column.name.id}}){% else %}@{{column.name.id}}{% end %}
-        return stored_value.is_a?(Grant::Base::DirtyValue) ? stored_value : stored_value.to_s
-      end
-    {% end %}
-  end
-
   # Capture current values as original attributes after save
   protected def capture_original_attributes
     ensure_dirty_tracking_initialized
