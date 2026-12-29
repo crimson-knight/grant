@@ -88,7 +88,7 @@ module SQLiteWriteOracle
       begin
         integrity = connection.query("PRAGMA integrity_check")
         unless integrity.error.nil? && integrity.list_of_rows == [["ok"] of Value]
-          return ["integrity_check of the engine's file: #{integrity.list_of_rows.first(5)} #{integrity.error}"]
+          return ["integrity_check of the engine's file: #{integrity.error || integrity.list_of_rows.first(5)}"]
         end
         ["ok"] + dump(connection)
       rescue error : DumpError

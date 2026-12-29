@@ -1,27 +1,51 @@
 require "spec"
-require "../../../support/sqlite_engine/replace_differential"
+require "../../../support/sqlite_engine/failed_write_fixture"
 
-# What a write that fails, or skips its row, leaves behind: the message and
-# every row, stated here and asked of Grant's engine and of C SQLite 3.55.0
-# (issue 522, #490, #382).
-private module FailedWriteFixture
-  REFUSED = "FOREIGN KEY constraint failed"
+# What a write that fails, or skips its row, leaves behind (issue 522, #490,
+# #382).
+describe FailedWriteFixture do
+  describe ".compare" do
+    before = ["CREATE TABLE t(id INTEGER PRIMARY KEY, v)"]
 
-  # Registers one example. Every statement of *before* and *after* succeeds,
-  # *statement* ends with *error*, and each query of *rows* then returns
-  # exactly the rows beside it.
-  def self.check(description : String, before : Array(String), statement : String, error : String?, rows : Hash(String, Array(String)),
-                 after : Array(String) = [] of String) : Nil
-    it description do
-      ReplaceDifferential.with_pair do |pair|
-        steps = {"Grant" => ->(sql : String) { pair.engine_step(sql).outcome }}
-        steps["C"] = ->(sql : String) { pair.c_step(sql).outcome } if SQLiteEngineReferenceLibrary.linked?
-        steps.each do |side, step|
-          list_of_errors = (before + [statement] + after).map { |sql| {side, sql, step.call(sql).error} }
-          list_of_errors.should eq(before.map { |sql| {side, sql, nil} } + [{side, statement, error}] + after.map { |sql| {side, sql, nil} })
-          rows.each do |query, expected|
-            {side, query, step.call(query).list_of_rows.map(&.join('|'))}.should eq({side, query, expected})
-          end
+    it "accepts the rows a write leaves" do
+      FailedWriteFixture.compare(before, "INSERT INTO t VALUES (1, NULL), (2, '7'), (3, 7), (4, 7.0), (5, x'07')", nil,
+        {"SELECT v FROM t" => ["NULL", "'7'", "7", "7.0", "x'07'"]}).should eq(5)
+    end
+
+    context "at the boundary: the table is empty" do
+      it "accepts a query without rows" do
+        FailedWriteFixture.compare(before, "DELETE FROM t", nil, {"SELECT v FROM t" => [] of String}).should eq(0)
+      end
+    end
+
+    # Such a query returns no rows either.
+    context "just past the boundary: the query that reads the rows fails" do
+      it "fails as well" do
+        expect_raises(Spec::AssertionFailed, "no such column: gone") do
+          FailedWriteFixture.compare(before, "DELETE FROM t", nil, {"SELECT gone FROM t" => [] of String})
+        end
+      end
+    end
+  end
+end
+
+describe SQLiteQueryOracle::Outcome do
+  describe "#list_of_rows" do
+    it "is what the query found" do
+      ReplaceDifferential.with_pair { |pair| pair.engine_step("SELECT 1, 'a'").outcome.list_of_rows.should eq([[1_i64, "a"]]) }
+    end
+
+    context "at the boundary: the query found nothing" do
+      it "is empty" do
+        ReplaceDifferential.with_pair { |pair| pair.engine_step("SELECT 1 WHERE 0").outcome.list_of_rows.should be_empty }
+      end
+    end
+
+    context "just past the boundary: the query failed" do
+      it "raises, so nobody takes it for an empty table" do
+        ReplaceDifferential.with_pair do |pair|
+          outcome = pair.engine_step("SELECT 1 FROM gone").outcome
+          expect_raises(Exception, "the query failed: no such table: gone") { outcome.list_of_rows }
         end
       end
     end
@@ -38,17 +62,17 @@ describe "a write that fails or skips its row (issue 522)" do
     tables = [on, "CREATE TABLE p(k TEXT UNIQUE)", "CREATE TABLE c(x REFERENCES p(k))", "INSERT INTO p VALUES ('1042'), ('7')", "INSERT INTO c VALUES (1042)"]
 
     FailedWriteFixture.check("a DELETE of every parent is refused", tables, "DELETE FROM p", refused,
-      {"SELECT k FROM p ORDER BY k" => ["1042", "7"], "SELECT x FROM c" => ["1042"], orphans => [] of String})
+      {"SELECT k FROM p ORDER BY k" => ["'1042'", "'7'"], "SELECT x FROM c" => ["1042"], orphans => [] of String})
     FailedWriteFixture.check("at the boundary: a DELETE of that parent alone is refused", tables, "DELETE FROM p WHERE k = '1042'", refused,
-      {"SELECT k FROM p ORDER BY k" => ["1042", "7"], orphans => [] of String})
+      {"SELECT k FROM p ORDER BY k" => ["'1042'", "'7'"], orphans => [] of String})
     FailedWriteFixture.check("just past the boundary: a parent without a child may go", tables, "DELETE FROM p WHERE k = '7'", nil,
-      {"SELECT k FROM p" => ["1042"], orphans => [] of String})
+      {"SELECT k FROM p" => ["'1042'"], orphans => [] of String})
     FailedWriteFixture.check("a new name for the parent is refused", tables, "UPDATE p SET k = k || 'x'", refused,
-      {"SELECT k FROM p ORDER BY k" => ["1042", "7"], orphans => [] of String})
+      {"SELECT k FROM p ORDER BY k" => ["'1042'", "'7'"], orphans => [] of String})
     FailedWriteFixture.check("a WITHOUT ROWID parent is found the same way",
       [on, "CREATE TABLE p(k TEXT PRIMARY KEY) WITHOUT ROWID", tables[2], tables[3], tables[4]], "DELETE FROM p", refused,
-      {"SELECT k FROM p ORDER BY k" => ["1042", "7"], orphans => [] of String})
-    {"CASCADE" => [] of String, "SET NULL" => [""]}.each do |action, left|
+      {"SELECT k FROM p ORDER BY k" => ["'1042'", "'7'"], orphans => [] of String})
+    {"CASCADE" => [] of String, "SET NULL" => ["NULL"]}.each do |action, left|
       FailedWriteFixture.check("ON DELETE #{action} reaches the child",
         [on, tables[1], "CREATE TABLE c(x REFERENCES p(k) ON DELETE #{action})", tables[3], tables[4]], "DELETE FROM p", nil,
         {"SELECT k FROM p" => [] of String, "SELECT x FROM c" => left, orphans => [] of String})
@@ -139,7 +163,7 @@ describe "a write that fails or skips its row (issue 522)" do
     before = [on, "CREATE TABLE t(a INTEGER PRIMARY KEY, b REFERENCES t(a))", "INSERT INTO t VALUES (1, NULL)"]
 
     FailedWriteFixture.check("at the boundary: the row refers to the key it gives up", before, "UPDATE t SET a = 21, b = 1", refused,
-      {"SELECT a, b FROM t" => ["1|"], orphans => [] of String})
+      {"SELECT a, b FROM t" => ["1|NULL"], orphans => [] of String})
     FailedWriteFixture.check("just past the boundary: it refers to the key it takes", before, "UPDATE t SET a = 21, b = 21", nil,
       {"SELECT a, b FROM t" => ["21|21"], orphans => [] of String})
   end

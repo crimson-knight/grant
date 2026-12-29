@@ -12,7 +12,7 @@ private def schema_result(sql : String, setup : Array(String) = [] of String) : 
     reference = pair.c_step(sql)
     result = pair.engine_step(sql)
     result.outcome.error.should eq(reference.outcome.error)
-    result.outcome.list_of_rows.should eq(reference.outcome.list_of_rows)
+    result.outcome.list_of_rows.should eq(reference.outcome.list_of_rows) unless result.outcome.error
     pair.file_difference.should be_nil
     result.outcome.error
   ensure
