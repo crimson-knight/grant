@@ -138,9 +138,24 @@ describe "Automatic indexes against the SQLite reference library" do
     automatic_index_differences("CREATE TABLE p(a,b, UNIQUE(a,a COLLATE NOCASE), UNIQUE(a COLLATE RTRIM,a))", [
       "INSERT INTO p VALUES ('a',1)",
       "INSERT INTO p VALUES ('a',2) ON CONFLICT(a COLLATE NOCASE,a COLLATE BINARY) DO UPDATE SET b=2",
-      "INSERT INTO p VALUES ('a',3) ON CONFLICT(a,b) DO NOTHING",
       "SELECT * FROM p",
     ]).should be_empty
+  end
+
+  # SQLite 3.51.0 accepts this target although no key holds b. SQLite 3.55.0
+  # refuses it, so the answer stands here in words for either library.
+  it "refuses an UPSERT target with a column outside the repeated key" do
+    directory = File.tempname("automatic-index")
+    pair = SQLiteWriteOracle::Pair.new(directory)
+    begin
+      pair.engine_step("CREATE TABLE p(a,b, UNIQUE(a,a COLLATE NOCASE), UNIQUE(a COLLATE RTRIM,a))").outcome.error.should be_nil
+      refused = pair.engine_step("INSERT INTO p VALUES ('a',3) ON CONFLICT(a,b) DO NOTHING")
+      refused.outcome.error.should eq("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
+      pair.engine_step("SELECT * FROM p").outcome.list_of_rows.should be_empty
+    ensure
+      pair.close
+      FileUtils.rm_rf(directory)
+    end
   end
 
   {"", " WITHOUT ROWID"}.each do |mode|
