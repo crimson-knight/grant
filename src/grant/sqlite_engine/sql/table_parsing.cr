@@ -1,4 +1,47 @@
 module Grant::SQLiteEngine::SQL
+  # The ordered columns and effective collations identify an automatic index.
+  # Its first declaration supplies the order, even when another promotes it
+  # to PRIMARY KEY. Only an explicit action can replace a default.
+  # :nodoc:
+  record AutomaticKey, list_of_terms : Array({String, String}), conflict : ConflictResolution? do
+    CONFLICT = "conflicting ON CONFLICT clauses specified"
+
+    enum Move
+      Separate
+      Share
+      Refuse
+    end
+
+    # Resolves one column as SQLite compares its name and collation.
+    # collar: none, both table parsers call it in automatic_index_spec.cr
+    def self.term(column : String, explicit : String?, declared : String) : {String, String}
+      {Name.key(column), Name.key(explicit || declared)}
+    end
+
+    # Shares only equal ordered keys with compatible actions.
+    # collar: none, retain checks each pair in automatic_index_spec.cr
+    def decision(other : AutomaticKey) : Move
+      return Move::Separate unless list_of_terms == other.list_of_terms
+      return Move::Refuse if conflict && other.conflict && conflict != other.conflict
+      Move::Share
+    end
+
+    # Returns the one-based number, or nil for incompatible explicit actions.
+    # collar: none, both table parsers call it in automatic_index_spec.cr
+    def retain(list_of_keys : Array(AutomaticKey)) : UInt32?
+      list_of_keys.each_with_index do |key, position|
+        case key.decision(self)
+        when .refuse? then return
+        when .share?
+          list_of_keys[position] = self if conflict
+          return position.to_u32 + 1
+        end
+      end
+      list_of_keys << self
+      list_of_keys.size.to_u32
+    end
+  end
+
   # CREATE TABLE and column definitions (lang_createtable.html), with the
   # checks build.c makes while the parser builds the table: duplicate and
   # too many columns, one primary key, AUTOINCREMENT only on an INTEGER
@@ -17,7 +60,8 @@ module Grant::SQLiteEngine::SQL
       getter defaulted_columns = Set(Int32).new
       getter integer_columns = Set(Int32).new
       # The PRIMARY KEY and UNIQUE indexes so far: columns, collations, conflict.
-      getter key_indexes = [] of {Array(Int32), Array(String), ConflictResolution?}
+      getter key_indexes = [] of AutomaticKey
+      getter list_of_collations = [] of String
 
       def initialize(@name : String)
       end
@@ -27,7 +71,7 @@ module Grant::SQLiteEngine::SQL
       end
 
       def column_index(name : String) : Int32?
-        @column_names.index { |existing| existing.compare(name, case_insensitive: true) == 0 }
+        @column_names.index { |existing| Name.same?(existing, name) }
       end
     end
 
@@ -122,6 +166,7 @@ module Grant::SQLiteEngine::SQL
 
     # `name [type] [constraint]...`, added to *table* as build.c's
     # sqlite3AddColumn does.
+    # collar: none, parse_create_table uses it in automatic_index_spec.cr
     private def parse_column_definition(table : TableUnderConstruction) : ColumnDefinition
       name = parse_nm
       type_name = parse_type_name
@@ -134,7 +179,19 @@ module Grant::SQLiteEngine::SQL
       table.column_names << name.value
       index = table.column_names.size - 1
       table.integer_columns << index if integer_type?(type_name)
-      ColumnDefinition.new(name, type_name, parse_column_constraints(table, index))
+      constraints = parse_column_constraints(table, index)
+      # COLLATE may follow a column's UNIQUE or PRIMARY KEY.
+      collation = constraints.reverse_each.find(&.is_a?(CollateConstraint))
+      declared = collation.is_a?(CollateConstraint) ? collation.collation.value : "BINARY"
+      table.list_of_collations << declared
+      constraints.each do |constraint|
+        case constraint
+        when PrimaryKeyColumnConstraint, UniqueColumnConstraint
+          next if constraint.is_a?(PrimaryKeyColumnConstraint) && table.integer_columns.includes?(index) && !constraint.order.desc?
+          add_key_index(table, [AutomaticKey.term(name.value, nil, declared)], constraint.conflict)
+        end
+      end
+      ColumnDefinition.new(name, type_name, constraints)
     end
 
     # True when the declared type is exactly INTEGER, once a trailing
@@ -203,14 +260,10 @@ module Grant::SQLiteEngine::SQL
         conflict = parse_on_conflict
         autoincrement = accept(TokenKind::Autoincrement)
         add_primary_key(table, [column], order.desc?, autoincrement)
-        if !table.integer_columns.includes?(column) || order.desc?
-          add_key_index(table, [column], ["binary"], conflict)
-        end
         PrimaryKeyColumnConstraint.new(order, conflict, autoincrement)
       when .unique?
         advance
         conflict = parse_on_conflict
-        add_key_index(table, [column], ["binary"], conflict)
         UniqueColumnConstraint.new(conflict)
       when .check?
         advance
@@ -399,35 +452,21 @@ module Grant::SQLiteEngine::SQL
       add_term_index(table, columns, conflict)
     end
 
+    # collar: none, parse_table_constraint uses it in automatic_index_spec.cr
     private def add_term_index(table : TableUnderConstruction, columns : Array(OrderingTerm), conflict : ConflictResolution?) : Nil
-      indexes = [] of Int32
-      collations = [] of String
-      columns.each do |term|
+      terms = columns.map do |term|
         expression = term.expression
-        collation = "binary"
-        if expression.is_a?(Collate)
-          collation = expression.collation.value.downcase
-          expression = expression.operand
-        end
+        explicit = expression.collation.value if expression.is_a?(Collate)
         index = key_column_index(table, expression)
         return unless index
-        indexes << index
-        collations << collation
+        AutomaticKey.term(table.column_names[index], explicit, table.list_of_collations[index])
       end
-      add_key_index(table, indexes, collations, conflict)
+      add_key_index(table, terms, conflict)
     end
 
-    # build.c, sqlite3CreateIndex: two constraint indexes on the same columns
-    # may not name different conflict resolutions.
-    private def add_key_index(table : TableUnderConstruction, columns : Array(Int32), collations : Array(String),
-                              conflict : ConflictResolution?) : Nil
-      table.key_indexes.each do |existing_columns, existing_collations, existing_conflict|
-        next unless existing_columns == columns && existing_collations == collations
-        if conflict && existing_conflict && conflict != existing_conflict
-          action_error("conflicting ON CONFLICT clauses specified")
-        end
-      end
-      table.key_indexes << {columns, collations, conflict}
+    # collar: none, both column and table constraints use it in automatic_index_spec.cr
+    private def add_key_index(table : TableUnderConstruction, terms : Array({String, String}), conflict : ConflictResolution?) : Nil
+      AutomaticKey.new(terms, conflict).retain(table.key_indexes) || action_error(AutomaticKey::CONFLICT)
     end
 
     private def parse_table_constraints(table : TableUnderConstruction) : Array(TableConstraint)

@@ -82,6 +82,7 @@ module Grant::SQLiteEngine
     # A primary key column is left out only when the key already holds it
     # with the same collation (sqlite3CreateIndex). Expressions have no
     # affinity.
+    # collar: none, Database.each_index_entry uses it in automatic_index_spec.cr
     def index_record_affinities(index_entry : SchemaEntry) : Array(Affinity)
       table_entry = @list_of_entries.find { |entry| entry.table? && entry.object_name.compare(index_entry.table_name, case_insensitive: true) == 0 }
       raise CorruptDatabase.new("index #{index_entry.object_name} names missing table #{index_entry.table_name}", 1_u32) unless table_entry
@@ -92,10 +93,10 @@ module Grant::SQLiteEngine
         affinities << Affinity::Integer
         return affinities
       end
-      key_collations = key_terms.map { |term| {term.column_name.try(&.downcase), effective_collation(table, term)} }
+      key_collations = key_terms.map { |term| {term.column_name.try { |name| SQL::Name.key(name) }, effective_collation(table, term)} }
       table.primary_key_positions.each do |position|
         column_name = table.list_of_primary_key_columns[position]
-        held = {column_name.downcase, table.primary_key_collation(position).downcase}
+        held = {SQL::Name.key(column_name), table.primary_key_collation(position).downcase}
         affinities << column_affinity(table, column_name) unless key_collations.includes?(held)
       end
       affinities
@@ -109,6 +110,7 @@ module Grant::SQLiteEngine
       (index ? table.list_of_columns[index].collation : "BINARY").downcase
     end
 
+    # collar: none, index_record_affinities uses it in automatic_index_spec.cr
     private def index_key_terms(index_entry : SchemaEntry, table : TableDefinition) : Array(IndexDefinition::KeyTerm)
       sql = index_entry.sql
       if sql
@@ -121,9 +123,8 @@ module Grant::SQLiteEngine
       # Automatic indexes are named sqlite_autoindex_<table>_<n>, numbered in
       # the order their constraints appear.
       number = index_entry.object_name.rpartition('_').last.to_i?
-      constraint = number && number > 0 ? table.list_of_unique_constraints[number - 1]? : nil
-      return [] of IndexDefinition::KeyTerm unless constraint
-      constraint.map { |column_name| IndexDefinition::KeyTerm.new(column_name, nil) }
+      terms = number && number > 0 ? table.list_of_unique_constraint_terms[number - 1]? : nil
+      terms || [] of IndexDefinition::KeyTerm
     end
 
     private def column_affinity(table : TableDefinition, column_name : String?) : Affinity

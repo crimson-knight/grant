@@ -230,9 +230,9 @@ module Grant::SQLiteEngine::Query
     # convertToWithoutRowidTable: every PRIMARY KEY column without a NOT
     # NULL of its own is NOT NULL (ABORT).
     private def read_primary_key(list_of_keys : Array(KeyConstraint)) : Nil
-      key_names = definition.list_of_primary_key_columns.map(&.downcase)
+      key_names = definition.list_of_primary_key_columns.map { |key| SQL::Name.key(key) }
       @list_of_columns.each do |rule|
-        next unless key_names.includes?(rule.column_name.downcase)
+        next unless key_names.includes?(SQL::Name.key(rule.column_name))
         rule.not_null ||= ConflictAction::Abort
       end
       return unless key = list_of_keys.find(&.primary_key?)
@@ -242,10 +242,10 @@ module Grant::SQLiteEngine::Query
     # sqlite3EndTable: in a STRICT table every PRIMARY KEY column but the
     # rowid alias is NOT NULL (ABORT).
     private def read_strict_primary_key : Nil
-      key_names = definition.list_of_primary_key_columns.map(&.downcase)
+      key_names = definition.list_of_primary_key_columns.map { |key| SQL::Name.key(key) }
       @list_of_columns.each_with_index do |rule, position|
         next if position == @table_info.rowid_alias
-        next unless key_names.includes?(rule.column_name.downcase)
+        next unless key_names.includes?(SQL::Name.key(rule.column_name))
         rule.not_null ||= ConflictAction::Abort
       end
     end
@@ -293,6 +293,8 @@ module Grant::SQLiteEngine::Query
           conflict = ConflictAction.from(constraint.conflict)
           if terms.size == 1 && terms[0][0] == @table_info.rowid_alias
             @rowid_conflict = conflict
+          elsif position = definition.integer_primary_key_candidate
+            list_of_keys << KeyConstraint.new([column_term(position)], conflict, true)
           else
             list_of_keys << KeyConstraint.new(terms, conflict, true)
           end

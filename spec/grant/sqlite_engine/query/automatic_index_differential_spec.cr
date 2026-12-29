@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/write_oracle"
 
 # Compare every intermediate result, then have C check the physical indexes.
-private def compare_automatic_indexes(create : String, list_of_steps : Array(String), from_c : Bool = false) : Nil
+private def automatic_index_differences(create : String, list_of_steps : Array(String), from_c : Bool = false) : Array(String)
   directory = File.tempname("automatic-index")
   pair = SQLiteWriteOracle::Pair.new(directory)
   begin
@@ -23,7 +23,7 @@ private def compare_automatic_indexes(create : String, list_of_steps : Array(Str
     if difference = pair.file_difference
       list_of_differences << difference
     end
-    list_of_differences.should be_empty
+    list_of_differences
   ensure
     pair.close
     FileUtils.rm_rf(directory)
@@ -39,19 +39,19 @@ describe "Automatic indexes against the SQLite reference library" do
   {"UNIQUE(a), UNIQUE(a COLLATE NOCASE)", "UNIQUE(a COLLATE NOCASE), UNIQUE(a)"}.each do |keys|
     {false, true}.each do |from_c|
       it "enforces #{keys} in a file created by #{from_c ? "C" : "Grant"}" do
-        compare_automatic_indexes("CREATE TABLE p(a, #{keys})", [
+        automatic_index_differences("CREATE TABLE p(a, #{keys})", [
           "INSERT INTO p VALUES ('a')",
           "INSERT INTO p VALUES ('A')",
           "SELECT * FROM p",
           "INSERT INTO p VALUES (NULL),(NULL),('b')",
           "UPDATE p SET a='A' WHERE a='b'",
           "SELECT rowid,a FROM p ORDER BY rowid",
-        ], from_c)
+        ], from_c).should be_empty
       end
     end
 
     it "selects the first eligible UPSERT target for #{keys}" do
-      compare_automatic_indexes("CREATE TABLE p(a, b, #{keys})", [
+      automatic_index_differences("CREATE TABLE p(a, b, #{keys})", [
         "INSERT INTO p VALUES ('a',1)",
         "INSERT INTO p VALUES ('A',2) ON CONFLICT(a) DO UPDATE SET b=2",
         "SELECT * FROM p",
@@ -62,52 +62,65 @@ describe "Automatic indexes against the SQLite reference library" do
         "ALTER TABLE p DROP COLUMN a",
         "ALTER TABLE p DROP COLUMN b",
         "SELECT * FROM p",
-      ])
+      ]).should be_empty
     end
   end
 
   it "shares the first order, promotes the key and inherits the explicit action" do
-    compare_automatic_indexes("CREATE TABLE p(a TEXT COLLATE NOCASE UNIQUE, PRIMARY KEY(A COLLATE NOCASE DESC) ON CONFLICT IGNORE)", [
+    automatic_index_differences("CREATE TABLE p(a TEXT COLLATE NOCASE UNIQUE, PRIMARY KEY(A COLLATE NOCASE DESC) ON CONFLICT IGNORE)", [
       "INSERT INTO p VALUES ('x'),('X')",
       "SELECT * FROM p",
       "CREATE TABLE bad(a COLLATE NOCASE UNIQUE ON CONFLICT FAIL, UNIQUE(a COLLATE NOCASE) ON CONFLICT IGNORE)",
       "CREATE TABLE missing(a, UNIQUE(b))",
+      "CREATE TABLE malformed(a, UNIQUE(a COLLATE))",
+      "CREATE TABLE unknown_key(a, UNIQUE(a COLLATE nonexistent))",
+      "ALTER TABLE p DROP COLUMN a",
       "CREATE TABLE invalid(a, UNIQUE(a+1))",
       "SELECT name FROM sqlite_schema ORDER BY name",
-    ])
+    ]).should be_empty
   end
 
   it "checks IGNORE before REPLACE for separate collations" do
-    compare_automatic_indexes("CREATE TABLE p(a COLLATE NOCASE UNIQUE ON CONFLICT IGNORE, b, UNIQUE(a COLLATE BINARY) ON CONFLICT REPLACE)", [
+    automatic_index_differences("CREATE TABLE p(a COLLATE NOCASE UNIQUE ON CONFLICT IGNORE, b, UNIQUE(a COLLATE BINARY) ON CONFLICT REPLACE)", [
       "INSERT INTO p VALUES ('a',1),('a',2),('A',3)",
       "SELECT * FROM p",
       "INSERT OR REPLACE INTO p VALUES ('A',4)",
       "SELECT * FROM p",
-    ])
+    ]).should be_empty
   end
 
   it "uses every term and removes both rows conflicting under different collations" do
-    compare_automatic_indexes("CREATE TABLE p(a,b, UNIQUE(a,b COLLATE RTRIM), UNIQUE(a,b COLLATE NOCASE DESC))", [
+    automatic_index_differences("CREATE TABLE p(a,b, UNIQUE(a,b COLLATE RTRIM), UNIQUE(a,b COLLATE NOCASE DESC))", [
       "INSERT INTO p VALUES (1,'a '),(1,'A'),(2,'a')",
       "SELECT * FROM p ORDER BY rowid",
       "REPLACE INTO p VALUES (1,'a')",
       "SELECT * FROM p ORDER BY rowid",
-    ])
+    ]).should be_empty
   end
 
   it "distinguishes non-ASCII column names and folds ASCII letters" do
-    compare_automatic_indexes("CREATE TABLE p(é,É,A, UNIQUE(é), UNIQUE(É), UNIQUE(a), UNIQUE(A))", [
+    automatic_index_differences("CREATE TABLE p(é,É,A, UNIQUE(é), UNIQUE(É), UNIQUE(a), UNIQUE(A))", [
       "INSERT INTO p VALUES (1,2,3),(2,1,4)",
       "INSERT INTO p VALUES (3,1,5)",
       "SELECT * FROM p ORDER BY rowid",
       "CREATE TABLE bad(é, UNIQUE(É))",
-    ])
+    ]).should be_empty
+  end
+
+  it "matches both terms of a repeated column in an UPSERT target" do
+    automatic_index_differences("CREATE TABLE p(a,b, UNIQUE(a,a COLLATE NOCASE), UNIQUE(a COLLATE RTRIM,a))", [
+      "INSERT INTO p VALUES ('a',1)",
+      "INSERT INTO p VALUES ('a',2) ON CONFLICT(a COLLATE NOCASE,a COLLATE BINARY) DO UPDATE SET b=2",
+      "INSERT INTO p VALUES ('a',3) ON CONFLICT(a,b) DO NOTHING",
+      "SELECT * FROM p",
+    ]).should be_empty
   end
 
   {"", " WITHOUT ROWID"}.each do |mode|
     {"PRIMARY KEY(a COLLATE NOCASE DESC), UNIQUE(a)", "UNIQUE(a), PRIMARY KEY(a COLLATE NOCASE DESC)"}.each do |keys|
       it "distinguishes explicit and implicit parents for #{keys}#{mode}" do
-        compare_automatic_indexes("CREATE TABLE p(a TEXT, b, #{keys})#{mode}", [
+        automatic_index_differences("CREATE TABLE p(a TEXT, b, #{keys})#{mode}", [
+          "PRAGMA index_xinfo(p)",
           "PRAGMA foreign_keys=ON",
           "INSERT INTO p VALUES ('a',1),('b',2)",
           "CREATE TABLE implicit_child(x REFERENCES p)",
@@ -120,16 +133,43 @@ describe "Automatic indexes against the SQLite reference library" do
           "INSERT INTO p VALUES ('A',3) ON CONFLICT(a COLLATE NOCASE) DO UPDATE SET b=3",
           "INSERT INTO p VALUES ('A',4) ON CONFLICT(a) DO UPDATE SET b=4",
           "SELECT * FROM p ORDER BY a",
-        ])
+        ]).should be_empty
       end
     end
 
     it "numbers the integer key and its separate UNIQUE index#{mode}" do
-      compare_automatic_indexes("CREATE TABLE p(a INTEGER PRIMARY KEY, UNIQUE(a COLLATE RTRIM))#{mode}", [
+      automatic_index_differences("CREATE TABLE p(a INTEGER PRIMARY KEY, UNIQUE(a COLLATE RTRIM))#{mode}", [
         "INSERT INTO p VALUES (1)",
         "INSERT INTO p VALUES (1)",
         "SELECT * FROM p",
-      ])
+      ]).should be_empty
+    end
+  end
+
+  it "refuses writes through an older single tree and leaves the original rows readable" do
+    directory = File.tempname("missing-automatic-index")
+    pair = SQLiteWriteOracle::Pair.new(directory)
+    begin
+      # Reproduce the old file shape with the two original rows and only
+      # the BINARY tree. Reopen it in both readers before checking it.
+      pair.c_step("CREATE TABLE p(a UNIQUE)").outcome.error.should be_nil
+      pair.c_step("INSERT INTO p VALUES ('a'),('A')").outcome.error.should be_nil
+      pair.c_step("PRAGMA writable_schema=ON").outcome.error.should be_nil
+      pair.c_step("UPDATE sqlite_schema SET sql='CREATE TABLE p(a UNIQUE, UNIQUE(a COLLATE NOCASE))' WHERE name='p'").outcome.error.should be_nil
+      pair.c_step("PRAGMA writable_schema=OFF").outcome.error.should be_nil
+      pair.copy_c_file_to_engine
+      database = pair.session.database
+      database.rows("p").map(&.values.first).should eq(["a", "A"])
+      message = "database disk image is malformed: page 1: missing automatic index for p"
+      expect_raises(Grant::SQLiteEngine::CorruptDatabase, message) do
+        database.insert("p", nil, ["b"] of Grant::SQLiteEngine::Value)
+      end
+      database.rows("p").map(&.values.first).should eq(["a", "A"])
+      pair.engine_step("PRAGMA integrity_check").outcome.list_of_rows.should eq([[message]])
+      SQLiteWriteOracle::Pair.checked_dump(pair.engine_path).first.should contain("integrity_check of the engine's file")
+    ensure
+      pair.close
+      FileUtils.rm_rf(directory)
     end
   end
 end

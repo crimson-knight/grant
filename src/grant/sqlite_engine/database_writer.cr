@@ -167,9 +167,8 @@ module Grant::SQLiteEngine
         # The automatic indexes get their rows between the reservation
         # of the table's row and its final record.
         table_rowid = reserve_schema_row(writer)
-        primary_key = definition.list_of_primary_key_columns.map(&.downcase)
-        definition.list_of_unique_constraints.each_with_index do |columns, position|
-          next if definition.without_rowid? && columns.map(&.downcase) == primary_key
+        definition.list_of_unique_constraints.each_index do |position|
+          next if definition.without_rowid? && definition.primary_index_number == position + 1
           index_root = writer.create_tree(table: false)
           insert_schema_row(writer, "index", "sqlite_autoindex_#{name}_#{position + 1}", name, index_root, nil)
         end
@@ -455,11 +454,18 @@ module Grant::SQLiteEngine
       end
       seen = Set(String).new
       columns.each do |column|
-        raise SchemaError.new("duplicate column name: #{column.column_name}") unless seen.add?(column.column_name.downcase)
+        raise SchemaError.new("duplicate column name: #{column.column_name}") unless seen.add?(SQL::Name.key(column.column_name))
         Collation.named(column.collation)
       end
       (definition.list_of_primary_key_columns + definition.list_of_unique_constraints.flatten).each do |column_name|
         raise SchemaError.new("no such column: #{column_name}") unless definition.column_index(column_name)
+      end
+      definition.list_of_unique_constraint_terms.each do |terms|
+        terms.each do |term|
+          if collation = term.collation
+            raise SchemaError.new("no such collation sequence: #{collation}") unless Collation.named?(collation)
+          end
+        end
       end
       if definition.without_rowid? && definition.list_of_primary_key_columns.empty?
         raise SchemaError.new("PRIMARY KEY missing on table #{definition.table_name}")
@@ -517,6 +523,12 @@ module Grant::SQLiteEngine
       raise UnknownSchemaObject.new(table_name) unless entry.table? && entry.has_a_btree?
       definition = current_schema.table_definition(entry)
       indexes = current_schema.list_of_indexes.select { |index| index.table_name.compare(entry.object_name, case_insensitive: true) == 0 }
+      # An older file may lack a tree for a differently collated key.
+      # Writing through the remaining trees would silently allow duplicates.
+      expected = definition.list_of_unique_constraints.size - (definition.without_rowid? ? 1 : 0)
+      if indexes.count(&.sql.nil?) < expected
+        raise CorruptDatabase.new("missing automatic index for #{entry.object_name}", 1_u32)
+      end
       layouts = indexes.map { |index| IndexLayout.build(index, definition, text_encoding) }
       @table_layouts[key] = TableLayout.new(entry, definition, layouts, text_encoding)
     end
@@ -671,8 +683,8 @@ module Grant::SQLiteEngine
     private def primary_key_column?(layout : TableLayout, position : Int32) : Bool
       definition = layout.definition
       return false unless definition.without_rowid? || definition.strict?
-      column_name = definition.list_of_columns[position].column_name.downcase
-      definition.list_of_primary_key_columns.any? { |key| key.downcase == column_name }
+      column_name = definition.list_of_columns[position].column_name
+      definition.list_of_primary_key_columns.any? { |key| SQL::Name.same?(key, column_name) }
     end
 
     private def writer_schema_format : UInt32

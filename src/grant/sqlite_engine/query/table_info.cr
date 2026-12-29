@@ -60,7 +60,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def column_index(column_name : String) : Int32?
-      @list_of_column_names.index { |candidate| candidate.compare(column_name, case_insensitive: true) == 0 }
+      @definition.column_index(column_name)
     end
 
     # Raises when rows of the table cannot be read yet.

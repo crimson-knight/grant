@@ -62,7 +62,7 @@ module Grant::SQLiteEngine::Query
       syntax = create_table(table)
       return [] of Array(Value) unless syntax
       definition = table.definition
-      primary_key = definition.list_of_primary_key_columns.map(&.downcase)
+      primary_key = definition.list_of_primary_key_columns.map { |key| SQL::Name.key(key) }
       rows = [] of Array(Value)
       hidden_count = 0
       syntax.columns.each_with_index do |column, index|
@@ -76,7 +76,7 @@ module Grant::SQLiteEngine::Query
           storage = generated.storage.try(&.value.upcase)
           hidden = storage == "STORED" ? 3_i64 : 2_i64
         end
-        position = primary_key.index(column.name.value.downcase)
+        position = primary_key.index(SQL::Name.key(column.name.value))
         pk = position ? (position + 1).to_i64 : 0_i64
         # build.c: a PRIMARY KEY column of a WITHOUT ROWID or STRICT table
         # (not the rowid alias) is NOT NULL even when it does not say so.
@@ -198,15 +198,12 @@ module Grant::SQLiteEngine::Query
     # The PRIMARY KEY index of a WITHOUT ROWID table takes the autoindex
     # number the stored autoindexes leave free.
     private def self.without_rowid_key_name(table : WriteTable) : String
-      prefix = "sqlite_autoindex_#{table.name}_"
-      names = table.list_of_indexes.map(&.layout.entry.object_name)
-      number = (1..names.size + 1).find { |candidate| !names.includes?("#{prefix}#{candidate}") } || names.size + 1
-      "#{prefix}#{number}"
+      "sqlite_autoindex_#{table.name}_#{table.definition.primary_index_number}"
     end
 
     private def self.index_info(name : String, session : Session, extended : Bool) : Array(Array(Value))
       layout = session.index_layout(name)
-      return [] of Array(Value) unless layout
+      return primary_index_info(name, session, extended) unless layout
       table = session.table(layout.entry.table_name)
       return [] of Array(Value) unless table
       rows = [] of Array(Value)
@@ -232,6 +229,31 @@ module Grant::SQLiteEngine::Query
       end
       unless table.without_rowid?
         rows << [sequence.to_i64, -1_i64, nil, 0_i64, "BINARY", 0_i64] of Value
+      end
+      rows
+    end
+
+    # A WITHOUT ROWID primary index is the table itself. It has no schema row.
+    private def self.primary_index_info(name : String, session : Session, extended : Bool) : Array(Array(Value))
+      rows = [] of Array(Value)
+      prefix = "sqlite_autoindex_"
+      key = SQL::Name.key(name)
+      candidate = key.starts_with?(prefix) ? name[prefix.size..].rpartition('_').first : name
+      table = session.table(candidate)
+      return rows unless table && table.without_rowid?
+      definition = table.definition
+      return rows unless SQL::Name.same?(name, table.name) || SQL::Name.same?(name, "#{prefix}#{table.name}_#{definition.primary_index_number}")
+      keys = IndexLayout.primary_key_columns(definition)
+      definition.stored_column_order.each_with_index do |position, offset|
+        column = definition.list_of_columns[position]
+        term = keys[offset]?
+        break unless extended || term
+        row = [offset.to_i64, position.to_i64, column.column_name] of Value
+        if extended
+          row << (term && term[1].descending ? 1_i64 : 0_i64)
+          row << (term ? term[1].collation.to_s.upcase : column.collation) << (term ? 1_i64 : 0_i64)
+        end
+        rows << row
       end
       rows
     end
