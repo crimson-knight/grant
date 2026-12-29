@@ -85,7 +85,7 @@ require "../../support/statement_recorder"
     has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id
     has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id
     accepts_nested_attributes_for nat_publisher : NatPublisher, allow_destroy: true
-    accepts_nested_attributes_for nat_articles : NatArticle
+    accepts_nested_attributes_for nat_articles : NatArticle, allow_destroy: true
     accepts_nested_attributes_for nat_cover : NatCover
     enable_nested_saves
   end
@@ -186,6 +186,8 @@ require "../../support/statement_recorder"
 private def nat_publishers : Array({Int64?, String?})
   NatPublisher.order(:id).map { |publisher| {publisher.id, publisher.name} }
 end
+
+NAT_NOT_ASSOCIATED = "Nested record is not associated with this record"
 
 NAT_NOT_FOUND = "Associated record not found for update_only nested attributes"
 
@@ -771,7 +773,8 @@ describe "nested attributes" do
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
       leaflet.nat_publisher_id = NatPublisher.create!(name: "Zenith").id
-      leaflet.reload_nat_publisher.not_nil!.mark_for_destruction
+      new_publisher = leaflet.reload_nat_publisher.should_not be_nil
+      new_publisher.mark_for_destruction
 
       leaflet.save.should be_true
 
@@ -1022,6 +1025,94 @@ describe "nested attributes" do
       magazine.save(validate: false).should be_true
 
       nat_publishers.should eq([{magazine.nat_publisher_id, ""}])
+    end
+  end
+
+  describe "a record that is saved again" do
+    it "stores a new has_many and a new has_one record once beside a missing parent" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+      magazine.nat_articles_attributes = [{title: "Lead"}]
+      magazine.nat_cover_attributes = {color: "blue"}
+
+      3.times do
+        magazine.save
+        nat_errors(magazine).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
+      end
+
+      NatArticle.all.map(&.title).should eq(["Lead"])
+      NatCover.all.map(&.color).should eq(["blue"])
+      magazine.nat_articles_nested_attributes.should be_nil
+      magazine.nat_cover_nested_attributes.should be_nil
+      magazine.nat_publisher_nested_attributes.should eq([{"id" => "", "_destroy" => true}])
+    end
+
+    it "destroys a has_many record once beside a missing parent" do
+      magazine = NatMagazine.create!(title: "Weekly")
+      article = NatArticle.create!(title: "Lead", nat_magazine_id: magazine.id)
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+      magazine.nat_articles_attributes = [{id: article.id, _destroy: true}]
+
+      2.times do
+        magazine.save
+        nat_errors(magazine).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
+      end
+
+      NatArticle.count.should eq(0)
+    end
+
+    it "links a parent that is corrected before the second save, with one has_many record" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+      magazine.nat_articles_attributes = [{title: "Lead"}]
+      magazine.save
+
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.save.should be_true
+
+      magazine.errors.should be_empty
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+      NatArticle.all.map { |article| {article.title, article.nat_magazine_id} }.should eq([{"Lead", magazine.id}])
+      magazine.nested_attributes_data.should be_empty
+    end
+
+    it "leaves nothing to store after every association succeeded" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.nat_articles_attributes = [{title: "Lead"}, {title: "Review"}]
+      magazine.nat_cover_attributes = {color: "blue"}
+
+      magazine.save.should be_true
+
+      magazine.nested_attributes_data.should be_empty
+      magazine.save.should be_true
+      {NatPublisher.count, NatArticle.count, NatCover.count}.should eq({1, 2, 1})
+    end
+
+    it "stores has_many and has_one records again after a rollback" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_articles_attributes = [{title: "Lead"}]
+      magazine.nat_cover_attributes = {color: "blue"}
+
+      NatMagazine.transaction do
+        magazine.save.should be_true
+        raise Grant::Transaction::Rollback.new
+      end
+      {NatArticle.count, NatCover.count}.should eq({0, 0})
+
+      magazine.save.should be_true
+      NatArticle.all.map { |article| {article.title, article.nat_magazine_id} }.should eq([{"Lead", magazine.id}])
+      NatCover.all.map { |cover| {cover.color, cover.nat_magazine_id} }.should eq([{"blue", magazine.id}])
+    end
+
+    it "stores nothing for attributes that are all rejected" do
+      author = NatAuthor.new(name: "a")
+      author.nat_notes_attributes = [{text: ""}]
+
+      author.save.should be_true
+
+      author.nested_attributes_data.should be_empty
+      NatNote.count.should eq(0)
     end
   end
 

@@ -1,5 +1,51 @@
 # Improved nested attributes implementation with explicit types
 module Grant::NestedAttributes
+  # The attributes submitted for one association, and which of them a save has
+  # stored. The saves of a record follow these rules:
+  #
+  # 1. Attributes that a save stored are not stored again by a later save.
+  # 2. Attributes that ended in an error stay, and the next save tries them.
+  # 3. An error names the position in the submission, whatever is stored by then.
+  # 4. A rollback takes back what the saves inside it stored, and nothing else.
+  #
+  # :nodoc:
+  class Submission
+    getter attributes : Array(Hash(String, Grant::Columns::Type))
+
+    # One flag for each of the attributes: true once a save has stored them.
+    @stored : Array(Bool)
+
+    def initialize(@attributes : Array(Hash(String, Grant::Columns::Type)))
+      @stored = Array(Bool).new(@attributes.size, false)
+    end
+
+    # Yields the attributes that are left to store, with their position.
+    def each_left(& : Hash(String, Grant::Columns::Type), Int32 ->) : Nil
+      @attributes.each_with_index do |attributes, position|
+        yield attributes, position unless @stored[position]
+      end
+    end
+
+    # True until every one of the attributes is stored.
+    def left? : Bool
+      @stored.any?(false)
+    end
+
+    def mark_stored(position : Int32) : Nil
+      @stored[position] = true
+    end
+
+    # What is stored by now, for `take_back_to`.
+    def stored_flags : Array(Bool)
+      @stored.dup
+    end
+
+    # Takes back what was stored since *flags* were read.
+    def take_back_to(flags : Array(Bool)) : Nil
+      @stored = flags.dup
+    end
+  end
+
   macro included
     # Storage for nested attributes data.
     # Declared nilable (with lazy initialization in `_nested_attributes_data`
@@ -57,12 +103,10 @@ module Grant::NestedAttributes
       # Process each association's nested attributes
       {% for method in @type.methods.select(&.name.starts_with?("save_nested_")) %}
         {% assoc_name = method.name.gsub(/^save_nested_/, "") %}
-        if attrs = _nested_attributes_data[{{ assoc_name.stringify }}]?
+        if _nested_attributes_data.has_key?({{ assoc_name.stringify }})
           success = {{ method.name.id }} && success
         end
       {% end %}
-      # Clear nested data after processing
-      _nested_attributes_data.clear if success
 
       success
     end
@@ -140,6 +184,11 @@ module Grant::NestedAttributes
     @[YAML::Field(ignore: true)]
     @_{{assoc_name.id}}_nested_existing : Hash(String, {{target_class.id}})?
 
+    # The submitted attributes while some of them are left to store.
+    @[JSON::Field(ignore: true)]
+    @[YAML::Field(ignore: true)]
+    @_{{assoc_name.id}}_nested_submission : Grant::NestedAttributes::Submission?
+
     private def _{{assoc_name.id}}_nested_rejector : Proc(Hash(String, Grant::Columns::Type), Bool)?
       {% if reject.is_a?(SymbolLiteral) && reject != :all_blank %}
         ->(attrs : Hash(String, Grant::Columns::Type)) { {{reject.id}}(attrs) }
@@ -189,6 +238,7 @@ module Grant::NestedAttributes
       {% if assoc_type == :belongs_to %}
         assign_nested_{{assoc_name.id}}_parent(processed_attrs.first?)
       {% elsif assoc_type == :has_many || assoc_type == :has_one %}
+        @_{{assoc_name.id}}_nested_submission = Grant::NestedAttributes::Submission.new(processed_attrs)
         load_nested_{{assoc_name.id}}_records(processed_attrs)
       {% end %}
     end
@@ -258,6 +308,8 @@ module Grant::NestedAttributes
         @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }}))
         @_{{assoc_name.id}}_nested_parent = nil
         @_{{assoc_name.id}}_nested_parent_error = nil
+        @_{{assoc_name.id}}_nested_parent_key = nil
+        @_{{assoc_name.id}}_nested_parent_saved_key = nil
       end
 
       # Only `previous_def` writes the foreign key for this record's own save.
@@ -356,9 +408,9 @@ module Grant::NestedAttributes
     {% if assoc_type != :belongs_to %}
     validate "nested {{assoc_name.id}} attributes are valid" do |owner|
       nested_valid = true
-      if nested_records = owner._nested_attributes_data[{{ assoc_name.stringify }}]?
+      if submission = owner.@_{{assoc_name.id}}_nested_submission
         indexed = Grant::AssociationRegistry.reflection(owner.class.name, {{ assoc_name.stringify }}).try(&.options["index_errors"]?) == "true"
-        nested_records.each_with_index do |attrs, position|
+        submission.each_left do |attrs, position|
           destroy_value = attrs["_destroy"]?
           destroy_requested = case destroy_value
                               when Bool         then destroy_value
@@ -414,11 +466,33 @@ module Grant::NestedAttributes
     private def save_nested_{{assoc_name.id}} : Bool
       # A callback of this save may have replaced the parent, too.
       _forget_nested_{{assoc_name.id}}_error_if_replaced
-      return true unless message = @_{{assoc_name.id}}_nested_parent_error
-      self.errors << Grant::Error.new("{{ assoc_name.id }}", message)
-      false
+      if message = @_{{assoc_name.id}}_nested_parent_error
+        self.errors << Grant::Error.new("{{ assoc_name.id }}", message)
+        return false
+      end
+      _nested_attributes_data.delete({{ assoc_name.stringify }})
+      true
     end
     {% else %}
+    # Has a rollback of the transaction that holds the nested records take back
+    # what this save marks as stored. Attributes submitted since then stay.
+    private def _take_back_nested_{{assoc_name.id}}_with_rollback(submission : Grant::NestedAttributes::Submission) : Nil
+      state = Grant::Transaction.current_state_for?({{target_class}}.transaction_adapter)
+      return unless state
+
+      stored_before = submission.stored_flags
+      existing = @_{{assoc_name.id}}_nested_existing
+      state.list_of_record_rollback_actions << Proc(Nil).new do
+        current = @_{{assoc_name.id}}_nested_submission
+        if current.nil? || current.same?(submission)
+          submission.take_back_to(stored_before)
+          @_{{assoc_name.id}}_nested_submission = submission
+          @_{{assoc_name.id}}_nested_existing = existing
+          _nested_attributes_data[{{ assoc_name.stringify }}] = submission.attributes
+        end
+      end
+    end
+
     # Resolve IDs through this owner's association so another parent's
     # records cannot be updated or destroyed by submitting their primary key.
     # The records were resolved when the attributes were assigned; only an
@@ -452,9 +526,9 @@ module Grant::NestedAttributes
 
     # Generate save method for this specific association
     private def save_nested_{{assoc_name.id}} : Bool
-      attrs_array = _nested_attributes_data[{{ assoc_name.stringify }}]
-      return true unless attrs_array
-      return true if attrs_array.empty?
+      submission = @_{{assoc_name.id}}_nested_submission
+      return true unless submission
+      _take_back_nested_{{assoc_name.id}}_with_rollback(submission)
 
       config = {
         allow_destroy: {{ options[:allow_destroy] || false }},
@@ -466,10 +540,10 @@ module Grant::NestedAttributes
       assoc_type = self.class._{{assoc_name.id}}_association_meta[:type]
       indexed = Grant::AssociationRegistry.reflection(self.class.name, {{ assoc_name.stringify }}).try(&.options["index_errors"]?) == "true"
 
-      success = true
       changed_association = false
 
-      attrs_array.each_with_index do |attr_hash, position|
+      submission.each_left do |attr_hash, position|
+        stored = true
         prefix = indexed ? "{{ assoc_name.id }}[#{position}]" : "{{ assoc_name.id }}"
         begin
           if config[:allow_destroy] && should_destroy?(attr_hash)
@@ -488,11 +562,11 @@ module Grant::NestedAttributes
                   record.errors.each do |error|
                     self.errors << Grant::Error.new("#{prefix}.#{error.field}", error.message)
                   end
-                  success = false
+                  stored = false
                 end
             elsif attr_hash.has_key?("id") || config[:update_only]
               self.errors << Grant::Error.new("{{ assoc_name.id }}", "Nested record is not associated with this record")
-              success = false
+              stored = false
             end
           elsif id = attr_hash["id"]?
             # Handle update
@@ -513,12 +587,12 @@ module Grant::NestedAttributes
                   record.errors.each do |error|
                     self.errors << Grant::Error.new("#{prefix}.#{error.field}", error.message)
                   end
-                  success = false
+                  stored = false
                 end
               end
             else
               self.errors << Grant::Error.new("{{ assoc_name.id }}", "Record with id #{id} is not associated with this record")
-              success = false
+              stored = false
             end
           elsif config[:update_only] && !@_{{assoc_name.id}}_nested_owner_was_new
             if record = first_nested_{{assoc_name.id}}
@@ -537,12 +611,12 @@ module Grant::NestedAttributes
                   record.errors.each do |error|
                     self.errors << Grant::Error.new("#{prefix}.#{error.field}", error.message)
                   end
-                  success = false
+                  stored = false
                 end
               end
             else
               self.errors << Grant::Error.new("{{ assoc_name.id }}", "Associated record not found for update_only nested attributes")
-              success = false
+              stored = false
             end
           else
             # Handle create
@@ -568,7 +642,7 @@ module Grant::NestedAttributes
               record.errors.each do |error|
                 self.errors << Grant::Error.new("#{prefix}.#{error.field}", error.message)
               end
-              success = false
+              stored = false
             end
           end
         rescue ex : Grant::RecordNotFound
@@ -578,15 +652,19 @@ module Grant::NestedAttributes
           raise ex if Grant::Transaction.error_that_ended?(state, ex)
           Log.error { "Error processing nested attributes for {{ assoc_name.id }}: #{ex.message}" }
           self.errors << Grant::Error.new("{{ assoc_name.id }}", ex.message.to_s)
-          success = false
+          stored = false
         end
+        submission.mark_stored(position) if stored
       end
 
-      @_{{assoc_name.id}}_nested_existing = nil
       # The cached target no longer matches what was created or destroyed.
       reset_association({{ assoc_name.stringify }}) if changed_association
+      return false if submission.left?
 
-      success
+      @_{{assoc_name.id}}_nested_submission = nil
+      @_{{assoc_name.id}}_nested_existing = nil
+      _nested_attributes_data.delete({{ assoc_name.stringify }})
+      true
     end
     {% end %}
   end
