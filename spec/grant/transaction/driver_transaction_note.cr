@@ -77,9 +77,9 @@ module DriverTransactionDatabase
   end
 
   # The connections of the pool that someone holds.
-  def self.number_of_held_connections : Int32
+  def self.number_of_held_connections : UInt8
     stats = adapter.database.pool.stats
-    stats.open_connections - stats.idle_connections
+    (stats.open_connections - stats.idle_connections).to_u8
   end
 
   def self.with_second_connection(& : DB::Database -> T) : T forall T
@@ -130,6 +130,19 @@ module DriverTransactionDatabase
       yield schema
     ensure
       Grant::SchemaTenant.drop_schema(schema, adapter: adapter, cascade: true)
+    end
+  end
+
+  # Makes the database refuse the next statement about a transaction: a server
+  # because the connection is gone, SQLite because *statement* came before it.
+  def self.lose_connection(connection : DB::Connection, statement : String) : Nil
+    if CURRENT_ADAPTER == "pg"
+      process_id = connection.scalar("SELECT pg_backend_pid()").as(Int32)
+      with_second_connection(&.scalar("SELECT pg_terminate_backend(#{process_id}, 10000)")).should be_true
+    elsif CURRENT_ADAPTER == "mysql"
+      expect_raises(Exception, /interrupted|killed|lost|closed/i) { connection.unprepared.exec("KILL CONNECTION_ID()") }
+    else
+      connection.exec(statement)
     end
   end
 

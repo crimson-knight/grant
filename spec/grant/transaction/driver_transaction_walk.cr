@@ -54,19 +54,19 @@ module DriverTransactionWalk
   # and the rows written in it so far. After `Forget` it is the rest of the code
   # around it, up to an `End` or an error: a savepoint left open goes with the
   # transaction around it, and the outermost one with the lent connection.
-  record Level, opened_by : Move, own_end : Bool, rows : Array(Int32) = [] of Int32
+  record Level, opened_by : Move, own_end : Bool, rows : Array(UInt8) = [] of UInt8
 
   # The expected outcome, from the rules alone.
   class Plan
     getter levels = [] of Level
-    getter list_of_saves = [] of Int32
-    getter stored = [] of Int32
-    getter list_of_undone = [] of Int32
+    getter list_of_saves = [] of UInt8
+    getter stored = [] of UInt8
+    getter list_of_undone = [] of UInt8
     getter error : Move?
     # Whether the outermost transaction was begun and never ended, and no error
     # of the app reaches the end of the block that lent the connection.
     getter? left_open : Bool = false
-    getter number_of_rows : Int32 = 0
+    getter number_of_rows : UInt8 = 0
 
     def initialize
     end
@@ -220,13 +220,13 @@ module DriverTransactionWalk
   # Makes the moves of one case on the database, inside a `with_connection` of
   # its own.
   class Run
-    getter list_of_records = {} of Int32 => DriverTransactionNote
+    getter list_of_records = {} of UInt8 => DriverTransactionNote
     getter error : Exception?
     # Whether an `after_commit` ran while a block was still open.
     getter? committed_early : Bool = false
     getter lent : DB::Connection?
-    @position : Int32 = 0
-    @number_of_rows : Int32 = 0
+    @position : UInt8 = 0
+    @number_of_rows : UInt8 = 0
     @rescued : Bool = false
 
     def initialize(@moves : Array(Move), @fault : Fault?)
@@ -313,7 +313,7 @@ module DriverTransactionWalk
       move
     end
 
-    private def next_row : Int32
+    private def next_row : UInt8
       @number_of_rows += 1
       @number_of_rows - 1
     end
@@ -321,11 +321,11 @@ module DriverTransactionWalk
 
   # One outermost block after another, each with every continuation of at most
   # *limit* moves that ends all its blocks.
-  def self.each_case(limit : Int32, &block : Array(Move), Plan ->) : Nil
+  def self.each_case(limit : UInt8, &block : Array(Move), Plan ->) : Nil
     {Move::OpenDriver, Move::OpenGrant, Move::Forget}.each { |move| extend_case([] of Move, Plan.new, move, limit, block) }
   end
 
-  private def self.extend_case(moves : Array(Move), plan : Plan, move : Move, limit : Int32, block : Array(Move), Plan ->) : Nil
+  private def self.extend_case(moves : Array(Move), plan : Plan, move : Move, limit : UInt8, block : Array(Move), Plan ->) : Nil
     plan = plan.copy
     plan.make(move)
     moves.push(move)
@@ -346,10 +346,10 @@ module DriverTransactionWalk
 
     free = !Grant::Transaction.in_explicit_transaction?
     Grant::Transaction.clear_fiber_stack
-    stored = [] of Int32
+    stored = [] of UInt8
     DriverTransactionNote.with_connection do |raw|
       free = false unless raw.same?(run.lent) && free_again?(raw)
-      stored = raw.query_all("SELECT body FROM driver_transaction_notes", as: String).map(&.to_i).sort!
+      stored = raw.query_all("SELECT body FROM driver_transaction_notes", as: String).map(&.to_u8).sort!
       raw.exec("DELETE FROM driver_transaction_notes")
     end
 
@@ -397,11 +397,11 @@ module DriverTransactionWalk
     raw.exec("DELETE FROM driver_transaction_notes WHERE body = '-1'").rows_affected == 1 && !raw.grant_in_transaction?
   end
 
-  record Report, number_of_cases : Int32, list_of_failures : Array(String), broken : Set(Symbol)
+  record Report, number_of_cases : UInt16, list_of_failures : Array(String), broken : Set(Symbol)
 
   # Runs every case of at most *limit* moves.
-  def self.walk(limit : Int32) : Report
-    number_of_cases = 0
+  def self.walk(limit : UInt8) : Report
+    number_of_cases = 0_u16
     failures = [] of String
     broken = Set(Symbol).new
     each_case(limit) do |moves, plan|
@@ -416,7 +416,7 @@ module DriverTransactionWalk
 
   # The first case of at most *limit* moves in which the version with the fault of
   # *rule* breaks it, or `nil`.
-  def self.first_failure(limit : Int32, rule : Symbol) : String?
+  def self.first_failure(limit : UInt8, rule : Symbol) : String?
     failure = nil.as(String?)
     each_case(limit) do |moves, plan|
       next if failure

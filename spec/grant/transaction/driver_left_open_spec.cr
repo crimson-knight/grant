@@ -25,19 +25,6 @@ private def return_from_lender : Symbol
   :ended
 end
 
-# Ends the transaction behind Grant's back, so that the database refuses its
-# ROLLBACK: the servers because the connection is gone.
-private def lose_transaction(raw : DB::Connection) : Nil
-  if CURRENT_ADAPTER == "pg"
-    process_id = raw.scalar("SELECT pg_backend_pid()").as(Int32)
-    NoteDatabase.with_second_connection(&.scalar("SELECT pg_terminate_backend(#{process_id}, 10000)")).should be_true
-  elsif CURRENT_ADAPTER == "mysql"
-    expect_raises(Exception, /interrupted|killed|lost|closed/i) { raw.unprepared.exec("KILL CONNECTION_ID()") }
-  else
-    raw.exec("ROLLBACK")
-  end
-end
-
 # The fiber and the pool are as they were, and the connection *lent* serves
 # another fiber, whose rows are stored at once.
 private def should_be_as_before(lent : DB::Connection) : Nil
@@ -162,6 +149,76 @@ describe Grant::Transaction::LeftOpenError do
       end
     end
 
+    it "is ended and raises when nothing was done in it" do
+      NoteDatabase.prepare do
+        lent = nil.as(DB::Connection?)
+        expect_raises(LeftOpenError, LEFT_OPEN) do
+          Note.with_connection { |raw| (lent = raw).begin_transaction }
+        end
+
+        Note.list_of_rolled_back.should be_empty
+        should_be_as_before(lent.should_not(be_nil))
+      end
+    end
+
+    {DB::Rollback.new("crystal-db's own"), Grant::Transaction::Rollback.new("Grant's own")}.each do |signal|
+      it "is rolled back when the block raises #{signal.class}, which reaches the caller" do
+        NoteDatabase.prepare do
+          lent = nil.as(DB::Connection?)
+          raised = begin
+            Note.with_connection do |raw|
+              lent = raw
+              raw.begin_transaction
+              Note.create!(body: "undone")
+              raise signal
+            end
+          rescue error
+            error
+          end
+
+          raised.should be(signal)
+          NoteDatabase.stored.should be_empty
+          Note.list_of_rolled_back.should eq(["undone"])
+          should_be_as_before(lent.should_not(be_nil))
+        end
+      end
+    end
+
+    it "is rolled back when the block raises an IO::Error, for which the pool gives up the connection" do
+      NoteDatabase.prepare do
+        expect_raises(Grant::ConnectionFailed, "Could not connect to the database") do
+          Note.with_connection do |raw|
+            raw.begin_transaction
+            Note.create!(body: "undone")
+            raise IO::Error.new("the socket of the app")
+          end
+        end
+
+        NoteDatabase.stored.should be_empty
+        Note.list_of_rolled_back.should eq(["undone"])
+        Note.with_connection { |raw| NoteDatabase.should_take_new_work(raw) }
+        NoteDatabase.number_of_held_connections.should eq(0)
+      end
+    end
+
+    it "is rolled back and raises when a break leaves the block" do
+      NoteDatabase.prepare do
+        lent = nil.as(DB::Connection?)
+        expect_raises(LeftOpenError, LEFT_OPEN) do
+          Note.with_connection do |raw|
+            lent = raw
+            raw.begin_transaction
+            Note.create!(body: "undone")
+            break
+          end
+        end
+
+        NoteDatabase.stored.should be_empty
+        Note.list_of_rolled_back.should eq(["undone"])
+        should_be_as_before(lent.should_not(be_nil))
+      end
+    end
+
     it "raises again when the block returns and rescues the error" do
       NoteDatabase.prepare do
         expect_raises(LeftOpenError, LEFT_OPEN) { return_from_lender }
@@ -196,7 +253,7 @@ describe Grant::Transaction::LeftOpenError do
             lent = raw
             raw.begin_transaction
             Note.create!(body: "undone")
-            lose_transaction(raw)
+            NoteDatabase.lose_connection(raw, "ROLLBACK")
           end
         end
 

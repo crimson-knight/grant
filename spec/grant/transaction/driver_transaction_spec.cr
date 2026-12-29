@@ -1,3 +1,4 @@
+require "log/spec"
 require "../../spec_helper"
 require "./driver_transaction_note"
 
@@ -301,6 +302,30 @@ describe Grant::Transaction::DriverTransaction do
     end
   end
 
+  describe "a block that ends its transaction itself" do
+    it "keeps that end, and what follows in the block is stored at once" do
+      NoteDatabase.prepare do
+        Note.with_connection do |raw|
+          raw.transaction do |transaction|
+            Note.create!(body: "saved")
+            transaction.commit
+            NoteDatabase.write_raw(raw, "raw later")
+            NoteDatabase.stored.should eq(["raw later", "saved"])
+          end
+          raw.transaction do |transaction|
+            Note.create!(body: "undone")
+            transaction.rollback
+          end
+
+          NoteDatabase.stored.should eq(["raw later", "saved"])
+          Note.list_of_committed.should eq(["saved"])
+          Note.list_of_rolled_back.should eq(["undone"])
+          NoteDatabase.should_take_new_work(raw)
+        end
+      end
+    end
+  end
+
   describe "#commit" do
     it "stores the rows and closes the transaction" do
       NoteDatabase.prepare do
@@ -368,7 +393,10 @@ describe Grant::Transaction::DriverTransaction do
               record = Note.create!(body: "undone")
               NoteDatabase.write_row_without_owner(raw)
 
-              expect_raises(Grant::InvalidForeignKey, /foreign key/i) { transaction.commit }
+              Log.capture("grant", :warn) do |logs|
+                expect_raises(Grant::InvalidForeignKey, /foreign key/i) { transaction.commit }
+                logs.empty
+              end
 
               transaction.closed?.should be_true
               NoteDatabase.stored.should be_empty
@@ -494,6 +522,7 @@ describe Grant::Transaction::DriverTransaction do
 
             inner.closed?.should be_true
             expect_raises(DB::Error, "Transaction already closed") { inner.commit }
+            inner.close
             NoteDatabase.should_take_new_work(raw)
           end
         end

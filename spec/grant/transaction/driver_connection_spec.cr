@@ -75,6 +75,46 @@ describe DB::Connection do
       end
     end
 
+    it "opens crystal-db's own for a connection of the pool handle inside with_connection" do
+      NoteDatabase.prepare do
+        Note.with_connection do |raw|
+          NoteDatabase.adapter.database.using_connection do |other|
+            other.should_not be(raw)
+            other.transaction { |transaction| transaction.should be_a(DB::TopLevelTransaction) }
+          end
+          raw.transaction { |transaction| transaction.should be_a(DriverTransaction) }
+          NoteDatabase.should_take_new_work(raw)
+        end
+      end
+    end
+
+    it "raises crystal-db's error while a transaction of crystal-db's own is open on the lent connection" do
+      NoteDatabase.prepare do
+        own = Note.with_connection(&.itself).begin_transaction
+        Note.with_connection do |raw|
+          raw.should be(own.connection)
+          expect_raises(DB::Error, "There is an existing transaction in this connection") { raw.begin_transaction }
+          Note.transaction_open?.should be_false
+          own.rollback
+          NoteDatabase.should_take_new_work(raw)
+        end
+      end
+    end
+
+    it "raises when the database refuses the BEGIN, and leaves nothing open" do
+      NoteDatabase.prepare do
+        Note.with_connection do |raw|
+          NoteDatabase.lose_connection(raw, "BEGIN")
+          expect_raises(Grant::ErrorBase, /Could not connect|cannot start a transaction|killed|lost|closed/i) { raw.begin_transaction }
+          Note.transaction_open?.should be_false
+          raw.exec("ROLLBACK") if CURRENT_ADAPTER == "sqlite"
+        end
+
+        NoteDatabase.number_of_held_connections.should eq(0)
+        Note.with_connection { |raw| NoteDatabase.should_take_new_work(raw) }
+      end
+    end
+
     it "opens crystal-db's own for a connection of DB.open" do
       NoteDatabase.prepare do
         NoteDatabase.with_second_connection do |second|

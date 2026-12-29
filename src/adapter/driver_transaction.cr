@@ -169,7 +169,8 @@ module Grant::Transaction
       begin
         settle_real(state, Grant::Events::TransactionOutcome::Rollback, callbacks)
       rescue ex
-        close_refusing(state.raw_connection)
+        # So that the pool does not lend it again.
+        state.raw_connection.close
         raise ex
       ensure
         release_manual(state)
@@ -182,15 +183,6 @@ module Grant::Transaction
     raise ex
   rescue ex
     raise LeftOpenError.new(cause: ex)
-  end
-
-  # Closes a connection that refused a ROLLBACK, so that the pool does not lend
-  # it again.
-  # collar: none, .undo_left_open alone calls it; "closes a connection that refuses the ROLLBACK" in driver_left_open_spec.cr covers it.
-  private def self.close_refusing(connection : DB::Connection) : Nil
-    connection.close
-  rescue ex : DB::Error | IO::Error
-    Grant::Log.warn(exception: ex) { "Could not close a connection that refused a ROLLBACK" }
   end
 
   private def self.open_state_on?(connection : DB::Connection) : TransactionState?
@@ -210,8 +202,7 @@ module Grant::Transaction
 
     Proc(Nil).new do
       state.joinable = was_joinable
-      position = stack.rindex(&.same?(state)) if moved
-      stack.delete_at(position) if position
+      stack.delete_at(stack.rindex!(&.same?(state))) if moved
     end
   end
 end
