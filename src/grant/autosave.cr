@@ -63,6 +63,14 @@ module Grant::Autosave
     @_marked_for_destruction = false
     @_autosave_staged = nil
     self.destroyed_by_association = nil
+    _forget_nested_parents
+  end
+
+  # Forgets what nested attributes gave to a `belongs_to` association. Each
+  # `accepts_nested_attributes_for` such an association adds its own.
+  #
+  # :nodoc:
+  def _forget_nested_parents : Nil
   end
 
   # True when saving this record through an association would write something:
@@ -277,7 +285,10 @@ module Grant::AssociationOptions
           if record = _autosave_record_{{association_name.id}}
             autosaving = _autosave_on_{{association_name.id}}?
             if autosaving && record.marked_for_destruction?
-              clear_nullable_attribute({{foreign_key}})
+              # A key that was given after an earlier save destroyed the parent stays.
+              unless record.destroyed? && self.read_attribute({{foreign_key}}).to_s != {{record_key_read}}.to_s
+                clear_nullable_attribute({{foreign_key}})
+              end
               record.destroy if record.persisted?
             elsif record.new_record? || (autosaving && record.changed_for_autosave?)
               record.save!(validate: !_autosave_validating_{{association_name.id}}?)

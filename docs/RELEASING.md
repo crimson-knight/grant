@@ -4,11 +4,11 @@
 
 1. Bump `version:` in `shard.yml`. `src/grant/version.cr` reads it through
    `shards version`.
-2. In `CHANGELOG.md`, rename `## Unreleased` to `## X.Y.Z` (a date may
-   follow, as in `## X.Y.Z - 2026-10-02`) and start a new empty
-   `## Unreleased` above it. The version section must keep its
-   `Minimum Crystal: A.B.C` line, matching the `>=` bound of `crystal:` in
-   `shard.yml`.
+2. Run `ruby scripts/changelog.rb release YYYY-MM-DD`. It moves the entry
+   files of [docs/unreleased](unreleased/README.md) into a section
+   `## X.Y.Z (YYYY-MM-DD)` of `CHANGELOG.md`, in the order of their issue
+   numbers, with the `Minimum Crystal: A.B.C` line from `shard.yml`. Read the
+   section, and put the entries that matter most to an app first.
 3. Re-verify the feature statuses in `docs/parity/parity.json` against the
    PostgreSQL specs.
 4. Run `ruby scripts/version_references.rb write` after `shards-alpha install
@@ -56,7 +56,8 @@ fails if any of these fails:
 
 - the tag is `v` + the `shard.yml` version;
 - `CHANGELOG.md` has a section for that version with a
-  `Minimum Crystal:` line equal to the `shard.yml` floor;
+  `Minimum Crystal:` line equal to the `shard.yml` floor, and no entry file
+  waits in `docs/unreleased/`;
 - the tag's exact commit passes the full `spec.yml` matrix, including both
   MySQL and PostgreSQL versions, both SQLite implementations, the four link
   checks, Windows, the floor version and the coverage check.
@@ -153,9 +154,8 @@ When code starts using a newer Crystal API, minimum-crystal fails. Then:
 1. Find the first Crystal release that has the API (check its release notes,
    or `src/` of the crystal-lang/crystal tag).
 2. Raise the `>=` bound of `crystal:` in `shard.yml` to that version.
-3. Add a line under `## Unreleased` in `CHANGELOG.md`:
-   `Minimum Crystal: A.B.C` (replace an existing one), plus a "Behavior
-   changes" bullet that names the API and tells users on older Crystal to
-   upgrade or stay on the previous Grant release.
+3. Add an entry file in [docs/unreleased](unreleased/README.md) that names the
+   API and tells users on older Crystal to upgrade or stay on the previous
+   Grant release. The release writes the `Minimum Crystal: A.B.C` line.
 4. Update the version in `README.md` (Requirements), `CLAUDE.md`, and
    `docs/getting-started/installation.md`.

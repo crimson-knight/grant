@@ -2,9 +2,7 @@ require "../base"
 require "../../grant/drivers/sqlite3/sqlite3"
 require "../../grant/sqlite_version_check"
 require "../../grant/schema/column_info"
-# The partial-index WHERE reader; it depends on nothing else of the engine,
-# so the C library path loads it without compiling Grant's engine.
-require "../../grant/sqlite_engine/text_scan"
+require "../../grant/schema/sqlite_stored_sql"
 require "../registry"
 
 # Patch Grant::SQLite3::Statement so that perform_exec always calls sqlite3_reset in
@@ -706,45 +704,16 @@ class Grant::Adapter::Sqlite < Grant::Adapter::Base
     named.each_with_index.map { |name, index| name || parent_key[index]? || "" }.to_a
   end
 
+  # collar: none, #catalog_indexes reaches it; sqlite_index_text_spec.cr covers it there
   private def sqlite_index_info(table_name : String, index_name : String, unique : Bool,
                                 create_sql : String?, columns : Array(String?)) : Grant::Schema::IndexInfo
     expression = columns.any?(Nil)
     names = columns
+    parts = create_sql.try { |text| Grant::Schema::SqliteStoredSql.index_parts(text) }
     if expression
-      pieces = sqlite_index_pieces(create_sql)
-      names = columns.map_with_index { |column, index| column || pieces[index]? || "(expression)" }
+      names = columns.map_with_index { |column, index| column || parts.try(&.terms[index]?).try(&.sql) || "(expression)" }
     end
-    where = create_sql.try { |text| Grant::SQLiteEngine::TextScan.partial_index_condition(text) }
-    Grant::Schema::IndexInfo.new(table_name, index_name, names.compact, unique, where, expression)
-  end
-
-  # The comma separated entries between the parentheses of a CREATE INDEX.
-  private def sqlite_index_pieces(create_sql : String?) : Array(String)
-    return [] of String unless create_sql
-    start = create_sql.index('(')
-    return [] of String unless start
-    pieces = [] of String
-    depth = 0
-    from = start + 1
-    create_sql.each_char_with_index do |char, index|
-      next if index <= start
-      case char
-      when '('
-        depth += 1
-      when ')'
-        if depth == 0
-          pieces << create_sql[from...index]
-          break
-        end
-        depth -= 1
-      when ','
-        if depth == 0
-          pieces << create_sql[from...index]
-          from = index + 1
-        end
-      end
-    end
-    pieces.map { |piece| Grant::TextMatching.strip_trailing_sort_direction(piece.strip) }
+    Grant::Schema::IndexInfo.new(table_name, index_name, names.compact, unique, parts.try(&.where), expression, create_sql)
   end
 end
 
