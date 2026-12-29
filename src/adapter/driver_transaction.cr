@@ -224,11 +224,7 @@ module Grant::Transaction
     if state && !after_callbacks
       undo_left_open(state)
     end
-    server = if adapter.mysql? && !connection.grant_needs_probe? && !state
-               ServerState::None
-             else
-               adapter.server_transaction_state(connection)
-             end
+    server = server_state_at_return(adapter, connection, noted: !!state)
     move = after_callbacks ? ConnectionRule::Move::AfterCallbacks : ConnectionRule::Move::GiveBack
     action = ConnectionRule.decide(ConnectionRule::Holder::Current, !!state, server, move)
     return if action.pool?
@@ -240,6 +236,16 @@ module Grant::Transaction
     else
       raise LeftOpenError.new("A SQL transaction was still open when the block ended. The connection was closed.")
     end
+  end
+
+  # Unread rows come first, for every database: the next statement would read them
+  # as its own answer. Only then may MySQL spare its question.
+  # collar: none, driver_return_spec.cr leaves rows unread with and without a loan and counts the questions.
+  private def self.server_state_at_return(adapter : Grant::Adapter::Base, connection : DB::Connection, noted : Bool) : ServerState
+    return ServerState::Unknown if adapter.unread_result?(connection)
+    return ServerState::None if adapter.mysql? && !connection.grant_needs_probe? && !noted
+
+    adapter.server_transaction_state(connection)
   end
 
   private def self.discard(connection : DB::Connection) : Nil
