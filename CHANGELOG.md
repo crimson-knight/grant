@@ -48,7 +48,7 @@
   made from the dump compared the column by BINARY, and a UNIQUE index on it
   took values that differ only in case. Upgrade note: dump the schema again.
 
-## 0.32.6 (2026-12-28)
+## 0.32.6 (2026-12-29)
 
 Minimum Crystal: 1.19.0
 
