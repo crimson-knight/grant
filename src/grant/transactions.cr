@@ -899,7 +899,8 @@ module Grant::Transactions
   # Increments the in-memory value of a numeric *field* by *by* (default `1`)
   # **without persisting**. Returns `self` so calls can be chained. A `nil`
   # current value is treated as `0`. Raises if the field is non-numeric. A
-  # `BigDecimal` column takes an integer, a float or a `BigDecimal` and holds
+  # `BigDecimal` column takes an integer, a float, a `BigDecimal` or a
+  # `Grant::Decimal128` (docs/limits.md lists the types) and holds
   # the exact sum, rounded to its `scale:` as on assignment.
   #
   # ```
@@ -925,8 +926,9 @@ module Grant::Transactions
       if decimal_column = self.class.__decimal_column(attribute_name)
         return write_attribute(attribute_name, decimal_column.sum(current.as?(BigDecimal), by))
       end
-      raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which holds no decimal") if by.is_a?(BigDecimal)
+      raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(BigDecimal)
     {% end %}
+    raise ArgumentError.new("Cannot add the Grant::Decimal128 #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(Grant::Decimal128)
     write_attribute(attribute_name, (current.nil? ? 0 : current) + by)
   end
 
@@ -1009,7 +1011,12 @@ module Grant::Transactions
   # user.decrement(:login_count, by: 2) # -2 in memory only
   # ```
   def decrement(field : Symbol | String, by = 1) : self
-    increment(field, -by)
+    increment(field, __negative(by))
+  end
+
+  # The amount that takes *by* away. `Grant::Decimal128` has no unary minus.
+  private def __negative(by)
+    by.is_a?(Grant::Decimal128) ? Grant::Decimal128.zero - by : -by
   end
 
   # Decrements a numeric *field* by *by* (default `1`) and atomically persists
@@ -1021,7 +1028,7 @@ module Grant::Transactions
   # user.decrement!(:login_count) # -1 and UPDATE
   # ```
   def decrement!(field : Symbol | String, by = 1, touch : Bool | Symbol | Array(Symbol) = false) : self
-    increment!(field, -by, touch)
+    increment!(field, __negative(by), touch)
   end
 
   # Flips the in-memory boolean value of *field* **without persisting**. Returns

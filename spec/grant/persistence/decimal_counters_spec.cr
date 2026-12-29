@@ -60,13 +60,14 @@ require "../../support/write_sql_capture"
 # The five calls that add to a column in SQL.
 module DecimalCounterCalls
   alias Amount = BigDecimal | Float64 | Int32
+  alias Item = DecimalCounterItem | DecimalCounterTenantItem | DecimalCounterPart
 
   ADDING_ANY_AMOUNT = {"update_counters", "increment!", "decrement!"}
   ADDING_INTEGERS   = {"increment_counter", "decrement_counter"}
   ALL               = ADDING_ANY_AMOUNT + ADDING_INTEGERS
 
   # Adds *amount* to *column* of *item* through one of the five calls.
-  def self.add(call : String, item, column : Symbol, amount : Amount) : Nil
+  def self.add(call : String, item : Item, column : Symbol, amount : Amount) : Nil
     if call == "update_counters"
       # MySQL counts no row whose sum rounds to the value it had.
       expected_rows = CURRENT_ADAPTER == "mysql" ? 0_i64..1_i64 : 1_i64..1_i64
@@ -85,7 +86,7 @@ module DecimalCounterCalls
 
   # Expects *sum* in the row, which is found by it, and in the record's memory
   # when the call changed the record.
-  def self.expect_sum(call : String, item, column : Symbol, sum : BigDecimal | Int64 | Float64) : Nil
+  def self.expect_sum(call : String, item : Item, column : Symbol, sum : BigDecimal | Int64 | Float64) : Nil
     item.class.where(id: item.id!).first!.read_attribute(column.to_s).should eq(sum)
     item.class.where(column, :eq, sum).select.map(&.id!).should eq([item.id!])
     return unless call.ends_with?('!')
@@ -184,8 +185,9 @@ describe "Adding to a decimal column" do
 
       it "refuses an amount that is no number, before any change" do
         item = DecimalCounterItem.create!(price: dec("10.10"))
-        {Float64::NAN, Float64::INFINITY}.each do |amount|
-          expect_raises(ArgumentError, "to the decimal column price") { DecimalCounterCalls.add(call, item, :price, amount) }
+        # `decrement!` gets the amount with its sign changed, and adds the opposite of that.
+        {Float64::NAN => "NaN", Float64::INFINITY => "Infinity", -Float64::INFINITY => "-Infinity"}.each do |amount, text|
+          expect_raises(ArgumentError, /\ACannot add #{text} to the decimal column price\z/) { DecimalCounterCalls.add(call, item, :price, amount) }
         end
         DecimalCounterCalls.expect_sum("increment!", item, :price, dec("10.10"))
       end
@@ -358,18 +360,18 @@ describe "Adding to a decimal column" do
       end
     end
 
-    context "just past the boundary: a BigDecimal amount for a column that holds no decimal" do
+    context "just past the boundary: a BigDecimal amount for another kind of column" do
       it "raises and keeps the value" do
         item = DecimalCounterItem.new(views: 1_i64, score: 1.5)
         {:views, :score}.each do |column|
-          expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to #{column}, which holds no decimal") { item.increment(column, dec("0.2")) }
+          expect_raises(ArgumentError, /\ACannot add the BigDecimal 0.2 to #{column}, which is not a BigDecimal column\z/) { item.increment(column, dec("0.2")) }
         end
         {item.views, item.score}.should eq({1, 1.5})
       end
     end
 
     it "refuses a column that holds no number" do
-      expect_raises(ArgumentError, "Cannot increment non-numeric attribute counted_at") { DecimalCounterItem.new(counted_at: Time.utc).increment(:counted_at) }
+      expect_raises(ArgumentError, /\ACannot increment non-numeric attribute counted_at\z/) { DecimalCounterItem.new(counted_at: Time.utc).increment(:counted_at) }
     end
   end
 
@@ -395,10 +397,10 @@ describe "Adding to a decimal column" do
       end
     end
 
-    context "just past the boundary: a BigDecimal amount for a column that holds no decimal" do
+    context "just past the boundary: a BigDecimal amount for another kind of column" do
       it "raises and changes neither the record nor the row" do
         item = DecimalCounterItem.create!(views: 1_i64)
-        expect_raises(ArgumentError, "Cannot add the BigDecimal 0.2 to views, which holds no decimal") { item.increment!(:views, dec("0.2")) }
+        expect_raises(ArgumentError, /\ACannot add the BigDecimal 0.2 to views, which is not a BigDecimal column\z/) { item.increment!(:views, dec("0.2")) }
         DecimalCounterCalls.expect_sum("increment!", item, :views, 1_i64)
       end
     end

@@ -17,6 +17,8 @@ require "../strict_annotations"
 struct Grant::Counters::DecimalColumn
   # The decimals of the largest `ROUND` in SQLite. A smaller sum stays a REAL.
   SQLITE_ROUND_LIMIT = 30_u8
+  # The last placeholder of PostgreSQL and MySQL; SQLite's own limit is lower.
+  LAST_PLACEHOLDER = 65_535_u32
 
   # *name* is the column's name and *scale* its declared `scale:`, from -1000 to
   # 1000 as in PostgreSQL, whose scale -2 rounds to hundreds. It is nil without one.
@@ -30,11 +32,12 @@ struct Grant::Counters::DecimalColumn
   end
 
   # The SQL of the new value of the *quoted* column, and the texts that its
-  # placeholders bind. The first placeholder has the number *index*, at most
-  # 65535, the last one of PostgreSQL and MySQL.
+  # placeholders bind. The first placeholder has the number *index*, from 1 on.
+  # Raises `ArgumentError` when one of them would pass `LAST_PLACEHOLDER`.
   # collar: none, __apply_counter_update alone calls it; "#assignment" in decimal_column_spec.cr covers its boundary
-  def assignment(adapter : Grant::Adapter::Base, quoted : String, amount : Grant::Columns::Type | Number, index : UInt16) : {String, Array(String)}
+  def assignment(adapter : Grant::Adapter::Base, quoted : String, amount : Grant::Columns::Type | Number, index : UInt32) : {String, Array(String)}
     exact_amount = exact(amount)
+    check_placeholder(index)
     stored = "COALESCE(#{quoted}, 0)"
     return sqlite_assignment(stored, exact_amount, index) if adapter.sqlite?
 
@@ -43,17 +46,25 @@ struct Grant::Counters::DecimalColumn
 
   @[TypeOnce]
   # collar: none, #assignment calls it; "#assignment" in decimal_column_spec.cr covers a half and its neighbors
-  private def sqlite_assignment(stored : String, amount : BigDecimal, index : UInt16) : {String, Array(String)}
+  private def sqlite_assignment(stored : String, amount : BigDecimal, index : UInt32) : {String, Array(String)}
     lower, upper = neighbors(amount)
     if lower == upper
       added = "?#{index}"
       list_of_texts = [text(lower)]
     else
+      check_placeholder(index + 1)
       # The sum ends in a half: away from zero is down below zero, else up.
       added = "CASE WHEN #{stored} + ?#{index} < 0 THEN ?#{index} ELSE ?#{index + 1} END"
       list_of_texts = [text(lower), text(upper)]
     end
     {sqlite_sum(stored, added), list_of_texts}
+  end
+
+  @[TypeOnce]
+  # collar: none, #assignment and #sqlite_assignment call it; "#assignment" in decimal_column_spec.cr covers 0, 1, the last number and the one past it
+  private def check_placeholder(number : UInt32) : Nil
+    return if 1 <= number <= LAST_PLACEHOLDER
+    raise ArgumentError.new("A placeholder has a number from 1 to #{LAST_PLACEHOLDER}, not #{number}")
   end
 
   @[TypeOnce]

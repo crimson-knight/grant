@@ -230,12 +230,13 @@ end
 ```
 
 **Adding.** `increment`, `decrement`, `increment!`, `decrement!` and
-`update_counters` take an integer, a float, a `BigDecimal` or a
-`Grant::Decimal128` (`update_counters` also decimal text), and
-`increment_counter` and `decrement_counter` an integer. A float counts as the
-shortest decimal that names it, so `0.2` is 0.2. The row and the record hold the
-exact sum, rounded like an assignment. An amount that is no number, such as NaN,
-raises `ArgumentError`, and nothing changes.
+`update_counters` take an `Int8`, `Int16`, `Int32`, `Int64`, `Float32`,
+`Float64`, `BigDecimal` or `Grant::Decimal128` (`update_counters` also decimal
+text), and `increment_counter` and `decrement_counter` an `Int32`. A float counts
+as the shortest decimal that names it, so `0.2` is 0.2. The row and the record
+hold the exact sum, rounded like an assignment. An amount that is no number, such
+as NaN, raises `ArgumentError`, and nothing changes. [Limits](../limits.md) lists
+every type and call.
 
 ```crystal
 item = Item.create!(price: BigDecimal.new("10.10"))

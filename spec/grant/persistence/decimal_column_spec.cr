@@ -22,13 +22,7 @@ require "../../support/test_connection"
 # allowed moves and the expected answers.
 #
 # Facts: the kind of column (scale 0, 2, 4, none), the stored value and the amount.
-# Rules:
-#   1. The new value is the exact sum, rounded half away from zero at the declared scale.
-#   2. A null column counts as 0.
-#   3. The record in memory and the row hold the same decimal.
-#   4. A whole sum stays exact in all 64 bits.
-#   5. On SQLite rule 1 holds while neither number has a digit past the 15th,
-#      counted from the first digit of the larger one.
+# Rules: `RULE_SUM` to `RULE_DIGITS`. A wrong answer names the rule it breaks.
 # Moves: add the amount, add it again, subtract it.
 #
 # Every number is a whole count of hundredths of the column's smallest unit, so
@@ -43,6 +37,12 @@ module DecimalWalk
     Kind.new(:rate, 4_u8, 4_i16),
     Kind.new(:ratio, 6_u8, nil),
   ]
+
+  RULE_SUM    = "the new value is the exact sum, rounded half away from zero at the declared scale"
+  RULE_NULL   = "a null column counts as 0"
+  RULE_SAME   = "the record in memory and the row hold the same decimal"
+  RULE_WHOLE  = "a whole sum stays exact in all 64 bits"
+  RULE_DIGITS = "on SQLite the sum is exact while neither number has a digit past the 15th of the larger one"
 
   # In units: null, zero, small ones, one that a subtraction nearly cancels, 15
   # digits, 15 digits with whole + declared digits past the 15th, and one past 2^53.
@@ -64,7 +64,7 @@ module DecimalWalk
     kind.scale ? AMOUNTS : AMOUNTS.select(&.divisible_by?(100))
   end
 
-  # Rule 1 in whole numbers.
+  # `RULE_SUM` in whole numbers.
   def self.expected(stored : Int128, amount : Int128, kind : Kind) : Int128
     sum = stored + amount
     return sum unless kind.scale
@@ -73,13 +73,22 @@ module DecimalWalk
     (sum < 0 ? -units : units) * 100
   end
 
-  # Rules 4 and 5: whether this database promises the exact decimal.
+  # `RULE_WHOLE` and `RULE_DIGITS`: whether this database promises the exact decimal.
   def self.promised?(stored : Int128, amount : Int128, kind : Kind) : Bool
     return true if CURRENT_ADAPTER != "sqlite" || kind.scale == 0
     past_the_fifteenth = {stored.abs // 100, amount.abs // 100}.max.to_s.size - 15
     return true if past_the_fifteenth <= 0
     step = 100_i128 * 10_i128 ** past_the_fifteenth
     stored.divisible_by?(step) && amount.divisible_by?(step)
+  end
+
+  # The rule that a wrong sum breaks, in memory or in the *row*.
+  def self.broken_rule(stored : Int128?, amount : Int128, kind : Kind, row : Bool) : String
+    return RULE_NULL if stored.nil?
+    return RULE_SUM unless row
+    return RULE_WHOLE if kind.scale == 0 && amount.divisible_by?(100)
+    on_sqlite = CURRENT_ADAPTER == "sqlite"
+    on_sqlite && (kind.scale.nil? || stored.abs.to_s.size > 15) ? RULE_DIGITS : RULE_SUM
   end
 
   # Walks every stored value with every amount of one kind of column through the
@@ -110,7 +119,11 @@ module DecimalWalk
             answers.each do |place, answer|
               count += 1
               next if answer == decimal(sum, kind)
-              list_of_wrong_answers << "#{place} of #{kind.column}: #{STORED[index]} units, amount #{decimal(move, kind)}: #{answer}"
+              rule = broken_rule(STORED[index], move, kind, row: place == "row")
+              list_of_wrong_answers << "#{rule}: #{place} of #{kind.column}: #{STORED[index]} units, amount #{decimal(move, kind)}: #{answer}"
+            end
+            if promised && answers["memory"] != answers["row"]
+              list_of_wrong_answers << "#{RULE_SAME}: #{kind.column}: #{answers}"
             end
           end
         end
@@ -137,8 +150,13 @@ module DecimalWalk
     end
   end
 
-  def self.wrong_columns(change : Change) : Array(Symbol)
-    KINDS.reject { |kind| wrong_answers(kind, change).first.empty? }.map(&.column)
+  # The columns that *change* leaves wrong, and the rules that the walk names.
+  def self.faults(change : Change) : {Array(Symbol), Array(String)}
+    list_of_answers = KINDS.map { |kind| {kind.column, wrong_answers(kind, change).first} }.reject(&.last.empty?)
+    list_of_rules = {RULE_SUM, RULE_NULL, RULE_SAME, RULE_WHOLE, RULE_DIGITS}.select do |rule|
+      list_of_answers.any? { |_, answers| answers.any?(&.starts_with?("#{rule}: ")) }
+    end
+    {list_of_answers.map(&.first), list_of_rules.to_a}
   end
 end
 
@@ -167,10 +185,19 @@ describe Grant::Counters::DecimalColumn do
 
     it "finds wrong rows when null is not read as 0" do
       change = DecimalWalk.broken { |new_value, amounts, quoted| {new_value.gsub("COALESCE(#{quoted}, 0)", quoted), amounts} }
-      DecimalWalk.wrong_columns(change).should eq([:whole, :price, :rate, :ratio])
+      columns, rules = DecimalWalk.faults(change)
+      columns.should eq([:whole, :price, :rate, :ratio])
+      rules.should contain(DecimalWalk::RULE_NULL)
     end
 
-    it "keeps the 16th digit of a price, one past those that rule 5 promises" do
+    it "finds a row that differs from the record when another amount is added to it" do
+      change = DecimalWalk::Change.new { |kind, amount, list_of_ids| DecimalWalk::UPDATE_COUNTERS.call(kind, amount * 2, list_of_ids) }
+      columns, rules = DecimalWalk.faults(change)
+      columns.should eq([:whole, :price, :rate, :ratio])
+      rules.should contain(DecimalWalk::RULE_SAME)
+    end
+
+    it "keeps the 16th digit of a price, one past those that are promised" do
       row = DecimalWalkRow.create!(price: BigDecimal.new("12345678901234.56"))
       DecimalWalkRow.update_counters(row.id!, {:price => BigDecimal.new("0.01")})
       DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new("12345678901234.57"))
@@ -195,22 +222,30 @@ describe Grant::Counters::DecimalColumn do
 
       it "finds wrong rows when the sum is not rounded" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value[/TYPEOF\((.*?)\) = 'integer'/, 1], amounts} }
-        DecimalWalk.wrong_columns(change).should eq([:price, :rate, :ratio])
+        columns, rules = DecimalWalk.faults(change)
+        columns.should eq([:price, :rate, :ratio])
+        rules.should contain(DecimalWalk::RULE_SUM)
       end
 
       it "finds wrong rows when a half is rounded before it is added" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value.gsub("?2", "?1"), amounts.first(1)} }
-        DecimalWalk.wrong_columns(change).should eq([:whole, :price, :rate])
+        columns, rules = DecimalWalk.faults(change)
+        columns.should eq([:whole, :price, :rate])
+        rules.should contain(DecimalWalk::RULE_SUM)
       end
 
       it "finds wrong rows when a whole sum is rounded as a REAL" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value.sub("= 'integer'", "= 'none'"), amounts} }
-        DecimalWalk.wrong_columns(change).should contain(:whole)
+        columns, rules = DecimalWalk.faults(change)
+        columns.should contain(:whole)
+        rules.should contain(DecimalWalk::RULE_WHOLE)
       end
 
       it "finds wrong rows when 15 digits are counted from the sum's first digit" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value.gsub(/MAX\(ABS\((.+?)\), ABS\((.+?)\)\)\), 18\)/, "ABS(\\1 + \\2)), 18)"), amounts} }
-        DecimalWalk.wrong_columns(change).should contain(:ratio)
+        columns, rules = DecimalWalk.faults(change)
+        columns.should contain(:ratio)
+        rules.should contain(DecimalWalk::RULE_DIGITS)
       end
 
       it "loses the 16th digit when 15 digits are cut without asking for them" do
@@ -222,7 +257,9 @@ describe Grant::Counters::DecimalColumn do
 
       it "finds wrong rows when only the declared scale rounds" do
         change = DecimalWalk.broken { |new_value, amounts, _| {new_value.gsub(/MIN\((\d+), .+?AS INTEGER\)\)\)/, "\\1)"), amounts} }
-        DecimalWalk.wrong_columns(change).should eq([:rate])
+        columns, rules = DecimalWalk.faults(change)
+        columns.should eq([:rate])
+        rules.should contain(DecimalWalk::RULE_DIGITS)
       end
     end
   end
@@ -262,10 +299,10 @@ describe Grant::Counters::DecimalColumn do
     context "just past the boundary: an amount that is no decimal" do
       it "raises and names the column" do
         {Float64::INFINITY => "Infinity", -Float64::INFINITY => "-Infinity", Float64::NAN => "NaN", nil => "nil", true => "true"}.each do |amount, text|
-          expect_raises(ArgumentError, "Cannot add #{text} to the decimal column price") { price.sum(nil, amount) }
+          expect_raises(ArgumentError, /\ACannot add #{text} to the decimal column price\z/) { price.sum(nil, amount) }
         end
         {"", "ten", "0.2.1"}.each do |text|
-          expect_raises(ArgumentError, "Invalid decimal: #{text.inspect}") { price.sum(nil, text) }
+          expect_raises(ArgumentError, /\AInvalid decimal: #{Regex.escape(text.inspect)}\z/) { price.sum(nil, text) }
         end
       end
     end
@@ -288,6 +325,23 @@ describe Grant::Counters::DecimalColumn do
     it "numbers its placeholders from the index" do
       new_value, _ = price.assignment(sqlite, "price", BigDecimal.new("0.005"), 7)
       new_value.scan(/\?\d+/).map(&.[0]).uniq!.sort!.should eq(["?7", "?8"])
+    end
+
+    context "at the boundary: the first and the last placeholder" do
+      it "numbers them 1 and 65535" do
+        placeholders = ->(index : UInt32, amount : String) { price.assignment(sqlite, "price", amount, index).first.scan(/\?\d+/).map(&.[0]).uniq!.sort! }
+        placeholders.call(1_u32, "0.2").should eq(["?1"])
+        placeholders.call(65_534_u32, "0.005").should eq(["?65534", "?65535"])
+        placeholders.call(65_535_u32, "0.2").should eq(["?65535"])
+      end
+    end
+
+    context "just past the boundary: no placeholder 0, and none after the last" do
+      it "raises and names the numbers" do
+        expect_raises(ArgumentError, /\AA placeholder has a number from 1 to 65535, not 0\z/) { price.assignment(sqlite, "price", "0.2", 0) }
+        expect_raises(ArgumentError, /\AA placeholder has a number from 1 to 65535, not 65536\z/) { price.assignment(sqlite, "price", "0.005", 65_535) }
+        expect_raises(ArgumentError, /\AA placeholder has a number from 1 to 65535, not 65536\z/) { price.assignment(sqlite, "price", "0.2", 65_536) }
+      end
     end
 
     context "at the boundary: a half" do
@@ -316,8 +370,8 @@ describe Grant::Counters::DecimalColumn do
 
     context "just past the boundary: an amount that is no decimal" do
       it "raises and names the column" do
-        expect_raises(ArgumentError, "Cannot add NaN to the decimal column price") { price.assignment(sqlite, "price", Float64::NAN, 1) }
-        expect_raises(ArgumentError, "Invalid decimal: \"ten\"") { price.assignment(sqlite, "price", "ten", 1) }
+        expect_raises(ArgumentError, /\ACannot add NaN to the decimal column price\z/) { price.assignment(sqlite, "price", Float64::NAN, 1) }
+        expect_raises(ArgumentError, /\AInvalid decimal: "ten"\z/) { price.assignment(sqlite, "price", "ten", 1) }
       end
     end
   end

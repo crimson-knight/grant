@@ -26,7 +26,8 @@ module Grant::Counters
     #
     # *counters* maps a column to a signed delta (positive adds, negative
     # subtracts; a NULL column counts as zero). A `BigDecimal` column takes an
-    # integer, a float, a `BigDecimal` or decimal text, and the row then holds the
+    # `Int8`, `Int16`, `Int32`, `Int64`, a float, a `BigDecimal`, a
+    # `Grant::Decimal128` or decimal text, and the row then holds the
     # exact sum at the column's `scale:`. Anything else, NaN, an infinity and nil
     # raise `ArgumentError` there. Unlike earlier versions this
     # does not bump `updated_at` unless asked, matching ActiveRecord: pass
@@ -71,7 +72,7 @@ module Grant::Counters
         {% if Grant::BIG_DECIMAL_SUPPORT %}
           if decimal_column = __decimal_column(column.to_s)
             # SQLite numbers its placeholders from the first of the SET values.
-            index = ((adapter.sqlite? ? set_values.size : placeholder_index) + 1).to_u16
+            index = ((adapter.sqlite? ? set_values.size : placeholder_index) + 1).to_u32
             new_value, list_of_amounts = decimal_column.assignment(adapter, column_name, delta, index)
             set_clause << "#{column_name} = #{new_value}"
             set_values.concat(list_of_amounts)
