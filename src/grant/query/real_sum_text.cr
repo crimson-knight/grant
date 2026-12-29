@@ -29,13 +29,16 @@ module Grant::Query::RealSumText
   end
 
   # *text* as SQLite wrote a sum, with a REAL of more than 15 significant digits
-  # rounded to 15. An integer, a shorter REAL and an infinity stay as they are.
+  # rounded to 15. An integer, a shorter REAL and an infinity stay as they are, and
+  # so do the few largest REALs, which 15 digits would round up past every REAL.
   @[TypeOnce]
   # collar: none, the value form calls it; real_sum_text_spec.cr covers it at and past its boundary
   def self.at_fifteen_digits(text : String) : String
     return text unless significant_digits(text) > DIGITS && (value = text.to_f64?)
 
     rounded = "%.#{DIGITS}g" % value
+    return text unless rounded.to_f64?
+
     mantissa, exponent_mark, exponent = rounded.partition('e')
     mantissa += ".0" unless mantissa.includes?('.')
     "#{mantissa}#{exponent_mark}#{exponent}"

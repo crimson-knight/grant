@@ -28,9 +28,9 @@ module RealSumTextWalk
   end
 
   # The totals that *reading* gets wrong, and how many were read.
-  def self.wrong_totals(reading : String -> String) : {Array(String), Int32}
+  def self.wrong_totals(reading : String -> String) : {Array(String), UInt16}
     list_of_wrong_totals = [] of String
-    count = 0
+    count = 0_u16
     each_total do |list_of_cents|
       count += 1
       text = list_of_cents.sum(0.0) { |cents| cents / 100 }.to_s
@@ -43,9 +43,9 @@ end
 
 describe Grant::Query::RealSumText do
   describe ".sum_of_decimals?" do
-    it "is true for two of the twelve combinations of cast, column kind and database" do
+    it "is true for two of the eighteen combinations of cast, column kind and database" do
       list_of_taken = [] of {Symbol, Symbol, Bool}
-      {:text, :none}.each do |cast|
+      {:text, :double, :none}.each do |cast|
         {:integer, :float, :unknown}.each do |kind|
           {true, false}.each do |on_sqlite|
             list_of_taken << {cast, kind, on_sqlite} if Grant::Query::RealSumText.sum_of_decimals?(cast, kind, on_sqlite)
@@ -74,7 +74,7 @@ describe Grant::Query::RealSumText do
     it "reads every total of two and three amounts with two decimals as that total" do
       list_of_wrong_totals, count = RealSumTextWalk.wrong_totals(->Grant::Query::RealSumText.at_fifteen_digits(String))
       list_of_wrong_totals.should be_empty
-      count.should eq(16_800)
+      count.should eq(16_800_u16)
     end
 
     it "finds wrong totals when the text stays as SQLite writes it" do
@@ -82,9 +82,17 @@ describe Grant::Query::RealSumText do
       list_of_wrong_totals.should_not be_empty
     end
 
+    context "at the boundary: 1 significant digit, and 0 for a total of zero" do
+      it "keeps the text" do
+        {"0.1", "-0.1", "0.0"}.each do |text|
+          Grant::Query::RealSumText.at_fifteen_digits(text).should eq(text)
+        end
+      end
+    end
+
     context "at the boundary: 15 significant digits" do
       it "keeps the text" do
-        {"0.0", "60.09", "1234567890123.45", "-1234567890123.45", "0.000123456789012345", "1.23456789012345e+20", "999999999999999.0"}.each do |text|
+        {"1234567890123.45", "-1234567890123.45", "0.000123456789012345", "1.23456789012345e+20", "99999999999999.0"}.each do |text|
           Grant::Query::RealSumText.at_fifteen_digits(text).should eq(text)
         end
       end
@@ -104,6 +112,36 @@ describe Grant::Query::RealSumText do
           Grant::Query::RealSumText.at_fifteen_digits(text).should eq(expected)
           (Grant::Query::RealSumText.at_fifteen_digits(text) == text).should be_false
         end
+      end
+    end
+
+    it "keeps a whole total of 15 digits, whose text has a 16th digit after the point" do
+      Grant::Query::RealSumText.at_fifteen_digits("999999999999999.0").should eq("999999999999999.0")
+    end
+
+    context "at the boundary: the largest REAL that stays one at 15 digits" do
+      it "rounds to 15" do
+        Grant::Query::RealSumText.at_fifteen_digits("1.7976931348623101e+308").should eq("1.79769313486231e+308")
+      end
+    end
+
+    context "just past the boundary: the largest REAL, which 15 digits round up past every REAL" do
+      it "keeps the text" do
+        {"1.7976931348623157e+308", "-1.7976931348623157e+308"}.each do |text|
+          Grant::Query::RealSumText.at_fifteen_digits(text).should eq(text)
+        end
+      end
+    end
+
+    it "keeps a number too large for a REAL" do
+      {"1.2345678901234567e+400", "-1.2345678901234567e+400"}.each do |text|
+        Grant::Query::RealSumText.at_fifteen_digits(text).should eq(text)
+      end
+    end
+
+    it "keeps a text that is no number: empty, or with a point and more than 15 digits" do
+      {"", ".", "1234567890.1234567x", "1.2.3456789012345678"}.each do |text|
+        Grant::Query::RealSumText.at_fifteen_digits(text).should eq(text)
       end
     end
 
