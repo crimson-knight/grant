@@ -39,12 +39,12 @@ describe Grant::Transaction::DriverTransaction do
       NoteDatabase.prepare do
         record = Note.new(body: "saved")
         Note.with_connection do |raw|
-          expect_raises(Exception, "the block failed") do
+          expect_raises(IndexError, "the block failed") do
             raw.transaction do
               NoteDatabase.write_raw(raw, "raw before")
               record.save!
               NoteDatabase.write_raw(raw, "raw after")
-              raise "the block failed"
+              raise IndexError.new("the block failed")
             end
           end
 
@@ -81,7 +81,7 @@ describe Grant::Transaction::DriverTransaction do
   describe "a transaction block inside Model.transaction" do
     it "is undone with the outer block" do
       NoteDatabase.prepare do
-        expect_raises(Exception, "the outer block failed") do
+        expect_raises(IndexError, "the outer block failed") do
           Note.transaction do
             Note.create!(body: "outer")
             Note.with_connection do |raw|
@@ -91,7 +91,7 @@ describe Grant::Transaction::DriverTransaction do
               end
             end
             Note.list_of_committed.should be_empty
-            raise "the outer block failed"
+            raise IndexError.new("the outer block failed")
           end
         end
 
@@ -176,13 +176,13 @@ describe Grant::Transaction::DriverTransaction do
     it "stays open while with_connection blocks inside it end" do
       NoteDatabase.prepare do
         Note.with_connection do |raw|
-          expect_raises(Exception, "the block failed") do
+          expect_raises(IndexError, "the block failed") do
             raw.transaction do |transaction|
               Note.with_connection do
                 Note.with_connection { Note.create!(body: "undone") }
               end
               transaction.closed?.should be_false
-              raise "the block failed"
+              raise IndexError.new("the block failed")
             end
           end
 

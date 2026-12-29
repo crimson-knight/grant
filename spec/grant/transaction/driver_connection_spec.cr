@@ -118,12 +118,12 @@ describe DB::Connection do
     it "opens crystal-db's own for a connection of DB.open" do
       NoteDatabase.prepare do
         NoteDatabase.with_second_connection do |second|
-          expect_raises(Exception, "the block failed") do
+          expect_raises(IndexError, "the block failed") do
             second.using_connection do |connection|
               connection.transaction do |transaction|
                 transaction.should be_a(DB::TopLevelTransaction)
                 NoteDatabase.write_raw(connection, "undone")
-                raise "the block failed"
+                raise IndexError.new("the block failed")
               end
             end
           end

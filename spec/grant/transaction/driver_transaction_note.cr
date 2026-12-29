@@ -178,7 +178,7 @@ module DriverTransactionDatabase
       process_id = connection.scalar("SELECT pg_backend_pid()").as(Int32)
       with_second_connection(&.scalar("SELECT pg_terminate_backend(#{process_id}, 10000)")).should be_true
     elsif CURRENT_ADAPTER == "mysql"
-      expect_raises(Exception, /interrupted|killed|lost|closed/i) { connection.unprepared.exec("KILL CONNECTION_ID()") }
+      expect_raises(MySql::Connection::PacketError, "Error 1317: Query execution was interrupted") { connection.unprepared.exec("KILL CONNECTION_ID()") }
     else
       connection.exec(statement)
     end
