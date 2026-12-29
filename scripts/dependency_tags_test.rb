@@ -52,9 +52,14 @@ class DependencyTagsTest < Minitest::Test
       text, tagged = LISTINGS[listing]
       wanted = expected(version, commit, source, listing, tagged)
       dependency = DependencyTags::Dependency.new('driver', source, address, version, commit)
-      actual = DependencyTags.fault(dependency, text && DependencyTags.tags(text))
+      asked = 0
+      actual = DependencyTags.fault(dependency) do
+        asked += 1
+        text && DependencyTags.tags(text)
+      end
       where = [version, commit, source, listing].inspect
       wanted ? assert_equal(wanted, actual, where) : assert_nil(actual, where)
+      assert_equal version == '1.2.3' && source ? 1 : 0, asked, where
     end
     assert_equal 384, cases
   end

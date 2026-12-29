@@ -35,12 +35,15 @@ module DependencyTags
 
   module_function
 
-  # What is wrong with *dependency*, or nil. *tags* maps each published tag to
-  # the commit it stands on; it is nil when the tags could not be read.
-  def fault(dependency, tags)
+  # What is wrong with *dependency*, or nil. The block gives its published tags
+  # with the commit of each, or nil when they cannot be read; it runs only for
+  # one exact version from a known source.
+  def fault(dependency)
     return 'names no version' if dependency.version.to_s.empty?
     return "names the version #{dependency.version}; name one exact version" unless dependency.version.match?(ONE_VERSION)
     return "names no #{SOURCES.join(' or ')} source" if dependency.source.nil?
+
+    tags = yield
     return "the tags of #{dependency.url} cannot be read" if tags.nil?
 
     tagged = tags[dependency.tag]
@@ -96,7 +99,7 @@ class DependencyTagsCheck
   def run
     all = DependencyTags.dependencies(@shard, 'dependencies') + @drivers
     faults = all.map do |dependency|
-      fault = DependencyTags.fault(dependency, published_tags(dependency))
+      fault = DependencyTags.fault(dependency) { published_tags(dependency) }
       puts "#{dependency.name} #{dependency.version}: published as #{dependency.tag}" unless fault
       "#{dependency.name} #{dependency.version}".strip + ": #{fault}" if fault
     end.compact
@@ -109,8 +112,6 @@ class DependencyTagsCheck
 
   # nil when the tags cannot be read.
   def published_tags(dependency)
-    return unless dependency.source
-
     listing, error, status = Open3.capture3({ 'GIT_TERMINAL_PROMPT' => '0' }, 'git', 'ls-remote', '--tags', '--', dependency.url)
     return DependencyTags.tags(listing) if status.success?
 
