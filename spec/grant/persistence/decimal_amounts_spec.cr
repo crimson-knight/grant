@@ -231,6 +231,18 @@ describe "Amounts added to a column" do
     adds Float64, Float64::MIN_SUBNORMAL, :ratio, dec("5.0e-324"), dec("-5.0e-324"), %w[increment decrement]
     adds Grant::Decimal128, exact("99999999999999999999999999999999999999"), :ratio, dec("99999999999999999999999999999999999999"), dec("-99999999999999999999999999999999999999"), %w[increment decrement]
     adds Grant::Decimal128, exact("0.00000000000000000000000000000000000001"), :ratio, dec("1e-38"), dec("-1e-38"), %w[increment decrement]
+    adds Int8, Int8::MIN + 1, :ratio, dec("-127"), dec("127"), %w[decrement decrement!]
+    adds Int16, Int16::MIN + 1, :ratio, dec("-32767"), dec("32767"), %w[decrement decrement!]
+    adds Int32, Int32::MIN + 1, :ratio, dec("-2147483647"), dec("2147483647"), %w[decrement decrement!]
+    adds Int64, Int64::MIN + 1, :ratio, dec("-9223372036854775807"), dec("9223372036854775807"), %w[decrement decrement!]
+    adds Int128, Int128::MIN + 1, :ratio, dec("-170141183460469231731687303715884105727"), dec("170141183460469231731687303715884105727"), %w[decrement]
+    adds UInt16, UInt16::MIN, :ratio, dec("0"), nil, %w[increment]
+    adds UInt32, UInt32::MIN, :ratio, dec("0"), nil, %w[increment]
+    adds UInt64, UInt64::MIN, :ratio, dec("0"), nil, %w[increment]
+    adds UInt128, UInt128::MIN, :ratio, dec("0"), nil, %w[increment]
+    adds Float32, Float32::MIN, :ratio, dec("-3.4028235e38"), dec("3.4028235e38"), %w[increment decrement]
+    adds Float64, Float64::MIN, :ratio, dec("-1.7976931348623157e308"), dec("1.7976931348623157e308"), %w[increment decrement]
+    adds Grant::Decimal128, exact("-99999999999999999999999999999999999999"), :ratio, dec("-99999999999999999999999999999999999999"), dec("99999999999999999999999999999999999999"), %w[increment decrement]
   end
 
   describe "just past the boundary: the smallest integer has no opposite to add" do
