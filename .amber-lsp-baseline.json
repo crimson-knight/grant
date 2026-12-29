@@ -1414,7 +1414,7 @@
       "library/typed-raise": 1
     },
     "src/grant/transaction.cr": {
-      "library/public-method-has-spec": 11,
+      "library/public-method-has-spec": 10,
       "library/swallowed-rescue": 1,
       "library/typed-raise": 1
     },
