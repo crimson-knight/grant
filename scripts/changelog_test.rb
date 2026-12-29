@@ -24,7 +24,7 @@ class ChangelogTest < Minitest::Test
   def setup
     @root = Dir.mktmpdir
     FileUtils.mkdir_p(path('scripts'))
-    %w[changelog.rb crystal-floor.sh].each { |name| FileUtils.cp(File.join(__dir__, name), path('scripts')) }
+    %w[changelog.rb crystal-floor.sh dependency_tags.rb].each { |name| FileUtils.cp(File.join(__dir__, name), path('scripts')) }
     put('CHANGELOG.md', HEAD + OLDER)
     put('shard.yml', "name: grant\nversion: 1.1.0\ncrystal: \">= 1.20.1, < 2.0.0\"\n")
     put('docs/unreleased/README.md', "# About\n")
@@ -116,6 +116,14 @@ class ChangelogTest < Minitest::Test
     put('docs/unreleased/1.md', "- #1: One.\n")
     before = files
     assert_equal [1, "waiting in docs/unreleased/: 1.md\n::error::the release left changelog entries out\n"], release_check('v1.1.0')
+    assert_equal before, files
+  end
+
+  def test_release_check_refuses_a_tag_while_an_app_cannot_install_a_dependency
+    put('CHANGELOG.md', "#{HEAD}## 1.1.0 (2026-03-04)\n\nMinimum Crystal: 1.20.1\n\n#{OLDER}")
+    put('shard.yml', "version: 1.1.0\ncrystal: \">= 1.20.1\"\ndependencies:\n  other:\n    github: someone/other\n")
+    before = files
+    assert_equal [1, "no changelog entry waits\nother: names no version\n::error::an app cannot install what shard.yml asks for\n"], release_check('v1.1.0')
     assert_equal before, files
   end
 
