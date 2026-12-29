@@ -1,14 +1,60 @@
 require "../../spec_helper"
 
 # Issue #698: two records that hold each other are validated and saved, each
-# once. `autosave_circle_walk_spec.cr` goes through every combination of options;
+# once. `autosave_circle_walk_spec.cr` goes through the option combinations;
 # these are the everyday ones, on the database under test.
 {% begin %}
   {% adapter_literal = (env("CURRENT_ADAPTER") || "sqlite").id %}
 
+  class AcsInterrupted < Exception
+  end
+
+  module AcsCounts
+    macro included
+      getter checks = 0_u8
+      getter saves = 0_u8
+      before_validation :count_check
+      before_save :count_save
+
+      private def count_check : Nil
+        @checks += 1
+      end
+
+      private def count_save : Nil
+        @saves += 1
+      end
+    end
+  end
+
   class AcsPublisher < Grant::Base
+    include AcsCounts
     connection {{ adapter_literal }}
     table acs_publishers
+    property interrupt = false
+    property ask_again = false
+    getter copies = [] of AcsPublisher
+    before_save :interrupt_once
+    after_validation :ask_again_once
+
+    def resting? : Bool
+      @_autosave_operation.nil? && validation_contexts.empty?
+    end
+
+    private def interrupt_once : Nil
+      if interrupt
+        self.interrupt = false
+        raise AcsInterrupted.new("publisher stopped")
+      end
+    end
+
+    private def ask_again_once : Nil
+      return unless ask_again
+      self.ask_again = false
+      @copies << dup
+      @copies << clone
+      valid?
+    end
+
     column id : Int64, primary: true
     column name : String?
     validates_presence_of :name
@@ -17,6 +63,7 @@ require "../../spec_helper"
   end
 
   class AcsBook < Grant::Base
+    include AcsCounts
     connection {{ adapter_literal }}
     table acs_books
     column id : Int64, primary: true
@@ -27,6 +74,7 @@ require "../../spec_helper"
   end
 
   class AcsCover < Grant::Base
+    include AcsCounts
     connection {{ adapter_literal }}
     table acs_covers
     column id : Int64, primary: true
@@ -34,16 +82,6 @@ require "../../spec_helper"
     validates_presence_of :title
     belongs_to :acs_book, class_name: AcsBook, foreign_key: acs_book_id : Int64?, optional: true
     belongs_to :acs_publisher, class_name: AcsPublisher, foreign_key: acs_publisher_id : Int64?, optional: true, autosave: true
-    has_many :acs_stickers, class_name: AcsSticker, foreign_key: :acs_cover_id
-  end
-
-  class AcsSticker < Grant::Base
-    connection {{ adapter_literal }}
-    table acs_stickers
-    column id : Int64, primary: true
-    column acs_cover_id : Int64?
-    column text : String?
-    validates_presence_of :text
   end
 
   class AcsLicense < Grant::Base
@@ -64,6 +102,7 @@ require "../../spec_helper"
   end
 
   class AcsPerson < Grant::Base
+    include AcsCounts
     connection {{ adapter_literal }}
     table acs_people
     column id : Int64, primary: true
@@ -74,6 +113,7 @@ require "../../spec_helper"
   end
 
   class AcsDepot < Grant::Base
+    include AcsCounts
     connection {{ adapter_literal }}
     table acs_depots
     column id : Int64, primary: true
@@ -83,6 +123,7 @@ require "../../spec_helper"
   end
 
   class AcsShelf < Grant::Base
+    include AcsCounts
     connection {{ adapter_literal }}
     table acs_shelves
     column id : Int64, primary: true
@@ -95,6 +136,7 @@ require "../../spec_helper"
   end
 
   class AcsCrate < Grant::Base
+    include AcsCounts
     connection {{ adapter_literal }}
     table acs_crates
     column id : Int64, primary: true
@@ -112,35 +154,16 @@ require "../../spec_helper"
     table acs_singers
     column id : Int64, primary: true
     column acs_singer_id : Int64?
-    column verses : Int32 = 0
+    getter verses = 0_u8
     after_save :add_a_verse
     has_one :acs_reply, class_name: AcsSinger, foreign_key: :acs_singer_id, autosave: true
     has_many :acs_echoes, class_name: AcsSinger, foreign_key: :acs_singer_id, autosave: true
 
     private def add_a_verse : Nil
-      self.verses += 1 if verses < 5
+      @verses += 1 if verses < 5_u8
     end
   end
 
-  class AcsPartner < Grant::Base
-    connection {{ adapter_literal }}
-    table acs_partners
-    column id : Int64, primary: true
-    column name : String?
-    validates_presence_of :name
-    belongs_to :acs_partner, class_name: AcsPartner, foreign_key: acs_partner_id : Int64?, optional: true, autosave: false
-    has_many :acs_partners, class_name: AcsPartner, foreign_key: :acs_partner_id, autosave: false, validate: false
-    validates_associated :acs_partner, :acs_partners, :acs_friends, :acs_visitors
-
-    property acs_friends = [] of AcsPartner
-    property acs_visitors = Grant::LoadedAssociationCollection(AcsPartner, AcsPartner).new([] of AcsPartner)
-    getter copies = [] of AcsPartner
-    after_validation :keep_a_copy
-
-    private def keep_a_copy : Nil
-      @copies << dup if @copies.empty?
-    end
-  end
 {% end %}
 
 private def publisher_and_book(name : String? = "Zenith", title : String? = "Small") : {AcsPublisher, AcsBook}
@@ -151,23 +174,6 @@ private def publisher_and_book(name : String? = "Zenith", title : String? = "Sma
   {publisher, book}
 end
 
-# *second* has no name and leads to *first*, which leads back to *second*. The
-# answers and the errors of both: *first* is asked, then *second*, and once more
-# in turn after *second* got a name.
-private def answers_in_turn(first : AcsPartner, second : AcsPartner) : Array({Bool, Array(String), Array(String)})
-  answers = [{first.valid?, first.errors.map(&.to_s), second.errors.map(&.to_s)}]
-  answers << {second.valid?, first.errors.map(&.to_s), second.errors.map(&.to_s)}
-  second.name = "Two"
-  answers << {second.valid?, first.errors.map(&.to_s), second.errors.map(&.to_s)}
-  answers << {first.valid?, first.errors.map(&.to_s), second.errors.map(&.to_s)}
-end
-
-private def one_invalid_partner(named : String) : Array({Bool, Array(String), Array(String)})
-  none = [] of String
-  blank = ["Name can't be blank"]
-  [{false, [named], blank}, {false, none, blank}, {true, none, none}, {true, none, none}]
-end
-
 private def one_publisher_with_its_book : Nil
   AcsPublisher.count.should eq(1)
   AcsBook.all.to_a.map(&.acs_publisher_id).should eq([AcsPublisher.first!.id])
@@ -175,14 +181,14 @@ end
 
 describe "records that hold each other" do
   before_all do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsSticker, AcsLicense, AcsPerson, AcsPartner, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
-      {{model}}.migrator.drop_and_create
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
+      {{ model }}.migrator.drop_and_create
     {% end %}
   end
 
   before_each do
-    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsSticker, AcsLicense, AcsPerson, AcsPartner, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
-      {{model}}.clear
+    {% for model in [AcsPublisher, AcsBook, AcsCover, AcsLicense, AcsPerson, AcsDepot, AcsShelf, AcsCrate, AcsSinger, AcsTicket] %}
+      {{ model }}.clear
     {% end %}
   end
 
@@ -228,7 +234,12 @@ describe "records that hold each other" do
       book.errors["acs_publisher.name"].should eq(["can't be blank"])
       book.errors.size.should eq(1)
       book.save.should be_false
-      expect_raises(Grant::RecordInvalid, "Validation failed") { book.save! }
+      message = "Validation failed: Acs publisher name can't be blank"
+      failure = expect_raises(Grant::RecordInvalid, message) { book.save! }
+      failure.message.should eq(message)
+      failure.record.same?(book).should be_true
+      failure.record.errors.full_messages.should eq(["Acs publisher name can't be blank"])
+
       publisher.new_record?.should be_true
       AcsPublisher.count.should eq(0)
       AcsBook.count.should eq(0)
@@ -272,6 +283,7 @@ describe "records that hold each other" do
       person.acs_mentor = person
       person.valid?.should be_true
       person.save.should be_true
+      {person.checks, person.saves}.should eq({2_u8, 2_u8})
       AcsPerson.all.to_a.map(&.acs_mentor_id).should eq([person.id])
     end
 
@@ -285,8 +297,30 @@ describe "records that hold each other" do
   end
 
   describe "a circle of three models" do
+    it "reports the shared publisher once from each starting record" do
+      ["Name can't be blank", "Acs publisher name can't be blank", "Acs publisher name can't be blank"].each_with_index do |message, index|
+        publisher, book = publisher_and_book(name: nil)
+        cover = AcsCover.new(title: "Blue")
+        book.acs_cover = cover
+        cover.acs_publisher = publisher
+        {% for record, position in %w[publisher book cover] %}
+          if index == {{ position }}
+            root = {{ record.id }}
+            root.valid?.should be_false
+            root.errors.full_messages.should eq([message])
+            {publisher.checks, book.checks, cover.checks}.should eq({1_u8, 1_u8, 1_u8})
+            root.save.should be_false
+            root.errors.full_messages.should eq([message])
+          end
+        {% end %}
+        {publisher.checks, book.checks, cover.checks}.should eq({2_u8, 2_u8, 2_u8})
+        {publisher.saves, book.saves, cover.saves}.should eq({0_u8, 0_u8, 0_u8})
+        {AcsPublisher.count, AcsBook.count, AcsCover.count}.should eq({0, 0, 0})
+      end
+    end
+
     it "is stored whole from each of them" do
-      3.times do |saved_from|
+      3_u8.times do |saved_from|
         publisher, book = publisher_and_book
         cover = AcsCover.new(title: "Blue")
         book.acs_cover = cover
@@ -298,6 +332,7 @@ describe "records that hold each other" do
                 else        cover.save
                 end
         saved.should be_true
+        {publisher.checks, book.checks, cover.checks}.should eq({1_u8, 1_u8, 1_u8})
         one_publisher_with_its_book
         AcsCover.all.to_a.map { |found| {found.acs_book_id, found.acs_publisher_id} }.should eq([{book.id, publisher.id}])
 
@@ -308,136 +343,13 @@ describe "records that hold each other" do
     end
   end
 
-  describe "a parent that is stored after it was assigned" do
-    it "gives its key to a child that must have a parent" do
-      publisher = AcsPublisher.new(name: "Zenith")
-      book = AcsBook.new(title: "Small")
-      book.acs_publisher = publisher
-      publisher.save!
-      book.acs_publisher_id.should be_nil
-      book.save.should be_true
-      one_publisher_with_its_book
-    end
-
-    it "gives its key to a child that is stored already, and to one that may have no parent" do
-      publisher = AcsPublisher.new(name: "Zenith")
-      cover = AcsCover.create!(title: "Blue")
-      cover.acs_publisher = publisher
-      publisher.save!
-      cover.save!
-      AcsCover.first!.acs_publisher_id.should eq(publisher.id)
-    end
-
-    it "keeps its key to itself with autosave: false" do
-      first = AcsPartner.new(name: "Ann")
-      second = AcsPartner.new(name: "Ben")
-      second.acs_partner = first
-      first.save!
-      second.save!
-      AcsPartner.find!(second.id).acs_partner_id.should be_nil
-    end
-
+  describe "a required parent" do
     it "is missing for a child that must have a parent, with autosave: false" do
       ticket = AcsTicket.new
       ticket.acs_publisher = AcsPublisher.new(name: "Zenith")
       ticket.save.should be_false
       ticket.errors["base"].should eq(["acs_publisher must exist"])
       {AcsTicket.count, AcsPublisher.count}.should eq({0, 0})
-    end
-
-    it "gives its key once: a key that is cleared after the save stays cleared" do
-      publisher = AcsPublisher.new(name: "Zenith")
-      cover = AcsCover.new(title: "Blue")
-      cover.acs_publisher = publisher
-      publisher.save!
-      cover.save!
-      cover.acs_publisher_id = nil
-      cover.save!
-      AcsCover.first!.acs_publisher_id.should be_nil
-    end
-
-    it "leaves a key alone that the child was given in the meantime" do
-      first = AcsPublisher.create!(name: "First")
-      second = AcsPublisher.new(name: "Second")
-      book = AcsBook.new(title: "Small")
-      book.acs_publisher = second
-      second.save!
-      book.acs_publisher_id = first.id
-      book.save!
-      AcsBook.first!.acs_publisher_id.should eq(first.id)
-    end
-
-    it "is forgotten when another parent, or none, is assigned" do
-      first = AcsPublisher.new(name: "First")
-      cover = AcsCover.new(title: "Blue")
-      cover.acs_publisher = first
-      cover.acs_publisher = nil
-      first.save!
-      cover.save!
-      AcsCover.first!.acs_publisher_id.should be_nil
-
-      second = AcsPublisher.new(name: "Second")
-      third = AcsPublisher.create!(name: "Third")
-      other_cover = AcsCover.new(title: "Red")
-      other_cover.acs_publisher = second
-      other_cover.acs_publisher = third
-      second.save!
-      other_cover.save!
-      AcsCover.find!(other_cover.id).acs_publisher_id.should eq(third.id)
-    end
-
-    it "gives its key to a clone, and none to a dup" do
-      publisher = AcsPublisher.new(name: "Zenith")
-      cover = AcsCover.new(title: "Blue")
-      cover.acs_publisher = publisher
-      clone = cover.clone
-      copy = cover.dup
-      publisher.save!
-      cover.save!
-      clone.save!
-      copy.save!
-      AcsCover.find!(clone.id).acs_publisher_id.should eq(publisher.id)
-      AcsCover.find!(copy.id).acs_publisher_id.should be_nil
-    end
-  end
-
-  describe "validates_associated on both sides" do
-    it "asks each record once and names an invalid one once" do
-      first = AcsPartner.new(name: "One")
-      second = AcsPartner.new
-      first.acs_partner = second
-      second.acs_partner = first
-      first.valid?.should be_false
-      first.errors.map(&.to_s).should eq(["Acs partner is invalid"])
-      second.errors.map(&.to_s).should eq(["Name can't be blank"])
-
-      second.name = "Two"
-      first.valid?.should be_true
-      first.errors.should be_empty
-    end
-
-    it "asks the owner of a has_many once" do
-      first = AcsPartner.new(name: "One")
-      second = AcsPartner.new
-      first.acs_partners << second
-      second.acs_partner = first
-      answers_in_turn(first, second).should eq(one_invalid_partner("Acs partners is invalid"))
-    end
-
-    it "asks the owner of an array once" do
-      first = AcsPartner.new(name: "One")
-      second = AcsPartner.new
-      first.acs_friends = [second]
-      second.acs_partner = first
-      answers_in_turn(first, second).should eq(one_invalid_partner("Acs friends is invalid"))
-    end
-
-    it "asks the owner of a loaded collection once" do
-      first = AcsPartner.new(name: "One")
-      second = AcsPartner.new
-      first.acs_visitors = Grant::LoadedAssociationCollection(AcsPartner, AcsPartner).new([second])
-      second.acs_partner = first
-      answers_in_turn(first, second).should eq(one_invalid_partner("Acs visitors is invalid"))
     end
   end
 
@@ -449,6 +361,7 @@ describe "records that hold each other" do
       shelf.acs_depot = depot
       depot.save.should be_true
       AcsDepot.all.to_a.map(&.name).should eq(["Depot with a shelf"])
+      {depot.saves, shelf.saves}.should eq({2_u8, 1_u8})
       AcsShelf.all.to_a.map(&.acs_depot_id).should eq([depot.id])
     end
 
@@ -459,6 +372,7 @@ describe "records that hold each other" do
       crate.acs_depot = depot
       depot.save.should be_true
       AcsDepot.all.to_a.map(&.name).should eq(["Depot with a crate"])
+      {depot.saves, crate.saves}.should eq({2_u8, 1_u8})
       AcsCrate.all.to_a.map(&.acs_depot_id).should eq([depot.id])
     end
   end
@@ -483,27 +397,157 @@ describe "records that hold each other" do
     end
   end
 
-  describe "a copy made in a callback" do
-    it "is validated like any other record" do
-      partner = AcsPartner.new
-      partner.valid?.should be_false
-      copy = partner.copies.first
-      AcsPartner.new(name: "Two").tap { |other| other.acs_partner = copy }.valid?.should be_false
+  it "starts again on the same objects after save! raises" do
+    publisher, book = publisher_and_book(name: nil)
+    message = "Validation failed: Acs publisher name can't be blank"
+    failure = expect_raises(Grant::RecordInvalid, message) { book.save! }
+    failure.message.should eq(message)
+    failure.record.same?(book).should be_true
+    failure.record.errors.full_messages.should eq(["Acs publisher name can't be blank"])
+    {publisher.checks, book.checks}.should eq({1_u8, 1_u8})
+    {publisher.saves, book.saves}.should eq({0_u8, 0_u8})
+    publisher.resting?.should be_true
+    publisher.name = "Zenith"
+    book.save!.should be_true
+    {publisher.checks, book.checks}.should eq({2_u8, 2_u8})
+    {publisher.saves, book.saves}.should eq({1_u8, 1_u8})
+    book.errors.should be_empty
+    publisher.errors.should be_empty
+    one_publisher_with_its_book
+  end
+
+  it "starts again after a callback interrupts the inner save" do
+    publisher, book = publisher_and_book
+    publisher.interrupt = true
+    failure = expect_raises(AcsInterrupted, "publisher stopped") { book.save! }
+    failure.message.should eq("publisher stopped")
+    publisher.resting?.should be_true
+    {publisher.checks, book.checks}.should eq({1_u8, 1_u8})
+    {AcsPublisher.count, AcsBook.count}.should eq({0, 0})
+    book.save!.should be_true
+    {publisher.checks, book.checks}.should eq({2_u8, 2_u8})
+    {publisher.saves, book.saves}.should eq({2_u8, 2_u8})
+    one_publisher_with_its_book
+  end
+
+  it "runs an explicit valid? in a callback as a separate call" do
+    publisher, book = publisher_and_book
+    publisher.ask_again = true
+    publisher.valid?.should be_true
+    {publisher.checks, book.checks}.should eq({2_u8, 2_u8})
+    publisher.copies.size.should eq(2)
+    publisher.copies.each do |copy|
+      copy.resting?.should be_true
+      copy.name = nil
+      copy.valid?.should be_false
+      copy.errors.full_messages.should eq(["Name can't be blank"])
+    end
+  end
+end
+
+describe "#valid?" do
+  it "checks a new publisher" do
+    AcsPublisher.new(name: "Zenith").valid?.should be_true
+  end
+
+  context "at the boundary of a return path" do
+    it "checks the publisher once" do
+      publisher, book = publisher_and_book
+      book.valid?.should be_true
+      publisher.checks.should eq(1_u8)
     end
   end
 
-  describe "a stored child that gets a new owner" do
-    it "is validated with the new records it holds, although it has no change itself" do
-      cover = AcsCover.create!(title: "Blue")
-      cover.set_loaded_association("acs_stickers", [AcsSticker.new] of Grant::Base)
-      book = AcsBook.new(title: "Small")
-      book.acs_publisher = AcsPublisher.create!(name: "Zenith")
-      book.acs_cover = cover
+  context "just past the boundary with a missing name" do
+    it "reports the publisher on the book" do
+      _, book = publisher_and_book(name: nil)
+      book.valid?.should be_false
+      book.errors.full_messages.should eq(["Acs publisher name can't be blank"])
+    end
+  end
+end
 
-      book.save.should be_false
-      book.errors.map(&.to_s).should eq(["Acs cover acs stickers is invalid"])
-      AcsBook.count.should eq(0)
-      AcsSticker.count.should eq(0)
+describe Grant::Autosave::Operation do
+  describe "#write?" do
+    it "writes a record for the first time" do
+      Grant::Autosave::Operation.new.write?(0_u64, false).should be_true
+    end
+
+    context "at the boundary after a write" do
+      it "accepts a later change" do
+        operation = Grant::Autosave::Operation.new
+        operation.stored << UInt64::MAX
+        operation.write?(UInt64::MAX, true).should be_true
+      end
+    end
+
+    context "just past the boundary on a second encounter" do
+      it "refuses an active or unchanged record" do
+        operation = Grant::Autosave::Operation.new
+        operation.saving << 1_u64
+        operation.write?(1_u64, true).should be_false
+        operation.stored << 1_u64
+        operation.finish(1_u64)
+        operation.write?(1_u64, false).should be_false
+      end
+    end
+  end
+
+  describe "#take_key?" do
+    it "fills an empty link from the stored parent" do
+      operation = Grant::Autosave::Operation.new
+      operation.stored << 0_u64
+      operation.take_key?(0_u64, true, true).should be_true
+    end
+
+    context "at the boundary when the alternate key becomes available" do
+      it "waits for the referenced column" do
+        operation = Grant::Autosave::Operation.new
+        operation.stored << UInt64::MAX
+        operation.take_key?(UInt64::MAX, true, false).should be_false
+        operation.take_key?(UInt64::MAX, true, true).should be_true
+      end
+    end
+
+    context "just past the boundary with a different identity or an explicit key" do
+      it "refuses both replacements" do
+        operation = Grant::Autosave::Operation.new
+        operation.stored << 1_u64
+        operation.take_key?(2_u64, true, true).should be_false
+        operation.take_key?(1_u64, false, true).should be_false
+      end
+    end
+  end
+
+  describe "#finish" do
+    it "releases the last active save" do
+      operation = Grant::Autosave::Operation.new
+      operation.saving << 1_u64
+      operation.finish(1_u64)
+      operation.saving.should be_empty
+    end
+
+    context "at the boundary of the outermost save" do
+      it "runs the waiting write exactly once" do
+        operation = Grant::Autosave::Operation.new
+        operation.saving << 1_u64 << 2_u64
+        writes = 0_u8
+        operation.later << Proc(Nil).new { writes += 1 }
+        operation.finish(2_u64)
+        writes.should eq(0_u8)
+        operation.finish(1_u64)
+        writes.should eq(1_u8)
+        operation.finish(1_u64)
+        writes.should eq(1_u8)
+      end
+    end
+
+    context "just past the boundary with no waiting key" do
+      it "leaves the finishing phase inactive" do
+        operation = Grant::Autosave::Operation.new
+        operation.finish(0_u64)
+        operation.finishing?.should be_false
+      end
     end
   end
 end

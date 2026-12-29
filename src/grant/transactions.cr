@@ -560,6 +560,9 @@ module Grant::Transactions
   # user.save(validate: false) # write regardless of validation state
   # ```
   def save(*, validate : Bool = true, skip_timestamps : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
+    previous = @_autosave_operation
+    operation = @_autosave_operation ||= Grant::Autosave::Operation.new
+    operation.saving << object_id
     guard_writes!
     guard_not_destroyed!("save")
     return true if self.class.suppressed?
@@ -588,7 +591,7 @@ module Grant::Transactions
       begin
         if validate
           save_context = context || ((@{{primary_key.name.id}} && !new_record?) ? :update : :create)
-          unless valid?(context: save_context)
+          unless _valid_in_operation?(operation, context: save_context)
             @last_save_failed_validation = true
             save_succeeded = false
             return
@@ -612,7 +615,11 @@ module Grant::Transactions
               queue_commit_callback(:after_create_commit) if responds_to?(:queue_commit_callback)
             end
           end
-          __after_save unless around_halted?
+          unless around_halted?
+            operation.stored << object_id
+            __after_save
+            operation.finish(object_id)
+          end
           queue_commit_callback(:after_commit) if responds_to?(:queue_commit_callback) && !around_halted?
           run_commit_callbacks if responds_to?(:run_commit_callbacks) && !around_halted?
         end
@@ -658,6 +665,13 @@ module Grant::Transactions
 
     save_succeeded
   {% end %}
+  rescue error : Grant::RecordInvalid
+    raise error unless operation && operation.refusal == error
+    @last_save_failed_validation = true
+    false
+  ensure
+    operation.try(&.saving.delete(object_id))
+    @_autosave_operation = previous
   end
 
   # Persists the record like `#save`, but **raises** `Grant::RecordNotSaved`

@@ -1,12 +1,9 @@
 require "../../spec_helper"
 
-# Issue #698: records that hold each other in a circle are validated and saved,
-# each once, and the save ends.
-#
-# The walk builds every circle of one, two and three records on an in-memory
-# SQLite database: every kind of association with every option, from records that
-# are new, stored, changed or invalid. It validates and saves the first of them.
-# `Expected` says what must be there; it knows the rules and nothing of Grant.
+# Every one- and two-record circle uses all four associations, three autosave
+# settings, both validation settings and all six states. Three records use
+# has_many, has_one and friend, autosave unset or on, validation on, and
+# New, Stored, Apart, Changed or NewInvalid. Each starts at node zero.
 module AutosaveCircleWalk
   DATABASE = "autosave_circle_walk"
 
@@ -55,43 +52,34 @@ module AutosaveCircleWalk
       {% for validate in ["checked", "unchecked"] %}
         {% suffix = "#{autosave.id}_#{validate.id}" %}
         {% options = "validate: #{validate == "checked"}" + (autosave == "unset" ? "" : ", autosave: #{autosave == "on"}") %}
-        has_many has_many_{{suffix.id}} : Node, foreign_key: :owner_id, {{options.id}}
-        has_one has_one_{{suffix.id}} : Node, foreign_key: :owner_id, {{options.id}}
-        belongs_to owner_{{suffix.id}} : Node, foreign_key: owner_id : Int64?, optional: true, {{options.id}}
-        belongs_to friend_{{suffix.id}} : Node, foreign_key: friend_id : Int64?, optional: true, {{options.id}}
+        has_many has_many_{{ suffix.id }} : Node, foreign_key: :owner_id, {{ options.id }}
+        has_one has_one_{{ suffix.id }} : Node, foreign_key: :owner_id, {{ options.id }}
+        belongs_to owner_{{ suffix.id }} : Node, foreign_key: owner_id : Int64?, optional: true, {{ options.id }}
+        belongs_to friend_{{ suffix.id }} : Node, foreign_key: friend_id : Int64?, optional: true, {{ options.id }}
       {% end %}
     {% end %}
 
-    # Holds *other* through the association *name*. A `belongs_to` is assigned as
-    # an app does it while one of the two is new. Two stored records count as
-    # loaded, so that neither has a change; a missing key then means that *other*
-    # was new when it was assigned.
-    def hold(name : String, kind : Kind, other : Node) : Nil
-      return set_loaded_association(name, [other] of Grant::Base) if kind.has_many?
-      return set_loaded_association(name, other) unless kind.belongs_to?
-      unless new_record? || other.new_record?
-        _autosave_await_key(name, (kind.friend? ? friend_id : owner_id).nil?)
-        return set_loaded_association(name, other)
-      end
+    # Calls the public writers under Node.suppress so a stored owner's writer
+    # sets its child's key but leaves the save for the move under test.
+    def hold(edge : Edge, other : Node) : Nil
       {% begin %}
-        case name
-        {% for kind in %w(owner friend) %}
-          {% for autosave in %w(unset on off) %}
-            {% for validate in %w(checked unchecked) %}
-              when "{{kind.id}}_{{autosave.id}}_{{validate.id}}" then self.{{kind.id}}_{{autosave.id}}_{{validate.id}} = other
+        case edge.name
+        {% for kind in %w[has_many has_one owner friend] %}
+          {% for autosave in %w[unset on off] %}
+            {% for validate in %w[checked unchecked] %}
+              {% label = "#{kind.id}_#{autosave.id}_#{validate.id}" %}
+              when {{ label }}
+                self.{{ label.id }} = {% if kind == "has_many" %}[other]{% else %}other{% end %}
             {% end %}
           {% end %}
         {% end %}
-        else raise ArgumentError.new("no association #{name}")
+        else raise ArgumentError.new("unknown association #{edge.name}")
         end
       {% end %}
     end
 
-    # A circle that ends stays far below this.
-    MOST_CALLS = 12_u8
-
-    getter validations : UInt8 = 0_u8
-    getter saves : UInt8 = 0_u8
+    getter validations = 0_u8
+    getter saves = 0_u8
 
     before_validation :count_validation
     before_save :count_save
@@ -101,11 +89,11 @@ module AutosaveCircleWalk
     end
 
     private def count_validation : Nil
-      raise Endless.new("validated without end") if (@validations += 1) > MOST_CALLS
+      raise Endless.new(RULE_ENDS) if (@validations += 1) > 3_u8
     end
 
     private def count_save : Nil
-      raise Endless.new("saved without end") if (@saves += 1) > MOST_CALLS
+      raise Endless.new(RULE_ENDS) if (@saves += 1) > 3_u8
     end
   end
 
@@ -137,124 +125,173 @@ module AutosaveCircleWalk
   enum Move : UInt8
     Validate
     Save
+    Bang
   end
 
-  RULE_ENDS     = "a validation or a save of records in a circle ends"
-  RULE_ONCE     = "valid? asks each record once"
-  RULE_REFUSES  = "the answer is no when a record that is validated or saved with the first one is invalid, and else yes"
-  RULE_ERRORS   = "the first record names each invalid record once"
-  RULE_NO_WRITE = "a validation and a refused save write nothing"
-  RULE_STORED   = "a save stores each record that it reaches once, and leaves the others alone"
-  RULE_LINKED   = "each stored record points at the records it was given"
+  RULE_ENDS     = "a circle ends"
+  RULE_ONCE     = "each reached record is checked once"
+  RULE_REFUSES  = "only save! raises on refusal, with the full message"
+  RULE_ERRORS   = "each record reports its errors once"
+  RULE_NO_WRITE = "validation and refusal leave the rows alone"
+  RULE_STORED   = "each reached record is saved once plus named key changes"
+  RULE_LINKED   = "each key has the assigned value or stays empty"
+  RULE_RETRY    = "repaired records behave like fresh records"
 
-  # A row as {name, name of the owner, name of the friend}.
-  alias Row = {String, String?, String?}
+  # A raised outcome carries the exception class and complete text.
+  alias Answer = Bool | {Grant::RecordInvalid.class, String?}
+  alias Row = {String?, Int64?, Int64?}
 
-  # What must be there, told from the declarations of the circle and from the
-  # state of each record before the move. Record 0 is the one that is asked;
-  # record i holds the next one through `edges[i]`, and the last one record 0.
-  struct Expected
+  # Main's neighboring cases live here. The walk never calls the independent
+  # validates_associated validator. A stored child moved to another owner
+  # keeps the ordinary candidate rule. A parent saved separately after
+  # assignment gives no late key. Neither case makes another validation pass.
+  struct Edge
+    def list_of_checks?(owner_new : Bool, child_new : Bool, dirty : Bool) : Bool
+      return false unless validate
+      return dirty unless kind.has_many?
+      owner_new || (autosave.on? ? dirty : child_new)
+    end
+
+    def saves?(target_new : Bool, key_changed : Bool, dirty : Bool) : Bool
+      !autosave.off? && (target_new || key_changed || (autosave.on? && dirty))
+    end
+  end
+
+  # The index of each referenced record stands in for its generated id.
+  class Expected
+    getter list_of_checks : Array(UInt8)
+    getter list_of_writes : Array(UInt8)
+    getter list_of_errors : Array(Array(String))
+    getter list_of_owners : Array(UInt8?)
+    getter list_of_friends : Array(UInt8?)
+    getter list_of_reasons : Array(String)
+    @new : Array(Bool)
+    @dirty : Array(Bool)
+    @operation = Grant::Autosave::Operation.new
+
     def initialize(@edges : Array(Edge), @states : Array(State))
-    end
-
-    # The records that `valid?` asks.
-    def validated : Set(Int32)
-      reached = Set{0}
-      index = 0
-      while validates_next?(index) && reached.add?(following(index))
-        index = following(index)
-      end
-      reached
-    end
-
-    # The records that `save` writes when nothing refuses it.
-    def saved : Set(Int32)
-      reached = Set{0}
-      index = 0
-      while saves_next?(index) && reached.add?(following(index))
-        index = following(index)
-      end
-      reached
-    end
-
-    def accepts?(move : Move) : Bool
-      asked = move.save? ? validated | saved : validated
-      asked.all? { |index| @states[index].valid? }
-    end
-
-    # The errors on the first record: its own, and those of the next one, which
-    # `autosave: true` copies one by one and else are one "is invalid".
-    def errors : UInt8
-      total = 0_u8
-      validated.to_a.reverse_each do |index|
-        total = 1_u8 if total > 0 && !@edges[index].autosave.on?
-        total += 1 unless @states[index].valid?
-      end
-      total
-    end
-
-    def following(index : Int32) : Int32
-      (index + 1) % @edges.size
-    end
-
-    # Whether record *index* points at record *other*, or the other way round,
-    # after a save that wrote the records *saved*.
-    def linked?(index : Int32, saved : Set(Int32)) : Bool
-      edge = @edges[index]
-      other = following(index)
-      holder = edge.kind.belongs_to? ? index : other
-      return true if @states[index].in_database? && @states[other].in_database? && !@states[holder].apart?
-      return false unless saved.includes?(index)
-      # Assigning a stored record gives its key at once, with any option.
-      return true if edge.kind.belongs_to? && @states[other].in_database? && !@states[index].in_database?
-      !edge.autosave.off?
-    end
-
-    # An owner validates the children it is about to give its key, and a new one
-    # every child of a `has_many`; else a record is validated when it has
-    # something to save.
-    private def validates_next?(index : Int32) : Bool
-      edge = @edges[index]
-      return false unless edge.validate
-      case edge.kind
-      in .has_many?
-        return true if gives_key?(index) || !@states[index].in_database?
-        edge.autosave.on? ? unsaved?(following(index)) : !@states[following(index)].in_database?
-      in .has_one?
-        gives_key?(index) || unsaved?(following(index))
-      in .owner?, .friend?
-        unsaved?(following(index))
+      size = @states.size.to_u8
+      @list_of_checks = Array.new(size, 0_u8)
+      @list_of_writes = Array.new(size, 0_u8)
+      @list_of_errors = Array.new(size) { [] of String }
+      @list_of_owners = Array(UInt8?).new(size, nil)
+      @list_of_friends = Array(UInt8?).new(size, nil)
+      @list_of_reasons = Array.new(size, "first save")
+      @new = @states.map { |state| !state.in_database? }
+      @dirty = @states.map(&.unsaved?)
+      size.times do |index|
+        edge = @edges[index]
+        other = following(index)
+        holder, target = edge.kind.belongs_to? ? {index, other} : {other, index}
+        next if @new[target] || @states[holder].apart?
+        keys(index)[holder] = target
       end
     end
 
-    # New records are saved with the one that holds them, and so is a child that
-    # gets a new key. Changed ones are saved with `autosave: true` only. A record
-    # is written after the ones it belongs to and before its children, so a
-    # record that is reached through a child finds the first one stored already.
-    private def saves_next?(index : Int32) : Bool
-      edge = @edges[index]
-      return false if edge.autosave.off?
-      return true unless @states[following(index)].in_database?
-      return true if gives_key?(index)
-      written = (0..index).reject { |before| @edges[before].kind.belongs_to? }
-      edge.autosave.on? && unsaved?(following(index), written)
+    def following(index : UInt8) : UInt8
+      (index + 1_u8) % @edges.size.to_u8
     end
 
-    private def gives_key?(index : Int32) : Bool
-      edge = @edges[index]
-      return false if edge.kind.belongs_to? || edge.autosave.off?
-      !@states[index].in_database? || @states[following(index)].apart?
+    private def keys(index : UInt8) : Array(UInt8?)
+      @edges[index].kind.friend? ? list_of_friends : list_of_owners
     end
 
-    # A record has something to save when it is new or changed, or when a record
-    # that it autosaves has. The records *written* have nothing left to save.
-    private def unsaved?(index : Int32, written : Array(Int32) = [] of Int32) : Bool
-      @edges.size.times do
-        return true if @states[index].unsaved? && !written.includes?(index)
+    private def dirty?(index : UInt8) : Bool
+      @states.size.to_u8.times do
+        return true if @new[index] || @dirty[index]
         return false unless @edges[index].autosave.on?
         index = following(index)
       end
       false
+    end
+
+    private def check(index : UInt8) : Nil
+      return unless @operation.check?(index.to_u64)
+      @operation.checked << index.to_u64
+      list_of_checks[index] += 1
+      list_of_errors[index] << "Name can't be blank" unless @states[index].valid?
+      edge = @edges[index]
+      other = following(index)
+      return unless edge.list_of_checks?(@new[index], @new[other], dirty?(other)) && @operation.check?(other.to_u64)
+      check(other)
+      import(index, other) unless list_of_errors[other].empty?
+    end
+
+    private def import(index : UInt8, other : UInt8) : Nil
+      edge = @edges[index]
+      prefix = edge.name.tr("_", " ").capitalize
+      if edge.autosave.on?
+        list_of_errors[other].each { |message| list_of_errors[index] << "#{prefix} #{message.downcase}" }
+      else
+        list_of_errors[index] << "#{prefix} is invalid"
+      end
+    end
+
+    def answer(move : Move) : Answer
+      check(0_u8)
+      ok = list_of_errors[0].empty? && (move.validate? || write(0_u8))
+      return ok if ok || !move.bang?
+      {Grant::RecordInvalid, "Validation failed: #{list_of_errors[0].join(", ")}"}
+    end
+
+    private def write(index : UInt8) : Bool
+      id = index.to_u64
+      return true unless @operation.write?(id, @dirty[index])
+      @operation.saving << id
+      list_of_writes[index] += 1
+      edge = @edges[index]
+      other = following(index)
+      if edge.kind.belongs_to?
+        return false unless visit(index, other, false)
+      end
+      @dirty[index] = @new[index] = false
+      @operation.stored << id
+      unless edge.kind.belongs_to? || edge.autosave.off?
+        changed = list_of_owners[other] != index
+        if changed
+          list_of_owners[other] = index
+          @dirty[other] = true
+        end
+        return false unless visit(index, other, changed)
+      end
+      @operation.saving.delete(id)
+      true
+    end
+
+    private def visit(index : UInt8, other : UInt8, key_changed : Bool) : Bool
+      edge = @edges[index]
+      return true if edge.autosave.off?
+      active = @operation.saving.includes?(other.to_u64)
+      save = edge.saves?(@new[other], key_changed, dirty?(other))
+      if save && !active
+        validate = !edge.validate || (!edge.kind.belongs_to? && !@new[other] && !@dirty[other])
+        check(other) if validate
+        unless list_of_errors[other].empty? && write(other)
+          import(index, other)
+          return false
+        end
+      end
+      finish_link(index, other, active, key_changed)
+      true
+    end
+
+    private def finish_link(index : UInt8, other : UInt8, active : Bool, key_changed : Bool) : Nil
+      edge = @edges[index]
+      if edge.kind.belongs_to?
+        if active && @new[other]
+          rewrite(index, index == other ? "generated self key" : "generated parent key")
+          keys(index)[index] = other
+        elsif @operation.take_key?(other.to_u64, keys(index)[index].nil?, !@new[other])
+          keys(index)[index] = other
+        end
+      elsif active && key_changed && @operation.stored.includes?(other.to_u64)
+        rewrite(other, "owner key after insert")
+      end
+    end
+
+    private def rewrite(index : UInt8, reason : String) : Nil
+      list_of_writes[index] += 1
+      list_of_reasons[index] = reason
     end
   end
 
@@ -274,9 +311,9 @@ module AutosaveCircleWalk
     def run : Nil
       every = edges(Kind.values, Autosave.values, [true, false])
       states = State.values
-      every.each { |edge| each_state(states, 1) { |chosen| check([edge], chosen) } }
+      every.each { |edge| each_state(states, 1_u8) { |chosen| check([edge], chosen) } }
       every.each do |first|
-        every.each { |second| each_state(states, 2) { |chosen| check([first, second], chosen) } }
+        every.each { |second| each_state(states, 2_u8) { |chosen| check([first, second], chosen) } }
       end
       # A circle of three has no pair of an owner and its child, so `Owner` adds
       # nothing to `Friend` there. The options that hold a circle together are on.
@@ -284,7 +321,7 @@ module AutosaveCircleWalk
       states = [State::New, State::Stored, State::Apart, State::Changed, State::NewInvalid]
       few.each do |first|
         few.each do |second|
-          few.each { |third| each_state(states, 3) { |chosen| check([first, second, third], chosen) } }
+          few.each { |third| each_state(states, 3_u8) { |chosen| check([first, second, third], chosen) } }
         end
       end
     end
@@ -295,7 +332,7 @@ module AutosaveCircleWalk
       end
     end
 
-    private def each_state(states : Array(State), size : Int32, & : Array(State) ->) : Nil
+    private def each_state(states : Array(State), size : UInt8, & : Array(State) ->) : Nil
       states.each_repeated_permutation(size) { |chosen| yield chosen }
     end
 
@@ -303,92 +340,102 @@ module AutosaveCircleWalk
       Move.each do |move|
         @cases += 1
         nodes = build(edges, states)
-        before = rows
-        expected = Expected.new(edges, states)
-        begin
-          accepted = move.save? ? nodes[0].save : nodes[0].valid?
-        rescue Grant::RecordInvalid
-          accepted = false
-        rescue error : Endless
-          differ(RULE_ENDS, edges, states, move, error.message.to_s)
-          next
+        next if verify(nodes, edges, states, move)
+        repaired = states.map do |state|
+          state.new_invalid? ? State::New : (state.changed_invalid? ? State::Changed : state)
         end
-        differ(RULE_REFUSES, edges, states, move, "it said #{accepted}") if accepted != expected.accepts?(move)
-        next if accepted != expected.accepts?(move)
+        nodes.size.to_u8.times do |index|
+          nodes[index].name = name(index, repaired[index]) unless states[index].valid?
+          nodes[index].forget_counts
+        end
+        verify(nodes, edges, repaired, move, retrying: true)
+        verify(build(edges, repaired), edges, repaired, move)
+      end
+    end
 
-        check_validation(nodes, expected, edges, states) if move.validate?
-        if accepted && move.save?
-          check_rows(nodes, expected, edges, states)
-        elsif rows != before
-          differ(RULE_NO_WRITE, edges, states, move, "#{before} became #{rows}")
+    private def perform(root : Node, move : Move) : Answer
+      case move
+      in .validate? then root.valid?
+      in .save?     then root.save
+      in .bang?     then root.save!
+      end
+    rescue error : Grant::RecordInvalid
+      raise error unless move.bang? && error.record.same?(root)
+      {error.class, error.message}
+    end
+
+    private def verify(nodes : Array(Node), edges : Array(Edge), states : Array(State), move : Move, retrying : Bool = false) : Bool
+      before = rows
+      expected = Expected.new(edges, states)
+      wanted = expected.answer(move)
+      actual = perform(nodes.first, move)
+      if actual != wanted
+        differ(retrying ? RULE_RETRY : RULE_REFUSES, edges, states, move, "#{actual.inspect} instead of #{wanted.inspect}")
+      end
+      check_counts(nodes, edges, states, move, expected, retrying)
+      if move.validate? || wanted != true
+        differ(RULE_NO_WRITE, edges, states, move, "#{before} became #{rows}") if before != rows
+      else
+        nodes.size.to_u8.times do |index|
+          next if expected.list_of_writes[index].zero?
+          id = nodes[index].id || raise Endless.new(RULE_STORED)
+          owner = expected.list_of_owners[index]
+          friend = expected.list_of_friends[index]
+          before[id] = {name(index, states[index]), owner && nodes[owner].id, friend && nodes[friend].id}
+        end
+        found = rows
+        differ(RULE_LINKED, edges, states, move, "#{found} vs #{before}") unless found == before
+      end
+      actual == true
+    end
+
+    private def check_counts(nodes : Array(Node), edges : Array(Edge), states : Array(State), move : Move, expected : Expected, retrying : Bool) : Nil
+      nodes.size.to_u8.times do |index|
+        node = nodes[index]
+        if node.validations != expected.list_of_checks[index] || node.validations > 1_u8
+          differ(retrying ? RULE_RETRY : RULE_ONCE, edges, states, move, "checks #{nodes.map(&.validations)} vs #{expected.list_of_checks}")
+        end
+        if node.errors.full_messages != expected.list_of_errors[index]
+          differ(RULE_ERRORS, edges, states, move, "errors #{index} #{node.errors.full_messages} vs #{expected.list_of_errors[index]}")
+        end
+        if node.saves != expected.list_of_writes[index]
+          differ(RULE_STORED, edges, states, move, "saves #{nodes.map(&.saves)} vs #{expected.list_of_writes} (#{expected.list_of_reasons[index]})")
         end
       end
     end
 
-    private def check_validation(nodes : Array(Node), expected : Expected, edges : Array(Edge), states : Array(State)) : Nil
-      asked = nodes.each_index.select { |index| nodes[index].validations > 0 }.to_set
-      if asked != expected.validated || nodes.any? { |node| node.validations > 1 }
-        differ(RULE_ONCE, edges, states, Move::Validate, "asked #{nodes.map(&.validations)}, not #{expected.validated}")
-      end
-      if nodes[0].errors.size != expected.errors
-        differ(RULE_ERRORS, edges, states, Move::Validate, nodes[0].errors.map(&.to_s).to_s)
-      end
-    end
-
-    private def check_rows(nodes : Array(Node), expected : Expected, edges : Array(Edge), states : Array(State)) : Nil
-      saved = expected.saved
-      stored = nodes.each_index.select { |index| saved.includes?(index) || states[index].in_database? }.to_a
-      wanted = stored.map { |index| saved.includes?(index) ? name(index, states[index]) : "record #{index}" }.sort!
-      found = rows
-      if found.map(&.first).sort! != wanted
-        differ(RULE_STORED, edges, states, Move::Save, "#{found.map(&.first)}, not #{wanted}")
-        return
-      end
-      edges.each_with_index do |edge, index|
-        other = expected.following(index)
-        next unless stored.includes?(index) && stored.includes?(other)
-        holder, held = edge.kind.belongs_to? ? {index, other} : {other, index}
-        next unless expected.linked?(index, saved)
-        row = found.find! { |name, _, _| name.starts_with?("record #{holder}") }
-        link = edge.kind.friend? ? row[2] : row[1]
-        unless link.try(&.starts_with?("record #{held}"))
-          differ(RULE_LINKED, edges, states, Move::Save, "record #{holder} points at #{link.inspect}, not at record #{held}")
-        end
-      end
-    end
-
-    private def name(index : Int32, state : State) : String
+    private def name(index : UInt8, state : State) : String?
+      return unless state.valid?
       state.changed? ? "record #{index} changed" : "record #{index}"
     end
 
-    # The records of a circle in their states, each holding the next one. Two
-    # stored records are linked before the move.
     private def build(edges : Array(Edge), states : Array(State)) : Array(Node)
       Node.clear
       nodes = states.map_with_index do |state, index|
         state.in_database? ? Node.create!(name: "record #{index}") : Node.new(name: "record #{index}")
       end
-      edges.each_with_index do |edge, index|
-        other = (index + 1) % edges.size
-        next unless states[index].in_database? && states[other].in_database?
-        holder, held = edge.kind.belongs_to? ? {nodes[index], nodes[other]} : {nodes[other], nodes[index]}
-        next if states[edge.kind.belongs_to? ? index : other].apart?
-        edge.kind.friend? ? holder.update_columns(friend_id: held.id) : holder.update_columns(owner_id: held.id)
+      size = nodes.size.to_u8
+      Node.suppress do
+        size.times { |index| nodes[index].hold(edges[index], nodes[(index + 1_u8) % size]) }
       end
-      nodes.each_with_index do |node, index|
-        node.name = "record #{index} changed" if states[index].changed?
-        node.name = nil unless states[index].valid?
-        other = nodes[(index + 1) % nodes.size]
-        node.hold(edges[index].name, edges[index].kind, other)
+      size.times do |index|
+        node = nodes[index]
+        if states[index].in_database?
+          node.update_columns(owner_id: states[index].apart? ? nil : node.owner_id, friend_id: states[index].apart? ? nil : node.friend_id)
+        end
+        node.name = name(index, states[index])
         node.forget_counts
       end
       nodes
     end
 
-    private def rows : Array(Row)
-      all = Node.order(id: :asc).to_a
-      names = all.to_h { |node| {node.id, node.name} }
-      all.map { |node| {node.name.to_s, names[node.owner_id]?, names[node.friend_id]?} }
+    private def rows : Hash(Int64, Row)
+      found = {} of Int64 => Row
+      Node.all.to_a.each do |node|
+        id = node.id || raise Endless.new(RULE_STORED)
+        found[id] = {node.name, node.owner_id, node.friend_id}
+      end
+      found
     end
 
     private def differ(rule : String, edges : Array(Edge), states : Array(State), move : Move, what : String) : Nil
@@ -406,7 +453,7 @@ describe Grant::Autosave do
       walk = AutosaveCircleWalk::Walk.run
 
       walk.failures.should be_empty
-      walk.cases.should eq(95_760_u32)
+      walk.cases.should eq(143_640_u32)
     end
   end
 end

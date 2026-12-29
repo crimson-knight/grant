@@ -704,13 +704,13 @@ module Grant::Validators
         when Nil
           true
         when Array
-          associated.all? { |item| item._being_validated? || item.valid? }
+          associated.all? { |item| item.valid? }
         when Grant::AssociationCollection
-          associated.to_a.all? { |item| item._being_validated? || item.valid? }
+          associated.to_a.all? { |item| item.valid? }
         when Grant::LoadedAssociationCollection
-          associated.to_a.all? { |item| item._being_validated? || item.valid? }
+          associated.to_a.all? { |item| item.valid? }
         else
-          associated._being_validated? || associated.valid?
+          associated.valid?
         end
       end
     {% end %}
@@ -1063,6 +1063,14 @@ module Grant::Validators
   # record.valid?(context: [:create, :publish])
   # ```
   def valid?(skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
+    _valid_in_operation?(Grant::Autosave::Operation.new, skip_normalization, context)
+  end
+
+  protected def _valid_in_operation?(operation : Grant::Autosave::Operation, skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
+    previous = @_autosave_operation
+    return true unless operation.check?(object_id)
+    operation.checked << object_id
+    @_autosave_operation = operation
     # A value that could not be converted to its column's type was recorded
     # as a `ConversionError`. It fails validation, unless a numericality
     # validator on that attribute takes it over and reports `:not_a_number`
@@ -1093,6 +1101,8 @@ module Grant::Validators
     end
 
     errors.empty?
+  ensure
+    @_autosave_operation = previous
   end
 
   # Runs `before_validation`, the validators of *active_contexts* and
@@ -1262,17 +1272,6 @@ module Grant::Validators
   @[TypeOnce]
   def validation_contexts : Array(Symbol)
     @validation_contexts || [] of Symbol
-  end
-
-  # True until the running `valid?` of this record has finished. Two records can
-  # validate each other, or a row of them can lead back to the first. A record
-  # that validates its associated records passes over one that is being
-  # validated: that one reports its own errors, once.
-  #
-  # :nodoc:
-  @[TypeOnce]
-  def _being_validated? : Bool
-    !@validation_contexts.nil?
   end
 
   # True while validation is running in *context*. Used by `on:` conditions on
