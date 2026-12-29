@@ -424,6 +424,26 @@ describe "the owner and the last server answer" do
     end
   end
 
+  # A SQLite connection has no answer under way, so it goes back as it is.
+  it "lends a working connection after a read of its own left its rows unread" do
+    NoteDatabase.prepare do
+      Log.capture("grant") do |logs|
+        connection = NoteDatabase.adapter.open("SELECT 1") do |raw|
+          raw.query("SELECT 1")
+          raw
+        end
+        if CURRENT_ADAPTER == "sqlite"
+          connection.closed?.should be_false
+        else
+          connection.closed?.should be_true
+          logs.check(:warn, /transaction state was unknown/)
+        end
+        logs.empty
+      end
+      check_next_borrower
+    end
+  end
+
   if CURRENT_ADAPTER != "sqlite"
     it "warns once and closes a session with an unread result and no note" do
       NoteDatabase.prepare do
